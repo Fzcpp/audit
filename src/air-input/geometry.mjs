@@ -169,6 +169,62 @@ export function normalizeWheelDeltas(deltaX, deltaY, deltaMode, viewport) {
   return { x: dx, y: dy };
 }
 
+const TOUCH_ACTION_TOKENS = new Set([
+  'auto', 'none', 'pan-x', 'pan-y', 'pan-left', 'pan-right', 'pan-up', 'pan-down',
+  'manipulation', 'pinch-zoom',
+]);
+
+/**
+ * 解析 CSS `touch-action` 值：返回允许浏览器接管的手势轴
+ * `{ panX, panY, pinchZoom }`。缺省/空/非法值按初始值 `auto`（三者全允许，
+ * 与「非法声明被丢弃、computed 回到初始值」一致）。`none` 全关；
+ * `manipulation` 等价 `pan-x pan-y pinch-zoom`（启用平移与缩放手势，
+ * 仅额外禁用双击缩放等非标准手势，故三轴皆开、与 `auto` 一致）；
+ * `pan-x`/`pan-left`/`pan-right` 开 x 轴、`pan-y`/`pan-up`/`pan-down` 开 y 轴、
+ * `pinch-zoom` 开捏合。方向性 pan（left/right/up/down）按其所属轴计入
+ * （门控粒度为轴，与桥的滚动链消费一致）。
+ * @param {any} value 样式中的 touch-action 原始值（字符串形态）
+ * @returns {{ panX: boolean, panY: boolean, pinchZoom: boolean }}
+ */
+export function parseTouchAction(value) {
+  const auto = { panX: true, panY: true, pinchZoom: true };
+  if (typeof value !== 'string') return { ...auto };
+  const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { ...auto };
+  if (tokens.some((t) => !TOUCH_ACTION_TOKENS.has(t))) return { ...auto };
+  if (tokens.includes('none')) {
+    return { panX: false, panY: false, pinchZoom: false };
+  }
+  if (tokens.includes('auto') || tokens.includes('manipulation')) return { ...auto };
+  const out = { panX: false, panY: false, pinchZoom: false };
+  for (const t of tokens) {
+    if (t === 'pan-x' || t === 'pan-left' || t === 'pan-right') out.panX = true;
+    else if (t === 'pan-y' || t === 'pan-up' || t === 'pan-down') out.panY = true;
+    else if (t === 'pinch-zoom') out.pinchZoom = true;
+  }
+  return out;
+}
+
+const OVERSCROLL_BEHAVIOR_VALUES = new Set(['auto', 'contain', 'none']);
+
+/**
+ * 解析 CSS `overscroll-behavior` 简写：单值同时作用于两轴，双值依次为
+ * x/y 轴。缺省/空/非法 token 回退 `auto`（初始值）。
+ * @param {any} value 样式中的 overscroll-behavior 原始值（字符串形态）
+ * @returns {{ x: string, y: string }}
+ */
+export function parseOverscrollBehavior(value) {
+  if (typeof value !== 'string') return { x: 'auto', y: 'auto' };
+  const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const norm = (t) => (OVERSCROLL_BEHAVIOR_VALUES.has(t) ? t : 'auto');
+  if (!tokens.length) return { x: 'auto', y: 'auto' };
+  if (tokens.length === 1) {
+    const v = norm(tokens[0]);
+    return { x: v, y: v };
+  }
+  return { x: norm(tokens[0]), y: norm(tokens[1]) };
+}
+
 /**
  * 层叠排序键比较：键为扁平数字数组 `[layer, z, order, ...]`，按字典序比较（越大越在上层）。
  * 任一方不是数组时按空键处理。

@@ -77,6 +77,34 @@
 //   throwing resolver is not consulted for that call. Painting via the raw
 //   context itself (__raw / getRawContext2D / wrapContexts:false) does not
 //   advance any dirty version — that remains the documented opt-out above.
+// - Wrapped-context fidelity (M911, opt-in via options.enhanceContext,
+//   default off): a Proxy cannot fix host behaviors once the game already
+//   holds a raw reference, nor synthesize capabilities the host lacks
+//   (M657 pins undefined roundRect on a deficient host). With enhanceContext
+//   the wrapper intercepts measureText (full TextMetrics synthesized from
+//   the host width: actualBoundingBoxLeft/Right, fontBoundingBoxAscent/
+//   Descent from the parsed font size, actualBoundingBoxAscent/Descent
+//   estimated from the text code-unit histogram), fillText/strokeText
+//   maxWidth forwarded verbatim (a capable host condenses natively; no
+//   pre-scale shim is applied), getTransform/setTransform/resetTransform/
+//   save/restore/translate/rotate/scale/transform through a tracked affine
+//   matrix (getTransform returns a fresh DOMMatrix-shaped copy with real
+//   inverse/multiply/translate/scale/rotate affine math, never the live
+//   matrix), setLineDash/getLineDash/lineDashOffset through a tracked copy
+//   (getLineDash returns a fresh array; host setLineDash is called before
+//   the tracked copy commits, so a throwing/missing host never desyncs
+//   tracked vs host state), drawImage 9-arg negative-dw/dh by swapping
+//   source/dest rects before forwarding, and the numeric/string state
+//   props globalAlpha, lineWidth, shadowBlur, shadowOffsetX/Y with spec
+//   ignore rules plus globalCompositeOperation restricted to the spec 26
+//   values (invalid writes ignored). Hostile getters/valueOf/toString on
+//   the enhanced path degrade to NaN/'' and never throw. Host methods are
+//   still called with the original args (transformed deltas only for the
+//   drawImage swap) so a capable host renders identically; the intercepted
+//   readbacks are owner-independent because transform/dash state lives on
+//   the raw context, and when two backends share one raw context an
+//   enhanceContext owner upgrades the shared tracking state (seeded from
+//   the host) for every owner, surfaced truthfully via getStats().
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -127,17 +155,255 @@ function registerWrappedOwner(context, owner) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (existing) {
     existing.owners.add(owner);
+    // M911 P2-4: an enhanced owner registering on an already-wrapped
+    // context upgrades the shared tracking state in place (seeded from the
+    // host) so the one shared wrapper serves enhanced behavior for every
+    // owner instead of silently staying a plain pass-through.
+    if (owner && owner.enhance === true && existing.state.enhance !== true) {
+      existing.state.enhance = true;
+      seedEnhancedStateFromHost(existing.state, context);
+    }
     return existing.wrapped;
   }
   const owners = new Set([owner]);
   const bound = new Map();
+  // M911: transform/dash tracked state lives on the raw context (shared
+  // across owners). Consulted whenever state.enhance is true, including
+  // after a later enhanced owner upgrades a plain wrapper (P2-4).
+  const state = {
+    enhance: owner && owner.enhance === true,
+    matrix: [1, 0, 0, 1, 0, 0],
+    stack: [],
+    dash: [],
+    dashOffset: 0,
+    alpha: 1,
+    lineWidth: 1,
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    composite: 'source-over',
+  };
+  if (state.enhance) seedEnhancedStateFromHost(state, context);
+  function callEnhanced(name, args) {
+    const target = context;
+    // Source resolution runs exactly like the generic bound path.
+    let callArgs = args;
+    if (SOURCE_FIRST_METHODS.has(name) && callArgs.length > 0) {
+      let resolved = callArgs[0];
+      for (const owner of owners) {
+        if (typeof owner.resolveDrawSource !== 'function') continue;
+        const next = owner.resolveDrawSource(resolved);
+        if (next !== resolved) {
+          resolved = next;
+          break;
+        }
+      }
+      callArgs = callArgs.slice();
+      callArgs[0] = resolved;
+    }
+    // M911 P2-1: the enhanced path never throws. A missing host method or a
+    // host call that throws (hostile arg coercion inside the host) degrades
+    // to undefined with no dirty bump; tracked enhancements still apply.
+    const fn = readStateProp(target, name);
+    if (typeof fn !== 'function') return undefined;
+    let result;
+    try {
+      result = Reflect.apply(fn, target, callArgs);
+    } catch {
+      return undefined;
+    }
+    const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
+    if (paint) {
+      for (const owner of owners) {
+        try { owner.onMutate(); } catch { /* never throw on enhanced path */ }
+      }
+    }
+    return result;
+  }
+
+  function enhancedMethod(name) {
+    if (name === 'measureText') {
+      return (...args) => {
+        const host = callEnhanced(name, args);
+        let hostWidth = NaN;
+        try {
+          hostWidth = host && typeof host.width === 'number' ? host.width : NaN;
+        } catch {
+          hostWidth = NaN;
+        }
+        for (const owner of owners) {
+          if (typeof owner.onMeasureText === 'function') owner.onMeasureText();
+        }
+        const text = args.length > 0 ? args[0] : undefined;
+        const font = readStateProp(context, 'font');
+        return synthesizeTextMetrics(hostWidth, text, parseFontSizePx(font));
+      };
+    }
+    if (name === 'getTransform') {
+      return () => matrixToDOMMatrixLike(state.matrix.slice());
+    }
+    if (name === 'setTransform') {
+      return (...args) => {
+        let m = null;
+        if (args.length >= 6) {
+          const nums = args.slice(0, 6).map(safeNum);
+          if (nums.every((n) => Number.isFinite(n))) m = nums;
+        } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+          const o = args[0];
+          // P2-1: each property read is guarded; a throwing getter degrades
+          // to NaN so the whole setTransform is ignored, never thrown.
+          const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(o, k));
+          if (nums.every((n) => Number.isFinite(n))) m = nums;
+        }
+        if (m) state.matrix = m;
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'resetTransform') {
+      return (...args) => {
+        state.matrix = [1, 0, 0, 1, 0, 0];
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'save') {
+      return (...args) => {
+        state.stack.push({
+          matrix: state.matrix.slice(),
+          dash: state.dash.slice(),
+          dashOffset: state.dashOffset,
+          alpha: state.alpha,
+          lineWidth: state.lineWidth,
+          shadowBlur: state.shadowBlur,
+          shadowOffsetX: state.shadowOffsetX,
+          shadowOffsetY: state.shadowOffsetY,
+          composite: state.composite,
+        });
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'restore') {
+      return (...args) => {
+        const result = callEnhanced(name, args);
+        const snap = state.stack.pop();
+        if (snap) {
+          state.matrix = snap.matrix;
+          state.dash = snap.dash;
+          state.dashOffset = snap.dashOffset;
+          state.alpha = snap.alpha;
+          state.lineWidth = snap.lineWidth;
+          state.shadowBlur = snap.shadowBlur;
+          state.shadowOffsetX = snap.shadowOffsetX;
+          state.shadowOffsetY = snap.shadowOffsetY;
+          state.composite = snap.composite;
+        }
+        return result;
+      };
+    }
+    if (name === 'translate') {
+      return (...args) => {
+        const tx = safeNum(args[0]);
+        const ty = safeNum(args[1]);
+        if (Number.isFinite(tx) && Number.isFinite(ty)) {
+          state.matrix = matrixMultiply(state.matrix, [1, 0, 0, 1, tx, ty]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'scale') {
+      return (...args) => {
+        const sx = safeNum(args[0]);
+        const sy = safeNum(args[1]);
+        if (Number.isFinite(sx) && Number.isFinite(sy)) {
+          state.matrix = matrixMultiply(state.matrix, [sx, 0, 0, sy, 0, 0]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'rotate') {
+      return (...args) => {
+        const a = safeNum(args[0]);
+        if (Number.isFinite(a)) {
+          const c = Math.cos(a);
+          const sn = Math.sin(a);
+          state.matrix = matrixMultiply(state.matrix, [c, sn, -sn, c, 0, 0]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'transform') {
+      return (...args) => {
+        if (args.length >= 6) {
+          const nums = args.slice(0, 6).map(safeNum);
+          if (nums.every((n) => Number.isFinite(n))) {
+            state.matrix = matrixMultiply(state.matrix, nums);
+          }
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'setLineDash') {
+      return (...args) => {
+        const list = coerceDashList(args[0]);
+        if (!dashListValid(list)) return undefined;
+        // P2-1: call the host BEFORE committing the tracked copy, and only
+        // when the host actually has setLineDash. A missing/throwing host
+        // leaves tracked state untouched so the two never desync.
+        const hostFn = readStateProp(context, 'setLineDash');
+        if (typeof hostFn !== 'function') return undefined;
+        try {
+          Reflect.apply(hostFn, context, [list.slice()]);
+        } catch {
+          return undefined;
+        }
+        state.dash = list.slice();
+        return undefined;
+      };
+    }
+    if (name === 'getLineDash') {
+      return () => state.dash.slice();
+    }
+    if (name === 'fillText' || name === 'strokeText') {
+      return (...args) => {
+        // Forward the original args verbatim; a capable host condenses
+        // maxWidth natively (no pre-scale shim is applied — see header).
+        // Zero/negative/NaN maxWidth is a spec no-op: the call still
+        // paints with the full string (host decides).
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'drawImage') {
+      return (...args) => {
+        const swapped = swapNegativeDrawImage(args);
+        return callEnhanced(name, swapped || args);
+      };
+    }
+    return null;
+  }
   const wrapped = new Proxy(context, {
     get(target, prop) {
       if (prop === '__raw') return target;
       if (prop === '__unwrappedContext') return target;
       if (prop === '__isAirCanvasContextWrapper') return true;
-      const value = target[prop];
+      // P2-4: consult state.enhance live so an upgraded share (enhanced
+      // owner registering second) routes through enhanced behavior.
+      if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
+        const cur = readStateProp(target, prop);
+        if (prop === 'globalAlpha') return state.alpha;
+        if (prop === 'lineDashOffset') return state.dashOffset;
+        if (typeof cur === 'number' && Number.isFinite(cur)) return cur;
+        if (cur === undefined) return prop === 'lineWidth' ? state.lineWidth : state[prop];
+        return cur;
+      }
+      if (state.enhance && prop === 'globalCompositeOperation') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
+      }
+      const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
+      if (state.enhance) {
+        const intercepted = enhancedMethod(name0(prop));
+        if (intercepted) return intercepted;
+      }
       if (!bound.has(prop)) {
         const name = String(prop);
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
@@ -170,13 +436,45 @@ function registerWrappedOwner(context, owner) {
       return bound.get(prop);
     },
     set(target, prop, value) {
+      if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
+        const n = safeNum(value);
+        if (!Number.isFinite(n)) return true;
+        if (prop === 'globalAlpha') {
+          if (n < 0 || n > 1) return true;
+          state.alpha = n;
+        } else if (prop === 'lineWidth') {
+          if (n < 0) return true;
+          state.lineWidth = n;
+        } else if (prop === 'shadowBlur') {
+          if (n < 0) return true;
+          state.shadowBlur = n;
+        } else if (prop === 'shadowOffsetX') {
+          state.shadowOffsetX = n;
+        } else if (prop === 'shadowOffsetY') {
+          state.shadowOffsetY = n;
+        } else if (prop === 'lineDashOffset') {
+          state.dashOffset = n;
+        }
+        try { target[prop] = n; } catch { /* tracked value still answers */ }
+        return true;
+      }
+      if (state.enhance && prop === 'globalCompositeOperation') {
+        if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
+        state.composite = value;
+        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
       target[prop] = value;
       return true;
     },
   });
-  WRAPPED_CONTEXTS.set(context, { wrapped, owners });
+  WRAPPED_CONTEXTS.set(context, { wrapped, owners, state });
   RAW_CONTEXTS.set(wrapped, context);
   return wrapped;
+}
+
+function name0(prop) {
+  return typeof prop === 'string' ? prop : String(prop);
 }
 
 function unregisterWrappedOwner(context, owner) {
@@ -184,6 +482,337 @@ function unregisterWrappedOwner(context, owner) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (!existing) return;
   existing.owners.delete(owner);
+}
+
+
+// ---- M911 wrapped-context fidelity helpers (enhanceContext only) ----
+// Pure number coercion mirroring WebIDL double conversion for the state
+// props and method args below: Number(), with throwing valueOf/getters
+// collapsing to NaN (callers then apply the spec ignore/zero rules).
+function safeNum(value) {
+  try {
+    return Number(value);
+  } catch {
+    return NaN;
+  }
+}
+
+// Guarded property read + numeric coercion (P2-1): a throwing getter
+// degrades to NaN so matrix-shaped inputs never throw through the wrapper.
+function safePropNum(obj, key) {
+  try {
+    return safeNum(obj[key]);
+  } catch {
+    return NaN;
+  }
+}
+
+// Guarded indexed read (P2-1): a throwing index getter degrades to NaN.
+function safeIndexNum(input, index) {
+  try {
+    return safeNum(input[index]);
+  } catch {
+    return NaN;
+  }
+}
+
+// Seed tracked enhanced state from the host context (P2-4 upgrade and
+// first enhanced wrap). All reads guarded; invalid host values fall back
+// to spec defaults. Matrix and dash cannot be read back from a plain host,
+// so they start at identity/[] unless the host exposes a readable matrix.
+function seedEnhancedStateFromHost(state, context) {
+  const num = (prop, fallback) => {
+    const v = safePropNum(context, prop);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const alpha = num('globalAlpha', 1);
+  state.alpha = alpha >= 0 && alpha <= 1 ? alpha : 1;
+  const lw = num('lineWidth', 1);
+  state.lineWidth = lw >= 0 ? lw : 1;
+  const sb = num('shadowBlur', 0);
+  state.shadowBlur = sb >= 0 ? sb : 0;
+  state.shadowOffsetX = num('shadowOffsetX', 0);
+  state.shadowOffsetY = num('shadowOffsetY', 0);
+  state.dashOffset = num('lineDashOffset', 0);
+  const comp = readStateProp(context, 'globalCompositeOperation');
+  state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
+  // Best-effort dash seed via host getLineDash (guarded; copy-isolated).
+  try {
+    const fn = readStateProp(context, 'getLineDash');
+    if (typeof fn === 'function') {
+      const list = fn.call(context);
+      const coerced = coerceDashList(list);
+      if (dashListValid(coerced)) state.dash = coerced.slice();
+    }
+  } catch { /* keep [] */ }
+  // Best-effort matrix seed via host getTransform (guarded). Hosts without
+  // getTransform (or returning non-matrix shapes) keep identity.
+  try {
+    const fn = readStateProp(context, 'getTransform');
+    if (typeof fn === 'function') {
+      const t = fn.call(context);
+      if (t && typeof t === 'object') {
+        const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(t, k));
+        if (nums.every((n) => Number.isFinite(n))) state.matrix = nums;
+      }
+    }
+  } catch { /* keep identity */ }
+  state.stack.length = 0;
+}
+
+const VALID_COMPOSITE_OPS = new Set([
+  'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over',
+  'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy',
+  'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge',
+  'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue',
+  'saturation', 'color', 'luminosity',
+]);
+
+const NUMERIC_STATE_PROPS = new Set([
+  'globalAlpha', 'lineWidth', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'lineDashOffset',
+]);
+
+function isIdentityMatrix(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+}
+
+function matrixMultiply(m1, m2) {
+  const [a1, b1, c1, d1, e1, f1] = m1;
+  const [a2, b2, c2, d2, e2, f2] = m2;
+  return [
+    a1 * a2 + c1 * b2,
+    b1 * a2 + d1 * b2,
+    a1 * c2 + c1 * d2,
+    b1 * c2 + d1 * d2,
+    a1 * e2 + c1 * f2 + e1,
+    b1 * e2 + d1 * f2 + f1,
+  ];
+}
+
+function readStateProp(target, prop) {
+  try {
+    return target[prop];
+  } catch {
+    return undefined;
+  }
+}
+
+// Parse a multiply() argument: DOMMatrix-like object ({a..f}) or 6 numbers.
+// Returns a fresh [a,b,c,d,e,f] copy, or null when the shape is unusable.
+function matrixArgToArray(arg) {
+  if (arg && typeof arg === 'object') {
+    const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(arg, k));
+    return nums.every((n) => Number.isFinite(n)) ? nums : null;
+  }
+  return null;
+}
+
+function matrixArgsToArray(args) {
+  if (args.length >= 6) {
+    const nums = args.slice(0, 6).map(safeNum);
+    return nums.every((n) => Number.isFinite(n)) ? nums : null;
+  }
+  if (args.length === 1) return matrixArgToArray(args[0]);
+  return null;
+}
+
+function invertMatrix2D(m) {
+  const [a, b, c, d, e, f] = m;
+  const det = a * d - b * c;
+  if (det === 0 || !Number.isFinite(det)) return [NaN, NaN, NaN, NaN, NaN, NaN];
+  return [
+    d / det,
+    -b / det,
+    -c / det,
+    a / det,
+    (c * f - d * e) / det,
+    (b * e - a * f) / det,
+  ];
+}
+
+// DOMMatrix-shaped plain-object readback with REAL 2D affine composition
+// (P2-3). A fresh object per call: callers may mutate it freely without
+// touching the tracked matrix (spec isolation). Methods follow DOMMatrix
+// post-multiply semantics: this.multiply(other) === this * other (other
+// applied first to points); translate/scale/rotate(X) === this * X.
+// inverse() of a singular matrix yields NaN components (documented subset
+// of the DOMMatrix convention; never throws).
+function matrixToDOMMatrixLike(m) {
+  const self = m.slice();
+  return {
+    a: self[0], b: self[1], c: self[2], d: self[3], e: self[4], f: self[5],
+    m11: self[0], m12: self[1], m13: 0, m14: 0,
+    m21: self[2], m22: self[3], m23: 0, m24: 0,
+    m31: 0, m32: 0, m33: 1, m34: 0,
+    m41: self[4], m42: self[5], m43: 0, m44: 1,
+    is2D: true,
+    isIdentity: isIdentityMatrix(self),
+    inverse() { return matrixToDOMMatrixLike(invertMatrix2D(self)); },
+    multiply(...args) {
+      const other = matrixArgsToArray(args);
+      if (!other) {
+        // Invalid operand: DOMMatrix throws TypeError; the enhanced path
+        // never throws, so return an unmodified copy.
+        return matrixToDOMMatrixLike(self);
+      }
+      return matrixToDOMMatrixLike(matrixMultiply(self, other));
+    },
+    translate(...args) {
+      const tx = args.length > 0 ? safeNum(args[0]) : NaN;
+      const ty = args.length > 1 ? safeNum(args[1]) : 0;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return matrixToDOMMatrixLike(self);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [1, 0, 0, 1, tx, ty]));
+    },
+    scale(...args) {
+      const sx = args.length > 0 ? safeNum(args[0]) : NaN;
+      const sy = args.length > 1 ? safeNum(args[1]) : sx;
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return matrixToDOMMatrixLike(self);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [sx, 0, 0, sy, 0, 0]));
+    },
+    rotate(...args) {
+      const deg = args.length > 0 ? safeNum(args[0]) : NaN;
+      if (!Number.isFinite(deg)) return matrixToDOMMatrixLike(self);
+      const rad = (deg * Math.PI) / 180;
+      const c = Math.cos(rad);
+      const sn = Math.sin(rad);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [c, sn, -sn, c, 0, 0]));
+    },
+    toString() {
+      return `matrix(${self[0]}, ${self[1]}, ${self[2]}, ${self[3]}, ${self[4]}, ${self[5]})`;
+    },
+    toJSON() {
+      return {
+        a: self[0], b: self[1], c: self[2], d: self[3], e: self[4], f: self[5],
+        m11: self[0], m12: self[1], m13: 0, m14: 0,
+        m21: self[2], m22: self[3], m23: 0, m24: 0,
+        m31: 0, m32: 0, m33: 1, m34: 0,
+        m41: self[4], m42: self[5], m43: 0, m44: 1,
+        is2D: true, isIdentity: isIdentityMatrix(self),
+      };
+    },
+  };
+}
+
+function parseFontSizePx(font) {
+  if (typeof font !== 'string') return 10;
+  const m = /(\d+(?:\.\d+)?)px/.exec(font);
+  if (!m) return 10;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : 10;
+}
+
+// Full TextMetrics from the host width plus font-size-derived boxes.
+// actualBoundingBox* is estimated from the text code-unit histogram:
+// full-height glyphs (caps/digits/CJK-class) reach ~0.72em above the
+// baseline, ascenders ~0.72em, x-height letters ~0.5em, descenders
+// (g/j/p/q/y/comma) ~0.21em below. Empty text reports zero actual boxes
+// while fontBoundingBox* stays font-derived, per spec.
+function synthesizeTextMetrics(hostWidth, text, fontSize) {
+  const width = Number.isFinite(hostWidth) && hostWidth >= 0 ? hostWidth : 0;
+  // P2-1: a throwing toString()/valueOf degrades to '' (empty metrics),
+  // never a throw through the enhanced path.
+  let str = '';
+  if (text !== undefined && text !== null) {
+    try {
+      str = String(text);
+    } catch {
+      str = '';
+    }
+  }
+  const ascent0 = 0.72 * fontSize;
+  const descent0 = 0.21 * fontSize;
+  let actualAscent = 0;
+  let actualDescent = 0;
+  if (str.length > 0) {
+    let hasFull = false;
+    let hasX = false;
+    let hasDesc = false;
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      const code = str.charCodeAt(i);
+      if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code >= 0x2e80) hasFull = true;
+      if (code >= 97 && code <= 122) hasX = true;
+      if (ch === 'g' || ch === 'j' || ch === 'p' || ch === 'q' || ch === 'y' || ch === ',') hasDesc = true;
+    }
+    actualAscent = hasFull ? ascent0 : hasX ? 0.5 * fontSize : ascent0;
+    actualDescent = hasDesc ? descent0 : 0;
+  }
+  return {
+    width,
+    actualBoundingBoxLeft: 0,
+    actualBoundingBoxRight: width,
+    fontBoundingBoxAscent: ascent0,
+    fontBoundingBoxDescent: descent0,
+    actualBoundingBoxAscent: actualAscent,
+    actualBoundingBoxDescent: actualDescent,
+  };
+}
+
+// WebIDL sequence<unrestricted double> conversion for setLineDash:
+// copy elements, negative or NaN throws IndexSizeError per spec; the
+// wrapper collapses any throw to the documented form (no dash change).
+function coerceDashList(input) {
+  if (input === undefined || input === null) return null;
+  if (!Array.isArray(input)) {
+    try {
+      const len = input.length;
+      if (typeof len !== 'number' || !Number.isFinite(len) || len < 0 || len > 100000) return null;
+      const out = [];
+      for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  const out = [];
+  // P2-1: input.length / input[i] may be throwing getters (hostile array);
+  // every read is guarded and degrades to NaN (then dashListValid rejects).
+  let len = 0;
+  try {
+    len = input.length;
+  } catch {
+    return null;
+  }
+  if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return null;
+  for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
+  return out;
+}
+
+function dashListValid(list) {
+  if (list === null) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    const v = list[i];
+    if (!Number.isFinite(v) || v < 0) return false;
+  }
+  return true;
+}
+
+// 9-arg drawImage negative-size swap. Returns null when no swap applies
+// (non-9-arg form, non-numeric rect, or the spec zero-size no-op case
+// dw === 0 || dh === 0, which stays forwarded verbatim).
+function swapNegativeDrawImage(args) {
+  if (args.length !== 9) return null;
+  const sx = safeNum(args[1]);
+  const sy = safeNum(args[2]);
+  const sw = safeNum(args[3]);
+  const sh = safeNum(args[4]);
+  const dx = safeNum(args[5]);
+  const dy = safeNum(args[6]);
+  const dw = safeNum(args[7]);
+  const dh = safeNum(args[8]);
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)
+    || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) return null;
+  if (dw === 0 || dh === 0 || sw === 0 || sh === 0) return null;
+  if (dw >= 0 && dh >= 0 && sw >= 0 && sh >= 0) return null;
+  const ndw = Math.abs(dw);
+  const ndh = Math.abs(dh);
+  const nsw = Math.abs(sw);
+  const nsh = Math.abs(sh);
+  const ndx = dw < 0 ? dx + dw : dx;
+  const ndy = dh < 0 ? dy + dh : dy;
+  const nsx = sw < 0 ? sx + sw : sx;
+  const nsy = sh < 0 ? sy + sh : sy;
+  return [args[0], nsx, nsy, nsw, nsh, ndx, ndy, ndw, ndh];
 }
 
 function readAttrRaw(element, name) {
@@ -432,6 +1061,7 @@ export function createCanvasBackend(options = {}) {
     );
   }
   const wrapContexts = opts.wrapContexts !== false;
+  const enhanceContext = opts.enhanceContext === true;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
 
@@ -450,6 +1080,7 @@ export function createCanvasBackend(options = {}) {
   let toDataURLCalls = 0;
   let toDataURLFallbackEncodes = 0;
   let unsupportedKindRequests = 0;
+  let enhancedMeasureTextCalls = 0;
   let errors = 0;
   let disposed = false;
 
@@ -487,6 +1118,8 @@ export function createCanvasBackend(options = {}) {
       rec.wrapperOwner = {
         onMutate: () => markRecordDirty(rec),
         resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
+        enhance: enhanceContext,
+        onMeasureText: () => { enhancedMeasureTextCalls += 1; },
       };
       records.set(element, rec);
       allRecords.add(rec);
@@ -1162,6 +1795,17 @@ export function createCanvasBackend(options = {}) {
     return true;
   }
 
+  // True when any live record's shared wrapper state is enhanced (P2-4):
+  // a plain backend whose context was upgraded by an enhanced co-owner
+  // reports the effective behavior its games actually observe.
+  function effectiveEnhanceForRecordSet() {
+    for (const rec of allRecords) {
+      const entry = rec.rawContext2d ? WRAPPED_CONTEXTS.get(rec.rawContext2d) : null;
+      if (entry && entry.state && entry.state.enhance === true) return true;
+    }
+    return false;
+  }
+
   function getStats() {
     return {
       getContextCalls,
@@ -1175,6 +1819,10 @@ export function createCanvasBackend(options = {}) {
       webgl2Requests,
       webgl2Passthroughs,
       unsupportedKindRequests,
+      enhancedMeasureTextCalls,
+      // P2-4: effective flag — true when this backend asked for enhancement
+      // OR when its (shared) context was upgraded by an enhanced co-owner.
+      enhanceContext: enhanceContext || effectiveEnhanceForRecordSet(),
       toDataURLCalls,
       toDataURLFallbackEncodes,
       errors,

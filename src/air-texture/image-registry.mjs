@@ -111,6 +111,33 @@ function buildTextureOptions(entry, decoded) {
   if (format !== undefined) opts.format = format;
   if (entry.filter !== undefined) opts.filter = entry.filter;
   if (entry.wrap !== undefined) opts.wrap = entry.wrap;
+  // M934: M912 sampling hints. A decoded result or the registered entry
+  // carrying sampling:'nearest' / imageRendering:'pixelated'|'crisp-edges'
+  // (or an explicit filter:'nearest' on the decoded result) forwards the
+  // hint so the texture manager selects NEAREST for BOTH filters. Plain
+  // entries without hints keep their registered/default LINEAR filtering,
+  // which is what every glyph/font atlas path relies on.
+  const wantsNearest = (value) => {
+    if (typeof value !== 'string') return false;
+    const hint = value.trim().toLowerCase();
+    return hint === 'nearest' || hint === 'pixelated' || hint === 'crisp-edges' || hint === 'crisp_edges';
+  };
+  const decodedHint = decoded && isObjectLike(decoded);
+  const entryHint = entry.sampling !== undefined
+    ? entry.sampling
+    : (entry.imageRendering !== undefined ? entry.imageRendering : undefined);
+  if (wantsNearest(decodedHint ? decoded.sampling : undefined)
+    || wantsNearest(decodedHint ? decoded.imageRendering : undefined)
+    || wantsNearest(decodedHint ? decoded.filter : undefined)
+    || wantsNearest(entryHint)) {
+    opts.sampling = 'nearest';
+    const rendering = decodedHint && typeof decoded.imageRendering === 'string'
+      ? decoded.imageRendering.trim().toLowerCase()
+      : (typeof entry.imageRendering === 'string' ? entry.imageRendering.trim().toLowerCase() : null);
+    if (rendering === 'pixelated' || rendering === 'crisp-edges') {
+      opts.imageRendering = rendering;
+    }
+  }
   return opts;
 }
 
@@ -176,6 +203,11 @@ export function createImageRegistry(options = {}) {
     const format = descriptor.format;
     const filter = descriptor.filter;
     const wrap = descriptor.wrap;
+    // M934: snapshot the M912 hint fields with the same no-displace
+    // discipline (a throwing hint getter fails the re-registration before
+    // the existing entry is touched).
+    const sampling = descriptor.sampling;
+    const imageRendering = descriptor.imageRendering;
     const hasBytes = bytes !== undefined && bytes !== null;
     const hasSource = source !== undefined && source !== null;
     if (!hasBytes && !hasSource) {
@@ -201,6 +233,8 @@ export function createImageRegistry(options = {}) {
       format,
       filter,
       wrap,
+      sampling,
+      imageRendering,
       state: 'registered',
       error: null,
       texId: null,

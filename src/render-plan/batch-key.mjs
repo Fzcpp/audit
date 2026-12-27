@@ -631,6 +631,58 @@ export function unpackBatchKey(packed) {
   };
 }
 
+// Canonical style-state entry point: semantically identical states must produce identical
+// packed words so order.mjs can merge them into contiguous batches. Differences that are
+// per-instance by design (opacity, color transform/tint, primMode) never enter the key and
+// therefore never split a batch. A clipChain/clips/clipSet on the input is interned through
+// opts.clipInterner and resolved to clipSetId BEFORE normalization, so an item carrying a
+// precomputed clipSetId and an item carrying the equal clip chain canonicalize identically;
+// without an interner a chain input throws (mirroring buildDrawPlan) instead of silently
+// dropping the clip to clipSetId 0.
+export function canonicalizeStyleState(input, opts = {}) {
+  if (!input || typeof input !== 'object') throw new TypeError('canonicalizeStyleState: expected an object');
+  const interner = opts && typeof opts === 'object' ? opts.clipInterner : undefined;
+  let clipSetId = input.clipSetId;
+  if (clipSetId === undefined || clipSetId === null) {
+    const chain = input.clipChain !== undefined ? input.clipChain
+      : (input.clips !== undefined ? input.clips : input.clipSet);
+    if (chain !== undefined && chain !== null) {
+      if (!interner || typeof interner.internClipSet !== 'function') {
+        throw new TypeError('canonicalizeStyleState: clipChain/clips/clipSet requires opts.clipInterner or a precomputed clipSetId');
+      }
+      clipSetId = interner.internClipSet(chain);
+    } else {
+      clipSetId = 0;
+    }
+  }
+  let normalized;
+  try {
+    normalized = normalizeBatchKey({ ...input, clipSetId });
+  } catch (err) {
+    // A hostile own-property getter (or a spread failure on a cyclic/throwing input) must
+    // fail closed with the same error class normalizeBatchKey would raise on a plain
+    // descriptor, never leak the raw getter error type.
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new TypeError(`canonicalizeStyleState: unreadable style state (${err && err.message ? err.message : String(err)})`);
+  }
+  const packed = packBatchKey(normalized);
+  return Object.freeze({
+    clipSetId: normalized.clipSetId,
+    normalized,
+    packed: Object.freeze(packed),
+    words: Object.freeze([packed.word0, packed.word1, packed.word2]),
+  });
+}
+
+export function batchKeyWordsString(words) {
+  if (!Array.isArray(words) && !isTypedArray(words)) {
+    throw new TypeError('batchKeyWordsString: expected [word0, word1, word2]');
+  }
+  if (words.length !== 3) throw new RangeError('batchKeyWordsString: expected exactly 3 words');
+  const [w0, w1, w2] = words;
+  return `${requireInteger(w0, 0, U32_MAX, 'word0')}:${requireInteger(w1, 0, U32_MAX, 'word1')}:${requireInteger(w2, 0, U32_MAX, 'word2')}`;
+}
+
 export function batchKeyEquals(a, b) {
   const pa = packBatchKey(a);
   const pb = packBatchKey(b);

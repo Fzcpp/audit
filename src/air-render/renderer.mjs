@@ -14,8 +14,11 @@
  * - 纹理句柄只来自 p.textures / options.textures / textureBindings / constructor textures（不把数值
  *   texturePages ID 列表当作句柄）；句柄必须是非 null 对象/函数（WebGLTexture 或 { handle } 包装），
  *   缺失时默认抛结构化 Error（code=ERR_AIR_RENDER_TEXTURE_MISSING），可选 missingTexturePolicy:'skip'。
- * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1/程序/viewport/
- *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps/scissor 矩形；
+ * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1,2/程序/viewport/
+ *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps（isEnabled 开关）/scissor 矩形；
+ *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态，逐帧实时查询、绝不跨帧缓存，
+ *   且每次快照返回独立对象/数组，保留多份快照无别名污染。不可变 MAX_* 能力常量经 _staticContextCaps()
+ *   按 gl WeakMap 缓存一次（上下文丢失或 _invalidateContextStateCache() 后自动失效重查）；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
  * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下（program 解析后
@@ -44,6 +47,11 @@
  *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
  *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
  *   按 aExtra [width, offset, ...] 打包。无 outline 的帧绘制路径不变。
+ * - conic-gradient 填充（M900）：kind=CONTRACT_KIND.CONIC_GRAD（10）实例由
+ *   batch 扫描置 `needGrad` 绑定 uGradTable（与线性/径向同路径）；携带
+ *   `gradient: { kind:'conic', ... }` 的计划条目（未预 intern stopBase）经
+ *   `planItemHasConicGradient` 判据进入 repack 路径 intern 落屏。无 conic 的
+ *   帧绘制路径不变。
  */
 
 import {
@@ -57,6 +65,7 @@ import {
   MAIN_VERTEX_SHADER,
   MAIN_FRAGMENT_SHADER,
   INSTANCE_FLAGS,
+  CONIC_GRAD_KIND,
   TEXTURE_UNIT_MAIN,
   TEXTURE_UNIT_GRAD,
   TEXTURE_UNIT_CLIP,
@@ -71,6 +80,7 @@ import {
   expandGlyphTextShadowSpecs,
   expandBoxShadowSpecs,
   expandOutlineSpecs,
+  expandFormControlSpecs,
   expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
@@ -115,12 +125,79 @@ const GL = Object.freeze({
   SCISSOR_TEST: 0x0c11,
   STENCIL_TEST: 0x0b90,
   BLEND: 0x0be2,
+  MAX_TEXTURE_SIZE: 0x0d33,
+  MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+  MAX_RENDERBUFFER_SIZE: 0x84e8,
+  MAX_VIEWPORT_DIMS: 0x0d3a,
+  MAX_VARYING_VECTORS: 0x8dfc,
   FUNC_ADD: 0x8006,
   TEXTURE0: 0x84c0,
   TEXTURE_2D: 0x0de1,
   ONE: 1,
   ZERO: 0,
 });
+
+const IMMUTABLE_CAP_QUERIES = Object.freeze([
+  ['MAX_TEXTURE_SIZE', GL.MAX_TEXTURE_SIZE],
+  ['MAX_TEXTURE_IMAGE_UNITS', GL.MAX_TEXTURE_IMAGE_UNITS],
+  ['MAX_RENDERBUFFER_SIZE', GL.MAX_RENDERBUFFER_SIZE],
+  ['MAX_VIEWPORT_DIMS', GL.MAX_VIEWPORT_DIMS],
+  ['MAX_VARYING_VECTORS', GL.MAX_VARYING_VECTORS],
+]);
+
+const contextStaticCapsCache = new WeakMap();
+
+function clearContextStaticCaps(gl) {
+  if (isObjectLike(gl)) contextStaticCapsCache.delete(gl);
+}
+
+function readContextStaticCaps(gl) {
+  if (!isObjectLike(gl)) return null;
+  if (typeof gl.isContextLost === 'function') {
+    try {
+      if (gl.isContextLost()) {
+        contextStaticCapsCache.delete(gl);
+        return null;
+      }
+    } catch (_err) {
+      contextStaticCapsCache.delete(gl);
+    }
+  }
+  const cached = contextStaticCapsCache.get(gl);
+  if (cached !== undefined) return cached;
+  let caps = null;
+  if (typeof gl.getParameter === 'function') {
+    caps = {};
+    for (let i = 0; i < IMMUTABLE_CAP_QUERIES.length; i += 1) {
+      const [name, fallbackEnum] = IMMUTABLE_CAP_QUERIES[i];
+      const enumVal = gl[name] !== undefined ? gl[name] : fallbackEnum;
+      try {
+        const value = gl.getParameter(enumVal);
+        if (value && typeof value.length === 'number') {
+          caps[name] = [value[0], value[1]];
+        } else {
+          caps[name] = value;
+        }
+      } catch (_err) {
+        caps[name] = undefined;
+      }
+    }
+  }
+  contextStaticCapsCache.set(gl, caps);
+  return caps;
+}
+
+const CONTEXT_CAP_NAMES = ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST', 'STENCIL_TEST'];
+
+function resolveContextCapEnum(gl, name) {
+  if (gl[name] !== undefined) return gl[name];
+  return GL[name];
+}
+
+function copyQuadParam(raw) {
+  if (!raw || typeof raw.length !== 'number') return null;
+  return [raw[0], raw[1], raw[2], raw[3]];
+}
 
 const QUAD_VERTICES = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
 const UNKNOWN = Object.freeze({ unknownBinding: true });
@@ -314,6 +391,10 @@ function planItemRequiresCanonicalization(item) {
     && item.gradient.stopBase === undefined) {
     return true;
   }
+  // M900: a conic plan item (kind 10, or a gradient object whose kind carrier
+  // reads 'conic') with no pre-interned stopBase must repack so its stops are
+  // interned and its from/center packed; already-packed conic instances
+  // (numeric kind 10 with interned slots) keep the direct path untouched.
   // M700 R2 (rev2 P2-2): a GLYPH plan item carrying text-shadow layers must
   // go through the repack path so `_repackLegacyPlanItems` expands it into
   // shadow copies + fill instead of silently dropping the layers.
@@ -324,7 +405,9 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasGlyphGradient(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
+  if (planItemHasConicGradient(item)) return true;
   if (planItemHasOutline(item)) return true;
+  if (planItemHasFormControl(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
@@ -336,6 +419,47 @@ function planItemRequiresCanonicalization(item) {
 // expansion guardrails (box-shadow carriers, transparent fills, missing
 // rects) live in expandGlyphTextShadowSpecs, so a non-expanding item keeps
 // returning false here and never forces a needless repack.
+// M900: true when a plan item declares a conic gradient that still needs
+// packing — either the numeric CONTRACT_KIND.CONIC_GRAD kind (10) or a
+// `gradient` object whose kind carrier (kind/type/gradientType, mirroring
+// the M854/M709 carrier set) reads 'conic' — with no pre-interned stopBase.
+// The carrier sniff is defensive only (hostile getters -> false); the real
+// geometry/stops normalization lives in batch.createInstanceFields. A conic
+// item whose gradient already carries stopBase is considered packed and
+// keeps the direct path.
+function planItemHasConicGradient(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const pick = (key) => {
+      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const kind = pick('kind');
+    const gradient = pick('gradient');
+    const gradObj = gradient && typeof gradient === 'object' && !Array.isArray(gradient) && !ArrayBuffer.isView(gradient)
+      ? gradient : null;
+    // A pre-interned stopBase on either carrier means stops are already
+    // packed; the numeric-kind path below must honor it too (a kind-10 item
+    // carrying an interned gradient must not force a repack).
+    if (pick('stopBase') !== undefined) return false;
+    if (gradObj && gradObj.stopBase !== undefined) return false;
+    if (kind !== undefined && (kind === 'conic'
+      || (typeof kind === 'string' && kind.trim().toLowerCase() === 'conic')
+      || Math.round(finiteNumber(kind, NaN)) === CONIC_GRAD_KIND)) return true;
+    if (gradObj) {
+      const carriers = [gradObj.kind, gradObj.type, gradObj.gradientType];
+      for (const value of carriers) {
+        if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
+      }
+    }
+    return false;
+  } catch (_e) {
+    return false;
+  }
+}
+
 // M820: a GLYPH plan item carrying a textGradient source must go through
 // the repack path so createInstanceFields interns its stops and stamps
 // GLYPH_GRADIENT_FILL (mirrors the text-shadow/box-shadow repack triggers).
@@ -352,6 +476,12 @@ function planItemHasGlyphGradient(item) {
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
+    // M923 R2 (rev-m923-rc07 P2-2): expandGlyphTextShadowSpecs now also
+    // splits stroke-only specs ([hollow stroke copy, fill]), so this
+    // trigger covers stroke-only repack too: a packed-once stroked glyph
+    // item must enter `_repackLegacyPlanItems` to gain its explicit
+    // stroke-before-fill instance pair. Already-hollow / stroke-free
+    // items still expand to identity (length 1) and keep the direct path.
     return expandGlyphTextShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
@@ -388,6 +518,41 @@ function planItemHasOutline(item) {
     if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
     const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
     if ((flagsInner & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M873: a plan item carrying a native form-control declaration
+// (`formControl` object/tuple or flat accent aliases) must go through
+// the repack path so it expands into pure FORM_CONTROL primitives
+// (range track+thumb, checkbox, radio) instead of painting as a plain
+// BOX fill. The expansion guardrail lives in expandFormControlSpecs, so
+// a non-painting declaration keeps returning false. A pure
+// `role: 'form-control'` primitive item never expands; it repacks only
+// when its packed slots lack the FORM_CONTROL bit (flag-word check,
+// mirroring planItemHasOutline). Render-plan hook (documented in
+// batch.mjs): emit either a control-box item carrying `formControl`, or
+// pure primitives with role 'form-control', extra [mode, slot1, slot2,
+// slot3], color=base, borderColor=accent/mark.
+function planItemHasFormControl(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const ex = expandFormControlSpecs(item);
+    if (ex.length > 1) return true;
+    // Single-instance expansions (checkbox/radio) replace the control-box
+    // item with one pure primitive copy rather than returning it verbatim;
+    // identity expansion (ex[0] === item) is a pure primitive or a
+    // non-painting declaration and falls through to the flag-word check.
+    if (ex.length === 1 && ex[0] !== item && ex[0] && ex[0].role === 'form-control') return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+    if (role !== 'form-control') return false;
+    const flags = Math.round(finiteNumber(item.flags, 0));
+    if ((flags & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return false;
+    const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
+    if ((flagsInner & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return false;
     return true;
   } catch (_e) {
     return false;
@@ -755,30 +920,46 @@ export class WebGL2InstancedRenderer {
     this._savedState = this._snapshotContextState();
   }
 
+  _staticContextCaps() {
+    return readContextStaticCaps(this.gl);
+  }
+
+  _invalidateContextStateCache() {
+    clearContextStaticCaps(this.gl);
+  }
+
   _snapshotContextState() {
     const gl = this.gl;
     if (typeof gl.getParameter !== 'function') return null;
     try {
       const activeTexture = gl.getParameter(GL.ACTIVE_TEXTURE);
-      const textures = {};
-      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]) {
-        if (typeof gl.activeTexture === 'function') gl.activeTexture((gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0) + unit);
-        textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
-      }
+      const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
+      const textures = { 0: null, 1: null, 2: null };
       if (typeof gl.activeTexture === 'function') {
-        gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+        gl.activeTexture(texture0Enum + TEXTURE_UNIT_MAIN);
+        textures[TEXTURE_UNIT_MAIN] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
+        textures[TEXTURE_UNIT_GRAD] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
+        textures[TEXTURE_UNIT_CLIP] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
+      } else {
+        const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        textures[TEXTURE_UNIT_MAIN] = onlyBinding;
+        textures[TEXTURE_UNIT_GRAD] = onlyBinding;
+        textures[TEXTURE_UNIT_CLIP] = onlyBinding;
       }
       const caps = {};
       if (typeof gl.isEnabled === 'function') {
-        caps.DEPTH_TEST = Boolean(gl.isEnabled(gl.DEPTH_TEST !== undefined ? gl.DEPTH_TEST : GL.DEPTH_TEST));
-        caps.CULL_FACE = Boolean(gl.isEnabled(gl.CULL_FACE !== undefined ? gl.CULL_FACE : GL.CULL_FACE));
-        caps.SCISSOR_TEST = Boolean(gl.isEnabled(gl.SCISSOR_TEST !== undefined ? gl.SCISSOR_TEST : GL.SCISSOR_TEST));
-        caps.STENCIL_TEST = Boolean(gl.isEnabled(gl.STENCIL_TEST !== undefined ? gl.STENCIL_TEST : GL.STENCIL_TEST));
-        caps.BLEND = Boolean(gl.isEnabled(gl.BLEND !== undefined ? gl.BLEND : GL.BLEND));
+        caps.DEPTH_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'DEPTH_TEST')));
+        caps.CULL_FACE = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'CULL_FACE')));
+        caps.SCISSOR_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'SCISSOR_TEST')));
+        caps.STENCIL_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'STENCIL_TEST')));
+        caps.BLEND = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'BLEND')));
       }
-      const viewportRaw = gl.getParameter(GL.VIEWPORT);
-      const colorMaskRaw = gl.getParameter(GL.COLOR_WRITEMASK);
-      const scissorBoxRaw = gl.getParameter(GL.SCISSOR_BOX);
+      const viewport = copyQuadParam(gl.getParameter(GL.VIEWPORT));
+      const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
+      const scissorBox = copyQuadParam(gl.getParameter(GL.SCISSOR_BOX));
       return {
         valid: true,
         vao: gl.getParameter(GL.VERTEX_ARRAY_BINDING),
@@ -786,9 +967,9 @@ export class WebGL2InstancedRenderer {
         activeTexture,
         textures,
         program: gl.getParameter(GL.CURRENT_PROGRAM),
-        viewport: viewportRaw && typeof viewportRaw.length === 'number' ? Array.from(viewportRaw) : null,
-        colorMask: colorMaskRaw && typeof colorMaskRaw.length === 'number' ? Array.from(colorMaskRaw) : null,
-        scissorBox: scissorBoxRaw && typeof scissorBoxRaw.length === 'number' ? Array.from(scissorBoxRaw) : null,
+        viewport,
+        colorMask,
+        scissorBox,
         blendSrc: gl.getParameter(GL.BLEND_SRC_RGB),
         blendDst: gl.getParameter(GL.BLEND_DST_RGB),
         blendSrcAlpha: gl.getParameter(GL.BLEND_SRC_ALPHA),
@@ -857,17 +1038,12 @@ export class WebGL2InstancedRenderer {
       gl.scissor(saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
     }
     if (saved.caps && typeof gl.enable === 'function' && typeof gl.disable === 'function') {
-      const capMap = {
-        DEPTH_TEST: gl.DEPTH_TEST !== undefined ? gl.DEPTH_TEST : GL.DEPTH_TEST,
-        CULL_FACE: gl.CULL_FACE !== undefined ? gl.CULL_FACE : GL.CULL_FACE,
-        SCISSOR_TEST: gl.SCISSOR_TEST !== undefined ? gl.SCISSOR_TEST : GL.SCISSOR_TEST,
-        STENCIL_TEST: gl.STENCIL_TEST !== undefined ? gl.STENCIL_TEST : GL.STENCIL_TEST,
-        BLEND: gl.BLEND !== undefined ? gl.BLEND : GL.BLEND,
-      };
-      for (const name of ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST', 'STENCIL_TEST']) {
+      for (let i = 0; i < CONTEXT_CAP_NAMES.length; i += 1) {
+        const name = CONTEXT_CAP_NAMES[i];
         if (saved.caps[name] === undefined) continue;
-        if (saved.caps[name]) gl.enable(capMap[name]);
-        else gl.disable(capMap[name]);
+        const capEnum = resolveContextCapEnum(gl, name);
+        if (saved.caps[name]) gl.enable(capEnum);
+        else gl.disable(capEnum);
       }
     }
   }
@@ -1307,7 +1483,7 @@ export class WebGL2InstancedRenderer {
         if (out.backdropPage < 0) out.backdropPage = backdropPage;
         else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
-      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
+      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) out.needGrad = true; // M900 conic samples uGradTable too
       if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) out.needGrad = true; // M820
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;

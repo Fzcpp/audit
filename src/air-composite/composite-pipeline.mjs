@@ -1,7 +1,7 @@
 /**
  * Standard composite pipeline wiring for air-runtime `deps.composite` (M572).
  *
- * Factory: `createCompositePipeline({ gl, fboPool?, blur?, viewport?, layers? })` (plus optional
+ * Factory: `createCompositePipeline({ gl, fboPool?, blur?, viewport?, layers?, elementFilter? })` (plus optional
  * `throwOnError` / `errorMode: 'return'` and backdrop-blur passthroughs `algorithm`, `levels`,
  * `dpr`, `scale`, `blurScale`, `tintColor` forwarded to the internal backdrop pass).
  *
@@ -19,9 +19,13 @@
  *   1. `before-blur` custom layers,
  *   2. `backdrop-blur` — the existing `createBackdropBlurPass` items from `plan`, sequentially
  *      in plan paint order (snapshot -> blur chain -> rounded composite per item),
- *   3. `after-blur` custom layers,
- *   4. `present` custom layers.
- * `COMPOSITE_PIPELINE_PHASES` lists these four phases. Within a phase, layers run by ascending
+ *   3. `element-filter` — M872 element `filter` items (M851 `LAYER_QUAD` role `'filter'`),
+ *      sequentially in plan paint order through the internal element-filter pass
+ *      (extent snapshot -> drop-shadows -> blur chain -> stepwise colour composite),
+ *   4. `after-blur` custom layers,
+ *   5. `present` custom layers.
+ * `COMPOSITE_PIPELINE_PHASES` lists these five phases (`backdrop-blur` and
+ * `element-filter` are internal and rejected for custom layers). Within a phase, layers run by ascending
  * `order` (default 0), ties broken by registration order (stable).
  *
  * Layer spec (`layers` option):
@@ -36,10 +40,19 @@
  *     a thenable fails closed. Return values are recorded in the result `layers` list; only
  *     thrown errors fail the composite.
  *
- * No-op contract: when the plan contains no backdrop-blur items and no custom layers are
- * registered, `composite` returns immediately (`noop: true`) without touching GL state at all.
- * With custom layers registered they always run in their phase (even on an empty plan); the
- * backdrop step is skipped only when there are no backdrop items.
+ * No-op contract: when the plan contains no backdrop-blur items, no element-filter items and
+ * no custom layers are registered, `composite` returns immediately (`noop: true`) without
+ * touching GL state at all. With custom layers registered they always run in their phase (even
+ * on an empty plan); each internal step is skipped only when its item kind is absent.
+ *
+ * Element filter (M872): `options.elementFilter` may be `false` (filter items then fail
+ * closed), a caller-owned `{ composite(ctx) }` handle (never disposed here), a factory
+ * options object for the internal pass, or omitted (internal pass sharing the pipeline
+ * `fboPool`/`blur` configuration). Segments may carry `filterItems`/`filters` exactly like
+ * `backdropItems`/`backdropBlurs`; filter-only `snapshot()` segments capture through the
+ * element-filter pass. Results expose `filterResult`/`elementFilter` (+ `filterAppliedCount`)
+ * alongside the backdrop fields; `appliedCount` remains the backdrop count and `applied` is
+ * true when either step applied an item.
  *
  * Scroll / mask (M769 P2-1/P2-4/P2-5): the pipeline feeds `{ plan }` to the backdrop pass, so
  * `plan.viewport.scrollX/scrollY` shifts layout-space resolvedClipPath geometry into the
@@ -62,8 +75,9 @@
  * fail before any blur GL work); `before-blur` layers that already ran are not rolled back —
  * their GL effects are state-restored, host side effects remain the caller's responsibility.
  *
- * Ownership: an explicit `fboPool` stays caller-owned (never disposed here); a pool the internal
- * backdrop pass creates lazily is disposed by `pipeline.dispose()`. `dispose()` is idempotent;
+ * Ownership: an explicit `fboPool` stays caller-owned (never disposed here); pools the internal
+ * backdrop/element-filter passes create lazily are disposed by `pipeline.dispose()` (a
+ * caller-supplied `elementFilter` handle is never disposed). `dispose()` is idempotent;
  * after it, `composite`/`present` fail with the DISPOSED code.
  *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero host globals, zero eval, LF endings.
@@ -72,8 +86,15 @@ import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
   extractBackdropSegmentItems,
+  resolveSnapshotSegmentItems,
   BACKDROP_BLUR_ERROR_CODES,
 } from './backdrop-blur-pass.mjs';
+import {
+  createElementFilterPass,
+  collectFilterItems,
+  extractFilterSegmentItems,
+  ELEMENT_FILTER_ERROR_CODES,
+} from './filter-exec.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -142,6 +163,7 @@ export const COMPOSITE_PIPELINE_ERROR_CODES = Object.freeze({
   LAYER_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_LAYER_FAILED',
   LAYER_ASYNC_UNSUPPORTED: 'ERR_AIR_COMPOSITE_PIPELINE_LAYER_ASYNC_UNSUPPORTED',
   BACKDROP_BLUR_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_BACKDROP_BLUR_FAILED',
+  ELEMENT_FILTER_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_ELEMENT_FILTER_FAILED',
   FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_FAILED',
   DISPOSED: 'ERR_AIR_COMPOSITE_PIPELINE_DISPOSED',
 });
@@ -149,6 +171,7 @@ export const COMPOSITE_PIPELINE_ERROR_CODES = Object.freeze({
 export const COMPOSITE_PIPELINE_PHASES = Object.freeze([
   'before-blur',
   'backdrop-blur',
+  'element-filter',
   'after-blur',
   'present',
 ]);
@@ -161,6 +184,12 @@ const BACKDROP_FORWARD_KEYS = Object.freeze([
   'targetViewport', 'targetOriginX', 'targetOriginY', 'earlyRelease',
   'sourceBounds', 'sourceWidth', 'sourceHeight',
   'scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY',
+]);
+const FILTER_FORWARD_KEYS = Object.freeze([
+  'viewport', 'blur', 'algorithm', 'levels', 'dpr', 'scale', 'blurScale',
+  'pixelScale', 'targetFramebuffer', 'sourceTexture', 'clipRect', 'clip',
+  'targetViewport', 'targetOriginX', 'targetOriginY', 'earlyRelease',
+  'sourceBounds', 'sourceWidth', 'sourceHeight',
 ]);
 
 export function createCompositePipelineError(code, message, details = undefined, cause = undefined, Ctor = Error) {
@@ -490,12 +519,61 @@ export function createCompositePipeline(options = {}) {
     );
   }
 
+  let elementFilterPass = null;
+  let elementFilterOwned = false;
+  if (options.elementFilter === false) {
+    elementFilterPass = null;
+  } else if (options.elementFilter && typeof options.elementFilter === 'object'
+    && typeof options.elementFilter.composite === 'function') {
+    elementFilterPass = options.elementFilter;
+  } else {
+    try {
+      const filterOptions = { gl };
+      if (options.elementFilter && typeof options.elementFilter === 'object'
+        && !Array.isArray(options.elementFilter)) {
+        Object.assign(filterOptions, options.elementFilter);
+      }
+      if (options.fboPool !== undefined && options.fboPool !== null && filterOptions.fboPool === undefined) {
+        filterOptions.fboPool = options.fboPool;
+      }
+      const filterBlur = filterOptions.blur !== undefined
+        ? filterOptions.blur
+        : (options.filterBlur !== undefined ? options.filterBlur : options.blur);
+      if (filterBlur !== undefined) filterOptions.blur = filterBlur;
+      if (factoryViewport !== undefined && filterOptions.viewport === undefined) {
+        filterOptions.viewport = factoryViewport;
+      }
+      for (const key of ['algorithm', 'levels', 'dpr', 'scale', 'blurScale']) {
+        if (options[key] !== undefined && filterOptions[key] === undefined) filterOptions[key] = options[key];
+      }
+      filterOptions.throwOnError = false;
+      elementFilterPass = createElementFilterPass(filterOptions);
+      elementFilterOwned = true;
+    } catch (err) {
+      const filterCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
+      const isPoolError = filterCode === ELEMENT_FILTER_ERROR_CODES.FBO_POOL_REQUIRED
+        || filterCode === ELEMENT_FILTER_ERROR_CODES.FBO_UNAVAILABLE
+        || filterCode === ELEMENT_FILTER_ERROR_CODES.FBO_ACQUIRE_FAILED;
+      throw makeError(
+        isPoolError
+          ? COMPOSITE_PIPELINE_ERROR_CODES.FBO_POOL_REQUIRED
+          : COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+        `createCompositePipeline: failed to create internal element filter pass: ${err && err.message ? err.message : String(err)}`,
+        { stage: 'factory', ...(filterCode ? { filterCode } : {}) },
+        err,
+        Error,
+      );
+    }
+  }
+
   let disposed = false;
   const stats = {
     runs: 0,
     noopRuns: 0,
     backdropRuns: 0,
     backdropApplied: 0,
+    filterRuns: 0,
+    filterApplied: 0,
     layersRun: 0,
     failures: 0,
     lastError: null,
@@ -533,6 +611,23 @@ export function createCompositePipeline(options = {}) {
     );
   }
 
+  function wrapFilterFailure(filterResult) {
+    const cause = filterResult && filterResult.error ? filterResult.error : undefined;
+    return makeError(
+      COMPOSITE_PIPELINE_ERROR_CODES.ELEMENT_FILTER_FAILED,
+      `createCompositePipeline.composite: element filter step failed: ${cause && cause.message ? cause.message : 'element filter pass reported failure'}`,
+      {
+        stage: 'element-filter',
+        phase: 'element-filter',
+        filterCode: filterResult ? filterResult.code : undefined,
+        failedItemIndex: filterResult && filterResult.failedItemIndex !== undefined ? filterResult.failedItemIndex : null,
+        appliedCount: filterResult ? filterResult.appliedCount || 0 : 0,
+      },
+      cause,
+      Error,
+    );
+  }
+
   function asPipelineError(err, exec) {
     if (isPipelineError(err)) {
       if (err.details && err.details.stage === undefined) {
@@ -546,6 +641,7 @@ export function createCompositePipeline(options = {}) {
     else if (stage === 'context') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT;
     else if (stage === 'layer') code = COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED;
     else if (stage === 'backdrop-blur' || stage === 'snapshot') code = COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED;
+    else if (stage === 'element-filter') code = COMPOSITE_PIPELINE_ERROR_CODES.ELEMENT_FILTER_FAILED;
     return makeError(
       code,
       `createCompositePipeline.composite: ${stage} failed: ${err && err.message ? err.message : String(err)}`,
@@ -561,13 +657,17 @@ export function createCompositePipeline(options = {}) {
 
   function makeSuccessResult(noop, exec) {
     const backdropResult = exec.backdropResult;
+    const filterResult = exec.filterResult || null;
     return {
       ok: true,
-      applied: Boolean(backdropResult && backdropResult.appliedCount > 0),
+      applied: Boolean((backdropResult && backdropResult.appliedCount > 0) || (filterResult && filterResult.appliedCount > 0)),
       noop,
       appliedCount: backdropResult ? backdropResult.appliedCount || 0 : 0,
       skippedCount: backdropResult ? backdropResult.skippedCount || 0 : 0,
       itemCount: backdropResult ? backdropResult.itemCount || 0 : 0,
+      filterAppliedCount: filterResult ? filterResult.appliedCount || 0 : 0,
+      filterSkippedCount: filterResult ? filterResult.skippedCount || 0 : 0,
+      filterItemCount: filterResult ? filterResult.itemCount || 0 : 0,
       // Live-canvas reporting (M746): surfaced from the backdrop step so hosts can
       // assert menu-scrim blur snapshotted the live canvas in frame order.
       liveCanvas: backdropResult ? Boolean(backdropResult.liveCanvas) : false,
@@ -579,6 +679,9 @@ export function createCompositePipeline(options = {}) {
       backdrop: backdropResult,
       backdropBlur: backdropResult,
       backdropResult,
+      filter: filterResult,
+      elementFilter: filterResult,
+      filterResult,
       layers: exec.records,
       layerResults: exec.records,
       phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
@@ -589,6 +692,7 @@ export function createCompositePipeline(options = {}) {
 
   function makeFailureResult(err, exec) {
     const backdropResult = exec ? exec.backdropResult : null;
+    const filterResult = exec ? (exec.filterResult || null) : null;
     return {
       ok: false,
       applied: false,
@@ -602,7 +706,11 @@ export function createCompositePipeline(options = {}) {
       failedPhase: exec ? exec.phase : null,
       failedLayerName: exec && exec.layer ? exec.layer.name : null,
       failedLayerIndex: exec && exec.layer ? exec.layer.index : null,
-      failedItemIndex: backdropResult && backdropResult.failedItemIndex !== undefined ? backdropResult.failedItemIndex : null,
+      failedItemIndex: backdropResult && backdropResult.failedItemIndex !== undefined ? backdropResult.failedItemIndex
+        : (filterResult && filterResult.failedItemIndex !== undefined ? filterResult.failedItemIndex : null),
+      filterAppliedCount: filterResult ? filterResult.appliedCount || 0 : 0,
+      filterSkippedCount: filterResult ? filterResult.skippedCount || 0 : 0,
+      filterItemCount: filterResult ? filterResult.itemCount || 0 : 0,
       liveCanvas: backdropResult ? Boolean(backdropResult.liveCanvas) : false,
       liveCanvasItems: backdropResult ? backdropResult.liveCanvasItems || 0 : 0,
       flushedSnapshots: backdropResult ? backdropResult.flushedSnapshots || 0 : 0,
@@ -613,6 +721,9 @@ export function createCompositePipeline(options = {}) {
       backdrop: backdropResult,
       backdropBlur: backdropResult,
       backdropResult,
+      filter: filterResult,
+      elementFilter: filterResult,
+      filterResult,
       layers: exec ? exec.records : [],
       layerResults: exec ? exec.records : [],
       phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
@@ -640,6 +751,8 @@ export function createCompositePipeline(options = {}) {
         gl,
         fboPool: backdropPass.fboPool || null,
         backdropPass,
+        elementFilterPass,
+        filterPass: elementFilterPass,
         pipeline: handle,
         viewport: exec.viewport,
         plan: planLike,
@@ -652,6 +765,9 @@ export function createCompositePipeline(options = {}) {
         order: layer.order,
         backdropResult: exec.backdropResult,
         backdropBlur: exec.backdropResult,
+        filterResult: exec.filterResult || null,
+        elementFilter: exec.filterResult || null,
+        elementFilterResult: exec.filterResult || null,
       };
       let returned;
       try {
@@ -780,6 +896,89 @@ export function createCompositePipeline(options = {}) {
     return backdropResult;
   }
 
+  function segmentFilterEntries(rawCtx, callOpts) {
+    const fromCallItems = callOpts && callOpts.filterItems !== undefined && callOpts.filterItems !== null ? callOpts.filterItems : undefined;
+    const fromCallFilters = callOpts && callOpts.filters !== undefined && callOpts.filters !== null ? callOpts.filters : undefined;
+    const fromCall = fromCallItems !== undefined ? fromCallItems : fromCallFilters;
+    if (fromCall !== undefined) {
+      if (!Array.isArray(fromCall)) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+          'createCompositePipeline.composite: filterItems must be an array when provided',
+          { stage: 'context', type: typeof fromCall },
+          undefined,
+          TypeError,
+        );
+      }
+      return fromCall;
+    }
+    const fromCtxItems = rawCtx && rawCtx.filterItems !== undefined && rawCtx.filterItems !== null ? rawCtx.filterItems : undefined;
+    // `filters` mirrors on a full-plan ctx (plan + mirrors) are not a segment:
+    // when the ctx carries `items` (or a `plan`), segment extraction must not
+    // shadow the real plan items. Explicit `filterItems` always wins above.
+    const ctxIsFullPlan = Boolean(rawCtx && (Array.isArray(rawCtx.items) || rawCtx.plan !== undefined));
+    const fromCtxFilters = !ctxIsFullPlan && rawCtx && rawCtx.filters !== undefined && rawCtx.filters !== null ? rawCtx.filters : undefined;
+    const fromCtx = fromCtxItems !== undefined ? fromCtxItems : fromCtxFilters;
+    if (fromCtx !== undefined) {
+      if (!Array.isArray(fromCtx)) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+          'createCompositePipeline.composite: filterItems must be an array when provided',
+          { stage: 'context', type: typeof fromCtx },
+          undefined,
+          TypeError,
+        );
+      }
+      return fromCtx;
+    }
+    return null;
+  }
+
+  function runFilter(exec, rawCtx, planLike, packed, callOpts) {
+    exec.stage = 'element-filter';
+    exec.phase = 'element-filter';
+    if (!elementFilterPass) {
+      throw makeError(
+        COMPOSITE_PIPELINE_ERROR_CODES.ELEMENT_FILTER_FAILED,
+        'createCompositePipeline.composite: element filter step failed: element filter pass is disabled (options.elementFilter === false)',
+        { stage: 'element-filter', phase: 'element-filter' },
+        undefined,
+        Error,
+      );
+    }
+    const filterCtx = { plan: planLike, packed, timestamp: exec.timestamp };
+    const segEntries = segmentFilterEntries(rawCtx, callOpts);
+    if (segEntries !== null) {
+      filterCtx.filterItems = segEntries;
+      filterCtx.filters = segEntries.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry));
+    }
+    if (exec.viewport !== null && exec.viewport !== undefined) filterCtx.viewport = exec.viewport;
+    if (rawCtx.targetFramebuffer !== undefined) filterCtx.targetFramebuffer = rawCtx.targetFramebuffer;
+    if (rawCtx.sourceTexture !== undefined) filterCtx.sourceTexture = rawCtx.sourceTexture;
+    if (rawCtx.clipRect !== undefined) filterCtx.clipRect = rawCtx.clipRect;
+    if (rawCtx.sourceBounds !== undefined) filterCtx.sourceBounds = rawCtx.sourceBounds;
+    if (rawCtx.sourceWidth !== undefined) filterCtx.sourceWidth = rawCtx.sourceWidth;
+    if (rawCtx.sourceHeight !== undefined) filterCtx.sourceHeight = rawCtx.sourceHeight;
+    if (rawCtx.targetOriginX !== undefined) filterCtx.targetOriginX = rawCtx.targetOriginX;
+    if (rawCtx.targetOriginY !== undefined) filterCtx.targetOriginY = rawCtx.targetOriginY;
+    if (rawCtx.scrollX !== undefined && callOpts.scrollX === undefined) filterCtx.scrollX = rawCtx.scrollX;
+    if (rawCtx.scrollY !== undefined && callOpts.scrollY === undefined) filterCtx.scrollY = rawCtx.scrollY;
+    const forward = { throwOnError: false, errorMode: 'return' };
+    for (const key of FILTER_FORWARD_KEYS) {
+      if (callOpts[key] !== undefined) forward[key] = callOpts[key];
+    }
+    if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
+      forward.earlyRelease = factoryEarlyRelease;
+    }
+    if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.filterRuns += 1;
+    const filterResult = elementFilterPass.composite(filterCtx, forward);
+    exec.filterResult = filterResult;
+    if (filterResult && filterResult.ok && !(rawCtx && rawCtx.__m765SegmentObserve === true)) {
+      stats.filterApplied += filterResult.appliedCount || 0;
+    }
+    return filterResult;
+  }
+
   function composite(ctxInput, callOptions = {}) {
     const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
     const throwOnError = callOpts.throwOnError !== undefined
@@ -795,6 +994,7 @@ export function createCompositePipeline(options = {}) {
       phase: null,
       layer: null,
       backdropResult: null,
+      filterResult: null,
       records: [],
       viewport: null,
       timestamp: null,
@@ -858,8 +1058,30 @@ export function createCompositePipeline(options = {}) {
         }
       }
 
+      let filterMatched = [];
+      const filterSegPre = segmentFilterEntries(rawCtx, callOpts);
+      if (filterSegPre !== null) {
+        const segFilterItems = filterSegPre
+          .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
+          .filter(Boolean);
+        for (let i = 0; i < segFilterItems.length; i += 1) {
+          const entry = filterSegPre[i];
+          filterMatched.push({
+            item: segFilterItems[i],
+            itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
+          });
+        }
+      } else if (planLike !== null && planLike !== undefined
+        && (Array.isArray(planLike) || Array.isArray(planLike.items) || Array.isArray(planLike.filters))) {
+        try {
+          filterMatched = collectFilterItems(planLike);
+        } catch (err) {
+          throw wrapCollectError(err);
+        }
+      }
+
       const observeOnly = rawCtx && rawCtx.__m765ObserveOnly === true;
-      if (matched.length === 0 && layers.length === 0) {
+      if (matched.length === 0 && filterMatched.length === 0 && layers.length === 0) {
         if (!isSegmentObserve) stats.noopRuns += 1;
         return makeSuccessResult(true, exec);
       }
@@ -874,6 +1096,12 @@ export function createCompositePipeline(options = {}) {
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
         } else if (matched.length > 0 && observeOnly) {
           exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+        }
+        if (filterMatched.length > 0 && !observeOnly) {
+          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts);
+          if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
+        } else if (filterMatched.length > 0 && observeOnly) {
+          exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         runPhase('after-blur', exec, rawCtx, planLike, packed);
         runPhase('present', exec, rawCtx, planLike, packed);
@@ -904,6 +1132,7 @@ export function createCompositePipeline(options = {}) {
       phase: 'pre-draw-snapshot',
       layer: null,
       backdropResult: null,
+      filterResult: null,
       records: [],
       viewport: null,
       timestamp: null,
@@ -914,15 +1143,6 @@ export function createCompositePipeline(options = {}) {
           COMPOSITE_PIPELINE_ERROR_CODES.DISPOSED,
           'createCompositePipeline.snapshot: pipeline has been disposed',
           { stage: 'disposed' },
-          undefined,
-          Error,
-        );
-      }
-      if (typeof backdropPass.snapshot !== 'function') {
-        throw makeError(
-          COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
-          'createCompositePipeline.snapshot: internal backdrop pass does not expose snapshot()',
-          { stage: 'snapshot' },
           undefined,
           Error,
         );
@@ -951,14 +1171,56 @@ export function createCompositePipeline(options = {}) {
         break;
       }
       exec.timestamp = rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
-      const segmentItems = extractBackdropSegmentItems(rawCtx, callOpts);
-      if (segmentItems === null || segmentItems.length === 0) {
+      // M872: explicit filterItems segment wins verbatim and bypasses backdrop
+      // derivation so filter-only segments never drag in plan backdrop items.
+      const explicitFilterItems = extractFilterSegmentItems(rawCtx, callOpts);
+      // M890: tolerate plain composite ctx ({ viewport, plan, packed, timestamp })
+      // with no segment arrays by deriving the segment from ctx.plan's
+      // BACKDROP_BLUR items (the same fallback composite() uses). When neither
+      // backdrop nor filter segments yield items, return null so hosts
+      // (boot.compositeHook.snapshot) fall back to the classic composite pair
+      // instead of throwing into the frame (M876: 16x
+      // 'backdropItems or backdropBlurs segment is required' on sheep-sheep).
+      // Malformed explicit segment arrays still fail closed in the resolvers.
+      const explicitBackdropItems = extractBackdropSegmentItems(rawCtx, callOpts);
+      const backdropDerived = explicitFilterItems !== null && explicitBackdropItems === null
+        ? null
+        : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike);
+      const backdropSegItems = backdropDerived || [];
+      let filterSegItems = explicitFilterItems;
+      if (filterSegItems === null && explicitBackdropItems === null) {
+        const filterPlanSource = planLike !== null && planLike !== undefined
+          ? planLike
+          : (Array.isArray(rawCtx.items) || Array.isArray(rawCtx.filters) ? rawCtx : null);
+        if (filterPlanSource !== null) {
+          const hasFilterPlanSource = Array.isArray(filterPlanSource)
+            || (typeof filterPlanSource === 'object'
+              && ((filterPlanSource.items !== undefined && filterPlanSource.items !== null)
+                || (filterPlanSource.filters !== undefined && filterPlanSource.filters !== null)));
+          if (hasFilterPlanSource) {
+            filterSegItems = collectFilterItems(filterPlanSource).map((entry) => entry.item);
+          }
+        }
+      }
+      const filterList = filterSegItems || [];
+      const hasFilterSeg = filterList.length > 0;
+      if (backdropSegItems.length === 0 && !hasFilterSeg) return null;
+      if (backdropSegItems.length > 0 && typeof backdropPass.snapshot !== 'function') {
         throw makeError(
-          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
-          'createCompositePipeline.snapshot: backdropItems or backdropBlurs segment is required',
-          { stage: 'context' },
+          COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+          'createCompositePipeline.snapshot: internal backdrop pass does not expose snapshot()',
+          { stage: 'snapshot' },
           undefined,
-          TypeError,
+          Error,
+        );
+      }
+      if (backdropSegItems.length === 0 && (!elementFilterPass || typeof elementFilterPass.snapshot !== 'function')) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+          'createCompositePipeline.snapshot: internal element filter pass does not expose snapshot()',
+          { stage: 'snapshot' },
+          undefined,
+          Error,
         );
       }
       const packed = rawCtx.packed !== undefined
@@ -967,7 +1229,11 @@ export function createCompositePipeline(options = {}) {
       const snapshotCtx = { plan: planLike, packed, timestamp: exec.timestamp };
       if (exec.viewport !== null && exec.viewport !== undefined) snapshotCtx.viewport = exec.viewport;
       if (rawCtx.backdropItems !== undefined) snapshotCtx.backdropItems = rawCtx.backdropItems;
+      else if (backdropSegItems.length > 0) snapshotCtx.backdropItems = backdropSegItems;
       if (rawCtx.backdropBlurs !== undefined) snapshotCtx.backdropBlurs = rawCtx.backdropBlurs;
+      if (rawCtx.filterItems !== undefined) snapshotCtx.filterItems = rawCtx.filterItems;
+      else if (filterList.length > 0) snapshotCtx.filterItems = filterList;
+      if (rawCtx.filters !== undefined) snapshotCtx.filters = rawCtx.filters;
       if (rawCtx.segmentIndex !== undefined) snapshotCtx.segmentIndex = rawCtx.segmentIndex;
       if (rawCtx.backdropHover !== undefined) snapshotCtx.backdropHover = rawCtx.backdropHover;
       if (rawCtx.phase !== undefined) snapshotCtx.phase = rawCtx.phase;
@@ -982,6 +1248,7 @@ export function createCompositePipeline(options = {}) {
           phase: null,
           layer: null,
           backdropResult: null,
+          filterResult: null,
           records: [],
           viewport: exec.viewport,
           timestamp: exec.timestamp,
@@ -1033,12 +1300,28 @@ export function createCompositePipeline(options = {}) {
           const pSeg = segmentEntries(pRaw, presentCallOpts);
           const pItems = pSeg !== null
             ? pSeg.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean)
-            : segmentItems;
+            : backdropSegItems;
           const pMatched = pItems.map((item, i) => {
             const entry = pSeg !== null ? pSeg[i] : null;
             return { item, itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i };
           });
-          if (pMatched.length === 0 && layers.length === 0) {
+          let pFilterMatched = [];
+          const pFilterSeg = segmentFilterEntries(pRaw, presentCallOpts);
+          if (pFilterSeg !== null) {
+            const segItemsF = pFilterSeg
+              .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
+              .filter(Boolean);
+            for (let i = 0; i < segItemsF.length; i += 1) {
+              const entry = pFilterSeg[i];
+              pFilterMatched.push({
+                item: segItemsF[i],
+                itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
+              });
+            }
+          } else if (hasFilterSeg) {
+            pFilterMatched = filterSegItems.map((item, i) => ({ item, itemIndex: i }));
+          }
+          if (pMatched.length === 0 && pFilterMatched.length === 0 && layers.length === 0) {
             stats.noopRuns += 1;
             return makeSuccessResult(true, pExec);
           }
@@ -1058,6 +1341,18 @@ export function createCompositePipeline(options = {}) {
             }
             if (pRaw && pRaw.__m765ObserveOnly === true) {
               pExec.backdropResult = { ok: true, appliedCount: pMatched.length ? 1 : 0, itemCount: pMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: pMatched.length ? 1 : 0, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+            }
+            if (pFilterMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
+              const filterCallOpts = { ...presentCallOpts, filterItems: pFilterMatched };
+              if (passSnap && passSnap.sourceTexture !== undefined && passSnap.sourceTexture !== null
+                && filterCallOpts.sourceTexture === undefined) filterCallOpts.sourceTexture = passSnap.sourceTexture;
+              if (passSnap && passSnap.sourceWidth !== undefined && filterCallOpts.sourceWidth === undefined) filterCallOpts.sourceWidth = passSnap.sourceWidth;
+              if (passSnap && passSnap.sourceHeight !== undefined && filterCallOpts.sourceHeight === undefined) filterCallOpts.sourceHeight = passSnap.sourceHeight;
+              const filterResult = runFilter(pExec, pRaw, pPlan, pPacked, filterCallOpts);
+              if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
+            }
+            if (pFilterMatched.length > 0 && pRaw && pRaw.__m765ObserveOnly === true) {
+              pExec.filterResult = { ok: true, appliedCount: 1, itemCount: pFilterMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
             }
             runPhase('after-blur', pExec, pRaw, pPlan, pPacked);
             runPhase('present', pExec, pRaw, pPlan, pPacked);
@@ -1083,7 +1378,12 @@ export function createCompositePipeline(options = {}) {
         exec.snapshotRunCounted = true;
       }
       try {
-        passSnap = backdropPass.snapshot(snapshotCtx, snapshotForward);
+        if (backdropSegItems.length > 0) {
+          passSnap = backdropPass.snapshot(snapshotCtx, snapshotForward);
+        } else {
+          const filterSnapCtx = { ...snapshotCtx, filterItems: rawCtx.filterItems !== undefined ? rawCtx.filterItems : filterList, filters: rawCtx.filters, segmentIndex: rawCtx.segmentIndex, backdropHover: rawCtx.backdropHover, phase: rawCtx.phase };
+          passSnap = elementFilterPass.snapshot(filterSnapCtx, snapshotForward);
+        }
       } catch (err) {
         if (err && (err.code === BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED
           || err.code === BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE
@@ -1126,7 +1426,7 @@ export function createCompositePipeline(options = {}) {
         // segments are separate paints and each stays on present().
         const handleComposite = handle && typeof handle.composite === 'function' ? handle.composite : null;
         let result;
-        if (handleComposite && handleComposite !== composite && segmentItems.length === 1) {
+        if (handleComposite && handleComposite !== composite && (backdropSegItems.length > 0 ? backdropSegItems.length : (filterSegItems ? filterSegItems.length : 0)) === 1) {
           const segmentCtx = presentCtx && typeof presentCtx === 'object'
             ? presentCtx
             : { ...snapshotCtx, ...(presentCtx || {}) };
@@ -1138,6 +1438,8 @@ export function createCompositePipeline(options = {}) {
             timestamp: segmentCtx.timestamp !== undefined ? segmentCtx.timestamp : exec.timestamp,
             backdropItems: segmentCtx.backdropItems !== undefined ? segmentCtx.backdropItems : rawCtx.backdropItems,
             backdropBlurs: segmentCtx.backdropBlurs !== undefined ? segmentCtx.backdropBlurs : rawCtx.backdropBlurs,
+            filterItems: segmentCtx.filterItems !== undefined ? segmentCtx.filterItems : rawCtx.filterItems,
+            filters: segmentCtx.filters !== undefined ? segmentCtx.filters : rawCtx.filters,
           };
           const wrappedThrow = presentCallOpts.throwOnError !== undefined
             ? Boolean(presentCallOpts.throwOnError)
@@ -1146,7 +1448,11 @@ export function createCompositePipeline(options = {}) {
             const layersBefore = stats.layersRun;
             const appliedBefore = stats.backdropApplied;
             const runsBeforeRaw = stats.backdropRuns;
-            result = rawPresent ? rawPresent(forwardCtx, presentOpts) : presentSegment(forwardCtx, presentOpts);
+            const segHasFilter = (() => {
+              const segF = extractFilterSegmentItems(forwardCtx, presentOpts);
+              return Boolean(segF && segF.length > 0);
+            })();
+            result = rawPresent && !segHasFilter ? rawPresent(forwardCtx, presentOpts) : presentSegment(forwardCtx, presentOpts);
             if (result && result.backdropResult === undefined && typeof result.appliedCount === 'number') {
               stats.backdropApplied = appliedBefore + result.appliedCount;
             }
@@ -1167,6 +1473,7 @@ export function createCompositePipeline(options = {}) {
             && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {
             normalizedWrapped = makeSuccessResult(false, {
               backdropResult: result,
+              filterResult: result && result.filterResult ? result.filterResult : null,
               records: [],
               viewport: exec.viewport,
               timestamp: exec.timestamp,
@@ -1213,6 +1520,7 @@ export function createCompositePipeline(options = {}) {
           && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {
           normalized = makeSuccessResult(false, {
             backdropResult: result,
+              filterResult: result && result.filterResult ? result.filterResult : null,
             records: [],
             viewport: exec.viewport,
             timestamp: exec.timestamp,
@@ -1228,7 +1536,8 @@ export function createCompositePipeline(options = {}) {
         phase: rawCtx.phase !== undefined ? rawCtx.phase : 'pre-draw-snapshot',
         segmentIndex: rawCtx.segmentIndex !== undefined ? rawCtx.segmentIndex : null,
         backdropHover: rawCtx.backdropHover !== undefined ? rawCtx.backdropHover : null,
-        itemCount: segmentItems.length,
+        itemCount: backdropSegItems.length,
+        filterItemCount: filterSegItems ? filterSegItems.length : 0,
         sourceTexture: passSnap ? passSnap.sourceTexture : null,
         sourceWidth: passSnap ? passSnap.sourceWidth : null,
         sourceHeight: passSnap ? passSnap.sourceHeight : null,
@@ -1252,12 +1561,17 @@ export function createCompositePipeline(options = {}) {
 
   function getStats() {
     const passStats = typeof backdropPass.getStats === 'function' ? backdropPass.getStats() : {};
+    const filterStats = elementFilterPass && typeof elementFilterPass.getStats === 'function'
+      ? elementFilterPass.getStats()
+      : null;
     return {
       ...stats,
       disposed,
       layerCount: layers.length,
       ownsFboPool: Boolean(passStats.ownsFboPool),
       poolInUse: passStats.poolInUse !== undefined ? passStats.poolInUse : null,
+      elementFilterOwned,
+      filterStats,
     };
   }
 
@@ -1268,6 +1582,13 @@ export function createCompositePipeline(options = {}) {
       backdropPass.dispose();
     } catch {
       // best-effort teardown of the internal backdrop pass
+    }
+    if (elementFilterOwned && elementFilterPass && typeof elementFilterPass.dispose === 'function') {
+      try {
+        elementFilterPass.dispose();
+      } catch {
+        // best-effort teardown of the internal element filter pass
+      }
     }
   }
 
@@ -1287,6 +1608,12 @@ export function createCompositePipeline(options = {}) {
     },
     get backdropPass() {
       return backdropPass;
+    },
+    get elementFilterPass() {
+      return elementFilterPass;
+    },
+    get filterPass() {
+      return elementFilterPass;
     },
     get fboPool() {
       return backdropPass.fboPool || null;

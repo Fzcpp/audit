@@ -623,6 +623,61 @@ export function isBackdropBlurItem(item) {
     || (item.blurPx !== undefined && (item.bounds !== undefined || item.rect !== undefined));
 }
 
+/**
+ * M890: resolve the backdrop segment for `snapshot()` tolerate-callers.
+ * Priority: explicit segment arrays (callOpts.backdropItems/backdropBlurs,
+ * ctx.backdropItems/backdropBlurs) verbatim; then derive from ctx.plan (or a
+ * bare plan/items ctx) by filtering BACKDROP_BLUR items; then derive from
+ * callOpts.backdropBlurs. Returns null only when no segment source exists at
+ * all (caller then returns the null "no snapshot available" signal instead of
+ * throwing — hosts like boot.compositeHook.snapshot treat null as
+ * fall-back-to-classic-composite). Malformed explicit arrays still fail closed
+ * via extractBackdropSegmentItems (INVALID_PLAN). A plan whose derivation
+ * yields zero items is an explicit empty segment ([]), distinct from null.
+ */
+export function resolveSnapshotSegmentItems(ctx, callOpts = {}, planLike = undefined) {
+  const explicit = extractBackdropSegmentItems(ctx, callOpts);
+  if (explicit !== null) return explicit;
+  const callBlurs = callOpts && typeof callOpts === 'object' ? callOpts.backdropBlurs : undefined;
+  if (callBlurs !== undefined && callBlurs !== null) {
+    if (!Array.isArray(callBlurs)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropBlurs must be an array when provided',
+        { type: typeof callBlurs },
+        undefined,
+        TypeError,
+      );
+    }
+    return callBlurs.filter(Boolean);
+  }
+  // M890-r1: derivation is best-effort — a ctx with no plan-shaped source at
+  // all ({}, { viewport }, { plan: null }) is "no segment source" (null), not
+  // a malformed plan. Only arrays/objects that present as a plan source
+  // (items/backdropBlurs present, or a bare BACKDROP_BLUR item) derive;
+  // collectBackdropBlurItems still fails closed on present-but-malformed
+  // sources (e.g. plan.items not an array).
+  const hasPlanSource = (candidate) => {
+    if (candidate === null || candidate === undefined) return false;
+    if (Array.isArray(candidate)) return true;
+    if (typeof candidate !== 'object') return false;
+    return candidate.items !== undefined && candidate.items !== null
+      || candidate.backdropBlurs !== undefined && candidate.backdropBlurs !== null
+      || (isBackdropBlurItem(candidate) && (candidate.bounds !== undefined || candidate.rect !== undefined || candidate.blur !== undefined));
+  };
+  let derived = null;
+  if (planLike !== undefined && planLike !== null) {
+    if (hasPlanSource(planLike)) derived = collectBackdropBlurItems(planLike);
+  } else if (ctx && typeof ctx === 'object') {
+    if (ctx.plan !== undefined && ctx.plan !== null) {
+      if (hasPlanSource(ctx.plan)) derived = collectBackdropBlurItems(ctx.plan);
+    } else if (hasPlanSource(ctx)) {
+      derived = collectBackdropBlurItems(ctx);
+    }
+  }
+  return derived === null ? null : derived.map((entry) => entry.item);
+}
+
 export function extractBackdropSegmentItems(ctx, callOpts = {}) {
   const callItems = callOpts && typeof callOpts === 'object' ? callOpts.backdropItems : undefined;
   if (callItems !== undefined && callItems !== null) {
@@ -1728,16 +1783,16 @@ export function createBackdropBlurPass(options = {}) {
     }
     const ctx = ctxOrPlan && typeof ctxOrPlan === 'object' ? ctxOrPlan : {};
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    const segmentItems = extractBackdropSegmentItems(ctx, callOpts);
-    if (segmentItems === null) {
-      throw createBackdropBlurPassError(
-        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
-        'snapshot: backdropItems or backdropBlurs segment is required (full-plan snapshots are the legacy present path, not pre-draw)',
-        {},
-        undefined,
-        TypeError,
-      );
-    }
+    // M890: tolerate plain composite ctx ({ viewport, plan, packed, timestamp })
+    // with no segment arrays by deriving the segment from ctx.plan's
+    // BACKDROP_BLUR items (mirrors composite()'s collectBackdropBlurItems
+    // fallback). No segment source at all returns null — the documented
+    // "no snapshot available" signal hosts (boot.compositeHook.snapshot)
+    // already handle by falling back to the classic composite-present pair —
+    // instead of throwing INVALID_PLAN into the frame. Explicit malformed
+    // segment arrays still fail closed inside the resolver.
+    const segmentItems = resolveSnapshotSegmentItems(ctx, callOpts);
+    if (segmentItems === null) return null;
     const pool = resolvePoolForCall(true);
     const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
     const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);

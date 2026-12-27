@@ -11,10 +11,28 @@
  * original / AIR / diff-overlay PNGs are embedded as base64 `data:` URIs,
  * plus the top diff regions as a table and a hotspot tile grid rendered with
  * inline CSS (`<div>` tiles, no external assets, no scripts).
+ *
+ * Additive M888 gallery artifacts: when both images are present the report
+ * also carries `images.triptych` (original | AIR | amplified diff x4) and
+ * `images.hotspotSheet` (top-N hotspot tile crops) digests plus their
+ * relative output `path`s under `artifacts`, so JSON consumers can locate
+ * `triptych.png` / `hotspots.png` next to `report.json` without absolute
+ * host paths. Callers may supply precomputed `triptychBytes` /
+ * `hotspotSheetBytes` (compare does); when the fields are absent entirely
+ * they are rebuilt from the images + diff (or recorded absent when the
+ * sheet has no hotspot tiles).
  */
 
 import { createHash } from 'node:crypto';
-import { encodeImagePng, buildDiffOverlayImage, countHotspotTiles } from './diff.mjs';
+import {
+  encodeImagePng,
+  buildDiffOverlayImage,
+  buildTriptychImage,
+  buildHotspotContactSheetImage,
+  DEFAULT_DIFF_AMPLIFY,
+  DEFAULT_HOTSPOT_SHEET_TILES,
+  countHotspotTiles,
+} from './diff.mjs';
 import { evaluatePixelGate } from '../air-gate/png-diff.mjs';
 
 export const VISUAL_DIFF_SCHEMA = 'air-visual-diff/1';
@@ -27,6 +45,10 @@ export const REPORT_SCHEMA_VERSION = 1;
  * relaxation. Thresholds are opt-in: when the caller supplies none,
  * `thresholds`/`thresholdVerdict` stay `null` and `pass` is unchanged.
  */
+/** Default output file names for the additive M888 gallery artifacts. */
+export const TRIPTYCH_DEFAULT_FILE = 'triptych.png';
+export const HOTSPOT_SHEET_DEFAULT_FILE = 'hotspots.png';
+
 export const VISUAL_DIFF_THRESHOLD_KEYS = Object.freeze([
   'maxDiffPixels', 'maxDiffRatio', 'maxChannelDiff', 'maxInkMass', 'maxHotspotTiles', 'tolerance',
 ]);
@@ -73,6 +95,105 @@ function toByteArray(input) {
 function byteSummary(bytes) {
   if (!bytes) return { present: false, byteLength: 0, sha256: null };
   return { present: bytes.byteLength > 0, byteLength: bytes.byteLength, sha256: sha256Hex(bytes) };
+}
+
+/**
+ * Sanitize a caller-supplied additive artifact file name to a bare relative
+ * file name (never an absolute host path): directory separators collapse to
+ * the final segment, and empty/dot segments fall back to `fallback`.
+ */
+function sanitizeArtifactFileName(raw, fallback) {
+  if (typeof raw !== 'string' || raw.trim() === '') return fallback;
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  const base = trimmed.split('/').filter((seg) => seg && seg !== '.' && seg !== '..').pop();
+  return base || fallback;
+}
+
+function artifactGallerySummary(src, diff, originalImage, airImage, reasons) {
+  const galleryOpts = isObjectLike(src.gallery) ? src.gallery : {};
+  const amplify = typeof galleryOpts.amplify === 'number' && Number.isFinite(galleryOpts.amplify) && galleryOpts.amplify > 0
+    ? galleryOpts.amplify
+    : DEFAULT_DIFF_AMPLIFY;
+  const sheetLimit = Number.isInteger(galleryOpts.hotspotTiles) && galleryOpts.hotspotTiles >= 0
+    ? galleryOpts.hotspotTiles
+    : DEFAULT_HOTSPOT_SHEET_TILES;
+  const triptychFile = sanitizeArtifactFileName(src.triptychFile, TRIPTYCH_DEFAULT_FILE);
+  const hotspotSheetFile = sanitizeArtifactFileName(src.hotspotSheetFile, HOTSPOT_SHEET_DEFAULT_FILE);
+  const tolerance = diff ? diff.tolerance : 0;
+  const absent = () => byteSummary(null);
+
+  let triptychSummary = absent();
+  let hotspotSheetSummary = absent();
+  if (!originalImage || !airImage) {
+    return {
+      triptych: triptychSummary,
+      hotspotSheet: hotspotSheetSummary,
+      artifacts: { triptych: null, hotspotSheet: null, triptychFile, hotspotSheetFile },
+      amplify,
+      hotspotSheetTiles: 0,
+      hotspotSheetLimit: sheetLimit,
+    };
+  }
+
+  // Triptych: caller bytes win; otherwise rebuild from the images (so a
+  // pure `buildVisualDiffReport` consumer still gets a true digest).
+  const suppliedTriptych = toByteArray(src.triptychBytes);
+  if (suppliedTriptych && suppliedTriptych.byteLength > 0) {
+    triptychSummary = byteSummary(suppliedTriptych);
+  } else if (src.triptychBytes !== undefined && !suppliedTriptych) {
+    triptychSummary = absent();
+  } else {
+    try {
+      triptychSummary = byteSummary(encodeImagePng(buildTriptychImage(originalImage, airImage, { tolerance, amplify })));
+    } catch (err) {
+      reasons.push(`triptych build failed: ${err && err.message ? err.message : String(err)}`);
+      triptychSummary = absent();
+    }
+  }
+
+  // Hotspot sheet: caller bytes win; otherwise rebuild from the images +
+  // diff (absent when there are no hotspot tiles). `null` supplied bytes
+  // (compare could not build a sheet) stay absent without a rebuild.
+  const suppliedSheet = toByteArray(src.hotspotSheetBytes);
+  let sheetTiles = 0;
+  if (suppliedSheet && suppliedSheet.byteLength > 0) {
+    hotspotSheetSummary = byteSummary(suppliedSheet);
+    const count = diff && Array.isArray(diff.topRegions) ? Math.min(diff.topRegions.length, sheetLimit) : 0;
+    sheetTiles = count;
+  } else if (src.hotspotSheetBytes !== undefined) {
+    hotspotSheetSummary = absent();
+    sheetTiles = 0;
+  } else {
+    try {
+      const sheet = buildHotspotContactSheetImage(originalImage, airImage, {
+        tolerance,
+        amplify,
+        limit: sheetLimit,
+        diff: diff || undefined,
+      });
+      if (sheet) {
+        hotspotSheetSummary = byteSummary(encodeImagePng(sheet));
+        sheetTiles = Array.isArray(sheet.tiles) ? sheet.tiles.length : 0;
+      }
+    } catch (err) {
+      reasons.push(`hotspot sheet build failed: ${err && err.message ? err.message : String(err)}`);
+      hotspotSheetSummary = absent();
+    }
+  }
+
+  return {
+    triptych: triptychSummary,
+    hotspotSheet: hotspotSheetSummary,
+    artifacts: {
+      triptych: triptychSummary.present ? triptychFile : null,
+      hotspotSheet: hotspotSheetSummary.present ? hotspotSheetFile : null,
+      triptychFile,
+      hotspotSheetFile,
+    },
+    amplify,
+    hotspotSheetTiles: sheetTiles,
+    hotspotSheetLimit: sheetLimit,
+  };
 }
 
 function escapeHtml(text) {
@@ -268,6 +389,8 @@ export function buildVisualDiffReport(input = {}) {
     }
   }
 
+  const gallery = artifactGallerySummary(src, diff, originalImage, airImage, reasons);
+
   const hotspotTiles = diff ? countHotspotTiles(diff) : 0;
   const resolvedThresholds = resolveVisualDiffThresholds(
     src.thresholds !== undefined ? src.thresholds : (isObjectLike(src.diff) ? src.diff.thresholds : undefined),
@@ -327,6 +450,14 @@ export function buildVisualDiffReport(input = {}) {
       original: byteSummary(originalBytes) ,
       air: byteSummary(airBytes),
       overlay: overlaySummary,
+      triptych: gallery.triptych,
+      hotspotSheet: gallery.hotspotSheet,
+    },
+    artifacts: gallery.artifacts,
+    gallery: {
+      triptychAmplify: gallery.amplify,
+      hotspotSheetTiles: gallery.hotspotSheetTiles,
+      hotspotSheetLimit: gallery.hotspotSheetLimit,
     },
     summary,
     grid: diff ? diff.grid : null,
@@ -377,6 +508,8 @@ export function buildVisualDiffHtmlReport(input = {}) {
   let originalUri = dataUri(src.originalBytes);
   let airUri = dataUri(src.airBytes);
   let overlayUri = dataUri(src.overlayBytes);
+  let triptychUri = dataUri(src.triptychBytes);
+  let hotspotSheetUri = dataUri(src.hotspotSheetBytes);
 
   if (!originalUri && isObjectLike(src.original)) {
     try { originalUri = dataUri(encodeImagePng(src.original)); } catch { originalUri = null; }
@@ -395,6 +528,34 @@ export function buildVisualDiffHtmlReport(input = {}) {
       overlayUri = null;
     }
   }
+  const galleryOpts = isObjectLike(src.gallery) ? src.gallery : {};
+  const galleryTolerance = diff ? diff.tolerance : 0;
+  const galleryAmplify = typeof galleryOpts.amplify === 'number' && Number.isFinite(galleryOpts.amplify) && galleryOpts.amplify > 0
+    ? galleryOpts.amplify
+    : DEFAULT_DIFF_AMPLIFY;
+  if (!triptychUri && src.triptychBytes === undefined && isObjectLike(src.original) && isObjectLike(src.air)) {
+    try {
+      triptychUri = dataUri(encodeImagePng(buildTriptychImage(src.original, src.air, { tolerance: galleryTolerance, amplify: galleryAmplify })));
+    } catch {
+      triptychUri = null;
+    }
+  }
+  if (!hotspotSheetUri && src.hotspotSheetBytes === undefined && isObjectLike(src.original) && isObjectLike(src.air)) {
+    try {
+      const sheetLimit = Number.isInteger(galleryOpts.hotspotTiles) && galleryOpts.hotspotTiles >= 0
+        ? galleryOpts.hotspotTiles
+        : DEFAULT_HOTSPOT_SHEET_TILES;
+      const sheet = buildHotspotContactSheetImage(src.original, src.air, {
+        tolerance: galleryTolerance,
+        amplify: galleryAmplify,
+        limit: sheetLimit,
+        diff: diff || undefined,
+      });
+      if (sheet) hotspotSheetUri = dataUri(encodeImagePng(sheet));
+    } catch {
+      hotspotSheetUri = null;
+    }
+  }
 
   const title = report.gameId ? `AIR visual diff — ${report.gameId}` : 'AIR visual diff';
   const summary = report.summary;
@@ -404,6 +565,11 @@ export function buildVisualDiffHtmlReport(input = {}) {
       : '<div class="missing">unavailable</div>';
     return `<section><h2>${escapeHtml(label)}</h2>${img}<p class="meta">${escapeHtml(metaLine)}</p></section>`;
   };
+  const triptychDigest = report.images.triptych && report.images.triptych.sha256 ? report.images.triptych.sha256 : 'n/a';
+  const triptychBytes = report.images.triptych ? report.images.triptych.byteLength : 0;
+  const hotspotDigest = report.images.hotspotSheet && report.images.hotspotSheet.sha256 ? report.images.hotspotSheet.sha256 : 'n/a';
+  const hotspotBytes = report.images.hotspotSheet ? report.images.hotspotSheet.byteLength : 0;
+  const hotspotTilesShown = report.gallery && typeof report.gallery.hotspotSheetTiles === 'number' ? report.gallery.hotspotSheetTiles : 0;
 
   const summaryRows = summary
     ? [
@@ -486,6 +652,10 @@ export function buildVisualDiffHtmlReport(input = {}) {
     panel('AIR', airUri, `sha256 ${report.images.air.sha256 || 'n/a'} · ${formatNumber(report.images.air.byteLength)} B`),
     panel('Diff overlay', overlayUri, `sha256 ${report.images.overlay.sha256 || 'n/a'} · ${formatNumber(report.images.overlay.byteLength)} B`),
     '</div>',
+    '<div class="panels">',
+    panel('Triptych — original | AIR | diff x4', triptychUri, `sha256 ${triptychDigest} · ${formatNumber(triptychBytes)} B`),
+    panel(hotspotTilesShown > 0 ? `Hotspot crops (top ${hotspotTilesShown})` : 'Hotspot crops', hotspotSheetUri, `sha256 ${hotspotDigest} · ${formatNumber(hotspotBytes)} B`),
+    '</div>',
     `<section><h2>Top diff regions</h2><table><tr><th>tile</th><th>origin</th><th>size</th><th>diffPixels</th><th>diffRatio</th><th>maxChannelDiff</th></tr>${topHtml}</table></section>`,
     `<section><h2>Hotspot grid (${escapeHtml(String(cols))} cols)</h2><div class="grid" style="grid-template-columns:repeat(${escapeHtml(String(cols))},1fr)">${tileHtml}</div></section>`,
     reasonsHtml,
@@ -551,6 +721,10 @@ export function buildVisualDiffMarkdownReport(input = {}) {
   lines.push(`- original sha256 ${report.images.original.sha256 || 'n/a'} (${formatNumber(report.images.original.byteLength)} B)`);
   lines.push(`- air sha256 ${report.images.air.sha256 || 'n/a'} (${formatNumber(report.images.air.byteLength)} B)`);
   lines.push(`- overlay sha256 ${report.images.overlay.sha256 || 'n/a'} (${formatNumber(report.images.overlay.byteLength)} B)`);
+  const triptych = report.images.triptych || { sha256: null, byteLength: 0, present: false };
+  const hotspotSheet = report.images.hotspotSheet || { sha256: null, byteLength: 0, present: false };
+  lines.push(`- triptych sha256 ${triptych.sha256 || 'n/a'} (${formatNumber(triptych.byteLength)} B)${report.artifacts && report.artifacts.triptych ? ` (${escapeMarkdownCell(report.artifacts.triptych)})` : ''}`);
+  lines.push(`- hotspotSheet sha256 ${hotspotSheet.sha256 || 'n/a'} (${formatNumber(hotspotSheet.byteLength)} B)${report.artifacts && report.artifacts.hotspotSheet ? ` (${escapeMarkdownCell(report.artifacts.hotspotSheet)})` : ''}`);
   if (report.reasons.length > 0) {
     lines.push('');
     lines.push('## Reasons');

@@ -27,7 +27,11 @@
  * `captureSampleScreenshot` can first run a `settleExpression` — an in-page poll
  * that resolves only once the stage backing size has been stable across
  * consecutive animation frames — and record the stage backing size it observed
- * (`stageBacking`) alongside the PNG bytes. The settle poll is best-effort: a
+ * (`stageBacking`) alongside the PNG bytes. An optional wall-clock settle
+ * (`settleMs`, M938) additionally sleeps that long before the first capture
+ * (the `--settle-ms` parity knob against the original capture tool's
+ * post-load settle) and records the effective value as `settleMs` on every
+ * result (0/absent preserves the legacy no-sleep path). The settle poll is best-effort: a
  * failing/absent expression is recorded in `errors` and capture proceeds, as
  * before. The default settle waits for a streak of identical consecutive stage
  * backing reads (width/height/canvasId, `DEFAULT_STAGE_SETTLE_STABLE_READS`
@@ -241,8 +245,12 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *                      (M808; default `DEFAULT_STAGE_SETTLE_STABLE_READS`)
  *   settleMaxPolls     settle poll budget before reporting unstable
  *                      (M808; default `DEFAULT_STAGE_SETTLE_MAX_POLLS`)
+ *   settleMs           wall-clock ms to sleep before the first capture
+ *                      (M938; default 0 = no sleep, legacy behavior). Junk
+ *                      (negative/NaN/non-numeric) sanitises to 0. `sleep`
+ *                      injects the delay (defaults to `setTimeout`).
  *
- * Resolves `{ bytes, via, attempts, errors, stageBacking, settle }` where
+ * Resolves `{ bytes, via, attempts, errors, stageBacking, settle, settleMs }` where
  * `stageBacking` is the settle poll's last read backing size
  * (`{ width: null, height: null, canvasId: null }` when the settle never ran
  * or found no canvas) and `settle` is `{ stable, polls }`
@@ -270,6 +278,16 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
         stableReads: opts.settleStableReads,
         maxPolls: opts.settleMaxPolls,
       }));
+  // M938: wall-clock settle before the first capture (`--settle-ms` parity
+  // with the original capture tool). Junk sanitises to 0 (legacy no-sleep);
+  // the effective value rides on every result shape below. Hostile values
+  // (Symbol, throwing valueOf) degrade to 0 instead of throwing.
+  let rawSettleMs = Number.NaN;
+  try { rawSettleMs = Number(opts.settleMs); } catch { rawSettleMs = Number.NaN; }
+  const settleMs = Number.isFinite(rawSettleMs) && rawSettleMs > 0 ? rawSettleMs : 0;
+  const settleSleep = typeof opts.sleep === 'function'
+    ? opts.sleep
+    : ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
   const errors = [];
   let attempts = 0;
   let stageBacking = { width: null, height: null, canvasId: null };
@@ -310,6 +328,13 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
+  if (settleMs > 0) {
+    try {
+      await settleSleep(settleMs);
+    } catch (err) {
+      errors.push(`settle sleep failed: ${errorMessageOf(err)}`);
+    }
+  }
   await runStageSettle();
   await waitPresentedFrame();
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -323,7 +348,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       const data = shotRes && typeof shotRes.data === 'string' ? shotRes.data : '';
       if (data) {
         const bytes = base64ToBytes(data);
-        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle };
+        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle, settleMs };
         errors.push('cdp capture returned undecodable base64');
       } else {
         errors.push('cdp capture returned no data');
@@ -353,7 +378,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
         }
         if (parsed && parsed.ok === true) {
           const bytes = decodePngDataUrl(parsed.dataUrl);
-          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle };
+          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle, settleMs };
           errors.push('canvas toDataURL did not return non-empty PNG bytes');
         } else {
           errors.push(`canvas toDataURL unavailable${parsed && parsed.error ? `: ${parsed.error}` : ''}`);
@@ -366,5 +391,5 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
-  return { bytes: null, via: null, attempts, errors, stageBacking, settle };
+  return { bytes: null, via: null, attempts, errors, stageBacking, settle, settleMs };
 }

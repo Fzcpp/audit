@@ -366,6 +366,8 @@ export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
     claim(`${prefix}/original-out`, cellPaths.originalOutPath);
     claim(`${prefix}/air-out`, cellPaths.airOutPath);
     claim(`${prefix}/diff-out`, cellPaths.diffOutPath);
+    claim(`${prefix}/triptych-out`, cellPaths.triptychOutPath);
+    claim(`${prefix}/hotspot-sheet-out`, cellPaths.hotspotSheetOutPath);
     // The sample runner's default report path is shared across games with the
     // same id; only claim it when this matrix actually invokes the runner
     // (capture modes), matching assertComparePathsAllowed's offline/noAir skip.
@@ -701,6 +703,7 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
   const passthrough = {};
   for (const key of [
     'gameDir', 'gamesRoot', 'url', 'chromePath', 'tolerance', 'tileSize', 'topRegions',
+    'diffAmplify', 'hotspotSheetTiles',
     'timeoutMs', 'settleMs', 'minFrames', 'waitForExpression', 'label', 'notes',
     'noAir', 'keepProfile', 'ignoreBrowserLocks', 'systemFonts', 'fontsDir',
     'env', 'existsSync', 'statSync', 'consoleErrorAllowlist', 'scriptErrors',
@@ -935,6 +938,15 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
         options.tolerance = toleranceValue;
         break;
       }
+      case '--diff-amplify': {
+        const rawAmplify = consume();
+        if (String(rawAmplify).trim() === '') throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        const amplifyValue = Number(rawAmplify);
+        if (!Number.isFinite(amplifyValue) || amplifyValue <= 0) throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        options.diffAmplify = amplifyValue;
+        break;
+      }
+      case '--hotspot-sheet-tiles': options.hotspotSheetTiles = consumeNonNegativeIntNumber('hotspotSheetTiles'); break;
       case '--tile-size': options.tileSize = consumePositiveIntNumber('tileSize'); break;
       case '--top-regions': options.topRegions = consumeNonNegativeIntNumber('topRegions'); break;
       case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
@@ -1003,6 +1015,8 @@ export function formatMatrixHelp() {
     '  --url <url>              Explicit original page URL (forwarded to every cell\'s original capture; AIR still uses --games)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --tolerance <n>          Per-channel tolerance in [0, 255] (default: 0)',
+    '  --diff-amplify <n>       Triptych diff-panel amplification per cell (default: 4; forwarded to every cell)',
+    '  --hotspot-sheet-tiles <n> Max hotspot tiles on each cell contact sheet (default: 8; forwarded to every cell)',
     '  --tile-size <px>         Hotspot tile size (default: 128)',
     '  --top-regions <n>        Number of top diff regions kept (default: 8)',
     '  --mask <x,y,w,h>         Masked region (repeatable; forwarded to every cell)',

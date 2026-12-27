@@ -1,5 +1,13 @@
 // Conservative viewport culling. Items whose bounds cannot be proven outside the
 // viewport (missing/invalid rect) stay visible; culled items keep their logical slot ids.
+//
+// Opt-in clip-aware tightening (opts.clipAware === true): an item may additionally use its
+// clip rect (item.clipRect / item.clip / first clipChain entry rect) intersected with its
+// paint rect as the effective paint rect, and zero-area rects (after intersection, or the
+// raw rect itself when no clip applies) are culled with reason 'zero-area'. Items flagged
+// paintOutsideRect / drawsOutsideBox / overflowVisible, or carrying no provable rect/clip,
+// always stay visible. Default behavior (the 96px margin, inclusive-edge intersection and
+// hidden handling) is unchanged when clipAware is off.
 
 export const CULL_MARGIN = 96;
 export const DEFAULT_CULL_MARGIN = CULL_MARGIN;
@@ -171,15 +179,58 @@ function tryReadItemRect(item) {
   }
 }
 
+function tryReadClipRect(item) {
+  try {
+    if (!item || typeof item !== 'object') return null;
+    const direct = item.clipRect !== undefined ? item.clipRect : item.clip;
+    if (direct !== undefined && direct !== null) {
+      try {
+        return normalizeRect(direct, 'item.clipRect');
+      } catch {
+        return null;
+      }
+    }
+    const chain = item.clipChain !== undefined ? item.clipChain
+      : (item.clips !== undefined ? item.clips : item.clipSet);
+    if (Array.isArray(chain) || ArrayBuffer.isView(chain)) {
+      if (chain.length === 0) return null;
+      const first = chain[0];
+      if (!first || typeof first !== 'object') return null;
+      const rectRaw = first.rect !== undefined ? first.rect : first.geometry;
+      if (rectRaw === undefined || rectRaw === null) return null;
+      try {
+        return normalizeRect(rectRaw, 'item.clipChain[0].rect');
+      } catch {
+        return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function itemMayPaintOutsideRect(item) {
+  try {
+    return item.paintOutsideRect === true
+      || item.drawsOutsideBox === true
+      || item.overflowVisible === true;
+  } catch {
+    return true;
+  }
+}
+
 export function cullItemsByViewport(items, viewport, opts = {}) {
   if (!Array.isArray(items)) throw new TypeError('cullItemsByViewport: items must be an array');
   const normalizedViewport = normalizeViewport(viewport);
   const optsObj = opts && typeof opts === 'object' ? opts : {};
   const cullMargin = validateCullMargin(optsObj.cullMargin !== undefined ? optsObj.cullMargin : optsObj.margin);
+  const clipAware = optsObj.clipAware === true;
 
   const visible = [];
   const culled = [];
   let unboundedCount = 0;
+  let zeroAreaCount = 0;
 
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
@@ -199,6 +250,43 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
     if (r === null) {
       unboundedCount += 1;
       visible.push(item);
+      continue;
+    }
+    if (clipAware && !itemMayPaintOutsideRect(item)) {
+      const clip = tryReadClipRect(item);
+      let effective = r;
+      if (clip) {
+        const ix0 = Math.max(r.x0, clip.x0);
+        const iy0 = Math.max(r.y0, clip.y0);
+        const ix1 = Math.min(r.x1, clip.x1);
+        const iy1 = Math.min(r.y1, clip.y1);
+        effective = { x0: ix0, y0: iy0, x1: ix1, y1: iy1, width: ix1 - ix0, height: iy1 - iy0 };
+      }
+      if (effective.width <= 0 || effective.height <= 0) {
+        zeroAreaCount += 1;
+        culled.push({
+          item,
+          id: item.id !== undefined ? item.id : null,
+          slotId: item.slotId !== undefined ? item.slotId : null,
+          reason: 'zero-area',
+        });
+        continue;
+      }
+      const cx0 = effective.x0 - cullMargin;
+      const cy0 = effective.y0 - cullMargin;
+      const cx1 = effective.x1 + cullMargin;
+      const cy1 = effective.y1 + cullMargin;
+      const clipIntersects = cx0 <= normalizedViewport.x1 && cx1 >= normalizedViewport.x0
+        && cy0 <= normalizedViewport.y1 && cy1 >= normalizedViewport.y0;
+      if (clipIntersects) visible.push(item);
+      else {
+        culled.push({
+          item,
+          id: item.id !== undefined ? item.id : null,
+          slotId: item.slotId !== undefined ? item.slotId : null,
+          reason: 'outside-viewport',
+        });
+      }
       continue;
     }
     const x0 = r.x0 - cullMargin;
@@ -230,6 +318,8 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
     culledCount: culled.length,
     culledSlotIds,
     unboundedCount,
+    zeroAreaCount,
+    clipAware,
     cullMargin,
     viewport: normalizedViewport,
   };

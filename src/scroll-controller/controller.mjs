@@ -1,5 +1,6 @@
 import { cullItemsByViewport } from '../render-plan/visibility.mjs';
 import { ScrollModel, createScrollContainer } from './scroll-model.mjs';
+import { distributeScrollDelta } from './overscroll-chain.mjs';
 
 // ScrollCoordinator couples a ScrollModel with visibility culling and coalesced G0 origin shifts.
 // - Multiple scrollTop/scrollLeft writes within one frame are immediately readable via CSSOM
@@ -16,6 +17,11 @@ import { ScrollModel, createScrollContainer } from './scroll-model.mjs';
 //   skipped via the model's origin table); getMetricsSnapshot() also exposes nodeVisitCount /
 //   stickyEvalCount / originSyncCount so tests can prove the incremental bound without wall-clock.
 //   Nested containers compose independently: each coordinator owns one model's scroll interval.
+// - M902: overscrollBehaviorX/Y delegate to the model; distributeScrollDelta(dx, dy) walks this
+//   coordinator's chain (this model, then each parentScroller) innermost-first, letting each
+//   scroller consume what its bounds allow and propagating the leftover only under auto/chain
+//   (contain/none swallow it). scrollChildIntoView/scrollIntoViewRect delegate to the model's
+//   CSSOM View alignment computation.
 
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -147,6 +153,18 @@ export class ScrollCoordinator {
   get scrollBehavior() { return this.model.scrollBehavior; }
   set scrollBehavior(value) { this.model.scrollBehavior = value; }
 
+  get overscrollBehaviorX() { return this.model.overscrollBehaviorX; }
+  set overscrollBehaviorX(value) { this.model.overscrollBehaviorX = value; }
+
+  get overscrollBehaviorY() { return this.model.overscrollBehaviorY; }
+  set overscrollBehaviorY(value) { this.model.overscrollBehaviorY = value; }
+
+  get overscrollBehavior() { return this.model.overscrollBehavior; }
+  set overscrollBehavior(value) { this.model.overscrollBehavior = value; }
+
+  get parentScroller() { return this.model.parentScroller; }
+  set parentScroller(value) { this.model.parentScroller = value; }
+
   get viewportRect() { return this.model.viewportRect; }
   set viewportRect(value) { this.model.viewportRect = value; }
 
@@ -174,6 +192,65 @@ export class ScrollCoordinator {
   setContentSize(sizeOrW, maybeH) { return this.model.setContentSize(sizeOrW, maybeH); }
   setViewportRect(rectOrX, y, w, h) { return this.model.setViewportRect(rectOrX, y, w, h); }
   setOverflow(overflowX, overflowY) { return this.model.setOverflow(overflowX, overflowY); }
+  setOverscrollBehavior(overscrollBehaviorX, overscrollBehaviorY) {
+    return this.model.setOverscrollBehavior(overscrollBehaviorX, overscrollBehaviorY);
+  }
+
+  setParentScroller(parentScroller) {
+    this.model.setParentScroller(parentScroller);
+    return this;
+  }
+
+  whoChainsTo(axis) { return this.model.whoChainsTo(axis); }
+
+  scrollChildIntoView(childKey, options) {
+    return this.model.scrollChildIntoView(childKey, options);
+  }
+
+  scrollIntoViewRect(targetRect, options) {
+    return this.model.scrollIntoViewRect(targetRect, options);
+  }
+
+  // Apply a wheel/pointer scroll delta to this scroller first, then propagate the unconsumed
+  // remainder up the parentScroller chain per-axis unless a container's overscroll mode is
+  // contain/none. The `models` option is the explicit escape hatch for a caller-managed chain;
+  // the default chain is [this.model, ...ancestor models]. Accepts (dx, dy) or a {dx, dy} /
+  // {deltaX, deltaY} object. Returns distributeScrollDelta's trail plus the unconsumed rest.
+  distributeScrollDelta(dx, dy, opts = {}) {
+    let deltaX = dx;
+    let deltaY = dy;
+    if (dx !== null && typeof dx === 'object') {
+      // Object form ({dx, dy} / {deltaX, deltaY}): a missing axis defaults to 0 rather than
+      // propagating `undefined` into the pure function's finite-number check.
+      deltaX = dx.dx !== undefined ? dx.dx : (dx.deltaX !== undefined ? dx.deltaX : 0);
+      deltaY = dx.dy !== undefined ? dx.dy : (dx.deltaY !== undefined ? dx.deltaY : 0);
+      if (opts === undefined || opts === null) opts = {};
+    }
+    if (opts === undefined || opts === null) opts = {};
+    let chain;
+    if (opts.models !== undefined) {
+      if (!Array.isArray(opts.models)) {
+        throw new TypeError('distributeScrollDelta: opts.models must be an array');
+      }
+      chain = opts.models;
+    } else {
+      chain = [];
+      const seen = new Set();
+      let current = this.model;
+      while (current && !seen.has(current)) {
+        seen.add(current);
+        chain.push(current);
+        const parent = current.parentScroller;
+        // A coordinator parent contributes its model: coordinators expose the model's
+        // geometry, but their scroll writes should land on the owned model.
+        current = parent && parent.model && typeof parent.model.setScroll === 'function'
+          && parent.scrollLeft !== undefined && parent.maxScrollLeft !== undefined
+          ? parent.model
+          : parent;
+      }
+    }
+    return distributeScrollDelta(chain, deltaX, deltaY);
+  }
 
   setOverscanPx(value) {
     this.overscanPx = value;

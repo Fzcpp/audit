@@ -80,12 +80,12 @@ test('clip-path F2: zero radii keeps coverage identity and clipPath record drive
 });
 
 test('blend hook G4: classify with hook supports CSS modes; beginGroup applies numeric and symbolic factors', () => {
-  const plain = classifyLayerBlendMode('multiply');
+  const plain = classifyLayerBlendMode('multiply', { hasProgrammableShaderPath: false });
   assert.equal(plain.supported, false);
-  assert.equal(plain.mode, 'unsupported');
+  assert.equal(plain.mode, 'multiply');
   const hooked = classifyLayerBlendMode('multiply', { hasProgrammableHook: true });
   assert.equal(hooked.supported, true);
-  assert.equal(hooked.mode, 'unsupported');
+  assert.equal(hooked.mode, 'multiply');
   assert.equal(hooked.reason, null);
 
   const env = createMockGL();
@@ -104,8 +104,8 @@ test('blend hook G4: classify with hook supports CSS modes; beginGroup applies n
   assert.deepEqual(draws[0].blendEquation, [GL.FUNC_ADD, GL.FUNC_ADD]);
   assert.deepEqual(params.blendHook.factors, [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO]);
 
-  const rolledBack = classifyLayerBlendMode('multiply');
-  assert.equal(rolledBack.supported, false, 'no hook still unsupported (no silent degrade)');
+  const rolledBack = classifyLayerBlendMode('multiply', { hasProgrammableShaderPath: false });
+  assert.equal(rolledBack.supported, false, 'no shader path and no hook stays unsupported (no silent degrade)');
   assert.deepEqual(env.errors, []);
 });
 

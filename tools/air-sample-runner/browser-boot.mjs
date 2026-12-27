@@ -33,6 +33,22 @@
  * that seed (M816 round 2: a seed alone is superseded by the first real host
  * rAF timestamp, so frozen mode installs `deps.requestFrame` sequencing
  * `seed + frameIndex * 16` and scrubs the boot clock per tick).
+ * `minGameAgeMs` (M938, default 0 = legacy frame-count readiness) additionally
+ * holds `ready` until the game-visible clock has advanced at least that far
+ * past the stage-ready instant (right after `boot.start()`): in frozen mode
+ * the runner pumps extra synthesized game-clock steps (`advanceGameClockStep`,
+ * +16ms each on the shared driver clock + `boot.frameQueue.drain`, batched
+ * with macrotask yields and finished by one presenting `boot.render`) after
+ * `minFrames` is reached; in live mode it waits out real host frames.
+ * `gameAgeMs` records the measured
+ * game-clock age at readiness (null until the baseline exists), and
+ * `gameAgePumpedFrames` counts the extra frozen ticks pumped. In frozen
+ * mode a shared controllable clock (`createControllableClock`) is forwarded
+ * as the boot's `options.clock` and advanced in lockstep with the frame
+ * driver, so the boot clock source, the virtual `performance.now()` chain
+ * and rAF callback timestamps all read the same advancing virtual timeline
+ * (M928 fix targets 1–2). The `?min-game-age-ms=` runner query is read here
+ * as a fallback when the page config carries no `minGameAgeMs`.
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -137,6 +153,132 @@ function resolveEmbeddedPresentation(options) {
 // so the loop never silently mixes synthesized and host timestamps.
 export const FROZEN_CLOCK_FRAME_STEP_MS = 16;
 
+// M938: minimum game-clock age before `ready` (default 0 keeps the legacy
+// frame-count readiness exactly). The age is measured on the game-visible
+// clock (`boot.now()`, falling back to the shared frozen driver clock)
+// between the stage-ready instant (immediately after `boot.start()`) and
+// the moment `ready` is published; the threshold is capped at one hour of
+// virtual ms, mirroring the frozen-clock seed cap. Junk/negative/NaN/hostile
+// values sanitise to 0 (never throw, never fabricate a wait).
+export const MIN_GAME_AGE_MAX_MS = 3600000;
+export const DEFAULT_MIN_GAME_AGE_MS = 0;
+export const GAME_AGE_PUMP_BATCH = 12;
+
+function minGameAgeNumberOrNull(value) {
+  let n;
+  try {
+    n = typeof value === 'number' ? value : Number(value);
+  } catch {
+    return null;
+  }
+  return Number.isFinite(n) && n >= 0 && n <= MIN_GAME_AGE_MAX_MS ? n : null;
+}
+
+export function sanitizeMinGameAgeMs(value) {
+  const n = minGameAgeNumberOrNull(value);
+  return n === null ? DEFAULT_MIN_GAME_AGE_MS : n;
+}
+
+/**
+ * Parse a `?min-game-age-ms=` runner query value (M938). Absent/junk values
+ * resolve to the 0 default (legacy readiness), never a fabricated wait.
+ */
+export function parseMinGameAgeQueryValue(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return DEFAULT_MIN_GAME_AGE_MS;
+  return sanitizeMinGameAgeMs(Number(raw.trim()));
+}
+
+/**
+ * Resolve the effective minimum game age for one boot (M938): an explicit
+ * valid `options.minGameAgeMs` wins; an explicit junk value falls through to
+ * the runner-page `?min-game-age-ms=` query (read from the page globals,
+ * since the generated runner page config may not carry the key); anything
+ * else resolves to the 0 default. Never throws on hostile globals.
+ */
+export function resolveMinGameAgeMs(options, globals) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.minGameAgeMs !== undefined && opts.minGameAgeMs !== null) {
+    const explicit = minGameAgeNumberOrNull(opts.minGameAgeMs);
+    if (explicit !== null) return explicit;
+  }
+  try {
+    const search = globals && globals.location && typeof globals.location.search === 'string'
+      ? globals.location.search
+      : '';
+    if (search) {
+      return parseMinGameAgeQueryValue(new URLSearchParams(search).get('min-game-age-ms'));
+    }
+  } catch {
+    // Hostile location/search: fall through to the default.
+  }
+  return DEFAULT_MIN_GAME_AGE_MS;
+}
+
+/**
+ * Shared controllable clock for frozen captures (M938). `now()` returns the
+ * current virtual instant; `advance(ms)` moves it forward by a positive
+ * finite delta (junk deltas are no-ops, so `now()` never throws and never
+ * goes backwards via `advance`); `set(ms)` scrubs to a finite non-negative
+ * instant (the frame driver uses it to stay in lockstep with the tick
+ * sequence). The seed sanitises exactly like a frozen-clock seed (junk
+ * starts at 0). Forwarded to the boot as `options.clock`, this object is
+ * the boot clock's source chain head, so pre-first-tick reads, the virtual
+ * `performance.now()` chain and rAF timestamps share one timeline.
+ */
+export function createControllableClock(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const seed = sanitizeFrozenClockMs(opts.seed ?? opts.startTime ?? opts.frozenClockMs);
+  let current = seed === null ? 0 : seed;
+  let advances = 0;
+  let sets = 0;
+  return {
+    now: () => current,
+    advance(ms) {
+      const delta = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 0;
+      current += delta;
+      advances += 1;
+      return current;
+    },
+    set(ms) {
+      if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+        current = ms;
+        sets += 1;
+      }
+      return current;
+    },
+    seed,
+    getStats() {
+      return { seed, now: current, advances, sets };
+    },
+  };
+}
+
+/**
+ * Read the game-visible instant for age accounting (M938): `boot.now()`
+ * first (the boot virtual clock both `performance.now()` and rAF timestamps
+ * already follow), then the shared frozen driver clock. Hostile/throwing
+ * clocks degrade to `null` (never throws).
+ */
+export function bootNowMs(boot, clock) {
+  try {
+    if (boot && typeof boot.now === 'function') {
+      const v = boot.now();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+  } catch {
+    // Fall through to the shared clock.
+  }
+  try {
+    if (clock && typeof clock.now === 'function') {
+      const v = clock.now();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+  } catch {
+    // No readable game clock.
+  }
+  return null;
+}
+
 export function createFrozenFrameDriver(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const seed = sanitizeFrozenClockMs(opts.seed ?? opts.frozenClockMs ?? opts.virtualTime);
@@ -151,6 +293,10 @@ export function createFrozenFrameDriver(options = {}) {
   const cancelHost = typeof opts.cancelHostFrame === 'function'
     ? opts.cancelHostFrame
     : (typeof opts.cancelAnimationFrame === 'function' ? opts.cancelAnimationFrame : null);
+  const sharedClock = opts.clock && typeof opts.clock === 'object' && typeof opts.clock.now === 'function'
+    && typeof opts.clock.advance === 'function' && typeof opts.clock.set === 'function'
+    ? opts.clock
+    : null;
   let frameIndex = 0;
   let nextId = 1;
   const pending = new Map();
@@ -158,6 +304,13 @@ export function createFrozenFrameDriver(options = {}) {
 
   function timestampForIndex(index) {
     return (seed === null ? 0 : seed) + index * stepMs;
+  }
+
+  // M938: keep the shared controllable clock on the frozen sequence — the
+  // instant the tick callback is about to present. Best-effort only.
+  function syncSharedClock(instant) {
+    if (!sharedClock) return;
+    try { sharedClock.set(instant); } catch { /* ignore */ }
   }
 
   function requestFrame(callback) {
@@ -171,6 +324,7 @@ export function createFrozenFrameDriver(options = {}) {
       pending.delete(id);
       const index = frameIndex;
       frameIndex += 1;
+      syncSharedClock(timestampForIndex(index));
       callback(timestampForIndex(index));
     };
     pending.set(id, { callback, fire, hostId });
@@ -211,6 +365,9 @@ export function createFrozenFrameDriver(options = {}) {
   // fake boots without setVirtualTime, disposed boots, and live clocks
   // (caller supplied virtualTime=false) simply skip the scrub.
   function syncBootClock(boot) {
+    // M938: the shared clock always tracks the next presented instant, even
+    // when the boot cannot be scrubbed (live/caller/fake boots).
+    syncSharedClock(timestampForIndex(frameIndex));
     if (!boot || typeof boot.setVirtualTime !== 'function') return false;
     try {
       boot.setVirtualTime(timestampForIndex(frameIndex));
@@ -218,6 +375,77 @@ export function createFrozenFrameDriver(options = {}) {
     } catch {
       return false;
     }
+  }
+
+  // M938: pump exactly one extra synthesized frame tick *without* a host
+  // frame: advance the frozen sequence by one step, keep the shared
+  // controllable clock and the boot clock on the new instant, and invoke
+  // the pending loop registration (if any) with that timestamp. Returns the
+  // new instant, or `null` when disposed. The pending registration is
+  // consumed exactly like a host-fired tick, so the boot loop re-registers
+  // through the host scheduler for its next frame as usual.
+  function advanceOneFrame(boot) {
+    if (disposed) return null;
+    let rec = null;
+    for (const candidate of pending.values()) {
+      rec = candidate;
+      break;
+    }
+    if (rec) {
+      // Detach the host handle first so a real host rAF cannot double-fire
+      // the same registration after the pump consumed it. The pump presents
+      // exactly the instant a host firing would have presented next, so the
+      // clock shared with the game advances by one frozen step only.
+      if (cancelHost && rec.hostId !== null && rec.hostId !== undefined) {
+        try { cancelHost(rec.hostId); } catch { /* ignore */ }
+      } else if (!schedule && rec.hostId !== null && rec.hostId !== undefined) {
+        try { clearTimeout(rec.hostId); } catch { /* ignore */ }
+      }
+      rec.fire();
+    } else {
+      // No registration pending: still step the frozen sequence by one so
+      // successive pumps keep the clock moving (e.g. a boot whose loop
+      // registered nothing yet). The clock tracks this instant.
+      const instant = timestampForIndex(frameIndex);
+      frameIndex += 1;
+      syncSharedClock(instant);
+    }
+    if (boot) syncBootClock(boot);
+    return timestampForIndex(frameIndex - 1);
+  }
+
+  // M938: advance the game-visible clock by one frozen step and run the
+  // game's rAF callbacks (`boot.frameQueue.drain`) at that exact instant
+  // WITHOUT invoking a full AIR `boot.render` (layout + assembly + present)
+  // on every intermediate tick. On software GL (SwiftShader) full AIR frames
+  // cost ~1s of wall time each, whereas queueing game ticks directly paces
+  // the GPU at its own raster throughput (~16s for 94 ticks) instead of
+  // ~100s. The boot's own frame-loop registration in `pending` is left
+  // untouched so its host-rAF chain never breaks; `frameIndex` moves strictly
+  // past the pumped instant so any host tick that fires on a yield continues
+  // forward on the frozen lattice and never rewinds `boot.now()`. Boots
+  // without a `frameQueue` (minimal fakes) fall back to `advanceOneFrame`.
+  function advanceGameClockStep(boot) {
+    if (disposed) return null;
+    const curNow = bootNowMs(boot, sharedClock);
+    const nextScheduled = timestampForIndex(frameIndex);
+    const stepInstant = curNow !== null
+      ? Math.max(nextScheduled, curNow + stepMs)
+      : nextScheduled;
+    syncSharedClock(stepInstant);
+    if (boot && typeof boot.setVirtualTime === 'function') {
+      try { boot.setVirtualTime(stepInstant); } catch { /* ignore */ }
+    }
+    const seedBase = seed === null ? 0 : seed;
+    const minIndex = Math.floor((stepInstant - seedBase) / stepMs) + 1;
+    if (Number.isFinite(minIndex) && frameIndex < minIndex) frameIndex = minIndex;
+    const queue = boot && boot.frameQueue;
+    if (queue && typeof queue.drain === 'function') {
+      try { queue.drain(stepInstant); } catch { /* queue implementations absorb callback errors */ }
+      return stepInstant;
+    }
+    advanceOneFrame(boot);
+    return stepInstant;
   }
 
   function dispose() {
@@ -232,6 +460,9 @@ export function createFrozenFrameDriver(options = {}) {
     requestFrame,
     cancelFrame,
     syncBootClock,
+    advanceOneFrame,
+    advanceGameClockStep,
+    clock: sharedClock,
     dispose,
     isDisposed: () => disposed,
     timestampForIndex,
@@ -1284,6 +1515,79 @@ export function applyQualityPinToVirtualWindow(winRef, pin) {
   return applied;
 }
 
+// M921: storage preset seeding for scripted runner steps. A
+// `{type:'preset', localStorage:{...}, sessionStorage:{...}}` step must land
+// BEFORE any game script runs (games read persisted settings such as
+// `bh_settings_v1` at module init), so the preset travels with the runner
+// page config and is applied inside the evaluator wrapper below — the same
+// pre-script injection point the quality pin uses — rather than through a
+// post-boot eval. Only string/number/boolean values survive (numbers and
+// booleans String()-converted, mirroring Storage semantics); entries are
+// capped so a hostile preset cannot bloat the page config.
+export const STORAGE_PRESET_MAX_ENTRIES = 64;
+export const STORAGE_PRESET_MAX_KEY_CHARS = 256;
+export const STORAGE_PRESET_MAX_VALUE_CHARS = 20000;
+
+export function sanitizeStoragePreset(value) {
+  const out = { localStorage: {}, sessionStorage: {} };
+  if (!isObjectLike(value) || Array.isArray(value)) return out;
+  for (const storeName of ['localStorage', 'sessionStorage']) {
+    let src = null;
+    try { src = value[storeName]; } catch { continue; }
+    if (!isObjectLike(src) || Array.isArray(src)) continue;
+    let count = 0;
+    let keys = [];
+    try { keys = Object.keys(src); } catch { continue; }
+    for (const key of keys) {
+      if (count >= STORAGE_PRESET_MAX_ENTRIES) break;
+      if (typeof key !== 'string' || key.length === 0 || key.length > STORAGE_PRESET_MAX_KEY_CHARS) continue;
+      let v;
+      try { v = src[key]; } catch { continue; }
+      if (typeof v === 'string') {
+        // verbatim
+      } else if (typeof v === 'number' && Number.isFinite(v)) {
+        v = String(v);
+      } else if (typeof v === 'boolean') {
+        v = String(v);
+      } else {
+        continue;
+      }
+      out[storeName][key] = v.length > STORAGE_PRESET_MAX_VALUE_CHARS
+        ? v.slice(0, STORAGE_PRESET_MAX_VALUE_CHARS)
+        : v;
+      count += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Write a storage preset into the virtual window's `localStorage` /
+ * `sessionStorage` before game scripts run (M921). Best-effort per entry:
+ * a missing/throwing store or a throwing `setItem` skips that entry instead
+ * of aborting boot. Returns the applied counts `{ localStorage, sessionStorage }`.
+ */
+export function applyStoragePresetToVirtualWindow(winRef, preset) {
+  const applied = { localStorage: 0, sessionStorage: 0 };
+  if (!isObjectLike(winRef)) return applied;
+  const clean = sanitizeStoragePreset(preset);
+  for (const storeName of ['localStorage', 'sessionStorage']) {
+    const entries = clean[storeName];
+    const keys = Object.keys(entries);
+    if (keys.length === 0) continue;
+    let storage = null;
+    try { storage = winRef[storeName]; } catch { storage = null; }
+    if (!isObjectLike(storage) || typeof storage.setItem !== 'function') continue;
+    for (const key of keys) {
+      try {
+        storage.setItem(key, entries[key]);
+        applied[storeName] += 1;
+      } catch { /* per-entry best effort: a throwing store must not abort boot */ }
+    }
+  }
+  return applied;
+}
+
 /**
  * Inspect boot diagnostics and collected runtime errors for script/initialization/runtime
  * failures that must fail the sample closed. `extraErrors` accepts an array of runtime error
@@ -1385,6 +1689,17 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  `deps.requestFrame` wins verbatim (recorded as
  *                  `frozenClockDriver: 'caller'`; installed synthesis is
  *                  `'installed'`).
+ *   minGameAgeMs   minimum game-clock age before `ready` (M938, default
+ *                  0 = legacy frame-count readiness). Measured on the
+ *                  game-visible clock between the stage-ready instant
+ *                  (right after `boot.start()`) and readiness: frozen
+ *                  mode pumps extra synthesized +16ms game ticks via
+ *                  `advanceGameClockStep`, live mode waits out real host
+ *                  frames. Junk sanitises to 0; a
+ *                  `?min-game-age-ms=` runner-page query is the fallback
+ *                  when no explicit value is given. Recorded on the
+ *                  sample as `minGameAgeMs` / `gameAgeMs` /
+ *                  `gameAgePumpedFrames`.
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -1418,6 +1733,9 @@ export async function bootSampleInPage(options = {}) {
     runtimeErrorCount: 0,
     webhostErrorCount: 0,
     qualityPin: { renderScale: null, autoQuality: null },
+    // M921: storage preset applied counts (zeros until the evaluator seeds
+    // the preset before the first game script).
+    storagePreset: { localStorage: 0, sessionStorage: 0 },
     // M812: runner-resolved audio request (filled when boot options are built
     // below; stays null only for a sample that never reaches boot construction).
     audioRequested: null,
@@ -1430,6 +1748,12 @@ export async function bootSampleInPage(options = {}) {
     // when a caller-supplied deps.requestFrame won, null when unfrozen.
     frozenClockDriver: null,
     frozenClockFrames: 0,
+    // M938: minimum game-clock age gate (0 = legacy frame-count readiness)
+    // and the measured game-clock age at readiness (null until the
+    // stage-ready baseline exists; stays null for pre-M938 boots).
+    minGameAgeMs: DEFAULT_MIN_GAME_AGE_MS,
+    gameAgeMs: null,
+    gameAgePumpedFrames: 0,
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -1701,9 +2025,19 @@ export async function bootSampleInPage(options = {}) {
     // window before the first game script can run its iframe check.
     const embeddedPresentation = resolveEmbeddedPresentation(options);
     sample.embedded = embeddedPresentation;
+    // M921: sanitised storage preset — applied inside the same pre-script
+    // evaluator wrapper as the quality pin (before the first game script
+    // reads persisted settings), never after boot.
+    const storagePresetRequest = sanitizeStoragePreset(options.storagePreset);
+    const hasStoragePreset = Object.keys(storagePresetRequest.localStorage).length > 0
+      || Object.keys(storagePresetRequest.sessionStorage).length > 0;
     const evaluator = (code, winRef, meta) => {
       installVirtualErrorHooks(winRef);
       if (!embeddedPresentation) applyStandalonePresentationToVirtualWindow(winRef);
+      // M921: seed localStorage/sessionStorage before game scripts run.
+      if (hasStoragePreset) {
+        sample.storagePreset = applyStoragePresetToVirtualWindow(winRef, storagePresetRequest);
+      }
       // M738: pin deterministically before the first game script reads its settings.
       sample.qualityPin = applyQualityPinToVirtualWindow(winRef, qualityPinRequest);
       if (customEvaluator) return customEvaluator(code, winRef, meta);
@@ -1775,7 +2109,34 @@ export async function bootSampleInPage(options = {}) {
     // synthesized and host timestamps never mix. Skipped when the caller
     // pinned `virtualTime: false` (live clock) — frozenClockMs sanitises
     // that to null above, so only a real seed lands here.
+    // M938: minimum game-clock age gate. Resolved before the frozen driver
+    // is built (it also decides whether a shared controllable clock is
+    // needed); recorded on the sample either way (0 = legacy readiness).
+    const minGameAgeMs = resolveMinGameAgeMs(options, globals);
+    sample.minGameAgeMs = minGameAgeMs;
+    // M938 frozen clock wiring (M928 fix targets 1-2): in frozen mode a
+    // shared controllable clock whose `now()` IS the current frozen instant
+    // is forwarded as the boot's `options.clock` unless the caller already
+    // supplied one. The boot uses it as its clock source head (pre-first-
+    // tick reads, `boot.now()` in live mode), and the frame driver advances
+    // it in lockstep with `seed + frameIndex * 16`, so virtual
+    // `performance.now()` / rAF callback timestamps / `boot.now()` all read
+    // the same advancing virtual timeline with exact 16ms deltas. In
+    // virtual mode the boot still pins webhost `performance.now()` to its
+    // own pinned clock (boot.mjs M680 C2), and the driver scrubs that clock
+    // (`setVirtualTime`) to the same instants — the two advance together.
+    let frozenClock = null;
     let frozenDriver = null;
+    if (frozenClockMs !== null) {
+      const callerClock = bootOptions.clock !== undefined && bootOptions.clock !== null
+        ? bootOptions.clock
+        : (options.clock !== undefined && options.clock !== null ? options.clock : undefined);
+      frozenClock = callerClock === undefined
+        ? createControllableClock({ seed: frozenClockMs })
+        : callerClock;
+      if (callerClock === undefined) bootOptions.clock = frozenClock;
+      else if (bootOptions.clock === undefined || bootOptions.clock === null) bootOptions.clock = callerClock;
+    }
     if (frozenClockMs !== null) {
       const callerDeps = isObjectLike(bootOptions.deps) && !Array.isArray(bootOptions.deps)
         ? bootOptions.deps
@@ -1799,6 +2160,7 @@ export async function bootSampleInPage(options = {}) {
           seed: frozenClockMs,
           schedule: hostRequestFrame,
           cancelHostFrame: hostCancelFrame,
+          clock: frozenClock,
         });
         frozenDriverRef.current = frozenDriver;
         bootOptions.deps = {
@@ -1855,11 +2217,33 @@ export async function bootSampleInPage(options = {}) {
 
     const requestFrame = typeof env.requestAnimationFrame === 'function'
       ? (cb) => env.requestAnimationFrame(cb)
-      : (cb) => setTimeout(cb, 16);
+      : (cb) => setTimeout(cb, 0);
     // Frozen mode waits on the real host rAF (compositor still advances) but
     // budgets on real elapsed time from the page clock, never on the frozen
     // game clock — otherwise a synthesized timeline could spin the raw
     // loop forever after the wall budget expires (or instant-timeout).
+    //
+    // M938 game-age gate (default 0 = legacy readiness exactly): the age
+    // baseline is the game-visible instant right after `boot.start()` (the
+    // stage-ready instant, before the first waited frame). When
+    // `minGameAgeMs > 0`, the loop additionally waits until the game clock
+    // has advanced at least that far past the baseline: frozen mode pumps
+    // synthesized game-clock steps (`advanceGameClockStep`, +16ms each on
+    // `boot.now()` / virtual `performance.now()` + game rAF drain) in
+    // batches of `GAME_AGE_PUMP_BATCH` with a macrotask yield between
+    // batches, then runs one presenting `boot.render` at the reached age;
+    // live mode (and a caller-driven frozen loop) waits out real host
+    // frames. The deadline stays wall-clock based, so a game clock that
+    // never advances still times out fail-closed instead of spinning.
+    const ageBaselineMs = bootNowMs(boot, frozenClock);
+    function refreshGameAge() {
+      const nowGameMs = bootNowMs(boot, frozenClock);
+      sample.gameAgeMs = ageBaselineMs !== null && nowGameMs !== null
+        ? Math.max(0, nowGameMs - ageBaselineMs)
+        : null;
+      return sample.gameAgeMs;
+    }
+    refreshGameAge();
     const deadline = nowMsFrom(globals) + timeoutMs;
     for (;;) {
       refresh();
@@ -1868,7 +2252,38 @@ export async function bootSampleInPage(options = {}) {
       if (diagnosticFailure) {
         throw sampleError(SAMPLE_ERROR_CODES.SCRIPT_FAILED, `sample boot reported failures: ${diagnosticFailure}`);
       }
-      if (sample.frameCount >= minFrames) break;
+      if (sample.frameCount >= minFrames) {
+        const ageMs = refreshGameAge();
+        if (minGameAgeMs <= 0 || (ageMs !== null && ageMs >= minGameAgeMs)) break;
+        if (nowMsFrom(globals) >= deadline) {
+          throw sampleError(
+            SAMPLE_ERROR_CODES.FRAME_TIMEOUT,
+            `timed out after ${timeoutMs}ms waiting for ${minGameAgeMs}ms game age (gameAgeMs=${ageMs === null ? 'null' : Math.round(ageMs)}, frameCount=${sample.frameCount})`,
+          );
+        }
+        if (frozenDriver) {
+          // Pump one bounded batch of synthesized game ticks (+16ms each),
+          // then yield a macrotask so CDP polls, timers and the GPU command
+          // channel make progress. Each step moves `boot.now()` and the
+          // virtual `performance.now()` forward on the frozen lattice and
+          // drains `boot.frameQueue` at that exact timestamp (so game rAF
+          // callbacks and `THREE.Clock.getDelta()` see exact 16ms deltas).
+          for (let i = 0; i < GAME_AGE_PUMP_BATCH; i += 1) {
+            const instant = frozenDriver.advanceGameClockStep(boot);
+            if (instant === null) {
+              throw sampleError(SAMPLE_ERROR_CODES.FRAME_TIMEOUT, 'timed out waiting for game age: frozen frame driver is disposed');
+            }
+            sample.gameAgePumpedFrames += 1;
+            const batchAge = refreshGameAge();
+            if (batchAge !== null && batchAge >= minGameAgeMs) break;
+          }
+          refreshFrozenClockStats();
+          await new Promise((resolve) => { setTimeout(resolve, 0); });
+          continue;
+        }
+        // Live mode / caller-driven loop: fall through to the host-frame
+        // wait below so real frames carry the clock forward.
+      }
       if (nowMsFrom(globals) >= deadline) {
         throw sampleError(
           SAMPLE_ERROR_CODES.FRAME_TIMEOUT,
@@ -1883,6 +2298,15 @@ export async function bootSampleInPage(options = {}) {
         frozenDriver.syncBootClock(boot);
         refreshFrozenClockStats();
       }
+      refreshGameAge();
+    }
+    refreshGameAge();
+    // Present the pumped game state once at the reached age (flushes the
+    // queued GL commands and draws the latest pose before `ready`).
+    if (sample.gameAgePumpedFrames > 0 && boot && boot.disposed !== true && typeof boot.render === 'function') {
+      const presentAt = bootNowMs(boot, frozenClock);
+      boot.render(presentAt === null ? undefined : presentAt);
+      refreshGameAge();
     }
 
     refresh();

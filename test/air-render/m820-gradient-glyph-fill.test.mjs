@@ -71,7 +71,7 @@ function sampleGradientCpu(t, stops) {
 
 test('M820 flag seam: GLYPH_GRADIENT_FILL is bit 8 and covered by the known mask', () => {
   assert.equal(INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, 256);
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x3ff); // M852: bit9 OUTLINE added
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x7ff); // M873 bit10 FORM_CONTROL (M852: bit9 OUTLINE added
   for (const bit of Object.values(INSTANCE_FLAGS)) {
     assert.equal(INSTANCE_FLAGS_KNOWN_MASK & bit, bit, `mask must cover flag bit ${bit}`);
   }

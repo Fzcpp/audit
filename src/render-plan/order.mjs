@@ -15,12 +15,21 @@
 //   renderGroupChain prefix chains, islandChain, or parentPassIslandId.
 // - Explicit non-null passIsland/targetId always wins; renderGroupChain only supplies default
 //   group-island context for items that omit passIsland.
+// - Opt-in opts.reorderNonOverlapping (default off): after the canonical DFS sort, disjoint
+//   same-segment items may be regrouped by identical packed batchKey words ONLY when their
+//   paint rects provably do not overlap (positive-area interior intersection), no paint rect is
+//   missing/invalid, and the segment has no barriers, islands, textPass or single items. Items
+//   without a provable rect are pinned in place; overlapping items keep exact relative order.
+//   Repainted order inside one batch follows the canonical sort, so pixel output is unchanged.
+// - Opt-in opts.cullZeroArea (default off): drops non-barrier items whose normalized rect has
+//   zero width or height (zero paint area). Items without rects stay; barriers pass through.
 
 import {
   normalizeBatchKey,
   packBatchKey,
   unpackBatchKey,
   normalizePassIsland,
+  canonicalizeStyleState,
 } from './batch-key.mjs';
 
 export const Z_CLASS = Object.freeze({
@@ -428,20 +437,11 @@ function normalizeEntry(raw, index, ctx) {
   if (raw.drawKind === 'single') single = true;
   if (liveBarrier || canvasBarrier) single = true;
 
-  let clipSetId = raw.clipSetId;
-  if (clipSetId === undefined || clipSetId === null) {
-    const chain = raw.clipChain !== undefined ? raw.clipChain
-      : (raw.clips !== undefined ? raw.clips : raw.clipSet);
-    if (chain !== undefined && chain !== null) {
-      if (!ctx.clipInterner) {
-        throw new TypeError('buildDrawPlan: clipChain/clips/clipSet requires opts.clipInterner or a precomputed clipSetId');
-      }
-      clipSetId = ctx.clipInterner.internClipSet(chain);
-    } else {
-      clipSetId = 0;
-    }
-  }
-
+  // canonicalizeStyleState resolves clipChain -> clipSetId through the interner and then
+  // normalizes every alias spelling to identical packed words, so precomputed-id and
+  // chain-form items with equal state merge into one batch.
+  const canonical = canonicalizeStyleState(raw, { clipInterner: ctx.clipInterner || undefined });
+  const clipSetId = canonical.clipSetId;
   const { key, packed } = packEntryBatchKey(raw, index, effectiveIsland, clipSetId);
 
   let primitiveKind = 'unknown';
@@ -780,6 +780,107 @@ function buildDrawCommand(kind, entries, packed, island, arrayMode) {
   };
 }
 
+function safeReadFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+// Provable paint rect [x0, y0, x1, y1] for reorder/zero-area decisions. Returns null for
+// missing/invalid/non-finite rects; callers pin or keep such items. Prefers item.rect, then
+// item.geometry, then {x, y, width, height} from the item itself. Never throws: hostile
+// getters and cycles fail closed to null.
+function tryEntryPaintRect(raw) {
+  try {
+    if (!raw || typeof raw !== 'object') return null;
+    const candidate = raw.rect !== undefined && raw.rect !== null ? raw.rect
+      : (raw.geometry !== undefined && raw.geometry !== null ? raw.geometry : raw);
+    if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) {
+      if (candidate.length !== 4) return null;
+      const x = safeReadFinite(candidate[0]);
+      const y = safeReadFinite(candidate[1]);
+      const w = safeReadFinite(candidate[2]);
+      const h = safeReadFinite(candidate[3]);
+      if (x === null || y === null || w === null || h === null) return null;
+      return [Math.min(x, x + w), Math.min(y, y + h), Math.max(x, x + w), Math.max(y, y + h)];
+    }
+    if (candidate && typeof candidate === 'object') {
+      if (candidate.x0 !== undefined || candidate.x1 !== undefined
+        || candidate.y0 !== undefined || candidate.y1 !== undefined) {
+        const x0 = safeReadFinite(candidate.x0);
+        const y0 = safeReadFinite(candidate.y0);
+        const x1 = safeReadFinite(candidate.x1);
+        const y1 = safeReadFinite(candidate.y1);
+        if (x0 === null || y0 === null || x1 === null || y1 === null) return null;
+        return [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+      }
+      const x = safeReadFinite(candidate.x !== undefined ? candidate.x : candidate.left);
+      const y = safeReadFinite(candidate.y !== undefined ? candidate.y : candidate.top);
+      const w = safeReadFinite(candidate.width !== undefined ? candidate.width : candidate.w);
+      const h = safeReadFinite(candidate.height !== undefined ? candidate.height : candidate.h);
+      if (x === null || y === null || w === null || h === null) return null;
+      return [Math.min(x, x + w), Math.min(y, y + h), Math.max(x, x + w), Math.max(y, y + h)];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// Positive-area interior intersection only: edge- or corner-touching rects are disjoint.
+function rectsOverlapPositive(a, b) {
+  return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
+// Regroups entries by identical packed words within this segment (callers guarantee the
+// segment has no barriers/islands/textPass/singles and all entries are batchable).
+// Each entry, in segment order, is inserted immediately after the last already-placed
+// entry sharing its packed words, but only when it can cross every entry it jumps over:
+// both rects must be provable and disjoint under positive-area overlap. Entries without
+// provable rects act as pins, zero-area rects never overlap, and any inverted pair is
+// checked exactly once (when the later-in-segment entry is inserted), so overlapping
+// pairs always keep their segment relative order. The result depends only on the
+// segment's sorted order, never on input array order.
+function reorderSegmentByBatchKey(segment) {
+  const keyOf = (entry) => `${entry.packed.word0}:${entry.packed.word1}:${entry.packed.word2}`;
+  const canCross = (moving, crossed) => {
+    const rm = moving.paintRect || null;
+    const rc = crossed.paintRect || null;
+    if (!rm || !rc) return false;
+    return !rectsOverlapPositive(rm, rc);
+  };
+  const out = [];
+  for (const entry of segment) {
+    const key = keyOf(entry);
+    let insertAt = out.length;
+    for (let i = out.length - 1; i >= 0; i -= 1) {
+      if (keyOf(out[i]) === key) {
+        insertAt = i + 1;
+        break;
+      }
+    }
+    let blocked = false;
+    for (let i = insertAt; i < out.length; i += 1) {
+      if (!canCross(entry, out[i])) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) out.push(entry);
+    else out.splice(insertAt, 0, entry);
+  }
+  return out;
+}
+
+function isReorderEligible(entry) {
+  return entry.explicitBarrier === null
+    && !entry.liveBarrier
+    && !entry.canvasBarrier
+    && !entry.isTextPass
+    && !entry.single
+    && !entry.passIsland
+    && entry.groupChain.length === 0
+    && !(entry.islandChain && entry.islandChain.length > 0);
+}
+
 export function buildDrawPlan(items, opts = {}) {
   if (!Array.isArray(items)) throw new TypeError('buildDrawPlan: items must be an array');
   if (!opts || typeof opts !== 'object') throw new TypeError('buildDrawPlan: opts must be an object');
@@ -788,9 +889,12 @@ export function buildDrawPlan(items, opts = {}) {
   if (clipInterner !== undefined && (!clipInterner || typeof clipInterner.internClipSet !== 'function')) {
     throw new TypeError('buildDrawPlan: opts.clipInterner must provide internClipSet(clips)');
   }
+  const reorderNonOverlapping = opts.reorderNonOverlapping === true;
+  const cullZeroArea = opts.cullZeroArea === true;
 
   const entries = [];
   let hiddenCount = 0;
+  let culledZeroAreaCount = 0;
   const seenIds = new Map();
   const seenSlots = new Map();
   for (let i = 0; i < items.length; i += 1) {
@@ -801,7 +905,15 @@ export function buildDrawPlan(items, opts = {}) {
       hiddenCount += 1;
       continue;
     }
+    const paintRect = tryEntryPaintRect(raw);
+    const isBarrierLike = (raw.barrier !== undefined && raw.barrier !== null && raw.barrier !== false)
+      || raw.liveBarrier === true || raw.canvasBarrier === true;
+    if (!isBarrierLike && cullZeroArea && paintRect && (paintRect[2] - paintRect[0] === 0 || paintRect[3] - paintRect[1] === 0)) {
+      culledZeroAreaCount += 1;
+      continue;
+    }
     const entry = normalizeEntry(raw, i, { clipInterner });
+    entry.paintRect = paintRect;
     const idKey = `${typeof entry.id}:${String(entry.id)}`;
     if (seenIds.has(idKey)) throw new RangeError(`buildDrawPlan: duplicate item id ${JSON.stringify(entry.id)}`);
     seenIds.set(idKey, entry.id);
@@ -817,6 +929,26 @@ export function buildDrawPlan(items, opts = {}) {
   prepareSortMetadata(entries);
   const useSequence = entries.length > 0 && entries.every((entry) => entry.sequenceOrder !== null && entry.sequenceOrder !== undefined);
   entries.sort(makeComparator(useSequence));
+  if (reorderNonOverlapping) {
+    for (let i = 0; i < entries.length; i += 1) entries[i].reorderFromIndex = i;
+    const reordered = [];
+    let segment = [];
+    const flushSegment = () => {
+      if (segment.length > 0) reordered.push(...reorderSegmentByBatchKey(segment));
+      segment = [];
+    };
+    for (const entry of entries) {
+      if (!isReorderEligible(entry)) {
+        flushSegment();
+        reordered.push(entry);
+        continue;
+      }
+      segment.push(entry);
+    }
+    flushSegment();
+    entries.length = 0;
+    entries.push(...reordered);
+  }
   const groupIslandMap = buildGroupIslandMap(entries);
   for (const entry of entries) {
     if (entry.explicitBarrier !== null || entry.groupChain.length === 0) continue;
@@ -848,6 +980,9 @@ export function buildDrawPlan(items, opts = {}) {
   const commands = [];
   let openRun = null;
   let islandStack = [];
+  let stateRecordsEmitted = 0;
+  let stateRecordsCoalesced = 0;
+  let lastEmittedStateKey = null;
 
   const flushRun = () => {
     if (!openRun) return;
@@ -855,9 +990,23 @@ export function buildDrawPlan(items, opts = {}) {
     openRun = null;
   };
 
+  // State records stand in for GPU program/blend/clip/scissor re-emission between draw
+  // commands; identical consecutive (clipSetId, scissorId) state coalesces into the
+  // previous record instead of emitting a redundant one.
+  const emitStateRecord = (entry) => {
+    const stateKey = `${entry.packed.word1}:${entry.key.scissorId}`;
+    if (stateKey === lastEmittedStateKey) {
+      stateRecordsCoalesced += 1;
+      return;
+    }
+    lastEmittedStateKey = stateKey;
+    stateRecordsEmitted += 1;
+  };
+
   const closeFrame = (frame) => {
     flushRun();
     commands.push(frameBarrier('pass-island-close', frame));
+    lastEmittedStateKey = null;
   };
 
   const closeAllFrames = () => {
@@ -873,6 +1022,7 @@ export function buildDrawPlan(items, opts = {}) {
     for (let i = common; i < frames.length; i += 1) {
       flushRun();
       commands.push(frameBarrier('pass-island-open', frames[i]));
+      lastEmittedStateKey = null;
       islandStack.push(frames[i]);
     }
   };
@@ -888,11 +1038,17 @@ export function buildDrawPlan(items, opts = {}) {
         const extra = { itemId: entry.id };
         if (entry.slotId !== undefined) extra.slotId = entry.slotId;
         commands.push(explicitBarrierCommand(entry.explicitBarrier, entry.passIsland, extra));
+        // Any hard barrier (pass-island open/close included) invalidates the coalesced
+        // clip/scissor state, so the next draw must re-emit its state record.
+        lastEmittedStateKey = null;
         continue;
       }
       if (entry.liveBarrier || entry.canvasBarrier) {
+        // Canvas/live barriers intentionally reset the GPU clip/scissor state, so they
+        // always break the open run and force the next state record to re-emit.
         const kind = entry.liveBarrier ? 'live' : 'canvas';
         commands.push(buildDrawCommand(kind, [entry], entry.packed, entry.passIsland, arrayMode));
+        lastEmittedStateKey = null;
         continue;
       }
       const frames = buildTargetFrames(entry, islandStack, groupIslandMap);
@@ -904,24 +1060,32 @@ export function buildDrawPlan(items, opts = {}) {
 
     if (entry.single) {
       flushRun();
+      emitStateRecord(entry);
       commands.push(buildDrawCommand('single', [entry], entry.packed, entry.passIsland, arrayMode));
       continue;
     }
     const topFrameKey = islandStack.length > 0 ? islandStack[islandStack.length - 1].key : '';
     const textPassKey = entry.isTextPass ? pathKey(entry.effectivePath) : '';
+    // Clip/scissor coalescing: identical consecutive clipSetId + scissorId (already part of
+    // the packed words) keep the open run alive, so unchanged clip state neither splits the
+    // batch nor re-emits a state record; any clip/scissor change flushes via word mismatch.
     if (
       openRun
       && openRun.topFrameKey === topFrameKey
       && openRun.isTextPass === entry.isTextPass
       && openRun.textPassKey === textPassKey
+      && openRun.packed.word1 === entry.packed.word1
+      && openRun.key.scissorId === entry.key.scissorId
       && samePackedWords(openRun.packed, entry.packed)
     ) {
       openRun.entries.push(entry);
     } else {
       flushRun();
+      emitStateRecord(entry);
       openRun = {
         entries: [entry],
         packed: entry.packed,
+        key: entry.key,
         island: entry.passIsland,
         topFrameKey,
         isTextPass: entry.isTextPass,
@@ -979,6 +1143,9 @@ export function buildDrawPlan(items, opts = {}) {
     commands,
     barrierCount: stats.barrierCount,
     stats,
+    stateRecordsEmitted,
+    stateRecordsCoalesced,
+    culledZeroAreaCount,
   };
 }
 

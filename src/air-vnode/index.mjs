@@ -27,6 +27,7 @@ export * from './html-parser.mjs';
 export * from './html-builder.mjs';
 export * from './serialize.mjs';
 export * from './style.mjs';
+export * from './waapi.mjs';
 export * from './helpers.mjs';
 export { VOID_TAGS, RAWTEXT_TAGS, RCDATA_TAGS, VOID_ELEMENTS, RAWTEXT_ELEMENTS } from './nodes.mjs';
 export * from '../air-contracts/vnode-contract.mjs';

@@ -88,7 +88,12 @@ export function adaptPseudoContentForLayout(contentInfo) {
   if (typeof contentInfo === 'string') return contentInfo;
   if (!contentInfo || typeof contentInfo !== 'object') return 'none';
   if (contentInfo.kind === 'string') {
-    if (typeof contentInfo.raw === 'string' && contentInfo.raw !== '') return contentInfo.raw;
+    if (typeof contentInfo.raw === 'string' && contentInfo.raw !== '') {
+      if (/\bcounter\s*\(/i.test(contentInfo.raw) || /\bcounters\s*\(/i.test(contentInfo.raw)) {
+        return `"${String(contentInfo.text || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ')}"`;
+      }
+      return contentInfo.raw;
+    }
     if (typeof contentInfo.text === 'string' && contentInfo.text !== '') {
       // Custom resolver without `raw`: quote-escape the decoded text so layout does not mistake a
       // literal `none` for the skip keyword. Control characters survive as text (no raw decoder).
@@ -115,7 +120,15 @@ export function adaptPseudoContentForPaint(contentInfo) {
   if (typeof contentInfo === 'string') return contentInfo;
   if (!contentInfo || typeof contentInfo !== 'object') return '';
   if (contentInfo.kind === 'string') {
-    if (typeof contentInfo.raw === 'string' && contentInfo.raw.trim() !== '') return contentInfo.raw;
+    if (typeof contentInfo.raw === 'string' && contentInfo.raw.trim() !== '') {
+      if (/^\s*(counter|counters)\s*\(/i.test(contentInfo.raw)) {
+        return typeof contentInfo.text === 'string' ? contentInfo.text : '';
+      }
+      if (/counter\s*\(/i.test(contentInfo.raw) || /counters\s*\(/i.test(contentInfo.raw)) {
+        return typeof contentInfo.text === 'string' ? contentInfo.text : '';
+      }
+      return contentInfo.raw;
+    }
     return typeof contentInfo.text === 'string' ? contentInfo.text : '';
   }
   if (contentInfo.kind === 'none' || contentInfo.kind === 'normal' || contentInfo.kind === 'unsupported') return '';

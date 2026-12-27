@@ -17,9 +17,20 @@
  *     another rAF when empty/throwing, then falling back to the AIR screen canvas
  *     `toDataURL('image/png')`; the runner URL requests `preserve-drawing-buffer=1` so the
  *     boot WebGL2 context keeps its last frame readable for webgl2-3d games)
+ *   - optional scripted step sequence (`--steps-file` / `--steps-json`, M921): after
+ *     `window.__airSample.ready`, JSON steps run sequentially through the boot's input
+ *     bridge (`__airSampleBoot.inputBridge.handleInput`, virtual CSS px) and CDP —
+ *     `wait` / `click` (selector centre in the virtual document) / `pointer` / `key` /
+ *     `wheel` / `screenshot` (PNG checkpoint + metrics snapshot under
+ *     `<outDir>/checkpoints/`) / `eval` (runner-page context) / `preset` (storage seeded
+ *     before navigation + before game scripts). Step failures never throw the run: they
+ *     are recorded per-step and surfaced as the additive `report.steps` /
+ *     `report.checkpoints` / `report.stepsPass` fields (`null` when no steps were
+ *     requested). `report.pass` keeps its capture-health meaning unchanged — step health
+ *     lives exclusively in `stepsPass`.
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
- * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--min-frames` are refused
+ * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--cdp-timeout-ms/--min-frames` are refused
  * as usage errors (exit 2) instead of silently falling back to defaults. The report's
  * `diagnostics` block copies the boot's full present-counter split (M609: canvas2d
  * `uploadedFrames`/`presentedFrames` plus `sharedGlFrames`/`sharedGlPresentedFrames` for
@@ -45,10 +56,12 @@
  * Usage:
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
- *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
+ *     [--timeout-ms <ms>] [--cdp-timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
  *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
  *     [--audio|--no-audio] [--standalone|--embedded] [--frozen-clock <ms>|--freeze-clock|--no-frozen-clock]
+ *     [--min-game-age-ms <ms>] [--settle-ms <ms>]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
+ *     [--steps-file <steps.json>|--steps-json <json>] [--steps-timeout-ms <ms>]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -78,6 +91,14 @@ export const DEFAULT_RUNNER_TIMEOUT_MS = 30000;
 export const DEFAULT_CDP_CALL_TIMEOUT_MS = 10000;
 export const DEFAULT_RUNNER_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_MIN_FRAMES = 3;
+// M904: the per-CDP-call timeout (`cdp.send` reject timer) — raised from the
+// old hard 10000ms cap, which failed closed on heavy real-Chrome boots (Three
+// compile under external load) mid-poll after a few frames. The default now
+// scales with the overall boot budget (see `resolveCdpTimeoutMs`); the legacy
+// 10000 above is kept only as the exported floor/default constant name.
+export const DEFAULT_CDP_TIMEOUT_MS = 30000;
+export const MIN_CDP_TIMEOUT_MS = 1000;
+export const MAX_CDP_TIMEOUT_MS = 600000;
 
 const RUNNER_TEMP_PREFIX = 'air-sample-runner-';
 
@@ -107,6 +128,31 @@ function positiveInt(raw, fallback) {
 function positiveNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * M904: resolve the effective per-CDP-call timeout (the `cdp.send` reject
+ * timer in `createCdpClient`, which surfaces as
+ * `CDP Runtime.evaluate timed out after <ms>ms`).
+ *
+ * Precedence: an explicit positive-integer `cdpTimeoutMs` (CLI
+ * `--cdp-timeout-ms` or programmatic `options.cdpTimeoutMs`) wins verbatim —
+ * bounded only by the sanity [MIN, MAX] clamp so a typo cannot hang a run
+ * forever. Without one, the timeout scales with the overall boot budget:
+ * `min(timeoutMs, DEFAULT_CDP_TIMEOUT_MS)` so the default 30000ms boot budget
+ * yields a tolerant 30000ms per-call window (vs the old hard 10000ms cap),
+ * while a smaller `--timeout-ms` (fast unit tests) keeps a proportionally
+ * smaller window. Junk explicit values fall back to the scaled default,
+ * mirroring `positiveInt` semantics elsewhere in this module.
+ */
+export function resolveCdpTimeoutMs(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const explicit = Number(opts.cdpTimeoutMs);
+  if (Number.isInteger(explicit) && explicit > 0) {
+    return Math.min(Math.max(explicit, MIN_CDP_TIMEOUT_MS), MAX_CDP_TIMEOUT_MS);
+  }
+  const overall = positiveInt(opts.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
+  return Math.min(overall, DEFAULT_CDP_TIMEOUT_MS);
 }
 
 /**
@@ -229,6 +275,360 @@ export function protectedSampleInputDirs(options = {}, gameId = 'brick-breaker')
   return [...new Set(dirs.map((d) => path.resolve(d)))];
 }
 
+// ---------------------------------------------------------------------------
+// M921: scripted steps (--steps-file / --steps-json)
+// ---------------------------------------------------------------------------
+
+export const STEPS_MAX_COUNT = 500;
+export const STEPS_DEFAULT_MAX_WAIT_MS = 120000;
+export const STEP_WAIT_MAX_MS = 120000;
+export const STEP_SETTLE_MAX_MS = 30000;
+export const STEP_EVAL_MAX_CHARS = 20000;
+export const STEP_EVAL_RESULT_CAP = 2000;
+export const CHECKPOINT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+export const CHECKPOINTS_DIR_NAME = 'checkpoints';
+
+function safeStepField(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stepsError(message) {
+  const err = new Error(message);
+  err.code = 'AIR_SAMPLE_STEPS_INVALID';
+  return err;
+}
+
+function parseStepsJsonText(text, sourceLabel) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text));
+  } catch (err) {
+    throw stepsError(`invalid steps JSON in ${sourceLabel}: ${err && err.message ? err.message : String(err)}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw stepsError(`steps must be a JSON array in ${sourceLabel}`);
+  }
+  if (parsed.length > STEPS_MAX_COUNT) {
+    throw stepsError(`steps count ${parsed.length} exceeds maximum ${STEPS_MAX_COUNT} in ${sourceLabel}`);
+  }
+  return parsed;
+}
+
+/**
+ * Load scripted steps from `--steps-file` / `--steps-json` (M921). Both
+ * sources are parsed (and validated downstream) BEFORE any navigation so a
+ * malformed steps file is a usage error (exit 2), never a half-run.
+ * `--steps-file` wins when both are given. Missing/unreadable files refuse
+ * with the offending path named.
+ */
+export function loadStepsSource(options = {}, deps = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const readFileSync = typeof deps.readFileSync === 'function' ? deps.readFileSync : fs.readFileSync;
+  if (typeof opts.stepsFile === 'string' && opts.stepsFile.length > 0) {
+    let text;
+    try {
+      text = readFileSync(opts.stepsFile, 'utf8');
+    } catch (err) {
+      throw stepsError(`cannot read steps file ${opts.stepsFile}: ${err && err.message ? err.message : String(err)}`);
+    }
+    return { steps: parseStepsJsonText(text, opts.stepsFile), source: 'file', path: opts.stepsFile };
+  }
+  if (typeof opts.stepsJson === 'string' && opts.stepsJson.length > 0) {
+    return { steps: parseStepsJsonText(opts.stepsJson, '--steps-json'), source: 'inline', path: null };
+  }
+  if (Array.isArray(opts.steps)) {
+    return { steps: opts.steps.slice(), source: 'options', path: null };
+  }
+  return null;
+}
+
+function clampStepMs(value, fallback, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fallback;
+  return Math.min(Math.trunc(value), max);
+}
+
+function finiteStepNumber(value, fallback) {
+  let n;
+  try {
+    n = typeof value === 'number' ? value : Number(value);
+  } catch {
+    return fallback;
+  }
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Sanitise a checkpoint screenshot name (M921): `[A-Za-z0-9_-]+` only.
+ * Traversal (`../`, separators, dots, spaces) refuses with `null` — the
+ * resulting path can then never escape `<outDir>/checkpoints/`.
+ */
+export function sanitizeCheckpointName(name) {
+  if (typeof name !== 'string' || name.length === 0) return null;
+  if (!CHECKPOINT_NAME_PATTERN.test(name)) return null;
+  return name;
+}
+
+/**
+ * Resolve a checkpoint PNG path under `<outDir>/checkpoints/` (M921).
+ * Returns `null` for an unsanitised name or a resolved path that escapes
+ * the checkpoints directory (defence in depth beyond the name pattern).
+ */
+export function checkpointPathForName(outDir, name) {
+  const clean = sanitizeCheckpointName(name);
+  if (clean === null || typeof outDir !== 'string' || outDir.length === 0) return null;
+  const base = path.resolve(outDir, CHECKPOINTS_DIR_NAME);
+  const target = path.resolve(base, `${clean}.png`);
+  if (!isPathInsideCaseInsensitive(base, target)) return null;
+  return target;
+}
+
+const VALID_STEP_TYPES = new Set(['wait', 'click', 'pointer', 'key', 'wheel', 'screenshot', 'eval', 'preset']);
+const POINTER_STEP_ACTIONS = new Set(['down', 'move', 'up', 'cancel']);
+const KEY_STEP_ACTIONS = new Set(['down', 'up', 'press']);
+const POINTER_TYPES = new Set(['mouse', 'pen', 'touch']);
+
+// Sensible `code` defaults for common `key` values (M921): the bridge
+// contract leaves `code` optional, but real games branch on `e.code`.
+const KEY_CODE_DEFAULTS = Object.freeze({
+  ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+  Enter: 'Enter', Escape: 'Escape', ' ': 'Space', Spacebar: 'Space',
+  Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+  w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD',
+  W: 'KeyW', A: 'KeyA', S: 'KeyS', D: 'KeyD',
+  '1': 'Digit1', '2': 'Digit2', '3': 'Digit3', '4': 'Digit4', '5': 'Digit5',
+  '6': 'Digit6', '7': 'Digit7', '8': 'Digit8', '9': 'Digit9', '0': 'Digit0',
+});
+
+export function defaultKeyCode(key, explicitCode) {
+  if (typeof explicitCode === 'string' && explicitCode.length > 0) return explicitCode;
+  if (typeof key !== 'string' || key.length === 0) return '';
+  if (Object.prototype.hasOwnProperty.call(KEY_CODE_DEFAULTS, key)) return KEY_CODE_DEFAULTS[key];
+  if (key.length === 1) {
+    const ch = key;
+    if (/[a-zA-Z]/.test(ch)) return `Key${ch.toUpperCase()}`;
+    if (/[0-9]/.test(ch)) return `Digit${ch}`;
+    if (ch === ' ') return 'Space';
+  }
+  return '';
+}
+
+/**
+ * Validate + sanitise one raw step object into the runner's clamped shape.
+ * Hostile inputs never throw: throwing getters, NaN/Infinity, objects with
+ * hostile `valueOf`/`Symbol` all degrade to documented fallbacks (the
+ * `type` read is the only hard gate — an unreadable/unknown type sanitises
+ * to `ok:false` at execution time rather than failing parse).
+ * Returns `{ ok:true, step }` or `{ ok:false, error }`.
+ */
+export function sanitizeStep(raw, index) {
+  const rawObj = isObjectLike(raw) && !Array.isArray(raw) ? raw : {};
+  let type = '';
+  try { type = typeof rawObj.type === 'string' ? rawObj.type.trim().toLowerCase() : ''; } catch { type = ''; }
+  if (!VALID_STEP_TYPES.has(type)) {
+    return { ok: false, error: `step ${index}: unsupported type ${JSON.stringify(type || null)}` };
+  }
+  const step = { type };
+  if (type === 'wait') {
+    step.ms = clampStepMs(safeStepField(raw, 'ms'), 0, STEP_WAIT_MAX_MS);
+  } else if (type === 'click') {
+    const selector = safeStepField(raw, 'selector');
+    step.selector = typeof selector === 'string' ? selector : '';
+    step.settleMs = clampStepMs(safeStepField(raw, 'settleMs'), 0, STEP_SETTLE_MAX_MS);
+  } else if (type === 'pointer') {
+    let action = safeStepField(raw, 'action');
+    action = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    step.action = POINTER_STEP_ACTIONS.has(action) ? action : 'down';
+    step.x = finiteStepNumber(safeStepField(raw, 'x'), null);
+    step.y = finiteStepNumber(safeStepField(raw, 'y'), null);
+    step.xf = finiteStepNumber(safeStepField(raw, 'xf'), null);
+    step.yf = finiteStepNumber(safeStepField(raw, 'yf'), null);
+    step.button = finiteStepNumber(safeStepField(raw, 'button'), 0);
+    step.buttons = finiteStepNumber(safeStepField(raw, 'buttons'), null);
+    step.pointerId = finiteStepNumber(safeStepField(raw, 'pointerId'), 1);
+    const pType = safeStepField(raw, 'pointerType');
+    step.pointerType = typeof pType === 'string' && POINTER_TYPES.has(pType.trim().toLowerCase())
+      ? pType.trim().toLowerCase()
+      : 'mouse';
+  } else if (type === 'key') {
+    let action = safeStepField(raw, 'action');
+    action = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    step.action = KEY_STEP_ACTIONS.has(action) ? action : 'press';
+    const key = safeStepField(raw, 'key');
+    step.key = typeof key === 'string' ? key : '';
+    step.code = defaultKeyCode(step.key, safeStepField(raw, 'code'));
+    step.keyCode = finiteStepNumber(safeStepField(raw, 'keyCode'), null);
+    step.ctrlKey = safeStepField(raw, 'ctrlKey') === true;
+    step.shiftKey = safeStepField(raw, 'shiftKey') === true;
+    step.altKey = safeStepField(raw, 'altKey') === true;
+    step.metaKey = safeStepField(raw, 'metaKey') === true;
+  } else if (type === 'wheel') {
+    step.x = finiteStepNumber(safeStepField(raw, 'x'), null);
+    step.y = finiteStepNumber(safeStepField(raw, 'y'), null);
+    step.xf = finiteStepNumber(safeStepField(raw, 'xf'), null);
+    step.yf = finiteStepNumber(safeStepField(raw, 'yf'), null);
+    step.deltaX = finiteStepNumber(safeStepField(raw, 'deltaX'), 0);
+    step.deltaY = finiteStepNumber(safeStepField(raw, 'deltaY'), 0);
+    step.deltaMode = finiteStepNumber(safeStepField(raw, 'deltaMode'), 0);
+  } else if (type === 'screenshot') {
+    step.name = sanitizeCheckpointName(safeStepField(raw, 'name'));
+    step.rawName = safeStepField(raw, 'name');
+  } else if (type === 'eval') {
+    const expr = safeStepField(raw, 'expr');
+    step.expr = typeof expr === 'string' ? expr.slice(0, STEP_EVAL_MAX_CHARS) : '';
+  } else if (type === 'preset') {
+    const preset = safeStepField(raw, 'preset');
+    const source = isObjectLike(preset) && !Array.isArray(preset) ? preset : raw;
+    step.localStorage = {};
+    step.sessionStorage = {};
+    for (const storeName of ['localStorage', 'sessionStorage']) {
+      const src = safeStepField(source, storeName);
+      if (!isObjectLike(src) || Array.isArray(src)) continue;
+      let keys = [];
+      try { keys = Object.keys(src); } catch { continue; }
+      let count = 0;
+      for (const key of keys) {
+        if (count >= 64) break;
+        if (typeof key !== 'string' || key.length === 0 || key.length > 256) continue;
+        let v;
+        try { v = src[key]; } catch { continue; }
+        if (typeof v === 'string') {
+          // verbatim
+        } else if (typeof v === 'number' && Number.isFinite(v)) {
+          v = String(v);
+        } else if (typeof v === 'boolean') {
+          v = String(v);
+        } else {
+          continue;
+        }
+        step[storeName][key] = v.length > 20000 ? v.slice(0, 20000) : v;
+        count += 1;
+      }
+    }
+  }
+  return { ok: true, step };
+}
+
+/**
+ * Sanitise a whole steps array: non-array input sanitises to `[]` (never
+ * throws), each entry to `{ raw?, ok, step?, error? }` — invalid entries
+ * become recorded failures at execution time instead of parse refusals.
+ */
+export function sanitizeSteps(rawSteps) {
+  if (!Array.isArray(rawSteps)) return [];
+  const out = [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    let raw = rawSteps[i];
+    let sanitized = null;
+    try {
+      sanitized = sanitizeStep(raw, i);
+    } catch (err) {
+      sanitized = { ok: false, error: `step ${i}: ${err && err.message ? err.message : String(err)}` };
+    }
+    if (sanitized && sanitized.ok) {
+      out.push({ ok: true, step: sanitized.step });
+    } else {
+      let rawType = null;
+      try { rawType = raw && typeof raw.type === 'string' ? raw.type : null; } catch { rawType = null; }
+      out.push({ ok: false, error: (sanitized && sanitized.error) || `step ${i}: invalid step`, rawType });
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract the storage preset from a sanitised steps list (M921): the first
+ * valid `preset` step's sanitised stores. Used before navigation so the
+ * preset is seeded before game scripts run.
+ */
+export function extractStoragePreset(sanitizedSteps) {
+  const preset = { localStorage: {}, sessionStorage: {} };
+  if (!Array.isArray(sanitizedSteps)) return preset;
+  for (const entry of sanitizedSteps) {
+    if (entry && entry.ok === true && entry.step && entry.step.type === 'preset') {
+      preset.localStorage = { ...entry.step.localStorage };
+      preset.sessionStorage = { ...entry.step.sessionStorage };
+      return preset;
+    }
+  }
+  return preset;
+}
+
+/**
+ * Bounded serialisation of an `eval` step result (M921): strings truncate,
+ * everything else JSON-stringifies (falls back to String) and truncates.
+ * Never throws.
+ */
+export function boundStepEvalResult(value) {
+  if (typeof value === 'string') return value.slice(0, STEP_EVAL_RESULT_CAP);
+  if (value === undefined) return null;
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    try { text = String(value); } catch { text = '[unserialisable]'; }
+  }
+  if (typeof text !== 'string') text = String(value);
+  return text.slice(0, STEP_EVAL_RESULT_CAP);
+}
+
+/**
+ * Shape one executed step result (M921): `{ index, type, ok, detail/error,
+ * elapsedMs }` plus checkpoint extras. Bounded + hostile-safe.
+ */
+export function shapeStepResult(entry = {}) {
+  const e = isObjectLike(entry) ? entry : {};
+  const out = {
+    index: typeof e.index === 'number' && Number.isFinite(e.index) ? e.index : 0,
+    type: typeof e.type === 'string' && e.type.length > 0 ? e.type : 'unknown',
+    ok: e.ok === true,
+    detail: typeof e.detail === 'string' ? e.detail.slice(0, 500) : null,
+    error: typeof e.error === 'string' ? e.error.slice(0, 500) : null,
+    elapsedMs: typeof e.elapsedMs === 'number' && Number.isFinite(e.elapsedMs) && e.elapsedMs >= 0
+      ? Math.round(e.elapsedMs)
+      : 0,
+  };
+  if (e.result !== undefined) out.result = e.result;
+  if (typeof e.checkpointName === 'string') out.checkpointName = e.checkpointName;
+  if (typeof e.checkpointPath === 'string') out.checkpointPath = e.checkpointPath;
+  if (typeof e.byteLength === 'number' && Number.isFinite(e.byteLength)) out.byteLength = e.byteLength;
+  if (typeof e.via === 'string') out.via = e.via;
+  if (typeof e.handled === 'boolean') out.handled = e.handled;
+  return out;
+}
+
+/**
+ * Shape one checkpoint record (M921): `{ name, path, byteLength, via,
+ * metrics }` where `metrics` is the bounded `__airSample` snapshot read at
+ * checkpoint time (frame/instance/glyph counters, never fabricated).
+ */
+export function shapeCheckpoint(entry = {}) {
+  const e = isObjectLike(entry) ? entry : {};
+  const metrics = isObjectLike(e.metrics) ? e.metrics : {};
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    name: typeof e.name === 'string' ? e.name : null,
+    path: typeof e.path === 'string' ? e.path : null,
+    byteLength: typeof e.byteLength === 'number' && Number.isFinite(e.byteLength) ? e.byteLength : 0,
+    via: typeof e.via === 'string' ? e.via : null,
+    metrics: {
+      frameCount: num(metrics.frameCount),
+      mode: typeof metrics.mode === 'string' ? metrics.mode : null,
+      instanceCount: num(metrics.instanceCount),
+      drawnGlyphs: num(metrics.drawnGlyphs),
+      drawnBoxes: num(metrics.drawnBoxes),
+      drawnTextRuns: num(metrics.drawnTextRuns),
+      drawCalls: num(metrics.drawCalls),
+      textureUploads: num(metrics.textureUploads),
+      runtimeErrorCount: num(metrics.runtimeErrorCount),
+      present: metrics.present === true,
+    },
+  };
+}
+
 function requirePositiveIntArg(arg, raw) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) {
@@ -282,6 +682,46 @@ export function sanitizeFrozenClockMs(value) {
   return value;
 }
 
+// M938: minimum game-clock age before readiness + screenshot wall settle.
+// `--min-game-age-ms <ms>` holds `window.__airSample.ready` until the
+// game-visible clock has advanced that far past the stage-ready instant
+// (frozen mode pumps synthesized +16ms ticks; live mode waits out real
+// frames) — default 0 keeps the legacy frame-count readiness exactly.
+// `--settle-ms <ms>` sleeps that long before the first screenshot capture
+// (parity with the original capture tool's post-load settle). Both refuse
+// junk as usage errors (exit 2), never silently snap to defaults; the
+// report/options sanitiser below mirrors the frozen-clock cap doctrine.
+export const MIN_GAME_AGE_MAX_MS = 3600000;
+export const DEFAULT_MIN_GAME_AGE_MS = 0;
+export const SETTLE_MAX_MS = 300000;
+export const DEFAULT_SETTLE_MS = 0;
+
+export function parseMinGameAgeArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > MIN_GAME_AGE_MAX_MS) {
+    throw new Error(`--min-game-age-ms must be a finite non-negative number of ms (<= ${MIN_GAME_AGE_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export function parseSettleMsArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > SETTLE_MAX_MS) {
+    throw new Error(`--settle-ms must be a finite non-negative number of ms (<= ${SETTLE_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export function sanitizeMinGameAgeMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MIN_GAME_AGE_MAX_MS) return null;
+  return value;
+}
+
+export function sanitizeSettleMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > SETTLE_MAX_MS) return null;
+  return value;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -300,6 +740,7 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--out': options.reportPath = next(); break;
       case '--screenshot': options.screenshotPath = next(); break;
       case '--timeout-ms': options.timeoutMs = requirePositiveIntArg(arg, next()); break;
+      case '--cdp-timeout-ms': options.cdpTimeoutMs = requirePositiveIntArg(arg, next()); break;
       case '--width': options.width = requirePositiveIntArg(arg, next()); break;
       case '--height': options.height = requirePositiveIntArg(arg, next()); break;
       case '--dpr': options.dpr = requirePositiveNumberArg(arg, next()); break;
@@ -348,10 +789,21 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--frozen-clock': options.frozenClockMs = parseFrozenClockArg(next()); break;
       case '--freeze-clock': options.frozenClockMs = 0; break;
       case '--no-frozen-clock': options.frozenClockMs = null; break;
+      // M938: game-clock age gate + screenshot wall settle. Both refuse
+      // junk as usage errors (exit 2), never silently snap to defaults.
+      case '--min-game-age-ms': options.minGameAgeMs = parseMinGameAgeArg(next()); break;
+      case '--settle-ms': options.settleMs = parseSettleMsArg(next()); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
       case '--fonts-dir': options.fontsDir = next(); break;
+      // M921: scripted steps. --steps-file and --steps-json are mutually
+      // exclusive at the CLI layer (file wins programmatically); the file /
+      // inline JSON is parsed and validated by runSample before navigation
+      // (missing file / invalid JSON / non-array steps = usage error).
+      case '--steps-file': options.stepsFile = next(); break;
+      case '--steps-json': options.stepsJson = next(); break;
+      case '--steps-timeout-ms': options.stepsTimeoutMs = requirePositiveIntArg(arg, next()); break;
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -374,6 +826,7 @@ export function formatSampleHelp() {
     '  --out <file.json>        Report JSON path inside an out/ directory (default: out/air-sample-runner/<game>/report.json; reports/ and non-out paths refused)',
     '  --screenshot <file.png>  Screenshot PNG path inside an out/ directory (default: alongside report as screenshot.png)',
     '  --timeout-ms <ms>        Overall boot/ready wait budget (default: 30000)',
+    '  --cdp-timeout-ms <ms>    Per-CDP-call timeout (Runtime.evaluate etc.; default: min(--timeout-ms, 30000))',
     '  --width <px>             Runner viewport width (default: 1000)',
     '  --height <px>            Runner viewport height (default: 900)',
     '  --dpr <n>                Runner device pixel ratio applied to Chrome emulation and page config (default: 1)',
@@ -389,11 +842,17 @@ export function formatSampleHelp() {
     '  --frozen-clock <ms>      Pin the boot virtual clock at <ms> for deterministic canvas-phase captures (M816 gap #5; default: live clock)',
     '  --freeze-clock           Shorthand for --frozen-clock 0 (M816)',
     '  --no-frozen-clock        Explicitly leave the live clock (M816)',
+    '  --min-game-age-ms <ms>   Hold ready until the game clock advanced >= <ms> past stage-ready (M938; frozen pumps +16ms ticks, live waits real frames; default: 0 = legacy frame-count readiness)',
+    '  --settle-ms <ms>         Sleep <ms> wall-clock before the screenshot capture (M938; default: 0 = no sleep)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     '  --system-fonts           Serve local system fonts (Windows Fonts msyh/segoeui/...) read-only at /fonts/manifest for font-metric parity',
     '  --fonts-dir <dir>        System fonts directory for --system-fonts (default: <SystemRoot>/Fonts)',
+    '  --steps-file <file.json> Scripted steps JSON array executed after __airSample.ready, sequentially (M921; file wins over --steps-json)',
+    '  --steps-json <json>      Scripted steps as an inline JSON array (M921; alternative to --steps-file)',
+    '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000; per-step waits clamp to [0,120000])',
+    '                           Step health is reported additively as report.steps / report.checkpoints / report.stepsPass (null when no steps ran); report.pass still reflects capture health only',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
 }
@@ -489,6 +948,16 @@ export function parseSamplePollValue(rawVal) {
     // page never published them — pre-M816 boots; junk never fabricates).
     embedded: typeof parsed.embedded === 'boolean' ? parsed.embedded : null,
     frozenClockMs: sanitizeFrozenClockMs(parsed.frozenClockMs),
+    // M938: game-age gate + measured age (null on pre-M938 boots; junk
+    // never fabricates an age).
+    minGameAgeMs: sanitizeMinGameAgeMs(parsed.minGameAgeMs),
+    gameAgeMs: typeof parsed.gameAgeMs === 'number' && Number.isFinite(parsed.gameAgeMs) && parsed.gameAgeMs >= 0
+      ? parsed.gameAgeMs
+      : null,
+    gameAgePumpedFrames: typeof parsed.gameAgePumpedFrames === 'number'
+      && Number.isInteger(parsed.gameAgePumpedFrames) && parsed.gameAgePumpedFrames >= 0
+      ? parsed.gameAgePumpedFrames
+      : null,
     bootOptions: isObjectLike(parsed.bootOptions)
       ? {
         holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
@@ -611,6 +1080,12 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  */
 function finiteOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// M938: bounded game-age shaping for the diagnostics summary. The age is
+// recorded-only (never fails the report by itself); junk/absent stays null.
+function gameAgeOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
 // M812 round-2 (review P2-2): the boot audio surface is boolean-or-plain-object
@@ -973,6 +1448,14 @@ export function shapeDiagnosticsSummary(sample) {
     // shapers above). Absent sources stay null, never fabricated.
     audio: diag ? shapeAudioSummary(diag.audio) : null,
     clockHold: diag ? shapeClockHoldSummary(shapedImageResources, diag.clock) : null,
+    // M938: game-clock age evidence (recorded-only; absent on pre-M938
+    // boots, never fabricated).
+    minGameAgeMs: sanitizeMinGameAgeMs(s.minGameAgeMs),
+    gameAgeMs: gameAgeOrNull(s.gameAgeMs),
+    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === 'number'
+      && Number.isInteger(s.gameAgePumpedFrames) && s.gameAgePumpedFrames >= 0
+      ? s.gameAgePumpedFrames
+      : null,
   };
 }
 
@@ -1121,6 +1604,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
         ? screenshotSettle.polls
         : null,
+      settleMs: typeof shotMeta.settleMs === 'number' ? sanitizeSettleMs(shotMeta.settleMs) : null,
     }
     : {
       present: false,
@@ -1143,6 +1627,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
         ? screenshotSettle.polls
         : null,
+      settleMs: typeof shotMeta.settleMs === 'number' ? sanitizeSettleMs(shotMeta.settleMs) : null,
     };
   if (!screenshot.present) {
     reasons.push('screenshot missing or empty (fail-closed)');
@@ -1195,6 +1680,25 @@ export function buildSampleReport(captured = {}, options = {}) {
   const effectiveFrozenClockMs = sampleFrozenClockMs !== null
     ? sampleFrozenClockMs
     : sanitizeFrozenClockMs(opts.frozenClockMs);
+  // M938: effective game-age gate + wall settle (page-reported values win
+  // over the CLI request, same doctrine). `minGameAgeMs` records 0 for the
+  // legacy default when no source published one; `settleMs` falls back to
+  // 0 (no sleep) — junk at every layer sanitises out, never a wait.
+  const sampleMinGameAgeMs = sample && typeof sample.minGameAgeMs === 'number'
+    ? sanitizeMinGameAgeMs(sample.minGameAgeMs)
+    : null;
+  const effectiveMinGameAgeMs = sampleMinGameAgeMs !== null
+    ? sampleMinGameAgeMs
+    : (sanitizeMinGameAgeMs(opts.minGameAgeMs) ?? DEFAULT_MIN_GAME_AGE_MS);
+  const sampleSettleMs = sample && typeof sample.settleMs === 'number'
+    ? sanitizeSettleMs(sample.settleMs)
+    : null;
+  const capturedSettleMs = typeof cap.settleMs === 'number' ? sanitizeSettleMs(cap.settleMs) : null;
+  const screenshotSettleMs = typeof shotMeta.settleMs === 'number'
+    ? sanitizeSettleMs(shotMeta.settleMs)
+    : null;
+  const effectiveSettleMs = sampleSettleMs ?? capturedSettleMs ?? screenshotSettleMs
+    ?? (sanitizeSettleMs(opts.settleMs) ?? DEFAULT_SETTLE_MS);
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -1225,7 +1729,42 @@ export function buildSampleReport(captured = {}, options = {}) {
       // is the sanitised seed or `null` for the live clock.
       embedded: effectiveEmbedded,
       frozenClockMs: effectiveFrozenClockMs,
+      minGameAgeMs: effectiveMinGameAgeMs,
+      settleMs: effectiveSettleMs,
+      // M904: effective per-CDP-call timeout that was (or would be) used for
+      // this run — explicit --cdp-timeout-ms wins, otherwise scaled from the
+      // overall boot budget (see resolveCdpTimeoutMs). The older hard
+      // 10000ms cap is gone, so functional sampling under external Chrome
+      // load no longer fails closed mid-poll on that value alone.
+      cdpTimeoutMs: resolveCdpTimeoutMs(opts),
     },
+    // M921: scripted-steps evidence (additive). `steps` records every
+    // executed step (preset steps pre-navigation are pre-marked `ok:true`
+    // detail 'seeded-before-navigation'); `stepsPass` is `true` only when
+    // steps were requested and every step succeeded — `null` when no steps
+    // ran, `false` when any failed. `pass` above deliberately ignores
+    // steps so old consumers never break.
+    steps: (() => {
+      const src = Array.isArray(cap.steps) ? cap.steps : null;
+      const count = typeof options.stepsCount === 'number' && Number.isFinite(options.stepsCount)
+        ? Math.trunc(options.stepsCount)
+        : (src ? src.length : 0);
+      if (src === null && count === 0) return null;
+      const list = (src || []).map((entry) => shapeStepResult(entry));
+      const stepsPass = count > 0 && list.length === count && list.every((s) => s.ok === true);
+      return { list, count, pass: stepsPass, timedOut: cap.stepsTimedOut === true };
+    })(),
+    stepsPass: (() => {
+      const list = Array.isArray(cap.steps) ? cap.steps : null;
+      const count = typeof options.stepsCount === 'number' && Number.isFinite(options.stepsCount)
+        ? Math.trunc(options.stepsCount)
+        : (list ? list.length : 0);
+      if (count === 0) return null;
+      if (cap.stepsTimedOut === true) return false;
+      if (list === null || list.length !== count) return false;
+      return list.every((s) => s && s.ok === true);
+    })(),
+    checkpoints: Array.isArray(cap.checkpoints) ? cap.checkpoints.map((c) => shapeCheckpoint(c)) : null,
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
         renderScale: typeof sample.qualityPin.renderScale === 'number' && Number.isFinite(sample.qualityPin.renderScale)
@@ -1243,6 +1782,13 @@ export function buildSampleReport(captured = {}, options = {}) {
     // (null when the page never published them — pre-M816 boots).
     embedded: sampleEmbedded,
     frozenClockMs: sampleFrozenClockMs,
+    // M938: the in-page resolved game-age gate + measured age + pumped
+    // frozen ticks (null when the page never published them). `settleMs`
+    // rides the effective wall settle used for this capture.
+    minGameAgeMs: sampleMinGameAgeMs,
+    gameAgeMs: diagnostics.gameAgeMs,
+    gameAgePumpedFrames: diagnostics.gameAgePumpedFrames,
+    settleMs: effectiveSettleMs,
     bootOptions: sampleBootOptions
       ? {
         holdClockWhileMediaGated: typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1446,6 +1992,394 @@ export function sweepStaleRunnerProfiles(options = {}) {
   return summary;
 }
 
+// M921: in-page dispatch helper. All scripted-step inputs travel through
+// the boot's input bridge (`__airSampleBoot.inputBridge.handleInput`) which
+// consumes HostInputEvent-shaped plain objects: `x`/`y` are logical CSS px
+// (virtual document coordinates, no DPR scaling — see air-platform
+// input-transform), `pointerType` defaults to 'mouse', `pointerId` to 1
+// (touch 0). The bridge itself synthesises compat mousedown/mousemove/
+// mouseup + click (+ dblclick/auxclick) from pointer events, so the runner
+// dispatches ONLY pointer events through handleInput. The helper returns
+// `{ ok, handled, error }` JSON — page exceptions degrade to ok:false,
+// never a throw across the CDP boundary.
+export const STEP_DISPATCH_EXPRESSION = [
+  'JSON.stringify((() => {',
+  '  const boot = window.__airSampleBoot || null;',
+  '  const bridge = boot && boot.inputBridge ? boot.inputBridge : null;',
+  '  if (!bridge || typeof bridge.handleInput !== "function") {',
+  '    return { ok: false, error: "input bridge unavailable (boot.inputBridge.handleInput missing)" };',
+  '  }',
+  '  try {',
+  '    const handled = bridge.handleInput(window.__airSampleStepEvent);',
+  '    return { ok: true, handled: handled === true };',
+  '  } catch (e) {',
+  '    return { ok: false, error: String(e && e.message ? e.message : e) };',
+  '  }',
+  '})())',
+].join('\n');
+
+// M921: selector centre probe. Query runs in the VIRTUAL document
+// (`__airSampleBoot.window.document`, falling back to its `webhost.document`
+// then the global `window.document`); the centre comes from
+// getBoundingClientRect with a clientWidth/clientHeight fallback. Zero-size
+// boxes refuse (never click at a fabricated 0,0).
+export const STEP_SELECTOR_EXPRESSION = [
+  'JSON.stringify((() => {',
+  '  const boot = window.__airSampleBoot || null;',
+  '  let doc = null;',
+  '  const vwin = boot && boot.window && typeof boot.window === "object" ? boot.window : null;',
+  '  if (vwin && vwin.document && typeof vwin.document.querySelector === "function") doc = vwin.document;',
+  '  if (!doc && boot && boot.webhost && boot.webhost.document && typeof boot.webhost.document.querySelector === "function") doc = boot.webhost.document;',
+  '  if (!doc && boot && boot.webhost && boot.webhost.window && boot.webhost.window.document && typeof boot.webhost.window.document.querySelector === "function") doc = boot.webhost.window.document;',
+  '  if (!doc && window.document && typeof window.document.querySelector === "function") doc = window.document;',
+  '  if (!doc) return { ok: false, error: "no document with querySelector available" };',
+  '  let el = null;',
+  '  try { el = doc.querySelector(window.__airSampleStepSelector); } catch (e) {',
+  '    return { ok: false, error: "selector query failed: " + String(e && e.message ? e.message : e) };',
+  '  }',
+  '  if (!el) return { ok: false, error: "element not found for selector " + String(window.__airSampleStepSelector) };',
+  '  let w = 0; let h = 0; let left = 0; let top = 0;',
+  '  try {',
+  '    if (typeof el.getBoundingClientRect === "function") {',
+  '      const r = el.getBoundingClientRect();',
+  '      if (r) { w = Number(r.width) || 0; h = Number(r.height) || 0; left = Number(r.left) || 0; top = Number(r.top) || 0; }',
+  '    }',
+  '  } catch (e) { return { ok: false, error: "rect read failed: " + String(e && e.message ? e.message : e) }; }',
+  '  if (!(w > 0) || !(h > 0)) { w = Number(el.clientWidth) || 0; left = 0; }',
+  '  if (!(w > 0) || !(h > 0)) { h = Number(el.clientHeight) || 0; top = 0; }',
+  '  if (!(w > 0) || !(h > 0)) return { ok: false, error: "element has zero-size box" };',
+  '  return { ok: true, x: left + w / 2, y: top + h / 2, width: w, height: h };',
+  '})())',
+].join('\n');
+
+// M921: per-checkpoint metrics snapshot. Reads the live `__airSample`
+// record (polled shape: frameCount/mode/runtimeErrorCount + diagnostics
+// assembly counters), never fabricating absent values (null).
+export const STEP_METRICS_EXPRESSION = [
+  'JSON.stringify((() => {',
+  '  const s = window.__airSample || null;',
+  '  if (!s) return { present: false };',
+  '  try { if (typeof s.refreshDiagnostics === "function") s.refreshDiagnostics(); } catch (e) {}',
+  '  const d = s.diagnostics && typeof s.diagnostics === "object" ? s.diagnostics : null;',
+  '  const asm = d && d.assembly && typeof d.assembly === "object" ? d.assembly : null;',
+  '  const asmDiag = asm && asm.diagnostics && typeof asm.diagnostics === "object" ? asm.diagnostics : null;',
+  '  const asmStats = asm && asm.stats && typeof asm.stats === "object" ? asm.stats : null;',
+  '  const lastFrame = (asmDiag && asmDiag.lastFrame && typeof asmDiag.lastFrame === "object" ? asmDiag.lastFrame : null)',
+  '    || (asmStats && asmStats.lastFrame && typeof asmStats.lastFrame === "object" ? asmStats.lastFrame : null);',
+  '  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);',
+  '  return {',
+  '    present: true,',
+  '    frameCount: num(s.frameCount),',
+  '    mode: typeof s.mode === "string" ? s.mode : null,',
+  '    instanceCount: lastFrame ? num(lastFrame.instanceCount) : null,',
+  '    drawnGlyphs: asmDiag ? num(asmDiag.drawnGlyphs) : null,',
+  '    drawnBoxes: asmDiag ? num(asmDiag.drawnBoxes) : null,',
+  '    drawnTextRuns: asmDiag ? num(asmDiag.drawnTextRuns) : null,',
+  '    drawCalls: lastFrame ? num(lastFrame.drawCalls) : null,',
+  '    textureUploads: lastFrame ? num(lastFrame.textureUploads) : null,',
+  '    runtimeErrorCount: num(s.runtimeErrorCount),',
+  '  };',
+  '})())',
+].join('\n');
+
+function parseStepJsonValue(rawVal) {
+  if (typeof rawVal !== 'string' || rawVal.length === 0) return null;
+  try {
+    const parsed = JSON.parse(rawVal);
+    return isObjectLike(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveStepXY(step, viewport) {
+  const vw = Number.isFinite(viewport && viewport.width) && viewport.width > 0 ? viewport.width : DEFAULT_RUNNER_VIEWPORT.width;
+  const vh = Number.isFinite(viewport && viewport.height) && viewport.height > 0 ? viewport.height : DEFAULT_RUNNER_VIEWPORT.height;
+  let x = step.x;
+  let y = step.y;
+  if ((x === null || x === undefined) && step.xf !== null && step.xf !== undefined && Number.isFinite(step.xf)) x = step.xf * vw;
+  if ((y === null || y === undefined) && step.yf !== null && step.yf !== undefined && Number.isFinite(step.yf)) y = step.yf * vh;
+  return {
+    x: typeof x === 'number' && Number.isFinite(x) ? x : 0,
+    y: typeof y === 'number' && Number.isFinite(y) ? y : 0,
+  };
+}
+
+function stepButtonsFor(actionType, button, explicitButtons) {
+  if (explicitButtons !== null && explicitButtons !== undefined && Number.isFinite(explicitButtons)) return explicitButtons;
+  if (actionType === 'pointerdown' || actionType === 'mousedown') {
+    if (button === 1) return 4;
+    if (button === 2) return 2;
+    if (button === 3) return 8;
+    if (button === 4) return 16;
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Execute scripted steps sequentially against a live CDP session (M921).
+ *
+ * `ctx`: `{ cdp, sessionId, width, height, outDir, sleep?, now?, writeFileSync?, mkdirSync?, stepsTimeoutMs? }`.
+ * `sanitizedSteps`: output of `sanitizeSteps`.
+ * `startedAt`: ms epoch the overall steps budget starts at (defaults to now).
+ *
+ * Each step resolves a `shapeStepResult` record plus (for screenshots) a
+ * `shapeCheckpoint` entry; failures never throw — a step that exhausts the
+ * overall budget records `ok:false` and the run stops (remaining steps are
+ * recorded as failed 'steps budget exhausted'). `preset` steps are
+ * recorded `ok:true` detail 'seeded-before-navigation' (the storage was
+ * seeded pre-navigation; there is nothing to dispatch post-ready).
+ * `captureSampleScreenshot` failures record `ok:false` with the capture
+ * error detail instead of fabricating a checkpoint.
+ */
+export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedAt) {
+  const c = isObjectLike(ctx) ? ctx : {};
+  const cdp = c.cdp;
+  const sessionId = c.sessionId;
+  const sleep = typeof c.sleep === 'function' ? c.sleep : ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = typeof c.now === 'function' ? c.now : Date.now;
+  const writeFile = typeof c.writeFileSync === 'function' ? c.writeFileSync : fs.writeFileSync;
+  const mkdir = typeof c.mkdirSync === 'function' ? c.mkdirSync : fs.mkdirSync;
+  const viewport = {
+    width: positiveInt(c.width, DEFAULT_RUNNER_VIEWPORT.width),
+    height: positiveInt(c.height, DEFAULT_RUNNER_VIEWPORT.height),
+  };
+  const budgetMs = positiveInt(c.stepsTimeoutMs, STEPS_DEFAULT_MAX_WAIT_MS);
+  const start = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : now();
+  const steps = [];
+  const checkpoints = [];
+  let timedOut = false;
+  const list = Array.isArray(sanitizedSteps) ? sanitizedSteps : [];
+
+  async function dispatchInputEvent(event) {
+    // CDP Runtime.evaluate places the event on the page global first
+    // (object identity preserved, no JSON stringification of the plain
+    // HostInputEvent), then runs the dispatch probe.
+    await cdp.send('Runtime.evaluate', {
+      expression: `window.__airSampleStepEvent = ${JSON.stringify(event)};`,
+      returnByValue: true,
+    }, sessionId);
+    const res = await cdp.send('Runtime.evaluate', { expression: STEP_DISPATCH_EXPRESSION, returnByValue: true }, sessionId);
+    return parseStepJsonValue(res && res.result ? res.result.value : null);
+  }
+
+  function finishStep(index, type, ok, fields = {}) {
+    const rec = shapeStepResult({ index, type, ok, ...fields });
+    steps.push(rec);
+    return rec;
+  }
+
+  for (let index = 0; index < list.length; index += 1) {
+    const entry = list[index];
+    const stepStart = now();
+    const elapsed = () => now() - stepStart;
+    if (now() - start > budgetMs) {
+      timedOut = true;
+      const type = entry && entry.ok && entry.step ? entry.step.type : ((entry && entry.rawType) || 'unknown');
+      finishStep(index, type, false, { error: 'steps budget exhausted', elapsedMs: elapsed() });
+      continue;
+    }
+    if (!entry || entry.ok !== true || !entry.step) {
+      const type = (entry && entry.rawType) || 'unknown';
+      finishStep(index, type, false, { error: (entry && entry.error) || 'invalid step', elapsedMs: elapsed() });
+      continue;
+    }
+    const step = entry.step;
+    try {
+      if (step.type === 'preset') {
+        finishStep(index, 'preset', true, { detail: 'seeded-before-navigation', elapsedMs: elapsed() });
+      } else if (step.type === 'wait') {
+        if (step.ms > 0) await sleep(step.ms);
+        finishStep(index, 'wait', true, { detail: `waited ${step.ms}ms`, elapsedMs: elapsed() });
+      } else if (step.type === 'click') {
+        if (!step.selector) {
+          finishStep(index, 'click', false, { error: 'click step requires a selector', elapsedMs: elapsed() });
+          continue;
+        }
+        await cdp.send('Runtime.evaluate', {
+          expression: `window.__airSampleStepSelector = ${JSON.stringify(step.selector)};`,
+          returnByValue: true,
+        }, sessionId);
+        const probeRes = await cdp.send('Runtime.evaluate', { expression: STEP_SELECTOR_EXPRESSION, returnByValue: true }, sessionId);
+        const probe = parseStepJsonValue(probeRes && probeRes.result ? probeRes.result.value : null);
+        if (!probe || probe.ok !== true) {
+          finishStep(index, 'click', false, { error: (probe && probe.error) || 'selector probe failed', elapsedMs: elapsed() });
+          continue;
+        }
+        const cx = Number(probe.x);
+        const cy = Number(probe.y);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+          finishStep(index, 'click', false, { error: 'selector centre is not finite', elapsedMs: elapsed() });
+          continue;
+        }
+        const down = await dispatchInputEvent({
+          type: 'pointerdown', x: cx, y: cy, button: 0, buttons: 1,
+          pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        });
+        if (!down || down.ok !== true) {
+          finishStep(index, 'click', false, { error: (down && down.error) || 'pointerdown dispatch failed', elapsedMs: elapsed() });
+          continue;
+        }
+        const up = await dispatchInputEvent({
+          type: 'pointerup', x: cx, y: cy, button: 0, buttons: 0,
+          pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        });
+        if (!up || up.ok !== true) {
+          finishStep(index, 'click', false, { error: (up && up.error) || 'pointerup dispatch failed', elapsedMs: elapsed() });
+          continue;
+        }
+        if (step.settleMs > 0) await sleep(step.settleMs);
+        finishStep(index, 'click', true, { detail: `clicked ${step.selector} at (${Math.round(cx)}, ${Math.round(cy)})`, handled: up.handled === true, elapsedMs: elapsed() });
+      } else if (step.type === 'pointer') {
+        const { x, y } = resolveStepXY(step, viewport);
+        const typeMap = { down: 'pointerdown', move: 'pointermove', up: 'pointerup', cancel: 'pointercancel' };
+        const evType = typeMap[step.action] || 'pointerdown';
+        const res = await dispatchInputEvent({
+          type: evType, x, y, button: step.button,
+          buttons: stepButtonsFor(evType, step.button, step.buttons),
+          pointerId: step.pointerId, pointerType: step.pointerType, isPrimary: true,
+        });
+        if (!res || res.ok !== true) {
+          finishStep(index, 'pointer', false, { error: (res && res.error) || 'pointer dispatch failed', elapsedMs: elapsed() });
+        } else {
+          finishStep(index, 'pointer', true, { detail: `${evType} at (${Math.round(x)}, ${Math.round(y)})`, handled: res.handled === true, elapsedMs: elapsed() });
+        }
+      } else if (step.type === 'key') {
+        if (!step.key) {
+          finishStep(index, 'key', false, { error: 'key step requires a key', elapsedMs: elapsed() });
+          continue;
+        }
+        const base = {
+          key: step.key, code: step.code,
+          ctrlKey: step.ctrlKey, shiftKey: step.shiftKey, altKey: step.altKey, metaKey: step.metaKey,
+        };
+        if (step.keyCode !== null && step.keyCode !== undefined) base.keyCode = step.keyCode;
+        const phases = step.action === 'press' ? ['keydown', 'keyup'] : [step.action === 'down' ? 'keydown' : 'keyup'];
+        let failed = false;
+        let lastHandled = false;
+        for (const phase of phases) {
+          const res = await dispatchInputEvent({ type: phase, ...base });
+          if (!res || res.ok !== true) {
+            finishStep(index, 'key', false, { error: (res && res.error) || `${phase} dispatch failed`, elapsedMs: elapsed() });
+            failed = true;
+            break;
+          }
+          lastHandled = res.handled === true;
+        }
+        if (!failed) {
+          finishStep(index, 'key', true, { detail: `${step.action} ${step.key}${step.code ? ` (${step.code})` : ''}`, handled: lastHandled, elapsedMs: elapsed() });
+        }
+      } else if (step.type === 'wheel') {
+        const { x, y } = resolveStepXY(step, viewport);
+        const res = await dispatchInputEvent({
+          type: 'wheel', x, y, deltaX: step.deltaX, deltaY: step.deltaY, deltaMode: step.deltaMode,
+        });
+        if (!res || res.ok !== true) {
+          finishStep(index, 'wheel', false, { error: (res && res.error) || 'wheel dispatch failed', elapsedMs: elapsed() });
+        } else {
+          finishStep(index, 'wheel', true, { detail: `wheel (${step.deltaX}, ${step.deltaY}) at (${Math.round(x)}, ${Math.round(y)})`, handled: res.handled === true, elapsedMs: elapsed() });
+        }
+      } else if (step.type === 'screenshot') {
+        if (step.name === null) {
+          finishStep(index, 'screenshot', false, { error: `invalid checkpoint name ${JSON.stringify(step.rawName === undefined ? null : step.rawName)} (must match ${CHECKPOINT_NAME_PATTERN})`, elapsedMs: elapsed() });
+          continue;
+        }
+        const targetPath = checkpointPathForName(c.outDir, step.name);
+        if (targetPath === null) {
+          finishStep(index, 'screenshot', false, { error: 'checkpoint path escapes the out dir checkpoints/', elapsedMs: elapsed() });
+          continue;
+        }
+        let shot = null;
+        let shotError = null;
+        try {
+          shot = await captureSampleScreenshot(cdp, sessionId, {
+            settleStableReads: c.settleStableReads,
+            settleMaxPolls: c.settleMaxPolls,
+            settleMs: c.settleMs,
+            sleep: c.sleep,
+          });
+        } catch (err) {
+          shotError = err;
+        }
+        const bytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
+        if (bytes === null) {
+          const detail = shotError ? String(shotError.message || shotError) : ((shot && shot.errors && shot.errors[0]) || 'empty capture');
+          finishStep(index, 'screenshot', false, { error: `checkpoint capture failed: ${detail}`, elapsedMs: elapsed() });
+          continue;
+        }
+        let metrics = null;
+        try {
+          const mRes = await cdp.send('Runtime.evaluate', { expression: STEP_METRICS_EXPRESSION, returnByValue: true }, sessionId);
+          metrics = parseStepJsonValue(mRes && mRes.result ? mRes.result.value : null);
+        } catch {
+          metrics = null;
+        }
+        if (metrics === null || metrics.present !== true) metrics = { present: false };
+        let writeError = null;
+        try {
+          mkdir(path.dirname(targetPath), { recursive: true });
+          writeFile(targetPath, bytes);
+        } catch (err) {
+          writeError = err;
+        }
+        if (writeError) {
+          finishStep(index, 'screenshot', false, { error: `checkpoint write failed: ${writeError && writeError.message ? writeError.message : String(writeError)}`, elapsedMs: elapsed() });
+          continue;
+        }
+        const checkpoint = shapeCheckpoint({
+          name: step.name,
+          path: targetPath,
+          byteLength: bytes.byteLength,
+          via: typeof shot.via === 'string' ? shot.via : null,
+          metrics,
+        });
+        checkpoints.push(checkpoint);
+        finishStep(index, 'screenshot', true, {
+          detail: `checkpoint ${step.name}.png`,
+          checkpointName: step.name,
+          checkpointPath: targetPath,
+          byteLength: bytes.byteLength,
+          via: checkpoint.via,
+          elapsedMs: elapsed(),
+        });
+      } else if (step.type === 'eval') {
+        if (!step.expr) {
+          finishStep(index, 'eval', false, { error: 'eval step requires a non-empty expr', elapsedMs: elapsed() });
+          continue;
+        }
+        let evalRes = null;
+        let evalError = null;
+        try {
+          evalRes = await cdp.send('Runtime.evaluate', { expression: step.expr, returnByValue: true }, sessionId);
+        } catch (err) {
+          evalError = err;
+        }
+        if (evalError) {
+          finishStep(index, 'eval', false, { error: String(evalError.message || evalError).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const details = evalRes && isObjectLike(evalRes.exceptionDetails) ? evalRes.exceptionDetails : null;
+        if (details) {
+          const ex = isObjectLike(details.exception) ? details.exception : null;
+          const msg = (ex && typeof ex.description === 'string' && ex.description) || details.text || 'page exception';
+          finishStep(index, 'eval', false, { error: String(msg).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const value = evalRes && evalRes.result ? evalRes.result.value : null;
+        finishStep(index, 'eval', true, { result: boundStepEvalResult(value), elapsedMs: elapsed() });
+      } else {
+        finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
+      }
+    } catch (err) {
+      finishStep(index, step.type, false, { error: String(err && err.message ? err.message : err).slice(0, 500), elapsedMs: elapsed() });
+    }
+  }
+
+  return { steps, checkpoints, stepsPass: steps.every((s) => s.ok === true) && !timedOut, timedOut };
+}
+
+
 /**
  * Capture evidence from a real Chrome via CDP. All child handles (CDP socket, Chrome process,
  * temp profile) are cleaned up in `finally`; failures throw with an attached `partial` snapshot
@@ -1480,6 +2414,11 @@ export async function captureSampleInChrome(options, deps = {}) {
   let profileCleanupResult = null;
   let returnedResult = null;
   const timeoutMs = positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
+  // M904: per-CDP-call timeout (explicit --cdp-timeout-ms wins; otherwise
+  // scaled from the overall boot budget — never the old hard 10000ms cap for
+  // functional sampling). Threaded into the CDP client factory and recorded
+  // on the result so the report can surface the effective value.
+  const cdpTimeoutMs = resolveCdpTimeoutMs(options);
   const width = positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height);
   const dpr = positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr);
@@ -1580,7 +2519,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
 
     const WebSocketCtor = resolveCdpWebSocketCtor(deps);
-    cdp = cdpFactory(wsUrl, { callTimeoutMs: DEFAULT_CDP_CALL_TIMEOUT_MS, WebSocket: WebSocketCtor });
+    cdp = cdpFactory(wsUrl, { callTimeoutMs: cdpTimeoutMs, WebSocket: WebSocketCtor });
     await cdp.connect();
 
     const targets = await cdp.send('Target.getTargets');
@@ -1637,6 +2576,9 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
       '    embedded: typeof s.embedded === "boolean" ? s.embedded : null,',
       '    frozenClockMs: typeof s.frozenClockMs === "number" ? s.frozenClockMs : null,',
+      '    minGameAgeMs: typeof s.minGameAgeMs === "number" ? s.minGameAgeMs : null,',
+      '    gameAgeMs: typeof s.gameAgeMs === "number" ? s.gameAgeMs : null,',
+      '    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === "number" ? s.gameAgePumpedFrames : null,',
       '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
@@ -1674,15 +2616,59 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
     partial.probe = probe;
 
+    // M921: scripted steps run AFTER the ready poll (and the zero-DOM probe)
+    // and BEFORE the final screenshot so the capture reflects the stepped
+    // game state (menus navigated, HUD visible). Step failures never throw:
+    // they are recorded and the capture continues fail-closed as before.
+    let stepsResult = null;
+    const stepsInput = Array.isArray(options.__sanitizedSteps)
+      ? options.__sanitizedSteps
+      : (options.steps === undefined ? null : sanitizeSteps(options.steps));
+    if (Array.isArray(stepsInput)) {
+      try {
+        stepsResult = await executeRunnerSteps({
+          cdp,
+          sessionId,
+          width,
+          height,
+          outDir: options.outDir || null,
+          stepsTimeoutMs: options.stepsTimeoutMs,
+          sleep,
+          settleStableReads: options.settleStableReads,
+          settleMaxPolls: options.settleMaxPolls,
+          settleMs: options.settleMs,
+        }, stepsInput, Date.now());
+      } catch (err) {
+        stepsResult = {
+          steps: stepsInput.map((entry, i) => shapeStepResult({
+            index: i,
+            type: (entry && entry.ok && entry.step ? entry.step.type : ((entry && entry.rawType) || 'unknown')),
+            ok: false,
+            error: `steps engine failed: ${err && err.message ? err.message : String(err)}`,
+            elapsedMs: 0,
+          })),
+          checkpoints: [],
+          stepsPass: false,
+          timedOut: false,
+        };
+      }
+      partial.steps = stepsResult.steps;
+      partial.checkpoints = stepsResult.checkpoints;
+      partial.stepsTimedOut = stepsResult.timedOut === true;
+      partial.stepsCount = stepsInput.length;
+    }
+
     // Screenshot after a compositor-presented frame (retry + canvas toDataURL fallback).
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null } };
+    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId, {
         settleStableReads: options.settleStableReads,
         settleMaxPolls: options.settleMaxPolls,
+        settleMs: options.settleMs,
+        sleep,
       });
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
       if (shot && typeof shot === 'object') {
@@ -1692,6 +2678,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
           stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
           settle: isObjectLike(shot.settle) ? shot.settle : { stable: null, polls: null },
+          settleMs: sanitizeSettleMs(typeof shot.settleMs === 'number' ? shot.settleMs : options.settleMs) ?? 0,
         };
       }
     } catch (err) {
@@ -1702,6 +2689,7 @@ export async function captureSampleInChrome(options, deps = {}) {
         errors: [err && err.message ? String(err.message) : String(err)],
         stageBacking: { width: null, height: null, canvasId: null },
         settle: { stable: null, polls: null },
+        settleMs: sanitizeSettleMs(options.settleMs) ?? 0,
       };
     }
     partial.screenshotBytes = screenshotBytes;
@@ -1728,6 +2716,9 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.audioRequested === 'boolean') sample.audioRequested = late.audioRequested;
         if (typeof late.embedded === 'boolean') sample.embedded = late.embedded;
         if (typeof late.frozenClockMs === 'number') sample.frozenClockMs = late.frozenClockMs;
+        if (typeof late.minGameAgeMs === 'number') sample.minGameAgeMs = late.minGameAgeMs;
+        if (typeof late.gameAgeMs === 'number') sample.gameAgeMs = late.gameAgeMs;
+        if (typeof late.gameAgePumpedFrames === 'number') sample.gameAgePumpedFrames = late.gameAgePumpedFrames;
         if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
         partial.sample = sample;
       }
@@ -1739,6 +2730,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       chromePath: options.chromePath,
       chromeVersion,
       chromeArgs,
+      cdpTimeoutMs,
+      settleMs: sanitizeSettleMs(options.settleMs) ?? 0,
       dpr,
       sample,
       probe,
@@ -1747,6 +2740,11 @@ export async function captureSampleInChrome(options, deps = {}) {
       consoleMessages,
       pageErrors,
       timedOut,
+      steps: stepsResult ? stepsResult.steps : null,
+      checkpoints: stepsResult ? stepsResult.checkpoints : null,
+      stepsPass: stepsResult ? stepsResult.stepsPass : null,
+      stepsTimedOut: stepsResult ? stepsResult.timedOut === true : false,
+      stepsCount: stepsResult ? stepsResult.steps.length : 0,
       profileCleanup: null,
       profileCleanupKept: options.keepProfile === true,
       profileCleanupCallerOwned: !ownsUserDataDir,
@@ -1772,6 +2770,10 @@ export async function captureSampleInChrome(options, deps = {}) {
           pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
           chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
           timedOut: partial.timedOut === true || err.partial.timedOut === true,
+          steps: partial.steps ?? err.partial.steps ?? null,
+          checkpoints: partial.checkpoints ?? err.partial.checkpoints ?? null,
+          stepsTimedOut: partial.stepsTimedOut === true || err.partial.stepsTimedOut === true,
+          stepsCount: partial.stepsCount ?? err.partial.stepsCount ?? 0,
           profileCleanup: partial.profileCleanup ?? err.partial.profileCleanup ?? null,
           profileCleanupKept: partial.profileCleanupKept === true || err.partial.profileCleanupKept === true,
           profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true || err.partial.profileCleanupCallerOwned === true,
@@ -1848,6 +2850,23 @@ export function buildRunnerUrl(serverUrl, options) {
   if (frozenClockMs !== null) {
     params.set('frozen-clock', String(frozenClockMs));
   }
+  // M938: game-age gate on request only (sanitised; 0/default stays
+  // implicit so the runner page's resolved default applies).
+  const minGameAgeMs = sanitizeMinGameAgeMs(options.minGameAgeMs);
+  if (minGameAgeMs !== null && minGameAgeMs > 0) {
+    params.set('min-game-age-ms', String(minGameAgeMs));
+  }
+  // M921: storage preset from scripted steps — seeded in-page before game
+  // scripts run. Only a non-empty sanitised preset is spelled into the URL.
+  const preset = options.storagePreset;
+  if (preset && typeof preset === 'object'
+    && ((preset.localStorage && Object.keys(preset.localStorage).length > 0)
+      || (preset.sessionStorage && Object.keys(preset.sessionStorage).length > 0))) {
+    params.set('preset', JSON.stringify({
+      localStorage: preset.localStorage || {},
+      sessionStorage: preset.sessionStorage || {},
+    }));
+  }
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
 
@@ -1863,6 +2882,22 @@ export async function runSample(options = {}, deps = {}) {
   const protectedDirs = protectedSampleInputDirs(options, gameId);
   assertReportPathAllowed(outPaths.reportPath, { protectedDirs });
   assertReportPathAllowed(outPaths.screenshotPath, { protectedDirs });
+
+  // M921: parse scripted steps BEFORE slot/server/chrome work so a missing
+  // file, invalid JSON, or non-array steps fails as a usage refusal
+  // (exit-2 class) without launching anything.
+  const loadedSteps = loadStepsSource(options, deps);
+  const sanitizedSteps = loadedSteps ? sanitizeSteps(loadedSteps.steps) : null;
+  const storagePreset = sanitizedSteps ? extractStoragePreset(sanitizedSteps) : null;
+  const effectiveOptions = {
+    ...options,
+    ...(sanitizedSteps ? { __sanitizedSteps: sanitizedSteps, stepsCount: sanitizedSteps.length } : {}),
+    ...(storagePreset && (Object.keys(storagePreset.localStorage).length > 0
+      || Object.keys(storagePreset.sessionStorage).length > 0)
+      ? { storagePreset }
+      : {}),
+    outDir: outPaths.outDir,
+  };
 
   const writeOutputs = (report, screenshotBytes) => {
     fs.mkdirSync(path.dirname(outPaths.reportPath), { recursive: true });
@@ -1890,7 +2925,7 @@ export async function runSample(options = {}, deps = {}) {
       consoleMessages: [],
       pageErrors: [],
       runnerError: `chrome-path-fail-closed: ${chromeResolution.reason}`,
-    }, options);
+    }, effectiveOptions);
     report.chromePathCandidate = chromeResolution.path;
     writeOutputs(report, null);
     return { report, exitCode: 1, reportPath: outPaths.reportPath, screenshotPath: outPaths.screenshotPath };
@@ -1915,7 +2950,7 @@ export async function runSample(options = {}, deps = {}) {
       consoleMessages: [],
       pageErrors: [],
       runnerError: `browser-slot-guard-refused: ${slot.reason}`,
-    }, options);
+    }, effectiveOptions);
     writeOutputs(report, null);
     return { report, exitCode: 1, reportPath: outPaths.reportPath, screenshotPath: outPaths.screenshotPath, slot };
   }
@@ -1935,12 +2970,12 @@ export async function runSample(options = {}, deps = {}) {
       systemFonts: options.systemFonts === true,
       ...(typeof options.fontsDir === 'string' && options.fontsDir.length > 0 ? { fontsDir: options.fontsDir } : {}),
     });
-    const url = buildRunnerUrl(server.url, { ...options, gameId });
+    const url = buildRunnerUrl(server.url, { ...effectiveOptions, gameId });
 
     if (deps.captureFn) {
-      captured = await deps.captureFn({ ...options, gameId, chromePath: chromeResolution.ok ? chromeResolution.path : (options.chromePath || null), url, serverUrl: server.url });
+      captured = await deps.captureFn({ ...effectiveOptions, gameId, chromePath: chromeResolution.ok ? chromeResolution.path : (options.chromePath || null), url, serverUrl: server.url });
     } else {
-      captured = await captureSampleInChrome({ ...options, gameId, chromePath: chromeResolution.path, url }, deps);
+      captured = await captureSampleInChrome({ ...effectiveOptions, gameId, chromePath: chromeResolution.path, url }, deps);
     }
     if (captured && captured.screenshotBytes) screenshotBytesOut = captured.screenshotBytes;
 
@@ -1963,7 +2998,10 @@ export async function runSample(options = {}, deps = {}) {
       profileCleanupCallerOwned: captured && captured.profileCleanupCallerOwned === true,
       profileCleanupPath: (captured && typeof captured.profileCleanupPath === 'string') ? captured.profileCleanupPath : null,
       timedOut: captured && captured.timedOut === true,
-    }, options);
+      steps: (captured && Array.isArray(captured.steps)) ? captured.steps : null,
+      checkpoints: (captured && Array.isArray(captured.checkpoints)) ? captured.checkpoints : null,
+      stepsTimedOut: captured && captured.stepsTimedOut === true,
+    }, effectiveOptions);
   } catch (err) {
     const partial = err && typeof err === 'object' && err.partial && typeof err.partial === 'object' ? err.partial : {};
     if (partial.screenshotBytes) screenshotBytesOut = partial.screenshotBytes;
@@ -1986,8 +3024,11 @@ export async function runSample(options = {}, deps = {}) {
       profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true,
       profileCleanupPath: typeof partial.profileCleanupPath === 'string' ? partial.profileCleanupPath : null,
       timedOut: partial.timedOut === true,
+      steps: Array.isArray(partial.steps) ? partial.steps : null,
+      checkpoints: Array.isArray(partial.checkpoints) ? partial.checkpoints : null,
+      stepsTimedOut: partial.stepsTimedOut === true,
       runnerError: err && err.message ? err.message : String(err),
-    }, options);
+    }, effectiveOptions);
     if (err && err.code) report.captureErrorCode = String(err.code);
   } finally {
     if (server) {
@@ -2028,6 +3069,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         diagnostics: result.report.diagnostics,
         zeroDom: { pass: result.report.zeroDom.pass, probe: result.report.zeroDom.probe },
         console: { consoleErrorCount: result.report.console.consoleErrorCount, pageErrorCount: result.report.console.pageErrorCount },
+        stepsPass: result.report.stepsPass,
+        steps: result.report.steps,
+        checkpoints: result.report.checkpoints,
         screenshot: result.report.screenshot,
         failedChecks: result.report.failedChecks,
         reasons: result.report.reasons.slice(0, 10),
@@ -2036,7 +3080,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
       }));
       process.exit(result.exitCode);
     } catch (err) {
-      if (err && typeof err.message === 'string' && /refusing to write|refusing to overwrite|gameId must|must match/.test(err.message)) {
+      if (err && (err.code === 'AIR_SAMPLE_STEPS_INVALID'
+        || (typeof err.message === 'string' && /refusing to write|refusing to overwrite|gameId must|must match/.test(err.message)))) {
         console.error(err.message);
         process.exit(2);
         return;

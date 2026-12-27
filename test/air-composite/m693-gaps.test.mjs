@@ -70,7 +70,8 @@ test('m693 blend: unknown blend mode names stay unsupported even with a hook; kn
   assert.equal(classifyLayerBlendMode('bogus-mode', { hasProgrammableHook: true }).mode, 'unsupported');
   assert.equal(classifyLayerBlendMode('bogus-mode').supported, false);
   assert.equal(classifyLayerBlendMode('multiply', { hasProgrammableHook: true }).supported, true);
-  assert.equal(classifyLayerBlendMode('multiply').supported, false);
+  assert.equal(classifyLayerBlendMode('multiply').supported, true, 'M853: default shader path supports CSS modes');
+  assert.equal(classifyLayerBlendMode('multiply', { hasProgrammableShaderPath: false }).supported, false);
 
   const { pool, comp } = setup();
   assert.throws(

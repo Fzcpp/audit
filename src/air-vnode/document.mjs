@@ -43,6 +43,12 @@
  *
  * selector 支持范围见 query.mjs（状态伪类、属性运算符、an+b；语法错误抛
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
+ *
+ * 文档元素命中查询（M924）：`elementFromPoint(x, y)` / `elementsFromPoint(x, y)`
+ * 按 CSSOM View 语义工作，坐标为视口 CSS px（与 getBoundingClientRect 同一
+ * 空间）；实现见 hit-test.mjs，几何经各节点 `_layoutRect()` 与文档级
+ * `_layoutProvider` 读取（boot 注入的布局提供者同样生效），未挂布局或点
+ * 越界/非有限时返回 null/[] 且不抛错。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -51,6 +57,12 @@ import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
+
+/** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
+function coerceDouble(value) {
+  try { return Number(value); } catch { return NaN; }
+}
 
 /**
  * 解码结果归一化（与 nodes.mjs 的 normalizeDecodedImage 同口径）：{ image, width, height, src }。
@@ -109,6 +121,8 @@ export class VirtualDocument extends VNode {
     this._platform = null;
     this._eventErrorHandler = null;
     this._layoutProvider = null;
+    this._animations = [];
+    this._animationClock = null;
     this._canvasBackend = null;
     this._imageLoader = null;
     this._imageCache = new Map();
@@ -290,6 +304,31 @@ export class VirtualDocument extends VNode {
         return sc.textContent || '';
       },
     };
+  }
+  _hitPoints(x, y) {
+    const px = coerceDouble(x);
+    const py = coerceDouble(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    let viewport = null;
+    try { viewport = readViewportSize(this); } catch { viewport = null; }
+    if (viewport && (px < 0 || py < 0 || px >= viewport.width || py >= viewport.height)) return null;
+    let hitEl = null;
+    try { hitEl = this.documentElement; } catch { hitEl = null; }
+    if (!hitEl) {
+      try { hitEl = this.body; } catch { hitEl = null; }
+    }
+    if (!hitEl) return null;
+    return collectHitElementsAtPoint(this, px, py);
+  }
+  /** CSSOM View：点处最上层元素；坐标为视口 CSS px，越界/非有限/无法转换返回 null。 */
+  elementFromPoint(x, y) {
+    const hits = this._hitPoints(x, y);
+    return hits && hits.length ? hits[0] : null;
+  }
+  /** CSSOM View：点处元素列表（最上层在前）；越界/非有限/无法转换返回 []。 */
+  elementsFromPoint(x, y) {
+    const hits = this._hitPoints(x, y);
+    return hits || [];
   }
   // ---- id 索引（Map<id, Set<node>>，保留重复 id 的全部节点）----
   _trackIdNode(id, node) {
@@ -622,6 +661,42 @@ export class VirtualDocument extends VNode {
   }
   setEventListenerErrorHandler(fn) {
     this._eventErrorHandler = typeof fn === 'function' ? fn : null;
+  }
+  // ---- WAAPI 注册表（M901，见 waapi.mjs）：文档级动画列表 + 可注入时钟 ----
+  _registerAnimation(anim) {
+    if (!anim) return;
+    if (!Array.isArray(this._animations)) this._animations = [];
+    if (!this._animations.includes(anim)) this._animations.push(anim);
+  }
+  _unregisterAnimation(anim) {
+    if (!Array.isArray(this._animations)) return;
+    const i = this._animations.indexOf(anim);
+    if (i >= 0) this._animations.splice(i, 1);
+  }
+  /** 全部存活动画（running/paused/finished-fill）；Document.getAnimations() 面。 */
+  getAnimations() {
+    return (Array.isArray(this._animations) ? [...this._animations] : [])
+      .filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
+  }
+  /** 注入 WAAPI 时钟（函数或 null）；未注入时 waapi 回退 Date.now。 */
+  setAnimationClock(fn) {
+    this._animationClock = typeof fn === 'function' ? fn : null;
+    return this._animationClock;
+  }
+  _animationNow() {
+    if (typeof this._animationClock === 'function') {
+      const v = Number(this._animationClock());
+      if (Number.isFinite(v)) return v;
+    }
+    return Date.now();
+  }
+  /** 显式推进 WAAPI 时钟后同步刷新全部运行中动画（测试与无定时器宿主用）。 */
+  tickAnimations() {
+    const list = Array.isArray(this._animations) ? [...this._animations] : [];
+    for (const anim of list) {
+      if (anim && anim.playState === 'running' && typeof anim._tick === 'function') anim._tick();
+    }
+    return this.getAnimations();
   }
   setPseudoState(nodeOrId, name, active) {
     const node = typeof nodeOrId === 'string' ? this.getElementById(nodeOrId) : nodeOrId;

@@ -1,5 +1,21 @@
 // WebGL2 immutable texture manager with upload accounting, bind dedup and refcounts.
 // Pure JS, host-agnostic: receives WebGL2 context via options.gl and uses no host globals.
+//
+// M934: sampling + parameter caching.
+// - A `sampling: 'nearest'` hint or an M912 `imageRendering:
+//   'pixelated'|'crisp-edges'` keyword on createTexture selects NEAREST for
+//   BOTH MAG_FILTER and MIN_FILTER on that texture. Absent hints keep the
+//   existing filter (linear default; nearest for rgba32f) — glyph/font
+//   atlas textures are created with filter:'linear' and no hint by the
+//   assembly texture pipeline, so their LINEAR sampling never regresses.
+// - Each texture record caches the texParameteri values actually issued
+//   for it (appliedParams, pname -> value, per TEXTURE never per unit).
+//   applyTextureParams() re-binds the texture on unit 0 first, then issues
+//   only params whose cached value differs: a redundant re-bind with
+//   unchanged MIN/MAG/WRAP issues zero texParameteri calls. The cache dies
+//   with the record (release/destroy/recreate) and is cleared wholesale by
+//   invalidateBindCache()/onContextLost() — a restored context holds fresh
+//   GL objects at defaults, so the next re-apply re-issues the full set.
 
 const FALLBACK_GL = Object.freeze({
   TEXTURE_2D: 0x0de1,
@@ -17,6 +33,7 @@ const FALLBACK_GL = Object.freeze({
   UNPACK_SKIP_ROWS: 0x0cf6,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  TEXTURE_BINDING_2D: 0x8069,
   TEXTURE0: 0x84c0,
   RGBA: 0x1908,
   RGBA8: 0x8058,
@@ -81,6 +98,29 @@ function safeLowerString(value) {
     return String(value).toLowerCase();
   } catch (_coerceError) {
     return null;
+  }
+}
+
+// M934: M912 image-rendering sampling hint vocabulary ('pixelated' /
+// 'crisp-edges' -> nearest, everything else -> linear). A hostile value
+// whose string coercion throws degrades to the linear default instead of
+// escaping creation (safeLowerString already returns null for it).
+function normalizeSamplingHint(value) {
+  if (value === undefined || value === null) return null;
+  const hint = safeLowerString(value);
+  if (hint === 'nearest' || hint === 'pixelated' || hint === 'crisp-edges' || hint === 'crisp_edges') return 'nearest';
+  if (hint === 'linear' || hint === 'smooth' || hint === 'auto') return hint === 'linear' ? 'linear' : null;
+  return null;
+}
+
+// M934/M861: read an optional hint field off create options without ever
+// letting a throwing getter escape creation raw — an unreadable hint
+// degrades to "no hint" (null), exactly like safeLowerString's null path.
+function readHintField(options, name) {
+  try {
+    return options[name];
+  } catch (_readError) {
+    return undefined;
   }
 }
 
@@ -222,6 +262,7 @@ export function createTextureManager(options = {}) {
   const UNPACK_SKIP_ROWS = constOf('UNPACK_SKIP_ROWS');
   const UNPACK_FLIP_Y_WEBGL = constOf('UNPACK_FLIP_Y_WEBGL');
   const UNPACK_PREMULTIPLY_ALPHA_WEBGL = constOf('UNPACK_PREMULTIPLY_ALPHA_WEBGL');
+  const TEXTURE_BINDING_2D = constOf('TEXTURE_BINDING_2D');
 
   const byId = new Map();
   const byKey = new Map();
@@ -241,6 +282,12 @@ export function createTextureManager(options = {}) {
   let texturesReleasedTotal = 0;
   let budgetRejectionsTotal = 0;
   let peakTextureBytes = 0;
+  // M934: texParameteri accounting. texParameteriIssuedTotal counts every
+  // gl.texParameteri call this manager issues; texParameteriSuppressedTotal
+  // counts params skipped because the per-texture cache already held the
+  // same value for the same pname (redundant re-bind/re-apply).
+  let texParameteriIssuedTotal = 0;
+  let texParameteriSuppressedTotal = 0;
 
   // Bind caches are keyed by texture unit; a missing key means the GL binding for
   // that unit is unknown (external code may have bound anything), so the next bind
@@ -356,9 +403,60 @@ export function createTextureManager(options = {}) {
   }
 
   // Requires `unit` to already be the active texture unit (see withActiveUnit).
+  // Dedup is cache-only under the manager's own accounting assumption that
+  // nothing outside this manager rebinds unit 0 between calls. The renderer
+  // and canvas host DO rebind unit 0 directly (every frame draws glyphs and
+  // images through TEXTURE_UNIT_MAIN=0 after uploads), so an upload path
+  // must not trust the cache alone: it verifies the live GL binding first
+  // (M908, see forceBindOnActiveUnit).
   function bindOnActiveUnit(texIdOrNull, handle, unit) {
     if (isCachedBound(unit, handle)) {
       suppressBind();
+      return false;
+    }
+    gl.bindTexture(TEXTURE_2D, handle);
+    recordBind(unit, texIdOrNull, handle);
+    return true;
+  }
+
+  // GL query for the texture currently bound on the active unit. Returns
+  // undefined when the answer is unknown (no getParameter, throwing getter,
+  // non-numeric result) so callers fall back to an explicit bind.
+  function readBoundHandleOnActiveUnit() {
+    const getParameterFn = glMethod('getParameter');
+    if (typeof getParameterFn !== 'function') return undefined;
+    let value;
+    try {
+      value = getParameterFn.call(gl, TEXTURE_BINDING_2D);
+    } catch (_queryError) {
+      return undefined;
+    }
+    // WebGL2 getParameter(TEXTURE_BINDING_2D) returns the texture object or
+    // null; mocks may return numbers/undefined, which count as unknown.
+    if (value === null || (typeof value === 'object' || typeof value === 'function')) return value;
+    return undefined;
+  }
+
+  // Upload-path bind (M908): texSubImage2D targets whichever texture is
+  // bound on unit 0 at call time, so a stale bind cache (external code
+  // rebound unit 0 since the last manager call) would silently upload the
+  // new pixels into the wrong texture — e.g. modal CJK glyphs rasterized
+  // after the menu frame landing in an image/gradient texture while the
+  // atlas texture keeps its stale contents. Verify the live binding via
+  // getParameter(TEXTURE_BINDING_2D) and bind explicitly on mismatch or
+  // unknown; dedup only when GL confirms our handle is bound.
+  function forceBindOnActiveUnit(texIdOrNull, handle, unit) {
+    const live = readBoundHandleOnActiveUnit();
+    if (live !== undefined && Object.is(live, handle)) {
+      if (isCachedBound(unit, handle)) {
+        suppressBind();
+        return false;
+      }
+      // GL already has our handle bound but the cache did not know:
+      // reconcile the cache without a redundant GL bind.
+      boundHandleByUnit.set(unit, handle);
+      boundTexIdByUnit.set(unit, texIdOrNull);
+      if (unit === 0) primaryBoundTexId = texIdOrNull;
       return false;
     }
     gl.bindTexture(TEXTURE_2D, handle);
@@ -377,6 +475,35 @@ export function createTextureManager(options = {}) {
       bound = bindOnActiveUnit(texIdOrNull, handle, targetUnit);
     });
     return bound;
+  }
+
+  // M934: per-texture texParameteri state cache. A texture record carries
+  // `appliedParams` (pname enum -> last value issued for that texture) so a
+  // redundant re-bind/re-apply of unchanged MIN/MAG_FILTER + WRAP_S/T never
+  // re-issues gl.texParameteri. The cache is per TEXTURE (keyed by handle via
+  // the record), never per unit, so params can never leak across units: the
+  // caller must bind the target handle on the active unit BEFORE calling
+  // applyTextureParams. The cache is invalidated with the record on
+  // release/destroy (a recreated texture starts with an empty cache, so its
+  // initial params always issue) and cleared wholesale by
+  // invalidateBindCache()/onContextLost(), because a restored context has
+  // fresh GL objects whose parameters hold GL defaults, not our cached
+  // values — re-applying after restore must re-issue.
+  function applyTextureParams(rec, desired) {
+    // `desired` is a Map pname -> value. Only mismatched/missing entries
+    // issue; each issued param updates the record cache.
+    let issued = 0;
+    for (const [pname, value] of desired) {
+      if (rec.appliedParams.has(pname) && Object.is(rec.appliedParams.get(pname), value)) {
+        texParameteriSuppressedTotal += 1;
+        continue;
+      }
+      gl.texParameteri(TEXTURE_2D, pname, value);
+      texParameteriIssuedTotal += 1;
+      issued += 1;
+      rec.appliedParams.set(pname, value);
+    }
+    return issued;
   }
 
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
@@ -500,11 +627,29 @@ export function createTextureManager(options = {}) {
       }
       const enums = formatEnumInfo(formatName);
 
-      const filterName = createOptions.filter === undefined || createOptions.filter === null
+      let filterName = createOptions.filter === undefined || createOptions.filter === null
         ? (formatName === 'rgba32f' ? 'nearest' : 'linear')
         : safeLowerString(createOptions.filter);
       if (filterName !== 'linear' && filterName !== 'nearest') {
         throw new RangeError(`createTexture: unsupported filter "${describeValue(createOptions.filter)}" (expected linear or nearest)`);
+      }
+      // M934: explicit M912 sampling hints win over the filter field when
+      // they ask for nearest filtering: a `sampling: 'nearest'` / `filter`
+      // already nearest, or an `imageRendering: 'pixelated'|'crisp-edges'`
+      // keyword (the M912 render-plan payload fields), selects NEAREST for
+      // BOTH MAG and MIN below. Read sampling first, then imageRendering;
+      // neither overrides an explicit non-nearest `filter` unless the hint
+      // itself is nearest — i.e. nearest wins, linear hints never downgrade
+      // an explicit nearest filter. Direct glyph/font atlas callers build
+      // their textures through the assembly texture pipeline with
+      // filter:'linear' and no sampling hint, so they keep LINEAR (M934
+      // regression guard in getTextureInfo / the sampling test suite).
+      const samplingHint = normalizeSamplingHint(readHintField(createOptions, 'sampling'));
+      const renderingHint = samplingHint === null
+        ? normalizeSamplingHint(readHintField(createOptions, 'imageRendering'))
+        : null;
+      if (samplingHint === 'nearest' || renderingHint === 'nearest') {
+        filterName = 'nearest';
       }
       const wrapName = createOptions.wrap === undefined || createOptions.wrap === null
         ? 'clamp'
@@ -527,6 +672,14 @@ export function createTextureManager(options = {}) {
           }
           if (existing.filter !== filterName) {
             throw keyMismatchError(key, 'filter', filterName, existing.filter);
+          }
+          // M934: a keyed re-create whose sampling hint resolves to a
+          // different effective filter than the stored one is a mismatch
+          // too (existing.filter already reflects any hint applied at
+          // creation); the same key with the same effective filter is an
+          // idempotent refcount hit below.
+          if (existing.sampling !== filterName) {
+            throw keyMismatchError(key, 'sampling', filterName, existing.sampling);
           }
           if (existing.wrap !== wrapName) {
             throw keyMismatchError(key, 'wrap', wrapName, existing.wrap);
@@ -569,15 +722,26 @@ export function createTextureManager(options = {}) {
       const minFilter = filterName === 'nearest' ? NEAREST : LINEAR;
       const magFilter = filterName === 'nearest' ? NEAREST : LINEAR;
       const wrapMode = wrapName === 'repeat' ? REPEAT : CLAMP_TO_EDGE;
+      // M934: per-texture param cache for the fresh handle; starts empty so
+      // the initial MIN/MAG + WRAP set always issues exactly once.
+      const pendingRec = { appliedParams: new Map() };
+      const desiredParams = new Map([
+        [TEXTURE_MIN_FILTER, minFilter],
+        [TEXTURE_MAG_FILTER, magFilter],
+        [TEXTURE_WRAP_S, wrapMode],
+        [TEXTURE_WRAP_T, wrapMode],
+      ]);
 
       try {
         withActiveUnit(0, () => {
-          bindOnActiveUnit(null, handle, 0);
+          // M908: a fresh handle is never the live binding, but verify the
+          // same way as updateSubTexture so a hostile/echoing getParameter
+          // can never suppress the storage bind this texture needs.
+          forceBindOnActiveUnit(null, handle, 0);
           gl.texStorage2D(TEXTURE_2D, 1, enums.internalFormat, width, height);
-          gl.texParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, minFilter);
-          gl.texParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, magFilter);
-          gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_S, wrapMode);
-          gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_T, wrapMode);
+          // M934: this texture is bound on unit 0 right now (post-bind), so
+          // the cached param apply can never leak onto another unit/texture.
+          applyTextureParams(pendingRec, desiredParams);
 
           if (hasData) {
             normalizeUnpackState();
@@ -627,7 +791,13 @@ export function createTextureManager(options = {}) {
         height,
         format: formatName,
         filter: filterName,
+        // M934: effective sampling after hint resolution (mirrors filter;
+        // glyph/font atlases created without a hint stay 'linear').
+        sampling: filterName,
         wrap: wrapName,
+        // M934: cache of texParameteri values actually issued for THIS
+        // texture (pname -> value); transferred from pendingRec.
+        appliedParams: pendingRec.appliedParams,
         internalFormat: enums.internalFormat,
         glFormat: enums.format,
         type: enums.type,
@@ -697,9 +867,42 @@ export function createTextureManager(options = {}) {
         height: rec.height,
         format: rec.format,
         filter: rec.filter,
+        // M934: effective sampling ('nearest' for pixelated hint textures,
+        // 'linear' for defaults and every glyph/font atlas).
+        sampling: rec.sampling,
         wrap: rec.wrap,
         refCount: rec.refCount,
         byteLength: rec.byteLength,
+      };
+    },
+
+    // M934: re-apply a texture's stored MIN/MAG/Wrap params through the
+    // per-texture cache. Binds the texture on unit 0 first (inside
+    // withActiveUnit, so params can never leak to another unit's texture),
+    // then issues only the params whose cached value differs — a redundant
+    // re-bind with unchanged params issues zero texParameteri calls. After
+    // a context loss the cache is empty, so the first re-apply re-issues
+    // the full set. Returns { issued, suppressed } for this call.
+    applyTextureParams(texIdOrKey) {
+      const rec = requireRecord(texIdOrKey, 'applyTextureParams');
+      const minFilter = rec.filter === 'nearest' ? NEAREST : LINEAR;
+      const magFilter = rec.filter === 'nearest' ? NEAREST : LINEAR;
+      const wrapMode = rec.wrap === 'repeat' ? REPEAT : CLAMP_TO_EDGE;
+      const desired = new Map([
+        [TEXTURE_MIN_FILTER, minFilter],
+        [TEXTURE_MAG_FILTER, magFilter],
+        [TEXTURE_WRAP_S, wrapMode],
+        [TEXTURE_WRAP_T, wrapMode],
+      ]);
+      const issuedBefore = texParameteriIssuedTotal;
+      const suppressedBefore = texParameteriSuppressedTotal;
+      withActiveUnit(0, () => {
+        forceBindOnActiveUnit(rec.texId, rec.handle, 0);
+        applyTextureParams(rec, desired);
+      });
+      return {
+        issued: texParameteriIssuedTotal - issuedBefore,
+        suppressed: texParameteriSuppressedTotal - suppressedBefore,
       };
     },
 
@@ -746,7 +949,12 @@ export function createTextureManager(options = {}) {
       }
 
       withActiveUnit(0, () => {
-        bindOnActiveUnit(rec.texId, rec.handle, 0);
+        // M908: never trust the dedup cache alone here. The renderer rebinds
+        // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
+        // binds the cache can claim our handle is bound while GL targets a
+        // different texture; texSubImage2D would then upload new glyph
+        // pixels into the wrong texture and the atlas stays blank.
+        forceBindOnActiveUnit(rec.texId, rec.handle, 0);
         normalizeUnpackState();
         if (hasPixels) {
           gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
@@ -766,6 +974,24 @@ export function createTextureManager(options = {}) {
       boundTexIdByUnit.clear();
       primaryBoundTexId = null;
       lastKnownActiveEnum = null;
+      // M934: a bind-cache invalidation is also the context-loss /
+      // context-restore boundary callers already use (texture-presenter
+      // calls it around external binds). A restored context holds fresh GL
+      // texture objects at GL defaults, so every per-texture param cache
+      // must reset here — otherwise a later re-apply would wrongly
+      // suppress params the new context never received.
+      for (const rec of byId.values()) {
+        rec.appliedParams.clear();
+      }
+    },
+
+    // M934: explicit context-loss notification. Drops the bind caches and
+    // every per-texture param cache (the GL objects are gone); the next
+    // applyTextureParams / createTexture re-issues the full param set on
+    // the restored context. Safe to call redundantly (idempotent).
+    onContextLost() {
+      api.invalidateBindCache();
+      return api.getStats();
     },
 
     resetFrameCounters() {
@@ -798,6 +1024,8 @@ export function createTextureManager(options = {}) {
         released: texturesReleasedTotal,
         budgetRejections: budgetRejectionsTotal,
         peakTextureBytes,
+        texParameteriIssued: texParameteriIssuedTotal,
+        texParameteriSuppressed: texParameteriSuppressedTotal,
       };
     },
 

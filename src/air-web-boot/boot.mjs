@@ -71,7 +71,12 @@
  *      composite is set, so BACKDROP_BLUR items are consumed instead of dropped; an explicit
  *      `options.composite` still wins verbatim). Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
  *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, ...) are validated
- *      by the factory and forwarded verbatim; `resourceMap` caller entries seed the live
+ *      by the factory and forwarded verbatim; M897 also forwards the animation
+ *      sampling channel (`options.animationStartMs`, `options.keyframesOf`,
+ *      `options.getKeyframes`) so a host-pinned clock origin / explicit keyframes
+ *      provider reaches the runtime (absent both, the resolver registry fed from
+ *      compiled CSS text samples game `@keyframes` on the boot path).
+ *      `resourceMap` caller entries seed the live
  *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
  *      Explicit host options (`contextAttributes`, `canvas`, `gl`) are validated and forwarded
  *      to host creation. For `canvas2d` also create the air-canvas-host texture presenter.
@@ -314,6 +319,7 @@ import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs
 import { collectBackdropBlurItems } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
+import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
 import { createSvgResourceRegistry } from '../air-svg/index.mjs';
@@ -353,7 +359,8 @@ import {
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
-import { collectRootNodeIds, planPresentSplit, sliceDrawPlanView } from './present-split.mjs';
+import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
+import { collectRootNodeIds, fullViewportVeilCount, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -379,6 +386,12 @@ const MAX_RECORDED_ERRORS = 100;
 // pending media) until the episode settles. `options.mediaGateTimeoutMs` overrides the
 // budget (0 = fail open on the first pending tick, Infinity = disable the timeout).
 export const DEFAULT_MEDIA_GATE_TIMEOUT_MS = 5000;
+// M897: safe-area env source keys consulted when the explicit viewport and
+// options carry none. The repository-wide canonical normalizer in
+// viewport-env/safe-area.mjs stays the single parser; these keys only name
+// the boot-level option fields (`options.safeArea`, `options.safeAreaInsets`,
+// flat `safeAreaInset*` / `safe-area-inset-*` fields) plus host/env duck-types.
+const SAFE_AREA_EDGES = Object.freeze(['top', 'right', 'bottom', 'left']);
 // M701 R6: bound the deferred-resize flush loop (a resize emitted from inside the
 // flush's own virtual resize dispatch is coalesced into one more pass, never forever).
 const MAX_DEFERRED_RESIZE_PASSES = 8;
@@ -501,6 +514,28 @@ function validateFactoryInput(input) {
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
+  // M897: keyframes providers accept the shapes air-runtime's lookup accepts
+  // (function `(name) => frames`, Map, plain `{ name: frames }` object, or a
+  // `[{ name, frames }]` list); primitives fail closed.
+  const validateKeyframeProvider = (name, value) => {
+    if (value === undefined || value === null) return;
+    if (typeof value === 'function' || Array.isArray(value) || isObjectLike(value)) return;
+    throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: ${name} must be a function, Map, object or array of keyframe blocks`);
+  };
+  validateKeyframeProvider('keyframesOf', options.keyframesOf);
+  validateKeyframeProvider('getKeyframes', options.getKeyframes);
+  validateKeyframeProvider('keyframesOf', deps.keyframesOf);
+  validateKeyframeProvider('getKeyframes', deps.getKeyframes);
+  if (options.animationStartMs !== undefined && options.animationStartMs !== null
+    && (typeof options.animationStartMs !== 'number' || !Number.isFinite(options.animationStartMs) || options.animationStartMs < 0)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.animationStartMs must be a finite non-negative number');
+  }
+  if (options.safeArea !== undefined && options.safeArea !== null && typeof options.safeArea !== 'object') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.safeArea must be an object');
+  }
+  if (options.safeAreaInsets !== undefined && options.safeAreaInsets !== null && typeof options.safeAreaInsets !== 'object') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.safeAreaInsets must be an object');
+  }
   if (options.hostOptions !== undefined && options.hostOptions !== null
     && (!isObjectLike(options.hostOptions) || Array.isArray(options.hostOptions))) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.hostOptions must be an object');
@@ -741,6 +776,11 @@ function validateFactoryInput(input) {
     holdClockWhileMediaGated,
     svgMaxEntries,
     svgDecodeTimeoutMs,
+    animationStartMs: options.animationStartMs !== undefined && options.animationStartMs !== null ? options.animationStartMs : null,
+    keyframesOf: options.keyframesOf !== undefined && options.keyframesOf !== null ? options.keyframesOf : (deps.keyframesOf !== undefined && deps.keyframesOf !== null ? deps.keyframesOf : null),
+    getKeyframes: options.getKeyframes !== undefined && options.getKeyframes !== null ? options.getKeyframes : (deps.getKeyframes !== undefined && deps.getKeyframes !== null ? deps.getKeyframes : null),
+    safeAreaOption: options.safeArea !== undefined && options.safeArea !== null ? options.safeArea : null,
+    safeAreaInsetsOption: options.safeAreaInsets !== undefined && options.safeAreaInsets !== null ? options.safeAreaInsets : null,
   };
 }
 
@@ -796,7 +836,11 @@ export function createAirGameBoot(input = {}) {
   let initialLayoutInfo = null;
   let hostCreationOptions = null;
   let hostFactory = null;
+  let resolverEnvWrap = null;
   let viewport = { ...DEFAULT_BOOT_VIEWPORT };
+  let safeAreaInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let wxSafeAreaCache = null;
+  let animationInfo = null;
   let resolvedMode = cfg.mode === 'auto' ? null : cfg.mode;
   let detectedMode = null;
   let baseUrlResolved = null;
@@ -929,6 +973,10 @@ export function createAirGameBoot(input = {}) {
     resizeCoalesced: 0,
     resizeApplied: 0,
     resizeFlushCapped: 0,
+    // M933: later-segment backdrop prefix skips on webgl2-3d (cumulative
+    // replay segments whose leading root items the drain already passed).
+    segmentPrefixSkips: 0,
+    segmentPrefixSkippedInstances: 0,
   };
 
   const boot = {
@@ -973,6 +1021,7 @@ export function createAirGameBoot(input = {}) {
     gl: null,
     glSourceUnwrap: null,
     initialLayout: null,
+    animation: null,
     resourceMap: null,
     svgRegistry: null,
     docImageLoader: null,
@@ -1151,9 +1200,167 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  function safeAreaInsetsFromSource(source, width, height) {
+    if (!source || typeof source !== 'object') return null;
+    // `normalizeSafeAreaInsetsInput` reads a bare `{top,right,bottom,left}`
+    // map as inset distances and a `safeArea`-nested / wx-marked rect against
+    // the window size; a `safeAreaInsets` wrapper needs unwrapping first
+    // (the canonical normalizer does not descend into it). For wx rects the
+    // rect's own windowWidth/windowHeight win over the caller hint: a
+    // mid-render refresh at a drifting host size (e.g. readLiveViewport
+    // syncing the closure viewport from host.getViewport) must not derive
+    // the rect against the wrong window and throw to zeros.
+    const rectWindow = (candidate) => {
+      if (!candidate || typeof candidate !== 'object') return null;
+      const w = Number(candidate.windowWidth);
+      const h = Number(candidate.windowHeight);
+      return Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0 ? { width: w, height: h } : null;
+    };
+    const hintFor = (value) => rectWindow(value)
+      || rectWindow(value && typeof value === 'object' ? value.safeArea : null)
+      || (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
+        ? { width, height }
+        : undefined);
+    try {
+      if (source.safeAreaInsets && typeof source.safeAreaInsets === 'object' && !source.safeArea) {
+        const normalized = normalizeSafeAreaInsetsInput(
+          source.safeAreaInsets,
+          hintFor(source.safeAreaInsets),
+        );
+        return { ...normalized };
+      }
+      const normalized = normalizeSafeAreaInsetsInput(source, hintFor(source));
+      return { ...normalized };
+    } catch {
+      return null;
+    }
+  }
+
+  function hasAnySafeAreaSource(source) {
+    if (!source || typeof source !== 'object') return false;
+    if (source.safeAreaInsets || source.safeArea || source['safe-area'] || source.insets) return true;
+    if (source.env && typeof source.env === 'object' && hasAnySafeAreaSource(source.env)) return true;
+    return SAFE_AREA_EDGES.some((edge) => (
+      source[edge] !== undefined
+      || source[`safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`] !== undefined
+      || source[`safe-area-inset-${edge}`] !== undefined
+    ));
+  }
+
+  function anyInsetPositive(insets) {
+    return SAFE_AREA_EDGES.some((edge) => insets && insets[edge] > 0);
+  }
+
+  function resolveViewportSafeAreaInsets(width, height) {
+    const optionValue = cfg.viewportExplicit
+      && cfg.viewportOption
+      && typeof cfg.viewportOption === 'object'
+      ? cfg.viewportOption
+      : null;
+    const fromViewport = optionValue ? safeAreaInsetsFromSource(optionValue, width, height) : null;
+    if (fromViewport && (anyInsetPositive(fromViewport) || hasAnySafeAreaSource(optionValue))) return fromViewport;
+    if (cfg.safeAreaInsetsOption) {
+      const fromOption = safeAreaInsetsFromSource(cfg.safeAreaInsetsOption, width, height);
+      if (fromOption) return fromOption;
+    }
+    if (cfg.safeAreaOption) {
+      const fromOption = safeAreaInsetsFromSource({ safeArea: cfg.safeAreaOption }, width, height);
+      if (fromOption) return fromOption;
+    }
+    const fromOptionsFlat = safeAreaInsetsFromSource(options, width, height);
+    if (fromOptionsFlat && (anyInsetPositive(fromOptionsFlat) || hasAnySafeAreaSource(options))) {
+      return fromOptionsFlat;
+    }
+    const fromHostViewport = host && typeof host.getViewport === 'function'
+      ? (() => { try { return host.getViewport(); } catch { return null; } })()
+      : null;
+    const hostInsets = safeAreaInsetsFromSource(fromHostViewport, width, height);
+    if (hostInsets && (anyInsetPositive(hostInsets) || hasAnySafeAreaSource(fromHostViewport))) return hostInsets;
+    const hostMedia = host && typeof host.getMediaState === 'function'
+      ? (() => { try { return host.getMediaState(); } catch { return null; } })()
+      : null;
+    const mediaInsets = safeAreaInsetsFromSource(hostMedia, width, height);
+    if (mediaInsets && (anyInsetPositive(mediaInsets) || hasAnySafeAreaSource(hostMedia))) return mediaInsets;
+    const envInsets = safeAreaInsetsFromSource(hasAnySafeAreaSource(env) ? env : null, width, height);
+    if (envInsets && (anyInsetPositive(envInsets) || hasAnySafeAreaSource(env))) {
+      // An env-level `safeArea` rect without window geometry yet derives
+      // zeros here; keep walking so the wx leg below (which carries the
+      // window size) can still supply the real insets.
+      if (anyInsetPositive(envInsets)) return envInsets;
+    }
+    const envWindow = env && env.window && typeof env.window === 'object' ? env.window : null;
+    const windowInsets = envWindow && hasAnySafeAreaSource(envWindow)
+      ? safeAreaInsetsFromSource(envWindow, width, height)
+      : null;
+    if (windowInsets && anyInsetPositive(windowInsets)) return windowInsets;
+    const wxValue = env && env.wx && typeof env.wx.getSystemInfoSync === 'function'
+      ? (() => {
+        if (wxSafeAreaCache && wxSafeAreaCache.width === width && wxSafeAreaCache.height === height) return wxSafeAreaCache.value;
+        try {
+          const value = env.wx.getSystemInfoSync();
+          wxSafeAreaCache = { width, height, value };
+          return value;
+        } catch { return null; }
+      })()
+      : null;
+    const wxInsets = safeAreaInsetsFromSource(wxValue, width, height);
+    if (wxInsets && (anyInsetPositive(wxInsets) || hasAnySafeAreaSource(wxValue))) return wxInsets;
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+
+  function viewportWithSafeArea() {
+    return {
+      ...viewport,
+      env: {
+        safeAreaInsets: { ...safeAreaInsets },
+        safeAreaInsetTop: safeAreaInsets.top,
+        safeAreaInsetRight: safeAreaInsets.right,
+        safeAreaInsetBottom: safeAreaInsets.bottom,
+        safeAreaInsetLeft: safeAreaInsets.left,
+        'safe-area-inset-top': safeAreaInsets.top,
+        'safe-area-inset-right': safeAreaInsets.right,
+        'safe-area-inset-bottom': safeAreaInsets.bottom,
+        'safe-area-inset-left': safeAreaInsets.left,
+      },
+      safeAreaInsets: { ...safeAreaInsets },
+      safeAreaInsetTop: safeAreaInsets.top,
+      safeAreaInsetRight: safeAreaInsets.right,
+      safeAreaInsetBottom: safeAreaInsets.bottom,
+      safeAreaInsetLeft: safeAreaInsets.left,
+      'safe-area-inset-top': safeAreaInsets.top,
+      'safe-area-inset-right': safeAreaInsets.right,
+      'safe-area-inset-bottom': safeAreaInsets.bottom,
+      'safe-area-inset-left': safeAreaInsets.left,
+    };
+  }
+
+  function refreshSafeAreaInsets(width, height) {
+    const next = resolveViewportSafeAreaInsets(width, height);
+    const changed = !sameSafeAreaInsets(safeAreaInsets, next);
+    safeAreaInsets = next;
+    if (changed) {
+      const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+        ? handle.styleResolver
+        : null;
+      if (resolver && typeof resolver.invalidateAll === 'function') {
+        try { resolver.invalidateAll(); } catch { /* best-effort; next resolve re-reads */ }
+      }
+    }
+    return { ...next };
+  }
+
+  function sameSafeAreaInsets(a, b) {
+    return !!a && !!b
+      && a.top === b.top
+      && a.right === b.right
+      && a.bottom === b.bottom
+      && a.left === b.left;
+  }
+
   function readLiveViewport() {
     const live = readPlatformViewport(host, viewport);
     if (live) viewport = { width: live.width, height: live.height, dpr: live.dpr };
+    refreshSafeAreaInsets(viewport.width, viewport.height);
     return { ...viewport };
   }
 
@@ -1174,6 +1381,10 @@ export function createAirGameBoot(input = {}) {
     const bootViewport = normalizeViewportInput(boot.viewport);
     if (bootViewport) return bootViewport;
     return { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
+  }
+
+  function currentViewportForAssembly() {
+    return viewportWithSafeArea();
   }
 
   function explicitContextAttributes() {
@@ -1730,7 +1941,7 @@ export function createAirGameBoot(input = {}) {
       mapNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
         ? docSync.resolveAssemblyNode(liveNode)
         : null),
-      getResolveOptions: () => ({ viewport: currentAssemblyViewport() }),
+      getResolveOptions: () => ({ viewport: currentViewportForAssembly() }),
       resolveLiveStyle: (liveNode, resolver, resolveOptions) => (docSync
         && typeof docSync.refreshLiveStyle === 'function'
         ? docSync.refreshLiveStyle(liveNode, resolver, resolveOptions)
@@ -2732,7 +2943,8 @@ export function createAirGameBoot(input = {}) {
       vp = null;
     }
     if (!vp) vp = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
-    const key = `${vp.width}x${vp.height}@${vp.dpr}`;
+    refreshSafeAreaInsets(vp.width, vp.height);
+    const key = `${vp.width}x${vp.height}@${vp.dpr}|${safeAreaInsets.top},${safeAreaInsets.right},${safeAreaInsets.bottom},${safeAreaInsets.left}`;
     if (lastMediaViewportKey === null) {
       lastMediaViewportKey = key;
       return;
@@ -2977,11 +3189,113 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    // M933 (crossy runtime backdrop segments): the air-runtime backdrop path
+    // draws a tick as cumulative-replay segments — every segment carries the
+    // FULL plan items on the draw input (`runtime.mjs` drawSegmentPart passes
+    // `{ ...segDrawPlan, items: drawPlan.items }`) while the packed buffer
+    // grows cumulatively. Segment 0 therefore fails planPresentSplit's
+    // declared-count guard (190 packed != 337 items) and takes the
+    // drain-then-whole-plan fallback, which is exactly the backdrop ordering
+    // the split exists to avoid. Segment 1's cumulative pack coincides with
+    // the full count (337 == 337), so the split suddenly fires there: its
+    // 2-instance prefix repaints the opaque propagated html/body background
+    // (#7ecdf2), the once-per-tick drain is already consumed (no-op), and the
+    // 335-instance suffix repaints the same backdrop over the 3D scene.
+    // Decide the split/drain against the SAME packed space the renderer
+    // draws: when the declared count disagrees with items.length but the
+    // packed buffer still holds a leading prefix of that same plan
+    // (segment 0; instances match items[0..count) — packed meta when the
+    // runtime carries it, else the leading full-viewport opaque/zero-alpha
+    // paints the veil sweep recognizes), drain AFTER that buffered prefix
+    // instead of before the whole draw. The prefix paints, the game pass
+    // runs over it, and the segment-local instances after it (the segment's
+    // own UI, never the root backdrop) paint above the scene; segment-local
+    // buffers (count < items.length after the segment offset) keep the
+    // legacy fallback. Fail closed to the legacy path on any other shape.
+    function bufferedSegmentSplit(planArg, rootIds) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return null;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return null;
+        const total = items.length;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        const buffered = Number.isInteger(declared) && declared >= 0 && declared <= total
+          ? declared
+          : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+        if (!Number.isInteger(buffered) || buffered <= 0 || buffered >= total) return null;
+        if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return null;
+        const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
+        if (meta && meta.length >= buffered) {
+          let aligned = true;
+          for (let i = 0; i < buffered; i += 1) {
+            if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+          }
+          if (!aligned) return null;
+        }
+        const rootPrefix = rootBackgroundPrefixCount(items, rootIds);
+        const veil = fullViewportVeilCount(items, rootIds, instances);
+        const prefix = rootPrefix + veil;
+        if (prefix <= 0 || prefix > buffered) return null;
+        return { prefix, total: buffered };
+      } catch {
+        return null;
+      }
+    }
+
+    // M933: on a later cumulative segment (segmentIndex >= 1) the drain is
+    // already consumed, so a firing split must not re-emit the leading root
+    // prefix + veil over the presented scene. Skip exactly that below-insert
+    // prefix (computed in the same item space) and draw only the suffix;
+    // foreground items at/above the cut still paint. Any other shape keeps
+    // the legacy full draw. Never throws in the frame loop.
+    function laterSegmentSkip(planArg, rootIds) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return null;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return null;
+        const total = items.length;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        if (declared !== undefined && declared !== total) return null;
+        const prefix = rootBackgroundPrefixCount(items, rootIds)
+          + fullViewportVeilCount(items, rootIds, instances);
+        if (prefix <= 0 || prefix >= total) return null;
+        return prefix;
+      } catch {
+        return null;
+      }
+    }
+
+    function segmentIndexOf(ctxArg) {
+      if (!ctxArg || typeof ctxArg !== 'object') return null;
+      const idx = ctxArg.segmentIndex;
+      return Number.isInteger(idx) && idx >= 0 ? idx : null;
+    }
+
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
-      const split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      const segmentIndex = segmentIndexOf(ctxArg);
+      // M933: later cumulative-replay segments on webgl2-3d never re-emit the
+      // below-insert prefix over the scene (see bufferedSegmentSplit above).
+      // Segment 0 / segment-less draws keep the full split behaviour.
+      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
+        const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
+        if (skip !== null) {
+          const view = sliceDrawPlanView(planArg, packedArg, skip, planArg.items.length);
+          stats.segmentPrefixSkips += 1;
+          stats.segmentPrefixSkippedInstances += skip;
+          return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+        }
+      }
+      let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      if (!split && needsSplitDrain && rootIds.size > 0) {
+        split = bufferedSegmentSplit(planArg, rootIds);
+      }
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
@@ -3187,11 +3501,15 @@ export function createAirGameBoot(input = {}) {
     if (handle && typeof handle.getViewport === 'function') {
       try {
         const parsed = normalizeViewportInput(handle.getViewport());
-        if (parsed) return parsed;
+        if (parsed) {
+          refreshSafeAreaInsets(parsed.width, parsed.height);
+          return parsed;
+        }
       } catch {
         // Fall back to the cached boot viewport.
       }
     }
+    refreshSafeAreaInsets(viewport.width, viewport.height);
     return { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
   }
 
@@ -3209,7 +3527,7 @@ export function createAirGameBoot(input = {}) {
     if (!doc || typeof doc.hasPendingDirty !== 'function' || doc.hasPendingDirty()) syncLiveDocument();
     const resolver = handle && handle.styleResolver ? handle.styleResolver : null;
     try {
-      const record = docSync.refreshLiveStyle(liveNode, resolver, { viewport: currentAssemblyViewport() });
+      const record = docSync.refreshLiveStyle(liveNode, resolver, { viewport: currentViewportForAssembly() });
       if (record !== null && record !== undefined) return record;
     } catch {
       // Fall through to the cached style record.
@@ -3221,6 +3539,13 @@ export function createAirGameBoot(input = {}) {
     return !!a && !!b && a.width === b.width && a.height === b.height && a.dpr === b.dpr;
   }
 
+  function sameResizeValue(a, b) {
+    if (!sameViewportValue(a, b)) return false;
+    const aInsets = a && a.safeAreaInsets ? a.safeAreaInsets : safeAreaInsets;
+    const bInsets = b && b.safeAreaInsets ? b.safeAreaInsets : safeAreaInsets;
+    return sameSafeAreaInsets(aInsets, bInsets);
+  }
+
   // M701 R6: queue a resize observed while a frame (or deferred resize flush) is in flight.
   // Coalescing decision: the latest viewport wins, intermediate sizes are dropped without a
   // layout pass or virtual resize dispatch, and a resize that returns to the currently
@@ -3229,7 +3554,8 @@ export function createAirGameBoot(input = {}) {
   function queueDeferredResize(next) {
     if (!next) return false;
     const applied = appliedViewport();
-    if (sameViewportValue(next, applied)) {
+    const appliedWithInsets = { ...applied, safeAreaInsets: { ...safeAreaInsets } };
+    if (sameResizeValue(next, appliedWithInsets)) {
       if (pendingResize) {
         pendingResize = null;
         stats.resizeCoalesced += 1;
@@ -3237,16 +3563,35 @@ export function createAirGameBoot(input = {}) {
       return false;
     }
     if (pendingResize) {
-      if (sameViewportValue(next, pendingResize)) return true;
+      if (sameResizeValue(next, pendingResize)) return true;
       stats.resizeCoalesced += 1;
     }
     stats.resizeDeferred += 1;
-    pendingResize = { width: next.width, height: next.height, dpr: next.dpr };
+    pendingResize = {
+      width: next.width,
+      height: next.height,
+      dpr: next.dpr,
+      safeAreaInsets: next.safeAreaInsets ? { ...next.safeAreaInsets } : { ...safeAreaInsets },
+    };
     return true;
   }
 
   function commitResizeViewport(next) {
     viewport = { width: next.width, height: next.height, dpr: next.dpr };
+    if (next.safeAreaInsets) {
+      const changed = !sameSafeAreaInsets(safeAreaInsets, next.safeAreaInsets);
+      safeAreaInsets = { ...next.safeAreaInsets };
+      if (changed) {
+        const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+          ? handle.styleResolver
+          : null;
+        if (resolver && typeof resolver.invalidateAll === 'function') {
+          try { resolver.invalidateAll(); } catch { /* best-effort */ }
+        }
+      }
+    } else {
+      refreshSafeAreaInsets(viewport.width, viewport.height);
+    }
     boot.viewport = { ...viewport };
     applyScreenCanvasSizing();
   }
@@ -3302,7 +3647,7 @@ export function createAirGameBoot(input = {}) {
   function refreshLayoutForResize() {
     if (!handle || disposed) return false;
     if (rendering && !resizeFlushActive) {
-      queueDeferredResize({ width: viewport.width, height: viewport.height, dpr: viewport.dpr });
+      queueDeferredResize({ ...viewport, safeAreaInsets: { ...safeAreaInsets } });
       return false;
     }
     if (layoutFeedback && typeof layoutFeedback.invalidateBoxes === 'function') {
@@ -3347,7 +3692,7 @@ export function createAirGameBoot(input = {}) {
     const vp = currentAssemblyViewport();
     const timestamp = nowMs();
     const resolver = handle.styleResolver && typeof handle.styleResolver === 'object' ? handle.styleResolver : null;
-    const resolveOptions = { viewport: vp, timestamp };
+    const resolveOptions = { viewport: viewportWithSafeArea(), timestamp };
     const styleCache = new Map();
     const resolveResolverRecord = (node) => {
       if (!resolver || typeof resolver.resolveNode !== 'function') return null;
@@ -3417,7 +3762,7 @@ export function createAirGameBoot(input = {}) {
     if (!rootNode) return false;
     try {
       const result = engine.layoutTree(rootNode, {
-        viewport: { width: vp.width, height: vp.height, dpr: vp.dpr },
+        viewport: viewportWithSafeArea(),
         timestamp,
         getStyleRecord,
         measureTextRun,
@@ -3938,6 +4283,17 @@ export function createAirGameBoot(input = {}) {
       loop = null;
       attempt('loop', () => activeLoop.stop());
     }
+    // M897: restore the resolver env-injection wrappers after assembly
+    // teardown (below) would be too late if the assembly disposed first;
+    // restore here FIRST so a shared resolver returns to its own shape.
+    // (docSync disposal below also restores its own layer on the same
+    // resolver; ordering across the two layers is handled by each
+    // restore() only unwrapping its own marked functions.)
+    if (resolverEnvWrap) {
+      const wrap = resolverEnvWrap;
+      resolverEnvWrap = null;
+      attempt('resolverEnvWrap', () => wrap.restore());
+    }
     // M737: boot owns the default composite pipeline when no user composite
     // was supplied; dispose it before the assembly so its FBO pool frees
     // while GL is still usable. A throwing dispose is a teardown error.
@@ -4133,6 +4489,7 @@ export function createAirGameBoot(input = {}) {
       throw airWebBootError(CODES.VIEWPORT_INVALID, `air-web-boot: ${vpResolved.reason}`);
     }
     viewport = { ...vpResolved.viewport };
+    refreshSafeAreaInsets(viewport.width, viewport.height);
     boot.viewport = { ...viewport };
     applyScreenCanvasSizing();
 
@@ -4214,6 +4571,21 @@ export function createAirGameBoot(input = {}) {
     gameFrameQueue = createFrameQueue();
     ensureBootClock();
     bootPlatform = createBootPlatform(() => host, gameFrameQueue, bootClock);
+    if (bootPlatform && typeof bootPlatform.getViewport === 'function') {
+      const originalGetViewport = bootPlatform.getViewport;
+      bootPlatform.getViewport = () => {
+        let raw = null;
+        try { raw = originalGetViewport(); } catch { raw = null; }
+        const parsed = normalizeViewportInput(raw) || { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
+        // An explicit boot viewport stays authoritative for insets: only
+        // refresh when the host size actually drives the boot viewport
+        // (no explicit viewport), otherwise a host reporting a different
+        // size (e.g. wx 640x480 default env) would wipe explicit insets
+        // derived against the pinned window size.
+        if (!cfg.viewportExplicit) refreshSafeAreaInsets(parsed.width, parsed.height);
+        return viewportWithSafeArea();
+      };
+    }
     boot.frameQueue = gameFrameQueue;
 
     // 7. Virtual webhost
@@ -4222,7 +4594,7 @@ export function createAirGameBoot(input = {}) {
       doc,
       env,
       platform: bootPlatform,
-      viewport: { ...viewport },
+      viewport: viewportWithSafeArea(),
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
     };
@@ -4616,10 +4988,30 @@ export function createAirGameBoot(input = {}) {
       // Plain object viewports stay live across host resizes: air-assembly's
       // resolveViewportOption re-invokes function viewports on every read, so the runtime,
       // renderer and AIR1 layout follow boot.viewport instead of freezing the initial box.
+      // M897: the getter returns the boot viewport enriched with the live
+      // safe-area env (`viewport.env` + flat inset keys) so style resolution
+      // can resolve env(safe-area-inset-*) when the host reports insets.
       assemblyOptions.viewport = typeof cfg.viewportOption === 'function'
-        ? cfg.viewportOption
-        : () => ({ ...viewport });
+        ? () => {
+          let raw = null;
+          try { raw = cfg.viewportOption(); } catch { raw = null; }
+          const parsed = normalizeViewportInput(raw);
+          if (parsed) {
+            viewport = { ...parsed };
+            const fnInsets = safeAreaInsetsFromSource(raw, parsed.width, parsed.height);
+            if (fnInsets && (fnInsets.top > 0 || fnInsets.right > 0 || fnInsets.bottom > 0 || fnInsets.left > 0)) {
+              safeAreaInsets = fnInsets;
+            } else {
+              refreshSafeAreaInsets(parsed.width, parsed.height);
+            }
+          }
+          return viewportWithSafeArea();
+        }
+        : () => viewportWithSafeArea();
     }
+    if (cfg.animationStartMs !== null) assemblyOptions.animationStartMs = cfg.animationStartMs;
+    if (cfg.keyframesOf) assemblyOptions.keyframesOf = cfg.keyframesOf;
+    else if (cfg.getKeyframes) assemblyOptions.getKeyframes = cfg.getKeyframes;
     if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
     for (const key of [
       'shaper', 'fontBytes', 'fontFaces', 'fontFamilies', 'fontFamily', 'loadFont',
@@ -4647,6 +5039,155 @@ export function createAirGameBoot(input = {}) {
       if (isAirWebBootError(err)) throw err;
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
       throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });
+    }
+    // M897: record the animation channel actually wired into the assembly so
+    // diagnostics can prove @keyframes sampling is reachable on the boot path.
+    {
+      let compiledKeyframes = 0;
+      try {
+        const handleStats = created && typeof created.getStats === 'function' ? created.getStats() : null;
+        compiledKeyframes = handleStats && handleStats.css && typeof handleStats.css.keyframesCount === 'number'
+          ? handleStats.css.keyframesCount
+          : 0;
+      } catch {
+        compiledKeyframes = 0;
+      }
+      animationInfo = {
+        startMs: cfg.animationStartMs,
+        provider: cfg.keyframesOf ? 'keyframesOf' : (cfg.getKeyframes ? 'getKeyframes' : null),
+        compiledKeyframes,
+      };
+      boot.animation = { ...animationInfo };
+    }
+    // M897: the runtime normalizes the platform viewport to
+    // `{width,height,scrollX,scrollY,dpr}` before style resolution, so
+    // safe-area insets must ride the resolve OPTIONS env channel instead:
+    // wrap the assembly resolver's resolve entry points to inject the live
+    // `env` (viewport fields still win inside the resolver) and invalidate
+    // its cache whenever the insets actually move. Restored on dispose /
+    // cleanup below via `resolverEnvWrap`.
+    {
+      const resolver = created && created.styleResolver && typeof created.styleResolver === 'object'
+        ? created.styleResolver
+        : null;
+      const wrappedNames = ['resolveTree', 'resolveNode', 'resolveDirty', 'resolvePseudo'];
+      if (resolver && usingRealAssembly) {
+        const originals = {};
+        let wrapOk = true;
+        for (const name of wrappedNames) {
+          if (typeof resolver[name] !== 'function') { wrapOk = false; break; }
+          originals[name] = resolver[name];
+        }
+        if (wrapOk) {
+          // Per-method options index (mirrors doc-sync RESOLVER_METHODS):
+          // resolvePseudo(node, pseudoElement, options) carries options at
+          // args[2]; injecting at args[1] would clobber the pseudo name.
+          const optionsIndexByName = {
+            resolveTree: 1,
+            resolveNode: 1,
+            resolveDirty: 1,
+            resolvePseudo: 2,
+          };
+          const injectEnv = (args, optionsIndex) => {
+            const opts = args[optionsIndex] && typeof args[optionsIndex] === 'object' ? args[optionsIndex] : {};
+            // The resolver reads safe-area insets from the VIEWPORT object
+            // (`getSafeAreaInsets(viewport)` in normalizeViewport) — the
+            // top-level resolve-options `env` only feeds pointer/hover
+            // media state. The runtime hands resolution a viewport it has
+            // already normalized to `{width,height,scrollX,scrollY,dpr}`,
+            // stripping insets, so mirror the live insets onto that
+            // viewport object as top-level fields (any viewport-supplied
+            // inset already present wins by only filling missing edges).
+            const live = viewportWithSafeArea();
+            const baseVp = opts.viewport && typeof opts.viewport === 'object' ? opts.viewport : {};
+            const baseInsets = baseVp.safeAreaInsets && typeof baseVp.safeAreaInsets === 'object' ? baseVp.safeAreaInsets : null;
+            const mergedInsets = {};
+            for (const edge of SAFE_AREA_EDGES) {
+              mergedInsets[edge] = baseInsets && typeof baseInsets[edge] === 'number' && Number.isFinite(baseInsets[edge])
+                ? baseInsets[edge]
+                : safeAreaInsets[edge];
+            }
+            const withVp = {
+              ...baseVp,
+              safeAreaInsets: mergedInsets,
+              safeAreaInsetTop: mergedInsets.top,
+              safeAreaInsetRight: mergedInsets.right,
+              safeAreaInsetBottom: mergedInsets.bottom,
+              safeAreaInsetLeft: mergedInsets.left,
+              'safe-area-inset-top': mergedInsets.top,
+              'safe-area-inset-right': mergedInsets.right,
+              'safe-area-inset-bottom': mergedInsets.bottom,
+              'safe-area-inset-left': mergedInsets.left,
+            };
+            const withEnv = {
+              ...opts,
+              viewport: withVp,
+              env: { ...live.env, ...(opts.env && typeof opts.env === 'object' ? opts.env : {}) },
+            };
+            args[optionsIndex] = withEnv;
+            return args;
+          };
+          for (const name of wrappedNames) {
+            const original = originals[name];
+            const optionsIndex = optionsIndexByName[name] ?? 1;
+            const wrapped = function wrappedResolverCall(...callArgs) {
+              return original.apply(this, injectEnv(callArgs.slice(), optionsIndex));
+            };
+            try {
+              resolver[name] = wrapped;
+            } catch {
+              wrapOk = false;
+              break;
+            }
+          }
+          if (wrapOk) {
+            for (const name of wrappedNames) {
+              try { resolver[name].__m897EnvWrapped = true; } catch { /* frozen wrapper still functions */ }
+            }
+            resolverEnvWrap = {
+              resolver,
+              originals,
+              restore() {
+                // Layers on this resolver (outermost last): originals ->
+                // boot env-injection (marked __m897EnvWrapped) -> docSync
+                // syncAware wrappers (installed later by attachResolver).
+                // docSync.dispose() restores ITS layer by writing back the
+                // function it captured as `original` (our marked wrapper),
+                // so by the time boot restore runs, the current method may
+                // be our marked wrapper again (restorable directly) or still
+                // docSync's wrapper (docSync not yet disposed — restore
+                // runs BEFORE docSync in cleanup order). Walk the chain:
+                // unwrap docSync layers by following each syncAware
+                // wrapper's captured original via a temp probe is not
+                // possible without calling it, so instead REPLACE any
+                // non-original current value with the true original when
+                // the current layer is either ours or docSync's syncAware
+                // wrapper (identified by name). This leaves the resolver
+                // at its pre-boot shape regardless of docSync dispose
+                // having run.
+                let restored = 0;
+                for (const name of wrappedNames) {
+                  try {
+                    const current = resolver[name];
+                    if (!current || current === originals[name]) continue;
+                    const isOurs = current.__m897EnvWrapped === true;
+                    const isDocSync = current.name === 'syncAwareResolverCall';
+                    if (isOurs || isDocSync) {
+                      resolver[name] = originals[name];
+                      restored += 1;
+                    }
+                  } catch { /* best-effort restore */ }
+                }
+                return restored;
+              },
+            };
+          } else {
+            for (const name of wrappedNames) {
+              try { if (originals[name] && resolver[name] !== originals[name]) resolver[name] = originals[name]; } catch { /* best-effort */ }
+            }
+          }
+        }
+      }
     }
     // Track the handle before the disposed check so a dispose racing the awaited factory
     // still tears the created assembly down during cleanup.
@@ -4737,7 +5278,16 @@ export function createAirGameBoot(input = {}) {
       try {
         const off = host.onResize((pushedViewport) => {
           if (disposed) return;
-          const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          const nextParsed = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          const pushedInsets = safeAreaInsetsFromSource(pushedViewport, nextParsed.width, nextParsed.height)
+            || safeAreaInsetsFromSource(
+              host && typeof host.getViewport === 'function'
+                ? (() => { try { return host.getViewport(); } catch { return null; } })()
+                : null,
+              nextParsed.width,
+              nextParsed.height,
+            );
+          const next = pushedInsets ? { ...nextParsed, safeAreaInsets: pushedInsets } : nextParsed;
           // M701 R6: a resize observed while a frame (or a deferred resize flush) is in
           // flight must not nest a second layout pass / assembly frame inside the active
           // one. Coalesce to the latest viewport and apply once when the frame ends.
@@ -4753,7 +5303,8 @@ export function createAirGameBoot(input = {}) {
           // readLiveViewport() may have synced the closure from host.getViewport() without
           // applying it, and a real resize to that size must still go through.
           const applied = appliedViewport();
-          if (sameViewportValue(next, applied)) return;
+          const appliedWithInsets = { ...applied, safeAreaInsets: { ...safeAreaInsets } };
+          if (sameResizeValue(next, appliedWithInsets)) return;
           commitResizeViewport(next);
           refreshLayoutForResize();
           stats.resizeApplied += 1;
@@ -4954,6 +5505,18 @@ export function createAirGameBoot(input = {}) {
       ownsHost,
       baseUrl: boot.baseUrl || null,
       viewport: { ...viewport },
+      viewportEnv: {
+        safeAreaInsets: { ...safeAreaInsets },
+        safeAreaInsetTop: safeAreaInsets.top,
+        safeAreaInsetRight: safeAreaInsets.right,
+        safeAreaInsetBottom: safeAreaInsets.bottom,
+        safeAreaInsetLeft: safeAreaInsets.left,
+      },
+      animation: animationInfo ? { ...animationInfo } : {
+        startMs: cfg.animationStartMs,
+        provider: cfg.keyframesOf ? 'keyframesOf' : (cfg.getKeyframes ? 'getKeyframes' : null),
+        compiledKeyframes: 0,
+      },
       html: { loaded: typeof boot.html === 'string', length: typeof boot.html === 'string' ? boot.html.length : 0 },
       css: { sources: cssSources.map((s) => ({ ...s })), textCount: cssTexts.length },
       scripts: scriptSummary ? {
@@ -4996,6 +5559,13 @@ export function createAirGameBoot(input = {}) {
         // M737: default-pipeline forwards (0 when a user composite owns the
         // pass or no GL was reachable at assembly creation).
         compositeBackdropRuns: stats.compositeBackdropRuns,
+        // M933: later-segment root-prefix skips (cumulative replay guard);
+        // present only once a skip actually fired so legacy frames keep
+        // their exact diagnostics shape.
+        ...(stats.segmentPrefixSkips > 0 ? {
+          segmentPrefixSkips: stats.segmentPrefixSkips,
+          segmentPrefixSkippedInstances: stats.segmentPrefixSkippedInstances,
+        } : {}),
         // M683 R5: mirror imageResources.gatedFrames beside the other frame counters.
         mediaGatedFrames: stats.mediaGatedFrames,
         loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,

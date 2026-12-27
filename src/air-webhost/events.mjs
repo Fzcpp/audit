@@ -39,6 +39,287 @@ export class VErrorEvent extends VEvent {
   }
 }
 
+function readEventInit(init) {
+  return init && typeof init === 'object' ? init : {};
+}
+
+// Dictionary reads follow the existing VEvent convention: a present member
+// is coerced with Number(...), non-finite values collapse to 0, an absent
+// member stays undefined so callers can apply fallback chains, and a
+// throwing getter propagates out of the constructor untouched.
+function providedNumber(options, key) {
+  const value = options[key];
+  if (value === undefined) return undefined;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function providedInteger(options, key) {
+  const num = providedNumber(options, key);
+  return num === undefined ? undefined : Math.trunc(num);
+}
+
+function firstNumber(...values) {
+  for (const value of values) {
+    if (value !== undefined) return value;
+  }
+  return 0;
+}
+
+function defineReadOnlyField(target, key, value) {
+  try {
+    Object.defineProperty(target, key, {
+      value,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
+  } catch {
+    // A constructed instance is always a fresh object; this only guards a
+    // hostile Proxy `this` from a subclassed construction path.
+  }
+}
+
+const KEY_CODE_BY_KEY = Object.freeze({
+  ' ': 32, Spacebar: 32, Enter: 13, Escape: 27, Tab: 9, Backspace: 8,
+  Delete: 46, Insert: 45, Home: 36, End: 35, PageUp: 33, PageDown: 34,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+  CapsLock: 20, Shift: 16, Control: 17, Alt: 18, Meta: 91, ContextMenu: 93,
+  Pause: 19, PrintScreen: 44, NumLock: 144, ScrollLock: 145,
+  ';': 186, '=': 187, ',': 188, '-': 189, '.': 190, '/': 191, '`': 192,
+  '[': 219, '\\': 220, ']': 221, "'": 222,
+});
+
+const KEY_CODE_BY_CODE = Object.freeze({
+  Enter: 13, NumpadEnter: 13, Space: 32, Escape: 27, Tab: 9, Backspace: 8,
+  Delete: 46, Insert: 45, Home: 36, End: 35, PageUp: 33, PageDown: 34,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+  CapsLock: 20, ShiftLeft: 16, ShiftRight: 16,
+  ControlLeft: 17, ControlRight: 17, AltLeft: 18, AltRight: 18,
+  MetaLeft: 91, MetaRight: 92, ContextMenu: 93,
+  Pause: 19, PrintScreen: 44, NumLock: 144, ScrollLock: 145,
+  Semicolon: 186, Equal: 187, Comma: 188, Minus: 189, Period: 190,
+  Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220,
+  BracketRight: 221, Quote: 222,
+  NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109,
+  NumpadDecimal: 110, NumpadDivide: 111,
+});
+
+function keyCodeForCode(code) {
+  if (typeof code !== 'string' || code === '') return 0;
+  if (code.startsWith('Key') && code.length === 4) {
+    const c = code.charCodeAt(3);
+    if (c >= 65 && c <= 90) return c;
+  }
+  if (code.startsWith('Digit') && code.length === 6) {
+    const c = code.charCodeAt(5);
+    if (c >= 48 && c <= 57) return c;
+  }
+  if (code.startsWith('Numpad') && code.length === 7) {
+    const c = code.charCodeAt(6);
+    if (c >= 48 && c <= 57) return 96 + (c - 48);
+  }
+  if (code.startsWith('F') && code.length >= 2) {
+    const n = Number(code.slice(1));
+    if (Number.isInteger(n) && n >= 1 && n <= 24) return 111 + n;
+  }
+  const named = KEY_CODE_BY_CODE[code];
+  return named === undefined ? 0 : named;
+}
+
+function keyCodeForKey(key) {
+  if (typeof key !== 'string' || key === '') return 0;
+  const named = KEY_CODE_BY_KEY[key];
+  if (named !== undefined) return named;
+  if (key.length === 1) {
+    const c = key.charCodeAt(0);
+    if (c >= 65 && c <= 90) return c;
+    if (c >= 97 && c <= 122) return c - 32;
+    if (c >= 48 && c <= 57) return c;
+  }
+  return 0;
+}
+
+export class VUIEvent extends VEvent {
+  constructor(type, init) {
+    const options = readEventInit(init);
+    const detail = providedInteger(options, 'detail');
+    const view = options.view;
+    super(type, options);
+    defineReadOnlyField(this, 'detail', detail === undefined ? 0 : detail);
+    defineReadOnlyField(this, 'view', view === undefined ? null : view);
+  }
+
+  getModifierState(key) {
+    const k = String(key);
+    if (k === 'Alt') return Boolean(this.altKey);
+    if (k === 'Control') return Boolean(this.ctrlKey);
+    if (k === 'Meta') return Boolean(this.metaKey);
+    if (k === 'Shift') return Boolean(this.shiftKey);
+    return false;
+  }
+}
+
+export class VMouseEvent extends VUIEvent {
+  constructor(type, init) {
+    const options = readEventInit(init);
+    const givenClientX = providedNumber(options, 'clientX');
+    const givenClientY = providedNumber(options, 'clientY');
+    const givenPageX = providedNumber(options, 'pageX');
+    const givenPageY = providedNumber(options, 'pageY');
+    const givenX = providedNumber(options, 'x');
+    const givenY = providedNumber(options, 'y');
+    const givenScreenX = providedNumber(options, 'screenX');
+    const givenScreenY = providedNumber(options, 'screenY');
+    const givenOffsetX = providedNumber(options, 'offsetX');
+    const givenOffsetY = providedNumber(options, 'offsetY');
+    const givenMovementX = providedNumber(options, 'movementX');
+    const givenMovementY = providedNumber(options, 'movementY');
+    const clientX = firstNumber(givenClientX, givenPageX, givenX);
+    const clientY = firstNumber(givenClientY, givenPageY, givenY);
+    const pageX = firstNumber(givenPageX, givenClientX, givenX);
+    const pageY = firstNumber(givenPageY, givenClientY, givenY);
+    const x = firstNumber(givenX, clientX);
+    const y = firstNumber(givenY, clientY);
+    const button = providedInteger(options, 'button');
+    const buttons = providedInteger(options, 'buttons');
+    const relatedTarget = options.relatedTarget;
+    const ctrlKey = options.ctrlKey;
+    const shiftKey = options.shiftKey;
+    const altKey = options.altKey;
+    const metaKey = options.metaKey;
+    super(type, options);
+    defineReadOnlyField(this, 'screenX', firstNumber(givenScreenX, clientX));
+    defineReadOnlyField(this, 'screenY', firstNumber(givenScreenY, clientY));
+    defineReadOnlyField(this, 'clientX', clientX);
+    defineReadOnlyField(this, 'clientY', clientY);
+    defineReadOnlyField(this, 'x', x);
+    defineReadOnlyField(this, 'y', y);
+    defineReadOnlyField(this, 'pageX', pageX);
+    defineReadOnlyField(this, 'pageY', pageY);
+    defineReadOnlyField(this, 'offsetX', givenOffsetX === undefined ? 0 : givenOffsetX);
+    defineReadOnlyField(this, 'offsetY', givenOffsetY === undefined ? 0 : givenOffsetY);
+    defineReadOnlyField(this, 'movementX', givenMovementX === undefined ? 0 : givenMovementX);
+    defineReadOnlyField(this, 'movementY', givenMovementY === undefined ? 0 : givenMovementY);
+    defineReadOnlyField(this, 'ctrlKey', Boolean(ctrlKey));
+    defineReadOnlyField(this, 'shiftKey', Boolean(shiftKey));
+    defineReadOnlyField(this, 'altKey', Boolean(altKey));
+    defineReadOnlyField(this, 'metaKey', Boolean(metaKey));
+    defineReadOnlyField(this, 'button', button === undefined ? 0 : button);
+    defineReadOnlyField(this, 'buttons', buttons === undefined ? 0 : buttons);
+    defineReadOnlyField(this, 'relatedTarget', relatedTarget === undefined ? null : relatedTarget);
+  }
+}
+
+export class VWheelEvent extends VMouseEvent {
+  constructor(type, init) {
+    const options = readEventInit(init);
+    const deltaX = providedNumber(options, 'deltaX');
+    const deltaY = providedNumber(options, 'deltaY');
+    const deltaZ = providedNumber(options, 'deltaZ');
+    const deltaMode = providedInteger(options, 'deltaMode');
+    super(type, options);
+    defineReadOnlyField(this, 'deltaX', deltaX === undefined ? 0 : deltaX);
+    defineReadOnlyField(this, 'deltaY', deltaY === undefined ? 0 : deltaY);
+    defineReadOnlyField(this, 'deltaZ', deltaZ === undefined ? 0 : deltaZ);
+    defineReadOnlyField(this, 'deltaMode', deltaMode === undefined ? 0 : deltaMode);
+  }
+}
+
+Object.defineProperties(VWheelEvent, {
+  DOM_DELTA_PIXEL: { value: 0 },
+  DOM_DELTA_LINE: { value: 1 },
+  DOM_DELTA_PAGE: { value: 2 },
+});
+Object.defineProperties(VWheelEvent.prototype, {
+  DOM_DELTA_PIXEL: { value: 0 },
+  DOM_DELTA_LINE: { value: 1 },
+  DOM_DELTA_PAGE: { value: 2 },
+});
+
+export class VKeyboardEvent extends VUIEvent {
+  constructor(type, init) {
+    const options = readEventInit(init);
+    const keyValue = options.key;
+    const codeValue = options.code;
+    const key = keyValue === undefined ? '' : String(keyValue);
+    const code = codeValue === undefined ? '' : String(codeValue);
+    const location = providedInteger(options, 'location');
+    const repeat = options.repeat;
+    const isComposing = options.isComposing;
+    const ctrlKey = options.ctrlKey;
+    const shiftKey = options.shiftKey;
+    const altKey = options.altKey;
+    const metaKey = options.metaKey;
+    const givenKeyCode = providedInteger(options, 'keyCode');
+    const givenWhich = providedInteger(options, 'which');
+    const givenCharCode = providedInteger(options, 'charCode');
+    const derivedKeyCode = keyCodeForCode(code) || keyCodeForKey(key);
+    const keyCode = firstNumber(givenKeyCode, givenWhich, derivedKeyCode);
+    const which = firstNumber(givenWhich, givenKeyCode, derivedKeyCode);
+    const charCode = givenCharCode !== undefined
+      ? givenCharCode
+      : (key.length === 1 ? key.charCodeAt(0) : (key === 'Enter' ? 13 : 0));
+    super(type, options);
+    defineReadOnlyField(this, 'key', key);
+    defineReadOnlyField(this, 'code', code);
+    defineReadOnlyField(this, 'location', location === undefined ? 0 : location);
+    defineReadOnlyField(this, 'ctrlKey', Boolean(ctrlKey));
+    defineReadOnlyField(this, 'shiftKey', Boolean(shiftKey));
+    defineReadOnlyField(this, 'altKey', Boolean(altKey));
+    defineReadOnlyField(this, 'metaKey', Boolean(metaKey));
+    defineReadOnlyField(this, 'repeat', Boolean(repeat));
+    defineReadOnlyField(this, 'isComposing', Boolean(isComposing));
+    defineReadOnlyField(this, 'keyCode', keyCode);
+    defineReadOnlyField(this, 'which', which);
+    defineReadOnlyField(this, 'charCode', charCode);
+  }
+}
+
+export class VPointerEvent extends VMouseEvent {
+  constructor(type, init) {
+    const options = readEventInit(init);
+    const buttons = providedInteger(options, 'buttons');
+    const pressure = providedNumber(options, 'pressure');
+    const pointerId = providedInteger(options, 'pointerId');
+    const width = providedNumber(options, 'width');
+    const height = providedNumber(options, 'height');
+    const tangentialPressure = providedNumber(options, 'tangentialPressure');
+    const tiltX = providedNumber(options, 'tiltX');
+    const tiltY = providedNumber(options, 'tiltY');
+    const twist = providedNumber(options, 'twist');
+    const altitudeAngle = providedNumber(options, 'altitudeAngle');
+    const azimuthAngle = providedNumber(options, 'azimuthAngle');
+    const pointerTypeValue = options.pointerType;
+    const isPrimaryValue = options.isPrimary;
+    super(type, options);
+    defineReadOnlyField(this, 'pointerId', pointerId === undefined ? 1 : pointerId);
+    defineReadOnlyField(this, 'width', width === undefined ? 1 : width);
+    defineReadOnlyField(this, 'height', height === undefined ? 1 : height);
+    defineReadOnlyField(
+      this,
+      'pressure',
+      pressure === undefined ? ((buttons === undefined ? 0 : buttons) > 0 ? 0.5 : 0) : pressure,
+    );
+    defineReadOnlyField(this, 'tangentialPressure', tangentialPressure === undefined ? 0 : tangentialPressure);
+    defineReadOnlyField(this, 'tiltX', tiltX === undefined ? 0 : tiltX);
+    defineReadOnlyField(this, 'tiltY', tiltY === undefined ? 0 : tiltY);
+    defineReadOnlyField(this, 'twist', twist === undefined ? 0 : twist);
+    defineReadOnlyField(this, 'altitudeAngle', altitudeAngle === undefined ? Math.PI / 2 : altitudeAngle);
+    defineReadOnlyField(this, 'azimuthAngle', azimuthAngle === undefined ? 0 : azimuthAngle);
+    defineReadOnlyField(this, 'pointerType', pointerTypeValue === undefined ? 'mouse' : String(pointerTypeValue));
+    defineReadOnlyField(this, 'isPrimary', isPrimaryValue === undefined ? true : Boolean(isPrimaryValue));
+  }
+
+  getCoalescedEvents() {
+    return [];
+  }
+
+  getPredictedEvents() {
+    return [];
+  }
+}
+
 function safeSet(target, key, value) {
   try {
     target[key] = value;

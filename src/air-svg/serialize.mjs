@@ -66,8 +66,11 @@
  * `initial`/`unset`/`inherit` (or unresolved var()) declarations that reset
  * SVG presentation properties — the paint/opacity set plus every M690/M703
  * resolved extra prop — are baked to the CSS initial value (`inherit` and
- * `unset` on inherited properties copy the ancestor value; `unset` on the
- * non-inherited opacity family resets to 1), and explicit `!important` rules
+ * `unset` on inherited properties copy the ancestor value; per SVG2 the
+ * opacity family — `fill-opacity`/`stroke-opacity`/`stop-opacity`/
+ * `flood-opacity` — is inherited, so `unset` there copies the ancestor
+ * too, and only the genuinely non-inherited props (`opacity`, `overflow`,
+ * `clip-path`, …) reset to their initial value), and explicit `!important` rules
  * override stale inline/attribute opacity. A bare StyleRecord carries no
  * cascade provenance, so its default opacity of 1 does not overwrite an
  * authored opacity; pass the resolver object (or a plain object with an
@@ -230,6 +233,19 @@ const INHERITABLE_BAKE_PROPS = new Set([
   'visibility', 'pointer-events', 'font-size', 'font-family', 'font-weight',
   'font-style', 'letter-spacing', 'word-spacing', 'text-anchor',
   'color', 'font-variant-numeric',
+  // M910: the full SVG paint property set inherits per SVG2/CSS Fill & Stroke
+  // (fill, stroke, stroke-width, stroke-dasharray/offset, stroke-linecap/
+  // linejoin/miterlimit, fill-opacity, stroke-opacity, fill-rule, clip-rule
+  // — plus stop-color/stop-opacity, which inherit into gradient stops).
+  // An inherited-only cascade value for these must not clobber an authored
+  // presentation attribute either (attr beats inheritance), closing the
+  // clash-royale gap where a parent `.icon{fill:…}` rule repainted a child
+  // path that carried its own `fill=` attribute.
+  'fill', 'stroke', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap',
+  'stroke-linejoin', 'stroke-miterlimit', 'fill-rule', 'clip-rule',
+  'stop-color', 'flood-color', 'lighting-color',
+  'stop-opacity', 'flood-opacity',
 ]);
 const RESOLVED_EXTRA_PROPS = Object.freeze([
   'stop-opacity', 'flood-opacity',
@@ -319,13 +335,19 @@ const RESET_CAPABLE_PROPS = Object.freeze([
   ...RESOLVED_EXTRA_PROPS,
 ]);
 // `unset` is `inherit` for inherited properties and `initial` for the
-// non-inherited opacity family; the stroke-detail, rule, visibility and font
-// properties are all inherited per SVG/CSS.
-// `overflow` (for <svg> roots), `clip-path`/`mask`/`filter`/`marker-*`,
-// `mix-blend-mode` and `display` are not inherited; the rest of the M720
-// set inherits per SVG/CSS.
+// non-inherited properties; the paint/stroke-detail/rule/visibility/font
+// properties are all inherited per SVG/CSS Fill & Stroke (fill, stroke,
+// stroke-width, the dash/linecap/linejoin/miterlimit set, fill-rule,
+// clip-rule, stop-color/stop-opacity, flood-color/flood-opacity).
+// M910 correction: `fill-opacity`/`stroke-opacity`/`stop-opacity`/
+// `flood-opacity` were previously listed here as non-inherited, but
+// SVG2/css-fill-stroke-3 defines them as inherited — an `unset` /
+// `inherit` reset now copies the ancestor value for them instead of
+// forcing the initial 1. Only `opacity` itself (per-element group
+// alpha), `overflow` (for <svg> roots), `clip-path`/`mask`/`filter`/
+// `marker-*`, `mix-blend-mode` and `display` stay non-inherited.
 const RESET_NON_INHERITED_PROPS = new Set([
-  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+  'opacity',
   'overflow',
   'clip-path', 'mask', 'filter',
   'marker-start', 'marker-mid', 'marker-end',
@@ -574,13 +596,16 @@ function bakeCurrentColor(value, color) {
 }
 
 function tagLowerOf(node) {
-  if (typeof node._tagLower === 'string' && node._tagLower) {
-    return node._tagLower.toLowerCase();
+  // M910: hostile getters on `_tagLower`/`tagName`/`nodeName` degrade to ''.
+  let lower = undefined;
+  try { lower = node._tagLower; } catch { lower = undefined; }
+  if (typeof lower === 'string' && lower) return lower.toLowerCase();
+  let t = undefined;
+  try { t = node.tagName; } catch { t = undefined; }
+  if (typeof t !== 'string' || !t) {
+    try { t = node.nodeName; } catch { t = undefined; }
   }
-  const t = typeof node.tagName === 'string'
-    ? node.tagName
-    : (typeof node.nodeName === 'string' ? node.nodeName : '');
-  return t.toLowerCase();
+  return typeof t === 'string' ? t.toLowerCase() : '';
 }
 
 function resolveElementTag(node) {
@@ -588,7 +613,8 @@ function resolveElementTag(node) {
   if (!SVG_LOCAL_NAME_RE.test(lower)) return null;
   if (!SVG_ELEMENT_ALLOWLIST.has(lower)) return null;
   let tag = SVG_TAG_CANONICAL_EXTRA[lower] || canonicalSvgTagName(lower);
-  const candidate = node._tagCanonical;
+  let candidate = undefined;
+  try { candidate = node._tagCanonical; } catch { candidate = undefined; }
   if (typeof candidate === 'string' && candidate
     && candidate.toLowerCase() === lower
     && /^[A-Za-z][A-Za-z0-9._-]*$/.test(candidate)) {
@@ -600,7 +626,13 @@ function resolveElementTag(node) {
 }
 
 function childrenOf(node) {
-  return Array.isArray(node.childNodes) ? node.childNodes.slice() : [];
+  let kids;
+  try {
+    kids = node ? node.childNodes : null;
+  } catch {
+    return [];
+  }
+  return Array.isArray(kids) ? kids.slice() : [];
 }
 
 function textDataOf(node) {
@@ -611,20 +643,43 @@ function textDataOf(node) {
 }
 
 function attrEntries(node) {
-  if (node._attrs instanceof Map) return [...node._attrs.entries()];
-  if (node.attributes instanceof Map) return [...node.attributes.entries()];
-  if (typeof node.getAttributeNames === 'function') {
+  // M910: hostile duck-typed nodes may throw on any of these reads
+  // (`_attrs` getter, `getAttributeNames`, `attributes`); degrade to the
+  // next channel / empty list instead of propagating (never-throws).
+  const mapOf = (key) => {
+    let v;
+    try { v = node ? node[key] : undefined; } catch { return null; }
+    return v instanceof Map ? v : null;
+  };
+  const attrsMap = mapOf('_attrs');
+  if (attrsMap) {
+    try { return [...attrsMap.entries()]; } catch { /* fall through */ }
+  }
+  const named = mapOf('attributes');
+  if (named) {
+    try { return [...named.entries()]; } catch { /* fall through */ }
+  }
+  let getNames = null;
+  try { getNames = node ? node.getAttributeNames : null; } catch { getNames = null; }
+  if (typeof getNames === 'function') {
     const out = [];
-    for (const name of node.getAttributeNames()) {
-      let v = '';
-      try { v = node.getAttribute(name); } catch { v = ''; }
-      out.push([name, v ?? '']);
+    let names = null;
+    try { names = getNames.call(node); } catch { names = null; }
+    if (Array.isArray(names)) {
+      for (const name of names) {
+        let v = '';
+        try {
+          v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
+        } catch { v = ''; }
+        out.push([name, v ?? '']);
+      }
+      return out;
     }
     return out;
   }
-  if (node.attributes && typeof node.attributes === 'object') {
-    return Object.entries(node.attributes);
-  }
+  let attrsObj = null;
+  try { attrsObj = node ? node.attributes : null; } catch { attrsObj = null; }
+  if (attrsObj && typeof attrsObj === 'object') return Object.entries(attrsObj);
   return [];
 }
 
@@ -1802,18 +1857,26 @@ function parseStyleDecls(text) {
 }
 
 function plainStyleObjectDecls(style) {
+  // M910: a hostile style object (throwing getter, proxy trap) degrades
+  // per-key instead of aborting the whole element serialization.
   const out = [];
-  for (const key of Object.keys(style)) {
+  let keys = [];
+  try { keys = Object.keys(style); } catch { return out; }
+  for (const key of keys) {
     if (key === 'cssText' || key === 'length') continue;
-    const val = style[key];
+    let val;
+    try { val = style[key]; } catch { continue; }
     if (val === null || val === undefined || typeof val === 'function') continue;
     if (typeof val === 'object') {
-      if (typeof val.value === 'string' && val.value) {
-        out.push({ prop: normalizeStyleProp(key), value: val.value, important: val.important === true });
-      }
+      try {
+        if (typeof val.value === 'string' && val.value) {
+          out.push({ prop: normalizeStyleProp(key), value: val.value, important: val.important === true });
+        }
+      } catch { /* skip hostile nested object */ }
       continue;
     }
-    const value = String(val).trim();
+    let value = '';
+    try { value = String(val).trim(); } catch { continue; }
     if (value) {
       out.push({ prop: normalizeStyleProp(key), value, important: false });
     }
@@ -1822,21 +1885,32 @@ function plainStyleObjectDecls(style) {
 }
 
 function collectInlineDecls(node) {
-  const style = node.style;
+  // M910: `node.style` may be a throwing getter; `node.getAttribute`
+  // may throw too. Both degrade to the attribute-map channel / [].
+  let style;
+  try { style = node ? node.style : undefined; } catch { style = undefined; }
   if (typeof style === 'string' && style) return parseStyleDecls(style);
   if (style && typeof style === 'object') {
-    if (typeof style.cssText === 'string' && style.cssText) return parseStyleDecls(style.cssText);
+    let cssText = undefined;
+    try { cssText = style.cssText; } catch { cssText = undefined; }
+    if (typeof cssText === 'string' && cssText) return parseStyleDecls(cssText);
     return plainStyleObjectDecls(style);
   }
-  if (typeof node.getAttribute === 'function') {
+  let getAttr = null;
+  try { getAttr = node ? node.getAttribute : null; } catch { getAttr = null; }
+  if (typeof getAttr === 'function') {
     try {
-      const v = node.getAttribute('style');
+      const v = getAttr.call(node, 'style');
       if (typeof v === 'string' && v) return parseStyleDecls(v);
     } catch { /* fall through to attribute maps */ }
   }
-  const fromMap = node._attrs instanceof Map
-    ? node._attrs.get('style')
-    : (node.attributes instanceof Map ? node.attributes.get('style') : undefined);
+  let fromMap;
+  try {
+    const m = node && node._attrs instanceof Map
+      ? node._attrs
+      : (node && node.attributes instanceof Map ? node.attributes : null);
+    fromMap = m ? m.get('style') : undefined;
+  } catch { fromMap = undefined; }
   if (typeof fromMap === 'string' && fromMap) return parseStyleDecls(fromMap);
   return [];
 }
@@ -2036,11 +2110,19 @@ function customScopeFor(node, resolverEntry) {
   // declarations above override it for plain-object/no-resolver paths.
   const ancestors = [];
   const seen = new Set();
-  let cur = node && node.parentNode ? node.parentNode : null;
+  // M910: `parentNode` may be a throwing getter on hostile nodes.
+  const parentOf = (n) => {
+    try {
+      return n && typeof n === 'object' ? n.parentNode : null;
+    } catch {
+      return null;
+    }
+  };
+  let cur = parentOf(node);
   while (cur && typeof cur === 'object' && !seen.has(cur)) {
     seen.add(cur);
     ancestors.push(cur);
-    cur = cur.parentNode;
+    cur = parentOf(cur);
   }
   for (let i = ancestors.length - 1; i >= 0; i -= 1) collectFrom(ancestors[i]);
   if (resolverEntry && resolverEntry.rawCustom instanceof Map) {
@@ -2197,7 +2279,15 @@ function formatInheritedResetValue(prop, raw) {
 
 function resolveInheritedResetValue(resolver, node, prop) {
   const seen = new Set();
-  let cur = node && node.parentNode ? node.parentNode : null;
+  // M910: hostile `parentNode` getters degrade to the initial value.
+  const parentOf = (n) => {
+    try {
+      return n && typeof n === 'object' ? n.parentNode : null;
+    } catch {
+      return null;
+    }
+  };
+  let cur = parentOf(node);
   while (cur && !seen.has(cur)) {
     seen.add(cur);
     if (cur.nodeType === 1) {
@@ -2218,7 +2308,7 @@ function resolveInheritedResetValue(resolver, node, prop) {
       }
     }
     if (RESET_NON_INHERITED_PROPS.has(prop)) break;
-    cur = cur.parentNode;
+    cur = parentOf(cur);
   }
   return CSS_INITIAL_VALUES[prop];
 }
@@ -2296,10 +2386,21 @@ function readResolverCascaded(entry) {
 function resolveStyleFor(node, resolveStyle) {
   if (resolveStyle === null || resolveStyle === undefined) return null;
   if (typeof resolveStyle === 'function') {
-    return normalizeResolved(resolveStyle(node));
+    // M910: a throwing resolver callback degrades to "no resolved
+    // values" for this element instead of aborting the whole subtree.
+    try {
+      return normalizeResolved(resolveStyle(node));
+    } catch {
+      return null;
+    }
   }
   if (typeof resolveStyle.resolveNode === 'function') {
-    const raw = resolveStyle.resolveNode(node);
+    let raw;
+    try {
+      raw = resolveStyle.resolveNode(node);
+    } catch {
+      return null;
+    }
     const base = normalizeResolved(raw);
     const entry = readResolverEntry(resolveStyle, node);
     const resets = readResolverResets(resolveStyle, node, entry);
@@ -2349,6 +2450,201 @@ function resolveStyleFor(node, resolveStyle) {
  * scope serializeSvgNode builds from `options.customProps`. Returns the
  * scope for chaining.
  */
+/**
+ * Safe property read for hostile duck-typed nodes (M910): a throwing
+ * getter (`node.style`, `node.parentNode`, …) degrades to the fallback
+ * instead of propagating out of the serializer. `safeGet` is for plain
+ * reads only; structured channels (Maps, resolver caches) keep their
+ * own guarded reads.
+ */
+function safeGet(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parse a `viewBox` attribute string into `{minX, minY, width, height}`
+ * or null. All four numbers must be finite and width/height positive;
+ * malformed input (`NaN`, wrong arity, negative size) yields null so
+ * callers fall back gracefully instead of emitting `NaN` dimensions.
+ */
+function parseViewBox(raw) {
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  if (!(parts[2] > 0) || !(parts[3] > 0)) return null;
+  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+}
+
+const PAR_ALIGN_RE = /^(xMin|xMid|xMax)(YMin|YMid|YMax)$/;
+
+/**
+ * Parse a `preserveAspectRatio` attribute (M910). Returns
+ * `{alignX, alignY, meetOrSlice}` with `meetOrSlice` in
+ * `'meet'|'slice'`, or `{align: 'none'}` for `none`, or null for
+ * missing/garbage input (callers apply the SVG default `xMidYMid meet`).
+ * A bare alignment without a meet/slice token defaults to `meet`.
+ */
+function parsePreserveAspectRatio(raw) {
+  if (typeof raw !== 'string') return null;
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  if (tokens[0].toLowerCase() === 'none') return { align: 'none' };
+  const m = PAR_ALIGN_RE.exec(tokens[0]);
+  if (!m) return null;
+  let meetOrSlice = 'meet';
+  if (tokens.length > 1) {
+    const t = tokens[1].toLowerCase();
+    if (t === 'meet' || t === 'slice') meetOrSlice = t;
+    else return null;
+  }
+  return { alignX: m[1], alignY: m[2], meetOrSlice };
+}
+
+function parAlignOffset(align, viewportSize, viewBoxSize) {
+  // Free space along one axis; negative under `slice` (content overflows
+  // and is clipped), which centers/crops exactly like the spec formula.
+  const free = viewportSize - viewBoxSize;
+  if (align.endsWith('Min')) return 0;
+  if (align.endsWith('Max')) return free;
+  return free / 2;
+}
+
+/**
+ * Viewport transform (affine `[a b c d e f]`, M910) mapping viewBox
+ * coordinates into a `viewportW × viewportH` viewport under a parsed
+ * preserveAspectRatio:
+ *   x' = a*x + e, y' = d*y + f (b = c = 0; the transform is diagonal).
+ * `none` stretches independently per axis; `meet` uses
+ * `min(vw/vbw, vh/vbh)` and `slice` uses `max(...)`, with the leftover
+ * (possibly negative under slice) distributed by xMin/xMid/xMax and
+ * YMin/YMid/YMax. Returns null for non-positive/non-finite inputs.
+ */
+function viewportTransform(viewportW, viewportH, viewBox, par) {
+  if (!(viewportW > 0) || !(viewportH > 0)
+    || !Number.isFinite(viewportW) || !Number.isFinite(viewportH)) return null;
+  if (!viewBox || !(viewBox.width > 0) || !(viewBox.height > 0)) return null;
+  if (par && par.align === 'none') {
+    const sx = viewportW / viewBox.width;
+    const sy = viewportH / viewBox.height;
+    return [sx, 0, 0, sy, -viewBox.minX * sx, -viewBox.minY * sy];
+  }
+  const sx = viewportW / viewBox.width;
+  const sy = viewportH / viewBox.height;
+  const s = par && par.meetOrSlice === 'slice' ? Math.max(sx, sy) : Math.min(sx, sy);
+  if (!(s > 0) || !Number.isFinite(s)) return null;
+  const scaledW = viewBox.width * s;
+  const scaledH = viewBox.height * s;
+  const alignX = par ? par.alignX : 'xMid';
+  const alignY = par ? par.alignY : 'YMid';
+  const e = parAlignOffset(alignX, viewportW, scaledW) - viewBox.minX * s;
+  const f = parAlignOffset(alignY, viewportH, scaledH) - viewBox.minY * s;
+  return [s, 0, 0, s, e, f];
+}
+
+/**
+ * `svgViewportTransform(node, viewportW, viewportH)` (M910): the
+ * preserveAspectRatio viewport transform for an `<svg>`/`<symbol>`/
+ * `<view>`/`<image>`-like node carrying `viewBox` +
+ * `preserveAspectRatio` attributes, mapping its viewBox into the given
+ * pixel viewport. Returns the affine `[a,b,c,d,e,f]` or null when the
+ * viewBox or the viewport is unusable — never throws. The serializer
+ * uses this to bake nested viewport transforms (see serializeElement);
+ * hosts may also call it directly for layout/debug.
+ */
+export function svgViewportTransform(node, viewportW, viewportH) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+    return viewportTransform(viewportW, viewportH, vb, parsePreserveAspectRatio(attrValueFor(node, 'preserveaspectratio')));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a nested `<svg>`/`<symbol>` viewport size against its parent
+ * viewport (M910): absolute lengths (unitless / `px`) pass through,
+ * percentages resolve against the parent axis, anything else (missing,
+ * `auto`, other units) is null. Both axes must resolve for a baked
+ * transform; a single resolved axis falls back to the viewBox aspect.
+ */
+function resolveNestedViewport(node, parentW, parentH) {
+  const parseLen = (raw, parentSize) => {
+    if (typeof raw !== 'string') return null;
+    const t = raw.trim();
+    const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
+    if (pct) {
+      const n = Number(pct[1]);
+      return parentSize > 0 && Number.isFinite(n)
+        ? (n / 100) * parentSize
+        : null;
+    }
+    const abs = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(t);
+    if (!abs) return null;
+    const n = Number(abs[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  let w = parseLen(attrValueFor(node, 'width'), parentW);
+  let h = parseLen(attrValueFor(node, 'height'), parentH);
+  // One resolved attribute axis does NOT aspect-fill here yet: the
+  // caller (serializeElement) first lets an inline-style declaration
+  // supply the other axis, and only aspect-fills when both channels
+  // leave it open. The public wrapper below does the fill itself.
+  if (w === null || h === null) {
+    return { width: w, height: h };
+  }
+  const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+  if (vb) {
+    if (w !== null && h === null) h = (w * vb.height) / vb.width;
+    else if (h !== null && w === null) w = (h * vb.width) / vb.height;
+  }
+  return { width: w, height: h };
+}
+
+/**
+ * `svgNestedViewportSize(node, parentW, parentH)` (M910): the resolved
+ * viewport size of a nested `<svg>` element — its `width`/`height`
+ * attributes with `%` resolved against the parent viewport and `px`/
+ * unitless lengths taken literally; a single resolved axis scales
+ * through the viewBox aspect. Returns `{width, height}` with null axes
+ * when unresolvable — never throws.
+ */
+export function svgNestedViewportSize(node, parentW, parentH) {
+  try {
+    if (!node || typeof node !== 'object') return { width: null, height: null };
+    const { width, height } = resolveNestedViewport(node, parentW, parentH);
+    // Public contract: a single resolved axis scales through the
+    // viewBox aspect (the serializer resolves the other channels
+    // before falling back to this fill).
+    const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+    if (!vb) return { width, height };
+    if (width !== null && height === null) {
+      return { width, height: (width * vb.height) / vb.width };
+    }
+    if (height !== null && width === null) {
+      return { width: (height * vb.width) / vb.height, height };
+    }
+    return { width, height };
+  } catch {
+    return { width: null, height: null };
+  }
+}
+
+function fmtMatrixNum(n) {
+  if (!Number.isFinite(n)) return '0';
+  if (Math.abs(n) < 1e-12) return '0';
+  const rounded = Math.round(n * 1e6) / 1e6;
+  return String(rounded);
+}
+
+function matrixTransformAttr(m) {
+  return `matrix(${fmtMatrixNum(m[0])} ${fmtMatrixNum(m[1])} ${fmtMatrixNum(m[2])} ${fmtMatrixNum(m[3])} ${fmtMatrixNum(m[4])} ${fmtMatrixNum(m[5])})`;
+}
+
 function attrValueFor(node, lowerName) {
   if (node && typeof node.getAttribute === 'function') {
     try {
@@ -2358,8 +2654,13 @@ function attrValueFor(node, lowerName) {
     } catch { /* fall through to attribute maps */ }
   }
   const maps = [];
-  if (node && node._attrs instanceof Map) maps.push(node._attrs);
-  if (node && node.attributes instanceof Map) maps.push(node.attributes);
+  // M910: hostile `_attrs`/`attributes` getters degrade to no maps.
+  try {
+    if (node && node._attrs instanceof Map) maps.push(node._attrs);
+  } catch { /* skip hostile getter */ }
+  try {
+    if (node && node.attributes instanceof Map) maps.push(node.attributes);
+  } catch { /* skip hostile getter */ }
   for (const map of maps) {
     for (const [k, v] of map) {
       if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
@@ -2400,18 +2701,10 @@ function parseSvgLengthAttr(value) {
  * pixels round at their own boundary.
  */
 export function svgIntrinsicSizeOf(node) {
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
-  const vbRaw = attrValueFor(node, 'viewbox');
-  let vbW = null;
-  let vbH = null;
-  if (typeof vbRaw === 'string') {
-    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
-      && parts[2] > 0 && parts[3] > 0) {
-      vbW = parts[2];
-      vbH = parts[3];
-    }
-  }
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
+  const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+  const vbW = vb ? vb.width : null;
+  const vbH = vb ? vb.height : null;
   const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
   const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
   if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
@@ -2432,15 +2725,9 @@ export function svgIntrinsicSizeOf(node) {
  * neither source determines a positive finite ratio.
  */
 export function svgAspectRatioOf(node) {
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
-  const vbRaw = attrValueFor(node, 'viewbox');
-  if (typeof vbRaw === 'string') {
-    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
-      && parts[2] > 0 && parts[3] > 0) {
-      return { width: parts[2], height: parts[3] };
-    }
-  }
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
+  const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+  if (vb) return { width: vb.width, height: vb.height };
   const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
   const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
   if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
@@ -2517,7 +2804,7 @@ export function svgCssWidthPxOf(node, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
   const rootFontSize = opts.rootFontSize;
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) {
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) {
     return { kind: 'none', value: null };
   }
   // 1. StyleRecord / resolver channels (same sources rootEffectiveColor reads).
@@ -2620,7 +2907,13 @@ export function mergeCustomPropsIntoScope(scope, customProps) {
  * exactly the way the serializer's option-color path does.
  */
 export function buildCustomScopeFor(node, customProps) {
-  const scope = customScopeFor(node && node.parentNode ? node.parentNode : null, null);
+  let parent = null;
+  try {
+    parent = node && typeof node === 'object' ? node.parentNode : null;
+  } catch {
+    parent = null;
+  }
+  const scope = customScopeFor(parent, null);
   return mergeCustomPropsIntoScope(scope, customProps);
 }
 
@@ -2903,6 +3196,21 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const rootOverride = isRoot && ctx.overrideColor !== null && ctx.overrideColor !== undefined
     ? ctx.overrideColor
     : null;
+  // M910: `<use>` shadow inheritance. A referenced element's own
+  // `currentColor` paint resolves in the use element's color context
+  // (SVG2 shadow-tree inheritance), not the definition site's. The
+  // serializer is single-pass source-order, so it cannot know the
+  // use-instance color when it reaches a `<defs>` definition that
+  // appears earlier. Solution: when a `<use>` contributes a concrete
+  // color that differs from the definition-site effective color, emit
+  // the use element's color as a `color` presentation attribute on the
+  // use element itself. Standalone viewers then re-resolve the shadow
+  // tree's `currentColor` against the use-instance color, matching
+  // native rendering, while the definition keeps its source-order
+  // bake for direct rendering. The `color` attribute is only emitted
+  // when the use element does not already carry one (authored or
+  // resolved), so explicit colors are never clobbered.
+  const isUseElement = lower === 'use';
   let effectiveColor = inheritedColor;
   // M720: an inherited-only resolver `color` must not outrank an authored
   // `color` attribute on this element (attribute beats inheritance); only a
@@ -2934,6 +3242,28 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       effectiveColor = ownColor;
     }
   }
+
+  // M910 `<use>` shadow color: a concrete use-instance color that came
+  // from the use element's own cascade (resolver direct pin, inline
+  // style, or color attribute) must ride on the emitted `<use>` so the
+  // shadow tree re-resolves `currentColor` there in standalone viewers.
+  // Inherited-only color (no own declaration) needs no emission: the
+  // definition-site bake already used that same inherited chain... except
+  // when the definition sits under a different ancestor — in that case
+  // the use element's effectiveColor (which already walked its own
+  // ancestor chain) IS the correct shadow color, so emit it whenever it
+  // differs from the inheritedColor the definition would have seen.
+  // The emission is suppressed when the element already carries a color
+  // attribute/inline declaration that will be emitted verbatim.
+  const useShadowColor = isUseElement
+    && effectiveColor !== inheritedColor
+    && typeof effectiveColor === 'string'
+    && effectiveColor
+    && effectiveColor !== DEFAULT_COLOR
+    ? effectiveColor
+    : (isUseElement && ownColor !== null && effectiveColor !== DEFAULT_COLOR
+      ? effectiveColor
+      : null);
 
   const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
@@ -2993,6 +3323,14 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   }
   if (rootOverride !== null) {
     overrides.set('color', bakeCurrentColor(rootOverride, effectiveColor));
+  } else if (useShadowColor !== null
+    && !overrides.has('color')
+    && !attrs.has('color')
+    && declValue(inlineDecls, 'color') === null) {
+    // M910: carry the use-instance color onto the emitted `<use>` (see
+    // the useShadowColor note above). Only when nothing else already
+    // emits a color for this element.
+    overrides.set('color', bakeCurrentColor(useShadowColor, effectiveColor));
   }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
@@ -3103,15 +3441,135 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     else attrs.set(prop, { name: prop, value: v });
   }
 
+  // M910: nested viewport transform bake. A non-root `<svg>` with a
+  // viewBox establishes a new viewport: its width/height (px, % of the
+  // parent viewport — or only via an inline style, which the emitted
+  // attribute viewport below reconciles the same way) plus
+  // preserveAspectRatio define the mapping from viewBox coordinates
+  // into the parent's coordinate system. Standalone viewers apply
+  // this automatically when the nested svg carries explicit
+  // width/height — but percentage sizes cannot resolve standalone
+  // (no parent viewport), and the rasterizer path bakes the root size
+  // only. Bake the transform onto a wrapping `<g>`
+  // so nested content lands correctly regardless of viewer %-support,
+  // and carry `overflow="hidden"` (the SVG default for nested svg
+  // viewports) so `slice` cropping is honored. When the bake fires
+  // (below, before attrs are emitted) the nested element's
+  // `viewBox`/`preserveAspectRatio`/`x`/`y` are STRIPPED and its
+  // width/height replaced by the resolved px viewport, so a standalone
+  // viewer applies the baked transform exactly once (keeping the
+  // authored viewBox would double-apply preserveAspectRatio — the
+  // viewer maps by the viewBox, then the matrix shifts again); only
+  // fully resolvable cases (both axes concrete + viewBox) get the
+  // bake — anything unresolvable passes through verbatim.
+  let nestedViewport = null;
+  if (!isRoot && lower === 'svg') {
+    const parentSize = ctx.viewportSize || null;
+    const resolved = parentSize
+      ? resolveNestedViewport(node, parentSize.width, parentSize.height)
+      : { width: null, height: null };
+    // Inline style width/height (`style="width:50%;…"`, the m615
+    // shape) count as authored sizes: a % style resolves against the
+    // tracked parent axis, a px style is absolute. This runs BEFORE
+    // the viewBox-size fallback below so a style-sized nested svg is
+    // not mistaken for an unsized one.
+    if (resolved.width === null || resolved.height === null) {
+      const styleLen = (prop, parentSize) => {
+        const decl = winningInlineDecl(inlineDecls, prop);
+        if (!decl || typeof decl.value !== 'string') return null;
+        const t = decl.value.trim();
+        const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
+        if (pct) {
+          const n = Number(pct[1]);
+          return parentSize > 0 && Number.isFinite(n)
+            ? (n / 100) * parentSize
+            : null;
+        }
+        return parseSvgLengthAttr(t);
+      };
+      const styleW = styleLen('width', parentSize ? parentSize.width : null);
+      const styleH = styleLen('height', parentSize ? parentSize.height : null);
+      if (resolved.width === null && styleW !== null) resolved.width = styleW;
+      if (resolved.height === null && styleH !== null) resolved.height = styleH;
+    }
+    // Absolute (non-%) sizes resolve even without a tracked parent size.
+    if (resolved.width === null || resolved.height === null) {
+      let w = parseSvgLengthAttr(attrValueFor(node, 'width'));
+      let h = parseSvgLengthAttr(attrValueFor(node, 'height'));
+      const vb0 = parseViewBox(attrValueFor(node, 'viewbox'));
+      if (vb0) {
+        if (w !== null && h === null) h = (w * vb0.height) / vb0.width;
+        else if (h !== null && w === null) w = (h * vb0.width) / vb0.height;
+        else if (w === null && h === null) { w = vb0.width; h = vb0.height; }
+      }
+      if (resolved.width === null) resolved.width = w;
+      if (resolved.height === null) resolved.height = h;
+    }
+    if (resolved.width !== null && resolved.height !== null
+      && resolved.width > 0 && resolved.height > 0) {
+      const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+      if (vb) {
+        let x = parseSvgLengthAttr(attrValueFor(node, 'x'));
+        let y = parseSvgLengthAttr(attrValueFor(node, 'y'));
+        if (x === null) x = 0;
+        if (y === null) y = 0;
+        const m = viewportTransform(
+          resolved.width, resolved.height, vb,
+          parsePreserveAspectRatio(attrValueFor(node, 'preserveaspectratio')),
+        );
+        // Compose translation(x,y) ∘ viewport matrix.
+        if (m) {
+          nestedViewport = {
+            width: resolved.width,
+            height: resolved.height,
+            x,
+            y,
+            matrix: [m[0], m[1], m[2], m[3], m[4] + x, m[5] + y],
+          };
+          // Single-application reconciliation (rev-m910-xe3n P1): the
+          // standalone viewer would otherwise apply the emitted nested
+          // viewport transform a second time. Drop viewBox /
+          // preserveAspectRatio / x / y and pin width/height to the
+          // resolved px viewport (overriding any %/style size), and
+          // drop width/height from the inline style in lockstep.
+          attrs.delete('viewbox');
+          attrs.delete('preserveaspectratio');
+          attrs.delete('x');
+          attrs.delete('y');
+          attrs.set('width', { name: 'width', value: fmtDim(resolved.width) });
+          attrs.set('height', { name: 'height', value: fmtDim(resolved.height) });
+          finalInlineDecls = finalInlineDecls.filter(
+            (d) => d.prop.toLowerCase() !== 'width'
+              && d.prop.toLowerCase() !== 'height',
+          );
+        }
+      }
+    }
+  }
+
   ancestors.add(node);
   let inner = '';
   try {
-    for (const child of childrenOf(node)) {
-      inner += serializeChildNode(child, ctx, effectiveColor, depth + 1, ancestors);
+    const prevViewport = ctx.viewportSize;
+    if (nestedViewport) {
+      ctx.viewportSize = { width: nestedViewport.width, height: nestedViewport.height };
+    }
+    try {
+      for (const child of childrenOf(node)) {
+        inner += serializeChildNode(child, ctx, effectiveColor, depth + 1, ancestors);
+      }
+    } finally {
+      ctx.viewportSize = prevViewport;
     }
   } finally {
     ancestors.delete(node);
     ctx.varScope = prevVarScope;
+  }
+  if (nestedViewport && inner) {
+    inner = `<g transform="${escapeAttr(matrixTransformAttr(nestedViewport.matrix))}">`
+      + `<g clip-path="none" overflow="hidden">${inner}</g></g>`;
+    // The wrapping groups carry no paint of their own; x/y translation
+    // is folded into the matrix, so no extra offset group is needed.
   }
 
   if (isRoot) {
@@ -3174,14 +3632,9 @@ function normalizeDimOption(v, name) {
 
 function deriveDims(node) {
   const none = { width: null, height: null };
-  const vb = nodeAttrValue(node, 'viewbox');
-  if (typeof vb !== 'string') return none;
-  const parts = vb.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return none;
-  return {
-    width: parts[2] > 0 ? fmtDim(parts[2]) : null,
-    height: parts[3] > 0 ? fmtDim(parts[3]) : null,
-  };
+  const vb = parseViewBox(nodeAttrValue(node, 'viewbox'));
+  if (!vb) return none;
+  return { width: fmtDim(vb.width), height: fmtDim(vb.height) };
 }
 
 /**
@@ -3210,7 +3663,7 @@ function deriveDims(node) {
  */
 export function serializeSvgNode(svgNode, options = {}) {
   if (!svgNode || typeof svgNode !== 'object'
-    || svgNode.nodeType !== 1 || tagLowerOf(svgNode) !== 'svg') {
+    || safeGet(svgNode, 'nodeType') !== 1 || tagLowerOf(svgNode) !== 'svg') {
     throw new TypeError('serializeSvgNode: expected an <svg> element node');
   }
   const opts = options ?? {};
@@ -3236,7 +3689,7 @@ export function serializeSvgNode(svgNode, options = {}) {
   // covers no-resolver callers). `options.customProps` (plain object or
   // Map) then refines the scope, and resolver `rawCustom` entries refine
   // it per element during serialization.
-  const bootScope = customScopeFor(svgNode.parentNode, null);
+  const bootScope = customScopeFor(safeGet(svgNode, 'parentNode') || null, null);
   if (opts.customProps !== null && opts.customProps !== undefined) {
     const cp = opts.customProps;
     if (cp instanceof Map) {
@@ -3291,6 +3744,7 @@ export function serializeSvgNode(svgNode, options = {}) {
     overrideColor = resolveOptionColor(opts.overrideColor, 'overrideColor');
   }
 
+  const derived = deriveDims(svgNode);
   const ctx = {
     resolveStyle,
     width,
@@ -3298,8 +3752,17 @@ export function serializeSvgNode(svgNode, options = {}) {
     color,
     overrideColor,
     usesXlink: false,
-    derived: deriveDims(svgNode),
+    derived,
     varScope: bootScope,
+    // M910: root viewport for nested % resolution — the baked raster
+    // size when known, else the derived viewBox size.
+    viewportSize: (() => {
+      const w = width !== null ? Number(width) : (derived.width !== null ? Number(derived.width) : null);
+      const h = height !== null ? Number(height) : (derived.height !== null ? Number(derived.height) : null);
+      return w !== null && h !== null && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
+        ? { width: w, height: h }
+        : null;
+    })(),
   };
   return serializeElement(svgNode, ctx, color ?? DEFAULT_COLOR, 0, new Set(), true);
 }

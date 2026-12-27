@@ -26,6 +26,7 @@ export {
   LINE_BREAK_PROHIBIT_END,
   FONT_VARIANT_NUMERIC_KEYWORDS,
   isCjkCodePoint,
+  segmentFallbackRuns,
   isProhibitLineStart,
   isProhibitLineEnd,
   applyTextTransform,

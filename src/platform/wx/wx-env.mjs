@@ -239,12 +239,50 @@ function validateSystemInfo(info, label) {
 function normalizePath(p) {
   let s = String(p).replace(/\\/g, '/');
   while (s.startsWith('./')) s = s.slice(2);
-  return s;
+  if (s === '' || s === '.') return '.';
+  // M863: collapse redundant separators and '.' segments, and resolve '..'
+  // lexically (clamped at the root) so a package-subtree guard cannot be
+  // bypassed through 'a//b', 'a/./b' or 'a/../a/b' spellings of a guarded
+  // path. The wave21 fix-pass preserved a leading '/' and any 'scheme://'
+  // pin as distinct keys; rev-m863-b4yi P2-1 probed that '/games/...' and
+  // 'wxfile://games/...' (indeed any scheme) materialize parallel writable
+  // slots beside the canonical package key, bypassing every guard. All
+  // spellings now canonicalize onto ONE namespace: a leading '/' is
+  // stripped and a leading 'scheme://' pin is dropped, so '/games/a/x.js',
+  // 'wxfile://games/a/x.js' and 'games/a/x.js' are the same storage key.
+  // '..' above the root clamps at the root (POSIX absolute semantics), so a
+  // leading '../' respelling cannot escape into a side slot either.
+  // saveFile re-stamps the configured user-data pin on its RESULT string
+  // (ShimFileSystem.saveEntryCore), so wx.env.USER_DATA_PATH consumers still
+  // see a 'wxfile://usr/...' shaped saved path.
+  const schemeAt = s.indexOf('://');
+  if (schemeAt > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(s.slice(0, schemeAt))) {
+    s = s.slice(schemeAt + 3);
+    while (s.startsWith('./')) s = s.slice(2);
+  }
+  const out = [];
+  for (const part of s.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  const joined = out.join('/');
+  // M863 round-3 (rev-m863-r2 P2-1): ONE canonical root key '.' for every
+  // root/empty spelling ('', '.', '..', '/', 'wxfile://' after scheme strip,
+  // and any empty-joined clamp) so the seeded _dirs '.' is found for all of
+  // them; '' must never materialize as a parallel root slot/dir.
+  if (joined === '') return '.';
+  return joined;
 }
 
 function dirnamePosix(p) {
+  // M863 canonical keys never start with '/' or carry a scheme pin, so the
+  // empty dirname is the root directory '.' (dirs seed '.' at construction).
   const i = p.lastIndexOf('/');
-  return i < 0 ? '.' : p.slice(0, i) || '/';
+  return i < 0 ? '.' : p.slice(0, i) || '.';
 }
 
 function basenamePosix(p) {
@@ -416,12 +454,21 @@ class ShimImage {
     this.complete = false;
     this.onload = null;
     this.onerror = null;
+    // M863: settled load outcome so decode() after a failure rejects
+    // immediately instead of hanging on a never-again load event.
+    this._loadState = null; // null | 'loaded' | 'failed'
+    this._loadError = null;
+    this._loadToken = null;
   }
   get src() { return this._src; }
   set src(v) {
     const s = v === null || v === undefined ? '' : String(v);
     this._src = s;
     this.complete = false;
+    this._loadState = null;
+    this._loadError = null;
+    const token = {};
+    this._loadToken = token;
     this.width = 0; this.height = 0; this.naturalWidth = 0; this.naturalHeight = 0;
     if (!s) return;
     // 异步解码形态：队列后回调，等同真实 wx.createImage 的异步 onload。
@@ -431,11 +478,13 @@ class ShimImage {
       return;
     }
     env._schedule(() => {
+      if (this._loadToken !== token) return; // superseded by a newer src assignment
       const res = env._resolveImage(s);
       if (!res || res.ok !== true) {
         this._fail(new Error(`image load failed: ${s}`));
         return;
       }
+      this._loadState = 'loaded';
       this.width = res.width || 0;
       this.height = res.height || 0;
       this.naturalWidth = this.width;
@@ -448,6 +497,8 @@ class ShimImage {
   }
   _fail(err) {
     this.complete = false;
+    this._loadState = 'failed';
+    this._loadError = err instanceof Error ? err : new Error(String(err));
     if (typeof this.onerror === 'function') {
       try { this.onerror({ type: 'error', target: this, error: err }); } catch { /* ignore */ }
     }
@@ -458,6 +509,9 @@ class ShimImage {
   decode() {
     if (this.complete) return Promise.resolve(undefined);
     if (!this._src) return Promise.reject(new Error('shim image decode: no src'));
+    // M863: a load that already failed will never fire again — settle now
+    // instead of hanging on handlers that only the (past) load would trigger.
+    if (this._loadState === 'failed') return Promise.reject(this._loadError || new Error('shim image decode: image load failed'));
     return new Promise((resolve, reject) => {
       const prevLoad = this.onload;
       const prevErr = this.onerror;
@@ -549,7 +603,23 @@ class ShimFileSystem {
     if (Array.isArray(pf)) {
       for (const p of pf) if (typeof p === 'string') this._packageFiles.add(normalizePath(p));
     }
+    // M863: packageOnly trees (declared package files without seeded bytes)
+    // still have directory topology — a package file's parents exist as
+    // directories so stat/access/readdir traversal agrees with the file's
+    // own reachability (the M832-r3 rename guard assumes the same shape).
+    for (const pk of this._packageFiles) this._addParentDirs(pk);
     this._userDataPath = opts.userDataPath !== undefined ? String(opts.userDataPath) : 'wxfile://usr';
+    // M863 round-2 (rev-m863-b4yi P2-2): the shim's own user-data root exists
+    // by definition — seed it (and its parent chain) as a directory so the
+    // canonical flow `mkdirSync(wx.env.USER_DATA_PATH + '/sub')` satisfies
+    // the non-recursive parent check instead of failing DIR_NOT_FOUND.
+    // Keys are canonical here ('wxfile://usr' -> 'usr'), so with the
+    // single-namespace normalizePath every spelling of the root agrees.
+    const udpKey = normalizePath(this._userDataPath);
+    if (udpKey && udpKey !== '.') {
+      this._dirs.add(udpKey);
+      this._addParentDirs(udpKey + '/_');
+    }
   }
   _addParentDirs(filePath) {
     let d = dirnamePosix(normalizePath(filePath));
@@ -606,13 +676,24 @@ class ShimFileSystem {
     // 目标位于包子树内（包文件本身、包文件祖先目录、或包文件同目录之下）
     // 均按只读拒绝——exact membership 之外的落点同样不许写入包树。
     const isPackageSubtree = (p) => {
+      // M863 round-2: p and every pk are canonical keys now, so an absolute
+      // or scheme-prefixed spelling of a package path lands on the same key
+      // as the canonical one and this guard fires identically. The root key
+      // '.' is never a package subtree by itself, but a file inside a package
+      // directory still is (pk === p / prefix arms below).
       for (const pk of self._packageFiles) {
-        if (pk === p || pk.startsWith(p + '/') || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
+        if (pk === p || (p !== '.' && pk.startsWith(p + '/')) || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
       }
       return false;
     };
     const appendBytesCore = (p, add) => {
       if (self._packageFiles.has(p)) throw coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M863: M832-r2/r3 guarded copy/rename destinations inside the package
+      // tree; plain write/append of a NEW path there must refuse too, or the
+      // read-only namespace gains writable/readable files. Existing-dir
+      // refusal mirrors copy/rename cross-kind guards (WX_SHIM_IS_DIRECTORY).
+      if (isPackageSubtree(p)) throw coreErr(`cannot append into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(p)) throw coreErr(`cannot append to directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
       const merged = new Uint8Array(prev.length + add.length);
       merged.set(prev, 0); merged.set(add, prev.length);
@@ -634,10 +715,20 @@ class ShimFileSystem {
       self._addParentDirs(dstP);
     };
     const renameEntryCore = (oldP, newP) => {
+      // M863 round-3: the canonical root '.' exists by definition and can
+      // never be renamed away (nor materialized as a file) — renaming it
+      // would strand every root spelling on a missing key.
+      if (oldP === '.') throw coreErr(`cannot rename directory ${oldP}`, 'WX_SHIM_IS_DIRECTORY');
       if (oldP === newP) {
         if (self._files.has(oldP) || self._dirs.has(oldP)) return;
         throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
       }
+      // rev-m863-1r9l P2-1: a directory moved ONTO the root is a merge onto
+      // '.' — the dir-move key construction ('.' + suffix) strands every
+      // child on unreachable './...' keys that readdir lists but no path
+      // spelling can read. Refuse it like the file-onto-directory arm;
+      // the source tree stays put.
+      if (newP === '.') throw coreErr(`cannot rename ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
       if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
       // M832-r3: 包含包文件的源目录改名同样拒绝——否则种子字节
       // 随目录迁出只读命名空间后可在新路径被覆盖（与目标侧
@@ -675,7 +766,9 @@ class ShimFileSystem {
       if (typeof off !== 'number' || !Number.isInteger(off) || off < 0) {
         throw coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
       }
-      if (self._packageFiles.has(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(p) || isPackageSubtree(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M863: truncating a directory must not silently materialize it as a file.
+      if (self._dirs.has(p)) throw coreErr(`cannot truncate directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(p);
       const cur = toUint8Array(hit.value);
       const next = new Uint8Array(off);
@@ -683,6 +776,9 @@ class ShimFileSystem {
       self._files.set(p, next);
     };
     const removeDirCore = (p, recursive) => {
+      // M863 round-3: the canonical root '.' is permanent (like the seeded
+      // user-data root) — removing it would strand every root spelling.
+      if (p === '.') throw coreErr(`cannot remove directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       if (!self._dirs.has(p)) throw coreErr(`no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND');
       const prefix = p + '/';
       const hasPackageChild = [...self._packageFiles].some((pk) => pk.startsWith(prefix));
@@ -695,9 +791,19 @@ class ShimFileSystem {
         for (const d of childDirs) self._dirs.delete(d);
       }
       self._dirs.delete(p);
+      // M863 round-2: removing the seeded user-data root itself would strand
+      // saveFile (it writes USER_DATA_PATH/<name> unconditionally). The root
+      // exists by definition, so it comes back immediately after removal —
+      // matches the constructor seeding that restored the canonical flow.
+      const udpKey = normalizePath(self._userDataPath);
+      if (udpKey && udpKey !== '.' && (p === '.' || udpKey === p || udpKey.startsWith(p + '/'))) {
+        self._dirs.add(udpKey);
+        self._addParentDirs(udpKey + '/_');
+      }
     };
     const saveEntryCore = (tempP) => {
-      if (self._packageFiles.has(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(tempP) || isPackageSubtree(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(tempP)) throw coreErr(`cannot save directory ${tempP}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(tempP);
       const saved = `${self._userDataPath}/${basenamePosix(tempP)}`;
       self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
@@ -711,6 +817,7 @@ class ShimFileSystem {
         try {
           assertFsPath(o.filePath, 'readFile');
           const p = normalizePath(o.filePath);
+          if (self._dirs.has(p)) return done(cb, fsError('readFile', `cannot read directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           const hit = self._lookup(p);
           if (!hit.found) return done(cb, fsError('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
           if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
@@ -722,6 +829,7 @@ class ShimFileSystem {
       readFileSync(filePath, encoding) {
         assertFsPath(filePath, 'readFileSync');
         const p = normalizePath(filePath);
+        if (self._dirs.has(p)) throw Object.assign(new Error(`readFileSync:fail cannot read directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const hit = self._lookup(p);
         if (!hit.found) throw Object.assign(new Error(`readFileSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
         if (hit.packageOnly) throw Object.assign(new Error(`readFileSync:fail package file ${p} has no seeded bytes`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
@@ -736,6 +844,10 @@ class ShimFileSystem {
           assertFsPath(o.filePath, 'writeFile');
           const p = normalizePath(o.filePath);
           if (self._packageFiles.has(p)) return done(cb, fsError('writeFile', `cannot overwrite package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          // M863: package-subtree creation + directory overwrite guards
+          // (mirror appendBytesCore / copyFile cross-kind guards).
+          if (isPackageSubtree(p)) return done(cb, fsError('writeFile', `cannot write into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (self._dirs.has(p)) return done(cb, fsError('writeFile', `cannot write to directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           let bytes;
           if (typeof o.data === 'string') bytes = stringToBytes(o.data, o.encoding);
           else bytes = toUint8Array(o.data);
@@ -748,6 +860,8 @@ class ShimFileSystem {
         assertFsPath(filePath, 'writeFileSync');
         const p = normalizePath(filePath);
         if (self._packageFiles.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot overwrite package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (isPackageSubtree(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write into package directory ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (self._dirs.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write to directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const bytes = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
         self._files.set(p, bytes);
         self._addParentDirs(p);
@@ -769,8 +883,18 @@ class ShimFileSystem {
         try {
           assertFsPath(o.dirPath, 'mkdir');
           const p = normalizePath(o.dirPath);
+          if (isPackageSubtree(p)) return done(cb, fsError('mkdir', `cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
           if (self._dirs.has(p) || self._files.has(p)) {
             if (o.recursive !== true) return done(cb, fsError('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+          }
+          // M863: non-recursive mkdir requires an existing parent (real wx
+          // fails instead of synthesizing intermediates); recursive:true is
+          // the only form that may create the whole chain.
+          if (o.recursive !== true) {
+            const parent = dirnamePosix(p);
+            if (parent !== '.' && !self._dirs.has(parent)) {
+              return done(cb, fsError('mkdir', `parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
+            }
           }
           self._dirs.add(p);
           self._addParentDirs(p + '/_');
@@ -795,9 +919,16 @@ class ShimFileSystem {
       mkdirSync(dirPath, opts) {
         assertFsPath(dirPath, 'mkdirSync');
         const p = normalizePath(dirPath);
+        if (isPackageSubtree(p)) throw syncFail('mkdirSync', coreErr(`cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
         const recursive = isRecursiveOpt(opts);
         if ((self._dirs.has(p) || self._files.has(p)) && !recursive) {
           throw syncFail('mkdirSync', coreErr(`directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+        }
+        if (!recursive) {
+          const parent = dirnamePosix(p);
+          if (parent !== '.' && !self._dirs.has(parent)) {
+            throw syncFail('mkdirSync', coreErr(`parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
+          }
         }
         self._dirs.add(p);
         self._addParentDirs(p + '/_');
@@ -809,6 +940,7 @@ class ShimFileSystem {
           assertFsPath(o.filePath, 'unlink');
           const p = normalizePath(o.filePath);
           if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (self._dirs.has(p)) return done(cb, fsError('unlink', `cannot unlink directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
           return done(cb, null, { errMsg: 'unlink:ok' });
         } catch (e) { return done(cb, fsError('unlink', e.message, e.code || 1)); }
@@ -817,6 +949,7 @@ class ShimFileSystem {
         assertFsPath(filePath, 'unlinkSync');
         const p = normalizePath(filePath);
         if (self._packageFiles.has(p)) throw Object.assign(new Error(`unlinkSync:fail cannot unlink package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (self._dirs.has(p)) throw Object.assign(new Error(`unlinkSync:fail cannot unlink directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         if (!self._files.delete(p)) throw Object.assign(new Error(`unlinkSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
       },
       readdir(opts) {
@@ -945,6 +1078,7 @@ class ShimFileSystem {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'getFileInfo');
         const p = normalizePath(String(o.filePath || ''));
+        if (self._dirs.has(p)) return done(cb, fsError('getFileInfo', `cannot get file info for directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
         const hit = self._lookup(p);
         if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
         const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
@@ -953,6 +1087,7 @@ class ShimFileSystem {
       getFileInfoSync(filePath) {
         assertFsPath(filePath, 'getFileInfoSync');
         const p = normalizePath(filePath);
+        if (self._dirs.has(p)) throw Object.assign(new Error(`getFileInfoSync:fail cannot get file info for directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const hit = self._lookup(p);
         if (!hit.found) throw Object.assign(new Error(`getFileInfoSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
         const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
@@ -1257,6 +1392,9 @@ export function createWxEnv(options = {}) {
       if (typeof segments[Symbol.iterator] !== 'function') return;
       const next = Array.from(segments, (v) => Number(v));
       if (!next.every((v) => Number.isFinite(v))) return;
+      // M863: 负段按浏览器语义整次忽略（Chrome 对负虚线段 no-op），
+      // 旧垫片原样存入会让 getLineDash 回读出浏览器从不产生的形态。
+      if (next.some((v) => v < 0)) return;
       _lineDash = next;
     };
     ctx.getLineDash = () => _lineDash.slice();
@@ -1279,6 +1417,11 @@ export function createWxEnv(options = {}) {
       const [a, b] = args;
       if (a && typeof a === 'object' && a.data instanceof Uint8ClampedArray
         && Number.isInteger(a.width) && Number.isInteger(a.height) && a.width > 0 && a.height > 0) {
+        // M863: 与 putImageData(M777 G2) 同口径——data 长度必须与
+        // width*height*4 精确一致，旧垫片静默接受短缓冲造出残缺拷贝。
+        if (a.data.length !== a.width * a.height * 4) {
+          throw new WxShimError('2d.createImageData: ImageData dimensions do not match data length', 'WX_SHIM_INVALID_IMAGE_DATA');
+        }
         // ImageData 形态：新缓冲拷贝源像素（不与源共享同一 data）。
         return { data: new Uint8ClampedArray(a.data), width: a.width, height: a.height, colorSpace: 'srgb' };
       }

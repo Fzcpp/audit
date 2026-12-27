@@ -174,7 +174,7 @@ test('M643 R3 pin: gradient.repeat alias stays ignored (repeating is the contrac
 });
 
 test('M643 mask pin: known mask covers bits 0..6 and shader consumes GRADIENT_REPEAT in both branches', () => {
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x3ff); // M852: bit9 OUTLINE added (M820 bit8, M788 bit7)
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x7ff); // M873 bit10 FORM_CONTROL (M852: bit9 OUTLINE added (M820 bit8, M788 bit7)
   for (const bit of [INSTANCE_FLAGS.OUTER_SHADOW, INSTANCE_FLAGS.INSET_SHADOW, INSTANCE_FLAGS.ALPHA_FROM_R, INSTANCE_FLAGS.GRADIENT_REPEAT, INSTANCE_FLAGS.UV_FLIP_Y, INSTANCE_FLAGS.GLYPH_RGBA, INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.CLIP_PATH, INSTANCE_FLAGS.GLYPH_GRADIENT_FILL]) {
     assert.equal(INSTANCE_FLAGS_KNOWN_MASK & bit, bit, `mask must cover flag bit ${bit}`);
   }

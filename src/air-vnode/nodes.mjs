@@ -49,9 +49,12 @@
  * - 通用 VElement 不暴露非标准 `.text` getter（文本语义只用 textContent/innerText；
  *   VText/VComment 用 data/nodeValue），避免被下游布局模块误判为文本节点；
  * - 跨文档移动节点时整棵子树 adopt 到新 ownerDocument 并从旧文档注销 id 索引；
- * - 几何经 document._layoutProvider（函数或 {getRect}/{query}/{getClientRects} 对象）
- *   读取，支持 left/top/right/bottom 推导 width/height；getClientRects 返回带
- *   item()/length 的数组式矩形列表（未挂 provider 时回退一个零矩形）；
+ * - 几何经 document._layoutProvider（函数或 {getRect}/{query}/{getClientRects} 对象，
+ *   及 M901 的 boxes/rects/layoutBoxes 表查表）读取，支持 left/top/right/bottom
+ *   推导 width/height；getClientRects 返回带 item()/length 的数组式矩形列表
+ *   （未挂 provider 时回退一个零矩形）；offset/client/scroll 尺寸整数化读回；
+ * - WAAPI（M901）：element.animate(keyframes, options)/getAnimations() 见 waapi.mjs，
+ *   document.getAnimations()/setAnimationClock()/tickAnimations() 见 document.mjs；
  * - img 反射 src/width/height/naturalWidth/naturalHeight/complete/alt，src 变更经
  *   document._imageLoader 解码（M559，契约见 installImageSurface 注释）并触发 load/error；
  *   canvas 反射 width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
@@ -134,6 +137,7 @@ import {
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { queryAll, queryOne, matchesElement, collectElements, makeNodeList } from './query.mjs';
+import { VAnimation } from './waapi.mjs';
 
 export const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
@@ -301,6 +305,23 @@ function readProviderRectList(provider, element) {
       return out;
     }
     return [hit];
+  }
+  return null;
+}
+
+/** provider 盒表查表（M901）：provider.boxes/rects 为 Map（键元素或 nodeId）或
+ *  普通对象（键 nodeId/节点引用串化）时返回对应矩形；无表或未命中返回 null。 */
+function readProviderRectTable(provider, element) {
+  for (const name of ['boxes', 'rects', 'layoutBoxes']) {
+    const table = provider[name];
+    if (!table || typeof table !== 'object') continue;
+    if (typeof table.get === 'function') {
+      const hit = table.get(element) ?? (element.nodeId !== undefined ? table.get(element.nodeId) : undefined);
+      if (hit && typeof hit === 'object') return hit;
+    } else {
+      const hit = table[element.nodeId] ?? table[String(element.nodeId)];
+      if (hit && typeof hit === 'object') return hit;
+    }
   }
   return null;
 }
@@ -4216,6 +4237,22 @@ export class VElement extends VNode {
     else this._pseudo.delete(key);
     this._enqueueDirty(DIRTY.PSEUDO_CLASS);
   }
+  // WAAPI（M901）：element.animate()/getAnimations()。getAnimations 返回运行中动画
+  // （含 finished 的 fill 动画，与浏览器一致）；cancel 幂等、缺省参数不抛错，
+  // 供 random-dice floater/hud 与 sheep ghost 的无 try 调用直接使用。
+  animate(keyframes, options) {
+    return new VAnimation(this, keyframes, options);
+  }
+  getAnimations() {
+    let list = Array.isArray(this._animations) ? this._animations : [];
+    // 自愈路径：文档级注册表里属于本元素的动画（元素数组被外部清空时）。
+    const doc = this.ownerDocument;
+    if (doc && Array.isArray(doc._animations)) {
+      const missing = doc._animations.filter((a) => a && a._target === this && !list.includes(a));
+      if (missing.length) list = [...list, ...missing];
+    }
+    return list.filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
+  }
   // 几何（经由 document._layoutProvider；无 provider 时 getClientRects 回退单个零矩形，
   // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形）
   _layoutRect() {
@@ -4238,6 +4275,10 @@ export class VElement extends VNode {
       }
       const rects = readProviderRectList(provider, this);
       if (rects && rects.length) return rects[0];
+      // M901：provider 自带 boxes/rects 表（Map 或普通对象，按 nodeId/元素键）时
+      // 直接查表取真实盒，供宿主在未包 getRect 时也能喂几何（Three camera fit）。
+      const tableHit = readProviderRectTable(provider, this);
+      if (tableHit) return tableHit;
     }
     return null;
   }
@@ -4266,21 +4307,24 @@ export class VElement extends VNode {
   getBoundingClientRect() {
     const r = this._layoutRect();
     if (!r) return zeroRect();
-    return normalizeLayoutRect(r);
+    const n = normalizeLayoutRect(r);
+    // M901：保留 provider 数组盒的 clipRect 语义在内部（hit-test 读取），
+    // 公开 DOMRect 形状只含标准 8 字段（与既有测试钉一致）。
+    return n;
   }
   getClientRects() {
     const rects = this._layoutRects();
     if (!rects) return makeNodeList([this.getBoundingClientRect()]);
     return makeNodeList(rects);
   }
-  get offsetWidth() { return this.getBoundingClientRect().width; }
-  get offsetHeight() { return this.getBoundingClientRect().height; }
-  get clientWidth() { return this.getBoundingClientRect().width; }
-  get clientHeight() { return this.getBoundingClientRect().height; }
-  get offsetLeft() { return this.getBoundingClientRect().left; }
-  get offsetTop() { return this.getBoundingClientRect().top; }
-  get scrollWidth() { return this.getBoundingClientRect().width; }
-  get scrollHeight() { return this.getBoundingClientRect().height; }
+  get offsetWidth() { return Math.round(this.getBoundingClientRect().width); }
+  get offsetHeight() { return Math.round(this.getBoundingClientRect().height); }
+  get clientWidth() { return Math.round(this.getBoundingClientRect().width); }
+  get clientHeight() { return Math.round(this.getBoundingClientRect().height); }
+  get offsetLeft() { return Math.round(this.getBoundingClientRect().left); }
+  get offsetTop() { return Math.round(this.getBoundingClientRect().top); }
+  get scrollWidth() { return Math.max(this.clientWidth, Math.round(this.getBoundingClientRect().width)); }
+  get scrollHeight() { return Math.max(this.clientHeight, Math.round(this.getBoundingClientRect().height)); }
   get scrollLeft() { return this._scrollLeft; }
   set scrollLeft(v) { const n = Number(v); this._scrollLeft = Number.isFinite(n) ? n : 0; }
   get scrollTop() { return this._scrollTop; }

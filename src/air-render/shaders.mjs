@@ -20,6 +20,15 @@
  *       gradTable 中的 stop 索引与数量；borderWidth 可选描边宽度（CSS px）。
  *     RADIAL_GRAD：[rx, ry, centerX, centerY]（rx/ry 为椭圆半径 CSS px，centerX/centerY 为
  *       相对盒中心的偏移 CSS px）；其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y。
+ *     CONIC_GRAD（M900，kind=CONTRACT_KIND.CONIC_GRAD=10）：[fromAngleDeg, centerX, centerY, borderWidth]
+ *       fromAngleDeg 为 CSS conic-gradient 的 `from` 角（度，0deg 向上、顺时针为正，
+ *       与 LINEAR_GRAD angleDeg 同口径）；centerX/centerY 为渐变中心相对盒左上角的偏移
+ *       CSS px；borderWidth 可选描边宽度（CSS px），与 LINEAR_GRAD 同走
+ *       combineFillAndBorder 环。其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y
+ *       （与 RADIAL_GRAD 同槽）。片元 t = fract(atan(rel.x, -rel.y)/2π − from/360)，
+ *       其中 rel 为片元相对中心的 CSS px 偏移，故 t 恒在 [0,1) 环绕——CSS conic
+ *       本身即环向取模，GRADIENT_REPEAT 位对本 kind 为 no-op（打包层仍可置位供
+ *       调色板语义统一）。
  *     纹理类：保留未用。
  * - aBorderColor (loc 8)：非预乘 RGBA 描边色（用于 BOX / LINEAR_GRAD border ring）。
  * - aClipRect (loc 9)：[x, y, w, h] 屏幕逻辑 CSS px；宽 w（第 3 分量）< 0 表示不裁剪
@@ -68,6 +77,21 @@
  *                            顶点着色器按 max(width + offset, 0) + 1 外扩 quad（负 offset
  *                            不外扩）。阴影分支优先于本位（同置时走阴影，本位须由打包对账
  *                            清除）；dashed/dotted 等非 solid 样式在打包层不置本位（不绘制）。
+ *   bit10 (1024) FORM_CONTROL  原生表单控件原语（M873，M836 G16/G23）：仅纯控件实例生效
+ *                            （kind 取 BOX，rect 为控件盒）。打包约定（batch.mjs
+ *                            createInstanceFields 的 formControl 声明）：aExtra =
+ *                            [mode, slot1, slot2, slot3]（CSS px/无量纲，见 EXTRA_SLOTS）：
+ *                            mode 0=range track（slot1=fraction 0..1，aColor 为轨道基色、
+ *                            aBorderColor 为已填充段色即 accent 色）、1=range thumb
+ *                            （slot3=borderWidthPx，aBorderColor 为拇指描边色，靠 aRadius
+ *                            画圆 pill/circle）、2=checkbox（slot1=checked、slot2=
+ *                            indeterminate，aColor 为盒底色、aBorderColor 为勾/横杠色）、
+ *                            3=radio（slot1=checked、slot2=dotScale 0..1，aBorderColor
+ *                            为中心点色）。片元按边框盒 SDF（radio 按圆 SDF）与标记 SDF
+ *                            合成；未填充/未勾选段只画底色。焦点环不走本位，用 OUTLINE
+ *                            位空心带（offset 正值环在控件外）。阴影分支优先于本位（同置
+ *                            时走阴影，本位须由打包对账清除）；顶点不外扩 quad（track/thumb
+ *                            矩形即实例矩形，焦点环由 OUTLINE 实例外扩）。
  *   bit8 (256) GLYPH_GRADIENT_FILL 渐变透字填充（M820，background-clip:text）：仅 GLYPH 类生效；
  *                            填充色不再取 aColor tint，而是按片元布局坐标在元素框内求渐变。
  *                            打包约定（batch.mjs createInstanceFields）：aColor 复用为
@@ -99,6 +123,20 @@ export const TEXTURE_UNIT_MAIN = 0;
 export const TEXTURE_UNIT_GRAD = 1;
 export const TEXTURE_UNIT_CLIP = 2;
 
+// M900: the frozen contract (air-contracts/instance-layout.mjs) enumerates
+// RENDER_KIND.BOX..LAYER_QUAD (1..9) without a conic entry, and this mission's
+// scope is air-render/** only. The conic paint primitive therefore claims the
+// next free integer (10) here and re-exports it as CONTRACT_KIND below, so the
+// shader, the packer and the renderer agree on one value without editing the
+// frozen contract file. When the contract owner adopts a conic kind, it should
+// adopt 10 (or remap this constant in one place) — see batch.mjs header.
+export const CONIC_GRAD_KIND = 10;
+
+export const CONTRACT_KIND = Object.freeze({
+  ...RENDER_KIND,
+  CONIC_GRAD: CONIC_GRAD_KIND,
+});
+
 export const INSTANCE_FLAGS = Object.freeze({
   NONE: 0,
   OUTER_SHADOW: 1,
@@ -117,9 +155,15 @@ export const INSTANCE_FLAGS = Object.freeze({
   // 0x3ff; pure outline instances pack as BOX kind with aExtra
   // [outlineWidthPx, outlineOffsetPx, 0, 0] and the outline color in aColor.
   OUTLINE: 512,
+  // M873 (M836 G16/G23): native form-control primitives (range track/thumb,
+  // checkbox check/bar, radio dot). Bit 10 widens the known mask to 0x7ff;
+  // pure control instances pack as BOX kind — mode slots live in aExtra:
+  // track [0, fraction, 0, 0], thumb [1, 0, 0, borderWidthPx],
+  // checkbox [2, checked, indeterminate, 0], radio [3, checked, dotScale, 0].
+  FORM_CONTROL: 1024,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0x3ff;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x7ff;
 
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
@@ -190,6 +234,21 @@ export const EXTRA_SLOTS = Object.freeze({
   radialCenterY: 3,
   radialStopBaseInUV: 0,
   radialStopCountInUV: 1,
+  // M873 form-control modes (aExtra slots, per-mode meaning in shaders header).
+  formControlMode: 0,
+  formControlFraction: 1,
+  formControlChecked: 1,
+  formControlIndeterminate: 2,
+  formControlDotScale: 2,
+  formControlBorderWidth: 3,
+  // M900 conic: aExtra = [fromAngleDeg, centerOffsetX, centerOffsetY,
+  // borderWidth]; stopBase/stopCount reuse the aUVRect[0..1] slots like radial.
+  conicFromAngle: 0,
+  conicCenterX: 1,
+  conicCenterY: 2,
+  conicBorderWidth: 3,
+  conicStopBaseInUV: 0,
+  conicStopCountInUV: 1,
 });
 
 function glslVecType(size) {
@@ -298,6 +357,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int KIND_SVG_QUAD = ${RENDER_KIND.SVG_QUAD};`,
   `const int KIND_BACKDROP_BLUR = ${RENDER_KIND.BACKDROP_BLUR};`,
   `const int KIND_LAYER_QUAD = ${RENDER_KIND.LAYER_QUAD};`,
+  `const int KIND_CONIC_GRAD = ${CONIC_GRAD_KIND};`,
   `const int FLAG_OUTER_SHADOW = ${INSTANCE_FLAGS.OUTER_SHADOW};`,
   `const int FLAG_INSET_SHADOW = ${INSTANCE_FLAGS.INSET_SHADOW};`,
   `const int FLAG_ALPHA_FROM_R = ${INSTANCE_FLAGS.ALPHA_FROM_R};`,
@@ -308,6 +368,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_CLIP_PATH = ${INSTANCE_FLAGS.CLIP_PATH};`,
   `const int FLAG_GLYPH_GRADIENT_FILL = ${INSTANCE_FLAGS.GLYPH_GRADIENT_FILL};`,
   `const int FLAG_OUTLINE = ${INSTANCE_FLAGS.OUTLINE};`,
+  `const int FLAG_FORM_CONTROL = ${INSTANCE_FLAGS.FORM_CONTROL};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -380,6 +441,17 @@ export const MAIN_FRAGMENT_SHADER = [
   '    p0 = pi;',
   '  }',
   '  return fallbackPremul;',
+  '}',
+  '// M900: CSS conic-gradient angular parameter t in [0,1). Angle convention',
+  '// matches CSS Images (0deg = up, clockwise positive): atan2(x, -y) sweeps',
+  '// 0 at top, +pi/2 at right, pi at bottom, -pi/2 at left, so dividing by 2pi',
+  '// and subtracting from/360 with fract() lands every direction on [0,1).',
+  '// The exact center (length 0) has no direction; atan2(0,-0) is pi in GLSL,',
+  '// so the center takes t = 0.5 - from/360 (fract) instead of a radial r to',
+  '// avoid an implementation-defined atan2(0,0) result.',
+  'float conicGradientT(vec2 relCss, float fromAngleDeg) {',
+  '  float angle = dot(relCss, relCss) > 0.0 ? atan(relCss.x, -relCss.y) : 3.14159265358979;',
+  '  return fract(angle * 0.15915494309189535 - fromAngleDeg / 360.0);',
   '}',
   '// M820: gradient-through-glyph fill color (premultiplied) at a layout-frame',
   '// point. Packing (batch.mjs): vColor=[cx, cy, angle|rx, len|ry] (CSS px),',
@@ -558,6 +630,75 @@ export const MAIN_FRAGMENT_SHADER = [
   '    outColor = vec4(vColor.rgb * oa, oa);',
   '    return;',
   '  }',
+  // M873 native form controls (mode in vExtra.x; CSS px unless noted).
+  // 0 range track: base fill aColor left of fraction in accent aBorderColor;
+  // 1 range thumb: filled circle/pill ringed by aBorderColor (border vExtra.w);
+  // 2 checkbox: base box aColor, check (V band SDFs) or indeterminate bar
+  //    in aBorderColor when checked/indeterminate; 3 radio: circle by
+  //    circular SDF, centre dot in aBorderColor scaled by dotScale vExtra.z.
+  '  if ((flags & FLAG_FORM_CONTROL) != 0) {',
+  '    float mode = vExtra.x + 0.5;',
+  '    int fcMode = int(vExtra.x + 0.5);',
+  '    float fcCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    if (fcMode == 3) {',
+  '      float fcRad = min(vHalfSizePx.x, vHalfSizePx.y);',
+  '      fcCov = clamp(0.5 - (length(vLocalPx) - fcRad), 0.0, 1.0);',
+  '    }',
+  '    vec4 fcBase = toPremul(vColor) * fcCov * clipCov;',
+  '    vec4 fcOut = fcBase;',
+  '    float fcMarkCov = 0.0;',
+  '    if (fcMode == 0) {',
+  '      float frac = clamp(vExtra.y, 0.0, 1.0);',
+  '      float edgePx = (frac * 2.0 - 1.0) * vHalfSizePx.x;',
+  '      float filled = clamp(0.5 - (vLocalPx.x - edgePx), 0.0, 1.0);',
+  '      fcMarkCov = clamp(filled, 0.0, 1.0) * fcCov;',
+  '    } else if (fcMode == 2) {',
+  '      float checked = step(0.5, vExtra.y);',
+  '      float indet = step(0.5, vExtra.z);',
+  '      vec2 hp = max(vHalfSizePx, vec2(0.0001));',
+  '      vec2 np = vLocalPx / hp;',
+  '      float dShort = abs((np.y - 0.25) - (np.x + 0.35) * 0.9);',
+  '      float dLong = abs((np.y + 0.35) - (np.x - 0.05) * -0.8);',
+  '      vec2 tip = vec2(-0.35, 0.25);',
+  '      vec2 mid = vec2(0.05, -0.15);',
+  '      vec2 end = vec2(0.55, -0.45);',
+  '      vec2 ba1 = mid - tip;',
+  '      vec2 ba2 = end - mid;',
+  '      float t1 = clamp(dot(np - tip, ba1) / max(dot(ba1, ba1), 0.0001), 0.0, 1.0);',
+  '      float t2 = clamp(dot(np - mid, ba2) / max(dot(ba2, ba2), 0.0001), 0.0, 1.0);',
+  '      float dCheck = min(length(np - (tip + ba1 * t1)), length(np - (mid + ba2 * t2)));',
+  '      float checkCov = clamp(0.5 - (dCheck - 0.16) * min(hp.x, hp.y), 0.0, 1.0);',
+  '      float barCov = clamp(0.5 - (max(abs(np.y), abs(np.x) - 0.35)) * min(hp.x, hp.y), 0.0, 1.0);',
+  '      float mark = max(checkCov * checked, barCov * indet);',
+  '      fcMarkCov = clamp(mark, 0.0, 1.0) * fcCov;',
+  '    } else if (fcMode == 3) {',
+  '      float checked = step(0.5, vExtra.y);',
+  '      float ds = clamp(vExtra.z, 0.0, 1.0);',
+  '      float fcRad2 = min(vHalfSizePx.x, vHalfSizePx.y) * ds * 0.5;',
+  '      float dotCov = clamp(0.5 - (length(vLocalPx) - fcRad2), 0.0, 1.0);',
+  '      fcMarkCov = dotCov * checked;',
+  '    } else if (fcMode == 1) {',
+  '      float bwPx = max(vExtra.w * uDpr, 0.0);',
+  '      float innerCov = fcCov;',
+  '      if (bwPx > 0.0) {',
+  '        vec2 bInT = max(vHalfSizePx - vec2(bwPx), vec2(0.0));',
+  '        float dInT = sdRoundedBox(vLocalPx, bInT, max(radiiPx - vec4(bwPx), vec4(0.0)));',
+  '        innerCov = clamp(0.5 - dInT, 0.0, 1.0);',
+  '      }',
+  '      vec4 ringC = combineFillAndBorder(toPremul(vColor), fcCov, innerCov, bwPx, vBorderColor);',
+  '      fcOut = ringC * clipCov;',
+  '      fcMarkCov = 0.0;',
+  '    }',
+  '    if (fcMode != 1) {',
+  '      vec4 markPremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * fcMarkCov;',
+  '      fcOut = markPremul + fcBase * (1.0 - markPremul.a);',
+  '    }',
+  '    if (fcOut.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = fcOut;',
+  '    return;',
+  '  }',
   '  if (kind == KIND_SOLID || kind == KIND_BOX) {',
   '    float borderW = max(vExtra.x * uDpr, 0.0);',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
@@ -614,6 +755,26 @@ export const MAIN_FRAGMENT_SHADER = [
   '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
   '    vec4 outC = gradPremul * covOuter * clipCov;',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
+  '  if (kind == KIND_CONIC_GRAD) {',
+  '    vec2 localCss = vLocalPx / max(uDpr, 0.0001) + vHalfSizePx / max(uDpr, 0.0001);',
+  '    vec2 center = vExtra.yz;',
+  '    float t = conicGradientT(localCss - center, vExtra.x);',
+  '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
+  '    float borderW = max(vExtra.w * uDpr, 0.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covInner = covOuter;',
+  '    if (borderW > 0.0) {',
+  '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
+  '    }',
+  '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor) * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',
@@ -686,6 +847,25 @@ export const MAIN_FRAGMENT_SHADER = [
   '  discard;',
   '}',
 ].join('\n');
+
+// M900: CPU mirror of the shader's conicGradientT — the shared angle
+// convention (CSS: 0deg up, clockwise positive; from shifts the sweep) that
+// batch packing and tests can pin without a GPU. `relX`/`relY` are the
+// fragment offset from the gradient center in CSS px (down = positive y).
+// The exact center maps to angle pi, so t(center) = fract(0.5 - from/360),
+// matching the GLSL branch for a zero-length offset.
+export function conicGradientT(relX, relY, fromAngleDeg) {
+  const dx = finiteNumber(relX, 0);
+  const dy = finiteNumber(relY, 0);
+  const from = finiteNumber(fromAngleDeg, 0);
+  const angle = (dx === 0 && dy === 0) ? Math.PI : Math.atan2(dx, -dy);
+  const raw = angle / (2 * Math.PI) - from / 360;
+  return raw - Math.floor(raw);
+}
+
+function finiteNumber(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
 
 export const INSTANCE_VERTEX_SHADER = MAIN_VERTEX_SHADER;
 export const INSTANCE_FRAGMENT_SHADER = MAIN_FRAGMENT_SHADER;

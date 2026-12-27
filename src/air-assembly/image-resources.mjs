@@ -74,6 +74,481 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// --- M912: pure image presentation helpers consumed by assembly / render-plan ---
+// Never-throws: every read below is safeGet-guarded and every number is funnelled
+// through finite checks, so hostile inputs (throwing getters, NaN, Infinity,
+// negative box sizes, missing natural dims) degrade to the documented fallbacks
+// (centered offsets, clipped-to-empty rects, 300x150 SVG default) instead of NaN
+// leaking into plan rects.
+
+function safeGetValue(obj, key) {
+  try {
+    return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
+  } catch (_safelyIgnored) {
+    return undefined;
+  }
+}
+
+function finiteNumberOf(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function positiveFiniteValueOf(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Normalize an `object-fit` keyword. Unknown / non-string input degrades to
+ * `'fill'` (the CSS initial value) when `fallback` is `'fill'`, otherwise null.
+ */
+export function normalizeObjectFitKeyword(value, fallback = 'fill') {
+  if (typeof value !== 'string') return fallback;
+  const key = value.trim().toLowerCase().replace(/_/g, '-');
+  if (key === 'fill' || key === 'contain' || key === 'cover' || key === 'none' || key === 'scale-down' || key === 'scaledown') {
+    return key === 'scaledown' ? 'scale-down' : key;
+  }
+  return fallback;
+}
+
+/**
+ * Normalize an `image-rendering` keyword and derive its sampling hint for
+ * texture upload / plan payloads: `pixelated` and `crisp-edges` map to
+ * nearest-neighbour (`'nearest'`); `auto` / `smooth` and anything unknown map
+ * to `'linear'` (the assembly texture default).
+ */
+export function normalizeImageRendering(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const keyword = raw === 'pixelated' || raw === 'crisp-edges' || raw === 'crisp_edges' || raw === 'smooth' || raw === 'auto'
+    ? raw.replace(/_/g, '-')
+    : 'auto';
+  return Object.freeze({
+    keyword,
+    sampling: keyword === 'pixelated' || keyword === 'crisp-edges' ? 'nearest' : 'linear',
+    filter: keyword === 'pixelated' || keyword === 'crisp-edges' ? 'nearest' : 'linear',
+  });
+}
+
+function parsePositionLengthToken(token) {
+  if (typeof token !== 'string') return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/.exec(token.trim().toLowerCase());
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return match[2] === 'px' ? { px: value } : { percent: value / 100 };
+}
+
+function positionTokenAxis(token) {
+  if (typeof token !== 'string') return 'unknown';
+  const t = token.trim().toLowerCase();
+  if (t === 'left' || t === 'right') return 'x';
+  if (t === 'top' || t === 'bottom') return 'y';
+  if (t === 'center' || t === 'start' || t === 'end') return 'flex';
+  if (parsePositionLengthToken(t)) return 'len';
+  return 'unknown';
+}
+
+function positionKeywordPercent(token, axis) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'center') return 0.5;
+  if (axis === 'x') {
+    if (t === 'left' || t === 'start') return 0;
+    if (t === 'right' || t === 'end') return 1;
+    return null;
+  }
+  if (t === 'top' || t === 'start') return 0;
+  if (t === 'bottom' || t === 'end') return 1;
+  return null;
+}
+
+function positionTokenSpec(token, axis) {
+  const t = String(token).trim().toLowerCase();
+  if (!t) return null;
+  const len = parsePositionLengthToken(t);
+  if (len) return len;
+  const pct = positionKeywordPercent(t, axis);
+  return pct === null ? null : { percent: pct };
+}
+
+function keywordOffsetSpec(keyword, axis, offsetToken) {
+  const basePct = positionKeywordPercent(keyword, axis);
+  if (basePct === null) return null;
+  const offset = parsePositionLengthToken(offsetToken);
+  if (!offset) return null;
+  const fromEnd = basePct === 1;
+  if (offset.percent !== undefined) return { percent: fromEnd ? 1 - offset.percent : offset.percent };
+  return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
+}
+
+function positionTwoValueSpecs(tokens) {
+  const classes = tokens.map((token) => positionTokenAxis(token));
+  if (classes[0] !== 'len' && classes[1] !== 'len') {
+    let xSpec = null;
+    let ySpec = null;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (classes[i] === 'x') {
+        if (xSpec !== null) return null;
+        xSpec = positionTokenSpec(tokens[i], 'x');
+      } else if (classes[i] === 'y') {
+        if (ySpec !== null) return null;
+        ySpec = positionTokenSpec(tokens[i], 'y');
+      }
+    }
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (classes[i] !== 'flex') continue;
+      if (xSpec === null) xSpec = positionTokenSpec(tokens[i], 'x');
+      else if (ySpec === null) ySpec = positionTokenSpec(tokens[i], 'y');
+      else return null;
+    }
+    if (xSpec === null && ySpec === null) return null;
+    return { xSpec, ySpec };
+  }
+  if (classes[0] === 'y' || classes[1] === 'x') return null;
+  return { xSpec: positionTokenSpec(tokens[0], 'x'), ySpec: positionTokenSpec(tokens[1], 'y') };
+}
+
+function positionFourValueSpecs(tokens) {
+  const groups = [];
+  for (let i = 0; i < tokens.length; i += 2) {
+    const keyword = String(tokens[i]).trim().toLowerCase();
+    const cls = positionTokenAxis(keyword);
+    if ((cls !== 'x' && cls !== 'y' && cls !== 'flex') || keyword === 'center') return null;
+    if (positionTokenAxis(tokens[i + 1]) !== 'len') return null;
+    groups.push({ keyword, cls, offsetToken: tokens[i + 1] });
+  }
+  let xSpec = null;
+  let ySpec = null;
+  const flexGroups = [];
+  for (const group of groups) {
+    if (group.cls === 'flex') {
+      flexGroups.push(group);
+      continue;
+    }
+    const spec = keywordOffsetSpec(group.keyword, group.cls, group.offsetToken);
+    if (spec === null) return null;
+    if (group.cls === 'x') {
+      if (xSpec !== null) return null;
+      xSpec = spec;
+    } else {
+      if (ySpec !== null) return null;
+      ySpec = spec;
+    }
+  }
+  for (const group of flexGroups) {
+    const axis = xSpec === null ? 'x' : 'y';
+    const spec = keywordOffsetSpec(group.keyword, axis, group.offsetToken);
+    if (spec === null) return null;
+    if (axis === 'x') xSpec = spec;
+    else ySpec = spec;
+  }
+  if (xSpec === null || ySpec === null) return null;
+  return { xSpec, ySpec };
+}
+
+function positionTokenSequenceSpecs(tokens) {
+  if (!tokens || tokens.length === 0) return null;
+  if (tokens.some((token) => positionTokenAxis(token) === 'unknown')) return null;
+  if (tokens.length === 1) {
+    const token = tokens[0];
+    if (positionTokenAxis(token) === 'y') return { xSpec: null, ySpec: positionTokenSpec(token, 'y') };
+    return { xSpec: positionTokenSpec(token, 'x'), ySpec: null };
+  }
+  if (tokens.length === 2) return positionTwoValueSpecs(tokens);
+  if (tokens.length === 4) return positionFourValueSpecs(tokens);
+  return null;
+}
+
+function specToOffset(spec, freeSpace) {
+  const percent = spec && spec.percent !== undefined && spec.percent !== null ? Number(spec.percent) : 0;
+  const px = spec && spec.px !== undefined && spec.px !== null ? Number(spec.px) : 0;
+  const pct = Number.isFinite(percent) ? percent : 0;
+  const len = Number.isFinite(px) ? px : 0;
+  const free = Number.isFinite(freeSpace) ? freeSpace : 0;
+  const result = pct * free + len;
+  return Number.isFinite(result) ? result : 0;
+}
+
+function offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH) {
+  const freeX = contentW - concreteW;
+  const freeY = contentH - concreteH;
+  return {
+    x: xSpec ? specToOffset(xSpec, freeX) : freeX / 2,
+    y: ySpec ? specToOffset(ySpec, freeY) : freeY / 2,
+  };
+}
+
+/**
+ * Resolve `object-position` to `{ x, y }` offsets (relative to the content-box
+ * origin) for a concrete object size inside a content box. Accepts the
+ * 1/2/4-value string grammar (`left`, `top`, `40% 20%`, `10px 20px`,
+ * `right 10px bottom 5%`), a token array, or `{ x, y }` / `[x, y]` specs.
+ * Percentages resolve against `(content - concrete)` so 50% centers; any
+ * invalid token or shape falls back to centered (the CSS initial 50% 50%).
+ * Hostile content/concrete sizes degrade to 0 offsets — never NaN.
+ */
+export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
+  const contentW = finiteNumberOf(contentWidth) || 0;
+  const contentH = finiteNumberOf(contentHeight) || 0;
+  const concreteW = finiteNumberOf(concreteWidth) || 0;
+  const concreteH = finiteNumberOf(concreteHeight) || 0;
+  const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
+  try {
+    if (position === undefined || position === null) return fallback;
+    if (Array.isArray(position) || ArrayBuffer.isView(position)) {
+      const tokens = [];
+      for (let i = 0; i < position.length; i += 1) {
+        let entry;
+        try { entry = position[i]; } catch (_entryError) { entry = undefined; }
+        tokens.push(entry === undefined || entry === null ? '' : String(entry).trim().toLowerCase());
+      }
+      if (tokens.length === 2 && !tokens.some((token) => token.includes(' '))) {
+        const xSpec = positionTokenSpec(tokens[0], 'x');
+        const ySpec = positionTokenSpec(tokens[1], 'y');
+        if (xSpec && ySpec) return offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
+        return fallback;
+      }
+      const specs = positionTokenSequenceSpecs(tokens.filter(Boolean));
+      return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
+    }
+    if (typeof position === 'object') {
+      const xRaw = safeGetValue(position, 'x') !== undefined ? safeGetValue(position, 'x') : safeGetValue(position, '0');
+      const yRaw = safeGetValue(position, 'y') !== undefined ? safeGetValue(position, 'y') : safeGetValue(position, '1');
+      let xSpec = null;
+      let ySpec = null;
+      if (xRaw !== undefined && xRaw !== null && String(xRaw).trim() !== '') {
+        xSpec = positionTokenSpec(String(xRaw), 'x');
+        if (xSpec === null) return fallback;
+      }
+      if (yRaw !== undefined && yRaw !== null && String(yRaw).trim() !== '') {
+        ySpec = positionTokenSpec(String(yRaw), 'y');
+        if (ySpec === null) return fallback;
+      }
+      return offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
+    }
+    if (typeof position !== 'string') return fallback;
+    const tokens = position.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return fallback;
+    const specs = positionTokenSequenceSpecs(tokens);
+    return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
+  } catch (_positionError) {
+    return fallback;
+  }
+}
+
+function normalizeContentRectOf(rect) {
+  if (!rect || typeof rect !== 'object') return null;
+  const x = finiteNumberOf(safeGetValue(rect, 'x'));
+  const y = finiteNumberOf(safeGetValue(rect, 'y'));
+  const wRaw = safeGetValue(rect, 'w') !== undefined ? safeGetValue(rect, 'w') : safeGetValue(rect, 'width');
+  const hRaw = safeGetValue(rect, 'h') !== undefined ? safeGetValue(rect, 'h') : safeGetValue(rect, 'height');
+  const w = finiteNumberOf(wRaw);
+  const h = finiteNumberOf(hRaw);
+  if (x === null || y === null || w === null || h === null) return null;
+  return { x, y, w: Math.max(0, w), h: Math.max(0, h) };
+}
+
+function normalizeNaturalSizeOf(natural) {
+  if (!natural || typeof natural !== 'object') return null;
+  const wRaw = safeGetValue(natural, 'width') !== undefined && safeGetValue(natural, 'width') !== null
+    ? safeGetValue(natural, 'width')
+    : safeGetValue(natural, 'naturalWidth');
+  const hRaw = safeGetValue(natural, 'height') !== undefined && safeGetValue(natural, 'height') !== null
+    ? safeGetValue(natural, 'height')
+    : safeGetValue(natural, 'naturalHeight');
+  const width = positiveFiniteValueOf(wRaw);
+  const height = positiveFiniteValueOf(hRaw);
+  if (width === null || height === null) return null;
+  return { width, height };
+}
+
+/**
+ * Intersect two `{ x, y, w, h }` rects. Returns a zero-size rect anchored at
+ * the clamped corner when disjoint or hostile — never NaN.
+ */
+export function intersectImageRects(a, b) {
+  const ra = normalizeContentRectOf(a);
+  const rb = normalizeContentRectOf(b);
+  if (!ra || !rb) return { x: 0, y: 0, w: 0, h: 0 };
+  const x = Math.max(ra.x, rb.x);
+  const y = Math.max(ra.y, rb.y);
+  const right = Math.min(ra.x + ra.w, rb.x + rb.w);
+  const bottom = Math.min(ra.y + ra.h, rb.y + rb.h);
+  return {
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : 0,
+    w: Number.isFinite(right - x) ? Math.max(0, right - x) : 0,
+    h: Number.isFinite(bottom - y) ? Math.max(0, bottom - y) : 0,
+  };
+}
+
+function clamp01Unit(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(1, Math.max(0, n));
+}
+
+/**
+ * Pure concrete-object geometry for `object-fit` (fill/contain/cover/none/
+ * scale-down) inside a replaced content box. Returns the concrete rect
+ * (unclipped, may overflow the content box), the visible rect clipped to the
+ * content box, the clip rect (content box unless a padding-box / explicit
+ * clip rect is supplied), UV fractions of the visible portion, and crop
+ * amounts per edge. Broken/zero natural sizes and hostile box sizes degrade
+ * to a finite zero-size fallback at the content origin — no NaN, no throw.
+ * `options.clipRect` wins over the content-box clip; `options.paddingBox`
+ * and `options.borderRadius` are echoed as hook data for plan clipping
+ * (callers may intersect the returned clip with the parent clip themselves).
+ */
+export function resolveObjectFitConcrete(input = {}) {
+  const source = input && typeof input === 'object' ? input : {};
+  const fitRaw = safeGetValue(source, 'fit');
+  const fit = normalizeObjectFitKeyword(fitRaw !== undefined ? fitRaw : safeGetValue(source, 'objectFit'), 'fill');
+  const content = normalizeContentRectOf(safeGetValue(source, 'contentRect'));
+  const natural = normalizeNaturalSizeOf(safeGetValue(source, 'natural'));
+  const rendering = normalizeImageRendering(
+    safeGetValue(source, 'imageRendering') !== undefined ? safeGetValue(source, 'imageRendering') : safeGetValue(source, 'image-rendering'),
+  );
+  const samplingHint = safeGetValue(source, 'sampling') !== undefined
+    ? String(safeGetValue(source, 'sampling')).trim().toLowerCase()
+    : rendering.sampling;
+  const clipSource = safeGetValue(source, 'clipRect') !== undefined
+    ? safeGetValue(source, 'clipRect')
+    : safeGetValue(source, 'paddingBox');
+  const clip = normalizeContentRectOf(clipSource) || content || { x: 0, y: 0, w: 0, h: 0 };
+  const borderRadius = safeGetValue(source, 'borderRadius');
+  const paddingBox = normalizeContentRectOf(safeGetValue(source, 'paddingBox'));
+  if (!content || !natural || !(content.w > 0) || !(content.h > 0)) {
+    const broken = content ? { x: content.x, y: content.y, w: 0, h: 0 } : { x: 0, y: 0, w: 0, h: 0 };
+    return {
+      fit,
+      broken: true,
+      concreteRect: { ...broken },
+      rect: { ...broken },
+      visibleRect: { ...broken },
+      clipRect: content ? { ...content } : { ...broken },
+      contentRect: content,
+      naturalSize: natural,
+      uvFractions: [0, 0, 1, 1],
+      crop: { left: 0, top: 0, right: 0, bottom: 0 },
+      imageRendering: rendering.keyword,
+      sampling: samplingHint === 'nearest' || samplingHint === 'linear' ? samplingHint : 'linear',
+      filter: samplingHint === 'nearest' || samplingHint === 'linear' ? samplingHint : 'linear',
+      paddingBox,
+      borderRadius: borderRadius !== undefined ? borderRadius : null,
+    };
+  }
+  let concreteW;
+  let concreteH;
+  if (fit === 'fill') {
+    concreteW = content.w;
+    concreteH = content.h;
+  } else if (fit === 'none') {
+    concreteW = natural.width;
+    concreteH = natural.height;
+  } else if (fit === 'contain') {
+    const scale = Math.min(content.w / natural.width, content.h / natural.height);
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  } else if (fit === 'scale-down') {
+    const scale = Math.min(1, Math.min(content.w / natural.width, content.h / natural.height));
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  } else {
+    const scale = Math.max(content.w / natural.width, content.h / natural.height);
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  }
+  if (!Number.isFinite(concreteW) || concreteW < 0) concreteW = 0;
+  if (!Number.isFinite(concreteH) || concreteH < 0) concreteH = 0;
+  const positionRaw = safeGetValue(source, 'position') !== undefined
+    ? safeGetValue(source, 'position')
+    : safeGetValue(source, 'objectPosition');
+  const offsets = resolveObjectPositionOffsets(positionRaw, content.w, content.h, concreteW, concreteH);
+  const x = content.x + (Number.isFinite(offsets.x) ? offsets.x : 0);
+  const y = content.y + (Number.isFinite(offsets.y) ? offsets.y : 0);
+  const concreteRect = { x, y, w: concreteW, h: concreteH };
+  const visibleRect = intersectImageRects(concreteRect, clip);
+  const cropLeft = Math.max(0, clip.x - x);
+  const cropTop = Math.max(0, clip.y - y);
+  const cropRight = Math.max(0, x + concreteW - (clip.x + clip.w));
+  const cropBottom = Math.max(0, y + concreteH - (clip.y + clip.h));
+  const fracX0 = concreteW > 0 ? clamp01Unit(cropLeft / concreteW) : 0;
+  const fracY0 = concreteH > 0 ? clamp01Unit(cropTop / concreteH) : 0;
+  const fracX1 = concreteW > 0 ? clamp01Unit((cropLeft + visibleRect.w) / concreteW) : 1;
+  const fracY1 = concreteH > 0 ? clamp01Unit((cropTop + visibleRect.h) / concreteH) : 1;
+  const resolvedFilter = samplingHint === 'nearest' || samplingHint === 'linear' ? samplingHint : rendering.filter;
+  return {
+    fit,
+    broken: false,
+    concreteRect,
+    rect: visibleRect,
+    visibleRect,
+    clipRect: { ...clip },
+    contentRect: { ...content },
+    naturalSize: { width: natural.width, height: natural.height },
+    uvFractions: [fracX0, fracY0, fracX1, fracY1],
+    crop: { left: cropLeft, top: cropTop, right: cropRight, bottom: cropBottom },
+    imageRendering: rendering.keyword,
+    sampling: resolvedFilter,
+    filter: resolvedFilter,
+    paddingBox,
+    borderRadius: borderRadius !== undefined ? borderRadius : null,
+  };
+}
+
+/**
+ * Derive an SVG intrinsic size from authored width/height attributes and/or
+ * a viewBox. Both-axes authored lengths win; a single authored axis rescales
+ * through the viewBox ratio; viewBox alone supplies its own dimensions.
+ * When nothing is determinable the CSS default replaced size for SVG is
+ * 300x150 (SVG2 / CSS Sizing: width 100%=300 behaviour for auto) — returned
+ * with `source: 'default'` so callers can distinguish it from authored size.
+ * Never throws; hostile attribute strings (%, NaN, Infinity, negatives) are
+ * treated as missing.
+ */
+export function resolveSvgIntrinsicSize(input = {}) {
+  const source = input && typeof input === 'object' ? input : {};
+  const parseLength = (value) => {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'number') return positiveFiniteValueOf(value);
+    if (typeof value !== 'string') return null;
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-z%]*)$/.exec(value.trim());
+    if (!match) return null;
+    const unit = match[2].toLowerCase();
+    if (unit === '%' || unit === 'em' || unit === 'rem' || unit === 'vw' || unit === 'vh' || unit === 'auto') return null;
+    return positiveFiniteValueOf(Number(match[1]));
+  };
+  const attrW = parseLength(safeGetValue(source, 'width'));
+  const attrH = parseLength(safeGetValue(source, 'height'));
+  let viewBox = null;
+  const vbRaw = safeGetValue(source, 'viewBox');
+  if (typeof vbRaw === 'string') {
+    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n)) && parts[2] > 0 && parts[3] > 0) {
+      viewBox = { width: parts[2], height: parts[3] };
+    }
+  } else if (vbRaw && typeof vbRaw === 'object') {
+    const vbW = positiveFiniteValueOf(safeGetValue(vbRaw, 'width'));
+    const vbH = positiveFiniteValueOf(safeGetValue(vbRaw, 'height'));
+    if (vbW !== null && vbH !== null) viewBox = { width: vbW, height: vbH };
+  }
+  if (attrW !== null && attrH !== null) {
+    return Object.freeze({ width: attrW, height: attrH, source: 'attributes' });
+  }
+  if (viewBox) {
+    if (attrW !== null) return Object.freeze({ width: attrW, height: (attrW * viewBox.height) / viewBox.width, source: 'viewBox-ratio' });
+    if (attrH !== null) return Object.freeze({ width: (attrH * viewBox.width) / viewBox.height, height: attrH, source: 'viewBox-ratio' });
+    return Object.freeze({ width: viewBox.width, height: viewBox.height, source: 'viewBox' });
+  }
+  if (attrW !== null || attrH !== null) {
+    const fallbackW = attrW !== null ? attrW : 300;
+    const fallbackH = attrH !== null ? attrH : 150;
+    return Object.freeze({ width: fallbackW, height: fallbackH, source: 'partial-default' });
+  }
+  return Object.freeze({ width: 300, height: 150, source: 'default' });
+}
+
 function binaryBytes(value) {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
@@ -90,6 +565,15 @@ function normalizeFilter(value, label) {
   const text = String(value).trim().toLowerCase();
   if (text === 'linear' || text === 'nearest') return text;
   throw invalid(`${label}.filter must be 'linear' or 'nearest', got ${JSON.stringify(value)}`);
+}
+
+// M912: `imageRendering` descriptor field ('pixelated'/'crisp-edges' ->
+// nearest-neighbour sampling hint). Invalid values throw like `filter`.
+function normalizeImageRenderingField(value, label) {
+  if (value === undefined || value === null) return 'auto';
+  const text = String(value).trim().toLowerCase().replace(/_/g, '-');
+  if (text === 'auto' || text === 'smooth' || text === 'pixelated' || text === 'crisp-edges') return text;
+  throw invalid(`${label}.imageRendering must be 'auto', 'smooth', 'pixelated' or 'crisp-edges', got ${JSON.stringify(value)}`);
 }
 
 function normalizeWrap(value, label) {
@@ -125,6 +609,8 @@ function normalizeImageEntry(raw, index, keySrc = null) {
       aliases: Object.freeze(keySrc !== null && src !== keySrc ? [src] : []),
       filter: 'linear',
       wrap: 'clamp',
+      imageRendering: 'auto',
+      sampling: 'linear',
       decodeImage: null,
     });
   }
@@ -145,6 +631,8 @@ function normalizeImageEntry(raw, index, keySrc = null) {
       aliases: Object.freeze([]),
       filter: 'linear',
       wrap: 'clamp',
+      imageRendering: 'auto',
+      sampling: 'linear',
       decodeImage: null,
     });
   }
@@ -182,6 +670,7 @@ function normalizeImageEntry(raw, index, keySrc = null) {
   if (raw.decodeImage !== undefined && raw.decodeImage !== null && typeof raw.decodeImage !== 'function') {
     throw invalid(`${label}.decodeImage must be a function`);
   }
+  const imageRendering = normalizeImageRenderingField(raw.imageRendering, label);
   return Object.freeze({
     index,
     src,
@@ -193,6 +682,8 @@ function normalizeImageEntry(raw, index, keySrc = null) {
     aliases: Object.freeze(aliases),
     filter: normalizeFilter(raw.filter, label),
     wrap: normalizeWrap(raw.wrap, label),
+    imageRendering,
+    sampling: imageRendering === 'pixelated' || imageRendering === 'crisp-edges' ? 'nearest' : 'linear',
     decodeImage: typeof raw.decodeImage === 'function' ? raw.decodeImage : null,
   });
 }
@@ -434,7 +925,9 @@ export function createImageResourceLoader(options = {}) {
           src: descriptor.src,
           ...(decoded.image !== null ? { source: decoded.image } : {}),
           ...(decoded.image === null && decoded.data !== null ? { data: decoded.data } : {}),
-          filter: descriptor.filter,
+          filter: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : descriptor.filter,
+          imageRendering: descriptor.imageRendering || 'auto',
+          sampling: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : (descriptor.sampling || descriptor.filter || 'linear'),
           wrap: descriptor.wrap,
         });
       } catch (err) {
@@ -457,6 +950,9 @@ export function createImageResourceLoader(options = {}) {
         height: decoded.height,
         naturalWidth: decoded.width,
         naturalHeight: decoded.height,
+        imageRendering: descriptor.imageRendering || 'auto',
+        sampling: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : (descriptor.sampling || descriptor.filter || 'linear'),
+        filter: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : descriptor.filter,
       });
       publishResourceEntry(descriptor, entry);
       entries.push({ src: descriptor.src, page, width: decoded.width, height: decoded.height });

@@ -1,7 +1,10 @@
-// M709: table-* DISPLAY values have no table layout algorithm yet; the layout
-// engine maps every table-* value to documented BLOCK-flow degradation. Tests
-// pin the degradation against explicit display:block geometry and cover the
-// resolver -> layout lockstep for HTML table markup.
+// M709 (contract) + M868 (engine): table-* DISPLAY values 9..18 are kept as
+// rawDisplay in snapshots while `display` still normalizes to BLOCK. Genuine
+// table boxes dispatch to layoutTable (see m868-table-layout.test.mjs for the
+// table geometry pins). Orphan table-internal boxes outside a table keep the
+// documented BLOCK-flow degradation pinned here against explicit
+// display:block geometry, plus the resolver -> layout lockstep for HTML
+// table markup (which now lays out as a real table).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -34,9 +37,9 @@ function rectOf(res, node) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
 
-test('M709 every table-* display value degrades to BLOCK flow geometry', () => {
+test('M868 orphan table-* display values keep BLOCK flow geometry outside a table', () => {
   assert.equal(LAYOUT_SPEC.tableDisplayDegradation.includes('layoutTable'), true);
-  assert.ok(LAYOUT_SPEC.displays.some((entry) => entry.includes('TABLE..TABLE_CAPTION-as-BLOCK')));
+  assert.ok(LAYOUT_SPEC.displays.some((entry) => entry.includes('TABLE..TABLE_CAPTION-as-BLOCK') || entry.includes('TABLE..TABLE_CAPTION-via-layoutTable')));
   for (const name of TABLE_DISPLAY_NAMES) {
     const cell = el({ display: name, width: 100, height: 10 });
     const after = el({ width: 50, height: 5 });
@@ -55,34 +58,17 @@ test('M709 every table-* display value degrades to BLOCK flow geometry', () => {
   }
 });
 
-test('M709 table/table-row/table-cell structures stack as nested blocks (no row or column grouping)', () => {
+test('M868 orphan table-cell pair under a plain div still stacks as blocks (no table context)', () => {
   const td1 = el({ display: 'table-cell', width: 100, height: 10 });
   const td2 = el({ display: 'table-cell', width: 80, height: 15 });
-  const tr = el({ display: 'table-row' }, [td1, td2]);
-  const table = el({ display: 'table', width: 200 }, [tr]);
-  const after = el({ width: 50, height: 5 });
-  const root = el({ width: 300 }, [table, after]);
+  const root = el({ width: 300 }, [td1, td2]);
   const res = layout(root);
   assert.deepEqual(rectOf(res, td1), [0, 0, 100, 10]);
-  assert.deepEqual(rectOf(res, td2), [0, 10, 80, 15], 'cells stack vertically, not side-by-side');
-  assert.deepEqual(rectOf(res, tr), [0, 0, 200, 25]);
-  assert.deepEqual(rectOf(res, table), [0, 0, 200, 25]);
-  assert.deepEqual(rectOf(res, after), [0, 25, 50, 5]);
-
-  const bTd1 = el({ display: 'block', width: 100, height: 10 });
-  const bTd2 = el({ display: 'block', width: 80, height: 15 });
-  const bTr = el({ display: 'block' }, [bTd1, bTd2]);
-  const bTable = el({ display: 'block', width: 200 }, [bTr]);
-  const bAfter = el({ width: 50, height: 5 });
-  const base = layout(el({ width: 300 }, [bTable, bAfter]));
-  assert.deepEqual(rectOf(res, td1), rectOf(base, bTd1));
-  assert.deepEqual(rectOf(res, td2), rectOf(base, bTd2));
-  assert.deepEqual(rectOf(res, tr), rectOf(base, bTr));
-  assert.deepEqual(rectOf(res, table), rectOf(base, bTable));
-  assert.deepEqual(rectOf(res, after), rectOf(base, bAfter));
+  assert.deepEqual(rectOf(res, td2), [0, 10, 80, 15]);
+  assert.equal(res.nodes.get(root).h, 25);
 });
 
-test('M709 inline-table degrades to block-level flow (not inline placement)', () => {
+test('M868 inline-table outside a table keeps block-level flow (not inline placement)', () => {
   const m = charMeasurer(10, 20);
   const t = text('hi');
   const box = el({ display: 'inline-table', width: 100, height: 10 });
@@ -100,7 +86,7 @@ test('M709 inline-table degrades to block-level flow (not inline placement)', ()
   assert.equal(res.nodes.get(root).h, base.nodes.get(broot).h);
 });
 
-test('M709 table display ignores grid props and never calls options.getGridStyle', () => {
+test('M868 orphan table display ignores grid props and never calls options.getGridStyle', () => {
   let gridCalls = 0;
   const cell = el({ display: 'table-cell', width: 120, height: 20 });
   const after = el({ width: 40, height: 5 });
@@ -111,7 +97,7 @@ test('M709 table display ignores grid props and never calls options.getGridStyle
       return { gridTemplateColumns: '50px 50px' };
     },
   });
-  assert.equal(gridCalls, 0, 'table-* degradation must not route through grid layout');
+  assert.equal(gridCalls, 0, 'orphan table-* degradation must not route through grid layout');
   assert.deepEqual(rectOf(res, cell), [0, 0, 120, 20]);
   assert.deepEqual(rectOf(res, after), [0, 20, 40, 5]);
 });
@@ -137,7 +123,7 @@ function domNode(tagName, style = {}, children = []) {
 }
 domNode.nextId = 1;
 
-test('M709 resolver + layout lockstep: HTML table UA markup resolves table-* and lays out as block flow', () => {
+test('M868 resolver + layout lockstep: HTML table UA markup resolves table-* and lays out as a real table', () => {
   const td1 = domNode('td', { width: '100px', height: '10px' });
   const td2 = domNode('td', { width: '80px', height: '15px' });
   const tr = domNode('tr', {}, [td1, td2]);
@@ -168,10 +154,12 @@ test('M709 resolver + layout lockstep: HTML table UA markup resolves table-* and
     getStyleRecord: (node) => resolved.styles.get(node) || null,
     viewport: VP,
   });
-  assert.deepEqual(rectOf(res, td1), [0, 0, 100, 10]);
-  assert.deepEqual(rectOf(res, td2), [0, 10, 80, 15], 'resolved table cells still stack as block flow');
-  assert.deepEqual(rectOf(res, tr), [0, 0, 200, 25]);
-  assert.deepEqual(rectOf(res, table), [0, 0, 200, 25]);
-  assert.deepEqual(rectOf(res, after), [0, 25, 50, 5]);
-  assert.equal(res.nodes.get(td2).x, res.nodes.get(td1).x);
+  // M868: the genuine table now formats side-by-side; auto columns inside the
+  // definite 200px table scale proportionally to the 100/80 cell hints and
+  // the row height is the max cell height (15).
+  assert.deepEqual(rectOf(res, td1), [0, 0, (100 * 200) / 180, 15]);
+  assert.deepEqual(rectOf(res, td2), [(100 * 200) / 180, 0, (80 * 200) / 180, 15]);
+  assert.deepEqual(rectOf(res, tr), [0, 0, 200, 15]);
+  assert.deepEqual(rectOf(res, table), [0, 0, 200, 15]);
+  assert.deepEqual(rectOf(res, after), [0, 15, 50, 5]);
 });

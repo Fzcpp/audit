@@ -8,8 +8,18 @@
  *
  * Descriptor shapes:
  *   - `options.fontFaces`: array of face descriptors
- *       { family, bytes (aliases: fontBytes, data), weight?: number|'normal'|'bold' (1..1000),
- *         style?: 'normal'|'italic'|'oblique', faceIndex?: non-negative integer }
+ *       { family, bytes (aliases: fontBytes, data), weight?: number|'normal'|'bold' (1..1000)
+ *         | '100 900' | [min, max] (alias weightRange/fontWeightRange),
+ *         style?: 'normal'|'italic'|'oblique'|'oblique <angle>' (aliases fontStyle),
+ *         unicodeRange?: CSS unicode-range descriptor string/list (aliases
+ *           'unicode-range', unicodeRanges), stretch?: string|number (stored, not matched),
+ *         faceIndex?: non-negative integer }
+ *     Normalized faces keep the legacy single `weight` field (the range minimum, or the single
+ *     weight) plus `weightMin`/`weightMax`, `styleAngle`, a parsed frozen `unicodeRange`
+ *     (`[[lo, hi], ...]`, default `[[0, 0x10FFFF]]` when absent) and `stretch` passthrough.
+ *     `matchBestFontFace` / `filterFacesForCodePoint` below implement CSS Fonts matching over
+ *     these descriptors directly (weight ranges, L4 weight fallback order, style fallback
+ *     order, unicode-range filtering) and never throw on malformed/hostile descriptors.
  *   - `options.fontFamilies`: array of fallback-chain descriptors, flattened in declaration order
  *       - CSS family-list string: '"TestSans", "CjkSans", sans-serif'
  *       - array of family names: ['TestSans', 'CjkSans']
@@ -127,7 +137,7 @@ export function normalizeFaceWeight(value, label, fallback = 400) {
     const numeric = Number(text);
     if (text !== '' && Number.isFinite(numeric) && numeric >= 1 && numeric <= 1000) return numeric;
   }
-  throw invalid(`${label}.weight must be a number in 1..1000 or 'normal'/'bold', got ${JSON.stringify(value)}`);
+  throw invalid(`${label}.weight must be a number in 1..1000 or 'normal'/'bold', got ${describeBadValue(value)}`);
 }
 
 export function normalizeFaceStyle(value, label, fallback = 'normal') {
@@ -136,7 +146,7 @@ export function normalizeFaceStyle(value, label, fallback = 'normal') {
     const text = value.trim().toLowerCase();
     if (text === 'normal' || text === 'italic' || text === 'oblique') return text;
   }
-  throw invalid(`${label}.style must be 'normal', 'italic' or 'oblique', got ${JSON.stringify(value)}`);
+  throw invalid(`${label}.style must be 'normal', 'italic' or 'oblique', got ${describeBadValue(value)}`);
 }
 
 function normalizeFaceIndex(value, label) {
@@ -146,6 +156,441 @@ function normalizeFaceIndex(value, label) {
     throw invalid(`${label}.faceIndex must be a non-negative integer, got ${String(value)}`);
   }
   return numeric;
+}
+
+function safeGet(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+const HOSTILE_GET = Symbol('hostileGet');
+
+function tryGet(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch (_err) {
+    return HOSTILE_GET;
+  }
+}
+
+function describeBadValue(value) {
+  try {
+    return JSON.stringify(value);
+  } catch (_err) {
+    return String(typeof value);
+  }
+}
+
+/**
+ * Clamp a requested weight to the valid CSS range [1, 1000].
+ * Accepts numbers, numeric strings and 'normal'/'bold'; anything unusable maps to 400.
+ *
+ * @param {*} value
+ * @returns {number}
+ */
+export function clampFontWeight(value) {
+  let numeric;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'normal') return 400;
+    if (text === 'bold') return 700;
+    numeric = Number(text);
+  } else if (typeof value === 'number') {
+    numeric = value;
+  } else {
+    return 400;
+  }
+  if (!Number.isFinite(numeric)) return 400;
+  if (numeric < 1) return 1;
+  if (numeric > 1000) return 1000;
+  return numeric;
+}
+
+function weightTextOrNull(text, label) {
+  if (text === 'normal') return 400;
+  if (text === 'bold') return 700;
+  const numeric = Number(text);
+  if (text !== '' && Number.isFinite(numeric) && numeric >= 1 && numeric <= 1000) return numeric;
+  throw invalid(`${label}.weight must be a number in 1..1000 or 'normal'/'bold', got ${describeBadValue(text)}`);
+}
+
+export function normalizeFaceWeightRange(value, label, fallback = 400) {
+  if (value === undefined || value === null) {
+    if (fallback && typeof fallback === 'object'
+      && Number.isFinite(fallback.min) && Number.isFinite(fallback.max)) {
+      return Object.freeze({ min: fallback.min, max: fallback.max });
+    }
+    const single = normalizeFaceWeight(undefined, label, fallback);
+    return Object.freeze({ min: single, max: single });
+  }
+  if (Array.isArray(value)) {
+    if (value.length !== 2) {
+      throw invalid(`${label}.weight range must have exactly two bounds, got ${describeBadValue(value)}`);
+    }
+    const min = normalizeFaceWeight(value[0], label, fallback);
+    const max = normalizeFaceWeight(value[1], label, fallback);
+    if (min > max) {
+      throw invalid(`${label}.weight range minimum ${min} exceeds maximum ${max}`);
+    }
+    return Object.freeze({ min, max });
+  }
+  if (typeof value === 'number') {
+    const single = normalizeFaceWeight(value, label, fallback);
+    return Object.freeze({ min: single, max: single });
+  }
+  if (typeof value === 'string') {
+    const parts = value.trim().split(/\s+/).filter((part) => part !== '');
+    if (parts.length === 1) {
+      const single = normalizeFaceWeight(parts[0], label, fallback);
+      return Object.freeze({ min: single, max: single });
+    }
+    if (parts.length === 2) {
+      const min = weightTextOrNull(parts[0].toLowerCase(), label);
+      const max = weightTextOrNull(parts[1].toLowerCase(), label);
+      if (min > max) {
+        throw invalid(`${label}.weight range minimum ${min} exceeds maximum ${max}`);
+      }
+      return Object.freeze({ min, max });
+    }
+    throw invalid(`${label}.weight must be a single weight or two space-separated bounds in 1..1000, got ${describeBadValue(value)}`);
+  }
+  const single = normalizeFaceWeight(value, label, fallback);
+  return Object.freeze({ min: single, max: single });
+}
+
+export function normalizeFaceStyleAngle(value, label, fallback = 'normal') {
+  if (value === undefined || value === null) {
+    const base = normalizeFaceStyle(undefined, label, fallback);
+    return Object.freeze({ style: base, angle: 0 });
+  }
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'normal' || text === 'italic') return Object.freeze({ style: text, angle: 0 });
+    if (text === 'oblique') return Object.freeze({ style: 'oblique', angle: 14 });
+    const match = /^oblique\s+([+-]?\d+(?:\.\d+)?)\s*deg$/.exec(text);
+    if (match) return Object.freeze({ style: 'oblique', angle: Number(match[1]) });
+    const bare = /^([+-]?\d+(?:\.\d+)?)\s*deg$/.exec(text);
+    if (bare) return Object.freeze({ style: 'oblique', angle: Number(bare[1]) });
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Object.freeze({ style: 'oblique', angle: value });
+  }
+  throw invalid(`${label}.style must be 'normal', 'italic', 'oblique' or 'oblique <angle>deg', got ${describeBadValue(value)}`);
+}
+
+export const FONT_STYLE_FALLBACK_ORDER = Object.freeze({
+  normal: Object.freeze(['normal', 'oblique', 'italic']),
+  italic: Object.freeze(['italic', 'oblique', 'normal']),
+  oblique: Object.freeze(['oblique', 'italic', 'normal']),
+});
+
+export function normalizeStyleForMatch(value) {
+  try {
+    return normalizeFaceStyleAngle(value, 'font style', 'normal').style;
+  } catch (_err) {
+    return 'normal';
+  }
+}
+
+export function fontStyleFallbackOrder(style) {
+  const order = FONT_STYLE_FALLBACK_ORDER[normalizeStyleForMatch(style)];
+  return order ? order.slice() : ['normal', 'oblique', 'italic'];
+}
+
+const DEFAULT_UNICODE_RANGE = Object.freeze([Object.freeze([0, 0x10ffff])]);
+const UNICODE_ITEM_RE = /^u\+([0-9a-f?]{1,6})(?:-([0-9a-f]{1,6}))?$/i;
+
+function parseUnicodeRangeItem(rawItem) {
+  const text = String(rawItem).trim().toLowerCase();
+  const match = UNICODE_ITEM_RE.exec(text);
+  if (!match) return null;
+  const first = match[1];
+  const second = match[2];
+  if (second !== undefined) {
+    if (first.includes('?')) return null;
+    const lo = parseInt(first, 16);
+    const hi = parseInt(second, 16);
+    if (lo > 0x10ffff || hi > 0x10ffff || hi < lo) return null;
+    return Object.freeze([lo, hi]);
+  }
+  if (first.includes('?')) {
+    if (!/^[0-9a-f]*\?+$/.test(first)) return null;
+    const wildcards = first.length - first.replace(/\?/g, '').length;
+    const prefix = first.slice(0, first.length - wildcards);
+    const base = prefix === '' ? 0 : parseInt(prefix, 16);
+    const lo = base * 16 ** wildcards;
+    const hi = lo + 16 ** wildcards - 1;
+    if (lo > 0x10ffff || hi > 0x10ffff) return null;
+    return Object.freeze([lo, hi]);
+  }
+  const cp = parseInt(first, 16);
+  if (cp > 0x10ffff) return null;
+  return Object.freeze([cp, cp]);
+}
+
+export function parseUnicodeRangeDescriptor(value) {
+  if (value === undefined || value === null) {
+    return { ranges: DEFAULT_UNICODE_RANGE, invalid: false };
+  }
+  let items;
+  if (typeof value === 'string') {
+    items = value.split(',');
+  } else if (Array.isArray(value)) {
+    items = value;
+  } else {
+    return { ranges: null, invalid: true };
+  }
+  const ranges = [];
+  let invalid = false;
+  for (const item of items) {
+    if (Array.isArray(item) && item.length === 2
+      && typeof item[0] === 'number' && typeof item[1] === 'number'
+      && Number.isInteger(item[0]) && Number.isInteger(item[1])
+      && item[0] >= 0 && item[1] <= 0x10ffff && item[0] <= item[1]) {
+      ranges.push(Object.freeze([item[0], item[1]]));
+      continue;
+    }
+    if (typeof item !== 'string') {
+      invalid = true;
+      continue;
+    }
+    if (item.trim() === '') continue;
+    const parsed = parseUnicodeRangeItem(item);
+    if (parsed === null) invalid = true;
+    else ranges.push(parsed);
+  }
+  if (ranges.length === 0) return { ranges: null, invalid: true };
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return { ranges: Object.freeze(ranges), invalid };
+}
+
+export function normalizeUnicodeRange(value, label = 'unicode-range') {
+  const parsed = parseUnicodeRangeDescriptor(value);
+  if (parsed.invalid || parsed.ranges === null) {
+    throw invalid(`${label} must be a CSS unicode-range descriptor (e.g. U+4E00-9FFF, U+4??), got ${describeBadValue(value)}`);
+  }
+  return parsed.ranges;
+}
+
+export function unicodeRangeIncludes(ranges, codePoint) {
+  const cp = normalizeCodePoint(codePoint);
+  if (cp === null) return false;
+  try {
+    const list = ranges === undefined || ranges === null ? DEFAULT_UNICODE_RANGE : ranges;
+    if (!Array.isArray(list)) return true;
+    for (const range of list) {
+      if (!Array.isArray(range) || range.length !== 2) continue;
+      const lo = range[0];
+      const hi = range[1];
+      if (typeof lo !== 'number' || typeof hi !== 'number' || !Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+      if (cp >= lo && cp <= hi) return true;
+    }
+    return false;
+  } catch (_err) {
+    return false;
+  }
+}
+
+export function faceUnicodeRangeRanges(face) {
+  try {
+    for (const key of ['unicodeRange', 'unicode-range', 'unicodeRanges']) {
+      const value = tryGet(face, key);
+      if (value === HOSTILE_GET) return null;
+      if (value !== undefined && value !== null) {
+        const parsed = parseUnicodeRangeDescriptor(value);
+        return parsed.ranges === null ? null : parsed.ranges;
+      }
+    }
+    return DEFAULT_UNICODE_RANGE;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function normalizeStretchValue(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  return null;
+}
+
+export function normalizeFaceFamilyKey(value) {
+  if (typeof value !== 'string') return '';
+  let text = value.trim();
+  if (text === '') return '';
+  try {
+    const names = parseFontFamilyList(text);
+    text = names && names.length > 0 ? String(names[0]) : text;
+  } catch (_err) {
+    text = text.replace(/^['"]|['"]$/g, '');
+  }
+  return text.trim().toLowerCase();
+}
+
+function faceWeightBoundsForMatch(face) {
+  try {
+    const minRaw = tryGet(face, 'weightMin');
+    const maxRaw = tryGet(face, 'weightMax');
+    if (minRaw === HOSTILE_GET || maxRaw === HOSTILE_GET) return null;
+    if (typeof minRaw === 'number' && typeof maxRaw === 'number'
+      && Number.isFinite(minRaw) && Number.isFinite(maxRaw)
+      && minRaw >= 1 && maxRaw <= 1000 && minRaw <= maxRaw) {
+      return { min: minRaw, max: maxRaw };
+    }
+    const weightRangeRaw = tryGet(face, 'weightRange');
+    const fontWeightRangeRaw = tryGet(face, 'fontWeightRange');
+    if (weightRangeRaw === HOSTILE_GET || fontWeightRangeRaw === HOSTILE_GET) return null;
+    const rangeRaw = weightRangeRaw !== undefined ? weightRangeRaw : fontWeightRangeRaw;
+    if (rangeRaw !== undefined && rangeRaw !== null) {
+      try {
+        const range = normalizeFaceWeightRange(rangeRaw, 'face.weightRange', 400);
+        return { min: range.min, max: range.max };
+      } catch (_err) {
+        // fall through to the single weight
+      }
+    }
+    const weightRaw = tryGet(face, 'weight');
+    const fontWeightRaw = tryGet(face, 'fontWeight');
+    if (weightRaw === HOSTILE_GET || fontWeightRaw === HOSTILE_GET) return null;
+    const singleRaw = weightRaw !== undefined ? weightRaw : fontWeightRaw;
+    if (singleRaw !== undefined && singleRaw !== null) {
+      try {
+        const range = normalizeFaceWeightRange(singleRaw, 'face.weight', 400);
+        return { min: range.min, max: range.max };
+      } catch (_err) {
+        return null;
+      }
+    }
+    return { min: 400, max: 400 };
+  } catch (_err) {
+    return null;
+  }
+}
+
+function faceStyleForMatch(face) {
+  try {
+    const styleRaw = tryGet(face, 'style');
+    const fontStyleRaw = tryGet(face, 'fontStyle');
+    if (styleRaw === HOSTILE_GET || fontStyleRaw === HOSTILE_GET) return null;
+    const raw = styleRaw !== undefined ? styleRaw : fontStyleRaw;
+    if (raw === undefined || raw === null) return 'normal';
+    return normalizeStyleForMatch(raw);
+  } catch (_err) {
+    return null;
+  }
+}
+
+function faceCoversCodePoint(face, codePoint) {
+  const ranges = faceUnicodeRangeRanges(face);
+  if (ranges === null) return false;
+  return unicodeRangeIncludes(ranges, codePoint);
+}
+
+function compareWeightRank(a, b) {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+function weightRankFor(faceBounds, requested) {
+  const { min, max } = faceBounds;
+  if (requested >= min && requested <= max) return [0, 0];
+  if (requested >= 400 && requested <= 500) {
+    if (min >= requested && min <= 500) return [1, min];
+    if (max < requested) return [2, -max];
+    return [3, min];
+  }
+  if (requested < 400) {
+    if (max <= requested) return [1, -max];
+    return [2, min];
+  }
+  if (min >= requested) return [1, min];
+  return [2, -max];
+}
+
+export function matchBestFontFace(faces, options = {}) {
+  try {
+    if (!Array.isArray(faces) || faces.length === 0) return null;
+    const opts = isPlainObject(options) ? options : {};
+    const weightRaw = tryGet(opts, 'weight');
+    const styleRaw = tryGet(opts, 'style');
+    const familyRaw = tryGet(opts, 'family');
+    const codePointRaw = tryGet(opts, 'codePoint');
+    const requestedWeight = clampFontWeight(weightRaw === HOSTILE_GET ? undefined : weightRaw);
+    const requestedStyle = normalizeStyleForMatch(styleRaw === HOSTILE_GET ? undefined : styleRaw);
+    const requestedFamily = familyRaw === HOSTILE_GET ? undefined : familyRaw;
+    const familyKey = typeof requestedFamily === 'string' && requestedFamily.trim() !== ''
+      ? normalizeFaceFamilyKey(requestedFamily)
+      : null;
+    const codePoint = codePointRaw === HOSTILE_GET ? null : normalizeCodePoint(codePointRaw);
+    const candidates = [];
+    for (let index = 0; index < faces.length; index += 1) {
+      const face = faces[index];
+      try {
+        if (!face || typeof face !== 'object') continue;
+        const faceFamily = tryGet(face, 'family');
+        if (faceFamily === HOSTILE_GET) continue;
+        if (familyKey !== null && normalizeFaceFamilyKey(faceFamily) !== familyKey) continue;
+        const bounds = faceWeightBoundsForMatch(face);
+        if (bounds === null) continue;
+        const style = faceStyleForMatch(face);
+        if (style === null) continue;
+        candidates.push({ face, index, bounds, style });
+      } catch (_err) {
+        continue;
+      }
+    }
+    if (candidates.length === 0) return null;
+    let pool = candidates;
+    if (codePoint !== null) {
+      const filtered = candidates.filter((candidate) => {
+        try {
+          return faceCoversCodePoint(candidate.face, codePoint);
+        } catch (_err) {
+          return false;
+        }
+      });
+      if (filtered.length > 0) pool = filtered;
+    }
+    for (const styleName of fontStyleFallbackOrder(requestedStyle)) {
+      const group = pool.filter((candidate) => candidate.style === styleName);
+      if (group.length === 0) continue;
+      let best = null;
+      let bestRank = null;
+      for (const candidate of group) {
+        const rank = weightRankFor(candidate.bounds, requestedWeight);
+        if (bestRank === null || compareWeightRank(rank, bestRank) < 0) {
+          best = candidate;
+          bestRank = rank;
+        }
+      }
+      return best ? best.face : null;
+    }
+    return null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+export function filterFacesForCodePoint(faces, codePoint) {
+  try {
+    if (!Array.isArray(faces)) return [];
+    const cp = normalizeCodePoint(codePoint);
+    if (cp === null) return faces.slice();
+    const out = [];
+    for (const face of faces) {
+      try {
+        if (face && typeof face === 'object' && faceCoversCodePoint(face, cp)) out.push(face);
+      } catch (_err) {
+        // hostile face object: skip
+      }
+    }
+    return out;
+  } catch (_err) {
+    return [];
+  }
 }
 
 function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fontFaces') {
@@ -161,22 +606,34 @@ function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fo
   if (!bytes || bytes.byteLength === 0) {
     throw invalid(`${label}.bytes must be non-empty binary data (Uint8Array, ArrayBuffer or view)`);
   }
-  const weight = normalizeFaceWeight(
-    raw.weight !== undefined ? raw.weight : raw.fontWeight,
-    label,
-    defaults.weight,
-  );
-  const style = normalizeFaceStyle(
+  const weightRaw = raw.weight !== undefined ? raw.weight : raw.fontWeight;
+  const weightRangeRaw = raw.weightRange !== undefined
+    ? raw.weightRange
+    : (raw.fontWeightRange !== undefined ? raw.fontWeightRange : weightRaw);
+  const weightRange = normalizeFaceWeightRange(weightRangeRaw, label, defaults.weightRange ?? defaults.weight);
+  const styleParsed = normalizeFaceStyleAngle(
     raw.style !== undefined ? raw.style : raw.fontStyle,
     label,
     defaults.style,
   );
+  const unicodeRaw = raw.unicodeRange !== undefined
+    ? raw.unicodeRange
+    : (raw['unicode-range'] !== undefined ? raw['unicode-range'] : raw.unicodeRanges);
+  const unicodeRange = unicodeRaw === undefined || unicodeRaw === null
+    ? DEFAULT_UNICODE_RANGE
+    : normalizeUnicodeRange(unicodeRaw, `${label}.unicodeRange`);
   const faceIndex = normalizeFaceIndex(raw.faceIndex !== undefined ? raw.faceIndex : raw.index, label);
   return Object.freeze({
     family,
     familyKey: family.toLowerCase(),
-    weight,
-    style,
+    weight: weightRange.min,
+    weightMin: weightRange.min,
+    weightMax: weightRange.max,
+    weightRange: `${weightRange.min} ${weightRange.max}`,
+    style: styleParsed.style,
+    styleAngle: styleParsed.angle,
+    unicodeRange,
+    stretch: normalizeStretchValue(raw.stretch),
     faceIndex,
     bytes,
     sizePx: defaults.sizePx,
@@ -239,7 +696,12 @@ function normalizeFamilyDescriptor(entry, index, defaults) {
           family: names[0],
           bytes: rawBytes,
           weight: entry.weight !== undefined ? entry.weight : entry.fontWeight,
+          weightRange: entry.weightRange !== undefined ? entry.weightRange : entry.fontWeightRange,
           style: entry.style !== undefined ? entry.style : entry.fontStyle,
+          unicodeRange: entry.unicodeRange !== undefined
+            ? entry.unicodeRange
+            : (entry['unicode-range'] !== undefined ? entry['unicode-range'] : entry.unicodeRanges),
+          stretch: entry.stretch,
           faceIndex: entry.faceIndex !== undefined ? entry.faceIndex : entry.index,
         },
         0,
@@ -260,6 +722,8 @@ function normalizeFamilyDescriptor(entry, index, defaults) {
  * @param {object} options
  * @returns {null | {
  *   faces: Array<object>,
+ *   matchBestFace: function,
+ *   filterFacesForCodePoint: function,
  *   fallbackFamilies: string[],
  *   defaultChain: string[],
  *   defaultFamily: string,
@@ -275,12 +739,14 @@ export function normalizeFontFaceOptions(options = {}) {
   const hasFontFamilies = opts.fontFamilies !== undefined && opts.fontFamilies !== null;
   if (!hasFontFaces && !hasFontFamilies) return null;
 
+  const defaultWeightRange = normalizeFaceWeightRange(opts.defaultFontWeight, 'options.defaultFontWeight', 400);
   const defaults = {
     sizePx: Number.isFinite(Number(opts.defaultFontSizePx)) && Number(opts.defaultFontSizePx) > 0
       ? Number(opts.defaultFontSizePx)
       : 16,
-    weight: normalizeFaceWeight(opts.defaultFontWeight, 'options.defaultFontWeight', 400),
-    style: normalizeFaceStyle(opts.defaultFontStyle, 'options.defaultFontStyle', 'normal'),
+    weight: defaultWeightRange.min,
+    weightRange: defaultWeightRange,
+    style: normalizeFaceStyleAngle(opts.defaultFontStyle, 'options.defaultFontStyle', 'normal').style,
   };
 
   const faces = [];
@@ -310,6 +776,8 @@ export function normalizeFontFaceOptions(options = {}) {
         const embedded = normalized.embeddedFace;
         const duplicate = faces.some((face) => face.familyKey === embedded.familyKey
           && face.weight === embedded.weight
+          && face.weightMin === embedded.weightMin
+          && face.weightMax === embedded.weightMax
           && face.style === embedded.style
           && face.faceIndex === embedded.faceIndex
           && face.bytes === embedded.bytes);
@@ -339,7 +807,13 @@ export function normalizeFontFaceOptions(options = {}) {
         family,
         familyKey: family.toLowerCase(),
         weight: defaults.weight,
+        weightMin: defaults.weightRange.min,
+        weightMax: defaults.weightRange.max,
+        weightRange: `${defaults.weightRange.min} ${defaults.weightRange.max}`,
         style: defaults.style,
+        styleAngle: 0,
+        unicodeRange: DEFAULT_UNICODE_RANGE,
+        stretch: null,
         faceIndex: normalizeFaceIndex(opts.faceIndex, 'options.faceIndex'),
         bytes,
         sizePx: defaults.sizePx,
@@ -372,6 +846,8 @@ export function normalizeFontFaceOptions(options = {}) {
 
   return {
     faces: faces.slice(),
+    matchBestFace: (matchOptions) => matchBestFontFace(faces, matchOptions),
+    filterFacesForCodePoint: (codePoint) => filterFacesForCodePoint(faces, codePoint),
     fallbackFamilies: fallbackFamilies.slice(),
     defaultChain,
     defaultFamily,
@@ -422,8 +898,11 @@ function familyNamesOf(familyList, fallbackNames) {
  *   defaultChainNames: string[],
  *   defaultFamily: string,
  *   chainFor: function,
+ *   coverageOf: function,
  *   pickCovering: function,
  *   faceForCodePoint: function,
+ *   pickBestFace: function,
+ *   filterForCodePoint: function,
  *   descriptorOf: function,
  *   size: number
  * }}
@@ -512,7 +991,9 @@ export function createMultiFaceResolver(config) {
     if (!Array.isArray(chain) || chain.length === 0) return null;
     const cp = normalizeCodePoint(codePoint);
     if (cp === null) return chain[0];
-    for (const face of chain) {
+    const eligible = filterFacesForCodePoint(chain, cp);
+    if (eligible.length === 0) return null;
+    for (const face of eligible) {
       const covered = coverageOf(face, cp);
       if (covered === true) return face;
       if (covered === null) return face;
@@ -522,9 +1003,20 @@ export function createMultiFaceResolver(config) {
 
   function faceForCodePoint(familyList, matchOptions = {}, codePoint) {
     const opts = isPlainObject(matchOptions) ? matchOptions : {};
-    const weight = opts.weight === undefined ? 400 : opts.weight;
-    const style = opts.style === undefined ? 'normal' : opts.style;
+    const weight = opts.weight === undefined ? 400 : clampFontWeight(opts.weight);
+    const style = opts.style === undefined ? 'normal' : normalizeStyleForMatch(opts.style);
     const chain = chainFor(familyList, weight, style);
+    const cp = normalizeCodePoint(codePoint);
+    if (cp !== null) {
+      const filtered = filterFacesForCodePoint(chain, cp);
+      if (filtered.length > 0) {
+        const picked = pickCovering(filtered, cp);
+        if (picked) return picked;
+        const best = matchBestFontFace(filtered, { weight, style });
+        if (best) return best;
+        return filtered[0];
+      }
+    }
     return pickCovering(chain, codePoint) || chain[0] || null;
   }
 
@@ -541,6 +1033,29 @@ export function createMultiFaceResolver(config) {
     };
   }
 
+  function pickBestFace(familyList, matchOptions = {}) {
+    const opts = isPlainObject(matchOptions) ? matchOptions : {};
+    const weight = opts.weight === undefined ? 400 : clampFontWeight(opts.weight);
+    const style = opts.style === undefined ? 'normal' : normalizeStyleForMatch(opts.style);
+    const cp = normalizeCodePoint(opts.codePoint);
+    const chain = chainFor(familyList, weight, style);
+    if (cp !== null) {
+      const filtered = filterFacesForCodePoint(chain, cp);
+      if (filtered.length > 0) {
+        const best = matchBestFontFace(filtered, { weight, style });
+        if (best) return best;
+      }
+      return null;
+    }
+    const best = matchBestFontFace(chain, { weight, style });
+    if (best) return best;
+    return chain[0] || null;
+  }
+
+  function filterForCodePoint(chain, codePoint) {
+    return filterFacesForCodePoint(chain, codePoint);
+  }
+
   return {
     faces: faces.slice(),
     fallbackNames: fallbackFamilies.slice(),
@@ -550,6 +1065,8 @@ export function createMultiFaceResolver(config) {
     coverageOf,
     pickCovering,
     faceForCodePoint,
+    pickBestFace,
+    filterForCodePoint,
     descriptorOf,
     size: faces.length,
   };

@@ -140,6 +140,24 @@
  *     plan against the frame timestamp (origin `options.animationStartMs`, default 0).
  *     `options.keyframesOf` / `options.getKeyframes` forward an explicit provider that beats the
  *     resolver registry (M656); without a clock or provider frames stay on the static style.
+ *     `options.animationStyleOf` / `options.getAnimationStyle` forward structured animation
+ *     records and `options.animationAutoPlay: false` disables runtime autoplay tracking.
+ *   - CSS transitions (M896): air-runtime only samples transitions when the caller owns a
+ *     `createTransitionRegistry()` registry (`deps.transitionRegistry`), so by default the
+ *     assembly creates its own registry and passes it to the runtime — declared `transition`
+ *     specs animate instead of snapping (M879/M886 gameplay-audit findings). An explicit
+ *     `options.transitionRegistry` (registry-shaped, with `advance()`) wins and stays
+ *     caller-owned (never cleared on dispose); `options.transitionRegistry: false` or
+ *     `options.transitions: false` disables transition sampling entirely.
+ *     `options.transitionStartMs` pins the transition clock origin (default: the animation
+ *     origin) and `options.transitionStyleOf` / `options.getTransitionStyle` forward
+ *     structured transition records. The effective registry and provider surface are exposed
+ *     for boot consumers as `handle.transitionRegistry` and `handle.animation`
+ *     (`{ transitionRegistry, transitionOwned, keyframesOf, getKeyframes, animationStyleOf,
+ *     getAnimationStyle, transitionStyleOf, getTransitionStyle, animationStartMs,
+ *     transitionStartMs, animationAutoPlay }`); `getStats()` carries plain-data
+ *     `animation` / `transitions` summaries. An assembly-owned registry is cleared on
+ *     `dispose()`/rollback.
  *
  * Composite:
  *   - explicit `options.composite` (`{ composite(ctx) | present(ctx) }`) is passed straight to
@@ -154,9 +172,10 @@
  *
  * Returned handle:
  *   { doc, root, runtime, styleResolver, layoutEngine, fontEngine, shaper, atlas, renderer,
- *     textureManager, composite, platform, env, baseUrl, resourceMap, viewport, init, ready,
- *     fontReady, loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
- *     flushDirty(), diagnostics(), getStats(), getViewport(), dispose() }
+ *     textureManager, composite, transitionRegistry, animation, platform, env, baseUrl,
+ *     resourceMap, viewport, init, ready, fontReady, loadFonts, fontState, fontError,
+ *     imageState, imageError, renderFrame(timestamp?), flushDirty(), diagnostics(),
+ *     getStats(), getViewport(), dispose() }
  *
  * Fail-closed: invalid options/platform, missing or invalid shaper wasm, missing WebGL2 context,
  * composite pipeline, renderer/texture construction failures, or invalid layout resources throw an
@@ -182,7 +201,7 @@ import {
   backgroundGeometryForNode,
   conicProceduralParams,
 } from './background-geometry.mjs';
-import { packRenderPlan } from '../air-runtime/render-plan.mjs';
+import { createTransitionRegistry, packRenderPlan } from '../air-runtime/render-plan.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import {
   createAssemblySvgResources,
@@ -190,6 +209,8 @@ import {
   normalizeSvgOptions,
 } from './svg-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
+import { parseBasicClipPath } from './clip-path.mjs';
+import { readStyleF32, STYLE_U32 } from '../air-contracts/style-contract.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
@@ -202,6 +223,319 @@ function sameViewport(a, b) {
     && a.width === b.width
     && a.height === b.height
     && a.dpr === b.dpr;
+}
+
+// M915: recover clip-path declarations the resolver's getBoxExtras drops.
+// StyleResolver only structures polygon/inset/circle/ellipse against the
+// border box (its cascade validator rejects geometry-box prefixes, `rect()`
+// and `xywh()` before they reach the computed entry); those forms arrive with
+// a null symbolic clipPath (or no extras record at all). The raw declaration
+// text survives on the node's inline style / style attribute, which is where
+// this recovery reads it (pseudo-elements carry their winning declaration on
+// the computed entry instead). The recovered declaration is re-parsed with
+// clip-path.mjs (full basic-shape surface) and the reference insets the
+// padding/content reference boxes need are stamped alongside. Records that
+// already carry a structured clip, nodes with no clip-path declaration, and
+// declaration forms that stay unparseable (`none`, `url()`, `path()`) pass
+// through untouched (same reference). Never throws.
+function clipExtrasSafeGet(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function clipDeclarationFromNodeStyle(node) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    const styleRes = clipExtrasSafeGet(node, 'style');
+    if (!styleRes.ok) return null;
+    const style = styleRes.value;
+    if (!style) return null;
+    if (typeof style === 'string') {
+      const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(style);
+      return m ? m[1].trim() : null;
+    }
+    if (typeof style !== 'object') return null;
+    let value = null;
+    const direct = clipExtrasSafeGet(style, 'clipPath');
+    if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) value = direct.value;
+    else if (direct.ok && direct.value && typeof direct.value === 'object') {
+      const inner = clipExtrasSafeGet(direct.value, 'value');
+      if (inner.ok && typeof inner.value === 'string' && inner.value.trim()) value = inner.value;
+    }
+    if (value === null) {
+      const kebab = clipExtrasSafeGet(style, 'clip-path');
+      if (kebab.ok && typeof kebab.value === 'string' && kebab.value.trim()) value = kebab.value;
+    }
+    if (value === null) {
+      const cssText = clipExtrasSafeGet(style, 'cssText');
+      if (cssText.ok && typeof cssText.value === 'string') {
+        const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText.value);
+        if (m) value = m[1].trim();
+      }
+    }
+    if (value === null && typeof style.getPropertyValue === 'function') {
+      try {
+        const got = style.getPropertyValue('clip-path');
+        if (typeof got === 'string' && got.trim()) value = got;
+      } catch { /* fall through */ }
+    }
+    return value && value.trim() !== '' ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationFromAttribute(node) {
+  try {
+    if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
+    let raw = null;
+    try {
+      raw = node.getAttribute('style');
+    } catch {
+      return null;
+    }
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(raw);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo) {
+  try {
+    if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
+    if (!node || typeof node !== 'object') return null;
+    const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
+    let winner = null;
+    for (const entry of recoveredRules) {
+      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
+      const selector = entry.selector.trim();
+      // Pseudo-element and element selectors live in separate worlds: a rule
+      // only wins for the pseudo it names (or for elements when it names none).
+      const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
+      if (wanted === null && isPseudoRule) continue;
+      if (wanted !== null && !isPseudoRule) continue;
+      if (wanted !== null) {
+        const m = /::?(before|after)\s*$/i.exec(selector);
+        const named = m ? `::${m[1].toLowerCase()}` : null;
+        if (named !== wanted) continue;
+      }
+      let matches = false;
+      try {
+        if (typeof node.matches === 'function') {
+          const probeSelector = wanted !== null
+            ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
+            : selector;
+          matches = !!node.matches(probeSelector);
+        }
+      } catch {
+        matches = false;
+      }
+      if (!matches) continue;
+      if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
+    }
+    return winner;
+  } catch {
+    return null;
+  }
+}
+
+function clipLookupSideEntry(resolver, node, pseudo) {
+  try {
+    if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
+    const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationForNode(resolver, node, pseudo, recoveredRules, entry) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    if (!pseudo) {
+      const fromStyle = clipDeclarationFromNodeStyle(node);
+      if (fromStyle !== null) return fromStyle;
+      const fromAttr = clipDeclarationFromAttribute(node);
+      if (fromAttr !== null) return fromAttr;
+      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+      if (fromRules !== null) return fromRules;
+    } else {
+      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+      if (fromRules !== null) return fromRules;
+    }
+    // Read-only peek at the resolver's side table. Never call resolveNode /
+    // resolvePseudo here: this runs inside boxExtrasOf for every node (including
+    // text nodes during render-plan child classification), and resolving with a
+    // missing/default viewport would overwrite viewport-keyed cache entries and
+    // force full-tree StyleRecord recomputes on every frame.
+    if (!entry || typeof entry !== 'object') return null;
+    const effectiveRes = clipExtrasSafeGet(entry, 'effective');
+    if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
+    let raw;
+    try {
+      raw = effectiveRes.value.get('clip-path');
+    } catch {
+      return null;
+    }
+    return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipReferenceInsetsForEntry(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const recordRes = clipExtrasSafeGet(entry, 'record');
+    if (!recordRes.ok || !recordRes.value || typeof recordRes.value !== 'object') return null;
+    const readSlot = (index) => {
+      try {
+        const n = Number(readStyleF32(recordRes.value, index));
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      border: {
+        top: readSlot(STYLE_U32.BT),
+        right: readSlot(STYLE_U32.BR),
+        bottom: readSlot(STYLE_U32.BB),
+        left: readSlot(STYLE_U32.BL),
+      },
+      padding: {
+        top: readSlot(STYLE_U32.PT),
+        right: readSlot(STYLE_U32.PR),
+        bottom: readSlot(STYLE_U32.PB),
+        left: readSlot(STYLE_U32.PL),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameClipInsets(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (const group of ['border', 'padding']) {
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      if (a[group][side] !== b[group][side]) return false;
+    }
+  }
+  return true;
+}
+
+const CLIP_PARSE_CACHE_LIMIT = 1024;
+
+function cachedParseBasicClipPath(raw, parseCache) {
+  try {
+    if (parseCache.has(raw)) return parseCache.get(raw);
+    const parsed = parseBasicClipPath(raw);
+    if (parseCache.size >= CLIP_PARSE_CACHE_LIMIT) parseCache.clear();
+    parseCache.set(raw, parsed);
+    return parsed;
+  } catch {
+    return parseBasicClipPath(raw);
+  }
+}
+
+function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches) {
+  try {
+    if (extras && typeof extras !== 'object') return extras;
+    const existing = extras ? clipExtrasSafeGet(extras, 'clipPath') : { ok: true, value: null };
+    if (existing.ok && existing.value && typeof existing.value === 'object') return extras;
+    if (!node || typeof node !== 'object') return extras;
+    const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+    if (!isElement) return extras;
+    const entry = clipLookupSideEntry(resolver, node, pseudo);
+    const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
+    const raw = clipDeclarationForNode(resolver, node, pseudo, rules, entry);
+    if (raw === null) return extras;
+
+    const pseudoKey = pseudo ? String(pseudo).trim().toLowerCase() : '';
+    let byPseudo = null;
+    let cached = null;
+    if (caches && caches.byNode) {
+      try {
+        byPseudo = caches.byNode.get(node) || null;
+        cached = byPseudo ? (byPseudo.get(pseudoKey) || null) : null;
+      } catch {
+        byPseudo = null;
+        cached = null;
+      }
+    }
+
+    let insets = null;
+    let insetsFresh = false;
+    if (cached && cached.raw === raw && cached.baseExtras === extras) {
+      if (cached.needsInsets) {
+        if (cached.entry === entry) return cached.result;
+        insets = clipReferenceInsetsForEntry(entry);
+        insetsFresh = true;
+        if (sameClipInsets(cached.insets, insets)) return cached.result;
+      } else {
+        return cached.result;
+      }
+    }
+
+    const parsed = cached && cached.raw === raw
+      ? cached.parsed
+      : cachedParseBasicClipPath(raw, caches && caches.parseCache);
+    let out = extras;
+    let needsInsets = false;
+    if (parsed !== null) {
+      const base = extras && typeof extras === 'object' ? extras : {
+        objectFit: 'fill',
+        objectPosition: '50% 50%',
+        filter: [],
+        backdropFilter: [],
+        fontVariantNumeric: ['normal'],
+      };
+      out = { ...base, clipPath: parsed };
+      const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
+      needsInsets = !!(refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box'));
+      if (needsInsets) {
+        if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry);
+        if (insets) {
+          try {
+            Object.defineProperty(out, 'clipReferenceInsets', {
+              value: insets,
+              enumerable: false,
+              configurable: true,
+              writable: true,
+            });
+          } catch { /* resolution then fails closed for that shape */ }
+        }
+      }
+    }
+
+    if (caches && caches.byNode) {
+      try {
+        if (!byPseudo) {
+          byPseudo = new Map();
+          caches.byNode.set(node, byPseudo);
+        }
+        byPseudo.set(pseudoKey, {
+          raw,
+          baseExtras: extras,
+          entry,
+          needsInsets,
+          insets,
+          parsed,
+          result: out,
+        });
+      } catch { /* cache is best-effort */ }
+    }
+    return out;
+  } catch {
+    return extras;
+  }
 }
 
 function normalizeHtml(value) {
@@ -251,6 +585,27 @@ const COMPOSITE_OPTION_PASSTHROUGHS = Object.freeze([
   'fboPool', 'blur', 'layers', 'throwOnError', 'errorMode', 'earlyRelease',
   'algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'tintColor',
 ]);
+
+// M896: transition sampling needs a caller-owned registry — air-runtime only
+// steps one when `deps.transitionRegistry.advance` exists, and no assembly/boot
+// caller ever passed one, so every CSS transition declaration snapped. The
+// assembly therefore owns a registry by default. An explicit registry-shaped
+// option wins (caller-owned, never cleared here); `false` on either spelling
+// disables sampling. Anything else is a fail-closed options error.
+function normalizeTransitionRegistry(value, transitionsOpt) {
+  if (value === false || transitionsOpt === false) return null;
+  if (value === undefined || value === null) {
+    return { registry: createTransitionRegistry(), owned: true, explicit: false };
+  }
+  const isRegistry = value && typeof value === 'object' && typeof value.advance === 'function';
+  if (!isRegistry) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.transitionRegistry must be a registry from createTransitionRegistry() (with advance()) or false',
+    );
+  }
+  return { registry: value, owned: false, explicit: true };
+}
 
 // M745: options.compositeOptions tunes the assembly-owned default composite
 // pipeline (forwarded keys only; `viewport`/`gl` stay assembly-owned so a
@@ -379,6 +734,14 @@ function resolverSideTablesView(resolver) {
   };
 }
 
+function withResolverTransformTable(callerTables, resolver) {
+  const base = resolverSideTablesView(resolver);
+  if (!callerTables || typeof callerTables !== 'object') return callerTables || base;
+  if (callerTables.transforms !== undefined || callerTables.transform !== undefined) return callerTables;
+  if (!base || base.transforms === undefined) return callerTables;
+  return { ...callerTables, transforms: base.transforms };
+}
+
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
@@ -401,6 +764,17 @@ function resolverSideTablesView(resolver) {
  *   `fboPool`/`blur`/`layers`/`throwOnError`/`errorMode`/`earlyRelease`/
  *   `algorithm`/`levels`/`dpr`/`scale`/`blurScale`/`tintColor`; ignored when
  *   `options.composite` is supplied
+ * @param {object} [options.transitionRegistry] CSS transition registry (M896): explicit
+ *   `createTransitionRegistry()` wins (caller-owned); omitted creates an assembly-owned
+ *   registry; `false` disables transition sampling
+ * @param {boolean} [options.transitions] `false` disables transition sampling (alias for
+ *   `options.transitionRegistry: false`)
+ * @param {number} [options.transitionStartMs] transition clock origin (default: animation origin)
+ * @param {function} [options.transitionStyleOf] structured transition records provider
+ * @param {function} [options.getTransitionStyle] structured transition records provider (alias)
+ * @param {function} [options.animationStyleOf] structured animation records provider
+ * @param {function} [options.getAnimationStyle] structured animation records provider (alias)
+ * @param {boolean} [options.animationAutoPlay] `false` disables runtime animation/transition autoplay tracking
  * @param {object} [options.resourceMap] image resource table passed to render plan
  * @param {Array|Map|object|string} [options.images] image descriptors decoded into textures and
  *   merged into the render-plan resource map (see image-resources.mjs)
@@ -453,6 +827,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
   // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
   // legacy bridge-less plan path byte-identical.
+  const transitionWiring = normalizeTransitionRegistry(
+    options.transitionRegistry,
+    options.transitions,
+  );
   const svgOptions = normalizeSvgOptions(options.svg);
   const svgWiringEnabled = svgOptions !== null
     && (options.svgResources === true || !hasExplicitSvgBridge(options));
@@ -462,11 +840,20 @@ export function createAir1RuntimeAssembly(options = {}) {
   const initialViewport = resolveViewportOption(platform, options.viewport);
 
   let doc = null;
+  // M915: stylesheet clip-path declarations the resolver cascade rejects
+  // (geometry-box prefixes, rect(), xywh()) kept for extras recovery; the
+  // resolver's own rule list still drives every other property. Element and
+  // pseudo-element rules are split once so per-frame recovery never scans
+  // irrelevant rules when no recovered rules exist.
+  let recoveredClipRules = [];
+  let recoveredPseudoClipRules = [];
+  const clipExtrasCaches = { byNode: new WeakMap(), parseCache: new Map() };
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
   let originalLayoutPseudos = null;
+  let attachedDocTransformSideTables = false;
   let wrappedLayoutTree = null;
   let wrappedLayoutPseudos = null;
   let fontEngine = null;
@@ -582,6 +969,28 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     const cssSources = collectStyleTexts(doc, cssTexts);
     const compiled = compileCssTextsToRules(cssSources);
+    // M915: keep the winning clip-path declaration of every compiled rule for
+    // extras recovery (forms the resolver cascade rejects never reach the
+    // computed entry); recovery re-parses with clip-path.mjs at extras time.
+    recoveredClipRules = [];
+    recoveredPseudoClipRules = [];
+    for (const rule of compiled.rules || []) {
+      try {
+        let winning = null;
+        for (const decl of rule.declarations || []) {
+          if (decl && typeof decl.prop === 'string' && decl.prop.trim().toLowerCase() === 'clip-path'
+            && typeof decl.value === 'string' && decl.value.trim()) {
+            winning = decl.value.trim();
+          }
+        }
+        if (winning !== null) {
+          const selectorText = String(rule.selector || '').trim();
+          const item = { selector: rule.selector, value: winning };
+          if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoClipRules.push(item);
+          else recoveredClipRules.push(item);
+        }
+      } catch { /* skip hostile rule records */ }
+    }
     cssStats = {
       sourceCount: cssSources.length,
       ruleCount: compiled.stats.ruleCount,
@@ -621,6 +1030,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
       layoutEngineOptions.getMarginAuto = (node) => layoutHooks.getMarginAuto(node, resolvedViewport);
     }
+    // M947: transform side tables are injected per call in wrappedLayoutTreeCall
+    // because air-layout's createLayoutEngine forwards only a fixed list of
+    // engine-level options into createJsLayout (not sideTables/getSideTables).
     // Resolver-backed pseudo hooks are deliberately NOT installed as engine-level defaults:
     // createJsLayout backfills engine defaults into every call context that omits them, which
     // would bypass the per-call pseudoEnabled gate (rules removed after construction would keep
@@ -642,6 +1054,34 @@ export function createAir1RuntimeAssembly(options = {}) {
       const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
         pseudoEnabled,
       });
+      // M947: supply resolver transform side tables on every direct layoutTree
+      // call so `TRANSFORM_REF` percentage records resolve (`resolvedTransform`).
+      // Per-call `sideTables` / `getSideTables` win over `options.layoutOptions`,
+      // which win over the resolver default; partial caller side tables still
+      // inherit the resolver's `transforms` table rather than hiding it.
+      try {
+        if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
+          if (typeof userLayoutOptions.getSideTables === 'function') {
+            const userGet = userLayoutOptions.getSideTables;
+            callContext.getSideTables = () => withResolverTransformTable(userGet(), styleResolver);
+          } else if (userLayoutOptions.sideTables !== undefined) {
+            const userTables = typeof userLayoutOptions.sideTables === 'function'
+              ? userLayoutOptions.sideTables()
+              : userLayoutOptions.sideTables;
+            callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
+          } else {
+            callContext.getSideTables = () => resolverSideTablesView(styleResolver);
+          }
+        } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
+          callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
+        } else if (typeof callContext.getSideTables === 'function') {
+          // Per-call getSideTables without a `transforms` table still inherits it.
+          const callerGet = callContext.getSideTables;
+          callContext.getSideTables = (...args) => withResolverTransformTable(callerGet(...args), styleResolver);
+        }
+      } catch (_sideTableWiringError) {
+        // Leave hostile caller hooks untouched; layout handles them fail-soft.
+      }
       const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
       // so painted pseudo descriptors use the same style/content source as layout.
@@ -1061,16 +1501,30 @@ export function createAir1RuntimeAssembly(options = {}) {
       // M724: box extras can carry a backgroundLayers list that the render
       // plan consumes ahead of the getBackgroundLayers provider, so run the
       // same conic paint guard over extras records as over layer providers.
-      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(styleResolver.getBoxExtras(node));
+      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
+        styleResolver.getBoxExtras(node),
+        styleResolver,
+        node,
+        undefined,
+        recoveredClipRules,
+        recoveredPseudoClipRules,
+        clipExtrasCaches,
+      ));
     }
     if (
       typeof styleResolver.resolvePseudo === 'function'
       && typeof styleResolver.getPseudoContent === 'function'
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
-      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(
+      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
         styleResolver.getBoxExtras(node, pseudo),
-      );
+        styleResolver,
+        node,
+        pseudo,
+        recoveredClipRules,
+        recoveredPseudoClipRules,
+        clipExtrasCaches,
+      ));
     }
     if (typeof styleResolver.getBackgroundLayers === 'function') {
       // M709 (M685 G6 follow-up): the resolver exposes conic gradient layers as metadata, but
@@ -1089,6 +1543,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       };
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
+    try {
+      if (doc && doc._transformSideTables === undefined) {
+        doc._transformSideTables = () => resolverSideTablesView(styleResolver);
+        attachedDocTransformSideTables = true;
+      }
+    } catch (_docSideTablesError) {
+      // Non-extensible document: runtime layout still receives getSideTables via deps.
+    }
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
     if (runtimeComposite) deps.composite = runtimeComposite;
     if (effectiveResourceMap !== undefined) deps.resourceMap = effectiveResourceMap;
@@ -1156,6 +1618,27 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.animationStartMs !== undefined) deps.animationStartMs = options.animationStartMs;
     if (options.keyframesOf !== undefined) deps.keyframesOf = options.keyframesOf;
     if (options.getKeyframes !== undefined) deps.getKeyframes = options.getKeyframes;
+    // M896: structured animation/transition record providers + autoplay flag.
+    // Explicit deps win over the resolver methods in air-runtime; forwarding
+    // undefined values would shadow the deps-before-resolver resolution, so
+    // every forward stays conditional.
+    if (options.animationStyleOf !== undefined) deps.animationStyleOf = options.animationStyleOf;
+    if (options.getAnimationStyle !== undefined) deps.getAnimationStyle = options.getAnimationStyle;
+    if (options.animationAutoPlay !== undefined) deps.animationAutoPlay = options.animationAutoPlay;
+    // M896: transition registry. air-runtime needs a caller-owned registry
+    // (stepped once per element/pseudo visit at the frame timestamp); the
+    // assembly-owned default makes declared CSS transitions animate instead
+    // of snapping. `false` disables sampling (no registry reaches the plan).
+    if (transitionWiring) deps.transitionRegistry = transitionWiring.registry;
+    if (options.transitionStartMs !== undefined) {
+      deps.transitionStartMs = options.transitionStartMs;
+    } else if (options.animationStartMs !== undefined) {
+      // Same virtual-clock origin as animations unless the caller pins the
+      // transition clock separately (both default to 0 in the sampler).
+      deps.transitionStartMs = options.animationStartMs;
+    }
+    if (options.transitionStyleOf !== undefined) deps.transitionStyleOf = options.transitionStyleOf;
+    if (options.getTransitionStyle !== undefined) deps.getTransitionStyle = options.getTransitionStyle;
     runtimeDeps = deps;
 
     try {
@@ -1495,6 +1978,46 @@ export function createAir1RuntimeAssembly(options = {}) {
       return runtime.getDiagnostics();
     }
 
+    function transitionStatsSummary() {
+      if (!transitionWiring) {
+        return {
+          enabled: false,
+          owned: false,
+          size: 0,
+          transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        };
+      }
+      let size = 0;
+      try {
+        size = Number(transitionWiring.registry.size) || 0;
+      } catch (_sizeError) {
+        size = 0;
+      }
+      return {
+        enabled: true,
+        owned: transitionWiring.owned,
+        size,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+      };
+    }
+
+    function animationStatsSummary() {
+      return {
+        animationStartMs: options.animationStartMs !== undefined ? options.animationStartMs : null,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        animationAutoPlay: options.animationAutoPlay !== undefined ? options.animationAutoPlay : null,
+        keyframesProvider: options.keyframesOf !== undefined || options.getKeyframes !== undefined
+          ? 'explicit'
+          : 'resolver',
+        animationStyleProvider: options.animationStyleOf !== undefined || options.getAnimationStyle !== undefined
+          ? 'explicit'
+          : null,
+        transitionStyleProvider: options.transitionStyleOf !== undefined || options.getTransitionStyle !== undefined
+          ? 'explicit'
+          : null,
+      };
+    }
+
     function getStats() {
       const runtimeStats = typeof runtime.getStats === 'function' ? runtime.getStats() : {};
       let rendererStats = null;
@@ -1527,12 +2050,18 @@ export function createAir1RuntimeAssembly(options = {}) {
         },
         textures: texturePipeline.getStats(),
         renderer: rendererStats,
+        transitions: transitionStatsSummary(),
+        animation: animationStatsSummary(),
       };
     }
 
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (attachedDocTransformSideTables && doc) {
+        try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+        attachedDocTransformSideTables = false;
+      }
       if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
         try {
           layoutEngine.layoutTree = originalLayoutTree;
@@ -1561,6 +2090,16 @@ export function createAir1RuntimeAssembly(options = {}) {
         // Best-effort teardown.
       }
       clearPseudoElementsState();
+      // M896: only the assembly-owned registry is cleared here; a caller-owned
+      // registry keeps its state for reuse by the caller.
+      try {
+        if (transitionWiring && transitionWiring.owned
+          && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
+          transitionWiring.registry.clear();
+        }
+      } catch (_transitionError) {
+        // Best-effort teardown of the assembly-owned transition registry.
+      }
       try {
         if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
       } catch (_compositeError) {
@@ -1622,6 +2161,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       textureManager: texturePipeline,
       svgResources,
       composite: runtimeComposite,
+      // M896: effective transition registry (assembly-owned by default, the
+      // explicit caller registry when one was passed, null when disabled)
+      // plus the clean animation-provider surface boot consumers read.
+      transitionRegistry: transitionWiring ? transitionWiring.registry : null,
+      animation: {
+        transitionRegistry: transitionWiring ? transitionWiring.registry : null,
+        transitionOwned: transitionWiring ? transitionWiring.owned : false,
+        keyframesOf: options.keyframesOf !== undefined ? options.keyframesOf : null,
+        getKeyframes: options.getKeyframes !== undefined ? options.getKeyframes : null,
+        animationStyleOf: options.animationStyleOf !== undefined ? options.animationStyleOf : null,
+        getAnimationStyle: options.getAnimationStyle !== undefined ? options.getAnimationStyle : null,
+        transitionStyleOf: options.transitionStyleOf !== undefined ? options.transitionStyleOf : null,
+        getTransitionStyle: options.getTransitionStyle !== undefined ? options.getTransitionStyle : null,
+        animationStartMs: options.animationStartMs !== undefined ? options.animationStartMs : null,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        animationAutoPlay: options.animationAutoPlay !== undefined ? options.animationAutoPlay : null,
+      },
       platform: effectivePlatform,
       env: options.env !== undefined ? options.env : null,
       baseUrl,
@@ -1659,6 +2215,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     };
     return handle;
   } catch (err) {
+    if (attachedDocTransformSideTables && doc) {
+      try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+      attachedDocTransformSideTables = false;
+    }
     if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
       try {
         layoutEngine.layoutTree = originalLayoutTree;
@@ -1679,6 +2239,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       // Best-effort rollback.
     }
     clearPseudoElementsState();
+    try {
+      if (transitionWiring && transitionWiring.owned
+        && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
+        transitionWiring.registry.clear();
+      }
+    } catch (_transitionError) {
+      // Best-effort rollback of the assembly-owned transition registry.
+    }
     try {
       if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
     } catch (_compositeError) {

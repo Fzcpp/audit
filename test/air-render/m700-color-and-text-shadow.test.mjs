@@ -133,7 +133,15 @@ test('M700 gradient stops accept modern colors through normalizeStops', () => {
 test('M700 normalizeTextShadowLayers: shapes, drops, and hostile input', () => {
   assert.deepEqual(normalizeTextShadowLayers(null), []);
   assert.deepEqual(normalizeTextShadowLayers(undefined), []);
-  assert.deepEqual(normalizeTextShadowLayers('2px 2px red'), [], 'strings are not layer lists here');
+  // M923: CSS shadow strings now parse (previously "strings are not layer
+  // lists here"); a bare color word with no lengths still yields no layers.
+  assert.deepEqual(
+    normalizeTextShadowLayers('2px 2px red'),
+    [{ x: 2, y: 2, blur: 0, color: [1, 0, 0, 1] }],
+    'M923: CSS string form parses (offsets + named color)',
+  );
+  assert.deepEqual(normalizeTextShadowLayers('red'), [], 'bare color word is not a layer');
+  assert.deepEqual(normalizeTextShadowLayers('none'), [], 'none yields no layers');
   assert.deepEqual(
     normalizeTextShadowLayers([{ x: 2, y: 3, blur: 4, color: [1, 0, 0, 0.5] }]),
     [{ x: 2, y: 3, blur: 4, color: [1, 0, 0, 0.5] }],
@@ -180,8 +188,10 @@ test('M700 expandGlyphTextShadowSpecs: copies precede fill in reverse layer orde
     textStroke: { width: 3, color: [0, 1, 0, 1] },
   });
   const out = expandGlyphTextShadowSpecs(spec);
-  assert.equal(out.length, 3);
-  assert.equal(out[2], spec, 'fill spec identity preserved last');
+  // M923: the paintable stroke adds a hollow stroke-under-fill copy
+  // between the shadow copies and the fill.
+  assert.equal(out.length, 4, '2 shadow copies + M923 stroke copy + fill');
+  assert.equal(out[3], spec, 'fill spec identity preserved last');
   // CSS paints first-listed shadow on top => emitted first is the LAST layer.
   closeArray(out[0].rect, [8, 22, 24, 28], 0, 'blurred layer rect: shifted by (0,4), grown by blur=2 on every side');
   closeArray(out[0].color, [0, 0, 1, 0.5]);
@@ -194,8 +204,17 @@ test('M700 expandGlyphTextShadowSpecs: copies precede fill in reverse layer orde
     assert.deepEqual(copy.uvRect, spec.uvRect);
     assert.equal(copy.kind, RENDER_KIND.GLYPH);
   }
+  // M923 stroke copy: hollow (transparent fill), same rect as the fill,
+  // carries the full stroke encoding so createInstanceFields packs it as
+  // a stroke instance beneath the real fill.
+  const strokeFields = createInstanceFields(out[2]);
+  closeArray(strokeFields.aPosSize, spec.rect, 0, 'stroke copy rect = fill rect');
+  closeArray(strokeFields.aColor, [0, 0, 0, 0], 0, 'stroke copy fill is transparent (hollow)');
+  assert.equal(strokeFields.aParams[3] & 64, 64, 'stroke copy carries GLYPH_STROKE');
+  assert.equal(strokeFields.aExtra[0], 3, 'stroke copy width = spec width');
+  closeArray(strokeFields.aBorderColor, [0, 1, 0, 1], 0, 'stroke copy border = stroke color');
   // Fill keeps its stroke spec.
-  assert.deepEqual(out[2].textStroke, spec.textStroke);
+  assert.deepEqual(out[3].textStroke, spec.textStroke);
 });
 
 test('M700 expandGlyphTextShadowSpecs: pass-through cases stay identity', () => {
@@ -299,8 +318,19 @@ test('M700 R2 P2-1: copies strip flat stroke aliases, fields-nested stroke, and 
   ];
   for (const [name, spec] of shapes) {
     const out = expandGlyphTextShadowSpecs(spec);
-    assert.equal(out.length, 2, `${name}: expands to copy + fill`);
-    assert.equal(out[1], spec, `${name}: fill spec identity preserved`);
+    // M923: shapes carrying a paintable stroke spec additionally emit a
+    // hollow stroke-under-fill copy (index 1) before the fill; raw-bit
+    // shapes (no stroke payload, M923 normalizeTextStrokeSpec = null)
+    // keep the legacy [copy, fill] shape.
+    const expectStrokeCopy = !name.startsWith('raw ') && !name.startsWith('prepacked') && !name.startsWith('aPosSize');
+    assert.equal(out.length, expectStrokeCopy ? 3 : 2, `${name}: expands to copy(+stroke copy) + fill`);
+    assert.equal(out[out.length - 1], spec, `${name}: fill spec identity preserved`);
+    if (expectStrokeCopy) {
+      const strokeFields = createInstanceFields(out[1]);
+      closeArray(strokeFields.aColor, [0, 0, 0, 0], 0, `${name}: stroke copy is hollow`);
+      assert.equal(strokeFields.aParams[3] & 64, 64, `${name}: stroke copy carries GLYPH_STROKE`);
+      assert.equal(strokeFields.aExtra[0], 2, `${name}: stroke copy width`);
+    }
     const copyFields = createInstanceFields(out[0]);
     assert.deepEqual(copyFields.aExtra, [0, 0, 0, 0], `${name}: copy aExtra zeroed`);
     assert.deepEqual(copyFields.aBorderColor, [0, 0, 0, 0], `${name}: copy border transparent`);

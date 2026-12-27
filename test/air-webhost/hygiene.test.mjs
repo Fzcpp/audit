@@ -10,6 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-webhost');
 
 const expectedSrcFiles = [
+  'computed-style.mjs',
   'console.mjs',
   'events.mjs',
   'history.mjs',
@@ -27,6 +28,10 @@ const expectedSrcFiles = [
 
 const expectedExports = [
   'createAirWebHost',
+  'createComputedStyleService',
+  'ComputedStyleSnapshot',
+  'COMPUTED_STYLE_PROPERTIES',
+  'COMPUTED_STYLE_INITIAL_VALUES',
   'parseUrl',
   'resolveUrl',
   'defaultBaseHref',
@@ -106,7 +111,11 @@ test('air-webhost sources stay browser-safe: zero node: imports, host globals or
     [/(?<![\w$.])cancelAnimationFrame\s*\(/, 'bare cancelAnimationFrame'],
     [/(?<![\w$.])matchMedia\s*\(/, 'bare matchMedia'],
     [/\bHTMLElement\b/, 'HTMLElement'],
-    [/getComputedStyle/, 'getComputedStyle'],
+    // M903: the computed-style surface is implemented in computed-style.mjs
+    // (bare `getComputedStyle` is forbidden only as an ambient host global;
+    // the host property name, the service method and its internal function
+    // declaration are the sanctioned surface).
+    [/(?<![\w$.])getComputedStyle\s*\(/, 'bare getComputedStyle call'],
     [/elementFromPoint/, 'elementFromPoint'],
     [/MutationObserver/, 'MutationObserver'],
     [/IntersectionObserver/, 'IntersectionObserver'],
@@ -132,6 +141,7 @@ test('air-webhost sources stay browser-safe: zero node: imports, host globals or
         || spec.startsWith('../air-vnode/')
         || spec.startsWith('../air-contracts/')
         || spec.startsWith('../air-style/')
+        || spec.startsWith('../air-assembly/')
         || spec.startsWith('../viewport-env/');
       assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
     }

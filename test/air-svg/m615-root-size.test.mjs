@@ -57,7 +57,16 @@ test('M615 F1: nested svg and non-size root declarations are untouched', () => {
   const doc = makeDoc();
   const nested = parseSvg(doc, '<svg viewBox="0 0 24 24"><svg style="width: 50%; height: 50%" viewBox="0 0 5 5"><rect width="5" height="5"/></svg></svg>');
   const nestedOut = serializeSvgNode(nested, { width: 24, height: 24 });
-  assert.match(nestedOut, /<svg viewBox="0 0 5 5" style="width: 50%; height: 50%">/);
+  // M910 rev-m910-xe3n P1-corrected pin: a style-sized nested svg with
+  // a viewBox now bakes its viewport transform (50% of 24 = 12px;
+  // viewBox 5x5 -> scale 2.4) and the emitted nested element carries
+  // the resolved px size with the viewBox/style size dropped, so a
+  // standalone viewer applies the transform exactly once. The old
+  // "verbatim pass-through" expectation double-applied
+  // preserveAspectRatio in top-level viewers.
+  assert.match(nestedOut, /<svg width="12" height="12"><g transform="matrix\(2\.4 0 0 2\.4 0 0\)">/);
+  assert.doesNotMatch(nestedOut, /viewBox="0 0 5 5"/);
+  assert.doesNotMatch(nestedOut, /width: 50%/);
 
   const rect = parseSvg(doc, '<svg viewBox="0 0 24 24" style="opacity: .9"><rect style="width: 10px" height="4"/></svg>');
   const rectOut = serializeSvgNode(rect, { width: 24, height: 24 });

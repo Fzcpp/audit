@@ -298,7 +298,7 @@ test('M852 writeInstanceWithOutline / RenderBatcher.push / groupInstances emit b
 
 test('M852 shader: OUTLINE flag/bit9 wiring, vertex expansion, band branch before BOX fill', () => {
   assert.equal(INSTANCE_FLAGS.OUTLINE, 512);
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x3ff);
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x7ff);
   assert.equal(INSTANCE_FLAGS_KNOWN_MASK & INSTANCE_FLAGS.OUTLINE, INSTANCE_FLAGS.OUTLINE);
   assert.equal(EXTRA_SLOTS.outlineWidth, 0);
   assert.equal(EXTRA_SLOTS.outlineOffset, 1);

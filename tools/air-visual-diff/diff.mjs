@@ -9,6 +9,15 @@
  *     diff bounding box, and mask-region accounting
  *   - `buildDiffOverlayImage(original, air, options)` -> RGBA image that paints
  *     differing pixels solid red over a dimmed original (for HTML report embedding)
+ *   - `buildAmplifiedDiffImage(original, air, options)` -> RGBA image of the
+ *     per-channel absolute delta amplified (default x4, clamped to 255);
+ *     non-differing (within tolerance) pixels are black
+ *   - `buildTriptychImage(original, air, options)` -> side-by-side
+ *     `original | AIR | amplified diff` gallery image
+ *   - `buildHotspotContactSheetImage(original, air, options)` -> contact
+ *     sheet of the top-N hotspot tile crops (original pixels with the
+ *     amplified diff blended over differing pixels, rank labels on top),
+ *     or `null` when there are no hotspot tiles
  *   - `parseMaskRegions(raw)` / `normalizeMaskRegion(region)` for `--mask x,y,w,h`
  *
  * Diff rule: a pixel differs when the max absolute channel delta (RGBA) is
@@ -23,6 +32,14 @@ import { decodePng, encodePng, computeDiffStats } from '../air-gate/png-diff.mjs
 
 export const DEFAULT_TILE_SIZE = 128;
 export const DEFAULT_TOP_REGIONS = 8;
+export const DEFAULT_DIFF_AMPLIFY = 4;
+export const DEFAULT_HOTSPOT_SHEET_TILES = 8;
+export const DEFAULT_HOTSPOT_SHEET_COLUMNS = 4;
+export const TRIPTYCH_GUTTER = 8;
+export const HOTSPOT_SHEET_GUTTER = 8;
+export const HOTSPOT_SHEET_LABEL_HEIGHT = 10;
+export const HOTSPOT_SHEET_CELL_WIDTH = 160;
+export const HOTSPOT_SHEET_CELL_HEIGHT = 140;
 
 function isObjectLike(v) {
   return v !== null && typeof v === 'object';
@@ -441,6 +458,286 @@ export function buildDiffOverlayImage(originalInput, airInput, options = {}) {
     }
   }
   return { width, height, data: out };
+}
+
+function positiveNumber(raw, fallback) {
+  const n = Number(raw);
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Build the amplified-diff image: each channel is `min(255, |orig-air| *
+ * amplify)` (default amplify 4), and pixels that do not differ beyond
+ * `tolerance` are painted black (`[0,0,0,255]`) regardless of the small
+ * residual delta. Deterministic for identical inputs.
+ */
+export function buildAmplifiedDiffImage(originalInput, airInput, options = {}) {
+  const original = normalizeImageInput(originalInput, 'original');
+  const air = normalizeImageInput(airInput, 'air');
+  if (original.width !== air.width || original.height !== air.height) {
+    throw new RangeError(
+      `image size mismatch: original ${original.width}x${original.height} vs air ${air.width}x${air.height}`,
+    );
+  }
+  const opts = isObjectLike(options) ? options : {};
+  const tolerance = parseTolerance(opts.tolerance, 0);
+  const amplify = positiveNumber(opts.amplify, DEFAULT_DIFF_AMPLIFY);
+  const { width, height } = original;
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    const at = i * 4;
+    let pixelMax = 0;
+    for (let c = 0; c < 4; c += 1) {
+      const d = Math.abs(original.data[at + c] - air.data[at + c]);
+      if (d > pixelMax) pixelMax = d;
+      out[at + c] = Math.min(255, d * amplify);
+    }
+    out[at + 3] = 255;
+    if (pixelMax <= tolerance) {
+      out[at] = 0; out[at + 1] = 0; out[at + 2] = 0; out[at + 3] = 255;
+    }
+  }
+  return { width, height, data: out };
+}
+
+function blitImage(dst, dstWidth, src, srcX, srcY, dstX, dstY, copyWidth, copyHeight) {
+  for (let row = 0; row < copyHeight; row += 1) {
+    const srcBase = ((srcY + row) * src.width + srcX) * 4;
+    const dstBase = ((dstY + row) * dstWidth + dstX) * 4;
+    dst.set(src.data.subarray(srcBase, srcBase + copyWidth * 4), dstBase);
+  }
+}
+
+/**
+ * Build the side-by-side triptych gallery image:
+ * `[original | gutter | AIR | gutter | amplified diff (default x4)]`.
+ * The gutter is solid gray (`#33404f`, matching the HTML report panels).
+ * All three panels share the source dimensions, so identical inputs always
+ * produce a byte-identical image.
+ */
+export function buildTriptychImage(originalInput, airInput, options = {}) {
+  const original = normalizeImageInput(originalInput, 'original');
+  const air = normalizeImageInput(airInput, 'air');
+  if (original.width !== air.width || original.height !== air.height) {
+    throw new RangeError(
+      `image size mismatch: original ${original.width}x${original.height} vs air ${air.width}x${air.height}`,
+    );
+  }
+  const opts = isObjectLike(options) ? options : {};
+  const amplify = positiveNumber(opts.amplify, DEFAULT_DIFF_AMPLIFY);
+  const gutter = Number.isInteger(opts.gutter) && opts.gutter >= 0
+    ? opts.gutter
+    : TRIPTYCH_GUTTER;
+  const amplified = buildAmplifiedDiffImage(original, air, {
+    tolerance: opts.tolerance,
+    amplify,
+  });
+  const { width, height } = original;
+  const outWidth = width * 3 + gutter * 2;
+  const out = new Uint8ClampedArray(outWidth * height * 4);
+  for (let i = 0; i < outWidth * height; i += 1) {
+    const at = i * 4;
+    out[at] = 51; out[at + 1] = 64; out[at + 2] = 79; out[at + 3] = 255;
+  }
+  blitImage(out, outWidth, original, 0, 0, 0, 0, width, height);
+  blitImage(out, outWidth, air, 0, 0, width + gutter, 0, width, height);
+  blitImage(out, outWidth, amplified, 0, 0, (width + gutter) * 2, 0, width, height);
+  return { width: outWidth, height, data: out };
+}
+
+// Tiny 3x5 bitmap font for contact-sheet rank labels ([0-9], '#', ' ', 'x'),
+// kept dependency-free: labels are `#<rank><space><diffPixels>px` e.g. `#1 16px`.
+const LABEL_GLYPHS = {
+  ' ': ['...', '...', '...', '...', '...'],
+  '#': ['#.#', '###', '#.#', '###', '#.#'],
+  '0': ['###', '#.#', '#.#', '#.#', '###'],
+  '1': ['.#.', '##.', '.#.', '.#.', '###'],
+  '2': ['##.', '..#', '.#.', '#..', '###'],
+  '3': ['##.', '..#', '.#.', '..#', '##.'],
+  '4': ['#.#', '#.#', '###', '..#', '..#'],
+  '5': ['###', '#..', '##.', '..#', '##.'],
+  '6': ['###', '#..', '##.', '#.#', '###'],
+  '7': ['###', '..#', '.#.', '.#.', '.#.'],
+  '8': ['###', '#.#', '###', '#.#', '###'],
+  '9': ['###', '#.#', '###', '..#', '###'],
+  '.': ['...', '...', '...', '...', '#.#'],
+  ',': ['#.#', '#.#', '...', '.#.', '#..'],
+  'p': ['##.', '#.#', '##.', '#..', '#..'],
+  'x': ['#.#', '#.#', '.#.', '#.#', '#.#'],
+  '-': ['...', '...', '###', '...', '...'],
+  ':': ['...', '#.#', '...', '#.#', '...'],
+};
+
+function drawRankLabel(dst, dstWidth, dstHeight, canvas, text) {
+  const scale = 1;
+  const glyphW = 3 * scale;
+  const glyphH = 5 * scale;
+  const advance = glyphW + scale;
+  let penX = canvas.x;
+  const penY = canvas.y;
+  for (const ch of String(text)) {
+    const glyph = LABEL_GLYPHS[ch] || LABEL_GLYPHS[' '];
+    for (let gy = 0; gy < 5; gy += 1) {
+      for (let gx = 0; gx < 3; gx += 1) {
+        if (glyph[gy][gx] !== '#') continue;
+        const px = penX + gx * scale;
+        const py = penY + gy * scale;
+        if (px < canvas.x || px >= canvas.x + canvas.width || py < canvas.y || py >= canvas.y + canvas.height) continue;
+        const at = (py * dstWidth + px) * 4;
+        dst[at] = 230; dst[at + 1] = 237; dst[at + 2] = 243; dst[at + 3] = 255;
+      }
+    }
+    penX += advance;
+  }
+}
+
+/**
+ * Build the top-N hotspot tile crop contact sheet.
+ *
+ * Tiles come from `options.diff.topRegions` when supplied, otherwise from the
+ * tiles with `diffPixels > 0` in `options.diff` / `options.tiles`, sorted by
+ * the same deterministic rule as `computeVisualDiff` (diffPixels desc,
+ * maxChannelDiff desc, inkMass desc, row/col/index asc) and capped at
+ * `options.limit` (default `DEFAULT_HOTSPOT_SHEET_TILES`). Each cell shows
+ * the original tile crop, nearest-neighbor scaled to fit
+ * `cellWidth x (cellHeight - labelHeight)` with gray padding, with differing
+ * (beyond tolerance) pixels blended toward the amplified diff, plus a dark
+ * label bar with the 1-based rank and diff pixel count.
+ *
+ * Cells are laid out row-major with `columns` (default
+ * `DEFAULT_HOTSPOT_SHEET_COLUMNS`); unused trailing cells stay gray. Returns
+ * `null` when there are no hotspot tiles. Deterministic for identical inputs.
+ */
+export function buildHotspotContactSheetImage(originalInput, airInput, options = {}) {
+  const original = normalizeImageInput(originalInput, 'original');
+  const air = normalizeImageInput(airInput, 'air');
+  if (original.width !== air.width || original.height !== air.height) {
+    throw new RangeError(
+      `image size mismatch: original ${original.width}x${original.height} vs air ${air.width}x${air.height}`,
+    );
+  }
+  const opts = isObjectLike(options) ? options : {};
+  const tolerance = parseTolerance(opts.tolerance, 0);
+  const amplify = positiveNumber(opts.amplify, DEFAULT_DIFF_AMPLIFY);
+  const limit = Number.isInteger(opts.limit) && opts.limit >= 0
+    ? opts.limit
+    : DEFAULT_HOTSPOT_SHEET_TILES;
+  if (limit === 0) return null;
+  let tiles = [];
+  if (isObjectLike(opts.diff) && Array.isArray(opts.diff.topRegions) && opts.diff.topRegions.length > 0) {
+    tiles = opts.diff.topRegions;
+  } else if (isObjectLike(opts.diff) && Array.isArray(opts.diff.tiles)) {
+    tiles = opts.diff.tiles.filter((t) => isObjectLike(t) && t.diffPixels > 0);
+  } else if (Array.isArray(opts.tiles)) {
+    tiles = opts.tiles.filter((t) => isObjectLike(t) && t.diffPixels > 0);
+  } else if (isObjectLike(opts.diff) && Array.isArray(opts.diff.topRegions)) {
+    tiles = opts.diff.topRegions;
+  }
+  tiles = tiles
+    .filter((t) => isObjectLike(t)
+      && Number.isInteger(t.x) && Number.isInteger(t.y)
+      && Number.isInteger(t.width) && Number.isInteger(t.height)
+      && t.width > 0 && t.height > 0)
+    .map((t) => ({
+      x: t.x,
+      y: t.y,
+      width: t.width,
+      height: t.height,
+      diffPixels: typeof t.diffPixels === 'number' && Number.isFinite(t.diffPixels) ? t.diffPixels : 0,
+      maxChannelDiff: typeof t.maxChannelDiff === 'number' && Number.isFinite(t.maxChannelDiff) ? t.maxChannelDiff : 0,
+      inkMass: typeof t.inkMass === 'number' && Number.isFinite(t.inkMass) ? t.inkMass : 0,
+      row: typeof t.row === 'number' && Number.isFinite(t.row) ? t.row : 0,
+      column: typeof t.column === 'number' && Number.isFinite(t.column) ? t.column : 0,
+      index: typeof t.index === 'number' && Number.isFinite(t.index) ? t.index : 0,
+    }))
+    .sort((a, b) => (
+      (b.diffPixels - a.diffPixels)
+      || (b.maxChannelDiff - a.maxChannelDiff)
+      || (b.inkMass - a.inkMass)
+      || (a.row - b.row)
+      || (a.column - b.column)
+      || (a.index - b.index)
+    ))
+    .slice(0, limit);
+  if (tiles.length === 0) return null;
+
+  const columns = Number.isInteger(opts.columns) && opts.columns > 0
+    ? opts.columns
+    : DEFAULT_HOTSPOT_SHEET_COLUMNS;
+  const cellWidth = Number.isInteger(opts.cellWidth) && opts.cellWidth > 0
+    ? opts.cellWidth
+    : HOTSPOT_SHEET_CELL_WIDTH;
+  const cellHeight = Number.isInteger(opts.cellHeight) && opts.cellHeight > 0
+    ? opts.cellHeight
+    : HOTSPOT_SHEET_CELL_HEIGHT;
+  const gutter = Number.isInteger(opts.gutter) && opts.gutter >= 0
+    ? opts.gutter
+    : HOTSPOT_SHEET_GUTTER;
+  const labelHeight = Number.isInteger(opts.labelHeight) && opts.labelHeight >= 0
+    ? opts.labelHeight
+    : HOTSPOT_SHEET_LABEL_HEIGHT;
+  const rows = Math.ceil(tiles.length / columns);
+  const outWidth = columns * cellWidth + (columns + 1) * gutter;
+  const outHeight = rows * cellHeight + (rows + 1) * gutter;
+  const out = new Uint8ClampedArray(outWidth * outHeight * 4);
+  for (let i = 0; i < outWidth * outHeight; i += 1) {
+    const at = i * 4;
+    out[at] = 51; out[at + 1] = 64; out[at + 2] = 79; out[at + 3] = 255;
+  }
+
+  const cropHeight = Math.max(0, cellHeight - labelHeight);
+  tiles.forEach((tile, rankIndex) => {
+    const cellCol = rankIndex % columns;
+    const cellRow = Math.floor(rankIndex / columns);
+    const cellX = gutter + cellCol * (cellWidth + gutter);
+    const cellY = gutter + cellRow * (cellHeight + gutter);
+    // Label bar.
+    for (let y = cellY + cropHeight; y < cellY + cellHeight; y += 1) {
+      for (let x = cellX; x < cellX + cellWidth; x += 1) {
+        const at = (y * outWidth + x) * 4;
+        out[at] = 29; out[at + 1] = 39; out[at + 2] = 51; out[at + 3] = 255;
+      }
+    }
+    // Nearest-neighbor crop, blended to the amplified diff on differing px.
+    const scale = Math.min(cellWidth / tile.width, cropHeight > 0 ? cropHeight / tile.height : 1);
+    const drawW = Math.max(1, Math.floor(tile.width * scale));
+    const drawH = Math.max(1, Math.floor(tile.height * scale));
+    for (let dy = 0; dy < drawH; dy += 1) {
+      const srcY = tile.y + Math.min(tile.height - 1, Math.floor(dy / scale));
+      for (let dx = 0; dx < drawW; dx += 1) {
+        const srcX = tile.x + Math.min(tile.width - 1, Math.floor(dx / scale));
+        if (srcX < 0 || srcY < 0 || srcX >= original.width || srcY >= original.height) continue;
+        const srcAt = (srcY * original.width + srcX) * 4;
+        let pixelMax = 0;
+        for (let c = 0; c < 4; c += 1) {
+          const d = Math.abs(original.data[srcAt + c] - air.data[srcAt + c]);
+          if (d > pixelMax) pixelMax = d;
+        }
+        const at = ((cellY + dy) * outWidth + cellX + dx) * 4;
+        if (pixelMax > tolerance) {
+          for (let c = 0; c < 3; c += 1) {
+            const d = Math.abs(original.data[srcAt + c] - air.data[srcAt + c]);
+            out[at + c] = Math.round((original.data[srcAt + c] + Math.min(255, d * amplify)) / 2);
+          }
+          out[at + 3] = 255;
+        } else {
+          out[at] = original.data[srcAt];
+          out[at + 1] = original.data[srcAt + 1];
+          out[at + 2] = original.data[srcAt + 2];
+          out[at + 3] = 255;
+        }
+      }
+    }
+    if (labelHeight >= 5) {
+      drawRankLabel(out, outWidth, outHeight, {
+        x: cellX + 4,
+        y: cellY + cropHeight + Math.max(0, Math.floor((labelHeight - 5) / 2)),
+        width: cellWidth - 8,
+        height: labelHeight,
+      }, `#${rankIndex + 1} ${tile.diffPixels}px`);
+    }
+  });
+  return { width: outWidth, height: outHeight, data: out, tiles: tiles.map((t) => ({ ...t })) };
 }
 
 /** Encode an RGBA image as deterministic PNG bytes (air-gate `encodePng`). */

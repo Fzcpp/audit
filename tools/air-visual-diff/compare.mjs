@@ -6,10 +6,13 @@
  *
  *   node tools/air-visual-diff/compare.mjs --game brick-breaker
  *     [--width W --height H --dpr N] [--tolerance N] [--tile-size N]
- *     [--top-regions N] [--mask x,y,w,h]... [--no-air]
+ *     [--top-regions N] [--diff-amplify N] [--hotspot-sheet-tiles N]
+ *     [--triptych-out <file>] [--hotspot-sheet-out <file>]
+ *     [--mask x,y,w,h]... [--no-air]
  *     [--original <png>] [--air <png>] [--out-dir <out/...>]
  *     [--timeout-ms N] [--chrome <path>] [--ignore-browser-locks]
  *     [--system-fonts] [--fonts-dir <dir>] [--game-dir <dir>] [--games-root <dir>]
+ *     [--frozen-clock [<ms>]] [--advance-ms <ms>] [--virtual-step-ms <ms>]
  *
  * Modes:
  *   - `--original/--air <png>` (both): offline diff of existing screenshots.
@@ -21,6 +24,29 @@
  *     shared site directory for both arms; in a Tower worktree whose own
  *     `../games/<id>/site` is an empty submodule placeholder, the resolver
  *     locates the main checkout's `games/<id>/site` via git common-dir.
+ *
+ * Frozen clock (M939, opt-in): `--frozen-clock [<seedMs>]` (bare = seed 0)
+ * drives BOTH arms on the same seed — the original capture injects the
+ * virtual-clock init script before navigation (pinning `performance.now`,
+ * `Date.now`, `new Date`, rAF timestamps and `setTimeout`/`setInterval` on
+ * one timeline; game rAF and timers fire ONLY from the virtual pump, never
+ * from host compositor rAF) and advances it deterministically
+ * (`--advance-ms`, defaulting to `--settle-ms`, pumped in
+ * `--virtual-step-ms` steps with exact remainder, plus a final
+ * `__advanceVirtual(0)` rAF flush before screenshot). The AIR runner
+ * receives `frozenClockMs` so `runSample` pins its boot clock at the same
+ * seed (`--advance-ms`/`--virtual-step-ms` are original-arm pump controls
+ * and are not forwarded to AIR; AIR's frozen driver steps per rendered
+ * frame). `--advance-ms` or `--virtual-step-ms` given without
+ * `--frozen-clock` imply seed 0 on BOTH arms so the arms never diverge on
+ * whether frozen mode is enabled. Reports record the original arm's
+ * resolved `{ seedMs, advanceMs, stepMs }` in `report.capture.original.frozenClock`
+ * and the AIR seed in `report.capture.air.frozenClockMs`.
+ * Disclosed limitations on the original arm: `Date` is a `FrozenDate`
+ * wrapper over `RealDate` (proper prototype/statics, but pre-injection
+ * cached `Date` identity differs), `performance.timeOrigin` is 0, and
+ * microtasks drain on real microtask turns between CDP steps. Absent all
+ * frozen flags both arms use the legacy live clocks unchanged.
  *
  * Fonts: `--system-fonts` (opt-in, forwarded to the sample runner) serves
  * local system fonts (`Segoe UI`, `Microsoft YaHei`, `Consolas`, etc.) so the
@@ -47,6 +73,12 @@
  * protected inputs are refused fail-closed before any capture starts):
  *   `<outDir>/original.png`, `<outDir>/air.png`, `<outDir>/diff.png`,
  *   `<outDir>/report.json` (schema `air-visual-diff/1`), `<outDir>/report.html`.
+ *   Additive M888 galleries (pure Node PNG encode, like the overlay):
+ *   `<outDir>/triptych.png` (original | AIR | amplified diff x4) and
+ *   `<outDir>/hotspots.png` (top-N hotspot tile crop contact sheet, written
+ *   only when hotspot tiles exist). Their relative paths and digests are
+ *   recorded in `report.images.triptych` / `report.images.hotspotSheet` and
+ *   `report.artifacts` (backward-compatible additive fields).
  * The sample runner writes under `out/air-sample-runner/<game>/` by default;
  * `--air-out` redirects its screenshot. Output targets are canonicalized
  * (`realpath` through existing ancestors, case-insensitive) and must not
@@ -76,15 +108,24 @@ import {
   canonicalizePathForGuardNative,
   resolveGameDirForVisualDiff,
   DEFAULT_VIEWPORT,
+  parseFrozenClockSeed,
+  parseFrozenAdvanceArg,
+  parseVirtualStepArg,
+  sanitizeFrozenClockOption,
+  FROZEN_CLOCK_DEFAULT_SEED_MS,
 } from './capture.mjs';
 import {
   normalizeImageInput,
   computeVisualDiff,
   buildDiffOverlayImage,
+  buildTriptychImage,
+  buildHotspotContactSheetImage,
   encodeImagePng,
   parseMaskRegions,
   DEFAULT_TILE_SIZE,
   DEFAULT_TOP_REGIONS,
+  DEFAULT_DIFF_AMPLIFY,
+  DEFAULT_HOTSPOT_SHEET_TILES,
 } from './diff.mjs';
 import {
   buildVisualDiffReport,
@@ -142,11 +183,38 @@ function requirePositiveNumber(raw, fallback, label) {
   return n;
 }
 
+function parseFrozenAdvanceOption(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  try {
+    return parseFrozenAdvanceArg(raw, 'advanceMs');
+  } catch (err) {
+    throw wrapUsage(err);
+  }
+}
+
+function parseVirtualStepOption(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  try {
+    return parseVirtualStepArg(raw, 'virtualStepMs');
+  } catch (err) {
+    throw wrapUsage(err);
+  }
+}
+
 function parseToleranceOption(raw) {
   if (raw === undefined || raw === null) return 0;
   const n = Number(raw);
   if (typeof raw === 'boolean' || !Number.isFinite(n) || n < 0 || n > 255) {
     throw new UsageConfigError(`tolerance must be a finite number in [0, 255], got ${raw}`);
+  }
+  return n;
+}
+
+function parseAmplifyOption(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_DIFF_AMPLIFY;
+  const n = Number(raw);
+  if (typeof raw === 'boolean' || !Number.isFinite(n) || n <= 0) {
+    throw new UsageConfigError(`diffAmplify must be a finite number > 0, got ${raw}`);
   }
   return n;
 }
@@ -193,6 +261,8 @@ export function resolveCompareOutputPaths(options = {}) {
   const originalOutPath = path.resolve(opts.originalOutPath || path.join(outDir, 'original.png'));
   const airOutPath = path.resolve(opts.airOutPath || path.join(outDir, 'air.png'));
   const diffOutPath = path.resolve(opts.diffOutPath || path.join(outDir, 'diff.png'));
+  const triptychOutPath = path.resolve(opts.triptychOutPath || path.join(outDir, 'triptych.png'));
+  const hotspotSheetOutPath = path.resolve(opts.hotspotSheetOutPath || path.join(outDir, 'hotspots.png'));
   const sampleRunnerReportPath = opts.airRunnerReportPath
     ? path.resolve(opts.airRunnerReportPath)
     : path.join(path.resolve(AUDIT_ROOT, 'out', 'air-sample-runner'), gameId, 'report.json');
@@ -204,6 +274,8 @@ export function resolveCompareOutputPaths(options = {}) {
     originalOutPath,
     airOutPath,
     diffOutPath,
+    triptychOutPath,
+    hotspotSheetOutPath,
     airRunnerReportPath: opts.airRunnerReportPath ? path.resolve(opts.airRunnerReportPath) : null,
     sampleRunnerReportPath,
   };
@@ -251,6 +323,8 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
     ['original-out', paths.originalOutPath],
     ['air-out', paths.airOutPath],
     ['diff-out', paths.diffOutPath],
+    ['triptych-out', paths.triptychOutPath],
+    ['hotspot-sheet-out', paths.hotspotSheetOutPath],
   ];
   if (!offline && opts.noAir !== true) {
     targetEntries.push(['air-runner-report', paths.sampleRunnerReportPath]);
@@ -340,6 +414,17 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       return n;
     };
+    const peekFrozenSeed = () => {
+      // Bare `--frozen-clock` (no `=value`, next token absent or not
+      // numeric) pins at the default seed 0; an explicit numeric
+      // next-token is the seed (junk via `=` stays a usage error).
+      if (inline !== undefined) return inline;
+      const following = argv[i + 1];
+      if (following === undefined) return null;
+      if (String(following).trim() === '' || !Number.isFinite(Number(following))) return null;
+      i += 1;
+      return following;
+    };
     switch (arg) {
       case '--game': options.gameId = consume(); break;
       case '--game-dir': options.gameDir = consume(); break;
@@ -367,6 +452,17 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
       case '--diff-out': options.diffOutPath = consume(); break;
+      case '--triptych-out': options.triptychOutPath = consume(); break;
+      case '--hotspot-sheet-out': options.hotspotSheetOutPath = consume(); break;
+      case '--diff-amplify': {
+        const rawAmplify = consume();
+        if (String(rawAmplify).trim() === '') throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        const amplifyValue = Number(rawAmplify);
+        if (!Number.isFinite(amplifyValue) || amplifyValue <= 0) throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        options.diffAmplify = amplifyValue;
+        break;
+      }
+      case '--hotspot-sheet-tiles': options.hotspotSheetTiles = consumeNonNegativeIntNumber('hotspotSheetTiles'); break;
       case '--width': options.width = consumePositiveIntNumber('width'); break;
       case '--height': options.height = consumePositiveIntNumber('height'); break;
       case '--dpr': options.dpr = consumeNumber(); break;
@@ -396,6 +492,24 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
       case '--fonts-dir': options.fontsDir = consume(); break;
+      case '--frozen-clock': {
+        const seedToken = peekFrozenSeed();
+        options.frozenClockMs = seedToken === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : parseFrozenClockSeed(seedToken);
+        break;
+      }
+      case '--freeze-clock': options.frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS; break;
+      case '--advance-ms': {
+        const rawAdvance = consume();
+        if (rawAdvance === '') throw new Error(`missing value for ${arg}`);
+        options.advanceMs = parseFrozenAdvanceArg(rawAdvance, arg);
+        break;
+      }
+      case '--virtual-step-ms': {
+        const rawStep = consume();
+        if (rawStep === '') throw new Error(`missing value for ${arg}`);
+        options.virtualStepMs = parseVirtualStepArg(rawStep, arg);
+        break;
+      }
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -442,6 +556,10 @@ export function formatCompareHelp() {
     '  --original-out <file>    Original screenshot output (default: <out-dir>/original.png)',
     '  --air-out <file>         AIR screenshot output (default: <out-dir>/air.png)',
     '  --diff-out <file>        Diff overlay output (default: <out-dir>/diff.png)',
+    '  --triptych-out <file>    Triptych gallery output: original | AIR | amplified diff (default: <out-dir>/triptych.png)',
+    '  --hotspot-sheet-out <file> Hotspot tile crop contact sheet output (default: <out-dir>/hotspots.png; written only when hotspot tiles exist)',
+    '  --diff-amplify <n>       Amplification for the triptych diff panel and hotspot blends (default: 4)',
+    '  --hotspot-sheet-tiles <n> Max hotspot tiles on the contact sheet (default: 8; 0 disables the sheet)',
     '  --width <px>             Viewport width (default: 1000)',
     '  --height <px>            Viewport height (default: 900)',
     '  --dpr <n>                Device pixel ratio (default: 1)',
@@ -460,6 +578,11 @@ export function formatCompareHelp() {
     '  --ignore-browser-locks   Skip .team/lock/slot guard (testing only)',
     '  --system-fonts           Serve local system fonts for the AIR sample (font-metric parity; default off, recommended on for CJK/UI text)',
     '  --fonts-dir <dir>        System fonts directory for --system-fonts',
+    '  --frozen-clock [<ms>]    Deterministic virtual clock pinned at <ms> for BOTH arms (default: 0 when bare; capped at 3600000)',
+    '  --freeze-clock           Shorthand for --frozen-clock 0',
+    '  --advance-ms <ms>        Virtual ms >= 0 to advance the original frozen clock before screenshot (default: --settle-ms value; implies --frozen-clock 0 on both arms when given without --frozen-clock)',
+    '  --virtual-step-ms <ms>   Virtual step size > 0 for the original frozen-clock advance pump (default: 16; implies --frozen-clock 0 on both arms when given without --frozen-clock)',
+    '  Frozen clock notes: --frozen-clock forwards the same seed to original init script AND AIR runSample; --advance-ms/--virtual-step-ms drive only the original virtual pump (AIR steps its frozen frame driver per frame). Original timers/rAF fire only in virtual pump steps (timeOrigin=0; microtasks drain on real turns between steps).',
     'Exit codes: 0 = comparison completed, 1 = FAIL (fail-closed), 2 = usage/config refusal (nothing written).',
   ].join('\n');
 }
@@ -538,6 +661,7 @@ export function evaluateOriginalCapture(captured, consoleErrorAllowlist) {
     pageErrors,
     consoleMessages,
     timedOut,
+    ...(isObj && isObjectLike(captured.frozenClock) ? { frozenClock: captured.frozenClock } : {}),
     error: isObj && typeof captured.error === 'string' && captured.error.length > 0
       ? captured.error
       : (problems.length > 0 ? problems.join('; ') : null),
@@ -601,9 +725,13 @@ export function evaluateAirCapture(airCaptured) {
 /**
  * Full compare orchestration. Returns
  * `{ report, html, exitCode, outPaths, originalBytes, airBytes, overlayBytes,
+ * triptychBytes, hotspotSheetBytes, hotspotSheetTileCount,
  * sampleReport, sampleExitCode }` (additive M666 fields: the AIR runner
  * report/exit code, `null`/`undefined` in offline or `--no-air` mode, so
- * downstream gates can evaluate the full sample gate without re-reading).
+ * downstream gates can evaluate the full sample gate without re-reading;
+ * additive M888 fields: the triptych / hotspot-sheet PNG bytes, `null` when
+ * the diff or images are unavailable, plus the number of tiles shown on the
+ * contact sheet).
  * Throws only on usage/config refusal (exit-2 class: unknown args aside —
  * refused/colliding output paths, input aliasing, missing/unreadable offline
  * inputs, invalid gameId, invalid numeric/mask/tolerance options), before
@@ -626,6 +754,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   const height = requirePositiveInt(opts.height, DEFAULT_VIEWPORT.height, 'height');
   const dpr = requirePositiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr, 'dpr');
   const tolerance = parseToleranceOption(opts.tolerance);
+  const diffAmplify = parseAmplifyOption(opts.diffAmplify);
+  const hotspotSheetTiles = requireNonNegativeInt(opts.hotspotSheetTiles, DEFAULT_HOTSPOT_SHEET_TILES, 'hotspotSheetTiles');
   const tileSize = requirePositiveInt(opts.tileSize, DEFAULT_TILE_SIZE, 'tileSize');
   const topRegions = requireNonNegativeInt(opts.topRegions, DEFAULT_TOP_REGIONS, 'topRegions');
   const timeoutMs = opts.timeoutMs === undefined || opts.timeoutMs === null
@@ -637,6 +767,22 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   const minFrames = opts.minFrames === undefined || opts.minFrames === null
     ? undefined
     : requirePositiveInt(opts.minFrames, undefined, 'minFrames');
+  const advanceMs = parseFrozenAdvanceOption(opts.advanceMs);
+  const virtualStepMs = parseVirtualStepOption(opts.virtualStepMs);
+  let frozenClockMs;
+  try {
+    frozenClockMs = sanitizeFrozenClockOption(
+      opts.frozenClockMs !== undefined ? opts.frozenClockMs : opts.frozenClock,
+      'frozenClockMs',
+    );
+  } catch (err) {
+    throw wrapUsage(err);
+  }
+  // --advance-ms / --virtual-step-ms without --frozen-clock imply seed 0 on
+  // BOTH arms so the original never freezes while AIR stays on a live clock.
+  if (frozenClockMs === null && (advanceMs !== undefined || virtualStepMs !== undefined)) {
+    frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS;
+  }
   const maskRegions = parseMaskOption(opts.maskRegions);
 
   let outPaths;
@@ -672,7 +818,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   // Remove stale image outputs from an earlier run in a reused outDir (after
   // guards and offline input reads), so a failed re-run never leaves stale
   // original.png/air.png/diff.png beside the new report.
-  for (const stalePath of [outPaths.originalOutPath, outPaths.airOutPath, outPaths.diffOutPath]) {
+  for (const stalePath of [outPaths.originalOutPath, outPaths.airOutPath, outPaths.diffOutPath, outPaths.triptychOutPath, outPaths.hotspotSheetOutPath]) {
     try {
       fs.rmSync(stalePath, { force: true });
     } catch {
@@ -704,6 +850,9 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       dpr,
       timeoutMs,
       settleMs,
+      ...(frozenClockMs === null ? {} : { frozenClockMs }),
+      ...(advanceMs === undefined ? {} : { advanceMs }),
+      ...(virtualStepMs === undefined ? {} : { virtualStepMs }),
       waitForExpression: opts.waitForExpression,
       ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
       env: opts.env,
@@ -733,6 +882,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         dpr,
         timeoutMs,
         minFrames,
+        ...(frozenClockMs === null ? {} : { frozenClockMs }),
         scriptErrors: opts.scriptErrors,
         systemFonts: airSystemFonts,
         fontsDir: opts.fontsDir,
@@ -750,6 +900,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         : undefined;
       airMeta = {
         mode: 'air-sample-runner',
+        ...(frozenClockMs === null ? {} : { frozenClockMs }),
         systemFonts: airSystemFonts,
         ...(opts.fontsDir ? { fontsDir: String(opts.fontsDir) } : {}),
         ...evaluatedAir.meta,
@@ -786,6 +937,35 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     }
   }
 
+  // M888 gallery artifacts (pure Node PNG encode, like the overlay): the
+  // side-by-side triptych plus the top-N hotspot tile crop contact sheet.
+  // The sheet is null (and never written) when there are no hotspot tiles.
+  let triptychBytes = null;
+  let hotspotSheetBytes = null;
+  let hotspotSheetTileCount = 0;
+  if (diff && originalImage && airImage) {
+    try {
+      const triptych = buildTriptychImage(originalImage, airImage, { tolerance, amplify: diffAmplify });
+      triptychBytes = encodeImagePng(triptych);
+    } catch (err) {
+      reasons.push(`triptych build failed: ${err && err.message ? err.message : String(err)}`);
+    }
+    try {
+      const sheet = buildHotspotContactSheetImage(originalImage, airImage, {
+        tolerance,
+        amplify: diffAmplify,
+        limit: hotspotSheetTiles,
+        diff,
+      });
+      if (sheet) {
+        hotspotSheetBytes = encodeImagePng(sheet);
+        hotspotSheetTileCount = Array.isArray(sheet.tiles) ? sheet.tiles.length : 0;
+      }
+    } catch (err) {
+      reasons.push(`hotspot sheet build failed: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
   const actualWidth = diff ? diff.width : (originalImage ? originalImage.width : (airImage ? airImage.width : null));
   const actualHeight = diff ? diff.height : (originalImage ? originalImage.height : (airImage ? airImage.height : null));
   const reportViewport = {
@@ -800,6 +980,11 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     diff,
+    ...(triptychBytes ? { triptychBytes } : {}),
+    ...(hotspotSheetBytes ? { hotspotSheetBytes } : (originalImage && airImage ? { hotspotSheetBytes: null } : {})),
+    triptychFile: path.basename(outPaths.triptychOutPath),
+    hotspotSheetFile: path.basename(outPaths.hotspotSheetOutPath),
+    gallery: { amplify: diffAmplify, hotspotTiles: hotspotSheetTiles },
     ...(opts.thresholds ? { thresholds: { tolerance, ...opts.thresholds } } : {}),
     extraReasons: reasons,
     meta: {
@@ -822,6 +1007,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   if (originalBytes && originalBytes.byteLength > 0) writeFileGuarded(outPaths.originalOutPath, originalBytes);
   if (airBytes && airBytes.byteLength > 0 && !offline) writeFileGuarded(outPaths.airOutPath, airBytes);
   if (overlayBytes && overlayBytes.byteLength > 0) writeFileGuarded(outPaths.diffOutPath, overlayBytes);
+  if (triptychBytes && triptychBytes.byteLength > 0) writeFileGuarded(outPaths.triptychOutPath, triptychBytes);
+  if (hotspotSheetBytes && hotspotSheetBytes.byteLength > 0) writeFileGuarded(outPaths.hotspotSheetOutPath, hotspotSheetBytes);
   writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
   writeFileGuarded(outPaths.htmlPath, html);
   if (outPaths.markdownPath) writeFileGuarded(outPaths.markdownPath, markdown);
@@ -835,6 +1022,9 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     overlayBytes,
+    triptychBytes,
+    hotspotSheetBytes,
+    hotspotSheetTileCount,
     sampleReport,
     sampleExitCode,
   };
@@ -880,6 +1070,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         originalPath: result.outPaths.originalOutPath,
         airPath: result.outPaths.airOutPath,
         diffPath: result.outPaths.diffOutPath,
+        triptychPath: result.report.artifacts && result.report.artifacts.triptych ? result.outPaths.triptychOutPath : null,
+        hotspotSheetPath: result.report.artifacts && result.report.artifacts.hotspotSheet ? result.outPaths.hotspotSheetOutPath : null,
       }));
       process.exit(result.exitCode);
     } catch (err) {
