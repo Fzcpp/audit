@@ -85,12 +85,12 @@ function escapeHtml(text) {
 }
 
 function formatNumber(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return String(value);
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'n/a';
   return String(value);
 }
 
 function formatRatio(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return String(value);
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'n/a';
   return value.toFixed(6);
 }
 
@@ -456,6 +456,9 @@ export function buildVisualDiffHtmlReport(input = {}) {
       ? 'pixel-identical (diffPixels=0)'
       : `pixels differ: diffPixels=${formatNumber(summary.diffPixels)} (${formatRatio(summary.diffRatio)})`)
     : 'pixel comparison unavailable';
+  const thresholdLine = report.thresholdVerdict
+    ? `threshold verdict: ${report.thresholdVerdict.pass ? 'pass' : 'fail'} (hotspotTiles ${formatNumber(report.thresholdVerdict.hotspotTiles)} / max ${formatNumber(report.thresholdVerdict.maxHotspotTiles)})`
+    : (report.thresholds ? 'thresholds: present (no verdict)' : 'thresholds: not set (opt-in ladder disabled)');
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -476,7 +479,7 @@ export function buildVisualDiffHtmlReport(input = {}) {
     '</head>',
     '<body>',
     `<h1>${escapeHtml(title)}</h1>`,
-    `<p>schema ${escapeHtml(report.schema)} · comparison pass ${escapeHtml(String(report.pass))} · ${escapeHtml(identityLine)} · ${escapeHtml(sizeLine)} · windowValid=false · perfClaim=false</p>`,
+    `<p>schema ${escapeHtml(report.schema)} · comparison pass ${escapeHtml(String(report.pass))} · ${escapeHtml(identityLine)} · ${escapeHtml(sizeLine)} · ${escapeHtml(thresholdLine)} · windowValid=false · perfClaim=false</p>`,
     `<section><h2>Summary</h2><table>${summaryHtml}</table></section>`,
     '<div class="panels">',
     panel('Original', originalUri, `sha256 ${report.images.original.sha256 || 'n/a'} · ${formatNumber(report.images.original.byteLength)} B`),

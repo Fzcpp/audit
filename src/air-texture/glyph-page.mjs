@@ -62,6 +62,8 @@ export function createGlyphPageAllocator(options = {}) {
   let allocatedCount = 0;
   let allocatedPixels = 0;
   let failedAllocs = 0;
+  let blitCount = 0;
+  let blitBytes = 0;
 
   function alloc(size = {}) {
     if (!size || typeof size !== 'object') {
@@ -133,6 +135,8 @@ export function createGlyphPageAllocator(options = {}) {
       const dstStart = ((y + row) * width + x) * channels;
       pixels.set(src.subarray(srcStart, srcStart + rowBytes), dstStart);
     }
+    blitCount += 1;
+    blitBytes += w * h * channels;
     return { x, y, width: w, height: h };
   }
 
@@ -148,6 +152,8 @@ export function createGlyphPageAllocator(options = {}) {
     allocatedCount = 0;
     allocatedPixels = 0;
     failedAllocs = 0;
+    blitCount = 0;
+    blitBytes = 0;
   }
 
   // Occupancy snapshot for callers deciding when to retire a page. Allocated
@@ -167,6 +173,8 @@ export function createGlyphPageAllocator(options = {}) {
       totalPixels,
       occupancy: totalPixels > 0 ? allocatedPixels / totalPixels : 0,
       failedAllocs,
+      blits: blitCount,
+      blitBytes,
       penX,
       penY,
       rowHeight,

@@ -56,7 +56,8 @@
  *   `attributeType: "json"` on the dependency; targets whose resolved
  *   pathname ends in `.json` imply the same type. The host loader parses
  *   those targets as JSON instead of JS (see scripts.mjs); any other
- *   attribute key or value remains a MODULE_SYNTAX_ERROR.
+ *   attribute key or value remains a MODULE_SYNTAX_ERROR, as does a second
+ *   `with`/`assert` clause after a consumed attribute clause.
  *
  * Anonymous `export default function` / `export default class` declarations are
  * emitted as named declarations (`function __airDefault(...) {}`,
@@ -1706,7 +1707,7 @@ export function transformModuleSource(source, options) {
     if (!attrTok || !isIdentToken(attrTok)
       || (attrTok.value !== 'with' && attrTok.value !== 'assert')
       || !isPunctToken(tokens[k + 1], '{')) {
-      return { attributeType: null, next: k };
+      return { attributeType: null, next: k, hasClause: false };
     }
     let q = k + 2;
     const seen = new Set();
@@ -1741,7 +1742,13 @@ export function transformModuleSource(source, options) {
       }
       attributeType = 'json';
     }
-    return { attributeType, next: q };
+    const dupTok = tokens[q];
+    if (dupTok && isIdentToken(dupTok)
+      && (dupTok.value === 'with' || dupTok.value === 'assert')
+      && isPunctToken(tokens[q + 1], '{')) {
+      throw syntaxError('duplicate import attribute clause', dupTok);
+    }
+    return { attributeType, next: q, hasClause: true };
   }
 
   function parseImportDeclaration(importIndex) {

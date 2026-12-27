@@ -130,6 +130,7 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
       presentSkipped: 0,
       presentErrors: 0,
       compositeCalls: 2,
+      mediaGatedFrames: 0,
       loopTicks: 0,
     });
     assert.equal(diag.frameQueue.pending, 1, 'game loop keeps one rAF queued for the next tick');

@@ -440,6 +440,7 @@ export function createFboPool(options = {}) {
   }
 
   function clearIdle() {
+    assertNotDisposed('clearIdle');
     for (const list of Array.from(buckets.values())) {
       for (const slot of list.slice()) {
         if (!slot.inUse) destroySlot(slot);

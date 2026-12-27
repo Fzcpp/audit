@@ -81,7 +81,9 @@
  *       code MODULE_SYNTAX_ERROR (static imports fail link at phase
  *       `module-syntax` before any module body evaluates; dynamic imports reject
  *       their promise). Transport/load failures reject with MODULE_LOAD_ERROR
- *       (`module-load` phase for static imports); specifier resolution or
+ *       (`module-load` phase for static imports); a cached source failure is
+ *       re-attributed to each repeat caller (fresh importer/specifier/message
+ *       from the cached cause, still one fetch); specifier resolution or
  *       ToString failures reject with MODULE_IMPORT_UNRESOLVED; invalid Wasm
  *       bytes or missing `WebAssembly.Module` report MODULE_SYNTAX_ERROR with
  *       `cause` preserved. Static source bindings are exposed on
@@ -701,10 +703,58 @@ export function createScriptRunner(context) {
       return err;
     }
 
+    function reattributeSourceFailure(error, url, info) {
+      if (!error || typeof error !== 'object' || error.__airModuleError !== true) return error;
+      const importerUrl = (info && info.importerUrl) || undefined;
+      const specifier = info && info.specifier !== undefined && info.specifier !== null ? info.specifier : undefined;
+      if (error.importerUrl === importerUrl && error.specifier === specifier) return error;
+      const cause = error.cause !== undefined ? error.cause : error;
+      if (error.code === MODULE_ERROR_CODES.LOAD) {
+        const describe = `Source import ${JSON.stringify(specifier || url)} (${url}) imported by ${importerUrl || 'entry module'}`;
+        return createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `${describe} failed to load: ${errorText(cause)}`,
+          {
+            moduleUrl: url,
+            dependencyUrl: url,
+            importerUrl,
+            specifier,
+            cause,
+          },
+        );
+      }
+      if (error.code === MODULE_ERROR_CODES.SYNTAX) {
+        const rebuilt = createModuleError(
+          MODULE_ERROR_CODES.SYNTAX,
+          errorText(error),
+          {
+            moduleUrl: typeof error.moduleUrl === 'string' ? error.moduleUrl : url,
+            importerUrl,
+            specifier,
+            cause: error.cause,
+          },
+        );
+        if (error.name === 'SyntaxError') rebuilt.name = 'SyntaxError';
+        return rebuilt;
+      }
+      return error;
+    }
+
     function loadSourceModuleObject(url, info) {
       const cached = sourceModuleCache.get(url);
-      if (cached) return cached.promise;
-      const entry = { state: 'pending', value: undefined, promise: null };
+      if (cached) {
+        if (cached.state === 'rejected' && cached.error) {
+          return Promise.reject(reattributeSourceFailure(cached.error, url, info || {}));
+        }
+        if (cached.state === 'pending') {
+          return cached.promise.then(
+            (value) => value,
+            (error) => { throw reattributeSourceFailure(error, url, info || {}); },
+          );
+        }
+        return cached.promise;
+      }
+      const entry = { state: 'pending', value: undefined, error: null, promise: null };
       const promise = (async () => {
         const { bytes, contentType } = await fetchSourceModuleBytes(url, info || {});
         const pathname = String(url).split(/[?#]/, 1)[0].toLowerCase();
@@ -732,8 +782,9 @@ export function createScriptRunner(context) {
       promise.then((value) => {
         entry.state = 'fulfilled';
         entry.value = value;
-      }, () => {
+      }, (error) => {
         entry.state = 'rejected';
+        entry.error = error;
       });
       sourceModuleCache.set(url, entry);
       return promise;

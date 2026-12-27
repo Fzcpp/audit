@@ -299,6 +299,7 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
 export function parseCompareArgs(argv = process.argv.slice(2)) {
   const options = { maskRegions: [] };
   const positional = [];
+  let sawReportPath = false;
   for (let i = 0; i < argv.length; i += 1) {
     const rawArg = String(argv[i]);
     const eqIndex = rawArg.indexOf('=');
@@ -311,7 +312,18 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
     };
-    const consumeNumber = () => Number(consume());
+    const consumeNumber = () => {
+      const raw = consume();
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeThresholdNumber = (label) => {
+      const raw = consume();
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      return n;
+    };
     switch (arg) {
       case '--game': options.gameId = consume(); break;
       case '--game-dir': options.gameDir = consume(); break;
@@ -321,22 +333,36 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--original': options.originalPath = consume(); break;
       case '--air': options.airPath = consume(); break;
       case '--out-dir': options.outDir = consume(); break;
-      case '--out': options.reportPath = consume(); break;
-      case '--report': options.reportPath = consume(); break;
+      case '--out':
+        if (sawReportPath) throw new Error('--out and --report are mutually exclusive; pass only one');
+        sawReportPath = true;
+        options.reportPath = consume(); break;
+      case '--report':
+        if (sawReportPath) throw new Error('--out and --report are mutually exclusive; pass only one');
+        sawReportPath = true;
+        options.reportPath = consume(); break;
       case '--html': options.htmlPath = consume(); break;
       case '--markdown': options.markdownPath = consume(); break;
-      case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeNumber(); break;
-      case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeNumber(); break;
-      case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeNumber(); break;
-      case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeNumber(); break;
-      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeNumber(); break;
+      case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeThresholdNumber('threshold maxDiffPixels'); break;
+      case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeThresholdNumber('threshold maxDiffRatio'); break;
+      case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeThresholdNumber('threshold maxChannelDiff'); break;
+      case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeThresholdNumber('threshold maxInkMass'); break;
+      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeThresholdNumber('threshold maxHotspotTiles'); break;
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
       case '--diff-out': options.diffOutPath = consume(); break;
       case '--width': options.width = consumeNumber(); break;
       case '--height': options.height = consumeNumber(); break;
       case '--dpr': options.dpr = consumeNumber(); break;
-      case '--tolerance': options.tolerance = consumeNumber(); break;
+      case '--tolerance': {
+        const rawTolerance = consume();
+        const toleranceValue = Number(rawTolerance);
+        if (!Number.isFinite(toleranceValue) || toleranceValue < 0 || toleranceValue > 255) {
+          throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
+        }
+        options.tolerance = toleranceValue;
+        break;
+      }
       case '--tile-size': options.tileSize = consumeNumber(); break;
       case '--top-regions': options.topRegions = consumeNumber(); break;
       case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
@@ -386,7 +412,7 @@ export function formatCompareHelp() {
     '  --no-air                 Capture original only and diff against itself (capture smoke)',
     '  --out-dir <dir>          Output directory inside an out/ directory (default: out/air-visual-diff/<game>; reports/ and non-out paths refused)',
     '  <out-dir>                Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
-    '  --report/--out <file>    Report JSON path (default: <out-dir>/report.json)',
+    '  --report/--out <file>    Report JSON path (default: <out-dir>/report.json; --report and --out are mutually exclusive)',
     '  --html <file>            HTML report path (default: <out-dir>/report.html)',
     '  --markdown <file>        Markdown summary path (default: <out-dir>/report.md)',
     '  --max-diff-pixels <n>    Threshold: max differing pixels (default: 0 when thresholds given)',

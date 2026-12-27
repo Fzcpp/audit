@@ -1,5 +1,11 @@
 // Image resource registry with decode dedup, promise caching and texture lifetime.
 // Pure JS, host-agnostic: all decode and GL work goes through injected dependencies.
+//
+// Metrics (M692, additive): getStats() reports live entry counts by state plus
+// cumulative load attempts, settled load errors with a per-code breakdown, and
+// releases. A failed load caches its rejected promise until the resource is
+// re-registered or released (see load()); getStats() makes that retention and
+// unbounded registry growth observable without changing lifecycle semantics.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -73,6 +79,9 @@ export function createImageRegistry(options = {}) {
 
   const resources = new Map();
   let generation = 0;
+  let loadCount = 0;
+  let loadErrorCount = 0;
+  let releaseCount = 0;
 
   function releaseTexture(texId) {
     if (texId === undefined || texId === null) return;
@@ -126,6 +135,7 @@ export function createImageRegistry(options = {}) {
 
     const run = async () => {
       let texId = null;
+      loadCount += 1;
       try {
         let decoded;
         const useBytes = entry.bytes !== undefined;
@@ -149,6 +159,7 @@ export function createImageRegistry(options = {}) {
         entry.error = null;
         return texId;
       } catch (err) {
+        loadErrorCount += 1;
         if (texId !== null && texId !== undefined) {
           releaseTexture(texId);
           texId = null;
@@ -187,11 +198,13 @@ export function createImageRegistry(options = {}) {
     }
     entry.generation += 1;
     resources.delete(resourceId);
+    releaseCount += 1;
     return true;
   }
 
   function releaseAll() {
     generation += 1;
+    releaseCount += resources.size;
     for (const entry of resources.values()) {
       if (entry.texId !== undefined && entry.texId !== null) {
         releaseTexture(entry.texId);
@@ -221,6 +234,27 @@ export function createImageRegistry(options = {}) {
     getState(resourceId) {
       const entry = resources.get(resourceId);
       return entry ? entry.state : undefined;
+    },
+    getStats() {
+      const states = { registered: 0, loading: 0, ready: 0, error: 0 };
+      const errorCodeCounts = new Map();
+      for (const entry of resources.values()) {
+        if (Object.prototype.hasOwnProperty.call(states, entry.state)) {
+          states[entry.state] += 1;
+        }
+        if (entry.error) {
+          const code = typeof entry.error.code === 'string' && entry.error.code ? entry.error.code : 'UNKNOWN';
+          errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
+        }
+      }
+      return {
+        resources: resources.size,
+        states,
+        loads: loadCount,
+        loadErrors: loadErrorCount,
+        releases: releaseCount,
+        errorCodes: Object.fromEntries(errorCodeCounts),
+      };
     },
   };
 }

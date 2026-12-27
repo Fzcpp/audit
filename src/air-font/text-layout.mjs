@@ -39,7 +39,8 @@
  *   软折行断点绝不落在扩展字素簇内部（含组合记号、ZWJ 序列、Hangul LV+T/LVT+T/L+L、Indic 连字簇、RI 对），
  *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
  *   LB11 WJ（U+2060/U+FEFF）两侧不断；LB12/12a NBSP（GL）两侧不断（含 NBSP→CJK）；
- *   行尾禁则开括号带组合记号（如 （\u0301）仍按完整簇回退到下一行；半角片假名 U+FF66–FF9F 之间允许折行。
+ *   行尾禁则开括号带组合记号（如 （\u0301）仍按完整簇回退到下一行；半角片假名 U+FF66–FF9F 之间允许折行；
+ *   UAX #14 NS（不可起行）字符（小假名/促音/长音符/重复符/半角､･等）不得出现在行首，其后允许断行。
  * - 行内 glyph.x 从该行对齐偏移 xOffset 起按 advancePx 累加，因此 glyph.x 已是文本块内相对 x（可直接加 originX 绘制），
  *   且满足 x[i+1] = x[i] + advancePx[i]、line.width = sum(glyphs.advancePx)。
  * - whiteSpace 取值支持 StyleRecord 的 WHITE_SPACE 枚举（0..4）与字符串：
@@ -114,6 +115,36 @@ function isWordSeparatorExtra(cp) {
 // 但不改动导出谓词 isCjkCodePoint 的既有定义；半角浊点 FF9E/FF9F 由 isGraphemeExtend 单独禁折保护。
 function isCjkBreakCodePoint(cp) {
   return isCjkCodePoint(cp) || (cp >= 0xff66 && cp <= 0xff9f);
+}
+
+// UAX #14 NS（nonstarter，不可起行）类：小假名、促音、长音符、重复符、半角逗号/中点等
+// 不得出现在行首。旧实现只禁行首禁则标点（PROHIBIT_START 集合），小假名等普通 CJK 字
+// 形同虚设，可在任何一张误在中／后断到行首（M691 probe：中ァ中 在 15px 下断成三行）。
+// 这里仅作断行判定附加谓词，不改导出 isProhibitLineStart/isCjkCodePoint 既有语义。
+// 区间依据 Unicode LineBreak.txt 的 NS 类（CJ 类条件日式小假名兼容处理同列）：
+const NONSTARTER_RANGES = Object.freeze([
+  [0x3005, 0x3007], // 々〆〇 重复符
+  [0x3031, 0x3035], // 〱〲〳〴〵 纵向假名重复符
+  [0x3041, 0x3041], [0x3043, 0x3043], [0x3045, 0x3045], [0x3047, 0x3047], [0x3049, 0x3049], // ぁぃぅぇぉ
+  [0x3063, 0x3063], // っ
+  [0x3083, 0x3083], [0x3085, 0x3085], [0x3087, 0x3087], [0x308e, 0x308e], [0x3095, 0x3096], // ゃゅょゎゕゖ
+  [0x30a1, 0x30a1], [0x30a3, 0x30a3], [0x30a5, 0x30a5], [0x30a7, 0x30a7], [0x30a9, 0x30a9], [0x30c3, 0x30c3], // ァィゥェォッ
+  [0x30e3, 0x30e3], [0x30e5, 0x30e5], [0x30e7, 0x30e7], [0x30ee, 0x30ee], // ャュョヮ
+  [0x30f5, 0x30f6], [0x30fb, 0x30fc], // ヵヶ・ー（中点与长音同属 NS）
+  [0x30fd, 0x30fe], // ヽヾ
+  [0x31f0, 0x31ff], // ㇰ..ㇿ 小片假名扩展
+  [0xff64, 0xff65], // ､･
+  [0xff67, 0xff70], // ｧ..ｰ半角小假名与长音
+  [0xff9e, 0xff9f], // ﾞﾟ（另由 Extend 禁折，此处仅作完备）
+]);
+
+function isNonstarterCodePoint(cp) {
+  for (let i = 0; i < NONSTARTER_RANGES.length; i += 1) {
+    const [lo, hi] = NONSTARTER_RANGES[i];
+    if (cp >= lo && cp <= hi) return true;
+    if (cp < lo) return false;
+  }
+  return false;
 }
 
 function isHardBreak(cp) {
@@ -389,7 +420,7 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   if (sameCluster[i]) return false;
   // UAX #14 LB7 / LB8：不在 ZWSP 前断；ZWSP 后允许断（包括 ZWSP→CJK / emoji / 拉丁之间，但行首禁则标点除外）。
   if (left.cp === 0x200b) {
-    if (isProhibitLineStart(right.cp)) return false;
+    if (isProhibitLineStart(right.cp) || isNonstarterCodePoint(right.cp)) return false;
     return !isSpaceLikeItem(right);
   }
   if (right.cp === 0x200b) return false; // LB7 × ZWSP
@@ -403,10 +434,11 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
     const j = nextNonSpaceFrom[i + 1];
     if (j >= items.length || items[j].kind === 'hard-break') return true;
-    return !isProhibitLineStart(items[j].cp);
+    return !isProhibitLineStart(items[j].cp) && !isNonstarterCodePoint(items[j].cp);
   }
   if (isSpaceLikeItem(right)) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
-  if (isProhibitLineStart(right.cp)) return false; // 行首禁则
+  if (isProhibitLineStart(right.cp) || isNonstarterCodePoint(right.cp)) return false; // 行首禁则 / NS 不可起行
+  // 注：NS 之后允许断行（仅禁之前，如 ゃ|き 合法），故此处不查 left.cp 的 NS 属性。
   if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则
   if (left.cp === 0x200d || isPrependCodePoint(left.cp)) return false; // LB8a ZWJ 后禁折（Prepend 后亦禁折）
   // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），
@@ -440,6 +472,10 @@ function makeMetricReader(metricsProvider, fontSpec) {
   const style = typeof rawStyle === 'string' && rawStyle.trim()
     ? rawStyle.trim().toLowerCase().split(/\s+/)[0]
     : 'normal';
+  // font-variant / font-feature-settings / font-variation-settings / font-synthesis 本身
+  // 需 Rust shaper（GSUB/fvar）与宿主栅格化协同（M678 G8/G9），不在此伪造度量或字形；
+  // 但请求字段必须原样透传给 metricsProvider，使其可按 face 自行选择真实 face/特性，
+  // 且不静默丢失。此处仅透传，不改变缺省 face 键集（无字段时不新增键）。
   const face = {
     family,
     fontFamily: family,
@@ -449,6 +485,9 @@ function makeMetricReader(metricsProvider, fontSpec) {
     weight,
     style,
   };
+  for (const key of ['fontVariant', 'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis']) {
+    if (fontSpec[key] !== undefined) face[key] = fontSpec[key];
+  }
 
   // 根据 getAdvance.length 探测参数签名：标准契约 (face, codePoint) length>=2；简化假 provider (cp) length===1
   // provider 在一次 layoutText 内为纯函数（结果只取决于固定 face 描述），故按 codePoint / (left,right) 备忘，
@@ -774,7 +813,7 @@ export function layoutText(options = {}) {
             // nextPos 始终只前进到 chosenEnd（跳过空格 + 已并入本行的标点），绝不跳过未输出字符。
             for (;;) {
               while (nextPos < n && items[nextPos].kind === 'space') nextPos += 1;
-              if (nextPos < n && items[nextPos].kind !== 'hard-break' && isProhibitLineStart(items[nextPos].cp)) {
+              if (nextPos < n && items[nextPos].kind !== 'hard-break' && (isProhibitLineStart(items[nextPos].cp) || isNonstarterCodePoint(items[nextPos].cp))) {
                 // 拉回整个字素簇（标点 + 尾随组合记号如 ，\u0301），绝不把组合记号留在下一行行首。
                 do {
                   nextPos += 1;

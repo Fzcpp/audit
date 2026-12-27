@@ -102,13 +102,16 @@
  *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   跟踪集合清空或 `dispose()` 时移除该监听。
- * - 焦点环语义（M662）：桥驱动焦点（指针按压、Tab）同步 `:focus-visible`（按模态判定：
- *   Tab 键盘模态为真，指针/触摸模态为假；表单文本控件或 contenteditable 在指针模态下也
- *   为真——与浏览器 heuristic 一致）与 `:focus-within`（新焦点元素祖先链）；失焦时对称
- *   清除。`:focus-visible` 挂在桥自己的焦点伪类通道上（同 setPseudoState / 同一跟踪集合
- *   对账），不改 air-vnode 查询侧 fallback（`:focus`/` :focus-visible` 均回退 activeElement）。
+ * - 焦点环语义（M662，M671 模态提升、M687 同元素对账）：桥驱动焦点（指针按压、Tab）同步
+ *   `:focus-visible`（按模态判定：Tab 键盘模态为真，指针/触摸模态为假；表单文本控件或
+ *   contenteditable 在指针模态下也为真——与浏览器 heuristic 一致）与 `:focus-within`
+ *   （新焦点元素祖先链）；失焦时对称清除。`:focus-visible` 挂在桥自己的焦点伪类通道上
+ *   （同 setPseudoState / 同一跟踪集合对账），不改 air-vnode 查询侧 fallback
+ *   （`:focus`/` :focus-visible` 均回退 activeElement）。
  *   已知简化：模态由「最近一次桥驱动焦点通道」决定（Tab=键盘、指针按压=指针），不模拟
  *   全局键盘/指针模态的跨源切换；textarea/select/contenteditable 指针聚焦按文本类为真。
+ *   M687 补齐：目标即当前焦点元素时按本次通道模态对账（含指针重按已键盘聚焦元素的降级），
+ *   非修饰键/激活键 keydown 在桥驱动焦点元素上提升键盘模态；外部程序化 focus 的模态仍未知。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
  *   hover/active 仅在集合进出时调用；`:focus` 的清除通知例外（见上）。
  * - scroll-into-view（M662）：桥驱动焦点（Tab 与指针按压）落地后，把新焦点元素滚动到其
@@ -1118,16 +1121,27 @@ export function createAirInputBridge(options = {}) {
     try {
       const raw = styleOf(node);
       if (!raw || typeof raw !== 'object') return null;
+      let kx;
+      let ky;
       if (isStyleRecordLike(raw)) {
-        const x = readStyleU32(raw, STYLE_U32.OVERFLOW_X);
-        const y = readStyleU32(raw, STYLE_U32.OVERFLOW_Y);
-        const kx = overflowValueKind(x);
-        const ky = overflowValueKind(y);
-        return { x: kx || 'visible', y: ky || 'visible' };
+        kx = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
+        ky = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
+      } else {
+        kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
+        ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
       }
-      const kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
-      const ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
-      return { x: kx || 'visible', y: ky || 'visible' };
+      kx = kx || 'visible';
+      ky = ky || 'visible';
+      // CSS Overflow 3 computed-value conversion (M687): when one axis is
+      // visible/clip and the other is not visible/clip, the first computes to
+      // auto (visible) / hidden (clip) — both programmatically scrollable.
+      // String values already convert inside overflowValueKind; StyleRecord
+      // enum slots arrive per-axis, so the conversion happens here.
+      if (kx === 'visible' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
+      if (ky === 'visible' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
+      if (kx === 'clip' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
+      if (ky === 'clip' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
+      return { x: kx, y: ky };
     } catch { return null; }
   }
 
@@ -1248,9 +1262,12 @@ export function createAirInputBridge(options = {}) {
     reconcileFocusPseudo();
     const prev = activeElementNode();
     if (prev === el) {
-      // 目标已是当前焦点（如单元素页 Tab 环绕）：键盘通道仍按模态更新 :focus-visible（M671）。
-      if (modality === 'keyboard' && lastFocusModality !== 'keyboard') {
-        lastFocusModality = 'keyboard';
+      // 目标已是当前焦点（如单元素页 Tab 环绕、或已键盘聚焦的元素被指针重按）：
+      // 仍按本次通道模态对账 :focus-visible（M671 键盘提升、M687 指针降级；
+      // 指针文本类控件保持为真）。焦点事件不重复派发。
+      const nextModality = modality === 'keyboard' ? 'keyboard' : 'pointer';
+      if (nextModality !== lastFocusModality || (bridgeVisibleNodes.has(el) !== shouldShowFocusVisible(el, nextModality))) {
+        lastFocusModality = nextModality;
         syncFocusRingPseudos(el, lastFocusModality);
       }
       return false;
@@ -1535,14 +1552,18 @@ export function createAirInputBridge(options = {}) {
           if (isFocusableElement(control, { isExcluded: isStyleExcluded })) {
             focusElement(control, label, modality);
           }
+          // 转发 click 携带触发点击的坐标（M687）：原先硬编码 (0,0) 在原版为
+          // 宿主原始点击坐标；pointerId/pointerType 同步透传，keyboard 触发转发保持 0/0。
           const nextEv = buildEvent('click', {
             bubbles: true,
             cancelable: true,
             detail: 0,
-            x: 0,
-            y: 0,
+            x: ev.x !== undefined ? ev.x : 0,
+            y: ev.y !== undefined ? ev.y : 0,
             button: 0,
             buttons: 0,
+            pointerId: ev.pointerId !== undefined ? ev.pointerId : undefined,
+            pointerType: ev.pointerType !== undefined ? ev.pointerType : undefined,
             timeStamp: norm && norm.timeStamp !== undefined ? norm.timeStamp : now(),
             ctrlKey: !!(norm && norm.ctrlKey),
             shiftKey: !!(norm && norm.shiftKey),
@@ -2428,6 +2449,9 @@ export function createAirInputBridge(options = {}) {
         && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
         if (!moveRadioSelectionByArrow(active, norm.key)) promoteKeyboardModality(active);
       } else if (isActivationKey(norm.key, norm.code) && !norm.repeat) {
+        // 激活键也提升键盘模态（M687）：指针聚焦普通按钮后按 Space 在浏览器中显示
+        // :focus-visible；原先该分支吞掉了提升（仅普通非激活键提升，M671 FV-3）。
+        if (activeFocusable) promoteKeyboardModality(active);
         if (activeFocusable && isActivatableElement(active)) {
           dispatchKeyboardClick(active, norm);
         }

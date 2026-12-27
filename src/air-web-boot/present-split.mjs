@@ -45,8 +45,10 @@ export function collectRootNodeIds(doc) {
 /**
  * Count the leading render-plan items emitted for root elements (`html` / `body`) themselves.
  * Root backgrounds paint first in `buildRenderPlan`; the first item belonging to another
- * node, a text node child, or a root PSEUDO item (`item.pseudo` such as `body::after`, which
- * paints after `<canvas>` and must stay above the presented game texture) ends the prefix.
+ * node or a text node child ends the prefix. Root `::before` items belong to the prefix:
+ * `::before` is the origin's first generated child and paints below the `<canvas>` child
+ * (M683 R2). Root `::after` items (the origin's last generated child, above `<canvas>`) or
+ * any other root pseudo end the prefix so they stay above the presented game texture.
  */
 export function rootBackgroundPrefixCount(items, rootIds) {
   if (!Array.isArray(items) || items.length === 0) return 0;
@@ -55,7 +57,7 @@ export function rootBackgroundPrefixCount(items, rootIds) {
   while (count < items.length) {
     const item = items[count];
     if (!item || typeof item !== 'object' || !rootIds.has(item.nodeId)) break;
-    if (item.pseudo !== undefined && item.pseudo !== null) break;
+    if (item.pseudo !== undefined && item.pseudo !== null && item.pseudo !== '::before') break;
     count += 1;
   }
   return count;

@@ -4,7 +4,11 @@
  * onChange 回调写入节点（节点侧同步回属性表与脏位）。同值写入不触发 onChange。
  * 纯 JS，无 DOM 依赖。
  *
- * shorthand（M664）：margin/padding/inset/border-width/border-style/border-color/
+ * 长手值语法仍不校验（M689 复核保留容错契约）：单值长手（如 marginTop）接受
+ * 任意字符串（含多 token、负值、未知关键字），与 M664「仅 shorthand 校验 token
+ * 数」的分工一致；完整长手语法（length-vs-keyword 注册表）需属性注册决策，
+ * 留独立任务（见 audit/out/m689-air-vnode/report.md C1）。shorthand（M664）：
+ * margin/padding/inset/border-width/border-style/border-color/
  * border-radius（box 四值）与 overflow（双轴）写入时按顶层空白切分展开为长手
  * 条目（优先级随展开条目），属性序落在首个被替换长手的条目位；token 数非法
  * （box 0 或 >4、overflow >2、border-radius 每侧 0 或 >4 token 或多个顶层 `/`）

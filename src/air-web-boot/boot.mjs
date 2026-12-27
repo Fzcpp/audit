@@ -2519,13 +2519,19 @@ export function createAirGameBoot(input = {}) {
       ? extra.drawFn
       : (typeof options.drawGameTexture === 'function' ? options.drawGameTexture : null);
     const renderer = handle ? handle.renderer : null;
+    // M683 R3: present hooks share the active render tick (M680 P1 in-frame
+    // path); the manual presentGameCanvas path resolves the same fallback
+    // instead of passing an absent timestamp through as undefined.
+    const presentTimestamp = (typeof extra.timestamp === 'number' && Number.isFinite(extra.timestamp))
+      ? extra.timestamp
+      : (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp) ? lastRenderTimestamp : nowMs());
     // M626: count the attempt up front; a throwing draw counts as a call and
     // an error (never a presented frame) and still propagates to the caller.
     if (drawFn) {
       stats.presentCalls += 1;
       let result;
       try {
-        result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
+        result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: presentTimestamp });
       } catch (err) {
         stats.presentErrors += 1;
         throw err;
@@ -2537,7 +2543,7 @@ export function createAirGameBoot(input = {}) {
       stats.presentCalls += 1;
       let result;
       try {
-        result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
+        result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: presentTimestamp });
       } catch (err) {
         stats.presentErrors += 1;
         throw err;
@@ -2800,9 +2806,13 @@ export function createAirGameBoot(input = {}) {
     let drain = { invoked: 0, errors: 0 };
     let uploadResult = null;
     try {
-      drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+      // M683 R1: no drain before the media gate. The M680 D3 early drain kept
+      // by the serialized M669/M680 merge re-invoked held callbacks on gated
+      // ticks (clearing the shared buffer with no overlay redraw) and again
+      // post-gate, doubling self-re-registering loops. The single drain runs
+      // after the gate below; dispose-during-drain is caught after it.
       if (disposed) {
-        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        const aborted = buildAbortedFrameResult(frameIndex, ts, 0, uploadResult, 'disposed');
         boot.lastFrame = aborted;
         return aborted;
       }
@@ -2826,6 +2836,11 @@ export function createAirGameBoot(input = {}) {
           timestamp: ts,
           mode: resolvedMode,
           drainedCallbacks: drain.invoked,
+          // M683 R5: held game callbacks are visible on the gated result
+          // itself instead of requiring a separate frameQueue stats read.
+          pendingGameCallbacks: gameFrameQueue && typeof gameFrameQueue.size === 'function'
+            ? gameFrameQueue.size()
+            : 0,
           uploaded: false,
           upload: null,
           assembly: null,
@@ -3882,6 +3897,8 @@ export function createAirGameBoot(input = {}) {
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
+        // M683 R5: mirror imageResources.gatedFrames beside the other frame counters.
+        mediaGatedFrames: stats.mediaGatedFrames,
         loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,
       },
       frameQueue: activeQueue ? safeCall(() => activeQueue.getStats(), null) : null,

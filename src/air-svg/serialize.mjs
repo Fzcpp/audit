@@ -22,8 +22,12 @@
  * `resolveStyle` source may supply computed presentation values per element:
  *
  *   - function(node) returning null, a plain object
- *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth})
- *     or a StyleRecord;
+ *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth,
+ *     stopColor, floodColor, stopOpacity, floodOpacity, fontSize, fontFamily,
+ *     fontWeight, fontStyle, letterSpacing, wordSpacing, textAnchor} —
+ *     the M690 text/paint-shade set, kebab-case keys also accepted)
+ *     or a StyleRecord (StyleRecords carry no font/shade fields, so those
+ *     entries only arrive via plain objects, Maps or resolver cascades);
  *   - a Map / WeakMap from node to such a value;
  *   - a resolver object exposing resolveNode(node) (e.g. air-style
  *     StyleResolver). StyleRecord values contribute computed `color` and
@@ -34,7 +38,13 @@
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
- * presentation attributes instead, so the baked value always wins. For real
+ * presentation attributes instead, so the baked value always wins. The same
+ * bake now covers the M690 set (stop-opacity/flood-opacity as clamped
+ * opacity numbers, and font-size/font-family/font-weight/font-style/
+ * letter-spacing/word-spacing/text-anchor as sanitized presentation values)
+ * from plain-object/Map values and real StyleResolver cascades; authored
+ * text/gradient attributes and percent lengths (root style width/height
+ * aside) pass through unchanged. For real
  * StyleResolver instances, winning `initial`/`unset`/`inherit` (or unresolved
  * var()) declarations that reset SVG presentation properties are baked to the
  * property's CSS initial value, and explicit `!important` rules override stale
@@ -132,6 +142,20 @@ const PRESENTATION_PROPS = Object.freeze([
   'fill', 'stroke', 'color', 'opacity',
   'fill-opacity', 'stroke-opacity', 'stroke-width',
   'stop-color', 'flood-color', 'lighting-color',
+]);
+// M690: resolved text/paint-shade properties also baked as attributes so
+// <text>/<stop>/<feFlood> standalone output keeps the computed value when the
+// host stylesheet is gone. stop-opacity/flood-opacity follow the opacity
+// numeric path; the font/text set is sanitized as a presentation value and
+// emitted verbatim (font-size percent lengths stay percent: the standalone
+// root carries explicit width/height, so the markup rasterizer resolves them).
+const OPACITY_PROPS = new Set([
+  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+]);
+const RESOLVED_EXTRA_PROPS = Object.freeze([
+  'stop-opacity', 'flood-opacity',
+  'font-size', 'font-family', 'font-weight', 'font-style',
+  'letter-spacing', 'word-spacing', 'text-anchor',
 ]);
 
 const CSS_PRESENTATION_ATTRS = new Set([
@@ -1569,7 +1593,7 @@ function normalizeResolved(raw) {
   const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const out = {};
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     let v = source[prop];
     if (v === null || v === undefined) v = source[kebabToCamel(prop)];
     if (v === null || v === undefined) continue;
@@ -1741,7 +1765,7 @@ function readResolverResets(resolver, node, entry) {
 function readResolverCascaded(entry) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const out = {};
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     if (prop === 'color' || prop === 'opacity') continue;
     if (!entry.effective.has(prop)) continue;
     const v = entry.effective.get(prop);
@@ -1847,7 +1871,7 @@ export function resolvedStyleSignature(node, resolveStyle) {
   }
   if (!resolved) return '';
   const parts = [];
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     const value = resolved[prop];
     if (value === null || value === undefined) continue;
     parts.push(`${prop}=${typeof value === 'string' ? value : String(value)}`);
@@ -2008,7 +2032,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
   if (resolved) {
-    for (const prop of PRESENTATION_PROPS) {
+    for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
       let v = resolved[prop];
       if (resets
         && Object.prototype.hasOwnProperty.call(resets, prop)
@@ -2016,7 +2040,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         v = resets[prop];
       }
       if (v === null || v === undefined) continue;
-      if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+      if (OPACITY_PROPS.has(prop)) {
         const n = parseOpacityValue(v);
         if (n === null) continue;
         if (prop === 'opacity'

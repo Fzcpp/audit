@@ -251,7 +251,9 @@ test('m680 P2: root ::before/::after pseudo items are excluded from the backgrou
     { nodeId: 12, role: 'background' },
   ];
   assert.equal(rootBackgroundPrefixCount(items, rootIds), 2, 'body::after is not part of the pre-canvas root background prefix');
-  assert.equal(rootBackgroundPrefixCount([{ nodeId: 11, pseudo: '::before' }, { nodeId: 11 }], rootIds), 0);
+  // M683 R2: ::before is the origin's first child and paints below <canvas>, so a
+  // leading body::before belongs to the prefix (supersedes the M680 conservative 0).
+  assert.equal(rootBackgroundPrefixCount([{ nodeId: 11, pseudo: '::before' }, { nodeId: 11 }], rootIds), 2);
   assert.deepEqual(planPresentSplit({ items, instances: new Float32Array(items.length * INSTANCE_STRIDE_FLOATS) }, rootIds), { prefix: 2, total: 4 });
 
   // Boot-level integration: drive the wrapped renderer.drawPlan with a body::after item.

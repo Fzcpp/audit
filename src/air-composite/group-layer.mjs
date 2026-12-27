@@ -163,6 +163,8 @@ const UNSUPPORTED_CSS_BLEND_MODES = new Set([
  * non-separable blend modes (multiply, screen, overlay, ...); those are reported as
  * `supported: false` with `mode: 'unsupported'` instead of silently degrading to premult-over.
  * Supported modes: premult-over (default), straight-alpha, plus-lighter, none.
+ * A caller blend hook (`hasProgrammableHook`) only satisfies a mode from
+ * `UNSUPPORTED_CSS_BLEND_MODES`; unrecognized mode names stay unsupported.
  */
 export function classifyLayerBlendMode(blendMode, options = {}) {
   const hasHook = Boolean(options && options.hasProgrammableHook);
@@ -212,8 +214,8 @@ export function classifyLayerBlendMode(blendMode, options = {}) {
     mode: 'unsupported',
     requested: key,
     cssBlendMode: key,
-    supported: hasHook,
-    reason: hasHook ? null : `unknown blend mode '${key}'`,
+    supported: false,
+    reason: `unknown blend mode '${key}'`,
   };
 }
 
@@ -324,6 +326,27 @@ function compositeBlendFactors(gl, mode) {
     case 'premult-over':
     default:
       return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+  }
+}
+
+// Upload blend state, preferring the Separate entry points and falling back to the
+// non-separate WebGL1-era forms when a (mock/partial) context lacks them, so a requested
+// hook/mode is never silently dropped in favour of stale caller blend state. When the RGB
+// and alpha channels differ the non-separate fallback cannot express the request: apply the
+// RGB channel and leave alpha untouched rather than failing the draw.
+function applyBlendFuncSeparate(gl, factors) {
+  if (typeof gl.blendFuncSeparate === 'function') {
+    gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
+  } else if (typeof gl.blendFunc === 'function') {
+    gl.blendFunc(factors[0], factors[1]);
+  }
+}
+
+function applyBlendEquationSeparate(gl, equationRgb, equationAlpha) {
+  if (typeof gl.blendEquationSeparate === 'function') {
+    gl.blendEquationSeparate(equationRgb, equationAlpha);
+  } else if (typeof gl.blendEquation === 'function') {
+    gl.blendEquation(equationRgb);
   }
 }
 
@@ -461,6 +484,7 @@ export function createLayerCompositor(options = {}) {
   let skippedDraws = 0;
   let acquireCount = 0;
   let releaseCount = 0;
+  let disposed = false;
   const blendModesUsed = new Set();
 
   let resolvedDefaultProgram = null;
@@ -685,18 +709,16 @@ export function createLayerCompositor(options = {}) {
     } else {
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
     }
-    if (typeof gl.blendFuncSeparate === 'function') {
+    {
       const factors = entry.blendHook
         ? entry.blendHook.factors
         : compositeBlendFactors(gl, entry.blendMode);
-      gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
+      applyBlendFuncSeparate(gl, factors);
     }
-    if (typeof gl.blendEquationSeparate === 'function') {
-      if (entry.blendHook && entry.blendHook.equation !== null) {
-        gl.blendEquationSeparate(entry.blendHook.equation, entry.blendHook.equationAlpha);
-      } else {
-        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
-      }
+    if (entry.blendHook && entry.blendHook.equation !== null) {
+      applyBlendEquationSeparate(gl, entry.blendHook.equation, entry.blendHook.equationAlpha);
+    } else {
+      applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
     }
 
     const program = resolveProgram();
@@ -744,6 +766,7 @@ export function createLayerCompositor(options = {}) {
   }
 
   function beginGroup(groupOptions = {}) {
+    if (disposed) throw new Error('createLayerCompositor: compositor has been disposed');
     const opts = typeof groupOptions === 'number' ? { opacity: groupOptions } : groupOptions || {};
     let opacity = opts.opacity === undefined || opts.opacity === null ? 1 : Number(opts.opacity);
     if (!Number.isFinite(opacity)) {
@@ -882,13 +905,8 @@ export function createLayerCompositor(options = {}) {
       }
 
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      if (typeof gl.blendFuncSeparate === 'function') {
-        const factors = interiorBlendFactors(gl, premultiplied);
-        gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
-      }
-      if (typeof gl.blendEquationSeparate === 'function') {
-        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
-      }
+      applyBlendFuncSeparate(gl, interiorBlendFactors(gl, premultiplied));
+      applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
 
       blendModesUsed.add(blendInfo.cssBlendMode);
       stack.push(entry);
@@ -995,6 +1013,16 @@ export function createLayerCompositor(options = {}) {
     return results;
   }
 
+  // Idempotent teardown: unwinds any still-open groups (releasing their FBOs and restoring
+  // the root saved GL state) and rejects later beginGroup calls. The caller-owned fboPool
+  // is never disposed here. endGroup/unwind stay callable after disposal (no-ops on an
+  // empty stack) so cleanup code can run in any order.
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    unwind('dispose');
+  }
+
   function getStackDepth() {
     return stack.length;
   }
@@ -1026,6 +1054,7 @@ export function createLayerCompositor(options = {}) {
       releaseCount,
       leaked: acquireCount - releaseCount,
       blendModes: Array.from(blendModesUsed),
+      disposed,
       poolInUse: poolStats ? poolStats.inUse : null,
       poolAllocated: poolStats ? poolStats.allocated : null,
     };
@@ -1035,11 +1064,15 @@ export function createLayerCompositor(options = {}) {
     beginGroup,
     endGroup,
     unwind,
+    dispose,
     getStackDepth,
     getStackSnapshot,
     getStats,
     get stats() {
       return getStats();
+    },
+    get disposed() {
+      return disposed;
     },
     get openGroups() {
       return stack.slice();

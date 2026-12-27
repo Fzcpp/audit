@@ -641,8 +641,8 @@ export function makeNodeList(items) {
   const list = Array.isArray(items) ? items.slice() : Array.from(items);
   Object.defineProperty(list, 'item', {
     value: function item(index) {
-      const i = Number(index);
-      if (!Number.isInteger(i) || i < 0 || i >= this.length) return null;
+      const i = Math.trunc(Number(index));
+      if (!Number.isFinite(i) || i < 0 || i >= this.length) return null;
       return this[i];
     },
     enumerable: false,

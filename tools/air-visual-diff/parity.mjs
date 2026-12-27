@@ -301,18 +301,18 @@ function evaluateParityCellInner(cell) {
     pushReason(text);
     legConfigReasons.push(text);
   }
-  if (!Number.isInteger(c.tileSize) && c.tileSize !== undefined) {
+  if (c.tileSize !== undefined && !(Number.isInteger(c.tileSize) && c.tileSize > 0)) {
     const text = `tileSize must be a positive integer, got ${String(c.tileSize)}`;
     pushReason(text);
     legConfigReasons.push(text);
   }
-  if (!Number.isInteger(c.topRegions) && c.topRegions !== undefined) {
+  if (c.topRegions !== undefined && !(Number.isInteger(c.topRegions) && c.topRegions >= 0)) {
     const text = `topRegions must be a non-negative integer, got ${String(c.topRegions)}`;
     pushReason(text);
     legConfigReasons.push(text);
   }
-  const effectiveTileSize = Number.isInteger(c.tileSize) ? tileSize : undefined;
-  const effectiveTopRegions = Number.isInteger(c.topRegions) ? topRegions : undefined;
+  const effectiveTileSize = Number.isInteger(c.tileSize) && c.tileSize > 0 ? tileSize : undefined;
+  const effectiveTopRegions = Number.isInteger(c.topRegions) && c.topRegions >= 0 ? topRegions : undefined;
 
   let maskReasonAdded = false;
   if (Array.isArray(c.maskRegions) && c.maskRegions.length > 0) {
@@ -523,7 +523,12 @@ function normalizePreEvaluatedRow(raw) {
       failedChecks: samplePass ? [] : sampleFailed,
     },
     visual: isObjectLike(raw.visual) ? raw.visual : { diffPixels: null },
-    thresholds: isObjectLike(raw.thresholds) ? { ...raw.thresholds } : { ...DEFAULT_SAMPLE_GATE_THRESHOLDS },
+    thresholds: (() => {
+      const resolved = resolveSampleGateThresholds(
+        isObjectLike(raw.thresholds) ? { thresholds: raw.thresholds } : {},
+      ).thresholds;
+      return resolved ? { ...resolved } : { ...DEFAULT_SAMPLE_GATE_THRESHOLDS };
+    })(),
     reasons: rowReasons,
   };
 }
@@ -701,8 +706,10 @@ export function buildParityHtmlReport(summary) {
 
 /**
  * Exit code for a parity summary: 0 only when the summary cross-checks green
- * (schema, pass/ok, non-empty cells, exact counts, empty failedChecks, and
- * every cell internally consistent across pass/visualPass/samplePass/sample).
+ * (schema, pass/ok, non-empty cells, exact counts, array failedChecks,
+ * resolved thresholds object present with a uniform ladder, empty
+ * summary/cell reasons, and every cell internally consistent across
+ * pass/visualPass/samplePass/sample checks and the visual ladder verdict).
  */
 export function exitCodeForParityReport(summary) {
   if (!isObjectLike(summary)) return 1;
@@ -711,11 +718,22 @@ export function exitCodeForParityReport(summary) {
   if (summary.windowValid !== false || summary.perfClaim !== false) return 1;
   if (!Array.isArray(summary.cells) || summary.cells.length === 0) return 1;
   if (summary.cellCount !== summary.cells.length || summary.passedCells !== summary.cells.length || summary.failedCells !== 0) return 1;
-  if (Array.isArray(summary.failedChecks) && summary.failedChecks.length > 0) return 1;
+  if (!Array.isArray(summary.failedChecks) || summary.failedChecks.length > 0) return 1;
+  if (!isObjectLike(summary.thresholds)) return 1;
+  if (summary.thresholdsUniform === false) return 1;
+  if (Array.isArray(summary.reasons) && summary.reasons.length > 0) return 1;
   for (const cell of summary.cells) {
     if (!isObjectLike(cell) || cell.pass !== true || cell.visualPass !== true || cell.samplePass !== true) return 1;
     if (!isObjectLike(cell.sample) || cell.sample.pass !== true) return 1;
     if (!Array.isArray(cell.sample.failedChecks) || cell.sample.failedChecks.length > 0) return 1;
+    if (Array.isArray(cell.reasons) && cell.reasons.length > 0) return 1;
+    if (isObjectLike(cell.sample.checks)) {
+      for (const chk of Object.values(cell.sample.checks)) {
+        if (!isObjectLike(chk) || chk.pass !== true) return 1;
+        if (typeof chk.reasonCount === 'number' && chk.reasonCount > 0) return 1;
+      }
+    }
+    if (isObjectLike(cell.visual) && cell.visual.thresholdPass === false) return 1;
   }
   return 0;
 }
