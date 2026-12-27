@@ -186,6 +186,7 @@ export function isPrependCodePoint(cp) {
 // ZWJ（U+200D）/ ZWNJ（U+200C）属于字素簇内连接符，不在此列（由 GB9 正常并入前一簇）。
 export function isLetterSpacingIgnoredFormat(cp) {
   return cp === 0x200b
+    || cp === 0x00ad // SOFT HYPHEN (Cf)：行内不可见、零宽，不单独消耗 letterSpacing（M748）
     || cp === 0x200e || cp === 0x200f
     || (cp >= 0x202a && cp <= 0x202e)
     || (cp >= 0x2060 && cp <= 0x2064)

@@ -57,8 +57,15 @@
  *   （避免把多个 "（ 字" 或开括号簇片段合并成远超容器宽度的单行；normal / pre-line / pre-wrap 均适用，
  *   紧急断点行只包含开括号簇与空白）；行首禁则闭合标点（CJK / 全角标点）之后允许折行；
  *   ASCII `.` `,` `:` `;` `!` `?` `’` 等不在词内创造断点。
+ *   连字符/斜杠/竖线等 BA/HY/SY 码点（U+002D/U+002F/U+007C/U+00AD/U+2010/U+2012–2013 等核心集）
+ *   之后允许断行；减号后接数字（负号/日期）与斜杠连缀（URL 协议前缀）不创造断点；
+ *   软连字符 U+00AD 行内不可见零宽，恰在软折行行尾时替换为可见连字符（advance 取 U+002D 度量）。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
+ *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
+ *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
+ *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
+ *   是展开点，NBSP 等 GL 词分隔符与 U+3000 等定宽空格从不吸收对齐空间。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
  */
 
@@ -110,6 +117,42 @@ export function isProhibitLineEnd(cp) {
 // CSS Text 3 §7.1 词分隔符字符（U+0020 另由 kind==='space' 覆盖）：
 // 注意 U+3000 / U+2000–U+200A 定宽空格与标点明确不属于词分隔符；NBSP U+00A0 属于词分隔符。
 const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f, 0x1091f]);
+
+// UAX #14 BA/HY/SY 折行机会（Unicode 18 LineBreak.txt）：
+// - BA (break after) 核心集：制表符 U+0009 与西文范围内的 ASCII 标点（竖线 U+007C、
+//   各类连字符/破折号 U+2010/U+2012/U+2013、U+058A、U+1806、点状引导 U+2024–U+2027、
+//   U+2053、U+2E3A–U+2E3B）、部分语言脚本的句读/停顿符（U+104A–104B、U+17D4–17D8、
+//   U+1804–1805）——长串里「其后可断」正是缺口所在；全表 264 个 BA 码点
+//   多为各脚本专用标点（藏文/泰语/老挝语等），逐个手抄风险高且收益低，故收核心集并在此声明边界。
+// - HY：仅 U+002D 连字符-减号；SY：仅 U+002F solidus；U+00AD 软连字符为 BA（见下）。
+// - U+2011 非断连字符是 GL 类，明确不在此列（另由 isNoBreakAroundCodePoint 两侧禁折）。
+const BREAK_AFTER_RANGES = Object.freeze([
+  [0x0009, 0x0009], // TAB（UAX #14 BA；pre/pre-wrap 下为保留空白，另由空白规则处理）
+  [0x002d, 0x002d], // HYPHEN-MINUS (HY)
+  [0x002f, 0x002f], // SOLIDUS (SY)
+  [0x007c, 0x007c], // VERTICAL LINE (BA)
+  [0x00ad, 0x00ad], // SOFT HYPHEN (BA)：行内零宽、软折行行尾显示连字符（见 buildRawLine）
+  [0x058a, 0x058a], // ARMENIAN HYPHEN (BA)
+  [0x104a, 0x104b], // MYANMAR SIGN LITTLE SECTION / SECTION (BA)
+  [0x17d4, 0x17d8], // KHMER SIGN KHAN / BANK / KOOMUUT / ... (BA)
+  [0x1804, 0x1805], // MONGOLIAN SHORT VOWEL SEPARATOR / SOFT NIAD (BA)
+  [0x1806, 0x1806], // MONGOLIAN TODO SOFT HYPHEN (BA)
+  [0x2010, 0x2010], // HYPHEN (BA；U+2011 NON-BREAKING HYPHEN = GL 不在此列)
+  [0x2012, 0x2013], // FIGURE DASH / EN DASH (BA)
+  [0x2024, 0x2027], // ONE DOT LEADER..HYPHENATION POINT (BA)
+  [0x2053, 0x2053], // SWUNG DASH (BA)
+  [0x2e17, 0x2e17], // DOUBLE OBLIQUE HYPHEN (BA)
+  [0x2e3a, 0x2e3b], // TWO-EM / THREE-EM DASH (BA)
+]);
+
+function isBreakAfterCodePoint(cp) {
+  for (let i = 0; i < BREAK_AFTER_RANGES.length; i += 1) {
+    const [lo, hi] = BREAK_AFTER_RANGES[i];
+    if (cp >= lo && cp <= hi) return true;
+    if (cp < lo) return false;
+  }
+  return false;
+}
 
 function isWordSeparatorExtra(cp) {
   return WORD_SEPARATOR_EXTRA.has(cp);
@@ -436,7 +479,7 @@ function isSpaceLikeItem(item) {
 
 // UAX #14 LB11/LB12：WJ（U+2060/U+FEFF）与 GL（U+00A0 NBSP）禁折字符
 function isNoBreakAroundCodePoint(cp) {
-  return cp === 0x2060 || cp === 0xfeff || cp === 0x00a0;
+  return cp === 0x2060 || cp === 0xfeff || cp === 0x00a0 || cp === 0x2011;
 }
 
 /**
@@ -462,7 +505,9 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   if (isNoBreakAroundCodePoint(left.cp) || isNoBreakAroundCodePoint(right.cp)) return false;
   // 走到此处说明 i 位于完整字素簇边界（!sameCluster[i]）：left 是左簇末字符、right 是右簇首字符，
   // 因此直接检查 left.cp / right.cp 即可保证不把带组合记号的禁则标点从簇内切开。
-  if (left.hidden) return false; // 零宽格式符附着于前簇，不在格式符之后制造折行
+  // 软连字符是唯一例外：其后允许断行（UAX #14 LB19a 类 × SA/BA），行尾由 buildRawLine
+  // 把它替换为可见连字符字形；其余零宽格式符附着于前簇，不在其后制造折行。
+  if (left.hidden && left.cp !== 0x00ad) return false;
   if (isSpaceLikeItem(left)) {
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
@@ -484,6 +529,15 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   }
   if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
+  // UAX #14 BA/HY/SY：连字符/斜杠/竖线后可断（LB15/LB18 类），但减号后接数字是负号而非断点
+  // （-123 、2024-01-15 的日期连字符同样由 HY 类排除：HY × NU 禁折；Chrome 对长日期串
+  // 亦不逐位折行，宁可整串溢出再由 emergency 断点兜底）；斜杠后若紧跟斜杠是 URL 协议
+  // 前缀（冒号加双斜杠），整串不逐位折（仓库既有 M569 断言钉住该协议串整行保留）。
+  if (isBreakAfterCodePoint(left.cp)) {
+    if (left.cp === 0x002d && right.cp >= 0x30 && right.cp <= 0x39) return false;
+    if (left.cp === 0x002f && (right.cp === 0x002f || (i > 0 && items[i - 1].cp === 0x002f))) return false;
+    if (!isSpaceLikeItem(right)) return true;
+  }
   return false;
 }
 
@@ -733,7 +787,10 @@ export function layoutText(options = {}) {
   const breakTables = { sameCluster, nextNonSpaceFrom };
 
   const rawLines = [];
-  const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
+  // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
+  // 'soft-wrap' 软折行（下一行同段续行，可拉伸）；'hard-break' 硬换行前（段落末行，不拉伸）；
+  // 'paragraph-end' 文本/段尾收尾（不拉伸）。空行按其后续硬换行计 'hard-break'。
+  const emptyLine = (endKind = 'paragraph-end') => ({ text: '', width: 0, glyphs: [], endKind });
 
   if (n === 0) {
     rawLines.push(emptyLine());
@@ -752,7 +809,7 @@ export function layoutText(options = {}) {
       }
 
       if (items[start].kind === 'hard-break') {
-        rawLines.push(emptyLine());
+        rawLines.push(emptyLine('hard-break'));
         pos = start + 1;
         needTrailingLine = true;
         continue;
@@ -763,7 +820,7 @@ export function layoutText(options = {}) {
         while (end < n && items[end].kind !== 'hard-break') end += 1;
         const hard = end < n && items[end].kind === 'hard-break';
         const contentEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
-        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing));
+        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end'));
         pos = hard ? end + 1 : n;
         needTrailingLine = hard;
         continue;
@@ -790,6 +847,12 @@ export function layoutText(options = {}) {
         }
         prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0)
           + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].wordSep ? wordSpacing : 0);
+        // 软连字符行尾显形时宽度按 U+002D 真实 advance 计：断行宽度探针须与最终排出宽度一致，
+        // 否则带 30px 连字符的窄容器会误选该断点并排出超宽行（M748）。
+        if (items[i].cp === 0x00ad) {
+          const hyphAdv = Math.max(0, Number(reader.getAdvance(0x2d)) || 0);
+          prefixWidth[i + 1] += hyphAdv;
+        }
         const isLastItem = i === n - 1;
         if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, breakTables)) continue;
         const rawEnd = isLastItem ? n : i + 1;
@@ -839,7 +902,12 @@ export function layoutText(options = {}) {
         let target = -1;
         if (bestOpportunity > start) target = bestOpportunity;
         else if (relaxedBestOpportunity > start) target = relaxedBestOpportunity;
-        else if (firstOpportunity > start) target = firstOpportunity;
+        else if (firstOpportunity > start) {
+          // 软连字符收尾的首机会若排出宽度（含显形连字符）超限则整段保留一行，
+          // 不把过宽连字符行当唯一出口（M748）；其余首机会沿用既有溢出兜底语义不变。
+          const shyEnd = items[firstOpportunity - 1] && items[firstOpportunity - 1].cp === 0x00ad;
+          if (!shyEnd || prefixWidth[firstOpportunity] <= wrapLimit + 1e-6) target = firstOpportunity;
+        }
 
         if (target > start) {
           chosenEnd = target;
@@ -881,8 +949,16 @@ export function layoutText(options = {}) {
       }
       if (nextPos < chosenEnd) nextPos = chosenEnd;
       if (nextPos <= pos) nextPos = pos + 1;
-      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing));
-      needTrailingLine = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      // 软折行行尾且末字素簇以软连字符收尾才显形（段末/硬换行前不显形）。
+      const endsSoftWrap = chosenEnd < n
+        && items[chosenEnd] && items[chosenEnd].kind !== 'hard-break'
+        && items[chosenEnd - 1] && items[chosenEnd - 1].cp === 0x00ad;
+      // 本行收尾种类（justify 段落末行判定）：刚消费的 item 是硬换行 => 'hard-break'；
+      // 之后还有同段内容 => 'soft-wrap'；已到文本末尾 => 'paragraph-end'。
+      const endedAtHardBreak = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      const lineEndKind = endedAtHardBreak ? 'hard-break' : (nextPos < n ? 'soft-wrap' : 'paragraph-end');
+      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind));
+      needTrailingLine = endedAtHardBreak;
       pos = nextPos;
     }
     if (needTrailingLine) rawLines.push(emptyLine());
@@ -898,7 +974,7 @@ export function layoutText(options = {}) {
   const alignWidth = Number.isFinite(fixedWidth) && fixedWidth >= 0
     ? fixedWidth
     : (maxWidth !== Infinity ? maxWidth : contentWidth);
-  const rectWidth = textAlign === 'center' || textAlign === 'right'
+  const rectWidth = textAlign === 'center' || textAlign === 'right' || textAlign === 'justify'
     ? Math.max(contentWidth, alignWidth)
     : (Number.isFinite(fixedWidth) && fixedWidth >= 0 ? Math.max(contentWidth, fixedWidth) : contentWidth);
 
@@ -909,24 +985,45 @@ export function layoutText(options = {}) {
     if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
     else if (textAlign === 'right') xOffset = alignWidth - rl.width;
 
+    // text-align: justify（CSS Text 3 §7.3）：仅软折行收尾的非段落末行参与拉伸——硬换行前
+    // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
+    // 展开点只有 kind 'space' 的 U+0020 空格（生字形 justifySpace 标记）：NBSP 等 GL 词分隔符
+    // 与定宽空格不是软换行机会，浏览器亦不为其分配对齐空间，故不计数、不吸收 justifyExtra。
+    // 拉伸量按「每空格等额」分摊，行宽精确到 alignWidth；glyph.advancePx 本身不变，
+    // 分摊量记在空格字形的 justifyExtra 上供上层取证（x 仍按 pen + advancePx + justifyExtra 连续）。
+    const isLastLine = lineIndex === rawLines.length - 1;
+    const canJustify = textAlign === 'justify' && !isLastLine && rl.endKind === 'soft-wrap';
+    let justifyExtra = 0;
+    let justifyCount = 0;
+    if (canJustify) {
+      for (let gi = 0; gi < rl.glyphs.length; gi += 1) {
+        if (rl.glyphs[gi].justifySpace) justifyCount += 1;
+      }
+      if (justifyCount > 0 && alignWidth > rl.width) justifyExtra = (alignWidth - rl.width) / justifyCount;
+    }
+
+    let penX = xOffset;
     const glyphs = rl.glyphs.map((g) => {
+      const extra = justifyExtra > 0 && g.justifySpace ? justifyExtra : 0;
       const glyph = {
         codePoint: g.codePoint,
         char: g.char,
         advancePx: g.advancePx,
-        x: xOffset + g.relX,
+        x: penX,
         lineIndex,
       };
+      penX += g.advancePx + extra;
+      if (extra > 0) glyph.justifyExtra = extra;
       if (g.hidden) {
         Object.defineProperty(glyph, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
       }
       return glyph;
     });
 
-    return {
+    const lineObj = {
       text: rl.text,
       visualText: rl.text,
-      width: rl.width,
+      width: justifyExtra > 0 ? alignWidth : rl.width,
       height: lineHeightPx,
       baselineY,
       x: xOffset,
@@ -935,6 +1032,8 @@ export function layoutText(options = {}) {
       lineIndex,
       glyphs,
     };
+    if (justifyExtra > 0) lineObj.justifyExtra = justifyExtra;
+    return lineObj;
   });
 
   let glyphCount = 0;
@@ -961,13 +1060,25 @@ export function layoutText(options = {}) {
   };
 }
 
-function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing) {
+function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end') {
   let pen = 0;
   let textOut = '';
   const glyphs = [];
   for (let i = start; i < contentEnd; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
+    const atSoftWrapEnd = softWrapEnd && i === contentEnd - 1;
+    if (atSoftWrapEnd && it.cp === 0x00ad) {
+      // 软连字符恰在软折行行尾：替换为可见连字符字形（codePoint 0x2d，advance 取 provider
+      // 对 U+002D 的真实度量；无 reader 时退化为 0）。行内/段末的软连字符保持不可见零宽。
+      let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
+      if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
+      const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
+      glyphs.push({ codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false });
+      textOut += '-';
+      pen += advancePx;
+      continue;
+    }
     const kern = i > start ? it.kern : 0;
     const advancePx = it.baseAdvance + kern + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
     glyphs.push({
@@ -976,11 +1087,12 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing) {
       advancePx,
       relX: pen,
       hidden: !!it.hidden,
+      justifySpace: it.kind === 'space',
     });
     textOut += it.char;
     pen += advancePx;
   }
-  return { text: textOut, width: pen, glyphs };
+  return { text: textOut, width: pen, glyphs, endKind };
 }
 
 export default layoutText;
