@@ -102,6 +102,21 @@
 // - Zero-size uploads release any previously allocated GPU texture and mark the entry not ready.
 // - Resize allocates and uploads a NEW texture before releasing the old one: if texStorage2D or
 //   texSubImage2D fails, the previous texture, handle, dimensions and ready state stay intact.
+//
+// Entry identity and disposed backends (M707):
+// - Entry identity is canonicalized on the resolved backing canvas. `upload(el, { backend })`
+//   and `upload(hostCanvas)` (or a `{ canvas }` / `{ source }` descriptor) that resolve to the
+//   same backing canvas share one entry and one texture instead of minting duplicates. Each
+//   entry remembers the backing canvas plus every element identity that resolved to it
+//   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
+//   identity. Explicit opts.key still selects its own `key:*` entry.
+// - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
+//   presenter falls back to the last-known backing canvas it resolved for that element (a
+//   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
+//   (a dead backend cannot report dirty versions). The last element seen per backend keeps
+//   `upload(backend)` working after dispose too. An element/backend with no cached backing still
+//   fails with the structured BACKING_UNAVAILABLE error (never a leaked DISPOSED); non-DISPOSED
+//   backend errors still propagate unchanged.
 
 import {
   RENDER_KIND,
@@ -323,6 +338,10 @@ export function createCanvasTexturePresenter(options = {}) {
   let nextEntryId = 1;
   let nextPrimaryKey = 1;
   let primaryEntry = null;
+  // M707 F3: last-known backing canvas per element and last element per backend,
+  // used to degrade disposed-backend uploads instead of failing resolution.
+  const lastKnownBacking = new WeakMap();
+  const lastKnownBackendElement = new WeakMap();
 
   let disposed = false;
   let uploadCalls = 0;
@@ -628,7 +647,7 @@ export function createCanvasTexturePresenter(options = {}) {
   function lookupEntryByElement(element) {
     if (!isObjectLike(element)) return null;
     for (const entry of entries.values()) {
-      if (entry.element === element) return entry;
+      if (entry.element === element || (entry.elements && entry.elements.has(element))) return entry;
     }
     return null;
   }
@@ -636,9 +655,26 @@ export function createCanvasTexturePresenter(options = {}) {
   function lookupEntryByCanvas(canvas) {
     if (!isObjectLike(canvas)) return null;
     for (const entry of entries.values()) {
-      if (entry.element === canvas || entry.canvas === canvas) return entry;
+      if (entry.canvas === canvas || entry.element === canvas || (entry.elements && entry.elements.has(canvas))) return entry;
     }
     return null;
+  }
+
+  // M707: attach an element/canvas identity to an entry without dropping earlier
+  // identities, so markDirty/dispose and later uploads match both call styles.
+  function rememberEntryIdentity(entry, element, canvas) {
+    if (isObjectLike(element)) {
+      if (!entry.elements) entry.elements = new Set();
+      entry.elements.add(element);
+      if (entry.element === null || entry.element === undefined) entry.element = element;
+    }
+    if (isObjectLike(canvas)) entry.canvas = canvas;
+  }
+
+  function entryMatchesTarget(entry, target) {
+    if (!isObjectLike(target)) return false;
+    if (entry.element === target || entry.canvas === target) return true;
+    return Boolean(entry.elements && entry.elements.has(target));
   }
 
   function isBackendLike(value) {
@@ -732,11 +768,17 @@ export function createCanvasTexturePresenter(options = {}) {
       // A disposed backend rejects every entry point with DISPOSED; degrade
       // through the chain so a previously minted host canvas still resolves
       // (M694). Only DISPOSED falls through; other failures propagate.
+      // M707 F3: when the backend is disposed and the element has a
+      // last-known backing cached by an earlier upload, use it.
+      let sawDisposed = false;
       const callBackend = (fn) => {
         try {
           return fn();
         } catch (err) {
-          if (err && err.code === CODES.DISPOSED) return null;
+          if (err && err.code === CODES.DISPOSED) {
+            sawDisposed = true;
+            return null;
+          }
           throw err;
         }
       };
@@ -755,6 +797,10 @@ export function createCanvasTexturePresenter(options = {}) {
           const c = callBackend(() => backend.getHostCanvas(element));
           if (c) return { canvas: c, backend };
         }
+      }
+      if (sawDisposed && isObjectLike(element)) {
+        const cached = lastKnownBacking.get(element);
+        if (isObjectLike(cached)) return { canvas: cached, backend };
       }
     }
 
@@ -871,10 +917,40 @@ export function createCanvasTexturePresenter(options = {}) {
       reallocations: 0,
       frameId: null,
       lastResult: null,
+      elements: null,
     };
     nextEntryId += 1;
     entries.set(key, entry);
     return entry;
+  }
+
+  function resolveBackendPrimaryElement(backend) {
+    // Returns { element, disposed }: `disposed` is true only when the backend
+    // rejected a lookup with DISPOSED (failures of other codes propagate).
+    // Callers may consult the last-known element cache only when disposed is
+    // true — a live backend with no elements left (e.g. after release) must
+    // behave like a never-used one and fail structured BACKING_UNAVAILABLE.
+    if (!isObjectLike(backend)) return { element: null, disposed: false };
+    let sawDisposed = false;
+    if (typeof backend.getPrimaryElement === 'function') {
+      try {
+        const primary = backend.getPrimaryElement();
+        if (primary) return { element: primary, disposed: false };
+      } catch (err) {
+        if (!err || err.code !== CODES.DISPOSED) throw err;
+        sawDisposed = true;
+      }
+    }
+    if (typeof backend.getCanvasElements === 'function') {
+      try {
+        const list = backend.getCanvasElements();
+        if (Array.isArray(list) && list.length > 0) return { element: list[0], disposed: false };
+      } catch (err) {
+        if (!err || err.code !== CODES.DISPOSED) throw err;
+        sawDisposed = true;
+      }
+    }
+    return { element: null, disposed: sawDisposed };
   }
 
   function runUpload(target, optionsOrFrameId, multi) {
@@ -886,8 +962,13 @@ export function createCanvasTexturePresenter(options = {}) {
 
     const resolved = resolveInput(target, opts);
     if (resolved.backend && !resolved.element) {
-      resolved.element = (typeof resolved.backend.getPrimaryElement === 'function' && resolved.backend.getPrimaryElement())
-        || (typeof resolved.backend.getCanvasElements === 'function' && resolved.backend.getCanvasElements()[0])
+      // Backend shorthand: resolve the primary element, falling back to the
+      // last-known element only when the backend itself is DISPOSED (same
+      // gating as uploadAll). A live backend with no elements (e.g. after
+      // release) must not resurrect its record through the cache.
+      const primary = resolveBackendPrimaryElement(resolved.backend);
+      resolved.element = primary.element
+        || (primary.disposed && isObjectLike(resolved.backend) ? lastKnownBackendElement.get(resolved.backend) : null)
         || null;
       if (!resolved.element) {
         throw createCanvasHostError(
@@ -898,6 +979,9 @@ export function createCanvasTexturePresenter(options = {}) {
         );
       }
     }
+    if (resolved.backend && typeof resolved.backend === 'object' && isObjectLike(resolved.element)) {
+      lastKnownBackendElement.set(resolved.backend, resolved.element);
+    }
     if (resolved.backend) {
       syncBackendSize(resolved.element, resolved.backend);
     }
@@ -905,6 +989,12 @@ export function createCanvasTexturePresenter(options = {}) {
     const { canvas } = resolveBacking(resolved);
     if (!canvas) {
       throw createCanvasHostError(Error, CODES.BACKING_UNAVAILABLE, 'createCanvasTexturePresenter.upload: resolved backing canvas is null');
+    }
+    // M707 F3: remember the resolved backing per element (and the canvas itself)
+    // so an upload through a later-disposed backend can degrade to it.
+    if (isObjectLike(canvas)) {
+      if (isObjectLike(resolved.element)) lastKnownBacking.set(resolved.element, canvas);
+      lastKnownBacking.set(canvas, canvas);
     }
 
     let width = Number(canvas.width);
@@ -917,8 +1007,7 @@ export function createCanvasTexturePresenter(options = {}) {
 
     if (width <= 0 || height <= 0) {
       const zeroEntry = findOrCreateEntry(resolved, canvas, opts);
-      zeroEntry.element = resolved.element || zeroEntry.element;
-      zeroEntry.canvas = canvas;
+      rememberEntryIdentity(zeroEntry, resolved.element, canvas);
       if (zeroEntry.texId !== null || zeroEntry.handle) {
         destroyEntryGpu(zeroEntry);
       }
@@ -1004,8 +1093,7 @@ export function createCanvasTexturePresenter(options = {}) {
       }
     }
 
-    entry.element = resolved.element || entry.element;
-    entry.canvas = canvas;
+    rememberEntryIdentity(entry, resolved.element, canvas);
     entry.dirtyMode = dirtyInfo.mode === 'dirty-flag' ? 'dirty-flag' : dirtyInfo.mode;
     entry.lastToken = dirtyInfo.mode === 'dirty-flag' ? false : dirtyInfo.token;
     entry.hasUploaded = true;
@@ -1030,39 +1118,47 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function findOrCreateEntry(resolved, canvas, opts) {
+    const element = isObjectLike(resolved.element) ? resolved.element : null;
+
     if (opts.key !== undefined && opts.key !== null) {
       const key = `key:${typeof opts.key}:${String(opts.key)}`;
       let entry = entries.get(key);
       if (!entry) {
         entry = createEntry(key);
-        entry.element = resolved.element || (looksLikeCanvasElement(resolved.element) ? resolved.element : null);
+        entry.element = element || (looksLikeCanvasElement(resolved.element) ? resolved.element : null);
       }
+      rememberEntryIdentity(entry, resolved.element, canvas);
       return entry;
     }
 
-    if (resolved.element && isObjectLike(resolved.element)) {
-      const existing = lookupEntryByElement(resolved.element);
-      if (existing) {
-        existing.canvas = canvas;
-        return existing;
-      }
+    // M707 canonical identity: an entry is keyed on the resolved backing canvas,
+    // so upload(el, { backend }) and upload(hostCanvas) for that backing share
+    // one entry/texture (never two GPU textures for one canvas). Element lookup
+    // still wins when the element is already attached to an entry, and both
+    // identities are remembered on the entry for markDirty/dispose matching.
+    let existing = element ? lookupEntryByElement(element) : null;
+    if (!existing && isObjectLike(canvas)) existing = lookupEntryByCanvas(canvas);
+    if (existing) {
+      rememberEntryIdentity(existing, element, canvas);
+      return existing;
+    }
+
+    if (element) {
       const key = `el:${nextPrimaryKey}`;
       nextPrimaryKey += 1;
       const entry = createEntry(key);
-      entry.element = resolved.element;
-      entry.canvas = canvas;
+      entry.element = element;
+      rememberEntryIdentity(entry, element, canvas);
       if (!primaryEntry) primaryEntry = entry;
       return entry;
     }
 
     if (isObjectLike(canvas)) {
-      const existing = lookupEntryByCanvas(canvas);
-      if (existing) return existing;
       const key = `canvas:${nextPrimaryKey}`;
       nextPrimaryKey += 1;
       const entry = createEntry(key);
-      entry.element = looksLikeCanvasElement(canvas) ? canvas : null;
       entry.canvas = canvas;
+      if (looksLikeCanvasElement(canvas)) rememberEntryIdentity(entry, canvas, null);
       if (!primaryEntry) primaryEntry = entry;
       return entry;
     }
@@ -2037,7 +2133,7 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     let matched = false;
     for (const entry of entries.values()) {
-      if (entry.element === target || entry.canvas === target) {
+      if (entryMatchesTarget(entry, target)) {
         entry.forceNextUpload = true;
         matched = true;
       }
@@ -2063,7 +2159,7 @@ export function createCanvasTexturePresenter(options = {}) {
     if (disposed) return false;
     if (target !== undefined && target !== null) {
       for (const entry of Array.from(entries.values())) {
-        if (entry.element === target || entry.canvas === target || (isObjectLike(target) && entries.get(target.key) === entry)) {
+        if (entryMatchesTarget(entry, target) || (isObjectLike(target) && entries.get(target.key) === entry)) {
           return disposeEntry(entry);
         }
       }
@@ -2100,9 +2196,22 @@ export function createCanvasTexturePresenter(options = {}) {
     },
     uploadAll(targets, opts = {}) {
       assertNotDisposed('uploadAll');
-      const list = Array.isArray(targets)
-        ? targets
-        : (targets && typeof targets.getCanvasElements === 'function' ? targets.getCanvasElements() : []);
+      let list;
+      if (Array.isArray(targets)) {
+        list = targets;
+      } else if (targets && typeof targets.getCanvasElements === 'function') {
+        try {
+          list = targets.getCanvasElements();
+        } catch (err) {
+          if (!err || err.code !== CODES.DISPOSED) throw err;
+          // M707 F3: a disposed backend cannot enumerate elements; reuse the
+          // last element seen for it (if any) so the cached backing still uploads.
+          const known = isObjectLike(targets) ? lastKnownBackendElement.get(targets) : null;
+          list = known ? [known] : [];
+        }
+      } else {
+        list = [];
+      }
       const out = [];
       for (const item of list) {
         out.push(runUpload(item, { backend: targets && typeof targets.getContext === 'function' ? targets : opts.backend, ...opts }, true));

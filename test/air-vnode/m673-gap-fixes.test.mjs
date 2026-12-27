@@ -219,14 +219,12 @@ test('border-radius invalid slash forms are ignored wholesale', () => {
   // Longhand with three tokens is rejected.
   el.style.borderTopLeftRadius = 'a b c';
   assert.equal(el.style.borderTopLeftRadius, '5px');
-  // Non-radius shorthands still reject a top-level slash token: the token
-  // list contains '/' itself, which is not a valid box token write (M664
-  // token-count-only rule accepts it as a value; asserted unchanged here
-  // only for the radius longhand guard above).
+  // Non-radius shorthands reject a top-level slash token: '/' is not a valid
+  // box longhand value, so the M697 grammar drops the whole declaration.
   const el2 = styleEl(doc);
   el2.style.margin = '1px / 2px';
-  assert.equal(el2.style.marginTop, '1px');
-  assert.equal(el2.style.margin, '1px / 2px');
+  assert.equal(el2.style.marginTop, '');
+  assert.equal(el2.style.margin, '');
 });
 
 test('style has trap agrees with get and descriptors', () => {
@@ -296,8 +294,9 @@ test('select/option basics: value derives from selected option', () => {
   assert.equal(o2.index, 2);
   assert.equal(o0.type, 'option');
   assert.equal(o1.type, 'option');
-  // Option lists are fresh snapshots per read.
-  assert.notEqual(sel.options, sel.options);
+  // Option collections are live with stable identity per select (M697).
+  assert.equal(sel.options, sel.options);
+  assert.equal(sel.selectedOptions, sel.selectedOptions);
   // select value setter selects the first match and marks dirtiness.
   sel.value = 'a';
   assert.equal(sel.value, 'a');

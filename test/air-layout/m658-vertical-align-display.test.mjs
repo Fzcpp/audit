@@ -4,7 +4,8 @@
 // slot) applied per line in block-flow inline runs; undeclared keeps the
 // pre-M658 top-aligned geometry byte-identical while an explicitly declared
 // baseline aligns the item bottom with the line baseline; DISPLAY values outside
-// the known enum (e.g. future table-* extensions) normalize to BLOCK.
+// the known enum normalize to BLOCK, and M709 table-* enum values (9..18) also
+// degrade to BLOCK until the layoutTable mission.
 // Table layout and float/clear have no contract slots and stay documented
 // stubs (see audit/out/m658-air-layout/report.md).
 import { test } from 'node:test';

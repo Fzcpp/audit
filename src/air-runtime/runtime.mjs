@@ -56,6 +56,13 @@
  *     updates on running animations are picked up on the next frame; for paused/static-only
  *     animations call `runtime.invalidateKeyframes()` (or `markRenderOnlyDirty()`) to force a
  *     render-only rebuild that picks up the new frames without re-running style or layout.
+ *   - `deps.transitionRegistry` (optional, `createTransitionRegistry()`): stateful CSS transition
+ *     sampling across frames. Each plan build diffs the per-node/pseudo computed paint values
+ *     against the registry baseline, starts/retargets tracks from the after-change `transition`
+ *     shorthand (or structured `transitionStyleOf` / `getTransitionStyle` records), samples them
+ *     at the frame `timestamp` (`transitionTimeMs`; `deps.transitionStartMs` pins the origin),
+ *     and settles them without changing static plans. Running tracks drive render-only frames
+ *     (same clean-frame gate as animations; disabled with `deps.animationAutoPlay: false`).
  *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
  *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
  *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
@@ -114,6 +121,7 @@ import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
+  AIR_PLAN_TRANSITION_META,
   buildRenderPlan,
   createDrawRenderPlan,
   createGradientTableBuilder,
@@ -397,6 +405,28 @@ export function createAirRuntime(deps) {
     animationStyleProvider = (node, pseudo) => styleResolver.getAnimationStyle(node, pseudo);
   }
   const trackAnimations = deps.animationAutoPlay !== false && keyframesProvider !== null && keyframesProvider !== undefined;
+
+  // M699: stateful transition sampling channel. The caller owns the `deps.transitionRegistry`
+  // (`createTransitionRegistry()`) and it is stepped once per element/pseudo visit with the frame
+  // timestamp (`transitionTimeMs`; `deps.transitionStartMs` pins the clock origin). Structured
+  // transition records come from `deps.transitionStyleOf` / `deps.getTransitionStyle`, else the
+  // resolver's `getTransitionStyle` or `getAnimationStyle` (`{ animations, transitions }`); the
+  // normalized style `transition` shorthand is the fallback. Running tracks drive render-only
+  // frames like animations unless `deps.animationAutoPlay === false`; absent a registry plans
+  // stay byte-identical to the static/animation-only path.
+  const transitionRegistry = deps.transitionRegistry && typeof deps.transitionRegistry === 'object'
+    && typeof deps.transitionRegistry.advance === 'function' ? deps.transitionRegistry : null;
+  let transitionStyleProvider = null;
+  if (typeof deps.transitionStyleOf === 'function') transitionStyleProvider = deps.transitionStyleOf;
+  else if (typeof deps.getTransitionStyle === 'function') transitionStyleProvider = deps.getTransitionStyle;
+  else if (styleResolver && typeof styleResolver === 'object') {
+    if (typeof styleResolver.getTransitionStyle === 'function') {
+      transitionStyleProvider = (node, pseudo) => styleResolver.getTransitionStyle(node, pseudo);
+    } else if (typeof styleResolver.getAnimationStyle === 'function') {
+      transitionStyleProvider = (node, pseudo) => styleResolver.getAnimationStyle(node, pseudo);
+    }
+  }
+  const trackTransitions = transitionRegistry !== null && deps.animationAutoPlay !== false;
 
   function makeAnimationState() {
     return {
@@ -1529,7 +1559,7 @@ export function createAirRuntime(deps) {
       // so `@keyframes` edits and running animations advance without caller dirty marks.
       // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
       // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
-      if (trackAnimations && (animState.forceNextRebuild || animState.active)) {
+      if ((trackAnimations || trackTransitions) && (animState.forceNextRebuild || animState.active)) {
         renderOnlyDirty = true;
       } else {
         return { rendered: false, reason: 'clean' };
@@ -1656,6 +1686,10 @@ export function createAirRuntime(deps) {
         animationPauseEntryOf: trackAnimations
           ? (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle)
           : undefined,
+        transitionRegistry: transitionRegistry || undefined,
+        transitionTimeMs: planTimeMs !== null ? planTimeMs : undefined,
+        transitionStartMs: deps.transitionStartMs,
+        transitionStyleOf: transitionStyleProvider || undefined,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
@@ -1778,13 +1812,18 @@ export function createAirRuntime(deps) {
       lastPlan = plan;
       lastPacked = drawPacked;
       const animMeta = plan && plan[AIR_PLAN_ANIMATION_META];
-      if (trackAnimations) {
-        animState.active = animMeta ? (animMeta.runningCount > 0 || frameTracking.runningCount > 0) : false;
-        animState.lastTimeMs = animMeta ? animMeta.timeMs : planTimeMs;
+      const transitionMeta = plan && plan[AIR_PLAN_TRANSITION_META];
+      if (trackAnimations || trackTransitions) {
+        const animationActive = trackAnimations && animMeta
+          ? (animMeta.runningCount > 0 || frameTracking.runningCount > 0)
+          : false;
+        const transitionActive = trackTransitions && transitionMeta ? transitionMeta.runningCount > 0 : false;
+        animState.active = animationActive || transitionActive;
+        animState.lastTimeMs = animMeta ? animMeta.timeMs : (transitionMeta ? transitionMeta.timeMs : planTimeMs);
         // Keep future frames advancing without external dirty marks: mark scheduler dirty and
         // request a follow-up frame via the scheduler (respecting coalescing and host rAF injection).
         if (animState.active) {
-          scheduler.markDirty('animation');
+          scheduler.markDirty(transitionActive && !animationActive ? 'transition' : 'animation');
         }
       }
       fullResolve = false;

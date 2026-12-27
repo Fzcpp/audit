@@ -26,6 +26,16 @@ const DISPLAY_NAMES = {
   grid: DISPLAY.GRID,
   'inline-grid': DISPLAY.INLINE_GRID,
   contents: DISPLAY.CONTENTS,
+  table: DISPLAY.TABLE,
+  'inline-table': DISPLAY.INLINE_TABLE,
+  'table-row-group': DISPLAY.TABLE_ROW_GROUP,
+  'table-header-group': DISPLAY.TABLE_HEADER_GROUP,
+  'table-footer-group': DISPLAY.TABLE_FOOTER_GROUP,
+  'table-row': DISPLAY.TABLE_ROW,
+  'table-cell': DISPLAY.TABLE_CELL,
+  'table-column-group': DISPLAY.TABLE_COLUMN_GROUP,
+  'table-column': DISPLAY.TABLE_COLUMN,
+  'table-caption': DISPLAY.TABLE_CAPTION,
 };
 const POSITION_NAMES = {
   static: POSITION.STATIC,

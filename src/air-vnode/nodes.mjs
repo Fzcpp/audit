@@ -22,12 +22,17 @@
  *   setCustomValidity 仅 input/textarea/select/button（八位 flag 子集）；
  *   form 的 noValidate/checkValidity/reportValidity/reset/submit/
  *   requestSubmit 见 installFormSurface；listed 控件 .form 所有者见 formOwnerOf；
+ *   M697：formElementsOf 按与 formOwnerOf 相同的所有者算法遍历整棵根树，
+ *   外部 form="id" 关联控件因此进入 form.elements/checkValidity/reportValidity/
+ *   reset/requestSubmit/length（不再只限后代）；
  * - data/meter/progress/output/select/option 面（M673）：data.value 字符串属性
  *   反射（无 _value 态）；meter/progress 数值反射含量规/进度钳制读（ReflectSetter
  *   写属性、getter 钳制，position=-1 未定）；output.value/defaultValue 由文本
  *   内容与覆盖串派生、type 恒 'output'；select/option 走选中性+脏模型
  *   （_selected/_selectedDirty，属性 selected 是默认选中态；细则见各 install
- *   函数头注与 audit/out/m673-air-vnode/report.md）。
+ *   函数头注与 audit/out/m673-air-vnode/report.md）；options/selectedOptions
+ *   为每 select 一个稳定身份的实时集合（M697：DOM/选中态变更即时反映，
+ *   见 createLiveOptionCollection）。
  *   `attributes` 暴露 Map<string,string> 视图（读取直通 `_attrs`，写入转发到
  *   setAttribute/removeAttribute，与 vnode-contract 一致）；
  * - HTML/SVG 命名空间在元素创建/解析时固定（`createElementNS`、SVG 解析上下文、
@@ -950,12 +955,99 @@ function installOptionSurface(el) {
     },
   });
 }
-/** 实时 option 列表包装（M673）：options/selectedOptions 每次调用返回新 NodeList
- *  （与 querySelectorAll 快照语义一致；item/namedItem 由 makeNodeList 提供）。 */
-function makeLiveOptionList(selectEl, selectedOnly) {
-  const opts = selectOptionList(selectEl);
-  const items = selectedOnly ? opts.filter((o) => o._selected) : opts;
-  return makeNodeList(items);
+/** 实时 option 集合（M697）：options/selectedOptions 返回每个 select 稳定身份
+ *  的 live 集合对象（与浏览器 HTMLOptionsCollection / HTMLCollection 一致：
+ *  sel.options === sel.options），长度、索引、item/namedItem 与常用数组方法
+ *  每次读取都基于当前树/选中态重新求值，因此 append/remove/optgroup 变化或
+ *  option.selected / select.value 变化对已取得的引用立即可见。
+ *  对象本身是数组形态（Array.isArray 为 true，兼容既有 [...options] 用法），
+ *  写入 length/索引为只读空操作。 */
+const LIVE_ARRAY_METHODS = [
+  'at', 'concat', 'entries', 'every', 'filter', 'find', 'findIndex', 'findLast',
+  'findLastIndex', 'flat', 'flatMap', 'forEach', 'includes', 'indexOf', 'join', 'keys',
+  'lastIndexOf', 'map', 'reduce', 'reduceRight', 'slice', 'some', 'toLocaleString',
+  'toReversed', 'toSorted', 'toSpliced', 'toString', 'values', 'with',
+];
+function createLiveOptionCollection(selectEl, selectedOnly) {
+  const read = () => {
+    const opts = selectOptionList(selectEl);
+    return selectedOnly ? opts.filter((o) => o._selected) : opts;
+  };
+  const target = [];
+  Object.defineProperty(target, 'item', {
+    value: function item(index) {
+      const list = read();
+      const i = Math.trunc(Number(index));
+      if (!Number.isFinite(i) || i < 0 || i >= list.length) return null;
+      return list[i];
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(target, 'namedItem', {
+    value: function namedItem(name) {
+      const n = String(name);
+      for (const el of read()) {
+        if (el._attrs.get('id') === n || (el._attrs.get('name') ?? null) === n) return el;
+      }
+      return null;
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  for (const name of LIVE_ARRAY_METHODS) {
+    const fn = Array.prototype[name];
+    if (typeof fn !== 'function') continue;
+    Object.defineProperty(target, name, {
+      value: function liveArrayMethod(...args) { return fn.apply(read(), args); },
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  Object.defineProperty(target, Symbol.iterator, {
+    value: function liveIterator() { return read()[Symbol.iterator](); },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const isIndexKey = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  return new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'length') return read().length;
+      if (isIndexKey(prop)) return read()[Number(prop)];
+      return Reflect.get(t, prop, t);
+    },
+    has(t, prop) {
+      if (prop === 'length') return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return Reflect.has(t, prop);
+    },
+    ownKeys(t) {
+      const list = read();
+      const keys = [];
+      for (let i = 0; i < list.length; i++) keys.push(String(i));
+      keys.push('length');
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (prop === 'length') {
+        return { value: read().length, writable: true, enumerable: false, configurable: false };
+      }
+      if (isIndexKey(prop)) {
+        const list = read();
+        const i = Number(prop);
+        return i < list.length ? { value: list[i], writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, value) {
+      if (prop === 'length' || isIndexKey(prop)) return true;
+      return Reflect.set(t, prop, value);
+    },
+  });
 }
 /** select 基面（M673）：value 由首个选中 option 派生（无则 ''）；value setter
  *  取消全部选中并选中首个值匹配者（脏位）；selectedIndex 同理（-1 清空）；
@@ -998,12 +1090,18 @@ function installSelectSurface(el) {
     },
     options: {
       configurable: true, enumerable: false,
-      get() { return makeLiveOptionList(this, false); },
+      get() {
+        if (!this._optionsCollection) this._optionsCollection = createLiveOptionCollection(this, false);
+        return this._optionsCollection;
+      },
       set() {},
     },
     selectedOptions: {
       configurable: true, enumerable: false,
-      get() { return makeLiveOptionList(this, true); },
+      get() {
+        if (!this._selectedOptionsCollection) this._selectedOptionsCollection = createLiveOptionCollection(this, true);
+        return this._selectedOptionsCollection;
+      },
       set() {},
     },
     length: {
@@ -1248,18 +1346,44 @@ function installInputSurface(el) {
     },
   });
 }
-/** form 所有者（M689）：form= 内容属性按 id 精确匹配同树首个 <form>（空串/未命中 -> null，
- *  不回退祖先）；无 form 属性时最近祖先 <form>；仅 listed 控件（M649 表）有此面，
- *  其余元素 form 为 undefined。只读（setter 忽略）。 */
+/** 节点所在树的根（沿 parentNode 上溯；Document/Fragment/游离子树根）。 */
+function rootOfNode(node) {
+  let root = node;
+  let guard = 0;
+  while (root && root.parentNode && guard++ < 100000) root = root.parentNode;
+  return root;
+}
+/** 同一树内 id -> 首个 <form>（先序首见优先），供 formOwnerOf/formElementsOf 共享一致语义。 */
+function collectFormsById(root) {
+  const map = new Map();
+  const visit = (node) => {
+    if (node.nodeType === 1 && node._tagLower === 'form') {
+      const id = node._attrs.get('id');
+      if (id !== undefined && id !== '' && !map.has(id)) map.set(id, node);
+    }
+    for (const c of node.childNodes || []) {
+      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+    }
+  };
+  if (root) visit(root);
+  return map;
+}
+/** 游离树的根若本身是 <form>，其 id 也参与 form= 关联查找（与 formElementsOf 一致）。 */
+function rootFormWithId(root, id) {
+  return root && root.nodeType === 1 && root._tagLower === 'form' && root._attrs.get('id') === id
+    ? root
+    : null;
+}
+/** form 所有者（M689/M697）：form= 内容属性按 id 精确匹配同树首个 <form>（含游离树根
+ *  <form>；空串/未命中 -> null，不回退祖先）；无 form 属性时最近祖先 <form>；仅 listed
+ *  控件（M649 表）有此面，其余元素 form 为 undefined。只读（setter 忽略）。 */
 function formOwnerOf(el) {
   if (!el || el.nodeType !== 1 || !FORM_LISTED_TAGS.has(el._tagLower)) return undefined;
   const formAttr = el._attrs.get('form');
   if (formAttr !== undefined) {
     if (formAttr === '') return null;
-    let root = el;
-    let guard = 0;
-    while (root && root.parentNode && guard++ < 100000) root = root.parentNode;
-    let found = null;
+    const root = rootOfNode(el);
+    let found = rootFormWithId(root, formAttr);
     const walk = (node) => {
       if (found) return;
       for (const c of node.childNodes || []) {
@@ -1270,7 +1394,7 @@ function formOwnerOf(el) {
         } else if (c.nodeType === 11) walk(c);
       }
     };
-    if (root) walk(root);
+    if (!found && root) walk(root);
     return found;
   }
   let cur = el.parentNode;
@@ -1967,28 +2091,39 @@ export class VFragment extends VNode {
   }
 }
 
-// Listed form controls (M649): descendants owned by a <form> ancestor.
-// `form` attribute association and fieldset/legend disabling are not modelled.
+// Listed form controls (M649/M689/M697): `form.elements`、form.length、校验、
+// reset、submit/requestSubmit 共用 formElementsOf —— 按与 formOwnerOf 相同
+// 的所有者语义（最近祖先 <form> 或同树 form= 属性按 id 外部关联；空串/未命中为
+// null）在整棵根树内按树序收集。fieldset/legend 的禁用继承仍未建模。
+// `fieldset` 本身是 listed 元素；嵌套 <form> 的后代归属最近祖先或显式 form=。
 const FORM_LISTED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
 export function formElementsOf(formEl) {
   const out = [];
   if (!formEl || formEl.nodeType !== 1) return makeNodeList(out);
-  const walk = (node) => {
+  const root = rootOfNode(formEl);
+  const formsById = collectFormsById(root);
+  const ownerOf = (el) => {
+    const formAttr = el._attrs.get('form');
+    if (formAttr !== undefined) {
+      if (formAttr === '') return null;
+      return formsById.get(formAttr) ?? null;
+    }
+    let cur = el.parentNode;
+    while (cur) {
+      if (cur.nodeType === 1 && cur._tagLower === 'form') return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  };
+  const visit = (node) => {
+    if (node.nodeType === 1 && FORM_LISTED_TAGS.has(node._tagLower) && ownerOf(node) === formEl) {
+      out.push(node);
+    }
     for (const c of node.childNodes || []) {
-      if (c.nodeType !== 1) {
-        if (c.nodeType === 11) walk(c);
-        continue;
-      }
-      if (FORM_LISTED_TAGS.has(c._tagLower) && (c._tagLower !== 'fieldset' || c !== formEl)) {
-        // Nearest owner form wins; a nested form's controls are not ours.
-        let owner = c.parentNode;
-        while (owner && !(owner.nodeType === 1 && owner._tagLower === 'form')) owner = owner.parentNode;
-        if (owner === formEl) out.push(c);
-      }
-      walk(c);
+      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
     }
   };
-  walk(formEl);
+  visit(root);
   return makeNodeList(out);
 }
 

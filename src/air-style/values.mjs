@@ -172,12 +172,258 @@ function parseFunctionalColor(text) {
   return rgba(r, g, b, a);
 }
 
+const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+
+function parseAlphaToken(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 1;
+  return parseAlpha(t);
+}
+
+function splitFunctionalArgs(inner) {
+  const text = String(inner).trim();
+  if (!text) return null;
+  let rgbPart = text;
+  let alphaPart = null;
+  const slashIdx = text.indexOf('/');
+  if (slashIdx >= 0) {
+    rgbPart = text.slice(0, slashIdx).trim();
+    alphaPart = text.slice(slashIdx + 1).trim();
+    if (!alphaPart || alphaPart.includes('/')) return null;
+  }
+  let channels;
+  if (rgbPart.includes(',')) {
+    const parts = rgbPart.split(',').map((p) => p.trim());
+    if (parts.length === 4 && alphaPart === null) alphaPart = parts.pop();
+    channels = parts;
+  } else {
+    channels = rgbPart.split(/\s+/).filter(Boolean);
+  }
+  return { channels, alphaPart };
+}
+
+function colorAlpha(parsed) {
+  if (parsed.alphaPart === null) return 1;
+  return parseAlphaToken(parsed.alphaPart);
+}
+
+function parseScaledToken(token, percentScale, noneValue) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return noneValue;
+  if (t.endsWith('%')) {
+    const numPart = t.slice(0, -1);
+    if (!NUMERIC_TOKEN_RE.test(numPart)) return null;
+    const n = Number(numPart);
+    return Number.isFinite(n) ? (n / 100) * percentScale : null;
+  }
+  if (!NUMERIC_TOKEN_RE.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parsePercentToken(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  if (!t.endsWith('%')) return null;
+  const numPart = t.slice(0, -1);
+  if (!NUMERIC_TOKEN_RE.test(numPart)) return null;
+  const n = Number(numPart);
+  return Number.isFinite(n) ? n / 100 : null;
+}
+
+function parseHueToken(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(t);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return null;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === '' || unit === 'deg') return v;
+  if (unit === 'turn') return v * 360;
+  if (unit === 'grad') return v * 0.9;
+  if (unit === 'rad') return (v * 180) / Math.PI;
+  return null;
+}
+
+function hueToRgbChannel(p, q, t) {
+  let x = t;
+  if (x < 0) x += 1;
+  if (x > 1) x -= 1;
+  if (x < 1 / 6) return p + (q - p) * 6 * x;
+  if (x < 1 / 2) return q;
+  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+  return p;
+}
+
+function hslToRgb(hDeg, s, l, a) {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  if (s === 0) return rgba(l, l, l, a);
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return rgba(
+    hueToRgbChannel(p, q, h + 1 / 3),
+    hueToRgbChannel(p, q, h),
+    hueToRgbChannel(p, q, h - 1 / 3),
+    a,
+  );
+}
+
+function parseHslColor(text) {
+  const m = /^hsla?\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const h = parseHueToken(parsed.channels[0]);
+  const s = parsePercentToken(parsed.channels[1]);
+  const l = parsePercentToken(parsed.channels[2]);
+  const a = colorAlpha(parsed);
+  if (h === null || s === null || l === null || a === null) return null;
+  return hslToRgb(h, clamp01(s), clamp01(l), a);
+}
+
+function parseHwbColor(text) {
+  const m = /^hwb\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const h = parseHueToken(parsed.channels[0]);
+  const wRaw = parsePercentToken(parsed.channels[1]);
+  const bRaw = parsePercentToken(parsed.channels[2]);
+  const a = colorAlpha(parsed);
+  if (h === null || wRaw === null || bRaw === null || a === null) return null;
+  const w = clamp01(wRaw);
+  const b = clamp01(bRaw);
+  if (w + b >= 1) {
+    const gray = w / (w + b);
+    return rgba(gray, gray, gray, a);
+  }
+  const pure = hslToRgb(h, 1, 0.5, 1);
+  const f = 1 - w - b;
+  return rgba(pure.r * f + w, pure.g * f + w, pure.b * f + w, a);
+}
+
+function srgbFromLinear(r, g, b, a) {
+  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  return rgba(enc(r), enc(g), enc(b), a);
+}
+
+function srgbFromOklab(l, aCh, bCh, alpha) {
+  const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
+  const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
+  const s3 = (l - 0.0894841775 * aCh - 1.291485548 * bCh) ** 3;
+  const r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  const b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
+  return srgbFromLinear(r, g, b, alpha);
+}
+
+function srgbFromLab(l100, aCh, bCh, alpha) {
+  const fy = (l100 + 16) / 116;
+  const fx = fy + aCh / 500;
+  const fz = fy - bCh / 200;
+  const eps = 216 / 24389;
+  const kappa = 24389 / 27;
+  const xr = fx ** 3 > eps ? fx ** 3 : (116 * fx - 16) / kappa;
+  const yr = l100 > kappa * eps ? fy ** 3 : l100 / kappa;
+  const zr = fz ** 3 > eps ? fz ** 3 : (116 * fz - 16) / kappa;
+  const x = xr * 0.95047;
+  const y = yr;
+  const z = zr * 1.08883;
+  const r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
+  const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+  return srgbFromLinear(r, g, b, alpha);
+}
+
+function parseOklabColor(text) {
+  const m = /^oklab\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const l = parseScaledToken(parsed.channels[0], 1, 0);
+  const ca = parseScaledToken(parsed.channels[1], 0.4, 0);
+  const cb = parseScaledToken(parsed.channels[2], 0.4, 0);
+  const a = colorAlpha(parsed);
+  if (l === null || ca === null || cb === null || a === null) return null;
+  return srgbFromOklab(l, ca, cb, a);
+}
+
+function parseOklchColor(text) {
+  const m = /^oklch\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const l = parseScaledToken(parsed.channels[0], 1, 0);
+  const cRaw = parseScaledToken(parsed.channels[1], 0.4, 0);
+  const h = parseHueToken(parsed.channels[2]);
+  const a = colorAlpha(parsed);
+  if (l === null || cRaw === null || h === null || a === null) return null;
+  const c = Math.max(0, cRaw);
+  const rad = (h * Math.PI) / 180;
+  return srgbFromOklab(l, c * Math.cos(rad), c * Math.sin(rad), a);
+}
+
+function parseLabColor(text) {
+  const m = /^lab\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const l = parseScaledToken(parsed.channels[0], 100, 0);
+  const ca = parseScaledToken(parsed.channels[1], 125, 0);
+  const cb = parseScaledToken(parsed.channels[2], 125, 0);
+  const a = colorAlpha(parsed);
+  if (l === null || ca === null || cb === null || a === null) return null;
+  return srgbFromLab(l, ca, cb, a);
+}
+
+function parseLchColor(text) {
+  const m = /^lch\((.*)\)$/i.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 3) return null;
+  const l = parseScaledToken(parsed.channels[0], 100, 0);
+  const cRaw = parseScaledToken(parsed.channels[1], 150, 0);
+  const h = parseHueToken(parsed.channels[2]);
+  const a = colorAlpha(parsed);
+  if (l === null || cRaw === null || h === null || a === null) return null;
+  const c = Math.max(0, cRaw);
+  const rad = (h * Math.PI) / 180;
+  return srgbFromLab(l, c * Math.cos(rad), c * Math.sin(rad), a);
+}
+
+function parseSrgbColorFunction(text) {
+  const m = /^color\((.*)\)$/is.exec(text);
+  if (!m) return null;
+  if (m[1].includes(',')) return null;
+  const parsed = splitFunctionalArgs(m[1]);
+  if (!parsed || parsed.channels.length !== 4) return null;
+  if (parsed.channels[0].trim().toLowerCase() !== 'srgb') return null;
+  const r = parseScaledToken(parsed.channels[1], 1, 0);
+  const g = parseScaledToken(parsed.channels[2], 1, 0);
+  const b = parseScaledToken(parsed.channels[3], 1, 0);
+  const a = colorAlpha(parsed);
+  if (r === null || g === null || b === null || a === null) return null;
+  return rgba(r, g, b, a);
+}
+
 /**
  * Parse a CSS color into normalized `{ r, g, b, a }` floats (0..1 each).
  * Supports #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() both comma and space/slash
- * syntax, `transparent`, common named colors and `currentColor` (resolved from
+ * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(), color(srgb ...),
+ * `transparent`, common named colors and `currentColor` (resolved from
  * the optional `currentColor` argument; when absent `currentColor` yields null).
- * Returns null for anything unrecognized or unsupported.
+ * Comma and space/slash forms are accepted where CSS defines them; `none`
+ * components take their initial value (0, or 1 for alpha). Lab/LCH and
+ * OKLab/OKLCH results are converted to sRGB with out-of-gamut channels
+ * clamped. `calc()`/`var()` inside a color are not resolved here (callers
+ * resolve `var()` first) and yield null. Returns null for anything
+ * unrecognized or unsupported.
  *
  * @param {string} text
  * @param {{r:number,g:number,b:number,a:number}|string|null} [currentColor]
@@ -198,6 +444,13 @@ export function parseColor(text, currentColor = null) {
   }
   if (trimmed[0] === '#') return parseHex(trimmed);
   if (/^rgba?\(/i.test(trimmed)) return parseFunctionalColor(trimmed);
+  if (/^hsla?\(/i.test(trimmed)) return parseHslColor(trimmed);
+  if (/^hwb\(/i.test(trimmed)) return parseHwbColor(trimmed);
+  if (/^oklab\(/i.test(trimmed)) return parseOklabColor(trimmed);
+  if (/^oklch\(/i.test(trimmed)) return parseOklchColor(trimmed);
+  if (/^lab\(/i.test(trimmed)) return parseLabColor(trimmed);
+  if (/^lch\(/i.test(trimmed)) return parseLchColor(trimmed);
+  if (/^color\(/i.test(trimmed)) return parseSrgbColorFunction(trimmed);
   const named = NAMED_COLORS[lower];
   if (named) return rgba(named[0] / 255, named[1] / 255, named[2] / 255, named[3]);
   return null;
@@ -2585,6 +2838,13 @@ function splitFilterFunctionTokens(text) {
   return tokens;
 }
 
+function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
+  if (!isMathFunctionToken(tok)) return null;
+  const res = evaluateCalc(tok, lengthCtx || {});
+  if (!res || res.unit !== wantUnit) return null;
+  return Number.isFinite(res.value) ? res.value : null;
+}
+
 /**
  * Parse a `filter` / `backdrop-filter` function chain into a structured array.
  * `none` yields `[]`. Supported chain entries:
@@ -2597,7 +2857,12 @@ function splitFilterFunctionTokens(text) {
  * Omitted arguments use the CSS defaults (1 for the adjustment functions,
  * 0 for blur/hue-rotate). Length units other than px require `opts.lengthCtx`
  * (same shape as `resolveLength`). Non-px `drop-shadow`/`blur` lengths are
- * resolved to px through `resolveLength`. Negative values, percentages for
+ * resolved to px through `resolveLength`. `calc()`/`clamp()`/`min()`/`max()`
+ * arguments are evaluated for the adjustment functions (unitless or percent
+ * results; percent results through `evaluateCalc` are lengths, so a percent
+ * literal remains the way to write them) and for `hue-rotate()` angle
+ * results. `blur()`/`drop-shadow()` lengths already accept math expressions
+ * whenever a length context is supplied. Negative values, percentages for
  * lengths, malformed functions and unknown functions yield null.
  *
  * @param {string} text
@@ -2697,6 +2962,7 @@ export function parseFilterList(text, opts = {}) {
       let value = 0;
       if (args.length === 1) {
         let deg = parseAngleDegrees(args[0]);
+        if (deg === null) deg = evaluateFilterMathArgument(args[0], lengthCtx, 'number');
         if (deg === null && FILTER_NUMBER_RE.test(args[0].trim())) {
           const n = Number(args[0].trim());
           if (n === 0) deg = 0;
@@ -2719,6 +2985,8 @@ export function parseFilterList(text, opts = {}) {
           parsed = Number.isFinite(n) ? n / 100 : null;
         } else if (NUMBER_RE.test(tok) || FILTER_NUMBER_RE.test(tok)) {
           parsed = Number(tok);
+        } else if (isMathFunctionToken(tok)) {
+          parsed = evaluateFilterMathArgument(tok, lengthCtx, 'number');
         } else {
           parsed = null;
         }

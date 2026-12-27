@@ -350,6 +350,7 @@ export function createFboPool(options = {}) {
     if (!handle || (typeof handle !== 'object' && typeof handle !== 'function')) {
       throw new TypeError('fboPool.release: handle must be an object returned by acquire');
     }
+    if (disposed) throw new Error('fboPool.release: pool has been disposed');
     const slot = handleSlots.get(handle);
     if (!slot) {
       throw new Error('fboPool.release: unknown or foreign FBO handle');
@@ -368,6 +369,7 @@ export function createFboPool(options = {}) {
     if (typeof fn !== 'function') {
       throw new TypeError('fboPool.withTarget: fn must be a function');
     }
+    if (disposed) throw new Error('fboPool.withTarget: pool has been disposed');
     const slot = handle && handleSlots.get(handle);
     if (!slot) throw new Error('fboPool.withTarget: unknown or foreign FBO handle');
     if (!slot.inUse) throw new Error('fboPool.withTarget: handle is not currently acquired');
@@ -382,13 +384,28 @@ export function createFboPool(options = {}) {
     let vy = 0;
     let vw = slot.width;
     let vh = slot.height;
-    if (Array.isArray(viewport) && viewport.length >= 4) {
-      [vx, vy, vw, vh] = viewport;
-    } else if (viewport && typeof viewport === 'object') {
-      vx = viewport.x !== undefined ? viewport.x : vx;
-      vy = viewport.y !== undefined ? viewport.y : vy;
-      vw = viewport.width !== undefined ? viewport.width : vw;
-      vh = viewport.height !== undefined ? viewport.height : vh;
+    if (viewport !== undefined && viewport !== null) {
+      if (Array.isArray(viewport) || ArrayBuffer.isView(viewport)) {
+        if (viewport.length < 4) {
+          throw new RangeError('fboPool.withTarget: viewport array must have 4 entries [x, y, width, height]');
+        }
+        vx = Number(viewport[0]);
+        vy = Number(viewport[1]);
+        vw = Number(viewport[2]);
+        vh = Number(viewport[3]);
+      } else if (typeof viewport === 'object') {
+        vx = viewport.x !== undefined ? Number(viewport.x) : vx;
+        vy = viewport.y !== undefined ? Number(viewport.y) : vy;
+        vw = viewport.width !== undefined ? Number(viewport.width) : vw;
+        vh = viewport.height !== undefined ? Number(viewport.height) : vh;
+      } else {
+        throw new TypeError('fboPool.withTarget: viewport must be [x, y, width, height] or { x, y, width, height }');
+      }
+      if (![vx, vy, vw, vh].every(Number.isFinite) || vw < 0 || vh < 0) {
+        throw new RangeError(
+          `fboPool.withTarget: viewport must be finite with non-negative width/height, got [${[vx, vy, vw, vh].join(', ')}]`,
+        );
+      }
     }
 
     gl.bindFramebuffer(drawTarget, handle.framebuffer);

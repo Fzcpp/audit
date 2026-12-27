@@ -40,7 +40,8 @@
  *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
  *   LB11 WJ（U+2060/U+FEFF）两侧不断；LB12/12a NBSP（GL）两侧不断（含 NBSP→CJK）；
  *   行尾禁则开括号带组合记号（如 （\u0301）仍按完整簇回退到下一行；半角片假名 U+FF66–FF9F 之间允许折行；
- *   UAX #14 NS（不可起行）字符（小假名/促音/长音符/重复符/半角､･等）不得出现在行首，其后允许断行。
+ *   UAX #14 NS（不可起行）字符（小假名/促音/长音符/重复符/半角､･等，按 Unicode 18.0 LineBreak.txt NS 表
+ *   及严格模式 CJ 条件小假名）不得出现在行首，其后允许断行；U+3035（CM）附着前字不可独立起行。
  * - 行内 glyph.x 从该行对齐偏移 xOffset 起按 advancePx 累加，因此 glyph.x 已是文本块内相对 x（可直接加 originX 绘制），
  *   且满足 x[i+1] = x[i] + advancePx[i]、line.width = sum(glyphs.advancePx)。
  * - whiteSpace 取值支持 StyleRecord 的 WHITE_SPACE 枚举（0..4）与字符串：
@@ -79,13 +80,16 @@ export function isCjkCodePoint(cp) {
     || (cp >= 0x3040 && cp <= 0x30ff)
     || (cp >= 0x3100 && cp <= 0x312f)
     || (cp >= 0x31c0 && cp <= 0x31ef)
+    || (cp >= 0x31f0 && cp <= 0x31ff)
     || (cp >= 0x3400 && cp <= 0x4dbf)
     || (cp >= 0x4e00 && cp <= 0x9fff)
     || (cp >= 0xac00 && cp <= 0xd7a3)
     || (cp >= 0x1100 && cp <= 0x11ff)
     || (cp >= 0xa960 && cp <= 0xa97f)
     || (cp >= 0xd7b0 && cp <= 0xd7ff)
+    || (cp >= 0x16fe0 && cp <= 0x16ff6)
     || (cp >= 0x17000 && cp <= 0x18aff)
+    || (cp >= 0x1b000 && cp <= 0x1b16f)
     || (cp >= 0xf900 && cp <= 0xfaff)
     || (cp >= 0x1b170 && cp <= 0x1b2fb)
     || (cp >= 0x20000 && cp <= 0x2fa1f)
@@ -113,29 +117,52 @@ function isWordSeparatorExtra(cp) {
 
 // UAX #14 ID 类折行邻接：在 isCjkCodePoint 基础上把半角片假名（FF66–FF9F）纳入 CJK 折行面，
 // 但不改动导出谓词 isCjkCodePoint 的既有定义；半角浊点 FF9E/FF9F 由 isGraphemeExtend 单独禁折保护。
+// FF64 是 CL（闭合标点）不可起行、FF65 是 NS；其余半角假名属假名折行面（CJ）。
 function isCjkBreakCodePoint(cp) {
   return isCjkCodePoint(cp) || (cp >= 0xff66 && cp <= 0xff9f);
 }
 
-// UAX #14 NS（nonstarter，不可起行）类：小假名、促音、长音符、重复符、半角逗号/中点等
-// 不得出现在行首。旧实现只禁行首禁则标点（PROHIBIT_START 集合），小假名等普通 CJK 字
+// UAX #14 NS（nonstarter，不可起行）类 + 严格模式下视同 NS 的 CJ 类（小假名、促音、长音符等）：
+// 不得出现在行首，其后允许折行。旧实现只禁行首禁则标点（PROHIBIT_START 集合），小假名等普通 CJK 字
 // 形同虚设，可在任何一张误在中／后断到行首（M691 probe：中ァ中 在 15px 下断成三行）。
 // 这里仅作断行判定附加谓词，不改导出 isProhibitLineStart/isCjkCodePoint 既有语义。
-// 区间依据 Unicode LineBreak.txt 的 NS 类（CJ 类条件日式小假名兼容处理同列）：
+// 区间依据 Unicode 18.0 LineBreak.txt 的 NS 类全表 + CJ 类条件日式小假名（本实现取严格禁起行一侧），
+// 另含 LB9 的 CM 类 U+3035（附着前字，不可独立起行）；U+3006/3007、U+3031-3034 属 ID，可正常起行。
 const NONSTARTER_RANGES = Object.freeze([
-  [0x3005, 0x3007], // 々〆〇 重复符
-  [0x3031, 0x3035], // 〱〲〳〴〵 纵向假名重复符
-  [0x3041, 0x3041], [0x3043, 0x3043], [0x3045, 0x3045], [0x3047, 0x3047], [0x3049, 0x3049], // ぁぃぅぇぉ
+  [0x17d6, 0x17d6], // ៗ KHMER SIGN CAMNUC PII KUUH (NS)
+  [0x203c, 0x203d], // ‼‽ (NS)
+  [0x2047, 0x2049], // ⁇⁈⁉ (NS)
+  [0x3005, 0x3005], // 々 IDEOGRAPHIC ITERATION MARK (NS)
+  [0x301c, 0x301c], // 〜 WAVE DASH (NS)
+  [0x3035, 0x3035], // 〵 CM：附着前字，不独立起行
+  [0x303b, 0x303c], // 〻〼 纵向重复符 / ます记号 (NS)
+  [0x3041, 0x3041], [0x3043, 0x3043], [0x3045, 0x3045], [0x3047, 0x3047], [0x3049, 0x3049], // ぁぃぅぇぉ (CJ)
   [0x3063, 0x3063], // っ
   [0x3083, 0x3083], [0x3085, 0x3085], [0x3087, 0x3087], [0x308e, 0x308e], [0x3095, 0x3096], // ゃゅょゎゕゖ
+  [0x309b, 0x309c], // ゛゜ 半角/全角浊点 (NS)
+  [0x309d, 0x309e], // ゝゞ 平假名重复符 (NS)
+  [0x30a0, 0x30a0], // ゠ KATAKANA-HIRAGANA DOUBLE HYPHEN (NS)
   [0x30a1, 0x30a1], [0x30a3, 0x30a3], [0x30a5, 0x30a5], [0x30a7, 0x30a7], [0x30a9, 0x30a9], [0x30c3, 0x30c3], // ァィゥェォッ
   [0x30e3, 0x30e3], [0x30e5, 0x30e5], [0x30e7, 0x30e7], [0x30ee, 0x30ee], // ャュョヮ
-  [0x30f5, 0x30f6], [0x30fb, 0x30fc], // ヵヶ・ー（中点与长音同属 NS）
-  [0x30fd, 0x30fe], // ヽヾ
-  [0x31f0, 0x31ff], // ㇰ..ㇿ 小片假名扩展
-  [0xff64, 0xff65], // ､･
-  [0xff67, 0xff70], // ｧ..ｰ半角小假名与长音
-  [0xff9e, 0xff9f], // ﾞﾟ（另由 Extend 禁折，此处仅作完备）
+  [0x30f5, 0x30f6], // ヵヶ (CJ)
+  [0x30fb, 0x30fb], // ・ 中点 (NS)
+  [0x30fc, 0x30fc], // ー 长音符 (CJ)
+  [0x30fd, 0x30fe], // ヽヾ (NS)
+  [0x31f0, 0x31ff], // ㇰ..ㇿ 小片假名扩展 (CJ)
+  [0xa015, 0xa015], // ꀕ YI SYLLABLE WU (NS)
+  [0xfe13, 0xfe14], // ︓︔ 纵向冒号分号 (NS)
+  [0xfe54, 0xfe55], // ﹔﹕ 小分号冒号 (NS)
+  [0xff1a, 0xff1b], // ：； 全角冒号分号 (NS)
+  [0xff64, 0xff65], // ､(CL 闭合标点)･(NS) 半角标点不可起行
+  [0xff67, 0xff70], // ｧ..ｰ 半角小假名与长音 (CJ)
+  [0xff9e, 0xff9f], // ﾞﾟ（另由 Extend 禁折，此处仅作完备）(NS)
+  [0x16fe0, 0x16fe3], // 𖿠..𖿣 西夏/女书重复符、旧汉字钩形 (NS)
+  [0x16ff2, 0x16ff3], // 𖿲𖿳 简/繁小简体字记号 (NS)
+  [0x1b132, 0x1b132], // 𛄲 HIRAGANA LETTER SMALL KO (CJ)
+  [0x1b150, 0x1b152], // 𛅐..𛅒 HIRAGANA LETTER SMALL WI/WE/WO (CJ)
+  [0x1b155, 0x1b155], // 𛅕 KATAKANA LETTER SMALL KO (CJ)
+  [0x1b164, 0x1b168], // 𛅤..𛅨 KATAKANA LETTER SMALL WI..ARCHAIC YE (CJ)
+  [0x1f679, 0x1f67b], // 🙹..🙻 HEAVY INTERROBANG ORNAMENT (NS)
 ]);
 
 function isNonstarterCodePoint(cp) {
@@ -235,6 +262,13 @@ export function applyTextTransform(text, textTransform) {
     let out = '';
     let atWordStart = true;
     for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      // 字素簇内部延伸符（组合记号 / 变体选择符 / ZWJ / emoji 修饰等）不结束当前词：
+      // 否则 "a\u0301b" 会被拆词误大写为 "A\u0301B" 而非 "A\u0301b"。
+      if (isGraphemeExtend(cp)) {
+        out += ch;
+        continue;
+      }
       const isLetter = ch.toUpperCase() !== ch.toLowerCase();
       const isDigit = ch >= '0' && ch <= '9';
       if (atWordStart && isLetter) {
@@ -485,7 +519,11 @@ function makeMetricReader(metricsProvider, fontSpec) {
     weight,
     style,
   };
-  for (const key of ['fontVariant', 'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis']) {
+  for (const key of [
+    'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures',
+    'fontVariantPosition', 'fontVariantEastAsian', 'fontVariantAlternates',
+    'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis',
+  ]) {
     if (fontSpec[key] !== undefined) face[key] = fontSpec[key];
   }
 

@@ -217,6 +217,8 @@ test('static import source grammar distinguishes source imports from a binding n
     'import source m, { x } from "./lib.wasm";',
     'import source m from "./lib.wasm" with { type: "json" };',
     'import source m from "./lib.wasm" assert { type: "json" };',
+    'import source m from "./lib.wasm" with {};',
+    'import source m from "./lib.wasm" assert {};',
     'import source await from "./lib.wasm";',
     'import source let from "./lib.wasm";',
     'import source async from "./lib.wasm";',
@@ -254,6 +256,8 @@ test('ASI newline after static source import keeps a following regex literal int
     'import source m from "./lib.wasm"\n, { x } from "./other.js";',
     'import source m from "./lib.wasm"\nwith { type: "json" };',
     'import source m from "./lib.wasm"\nassert { type: "json" };',
+    'import source m from "./lib.wasm"\nwith {};',
+    'import source m from "./lib.wasm"\nassert {};',
   ]) {
     assert.throws(
       () => transformModuleSource(s, { url: BASE }),

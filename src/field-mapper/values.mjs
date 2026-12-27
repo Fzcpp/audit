@@ -315,6 +315,161 @@ function parseFunctionalHsl(name, body, label) {
   return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3), a];
 }
 
+// M700 (M685 G11 follow-up): hwb / lab / lch / oklab / oklch mirror
+// air-style/values.mjs parseColor. Unlike the parsers above these throw
+// RangeError on malformed input (the field-mapper parseColor contract) and
+// accept `none` components at their initial values (0; alpha 1). Only the
+// space/slash syntax is valid for these functions in CSS Color 4.
+function splitSpaceSlashArgs(body, name, label) {
+  const text = body.trim();
+  if (!text) throw new RangeError(`${label}: empty ${name}() color`);
+  if (text.includes(',')) throw new RangeError(`${label}: ${name}() does not accept comma syntax`);
+  const slashParts = text.split('/');
+  if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' separators in ${name}()`);
+  const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  let alpha = 1;
+  if (slashParts.length === 2) {
+    const alphaText = slashParts[1].trim();
+    if (!alphaText || /\s/.test(alphaText)) throw new RangeError(`${label}: invalid alpha token in ${name}(${body})`);
+    alpha = alphaText === 'none' ? 1 : parseAlphaChannel(alphaText, label);
+  }
+  return { channels, alpha };
+}
+
+function parseScaledChannel(token, percentScale, noneValue, label, what) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return noneValue;
+  const m = NUM_PREFIX_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid ${what} channel ${token}`);
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) throw new RangeError(`${label}: non-finite ${what} channel ${token}`);
+  const unit = m[2].toLowerCase();
+  if (unit === '') return value;
+  if (unit === '%') return (value / 100) * percentScale;
+  throw new RangeError(`${label}: unsupported ${what} channel unit '${unit}' in ${token}`);
+}
+
+function parsePercentChannel(token, label, what) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  const m = NUM_PREFIX_RE.exec(t);
+  if (!m || m[2].toLowerCase() !== '%') {
+    throw new RangeError(`${label}: ${what} channel must be a percentage, got ${token}`);
+  }
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) throw new RangeError(`${label}: non-finite ${what} channel ${token}`);
+  return value / 100;
+}
+
+function parseHueDegrees(token, label) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  const m = NUM_PREFIX_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid hue ${token}`);
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) throw new RangeError(`${label}: non-finite hue ${token}`);
+  const unit = m[2].toLowerCase();
+  if (unit === '' || unit === 'deg') return value;
+  if (unit === 'turn') return value * 360;
+  if (unit === 'grad') return value * 0.9;
+  if (unit === 'rad') return (value * 180) / Math.PI;
+  throw new RangeError(`${label}: unsupported hue unit '${unit}' in ${token}`);
+}
+
+function hslToRgbUnit(hDeg, s, l, a) {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  if (s === 0) return [l, l, l, a];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3), a];
+}
+
+function srgbFromLinearUnit(r, g, b, a) {
+  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  return [clamp01(enc(r)), clamp01(enc(g)), clamp01(enc(b)), clamp01(a)];
+}
+
+function srgbFromOklabUnit(l, aCh, bCh, alpha) {
+  const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
+  const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
+  const s3 = (l - 0.0894841775 * aCh - 1.291485548 * bCh) ** 3;
+  const r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  const b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
+  return srgbFromLinearUnit(r, g, b, alpha);
+}
+
+function srgbFromLabUnit(l100, aCh, bCh, alpha) {
+  const fy = (l100 + 16) / 116;
+  const fx = fy + aCh / 500;
+  const fz = fy - bCh / 200;
+  const eps = 216 / 24389;
+  const kappa = 24389 / 27;
+  const xr = fx ** 3 > eps ? fx ** 3 : (116 * fx - 16) / kappa;
+  const yr = l100 > kappa * eps ? fy ** 3 : l100 / kappa;
+  const zr = fz ** 3 > eps ? fz ** 3 : (116 * fz - 16) / kappa;
+  const x = xr * 0.95047;
+  const y = yr;
+  const z = zr * 1.08883;
+  const r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
+  const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+  return srgbFromLinearUnit(r, g, b, alpha);
+}
+
+function parseFunctionalHwb(body, label) {
+  const { channels, alpha } = splitSpaceSlashArgs(body, 'hwb', label);
+  if (channels.length !== 3) throw new RangeError(`${label}: hwb() requires exactly 3 channels, got ${channels.length}`);
+  const h = parseHueDegrees(channels[0], label);
+  const w = clamp01(parsePercentChannel(channels[1], label, 'hwb whiteness'));
+  const b = clamp01(parsePercentChannel(channels[2], label, 'hwb blackness'));
+  if (w + b >= 1) {
+    const gray = w / (w + b);
+    return [gray, gray, gray, alpha];
+  }
+  const pure = hslToRgbUnit(h, 1, 0.5, 1);
+  const f = 1 - w - b;
+  return [pure[0] * f + w, pure[1] * f + w, pure[2] * f + w, alpha];
+}
+
+function parseFunctionalOklab(body, label) {
+  const { channels, alpha } = splitSpaceSlashArgs(body, 'oklab', label);
+  if (channels.length !== 3) throw new RangeError(`${label}: oklab() requires exactly 3 channels, got ${channels.length}`);
+  const l = parseScaledChannel(channels[0], 1, 0, label, 'oklab lightness');
+  const ca = parseScaledChannel(channels[1], 0.4, 0, label, 'oklab a');
+  const cb = parseScaledChannel(channels[2], 0.4, 0, label, 'oklab b');
+  return srgbFromOklabUnit(l, ca, cb, alpha);
+}
+
+function parseFunctionalOklch(body, label) {
+  const { channels, alpha } = splitSpaceSlashArgs(body, 'oklch', label);
+  if (channels.length !== 3) throw new RangeError(`${label}: oklch() requires exactly 3 channels, got ${channels.length}`);
+  const l = parseScaledChannel(channels[0], 1, 0, label, 'oklch lightness');
+  const c = Math.max(0, parseScaledChannel(channels[1], 0.4, 0, label, 'oklch chroma'));
+  const h = parseHueDegrees(channels[2], label);
+  const rad = (h * Math.PI) / 180;
+  return srgbFromOklabUnit(l, c * Math.cos(rad), c * Math.sin(rad), alpha);
+}
+
+function parseFunctionalLab(body, label) {
+  const { channels, alpha } = splitSpaceSlashArgs(body, 'lab', label);
+  if (channels.length !== 3) throw new RangeError(`${label}: lab() requires exactly 3 channels, got ${channels.length}`);
+  const l = parseScaledChannel(channels[0], 100, 0, label, 'lab lightness');
+  const ca = parseScaledChannel(channels[1], 125, 0, label, 'lab a');
+  const cb = parseScaledChannel(channels[2], 125, 0, label, 'lab b');
+  return srgbFromLabUnit(l, ca, cb, alpha);
+}
+
+function parseFunctionalLch(body, label) {
+  const { channels, alpha } = splitSpaceSlashArgs(body, 'lch', label);
+  if (channels.length !== 3) throw new RangeError(`${label}: lch() requires exactly 3 channels, got ${channels.length}`);
+  const l = parseScaledChannel(channels[0], 100, 0, label, 'lch lightness');
+  const c = Math.max(0, parseScaledChannel(channels[1], 150, 0, label, 'lch chroma'));
+  const h = parseHueDegrees(channels[2], label);
+  const rad = (h * Math.PI) / 180;
+  return srgbFromLabUnit(l, c * Math.cos(rad), c * Math.sin(rad), alpha);
+}
+
 export function extractFunctionCall(raw) {
   if (typeof raw !== 'string') return null;
   const text = normalizeNewlines(raw).trim();
@@ -456,6 +611,11 @@ export function parseColor(raw, ctx) {
   if (fn) {
     if (fn.name === 'rgb' || fn.name === 'rgba') return parseFunctionalRgb(fn.name, fn.args, label);
     if (fn.name === 'hsl' || fn.name === 'hsla') return parseFunctionalHsl(fn.name, fn.args, label);
+    if (fn.name === 'hwb') return parseFunctionalHwb(fn.args, label);
+    if (fn.name === 'lab') return parseFunctionalLab(fn.args, label);
+    if (fn.name === 'lch') return parseFunctionalLch(fn.args, label);
+    if (fn.name === 'oklab') return parseFunctionalOklab(fn.args, label);
+    if (fn.name === 'oklch') return parseFunctionalOklch(fn.args, label);
     if (fn.name === 'color') {
       const slash = fn.args.trim().split('/');
       if (slash.length > 2) throw new RangeError(`${label}: invalid color() form color(${fn.args})`);

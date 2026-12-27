@@ -4,8 +4,9 @@
  * validation stubs (willValidate/validity/validationMessage/
  * checkValidity/reportValidity/setCustomValidity), form reset/submit/
  * requestSubmit/noValidate/checkValidity, select add()/remove() remnant,
- * NodeList.item() WebIDL truncation. CSSOM longhand value grammar stays
- * permissive by documented contract (see audit/out/m689-air-vnode/report.md).
+ * NodeList.item() WebIDL truncation. CSSOM longhand value grammar was left
+ * permissive by M689 decision (see audit/out/m689-air-vnode/report.md C1);
+ * M697 now implements the registry (see m697-gap-fixes.test.mjs).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';

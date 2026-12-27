@@ -44,6 +44,17 @@
  *   数组入参 / RenderBatcher.batch 的 Float32Array 输入）不经本函数，按原样拷贝。
  * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
  *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
+ * - 文本阴影（M700，M684 F6）：GLYPH spec 携带
+ *   `textShadow: [{ x|offsetX, y|offsetY, blur, color }]`（或 flat 元组数组）时，
+ *   `RenderBatcher.push` / `groupInstances` 在填充实例之前按 CSS 逆序写出每层
+ *   阴影副本（同 UV、rect 位移 (x,y) 并按 blur 向外扩张、color 换层色且 alpha
+ *   乘填充 alpha、不带描边）。`writeRenderInstance` 本身仍单实例原样写；
+ *   多实例展开走 `writeInstanceWithTextShadow` / `expandGlyphTextShadowSpecs`。
+ *   已带 box-shadow 编码（`shadow` 对象或阴影标志位）的 spec 不展开。
+ * - 颜色函数（M700，M685 G11）：`parseColor` 接受 hsl/hsla、hwb、lab/lch、
+ *   oklab/oklch 与 color(srgb …)，与 air-style/values.mjs 同口径（逗号与
+ *   空格/斜杠形态、`none` 取初始值、Lab/OKLab 转 sRGB 并钳制）；畸形现代
+ *   形态抛 RangeError，非颜色字符串仍抛 TypeError。
  */
 
 import {
@@ -96,6 +107,242 @@ function finiteOr(value, fallback) {
 
 function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+// M700 (M685 G11 follow-up): hsl/hwb/lab/lch/oklab/oklch and color(srgb …)
+// mirror air-style/values.mjs parseColor. Comma and space/slash forms where
+// CSS defines them; `none` takes the initial value (0, alpha 1). Lab/LCH and
+// OKLab/OKLCH convert to sRGB with out-of-gamut channels clamped. These
+// helpers return null on malformed input so parseColor keeps its throwing
+// contract; they never throw themselves (except hostile getters, caught by
+// the caller wrapper below).
+const COLOR_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function colorSplitFunctionalArgs(inner) {
+  const text = String(inner).trim();
+  if (!text) return null;
+  let rgbPart = text;
+  let alphaPart = null;
+  const slashIdx = text.indexOf('/');
+  if (slashIdx >= 0) {
+    rgbPart = text.slice(0, slashIdx).trim();
+    alphaPart = text.slice(slashIdx + 1).trim();
+    if (!alphaPart || alphaPart.includes('/')) return null;
+  }
+  let channels;
+  if (rgbPart.includes(',')) {
+    const parts = rgbPart.split(',').map((p) => p.trim());
+    if (parts.length === 4 && alphaPart === null) alphaPart = parts.pop();
+    channels = parts;
+  } else {
+    channels = rgbPart.split(/\s+/).filter(Boolean);
+  }
+  return { channels, alphaPart };
+}
+
+function colorAlphaValue(parsed) {
+  if (parsed.alphaPart === null) return 1;
+  const t = parsed.alphaPart.trim().toLowerCase();
+  if (t === 'none') return 1;
+  if (t.endsWith('%')) {
+    const numPart = t.slice(0, -1);
+    if (!COLOR_NUM_RE.test(numPart)) return null;
+    const n = Number(numPart);
+    return Number.isFinite(n) ? clamp01(n / 100) : null;
+  }
+  if (!COLOR_NUM_RE.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? clamp01(n) : null;
+}
+
+function colorScaledToken(token, percentScale, noneValue) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return noneValue;
+  if (t.endsWith('%')) {
+    const numPart = t.slice(0, -1);
+    if (!COLOR_NUM_RE.test(numPart)) return null;
+    const n = Number(numPart);
+    return Number.isFinite(n) ? (n / 100) * percentScale : null;
+  }
+  if (!COLOR_NUM_RE.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+function colorPercentToken(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  if (!t.endsWith('%')) return null;
+  const numPart = t.slice(0, -1);
+  if (!COLOR_NUM_RE.test(numPart)) return null;
+  const n = Number(numPart);
+  return Number.isFinite(n) ? n / 100 : null;
+}
+
+function colorHueToken(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'none') return 0;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/.exec(t);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return null;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === '' || unit === 'deg') return v;
+  if (unit === 'turn') return v * 360;
+  if (unit === 'grad') return v * 0.9;
+  if (unit === 'rad') return (v * 180) / Math.PI;
+  return null;
+}
+
+function colorHue2rgb(p, q, t) {
+  let x = t;
+  if (x < 0) x += 1;
+  if (x > 1) x -= 1;
+  if (x < 1 / 6) return p + (q - p) * 6 * x;
+  if (x < 1 / 2) return q;
+  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+  return p;
+}
+
+function colorHslToRgb(hDeg, s, l, a) {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  if (s === 0) return [l, l, l, a];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [colorHue2rgb(p, q, h + 1 / 3), colorHue2rgb(p, q, h), colorHue2rgb(p, q, h - 1 / 3), a];
+}
+
+function colorSrgbFromLinear(r, g, b, a) {
+  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  return [clamp01(enc(r)), clamp01(enc(g)), clamp01(enc(b)), clamp01(a)];
+}
+
+function colorSrgbFromOklab(l, aCh, bCh, alpha) {
+  const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
+  const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
+  const s3 = (l - 0.0894841775 * aCh - 1.291485548 * bCh) ** 3;
+  const r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  const b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
+  return colorSrgbFromLinear(r, g, b, alpha);
+}
+
+function colorSrgbFromLab(l100, aCh, bCh, alpha) {
+  const fy = (l100 + 16) / 116;
+  const fx = fy + aCh / 500;
+  const fz = fy - bCh / 200;
+  const eps = 216 / 24389;
+  const kappa = 24389 / 27;
+  const xr = fx ** 3 > eps ? fx ** 3 : (116 * fx - 16) / kappa;
+  const yr = l100 > kappa * eps ? fy ** 3 : l100 / kappa;
+  const zr = fz ** 3 > eps ? fz ** 3 : (116 * fz - 16) / kappa;
+  const x = xr * 0.95047;
+  const y = yr;
+  const z = zr * 1.08883;
+  const r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
+  const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+  return colorSrgbFromLinear(r, g, b, alpha);
+}
+
+function parseModernColorFunction(s) {
+  let m = /^hsla?\((.*)\)$/i.exec(s);
+  if (m) {
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const h = colorHueToken(parsed.channels[0]);
+    const sv = colorPercentToken(parsed.channels[1]);
+    const lv = colorPercentToken(parsed.channels[2]);
+    const a = colorAlphaValue(parsed);
+    if (h === null || sv === null || lv === null || a === null) return null;
+    return colorHslToRgb(h, clamp01(sv), clamp01(lv), a);
+  }
+  m = /^hwb\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const h = colorHueToken(parsed.channels[0]);
+    const wRaw = colorPercentToken(parsed.channels[1]);
+    const bRaw = colorPercentToken(parsed.channels[2]);
+    const a = colorAlphaValue(parsed);
+    if (h === null || wRaw === null || bRaw === null || a === null) return null;
+    const w = clamp01(wRaw);
+    const b = clamp01(bRaw);
+    if (w + b >= 1) {
+      const gray = w / (w + b);
+      return [gray, gray, gray, a];
+    }
+    const pure = colorHslToRgb(h, 1, 0.5, 1);
+    const f = 1 - w - b;
+    return [pure[0] * f + w, pure[1] * f + w, pure[2] * f + w, a];
+  }
+  m = /^oklab\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const l = colorScaledToken(parsed.channels[0], 1, 0);
+    const ca = colorScaledToken(parsed.channels[1], 0.4, 0);
+    const cb = colorScaledToken(parsed.channels[2], 0.4, 0);
+    const a = colorAlphaValue(parsed);
+    if (l === null || ca === null || cb === null || a === null) return null;
+    return colorSrgbFromOklab(l, ca, cb, a);
+  }
+  m = /^oklch\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const l = colorScaledToken(parsed.channels[0], 1, 0);
+    const cRaw = colorScaledToken(parsed.channels[1], 0.4, 0);
+    const h = colorHueToken(parsed.channels[2]);
+    const a = colorAlphaValue(parsed);
+    if (l === null || cRaw === null || h === null || a === null) return null;
+    const c = Math.max(0, cRaw);
+    const rad = (h * Math.PI) / 180;
+    return colorSrgbFromOklab(l, c * Math.cos(rad), c * Math.sin(rad), a);
+  }
+  m = /^lab\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const l = colorScaledToken(parsed.channels[0], 100, 0);
+    const ca = colorScaledToken(parsed.channels[1], 125, 0);
+    const cb = colorScaledToken(parsed.channels[2], 125, 0);
+    const a = colorAlphaValue(parsed);
+    if (l === null || ca === null || cb === null || a === null) return null;
+    return colorSrgbFromLab(l, ca, cb, a);
+  }
+  m = /^lch\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 3) return null;
+    const l = colorScaledToken(parsed.channels[0], 100, 0);
+    const cRaw = colorScaledToken(parsed.channels[1], 150, 0);
+    const h = colorHueToken(parsed.channels[2]);
+    const a = colorAlphaValue(parsed);
+    if (l === null || cRaw === null || h === null || a === null) return null;
+    const c = Math.max(0, cRaw);
+    const rad = (h * Math.PI) / 180;
+    return colorSrgbFromLab(l, c * Math.cos(rad), c * Math.sin(rad), a);
+  }
+  m = /^color\((.*)\)$/i.exec(s);
+  if (m) {
+    if (m[1].includes(',')) return null;
+    const parsed = colorSplitFunctionalArgs(m[1]);
+    if (!parsed || parsed.channels.length !== 4) return null;
+    if (parsed.channels[0].trim().toLowerCase() !== 'srgb') return null;
+    const r = colorScaledToken(parsed.channels[1], 1, 0);
+    const g = colorScaledToken(parsed.channels[2], 1, 0);
+    const b = colorScaledToken(parsed.channels[3], 1, 0);
+    const a = colorAlphaValue(parsed);
+    if (r === null || g === null || b === null || a === null) return null;
+    return [clamp01(r), clamp01(g), clamp01(b), a];
+  }
+  return null;
 }
 
 export function parseColor(input) {
@@ -165,9 +412,20 @@ export function parseColor(input) {
         clamp01(alpha),
       ];
     }
+    // M700: hsl/hwb/lab/lch/oklab/oklch/color(srgb …) with air-style parity.
+    // A malformed modern form throws RangeError like the rgb branch above;
+    // a non-color string falls through to the TypeError below.
+    if (/^(?:hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/.test(s)) {
+      let modern = null;
+      try { modern = parseModernColorFunction(s); } catch (_e) { modern = null; }
+      if (modern) return modern;
+      throw new RangeError(`parseColor: invalid functional color ${input}`);
+    }
   }
   throw new TypeError('parseColor: unsupported color value');
 }
+
+export const parseColorRGBA = parseColor;
 
 function readStopPosition(raw) {
   if (raw === null || raw === undefined) return undefined;
@@ -962,6 +1220,269 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   return fields;
 }
 
+// M700 (M684 F6): normalized text-shadow layers for one GLYPH spec.
+// Accepted layer shapes mirror render-plan normalizeShadowLayer:
+// `{ x|offsetX, y|offsetY, blur, spread (ignored: CSS text-shadow has no
+// spread), color, inset (ignored: invalid for text-shadow) }`, or a flat
+// `[x, y, blur, spread, color]` tuple array. Colors go through parseColor so
+// hsl/lab/oklch forms work. Layers with a non-finite offset, a negative blur
+// clamp failure, or a fully transparent/unparseable color are dropped;
+// hostile input degrades to "no layers" instead of throwing.
+export function normalizeTextShadowLayers(raw) {
+  if (raw === null || raw === undefined) return [];
+  let list = null;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      const first = raw.length > 0 ? raw[0] : undefined;
+      if (first !== undefined && first !== null && typeof first === 'object'
+        && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
+        list = raw;
+      } else if (typeof first === 'number') {
+        list = [raw];
+      } else if (Array.isArray(first) || ArrayBuffer.isView(first)) {
+        list = raw;
+      } else {
+        return [];
+      }
+    } else if (typeof raw === 'object') {
+      list = [raw];
+    } else {
+      return [];
+    }
+  } catch (_e) {
+    return [];
+  }
+  const out = [];
+  for (const layer of list) {
+    try {
+      if (!layer || typeof layer !== 'object') continue;
+      let x;
+      let y;
+      let blur;
+      let colorRaw;
+      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+        x = Number(layer[0]);
+        y = Number(layer[1]);
+        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+        colorRaw = layer[4];
+      } else {
+        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
+        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
+        const blurRaw = layer.blur !== undefined ? layer.blur
+          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+        blur = Math.max(0, finiteOr(blurRaw, 0));
+        colorRaw = layer.color;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
+      let color = null;
+      if (colorRaw !== undefined && colorRaw !== null) {
+        try { color = parseColor(colorRaw); } catch (_e) { color = null; }
+      }
+      if (!color) color = [0, 0, 0, 1];
+      if (!(color[3] > 0)) continue;
+      out.push({ x, y, blur, color });
+    } catch (_e) {
+      continue;
+    }
+  }
+  return out;
+}
+
+// M700: one GLYPH spec plus its text-shadow layers expands to
+// `1 + layers.length` specs: shadow copies first (CSS paints text-shadow
+// layers in reverse list order, beneath the glyph fill), then the fill spec
+// unchanged. A shadow copy is the fill spec shifted by (x, y) and expanded
+// by blur on every side, keeping the same UV rect so the glyph body samples
+// identically (the expanded ring samples the atlas neighborhood, exactly
+// like the M613 stroke expansion); its color is the shadow layer color with
+// alpha multiplied by the fill alpha, and it carries no stroke (the shader
+// stroke branch would overwrite the tint). Non-GLYPH specs, specs already
+// carrying a box-shadow encoding (shadow object / shadow flags), and specs
+// without layers pass through untouched (identity element).
+// M700 R2 (rev2 P2-1): copies strip *every* stroke form createInstanceFields
+// can re-derive — the `textStroke` box (outer and `fields`-nested), the flat
+// `strokeWidth`/`strokeColor`/`sdfRadiusPx` aliases (outer and nested), the
+// raw GLYPH_STROKE bit in flags/aParams (outer and nested), and the prepacked
+// aExtra/aBorderColor stroke slots (zeroed). Rect/fill-alpha resolution
+// mirrors createInstanceFields' pick order (outer spec, then `fields`),
+// including string colors parsed via parseColor and the non-plan opacity
+// premultiply, so nested/string fills premultiply copies correctly.
+export function expandGlyphTextShadowSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) { inner = null; }
+  const pickOuter = (key) => {
+    try {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    } catch (_e) { /* fall through to nested */ }
+    return undefined;
+  };
+  const pick = (key) => {
+    const outer = pickOuter(key);
+    if (outer !== undefined) return outer;
+    try {
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    } catch (_e) { /* ignore */ }
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  if (kind !== RENDER_KIND.GLYPH) return [spec];
+  let layers = [];
+  try {
+    let raw = pickOuter('textShadow');
+    if (raw === undefined) raw = pickOuter('textShadows');
+    if (raw === undefined && inner) {
+      if (inner.textShadow !== undefined) raw = inner.textShadow;
+      else if (inner.textShadows !== undefined) raw = inner.textShadows;
+    }
+    layers = normalizeTextShadowLayers(raw);
+  } catch (_e) {
+    layers = [];
+  }
+  if (layers.length === 0) return [spec];
+  let flags = 0;
+  try {
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    flags = sanitizeInstanceFlags(flagsRaw);
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
+  } catch (_e) {
+    return [spec];
+  }
+  // Rect resolution mirrors createInstanceFields: aPosSize wins over rect,
+  // rect may be array-like or {x,y,w|width,h|height}, else x/y/w/h fields.
+  let rect = null;
+  let hasPosSize = false;
+  try {
+    const posRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    if (posRaw && typeof posRaw.length === 'number' && posRaw.length >= 4) {
+      hasPosSize = true;
+      rect = [finiteOr(posRaw[0], 0), finiteOr(posRaw[1], 0), finiteOr(posRaw[2], 0), finiteOr(posRaw[3], 0)];
+    } else if (rectRaw && typeof rectRaw.length === 'number' && rectRaw.length >= 4) {
+      rect = [finiteOr(rectRaw[0], 0), finiteOr(rectRaw[1], 0), finiteOr(rectRaw[2], 0), finiteOr(rectRaw[3], 0)];
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rect = [
+        finiteOr(rectRaw.x, 0),
+        finiteOr(rectRaw.y, 0),
+        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
+        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
+      ];
+    } else {
+      const wRaw = pick('w') !== undefined ? pick('w') : pick('width');
+      const hRaw = pick('h') !== undefined ? pick('h') : pick('height');
+      if (pick('x') !== undefined || pick('y') !== undefined || wRaw !== undefined || hRaw !== undefined) {
+        rect = [finiteOr(pick('x'), 0), finiteOr(pick('y'), 0), finiteOr(wRaw, 0), finiteOr(hRaw, 0)];
+      }
+    }
+  } catch (_e) {
+    return [spec];
+  }
+  let fillAlpha = 1;
+  try {
+    let colorRaw = pick('aColor');
+    if (colorRaw === undefined) colorRaw = pick('color');
+    if (colorRaw !== undefined && colorRaw !== null) {
+      fillAlpha = clamp01(parseColor(colorRaw)[3]);
+    }
+    const opacityRaw = pick('opacity');
+    const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+    if (opacityRaw !== undefined && !planShape) {
+      fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
+    }
+  } catch (_e) {
+    fillAlpha = 1;
+  }
+  if (!rect || !(fillAlpha > 0)) {
+    return [spec];
+  }
+  const bx = rect[0];
+  const by = rect[1];
+  const bw = rect[2];
+  const bh = rect[3];
+  const strokeBit = INSTANCE_FLAGS.GLYPH_STROKE;
+  const copies = [];
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const layer = layers[i];
+    const grow = layer.blur;
+    // M700 R3: spread invokes every own-enumerable getter, so an accessor
+    // spec — even on a key irrelevant to expansion — must degrade this spec
+    // to the identity/no-expansion path instead of throwing out of the
+    // batch/draw path (same degrade contract as the rect/alpha/layers
+    // guards above and the M629 stroke hostiles in createInstanceFields).
+    let copy = null;
+    try {
+      copy = { ...spec };
+    } catch (_e) {
+      return [spec];
+    }
+    if (copy === null || typeof copy !== 'object') return [spec];
+    delete copy.textShadow;
+    delete copy.textShadows;
+    delete copy.textStroke;
+    delete copy.strokeWidth;
+    delete copy.strokeColor;
+    delete copy.sdfRadiusPx;
+    if (copy.fields && typeof copy.fields === 'object') {
+      let fieldsCopy = null;
+      try {
+        fieldsCopy = { ...copy.fields };
+      } catch (_e) {
+        return [spec];
+      }
+      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
+      delete fieldsCopy.textStroke;
+      delete fieldsCopy.textShadow;
+      delete fieldsCopy.textShadows;
+      delete fieldsCopy.strokeWidth;
+      delete fieldsCopy.strokeColor;
+      delete fieldsCopy.sdfRadiusPx;
+      if (fieldsCopy.flags !== undefined) {
+        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit;
+      }
+      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+        const p = Array.from(fieldsCopy.aParams);
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+        fieldsCopy.aParams = p;
+      }
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
+      // Outer copy.color (set below) must win the pick('aColor') race.
+      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
+      copy.fields = fieldsCopy;
+    }
+    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit;
+    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
+      const p = Array.from(copy.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+      copy.aParams = p;
+    }
+    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+    if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+    if (copy.borderColor !== undefined) delete copy.borderColor;
+    copy.rect = [bx + layer.x - grow, by + layer.y - grow, Math.max(0, bw + grow * 2), Math.max(0, bh + grow * 2)];
+    if (hasPosSize) copy.aPosSize = copy.rect;
+    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * fillAlpha)];
+    if (copy.aColor !== undefined) copy.aColor = copy.color;
+    copies.push(copy);
+  }
+  copies.push(spec);
+  return copies;
+}
+
 export function writeRenderInstance(target, instanceIndex, spec, gradientTableBuilder) {
   const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
   if (Array.isArray(spec) || ArrayBuffer.isView(spec)) {
@@ -971,6 +1492,23 @@ export function writeRenderInstance(target, instanceIndex, spec, gradientTableBu
   const fields = createInstanceFields(spec || {}, gradientTableBuilder);
   writeInstance(target, instanceIndex, fields);
   return target;
+}
+
+// M700: write one spec plus its text-shadow copies (see
+// expandGlyphTextShadowSpecs) starting at instanceIndex; returns the next
+// free instance index. Specs without text-shadow layers write exactly one
+// instance, byte-identical to writeRenderInstance. The optional
+// `onSpecWritten(spec, index)` callback fires per written spec so callers
+// can keep per-instance meta aligned with the expanded layout.
+export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten) {
+  const expanded = expandGlyphTextShadowSpecs(spec);
+  let index = instanceIndex;
+  for (const item of expanded) {
+    writeRenderInstance(target, index, item, gradientTableBuilder);
+    if (typeof onSpecWritten === 'function') onSpecWritten(item, index);
+    index += 1;
+  }
+  return index;
 }
 
 function lookupTable(table, key) {
@@ -1150,7 +1688,7 @@ export function groupInstances(instances, count, options = {}) {
   const maxCount = isTyped
     ? Math.floor(instances.length / INSTANCE_STRIDE_FLOATS)
     : instances.length;
-  const n = count === undefined ? maxCount : count;
+  let n = count === undefined ? maxCount : count;
   if (!Number.isInteger(n) || n < 0 || n > maxCount) {
     throw new RangeError(`groupInstances: invalid instance count ${String(n)} (max ${maxCount})`);
   }
@@ -1165,18 +1703,32 @@ export function groupInstances(instances, count, options = {}) {
       ? instances
       : new Float32Array(instances.buffer, instances.byteOffset, instances.length);
   } else {
-    data = new Float32Array(n * INSTANCE_STRIDE_FLOATS);
+    // M700: expand GLYPH text-shadow copies first (count the expansion so
+    // the buffer fits), then write. Specs without layers keep their index;
+    // meta grows with the copies so indices stay aligned.
+    let expandedCount = n;
+    for (let i = 0; i < n; i += 1) {
+      expandedCount += Math.max(0, expandGlyphTextShadowSpecs(instances[i]).length - 1);
+    }
+    data = new Float32Array(expandedCount * INSTANCE_STRIDE_FLOATS);
     if (!gradBuilder) gradBuilder = new GradientTableBuilder();
     if (!meta) {
-      meta = new Array(n);
+      meta = new Array(expandedCount);
       localOptions = { ...localOptions, meta };
     }
+    let writeIndex = 0;
     for (let i = 0; i < n; i += 1) {
-      writeRenderInstance(data, i, instances[i], gradBuilder);
-      if (meta[i] === undefined && instances[i] && typeof instances[i] === 'object') {
-        meta[i] = instances[i];
+      const written = [];
+      writeIndex = writeInstanceWithTextShadow(data, writeIndex, instances[i], gradBuilder, (item, index) => {
+        written[index] = item;
+      });
+      for (let k = 0; k < written.length; k += 1) {
+        if (written[k] !== undefined && meta[k] === undefined && written[k] && typeof written[k] === 'object') {
+          meta[k] = written[k];
+        }
       }
     }
+    n = writeIndex;
   }
   const batches = Array.isArray(localOptions.batches) ? localOptions.batches : [];
   const pool = Array.isArray(localOptions.batchPool) ? localOptions.batchPool : null;
@@ -1380,12 +1932,17 @@ export class RenderBatcher {
   }
 
   push(item, meta) {
-    const index = this._instanceCount;
-    this._ensureCapacity(index + 1);
-    writeRenderInstance(this._data, index, item, this.gradientTable);
-    this._meta.push(meta !== undefined ? meta : (isPlainObjectItem(item) ? item : undefined));
-    this._instanceCount = index + 1;
-    return index;
+    // M700: GLYPH text-shadow copies are written before the fill instance;
+    // the returned index is the fill instance index (copies precede it).
+    const start = this._instanceCount;
+    const expanded = expandGlyphTextShadowSpecs(item);
+    this._ensureCapacity(start + expanded.length);
+    let fillIndex = start;
+    this._instanceCount = writeInstanceWithTextShadow(this._data, start, item, this.gradientTable, (written, index) => {
+      this._meta.push(meta !== undefined ? meta : (isPlainObjectItem(written) ? written : undefined));
+      fillIndex = index;
+    });
+    return fillIndex;
   }
 
   batch(input, countOrOptions, maybeOptions) {

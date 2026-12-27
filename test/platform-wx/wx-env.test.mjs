@@ -333,6 +333,186 @@ test('readFile callback API does not return a Promise', () => {
   assert.equal(payload.data, 'hello shim');
 });
 
+test('M708 2d context exposes roundRect/ellipse/createConicGradient (M694 F1)', () => {
+  const { wx } = makeEnv();
+  const ctx = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  assert.equal(typeof ctx.roundRect, 'function');
+  assert.equal(typeof ctx.ellipse, 'function');
+  assert.equal(typeof ctx.createConicGradient, 'function');
+  // 路径方法为非绘制占位：不抛错、返回 undefined（与既有 rect/arc 形态一致）。
+  assert.equal(ctx.roundRect(0, 0, 10, 10, 2), undefined);
+  assert.equal(ctx.roundRect(0, 0, 10, 10, [2, 4, 6, 8]), undefined);
+  assert.equal(ctx.ellipse(5, 5, 3, 2, 0, 0, Math.PI * 2), undefined);
+  const conic = ctx.createConicGradient(0.5, 4, 4);
+  assert.ok(conic && typeof conic.addColorStop === 'function');
+  assert.equal(conic.addColorStop(0, 'red'), undefined);
+  assert.equal(conic.addColorStop(1, 'blue'), undefined);
+});
+
+test('M708 save/restore restores drawing state, transform and line dash', () => {
+  const { wx } = makeEnv();
+  const ctx = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  assert.equal(ctx.imageSmoothingEnabled, true);
+  assert.equal(ctx.imageSmoothingQuality, 'low');
+  assert.equal(ctx.filter, 'none');
+  assert.equal(ctx.fontStretch, 'normal');
+  assert.equal(ctx.letterSpacing, '0px');
+  ctx.fillStyle = 'red';
+  ctx.strokeStyle = 'blue';
+  ctx.globalAlpha = 0.8;
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'bevel';
+  ctx.miterLimit = 4;
+  ctx.lineDashOffset = 2;
+  ctx.shadowBlur = 7;
+  ctx.shadowColor = 'rgb(1, 2, 3)';
+  ctx.shadowOffsetX = 5;
+  ctx.shadowOffsetY = 6;
+  ctx.font = '20px sans-serif';
+  ctx.fontSize = 20;
+  ctx.fontKerning = 'normal';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.direction = 'rtl';
+  ctx.fontStretch = 'condensed';
+  ctx.fontVariantCaps = 'small-caps';
+  ctx.textRendering = 'optimizeLegibility';
+  ctx.letterSpacing = '2px';
+  ctx.wordSpacing = '3px';
+  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.filter = 'blur(2px)';
+  ctx.setLineDash([4, 2]);
+  ctx.translate(10, 20);
+  ctx.save();
+  ctx.fillStyle = 'green';
+  ctx.strokeStyle = 'yellow';
+  ctx.globalAlpha = 0.3;
+  ctx.lineWidth = 9;
+  ctx.lineCap = 'square';
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 1;
+  ctx.lineDashOffset = 8;
+  ctx.shadowBlur = 0;
+  ctx.shadowColor = '';
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.font = '10px serif';
+  ctx.fontSize = 10;
+  ctx.fontKerning = 'none';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'bottom';
+  ctx.direction = 'ltr';
+  ctx.fontStretch = 'expanded';
+  ctx.fontVariantCaps = 'all-small-caps';
+  ctx.textRendering = 'geometricPrecision';
+  ctx.letterSpacing = '0px';
+  ctx.wordSpacing = '1px';
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'low';
+  ctx.filter = 'none';
+  ctx.setLineDash([1]);
+  ctx.translate(5, 5);
+  ctx.rotate(Math.PI / 2);
+  ctx.scale(2, 3);
+  ctx.restore();
+  assert.equal(ctx.fillStyle, 'red');
+  assert.equal(ctx.strokeStyle, 'blue');
+  assert.equal(ctx.globalAlpha, 0.8);
+  assert.equal(ctx.lineWidth, 3);
+  assert.equal(ctx.lineCap, 'round');
+  assert.equal(ctx.lineJoin, 'bevel');
+  assert.equal(ctx.miterLimit, 4);
+  assert.equal(ctx.lineDashOffset, 2);
+  assert.equal(ctx.shadowBlur, 7);
+  assert.equal(ctx.shadowColor, 'rgb(1, 2, 3)');
+  assert.equal(ctx.shadowOffsetX, 5);
+  assert.equal(ctx.shadowOffsetY, 6);
+  assert.equal(ctx.font, '20px sans-serif');
+  assert.equal(ctx.fontSize, 20);
+  assert.equal(ctx.fontKerning, 'normal');
+  assert.equal(ctx.textAlign, 'center');
+  assert.equal(ctx.textBaseline, 'top');
+  assert.equal(ctx.direction, 'rtl');
+  assert.equal(ctx.fontStretch, 'condensed');
+  assert.equal(ctx.fontVariantCaps, 'small-caps');
+  assert.equal(ctx.textRendering, 'optimizeLegibility');
+  assert.equal(ctx.letterSpacing, '2px');
+  assert.equal(ctx.wordSpacing, '3px');
+  assert.equal(ctx.imageSmoothingEnabled, false);
+  assert.equal(ctx.imageSmoothingQuality, 'high');
+  assert.equal(ctx.filter, 'blur(2px)');
+  assert.deepEqual(ctx.getLineDash(), [4, 2]);
+  const t = ctx.getTransform();
+  assert.deepEqual([t.a, t.b, t.c, t.d, t.e, t.f], [1, 0, 0, 1, 10, 20]);
+  // 栈空 restore 为 no-op，不抛错、不改状态。
+  assert.equal(ctx.restore(), undefined);
+  assert.equal(ctx.fillStyle, 'red');
+  assert.deepEqual(ctx.getLineDash(), [4, 2]);
+  assert.deepEqual([ctx.getTransform().e, ctx.getTransform().f], [10, 20]);
+});
+
+test('M708 save/restore nests in LIFO order and dash array is copied', () => {
+  const { wx } = makeEnv();
+  const ctx = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  const dashes = [2, 2];
+  ctx.fillStyle = 'red';
+  ctx.setLineDash(dashes);
+  ctx.save();
+  ctx.fillStyle = 'green';
+  ctx.setLineDash([7]);
+  ctx.save();
+  ctx.fillStyle = 'blue';
+  dashes.push(99);
+  ctx.restore();
+  assert.equal(ctx.fillStyle, 'green');
+  assert.deepEqual(ctx.getLineDash(), [7]);
+  ctx.restore();
+  assert.equal(ctx.fillStyle, 'red');
+  assert.deepEqual(ctx.getLineDash(), [2, 2], 'snapshot must not observe later caller mutation');
+  const leaked = ctx.getLineDash();
+  leaked.push(5);
+  assert.deepEqual(ctx.getLineDash(), [2, 2], 'getLineDash must return a copy');
+  ctx.setLineDash(Float32Array.from([5, 6]));
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'iterable dash input is copied to a plain array');
+  ctx.setLineDash([3, Infinity]);
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'non-finite dash entries are ignored');
+  ctx.setLineDash(null);
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'null dash input is ignored');
+});
+
+test('M708 transform accumulates post-multiplied; set/reset/get round-trips', () => {
+  const { wx } = makeEnv();
+  const ctx = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  assert.deepEqual([ctx.getTransform().a, ctx.getTransform().d, ctx.getTransform().e], [1, 1, 0]);
+  ctx.setTransform(2, 0, 0, 3, 10, 20);
+  ctx.translate(5, 0);
+  // 后乘语义：scale 后 translate 5 → e = 10 + 2*5 = 20。
+  assert.deepEqual([ctx.getTransform().a, ctx.getTransform().d, ctx.getTransform().e, ctx.getTransform().f], [2, 3, 20, 20]);
+  assert.equal(ctx.getTransform().toString(), 'matrix(2, 0, 0, 3, 20, 20)');
+  ctx.transform(1, 0, 0, 1, 1, 2);
+  assert.deepEqual([ctx.getTransform().e, ctx.getTransform().f], [22, 26]);
+  ctx.setTransform({ a: 1, b: 0, c: 0, d: 2, e: 7, f: 8 });
+  assert.deepEqual([ctx.getTransform().a, ctx.getTransform().d, ctx.getTransform().e, ctx.getTransform().f], [1, 2, 7, 8]);
+  ctx.resetTransform();
+  assert.deepEqual([ctx.getTransform().a, ctx.getTransform().d, ctx.getTransform().e], [1, 1, 0]);
+  // rotate 累积：90 度后 a≈0、b≈1。
+  ctx.rotate(Math.PI / 2);
+  assert.ok(Math.abs(ctx.getTransform().a) < 1e-9);
+  assert.ok(Math.abs(ctx.getTransform().b - 1) < 1e-9);
+  // 非有限参数按 Canvas 规范忽略，不污染矩阵。
+  ctx.setTransform(1, 0, 0, 1, 3, 4);
+  ctx.translate(Infinity, 0);
+  ctx.scale(NaN, 2);
+  ctx.rotate(NaN);
+  ctx.transform(1, 0, 0, 1, Infinity, 0);
+  ctx.setTransform(1, 0, 0, 1, NaN, 0);
+  ctx.setTransform({ a: 1, b: 0, c: 0, d: 1, e: Infinity, f: 0 });
+  const kept = ctx.getTransform();
+  assert.deepEqual([kept.a, kept.b, kept.c, kept.d, kept.e, kept.f], [1, 0, 0, 1, 3, 4]);
+});
+
 test('invalid system info is rejected at construction', () => {
   assert.throws(
     () => createWxEnv({ systemInfo: { windowWidth: 0 } }),

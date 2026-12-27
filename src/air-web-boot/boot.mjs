@@ -205,12 +205,32 @@
  *     once settled it marks a media-ready overlay dirty and renders with the resource map
  *     populated. Failures are counted in diagnostics
  *     (`imageResources.docImages.failed` / `imageResources.svg.error`) without failing the page.
+ *   - Media-gate timeout (M701 R4): a pending episode is held for at most a whole-gate time
+ *     budget on the boot clock — `options.mediaGateTimeoutMs`, default
+ *     `DEFAULT_MEDIA_GATE_TIMEOUT_MS` (5000ms); `0` fails open on the first pending tick and
+ *     `Infinity` disables the timeout. Once the budget is reached the gate fails open (the
+ *     tick renders normally and drains the queued game callbacks without waiting for the
+ *     stuck source) and stays open until pending media returns to zero, so a never-settling
+ *     image/SVG decode can no longer starve frames. A fail-open frame carries
+ *     `mediaGateTimedOut: true`; `imageResources.gate` exposes `{ timeoutMs (null when
+ *     disabled), pendingSince, elapsedMs, timedOut, oldestPendingAgeMs, timeouts,
+ *     failOpenFrames }`, and per-source ages are `docImages.pendingSources` (`{ id, src, url,
+ *     startedAt, ageMs }`) plus `svg.pendingSources` (`{ key, startedAt, ageMs }`).
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
  * canvas is resized, stale layout boxes are invalidated, and one synchronous assembly layout
  * pass runs before `webhost.resize()` fires game resize listeners so they observe fresh
- * geometry. At init, canvas pipeline modes run one direct layout pass and notify the virtual
+ * geometry. M701 R6: a host resize observed while a frame is in flight (present hook or held
+ * rAF drain) or while a deferred resize flush is running is never allowed to nest a second
+ * assembly layout/render pass inside the active frame. It is queued to the latest viewport
+ * (intermediate sizes dropped; returning to the applied viewport cancels the pending target)
+ * and flushed once in `render()`'s `finally` after the frame completes: viewport commit +
+ * screen canvas sizing, one layout pass, then one `webhost.resize()` dispatch — bounded to a
+ * few passes when the dispatch itself emits another resize, with `rendering` still armed so a
+ * reentrant `render()` from a resize listener fails closed. Resizes between frames keep the
+ * synchronous path. Diagnostics expose `resize: { pending, deferred, coalesced, applied }`.
+ * At init, canvas pipeline modes run one direct layout pass and notify the virtual
  * window of a resize (step 14b) so game scripts that sized their canvases before the assembly
  * existed re-read the real viewport-sized layout boxes.
  *
@@ -311,6 +331,18 @@ export const AIR_WEB_BOOT_MODES = Object.freeze(['auto', 'dom-ui', 'canvas2d', '
 const QUIET_REQUEST_FRAME = () => 0;
 const QUIET_CANCEL_FRAME = () => {};
 const MAX_RECORDED_ERRORS = 100;
+// M701 R4: media-gate timeout policy. While document images / inline SVG decodes are
+// pending, boot holds game rAF callbacks and skips the assembly frame (M669) so a
+// shared-GL game pass can never clear the overlay away. A source that never settles
+// would starve that queue forever, so the gate carries a whole-gate time budget
+// measured on the boot clock: once a pending episode has held frames for
+// DEFAULT_MEDIA_GATE_TIMEOUT_MS, the gate fails open (frames render without the
+// pending media) until the episode settles. `options.mediaGateTimeoutMs` overrides the
+// budget (0 = fail open on the first pending tick, Infinity = disable the timeout).
+export const DEFAULT_MEDIA_GATE_TIMEOUT_MS = 5000;
+// M701 R6: bound the deferred-resize flush loop (a resize emitted from inside the
+// flush's own virtual resize dispatch is coalesced into one more pass, never forever).
+const MAX_DEFERRED_RESIZE_PASSES = 8;
 
 // Default WebGL2 attributes for an owned host: 3D games render to the default framebuffer
 // (Three.js `renderer.render`), which needs a depth buffer, and request antialiasing. The
@@ -578,6 +610,17 @@ function validateFactoryInput(input) {
       }
     }
   }
+  const mediaGateTimeoutRaw = options.mediaGateTimeoutMs;
+  let mediaGateTimeoutMs = DEFAULT_MEDIA_GATE_TIMEOUT_MS;
+  if (mediaGateTimeoutRaw !== undefined && mediaGateTimeoutRaw !== null) {
+    if (typeof mediaGateTimeoutRaw !== 'number' || Number.isNaN(mediaGateTimeoutRaw) || mediaGateTimeoutRaw < 0) {
+      throw airWebBootError(
+        CODES.INVALID_OPTIONS,
+        'createAirGameBoot: options.mediaGateTimeoutMs must be a non-negative number (finite ms budget, or Infinity to disable the timeout)',
+      );
+    }
+    mediaGateTimeoutMs = mediaGateTimeoutRaw;
+  }
   if (options.clearColor !== undefined && options.clearColor !== null) {
     if (!normalizeClearColorValue(options.clearColor)) {
       throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.clearColor must be [r,g,b,a] (0..1 numbers) or {r,g,b,a}');
@@ -603,6 +646,7 @@ function validateFactoryInput(input) {
     audioSpec,
     virtualTime: virtualTime === undefined ? null : virtualTime,
     clockOption: options.clock !== undefined && options.clock !== null ? options.clock : null,
+    mediaGateTimeoutMs,
   };
 }
 
@@ -632,6 +676,9 @@ export function createAirGameBoot(input = {}) {
   let lastVirtualStyleTick = null;
   let rendering = false;
   let lastRenderTimestamp = null;
+  // M701 R6: resize deferred while a frame (or a deferred resize flush) is in flight.
+  let pendingResize = null;
+  let resizeFlushActive = false;
   let gameFrameQueue = null;
   let loop = null;
   let resizeUnsubscribe = null;
@@ -667,7 +714,11 @@ export function createAirGameBoot(input = {}) {
   let svgScanRoot = null;
   let svgEnsurePromises = new Map();
   const svgEnsureRejected = new Set();
+  const svgEnsureStartedAt = new Map();
   let svgRefreshNeeded = false;
+  // M701 R4: media-gate budget episode state (boot-clock ms).
+  let mediaGatePendingSinceMs = null;
+  let mediaGateTimedOut = false;
   let mediaDisposed = false;
   let bootResourceMap = null;
   let runtimeResourceMap = null;
@@ -732,6 +783,11 @@ export function createAirGameBoot(input = {}) {
     loopTicks: 0,
     modeSwitches: 0,
     mediaGatedFrames: 0,
+    mediaGateTimeouts: 0,
+    mediaGateFailOpenFrames: 0,
+    resizeDeferred: 0,
+    resizeCoalesced: 0,
+    resizeApplied: 0,
   };
 
   const boot = {
@@ -1420,6 +1476,7 @@ export function createAirGameBoot(input = {}) {
       env,
       platform: host,
       getBaseUrl: () => mediaBaseUrl(),
+      now: () => nowMs(),
     });
     boot.docImageLoader = docImageLoader;
     if (typeof doc.setImageLoader === 'function') doc.setImageLoader(docImageLoader);
@@ -1527,11 +1584,13 @@ export function createAirGameBoot(input = {}) {
       const tracked = Promise.resolve(raw).then(
         () => {
           svgEnsurePromises.delete(key);
+          svgEnsureStartedAt.delete(key);
           svgDecodedTotal += 1;
           if (!mediaDisposed) ensureSvgResources();
         },
         (err) => {
           svgEnsurePromises.delete(key);
+          svgEnsureStartedAt.delete(key);
           const still = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.get(key) : null;
           lastSvgError = errorMessage(err);
           if (still && still.status === 'error') svgFailedTotal += 1;
@@ -1540,6 +1599,7 @@ export function createAirGameBoot(input = {}) {
         },
       );
       svgEnsurePromises.set(key, tracked);
+      svgEnsureStartedAt.set(key, nowMs());
     }
   }
 
@@ -2081,11 +2141,64 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
-  function buildMediaSnapshot(loaderStatsOverride) {
+  // M701 R4: per-source pending ages for diagnostics. Doc image entries come from the
+  // loader's in-flight table (startedAt stamped when load() began); SVG entries come from
+  // svgEnsureStartedAt (startedAt stamped when ensure() was launched). Ages are measured
+  // against one snapshot clock reading so every source is comparable.
+  function pendingDocSources(nowValue) {
+    if (mediaDisposed || !docImageLoader || typeof docImageLoader.getPendingEntries !== 'function') return [];
+    let entries = null;
+    try {
+      entries = docImageLoader.getPendingEntries();
+    } catch {
+      entries = null;
+    }
+    if (!Array.isArray(entries)) return [];
+    const out = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const startedAt = typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt) ? entry.startedAt : nowValue;
+      out.push({
+        id: entry.id,
+        src: entry.src,
+        url: entry.url,
+        startedAt,
+        ageMs: Math.max(0, nowValue - startedAt),
+      });
+    }
+    return out;
+  }
+
+  function pendingSvgSources(nowValue) {
+    const out = [];
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      for (const key of svgEnsurePromises.keys()) {
+        const rawStartedAt = svgEnsureStartedAt.get(key);
+        const startedAt = typeof rawStartedAt === 'number' && Number.isFinite(rawStartedAt) ? rawStartedAt : nowValue;
+        out.push({ key, startedAt, ageMs: Math.max(0, nowValue - startedAt) });
+      }
+    }
+    return out;
+  }
+
+  function buildMediaSnapshot(loaderStatsOverride, nowOverride) {
     const fallbackLoaderStats = { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 };
     const loaderStats = loaderStatsOverride && typeof loaderStatsOverride === 'object'
       ? loaderStatsOverride
       : (readLoaderStatsSafe() || fallbackLoaderStats);
+    const snapshotNow = typeof nowOverride === 'number' && Number.isFinite(nowOverride) ? nowOverride : nowMs();
+    const docPendingSources = pendingDocSources(snapshotNow);
+    const svgPendingSources = pendingSvgSources(snapshotNow);
+    let oldestPendingAgeMs = null;
+    for (let i = 0; i < docPendingSources.length; i += 1) {
+      const age = docPendingSources[i].ageMs;
+      if (oldestPendingAgeMs === null || age > oldestPendingAgeMs) oldestPendingAgeMs = age;
+    }
+    for (let i = 0; i < svgPendingSources.length; i += 1) {
+      const age = svgPendingSources[i].ageMs;
+      if (oldestPendingAgeMs === null || age > oldestPendingAgeMs) oldestPendingAgeMs = age;
+    }
     let svgEntries = 0;
     let svgReady = 0;
     let svgPending = 0;
@@ -2102,6 +2215,16 @@ export function createAirGameBoot(input = {}) {
     return {
       state: pending > 0 ? 'pending' : 'ready',
       pending,
+      gate: {
+        // timeoutMs is null when the timeout is disabled (options.mediaGateTimeoutMs: Infinity).
+        timeoutMs: Number.isFinite(cfg.mediaGateTimeoutMs) ? cfg.mediaGateTimeoutMs : null,
+        pendingSince: mediaGatePendingSinceMs,
+        elapsedMs: mediaGatePendingSinceMs === null ? 0 : Math.max(0, snapshotNow - mediaGatePendingSinceMs),
+        timedOut: mediaGateTimedOut,
+        oldestPendingAgeMs,
+        timeouts: stats.mediaGateTimeouts,
+        failOpenFrames: stats.mediaGateFailOpenFrames,
+      },
       docImages: {
         loadCalls: loaderStats.loadCalls,
         decoded: loaderStats.decoded,
@@ -2110,6 +2233,7 @@ export function createAirGameBoot(input = {}) {
         fetchCalls: loaderStats.fetchCalls,
         decodeCalls: loaderStats.decodeCalls,
         dataUrlCalls: loaderStats.dataUrlCalls,
+        pendingSources: docPendingSources,
       },
       svg: {
         entries: svgEntries,
@@ -2120,6 +2244,7 @@ export function createAirGameBoot(input = {}) {
         decodedTotal: svgDecodedTotal,
         failedTotal: svgFailedTotal,
         lastError: lastSvgError,
+        pendingSources: svgPendingSources,
         // M566 populates resourceMap for lookup consumers; the AIR1 render plan does not
         // emit image quads for inline <svg> nodes yet (tracked as a finding).
         renderPlanSupported: false,
@@ -2588,11 +2713,89 @@ export function createAirGameBoot(input = {}) {
     return fallback();
   }
 
+  function sameViewportValue(a, b) {
+    return !!a && !!b && a.width === b.width && a.height === b.height && a.dpr === b.dpr;
+  }
+
+  // M701 R6: queue a resize observed while a frame (or deferred resize flush) is in flight.
+  // Coalescing decision: the latest viewport wins, intermediate sizes are dropped without a
+  // layout pass or virtual resize dispatch, and a resize that returns to the currently
+  // applied viewport cancels the pending target entirely. The queued viewport is applied
+  // once when the active frame ends (flushPendingResize).
+  function queueDeferredResize(next) {
+    if (!next) return false;
+    const applied = appliedViewport();
+    if (sameViewportValue(next, applied)) {
+      if (pendingResize) {
+        pendingResize = null;
+        stats.resizeCoalesced += 1;
+      }
+      return false;
+    }
+    if (pendingResize) {
+      if (sameViewportValue(next, pendingResize)) return true;
+      stats.resizeCoalesced += 1;
+    }
+    stats.resizeDeferred += 1;
+    pendingResize = { width: next.width, height: next.height, dpr: next.dpr };
+    return true;
+  }
+
+  function commitResizeViewport(next) {
+    viewport = { width: next.width, height: next.height, dpr: next.dpr };
+    boot.viewport = { ...viewport };
+    applyScreenCanvasSizing();
+  }
+
+  function dispatchVirtualResize() {
+    if (disposed) return;
+    if (webhost && typeof webhost.resize === 'function') {
+      try {
+        webhost.resize(viewport);
+      } catch (err) {
+        pushError({ phase: 'resize', message: errorMessage(err) });
+      }
+    }
+  }
+
+  // Runs after the active frame completes (render() finally) while `rendering` stays true so a
+  // reentrant render() from a resize listener fails closed. Each pass commits the coalesced
+  // viewport, reruns the synchronous layout pass, then dispatches one virtual window resize;
+  // a resize emitted from inside that dispatch is coalesced into one more pass (bounded).
+  function flushPendingResize() {
+    if (disposed || resizeFlushActive || !pendingResize) return false;
+    resizeFlushActive = true;
+    let passes = 0;
+    try {
+      while (pendingResize && !disposed && passes < MAX_DEFERRED_RESIZE_PASSES) {
+        const next = pendingResize;
+        pendingResize = null;
+        passes += 1;
+        commitResizeViewport(next);
+        refreshLayoutForResize();
+        stats.resizeApplied += 1;
+        if (disposed) break;
+        dispatchVirtualResize();
+      }
+    } finally {
+      resizeFlushActive = false;
+    }
+    return passes > 0;
+  }
+
   // Run a synchronous assembly layout pass for the new viewport (before game resize
   // listeners read geometry) with the canvas2d present hook suspended so the resize
   // listeners observe fresh clientWidth/clientHeight and layout boxes.
+  // M701 R6: never nest this pass inside an in-flight frame — a resize fired from a present
+  // hook or held rAF callback is deferred to flushPendingResize instead (nesting a second
+  // handle.renderFrame inside the outer frame is the same corruption class M680 D3 fixed
+  // for reentrant render()).
   function refreshLayoutForResize() {
-    if (!handle || disposed) return;
+    if (!handle || disposed) return false;
+    if (rendering && !resizeFlushActive) {
+      queueDeferredResize({ width: viewport.width, height: viewport.height, dpr: viewport.dpr });
+      return false;
+    }
     if (layoutFeedback && typeof layoutFeedback.invalidateBoxes === 'function') {
       try {
         layoutFeedback.invalidateBoxes();
@@ -2602,7 +2805,7 @@ export function createAirGameBoot(input = {}) {
     }
     syncLiveDocument();
     markRootDirty();
-    if (typeof handle.renderFrame !== 'function') return;
+    if (typeof handle.renderFrame !== 'function') return false;
     presentSuspended += 1;
     try {
       // Internal layout passes read (never tick) the clock: only explicit
@@ -2617,6 +2820,7 @@ export function createAirGameBoot(input = {}) {
     } finally {
       presentSuspended -= 1;
     }
+    return true;
   }
 
   // Initial layout pass for canvas pipeline modes (M558): scripts running during init see
@@ -2759,6 +2963,33 @@ export function createAirGameBoot(input = {}) {
     return true;
   }
 
+  // M701 R4: evaluate the media-gate time budget for one tick. A pending episode starts
+  // when the gate first observes pending media and is measured on the boot clock; once
+  // it reaches `options.mediaGateTimeoutMs` the gate fails open for the rest of that
+  // episode (`timedOut` latches until pending drops to 0) so a never-settling source can
+  // no longer starve the queued game rAF callbacks. Returns `{ pending, gated, timedOut,
+  // elapsedMs }`; `gated` is true only while the gate should still hold the frame.
+  function evaluateMediaGate(pendingCount) {
+    if (pendingCount <= 0) {
+      const hadEpisode = mediaGatePendingSinceMs !== null || mediaGateTimedOut;
+      mediaGatePendingSinceMs = null;
+      mediaGateTimedOut = false;
+      if (hadEpisode && !mediaDisposed) {
+        lastMediaSnapshot = buildMediaSnapshot();
+        boot.imageResources = lastMediaSnapshot;
+      }
+      return { pending: 0, gated: false, timedOut: false, elapsedMs: 0 };
+    }
+    const now = nowMs();
+    if (mediaGatePendingSinceMs === null) mediaGatePendingSinceMs = now;
+    const elapsedMs = Math.max(0, now - mediaGatePendingSinceMs);
+    if (!mediaGateTimedOut && elapsedMs >= cfg.mediaGateTimeoutMs) {
+      mediaGateTimedOut = true;
+      stats.mediaGateTimeouts += 1;
+    }
+    return { pending: pendingCount, gated: !mediaGateTimedOut, timedOut: mediaGateTimedOut, elapsedMs };
+  }
+
   function buildAbortedFrameResult(frameIndex, ts, drainInvoked, uploadResult, reason) {
     return {
       rendered: false,
@@ -2818,7 +3049,18 @@ export function createAirGameBoot(input = {}) {
       }
       syncLiveDocument();
       refreshMediaResources();
-      if (currentMediaPending() > 0) {
+      const mediaPendingCount = currentMediaPending();
+      const mediaGate = evaluateMediaGate(mediaPendingCount);
+      if (mediaGate.timedOut) {
+        // M701 R4: the pending episode exceeded its time budget — fail open. The frame
+        // below runs normally (queued game callbacks drain, overlay redraws) without
+        // waiting for the stuck source; `mediaReadyDirty` still triggers a redraw once
+        // the episode settles. Counters expose the fail-open frames in diagnostics.
+        stats.mediaGateFailOpenFrames += 1;
+        lastMediaSnapshot = buildMediaSnapshot();
+        boot.imageResources = lastMediaSnapshot;
+      }
+      if (mediaGate.gated) {
         // M669: hold queued game rAF callbacks while media is pending. Draining first
         // lets a shared-context game pass clear/repaint the default framebuffer on a
         // tick that never redraws the AIR1 overlay, leaving 3D-only captures (the
@@ -2951,6 +3193,7 @@ export function createAirGameBoot(input = {}) {
         upload: summarizeUpload(uploadResult),
         assembly: assemblyResult,
       };
+      if (mediaGate.timedOut) result.mediaGateTimedOut = true;
       boot.lastFrame = result;
       return result;
     } catch (err) {
@@ -2979,7 +3222,13 @@ export function createAirGameBoot(input = {}) {
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
     } finally {
-      rendering = false;
+      try {
+        if (pendingResize && !disposed) flushPendingResize();
+      } catch (err) {
+        pushError({ phase: 'resize-flush', message: errorMessage(err) });
+      } finally {
+        rendering = false;
+      }
     }
   }
 
@@ -2989,6 +3238,8 @@ export function createAirGameBoot(input = {}) {
 
   function cleanupResources() {
     const errors = [];
+    pendingResize = null;
+    resizeFlushActive = false;
     const attempt = (label, fn) => {
       if (typeof fn !== 'function') return;
       try {
@@ -3066,6 +3317,7 @@ export function createAirGameBoot(input = {}) {
     }
     mediaDisposed = true;
     svgEnsurePromises = new Map();
+    svgEnsureStartedAt.clear();
     svgEnsureRejected.clear();
     svgScanRoot = null;
     svgStyleBridge = null;
@@ -3653,6 +3905,13 @@ export function createAirGameBoot(input = {}) {
         const off = host.onResize((pushedViewport) => {
           if (disposed) return;
           const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          // M701 R6: a resize observed while a frame (or a deferred resize flush) is in
+          // flight must not nest a second layout pass / assembly frame inside the active
+          // one. Coalesce to the latest viewport and apply once when the frame ends.
+          if (rendering || resizeFlushActive) {
+            queueDeferredResize(next);
+            return;
+          }
           // ResizeObserver reports the observed screen canvas once on subscribe and again after
           // applyScreenCanvasSizing touches its style; when the applied viewport already matches,
           // rerunning the full layout pass and virtual resize dispatch is pure repeat work (and
@@ -3661,19 +3920,12 @@ export function createAirGameBoot(input = {}) {
           // readLiveViewport() may have synced the closure from host.getViewport() without
           // applying it, and a real resize to that size must still go through.
           const applied = appliedViewport();
-          if (next.width === applied.width && next.height === applied.height && next.dpr === applied.dpr) return;
-          viewport = { width: next.width, height: next.height, dpr: next.dpr };
-          boot.viewport = { ...viewport };
-          applyScreenCanvasSizing();
+          if (sameViewportValue(next, applied)) return;
+          commitResizeViewport(next);
           refreshLayoutForResize();
+          stats.resizeApplied += 1;
           if (disposed) return;
-          if (webhost && typeof webhost.resize === 'function') {
-            try {
-              webhost.resize(viewport);
-            } catch (err) {
-              pushError({ phase: 'resize', message: errorMessage(err) });
-            }
-          }
+          dispatchVirtualResize();
         });
         if (disposed) {
           if (typeof off === 'function') {
@@ -3939,6 +4191,12 @@ export function createAirGameBoot(input = {}) {
       screenCanvas: boot.screenCanvasSize ? { ...boot.screenCanvasSize } : null,
       modeSwitches: stats.modeSwitches,
       initialLayout: initialLayoutInfo ? { ...initialLayoutInfo } : null,
+      resize: {
+        pending: pendingResize ? { ...pendingResize } : null,
+        deferred: stats.resizeDeferred,
+        coalesced: stats.resizeCoalesced,
+        applied: stats.resizeApplied,
+      },
       glSourceUnwrap: glSourceUnwrap ? {
         installed: glSourceUnwrap.installed === true,
         methods: Array.isArray(glSourceUnwrap.methods) ? glSourceUnwrap.methods.slice() : [],
