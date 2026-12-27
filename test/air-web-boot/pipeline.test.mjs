@@ -130,6 +130,9 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
       presentSkipped: 0,
       presentErrors: 0,
       compositeCalls: 2,
+      // M810: no pre-draw snapshot was requested on this path (stub assembly
+      // never segments), so the snapshot counter stays at zero.
+      compositeSnapshotCalls: 0,
       // M737: stub plan carries no BACKDROP_BLUR items, so the hook does not
       // forward (pipeline still lazily built on first GL peek).
       compositeBackdropRuns: 0,

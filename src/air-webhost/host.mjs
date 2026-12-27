@@ -8,8 +8,10 @@
  * memory/injected localStorage + sessionStorage, timers (injected scheduler,
  * platform requestFrame loop, or host timer fallback), matchMedia over the
  * air-style media matcher, performance.now, navigator, viewport fields,
- * URLSearchParams, console proxy and the script runner. No host DOM globals,
- * no dynamic code generation and no node: imports are used in this module.
+ * URLSearchParams, a virtual-element-safe ResizeObserver shim (native targets
+ * forward to an injected native observer), console proxy and the script runner.
+ * No host DOM globals, no dynamic code generation and no node: imports are
+ * used in this module.
  */
 import { VEvent } from '../air-vnode/events.mjs';
 import { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
@@ -21,6 +23,7 @@ import { createTimerService } from './timers.mjs';
 import { createHostConsole } from './console.mjs';
 import { createScriptRunner } from './scripts.mjs';
 import { VURLSearchParams } from './url.mjs';
+import { createResizeObserverService } from './resize-observer.mjs';
 
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
@@ -200,6 +203,18 @@ export function createAirWebHost(options = {}) {
   const URLSearchParamsCtor = typeof options.URLSearchParams === 'function'
     ? options.URLSearchParams
     : (env.URLSearchParams && typeof env.URLSearchParams === 'function' ? env.URLSearchParams : VURLSearchParams);
+  const nativeResizeObserverCtor = typeof options.ResizeObserver === 'function'
+    ? options.ResizeObserver
+    : (env.ResizeObserver && typeof env.ResizeObserver === 'function' ? env.ResizeObserver : null);
+  const resizeObserverService = createResizeObserverService({
+    doc,
+    nativeCtor: nativeResizeObserverCtor,
+    isDisposed: () => disposed,
+    onCallbackError: (err) => {
+      hostConsole.error('ResizeObserver callback threw:', err);
+    },
+  });
+  const ResizeObserverCtor = resizeObserverService.ResizeObserver;
 
   function makeEvent(type, init) {
     const eventOptions = init && typeof init === 'object' ? init : {};
@@ -558,6 +573,7 @@ export function createAirWebHost(options = {}) {
   win.Event = EventCtor;
   win.CustomEvent = CustomEventCtor;
   win.ErrorEvent = ErrorEventCtor;
+  win.ResizeObserver = ResizeObserverCtor;
   win.postMessage = selfPostMessage;
   win.close = closeWindow;
   Object.defineProperty(win, 'closed', {
@@ -603,6 +619,7 @@ export function createAirWebHost(options = {}) {
     if (typeof win.onresize === 'function') {
       try { win.onresize.call(win, event); } catch (err) { hostConsole.error('window.onresize threw:', err); }
     }
+    try { resizeObserverService.checkSizes(); } catch { /* isolated observer failure */ }
     return getViewportCopy();
   }
 
@@ -644,6 +661,7 @@ export function createAirWebHost(options = {}) {
     disposed = true;
     try { timerService.dispose(); } catch { /* ignore */ }
     try { mediaTracker.clear(); } catch { /* ignore */ }
+    try { resizeObserverService.dispose(); } catch { /* ignore */ }
     if (doc._eventErrorHandler === docEventErrorHandler) {
       doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
     }
@@ -662,6 +680,7 @@ export function createAirWebHost(options = {}) {
     localStorage: storage,
     sessionStorage,
     URLSearchParams: URLSearchParamsCtor,
+    ResizeObserver: ResizeObserverCtor,
     matchMedia: matchMediaFn,
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,

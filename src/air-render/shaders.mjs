@@ -38,7 +38,7 @@
  * uTexture (sampler2D)、uGradTable (sampler2D)。全部片元分支统一输出预乘 alpha，配合
  * blendFunc(ONE, ONE_MINUS_SRC_ALPHA) 使用。
  *
- * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 7 位 0..6，高位保留给扩展）：
+ * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 8 位 0..7，高位保留给扩展）：
  *   bit0 (1)  OUTER_SHADOW   外阴影：aExtra=[blur, spread, offsetX, offsetY]，矩形为未外扩元素盒。
  *   bit1 (2)  INSET_SHADOW   内阴影：aExtra 同上，矩形为未外扩元素盒。
  *   bit2 (4)  ALPHA_FROM_R   任意纹理类按 R8 覆盖度采样：texel 取 vec4(1,1,1,texel.r)。
@@ -58,6 +58,12 @@
  *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
  *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
  *                            远处空白 strokeCov=0 被 discard，只画空心描边，不铺灰底。非 GLYPH 忽略本位。
+ *   bit7 (128) CLIP_PATH    具体 clip-path 形状裁剪（M788）：aParams.z（auxHandle）为 clip 数据
+ *                            纹理行槽，形状在 uClipTable（TEXTURE_UNIT_CLIP=2）中按
+ *                            CLIP_TABLE_LAYOUT 布局；片元在全部 kind/阴影分支发射前以
+ *                            clipShapeCoverage 乘覆盖（界外 discard）。形状几何为布局帧
+ *                            CSS px（顶点着色器以 uClipScroll 把屏幕坐标换回布局帧），
+ *                            与 aClipRect 的屏幕帧矩形裁剪同时生效（取交集）。
  * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
  * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
  * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
@@ -71,6 +77,7 @@ import {
 
 export const TEXTURE_UNIT_MAIN = 0;
 export const TEXTURE_UNIT_GRAD = 1;
+export const TEXTURE_UNIT_CLIP = 2;
 
 export const INSTANCE_FLAGS = Object.freeze({
   NONE: 0,
@@ -81,9 +88,54 @@ export const INSTANCE_FLAGS = Object.freeze({
   UV_FLIP_Y: 16,
   GLYPH_RGBA: 32,
   GLYPH_STROKE: 64,
+  CLIP_PATH: 128,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0x7f;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0xff;
+
+// M788 clip-path shader bound: the polygon branch rasterizes at most this
+// many vertices by texelFetch from the clip data texture (see batch.mjs
+// ClipShapeTableBuilder). Matches air-composite blur.mjs MAX_MASK_POINTS.
+// Polygons beyond the bound are dropped at pack time (documented follow-up,
+// not silently clipped to a prefix).
+export const MAX_CLIP_POLYGON_POINTS = 64;
+
+// Data-texture layout for the concrete clip shapes (RGBA32F, NEAREST):
+// - one row per shape slot; row `slot` holds the shape's parameters.
+// - texel (0, slot) = [kind, fillRule, pointCount, 0] (kind: CLIP_SHAPE_KIND)
+// - polygon: texel (1 + 2i, slot) = [x, y, 0, 0] (vertex i); the paired
+//   texel (2 + 2i, slot) is reserved (zeroed). Signed distance and the
+//   winding / even-odd verdict are computed per fragment in the shader
+//   (mirroring air-composite blur.mjs), CSS px in the layout frame.
+// - inset:   texel (1, slot) = [x, y, w, h], texel (2, slot) =
+//   [rhTL, rhTR, rhBR, rhBL] (horizontal radii, CSS px), texel (3, slot) =
+//   [rvTL, rvTR, rvBR, rvBL] (vertical radii).
+// - circle:  texel (1, slot) = [centerX, centerY, radius, 0]
+// - ellipse: texel (1, slot) = [centerX, centerY, radiusX, radiusY]
+export const CLIP_SHAPE_KIND = Object.freeze({
+  NONE: 0,
+  POLYGON: 1,
+  INSET: 2,
+  CIRCLE: 3,
+  ELLIPSE: 4,
+});
+
+export const CLIP_FILL_RULE = Object.freeze({
+  NONZERO: 0,
+  EVENODD: 1,
+});
+
+export const CLIP_TABLE_LAYOUT = Object.freeze({
+  TEXELS_PER_HEADER: 1,
+  FLOATS_PER_TEXEL: 4,
+  // 1 header + 2 texels/point * 64 points = 129 texels per polygon row.
+  POLYGON_TEXELS_PER_POINT: 2,
+  INSET_TEXELS: 4,
+  UNIFORM_TEXELS_PER_SHAPE: 2,
+  INTERNAL_FORMAT: 'RGBA32F',
+});
+
+export const CLIP_TABLE_WIDTH = 1 + CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT * MAX_CLIP_POLYGON_POINTS;
 
 export const GRADIENT_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_STOP: 2,
@@ -128,6 +180,7 @@ export const MAIN_VERTEX_SHADER = [
   ATTRIBUTE_DECLS,
   'uniform vec2 uViewport;',
   'uniform float uDpr;',
+  'uniform vec2 uClipScroll;',
   'out vec2 vLocalPx;',
   'out vec2 vHalfSizePx;',
   'out vec2 vScreenPos;',
@@ -140,6 +193,8 @@ export const MAIN_VERTEX_SHADER = [
   'flat out vec4 vBorderColor;',
   'flat out vec4 vClipRect;',
   'flat out vec4 vUVRect;',
+  'out vec2 vLayoutPos;',
+  'flat out float vClipSlot;',
   'void main() {',
   '  int flags = int(aParams.w + 0.5);',
   '  vec2 size = aPosSize.zw;',
@@ -170,6 +225,8 @@ export const MAIN_VERTEX_SHADER = [
   '  vBorderColor = aBorderColor;',
   '  vClipRect = aClipRect;',
   '  vUVRect = aUVRect;',
+  '  vLayoutPos = screenPos + uClipScroll;',
+  '  vClipSlot = aParams.z;',
   '}',
 ].join('\n');
 
@@ -179,6 +236,7 @@ export const MAIN_FRAGMENT_SHADER = [
   'precision highp int;',
   'uniform highp sampler2D uTexture;',
   'uniform highp sampler2D uGradTable;',
+  'uniform highp sampler2D uClipTable;',
   'uniform float uDpr;',
   'in vec2 vLocalPx;',
   'in vec2 vHalfSizePx;',
@@ -192,6 +250,8 @@ export const MAIN_FRAGMENT_SHADER = [
   'flat in vec4 vBorderColor;',
   'flat in vec4 vClipRect;',
   'flat in vec4 vUVRect;',
+  'in vec2 vLayoutPos;',
+  'flat in float vClipSlot;',
   'out vec4 outColor;',
   `const int KIND_SOLID = ${RENDER_KIND.BOX};`,
   `const int KIND_BOX = ${RENDER_KIND.BOX};`,
@@ -210,6 +270,12 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_UV_FLIP_Y = ${INSTANCE_FLAGS.UV_FLIP_Y};`,
   `const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`,
   `const int FLAG_GLYPH_STROKE = ${INSTANCE_FLAGS.GLYPH_STROKE};`,
+  `const int FLAG_CLIP_PATH = ${INSTANCE_FLAGS.CLIP_PATH};`,
+  `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
+  `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
+  `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
+  `const int CLIP_KIND_CIRCLE = ${CLIP_SHAPE_KIND.CIRCLE};`,
+  `const int CLIP_KIND_ELLIPSE = ${CLIP_SHAPE_KIND.ELLIPSE};`,
   `const int MAX_GRADIENT_STOPS = ${GRADIENT_TABLE_LAYOUT.MAX_STOPS};`,
   'float cornerRadiusAt(vec2 p, vec4 r) {',
   '  if (p.x < 0.0) {',
@@ -288,6 +354,92 @@ export const MAIN_FRAGMENT_SHADER = [
   '  vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);',
   '  return ringPremul + fillPart;',
   '}',
+  '// M788: concrete clip-path coverage at a layout-frame point. The shape',
+  '// lives in the clip data texture row int(vClipSlot + 0.5) (batch.mjs',
+  '// ClipShapeTableBuilder layout); returns 1 inside, 0 outside with a',
+  '// 1px-density AA band at the boundary. Mirrors the CPU reference in',
+  '// batch.mjs (clipShapeCoveragePx).',
+  'float clipShapeCoverage(vec2 p, int slot) {',
+  '  if (slot < 0) return 1.0;',
+  '  vec4 head = texelFetch(uClipTable, ivec2(0, slot), 0);',
+  '  int shapeKind = int(head.x + 0.5);',
+  '  int pointCount = int(head.z + 0.5);',
+  '  if (shapeKind == CLIP_KIND_POLYGON) {',
+  '    if (pointCount < 3) return 0.0;',
+  '    int n = min(pointCount, MAX_CLIP_POINTS);',
+  '    float minDist = 1.0e9;',
+  '    bool inside = false;',
+  '    int winding = 0;',
+  '    vec2 prev = texelFetch(uClipTable, ivec2(1 + (n - 1) * 2, slot), 0).xy;',
+  '    for (int i = 0; i < n; i++) {',
+  '      vec2 cur = texelFetch(uClipTable, ivec2(1 + i * 2, slot), 0).xy;',
+  '      vec2 ab = cur - prev;',
+  '      float len2 = dot(ab, ab);',
+  '      float segT = len2 > 0.0 ? clamp(dot(p - prev, ab) / len2, 0.0, 1.0) : 0.0;',
+  '      float edgeD = length(p - (prev + ab * segT));',
+  '      if (edgeD < minDist) minDist = edgeD;',
+  '      if (head.y > 0.5) {',
+  '        if ((prev.y > p.y) != (cur.y > p.y)',
+  '          && p.x < (cur.x - prev.x) * (p.y - prev.y) / (cur.y - prev.y) + prev.x) {',
+  '          inside = !inside;',
+  '        }',
+  '      } else {',
+  '        float cross = (p.x - prev.x) * (cur.y - prev.y) - (p.y - prev.y) * (cur.x - prev.x);',
+  '        if (prev.y <= p.y) {',
+  '          if (cur.y > p.y && cross > 0.0) winding += 1;',
+  '        } else if (cur.y <= p.y && cross < 0.0) {',
+  '          winding -= 1;',
+  '        }',
+  '      }',
+  '      prev = cur;',
+  '    }',
+  '    inside = head.y > 0.5 ? inside : (winding != 0);',
+  '    return clamp(0.5 - (inside ? -minDist : minDist) * uDpr, 0.0, 1.0);',
+  '  }',
+  '  if (shapeKind == CLIP_KIND_CIRCLE) {',
+  '    vec4 c = texelFetch(uClipTable, ivec2(1, slot), 0);',
+  '    if (c.z <= 0.0) return 0.0;',
+  '    return clamp(0.5 - (length(p - c.xy) - c.z) * uDpr, 0.0, 1.0);',
+  '  }',
+  '  if (shapeKind == CLIP_KIND_ELLIPSE) {',
+  '    vec4 c = texelFetch(uClipTable, ivec2(1, slot), 0);',
+  '    if (c.z <= 0.0 || c.w <= 0.0) return 0.0;',
+  '    float d = (length((p - c.xy) / c.zw) - 1.0) * min(c.z, c.w);',
+  '    return clamp(0.5 - d * uDpr, 0.0, 1.0);',
+  '  }',
+  '  if (shapeKind == CLIP_KIND_INSET) {',
+  '    vec4 r = texelFetch(uClipTable, ivec2(1, slot), 0);',
+  '    vec4 rh = texelFetch(uClipTable, ivec2(2, slot), 0);',
+  '    vec4 rv = texelFetch(uClipTable, ivec2(3, slot), 0);',
+  '    vec2 lp = p - r.xy;',
+  '    vec2 halfSize = r.zw * 0.5;',
+  '    if (lp.x < 0.0 || lp.y < 0.0 || lp.x > r.z || lp.y > r.w) {',
+  '      vec2 dq = max(vec2(-lp.x, -lp.y), vec2(0.0));',
+  '      vec2 dq2 = max(lp - r.zw, vec2(0.0));',
+  '      return clamp(0.5 - length(max(dq, dq2)) * uDpr, 0.0, 1.0);',
+  '    }',
+  '    float crx = rh.x;',
+  '    float cry = rv.x;',
+  '    if (lp.x > r.z - crx && lp.y < cry) { crx = rh.y; cry = rv.y; }',
+  '    else if (lp.x > r.z - crx && lp.y >= r.w - cry) { crx = rh.z; cry = rv.z; }',
+  '    else if (lp.x <= crx && lp.y >= r.w - cry) { crx = rh.w; cry = rv.w; }',
+  '    if (crx > 0.0 && cry > 0.0) {',
+  '      bool inCornerX = lp.x <= crx || lp.x >= r.z - crx;',
+  '      bool inCornerY = lp.y <= cry || lp.y >= r.w - cry;',
+  '      if (inCornerX && inCornerY) {',
+  '        float cxp = lp.x <= crx ? crx : r.z - crx;',
+  '        float cyp = lp.y <= cry ? cry : r.w - cry;',
+  '        float q = length((lp - vec2(cxp, cyp)) / vec2(crx, cry));',
+  '        if (q > 1.0) return clamp(0.5 - (q - 1.0) * min(crx, cry) * uDpr, 0.0, 1.0);',
+  '        float inDist = min(min(crx - abs(lp.x - cxp), cry - abs(lp.y - cyp)), (1.0 - q) * min(crx, cry));',
+  '        return clamp(0.5 + inDist * uDpr, 0.0, 1.0);',
+  '      }',
+  '    }',
+  '    float insideDist = min(min(lp.x, lp.y), min(r.z - lp.x, r.w - lp.y));',
+  '    return clamp(0.5 + insideDist * uDpr, 0.0, 1.0);',
+  '  }',
+  '  return 1.0;',
+  '}',
   'void main() {',
   '  if (vClipRect.z >= 0.0 && vClipRect.w >= 0.0) {',
   '    if (vScreenPos.x < vClipRect.x || vScreenPos.y < vClipRect.y ||',
@@ -297,6 +449,9 @@ export const MAIN_FRAGMENT_SHADER = [
   '  }',
   '  int kind = int(vParams.x + 0.5);',
   '  int flags = int(vParams.w + 0.5);',
+  '  float clipCov = ((flags & FLAG_CLIP_PATH) != 0)',
+  '    ? clipShapeCoverage(vLayoutPos, int(vClipSlot + 0.5)) : 1.0;',
+  '  if (clipCov <= 0.0) discard;',
   '  vec4 radiiPx = vRadius * uDpr;',
   '  if ((flags & FLAG_OUTER_SHADOW) != 0) {',
   '    float blurPx = max(vExtra.x * uDpr, 0.0);',
@@ -308,7 +463,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float shadowMask = gaussianTail(d, sigma);',
   '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
   '    shadowMask *= (1.0 - interior);',
-  '    float a = vColor.a * shadowMask;',
+  '    float a = vColor.a * shadowMask * clipCov;',
   '    if (a <= 0.0) {',
   '      discard;',
   '    }',
@@ -324,7 +479,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
   '    float sigma = blurPx * 0.5;',
   '    float shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
-  '    float a = vColor.a * shadowMask;',
+  '    float a = vColor.a * shadowMask * clipCov;',
   '    if (a <= 0.0) {',
   '      discard;',
   '    }',
@@ -340,7 +495,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
-  '    vec4 outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor);',
+  '    vec4 outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor) * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',
@@ -367,7 +522,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
-  '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor);',
+  '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor) * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',
@@ -386,7 +541,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    }',
   '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
-  '    vec4 outC = gradPremul * covOuter;',
+  '    vec4 outC = gradPremul * covOuter * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',
@@ -431,7 +586,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);',
   '      vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
   '      vec4 fillPremul = toPremul(vColor) * fillCov;',
-  '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter;',
+  '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter * clipCov;',
   '      if (outC.a <= 0.0) {',
   '        discard;',
   '      }',
@@ -439,7 +594,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      return;',
   '    }',
   '    vec4 combined = texel * vColor;',
-  '    vec4 outC = toPremul(combined) * covOuter;',
+  '    vec4 outC = toPremul(combined) * covOuter * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',

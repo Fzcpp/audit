@@ -584,27 +584,32 @@ class EnvState {
     const nextHeight = nonNegative(nextH, 'height');
     const nextDprValidated = positive(nextDpr, 'dpr');
 
-    this.rootPx = nextRootPx;
-    this._orientationOverride = nextOrientationOverride;
-    this.width = nextWidth;
-    this.height = nextHeight;
-    this.dpr = nextDprValidated;
-    // A `safeArea`/`safeAreaInsets` patch on the viewport object updates the
-    // inset source for the same atomic call; callers that only pass geometry
-    // keep the previous insets (rotation handling lives in the caller, never
-    // guessed from width/height).
-    let insetMask = 0;
+    // Validate the inset patch BEFORE mutating any geometry: a rejected
+    // inset (negative distance, or a wx rect wider than the patched window)
+    // must leave the whole viewport patch unapplied (atomic setViewport).
+    // A `safeArea`-keyed patch carries a wx safe RECT by contract, so wrap
+    // it as `{ safeArea: rect }` — passing the bare rect would be read as
+    // inset distances. Derive against the patched window size. Callers
+    // that only pass geometry keep the previous insets (rotation handling
+    // lives in the caller, never guessed from width/height).
+    let nextInsets = null;
     if (patch.safeAreaInsets !== undefined || patch.safeArea !== undefined || patch['safe-area'] !== undefined) {
-      const prevInsets = this.safeAreaInsets;
-      // A `safeArea`-keyed patch carries a wx safe RECT by contract, so wrap
-      // it as `{ safeArea: rect }` — passing the bare rect would be read as
-      // inset distances. Derive against the patched window size.
-      const nextInsets = normalizeSafeAreaInsetsInput(
+      nextInsets = normalizeSafeAreaInsetsInput(
         patch.safeAreaInsets !== undefined
           ? patch.safeAreaInsets
           : { safeArea: patch.safeArea ?? patch['safe-area'] },
         { width: nextWidth, height: nextHeight },
       );
+    }
+
+    this.rootPx = nextRootPx;
+    this._orientationOverride = nextOrientationOverride;
+    this.width = nextWidth;
+    this.height = nextHeight;
+    this.dpr = nextDprValidated;
+    let insetMask = 0;
+    if (nextInsets !== null) {
+      const prevInsets = this.safeAreaInsets;
       for (const edge of SAFE_AREA_EDGES) {
         if (nextInsets[edge] !== prevInsets[edge]) insetMask |= SAFE_AREA_EDGE_BITS[edge];
       }

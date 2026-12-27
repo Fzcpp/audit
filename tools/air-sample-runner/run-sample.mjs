@@ -46,8 +46,8 @@
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
  *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
- *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off]
- *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
+ *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
+ *     [--audio|--no-audio] [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -302,6 +302,15 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
         options.scriptErrors = value;
         break;
       }
+      // M812: --hold-clock forwards the M763 opt-in held clock; --no-hold-clock
+      // explicitly leaves it off (the boot default). Values are refused, never
+      // silently consumed as the next argument.
+      case '--hold-clock': options.holdClockWhileMediaGated = true; break;
+      case '--no-hold-clock': options.holdClockWhileMediaGated = false; break;
+      case '--audio': options.audio = true; break;
+      // M812 (M736-B3): the runner installs the WebAudio shim by default;
+      // --no-audio is the explicit opt-out.
+      case '--no-audio': options.audio = false; break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
@@ -334,6 +343,10 @@ export function formatSampleHelp() {
     '  --min-frames <n>         Rendered frames required for ready (default: 3)',
     '  --pin-render-scale <n>   Pin the game render-scale setting to 0.5|0.75|1 before capture for deterministic captures (default: unpinned)',
     '  --pin-auto-quality <m>   Pin the adaptive quality ladder: off disables it, on leaves it enabled (default: unpinned)',
+    '  --hold-clock             Forward holdClockWhileMediaGated=true (M763 held clock while media-gated; default: off)',
+    '  --no-hold-clock          Explicitly leave the held clock off (boot default)',
+    '  --audio                  Install the WebAudio shim (default: installed; see --no-audio)',
+    '  --no-audio               Opt out of the default WebAudio shim install (M812)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
@@ -427,6 +440,21 @@ export function parseSamplePollValue(rawVal) {
         autoQuality: typeof parsed.qualityPin.autoQuality === 'boolean' ? parsed.qualityPin.autoQuality : null,
       }
       : { renderScale: null, autoQuality: null },
+    // M812: resolved audio request + forwarded boot flags from the in-page
+    // runner (null when the page never published them — pre-M812 boots).
+    audioRequested: typeof parsed.audioRequested === 'boolean' ? parsed.audioRequested : null,
+    bootOptions: isObjectLike(parsed.bootOptions)
+      ? {
+        holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
+          ? parsed.bootOptions.holdClockWhileMediaGated
+          : null,
+        // M812 round-2 (review P2-2): bounded shaping — boolean-or-plain-object
+        // or null; junk (string/number/array) never flows into the report.
+        ...('audio' in parsed.bootOptions
+          ? { audio: shapedAudioValue(parsed.bootOptions.audio) }
+          : {}),
+      }
+      : null,
   };
 }
 
@@ -510,13 +538,28 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * never fabricated), the `resourceMap` counters (`size` / `syncedSvg` / `syncedDoc` /
  * `aliasedDoc` / `replaced` / `removed`), and the `baseUrl` block (`url` / `cached` /
  * `resolves` / `liveDocImages` / `scanPending`) the boot publishes beside them — all
- * recorded-only like the M728 counters. Assembly evidence
+ * recorded-only like the M728 counters. Held-clock / composite evidence (M808,
+ * M737/M763 + M715): the gate block also copies `heldTicks` / `heldMsLast` /
+ * `heldMsTotal` and the opt-in held-clock fields (`holdClock` / `clockHeld` /
+ * `heldElapsedMs` / `heldMs`), and the frames split copies `compositeCalls` /
+ * `compositeBackdropRuns` / `loopTicks` — all recorded-only, junk stays `null`.
+ * Assembly evidence
  * (M728, M696 root-cause #1): `assembly` carries the runtime snapshot's `lastFrame` counters
  * (`instanceCount` / `drawCalls` / `textureUploads`, normally under
  * `diagnostics.assembly.diagnostics.lastFrame` or `diagnostics.assembly.stats.lastFrame`) plus
  * `drawnBoxes` / `drawnTextRuns` / `drawnGlyphs`, so `instanceCount=0` on a pass is visible
  * instead of reading as healthy. `layout` / `documentSync` carry their stats counters
- * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. All shaped
+ * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. Audio
+ * evidence (M812, M736-B3 follow-up): `audio` carries the boot's WebAudio-shim counters
+ * (`enabled` / `installed` / `disposed` / `contextCount` / `nodeCount` / `bufferCount` /
+ * `edgeCount`), or `null` when the boot omits them. Held-clock evidence (M812, M763/M737):
+ * `clockHold` carries `{ holdClock, clockHeld, heldElapsedMs, heldMs, heldTicks,
+ * heldMsLast, heldMsTotal, holdOffsetMs }` — the gate flags/counters from
+ * `imageResources.gate` plus the boot clock's `holdOffsetMs`. M763 boots always publish
+ * the gate and the clock, so `clockHold` is only populated when hold was enabled or ever
+ * active (`holdClock === true`, `clockHeld === true`, any held/offset counter > 0);
+ * default-off M763 runs and pre-M763 boots both read `null` here, while the raw gate
+ * fields still ride inside `imageResources.gate`. All shaped
  * fields are recorded-only (never fail the report by themselves, M622/M713 precedent); missing
  * or junk values stay `null`, never fabricated.
  */
@@ -524,19 +567,38 @@ function finiteOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
+// M812 round-2 (review P2-2): the boot audio surface is boolean-or-plain-object
+// (`options.audio` / `options.installAudio` in air-web-boot; anything else is
+// refused there). Report shaping mirrors that contract: only a boolean or a
+// non-array plain object survives verbatim, everything else becomes `null`.
+function isPlainAudioValue(v) {
+  return typeof v === 'boolean'
+    || (v !== null && typeof v === 'object' && !Array.isArray(v));
+}
+
+function shapedAudioValue(v) {
+  return isPlainAudioValue(v) ? v : null;
+}
+
 // M728: bounded counter shaping for the media/assembly/layout evidence blocks. Only finite
 // numbers, booleans and short strings survive. M766 adds the per-source lists, lastError
 // strings and resourceMap/baseUrl blocks below, each bounded the same way (never verbatim).
+const COUNT_BLOCK_BOOL_FIELDS = new Set([
+  'timedOut', 'renderPlanSupported', 'cached', 'scanPending',
+  // M808: M737/M763 held-clock booleans on the gate block.
+  'holdClock', 'clockHeld',
+]);
+
 function shapeCountBlock(src, fields) {
   if (!isObjectLike(src) || Array.isArray(src)) return null;
   const out = {};
   for (const field of fields) {
     const v = src[field];
-    // Field kind is fixed by the boot contract: `timedOut` / `renderPlanSupported` /
-    // `cached` / `scanPending` are booleans, everything else in these blocks is a finite
-    // counter. Reading a number field as a string (or vice versa) is junk evidence and
-    // stays null.
-    if (field === 'timedOut' || field === 'renderPlanSupported' || field === 'cached' || field === 'scanPending') {
+    // Field kind is fixed by the boot contract: the boolean fields above are
+    // booleans, everything else in these blocks is a finite counter. Reading
+    // a number field as a string (or vice versa) is junk evidence and stays
+    // null.
+    if (COUNT_BLOCK_BOOL_FIELDS.has(field)) {
       out[field] = typeof v === 'boolean' ? v : null;
     } else if (typeof v === 'number') {
       out[field] = finiteOrNull(v);
@@ -549,7 +611,11 @@ function shapeCountBlock(src, fields) {
 
 const IMAGE_RESOURCES_FIELDS = {
   // M766: `pendingSince` joins the gate counters (raw boot ms timestamp; null when idle).
-  gate: ['timeoutMs', 'pendingSince', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames'],
+  // M808/M812: M737 held-clock counters (`heldTicks`/`heldMsLast`/`heldMsTotal`) and the
+  // M763 opt-in held clock (`holdClock`/`clockHeld` booleans + `heldElapsedMs`/
+  // `heldMs`) join them — previously dropped, so a media-gate hold absorbing the
+  // game's frame delta (M715) was invisible in a standard sample report.
+  gate: ['timeoutMs', 'pendingSince', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames', 'heldTicks', 'heldMsLast', 'heldMsTotal', 'holdClock', 'clockHeld', 'heldElapsedMs', 'heldMs'],
   docImages: ['loadCalls', 'decoded', 'failed', 'pending', 'fetchCalls', 'decodeCalls', 'dataUrlCalls'],
   svg: ['entries', 'pending', 'ready', 'error', 'decodeInFlight', 'decodedTotal', 'failedTotal', 'renderPlanSupported'],
   textures: ['uploaded', 'failed', 'pages', 'poolFree', 'poolRetired', 'reused', 'highWater'],
@@ -734,6 +800,60 @@ function shapeAssemblySummary(assembly) {
   };
 }
 
+// M812 (M736-B3): bounded shaping of the boot's WebAudio-shim counters
+// (`diagnostics.audio`). Only booleans and finite counters survive; a missing
+// or non-object block stays `null` (pre-shim boots / fake boots), never
+// fabricated zeros. Recorded-only.
+function shapeAudioSummary(audio) {
+  if (!isObjectLike(audio) || Array.isArray(audio)) return null;
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  return {
+    enabled: bool(audio.enabled),
+    installed: bool(audio.installed),
+    disposed: bool(audio.disposed),
+    contextCount: finiteOrNull(audio.contextCount),
+    nodeCount: finiteOrNull(audio.nodeCount),
+    bufferCount: finiteOrNull(audio.bufferCount),
+    edgeCount: finiteOrNull(audio.edgeCount),
+  };
+}
+
+// M812 round-2 (review P2-1): bounded shaping of the held-clock episode. Gate
+// flags/counters come from `imageResources.gate` (already trimmed by
+// `shapeImageResourcesSummary`); `holdOffsetMs` comes from the boot clock's
+// stats (`diagnostics.clock.holdOffsetMs`). Real M763 boots always publish the
+// gate (held.* always defined) and the clock (`holdOffsetMs` initialised 0), so
+// "a source exists" cannot distinguish a default-off run from a pre-M763 boot:
+// a run that requested hold but never held would read as zeros either way. The
+// block is therefore populated only when there is evidence hold was enabled or
+// ever active (`holdClock === true`, `clockHeld === true`, or any held/offset
+// counter > 0); otherwise it stays `null` and the raw gate fields still ride
+// inside `imageResources.gate`. Recorded-only.
+function shapeClockHoldSummary(imageResources, clock) {
+  const gate = imageResources && isObjectLike(imageResources.gate) ? imageResources.gate : null;
+  const holdOffsetMs = clock && isObjectLike(clock) ? finiteOrNull(clock.holdOffsetMs) : null;
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  const sum = {
+    holdClock: gate ? bool(gate.holdClock) : null,
+    clockHeld: gate ? bool(gate.clockHeld) : null,
+    heldElapsedMs: gate ? finiteOrNull(gate.heldElapsedMs) : null,
+    heldMs: gate ? finiteOrNull(gate.heldMs) : null,
+    heldTicks: gate ? finiteOrNull(gate.heldTicks) : null,
+    heldMsLast: gate ? finiteOrNull(gate.heldMsLast) : null,
+    heldMsTotal: gate ? finiteOrNull(gate.heldMsTotal) : null,
+    holdOffsetMs,
+  };
+  const everActive = sum.holdClock === true
+    || sum.clockHeld === true
+    || (sum.heldElapsedMs || 0) > 0
+    || (sum.heldMs || 0) > 0
+    || (sum.heldTicks || 0) > 0
+    || (sum.heldMsLast || 0) > 0
+    || (sum.heldMsTotal || 0) > 0
+    || (sum.holdOffsetMs || 0) > 0;
+  return everActive ? sum : null;
+}
+
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
@@ -745,6 +865,9 @@ export function shapeDiagnosticsSummary(sample) {
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
     ? s.frameCount
     : (frames && typeof frames.renderedFrames === 'number' ? frames.renderedFrames : null);
+  // M812 round-2 (review nit): shape the media snapshot once — the clock-hold
+  // shaper reads the same trimmed gate instead of re-shaping a second copy.
+  const shapedImageResources = diag ? shapeImageResourcesSummary(diag.imageResources) : null;
   return {
     present: diag !== null,
     version: diag && typeof diag.version === 'string' ? diag.version : null,
@@ -767,6 +890,12 @@ export function shapeDiagnosticsSummary(sample) {
     sharedGlPresentedFrames: frames && typeof frames.sharedGlPresentedFrames === 'number' && Number.isFinite(frames.sharedGlPresentedFrames) ? frames.sharedGlPresentedFrames : null,
     presentSkipped: frames && typeof frames.presentSkipped === 'number' && Number.isFinite(frames.presentSkipped) ? frames.presentSkipped : null,
     presentErrors: frames && typeof frames.presentErrors === 'number' && Number.isFinite(frames.presentErrors) ? frames.presentErrors : null,
+    // M808: composite present split (M737 default-pipeline forwards) + loop
+    // ticks — recorded-only like the M622 present counters above; absent on
+    // pre-M737 boots stays null, never fabricated.
+    compositeCalls: frames && typeof frames.compositeCalls === 'number' && Number.isFinite(frames.compositeCalls) ? frames.compositeCalls : null,
+    compositeBackdropRuns: frames && typeof frames.compositeBackdropRuns === 'number' && Number.isFinite(frames.compositeBackdropRuns) ? frames.compositeBackdropRuns : null,
+    loopTicks: frames && typeof frames.loopTicks === 'number' && Number.isFinite(frames.loopTicks) ? frames.loopTicks : null,
     mediaGatedFrames: frames && typeof frames.mediaGatedFrames === 'number' && Number.isFinite(frames.mediaGatedFrames) ? frames.mediaGatedFrames : null,
     pendingGameCallbacks: lastFrame && typeof lastFrame.pendingGameCallbacks === 'number' && Number.isFinite(lastFrame.pendingGameCallbacks)
       ? lastFrame.pendingGameCallbacks
@@ -789,11 +918,15 @@ export function shapeDiagnosticsSummary(sample) {
     viewport: diag && isObjectLike(diag.viewport) ? diag.viewport : null,
     // M728 evidence blocks (recorded-only, see shapeDiagnosticsSummary doc): media snapshot,
     // assembly lastFrame counters, layout/documentSync stats. Absent sources stay null.
-    imageResources: diag ? shapeImageResourcesSummary(diag.imageResources) : null,
+    imageResources: shapedImageResources,
     stage: shapeStageSummary(diag, s.zeroDom, s.stageBacking),
     assembly: diag ? shapeAssemblySummary(diag.assembly) : null,
     layout: diag ? shapeCountBlock(diag.layout, ['captures', 'boxes', 'providerCalls', 'hits', 'runtimeHits', 'runtimeQueries', 'fallbackHits', 'rootFallback', 'misses', 'pairedNodes']) : null,
     documentSync: diag ? shapeCountBlock(diag.documentSync, ['pairedNodes', 'syncedRecords', 'styleRecords']) : null,
+    // M812: WebAudio-shim counters + held-clock episode (recorded-only; see the
+    // shapers above). Absent sources stay null, never fabricated.
+    audio: diag ? shapeAudioSummary(diag.audio) : null,
+    clockHold: diag ? shapeClockHoldSummary(shapedImageResources, diag.clock) : null,
   };
 }
 
@@ -972,6 +1105,35 @@ export function buildSampleReport(captured = {}, options = {}) {
 
   const pass = reasons.length === 0 && failures.length === 0;
   const opts = isObjectLike(options) ? options : {};
+  // M812 round-2 (review P2-2/P2-3): `runnerConfig` is the *effective* config,
+  // not the bare CLI request. Page-reported values win when the sample carries
+  // them (the runner page / browser-boot resolve page-side opt-outs the CLI
+  // never saw); CLI `options` fill in only what the page did not publish. All
+  // audio values pass the boolean-or-plain-object gate, so junk never lands in
+  // the report verbatim.
+  //   - audio: sample.audioRequested (resolved boolean) when published, else a
+  //     validated `bootOptions.audio`, else a validated `opts.audio`, else the
+  //     runner default `true` (M736-B3 installs the shim).
+  //   - hold-clock: `bootOptions.holdClockWhileMediaGated` when a boolean,
+  //     else `opts.holdClockWhileMediaGated === true`, else `false` (boot default).
+  const sampleAudioRequested = sample && typeof sample.audioRequested === 'boolean'
+    ? sample.audioRequested
+    : null;
+  const sampleBootOptions = sample && isObjectLike(sample.bootOptions) ? sample.bootOptions : null;
+  const sampleBootAudio = sampleBootOptions && 'audio' in sampleBootOptions
+    ? shapedAudioValue(sampleBootOptions.audio)
+    : null;
+  const effectiveAudio = sampleAudioRequested !== null
+    ? sampleAudioRequested
+    : (sampleBootAudio !== null
+      ? sampleBootAudio
+      : (opts.audio === undefined || opts.audio === null ? true : shapedAudioValue(opts.audio)));
+  const sampleHoldClock = sampleBootOptions && typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
+    ? sampleBootOptions.holdClockWhileMediaGated
+    : null;
+  const effectiveHoldClock = sampleHoldClock !== null
+    ? sampleHoldClock
+    : opts.holdClockWhileMediaGated === true;
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -991,6 +1153,12 @@ export function buildSampleReport(captured = {}, options = {}) {
         ? PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - opts.pinRenderScale) < 1e-9) ?? null
         : null,
       pinAutoQuality: typeof opts.pinAutoQuality === 'boolean' ? opts.pinAutoQuality : null,
+      // M812 round-2: effective plumbing config (page-reported values win over
+      // the CLI request — see the derivation above). Hold-clock stays an always-
+      // boolean boot-default-mirroring flag; audio is boolean-or-plain-object
+      // or `null` when every source was junk (never verbatim junk).
+      holdClockWhileMediaGated: effectiveHoldClock,
+      audio: effectiveAudio,
     },
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
@@ -1000,6 +1168,20 @@ export function buildSampleReport(captured = {}, options = {}) {
         autoQuality: typeof sample.qualityPin.autoQuality === 'boolean' ? sample.qualityPin.autoQuality : null,
       }
       : { renderScale: null, autoQuality: null },
+    // M812: what the in-page runner actually requested (from the CDP poll).
+    // `audioRequested` is the resolved boolean (null when the page never
+    // reached boot construction); `bootOptions` is the forwarded-flag record
+    // (`{ holdClockWhileMediaGated }`, plus `audio` when explicitly set).
+    audioRequested: sampleAudioRequested,
+    bootOptions: sampleBootOptions
+      ? {
+        holdClockWhileMediaGated: typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
+          ? sampleBootOptions.holdClockWhileMediaGated
+          : null,
+        // M812 round-2 (P2-2): same bounded validation as the poll parser.
+        ...('audio' in sampleBootOptions ? { audio: shapedAudioValue(sampleBootOptions.audio) } : {}),
+      }
+      : null,
     chromePath: typeof cap.chromePath === 'string' ? cap.chromePath : null,
     chromeVersion: typeof cap.chromeVersion === 'string' ? cap.chromeVersion : null,
     diagnostics,
@@ -1027,6 +1209,17 @@ export function buildSampleReport(captured = {}, options = {}) {
     },
     console: consoleEvidence,
     screenshot,
+    // M808: orphan-profile evidence (recorded-only; never fails the report —
+    // a leftover temp profile is sweepable, not a sample failure). Absent on
+    // captureFn-injected / pre-M808 flows stays the no-attempt null shape.
+    profileCleanup: shapeProfileCleanupEvidence(
+      isObjectLike(cap.profileCleanup) ? cap.profileCleanup : null,
+      {
+        keepProfile: cap.profileCleanupKept === true,
+        ownsUserDataDir: cap.profileCleanupCallerOwned === true ? false : undefined,
+        userDataDir: typeof cap.profileCleanupPath === 'string' ? cap.profileCleanupPath : null,
+      },
+    ),
     timedOut: cap.timedOut === true,
     failedChecks: [...new Set(failures)],
     reasons,
@@ -1070,6 +1263,120 @@ export function applyDprToChromeArgs(args, dpr) {
 }
 
 /**
+ * Shape the profile-cleanup evidence for the report (M808 orphan-chrome
+ * follow-up). `removeDirWithRetry` (air-demo) reports `removed` from a final
+ * `existsSync`, but every caller discarded it, so a profile that survived
+ * cleanup (Chrome still holding handles past the kill window, AV scan on
+ * Windows) was invisible. The shaped block keeps the bounded facts only:
+ * whether cleanup was attempted, whether the directory is gone, whether the
+ * profile was kept on purpose (`--keep-profile}`) or caller-owned, and the
+ * removal result when the helper returned one. Junk/auto results stay
+ * `null`/`false` — never fabricated.
+ */
+export function shapeProfileCleanupEvidence(cleanup, options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const keptProfile = opts.keepProfile === true;
+  const callerOwned = opts.ownsUserDataDir === false;
+  if (keptProfile || callerOwned) {
+    return {
+      attempted: false,
+      removed: null,
+      keptProfile,
+      callerOwned,
+      path: typeof opts.userDataDir === 'string' && opts.userDataDir.length > 0 ? opts.userDataDir : null,
+    };
+  }
+  const attempted = cleanup !== null && cleanup !== undefined;
+  return {
+    attempted,
+    removed: attempted && isObjectLike(cleanup) && typeof cleanup.removed === 'boolean' ? cleanup.removed : null,
+    keptProfile: false,
+    callerOwned: false,
+    path: typeof opts.userDataDir === 'string' && opts.userDataDir.length > 0 ? opts.userDataDir : null,
+  };
+}
+
+/**
+ * Remove one stale runner temp profile (M808 orphan sweep): only directories
+ * named with the runner prefix directly under `tmpRoot` are touched, and
+ * only when `isAlive(pid)` reports the recorded owner dead. `pid` comes from
+ * an optional `air-sample-runner.pid` marker file the runner writes into its
+ * fresh profile; profiles with no marker or a live owner are left alone
+ * (concurrent runners share the temp root). Returns a bounded summary
+ * `{ scanned, removed, skippedLive, skippedNoPid, errors }` — recorded-only,
+ * never throws.
+ */
+export function sweepStaleRunnerProfiles(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const tmpRoot = typeof opts.tempRoot === 'string' && opts.tempRoot.length > 0 ? opts.tempRoot : os.tmpdir();
+  const minAgeMs = Number.isFinite(opts.minAgeMs) && opts.minAgeMs >= 0 ? opts.minAgeMs : 0;
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  const isAlive = typeof opts.isAlive === 'function'
+    ? opts.isAlive
+    : (pid) => {
+      if (!Number.isInteger(pid) || pid <= 0) return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return Boolean(err && err.code === 'EPERM');
+      }
+    };
+  const removeDir = typeof opts.removeDirFn === 'function' ? opts.removeDirFn : removeDirWithRetry;
+  const summary = { scanned: 0, removed: 0, skippedLive: 0, skippedNoPid: 0, errors: 0 };
+  let entries = [];
+  try {
+    entries = fs.readdirSync(tmpRoot, { withFileTypes: true });
+  } catch {
+    return summary;
+  }
+  for (const entry of entries) {
+    if (!entry || typeof entry.name !== 'string' || !entry.name.startsWith(RUNNER_TEMP_PREFIX)) continue;
+    if (entry.isFile && typeof entry.isFile === 'function' && !entry.isDirectory()) continue;
+    const dirPath = path.join(tmpRoot, entry.name);
+    summary.scanned += 1;
+    try {
+      const stat = fs.statSync(dirPath);
+      if (!stat.isDirectory()) continue;
+      if (minAgeMs > 0 && now - stat.mtimeMs < minAgeMs) continue;
+    } catch {
+      summary.errors += 1;
+      continue;
+    }
+    let pid = null;
+    try {
+      const raw = fs.readFileSync(path.join(dirPath, 'air-sample-runner.pid'), 'utf8').trim();
+      const parsed = Number(raw);
+      if (Number.isInteger(parsed) && parsed > 0) pid = parsed;
+    } catch {
+      pid = null;
+    }
+    if (pid === null) {
+      summary.skippedNoPid += 1;
+      continue;
+    }
+    let alive = false;
+    try {
+      alive = isAlive(pid) === true;
+    } catch {
+      alive = false;
+    }
+    if (alive) {
+      summary.skippedLive += 1;
+      continue;
+    }
+    try {
+      const result = removeDir(dirPath);
+      if (result && result.removed === true) summary.removed += 1;
+      else summary.errors += 1;
+    } catch {
+      summary.errors += 1;
+    }
+  }
+  return summary;
+}
+
+/**
  * Capture evidence from a real Chrome via CDP. All child handles (CDP socket, Chrome process,
  * temp profile) are cleaned up in `finally`; failures throw with an attached `partial` snapshot
  * so the caller still writes a fail-closed report from whatever evidence exists.
@@ -1083,8 +1390,25 @@ export async function captureSampleInChrome(options, deps = {}) {
   const cdpFactory = deps.cdpFactory || createCdpClient;
   const sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const tmpRoot = options.tempRoot || os.tmpdir();
+  // M808: best-effort stale-profile sweep before creating ours (recorded
+  // nowhere; dead-owner marker dirs only, never concurrent live runners).
+  if (options.sweepStaleProfiles !== false) {
+    try {
+      sweepStaleRunnerProfiles({ tempRoot: tmpRoot });
+    } catch { /* sweep is best-effort cleanup only */ }
+  }
   const ownsUserDataDir = !options.userDataDir;
   const userDataDir = options.userDataDir || fs.mkdtempSync(path.join(tmpRoot, RUNNER_TEMP_PREFIX));
+  // M808: record the owner pid in a freshly created profile so a later run
+  // can sweep profiles orphaned by a killed runner (see
+  // sweepStaleRunnerProfiles). Caller-owned dirs are never tagged or swept.
+  if (ownsUserDataDir) {
+    try {
+      fs.writeFileSync(path.join(userDataDir, 'air-sample-runner.pid'), `${process.pid}\n`, 'utf8');
+    } catch { /* marker is best-effort; missing marker simply never sweeps */ }
+  }
+  let profileCleanupResult = null;
+  let returnedResult = null;
   const timeoutMs = positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
   const width = positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height);
@@ -1113,6 +1437,10 @@ export async function captureSampleInChrome(options, deps = {}) {
     pageErrors: [],
     chromeVersion: null,
     timedOut: false,
+    profileCleanup: null,
+    profileCleanupKept: options.keepProfile === true,
+    profileCleanupCallerOwned: !ownsUserDataDir,
+    profileCleanupPath: userDataDir,
   };
 
   try {
@@ -1235,7 +1563,9 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    runtimeErrors: errors,',
       '    runtimeErrorCount: typeof s.runtimeErrorCount === "number" ? s.runtimeErrorCount : null,',
       '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null,',
-      '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null }',
+      '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null },',
+      '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
+      '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
     ].join('\n');
@@ -1278,7 +1608,10 @@ export async function captureSampleInChrome(options, deps = {}) {
     let screenshotBytes = null;
     let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null } };
     try {
-      const shot = await captureSampleScreenshot(cdp, sessionId);
+      const shot = await captureSampleScreenshot(cdp, sessionId, {
+        settleStableReads: options.settleStableReads,
+        settleMaxPolls: options.settleMaxPolls,
+      });
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
       if (shot && typeof shot === 'object') {
         screenshotMeta = {
@@ -1320,13 +1653,15 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.runtimeErrorCount === 'number') sample.runtimeErrorCount = Math.max(late.runtimeErrorCount, sample.runtimeErrorCount || 0);
         if (typeof late.webhostErrorCount === 'number') sample.webhostErrorCount = Math.max(late.webhostErrorCount, sample.webhostErrorCount || 0);
         if (isObjectLike(late.qualityPin)) sample.qualityPin = late.qualityPin;
+        if (typeof late.audioRequested === 'boolean') sample.audioRequested = late.audioRequested;
+        if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
         partial.sample = sample;
       }
     } catch {
       // Keep the pre-screenshot sample snapshot.
     }
 
-    return {
+    const result = {
       chromePath: options.chromePath,
       chromeVersion,
       chromeArgs,
@@ -1338,8 +1673,17 @@ export async function captureSampleInChrome(options, deps = {}) {
       consoleMessages,
       pageErrors,
       timedOut,
+      profileCleanup: null,
+      profileCleanupKept: options.keepProfile === true,
+      profileCleanupCallerOwned: !ownsUserDataDir,
+      profileCleanupPath: userDataDir,
       stderrTail: stderrText.slice(-400),
     };
+    // M808: cleanup runs in `finally` after this value is built; keep the
+    // live ref so the finally block can attach the removal result before
+    // the caller reads it (return-value mutation through a shared ref).
+    returnedResult = result;
+    return result;
   } catch (err) {
     if (err && typeof err === 'object') {
       if (!err.partial) {
@@ -1354,6 +1698,10 @@ export async function captureSampleInChrome(options, deps = {}) {
           pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
           chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
           timedOut: partial.timedOut === true || err.partial.timedOut === true,
+          profileCleanup: partial.profileCleanup ?? err.partial.profileCleanup ?? null,
+          profileCleanupKept: partial.profileCleanupKept === true || err.partial.profileCleanupKept === true,
+          profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true || err.partial.profileCleanupCallerOwned === true,
+          profileCleanupPath: partial.profileCleanupPath ?? err.partial.profileCleanupPath ?? null,
           stderrTail: err.partial.stderrTail || stderrText.slice(-400),
         };
       }
@@ -1365,7 +1713,26 @@ export async function captureSampleInChrome(options, deps = {}) {
       await terminateChromeChild(child, exitPromise, options.killTimeoutMs ?? 3000, { spawnError, exited });
     } catch { /* ignore */ }
     if (ownsUserDataDir && !options.keepProfile) {
-      removeDirWithRetry(userDataDir);
+      try {
+        profileCleanupResult = removeDirWithRetry(userDataDir);
+      } catch {
+        profileCleanupResult = null;
+      }
+      partial.profileCleanup = profileCleanupResult;
+      partial.profileCleanupKept = false;
+      partial.profileCleanupCallerOwned = false;
+      partial.profileCleanupPath = userDataDir;
+    } else {
+      partial.profileCleanup = null;
+      partial.profileCleanupKept = options.keepProfile === true;
+      partial.profileCleanupCallerOwned = !ownsUserDataDir;
+      partial.profileCleanupPath = userDataDir;
+    }
+    if (returnedResult && typeof returnedResult === 'object') {
+      returnedResult.profileCleanup = partial.profileCleanup;
+      returnedResult.profileCleanupKept = partial.profileCleanupKept;
+      returnedResult.profileCleanupCallerOwned = partial.profileCleanupCallerOwned;
+      returnedResult.profileCleanupPath = partial.profileCleanupPath;
     }
   }
 }
@@ -1385,6 +1752,15 @@ export function buildRunnerUrl(serverUrl, options) {
   }
   if (typeof options.pinAutoQuality === 'boolean') {
     params.set('pin-auto-quality', options.pinAutoQuality ? '1' : '0');
+  }
+  // M812: hold clock on request only (default off mirrors the boot default);
+  // audio opt-out only (`--no-audio` / `audio: false`) — the default install is
+  // left implicit so the runner page's resolved default applies.
+  if (options.holdClockWhileMediaGated === true) {
+    params.set('hold-clock', '1');
+  }
+  if (options.audio === false) {
+    params.set('audio', '0');
   }
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
@@ -1496,6 +1872,10 @@ export async function runSample(options = {}, deps = {}) {
       screenshot: (captured && captured.screenshot) || null,
       consoleMessages: (captured && captured.consoleMessages) || [],
       pageErrors: (captured && captured.pageErrors) || [],
+      profileCleanup: (captured && isObjectLike(captured.profileCleanup)) ? captured.profileCleanup : null,
+      profileCleanupKept: captured && captured.profileCleanupKept === true,
+      profileCleanupCallerOwned: captured && captured.profileCleanupCallerOwned === true,
+      profileCleanupPath: (captured && typeof captured.profileCleanupPath === 'string') ? captured.profileCleanupPath : null,
       timedOut: captured && captured.timedOut === true,
     }, options);
   } catch (err) {
@@ -1515,6 +1895,10 @@ export async function runSample(options = {}, deps = {}) {
       screenshot: partial.screenshot || null,
       consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],
       pageErrors: Array.isArray(partial.pageErrors) ? partial.pageErrors : [],
+      profileCleanup: isObjectLike(partial.profileCleanup) ? partial.profileCleanup : null,
+      profileCleanupKept: partial.profileCleanupKept === true,
+      profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true,
+      profileCleanupPath: typeof partial.profileCleanupPath === 'string' ? partial.profileCleanupPath : null,
       timedOut: partial.timedOut === true,
       runnerError: err && err.message ? err.message : String(err),
     }, options);

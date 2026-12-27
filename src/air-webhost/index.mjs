@@ -4,6 +4,7 @@ export { createLocation } from './location.mjs';
 export { createHistory } from './history.mjs';
 export { createMemoryStorage, resolveLocalStorage, resolveSessionStorage } from './storage.mjs';
 export { createMediaTracker } from './media.mjs';
+export { createResizeObserverService } from './resize-observer.mjs';
 export { createPlatformTimerQueue, createTimerService } from './timers.mjs';
 export { createHostConsole } from './console.mjs';
 export { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';

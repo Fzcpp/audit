@@ -110,8 +110,9 @@
 //   entry remembers the backing canvas plus every element identity that resolved to it
 //   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
 //   identity. Explicit opts.key still selects its own `key:*` entry.
-// - Readback/dirty/dispose selectors (M719, M753, M776): getTextureHandle/getTextureId,
-//   getTextureInfo(selector), drawReady(selector), markDirty and per-entry dispose all
+// - Readback/dirty/dispose selectors (M719, M753, M776, M795): getTextureHandle/getTextureId,
+//   getTextureInfo(selector), drawReady(selector), markDirty, per-entry dispose,
+//   buildQuadInstance's texture-page selector and the legacy draw({ handle }) path all
 //   resolve the same selector shapes — (a) no argument (or null) -> primary entry (the
 //   first unkeyed entry, or the oldest ready entry once that primary is disposed or
 //   not ready; markDirty() with no argument targets that same resolved primary rather
@@ -134,6 +135,14 @@
 //   `dispose()` with no argument (or an explicit `undefined`, which JS cannot tell
 //   apart) still disposes it. `dispose(element|canvas)` releases every entry that
 //   identity resolves to (a keyed and an unkeyed entry can share one element).
+//   M795: buildQuadInstance resolves its texture page through the same
+//   vocabulary when called with selector opts ({ entryId } / { id } / { key } /
+//   { handle } / { texture } / { texId } / element-or-canvas fields, or an
+//   upload-result / live-entry object): an explicit unmatched selector never
+//   borrows the primary entry's page (an explicit opts.texId still wins), and
+//   legacy draw({ handle }) resolves a selector-shaped handle (upload result,
+//   { entryId } / { texture } / live handle / texId) to its owning entry's
+//   info instead of passing the wrapper through with the primary's info.
 // - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
 //   presenter falls back to the last-known backing canvas it resolved for that element (a
 //   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
@@ -1368,6 +1377,7 @@ export function createCanvasTexturePresenter(options = {}) {
         if (byIdentity) return byIdentity;
         const wrapper = isObjectLike(keyOrEntry.element) ? keyOrEntry.element
           : isObjectLike(keyOrEntry.canvas) ? keyOrEntry.canvas
+          : isObjectLike(keyOrEntry.canvasEl) ? keyOrEntry.canvasEl
           : null;
         if (wrapper && !hasExplicitIdOrKey(wrapper)) {
           const byWrapper = lookupEntryByElement(wrapper) || lookupEntryByCanvas(wrapper);
@@ -1619,6 +1629,46 @@ export function createCanvasTexturePresenter(options = {}) {
     return writeInstanceInto(out, fields);
   }
 
+  // M795: buildQuadInstance texture-page resolution. An explicit texId opt
+  // wins outright (existing behavior); otherwise selector spellings on the
+  // options object ({ entryId } / { id } / { key } / { handle } / { texture }
+  // / element-or-canvas fields, an upload-result / live-entry object, or a
+  // bare live handle/texId) resolve through the same guarded vocabulary as
+  // the readbacks. An explicit unmatched selector resolves to null (page 0)
+  // instead of borrowing the primary entry's page; no selector at all keeps
+  // the primary-entry behavior.
+  function resolveQuadEntry(opts) {
+    if (opts.texId !== undefined) return null;
+    const hasSelectorField = opts.entryId !== undefined && opts.entryId !== null && opts.entryId !== ''
+      || opts.id !== undefined && opts.id !== null && opts.id !== ''
+      || opts.key !== undefined && opts.key !== null
+      || opts.handle !== undefined && opts.handle !== null
+      || opts.texture !== undefined && opts.texture !== null
+      || isObjectLike(opts.element) || isObjectLike(opts.canvasEl) || isObjectLike(opts.canvas)
+      || isObjectLike(opts.entry) || isObjectLike(opts.result);
+    if (!hasSelectorField) return resolvePrimaryEntry();
+    if (isObjectLike(opts.entry)) {
+      const byEntry = resolveReadbackEntry(opts.entry);
+      if (byEntry) return byEntry;
+    }
+    if (isObjectLike(opts.result)) {
+      const byResult = resolveReadbackEntry(opts.result);
+      if (byResult) return byResult;
+    }
+    // resolveReadbackEntry on the options object itself honors the guarded
+    // precedence ({ entryId } over a live handle/texId field, stale misses
+    // never degrade to a carried identity). Guarded hybrids return null here.
+    // A bare `{ canvasEl }` identity spelling is not in the guarded resolver's
+    // identity fields, so resolve it directly when no naming field decided.
+    const resolved = resolveReadbackEntry(opts);
+    if (resolved) return resolved;
+    if (isObjectLike(opts.canvasEl) && !hasExplicitIdOrKey(opts)
+      && !hasExplicitEntryId(opts) && !hasExplicitHandleOrTexId(opts) && !hasExplicitTextureHandle(opts)) {
+      return lookupEntryByElement(opts.canvasEl) || lookupEntryByCanvas(opts.canvasEl);
+    }
+    return null;
+  }
+
   function defaultQuadFields(opts, rectInput) {
     let rect = rectInput;
     if (!rect || rect.length < 4) {
@@ -1630,7 +1680,7 @@ export function createCanvasTexturePresenter(options = {}) {
         : [0, 0, Number.isFinite(glWidth) && glWidth > 0 ? glWidth : 0, Number.isFinite(glHeight) && glHeight > 0 ? glHeight : 0];
     }
 
-    const entry = resolvePrimaryEntry();
+    const entry = resolveQuadEntry(opts);
     const flags = opts.flags !== undefined ? opts.flags : (flipY ? 16 : 0);
     const uvRect = Array.isArray(opts.uvRect) || ArrayBuffer.isView(opts.uvRect) ? opts.uvRect : [0, 0, 1, 1];
     const color = Array.isArray(opts.color) || ArrayBuffer.isView(opts.color) ? opts.color : [1, 1, 1, opts.opacity !== undefined ? opts.opacity : 1];
@@ -2226,6 +2276,17 @@ export function createCanvasTexturePresenter(options = {}) {
     }
   }
 
+  function entriesHasLiveHandle(candidate) {
+    for (const entry of entries.values()) {
+      const liveHandle = entry.manager
+        ? getManagerHandle(entry.manager, entry.texId)
+        : entry.handle;
+      if (liveHandle !== null && liveHandle !== undefined && liveHandle === candidate) return true;
+      if (entry.handle !== null && entry.handle !== undefined && entry.handle === candidate) return true;
+    }
+    return false;
+  }
+
   function looksLikePresentContext(opts) {
     for (const key of PRESENT_CONTEXT_KEYS) {
       if (hasOwn(opts, key)) return true;
@@ -2249,8 +2310,26 @@ export function createCanvasTexturePresenter(options = {}) {
       return runBuiltInDraw(opts);
     }
 
-    const info = getTextureInfo();
-    const handle = opts.handle || (info.ready ? info.handle : null);
+    // M795: a selector-shaped opts.handle (upload result, { entryId } /
+    // { texture } / live entry, live handle or texId) resolves to its owning
+    // entry so drawFn/renderer receive that entry's live handle and info —
+    // never the wrapper verbatim with the primary's info. A stale selector
+    // (upload result whose entry was disposed, stale handle/texId, unknown
+    // entryId) is TEXTURE_NOT_READY, like an unready primary; a bare live
+    // handle no entry owns keeps the legacy pass-through (explicit override).
+    let info = getTextureInfo();
+    let handle = opts.handle || (info.ready ? info.handle : null);
+    if (opts.handle !== undefined && opts.handle !== null) {
+      const resolvedEntry = resolveReadbackEntry(opts.handle);
+      if (resolvedEntry) {
+        info = buildTextureInfoForEntry(resolvedEntry);
+        handle = info.ready ? info.handle : null;
+      } else if (isObjectLike(opts.handle) && !entriesHasLiveHandle(opts.handle)) {
+        handle = null;
+      }
+      // A live raw handle opts.handle keeps `handle` as-is and `info` stays
+      // the primary's, exactly as before this mission.
+    }
     if (!handle) {
       const err = createCanvasHostError(
         Error,

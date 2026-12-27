@@ -128,7 +128,7 @@ const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f,
 
 // UAX #14 BA/HY/SY 折行机会（Unicode 18 LineBreak.txt）：
 // - BA (break after) 核心集：制表符 U+0009 与西文范围内的 ASCII 标点（竖线 U+007C、
-//   各类连字符/破折号 U+2010/U+2012/U+2013、U+058A、U+1806、点状引导 U+2024–U+2027、
+//   各类连字符/破折号 U+2010/U+2012/U+2013、U+058A、点状引导 U+2024–U+2027、
 //   U+2053、U+2E3A–U+2E3B）、部分语言脚本的句读/停顿符（U+104A–104B、U+17D4–17D8、
 //   U+1804–1805）——长串里「其后可断」正是缺口所在；全表 264 个 BA 码点
 //   多为各脚本专用标点（藏文/泰语/老挝语等），逐个手抄风险高且收益低，故收核心集并在此声明边界。
@@ -146,7 +146,9 @@ const BREAK_AFTER_RANGES = Object.freeze([
   [0x104a, 0x104b], // MYANMAR SIGN LITTLE SECTION / SECTION (BA)
   [0x17d4, 0x17d8], // KHMER SIGN KHAN / BANK / KOOMUUT / ... (BA)
   [0x1804, 0x1805], // MONGOLIAN SHORT VOWEL SEPARATOR / SOFT NIAD (BA)
-  [0x1806, 0x1806], // MONGOLIAN TODO SOFT HYPHEN (BA)
+  // U+1806 MONGOLIAN TODO SOFT HYPHEN is BB (break before), not BA: it is a
+  // visible Todo glyph that may start a line but must not end one. It used to
+  // sit in this table and wrongly allowed a break after it (M801).
   [0x2010, 0x2010], // HYPHEN (BA；U+2011 NON-BREAKING HYPHEN = GL 不在此列)
   [0x2012, 0x2013], // FIGURE DASH / EN DASH (BA)
   [0x2024, 0x2027], // ONE DOT LEADER..HYPHENATION POINT (BA)
@@ -170,6 +172,23 @@ function isBreakAfterCodePoint(cp) {
 
 function isWordSeparatorExtra(cp) {
   return WORD_SEPARATOR_EXTRA.has(cp);
+}
+
+// UAX #14 BB（break before）核心集：只能开启新行、不能在行尾收尾。
+// Unicode 18.0 全表 BB 共 60 余码点——以西藏/蒙古/老挝等脚本的「段首标点」
+// （INITIAL HEAD MARK 等）为大宗，均为可见 Todo/段首记号；本轮只收唯一的
+// 通用可见成员 U+1806 蒙古语 TODO 软连字符（同表其余脚本记号按需再收，纯加法）。
+const BREAK_BEFORE_RANGES = Object.freeze([
+  [0x1806, 0x1806], // MONGOLIAN TODO SOFT HYPHEN (BB)
+]);
+
+function isBreakBeforeCodePoint(cp) {
+  for (let i = 0; i < BREAK_BEFORE_RANGES.length; i += 1) {
+    const [lo, hi] = BREAK_BEFORE_RANGES[i];
+    if (cp >= lo && cp <= hi) return true;
+    if (cp < lo) return false;
+  }
+  return false;
 }
 
 // UAX #14 ID 类折行邻接：在 isCjkCodePoint 基础上把半角片假名（FF66–FF9F）纳入 CJK 折行面，
@@ -232,7 +251,16 @@ function isNonstarterCodePoint(cp) {
 }
 
 function isHardBreak(cp) {
-  return cp === 0x0a || cp === 0x0d || cp === 0x2028 || cp === 0x2029;
+  return cp === 0x0a || cp === 0x0d || cp === 0x2028 || cp === 0x2029 || cp === 0x0b || cp === 0x0c || cp === 0x85;
+}
+
+// CSS Text 3 §4.1.1 segment-break 化简只覆盖文档语言定义的换行符（缺省仅 U+000A）：
+// 其余 UAX #14 BK/NL（VT U+000B、FF U+000C、NEL U+0085）与 LS/PS 同为「硬换行」行分隔符，
+// 但在 normal/nowrap/pre-line 下属可折叠空白——折叠为空格并参与 wordSpacing。
+// U+000C 的折叠须先于 \f 正则的统一换行发生在 normalizeWhiteSpaceText 内（见该函数），
+// 否则 pre-line 逐段正则会把 FF 与空格混为同类、误加 wordSpacing。
+function isCollapsibleHardBreak(cp) {
+  return cp === 0x0b || cp === 0x0c || cp === 0x85;
 }
 
 // 键名必须与 air-contracts/style-contract.mjs 的 WHITE_SPACE 枚举键一一对应（PRE_WRAP / PRE_LINE 含下划线），
@@ -344,18 +372,23 @@ export function applyTextTransform(text, textTransform) {
 function normalizeWhiteSpaceText(rawText, mode) {
   const unified = (rawText == null ? '' : String(rawText)).replace(/\r\n?/g, '\n');
   if (mode === 'pre' || mode === 'pre-wrap') return unified;
+  // 可折叠 BK/NL（VT/FF/NEL）在折叠模式下先化简为空格字符，再统一处理：
+  // pre-line 逐段正则只把 [ \t] 折叠成一个空格（不再吞 FF/VT/NEL 并合并为同一空格步进），
+  // normal/nowrap 全局折叠正则亦把它们并入同一空白段（折叠成一个空格）。
+  const folded = unified.replace(/[\u000b\u000c\u0085]+/g, ' ');
   if (mode === 'pre-line') {
-    return unified
+    return folded
       .split('\n')
-      .map((line) => line.replace(/[ \t\f\v]+/g, ' '))
+      .map((line) => line.replace(/[ \t]+/g, ' '))
       .join('\n');
   }
-  return unified.replace(/[\t\n\f\r ]+/g, ' ');
+  return folded.replace(/[\t\n ]+/g, ' ');
 }
 
 /**
  * 把规范化后的文本切成排版 item：
- * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；
+ * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；VT/FF/NEL（U+000B/000C/0085）仅在 pre/pre-wrap 下为硬换行，
+ *   normal/nowrap/pre-line 下按 CSS Text 3 §4.1.1 化简为空格参与折叠（见 normalizeWhiteSpaceText）；
  * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
  * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
  * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
@@ -372,7 +405,11 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     const chLen = cp > 0xffff ? 2 : 1;
     const ch = str.slice(i, i + chLen);
     i += chLen;
-    if (isHardBreak(cp)) {
+    if (isHardBreak(cp) && preserveSpaces) {
+      items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false });
+    } else if (isHardBreak(cp) && !isCollapsibleHardBreak(cp)) {
+      // 非保留模式下仅真实段落分隔符（LF/CR/LS/PS）是硬换行；VT/FF/NEL 已在
+      // normalizeWhiteSpaceText 化简为空格段（届时 cp 为 U+0020，不会落入本分支）。
       items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false });
     } else if (cp === 0x20 || (cp === 0x09 && !preserveSpaces)) {
       // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
@@ -599,6 +636,10 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
     if (isBreakBothCodePoint(left.cp) && isBreakBothCodePoint(right.cp)) return false;
     return true;
   }
+  // UAX #14 BB：记号前可断、记号后不可断（× BB）——放在 BA 判定之前，
+  // 保证 BB 记号永远开启新行且不留作行尾（M801）。
+  if (isBreakBeforeCodePoint(right.cp)) return true;
+  if (isBreakBeforeCodePoint(left.cp)) return false;
   if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
   // UAX #14 BA/HY/SY：连字符/斜杠/竖线后可断（LB15/LB18 类），但减号后接数字是负号而非断点

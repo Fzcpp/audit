@@ -2,7 +2,13 @@
  * air-layout 确定性纯 JS CSS 布局引擎（第一版）。
  *
  * 输入：任意节点树 + `getStyleRecord(node)`（返回 air-contracts 的 80-word StyleRecord，
- * 返回 null/undefined 时按 `createStyleRecord()` 默认值处理）。
+ * 返回 null/undefined 时按 `createStyleRecord()` 默认值处理）。M794 起 `styleOf(node)`
+ * 是 `getStyleRecord` 的等价别名（runtime 的注入名），两者同时给出时 `getStyleRecord`
+ * 优先；两者都缺省时走默认样式源：依次探查节点字段 `styleRecord`（boot/doc-sync 盖章的
+ * 计算记录）> `record`（测试夹具/mountir 形状）> `style`，仅当候选值是真实 StyleRecord
+ * 形状（ArrayBuffer / TypedArray 视图 / `{buffer,f32,u32}`）时采用，字符串 style、
+ * CSSStyleDeclaration 类对象与其它垃圾值回落到契约默认快照。显式 getter 的返回值不做
+ * 形状过滤（与既存行为一致），默认路径的过滤只作用于节点字段探查。
  * 输出：`{ nodes: Map<node, LayoutBox>, source: 'js', stats }`。
  *
  * ## 盒模型口径（显式声明）
@@ -172,6 +178,31 @@
  *   或内容尺寸）。align-items 支持 stretch / flex-start / flex-end / center（START/END/NORMAL 归一，
  *   baseline 按 flex-start 处理）；justify-content 支持 flex-start / center / flex-end /
  *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。不实现 align-self / align-content。
+ * - aspect-ratio（M813 旁路通道，与 vertical-align 同口径：80 字 StyleRecord 无该槽位）：`layoutTree(root, { getAspectRatio(node) })`
+ *   返回声明值（`16 / 9`、`16/9`、`2`、`1.5`、数字、或 `{ width, height }`/`{ ratio }` 描述对象），
+ *   或在 style 记录/节点 style 字符串字段上给出（`aspectRatio` / `aspect-ratio`、cssText 或字符串 style 声明）。
+ *   语法为 `auto` / `auto && <ratio>` / `<ratio>` / `<ratio> && auto`（CSS Sizing §6.1/§6.2）：
+ *   `auto` 关键字只决定是否回退到固有比（本引擎替换固有尺寸见下），其余一律强制指定比 wins。
+ *   比值作用在 **content-box** 上（contentW/contentH 之比恒等于 ratio；border-box 宽高由此加回 pad/border
+ *   换算，box-sizing 只决定 width/height/min/max/flex-basis 的输入解释，与 Rust `apply_aspect_ratio` 同口径）。
+ *   仅当 width 与 height 中至少一轴为 auto（auto 含百分比对不定包含块解析为 null、forcedBorderW/H 传 null、
+ *   flex-basis 为 auto/content；inset 拉伸式 out-of-flow 定宽/定高不算 auto）时按比补齐另一轴：
+ *   宽定算高优先（双 auto 时先按当前宽定高，Rust 同口径）；高定算宽仅在高为 definite 且宽 auto 时发生；
+ *   两轴都 definite 时忽略比值保留声明尺寸，flex/grid 拉伸与 forcedBorderW/H 同样锁轴不重算。
+ *   补齐后的尺寸再过 min/max 约束（min 胜出，沿用既存 clampWidth/HeightConstraint）；
+ *   min-width/auto、max-width、min-height/max-height 与 auto keyword 通过既存 clampWidth/HeightConstraint
+ *   统一夹紧。不实现 percentage-in-min/max 与 aspect-ratio 的循环修正（M605 既存近似）。
+ *   内在尺寸（preferredBorderW/minContentBorderW）：auto 宽在 aspect-ratio 存在时按 max-content/min-content
+ *   高经反比推导（height definite 才生效，其余轴按内容高推导仍需 definite 高），height definite 且
+ *   min/max-width 参与夹紧；非替换行内（M579/M740）忽略规则不变（空行内命名尺寸例外沿用空行内规则）。
+ *   flex：row 下 item 的 crossNatural 先经比值补齐（cross 在 align-items stretch 时仍可被拉伸覆盖，
+ *   与 CSS 的 stretched 后再按比重算一致近似）；column 下 crossExplicit 在 width auto 且 height definite 时经比值反推。
+ * - 替换元素固有尺寸（M813 最小面，与 rust `replaced_intrinsic_size` 同口径）：节点若带
+ *   `naturalWidth`/`naturalHeight`（IMG 宿主读回）或回调 `options.getIntrinsicSize(node)` 返回
+ *   `{ width, height }`/`{ naturalWidth, naturalHeight }`（正有限数才生效）即视为替换元素；
+ *   CSS 2.1 §10.3.2/§10.6.2：两轴都 auto 时取固有尺寸（再过 min/max 与可用宽夹紧），只给一轴时按固有比
+ *   缩放另一轴。显式 aspect-ratio 优先于固有比（Rust replaced_h 抑制 apply_aspect_ratio 的同口径：
+ *   已按固有比/固有尺寸定高则不再按 aspect-ratio 重算）。无固有尺寸的普通元素行为不变。
  * - 文本节点识别：带数值 `nodeType` 时仅 `nodeType === 3` 是文本节点（元素/文档/片段永不是，即便其 `text` getter 返回字符串）；无数值 `nodeType` 时回退到 `type === 'text' | '#text'` 或「带字符串 `text` 且没有子节点」。
  * - 子节点读取：优先 `childNodes`，其次 `children`。
  * - 伪元素盒（`::before` / `::after`）：`layoutTree(root, { ..., getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
@@ -242,6 +273,9 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
+  aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
+  replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling)',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -292,9 +326,40 @@ function intersectRect(a, b) {
   return [x1, y1, Math.max(0, x2 - x1), Math.max(0, y2 - y1)];
 }
 
+// M794 默认样式源（无显式 getter 时）：依次探查节点字段 `styleRecord`（boot/doc-sync 给
+// 活节点盖章的计算记录，见 air-runtime/runtime.mjs:2024-2025 的 styleOf 注入路径）、
+// `record`（测试夹具 el()/mountir 形状，test/air-layout/helpers.mjs:186,194）、`style`
+//（少数宿主把记录放在 style 字段上）。只接受真实 StyleRecord 形状——字符串 style、
+// VStyleDeclaration（air-vnode `el.style`）等字符串样式面回落契约默认快照，与
+// “返回 null/undefined 时按 createStyleRecord() 默认值处理”的既存口径一致；显式 getter
+// 的返回值不受此过滤（见 resolveBaseGetStyle）。
 function defaultGetStyleRecord(node) {
-  if (node && typeof node === 'object' && node.styleRecord != null) return node.styleRecord;
+  if (!node || typeof node !== 'object') return null;
+  const keys = ['styleRecord', 'record', 'style'];
+  for (let i = 0; i < keys.length; i++) {
+    const candidate = readNodeFieldSafe(node, keys[i]);
+    if (isStyleRecordLike(candidate)) return candidate;
+  }
   return null;
+}
+
+function readNodeFieldSafe(node, key) {
+  try {
+    return node[key];
+  } catch (_fieldError) {
+    return undefined;
+  }
+}
+
+// M794 样式记录 getter 解析：`getStyleRecord` 优先，`styleOf` 是 runtime 注入的同义
+// 别名（runtime.mjs:2024-2025 同时给出两个同名函数）。两者都缺省 → 默认样式源。
+// 显式 getter 的返回值不做形状过滤（既存行为：非法记录在快照读取时抛 TypeError 由调用方
+// 负责）；伪元素路径仍在 resolvePseudoSpec 对伪元素记录做形状校验。
+function resolveBaseGetStyle(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof opts.getStyleRecord === 'function') return opts.getStyleRecord;
+  if (typeof opts.styleOf === 'function') return opts.styleOf;
+  return defaultGetStyleRecord;
 }
 
 function childListOf(node) {
@@ -1042,6 +1107,235 @@ function clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, rootFontSize
     if (out < lo) out = lo;
   }
   return out < 0 ? 0 : out;
+}
+
+// ---------------------------------------------------------------------------
+// M813 aspect-ratio + replaced intrinsic sizing（CSS Sizing §6.1/§6.2、CSS2 §10.3.2/§10.6.2）
+// 旁路通道与 vertical-align（M658）同构：80 字 StyleRecord 无 aspect-ratio 槽位，值经
+// `options.getAspectRatio(node)` 或 style 记录/节点 style 字符串字段供给。对照 Rust
+// `box_model.rs:apply_aspect_ratio` / `replaced_intrinsic_size` 口径：
+//   - 比值作用在 content-box（Rust 注释「比例作用在内容盒上」），border-box 由 pad/border 加回；
+//   - 高定+宽 auto → 按高算宽；宽定/双 auto → 按宽算高（双 auto 时宽度先按当前宽走，Rust 同口径）；
+//   - 两轴 definite 时忽略比值；显式 height_definite 含强制高（forced_h）与 CSS height
+//     （含对不定 CB 解析为 null 的百分比 height → auto）——JS 侧 resolveLength 返回 null 即 auto；
+//   - replaced 固有尺寸定高后抑制 aspect-ratio 重算（Rust `replaced_h.is_none()` 门）；
+//     反之 JS 侧显式 aspect-ratio 在两轴都 auto 且有固有比时优先于固有比定高（Rust 分支顺序镜像）。
+// 纯解析层 `parseAspectRatioValue` 对非法/零/负分量返回 null（fail-safe 忽略比值，
+// 保持既存布局），与 rust parse_f32 失败取 0 后 `rw>0 && rh>0` 门一致。
+// ---------------------------------------------------------------------------
+
+function cleanAspectRatioString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
+// Single <number> token for a ratio component (CSS <ratio> = <positive-number> / <positive-number>,
+// decimals + optional exponent; sign rejected by the caller).
+const AR_NUMBER_RE = /^\+?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function parseAspectRatioComponent(text) {
+  const t = String(text).trim();
+  if (!AR_NUMBER_RE.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Parse a CSS `aspect-ratio` value into `{ w, h, auto }` (bare ratio w/h) or
+ * `{ w: null, h: null, auto: true }` for a plain `auto`, or null when the value
+ * declares no usable ratio (unset/invalid/zero/negative components; fail-safe).
+ * Grammar (CSS Sizing §6): `auto` | `auto && <ratio>` | `<ratio>` | `<ratio> && auto`,
+ * `<ratio>` = `<number> [ / <number> ]` (single number means `n / 1`).
+ * `auto` only selects the natural-ratio fallback; a following ratio always wins.
+ * Numeric input (hook returning a JS number) is treated as `n / 1`.
+ * The `auto && a/b` and `a/b && auto` two-token forms collapse to their ratio.
+ */
+export function parseAspectRatioValue(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? { w: raw, h: 1, auto: false } : null;
+  }
+  if (typeof raw === 'object') {
+    // Hook description shapes: { width, height } / { ratio } / { w, h }.
+    const direct = typeof raw.ratio === 'number' || typeof raw.ratio === 'string' ? raw.ratio : null;
+    if (direct !== null) return parseAspectRatioValue(direct);
+    const wRaw = raw.width !== undefined ? raw.width : raw.w;
+    const hRaw = raw.height !== undefined ? raw.height : raw.h;
+    if (wRaw !== undefined || hRaw !== undefined) {
+      const w = typeof wRaw === 'number' ? wRaw : parseAspectRatioComponent(wRaw == null ? '' : wRaw);
+      const h = typeof hRaw === 'number' ? hRaw : parseAspectRatioComponent(hRaw == null ? '' : hRaw);
+      if (w != null && h != null && w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h)) {
+        return { w, h, auto: false };
+      }
+      return null;
+    }
+    return null;
+  }
+  if (typeof raw !== 'string') return null;
+  const s = cleanAspectRatioString(raw).toLowerCase();
+  if (!s) return null;
+  if (s === 'auto') return { w: null, h: null, auto: true };
+  // `auto && 16/9` / `16/9 && auto` (whitespace tolerant; bare `auto` handled above).
+  const parts = s.split('&&').map((p) => p.trim());
+  let ratioText = s;
+  if (parts.length === 2) {
+    const nonAuto = parts.filter((p) => p !== 'auto');
+    if (nonAuto.length !== 1 || !nonAuto[0]) return null;
+    ratioText = nonAuto[0];
+  } else if (parts.length > 2) {
+    return null;
+  }
+  if (ratioText === 'auto') return { w: null, h: null, auto: true };
+  const slash = ratioText.split('/');
+  if (slash.length > 2) return null;
+  if (slash.length === 1) {
+    const w = parseAspectRatioComponent(slash[0]);
+    return w != null ? { w, h: 1, auto: false } : null;
+  }
+  const w = parseAspectRatioComponent(slash[0]);
+  const h = parseAspectRatioComponent(slash[1]);
+  if (w == null || h == null) return null;
+  return { w, h, auto: false };
+}
+
+/**
+ * Resolve the preferred ratio for a node: explicit `aspect-ratio` wins; a plain
+ * `auto` (or no declaration) falls back to the replaced intrinsic ratio when the
+ * host supplies natural dimensions. Returns `{ w, h }` or null.
+ */
+function preferredRatioFromDecl(decl, intrinsic) {
+  if (decl && decl.w != null && decl.h != null) return { w: decl.w, h: decl.h };
+  if (intrinsic && intrinsic.width > 0 && intrinsic.height > 0) {
+    return { w: intrinsic.width, h: intrinsic.height };
+  }
+  return null;
+}
+
+function readAspectRatioFromDeclarations(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const decls = text.split(';');
+  let found = null;
+  for (let i = 0; i < decls.length; i++) {
+    const idx = decls[i].indexOf(':');
+    if (idx < 0) continue;
+    if (decls[i].slice(0, idx).trim().toLowerCase() === 'aspect-ratio') {
+      const val = decls[i].slice(idx + 1).trim();
+      if (cleanAspectRatioString(val)) found = val;
+    }
+  }
+  return found;
+}
+
+function aspectRatioDeclFromStyleFields(source) {
+  if (source == null) return null;
+  try {
+    if (typeof source === 'string') return readAspectRatioFromDeclarations(source);
+    if (typeof source !== 'object') return null;
+    const direct = source.aspectRatio !== undefined ? source.aspectRatio : source['aspect-ratio'];
+    if (direct !== undefined && direct !== null && direct !== '') return direct;
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      const fromCss = readAspectRatioFromDeclarations(css);
+      if (fromCss != null) return fromCss;
+    }
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      try {
+        const v = getProp.call(source, 'aspect-ratio');
+        if (typeof v === 'string' && cleanAspectRatioString(v)) return v;
+      } catch (_getError) { /* ignore */ }
+    }
+  } catch (_fieldError) { /* ignore malformed style fields */ }
+  return null;
+}
+
+/**
+ * Declared `aspect-ratio` for a node (M813): style record string fields ->
+ * node.style -> node.pseudoAspectRatio / node.aspectRatio -> `options.getAspectRatio(node)`
+ * hook. First non-empty channel wins (same precedence as verticalAlignOf);
+ * the hook may return a string, a number, or a `{ width, height }` / `{ ratio }`
+ * description object. Undeclared yields null (no ratio, all existing layout intact).
+ */
+function aspectRatioDeclOf(env, node, record) {
+  if (node && typeof node === 'object' && env.aspectRatioCache && env.aspectRatioCache.has(node)) {
+    return env.aspectRatioCache.get(node);
+  }
+  let value = null;
+  const consider = (src) => {
+    if (value != null || src == null) return;
+    const v = aspectRatioDeclFromStyleFields(src);
+    if (v !== null && v !== undefined && v !== '') value = v;
+  };
+  consider(record);
+  if (node && typeof node === 'object') consider(node.style);
+  if (value == null && node && typeof node === 'object') {
+    const pseudo = node.pseudoAspectRatio !== undefined ? node.pseudoAspectRatio : node.aspectRatio;
+    if (pseudo !== undefined && pseudo !== null && pseudo !== '') value = pseudo;
+  }
+  if (value == null && typeof env.getAspectRatio === 'function') {
+    try { value = env.getAspectRatio(node); } catch (_hookError) { value = null; }
+  }
+  const out = value == null ? null : parseAspectRatioValue(value);
+  if (node && typeof node === 'object' && env.aspectRatioCache) env.aspectRatioCache.set(node, out);
+  return out;
+}
+
+function positiveFiniteSizeField(source, widthKey, heightKey) {
+  if (!source || typeof source !== 'object') return null;
+  let w;
+  let h;
+  try {
+    w = source[widthKey];
+    h = source[heightKey];
+  } catch (_fieldError) {
+    return null;
+  }
+  const wn = typeof w === 'string' ? Number(w) : w;
+  const hn = typeof h === 'string' ? Number(h) : h;
+  if (!Number.isFinite(wn) || !Number.isFinite(hn) || !(wn > 0) || !(hn > 0)) return null;
+  return { width: wn, height: hn };
+}
+
+/**
+ * Replaced-element intrinsic size (M813 minimal surface, CSS2 §10.3.2/§10.6.2):
+ * node `naturalWidth`/`naturalHeight` host readback first, then
+ * `options.getIntrinsicSize(node)` returning `{ width, height }` or
+ * `{ naturalWidth, naturalHeight }`. Only both-positive finite pairs count;
+ * anything else yields null (the box sizes from CSS/content as before).
+ */
+function replacedIntrinsicOf(env, node) {
+  if (!node || typeof node !== 'object') return null;
+  const fromNode = positiveFiniteSizeField(node, 'naturalWidth', 'naturalHeight');
+  if (fromNode) return fromNode;
+  if (typeof env.getIntrinsicSize === 'function') {
+    let hookValue = null;
+    try { hookValue = env.getIntrinsicSize(node); } catch (_hookError) { hookValue = null; }
+    if (hookValue && typeof hookValue === 'object') {
+      const a = positiveFiniteSizeField(hookValue, 'width', 'height');
+      if (a) return a;
+      const b = positiveFiniteSizeField(hookValue, 'naturalWidth', 'naturalHeight');
+      if (b) return b;
+    }
+  }
+  return null;
+}
+
+/**
+ * Apply the preferred (explicit-or-intrinsic) ratio to a content-box pair.
+ * Mirrors Rust `apply_aspect_ratio`: height auto (incl. double-auto) derives
+ * height from the current width; height definite + width auto derives width
+ * from the height; both definite keeps both. `widthDefinite`/`heightDefinite`
+ * are the caller's definite flags (declared/forced/stretched sizes count as
+ * definite on their axis). Returns possibly-adjusted `{ contentW, contentH }`.
+ */
+function applyRatioToContentBox(ratio, contentW, contentH, widthDefinite, heightDefinite) {
+  if (!ratio || !(ratio.w > 0) || !(ratio.h > 0)) return { contentW, contentH };
+  if (!heightDefinite) {
+    return { contentW, contentH: Math.max(0, contentW) * (ratio.h / ratio.w) };
+  }
+  if (!widthDefinite) {
+    return { contentW: Math.max(0, contentH) * (ratio.w / ratio.h), contentH };
+  }
+  return { contentW, contentH };
 }
 
 function normalizeBasisSpec(spec) {
@@ -1884,6 +2178,31 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
   if (intrinsicInline) return Math.max(0, inner + padH);
+  // M813: auto width + definite height + preferred ratio -> width derives from
+  // height * ratio (content box); replaced intrinsic size contributes its
+  // natural width when both axes are auto. Declared height resolves against
+  // an indefinite containing block here (cbH unknown in intrinsic sizing), so
+  // only non-percentage heights can be definite.
+  if (!ignoreWidth) {
+    const decl = aspectRatioDeclOf(env, node, record);
+    const intrinsic = replacedIntrinsicOf(env, node);
+    const ratio = preferredRatioFromDecl(decl, intrinsic);
+    const padV = E.padV + E.borV;
+    const specH = resolveLength(S.height, null, S, vp, remBase);
+    if (ratio && specH != null) {
+      const contentH = Math.max(0, isBorderBox ? specH - padV : specH);
+      const derived = contentH * (ratio.w / ratio.h) + padH;
+      return Math.max(0, clampWidthConstraint(S, E, derived, isBorderBox, cbW, vp, remBase, true));
+    }
+    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO)) {
+      // No declared width/height at all: natural width is the contribution
+      // (CSS2 replaced default). Falls through to content sizing otherwise so
+      // a replaced box with children keeps its existing behavior.
+      if (!hasChildNodes(node)) {
+        return Math.max(0, clampWidthConstraint(S, E, intrinsic.width + padH, isBorderBox, cbW, vp, remBase, true));
+      }
+    }
+  }
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
 
@@ -2584,11 +2903,29 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     if (isRow) {
       const cv = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
       if (cv != null) crossExplicit = Math.max(0, isBorderBox ? cv : cv + padV);
+      // M813 (row flex): height auto + ratio -> cross natural derives from
+      // the final main size via layoutElement's pre-content ratio during the
+      // speculative measurement below (forcedBorderW + auto height). No
+      // explicit cross seed needed; stretch in the line pass still wins.
     } else {
       const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
       else if ((alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
       else widthTarget = Math.min(preferredBorderW(env, kid, contentW, false, true), Math.max(0, contentW - E.marL - E.marR));
+      // M813 (column flex): width auto + definite height -> ratio-derived
+      // cross size wins over stretch/fit-content width (CSS Sizing §5.2
+      // transfer), then existing width clamps apply.
+      if (wv == null) {
+        const colDecl = aspectRatioDeclOf(env, kid, env.getStyle(kid));
+        const colIntrinsic = replacedIntrinsicOf(env, kid);
+        const colRatio = colDecl && colDecl.w != null ? { w: colDecl.w, h: colDecl.h } : preferredRatioFromDecl(colDecl, colIntrinsic);
+        const colBasisAuto = basisSpec == null;
+        const specHCol = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
+        if (colRatio && colBasisAuto && specHCol != null) {
+          const contentHpx = Math.max(0, isBorderBox ? specHCol - padV : specHCol);
+          widthTarget = contentHpx * (colRatio.w / colRatio.h) + padH;
+        }
+      }
       widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp, remBase));
       crossExplicit = widthTarget;
     }
@@ -3916,6 +4253,23 @@ function minContentBorderWCore(env, node, cbW, blockified) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
   if (intrinsicInline) return Math.max(0, inner + padH);
+  // M813: min-content mirrors preferredBorderWCore — definite-height ratio
+  // derivation, then natural width for an undeclared replaced box.
+  {
+    const decl = aspectRatioDeclOf(env, node, record);
+    const intrinsic = replacedIntrinsicOf(env, node);
+    const ratio = preferredRatioFromDecl(decl, intrinsic);
+    const padV = E.padV + E.borV;
+    const specH = resolveLength(S.height, null, S, vp, remBase);
+    if (ratio && specH != null) {
+      const contentH = Math.max(0, isBorderBox ? specH - padV : specH);
+      const derived = contentH * (ratio.w / ratio.h) + padH;
+      return Math.max(0, clampWidthConstraint(S, E, derived, isBorderBox, cbW, vp, remBase, true));
+    }
+    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO) && !hasChildNodes(node)) {
+      return Math.max(0, clampWidthConstraint(S, E, intrinsic.width + padH, isBorderBox, cbW, vp, remBase, true));
+    }
+  }
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
 
@@ -4281,6 +4635,51 @@ function layoutElement(env, node, S, input) {
     }
   }
 
+  // ---- M813 aspect-ratio + replaced intrinsic (pre-content) ----
+  // Definite flags: forced/declared/stretched sizes are definite; a width
+  // resolved by fill/shrink above is definite only when it came from
+  // forcedBorderW/declared width/inset stretch (widthDefinite), otherwise
+  // the box is width:auto and the ratio may still derive it from a definite
+  // height (or derive height from the fill/shrink width when height is auto).
+  // Replaced intrinsic: supplies the ratio and, when both axes are auto and
+  // the box has no in-flow content, the natural size itself (capped by the
+  // shrink-to-fit available width already applied above). An explicit
+  // aspect-ratio wins over the intrinsic ratio (Rust order); once the height
+  // is set by intrinsic sizing the ratio does not recompute it.
+  {
+    const arDecl = ignoreBoxProps ? null : aspectRatioDeclOf(env, node, env.getStyle(node));
+    const arIntrinsic = ignoreBoxProps ? null : replacedIntrinsicOf(env, node);
+    const arRatio = arDecl && arDecl.w != null ? { w: arDecl.w, h: arDecl.h } : null;
+    const effRatio = arRatio || preferredRatioFromDecl(arDecl, arIntrinsic);
+    const widthAuto = !widthDefinite;
+    const heightAuto = !heightDefinite && borderH == null;
+    if (!ignoreBoxProps && effRatio && (widthAuto || heightAuto)) {
+      const curContentW = Math.max(0, borderW - padH);
+      const curContentH = borderH != null ? Math.max(0, borderH - padV) : null;
+      if (heightAuto) {
+        const derivedH = curContentW * (effRatio.h / effRatio.w);
+        borderH = Math.max(0, clampHeightConstraint(S, E, derivedH + padV, isBorderBox, cbH, vp, remBase));
+        heightDefinite = true;
+      } else if (widthAuto && curContentH != null) {
+        const derivedW = curContentH * (effRatio.w / effRatio.h);
+        borderW = Math.max(0, clampWidthConstraint(S, E, derivedW + padH, isBorderBox, cbW, vp, remBase));
+      }
+    } else if (!ignoreBoxProps && arIntrinsic && widthAuto && heightAuto && !hasChildNodes(node)) {
+      // Plain replaced default size (no declared ratio): CSS2 §10.3.2/§10.6.2.
+      // Width already caps at available via shrink-to-fit above; keep ratio.
+      borderH = Math.max(0, clampHeightConstraint(S, E, Math.max(0, borderW - padH) * (arIntrinsic.height / arIntrinsic.width) + padV, isBorderBox, cbH, vp, remBase));
+      heightDefinite = true;
+    }
+    // Replaced with a declared height + auto width and no ratio at all:
+    // width derives from the intrinsic ratio (preferredBorderWCore already
+    // did this for shrink contexts; block fill needs it here too).
+    if (!ignoreBoxProps && !arRatio && arIntrinsic && widthAuto && !heightAuto && borderH != null) {
+      const curContentH = Math.max(0, borderH - padV);
+      const derivedW = curContentH * (arIntrinsic.width / arIntrinsic.height);
+      borderW = Math.max(0, clampWidthConstraint(S, E, derivedW + padH, isBorderBox, cbW, vp, remBase));
+    }
+  }
+
   // ---- relative offset ----
   if (S.position === POSITION.RELATIVE) {
     const rl = resolveLength(S.left, cbW, S, vp, remBase);
@@ -4357,6 +4756,12 @@ function layoutElement(env, node, S, input) {
     borderH = ignoreBoxProps
       ? Math.max(0, autoContentH)
       : Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
+    // M813: min-height/auto-in-minimum interacts with the ratio: when the
+    // height was auto-derived above `borderH` is already set, so this path
+    // only covers ratio-less boxes; an auto min-height already clamped via
+    // clampHeightConstraint. Boxes whose height stayed auto because no
+    // ratio applied keep max(content, ratio-derived) semantics naturally:
+    // without a definite height there is nothing to derive from.
   }
   box.h = borderH;
   // M579: inline auto border-box height already excludes vertical padding.
@@ -4537,9 +4942,12 @@ function performLayout(env, rootNode, options) {
   env.getTextOverflow = typeof opts.getTextOverflow === 'function' ? opts.getTextOverflow : null;
   env.textOverflowDefault = normalizeTextOverflowValue(opts.textOverflow);
   env.textOverflowCache = new Map();
+  env.getAspectRatio = typeof opts.getAspectRatio === 'function' ? opts.getAspectRatio : null;
+  env.getIntrinsicSize = typeof opts.getIntrinsicSize === 'function' ? opts.getIntrinsicSize : null;
+  env.aspectRatioCache = new Map();
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
-  const baseGetStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  const baseGetStyle = resolveBaseGetStyle(opts);
   if (env.pseudoEnabled) {
     env.getStyle = (node) => (isPseudoNode(node) ? node[PSEUDO_RECORD] : baseGetStyle(node));
   } else {
@@ -4616,6 +5024,7 @@ export function createJsLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const engineState = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
   const baseEnv = {
+    defaultGetStyleRecord: resolveBaseGetStyle(opts),
     defaultMeasureTextRun: typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null,
     defaultGetFlexBasis: typeof opts.getFlexBasis === 'function' ? opts.getFlexBasis : null,
     defaultRootFontSize: opts.rootFontSize,
@@ -4628,6 +5037,8 @@ export function createJsLayout(options = {}) {
     defaultGetPseudoContent: typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null,
     defaultGetTextOverflow: typeof opts.getTextOverflow === 'function' ? opts.getTextOverflow : null,
     defaultTextOverflow: opts.textOverflow,
+    defaultGetAspectRatio: typeof opts.getAspectRatio === 'function' ? opts.getAspectRatio : null,
+    defaultGetIntrinsicSize: typeof opts.getIntrinsicSize === 'function' ? opts.getIntrinsicSize : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -4638,6 +5049,8 @@ export function createJsLayout(options = {}) {
     env.getGridStyle = typeof callOpts.getGridStyle === 'function' ? callOpts.getGridStyle : baseEnv.defaultGetGridStyle;
     env.getMarginAuto = typeof callOpts.getMarginAuto === 'function' ? callOpts.getMarginAuto : baseEnv.defaultGetMarginAuto;
     env.getVerticalAlign = typeof callOpts.getVerticalAlign === 'function' ? callOpts.getVerticalAlign : baseEnv.defaultGetVerticalAlign;
+    env.getAspectRatio = typeof callOpts.getAspectRatio === 'function' ? callOpts.getAspectRatio : baseEnv.defaultGetAspectRatio;
+    env.getIntrinsicSize = typeof callOpts.getIntrinsicSize === 'function' ? callOpts.getIntrinsicSize : baseEnv.defaultGetIntrinsicSize;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
@@ -4659,6 +5072,18 @@ export function createJsLayout(options = {}) {
     }
     if (mergedOpts.textOverflow === undefined && baseEnv.defaultTextOverflow !== undefined) {
       mergedOpts.textOverflow = baseEnv.defaultTextOverflow;
+    }
+    if (typeof mergedOpts.getAspectRatio !== 'function' && baseEnv.defaultGetAspectRatio) {
+      mergedOpts.getAspectRatio = baseEnv.defaultGetAspectRatio;
+    }
+    if (typeof mergedOpts.getIntrinsicSize !== 'function' && baseEnv.defaultGetIntrinsicSize) {
+      mergedOpts.getIntrinsicSize = baseEnv.defaultGetIntrinsicSize;
+    }
+    // M794: engine-level getStyleRecord/styleOf default (createLayoutEngine /
+    // createJsLayout options). Per-call getStyleRecord/styleOf always wins;
+    // getStyleRecord wins over styleOf at both levels (resolveBaseGetStyle).
+    if (typeof mergedOpts.getStyleRecord !== 'function' && typeof mergedOpts.styleOf !== 'function') {
+      mergedOpts.getStyleRecord = baseEnv.defaultGetStyleRecord;
     }
     const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;

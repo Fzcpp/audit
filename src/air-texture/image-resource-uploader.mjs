@@ -265,12 +265,15 @@ export function createImageResourceUploader(options = {}) {
 
   function releaseTex(texId) {
     if (texId === undefined || texId === null) return;
-    if (textureManager && typeof textureManager.release === 'function') {
-      try {
+    // Reading .release itself may throw on a hostile manager (throwing
+    // getter); that must not wedge dropEntry/releaseAll/dispose, so the
+    // read stays inside the best-effort guard (M800).
+    try {
+      if (textureManager && typeof textureManager.release === 'function') {
         textureManager.release(texId);
-      } catch (_releaseError) {
-        // Best-effort release; the entry is dropped regardless.
       }
+    } catch (_releaseError) {
+      // Best-effort release; the entry is dropped regardless.
     }
   }
 

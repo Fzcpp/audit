@@ -22,6 +22,10 @@
 // multiple gated ticks run exactly once on the first presented frame, in
 // order, ahead of the assembly overlay pass; dom-ui gating keeps the same
 // hold semantics; and settled frames keep invoking game callbacks normally.
+// M810: in webgl2-3d the single per-tick drain now runs at the wrapped
+// drawPlan split point (renderFrame -> beginFrame -> game -> drawPlan ->
+// endFrame) instead of before renderFrame; every held callback still runs
+// exactly once on the gate-opening tick.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -121,8 +125,8 @@ test('webgl2-3d: media-gated ticks hold game rAF callbacks instead of clearing t
     assert.equal(presented.drainedCallbacks, 1);
     assert.deepEqual(
       events,
-      ['game-rAF@32', 'game-clear', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'],
-      'held game pass runs once, in order, immediately before the overlay redraw',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'game-rAF@32', 'game-clear', 'assembly:drawPlan', 'assembly:endFrame'],
+      'held game pass runs once, at the drawPlan split point of the gate-opening tick (M810)',
     );
     assert.equal(boot.frameQueue.getStats().pending, 0);
   } finally {
@@ -155,15 +159,15 @@ test('webgl2-3d: callbacks held across multiple gated ticks run exactly once on 
     const opened = boot.render(32);
     assert.equal(opened.rendered, true);
     assert.equal(opened.drainedCallbacks, 1, 'only the originally queued callback drains this tick');
-    assert.deepEqual(events, ['first@32', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'], 're-registered callback waits for the next tick');
+    assert.deepEqual(events, ['assembly:renderFrame', 'assembly:beginFrame', 'first@32', 'assembly:drawPlan', 'assembly:endFrame'], 're-registered callback waits for the next tick (M810 split-point drain)');
     assert.equal(boot.frameQueue.getStats().pending, 1, 'chained callback remains queued');
 
     const next = boot.render(48);
     assert.equal(next.rendered, true);
     assert.deepEqual(
       events,
-      ['first@32', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame', 'second@48', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'],
-      'chained callback runs on the following presented tick, before its overlay redraw',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'first@32', 'assembly:drawPlan', 'assembly:endFrame', 'assembly:renderFrame', 'assembly:beginFrame', 'second@48', 'assembly:drawPlan', 'assembly:endFrame'],
+      'chained callback runs at the split point of the following presented tick (M810)',
     );
   } finally {
     boot.dispose();
@@ -222,8 +226,8 @@ test('settled media keeps invoking game callbacks on every presented tick (no ga
     assert.equal(boot.render(32).rendered, true);
     assert.deepEqual(
       events,
-      ['tick1@16', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame', 'tick2@32', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'],
-      'self-re-registering game loop keeps its per-tick cadence once media settles',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'tick1@16', 'assembly:drawPlan', 'assembly:endFrame', 'assembly:renderFrame', 'assembly:beginFrame', 'tick2@32', 'assembly:drawPlan', 'assembly:endFrame'],
+      'self-re-registering game loop keeps its per-tick cadence once media settles (M810 split-point drain, once per tick)',
     );
     const diag = boot.getDiagnostics();
     assert.equal(diag.frames.renderedFrames, 2);

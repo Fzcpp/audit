@@ -219,8 +219,8 @@ test('M777 G5 gradient/pattern argument validation (browser TypeError / null-pat
   assert.equal(ctx.createPattern(canvas).repetition, 'repeat');
 });
 
-test('M777 surface lists: implemented 43 / unsupported 76, storage+off in implemented only', () => {
-  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 43);
+test('M777 surface lists: implemented 44 / unsupported 76, storage+off in implemented only', () => {
+  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 44);
   assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 76);
   for (const name of ['getStorageSync', 'setStorageSync', 'removeStorageSync', 'clearStorageSync', 'getStorage', 'setStorage', 'offTouchStart', 'offShow', 'offWindowResize']) {
     assert.ok(WX_ENV_IMPLEMENTED_APIS.includes(name), name);

@@ -47,7 +47,7 @@ const GLSL_FORMULA_FRAGMENTS = Object.freeze([
   'float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);',
   'vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
   'vec4 fillPremul = toPremul(vColor) * fillCov;',
-  'vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter;',
+  'vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter * clipCov;', // M788: clip multiplier appended
 ]);
 
 function makeR8Page(width, height, fillFn) {

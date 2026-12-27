@@ -26,6 +26,23 @@
  *     Hooks are only exposed when the resolver actually implements the corresponding accessor;
  *     resolver lacking the new APIs leaves the hook object / call context unchanged (legacy
  *     byte-identical layout path).
+ *   - `getTextOverflow(node)` (M790): forwards the computed `text-overflow`
+ *     keyword (`'ellipsis'` / `'clip'`) to air-layout's M740 truncation hook.
+ *     The 80-word StyleRecord has no `text-overflow` slot, so the value is read
+ *     from the resolver's `effective` side record attached to each resolved
+ *     entry (`_lookupSideEntry(node).effective`) when present, falling back to
+ *     an explicit `resolver.getTextOverflow(node)` accessor when the resolver
+ *     exposes one (checked first, so a purpose-built accessor always wins).
+ *     `var()` / CSS-wide keywords, unknown values and unreadable records yield
+ *     `undefined` (no declaration — air-layout keeps its `clip` default);
+ *     the engine-level `options.layoutOptions.textOverflow` default and
+ *     explicit `getTextOverflow` hooks still win over this adapter, and a
+ *     resolver lacking both channels leaves the hook absent (legacy path).
+ *     Follow-up (out of scope here): air-layout truncates the measured line
+ *     box and flags `LayoutBox.ellipsis`, but the render plan (air-runtime)
+ *     still measures/paints the full untruncated text run — replacing the
+ *     painted run with the truncated prefix + U+2026 glyph run needs a
+ *     render-side follow-up (see `audit/out/m790-ellipsis/report.md`).
  *
  * Explicit caller hooks always win: hooks supplied in `options.layoutOptions` or in a per-call
  * `layoutTree(root, ctx)` context are never overridden by the resolver adapters. An explicit
@@ -225,7 +242,8 @@ function isPseudoNameSupported(pseudo) {
  * @param {object} resolver StyleResolver-compatible object
  * @param {{ viewport?: object }} [options]
  * @returns {{ getGridStyle: function, getRootFontSize: function, getFlexBasis: function,
- *   getMarginAuto?: function, getPseudoStyle?: function, getPseudoContent?: function }}
+ *   getMarginAuto?: function, getPseudoStyle?: function, getPseudoContent?: function,
+ *   getTextOverflow?: function }}
  */
 export function createResolverLayoutHooks(resolver, options = {}) {
   const hasResolver = resolver !== null && typeof resolver === 'object';
@@ -335,6 +353,87 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return adaptPseudoContentForLayout(info);
   }
 
+  // M790: normalize a raw `text-overflow` value to the engine keyword.
+  // Mirrors air-layout's `normalizeTextOverflowValue` (trailing `!important`
+  // stripped) but returns `undefined` for "no declaration" so the engine
+  // keeps its default instead of caching a spurious `clip`.
+  function normalizeTextOverflow(raw) {
+    if (raw === null || raw === undefined) return undefined;
+    if (typeof raw === 'string') {
+      const v = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
+      return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : undefined);
+    }
+    if (typeof raw === 'object') {
+      let inner;
+      try {
+        inner = raw.textOverflow !== undefined ? raw.textOverflow
+          : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
+      } catch (_rawReadError) {
+        return undefined;
+      }
+      return normalizeTextOverflow(inner);
+    }
+    return undefined;
+  }
+
+  function textOverflowFor(node, viewport) {
+    if (!hasResolver || !node || typeof node !== 'object') return undefined;
+    const vp = resolveViewport(viewport);
+    try {
+      // An explicit resolver accessor always wins over the side record.
+      if (typeof resolver.getTextOverflow === 'function') {
+        let value;
+        try {
+          value = vp ? resolver.getTextOverflow(node, { viewport: vp }) : resolver.getTextOverflow(node);
+        } catch (_accessorError) {
+          value = undefined;
+        }
+        const normalized = normalizeTextOverflow(value);
+        if (normalized !== undefined) return normalized;
+        // A throwing/empty accessor falls through to the side record below.
+        if (value !== null && value !== undefined) return undefined;
+      }
+      if (typeof resolver._lookupSideEntry === 'function') {
+        let entry;
+        try {
+          entry = resolver._lookupSideEntry(node);
+        } catch (_lookupError) {
+          entry = null;
+        }
+        if (!entry && vp && typeof resolver.resolveNode === 'function') {
+          try {
+            resolver.resolveNode(node, { viewport: vp });
+          } catch (_resolveError) {
+            // Unresolvable node: no text-overflow declaration.
+          }
+          try {
+            entry = resolver._lookupSideEntry(node);
+          } catch (_lookupErrorAfterResolve) {
+            entry = null;
+          }
+        }
+        if (!entry || typeof entry !== 'object') return undefined;
+        let effective;
+        try {
+          effective = entry.effective;
+        } catch (_effectiveReadError) {
+          return undefined;
+        }
+        if (!effective || typeof effective.get !== 'function') return undefined;
+        let raw;
+        try {
+          raw = effective.get('text-overflow');
+        } catch (_effectiveGetError) {
+          return undefined;
+        }
+        return normalizeTextOverflow(raw);
+      }
+    } catch (_textOverflowError) {
+      return undefined;
+    }
+    return undefined;
+  }
+
   const hooks = {
     getGridStyle(node, viewport) {
       if (!node || typeof node !== 'object') return null;
@@ -375,6 +474,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   if (hasResolver && typeof resolver.getPseudoContent === 'function') {
     hooks.getPseudoContent = pseudoContentFor;
   }
+  // M790: text-overflow. Only expose the hook when the resolver can actually
+  // answer (explicit accessor or a side-entry lookup yielding `effective`
+  // records), keeping legacy hook shapes unchanged otherwise.
+  if (hasResolver && (typeof resolver.getTextOverflow === 'function' || typeof resolver._lookupSideEntry === 'function')) {
+    hooks.getTextOverflow = textOverflowFor;
+  }
   return hooks;
 }
 
@@ -399,6 +504,17 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : {};
   if (!hooks || typeof hooks !== 'object') return call;
   const viewport = call.viewport !== undefined ? call.viewport : fallbackViewport;
+  // M790: explicit caller hooks/defaults always win over the resolver-backed
+  // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
+  if (
+    typeof hooks.getTextOverflow === 'function'
+    && typeof call.getTextOverflow !== 'function'
+    && typeof user.getTextOverflow !== 'function'
+    && call.textOverflow === undefined
+    && user.textOverflow === undefined
+  ) {
+    call.getTextOverflow = (node) => hooks.getTextOverflow(node, viewport);
+  }
   if (typeof call.getGridStyle !== 'function' && typeof user.getGridStyle !== 'function') {
     call.getGridStyle = (node) => hooks.getGridStyle(node, viewport);
   }

@@ -81,6 +81,13 @@
  *   （执行栈与 enter/exit/with 契约见 document.mjs 头注，宿主求值包裹接线见
  *   audit/out/m768-air-vnode/report.md）。设置 src 只写属性、不触发加载
  *   （加载/求值归宿主，与既有 img 解码钩子分工一致）。
+ * - radio 组互斥 + indeterminate（M798）：radio `checked` 置真（IDL setter 或
+ *   未脏时 checked 内容属性路径）取消同名同表单组内其它 radio 的选中态；
+ *   `indeterminate` IDL 仅 input（checkbox/radio 生效、其余恒 false），与
+ *   query.mjs 的 `:indeterminate` 同口径。`tabIndex` IDL（M798）：tabindex
+ *   内容属性整数优先，其次自然可聚焦元素 0、否则 -1，setter 写回属性串。
+ *   `compareDocumentPosition`（M798）按 DOM 规范返回完整位掩码（同树前后位、
+ *   祖先/后代、异树 DISCONNECTED|IMPLEMENTATION_SPECIFIC）。
  * - void 元素可经 DOM 挂载子节点（容错、与 Parsed void 相同）：`appendChild` 等不
  *   拒绝；但序列化改为保留可见子内容（`<br>x</br>`）而非静默丢弃，`outerHTML`/
  *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
@@ -89,7 +96,7 @@
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
-  ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled,
+  ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
@@ -526,8 +533,9 @@ function installImageSurface(el) {
 /**
  * 通用属性反射（M664）：title 反射到所有元素（属性缺失为 ''）；type 仅 input
  * （属性小写、缺失/非法关键字回退 'text'，setter 不校验写回原串属性）；
- * name 仅 input/textarea/button/select（属性缺失为 ''）。tabIndex 等其余
- * 反射未建模（需可聚焦规则），保持 undefined。
+ * name 仅 input/textarea/button/select（属性缺失为 ''）。tabIndex 自 M798 起
+ * 由 VElement 原型访问器提供（tabindex 属性优先、否则自然可聚焦 0/-1；SVG
+ * 元素保持 undefined）。
  */
 const INPUT_TYPE_KEYWORDS = new Set([
   'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
@@ -1574,6 +1582,69 @@ function installInputSurface(el) {
     },
   });
 }
+/**
+ * radio 组的 checked 互斥（M798）：当 radio 控件 `checked` 置真（IDL setter 或
+ * 内容属性 checked 路径）时，按 WHATWG「radio button group」取消同组其它
+ * radio 的选中态。组 = 同一树（同一 rootOfNode）+ 同一表单所有者（formOwnerOf，
+ * 含 form= id 关联）+ 同一非空 name；无 name / 无 owner（游离且无 form 关联）
+ * 的 radio 不成组、互不干扰；checkbox 等非 radio 不参与。兄弟置假写
+ * `_checked=false` 并标记 `_checkedDirty=true`（不回写 checked 属性，与 IDL
+ * setter 语义一致），宿主脏位仅标 ATTR。仅在 `this` 确为 radio 且置真时走组扫描；
+ * 扫描范围限于根内 radio input，按 formOwnerOf 逐个判定（300 量级表单仍为线性）。
+ */
+function enforceRadioGroupExclusivity(el) {
+  if (!el || el._tagLower !== 'input' || inputEffectiveType(el) !== 'radio') return;
+  const nameAttr = el._attrs.get('name');
+  if (nameAttr === undefined || nameAttr === '') return;
+  const owner = formOwnerOf(el);
+  if (owner === undefined || owner === null) return;
+  const root = rootOfNode(el);
+  const visit = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType === 1) {
+        if (c !== el && c._tagLower === 'input' && inputEffectiveType(c) === 'radio'
+          && c._attrs.get('name') === nameAttr && formOwnerOf(c) === owner) {
+          if (c.checked) { c._checked = false; c._checkedDirty = true; c._enqueueDirty(DIRTY.ATTR); }
+        }
+        visit(c);
+      } else if (c.nodeType === 11) visit(c);
+    }
+  };
+  if (root) visit(root);
+}
+
+/** tabIndex 自然可聚焦判定（M798）：无 tabindex（或非法）时的默认 0 集。
+ *  summary 仅同一 details 下的首个 summary 元素子集计入（HTML 标签性内容）。
+ *  input[type=hidden] 排除；a/area 需 href；audio/video 需 controls；
+ *  contenteditable 解析为 true 态计入（祖先继承经 helpers 同口径内联判定）。 */
+function isNaturallyFocusable(el) {
+  if (!el || el.nodeType !== 1 || el._svgNamespace === true) return false;
+  const tag = el._tagLower;
+  if (tag === 'a' || tag === 'area') return el._attrs.has('href');
+  if (tag === 'button' || tag === 'select' || tag === 'textarea' || tag === 'iframe' || tag === 'object') return true;
+  if (tag === 'input') return inputEffectiveType(el) !== 'hidden';
+  if (tag === 'summary') {
+    const p = el.parentNode;
+    if (!p || p._tagLower !== 'details') return false;
+    for (const c of p.childNodes || []) {
+      if (c.nodeType === 1 && c._tagLower === 'summary') return c === el;
+    }
+    return false;
+  }
+  if (tag === 'audio' || tag === 'video') return el._attrs.has('controls');
+  // contenteditable=true 继承链（含空串/true 关键字；false 祖先关闭）。
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (cur._attrs.has('contenteditable')) {
+      const v = String(cur._attrs.get('contenteditable') ?? '').toLowerCase();
+      if (v === '' || v === 'true') return true;
+      if (v === 'false') return false;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 /** 节点所在树的根（沿 parentNode 上溯；Document/Fragment/游离子树根）。 */
 function rootOfNode(node) {
   let root = node;
@@ -1854,7 +1925,7 @@ function installFormSurface(el) {
           const tag = c._tagLower;
           if (tag === 'input' || tag === 'button') {
             c._valueDirty = false; c._value = undefined;
-            if (tag === 'input') { c._checkedDirty = false; c._checked = false; }
+            if (tag === 'input') { c._checkedDirty = false; c._checked = false; c._indeterminate = false; }
             c._customValidity = '';
           } else if (tag === 'textarea') {
             c._valueDirty = false; c._value = undefined; c._customValidity = '';
@@ -2081,12 +2152,25 @@ export class VNode {
     return false;
   }
   compareDocumentPosition(other) {
-    // 简化版：仅覆盖 self/ancestor/descendant/无关四种常见情形。
-    if (!other || typeof other !== 'object') return 0;
-    if (other === this) return 1;
-    if (this.contains(other)) return 20; // CONTAINED_BY | FOLLOWING
-    if (other && typeof other.contains === 'function' && other.contains(this)) return 10; // CONTAINS | PRECEDING
-    return 0;
+    // DOM 规范位掩码（M798）：DISCONNECTED=1, PRECEDING=2, FOLLOWING=4,
+    // CONTAINS=8, CONTAINED_BY=16, IMPLEMENTATION_SPECIFIC=32。同节点→1；
+    // 祖先→CONTAINS|PRECEDING(10)；后代→CONTAINED_BY|FOLLOWING(20)；同树无关
+    // 节点→按树序 FOLLOWING(4)/PRECEDING(2)；异树→DISCONNECTED|
+    // IMPLEMENTATION_SPECIFIC|（other 创建序在前 ? PRECEDING : FOLLOWING；
+    // 规范该侧位由实现定义，vnode 以单调 nodeId 创建序近似）。
+    const DISCONNECTED = 1; const PRECEDING = 2; const FOLLOWING = 4;
+    const CONTAINS = 8; const CONTAINED_BY = 16; const IMPLEMENTATION_SPECIFIC = 32;
+    if (!other || typeof other !== 'object' || typeof other.nodeType !== 'number') return 0;
+    if (other === this) return DISCONNECTED;
+    if (this.contains(other)) return CONTAINED_BY | FOLLOWING;
+    if (typeof other.contains === 'function' && other.contains(this)) return CONTAINS | PRECEDING;
+    let aRoot = this; while (aRoot.parentNode) aRoot = aRoot.parentNode;
+    let bRoot = other; while (bRoot.parentNode) bRoot = bRoot.parentNode;
+    if (aRoot !== bRoot) {
+      const otherFirst = typeof other.nodeId === 'number' && typeof this.nodeId === 'number' && other.nodeId < this.nodeId;
+      return DISCONNECTED | IMPLEMENTATION_SPECIFIC | (otherFirst ? PRECEDING : FOLLOWING);
+    }
+    return compareTreeOrder(this, other) < 0 ? FOLLOWING : PRECEDING;
   }
   cloneNode(_deep) {
     const cls = this.constructor;
@@ -2103,6 +2187,7 @@ export class VNode {
       copy._valueDirty = this._valueDirty;
       copy._checked = this._checked;
       copy._checkedDirty = this._checkedDirty;
+      copy._indeterminate = this._indeterminate;
       copy._selected = this._selected;
       copy._selectedDirty = this._selectedDirty;
       copy._outputDefaultOverride = this._outputDefaultOverride ?? null;
@@ -2404,7 +2489,7 @@ export class VFragment extends VNode {
 // Listed form controls (M649/M689/M697): `form.elements`、form.length、校验、
 // reset、submit/requestSubmit 共用 formElementsOf —— 按与 formOwnerOf 相同
 // 的所有者语义（最近祖先 <form> 或同树 form= 属性按 id 外部关联；空串/未命中为
-// null）在整棵根树内按树序收集。fieldset/legend 的禁用继承仍未建模。
+// null）在整棵根树内按树序收集。fieldset/legend 禁用继承见 isAncestorFieldsetDisabled（M751）。
 // `fieldset` 本身是 listed 元素；嵌套 <form> 的后代归属最近祖先或显式 form=。
 const FORM_LISTED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
 export function formElementsOf(formEl) {
@@ -2895,6 +2980,7 @@ export class VElement extends VNode {
     this._valueDirty = false;
     this._checked = false;
     this._checkedDirty = false;
+    this._indeterminate = false;
     this._selected = false;
     this._selectedDirty = false;
     this._outputDefaultOverride = null;
@@ -3131,7 +3217,7 @@ export class VElement extends VNode {
       if (this._tagLower === 'textarea') this.textContent = val;
       else this._value = val;
     }
-    if (key === 'checked' && this._tagLower === 'input' && !this._checkedDirty) this._checked = true;
+    if (key === 'checked' && this._tagLower === 'input' && !this._checkedDirty) { this._checked = true; enforceRadioGroupExclusivity(this); }
     if (key === 'selected' && this._tagLower === 'option' && !this._selectedDirty) {
       this._selected = true;
       const sel = ancestorSelectOf(this);
@@ -3447,7 +3533,44 @@ export class VElement extends VNode {
     if (this._tagLower !== 'input') return;
     this._checked = Boolean(v);
     this._checkedDirty = true;
+    if (this._checked) enforceRadioGroupExclusivity(this);
     this._enqueueDirty(DIRTY.ATTR);
+  }
+  // indeterminate（M798）：仅 input 定义；checkbox/radio 以 _indeterminate 为源，
+  // 其余 input 类型 setter 忽略（getter 恒 false）。非 input 元素保持 undefined
+  // 面（与 valueAsNumber 同口径）；checked 置真不联动清 indeterminate（浏览器
+  // 亦不联动），reset/克隆按自身状态拷贝（见 cloneNode）。
+  get indeterminate() {
+    if (this._tagLower !== 'input') return undefined;
+    const t = inputEffectiveType(this);
+    if (t !== 'checkbox' && t !== 'radio') return false;
+    return this._indeterminate === true;
+  }
+  set indeterminate(v) {
+    if (this._tagLower !== 'input') return;
+    const t = inputEffectiveType(this);
+    if (t !== 'checkbox' && t !== 'radio') return;
+    this._indeterminate = Boolean(v);
+  }
+  // tabIndex（M798）：tabindex 内容属性可解析为整数时优先；否则自然可聚焦
+  // 元素（a/area[href]、button/input/select/textarea 非 hidden、summary 首个、
+  // iframe、audio/video[controls]、object、contenteditable=true）为 0，其余 -1。
+  // setter 按 WebIDL long 截断后写回属性串。SVG 元素保持 undefined 面。
+  get tabIndex() {
+    if (this._svgNamespace === true) return undefined;
+    const raw = this._attrs.get('tabindex');
+    if (raw !== undefined) {
+      const s = String(raw).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+      if (/^[+-]?\d+$/.test(s)) return Number(s);
+    }
+    if (isNaturallyFocusable(this)) return 0;
+    return -1;
+  }
+  set tabIndex(v) {
+    if (this._svgNamespace === true) return;
+    const n = Math.trunc(Number(v));
+    if (!Number.isFinite(n)) return;
+    this.setAttribute('tabindex', String(n));
   }
   get defaultChecked() {
     if (this._tagLower === 'input') return this._attrs.has('checked');
@@ -3676,6 +3799,7 @@ export class VElement extends VNode {
     copy._valueDirty = this._valueDirty;
     copy._checked = this._checked;
     copy._checkedDirty = this._checkedDirty;
+    copy._indeterminate = this._indeterminate;
     copy._selected = this._selected;
     copy._selectedDirty = this._selectedDirty;
     copy._outputDefaultOverride = this._outputDefaultOverride ?? null;

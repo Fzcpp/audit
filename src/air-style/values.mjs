@@ -17,6 +17,7 @@
 
 import { UNIT } from '../air-contracts/style-contract.mjs';
 import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
+import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
 
 export const VAR_MAX_DEPTH = 10;
 const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
@@ -652,6 +653,11 @@ function isAlphaChar(ch) {
  */
 export function evaluateCalc(text, ctx = {}) {
   if (typeof text !== 'string') return null;
+  if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(text)) {
+    const resolved = resolveSafeAreaLengthPx(text, ctx && ctx.viewport ? ctx.viewport : null, { evaluateMath: evaluateCalc, lengthCtx: ctx });
+    if (resolved === null || !Number.isFinite(resolved)) return null;
+    return { value: resolved, unit: 'px' };
+  }
   const source = text.trim();
   if (!source) return null;
   const context = ctx && typeof ctx === 'object' ? ctx : {};
@@ -1150,6 +1156,9 @@ export function lengthUnitToEnum(unit) {
  * @returns {number|null}
  */
 export function resolveLength(len, ctx = {}) {
+  if (len && typeof len === 'object' && len.unit === 'calc' && typeof len.expression === 'string' && /(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(len.expression)) {
+    return resolveSafeAreaLengthPx(len.expression, ctx && ctx.viewport ? ctx.viewport : null, { evaluateMath: evaluateCalc, lengthCtx: ctx });
+  }
   if (!len || typeof len !== 'object') return null;
   const parentFontSize = ctx.parentFontSize === undefined ? 16 : ctx.parentFontSize;
   const rootFontSize = ctx.rootFontSize === undefined ? 16 : ctx.rootFontSize;

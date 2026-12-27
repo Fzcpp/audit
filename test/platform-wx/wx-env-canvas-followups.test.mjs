@@ -31,9 +31,8 @@ test('M726 2d context exposes arcTo/createPattern/createImageData/isPointIn*/get
   assert.equal(pattern.repetition, 'repeat');
   assert.equal(typeof pattern.setTransform, 'function');
   assert.equal(pattern.setTransform({}), undefined);
-  const defaultPattern = ctx.createPattern(null);
-  assert.equal(defaultPattern.image, null);
-  assert.equal(defaultPattern.repetition, 'repeat');
+  // M803 F3: null 图像按规范返回 null（此前造出 image:null 的虚假 pattern）。
+  assert.equal(ctx.createPattern(null), null);
 });
 
 test('M726 createImageData(w,h) allocates a blank buffer; createImageData(imagedata) copies pixels', () => {

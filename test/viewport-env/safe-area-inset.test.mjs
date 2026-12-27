@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  ENV_W,
   ENV_SAFE_AREA_INSET_TOP,
   ENV_SAFE_AREA_INSET_RIGHT,
   ENV_SAFE_AREA_INSET_BOTTOM,
@@ -219,14 +220,14 @@ test('M744 registry: usesSafeArea / per-edge opts flags and envMask opt-ins', ()
   assert.equal(recovered.changedEnvBits & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
 });
 
-test('M744 integration gap (documented): air-style evaluator still rejects env() until wired', () => {
-  // The resolver half lives in viewport-env (this mission scope). air-style
-  // remains the other half: evaluateCalc has no env() term and returns null,
-  // which is exactly the M730/M735 symptom. viewport-env's substitution is
-  // what air-style must call; pin the current boundary so the follow-up
-  // wiring cannot silently pass by accident.
+test('M789 air-style wiring: evaluateCalc consumes env(safe-area-inset-*) via viewport-env', () => {
+  // M744 pinned the pre-wiring boundary (evaluateCalc returned null, the
+  // M730/M735 symptom). M789 wires air-style evaluateCalc/resolveLength to
+  // viewport-env resolveSafeAreaLengthPx, so env() now resolves: desktop
+  // (inset 0) keeps the plain 16px length, notched (inset 47) wins the max().
   const env = createEnvState({ width: 390, height: 844, safeAreaInsets: NOTCHED });
-  assert.equal(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), null);
+  assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), { value: 16, unit: 'px' });
+  assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844, safeAreaInsets: NOTCHED } }), { value: 47, unit: 'px' });
   assert.equal(resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env), 47);
 });
 
@@ -286,4 +287,82 @@ test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport/ap
   assert.throws(() => guarded.applyEnvChange({ width: 999, safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
   assert.equal(guarded.envState.width, 390);
   assert.deepEqual(getSafeAreaInsets(guarded.envState), { top: 0, right: 0, bottom: 0, left: 0 });
+});
+
+test('M806 camelCase scanner: safeAreaValues env(safeAreaInsetTop) tracks the top bit like kebab', () => {
+  const registry = new EnvDependencyRegistry({
+    envState: { width: 390, height: 844, safeAreaInsets: { top: 47, bottom: 0, left: 0, right: 0 } },
+  });
+  const camel = registry.registerTemplate('camel-hud', {
+    safeAreaValues: { paddingTop: 'max(16px, env(safeAreaInsetTop))' },
+  });
+  const kebab = registry.registerTemplate('kebab-hud', {
+    safeAreaValues: { 'padding-top': 'max(16px, env(safe-area-inset-top))' },
+  });
+  assert.equal(camel.envMask & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
+  assert.deepEqual(camel.dependencies, ['safe-area-inset-top']);
+  assert.equal(camel.envMask, kebab.envMask, 'camelCase and kebab spellings register the same mask');
+  assert.deepEqual(camel.dependencies, kebab.dependencies);
+
+  // snake/upper spelling and env-name-keyed numeric maps register too, while
+  // unrelated text stays unregistered (no fabricated dependency).
+  const upper = registry.registerTemplate('upper-hud', {
+    safeAreaValues: { paddingBottom: 'max(18px, env(SAFE_AREA_INSET_BOTTOM))' },
+  });
+  assert.equal(upper.envMask & ENV_SAFE_AREA_INSET_BOTTOM, ENV_SAFE_AREA_INSET_BOTTOM);
+  const keyed = registry.registerTemplate('keyed-pad', {
+    envValues: { safeAreaInsetLeft: 3 },
+  });
+  assert.equal(keyed.envMask & ENV_SAFE_AREA_INSET_LEFT, ENV_SAFE_AREA_INSET_LEFT);
+  const plain = registry.registerTemplate('plain-pad', {
+    safeAreaValues: { paddingBottom: '18px' },
+  });
+  assert.equal(plain.envMask, 0);
+
+  // The camelCase template actually invalidates on a top-only change, and not
+  // on a bottom-only change.
+  const topOnly = registry.applyEnvChange({ safeAreaInsets: { top: 10, bottom: 0, left: 0, right: 0 } });
+  assert.deepEqual(topOnly.affectedTemplateIds, ['camel-hud', 'kebab-hud']);
+  const bottomOnly = registry.applyEnvChange({ safeAreaInsets: { top: 10, bottom: 20, left: 0, right: 0 } });
+  assert.equal(bottomOnly.changedEnvBits, ENV_SAFE_AREA_INSET_BOTTOM);
+  assert.ok(!bottomOnly.affectedTemplateIds.includes('camel-hud'));
+});
+
+test('M806 atomicity: rejected EnvState.setViewport inset patch leaves geometry untouched (direct call)', () => {
+  const env = createEnvState({
+    width: 390, height: 844, rootPx: 16,
+    safeAreaInsets: { top: 47, right: 0, bottom: 34, left: 0 },
+  });
+  const before = env.snapshot();
+  assert.throws(
+    () => env.setViewport({
+      width: 999, height: 200, dpr: 2, rootPx: 20, orientation: 'landscape',
+      safeAreaInsets: { top: -1 },
+    }),
+    /safeAreaInsets\.top/,
+  );
+  // No partial geometry mutation: width/height/dpr/rootPx/orientation and the
+  // inset source all keep their pre-call values on the direct EnvState path
+  // (previously only the registry capture/restore hid this).
+  assert.equal(env.width, before.width);
+  assert.equal(env.height, before.height);
+  assert.equal(env.dpr, before.dpr);
+  assert.equal(env.rootPx, before.rootPx);
+  assert.equal(env.orientation, before.orientation);
+  assert.deepEqual(getSafeAreaInsets(env), { top: 47, right: 0, bottom: 34, left: 0 });
+  assert.equal(env.safeAreaInsetTop, 47);
+
+  // A wx rect wider than the PATCHED window also fails atomically.
+  assert.throws(
+    () => env.setViewport({ width: 300, height: 844, safeArea: { left: 0, right: 390, top: 44, bottom: 834 } }),
+    /safeAreaInsets\.right/,
+  );
+  assert.equal(env.width, 390);
+  assert.deepEqual(getSafeAreaInsets(env), { top: 47, right: 0, bottom: 34, left: 0 });
+
+  // A valid combined patch still applies geometry + insets together.
+  const mask = env.setViewport({ width: 800, height: 600, safeAreaInsets: { top: 5, bottom: 34, left: 0, right: 0 } });
+  assert.equal(mask & ENV_W, ENV_W);
+  assert.equal(mask & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
+  assert.deepEqual(getSafeAreaInsets(env), { top: 5, right: 0, bottom: 34, left: 0 });
 });

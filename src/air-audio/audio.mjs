@@ -73,6 +73,17 @@
 // _kind overwritten (which leaked a gain param); BiquadFilter
 // getFrequencyResponse requires equal-length arrays; createPeriodicWave and
 // OscillatorNode.setPeriodicWave require equal-length non-empty real/imag.
+//
+// Localized follow-ups (M805): AudioBufferShim channelData must match
+// numberOfChannels with equal-length typed-array channels (plain arrays /
+// count or length mismatches fail closed, and the buffer is normalized to a
+// private Float32Array copy so host mutation cannot alias it);
+// AudioNode channelCount/channelCountMode/channelInterpretation and
+// Destination maxChannelCount are validated accessors; connect/disconnect
+// validate the output/input selectors; AnalyserNode get*Data require
+// correctly-typed arrays and fail with a structured INVALID_ARGUMENT instead
+// of a raw TypeError; BufferSource.buffer assignments fail closed on
+// non-buffer-like shapes with INVALID_STATE, matching start().
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -195,6 +206,30 @@ export class AudioBufferShim {
       this._channelData = init.channelData;
     } else {
       this._channelData = Array.from({ length: count }, () => new Float32Array(0));
+    }
+    // Channel-data integrity (M805): the channel set must match
+    // numberOfChannels exactly, every channel must be a typed array, and all
+    // channels must share one length; otherwise length/duration/channels
+    // contradict each other (probe: 1 channel declared with 2 arrays read
+    // back, mismatched lengths gave duration from channel 0 only). Explicit
+    // channelData is normalized to a private Float32Array copy per channel so
+    // later host mutation of the source arrays cannot rewrite the buffer.
+    if (init && init.channelData !== undefined) {
+      if (this._channelData.length !== count) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer channelData length must equal numberOfChannels',
+          { numberOfChannels: count, channelDataLength: this._channelData.length });
+      }
+      const frameCount = this._channelData.length > 0 ? this._channelData[0].length : 0;
+      for (const channel of this._channelData) {
+        if (!ArrayBuffer.isView(channel) || channel instanceof DataView
+          || channel.length !== frameCount) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'AudioBuffer channelData must be equal-length typed arrays',
+            { numberOfChannels: count });
+        }
+      }
+      this._channelData = this._channelData.map((channel) => Float32Array.from(channel));
     }
     this._length = this._channelData.length > 0 ? this._channelData[0].length : 0;
   }
@@ -417,6 +452,15 @@ export class AudioParamShim {
 
 let nextNodeId = 1;
 
+function validatePortSelector(value, label) {
+  if (value === undefined) return;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) {
+    throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+      label + ' must be a non-negative integer when provided', { selector: value });
+  }
+}
+
 function brandNode(node) {
   Object.defineProperty(node, '__airAudio', {
     value: true, enumerable: false, configurable: true,
@@ -438,9 +482,57 @@ export class AudioNodeShim {
     this._inputs = [];
     this._onConnect = typeof o.onConnect === 'function' ? o.onConnect : null;
     this._onDisconnect = typeof o.onDisconnect === 'function' ? o.onDisconnect : null;
-    this.channelCount = o.channelCount === undefined ? 2 : Number(o.channelCount);
-    this.channelCountMode = o.channelCountMode || 'max';
-    this.channelInterpretation = o.channelInterpretation || 'speakers';
+    // Channel-shape surface (M805): these were plain fields, so
+    // channelCount=0/NaN and bogus channelCountMode/channelInterpretation
+    // values stuck verbatim (probe), diverging from the spec enums and
+    // counts. They are now validated accessors; invalid assignments throw
+    // and keep the old value, valid ones (including constructor opts) go
+    // through the same checks.
+    let channelCountValue = 2;
+    let channelCountModeValue = 'max';
+    let channelInterpretationValue = 'speakers';
+    Object.defineProperty(this, 'channelCount', {
+      enumerable: true, configurable: true,
+      get() { return channelCountValue; },
+      set(next) {
+        const n = Number(next);
+        if (!Number.isInteger(n) || n < 0 || n > 32) {
+          throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+            'AudioNode channelCount must be an integer in 0..32', { channelCount: next });
+        }
+        channelCountValue = n;
+      },
+    });
+    Object.defineProperty(this, 'channelCountMode', {
+      enumerable: true, configurable: true,
+      get() { return channelCountModeValue; },
+      set(next) {
+        const mode = String(next);
+        if (mode !== 'max' && mode !== 'clamped-max' && mode !== 'explicit') {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported channelCountMode: ' + mode, { channelCountMode: next });
+        }
+        channelCountModeValue = mode;
+      },
+    });
+    Object.defineProperty(this, 'channelInterpretation', {
+      enumerable: true, configurable: true,
+      get() { return channelInterpretationValue; },
+      set(next) {
+        const interpretation = String(next);
+        if (interpretation !== 'speakers' && interpretation !== 'discrete') {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported channelInterpretation: ' + interpretation,
+            { channelInterpretation: next });
+        }
+        channelInterpretationValue = interpretation;
+      },
+    });
+    if (o.channelCount !== undefined) this.channelCount = o.channelCount;
+    if (o.channelCountMode !== undefined) this.channelCountMode = o.channelCountMode;
+    if (o.channelInterpretation !== undefined) {
+      this.channelInterpretation = o.channelInterpretation;
+    }
     brandNode(this);
   }
 
@@ -450,7 +542,10 @@ export class AudioNodeShim {
   connect(destination, output, input) {
     // output/input selectors are accepted for signature compatibility but the
     // silent graph records a single edge per (source, destination) pair.
-    void output; void input;
+    // Provided selectors must still be non-negative integers (M805): negative
+    // or NaN selectors were silently ignored before.
+    validatePortSelector(output, 'connect output');
+    validatePortSelector(input, 'connect input');
     // Real WebAudio also allows connecting a node output into an AudioParam
     // (e.g. an LFO oscillator -> gain.gain). The silent graph records that as
     // a param edge and returns the param, mirroring the node-chain return.
@@ -492,7 +587,8 @@ export class AudioNodeShim {
   }
 
   disconnect(destination, output, input) {
-    void output; void input;
+    validatePortSelector(output, 'disconnect output');
+    validatePortSelector(input, 'disconnect input');
     assertContextOpen(this._context, 'disconnect', this._kind);
     // Edge-kind symmetry: disconnect(param) removes only that param edge,
     // disconnect(node) removes only that node edge, disconnect() removes all
@@ -657,7 +753,25 @@ function isBufferLike(value) {
 export class BufferSourceNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'buffer-source', hooks);
-    this.buffer = null;
+    // buffer adopts the native assignment semantics (M805): assigning a
+    // non-buffer-like value (including a negative-duration shape) fails
+    // closed at the assignment with INVALID_STATE — the same code start()
+    // uses — instead of being stored verbatim until start() (probe:
+    // src.buffer = { x: 1 } stuck silently; a raw Uint8Array was stored).
+    // Null clears the slot. isBufferLike is defined above this class.
+    this._buffer = null;
+    Object.defineProperty(this, 'buffer', {
+      enumerable: true, configurable: true,
+      get() { return this._buffer; },
+      set(next) {
+        if (next !== null && next !== undefined && !isBufferLike(next)) {
+          throw createAirAudioError(Error, CODES.INVALID_STATE,
+            'buffer source buffer must be buffer-like (finite non-negative duration, getChannelData)',
+            { kind: this._kind });
+        }
+        this._buffer = next === undefined ? null : next;
+      },
+    });
     this._loop = false;
     this._loopStart = 0;
     this._loopEnd = 0;
@@ -889,7 +1003,14 @@ export class StereoPannerNodeShim extends AudioNodeShim {
 export class DestinationNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'destination', hooks);
-    this.maxChannelCount = 2;
+    // maxChannelCount is read-only in the spec (M805): a writable plain field
+    // accepted maxChannelCount = 99 silently (probe). Getter-only accessor.
+    let maxChannelCountValue = 2;
+    Object.defineProperty(this, 'maxChannelCount', {
+      enumerable: true, configurable: true,
+      get() { return maxChannelCountValue; },
+    });
+    void maxChannelCountValue;
   }
 }
 
@@ -1285,10 +1406,35 @@ export class AudioContextShim {
     // Silence in the byte time-domain is 128 (midpoint), not 0: games test
     // `getByteTimeDomainData(...).some((v) => v !== 128)` for silence.
     node._timeData = new Uint8Array(node.fftSize).fill(128);
-    node.getFloatFrequencyData = (arr) => { if (arr) arr.fill(-100); };
-    node.getFloatTimeDomainData = (arr) => { if (arr) arr.fill(0); };
-    node.getByteFrequencyData = (arr) => { if (arr) arr.set(node._freqData.subarray(0, arr.length)); };
-    node.getByteTimeDomainData = (arr) => { if (arr) arr.set(node._timeData.subarray(0, arr.length)); };
+    // Typed-array contract (M805): real AnalyserNode get*Data methods require
+    // a Float32Array (float variants) or Uint8Array (byte variants). Plain
+    // arrays leaked a raw TypeError from the byte copies and were silently
+    // accepted by the float fills (probe). Null/undefined stays a no-op for
+    // backward compatibility with games that probe with no argument.
+    const requireAnalyserArray = (arr, ctor, method) => {
+      if (arr === null || arr === undefined) return false;
+      if (!(arr instanceof ctor)) {
+        throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+          method + ' requires a ' + ctor.name + ' argument');
+      }
+      return true;
+    };
+    node.getFloatFrequencyData = (arr) => {
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatFrequencyData')) arr.fill(-100);
+    };
+    node.getFloatTimeDomainData = (arr) => {
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatTimeDomainData')) arr.fill(0);
+    };
+    node.getByteFrequencyData = (arr) => {
+      if (requireAnalyserArray(arr, Uint8Array, 'getByteFrequencyData')) {
+        arr.set(node._freqData.subarray(0, arr.length));
+      }
+    };
+    node.getByteTimeDomainData = (arr) => {
+      if (requireAnalyserArray(arr, Uint8Array, 'getByteTimeDomainData')) {
+        arr.set(node._timeData.subarray(0, arr.length));
+      }
+    };
     void onParam;
     return this._track(node);
   }

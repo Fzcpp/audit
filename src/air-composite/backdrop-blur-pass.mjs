@@ -565,7 +565,7 @@ function parseTintColor(value, code) {
 
 function normalizeAlgorithm(value) {
   if (value === undefined || value === null || value === '') return 'kawase';
-  const name = String(value).toLowerCase();
+  const name = String(value).trim().toLowerCase();
   if (name === 'gaussian') return 'gaussian';
   if (name === 'kawase' || name === 'dual-kawase' || name === 'dualkawase') return 'kawase';
   throw createBackdropBlurPassError(
@@ -1690,6 +1690,9 @@ export function createBackdropBlurPass(options = {}) {
       mergedOpts.sourceTexture = ctx.sourceTexture;
     }
     if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
+    for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
+      if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
+    }
     for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }

@@ -1232,6 +1232,9 @@ export function exitCodeForSampleGateReport(report) {
   if (report.pass !== true || report.ok !== true) return 1;
   if (!Array.isArray(report.reasons) || report.reasons.length > 0) return 1;
   if (!isPlainObjectLike(report.thresholds)) return 1;
+  for (const key of Object.keys(report.thresholds)) {
+    if (!THRESHOLD_KEYS.includes(key)) return 1;
+  }
   for (const key of THRESHOLD_KEYS) {
     const value = report.thresholds[key];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 1;
@@ -1242,6 +1245,12 @@ export function exitCodeForSampleGateReport(report) {
   for (const id of SAMPLE_GATE_CHECK_IDS) {
     const check = report.checks[id];
     if (!isPlainObjectLike(check) || check.id !== id || check.pass !== true || !Array.isArray(check.reasons) || check.reasons.length > 0) return 1;
+    // A failed-status check may never be green via a flipped `pass`.
+    // `skipped` stays green only with empty reasons (the real visual
+    // skipped check carries no reasons); unknown/missing status is refused
+    // only when it asserts failure.
+    if (check.status !== undefined && check.status !== 'evaluated' && check.status !== 'skipped') return 1;
+    if (check.status === 'failed') return 1;
   }
   for (const key of Object.keys(report.checks)) {
     if (!SAMPLE_GATE_CHECK_IDS.includes(key)) return 1;

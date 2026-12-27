@@ -202,7 +202,12 @@ export function normalizeRect(rect, label = 'rect') {
 }
 
 export function normalizeRadii(radius, width, height) {
-  const maxR = Math.max(0, Math.min(width, height) / 2);
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h)) {
+    throw new RangeError(`normalizeRadii: width/height must be finite, got ${String(width)}x${String(height)}`);
+  }
+  const maxR = Math.max(0, Math.min(w, h) / 2);
   const norm = (v) => {
     if (v === undefined || v === null) return 0;
     const n = Number(v);
@@ -539,6 +544,9 @@ function maskSignedDistance(mask, x, y) {
     return winding !== 0 ? -minDist : minDist;
   }
   if (mask.type === 'circle') {
+    // Degenerate (zero-radius) circle paints nothing, mirroring the
+    // zero-radius ellipse below and the shader guard.
+    if (mask.radius <= 0) return 1e9;
     const [cx, cy] = mask.center;
     return Math.hypot(x - cx, y - cy) - mask.radius;
   }
@@ -643,7 +651,7 @@ export function computeBackdropComposite({
   opacity = 1,
 } = {}) {
   const t = clamp01(Number(tintColor[3]) || 0);
-  const k = clamp01(Number(coverage) || 0) * (Number(opacity) || 0);
+  const k = clamp01(Number(coverage) || 0) * clamp01(opacity === undefined ? 1 : (Number(opacity) || 0));
   const inv = 1 - t;
   const bgR = Number(bg[0]) || 0;
   const bgG = Number(bg[1]) || 0;
@@ -1055,6 +1063,7 @@ float maskSignedDistance(vec2 p) {
     return (dOut.x > 0.0 || dOut.y > 0.0) ? length(dOut) : -insideDist;
   }
   if (u_maskType == 3) {
+    if (u_maskData.z <= 0.0) return 1e9;
     return length(p - u_maskData.xy) - u_maskData.z;
   }
   if (u_maskType == 4) {

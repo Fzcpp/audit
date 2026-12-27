@@ -104,6 +104,11 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
+export const OBJECT_FIT_KEYWORDS = Object.freeze(['fill', 'contain', 'cover', 'none', 'scale-down']);
+export const FONT_VARIANT_NUMERIC_KEYWORDS = Object.freeze([
+  'normal', 'lining-nums', 'oldstyle-nums', 'proportional-nums', 'tabular-nums',
+  'diagonal-fractions', 'stacked-fractions', 'ordinal', 'slashed-zero',
+]);
 export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
@@ -209,6 +214,22 @@ const CLIP_RADIUS_KEYWORDS = Object.freeze(['closest-side', 'farthest-side', 'cl
 const CLIP_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
 const CLIP_FILL_RULES = Object.freeze(['nonzero', 'evenodd']);
 const MAX_CLIP_POLYGON_POINTS = 4096;
+const OBJECT_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
+const OBJECT_POSITION_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh']);
+// Mirrors values.mjs LENGTH_RE (parseLength token grammar; no exponent part).
+const OBJECT_POSITION_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
+const FONT_VARIANT_NUMERIC_CONFLICTS = Object.freeze([
+  Object.freeze(['lining-nums', 'oldstyle-nums']),
+  Object.freeze(['proportional-nums', 'tabular-nums']),
+  Object.freeze(['diagonal-fractions', 'stacked-fractions']),
+]);
+const FILTER_ADJUST_TYPES = Object.freeze(['brightness', 'contrast', 'grayscale', 'invert', 'opacity', 'saturate', 'sepia']);
+const FILTER_CLAMPED_TYPES = Object.freeze(['grayscale', 'invert', 'opacity', 'sepia']);
+const FILTER_VALUE_FIELDS = Object.freeze(['type', 'value']);
+const FILTER_URL_FIELDS = Object.freeze(['type', 'url']);
+const FILTER_DROP_SHADOW_FIELDS = Object.freeze(['type', 'offsetX', 'offsetY', 'blur', 'color']);
+const MAX_FILTER_FUNCTIONS = 4096;
+const MAX_FONT_VARIANT_NUMERIC_TOKENS = 4096;
 const READ_FAILED = Symbol('read-failed');
 const OBJECT_PROTO = Object.prototype;
 
@@ -1897,6 +1918,7 @@ function validateBoxExtrasInner(record, strict) {
   } else if (backgroundLayers.value !== undefined && backgroundLayers.value !== null) {
     for (const e of validateBackgroundLayersInner(backgroundLayers.value)) errors.push(e);
   }
+  for (const e of validateShallowBoxExtrasFieldsInner(record, strict)) errors.push(e);
   return { ok: errors.length === 0, errors };
 }
 
@@ -2006,7 +2028,9 @@ function validateBackgroundLayersInner(layers) {
  * transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），出现时同时
  * 接受 resolver 的标记形 `{ x, y, z }` 与像素形 `{ x, y }`。
  * strict 模式下未知字段（含与 BOX_EXTRAS_FIELDS 分离的 transformOrigin 槽）
- * 按声明表检查。其余声明字段（objectFit 等）本契约不重复校验值域。
+ * 按声明表检查。objectFit / objectPosition / filter / backdropFilter /
+ * fontVariantNumeric 按 M804 校验规范值域（resolver 规范输出形才接受；
+ * 严格模式另外闭合 filter/drop-shadow 条目形状），详见各校验器。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
@@ -2068,5 +2092,440 @@ export function validateClipBoxRecord(record, options) {
     return { ok: errors.length === 0, errors };
   } catch {
     return { ok: false, errors: ['clipBox: hostile input could not be validated'] };
+  }
+}
+
+// M804 shallow BoxExtras value validators (objectFit / objectPosition /
+// filter / backdropFilter / fontVariantNumeric). Each mirror below is a
+// local re-derivation of the air-style producer grammar (parseFilterList,
+// parseFontVariantNumeric, parseObjectPosition, resolver object-fit
+// normalization) because air-contracts cannot depend on air-style; the
+// producer parity tests in test/air-contracts/ pin the mirror against the
+// real parsers. All seven fields share the same BoxExtras framing:
+// null/undefined = absent, and a normalized (resolver) output that is not
+// string-or-null / array-or-null is rejected in both modes (the value
+// domain checks below are mode-independent; strict only adds the
+// closed-shape unknown-field checks on filter/drop-shadow entries).
+
+function splitObjectPositionTokens(value) {
+  const tokens = [];
+  let current = '';
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\' && i + 1 < value.length) {
+        current += value[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(ch)) {
+      if (current) tokens.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function hasDoubleWhitespaceAtDepthZero(value) {
+  let depth = 0;
+  let prevWasWhitespace = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '(') {
+      depth += 1;
+      prevWasWhitespace = false;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      prevWasWhitespace = false;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(ch)) {
+      if (prevWasWhitespace) return true;
+      prevWasWhitespace = true;
+      continue;
+    }
+    prevWasWhitespace = false;
+  }
+  return false;
+}
+
+function parseObjectPositionLengthToken(token) {
+  const match = OBJECT_POSITION_LENGTH_RE.exec(token);
+  if (!match) return false;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return false;
+  const unit = match[2].toLowerCase();
+  if (unit === '') return value === 0;
+  return OBJECT_POSITION_LENGTH_UNITS.includes(unit);
+}
+
+function isCanonicalObjectPositionComponent(component) {
+  if (typeof component !== 'string' || component === '') return false;
+  const low = component.toLowerCase();
+  if (OBJECT_POSITION_KEYWORDS.includes(low)) return low === component;
+  const mathStart = low.startsWith('calc(') || low.startsWith('clamp(') || low.startsWith('min(') || low.startsWith('max(');
+  if (mathStart) {
+    // Producer keeps math tokens verbatim (case preserved); the expression
+    // check is the local interval math checker (validity only: object-position
+    // accepts provably-negative lengths).
+    return checkMathExpressionLocal(component).valid;
+  }
+  return parseObjectPositionLengthToken(component);
+}
+
+function validateObjectFitInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string' || !OBJECT_FIT_KEYWORDS.includes(value)) {
+    errors.push(`${label} must be one of ${OBJECT_FIT_KEYWORDS.join('|')} (resolver-normalized) or null, got ${describeValue(value)}`);
+  }
+}
+
+function validateObjectPositionInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string') {
+    errors.push(`${label} must be a canonical 'x y' string (parseObjectPosition output) or null, got ${describeValue(value)}`);
+    return;
+  }
+  if (value.trim() === '') {
+    errors.push(`${label} must be a canonical 'x y' string (parseObjectPosition output) or null, got ${describeValue(value)}`);
+    return;
+  }
+  // Canonical producer output is single-space-joined ('10px 20%' etc.),
+  // but the math-expression branch keeps the producer token verbatim, so
+  // internal whitespace inside calc()/min()/clamp() survives (e.g.
+  // 'calc(100%  -  10px) 50%'). Only double whitespace at depth 0 is a
+  // pre-normalization separator form and rejects.
+  if (value !== value.trim() || hasDoubleWhitespaceAtDepthZero(value)) {
+    errors.push(`${label} must be a canonical 'x y' string (parseObjectPosition output) or null, got ${describeValue(value)}`);
+    return;
+  }
+  const parts = splitObjectPositionTokens(value);
+  if (parts.length !== 2) {
+    errors.push(`${label} must contain exactly two components (parseObjectPosition output), got ${describeValue(value)}`);
+    return;
+  }
+  const [x, y] = parts;
+  if (!isCanonicalObjectPositionComponent(x) || !isCanonicalObjectPositionComponent(y)) {
+    errors.push(`${label} components must be resolver-normalized keywords/lengths (parseObjectPosition output), got ${describeValue(value)}`);
+    return;
+  }
+  const xLow = x.toLowerCase();
+  const yLow = y.toLowerCase();
+  const xIsH = xLow === 'left' || xLow === 'right';
+  const xIsV = xLow === 'top' || xLow === 'bottom';
+  const yIsH = yLow === 'left' || yLow === 'right';
+  const yIsV = yLow === 'top' || yLow === 'bottom';
+  if ((xIsH && yIsH) || (xIsV && yIsV) || xIsV || yIsH) {
+    errors.push(`${label} components are on the wrong axes (parseObjectPosition output), got ${describeValue(value)}`);
+  }
+}
+
+function validateFilterColorInner(color, label, errors, strict) {
+  if (!isPlainRecord(color)) {
+    errors.push(`${label} must be a plain { r, g, b, a } color, got ${describeValue(color)}`);
+    return;
+  }
+  checkUnknownFields(color, TEXT_STROKE_COLOR_FIELDS, label, strict, errors);
+  const keys = safeOwnKeys(color);
+  if (keys === null) {
+    errors.push(`${label} fields could not be inspected`);
+    return;
+  }
+  for (const channel of TEXT_STROKE_COLOR_FIELDS) {
+    if (!keys.includes(channel)) {
+      errors.push(`${label}.${channel} is required`);
+      continue;
+    }
+    const r = safeGet(color, channel);
+    if (!r.ok) errors.push(`${label}.${channel} could not be read`);
+    else if (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1) {
+      errors.push(`${label}.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
+    }
+  }
+}
+
+function validateFilterFunctionInner(fn, label, errors, strict) {
+  if (!isPlainRecord(fn)) {
+    errors.push(`${label} must be a plain filter function object, got ${describeValue(fn)}`);
+    return;
+  }
+  const typeRes = safeGet(fn, 'type');
+  if (!typeRes.ok) {
+    errors.push(`${label}.type could not be read`);
+    return;
+  }
+  const type = typeRes.value;
+  if (type === 'blur' || type === 'hue-rotate' || FILTER_ADJUST_TYPES.includes(type)) {
+    checkUnknownFields(fn, FILTER_VALUE_FIELDS, label, strict, errors);
+    const valueRes = safeGet(fn, 'value');
+    if (!valueRes.ok) {
+      errors.push(`${label}.value could not be read`);
+      return;
+    }
+    if (!isFiniteNumber(valueRes.value)) {
+      errors.push(`${label}.value must be a finite number, got ${describeValue(valueRes.value)}`);
+      return;
+    }
+    if (type === 'blur' && valueRes.value < 0) {
+      errors.push(`${label}.value must be non-negative for blur radii, got ${describeValue(valueRes.value)}`);
+    }
+    if (FILTER_ADJUST_TYPES.includes(type) && valueRes.value < 0) {
+      errors.push(`${label}.value must be non-negative for ${type}() adjustments, got ${describeValue(valueRes.value)}`);
+    }
+    if (FILTER_CLAMPED_TYPES.includes(type) && valueRes.value > 1) {
+      errors.push(`${label}.value must be clamped to [0, 1] for ${type}() (producer clamps), got ${describeValue(valueRes.value)}`);
+    }
+    return;
+  }
+  if (type === 'url') {
+    checkUnknownFields(fn, FILTER_URL_FIELDS, label, strict, errors);
+    const urlRes = safeGet(fn, 'url');
+    if (!urlRes.ok) errors.push(`${label}.url could not be read`);
+    else if (typeof urlRes.value !== 'string' || urlRes.value === '') {
+      errors.push(`${label}.url must be a non-empty string, got ${describeValue(urlRes.value)}`);
+    }
+    return;
+  }
+  if (type === 'drop-shadow') {
+    checkUnknownFields(fn, FILTER_DROP_SHADOW_FIELDS, label, strict, errors);
+    for (const field of ['offsetX', 'offsetY']) {
+      const r = safeGet(fn, field);
+      if (!r.ok) errors.push(`${label}.${field} could not be read`);
+      else if (!isFiniteNumber(r.value)) {
+        errors.push(`${label}.${field} must be a finite number (px), got ${describeValue(r.value)}`);
+      }
+    }
+    const blurRes = safeGet(fn, 'blur');
+    if (!blurRes.ok) errors.push(`${label}.blur could not be read`);
+    else if (!isNonNegativeFinite(blurRes.value)) {
+      errors.push(`${label}.blur must be a finite non-negative number (px), got ${describeValue(blurRes.value)}`);
+    }
+    const colorRes = safeGet(fn, 'color');
+    if (!colorRes.ok) errors.push(`${label}.color could not be read`);
+    else validateFilterColorInner(colorRes.value, `${label}.color`, errors, strict);
+    return;
+  }
+  errors.push(`${label}.type must be one of blur|hue-rotate|${FILTER_ADJUST_TYPES.join('|')}|url|drop-shadow (parseFilterList output), got ${describeValue(type)}`);
+}
+
+function validateFilterChainInner(chain, label, errors, strict) {
+  if (chain === null || chain === undefined) return;
+  if (!safeIsArray(chain)) {
+    errors.push(`${label} must be an array of filter functions (parseFilterList output) or null, got ${describeValue(chain)}`);
+    return;
+  }
+  const lengthRes = safeGet(chain, 'length');
+  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  if (length < 0) {
+    errors.push(`${label} length could not be read`);
+    return;
+  }
+  if (length > MAX_FILTER_FUNCTIONS) {
+    errors.push(`${label} has ${length} entries, exceeding the supported limit ${MAX_FILTER_FUNCTIONS}`);
+    return;
+  }
+  for (let i = 0; i < length; i += 1) {
+    const itemLabel = `${label}[${i}]`;
+    const entry = safeGet(chain, i);
+    if (!entry.ok) {
+      errors.push(`${itemLabel} could not be read`);
+      continue;
+    }
+    validateFilterFunctionInner(entry.value, itemLabel, errors, strict);
+  }
+}
+
+function validateFontVariantNumericInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (!safeIsArray(value)) {
+    errors.push(`${label} must be a keyword array (parseFontVariantNumeric output) or null, got ${describeValue(value)}`);
+    return;
+  }
+  const lengthRes = safeGet(value, 'length');
+  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  if (length < 0) {
+    errors.push(`${label} length could not be read`);
+    return;
+  }
+  if (length > MAX_FONT_VARIANT_NUMERIC_TOKENS) {
+    errors.push(`${label} has ${length} entries, exceeding the supported limit ${MAX_FONT_VARIANT_NUMERIC_TOKENS}`);
+    return;
+  }
+  if (length === 0) {
+    errors.push(`${label} must contain at least one keyword (undeclared uses ['normal'] or null)`);
+    return;
+  }
+  const seen = new Set();
+  for (let i = 0; i < length; i += 1) {
+    const itemLabel = `${label}[${i}]`;
+    const entry = safeGet(value, i);
+    if (!entry.ok) {
+      errors.push(`${itemLabel} could not be read`);
+      continue;
+    }
+    const keyword = entry.value;
+    if (
+      typeof keyword !== 'string'
+      || !FONT_VARIANT_NUMERIC_KEYWORDS.includes(keyword)
+      || seen.has(keyword)
+    ) {
+      errors.push(`${itemLabel} must be a unique lowercase font-variant-numeric keyword, got ${describeValue(keyword)}`);
+      continue;
+    }
+    seen.add(keyword);
+  }
+  if (seen.has('normal') && length > 1) {
+    errors.push(`${label} 'normal' cannot be combined with other keywords`);
+  }
+  for (const [a, b] of FONT_VARIANT_NUMERIC_CONFLICTS) {
+    if (seen.has(a) && seen.has(b)) {
+      errors.push(`${label} conflicting keywords ${a} and ${b} cannot be combined`);
+    }
+  }
+}
+
+function validateShallowBoxExtrasFieldsInner(record, strict) {
+  const errors = [];
+  const objectFit = safeGet(record, 'objectFit');
+  if (!objectFit.ok) errors.push('boxExtras.objectFit could not be read');
+  else validateObjectFitInner(objectFit.value, 'boxExtras.objectFit', errors);
+  const objectPosition = safeGet(record, 'objectPosition');
+  if (!objectPosition.ok) errors.push('boxExtras.objectPosition could not be read');
+  else validateObjectPositionInner(objectPosition.value, 'boxExtras.objectPosition', errors);
+  const filter = safeGet(record, 'filter');
+  if (!filter.ok) errors.push('boxExtras.filter could not be read');
+  else validateFilterChainInner(filter.value, 'boxExtras.filter', errors, strict);
+  const backdropFilter = safeGet(record, 'backdropFilter');
+  if (!backdropFilter.ok) errors.push('boxExtras.backdropFilter could not be read');
+  else validateFilterChainInner(backdropFilter.value, 'boxExtras.backdropFilter', errors, strict);
+  const fontVariantNumeric = safeGet(record, 'fontVariantNumeric');
+  if (!fontVariantNumeric.ok) errors.push('boxExtras.fontVariantNumeric could not be read');
+  else validateFontVariantNumericInner(fontVariantNumeric.value, 'boxExtras.fontVariantNumeric', errors);
+  return errors;
+}
+
+/**
+ * Validate the resolver-normalized object-fit keyword (M804):
+ * 'fill' | 'contain' | 'cover' | 'none' | 'scale-down' or null/undefined.
+ * Never throws.
+ *
+ * @param {*} value
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateObjectFitRecord(value, options) {
+  try {
+    const errors = [];
+    validateObjectFitInner(value, 'objectFit', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['objectFit: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a canonical parseObjectPosition output 'x y' (M804): exactly two
+ * resolver-normalized components (keywords lowercase; lengths keep the
+ * producer token verbatim). null/undefined means no position and passes.
+ * Never throws.
+ *
+ * @param {*} value
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateObjectPositionRecord(value, options) {
+  try {
+    const errors = [];
+    validateObjectPositionInner(value, 'objectPosition', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['objectPosition: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate one parsed filter function from parseFilterList output (M804):
+ * `{ type:'blur'|'hue-rotate', value }`, `{ type:'brightness'|...|'sepia',
+ * value }` (clamped types within [0, 1]), `{ type:'url', url }`, or
+ * `{ type:'drop-shadow', offsetX, offsetY, blur, color:{r,g,b,a} }`.
+ * null/undefined passes. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateFilterFunctionRecord(record, options) {
+  try {
+    const errors = [];
+    if (record !== null && record !== undefined) {
+      validateFilterFunctionInner(record, 'filterFunction', errors, readStrict(options));
+    }
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['filterFunction: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a filter/background-filter function chain (M804): an array of
+ * parseFilterList function objects, empty for none/invalid/unset, or
+ * null/undefined. Never throws.
+ *
+ * @param {*} chain
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateFilterChainRecord(chain, options) {
+  try {
+    const errors = [];
+    validateFilterChainInner(chain, 'filterChain', errors, readStrict(options));
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['filterChain: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a font-variant-numeric keyword array (M804, parseFontVariantNumeric
+ * output): unique lowercase keywords, 'normal' alone, and no conflicting
+ * pairs. null/undefined means undeclared and passes. Never throws.
+ *
+ * @param {*} value
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateFontVariantNumericRecord(value, options) {
+  try {
+    const errors = [];
+    validateFontVariantNumericInner(value, 'fontVariantNumeric', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['fontVariantNumeric: hostile input could not be validated'] };
   }
 }

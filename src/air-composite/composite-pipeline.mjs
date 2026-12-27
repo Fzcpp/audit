@@ -160,6 +160,7 @@ const BACKDROP_FORWARD_KEYS = Object.freeze([
   'pixelScale', 'tintColor', 'targetFramebuffer', 'sourceTexture', 'clipRect', 'clip',
   'targetViewport', 'targetOriginX', 'targetOriginY', 'earlyRelease',
   'sourceBounds', 'sourceWidth', 'sourceHeight',
+  'scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY',
 ]);
 
 export function createCompositePipelineError(code, message, details = undefined, cause = undefined, Ctor = Error) {
@@ -754,6 +755,9 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.sourceHeight !== undefined) backdropCtx.sourceHeight = rawCtx.sourceHeight;
     if (rawCtx.targetOriginX !== undefined) backdropCtx.targetOriginX = rawCtx.targetOriginX;
     if (rawCtx.targetOriginY !== undefined) backdropCtx.targetOriginY = rawCtx.targetOriginY;
+    for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
+      if (rawCtx[key] !== undefined) backdropCtx[key] = rawCtx[key];
+    }
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];

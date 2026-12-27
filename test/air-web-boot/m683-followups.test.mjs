@@ -2,6 +2,10 @@
 // - R1: a single post-gate drain — gated ticks hold game rAF (no shared-GL
 //   clear), presented ticks invoke each queued callback exactly once even for
 //   self-re-registering loops (regression: duplicate pre-gate drain).
+//   M810: in webgl2-3d the drain runs at the drawPlan split point
+//   (renderFrame -> beginFrame -> game -> drawPlan -> endFrame); the
+//   once-per-tick invariant is unchanged, and R1/R5 pins that a dispose
+//   inside the drain still aborts with no suffix draw (P2-1 fix).
 // - R2: root ::before joins the present prefix (below <canvas>); ::after stays
 //   in the suffix (above the game texture).
 // - R3: presentGameCanvas resolves the active render-tick timestamp fallback
@@ -112,8 +116,8 @@ test('m683 R1: gated ticks hold game rAF on the shared context; settled ticks dr
     assert.equal(first.drainedCallbacks, 1, 'exactly one callback drains on the gate-opening frame');
     assert.deepEqual(
       events,
-      ['tick1@32', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'],
-      'game pass runs once, immediately before the overlay redraw',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'tick1@32', 'assembly:drawPlan', 'assembly:endFrame'],
+      'game pass runs once, at the drawPlan split point of the gate-opening tick (M810)',
     );
 
     events.length = 0;
@@ -122,8 +126,8 @@ test('m683 R1: gated ticks hold game rAF on the shared context; settled ticks dr
     assert.equal(second.drainedCallbacks, 1, 'self-re-registering loop is not double-invoked');
     assert.deepEqual(
       events,
-      ['tick2@48', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame'],
-      'one game pass per presented tick, ahead of its overlay redraw',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'tick2@48', 'assembly:drawPlan', 'assembly:endFrame'],
+      'one game pass per presented tick, at its drawPlan split point (M810); held callback ran exactly once on the gate-opening frame',
     );
     const diag = boot.getDiagnostics();
     assert.equal(diag.frames.mediaGatedFrames, 1, 'frames diagnostics mirror the gated count (R5)');
@@ -159,9 +163,14 @@ test('m683 R1/R5: dispose during a presented-tick rAF still aborts cleanly (D3 r
     assert.equal(result.drainedCallbacks, 1, 'the disposing callback ran exactly once');
     assert.deepEqual(
       events,
-      ['game-rAF', 'assembly:dispose', 'assembly:rendererDispose'],
-      'dispose ran synchronously inside the callback; no assembly frame followed it',
+      ['assembly:renderFrame', 'assembly:beginFrame', 'game-rAF', 'assembly:dispose', 'assembly:rendererDispose', 'assembly:endFrame'],
+      'M810: prefix/beginFrame already emitted; dispose ran synchronously '
+      + 'inside the split-drain callback, the suffix drawPlan is skipped, and '
+      + 'the stub assembly endFrame after teardown is a no-op (P2-1)',
     );
+    const frames = boot.getDiagnostics().frames;
+    assert.equal(frames.sharedGlFrames, 0, 'no shared-GL flush/count on the disposed tick (D3)');
+    assert.equal(frames.renderedFrames, 0, 'the aborted tick is not counted as rendered (D3)');
   } finally {
     try { boot.dispose(); } catch { /* already disposed */ }
   }

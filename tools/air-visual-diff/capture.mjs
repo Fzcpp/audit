@@ -1327,16 +1327,50 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
 export function parseCaptureArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
+  let sawOut = false;
   for (let i = 0; i < argv.length; i += 1) {
     const rawArg = String(argv[i]);
     const eqIndex = rawArg.indexOf('=');
     const arg = eqIndex === -1 ? rawArg : rawArg.slice(0, eqIndex);
     const inline = eqIndex === -1 ? undefined : rawArg.slice(eqIndex + 1);
     const next = () => {
-      if (inline !== undefined && inline !== '') return inline;
+      // Empty `--flag=` is a usage error, never a fallthrough to the next
+      // argv token (which would silently swallow a following flag/value).
+      if (inline !== undefined) {
+        if (inline === '') throw new Error(`missing value for ${arg}`);
+        return inline;
+      }
       const v = argv[++i];
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
+    };
+    const consumeNumber = () => {
+      const raw = next();
+      if (String(raw).trim() === '') throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumePositiveIntNumber = (label) => {
+      const raw = next();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) throw new Error(`${label} must be a positive integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeNonNegativeIntNumber = (label) => {
+      const raw = next();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumePositiveNumber = (label) => {
+      const raw = next();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      return n;
     };
     switch (arg) {
       case '--game': options.gameId = next(); break;
@@ -1344,12 +1378,15 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       case '--games-root': options.gamesRoot = next(); break;
       case '--url': options.url = next(); break;
       case '--chrome': options.chromePath = next(); break;
-      case '--out': options.screenshotPath = next(); break;
-      case '--width': options.width = Number(next()); break;
-      case '--height': options.height = Number(next()); break;
-      case '--dpr': options.dpr = Number(next()); break;
-      case '--timeout-ms': options.timeoutMs = Number(next()); break;
-      case '--settle-ms': options.settleMs = Number(next()); break;
+      case '--out':
+        if (sawOut) throw new Error('--out given more than once; pass only one output path');
+        sawOut = true;
+        options.screenshotPath = next(); break;
+      case '--width': options.width = consumePositiveIntNumber('width'); break;
+      case '--height': options.height = consumePositiveIntNumber('height'); break;
+      case '--dpr': options.dpr = consumePositiveNumber('dpr'); break;
+      case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
+      case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
       case '--wait-for': options.waitForExpression = next(); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
@@ -1361,7 +1398,13 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
         break;
     }
   }
-  if (positional.length > 0) options.positional = positional;
+  if (positional.length > 1) {
+    throw new Error(`expected at most one positional <out>, got ${positional.length}`);
+  }
+  if (positional.length > 0) {
+    if (sawOut) throw new Error('positional out and --out both given; pass only one');
+    options.positional = positional;
+  }
   return options;
 }
 
@@ -1374,11 +1417,12 @@ export function formatCaptureHelp() {
     '  --url <url>              Explicit page URL to capture (overrides --game serving)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --out <file.png>         Screenshot PNG path inside an out/ directory (default: out/air-visual-diff/<game>/original.png; reports/ and non-out paths refused)',
-    '  --width <px>             Viewport width (default: 1000)',
-    '  --height <px>            Viewport height (default: 900)',
-    '  --dpr <n>                Device pixel ratio (default: 1)',
-    '  --timeout-ms <ms>        Overall capture budget (default: 30000)',
-    '  --settle-ms <ms>         Post-load settle wait (default: 1500)',
+    '  --width <px>             Viewport width, positive integer (default: 1000)',
+    '  --height <px>            Viewport height, positive integer (default: 900)',
+    '  --dpr <n>                Device pixel ratio, finite number > 0 (default: 1)',
+    '  --timeout-ms <ms>        Overall capture budget, positive integer (default: 30000)',
+    '  --settle-ms <ms>         Post-load settle wait, non-negative integer (default: 1500)',
+    '  <out>                    Positional alias for --out (refused when --out is also given, given twice, or multiple positionals given)',
     '  --wait-for <js-expr>     Optional JS boolean expression polled after load before screenshot',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',

@@ -72,6 +72,7 @@ export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
   'removeStorageSync',
   'clearStorageSync',
   'getStorageInfoSync',
+  'getStorageInfo',
   'getStorage',
   'setStorage',
   'removeStorage',
@@ -87,6 +88,7 @@ export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
 // 显式拒绝面（76 项）：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
 // M777: 同步/异步 Storage 与 off* 注销面已实现（见 WX_ENV_IMPLEMENTED_APIS），
 // 不再列入拒绝面；其余高频 API 仍 fail-closed。
+// M803: getStorageInfo 异步面已实现（与 getStorageInfoSync 同存同形）。
 export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
   'login',
   'checkout',
@@ -903,10 +905,25 @@ export function createWxEnv(options = {}) {
         _fontSize = n;
       },
     });
+    // M803: letterSpacing/wordSpacing 数值层（px）。accessor 定义在下方状态
+    // 初始化处；measureText 只读数值层，写非法值（非 px 字符串/非有限数）
+    // 按浏览器形态忽略，保持旧值。0.6em 近似不变，仅叠加 spacing 增量。
+    let _letterSpacingPx = 0;
+    let _wordSpacingPx = 0;
+    const parseSpacingPx = (v) => {
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+      if (typeof v !== 'string') return null;
+      const m = v.trim().match(/^([+-]?\d+(?:\.\d+)?)px$/i);
+      return m ? Number(m[1]) : null;
+    };
     ctx.measureText = (text) => {
       const s = String(text === null || text === undefined ? '' : text);
       const fontSize = ctx.fontSize;
-      const w = s.length * fontSize * 0.6;
+      let w = s.length * fontSize * 0.6;
+      if (s.length > 0) {
+        const spaces = s.split(' ').length - 1;
+        w += _letterSpacingPx * s.length + _wordSpacingPx * spaces;
+      }
       return {
         width: w,
         actualBoundingBoxLeft: 0,
@@ -939,8 +956,28 @@ export function createWxEnv(options = {}) {
     ctx.fontStretch = 'normal';
     ctx.fontVariantCaps = 'normal';
     ctx.textRendering = 'auto';
-    ctx.letterSpacing = '0px';
-    ctx.wordSpacing = '0px';
+    // M803: letterSpacing/wordSpacing accessor（字符串面 'Npx' 与数值层
+    // 同步）。零值写回规范化为 '0px'；非法写忽略保持旧值。
+    Object.defineProperty(ctx, 'letterSpacing', {
+      enumerable: true,
+      configurable: true,
+      get() { return `${_letterSpacingPx}px`; },
+      set(v) {
+        const n = parseSpacingPx(v);
+        if (n === null) return;
+        _letterSpacingPx = n;
+      },
+    });
+    Object.defineProperty(ctx, 'wordSpacing', {
+      enumerable: true,
+      configurable: true,
+      get() { return `${_wordSpacingPx}px`; },
+      set(v) {
+        const n = parseSpacingPx(v);
+        if (n === null) return;
+        _wordSpacingPx = n;
+      },
+    });
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'low';
     ctx.filter = 'none';
@@ -1101,6 +1138,9 @@ export function createWxEnv(options = {}) {
     const makePattern = (image, repetition) => {
       const rep = repetition === undefined ? 'repeat' : String(repetition);
       if (!PATTERN_REPETITIONS.has(rep)) return null;
+      // M803 F3 收窄：null/undefined 图像按规范返回 null（旧形态造出虚假
+      // pattern）；其余图像形状仍透传（静态 shim 无法解码，不伪造校验）。
+      if (image === null || image === undefined) return null;
       return {
         image: image === undefined ? null : image,
         repetition: rep,
@@ -1169,6 +1209,22 @@ export function createWxEnv(options = {}) {
     return key;
   };
   const storageCallback = (name, handler) => callbackApi(name, handler);
+  // M803 F4: Storage 配额口径——currentSize = 全部 key + value JSON 文本的
+  // UTF-8 字节数（KiB, 向上取整）。真机 wx 以 KiB 计且含键名；空存储为 0。
+  // 旧形态恒 0 会让「已存多少」类消费者永远读到空。limitSize 仍 10240 KiB。
+  const utf8ByteLength = (s) => stringToBytes(String(s)).length;
+  const storageCurrentSizeKiB = () => {
+    let bytes = 0;
+    for (const [k, v] of storageMap) {
+      bytes += utf8ByteLength(k) + utf8ByteLength(JSON.stringify(v === undefined ? null : v));
+    }
+    return bytes === 0 ? 0 : Math.ceil(bytes / 1024);
+  };
+  const storageInfoPayload = () => ({
+    keys: [...storageMap.keys()].sort(),
+    currentSize: storageCurrentSizeKiB(),
+    limitSize: 10240,
+  });
   const loadedSubpackages = new Set();
   const declaredSubpackages = new Map(); // name -> { root, independent }
   const declaredList = Array.isArray(options.subpackages) ? options.subpackages : [];
@@ -1416,8 +1472,10 @@ export function createWxEnv(options = {}) {
     },
     clearStorageSync() { storageMap.clear(); },
     getStorageInfoSync() {
-      return { keys: [...storageMap.keys()].sort(), currentSize: 0, limitSize: 10240 };
+      return storageInfoPayload();
     },
+    // M803: getStorageInfo 异步面（callbackApi）与同步面同存同形。
+    getStorageInfo: storageCallback('getStorageInfo', () => storageInfoPayload()),
     getStorage: storageCallback('getStorage', (o) => {
       const key = assertStorageKey(o.key, 'getStorage');
       if (!storageMap.has(key)) throw Object.assign(new Error('data not found'), { errCode: 'WX_SHIM_STORAGE_NOT_FOUND' });

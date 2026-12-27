@@ -112,17 +112,19 @@ test('form.elements namedItem returns RadioNodeList for same-name groups', () =>
   assert.equal(grp.item(2), r3);
   assert.equal(grp.item(99), null);
   assert.equal(grp.value, '2');
-  // Checking another member reflects on the held view.
+  // Checking another member reflects on the held view (M798: radio group
+  // exclusivity now unchecks the previous member — supersedes the M723
+  // "does not enforce" note).
   r1.checked = true;
   assert.equal(grp.value, '1');
-  assert.equal(r2.checked, true); // vnode does not enforce radio exclusivity
-  // value setter checks only the first value-matching radio and leaves
-  // every other member's checked state unchanged (WHATWG 2.6.4.2).
+  assert.equal(r2.checked, false);
+  // value setter checks the first value-matching radio; exclusivity then
+  // unchecks the others (WHATWG 2.6.4.2 + radio button group steps).
   grp.value = '3';
-  assert.equal(r1.checked, true);
-  assert.equal(r2.checked, true);
+  assert.equal(r1.checked, false);
+  assert.equal(r2.checked, false);
   assert.equal(r3.checked, true);
-  assert.equal(grp.value, '1');
+  assert.equal(grp.value, '3');
   // No member checked: getter returns the empty string (spec).
   r1.checked = false;
   r2.checked = false;
@@ -165,16 +167,17 @@ test('RadioNodeList value: on-default, radio-only, setter leaves others unchange
   n2.checked = true;
   assert.equal(n2.value, '');
   assert.equal(grp.value, 'on');
-  // Setter matching 'on' checks the FIRST matching radio only; others untouched.
+  // Setter matching 'on' checks the FIRST matching radio only; group
+  // exclusivity (M798) then unchecks the others.
   n1.checked = false;
   n2.checked = true;
   grp.value = 'on';
   assert.equal(n1.checked, true);
-  assert.equal(n2.checked, true);
+  assert.equal(n2.checked, false);
   // Setter with no match leaves every member unchanged.
   grp.value = 'nope';
   assert.equal(n1.checked, true);
-  assert.equal(n2.checked, true);
+  assert.equal(n2.checked, false);
   // Non-radio group: getter never reads text inputs; setter is a no-op.
   assert.equal(txt.value, '');
   txt.value = 'a';

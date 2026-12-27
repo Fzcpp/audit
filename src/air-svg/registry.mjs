@@ -55,12 +55,24 @@
  * options?) rasterizes through the shared createSvgRasterCache (so
  * identical markup/size/color shares one decode across registries only
  * when they share a cache; each registry owns one cache) and resolves
- * with the entry resource. get(node, options?) is the synchronous lookup
- * and never decodes. ensureAll() decodes every registered entry in order
- * and resolves with the resourceMap. ensure() fails closed with
- * NOT_IN_DOCUMENT whenever the node is not currently inside the registered
- * root, even if it still has a registered entry from before it was
- * detached.
+ * with the entry resource. An ensure() with no variant options (M786)
+ * resolves to the scan-registered default variant exactly — its spec is
+ * defaultSpecFor, so the ancestor var() scope is NOT fingerprinted into
+ * the default key; only variants that supply an explicit color or
+ * customProps carry the scope fingerprint (M742-r2). Before this split
+ * fix every bare ensure() on a node under an inline custom-property
+ * ancestor minted a second variant per node (boxhead 14 -> 28 entries)
+ * and orphaned the scan entry in `pending` forever, so boot's
+ * re-ensure loop never settled. get(node, options?) is the synchronous
+ * lookup and never decodes. ensureAll() decodes every registered entry
+ * in order and resolves with the resourceMap. ensureEntry(entry,
+ * options?) decodes one exact registered entry (by entry object or key)
+ * and resolves with its resource; boot uses it so every pending entry
+ * it tracks settles its own entry instead of re-resolving the default
+ * variant of its node. ensure()/ensureEntry() fail closed with
+ * NOT_IN_DOCUMENT whenever the node is not currently inside the
+ * registered root, even if it still has a registered entry from before
+ * it was detached.
  *
  * Invalidation: when the host root exposes onDirtyBatch(cb), the registry
  * subscribes once. Any dirty record touching a registered svg (the svg
@@ -544,6 +556,56 @@ export function createSvgResourceRegistry(options = {}) {
     };
   }
 
+  // M786: the bare ensure()/get() spec. This MUST be defaultSpecFor
+  // verbatim — specFor() fingerprints the node's effective ancestor
+  // var() scope into the variant key whenever the scope is non-empty
+  // (M742-r2), so routing a bare ensure through specFor minted a second
+  // variant per node under any inline custom-property ancestor and
+  // orphaned the scan-registered default entry in `pending` forever
+  // (boxhead 14 -> 28 entries; boot's ensure loop re-minted it every
+  // tick until the media gate starved frames). Variant options that
+  // carry an explicit color or customProps keep the M742-r2 scoped
+  // identity; width/height/dpr/texture-only options keep the default
+  // scope-free identity because they do not change the baked scope.
+  function bareSpecFor(node, v) {
+    const opts = v && typeof v === 'object' ? v : {};
+    const hasVariant = opts.color !== null && opts.color !== undefined
+      || opts.customProps !== null && opts.customProps !== undefined
+      || opts.width !== null && opts.width !== undefined
+      || opts.height !== null && opts.height !== undefined
+      || opts.dpr !== null && opts.dpr !== undefined;
+    if (!hasVariant) return defaultSpecFor(node);
+    // width/height/dpr-only options preserve the default (scope-free)
+    // identity: specFor would fingerprint the ancestor scope and split
+    // the variant from its scan-registered default without baking
+    // anything different. Build the default spec and only override the
+    // size/dpr fields — specFor still fingerprints the scope even with
+    // customProps: null, because the fingerprint reads inline ancestors.
+    const colorBearing = opts.color !== null && opts.color !== undefined
+      || opts.customProps !== null && opts.customProps !== undefined;
+    if (!colorBearing) {
+      const spec = defaultSpecFor(node);
+      if (opts.width !== null && opts.width !== undefined) {
+        spec.width = normalizeExplicitDim(opts.width, 'createSvgResourceRegistry: width');
+      }
+      if (opts.height !== null && opts.height !== undefined) {
+        spec.height = normalizeExplicitDim(opts.height, 'createSvgResourceRegistry: height');
+      }
+      if (opts.dpr !== null && opts.dpr !== undefined) {
+        spec.dpr = normalizeDpr(opts.dpr, 'createSvgResourceRegistry: dpr');
+      }
+      const explicitWidth = opts.width !== null && opts.width !== undefined;
+      const explicitHeight = opts.height !== null && opts.height !== undefined;
+      if (explicitWidth !== explicitHeight) {
+        const scaled = scaleOneSided(spec.width, spec.height, node, explicitWidth, explicitHeight);
+        spec.width = scaled.width;
+        spec.height = scaled.height;
+      }
+      return spec;
+    }
+    return specFor(node, v);
+  }
+
   function specFor(node, variantOptions) {
     const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
     const derived = deriveSize(node);
@@ -902,7 +964,10 @@ export function createSvgResourceRegistry(options = {}) {
     const state = byNode.get(node);
     if (!state) return undefined;
     if (hasVariantOptions(variantOptions)) {
-      const spec = specFor(node, variantOptions);
+      // M786: resolve through the same spec ensure() uses, so a bare or
+      // size-only lookup finds the scan-registered default variant
+      // instead of a scope-fingerprinted twin.
+      const spec = bareSpecFor(node, variantOptions);
       return state.variants.get(variantIdFor(spec));
     }
     if (state.defaultVariantId === null || state.defaultVariantId === undefined) {
@@ -1030,7 +1095,7 @@ export function createSvgResourceRegistry(options = {}) {
         { node },
       );
     }
-    const spec = specFor(node, variantOptions);
+    const spec = bareSpecFor(node, variantOptions);
     const variantId = variantIdFor(spec);
     let state = byNode.get(node);
     if (state && state.variants.size === 0) {
@@ -1053,6 +1118,48 @@ export function createSvgResourceRegistry(options = {}) {
       entry = state.variants.get(variantId);
       if (!entry) entry = makeEntry(node, state, spec);
     }
+    return decodeEntry(node, entry, spec, variantOptions);
+  }
+
+  // M786: decode one exact registered entry (entry object or key string)
+  // without re-resolving the node's variant identity. Boot tracks every
+  // pending entry by key; resolving through ensure(node) would mint/find
+  // the default variant of the node and leave a scoped twin (or the
+  // scan default when ensure resolves scoped) pending forever. The
+  // entry's own stored spec fields drive the rasterize, exactly like
+  // ensureAll's per-entry spec. Fails closed: unknown/removed entries
+  // reject STALE (the boot handler already skips STALE), nodes outside
+  // the registered root reject NOT_IN_DOCUMENT, disposed registries
+  // reject DISPOSED.
+  async function ensureEntry(entryOrKey, variantOptions = {}) {
+    assertAlive('ensureEntry');
+    const entry = typeof entryOrKey === 'string'
+      ? entries.get(entryOrKey)
+      : entryOrKey;
+    if (!entry || typeof entry !== 'object' || entries.get(entry.key) !== entry) {
+      throw new SvgRegistryError(
+        'STALE',
+        'createSvgResourceRegistry.ensureEntry: entry is no longer registered',
+        { key: typeof entryOrKey === 'string' ? entryOrKey : (entryOrKey && entryOrKey.key), node: entryOrKey && entryOrKey.node },
+      );
+    }
+    const node = entry.node;
+    if (!isContained(node)) {
+      throw new SvgRegistryError(
+        'NOT_IN_DOCUMENT',
+        'createSvgResourceRegistry.ensureEntry: <svg> node is not inside the registered root',
+        { node, key: entry.key },
+      );
+    }
+    const spec = {
+      width: entry.width,
+      height: entry.height,
+      dpr: entry.dpr,
+      color: entry.color,
+      explicitColor: entry.colorExplicit ?? null,
+      customProps: entry.customProps ?? null,
+      scopeKey: entry.scopeKey ?? '',
+    };
     return decodeEntry(node, entry, spec, variantOptions);
   }
 
@@ -1155,6 +1262,7 @@ export function createSvgResourceRegistry(options = {}) {
     get(node, variantOptions) { return get(node, variantOptions); },
     has(node, variantOptions) { return get(node, variantOptions) !== undefined; },
     ensure,
+    ensureEntry,
     ensureAll,
     scan,
     refresh,

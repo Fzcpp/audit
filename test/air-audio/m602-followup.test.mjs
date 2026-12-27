@@ -172,13 +172,17 @@ test('M602-F4c decoder results with bad wrap rates or huge durations reject as D
 });
 
 // M602-F4b: a buffer with negative duration is not buffer-like for
-// BufferSource.start (mirrors the decode-side duration invariant).
+// BufferSource (mirrors the decode-side duration invariant). M805: the
+// rejection happens at the buffer assignment with the same INVALID_STATE
+// code start() used to report.
 test('M602-F4b buffer source rejects a negative-duration buffer shape', () => {
   const { shim } = makeShim();
   const ctx = new shim.AudioContext();
   const src = ctx.createBufferSource();
-  src.buffer = { duration: -1, getChannelData: () => new Float32Array(1) };
-  assert.throws(() => src.start(0), hasCode(CODES.INVALID_STATE));
+  assert.throws(
+    () => { src.buffer = { duration: -1, getChannelData: () => new Float32Array(1) }; src.start(0); },
+    hasCode(CODES.INVALID_STATE),
+  );
   shim.dispose();
 });
 

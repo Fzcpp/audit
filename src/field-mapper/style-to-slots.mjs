@@ -708,7 +708,7 @@ function compileInternal(inputEntries, options, mode) {
         if (lower.startsWith('linear-gradient(') || lower.startsWith('repeating-linear-gradient(')) {
           const boxOpt = opts.box || ctx.box || (ctx.rect && Array.isArray(ctx.rect) && ctx.rect.length === 4 ? [ctx.rect[2] - ctx.rect[0], ctx.rect[3] - ctx.rect[1]] : undefined);
           const resolver = ctx.currentColorResolver !== undefined ? ctx.currentColorResolver : { currentColor: ctx.currentColor };
-          const packedRow = packLinearGradientRow(text, resolver, { box: boxOpt, maxStops: MAX_GRADIENT_STOPS });
+          const packedRow = packLinearGradientRow(text, resolver, { box: boxOpt, maxStops: MAX_GRADIENT_STOPS, ctx: valueCtx });
           let paramRow;
           if (typeof opts.internGradient === 'function') {
             paramRow = opts.internGradient(text, packedRow, valueCtx);

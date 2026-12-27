@@ -133,8 +133,20 @@ export function createImageRegistry(options = {}) {
     if (!isObjectLike(descriptor)) {
       throw new TypeError('registerResource: descriptor must be { mime, bytes } or { source, width, height }');
     }
-    const hasBytes = descriptor.bytes !== undefined && descriptor.bytes !== null;
-    const hasSource = descriptor.source !== undefined && descriptor.source !== null;
+    // Snapshot every descriptor field before touching the existing entry
+    // (M800): a hostile descriptor whose getters throw (bytes/source/
+    // width/...) must fail the re-registration without displacing or
+    // wedging the currently registered entry.
+    const mime = descriptor.mime;
+    const bytes = descriptor.bytes;
+    const source = descriptor.source;
+    const width = descriptor.width;
+    const height = descriptor.height;
+    const format = descriptor.format;
+    const filter = descriptor.filter;
+    const wrap = descriptor.wrap;
+    const hasBytes = bytes !== undefined && bytes !== null;
+    const hasSource = source !== undefined && source !== null;
     if (!hasBytes && !hasSource) {
       throw new TypeError('registerResource: descriptor must provide bytes or source');
     }
@@ -150,14 +162,14 @@ export function createImageRegistry(options = {}) {
 
     const entry = {
       resourceId,
-      mime: descriptor.mime,
-      bytes: hasBytes ? descriptor.bytes : undefined,
-      source: hasSource ? descriptor.source : undefined,
-      width: descriptor.width,
-      height: descriptor.height,
-      format: descriptor.format,
-      filter: descriptor.filter,
-      wrap: descriptor.wrap,
+      mime,
+      bytes: hasBytes ? bytes : undefined,
+      source: hasSource ? source : undefined,
+      width,
+      height,
+      format,
+      filter,
+      wrap,
       state: 'registered',
       error: null,
       texId: null,
