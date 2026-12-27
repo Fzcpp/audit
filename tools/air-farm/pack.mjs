@@ -6,7 +6,7 @@ import path from 'node:path';
 
 export const REMOTE_ROOT = '/tmp/air1-farm';
 export const JOB_ID_RE = /^[a-z0-9][a-z0-9-]{0,46}$/;
-export const DEFAULT_INCLUDE = ['src', 'tools', 'test', 'package.json'];
+export const DEFAULT_INCLUDE = ['src', 'tools', 'test', 'crates', 'package.json'];
 export const DEFAULT_PACK_EXTS = Object.freeze([
   '.mjs', '.js', '.cjs', '.json', '.wasm', '.rs', '.css', '.html', '.toml', '.txt',
 ]);
@@ -113,8 +113,21 @@ const globToRegExp = (pattern) => {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        re += '.*';
-        i += 1;
+        // `**` spans path separators. As a whole segment (`**/`, `/**`, `/**/` or the
+        // entire pattern) it may also match zero segments, so `test/**/x` matches
+        // `test/x` and `**/*.test.mjs` matches a top-level file (M728).
+        const prevSlash = i === 0 || pattern[i - 1] === '/';
+        const next = pattern[i + 2];
+        const nextSlashOrEnd = next === undefined || next === '/';
+        if (prevSlash && nextSlashOrEnd && next === '/') {
+          re += '(?:.*/)?';
+          i += 2; // consume `**/`; the loop increment moves past the slash
+        } else {
+          // Bare `**`, trailing `a/**` (the already-emitted `/` still requires a
+          // separator, so `a` alone does not match) and in-segment runs all span `/`.
+          re += '.*';
+          i += 1;
+        }
       } else {
         re += '[^/]*';
       }

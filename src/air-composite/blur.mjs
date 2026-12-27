@@ -198,7 +198,12 @@ export function normalizeRect(rect, label = 'rect') {
 
 export function normalizeRadii(radius, width, height) {
   const maxR = Math.max(0, Math.min(width, height) / 2);
-  const norm = (v) => Math.max(0, Math.min(maxR, Number(v) || 0));
+  const norm = (v) => {
+    if (v === undefined || v === null) return 0;
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new RangeError(`normalizeRadii: radius must be finite, got ${String(v)}`);
+    return Math.max(0, Math.min(maxR, n));
+  };
   if (typeof radius === 'number') {
     const r = norm(radius);
     return [r, r, r, r];
@@ -239,13 +244,20 @@ export function normalizeTintColor(tintColor) {
     const r = num(tintColor[0]);
     const g = num(tintColor[1]);
     const b = num(tintColor[2]);
-    const a = tintColor.length > 3 ? Number(tintColor[3]) : 1;
+    // A missing alpha defaults to opaque; a present but non-finite alpha is a caller bug and
+    // must not silently become fully opaque (same fail-closed rule as the RGB channels above).
+    const a = tintColor.length > 3 && tintColor[3] !== undefined && tintColor[3] !== null
+      ? Number(tintColor[3])
+      : 1;
+    if (!Number.isFinite(a)) {
+      throw new RangeError(`normalizeTintColor: alpha must be finite, got ${String(tintColor[3])}`);
+    }
     const scale = Math.max(r, g, b) > 1.0001 ? 1 / 255 : 1;
     return [
       clamp01(r * scale),
       clamp01(g * scale),
       clamp01(b * scale),
-      clamp01(Number.isFinite(a) ? a : 1),
+      clamp01(a),
     ];
   }
   if (typeof tintColor === 'string') {
@@ -1163,11 +1175,18 @@ export function runBackdropPass(options = {}) {
       let boundsY0 = savedViewport[1];
       let boundsX1 = savedViewport[0] + savedViewport[2];
       let boundsY1 = savedViewport[1] + savedViewport[3];
-      if (Array.isArray(options.sourceBounds) && options.sourceBounds.length >= 4) {
-        boundsX0 = Number(options.sourceBounds[0]);
-        boundsY0 = Number(options.sourceBounds[1]);
-        boundsX1 = Number(options.sourceBounds[2]);
-        boundsY1 = Number(options.sourceBounds[3]);
+      if (options.sourceBounds !== undefined && options.sourceBounds !== null) {
+        const sb = options.sourceBounds;
+        if (!Array.isArray(sb) && !ArrayBuffer.isView(sb)) {
+          throw new TypeError('runBackdropPass: sourceBounds must be [x0, y0, x1, y1]');
+        }
+        if (sb.length < 4) {
+          throw new RangeError('runBackdropPass: sourceBounds must have 4 entries [x0, y0, x1, y1]');
+        }
+        boundsX0 = Number(sb[0]);
+        boundsY0 = Number(sb[1]);
+        boundsX1 = Number(sb[2]);
+        boundsY1 = Number(sb[3]);
       } else if (options.sourceWidth !== undefined || options.sourceHeight !== undefined) {
         boundsX0 = 0;
         boundsY0 = 0;
@@ -1311,11 +1330,31 @@ export function runBackdropPass(options = {}) {
     let compQuadRect;
     if (targetFramebuffer) {
       let tv;
-      if (options.targetViewport && options.targetViewport.length >= 4) tv = Array.from(options.targetViewport.slice(0, 4));
-      else if (saved.drawFb === targetFramebuffer && saved.viewport) tv = saved.viewport.slice();
+      if (options.targetViewport !== undefined && options.targetViewport !== null) {
+        const rawTv = options.targetViewport;
+        if (Array.isArray(rawTv) || ArrayBuffer.isView(rawTv)) {
+          if (rawTv.length < 4) throw new RangeError('runBackdropPass: targetViewport must have 4 entries [x, y, width, height]');
+          tv = [Number(rawTv[0]), Number(rawTv[1]), Number(rawTv[2]), Number(rawTv[3])];
+        } else if (typeof rawTv === 'object') {
+          tv = [
+            Number(rawTv.x !== undefined ? rawTv.x : 0),
+            Number(rawTv.y !== undefined ? rawTv.y : 0),
+            rawTv.width !== undefined ? Number(rawTv.width) : plan.viewportWidth,
+            rawTv.height !== undefined ? Number(rawTv.height) : plan.viewportHeight,
+          ];
+        } else {
+          throw new TypeError('runBackdropPass: targetViewport must be [x, y, width, height] or { x, y, width, height }');
+        }
+        if (!tv.every(Number.isFinite)) {
+          throw new RangeError(`runBackdropPass: targetViewport must be finite, got [${tv.join(', ')}]`);
+        }
+      } else if (saved.drawFb === targetFramebuffer && saved.viewport) tv = saved.viewport.slice();
       else tv = [0, 0, plan.viewportWidth, plan.viewportHeight];
-      const originX = options.targetOriginX !== undefined ? Number(options.targetOriginX) : 0;
-      const originY = options.targetOriginY !== undefined ? Number(options.targetOriginY) : 0;
+      const originX = options.targetOriginX !== undefined && options.targetOriginX !== null ? Number(options.targetOriginX) : 0;
+      const originY = options.targetOriginY !== undefined && options.targetOriginY !== null ? Number(options.targetOriginY) : 0;
+      if (!Number.isFinite(originX) || !Number.isFinite(originY)) {
+        throw new RangeError(`runBackdropPass: targetOriginX/targetOriginY must be finite, got ${String(options.targetOriginX)}/${String(options.targetOriginY)}`);
+      }
       compViewport = [
         tv[0] + crx - originX,
         tv[1] + tv[3] - (cry - originY) - crh,

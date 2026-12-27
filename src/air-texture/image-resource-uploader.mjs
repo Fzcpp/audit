@@ -67,7 +67,15 @@
 // byteLength. maxTextureBytes in options is forwarded when building the
 // texture manager from gl. Explicit overrides passed to updateImageTexture
 // pin the entry like upload(src, decoded); syncFromDoc only mass-prunes when
-// the doc exposes an enumerable cache or getDecodedImage(src).
+// the doc exposes an enumerable cache or getDecodedImage(src). As in the
+// image registry (M721), a manager throwing a falsy value records a truthy
+// Error instead, and error-code reads are defensive, so errors/errorCodes
+// reconcile and getError never returns a falsy recorded error. M750 extends
+// that reconciliation across the whole upload/sync surface: any decoded-input
+// resolution, normalization, or texture-manager failure for a known src is
+// recorded via getError(src) (failing closed on a previously published entry)
+// instead of propagating unrecorded, so getError/getStats stay authoritative
+// for every failure mode, including hostile doc/decoded getters.
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -262,6 +270,22 @@ export function createImageResourceUploader(options = {}) {
     }
   }
 
+  function safeRead(read) {
+    try {
+      return read();
+    } catch (_readError) {
+      return undefined;
+    }
+  }
+
+  function safeManagerRead(manager, name) {
+    try {
+      return manager ? manager[name] : undefined;
+    } catch (_readError) {
+      return undefined;
+    }
+  }
+
   function fingerprintOf(rawEntry, normalized) {
     return {
       entryRef: rawEntry,
@@ -269,7 +293,9 @@ export function createImageResourceUploader(options = {}) {
       dataRef: normalized.rawData,
       width: normalized.width,
       height: normalized.height,
-      version: isObjectLike(rawEntry) ? rawEntry.version : undefined,
+      // A hostile decoded entry may throw on version reads; an unreadable
+      // version fingerprints as undefined rather than failing the upload.
+      version: isObjectLike(rawEntry) ? safeRead(() => rawEntry.version) : undefined,
     };
   }
 
@@ -352,8 +378,22 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function recordError(src, err) {
-    errors.set(src, err);
-    return err;
+    // A manager may throw a falsy value (null/undefined/''/0/false); recording
+    // it as-is would make getError(src) indistinguishable from "no error" and
+    // break the recorded-errors == errorCodes invariant (M721, mirroring the
+    // M705 image-registry normalization).
+    const recorded = err ? err : new Error('createImageResourceUploader: texture operation threw a falsy value');
+    errors.set(src, recorded);
+    return recorded;
+  }
+
+  function safeErrorCode(err) {
+    try {
+      const rawCode = err !== null && err !== undefined ? err.code : undefined;
+      return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+    } catch (_codeError) {
+      return 'UNKNOWN';
+    }
   }
 
   function invalidDimsError(src, decoded) {
@@ -407,7 +447,7 @@ export function createImageResourceUploader(options = {}) {
       && isPixelData
       && existing.width === normalized.width
       && existing.height === normalized.height
-      && typeof manager.updateSubTexture === 'function';
+      && typeof safeManagerRead(manager, 'updateSubTexture') === 'function';
     if (canUpdateInPlace) {
       try {
         manager.updateSubTexture(existing.texId, {
@@ -418,6 +458,9 @@ export function createImageResourceUploader(options = {}) {
           data: normalized.data,
         });
       } catch (err) {
+        // Fail closed: a failed in-place update must not leave the stale
+        // texture published under a recorded error (P2-1).
+        failClosed(entries.get(src));
         throw recordError(src, err);
       }
       noteUpload(normalized.width * normalized.height * 4);
@@ -454,6 +497,9 @@ export function createImageResourceUploader(options = {}) {
     try {
       texId = manager.createTexture(createOptions);
     } catch (err) {
+      // Fail closed: a failed re-allocation unpublishes any previously
+      // published entry for the src so no stale quad can draw (P2-1).
+      failClosed(entries.get(src));
       throw recordError(src, err);
     }
 
@@ -532,13 +578,20 @@ export function createImageResourceUploader(options = {}) {
     return null;
   }
 
+  function docCache() {
+    if (!doc) return null;
+    const cache = safeRead(() => (doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache));
+    return cache === undefined ? null : cache;
+  }
+
   function decodeFromDoc(src) {
     if (!doc) return null;
-    if (typeof doc.getDecodedImage === 'function') {
-      const decoded = doc.getDecodedImage(src);
+    const getter = safeRead(() => doc.getDecodedImage);
+    if (typeof getter === 'function') {
+      const decoded = getter.call(doc, src);
       if (decoded) return decoded;
     }
-    const cache = doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache;
+    const cache = docCache();
     if (cache && typeof cache.get === 'function') {
       const decoded = cache.get(src);
       if (decoded) return decoded;
@@ -548,7 +601,7 @@ export function createImageResourceUploader(options = {}) {
 
   function cacheSrcs() {
     if (!doc) return [];
-    const cache = doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache;
+    const cache = docCache();
     if (!cache || typeof cache.keys !== 'function') return [];
     return Array.from(cache.keys()).map((key) => String(key));
   }
@@ -663,7 +716,23 @@ export function createImageResourceUploader(options = {}) {
 
     upload(srcOrImg, decodedOverride) {
       assertAlive('upload');
-      const resolved = resolveDecodedInput(srcOrImg, decodedOverride);
+      let resolved;
+      try {
+        resolved = resolveDecodedInput(srcOrImg, decodedOverride);
+      } catch (err) {
+        // Resolution touched a throwing doc/img/decoded getter before a src
+        // could be trusted (M750). Record against the best-known src when
+        // one is derivable without re-touching hostile getters; otherwise
+        // surface the throw unrecorded (there is no src to key it under).
+        const fallbackSrc = typeof srcOrImg === 'string'
+          ? srcOrImg
+          : (safeRead(() => srcOfImg(srcOrImg)) || '');
+        if (fallbackSrc) {
+          failClosed(entries.get(fallbackSrc));
+          throw recordError(fallbackSrc, err);
+        }
+        throw err;
+      }
       const src = resolved.src;
       const decoded = resolved.decoded;
       if (!src) {
@@ -680,8 +749,30 @@ export function createImageResourceUploader(options = {}) {
         failClosed(entries.get(src));
         throw recordError(src, missingDecodedError(src));
       }
-      const manager = ensureTextureManager();
-      return uploadEntry(src, decoded, manager, resolved.origin);
+      let manager;
+      try {
+        manager = ensureTextureManager();
+      } catch (err) {
+        // Manager construction failure (e.g. neither textureManager nor gl
+        // supplied) is recorded like every other upload failure (M750).
+        failClosed(entries.get(src));
+        throw recordError(src, err);
+      }
+      try {
+        return uploadEntry(src, decoded, manager, resolved.origin);
+      } catch (err) {
+        // uploadEntry already records manager/dimension failures; anything
+        // escaping it unrecorded (hostile decoded getters in normalization)
+        // fails closed and records here (M750). Allocation/normalization
+        // stage failures also unpublish any previously published entry so a
+        // recorded error never coexists with a stale published texture.
+        failClosed(entries.get(src));
+        if (!errors.has(src) || errors.get(src) !== err) {
+          const recorded = recordError(src, err);
+          if (recorded !== err) throw recorded;
+        }
+        throw err;
+      }
     },
 
     register(srcOrImg, decodedOverride) {
@@ -698,18 +789,37 @@ export function createImageResourceUploader(options = {}) {
 
     syncFromDoc() {
       assertAlive('syncFromDoc');
-      const srcs = cacheSrcs();
+      let srcs;
+      try {
+        srcs = cacheSrcs();
+      } catch (err) {
+        // The cache enumeration itself failed; there is no per-src key to
+        // record under, so surface it instead of silently syncing nothing.
+        throw err;
+      }
       if (srcs.length > 0) ensureTextureManager();
       const live = new Set(srcs);
       const uploaded = [];
-      const cache = doc && (doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache);
+      const cache = docCache();
       const canPrune = Boolean(
-        (cache && typeof cache.keys === 'function') || (doc && typeof doc.getDecodedImage === 'function'),
+        (cache && typeof cache.keys === 'function') || (doc && typeof safeRead(() => doc.getDecodedImage) === 'function'),
       );
       if (canPrune) {
         for (const entry of Array.from(entries.values())) {
           if (!entry.fromDoc) continue;
-          const stillThere = live.has(entry.src) || (doc !== null && decodeFromDoc(entry.src) !== null);
+          let stillThere = live.has(entry.src);
+          if (!stillThere && doc !== null) {
+            try {
+              stillThere = decodeFromDoc(entry.src) !== null;
+            } catch (err) {
+              // A doc that throws while answering for this src fails closed
+              // for that entry (unpublished + recorded) without aborting the
+              // rest of the sync (M750).
+              failClosed(entries.get(entry.src));
+              recordError(entry.src, err);
+              continue;
+            }
+          }
           if (!stillThere) dropEntry(entry);
         }
       }
@@ -721,7 +831,16 @@ export function createImageResourceUploader(options = {}) {
           // not clobber it with the cache version or flip it to doc-sourced.
           continue;
         }
-        const decoded = decodeFromDoc(src);
+        let decoded;
+        try {
+          decoded = decodeFromDoc(src);
+        } catch (err) {
+          // Per-src resolution failure: fail closed and record it, then keep
+          // syncing the remaining cached images (M750).
+          failClosed(entries.get(src));
+          recordError(src, err);
+          continue;
+        }
         if (!decoded) {
           // Cached src whose value turned falsy (key still enumerated):
           // fail closed so no stale texture stays published for it.
@@ -733,9 +852,12 @@ export function createImageResourceUploader(options = {}) {
           const manager = ensureTextureManager();
           const resource = uploadEntry(src, decoded, manager, 'doc');
           uploaded.push(resource.src);
-        } catch (_entryError) {
-          // Fail-closed per entry: the error is recorded under the src and
-          // sync continues with the remaining cached images.
+        } catch (entryError) {
+          // Fail-closed per entry: unpublish any stale entry and record
+          // under the src (idempotent when uploadEntry already recorded
+          // it), then continue with the rest.
+          failClosed(entries.get(src));
+          if (!errors.has(src)) recordError(src, entryError);
         }
       }
       return uploaded;
@@ -744,7 +866,16 @@ export function createImageResourceUploader(options = {}) {
     release(src) {
       const key = src === undefined || src === null ? '' : String(src);
       const entry = entries.get(key);
-      if (!entry) return false;
+      if (!entry) {
+        // Error-only srcs (failed upload, no live entry) release their
+        // recorded error too, so release() fully clears the src (M750);
+        // an entirely unknown src still reports false.
+        if (errors.has(key)) {
+          errors.delete(key);
+          return true;
+        }
+        return false;
+      }
       dropEntry(entry);
       errors.delete(key);
       return true;
@@ -776,7 +907,12 @@ export function createImageResourceUploader(options = {}) {
         if (entry.fromDoc) {
           // Doc-sourced entries refresh from the doc cache; a doc that no
           // longer resolves the src fails closed below, mirroring upload().
-          decoded = decodeFromDoc(src);
+          try {
+            decoded = decodeFromDoc(src);
+          } catch (err) {
+            failClosed(entries.get(src));
+            throw recordError(src, err);
+          }
         } else {
           // Explicit entries retain their last decoded input, so a
           // no-override refresh re-uploads the owner's own image: the doc
@@ -791,14 +927,32 @@ export function createImageResourceUploader(options = {}) {
         failClosed(entries.get(src));
         throw recordError(src, missingDecodedError(src));
       }
-      const manager = ensureTextureManager();
+      let manager;
+      try {
+        manager = ensureTextureManager();
+      } catch (err) {
+        failClosed(entries.get(src));
+        throw recordError(src, err);
+      }
       // Force: an explicit update must re-upload even when the fingerprint is
       // unchanged, so bytes redrawn in place on the same entry object (same
       // refs and dimensions, no version bump) reach the texture.
       const origin = decodedOverride !== undefined && decodedOverride !== null
         ? 'explicit'
         : (entry.fromDoc ? 'doc' : 'explicit');
-      return uploadEntry(src, decoded, manager, origin, { force: true });
+      try {
+        return uploadEntry(src, decoded, manager, origin, { force: true });
+      } catch (err) {
+        // Fail closed like upload(): an allocation/normalization failure
+        // unpublishes the stale entry instead of leaving it published
+        // under a recorded error.
+        failClosed(entries.get(src));
+        if (!errors.has(src) || errors.get(src) !== err) {
+          const recorded = recordError(src, err);
+          if (recorded !== err) throw recorded;
+        }
+        throw err;
+      }
     },
 
     releaseAll() {
@@ -896,7 +1050,7 @@ export function createImageResourceUploader(options = {}) {
       }
       const errorCodeCounts = new Map();
       for (const err of errors.values()) {
-        const code = err && typeof err.code === 'string' && err.code ? err.code : 'UNKNOWN';
+        const code = safeErrorCode(err);
         errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
       }
       return {

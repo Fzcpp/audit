@@ -216,6 +216,7 @@ function parseRgbChannel(token, label) {
 }
 
 function parseAlphaChannel(token, label) {
+  if (String(token).trim().toLowerCase() === 'none') return 1;
   const match = NUM_PREFIX_RE.exec(token);
   if (!match) throw new RangeError(`${label}: invalid alpha channel ${token}`);
   const value = Number(match[1]);
@@ -284,10 +285,13 @@ function parseFunctionalHsl(name, body, label) {
   let lToken;
   let aToken;
   if (text.includes(',')) {
+    // Legacy comma syntax: hsl()/hsla() are aliases (CSS Color 4) — a 4th
+    // comma component is alpha and 3 components need no alpha, whichever
+    // name is used. A slash alpha may not be mixed with comma channels.
     if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash in ${name}()`);
     const parts = text.split(',').map((part) => part.trim());
-    if (parts.length !== (name === 'hsla' ? 4 : 3)) {
-      throw new RangeError(`${label}: ${name}() expects ${name === 'hsla' ? 4 : 3} components`);
+    if (parts.length !== 3 && parts.length !== 4) {
+      throw new RangeError(`${label}: ${name}() expects 3 components, or 4 with alpha`);
     }
     [hToken, sToken, lToken, aToken] = parts;
   } else {
@@ -296,18 +300,31 @@ function parseFunctionalHsl(name, body, label) {
     const channels = slash[0].trim().split(/\s+/).filter(Boolean);
     if (channels.length !== 3) throw new RangeError(`${label}: hsl space syntax requires 3 channels`);
     [hToken, sToken, lToken] = channels;
-    if (slash.length === 2) aToken = slash[1].trim();
+    if (slash.length === 2) {
+      aToken = slash[1].trim();
+      if (!aToken || /\s/.test(aToken)) throw new RangeError(`${label}: invalid alpha token in ${name}(${body})`);
+    }
   }
-  const hm = NUM_PREFIX_RE.exec(hToken || '');
-  if (!hm) throw new RangeError(`${label}: invalid hue ${hToken}`);
-  const h = hueToRgbHue(Number(hm[1]), hm[2].toLowerCase(), label);
-  const sMatch = NUM_PREFIX_RE.exec(sToken || '');
-  const lMatch = NUM_PREFIX_RE.exec(lToken || '');
-  if (!sMatch || sMatch[2] !== '%' || !lMatch || lMatch[2] !== '%') {
-    throw new RangeError(`${label}: hsl saturation/lightness must be percentages`);
+  // `none` components take their initial value (hue 0, saturation/lightness
+  // 0%, alpha 1), matching air-style. parseColor lowercases the input unless
+  // a var() reference is present, so this also covers direct NONE tokens.
+  const isNone = (token) => String(token || '').trim().toLowerCase() === 'none';
+  let h = 0;
+  if (!isNone(hToken)) {
+    const hm = NUM_PREFIX_RE.exec(hToken || '');
+    if (!hm) throw new RangeError(`${label}: invalid hue ${hToken}`);
+    h = hueToRgbHue(Number(hm[1]), hm[2].toLowerCase(), label);
   }
-  const s = clamp01(Number(sMatch[1]) / 100);
-  const l = clamp01(Number(lMatch[1]) / 100);
+  const parseHslPercent = (token) => {
+    if (isNone(token)) return 0;
+    const match = NUM_PREFIX_RE.exec(token || '');
+    if (!match || match[2] !== '%') {
+      throw new RangeError(`${label}: hsl saturation/lightness must be percentages`);
+    }
+    return clamp01(Number(match[1]) / 100);
+  };
+  const s = parseHslPercent(sToken);
+  const l = parseHslPercent(lToken);
   const a = aToken !== undefined ? parseAlphaChannel(aToken, label) : 1;
   if (s === 0) return [l, l, l, a];
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
@@ -579,6 +596,80 @@ function isRgbArrayLike(value) {
   return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length === 4;
 }
 
+function parseColorMix(args, context, label) {
+  // Mirrors air-style parseColorMix (src/air-style/values.mjs): only the
+  // `in srgb` / `in srgb-linear` interpolation spaces are accepted, with the
+  // same premultiplied-alpha blend and alpha multiplier. Field-mapper keeps
+  // its throwing contract, so malformed input raises RangeError instead of
+  // air-style's null. `var()` operands are resolved first (field-mapper
+  // callers already resolve vars before parseColor, but nested forms such as
+  // `color-mix(in srgb, var(--x) 50%, blue)` arrive unresolved here).
+  let text = String(args);
+  if (VAR_OPEN_RE.test(text)) text = resolveCssVars(text, context, label);
+  const head = /^\s*in\s+(srgb|srgb-linear)\s*,([\s\S]*)$/i.exec(text);
+  if (!head) throw new RangeError(`${label}: unsupported color-mix() form color-mix(${args})`);
+  const parts = splitTopLevel(head[2], ',').map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new RangeError(`${label}: color-mix() expects exactly 2 comma-separated colors, got ${parts.length}`);
+  }
+  const parseSide = (side) => {
+    const tokens = splitTopLevelWords(side);
+    if (tokens.length < 1 || tokens.length > 2) {
+      throw new RangeError(`${label}: color-mix() side must be a color with an optional percentage, got ${JSON.stringify(side)}`);
+    }
+    let colorToken = null;
+    let percent = null;
+    for (const tok of tokens) {
+      if (tok.endsWith('%') && NUM_RE.test(tok.slice(0, -1))) {
+        if (percent !== null) throw new RangeError(`${label}: color-mix() side has two percentages in ${JSON.stringify(side)}`);
+        percent = Number(tok.slice(0, -1));
+        continue;
+      }
+      if (colorToken !== null) throw new RangeError(`${label}: color-mix() side has two colors in ${JSON.stringify(side)}`);
+      colorToken = tok;
+    }
+    if (colorToken === null) {
+      throw new RangeError(`${label}: color-mix() side is missing a color in ${JSON.stringify(side)}`);
+    }
+    if (percent !== null && !(percent >= 0)) {
+      throw new RangeError(`${label}: color-mix() percentage must be non-negative in ${JSON.stringify(side)}`);
+    }
+    if (!Number.isFinite(percent ?? 0)) {
+      throw new RangeError(`${label}: color-mix() percentage must be finite in ${JSON.stringify(side)}`);
+    }
+    return { color: parseColor(colorToken, context), percent };
+  };
+  const a = parseSide(parts[0]);
+  const b = parseSide(parts[1]);
+  let pa = a.percent;
+  let pb = b.percent;
+  if (pa === null && pb === null) {
+    pa = 50;
+    pb = 50;
+  } else if (pa === null) {
+    pa = Math.max(0, 100 - pb);
+  } else if (pb === null) {
+    pb = Math.max(0, 100 - pa);
+  }
+  const sum = pa + pb;
+  if (!(sum > 0) || !Number.isFinite(sum)) {
+    throw new RangeError(`${label}: color-mix() percentages must sum to a positive value`);
+  }
+  const wa = pa / sum;
+  const wb = pb / sum;
+  const mixedA = (a.color[3] * wa + b.color[3] * wb) * Math.min(1, sum / 100);
+  const unpremultiply = (ca, cb) => {
+    if (!(mixedA > 0)) return 0;
+    return (ca * a.color[3] * wa + cb * b.color[3] * wb) / mixedA;
+  };
+  return [
+    clamp01(unpremultiply(a.color[0], b.color[0])),
+    clamp01(unpremultiply(a.color[1], b.color[1])),
+    clamp01(unpremultiply(a.color[2], b.color[2])),
+    clamp01(mixedA),
+  ];
+}
+
 export function parseColor(raw, ctx) {
   const context = ctx || {};
   const label = context.label || 'color';
@@ -620,16 +711,20 @@ export function parseColor(raw, ctx) {
       const slash = fn.args.trim().split('/');
       if (slash.length > 2) throw new RangeError(`${label}: invalid color() form color(${fn.args})`);
       const tokens = slash[0].trim().split(/\s+/).filter(Boolean);
-      if (tokens[0] !== 'srgb' || tokens.length !== 4) {
+      if (tokens[0]?.toLowerCase() !== 'srgb' || tokens.length !== 4) {
         throw new RangeError(`${label}: unsupported color() form color(${fn.args})`);
       }
+      // `none` components take their initial value (0; alpha 1), matching
+      // air-style. parseAlphaChannel already handles `none` for the alpha.
       const srgb = tokens.slice(1, 4).map((tok) => {
+        if (tok.trim().toLowerCase() === 'none') return 0;
         if (tok.endsWith('%')) return clamp01(toFiniteNumber(tok.slice(0, -1), label) / 100);
         return clamp01(toFiniteNumber(tok, label));
       });
       const a = slash.length === 2 ? parseAlphaChannel(slash[1].trim(), label) : 1;
       return [srgb[0], srgb[1], srgb[2], a];
     }
+    if (fn.name === 'color-mix') return parseColorMix(fn.args, context, label);
     if (fn.name === 'var') {
       const resolved = resolveCssVars(text, context, label);
       if (resolved !== text) return parseColor(resolved, context);

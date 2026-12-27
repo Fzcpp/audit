@@ -27,7 +27,12 @@
  *     fontWeight, fontStyle, letterSpacing, wordSpacing, textAnchor — the M690
  *     text/paint-shade set — plus strokeDasharray, strokeDashoffset,
  *     strokeLinecap, strokeLinejoin, strokeMiterlimit, fillRule, clipRule and
- *     visibility, the M703 stroke-detail/rule/visibility set; kebab-case keys
+ *     visibility, the M703 stroke-detail/rule/visibility set, plus the M720
+ *     keyword/URL set (textDecoration, paintOrder, vectorEffect,
+ *     shapeRendering, textRendering, imageRendering, colorInterpolation,
+ *     colorRendering, pointerEvents, dominantBaseline, alignmentBaseline,
+ *     baselineShift, mixBlendMode, display, overflow, clipPath, mask,
+ *     filter, markerStart, markerMid, markerEnd, cursor); kebab-case keys
  *     also accepted)
  *     or a StyleRecord (StyleRecords carry no font/shade/stroke-detail fields,
  *     so those entries only arrive via plain objects, Maps or resolver
@@ -49,8 +54,13 @@
  * letter-spacing/word-spacing/text-anchor as sanitized presentation values —
  * font-family keeps balanced quoted family names such as `"Segoe UI"`) and
  * the M703 set (stroke-dasharray/stroke-dashoffset/stroke-linecap/
- * stroke-linejoin/stroke-miterlimit/fill-rule/clip-rule/visibility) from
- * plain-object/Map values and real StyleResolver cascades; authored
+ * stroke-linejoin/stroke-miterlimit/fill-rule/clip-rule/visibility) and the
+ * M720 keyword/URL set (text-decoration/paint-order/vector-effect/
+ * shape-rendering/text-rendering/image-rendering/color-interpolation/
+ * color-rendering/pointer-events/dominant-baseline/alignment-baseline/
+ * baseline-shift/mix-blend-mode/display/overflow/clip-path/mask/filter/
+ * marker-start/marker-mid/marker-end/cursor) from plain-object/Map values and
+ * real StyleResolver cascades; authored
  * text/gradient attributes and percent lengths (root style width/height
  * aside) pass through unchanged. For real StyleResolver instances, winning
  * `initial`/`unset`/`inherit` (or unresolved var()) declarations that reset
@@ -166,6 +176,42 @@ const PRESENTATION_PROPS = Object.freeze([
 const OPACITY_PROPS = new Set([
   'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
 ]);
+// M720: keyword-only SVG presentation props the resolver carries in
+// `effective` but the bake dropped (M703 follow-up list). Values go through
+// the paint sanitizer, so `url(...)`/`;`-injection payloads fail closed and
+// keep the authored attribute.
+const RESOLVED_KEYWORD_PROPS = Object.freeze([
+  'text-decoration', 'paint-order', 'vector-effect',
+  'shape-rendering', 'text-rendering', 'image-rendering',
+  'color-interpolation', 'color-rendering', 'pointer-events',
+  'dominant-baseline', 'alignment-baseline', 'baseline-shift',
+  'mix-blend-mode', 'display', 'overflow',
+]);
+// M720: URL-valued reference props. Only local fragment / safe data:image
+// url(...) targets survive the paint sanitizer (external targets fail
+// closed, keeping the authored attribute); unlike fill/stroke there is no
+// trailing-color fallback to recover for these carriers.
+const RESOLVED_URL_PROPS = Object.freeze([
+  'clip-path', 'mask', 'filter',
+  'marker-start', 'marker-mid', 'marker-end', 'cursor',
+  // `font-variant-numeric` is a keyword list (tabular-nums etc.); it is not
+  // an SVG presentation attribute, but the bakes go through the same
+  // attribute path so a resolved value survives standalone (M720).
+  'font-variant-numeric',
+]);
+const KEYWORD_ONLY_PROPS = new Set([
+  ...RESOLVED_KEYWORD_PROPS, 'font-variant-numeric',
+]);
+// Presentation props whose resolver-`effective` values may originate purely
+// from inheritance (air-style INHERITED_PROPS): an authored presentation
+// attribute on the element outranks an inherited value in the true cascade,
+// so the bake must not clobber it (authored attr wins), the same way the
+// inline-supplies check keeps an identical inline declaration.
+const INHERITABLE_BAKE_PROPS = new Set([
+  'visibility', 'pointer-events', 'font-size', 'font-family', 'font-weight',
+  'font-style', 'letter-spacing', 'word-spacing', 'text-anchor',
+  'color', 'font-variant-numeric',
+]);
 const RESOLVED_EXTRA_PROPS = Object.freeze([
   'stop-opacity', 'flood-opacity',
   'font-size', 'font-family', 'font-weight', 'font-style',
@@ -177,6 +223,8 @@ const RESOLVED_EXTRA_PROPS = Object.freeze([
   'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap',
   'stroke-linejoin', 'stroke-miterlimit', 'fill-rule', 'clip-rule',
   'visibility',
+  ...RESOLVED_KEYWORD_PROPS,
+  ...RESOLVED_URL_PROPS,
 ]);
 
 // CSS initial values for the props M703 added to RESET_CAPABLE_PROPS: a
@@ -201,6 +249,30 @@ const RESET_EXTRA_INITIAL_VALUES = Object.freeze({
   'fill-rule': 'nonzero',
   'clip-rule': 'nonzero',
   visibility: 'visible',
+  // M720: initials for the keyword/URL resolved set.
+  'text-decoration': 'none',
+  'paint-order': 'normal',
+  'vector-effect': 'none',
+  'shape-rendering': 'auto',
+  'text-rendering': 'auto',
+  'image-rendering': 'auto',
+  'color-interpolation': 'sRGB',
+  'color-rendering': 'auto',
+  'pointer-events': 'visiblePainted',
+  'dominant-baseline': 'auto',
+  'alignment-baseline': 'baseline',
+  'baseline-shift': 'baseline',
+  'mix-blend-mode': 'normal',
+  display: 'inline',
+  overflow: 'visible',
+  'clip-path': 'none',
+  mask: 'none',
+  filter: 'none',
+  'marker-start': 'none',
+  'marker-mid': 'none',
+  'marker-end': 'none',
+  cursor: 'auto',
+  'font-variant-numeric': 'normal',
 });
 
 const CSS_PRESENTATION_ATTRS = new Set([
@@ -217,6 +289,11 @@ const BAKE_PROPS = new Set([
 const RECORD_NORMALIZED = Symbol('airSvgRecordNormalized');
 const RECORD_OPACITY_CASCADE = Symbol('airSvgRecordOpacityCascade');
 const RESOLVED_RESETS = Symbol('airSvgResolvedResets');
+// M720: resolver-cascade props pinned by a winning *direct* rule (or inline
+// declaration) on the element itself. An inherited-only `effective` value
+// must not clobber an authored presentation attribute (the attribute
+// outranks inheritance in the true cascade); only a direct pin may.
+const RESOLVED_DIRECT_CASCADES = Symbol('airSvgResolvedDirectCascades');
 const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({ width: 0, height: 0 });
 const RESET_CAPABLE_PROPS = Object.freeze([
   'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
@@ -225,8 +302,15 @@ const RESET_CAPABLE_PROPS = Object.freeze([
 // `unset` is `inherit` for inherited properties and `initial` for the
 // non-inherited opacity family; the stroke-detail, rule, visibility and font
 // properties are all inherited per SVG/CSS.
+// `overflow` (for <svg> roots), `clip-path`/`mask`/`filter`/`marker-*`,
+// `mix-blend-mode` and `display` are not inherited; the rest of the M720
+// set inherits per SVG/CSS.
 const RESET_NON_INHERITED_PROPS = new Set([
   'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+  'overflow',
+  'clip-path', 'mask', 'filter',
+  'marker-start', 'marker-mid', 'marker-end',
+  'mix-blend-mode', 'display',
 ]);
 const CSS_INITIAL_VALUES = Object.freeze({
   fill: '#000000',
@@ -1147,6 +1231,19 @@ function sanitizeCssPaintValue(raw) {
 function sanitizeCssDeclarationValue(raw) {
   const s = xmlSafeText(raw).trim();
   if (!s) return null;
+  // A CSS comment is legal between a function name and its `(` (comments
+  // are stripped before tokenization), so comment text must never hide a
+  // following url(...) that carries an unsafe target. Strip comments for
+  // the safety scan (the emitted value keeps the comments verbatim).
+  const commentScanned = stripCssComments(s);
+  if (scanCssUrls(commentScanned).urls.some(
+    (u) => !isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target),
+  )) return null;
+  // Same comment-joined-function hiding applies to resource functions:
+  // `image-set/*c*/(ext)` is an external resource reference.
+  if (!cssResourceFunctionsAreSafe(commentScanned)) return null;
+  if (/expression\s*\(/i.test(commentScanned)) return null;
+  if (/@import\b/i.test(commentScanned)) return null;
   const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
   if (/[;{}]/.test(masked)) return null;
   if (masked.includes('/*') || masked.includes('*/')) return null;
@@ -1834,6 +1931,25 @@ function readResolverResets(resolver, node, entry) {
   return Object.keys(resets).length > 0 ? resets : null;
 }
 
+// M720: which bake props have a winning *direct* declaration (rule or
+// inline) on this element, reusing the reset candidate walk. Returns null
+// when the walk cannot run; callers then keep the pre-M720 behavior.
+function readResolverDirectCascades(resolver, node, entry) {
+  if (!entry || !(entry.effective instanceof Map)) return null;
+  const wanted = new Set([...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]);
+  let candidates;
+  try {
+    candidates = collectResolverCandidates(resolver, node);
+  } catch {
+    return null;
+  }
+  const direct = new Set();
+  for (const candidate of candidates) {
+    if (wanted.has(candidate.prop)) direct.add(candidate.prop);
+  }
+  return direct;
+}
+
 function readResolverCascaded(entry) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const out = {};
@@ -1869,10 +1985,15 @@ function resolveStyleFor(node, resolveStyle) {
       );
     }
     const cascaded = readResolverCascaded(entry);
+    const direct = readResolverDirectCascades(resolveStyle, node, entry);
     let merged = null;
     if (cascaded && base) merged = Object.assign({}, cascaded, base);
     else if (cascaded) merged = { ...cascaded };
     else if (base) merged = base;
+    if (direct !== null) {
+      if (!merged) merged = {};
+      merged[RESOLVED_DIRECT_CASCADES] = direct;
+    }
     if (resets) {
       if (!merged) merged = {};
       merged[RESOLVED_RESETS] = resets;
@@ -1918,6 +2039,17 @@ export function rootEffectiveColor(node, options = {}) {
   let ownColor = resolved && resolved.color !== undefined
     ? normalizeColorCandidate(resolved.color)
     : null;
+  // M720: mirror serializeElement — an inherited-only resolver color does
+  // not outrank an authored color attribute on the root.
+  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+    ? resolved[RESOLVED_DIRECT_CASCADES]
+    : null;
+  if (ownColor !== null
+    && directCascades !== null
+    && !directCascades.has('color')
+    && normalizeColorCandidate(attrColor) !== null) {
+    ownColor = null;
+  }
   if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
   if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
   if (ownColor === null) return '';
@@ -1950,6 +2082,10 @@ export function resolvedStyleSignature(node, resolveStyle) {
   }
   if (resolved[RECORD_NORMALIZED]) parts.push('#record');
   if (resolved[RECORD_OPACITY_CASCADE]) parts.push('#opacity-cascade');
+  const directCascades = resolved[RESOLVED_DIRECT_CASCADES];
+  if (directCascades instanceof Set && directCascades.size > 0) {
+    parts.push(`#direct=${[...directCascades].sort().join(',')}`);
+  }
   const resets = resolved[RESOLVED_RESETS];
   if (resets && typeof resets === 'object') {
     for (const key of Object.keys(resets).sort()) {
@@ -2082,11 +2218,23 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     ? ctx.overrideColor
     : null;
   let effectiveColor = inheritedColor;
+  // M720: an inherited-only resolver `color` must not outrank an authored
+  // `color` attribute on this element (attribute beats inheritance); only a
+  // direct pin (or plain-object/Map/record value, where no direct set
+  // exists) outranks it.
+  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+    ? resolved[RESOLVED_DIRECT_CASCADES]
+    : null;
+  const colorFromResolver = resolved && resolved.color !== undefined
+    ? normalizeColorCandidate(resolved.color)
+    : null;
+  const inheritedOnlyColor = colorFromResolver !== null
+    && directCascades !== null
+    && !directCascades.has('color')
+    && normalizeColorCandidate(attrColor) !== null;
   let ownColor = rootOverride !== null
     ? normalizeColorCandidate(rootOverride)
-    : (resolved && resolved.color !== undefined
-      ? normalizeColorCandidate(resolved.color)
-      : null);
+    : (inheritedOnlyColor ? null : colorFromResolver);
   if (rootOverride === null) {
     if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
     if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
@@ -2125,6 +2273,19 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       } else {
         const safe = sanitizeResolvedPresentationValue(prop, v);
         if (safe === null) continue;
+        if (prop === 'color' && inheritedOnlyColor) continue;
+        // M720: an inherited-only cascade value must not clobber an
+        // authored presentation attribute (attribute beats inheritance).
+        // A direct rule/inline pin (recorded in RESOLVED_DIRECT_CASCADES)
+        // still wins; plain-object/Map/record values carry no direct set
+        // and always win, as before.
+        if (prop !== 'color'
+          && INHERITABLE_BAKE_PROPS.has(prop)
+          && directCascades !== null
+          && !directCascades.has(prop)
+          && attrs.has(prop)) {
+          continue;
+        }
         if (prop !== 'color' && inlineSuppliesPaintValue(inlineDecls, prop, safe)) {
           const attrEntry = attrs.get(prop);
           if (!attrEntry || attrEntry.value.trim() === safe) continue;

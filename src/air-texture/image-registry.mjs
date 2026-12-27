@@ -9,10 +9,29 @@
 // M705: a settled load failure always records a truthy Error on the entry (a
 // falsy thrown value is wrapped), so states.error and the errorCodes breakdown
 // stay reconciled and getError() never returns a falsy error for an error state.
+// M721: error-code reads are defensive (a throwing .code getter maps to
+// UNKNOWN instead of crashing getStats), and loads invalidated by a
+// release/re-register settle as their own not-ready error while still
+// counting in loadErrors without entering the live error state or errorCodes.
+// M750: falsy load failures normalize the caller-visible rejection to the
+// same Error getError() records (matching the uploader's M721 contract), and
+// a throwing texture-manager release never masks the load outcome — stale and
+// failure settles keep their code/identity and the entry lifecycle completes.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
+
+function safeErrorCode(err) {
+  try {
+    const rawCode = err !== null && err !== undefined ? err.code : undefined;
+    return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+  } catch (_codeError) {
+    return 'UNKNOWN';
+  }
+}
+
+const STALE_LOAD_CODE = 'ERR_AIR_TEXTURE_STALE_LOAD';
 
 function buildTextureOptions(entry, decoded) {
   const opts = {};
@@ -86,11 +105,21 @@ export function createImageRegistry(options = {}) {
   let loadErrorCount = 0;
   let releaseCount = 0;
 
-  function releaseTexture(texId) {
+  function releaseTextureBestEffort(texId) {
     if (texId === undefined || texId === null) return;
-    if (typeof textureManager.release === 'function') {
-      textureManager.release(texId);
+    try {
+      const releaseFn = textureManager.release;
+      if (typeof releaseFn === 'function') releaseFn.call(textureManager, texId);
+    } catch (_releaseError) {
+      // Best-effort: the entry lifecycle completes regardless; a throwing
+      // host release must not mask the pending settle or wedge the entry.
     }
+  }
+
+  function releaseTexturePropagating(texId) {
+    if (texId === undefined || texId === null) return;
+    const releaseFn = textureManager.release;
+    if (typeof releaseFn === 'function') releaseFn.call(textureManager, texId);
   }
 
   function registerResource(resourceId, descriptor) {
@@ -108,7 +137,7 @@ export function createImageRegistry(options = {}) {
 
     const prev = resources.get(resourceId);
     if (prev && prev.texId !== undefined && prev.texId !== null) {
-      releaseTexture(prev.texId);
+      releaseTexturePropagating(prev.texId);
       prev.texId = null;
     }
 
@@ -152,9 +181,12 @@ export function createImageRegistry(options = {}) {
         texId = textureManager.createTexture(buildTextureOptions(entry, decoded));
 
         if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
-          releaseTexture(texId);
+          releaseTextureBestEffort(texId);
           texId = null;
-          throw new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+          const staleError = new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+          staleError.code = STALE_LOAD_CODE;
+          staleError.stale = true;
+          throw staleError;
         }
 
         entry.texId = texId;
@@ -162,20 +194,26 @@ export function createImageRegistry(options = {}) {
         entry.error = null;
         return texId;
       } catch (err) {
+        // Stale (released/replaced mid-flight) settles count as settled load
+        // errors (M692) but are not live entry failures: the captured entry
+        // is gone or replaced, so keep them out of entry.error/states.error.
         loadErrorCount += 1;
         if (texId !== null && texId !== undefined) {
-          releaseTexture(texId);
+          releaseTextureBestEffort(texId);
           texId = null;
         }
+        // Normalize falsy thrown values (throw null/undefined/'') so the
+        // settled failure stays observable via getError()/getStats() and the
+        // error state — catalogued by states.error — reconciles with the
+        // errorCodes breakdown (M705). M750: the caller-visible rejection is
+        // the same normalized Error (never a falsy settle), matching the
+        // uploader's M721 contract; truthy values keep their identity.
+        const settled = err ? err : new Error('image-registry.load: decoder or texture creation threw a falsy value');
         if (resources.get(resourceId) === entry) {
           entry.state = 'error';
-          // Normalize falsy thrown values (throw null/undefined/'') so the
-          // settled failure stays observable via getError()/getStats() and the
-          // error state — which is catalogued by states.error — reconciles
-          // with the errorCodes breakdown (M705).
-          entry.error = err ? err : new Error('image-registry.load: decoder or texture creation threw a falsy value');
+          entry.error = settled;
         }
-        throw err;
+        throw settled;
       }
     };
 
@@ -200,7 +238,10 @@ export function createImageRegistry(options = {}) {
     const entry = resources.get(resourceId);
     if (!entry) return false;
     if (entry.texId !== undefined && entry.texId !== null) {
-      releaseTexture(entry.texId);
+      // Propagating on purpose: a throwing host release leaves the entry
+      // fully intact (still ready, same texId) so the caller can retry —
+      // unlike the settle paths above, nothing is in flight here (M750).
+      releaseTexturePropagating(entry.texId);
       entry.texId = null;
     }
     entry.generation += 1;
@@ -214,7 +255,7 @@ export function createImageRegistry(options = {}) {
     releaseCount += resources.size;
     for (const entry of resources.values()) {
       if (entry.texId !== undefined && entry.texId !== null) {
-        releaseTexture(entry.texId);
+        releaseTextureBestEffort(entry.texId);
         entry.texId = null;
       }
       entry.generation += 1;
@@ -252,8 +293,7 @@ export function createImageRegistry(options = {}) {
         // Count every entry settled in the error state (state is the source of
         // truth), reading code defensively since a decoder may throw any value.
         if (entry.state === 'error') {
-          const rawCode = entry.error !== null && entry.error !== undefined ? entry.error.code : undefined;
-          const code = typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+          const code = safeErrorCode(entry.error);
           errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
         }
       }

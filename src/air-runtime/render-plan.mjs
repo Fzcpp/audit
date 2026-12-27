@@ -99,6 +99,11 @@
  *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
  *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
  *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
+ *   - `transformOrigin` (M712): the resolver token object `{x, y, z}` (plus pixel/array forms) is validated by
+ *     `normalizeTransformOriginRecord` into a cloned token carried on every normalized style; element/pseudo
+ *     items expose it verbatim and `renderPlanItemToInstanceFields` resolves it against the item rect into
+ *     `aMatLoc2.zw` so the shader pivots the baked matrix about the origin (CSS default 50% 50% for `.title-slash`
+ *     skewX) instead of the top-left. Absent origins keep `aMatLoc2.zw = [0, 0]` byte-identically (legacy path).
  *   - Animation sampling (M639): when `buildRenderPlan` receives both a keyframes provider
  *     (`keyframesOf` / `getKeyframes`: function `(name) => frames | null`, Map, `{ name, frames }`
  *     array, or name-keyed object; frames are `[{ offset, declarations }]` as produced by
@@ -229,7 +234,7 @@
  *
  * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
  * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
- *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,0,0] | aRadius=[tl,tr,br,bl]
+ *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,originX,originY] | aRadius=[tl,tr,br,bl]
  *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
  *   aExtra=[slot0, slot1, slot2, slot3]:
  *     BOX / border: [borderWidth, 0, 0, 0];
@@ -851,7 +856,12 @@ function defaultNormalizedStyle() {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    backgroundClip: null,
+    textFillColor: null,
     textStroke: null,
+    // M712: transform-origin token (resolver `{x, y, z}` or pixel/array form); null = absent, items
+    // then pack with the legacy zero origin slots.
+    transformOrigin: null,
     paddingWidths: [0, 0, 0, 0],
     whiteSpace: 'normal',
     textAlign: 'left',
@@ -883,6 +893,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     transition: null,
     backgroundLayers: null,
     textStroke: null,
+    transformOrigin: null,
   }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
@@ -929,7 +940,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    backgroundClip: boxFields.backgroundClip,
+    textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
+    transformOrigin: boxFields.transformOrigin,
     paddingWidths: [
       Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
       Math.max(0, finiteOr(f(STYLE_U32.PR), 0)),
@@ -1426,6 +1440,112 @@ export function normalizeTextStrokeRecord(raw) {
   if (!color) return null;
   if (color[3] <= 0) return null;
   return { width, color };
+}
+
+/**
+ * Pure: validate + clone one transform-origin token in any producer form it reaches the plan
+ * (`{x, y, z}` resolver tokens, resolved pixel `{x, y}`, or `[ox, oy]` arrays; axis values may be
+ * numbers or keyword/percentage/`px` strings). Returns null for absent/invalid/hostile input, so a
+ * bogus origin degrades to the legacy zero origin slots. Unknown extra axes are dropped; a present
+ * `z` is kept verbatim (2D paint ignores it).
+ */
+export function normalizeTransformOriginRecord(raw) {
+  if (typeof raw === 'string') {
+    // Bare CSS origin shorthand ('left top', 'center', 'top', '10px 20%', ...): split positional
+    // tokens; a lone top/bottom keyword names Y with X centered (air-input grammar), a lone other
+    // token names X with Y centered. Tokens are axis-validated at resolve time.
+    const tokens = raw.trim().split(/[\s,]+/).filter((t) => t !== '');
+    if (tokens.length === 0 || tokens.length > 3) return null;
+    const low = tokens.map((t) => t.toLowerCase());
+    const isYKeyword = (t) => t === 'top' || t === 'bottom';
+    if (tokens.length === 1) {
+      return isYKeyword(low[0])
+        ? { x: '50%', y: tokens[0] }
+        : { x: tokens[0], y: '50%' };
+    }
+    if (isYKeyword(low[0]) && !isYKeyword(low[1])) {
+      return { x: tokens[1], y: tokens[0] };
+    }
+    const isXKeyword = (t) => t === 'left' || t === 'right';
+    if (isXKeyword(low[1]) && !isXKeyword(low[0])) {
+      return { x: tokens[1], y: tokens[0] };
+    }
+    return { x: tokens[0], y: tokens[1] };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  let x;
+  let y;
+  let z;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length === 0) return null;
+      x = raw[0];
+      y = raw.length > 1 ? raw[1] : undefined;
+      if (x === undefined && y === undefined) return null;
+      if (typeof x !== 'number' && typeof x !== 'string') return null;
+      if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
+      return { x, y: y === undefined ? '50%' : y };
+    }
+    x = raw.x;
+    y = raw.y;
+    z = raw.z;
+  } catch (_e) {
+    return null;
+  }
+  if (x === undefined && y === undefined && z === undefined) return null;
+  if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') return null;
+  if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
+  if (z !== undefined && z !== null && typeof z !== 'string') return null;
+  const out = {
+    x: x === undefined ? '50%' : x,
+    y: y === undefined ? '50%' : y,
+  };
+  if (z !== undefined) out.z = z;
+  return out;
+}
+
+// M712: resolve one origin axis against the item rect size, mirroring
+// `air-render/batch.mjs` `originTokenPx` / `air-input` `parseOriginToken`
+// (keyword/percentage/`px` strings, numbers verbatim; invalid -> null).
+function resolveOriginAxisPx(tok, axis, width, height) {
+  if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
+  if (typeof tok !== 'string') return null;
+  const t = tok.trim().toLowerCase();
+  if (t === '') return null;
+  const base = axis === 'x' ? width : height;
+  if (t === 'center') return base * 0.5;
+  if (axis === 'x') {
+    if (t === 'left') return 0;
+    if (t === 'right') return base;
+  } else {
+    if (t === 'top') return 0;
+    if (t === 'bottom') return base;
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return null;
+  return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
+}
+
+// M712: resolve a normalized transform-origin token against an item rect into the shader's local
+// origin slots `[originX, originY]` (CSS px relative to the rect top-left). A completely invalid
+// token resolves to [0, 0] (the legacy top-left pivot).
+export function resolveTransformOriginPx(origin, rect) {
+  const normalized = normalizeTransformOriginRecord(origin);
+  if (!normalized || !Array.isArray(rect) || rect.length < 4) return [0, 0];
+  const width = Math.max(0, finiteOr(Number(rect[2]), 0));
+  const height = Math.max(0, finiteOr(Number(rect[3]), 0));
+  const ox = resolveOriginAxisPx(normalized.x, 'x', width, height);
+  const oy = resolveOriginAxisPx(normalized.y, 'y', width, height);
+  return [
+    cleanZeroOr0(ox === null ? 0 : ox),
+    cleanZeroOr0(oy === null ? 0 : oy),
+  ];
+}
+
+function cleanZeroOr0(v) {
+  return v === 0 ? 0 : v;
 }
 
 // Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
@@ -2852,15 +2972,31 @@ export function createTransitionRegistry() {
 
 /**
  * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
- * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke }`).
+ * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke, transformOrigin }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
  */
+const BACKGROUND_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
+
+export function normalizeBackgroundClip(value) {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  return BACKGROUND_CLIP_KEYWORDS.has(low) ? low : null;
+}
+
+export function normalizeTextFillColor(value) {
+  if (value === null || value === undefined) return null;
+  const color = normalizeColor4(value, null);
+  if (!color) return null;
+  return color.slice();
+}
+
 export function normalizeBoxExtras(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
   const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
   const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
   const backgroundLayersRaw = raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers;
+  const transformOriginRaw = raw.transformOrigin !== undefined ? raw.transformOrigin : raw.transform_origin;
   return {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
@@ -2873,7 +3009,11 @@ export function normalizeBoxExtras(raw) {
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
+    textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
+    // M712: keep the structured origin token alive through normalization (it used to be dropped here).
+    transformOrigin: normalizeTransformOriginRecord(transformOriginRaw),
   };
 }
 
@@ -2933,6 +3073,13 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
   let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
+  let backgroundClip = explicit.backgroundClip !== undefined ? explicit.backgroundClip : null;
+  if (backgroundClip === null && box) backgroundClip = box.backgroundClip;
+  let textFillColor = explicit.textFillColor !== undefined ? explicit.textFillColor : null;
+  if (textFillColor === null && box) textFillColor = box.textFillColor;
+  // M712: explicit style origin wins over the extras token; absent both means null (legacy zero slots).
+  let transformOrigin = explicit.transformOrigin !== undefined ? explicit.transformOrigin : null;
+  if (transformOrigin === null && box) transformOrigin = box.transformOrigin;
   return {
     objectFit,
     objectPosition,
@@ -2944,7 +3091,10 @@ function mergeBoxExtrasFields(explicit, extras) {
     animation,
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
+    backgroundClip,
+    textFillColor: textFillColor ? textFillColor.slice() : null,
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
+    transformOrigin: transformOrigin ? { ...transformOrigin } : null,
   };
 }
 
@@ -2962,7 +3112,15 @@ function explicitBoxFieldsFromStyle(s) {
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
+    backgroundClip: normalizeBackgroundClip(s.backgroundClip !== undefined ? s.backgroundClip : s.background_clip),
+    textFillColor: normalizeTextFillColor(s.textFillColor !== undefined ? s.textFillColor : s.text_fill_color),
     textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
+    // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
+    transformOrigin: normalizeTransformOriginRecord(
+      s.transformOrigin !== undefined ? s.transformOrigin
+        : (s['transform-origin'] !== undefined ? s['transform-origin']
+          : (s.transform_origin !== undefined ? s.transform_origin : undefined)),
+    ),
   };
 }
 
@@ -2981,6 +3139,10 @@ export function normalizeStyle(raw, sideTables, extras) {
       animation: null,
       transition: null,
       backgroundLayers: null,
+      backgroundClip: null,
+      textFillColor: null,
+      textStroke: null,
+      transformOrigin: null,
     }, extras);
     return { ...base, ...fields };
   }
@@ -3103,7 +3265,10 @@ export function normalizeStyle(raw, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    backgroundClip: boxFields.backgroundClip,
+    textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
+    transformOrigin: boxFields.transformOrigin,
     paddingWidths: normalizeSides4(
       s.paddingWidths !== undefined ? s.paddingWidths
         : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
@@ -4233,7 +4398,11 @@ function intersectRect(a, b) {
 function rectIntersectsClip(screenRect, clip) {
   if (!clip) return true;
   if (screenRect[2] <= 0 || screenRect[3] <= 0) return false;
-  if (clip[2] <= 0 || clip[3] <= 0) return false;
+  // M710: a degenerate (zero-area) clip is the root-height regression shape —
+  // it must not cull descendants that carry real rects. Only a clip that is
+  // collapsed on BOTH axes counts as genuinely empty.
+  if (clip[2] <= 0 && clip[3] <= 0) return false;
+  if (clip[2] <= 0 || clip[3] <= 0) return true;
   return screenRect[0] < clip[0] + clip[2] && screenRect[0] + screenRect[2] > clip[0]
     && screenRect[1] < clip[1] + clip[3] && screenRect[1] + screenRect[3] > clip[1];
 }
@@ -4288,16 +4457,54 @@ function contentBoxRect(rect, style) {
   return { x: rect.x + insetX, y: rect.y + insetY, w, h };
 }
 
-function contentClipRect(rect, style, parentClip) {
+function subtreeExtentRect(node, getRect) {
+  if (!node || typeof node !== 'object') return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const stack = [node];
+  let guard = 0;
+  while (stack.length > 0 && guard <= 200000) {
+    guard += 1;
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    const r = getRect(cur);
+    if (r && r.w > 0 && r.h > 0) {
+      if (r.x < minX) minX = r.x;
+      if (r.y < minY) minY = r.y;
+      if (r.x + r.w > maxX) maxX = r.x + r.w;
+      if (r.y + r.h > maxY) maxY = r.y + r.h;
+    }
+    const kids = childrenOf(cur);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  if (!(maxX > minX && maxY > minY)) return null;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function contentClipRect(rect, style, parentClip, subtreeExtent) {
   const clips = style.overflowX !== OVERFLOW.VISIBLE || style.overflowY !== OVERFLOW.VISIBLE;
   if (!clips) return parentClip;
   const [top, right, bottom, left] = style.borderWidths;
-  const own = {
+  let own = {
     x: rect.x + left,
     y: rect.y + top,
     w: Math.max(0, rect.w - left - right),
     h: Math.max(0, rect.h - top - bottom),
   };
+  // M710: a degenerate clip (zero width or zero height padding box) must not
+  // cull the whole subtree when descendants carry real rects — e.g. a legacy
+  // layout snapshot whose root/body height resolved to 0 while fixed
+  // descendants span the viewport. Union the clip with the descendant extent
+  // so descendants stay paintable; a genuinely empty subtree still culls.
+  if ((own.w <= 0 || own.h <= 0) && subtreeExtent && subtreeExtent.w > 0 && subtreeExtent.h > 0) {
+    const minX = Math.min(own.x, subtreeExtent.x);
+    const minY = Math.min(own.y, subtreeExtent.y);
+    const maxX = Math.max(own.x + own.w, subtreeExtent.x + subtreeExtent.w);
+    const maxY = Math.max(own.y + own.h, subtreeExtent.y + subtreeExtent.h);
+    own = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
   return parentClip ? intersectRect(own, parentClip) : own;
 }
 
@@ -4355,6 +4562,7 @@ function normalizeGlyph(raw) {
     uvs,
     textureRef,
     color: normalizeColor4(raw.color, null),
+    textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
   };
 }
@@ -4457,6 +4665,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     glyphCount: glyphs.length,
     color: normalizeColor4(raw.color, null),
     textureRef: rawPageRef,
+    textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
   }];
 }
@@ -4511,6 +4720,7 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       glyphCount,
       color: normalizeColor4(run.color, null),
       textureRef,
+      textFillColor: normalizeTextFillColor(run.textFillColor),
       textStroke: normalizeTextStrokeRecord(run.textStroke),
     });
   }
@@ -4927,6 +5137,7 @@ export function buildRenderPlan(input = {}) {
   const images = [];
   const backdropBlurs = [];
   const backgroundLayersMirror = [];
+  const backgroundClipTextMirror = [];
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -5211,6 +5422,16 @@ export function buildRenderPlan(input = {}) {
     if (fields.textStroke !== undefined && fields.textStroke !== null) {
       item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
     }
+    if (fields.textFillColor !== undefined && fields.textFillColor !== null) {
+      item.textFillColor = fields.textFillColor.slice();
+    }
+    // M712: element transform-origin token (verbatim, cloned). GLYPH quads are sub-rects of the
+    // element box, so the element pivot cannot be expressed against their rect; they keep the
+    // legacy zero origin slots (identity glyph matrices make the origin a no-op in the shader).
+    if (fields.transformOrigin !== undefined && fields.transformOrigin !== null && fields.kind !== RENDER_KIND.GLYPH) {
+      const originToken = normalizeTransformOriginRecord(fields.transformOrigin);
+      if (originToken) item.transformOrigin = originToken;
+    }
     if (fields.textShadow !== undefined && fields.textShadow !== null) {
       const layers = normalizeTextShadowLayers(fields.textShadow);
       if (layers.length > 0) item.textShadow = layers;
@@ -5236,12 +5457,15 @@ export function buildRenderPlan(input = {}) {
     const filter = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
     const backdropFilter = Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0 ? style.backdropFilter : null;
     const fontVariantNumeric = meaningfulFontVariantNumeric(style.fontVariantNumeric);
-    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null) return null;
+    const transformOrigin = normalizeTransformOriginRecord(style.transformOrigin);
+    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null && transformOrigin === null) return null;
     const out = {};
     if (clipPath !== null) out.clipPath = clipPath;
     if (filter !== null) out.filter = filter;
     if (backdropFilter !== null) out.backdropFilter = backdropFilter;
     if (fontVariantNumeric !== null) out.fontVariantNumeric = fontVariantNumeric;
+    // M712: any declared origin pivots the element paint (even the CSS-default center token).
+    if (transformOrigin !== null) out.transformOrigin = transformOrigin;
     return out;
   }
 
@@ -5827,6 +6051,7 @@ export function buildRenderPlan(input = {}) {
     const layerList = Array.isArray(style.backgroundLayers)
       ? style.backgroundLayers
       : getBackgroundLayersOptional(node, meta ? meta.pseudo : null);
+    const clipText = style.backgroundClip === 'text';
     let layerPrepared = null;
     if (Array.isArray(layerList) && layerList.length > 0) {
       const layerCtx = {
@@ -5845,7 +6070,9 @@ export function buildRenderPlan(input = {}) {
         }
         if (layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
           const norm = normalizeLayerGradient(layer.gradient, layerCtx);
-          if (norm) {
+          if (clipText) {
+            prepared[i] = { index: i, type: 'gradient', ...(norm ? { norm } : {}), paintable: false, reason: 'background-clip-text' };
+          } else if (norm) {
             prepared[i] = { index: i, type: 'gradient', norm, paintable: true };
             gradientReady = true;
           } else {
@@ -5854,6 +6081,10 @@ export function buildRenderPlan(input = {}) {
           continue;
         }
         if (layer.type === 'url' && typeof layer.url === 'string') {
+          if (clipText) {
+            prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'background-clip-text' };
+            continue;
+          }
           const resource = resolveResource(resourceMap, layer.url);
           if (resource) prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
           else prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
@@ -5861,13 +6092,13 @@ export function buildRenderPlan(input = {}) {
         }
         prepared[i] = { index: i, type: typeof layer.type === 'string' ? layer.type : 'invalid', paintable: false, reason: 'unsupported-layer' };
       }
-      if (gradientReady) layerPrepared = prepared;
+      if (gradientReady || clipText) layerPrepared = prepared;
     }
 
     let backgroundEmitted = false;
     if (layerPrepared) {
-      // CSS background-color paints below every background image layer.
-      if (bgVisible) {
+      // CSS background-color paints below every background image layer (never for background-clip: text).
+      if (bgVisible && !clipText) {
         const fill = bgColor.slice();
         fill[3] = clamp01(fill[3] * opacity);
         const index = emitItem({
@@ -5972,6 +6203,13 @@ export function buildRenderPlan(input = {}) {
           ...(entry.url ? { url: entry.url } : {}),
         };
       }
+      if (clipText) {
+        backgroundClipTextMirror.push({
+          nodeId,
+          ...(pseudoFields || {}),
+          layers: mirrorLayers.map((m) => ({ ...m })),
+        });
+      }
       backgroundLayersMirror.push({
         nodeId,
         ...(pseudoFields || {}),
@@ -5983,8 +6221,8 @@ export function buildRenderPlan(input = {}) {
 
     if (!backgroundEmitted) {
       const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
-      const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
-      const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
+      const gradient = (!clipText && gradientRaw) ? normalizeGradient(gradientRaw) : null;
+      const imageResource = clipText ? null : resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
       if (gradient) {
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
@@ -6071,12 +6309,12 @@ export function buildRenderPlan(input = {}) {
     }
 
     if (!backgroundEmitted && (bgVisible || borderVisible)) {
-      const fill = bgVisible ? bgColor.slice() : TRANSPARENT.slice();
+      const fill = (bgVisible && !clipText) ? bgColor.slice() : TRANSPARENT.slice();
       fill[3] = clamp01(fill[3] * opacity);
       const borderColor = borderVisible ? style.borderColor.slice() : TRANSPARENT.slice();
       borderColor[3] = clamp01(borderColor[3] * opacity);
       const borderWidth = borderVisible ? style.borderWidth : 0;
-      const role = bgVisible ? 'background' : 'border';
+      const role = (bgVisible && !clipText) ? 'background' : 'border';
       const index = emitItem({
         kind: RENDER_KIND.BOX,
         role,
@@ -6301,7 +6539,8 @@ export function buildRenderPlan(input = {}) {
         for (const glyph of run.glyphs) {
           const glyphScreen = toScreenRect(glyph.rect, viewport);
           if (!rectIntersectsClip(glyphScreen, clipScreen)) continue;
-          const glyphBase = glyph.color ? glyph.color : baseColor;
+          const glyphFill = style.backgroundClip === 'text' ? (glyph.textFillColor || run.textFillColor || style.textFillColor) : null;
+          const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
           const color = glyphBase.slice();
           color[3] = clamp01(color[3] * opacity);
           const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
@@ -6330,6 +6569,7 @@ export function buildRenderPlan(input = {}) {
             letterSpacing: style.letterSpacing,
             text: run.text,
             ...(glyphStroke ? { textStroke: glyphStroke } : null),
+            ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
           });
@@ -6354,7 +6594,7 @@ export function buildRenderPlan(input = {}) {
     if (content === '') return;
     const screen = toScreenRect(contentRect, viewport);
     if (!rectIntersectsClip(screen, clipScreen)) return;
-    const fill = style.color.slice();
+    const fill = (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color).slice();
     fill[3] = clamp01(fill[3] * opacity);
     const index = emitItem({
       kind: RENDER_KIND.BOX,
@@ -6447,6 +6687,10 @@ export function buildRenderPlan(input = {}) {
     // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
     // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
     const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
+    const inheritedTextFill = (effectiveStyle.backgroundClip === 'text' && effectiveStyle.textFillColor)
+      ? effectiveStyle.textFillColor
+      : (ctx.inheritedTextFillColor || null);
+    const hasOwnTextFill = effectiveStyle.textFillColor !== null && effectiveStyle.textFillColor !== undefined;
     // M700: text-shadow inherits like text-stroke — the node's own layers win,
     // else the nearest ancestor's (carried by the walk context).
     const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
@@ -6461,7 +6705,8 @@ export function buildRenderPlan(input = {}) {
       for (const glyph of run.glyphs) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
-        const glyphBase = glyph.color ? glyph.color : baseColor;
+        const glyphFill = (glyph.textFillColor || run.textFillColor || (hasOwnTextFill ? effectiveStyle.textFillColor : inheritedTextFill) || null);
+        const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
         const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
@@ -6493,6 +6738,7 @@ export function buildRenderPlan(input = {}) {
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
           ...(glyphStroke ? { textStroke: glyphStroke } : null),
+          ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
           ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
         });
@@ -6538,7 +6784,10 @@ export function buildRenderPlan(input = {}) {
     let childClip = ctx.clip;
     let childClipScreen = ctx.clipScreen;
     if (rect) {
-      const ownClip = contentClipRect(rect, style, ctx.clip);
+      // M710: degenerate-clip rescue applies only near the root (root + body
+      // layer); deeper zero-size overflow clippers keep culling as before.
+      const subtreeExtent = ctx.depth <= 1 ? subtreeExtentRect(node, getLayoutRect) : null;
+      const ownClip = contentClipRect(rect, style, ctx.clip, subtreeExtent);
       if (ownClip !== ctx.clip) {
         childClip = ownClip;
         childClipScreen = [ownClip.x - viewport.scrollX, ownClip.y - viewport.scrollY, ownClip.w, ownClip.h];
@@ -6553,6 +6802,9 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
+      inheritedTextFillColor: (style.textFillColor !== null && style.textFillColor !== undefined)
+        ? style.textFillColor
+        : (ctx.inheritedTextFillColor || null),
       // M700: text-shadow inherits like text-stroke (nearest non-empty wins).
       inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
         ? style.textShadowRef
@@ -6598,6 +6850,7 @@ export function buildRenderPlan(input = {}) {
     images,
     backdropBlurs,
     backgroundLayers: backgroundLayersMirror,
+    backgroundClipText: backgroundClipTextMirror,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -6682,10 +6935,26 @@ export function renderPlanItemToInstanceFields(item) {
       packedBorderColor = stroke.color;
     }
   }
+  // M712: a carried transform-origin token resolves against the item rect into the shader's local
+  // origin slots (like `createInstanceFields` in air-render/batch.mjs), so a baked skew/rotate
+  // pivots about the origin (CSS default center) instead of the top-left. Absent/invalid origins
+  // keep the historical `[0, 0]` slots byte-identically, and explicit `[ox, oy]` / `originX` /
+  // `originY` fields on the item win over the token when present.
+  let originPx = [0, 0];
+  if (item.transformOrigin !== undefined && item.transformOrigin !== null) {
+    originPx = resolveTransformOriginPx(item.transformOrigin, values);
+  } else if (item.origin !== undefined && item.origin !== null) {
+    originPx = resolveTransformOriginPx(item.origin, values);
+  }
+  if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
+    originPx = [finiteOr(Number(item.originPx[0]), 0), finiteOr(Number(item.originPx[1]), 0)];
+  } else if (item.originX !== undefined || item.originY !== undefined) {
+    originPx = [finiteOr(Number(item.originX), 0), finiteOr(Number(item.originY), 0)];
+  }
   return {
     aPosSize: values,
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
-    aMatLoc2: [matrix[4], matrix[5], 0, 0],
+    aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]],
     aRadius: radius,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
@@ -6804,6 +7073,8 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeStyle,
   normalizeBoxExtras,
   normalizeTextStrokeRecord,
+  normalizeTransformOriginRecord,
+  resolveTransformOriginPx,
   sampleAnimatedStyle,
   backdropBlurFromFilterChain,
   normalizeRect,

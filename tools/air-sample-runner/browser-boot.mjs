@@ -12,10 +12,13 @@
  *
  * Evidence surface: `window.__airSample` is the live sample record
  * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl, runtimeErrors,
- * runtimeErrorCount, webhostErrorCount }` carrying two methods (`refreshDiagnostics()` re-reads
- * boot diagnostics, runtime error sources and DOM probe, `dispose()` disposes the boot and
- * removes the real-window error listeners); the JSON fields are refreshed as the boot settles
- * and `JSON.stringify(window.__airSample)` serializes only the data fields.
+ * runtimeErrorCount, webhostErrorCount, qualityPin }` carrying two methods
+ * (`refreshDiagnostics()` re-reads boot diagnostics, runtime error sources and DOM probe,
+ * `dispose()` disposes the boot and removes the real-window error listeners); the JSON
+ * fields are refreshed as the boot settles and `JSON.stringify(window.__airSample)`
+ * serializes only the data fields. `qualityPin` (M738) records the deterministic-capture
+ * pin the runner requested (`{ renderScale, autoQuality }`, `null` per unset axis) so the
+ * report can state whether the capture ran pinned or at the game's live settings.
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -60,6 +63,79 @@ export const DEFAULT_SAMPLE_VIEWPORT = Object.freeze({ width: 1000, height: 900,
 export const DEFAULT_MIN_FRAMES = 3;
 export const DEFAULT_BOOT_TIMEOUT_MS = 15000;
 export const MAX_RUNTIME_ERRORS = 32;
+
+// M738 determinism: the render scales a game may offer in its own settings
+// (boxhead video ladder). A runner pin outside the ladder is refused here as
+// well as at the runner-page query layer so direct `bootSampleInPage` callers
+// cannot upscale past native resolution either.
+export const PINNABLE_RENDER_SCALES = Object.freeze([0.5, 0.75, 1]);
+
+function snapPinnableRenderScale(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const snapped = PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - n) < 1e-9);
+  return snapped === undefined ? null : snapped;
+}
+
+// Stage canvas ids preferred by `readStageBackingSize` (M738 round 2): a
+// game-owned renderer canvas on the real page (`#stage` for boxhead) beats
+// the AIR host canvas (`#air-canvas`), whose backing only reflects the
+// boot-time screen size. When neither preferred id is sized, the largest
+// visible canvas wins; visibility uses the same rect + computed-style check
+// as the zero-DOM probe below.
+const STAGE_BACKING_CANVAS_IDS = Object.freeze(['stage', 'air-canvas']);
+
+/**
+ * Pick the stage canvas for a backing read (shared by `readStageBackingSize`
+ * and the zero-DOM probe's `stageBacking`, M738 round 2): preferred id
+ * (`#stage`, then `#air-canvas`) with a sized backing, else the largest
+ * visible sized canvas, else null. `sized` is `width > 0 && height > 0`.
+ */
+function pickStageCanvas(canvases, doc) {
+  const sized = (c) => c && typeof c.width === 'number' && Number.isFinite(c.width) && c.width > 0
+    && typeof c.height === 'number' && Number.isFinite(c.height) && c.height > 0;
+  for (const id of STAGE_BACKING_CANVAS_IDS) {
+    const found = (canvases || []).find((c) => c && String(c.id) === id && sized(c));
+    if (found) return found;
+  }
+  let best = null;
+  for (const canvas of canvases || []) {
+    if (!sized(canvas) || !isVisiblyRendered(canvas, doc)) continue;
+    if (!best || canvas.width * canvas.height > best.width * best.height) best = canvas;
+  }
+  return best;
+}
+
+/**
+ * Live stage backing size read from the real stage canvas (`#stage` when a
+ * game-owned renderer canvas exists, else `#air-canvas`, else the largest
+ * visible canvas): `{ width, height, clientWidth, clientHeight, canvasId }`
+ * with finite-or-null values, or `null` when no canvas exists yet. Unlike the
+ * boot's `screenCanvasSize` snapshot (sized once at boot), this reads the
+ * canvas's *current* backing store, so a game that resized its stage after
+ * boot (boxhead `renderer.setSize` / auto-quality pixel-ratio changes) is
+ * reported at the size the screenshot actually captured.
+ */
+export function readStageBackingSize(documentRef) {
+  const doc = documentRef;
+  if (!doc || typeof doc.getElementsByTagName !== 'function') return null;
+  let canvases = [];
+  try {
+    canvases = Array.from(doc.getElementsByTagName('canvas') || []);
+  } catch {
+    return null;
+  }
+  const canvas = pickStageCanvas(canvases, doc);
+  if (!canvas) return null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  return {
+    width: num(canvas.width),
+    height: num(canvas.height),
+    clientWidth: num(canvas.clientWidth),
+    clientHeight: num(canvas.clientHeight),
+    canvasId: canvas.id !== undefined && canvas.id !== null && String(canvas.id) !== '' ? String(canvas.id) : null,
+  };
+}
 
 const SAMPLE_ERROR_CODES = Object.freeze({
   BASE_URL_REQUIRED: 'SAMPLE_BASE_URL_REQUIRED',
@@ -651,6 +727,22 @@ export function collectPageDomEvidence(documentRef) {
     probe.canvasId = screenCanvas.id;
     probe.canvasVisible = screenCanvas.visible === true;
   }
+  // Stage backing (M738 round 2): the same picker as `readStageBackingSize`
+  // (`#stage`, then `#air-canvas`, then the largest visible canvas), so this
+  // evidence describes the game's renderer canvas rather than always the
+  // AIR host canvas, which cannot observe render-scale/tier resizes.
+  const stageCanvas = pickStageCanvas(canvases, doc);
+  probe.stageBacking = stageCanvas
+    ? {
+      width: Number(stageCanvas.width) || 0,
+      height: Number(stageCanvas.height) || 0,
+      clientWidth: Number(stageCanvas.clientWidth) || 0,
+      clientHeight: Number(stageCanvas.clientHeight) || 0,
+      canvasId: stageCanvas.id !== undefined && stageCanvas.id !== null && String(stageCanvas.id) !== ''
+        ? String(stageCanvas.id)
+        : null,
+    }
+    : null;
 
   const bodyElements = [];
   if (doc.body && typeof doc.body === 'object') collectElements(doc.body, bodyElements);
@@ -666,6 +758,7 @@ export function collectPageDomEvidence(documentRef) {
 }
 
 function zeroDomFromProbe(probe) {
+  const stage = probe && isObjectLike(probe.stageBacking) ? probe.stageBacking : null;
   return {
     pass: probe.visibleNonCanvasCount === 0 && probe.canvasCount >= 1,
     canvasCount: probe.canvasCount,
@@ -674,7 +767,79 @@ function zeroDomFromProbe(probe) {
     visibleNonCanvas: probe.visibleNonCanvas.slice(),
     canvasId: probe.canvasId,
     canvasVisible: probe.canvasVisible,
+    // Stage backing comes from the same picker as `readStageBackingSize`
+    // (M738 round 2), so the probe and the exported read cannot diverge.
+    // `width`/`height` are recorded 0-or-null verbatim; shaping in run-sample
+    // treats 0 as absent, same as before.
+    stageBacking: stage
+      ? {
+        width: typeof stage.width === 'number' && Number.isFinite(stage.width) ? stage.width : null,
+        height: typeof stage.height === 'number' && Number.isFinite(stage.height) ? stage.height : null,
+        clientWidth: typeof stage.clientWidth === 'number' && Number.isFinite(stage.clientWidth) ? stage.clientWidth : null,
+        clientHeight: typeof stage.clientHeight === 'number' && Number.isFinite(stage.clientHeight) ? stage.clientHeight : null,
+        canvasId: typeof stage.canvasId === 'string' && stage.canvasId !== '' ? stage.canvasId : null,
+      }
+      : null,
   };
+}
+
+/**
+ * Apply the runner's deterministic-capture quality pin to the virtual window
+ * *before* any game script runs (M738). Games such as boxhead read their own
+ * persisted settings (`bh_settings_v1` in `localStorage`, surfaced through
+ * `BH.settings`) at module init and multiply `renderScale` into the renderer
+ * pixel ratio; an adaptive auto-quality ladder then re-scales by frame time,
+ * so two unpinned runs capture at different backing sizes. The pin:
+ *   - writes `renderScale` / `autoQuality` through `BH.settings.set` when the
+ *     game's settings API exists (the game's own `bh:settings` handler then
+ *     re-applies the pinned pixel ratio), and
+ *   - merges the same keys into any existing `bh_settings_v1` record (and a
+ *     `bh_settings_v1` record seeded from scratch when none exists) in the
+ *     virtual `localStorage`, for games that read the raw record instead.
+ * Only keys that are actually pinned are touched; a missing settings API or
+ * storage is skipped silently (recorded-only pin). Returns the applied pin
+ * `{ renderScale, autoQuality }` with `null` per unpinned axis.
+ */
+export function applyQualityPinToVirtualWindow(winRef, pin) {
+  const applied = { renderScale: null, autoQuality: null };
+  if (!isObjectLike(winRef) || !isObjectLike(pin)) return applied;
+  const renderScale = pin.renderScale !== undefined && pin.renderScale !== null
+    ? snapPinnableRenderScale(pin.renderScale)
+    : null;
+  const autoQuality = typeof pin.autoQuality === 'boolean' ? pin.autoQuality : null;
+  if (renderScale === null && autoQuality === null) return applied;
+  const settingsApi = isObjectLike(winRef.BH) && isObjectLike(winRef.BH.settings)
+    && typeof winRef.BH.settings.set === 'function'
+    ? winRef.BH.settings
+    : null;
+  if (settingsApi) {
+    try {
+      if (renderScale !== null) settingsApi.set('renderScale', renderScale);
+    } catch { /* recorded-only pin: a throwing settings API must not fail boot */ }
+    try {
+      if (autoQuality !== null) settingsApi.set('autoQuality', autoQuality);
+    } catch { /* recorded-only pin */ }
+  }
+  const storage = winRef.localStorage;
+  if (isObjectLike(storage) && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
+    try {
+      const raw = storage.getItem('bh_settings_v1');
+      let record = {};
+      if (typeof raw === 'string' && raw.length > 0) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (isObjectLike(parsed) && !Array.isArray(parsed)) record = parsed;
+        } catch { /* corrupt seed: start from an empty record */ }
+      }
+      let touched = false;
+      if (renderScale !== null) { record.renderScale = renderScale; touched = true; }
+      if (autoQuality !== null) { record.autoQuality = autoQuality; touched = true; }
+      if (touched) storage.setItem('bh_settings_v1', JSON.stringify(record));
+    } catch { /* recorded-only pin */ }
+  }
+  applied.renderScale = renderScale;
+  applied.autoQuality = autoQuality;
+  return applied;
 }
 
 /**
@@ -741,6 +906,11 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *   preserveDrawingBuffer  true merges `preserveDrawingBuffer: true` into
  *                  `bootOptions.contextAttributes` (M566 runner screenshot request; existing
  *                  caller context attributes are kept, `preserveDrawingBuffer` is forced true)
+ *   pinRenderScale  pin the game's own render-scale setting to a ladder value
+ *                  (0.5/0.75/1) before game scripts run (M738 determinism; values
+ *                  outside the ladder are refused — treated as unset)
+ *   pinAutoQuality  `false` disables the game's adaptive auto-quality tier
+ *                  ladder before game scripts run (M738); `true` leaves it on
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -773,6 +943,7 @@ export async function bootSampleInPage(options = {}) {
     runtimeErrors: [],
     runtimeErrorCount: 0,
     webhostErrorCount: 0,
+    qualityPin: { renderScale: null, autoQuality: null },
   };
 
   function recordRuntimeError(source, phase, message) {
@@ -1017,8 +1188,15 @@ export async function bootSampleInPage(options = {}) {
 
     const createBoot = typeof options.createBoot === 'function' ? options.createBoot : createAirGameBoot;
     const customEvaluator = typeof options.evaluator === 'function' ? options.evaluator : null;
+    const qualityPinRequest = {
+      ...(options.pinRenderScale !== undefined && options.pinRenderScale !== null
+        ? { renderScale: options.pinRenderScale } : {}),
+      ...(typeof options.pinAutoQuality === 'boolean' ? { autoQuality: options.pinAutoQuality } : {}),
+    };
     const evaluator = (code, winRef, meta) => {
       installVirtualErrorHooks(winRef);
+      // M738: pin deterministically before the first game script reads its settings.
+      sample.qualityPin = applyQualityPinToVirtualWindow(winRef, qualityPinRequest);
       if (customEvaluator) return customEvaluator(code, winRef, meta);
       return evaluateGameScript(code, winRef, meta, { ambient: globals, baseUrl });
     };

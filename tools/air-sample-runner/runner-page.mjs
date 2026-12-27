@@ -23,6 +23,17 @@
  *   ?fonts=0              disable the server-provided system font manifest for this page
  *   ?preserve-drawing-buffer=0  disable the M566 `preserveDrawingBuffer: true` context override
  *                         (default enabled so the runner screenshot can read webgl2-3d frames)
+ *   ?pin-render-scale=<n>  pin a game's own render-scale setting before its scripts run
+ *                         (M738 determinism: boxhead-style games read `renderScale` from
+ *                         persisted settings / `localStorage` and multiply it into the
+ *                         renderer pixel ratio, so an unpinned profile captures at
+ *                         whatever scale a previous run left behind). Values above the
+ *                         game's offered ladder (0.5/0.75/1) are refused and fall back to
+ *                         1 (native). Omit to leave game settings untouched.
+ *   ?pin-auto-quality=0    disable a game's frame-time-driven auto-quality tier ladder
+ *                         before its scripts run (M738: the tier adapts to headless
+ *                         frame times, so identical runs capture at different scales).
+ *                         `1`/`true` leaves the ladder enabled; default enabled.
  *
  * When the sample server runs with `--system-fonts` (opt-in local font parity), the runner
  * config carries `fontsManifestUrl: '/fonts/manifest'` so `browser-boot.mjs` loads the served
@@ -64,6 +75,26 @@ function positiveNumber(raw, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+// M738: the render scales games actually offer (boxhead video settings ladder
+// 0.5/0.75/1; the game multiplies the pick into `min(devicePixelRatio, 2)`).
+// A pin above the ladder top would upscale past native resolution and is
+// refused as a query error rather than silently accepted.
+export const PINNABLE_RENDER_SCALES = Object.freeze([0.5, 0.75, 1]);
+
+function parsePinRenderScale(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const snapped = PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - n) < 1e-9);
+  return snapped === undefined ? null : snapped;
+}
+
+function parsePinAutoQualityDisabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '0' || v === 'false' || v === 'off' || v === 'no' || v === 'disable' || v === 'disabled';
+}
+
 /**
  * Resolve the runner page configuration from the server options + query parameters.
  * `options`: `{ gameId, gameDir, baseUrl, query }` (query values are already decoded strings).
@@ -100,6 +131,8 @@ export function resolveRunnerConfig(options = {}) {
     : '';
   const preserveDrawingBuffer = !(rawPreserve === '0' || rawPreserve === 'false'
     || rawPreserve === 'off' || rawPreserve === 'no');
+  const pinRenderScale = parsePinRenderScale(query['pin-render-scale']);
+  const pinAutoQuality = parsePinAutoQualityDisabled(query['pin-auto-quality']) ? false : null;
   return {
     gameId,
     gameBaseUrl,
@@ -111,6 +144,8 @@ export function resolveRunnerConfig(options = {}) {
     shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
     fontsManifestUrl,
     preserveDrawingBuffer,
+    pinRenderScale,
+    pinAutoQuality,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -131,6 +166,8 @@ export function renderRunnerPage(options = {}) {
     ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
     ...(cfg.fontsManifestUrl ? { fontsManifestUrl: cfg.fontsManifestUrl } : {}),
     preserveDrawingBuffer: cfg.preserveDrawingBuffer,
+    ...(cfg.pinRenderScale !== null ? { pinRenderScale: cfg.pinRenderScale } : {}),
+    ...(cfg.pinAutoQuality !== null ? { pinAutoQuality: cfg.pinAutoQuality } : {}),
   });
   const lines = [
     '<!doctype html>',

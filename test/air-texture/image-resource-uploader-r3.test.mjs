@@ -255,5 +255,9 @@ test('in-place pixel update with non-binary data fails recorded instead of uploa
   );
   assert.ok(uploader.getError('raw.png'), 'in-place update failure must be recorded');
   assert.equal(uploader.getError('raw.png').code, 'ERR_AIR_TEXTURE_DATA_TYPE');
-  assert.equal(tm.getStats().textures, 1, 'no new texture churned');
+  // P2-1 (M750 r2): a recorded uploadEntry failure fails closed — the stale
+  // texture is released instead of staying published under the error.
+  assert.equal(tm.getStats().textures, 0, 'failed in-place update releases the stale texture');
+  assert.equal(uploader.has('raw.png'), false);
+  assert.equal(uploader.resourceMap.has('raw.png'), false);
 });

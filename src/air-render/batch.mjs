@@ -51,6 +51,15 @@
  *   乘填充 alpha、不带描边）。`writeRenderInstance` 本身仍单实例原样写；
  *   多实例展开走 `writeInstanceWithTextShadow` / `expandGlyphTextShadowSpecs`。
  *   已带 box-shadow 编码（`shadow` 对象或阴影标志位）的 spec 不展开。
+ * - 盒阴影（M741，M730 fruit-ninja B2）：BOX spec 携带
+ *   `boxShadow: [{ x|offsetX, y|offsetY, blur, spread, color, inset }]`
+ *   （resolver/plan 层数组，单对象或 `[x,y,blur,spread,color]` 元组亦可）时，
+ *   `RenderBatcher.push` / `groupInstances` / renderer repack 在填充实例之前按
+ *   CSS 逆序写出每层阴影副本（同 rect/radius/matrix，flags 置 OUTER/INSET_SHADOW，
+ *   `aExtra=[blur,spread,x,y]`，color 换层色且 alpha 乘元素 opacity）。已带
+ *   `shadow` 编码或阴影标志位的 spec 不展开。`expandBoxShadowSpecs` /
+ *   `normalizeBoxShadowLayers` / `writeInstanceWithBoxShadow` 为对应导出；
+ *   `writeInstanceWithTextShadow` 现统一走组合展开（盒阴影与文本阴影互不影响）。
  * - 颜色函数（M700，M685 G11）：`parseColor` 接受 hsl/hsla、hwb、lab/lch、
  *   oklab/oklch 与 color(srgb …)，与 air-style/values.mjs 同口径（逗号与
  *   空格/斜杠形态、`none` 取初始值、Lab/OKLab 转 sRGB 并钳制）；畸形现代
@@ -850,8 +859,47 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   const mat2Raw = pick('aMatLoc2');
   const origin = pick('origin') || pick('transformOrigin');
-  const ox = origin && origin.length >= 2 ? finiteOr(origin[0], 0) : finiteOr(pick('originX'), 0);
-  const oy = origin && origin.length >= 2 ? finiteOr(origin[1], 0) : finiteOr(pick('originY'), 0);
+  // M712: a `{x, y}` object origin (air-input resolveTransformOrigin output, or a
+  // resolver token object) previously fell through `origin.length` and silently
+  // became (0, 0) — the box top-left instead of the CSS default center — shifting
+  // skew/rotate paint by up to half the box (.title-slash skewX(-18deg) read
+  // ~13px left). Numeric object axes are honored verbatim; keyword/percentage
+  // object axes resolve against the instance rect (left/right/center horizontally,
+  // top/bottom/center vertically), matching air-input resolveTransformOrigin.
+  // Array origins keep the historical `[ox, oy]` px behavior byte-identically.
+  const originTokenPx = (tok, axis) => {
+    if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
+    if (typeof tok !== 'string') return null;
+    const t = tok.trim().toLowerCase();
+    const base = axis === 'x' ? posSize[2] : posSize[3];
+    if (t === 'center') return base * 0.5;
+    if (axis === 'x') {
+      if (t === 'left') return 0;
+      if (t === 'right') return base;
+    } else {
+      if (t === 'top') return 0;
+      if (t === 'bottom') return base;
+    }
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+    if (!m) return null;
+    const v = Number(m[1]);
+    if (!Number.isFinite(v)) return null;
+    return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
+  };
+  let ox;
+  let oy;
+  if (origin && typeof origin === 'object' && origin.length >= 2) {
+    ox = finiteOr(origin[0], 0);
+    oy = finiteOr(origin[1], 0);
+  } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
+    const oxObj = originTokenPx(origin.x, 'x');
+    const oyObj = originTokenPx(origin.y, 'y');
+    ox = oxObj === null ? finiteOr(pick('originX'), 0) : oxObj;
+    oy = oyObj === null ? finiteOr(pick('originY'), 0) : oyObj;
+  } else {
+    ox = finiteOr(pick('originX'), 0);
+    oy = finiteOr(pick('originY'), 0);
+  }
   const txDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[4], 0) : finiteOr(pick('tx'), 0);
   const tyDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[5], 0) : finiteOr(pick('ty'), 0);
   const aMatLoc2 = mat2Raw
@@ -1288,6 +1336,266 @@ export function normalizeTextShadowLayers(raw) {
   return out;
 }
 
+// M741 (M730 fruit-ninja B2): normalized box-shadow layers for one BOX spec.
+// Same layer shapes as normalizeTextShadowLayers plus `spread` (kept) and
+// `inset` (kept, selects INSET_SHADOW). CSS box-shadow color defaults to
+// transparent black when missing — but the resolver has already defaulted
+// `currentColor`, so a missing/unparseable color here falls back to opaque
+// black, mirroring the text-shadow normalizer. Layers with a non-finite
+// offset or a fully transparent/unparseable color are dropped; hostile
+// input degrades to "no layers" instead of throwing.
+export function normalizeBoxShadowLayers(raw) {
+  if (raw === null || raw === undefined) return [];
+  let list = null;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      const first = raw.length > 0 ? raw[0] : undefined;
+      if (first !== undefined && first !== null && typeof first === 'object'
+        && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
+        list = raw;
+      } else if (typeof first === 'number') {
+        list = [raw];
+      } else if (Array.isArray(first) || ArrayBuffer.isView(first)) {
+        list = raw;
+      } else {
+        return [];
+      }
+    } else if (typeof raw === 'object') {
+      list = [raw];
+    } else {
+      return [];
+    }
+  } catch (_e) {
+    return [];
+  }
+  const out = [];
+  for (const layer of list) {
+    try {
+      if (!layer || typeof layer !== 'object') continue;
+      let x;
+      let y;
+      let blur;
+      let spread;
+      let inset = false;
+      let colorRaw;
+      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+        x = Number(layer[0]);
+        y = Number(layer[1]);
+        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+        spread = finiteOr(Number(layer[3]), 0);
+        colorRaw = layer[4];
+        try { inset = layer.inset === true; } catch (_e) { inset = false; }
+      } else {
+        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
+        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
+        const blurRaw = layer.blur !== undefined ? layer.blur
+          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+        blur = Math.max(0, finiteOr(blurRaw, 0));
+        spread = finiteOr(layer.spread, 0);
+        inset = layer.inset === true;
+        colorRaw = layer.color;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || !Number.isFinite(spread)) continue;
+      let color = null;
+      if (colorRaw !== undefined && colorRaw !== null) {
+        try { color = parseColor(colorRaw); } catch (_e) { color = null; }
+      }
+      if (!color) color = [0, 0, 0, 1];
+      if (!(color[3] > 0)) continue;
+      out.push({ x, y, blur, spread, color, inset });
+    } catch (_e) {
+      continue;
+    }
+  }
+  return out;
+}
+
+// M741: one BOX spec plus its box-shadow layers expands to
+// `1 + layers.length` specs: shadow copies first (CSS paints box-shadow
+// layers in reverse list order, beneath the element box), then the fill
+// spec unchanged. A shadow copy keeps the element rect/radius/matrix so
+// the shader's OUTER/INSET branch applies blur/spread/offset itself; its
+// color is the layer color with alpha multiplied by the element opacity
+// (non-plan specs only — plan items already premultiplied opacity into
+// color, mirroring createInstanceFields), and it carries no border, no
+// gradient slots and no text-stroke payload. GLYPH/textured kinds, specs
+// already carrying a shadow encoding (shadow object / shadow flags /
+// explicit aExtra shadow slots via flags), and specs without layers pass
+// through untouched (identity element). Hostile getters degrade to the
+// identity/no-expansion path instead of throwing.
+export function expandBoxShadowSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) { inner = null; }
+  const pickOuter = (key) => {
+    try {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    } catch (_e) { /* fall through to nested */ }
+    return undefined;
+  };
+  const pick = (key) => {
+    const outer = pickOuter(key);
+    if (outer !== undefined) return outer;
+    try {
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    } catch (_e) { /* ignore */ }
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  // BOX is 1; kind 0 arrives from specs that use the legacy `kind: 0`
+  // (= SOLID in hand-written fixtures, treated as BOX by
+  // createInstanceFields' default) — accept both as box specs.
+  if (kind !== RENDER_KIND.BOX && kind !== 0) return [spec];
+  let layers = [];
+  try {
+    let raw = pickOuter('boxShadow');
+    if (raw === undefined) raw = pickOuter('boxShadows');
+    if (raw === undefined && inner) {
+      if (inner.boxShadow !== undefined) raw = inner.boxShadow;
+      else if (inner.boxShadows !== undefined) raw = inner.boxShadows;
+    }
+    layers = normalizeBoxShadowLayers(raw);
+  } catch (_e) {
+    layers = [];
+  }
+  if (layers.length === 0) return [spec];
+  let flags = 0;
+  try {
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    flags = sanitizeInstanceFlags(flagsRaw);
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
+    // An outer/insetShadow boolean already encodes a single shadow layer.
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
+  } catch (_e) {
+    return [spec];
+  }
+  // Element opacity premultiply mirrors createInstanceFields / the text-shadow
+  // expansion: non-plan specs multiply opacity into color; plan items already
+  // carry premultiplied color (+ opacity payload), so layer alpha stays as-is.
+  let opacityFactor = 1;
+  try {
+    const opacityRaw = pick('opacity');
+    const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+    if (opacityRaw !== undefined && !planShape) {
+      opacityFactor = clamp01(finiteOr(opacityRaw, 1));
+    }
+  } catch (_e) {
+    opacityFactor = 1;
+  }
+  // role==='shadow' items are themselves shadow instances (M520); never expand.
+  try {
+    if (pick('role') === 'shadow') return [spec];
+  } catch (_e) { /* ignore */ }
+  const shadowMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
+  const copies = [];
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const layer = layers[i];
+    let copy = null;
+    try {
+      copy = { ...spec };
+    } catch (_e) {
+      return [spec];
+    }
+    if (copy === null || typeof copy !== 'object') return [spec];
+    delete copy.boxShadow;
+    delete copy.boxShadows;
+    delete copy.shadow;
+    delete copy.textShadow;
+    delete copy.textShadows;
+    delete copy.textStroke;
+    delete copy.strokeWidth;
+    delete copy.strokeColor;
+    delete copy.sdfRadiusPx;
+    delete copy.gradient;
+    delete copy.stops;
+    delete copy.repeating;
+    if (copy.fields && typeof copy.fields === 'object') {
+      let fieldsCopy = null;
+      try {
+        fieldsCopy = { ...copy.fields };
+      } catch (_e) {
+        return [spec];
+      }
+      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
+      delete fieldsCopy.boxShadow;
+      delete fieldsCopy.boxShadows;
+      delete fieldsCopy.shadow;
+      delete fieldsCopy.textShadow;
+      delete fieldsCopy.textShadows;
+      delete fieldsCopy.textStroke;
+      delete fieldsCopy.strokeWidth;
+      delete fieldsCopy.strokeColor;
+      delete fieldsCopy.sdfRadiusPx;
+      delete fieldsCopy.gradient;
+      delete fieldsCopy.stops;
+      delete fieldsCopy.repeating;
+      if (fieldsCopy.flags !== undefined) {
+        fieldsCopy.flags = (sanitizeInstanceFlags(fieldsCopy.flags) & ~shadowMask)
+          | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
+      }
+      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+        const p = Array.from(fieldsCopy.aParams);
+        if (p.length > 3) {
+          p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask)
+            | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
+        }
+        fieldsCopy.aParams = p;
+      }
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
+      if (fieldsCopy.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
+      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
+      if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
+      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
+      if (fieldsCopy.color !== undefined) delete fieldsCopy.color;
+      copy.fields = fieldsCopy;
+    }
+    const layerFlags = layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
+    if (copy.flags !== undefined) copy.flags = (flags & ~shadowMask) | layerFlags;
+    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
+      const p = Array.from(copy.aParams);
+      if (p.length > 3) p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask) | layerFlags;
+      copy.aParams = p;
+    }
+    copy.extra = [layer.blur, layer.spread, layer.x, layer.y];
+    copy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
+    if (copy.borderColor !== undefined) copy.borderColor = [0, 0, 0, 0];
+    if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+    if (copy.borderWidth !== undefined) copy.borderWidth = 0;
+    if (copy.border !== undefined) delete copy.border;
+    copy.shadow = { x: layer.x, y: layer.y, blur: layer.blur, spread: layer.spread, color: layer.color.slice(), inset: layer.inset };
+    copy.opacity = 1;
+    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * opacityFactor)];
+    if (copy.aColor !== undefined) copy.aColor = copy.color;
+    copies.push(copy);
+  }
+  copies.push(spec);
+  return copies;
+}
+
+// M741: combined expansion used by every batch/draw write path — box-shadow
+// copies for BOX specs, text-shadow copies for GLYPH specs. The two kinds
+// are disjoint (BOX vs GLYPH), so at most one expansion fires per spec;
+// the fill spec is the last element, byte-identical to the input.
+export function expandShadowSpecs(spec) {
+  const box = expandBoxShadowSpecs(spec);
+  if (box.length > 1) return box;
+  return expandGlyphTextShadowSpecs(spec);
+}
+
 // M700: one GLYPH spec plus its text-shadow layers expands to
 // `1 + layers.length` specs: shadow copies first (CSS paints text-shadow
 // layers in reverse list order, beneath the glyph fill), then the fill spec
@@ -1500,8 +1808,10 @@ export function writeRenderInstance(target, instanceIndex, spec, gradientTableBu
 // instance, byte-identical to writeRenderInstance. The optional
 // `onSpecWritten(spec, index)` callback fires per written spec so callers
 // can keep per-instance meta aligned with the expanded layout.
+// M741: the writer now routes through the combined box+text expansion, so
+// BOX specs carrying `boxShadow` layers emit shadow copies here too.
 export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten) {
-  const expanded = expandGlyphTextShadowSpecs(spec);
+  const expanded = expandShadowSpecs(spec);
   let index = instanceIndex;
   for (const item of expanded) {
     writeRenderInstance(target, index, item, gradientTableBuilder);
@@ -1509,6 +1819,14 @@ export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradien
     index += 1;
   }
   return index;
+}
+
+// M741: write one spec plus its box-shadow copies (see
+// expandBoxShadowSpecs) starting at instanceIndex; returns the next free
+// instance index. Specs without box-shadow layers write exactly one
+// instance, byte-identical to writeRenderInstance.
+export function writeInstanceWithBoxShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten);
 }
 
 function lookupTable(table, key) {
@@ -1703,12 +2021,13 @@ export function groupInstances(instances, count, options = {}) {
       ? instances
       : new Float32Array(instances.buffer, instances.byteOffset, instances.length);
   } else {
-    // M700: expand GLYPH text-shadow copies first (count the expansion so
-    // the buffer fits), then write. Specs without layers keep their index;
-    // meta grows with the copies so indices stay aligned.
+    // M700/M741: expand text-shadow (GLYPH) and box-shadow (BOX) copies
+    // first (count the expansion so the buffer fits), then write. Specs
+    // without layers keep their index; meta grows with the copies so
+    // indices stay aligned.
     let expandedCount = n;
     for (let i = 0; i < n; i += 1) {
-      expandedCount += Math.max(0, expandGlyphTextShadowSpecs(instances[i]).length - 1);
+      expandedCount += Math.max(0, expandShadowSpecs(instances[i]).length - 1);
     }
     data = new Float32Array(expandedCount * INSTANCE_STRIDE_FLOATS);
     if (!gradBuilder) gradBuilder = new GradientTableBuilder();
@@ -1932,10 +2251,11 @@ export class RenderBatcher {
   }
 
   push(item, meta) {
-    // M700: GLYPH text-shadow copies are written before the fill instance;
-    // the returned index is the fill instance index (copies precede it).
+    // M700/M741: text-shadow (GLYPH) and box-shadow (BOX) copies are
+    // written before the fill instance; the returned index is the fill
+    // instance index (copies precede it).
     const start = this._instanceCount;
-    const expanded = expandGlyphTextShadowSpecs(item);
+    const expanded = expandShadowSpecs(item);
     this._ensureCapacity(start + expanded.length);
     let fillIndex = start;
     this._instanceCount = writeInstanceWithTextShadow(this._data, start, item, this.gradientTable, (written, index) => {

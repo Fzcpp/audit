@@ -20,6 +20,13 @@
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
  * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
  * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
+ * When every injected decoder fails and the env exposes a real `Image` constructor
+ * (`env.Image`, falling back to `env.window.Image` / `env.realDocument.defaultView.Image`),
+ * the adapter retries through an off-DOM `<img>` load of the original data URL and rasterizes
+ * the decoded element with `createImageBitmap` when available (M711: headless Chrome rejects
+ * every Blob-sourced bitmap — SVG and PNG alike — with `InvalidStateError: The source image
+ * could not be decoded.`, while the same markup decodes through `<img>`; without the retry
+ * every inline SVG on such a host fails closed as DECODE_FAILED).
  *
  * `createLiveSvgStyleBridge({ getResolver, mapNode, getResolveOptions })` returns the lazy
  * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
@@ -394,6 +401,46 @@ export function createDocumentImageLoader(options = {}) {
   };
 }
 
+function svgImageConstructorOf(env) {
+  if (!env) return null;
+  let ctor = null;
+  try { ctor = env.Image; } catch { ctor = null; }
+  if (typeof ctor !== 'function') {
+    try {
+      const win = env.window;
+      ctor = win && typeof win.Image === 'function' ? win.Image : null;
+    } catch { ctor = null; }
+  }
+  if (typeof ctor !== 'function') {
+    try {
+      const view = env.realDocument && env.realDocument.defaultView;
+      ctor = view && typeof view.Image === 'function' ? view.Image : null;
+    } catch { ctor = null; }
+  }
+  return typeof ctor === 'function' ? ctor : null;
+}
+
+function positiveRequestDimension(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function safeRequestDimension(request, key) {
+  try {
+    return positiveRequestDimension(request && request[key]);
+  } catch {
+    return null;
+  }
+}
+
+function safeImageDimension(image, key) {
+  try {
+    return positiveDimension(image && image[key]);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Create the air-svg raster cache decodeImage adapter. See the module header.
  */
@@ -401,7 +448,7 @@ export function createSvgImageDecoder(options = {}) {
   const opts = isObjectLike(options) ? options : {};
   const env = isObjectLike(opts.env) ? opts.env : null;
   const platform = isObjectLike(opts.platform) ? opts.platform : null;
-  const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, failed: 0 };
+  const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0 };
 
   async function decodeSvgImage(dataUrl, request) {
     stats.calls += 1;
@@ -447,6 +494,77 @@ export function createSvgImageDecoder(options = {}) {
           return normalized;
         }
         failures.push('env.decodeImage returned an invalid image');
+      } catch (err) {
+        failures.push(errorText(err));
+      }
+    }
+    // M711: last-resort <img> element decode. Some hosts (observed: Chrome 159
+    // headless on this machine) reject every Blob passed to createImageBitmap
+    // with InvalidStateError ("The source image could not be decoded.") for
+    // SVG and PNG alike, while the identical bytes decode through an <img>
+    // element. The element is never attached to a document; on success the
+    // bitmap is rasterized through createImageBitmap when available so the
+    // texture pipeline still receives an ImageBitmap handle.
+    const ImageCtor = svgImageConstructorOf(env);
+    if (ImageCtor && typeof dataUrl === 'string' && dataUrl.length > 0) {
+      try {
+        const img = new ImageCtor();
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const done = (err) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve();
+          };
+          try {
+            img.onload = () => done(null);
+            img.onerror = () => done(new Error('image element failed to load the svg data URL'));
+            img.src = dataUrl;
+          } catch (err) {
+            done(err);
+          }
+          // A cached image may already be complete before the handlers run;
+          // settle from `complete` (proven by positive natural size) instead
+          // of waiting for a load event that already fired.
+          try {
+            if (img.complete === true
+              && positiveDimension(img.naturalWidth) !== null) {
+              done(null);
+            }
+          } catch { /* keep waiting for the load/error handlers */ }
+        });
+        const reqW = safeRequestDimension(meta, 'width');
+        const reqH = safeRequestDimension(meta, 'height');
+        let decoded = null;
+        let decodeError = null;
+        if (env && typeof env.createImageBitmap === 'function') {
+          try {
+            decoded = await env.createImageBitmap(img);
+          } catch (err) {
+            decodeError = err;
+          }
+        }
+        let normalized = null;
+        try {
+          normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
+        } catch (err) {
+          if (decodeError === null) decodeError = err;
+        }
+        if (!normalized) {
+          const natW = safeImageDimension(img, 'naturalWidth');
+          const natH = safeImageDimension(img, 'naturalHeight');
+          if (natW !== null && natH !== null) {
+            normalized = { image: img, width: Math.trunc(natW), height: Math.trunc(natH) };
+          } else if (reqW !== null && reqH !== null) {
+            normalized = { image: img, width: Math.trunc(reqW), height: Math.trunc(reqH) };
+          }
+        }
+        if (normalized) {
+          stats.imageElement += 1;
+          return normalized;
+        }
+        failures.push(decodeError ? errorText(decodeError) : 'image element decoded without usable dimensions');
       } catch (err) {
         failures.push(errorText(err));
       }

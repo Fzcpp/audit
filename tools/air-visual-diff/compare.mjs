@@ -314,12 +314,28 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
     };
     const consumeNumber = () => {
       const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
       const n = Number(raw);
       if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
       return n;
     };
+    const consumePositiveIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) throw new Error(`${label} must be a positive integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeNonNegativeIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
     const consumeThresholdNumber = (label) => {
       const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       const n = Number(raw);
       if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       return n;
@@ -347,15 +363,18 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeThresholdNumber('threshold maxDiffRatio'); break;
       case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeThresholdNumber('threshold maxChannelDiff'); break;
       case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeThresholdNumber('threshold maxInkMass'); break;
-      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeThresholdNumber('threshold maxHotspotTiles'); break;
+      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeNonNegativeIntNumber('threshold maxHotspotTiles'); break;
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
       case '--diff-out': options.diffOutPath = consume(); break;
-      case '--width': options.width = consumeNumber(); break;
-      case '--height': options.height = consumeNumber(); break;
+      case '--width': options.width = consumePositiveIntNumber('width'); break;
+      case '--height': options.height = consumePositiveIntNumber('height'); break;
       case '--dpr': options.dpr = consumeNumber(); break;
       case '--tolerance': {
         const rawTolerance = consume();
+        if (String(rawTolerance).trim() === '') {
+          throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
+        }
         const toleranceValue = Number(rawTolerance);
         if (!Number.isFinite(toleranceValue) || toleranceValue < 0 || toleranceValue > 255) {
           throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
@@ -363,11 +382,11 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
         options.tolerance = toleranceValue;
         break;
       }
-      case '--tile-size': options.tileSize = consumeNumber(); break;
-      case '--top-regions': options.topRegions = consumeNumber(); break;
-      case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
-      case '--settle-ms': options.settleMs = consumeNumber(); break;
-      case '--min-frames': options.minFrames = consumeNumber(); break;
+      case '--tile-size': options.tileSize = consumePositiveIntNumber('tileSize'); break;
+      case '--top-regions': options.topRegions = consumeNonNegativeIntNumber('topRegions'); break;
+      case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
+      case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
+      case '--min-frames': options.minFrames = consumePositiveIntNumber('minFrames'); break;
       case '--wait-for': options.waitForExpression = consume(); break;
       case '--label': options.label = consume(); break;
       case '--notes': options.notes = consume(); break;

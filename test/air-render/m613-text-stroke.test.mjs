@@ -107,7 +107,7 @@ test('M613/M668 shader math: raw-coverage fill opaque inside ink, contour-band s
   function strokeComposite(texelA, avgRing, strokeW, sdfRadius, fill, stroke) {
     const strokeWpx = Math.max(strokeW, 0);
     const halfW = strokeWpx * 0.5;
-    const soft = Math.min(Math.max(sdfRadius, 0.5), Math.max(halfW * 2.0, 0.5));
+    const soft = Math.min(Math.max(sdfRadius, 0.5), 1.0);
     const r = Math.max(halfW + soft * 0.5, 1.0);
     const dist = r * Math.cos(clamp01(avgRing) * 3.14159265);
     const fillCov = clamp01(texelA);
@@ -134,10 +134,13 @@ test('M613/M668 shader math: raw-coverage fill opaque inside ink, contour-band s
   assert.deepEqual(strokeComposite(1, 1, W, R, hollowFill, stroke), [0, 0, 0, 0]);
   assert.deepEqual(strokeComposite(0, 0, W, R, hollowFill, stroke), [0, 0, 0, 0]);
   assert.deepEqual(strokeComposite(0.8, 0.5, W, R, hollowFill, stroke), [1, 0, 0, 1]);
-  const partial = strokeComposite(0.4, 0.6, W, R, hollowFill, stroke);
+  // M712: soft is clamped to [0.5, 1.0], so avgRing=0.6 now saturates the band
+  // (dist=-0.46 inside halfW=1). The unsaturated falloff lives further out:
+  // avgRing=0.75 -> dist=-1.06 (alpha ~0.44), avgRing=0.85 -> alpha ~0.16.
+  const partial = strokeComposite(0.4, 0.75, W, R, hollowFill, stroke);
   assert.ok(partial[3] > 0 && partial[3] < 1, `band alpha in (0,1) expected, got ${partial[3]}`);
   assert.ok(Math.abs(partial[0] - partial[3]) < 1e-9, 'premultiplied red channel equals alpha');
-  const nearBandEdge = strokeComposite(0.4, 0.68, W, R, hollowFill, stroke);
+  const nearBandEdge = strokeComposite(0.4, 0.85, W, R, hollowFill, stroke);
   assert.ok(nearBandEdge[3] < partial[3], 'band coverage decreases monotonically as avgRing moves away from 0.5');
   // Alpha-0 stroke draws nothing over opaque fill and nothing over transparent fill.
   assert.deepEqual(strokeComposite(0, 0.5, W, R, fill, [1, 0, 0, 0]), [0, 0, 0, 0]);

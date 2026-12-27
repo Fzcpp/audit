@@ -654,7 +654,7 @@ export function buildMatrixHtmlReport(summary) {
     '</head>',
     '<body>',
     '<h1>AIR visual diff matrix</h1>',
-    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · identical ${escapeHtml(String(s.identicalCells))} · totalDiffPixels ${escapeHtml(String(s.totalDiffPixels))} · totalHotspotTiles ${escapeHtml(String(s.totalHotspotTiles))} · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
+    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(formatMatrixNumber(s.cellCount))} (${escapeHtml(formatMatrixNumber(s.passedCells))} passed, ${escapeHtml(formatMatrixNumber(s.failedCells))} failed) · identical ${escapeHtml(formatMatrixNumber(s.identicalCells))} · totalDiffPixels ${escapeHtml(formatMatrixNumber(s.totalDiffPixels))} · totalHotspotTiles ${escapeHtml(formatMatrixNumber(s.totalHotspotTiles))} · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
     `<table><tr><th>game</th><th>viewport</th><th>status</th><th>pass</th><th>identical</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th><th>hotspotTiles</th></tr>${bodyRows}</table>`,
     reasons ? `<h2>Reasons</h2><ul>${reasons}</ul>` : '',
     '</body>',
@@ -865,12 +865,28 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
     };
     const consumeNumber = () => {
       const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
       const n = Number(raw);
       if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
       return n;
     };
+    const consumePositiveIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) throw new Error(`${label} must be a positive integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeNonNegativeIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
     const consumeThresholdNumber = (label) => {
       const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       const n = Number(raw);
       if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       return n;
@@ -906,9 +922,12 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
       case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeThresholdNumber('threshold maxDiffRatio'); break;
       case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeThresholdNumber('threshold maxChannelDiff'); break;
       case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeThresholdNumber('threshold maxInkMass'); break;
-      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeThresholdNumber('threshold maxHotspotTiles'); break;
+      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeNonNegativeIntNumber('threshold maxHotspotTiles'); break;
       case '--tolerance': {
         const rawTolerance = consume();
+        if (String(rawTolerance).trim() === '') {
+          throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
+        }
         const toleranceValue = Number(rawTolerance);
         if (!Number.isFinite(toleranceValue) || toleranceValue < 0 || toleranceValue > 255) {
           throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
@@ -916,11 +935,11 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
         options.tolerance = toleranceValue;
         break;
       }
-      case '--tile-size': options.tileSize = consumeNumber(); break;
-      case '--top-regions': options.topRegions = consumeNumber(); break;
-      case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
-      case '--settle-ms': options.settleMs = consumeNumber(); break;
-      case '--min-frames': options.minFrames = consumeNumber(); break;
+      case '--tile-size': options.tileSize = consumePositiveIntNumber('tileSize'); break;
+      case '--top-regions': options.topRegions = consumeNonNegativeIntNumber('topRegions'); break;
+      case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
+      case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
+      case '--min-frames': options.minFrames = consumePositiveIntNumber('minFrames'); break;
       case '--wait-for': options.waitForExpression = consume(); break;
       case '--label': options.label = consume(); break;
       case '--notes': options.notes = consume(); break;

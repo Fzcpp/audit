@@ -288,10 +288,12 @@ test('M671 RK-2/LB-2: Space and pointer click toggle checkbox; radio click selec
   key(bridge, 'Tab', 1000);
   assert.equal(d.activeElement, cb);
   bridge.handleInput({ type: 'keydown', key: ' ', timeStamp: 1010 });
-  assert.equal(cb.checked, true, 'Space toggles checkbox on');
-  assert.deepEqual(events, ['cb-input', 'cb-change']);
+  assert.equal(cb.checked, false, 'M722: Space activates on keyup, not keydown');
   bridge.handleInput({ type: 'keyup', key: ' ', timeStamp: 1014 });
+  assert.equal(cb.checked, true, 'Space toggles checkbox on (keyup)');
+  assert.deepEqual(events, ['cb-input', 'cb-change']);
   bridge.handleInput({ type: 'keydown', key: ' ', timeStamp: 1020 });
+  bridge.handleInput({ type: 'keyup', key: ' ', timeStamp: 1024 });
   assert.equal(cb.checked, false, 'second Space toggles off');
   // pointer click on r1 (checked sibling r2 unchecks)
   pointerDownOn(bridge, 35, 5, 2000);

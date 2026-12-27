@@ -306,9 +306,34 @@ export function createAirWebHost(options = {}) {
 
   let disposed = false;
   let hist = null;
+  function isFragmentOnlyChange(previousHref, nextHref) {
+    if (!previousHref || !nextHref || previousHref === nextHref) return false;
+    const stripFragment = (href) => {
+      const index = String(href).indexOf('#');
+      return index >= 0 ? String(href).slice(0, index) : String(href);
+    };
+    return stripFragment(previousHref) === stripFragment(nextHref);
+  }
+  function dispatchHashChange(previousHref, nextHref) {
+    if (disposed) return;
+    const event = makeEvent('hashchange', { bubbles: false, cancelable: false });
+    trySet(event, 'oldURL', previousHref);
+    trySet(event, 'newURL', nextHref);
+    try { windowEvents.dispatchEvent(event); } catch { /* isolated hashchange listener failure */ }
+    if (typeof win.onhashchange === 'function') {
+      try { win.onhashchange.call(win, event); } catch (err) { hostConsole.error('window.onhashchange threw:', err); }
+    }
+  }
+  function noteNavigation(nextHref, previousHref) {
+    if (hist) hist._recordPush(nextHref);
+    if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
+  }
   const loc = createLocation(options.baseUrl, {
-    onAssign: (href) => { if (hist) hist._recordPush(href); },
-    onReplace: (href) => { if (hist) hist._recordReplace(href); },
+    onAssign: (nextHref, previousHref) => { noteNavigation(nextHref, previousHref); },
+    onReplace: (nextHref, previousHref) => {
+      if (hist) hist._recordReplace(nextHref);
+      if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
+    },
   });
 
   const mediaTracker = createMediaTracker({
@@ -385,12 +410,25 @@ export function createAirWebHost(options = {}) {
     },
   });
 
-  function dispatchPopState(state) {
+  function dispatchPopState(state, previousUrl, nextUrl) {
     const event = makeEvent('popstate', { bubbles: false, cancelable: false });
     trySet(event, 'state', state);
+    const currentHref = loc.href;
     windowEvents.dispatchEvent(event);
     if (typeof win.onpopstate === 'function') {
       try { win.onpopstate.call(win, event); } catch (err) { hostConsole.error('window.onpopstate threw:', err); }
+    }
+    // history.go() passes the URL of the entry being left, so the oldURL is
+    // attributed to that entry even when silent pushState/replaceState moves
+    // happened in between; a popstate listener that navigated reentrantly
+    // already owns its own hashchange via the assign path.
+    const expectedHref = typeof nextUrl === 'string' ? nextUrl : currentHref;
+    if (
+      typeof previousUrl === 'string'
+      && loc.href === expectedHref
+      && isFragmentOnlyChange(previousUrl, expectedHref)
+    ) {
+      dispatchHashChange(previousUrl, expectedHref);
     }
   }
 
@@ -412,7 +450,7 @@ export function createAirWebHost(options = {}) {
     : (env.onClose && typeof env.onClose === 'function' ? env.onClose : null);
 
   function parentPostMessage(message, targetOrigin) {
-    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    const origin = resolvePostMessageTarget(targetOrigin);
     postedMessages.push({ message, targetOrigin: origin, at: resolveNow() });
     if (postMessageHook) {
       try { postMessageHook(message, origin); } catch (err) { hostConsole.error('onPostMessage threw:', err); }
@@ -442,8 +480,17 @@ export function createAirWebHost(options = {}) {
   // as a microtask (Promise.resolve().then) so listeners still run after
   // postMessage returns (fresh event per delivery, errors via host console,
   // and a delivery queued before dispose() is dropped by the disposed check).
+  function resolvePostMessageTarget(targetOrigin) {
+    if (targetOrigin === undefined || targetOrigin === null) return '*';
+    if (typeof targetOrigin === 'object') {
+      const nested = targetOrigin.targetOrigin;
+      return nested === undefined || nested === null ? '*' : String(nested);
+    }
+    return String(targetOrigin);
+  }
+
   function selfPostMessage(message, targetOrigin) {
-    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    const origin = resolvePostMessageTarget(targetOrigin);
     selfMessages.push({ message, targetOrigin: origin, at: resolveNow() });
     if (disposed) return;
     if (!hasTimerSource) {
@@ -523,6 +570,7 @@ export function createAirWebHost(options = {}) {
   win.onresize = null;
   win.onpopstate = null;
   win.onmessage = null;
+  win.onhashchange = null;
 
   Object.defineProperty(win, 'innerWidth', {
     enumerable: true,

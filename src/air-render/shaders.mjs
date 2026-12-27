@@ -46,12 +46,14 @@
  *   bit4 (16) UV_FLIP_Y      纹理 UV 垂直翻转。
  *   bit5 (32) GLYPH_RGBA     GLYPH 使用 RGBA 纹理；未设置时 GLYPH 默认按 R8 取 .r 作为覆盖度
  *                            （M514 air-font R8 图集约定）。TEXTURE_QUAD 仍走普通 RGBA 采样。
- *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613；M668 轮廓带修正）：仅 GLYPH 类生效；
+ *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613；M668 轮廓带修正；M712 软边收紧）：仅 GLYPH 类生效；
  *                            aExtra = [strokeWidthPx, sdfRadiusPx, 0, 0]（CSS px），
  *                            aBorderColor 为描边色（非预乘 RGBA），aColor 仍为填充 tint。
  *                            图集单元是覆盖度图而非 SDF：片元以 tapR 半径 8 邻域采样覆盖度
  *                            并取反余弦还原局部有符号距离估计 dist，strokeCov 取等值轮廓两侧
- *                            总宽 strokeW 的带状覆盖（sdfRadius 软边），不随 texel.a 单调常亮；
+ *                            总宽 strokeW 的带状覆盖，不随 texel.a 单调常亮。后者软边自 M712 起
+ *                            钳到 [0.5, 1.0] 设备像素（旧式以默认 sdfRadius=1.5 展开的 1.5px 线性坡
+ *                            让 1.6px 描边在带内大部区域只剩约六成 alpha，读作偏细/偏淡）；
  *                            fillCov 取 texel 原始覆盖度（与无描边路径逐像素一致，平面 R8 覆盖图
  *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
  *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
@@ -408,7 +410,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float strokeW = max(vExtra.x * uDpr, 0.0);',
   '      float sdfRadius = max(vExtra.y * uDpr, 0.0001);',
   '      float halfW = strokeW * 0.5;',
-  '      float soft = clamp(sdfRadius, 0.5, max(halfW * 2.0, 0.5));',
+  '      float soft = clamp(sdfRadius, 0.5, 1.0);',
   '      float tapR = max(halfW + soft * 0.5, 1.0);',
   '      vec2 uvSpan = vUVRect.zw - vUVRect.xy;',
   '      vec2 uvDir = vec2(uvSpan.x, (flags & FLAG_UV_FLIP_Y) != 0 ? -uvSpan.y : uvSpan.y);',

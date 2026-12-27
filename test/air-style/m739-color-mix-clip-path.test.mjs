@@ -1,0 +1,293 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { StyleResolver, resolveClipPath as resolveClipPathFromResolver } from '../../src/air-style/resolver.mjs';
+import {
+  expandShorthand,
+  parseColor,
+  parseClipPath,
+  parseFilterList,
+  parseGradient,
+  parseShadowList,
+  resolveClipPath,
+  splitValueTokens,
+} from '../../src/air-style/values.mjs';
+import { readStyleF32, readStyleU32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { doc, el } from './helpers.mjs';
+
+const VP = { width: 1000, height: 800 };
+
+function closeColor(actual, expected, eps = 1e-9) {
+  assert.ok(actual, 'color present');
+  for (const k of ['r', 'g', 'b', 'a']) {
+    assert.ok(Math.abs(actual[k] - expected[k]) < eps, `${k}: ${actual[k]} != ${expected[k]}`);
+  }
+}
+
+function closeNum(actual, expected, eps = 1e-6) {
+  assert.ok(Number.isFinite(actual), 'finite');
+  assert.ok(Math.abs(actual - expected) < eps, `${actual} != ${expected}`);
+}
+
+test('M739 parseColor resolves color-mix(in srgb) broadly with CSS weights', () => {
+  closeColor(parseColor('color-mix(in srgb, red 30%, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
+  closeColor(parseColor('color-mix(in srgb, red, blue 40%)'), { r: 0.6, g: 0, b: 0.4, a: 1 });
+  closeColor(parseColor('color-mix(in srgb, red 50%, transparent 50%)'), { r: 1, g: 0, b: 0, a: 0.5 });
+  // sum < 100 scales alpha-mix (CSS Color 5 alpha multiplier); weights
+  // renormalise to 50/50, alpha halves. Channels stay saturated premultiplied.
+  closeColor(parseColor('color-mix(in srgb, red 25%, blue 25%)'), { r: 1, g: 0, b: 1, a: 0.5 });
+  // percentages before the color token
+  closeColor(parseColor('color-mix(in srgb, 30% red, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
+  // function + hex/named sides and case-insensitivity
+  closeColor(parseColor('COLOR-MIX(IN SRGB, rgb(255,0,0) 30%, #0000ff)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
+  // premultiplied alpha (same semantics as the former gradient-stop path)
+  closeColor(
+    parseColor('color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue 50%)'),
+    { r: 1 / 3, g: 0, b: 2 / 3, a: 0.75 },
+    1e-6,
+  );
+});
+
+test('M739 parseColor color-mix supports srgb-linear and nesting, rejects other spaces', () => {
+  const linear = parseColor('color-mix(in srgb-linear, red, blue)');
+  // linear-light midpoint of 1 and 0 is 0.5 -> gamma ~0.73536, twice the
+  // naive gamma-space 0.5: proves the linear branch really linearises.
+  const gammaMid = 1.055 * Math.pow(0.5, 1 / 2.4) - 0.055;
+  closeColor(linear, { r: gammaMid, g: 0, b: gammaMid, a: 1 }, 1e-9);
+  assert.ok(linear.r > 0.6);
+  // nesting resolves recursively
+  closeColor(
+    parseColor('color-mix(in srgb, color-mix(in srgb, red, blue), blue)'),
+    { r: 0.25, g: 0, b: 0.75, a: 1 },
+  );
+  const nestedGradient = parseGradient('linear-gradient(color-mix(in srgb, red, color-mix(in srgb, red, blue)), blue)');
+  assert.ok(nestedGradient);
+  closeColor(nestedGradient.stops[0].color, { r: 0.75, g: 0, b: 0.25, a: 1 });
+  // unsupported interpolation spaces / malformed mixes fail safe to null
+  assert.equal(parseColor('color-mix(in hsl, red, blue)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red -50%, blue 50%)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red 0%, blue 0%)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red, blue, green)'), null);
+  assert.equal(parseColor('color-mix(red, blue)'), null);
+});
+
+test('M739 color-mix reaches every color context (random-dice declaration shapes)', () => {
+  const cyan = { r: 0, g: 1, b: 1, a: 1 };
+  const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255, a: 1 };
+  const mix = (p) => ({
+    r: cyan.r * p + line.r * (1 - p),
+    g: cyan.g * p + line.g * (1 - p),
+    b: cyan.b * p + line.b * (1 - p),
+    a: 1,
+  });
+  closeColor(parseColor('color-mix(in srgb, cyan 42%, #334466)'), mix(0.42));
+  // box-shadow with color-mix (random-dice: 4 declarations)
+  const shadows = parseShadowList('0 1px 0 color-mix(in srgb, cyan 24%, transparent)');
+  assert.ok(shadows);
+  closeColor(shadows[0].color, { r: 0, g: 1, b: 1, a: 0.24 });
+  // filter drop-shadow with color-mix (random-dice: 1 declaration)
+  const filters = parseFilterList('drop-shadow(0 0 6px color-mix(in srgb, red 60%, transparent))', {
+    lengthCtx: { parentFontSize: 16, rootFontSize: 16, viewport: VP, percentBase: VP.width },
+  });
+  assert.ok(filters);
+  closeColor(filters[0].color, { r: 1, g: 0, b: 0, a: 0.6 });
+  // shorthand expansion recognises color-mix as the border/background color
+  const border = expandShorthand('border', '1px solid color-mix(in srgb, cyan 42%, #334466)');
+  assert.ok(border);
+  assert.equal(border['border-top-color'], 'color-mix(in srgb, cyan 42%, #334466)');
+  const background = expandShorthand('background', 'color-mix(in srgb, red 30%, blue)');
+  assert.ok(background);
+  assert.equal(background['background-color'], 'color-mix(in srgb, red 30%, blue)');
+  // gradient stop still resolves (unchanged behaviour)
+  const g = parseGradient('linear-gradient(color-mix(in srgb, red 30%, blue) 25%, blue)');
+  closeColor(g.stops[0].color, { r: 0.3, g: 0, b: 0.7, a: 1 });
+});
+
+test('M739 resolver: color-mix survives cascade into color/bg/border slots; invalid mix falls through', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.a', declarations: { color: 'color-mix(in srgb, red 40%, blue)', backgroundColor: 'red' } },
+    { selector: '.a', declarations: { backgroundColor: 'color-mix(in srgb, lime 25%, blue)' } },
+    { selector: '.b', declarations: { color: 'blue' } },
+    { selector: '.b', declarations: { color: 'color-mix(in hsl, red, blue)' } },
+    { selector: '.c', declarations: { border: '1px solid color-mix(in srgb, cyan 42%, #334466)' } },
+  ]);
+  const a = el('div', { className: 'a' });
+  const b = el('div', { className: 'b' });
+  const c = el('div', { className: 'c' });
+  const res = resolver.resolveTree(doc([a, b, c]), { viewport: VP });
+  const recA = res.styles.get(a);
+  closeNum(readStyleF32(recA, STYLE_U32.COLOR_R), 0.4);
+  closeNum(readStyleF32(recA, STYLE_U32.COLOR_B), 0.6);
+  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_R), 0);
+  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_G), 0.25);
+  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_B), 0.75);
+  // invalid (hsl) mix declaration is ignored: the valid lower one wins
+  const recB = res.styles.get(b);
+  closeNum(readStyleF32(recB, STYLE_U32.COLOR_B), 1);
+  closeNum(readStyleF32(recB, STYLE_U32.COLOR_R), 0);
+  // border shorthand color-mix reaches the border color slot
+  const recC = res.styles.get(c);
+  const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255 };
+  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_R), 0 * 0.42 + line.r * 0.58);
+  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_G), 1 * 0.42 + line.g * 0.58);
+  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_B), 1 * 0.42 + line.b * 0.58);
+  assert.equal(readStyleU32(recA, STYLE_U32.FONT_SIZE * 0 + STYLE_U32.BORDER_STYLE), 0);
+});
+
+test('M739 resolver: var() inside color-mix (random-dice --cyan shape) resolves', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: ':root',
+      declarations: { '--cyan': '#00ffff', '--line': '#334466', '--panel-2': '#10131c' },
+    },
+    { selector: '.box', declarations: { backgroundColor: 'color-mix(in srgb, var(--cyan) 14%, var(--panel-2))' } },
+    { selector: '.bad', declarations: { backgroundColor: 'color-mix(in srgb, var(--missing), blue)' } },
+  ]);
+  const box = el('div', { className: 'box' });
+  const bad = el('div', { className: 'bad' });
+  const res = resolver.resolveTree(doc([box, bad]), { viewport: VP });
+  const rec = res.styles.get(box);
+  const p2 = { r: 0x10 / 255, g: 0x13 / 255, b: 0x1c / 255 };
+  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_R), 0 * 0.14 + p2.r * 0.86);
+  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_G), 1 * 0.14 + p2.g * 0.86);
+  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_B), 1 * 0.14 + p2.b * 0.86);
+  // unresolved var() -> declaration dropped -> transparent default stays
+  const badRec = res.styles.get(bad);
+  closeNum(readStyleF32(badRec, STYLE_U32.BG_COLOR_A), 0);
+});
+
+test('M739 resolveClipPath resolves polygon calc coordinates per axis (M731 P0)', () => {
+  const shape = parseClipPath('polygon(0px 0px, calc(100% - 8.32px) 0px, 100% 8.32px, 0px calc(100% - 8.32px))');
+  assert.ok(shape);
+  // parse stays symbolic (shape unchanged / not mutated by resolution)
+  assert.equal(shape.points[1].x.unit, 'calc');
+  const resolved = resolveClipPath(shape, { width: 200, height: 100 });
+  assert.equal(resolved.type, 'polygon');
+  assert.equal(resolved.fillRule, 'nonzero');
+  closeNum(resolved.points[0].x, 0);
+  closeNum(resolved.points[1].x, 191.68);
+  closeNum(resolved.points[1].y, 0);
+  closeNum(resolved.points[2].x, 200);
+  closeNum(resolved.points[2].y, 8.32);
+  // y calc uses height axis as percent base (100% of 100 - 8.32), not width
+  closeNum(resolved.points[3].y, 91.68);
+  assert.equal(shape.points[1].x.unit, 'calc');
+  // evenodd preserved; percent/em lengths resolve with axis bases
+  const even = resolveClipPath(parseClipPath('polygon(evenodd, 0 0, 100% 0, 0 100%)'), { width: 200, height: 100 });
+  assert.equal(even.fillRule, 'evenodd');
+});
+
+test('M739 resolveClipPath inset calc offsets and round radius scaling', () => {
+  const shape = parseClipPath('inset(calc(10% + 2px) 20px round calc(50% - 4px) 10px / 8px)');
+  const resolved = resolveClipPath(shape, { width: 200, height: 100 });
+  // top/bottom % resolves against the height axis (10% of 100 + 2 = 12)
+  closeNum(resolved.top, 12);
+  closeNum(resolved.right, 20);
+  closeNum(resolved.bottom, 12);
+  closeNum(resolved.left, 20);
+  // corner-overlap scaling: inner box 160x76; horizontal top sum 96+10=106
+  // <= 160 and vertical sums 8+8=16 <= 76, so no scaling applies here
+  closeNum(resolved.round.horizontal[0], 96);
+  closeNum(resolved.round.vertical[0], 8);
+  // oversized radii scale down so adjacent sums fit the edges
+  const big = resolveClipPath(parseClipPath('inset(0px round 80px)'), { width: 100, height: 50 });
+  closeNum(big.round.horizontal[0], 25);
+  closeNum(big.round.horizontal[1], 25);
+  closeNum(big.round.horizontal[2], 25);
+  closeNum(big.round.horizontal[3], 25);
+});
+
+test('M739 resolveClipPath circle/ellipse radii clamp negative calc to 0 and keywords resolve', () => {
+  const neg = resolveClipPath(parseClipPath('circle(calc(50% - 2000px))'), { width: 100, height: 100 });
+  assert.equal(neg.radius, 0);
+  const negEllipse = resolveClipPath(parseClipPath('ellipse(calc(10% - 500px) 20px at center)'), { width: 100, height: 100 });
+  assert.equal(negEllipse.radiusX, 0);
+  closeNum(negEllipse.centerX, 50);
+  closeNum(negEllipse.centerY, 50);
+  // circle % radius uses sqrt(w^2+h^2)/sqrt(2) base: 50% of 100 = 50 on square
+  const circ = resolveClipPath(parseClipPath('circle(50% at 30% 40%)'), { width: 100, height: 100 });
+  closeNum(circ.radius, 50);
+  closeNum(circ.centerX, 30);
+  closeNum(circ.centerY, 40);
+  // keyword radii + calc position (R1 P1-1: circle side distance is cross-axis;
+  // center on the top edge -> closest-side = 0, not the X distance 55)
+  const kw = resolveClipPath(parseClipPath('circle(closest-side at calc(25% + 5px) top)'), { width: 200, height: 100 });
+  closeNum(kw.centerX, 55);
+  closeNum(kw.centerY, 0);
+  closeNum(kw.radius, 0);
+  const far = resolveClipPath(parseClipPath('ellipse(farthest-side farthest-side at 25% 25%)'), { width: 200, height: 100 });
+  closeNum(far.radiusX, 150);
+  closeNum(far.radiusY, 75);
+});
+
+test('M739 resolveClipPath fails safe on bad box/shape and resolver keeps calc clip-path symbolic', () => {
+  assert.equal(resolveClipPath(null, { width: 100, height: 100 }), null);
+  assert.equal(resolveClipPath(parseClipPath('polygon(0 0, 1px 1px, 2px 2px)'), { width: 0, height: 100 }), null);
+  assert.equal(resolveClipPath({ type: 'bogus' }, { width: 100, height: 100 }), null);
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: '.clip',
+      declarations: { clipPath: 'polygon(0px 0px, calc(100% - 8.32px) 0px, 100% 100%, 0px calc(100% - 8.32px))' },
+    },
+  ]);
+  const node = el('div', { className: 'clip' });
+  resolver.resolveTree(doc([node]), { viewport: VP });
+  const extras = resolver.getBoxExtras(node);
+  assert.ok(extras);
+  // side record stays symbolic; consumption goes through resolveClipPath
+  assert.equal(extras.clipPath.points[1].x.unit, 'calc');
+  const resolved = resolveClipPath(extras.clipPath, { width: 200, height: 100 });
+  closeNum(resolved.points[1].x, 191.68);
+  closeNum(resolved.points[3].y, 91.68);
+});
+
+test('M739 R1 P1-1 circle side radii use cross-axis min/max (incl. default radius)', () => {
+  const box = { width: 200, height: 100 };
+  // center: distances 100/100 (x) and 50/50 (y) -> closest 50, farthest 100
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at center)'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-side at center)'), box).radius, 100);
+  // at 50% 10%: distances 100/100 (x) and 10/90 (y) -> closest 10, farthest 100
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at 50% 10%)'), box).radius, 10);
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-side at 50% 10%)'), box).radius, 100);
+  // default radius is closest-side: bare circle(at ...) and circle() affected too
+  closeNum(resolveClipPath(parseClipPath('circle(at center)'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle()'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle(at 50% 10%)'), box).radius, 10);
+  // off-center x binding for closest-side at top edge stays 0 (cy = 0)
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at 10% 0%)'), box).radius, 0);
+  // ellipse per-axis handling is unchanged: x farthest = max(100,100), y closest = min(10,90)
+  const ell = resolveClipPath(parseClipPath('ellipse(farthest-side closest-side at 50% 10%)'), box);
+  closeNum(ell.radiusX, 100);
+  closeNum(ell.radiusY, 10);
+  // corner keywords are axis-free and unchanged
+  closeNum(resolveClipPath(parseClipPath('circle(closest-corner at center)'), box).radius, Math.hypot(100, 50));
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-corner at center)'), box).radius, Math.hypot(100, 50));
+});
+
+test('M739 R1 P1-2 resolveClipPath is exported from resolver.mjs', () => {
+  assert.equal(typeof resolveClipPathFromResolver, 'function');
+  assert.equal(resolveClipPathFromResolver, resolveClipPath);
+});
+
+test('M739 R1 nits: legacy srgb spellings kept, deep nesting fails safe', () => {
+  closeColor(parseColor('color-mix(in srgb gamma, red, blue)'), { r: 0.5, g: 0, b: 0.5, a: 1 });
+  const legacyLinear = parseColor('color-mix(in srgb linear, red, blue)');
+  const modernLinear = parseColor('color-mix(in srgb-linear, red, blue)');
+  assert.ok(legacyLinear);
+  closeColor(legacyLinear, modernLinear, 1e-9);
+  assert.ok(legacyLinear.r > 0.6);
+  // nesting beyond VAR_MAX_DEPTH (10) fails safe to null instead of unbounded recursion
+  let deep = 'red';
+  for (let i = 0; i < 30; i += 1) deep = `color-mix(in srgb, ${deep}, blue)`;
+  assert.equal(parseColor(deep), null);
+});
+
+test('M739 token helper: color-mix survives splitValueTokens as one token', () => {
+  const toks = splitValueTokens('1px solid color-mix(in srgb, cyan 42%, #334466)');
+  assert.equal(toks.length, 3);
+  assert.equal(toks[2], 'color-mix(in srgb, cyan 42%, #334466)');
+});

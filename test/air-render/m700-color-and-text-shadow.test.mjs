@@ -55,10 +55,12 @@ const MODERN_COLORS = [
   'oklch(none none none)',
 ];
 
-// field-mapper's pre-existing hsl parser predates `none` support; the M700
-// parity set for field-mapper is every form above plus hsl, minus
-// hsl(none …) which stays a RangeError there (documented divergence).
-const FM_DIVERGENT = new Set(['hsl(none none none)']);
+// Post-M725 parity set (Refs: M761): field-mapper now matches air-style on
+// the whole MODERN_COLORS matrix, `hsl(none …)` included — `none` resolves
+// to initial values (hue 0, s/l 0%, alpha 1) in space/slash and comma syntax,
+// and legacy comma hsl()/hsla() are aliases (3 components, or 4 with alpha).
+// No field-mapper divergence remains in this set; the M725 suite
+// (test/field-mapper/m725-hsl-color-forms.test.mjs) pins the wider matrix.
 
 test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity', () => {
   for (const css of MODERN_COLORS) {
@@ -70,13 +72,30 @@ test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity'
 
 test('M700 field-mapper parseColor: hsl/lab/oklch family matches air-style parity', () => {
   for (const css of MODERN_COLORS) {
-    if (FM_DIVERGENT.has(css)) continue;
     const expected = parseAirStyleColor(css);
+    assert.ok(expected, `air-style parses ${css}`);
     closeArray(parseFieldMapperColor(css, { label: css }), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
   }
-  // Documented divergence: field-mapper's pre-existing hsl parser rejects
-  // `none` components (air-style/batch accept them at initial values).
-  assert.throws(() => parseFieldMapperColor('hsl(none none none)', { label: 'x' }), RangeError);
+  // Post-M725 (Refs: M761): the former `hsl(none …)` divergence is closed —
+  // field-mapper resolves `none` to initial values at parity with air-style
+  // in space/slash and comma syntax, and comma hsl()/hsla() take an optional
+  // 4th alpha component under either name.
+  const noneParity = [
+    'hsl(none none none)',
+    'hsl(none 100% 25%)',
+    'hsl(120 none 25%)',
+    'hsl(120 100% 25% / none)',
+    'hsl(none,100%,25%)',
+    'hsla(none,none,none,none)',
+    'hsl(120,100%,25%,0.5)',
+    'hsla(120,100%,25%)',
+    'color(srgb none none none)',
+  ];
+  for (const css of noneParity) {
+    const expected = parseAirStyleColor(css);
+    assert.ok(expected, `air-style parses ${css}`);
+    closeArray(parseFieldMapperColor(css, { label: css }), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
+  }
 });
 
 test('M700 parseColor malformed modern forms throw (per-module contracts preserved)', () => {

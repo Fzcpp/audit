@@ -37,10 +37,12 @@ export function makePassingSample() {
       mode: 'canvas2d',
       baseUrl: 'http://127.0.0.1:0/game/brick-breaker/',
       viewport: { width: 1000, height: 900, dpr: 1 },
+      screenCanvas: { width: 1000, height: 900, cssWidth: '1000px', cssHeight: '900px', dpr: 1, cssApplied: true },
       frames: { renderCalls: 5, renderedFrames: 5, uploadedFrames: 5, presentedFrames: 5 },
       scripts: { executed: 1, failed: 0, skipped: 0, stopped: false, entries: [] },
       errors: [],
     },
+    qualityPin: { renderScale: null, autoQuality: null },
     zeroDom: { pass: true, canvasCount: 1, visibleCanvasCount: 1, visibleNonCanvasCount: 0, visibleNonCanvas: [], canvasId: 'air-canvas', canvasVisible: true },
     frameCount: 5,
     mode: 'canvas2d',
@@ -178,6 +180,9 @@ export function createFakeCdpClient(options = {}) {
                   runtimeErrors,
                   runtimeErrorCount: typeof sample.runtimeErrorCount === 'number' ? sample.runtimeErrorCount : runtimeErrors.length,
                   webhostErrorCount: typeof sample.webhostErrorCount === 'number' ? sample.webhostErrorCount : null,
+                  qualityPin: sample.qualityPin && typeof sample.qualityPin === 'object'
+                    ? sample.qualityPin
+                    : { renderScale: null, autoQuality: null },
                 }),
               },
             };

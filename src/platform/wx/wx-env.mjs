@@ -298,10 +298,15 @@ class ShimCanvas {
     this._isScreen = kind === 'screen';
   }
   get width() { return this._width; }
-  set width(v) { this._width = validateDimension(v, 'canvas.width'); this._context = null; this._contextType = null; }
+  set width(v) { this._width = validateDimension(v, 'canvas.width'); this._context = null; this._contextType = null; this._contextAttrs = undefined; }
   get height() { return this._height; }
-  set height(v) { this._height = validateDimension(v, 'canvas.height'); this._context = null; this._contextType = null; }
-  getContext(type) {
+  set height(v) { this._height = validateDimension(v, 'canvas.height'); this._context = null; this._contextType = null; this._contextAttrs = undefined; }
+  getContext(type, attrs) {
+    // 记住首次创建时的 attrs，供 getContextAttributes 只读回读（再调不同
+    // attrs 不新建/不改形态，与真实 canvas 的 contextAttributes 语义一致）。
+    if (this._contextAttrs === undefined) {
+      this._contextAttrs = isPlainObject(attrs) ? { ...attrs } : {};
+    }
     const t = String(type === undefined ? '2d' : type);
     if (t !== '2d' && t !== 'webgl' && t !== 'webgl2' && t !== 'experimental-webgl') {
       throw new WxShimError(`canvas.getContext: unsupported context type "${t}" (fail-closed)`, 'WX_SHIM_UNSUPPORTED_CONTEXT');
@@ -795,9 +800,43 @@ export function createWxEnv(options = {}) {
       _type: type,
     };
     // 2d 最小面；measureText 为近似公式（每字符 0.6em），非真实字体度量。
+    // font 是 accessor：与浏览器一致，写合法 <size>px <family> 时把解析出的
+    // size 同步到 shim 自有 fontSize（measureText 只读 fontSize），写不合法
+    // 则忽略（保持旧 font/fontSize），真实 canvas font 解析的无效写同样被吞。
+    // 无效写判定刻意宽松（只认 size>0）：字体名合法性不由本 shim 裁决。
+    let _font = '';
+    let _fontSize = 16;
+    const parseFontSize = (value) => {
+      if (typeof value !== 'string') return null;
+      const m = value.match(/(\d+(?:\.\d+)?)px/i);
+      const n = m ? Number(m[1]) : NaN;
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    Object.defineProperty(ctx, 'font', {
+      enumerable: true,
+      configurable: true,
+      get() { return _font; },
+      set(v) {
+        const size = parseFontSize(v);
+        if (size === null) return;
+        _font = String(v);
+        _fontSize = size;
+        ctx.fontSize = size;
+      },
+    });
+    Object.defineProperty(ctx, 'fontSize', {
+      enumerable: true,
+      configurable: true,
+      get() { return _fontSize; },
+      set(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) return;
+        _fontSize = n;
+      },
+    });
     ctx.measureText = (text) => {
       const s = String(text === null || text === undefined ? '' : text);
-      const fontSize = typeof ctx.fontSize === 'number' ? ctx.fontSize : 16;
+      const fontSize = ctx.fontSize;
       const w = s.length * fontSize * 0.6;
       return {
         width: w,
@@ -809,8 +848,6 @@ export function createWxEnv(options = {}) {
         fontBoundingBoxDescent: fontSize * 0.2,
       };
     };
-    ctx.fontSize = 16;
-    ctx.font = '';
     ctx.fillStyle = '#000';
     ctx.strokeStyle = '#000';
     ctx.lineWidth = 1;
@@ -825,6 +862,8 @@ export function createWxEnv(options = {}) {
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 0;
     ctx.fontKerning = 'auto';
+    ctx.fontVariantNumeric = 'normal';
+    ctx.fontFeatureSettings = 'normal';
     ctx.textAlign = 'start';
     ctx.textBaseline = 'alphabetic';
     ctx.direction = 'ltr';
@@ -839,10 +878,13 @@ export function createWxEnv(options = {}) {
     // 真 save/restore 状态栈：快照全部可写绘制状态（含本 shim 的 fontSize）、
     // 当前变换矩阵与虚线列（拷贝语义），restore 按栈序还原；栈空时 restore 为 no-op
     // （与浏览器语义一致）。变换矩阵以 6 元数组 [a,b,c,d,e,f] 存取。
+    // restore 时写 font 会顺带同步 fontSize，故 font 必须排在 fontSize 之前，
+    // 使快照里的显式 fontSize 在恢复末步生效（直接写 fontSize 与经 font 派生
+    // 两种形态都能原样还原）。
     const STATE_KEYS = [
-      'fontSize', 'font', 'fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha',
+      'font', 'fontSize', 'fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha',
       'globalCompositeOperation', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset',
-      'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'fontKerning',
+      'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'fontKerning', 'fontVariantNumeric', 'fontFeatureSettings',
       'textAlign', 'textBaseline', 'direction', 'fontStretch', 'fontVariantCaps',
       'textRendering', 'letterSpacing', 'wordSpacing', 'imageSmoothingEnabled',
       'imageSmoothingQuality', 'filter',
@@ -916,22 +958,54 @@ export function createWxEnv(options = {}) {
     };
     ctx.getLineDash = () => _lineDash.slice();
     const noop = () => undefined;
-    for (const m of ['fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'stroke', 'fill', 'rect', 'roundRect', 'ellipse', 'arc', 'bezierCurveTo', 'quadraticCurveTo', 'drawImage', 'clip']) {
+    for (const m of ['fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'stroke', 'fill', 'rect', 'roundRect', 'ellipse', 'arc', 'arcTo', 'bezierCurveTo', 'quadraticCurveTo', 'drawImage', 'clip']) {
       ctx[m] = noop;
     }
+    // hit-testing 在静态 shim 无路径像素可测：诚实返回 false（不伪造命中），
+    // 而非 undefined 让调用方 `ctx.isPointInPath(...)` 当函数调用时崩。
+    ctx.isPointInPath = () => false;
+    ctx.isPointInStroke = () => false;
+    ctx.getContextAttributes = () => ({ ...(canvas._contextAttrs || {}) });
+    const blankImageData = (width, height) => ({
+      data: new Uint8ClampedArray(width * height * 4),
+      width,
+      height,
+      colorSpace: 'srgb',
+    });
+    ctx.createImageData = (...args) => {
+      const [a, b] = args;
+      if (a && typeof a === 'object' && a.data instanceof Uint8ClampedArray
+        && Number.isInteger(a.width) && Number.isInteger(a.height) && a.width > 0 && a.height > 0) {
+        // ImageData 形态：新缓冲拷贝源像素（不与源共享同一 data）。
+        return { data: new Uint8ClampedArray(a.data), width: a.width, height: a.height, colorSpace: 'srgb' };
+      }
+      const width = Math.floor(Number(a) || 0);
+      const height = Math.floor(Number(b) || 0);
+      if (!(width > 0) || !(height > 0)) {
+        throw new WxShimError('2d.createImageData: width/height must be positive integers', 'WX_SHIM_INVALID_IMAGE_DATA');
+      }
+      return blankImageData(width, height);
+    };
     ctx.getImageData = (x, y, w, h) => {
       const width = Math.max(0, Math.floor(Number(w) || 0));
       const height = Math.max(0, Math.floor(Number(h) || 0));
-      return { data: new Uint8ClampedArray(width * height * 4), width, height, colorSpace: 'srgb' };
+      return blankImageData(width, height);
     };
     ctx.putImageData = (imageData) => {
       if (!imageData || !(imageData.data instanceof Uint8ClampedArray)) {
         throw new WxShimError('2d.putImageData: expected ImageData with Uint8ClampedArray data', 'WX_SHIM_INVALID_IMAGE_DATA');
       }
     };
-    ctx.createLinearGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
-    ctx.createRadialGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
-    ctx.createConicGradient = (startAngle, x, y) => ({ addColorStop: () => undefined });
+    const makeGradient = () => ({ addColorStop: () => undefined });
+    const makePattern = (image, repetition) => ({
+      image: image === undefined ? null : image,
+      repetition: repetition === undefined ? 'repeat' : String(repetition),
+      setTransform: () => undefined,
+    });
+    ctx.createLinearGradient = (x0, y0, x1, y1) => makeGradient();
+    ctx.createRadialGradient = (x0, y0, x1, y1) => makeGradient();
+    ctx.createConicGradient = (startAngle, x, y) => makeGradient();
+    ctx.createPattern = (image, repetition) => makePattern(image, repetition);
     // webgl 最小占位：常量定义与 getParameter 共用（不承诺渲染）。
     // 0x1F02 为 gl.VERSION；字符串经 gl.getParameter(gl.VERSION) 返回。
     ctx.VERSION = 0x1f02;

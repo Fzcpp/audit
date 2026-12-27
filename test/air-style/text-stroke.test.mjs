@@ -264,8 +264,12 @@ test('getBoxExtras omits textStroke when undeclared and keeps legacy record keys
     'fontStyle',
     'animation',
     'transition',
+    'backgroundClip',
+    'textFillColor',
   ]);
   assert.equal('textStroke' in extras, false);
+  assert.equal(extras.backgroundClip, null);
+  assert.equal(extras.textFillColor, null);
   assert.equal(extras.objectFit, 'cover');
 });
 

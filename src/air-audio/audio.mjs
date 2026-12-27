@@ -63,6 +63,16 @@
 // enabling BufferSource loop over an inverted range throws like an inverted
 // assignment while looping; decodeAudioData failures are counted per context
 // (decodeFailures in diagnostics).
+//
+// Localized follow-ups (M729): AudioBuffer copyFromChannel/copyToChannel honor
+// the bufferOffset argument (negative/non-finite offsets throw, fractional
+// offsets truncate, past-end copies nothing) and reject plain arrays;
+// AnalyserNode minDecibels/maxDecibels/smoothingTimeConstant are validated
+// accessors (smoothing in [0,1], min < max) and byte time-domain silence is
+// 128; DelayNode is a dedicated node class instead of a GainNode with its
+// _kind overwritten (which leaked a gain param); BiquadFilter
+// getFrequencyResponse requires equal-length arrays; createPeriodicWave and
+// OscillatorNode.setPeriodicWave require equal-length non-empty real/imag.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -203,22 +213,43 @@ export class AudioBufferShim {
     return this._channelData[index];
   }
 
-  copyFromChannel(dest, channel) {
+  // copyFromChannel/copyToChannel take an optional bufferOffset (frame index,
+  // default 0). Spec: a negative or non-finite offset throws; a non-negative
+  // non-integer offset truncates toward zero; an offset past the end copies
+  // nothing. Destinations/sources must be real typed arrays (plain JS arrays
+  // throw a TypeError, matching the native surface).
+  _copyOffset(offset) {
+    if (offset === undefined) return 0;
+    const n = coerceFinite(offset);
+    if (n === null || n < 0) {
+      throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+        'AudioBuffer copy offset must be finite and non-negative', { offset });
+    }
+    return Math.floor(n);
+  }
+
+  copyFromChannel(dest, channel, bufferOffset) {
     const src = this.getChannelData(channel);
-    if (!dest || typeof dest.length !== 'number') {
+    if (!dest || typeof dest.length !== 'number' || typeof dest.set !== 'function'
+      || !ArrayBuffer.isView(dest)) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'copyFromChannel requires a typed-array destination');
     }
-    dest.set(src.subarray(0, Math.min(dest.length, src.length)));
+    const off = this._copyOffset(bufferOffset);
+    if (off >= src.length) return;
+    dest.set(src.subarray(off, off + dest.length));
   }
 
-  copyToChannel(src, channel) {
+  copyToChannel(src, channel, bufferOffset) {
     const dest = this.getChannelData(channel);
-    if (!src || typeof src.length !== 'number') {
+    if (!src || typeof src.length !== 'number' || typeof src.subarray !== 'function'
+      || !ArrayBuffer.isView(src)) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'copyToChannel requires a typed-array source');
     }
-    dest.set(src.subarray(0, Math.min(dest.length, src.length)));
+    const off = this._copyOffset(bufferOffset);
+    if (off >= dest.length) return;
+    dest.set(src.subarray(0, Math.min(src.length, dest.length - off)), off);
   }
 }
 
@@ -605,9 +636,12 @@ export class OscillatorNodeShim extends AudioNodeShim {
   }
 
   setPeriodicWave(wave) {
-    if (!wave || typeof wave !== 'object') {
+    if (!wave || typeof wave !== 'object'
+      || !wave.real || !wave.imag
+      || typeof wave.real.length !== 'number' || typeof wave.imag.length !== 'number'
+      || wave.real.length !== wave.imag.length || wave.real.length === 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'setPeriodicWave requires a periodic wave object');
+        'setPeriodicWave requires a PeriodicWave with equal-length non-empty real/imag arrays');
     }
     this._periodicWave = wave;
     return this;
@@ -795,12 +829,14 @@ export class BiquadFilterNodeShim extends AudioNodeShim {
   }
 
   getFrequencyResponse(frequencyHz, magResponse, phaseResponse) {
-    if (!magResponse || typeof magResponse.length !== 'number'
-      || !phaseResponse || typeof phaseResponse.length !== 'number') {
+    if (!frequencyHz || typeof frequencyHz.length !== 'number'
+      || !magResponse || typeof magResponse.length !== 'number'
+      || !phaseResponse || typeof phaseResponse.length !== 'number'
+      || frequencyHz.length !== magResponse.length
+      || magResponse.length !== phaseResponse.length) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'getFrequencyResponse requires two output arrays');
+        'getFrequencyResponse requires frequency, magnitude and phase arrays of equal length');
     }
-    void frequencyHz;
     for (let i = 0; i < magResponse.length; i += 1) magResponse[i] = 1;
     for (let i = 0; i < phaseResponse.length; i += 1) phaseResponse[i] = 0;
   }
@@ -831,6 +867,14 @@ export class DynamicsCompressorNodeShim extends AudioNodeShim {
   }
 
   get reduction() { return this._reduction; }
+}
+
+// Dedicated DelayNode class: reusing a GainNodeShim with _kind overwritten
+// leaked a gain AudioParam no real DelayNode has (delay.gain read 1).
+export class DelayNodeShim extends AudioNodeShim {
+  constructor(context, hooks) {
+    super(context, 'delay', hooks);
+  }
 }
 
 export class StereoPannerNodeShim extends AudioNodeShim {
@@ -1112,8 +1156,7 @@ export class AudioContextShim {
           { maxDelayTime });
       }
     }
-    const node = new GainNodeShim(this, this._hooks);
-    node._kind = 'delay';
+    const node = new DelayNodeShim(this, this._hooks);
     const cap = maxDelayTime === undefined ? 1 : coerceFinite(maxDelayTime);
     node.delayTime = new AudioParamShim(node, 'delayTime', 0, {
       minValue: 0,
@@ -1187,18 +1230,61 @@ export class AudioContextShim {
         if (n === fftSizeValue) return;
         fftSizeValue = n;
         node._freqData = new Uint8Array(n / 2);
-        node._timeData = new Uint8Array(n);
+        node._timeData = new Uint8Array(n).fill(128);
       },
     });
     Object.defineProperty(node, 'frequencyBinCount', {
       enumerable: true, configurable: true,
       get() { return fftSizeValue / 2; },
     });
-    node.minDecibels = -100;
-    node.maxDecibels = -30;
-    node.smoothingTimeConstant = 0.8;
+    // minDecibels/maxDecibels/smoothingTimeConstant were plain fields, so
+    // NaN, out-of-range smoothing and inverted dB ranges (min >= max) were
+    // recorded verbatim. Spec: smoothing in [0,1]; minDecibels must stay
+    // below maxDecibels and vice versa — violations throw and keep the old
+    // value.
+    let minDecibelsValue = -100;
+    let maxDecibelsValue = -30;
+    let smoothingValue = 0.8;
+    Object.defineProperty(node, 'minDecibels', {
+      enumerable: true, configurable: true,
+      get() { return minDecibelsValue; },
+      set(next) {
+        const n = coerceFinite(next);
+        if (n === null || n >= maxDecibelsValue) {
+          throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+            'AnalyserNode minDecibels must be finite and below maxDecibels', { minDecibels: next });
+        }
+        minDecibelsValue = n;
+      },
+    });
+    Object.defineProperty(node, 'maxDecibels', {
+      enumerable: true, configurable: true,
+      get() { return maxDecibelsValue; },
+      set(next) {
+        const n = coerceFinite(next);
+        if (n === null || n <= minDecibelsValue) {
+          throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+            'AnalyserNode maxDecibels must be finite and above minDecibels', { maxDecibels: next });
+        }
+        maxDecibelsValue = n;
+      },
+    });
+    Object.defineProperty(node, 'smoothingTimeConstant', {
+      enumerable: true, configurable: true,
+      get() { return smoothingValue; },
+      set(next) {
+        const n = coerceFinite(next);
+        if (n === null || n < 0 || n > 1) {
+          throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+            'AnalyserNode smoothingTimeConstant must be finite and in [0, 1]', { smoothingTimeConstant: next });
+        }
+        smoothingValue = n;
+      },
+    });
     node._freqData = new Uint8Array(node.frequencyBinCount);
-    node._timeData = new Uint8Array(node.fftSize);
+    // Silence in the byte time-domain is 128 (midpoint), not 0: games test
+    // `getByteTimeDomainData(...).some((v) => v !== 128)` for silence.
+    node._timeData = new Uint8Array(node.fftSize).fill(128);
     node.getFloatFrequencyData = (arr) => { if (arr) arr.fill(-100); };
     node.getFloatTimeDomainData = (arr) => { if (arr) arr.fill(0); };
     node.getByteFrequencyData = (arr) => { if (arr) arr.set(node._freqData.subarray(0, arr.length)); };
@@ -1348,9 +1434,10 @@ export class AudioContextShim {
 
   createPeriodicWave(real, imag, constraints) {
     this._assertOpen('createPeriodicWave');
-    if (!real || !imag || typeof real.length !== 'number' || typeof imag.length !== 'number') {
+    if (!real || !imag || typeof real.length !== 'number' || typeof imag.length !== 'number'
+      || real.length !== imag.length || real.length === 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'createPeriodicWave requires real and imag arrays');
+        'createPeriodicWave requires equal-length non-empty real and imag arrays');
     }
     void constraints;
     return Object.freeze({

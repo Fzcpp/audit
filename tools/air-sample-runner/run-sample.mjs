@@ -46,6 +46,7 @@
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
  *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
+ *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *
  * Environment:
@@ -243,6 +244,22 @@ function requirePositiveNumberArg(arg, raw) {
   return n;
 }
 
+// M738: pin the game's own render scale to its offered ladder (boxhead video
+// settings 0.5/0.75/1). Anything above the ladder top would upscale past
+// native resolution and is refused as a usage error, never silently accepted.
+export const PINNABLE_RENDER_SCALES = Object.freeze([0.5, 0.75, 1]);
+
+export function parsePinRenderScaleArg(raw) {
+  const n = Number(raw);
+  const snapped = Number.isFinite(n)
+    ? PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - n) < 1e-9)
+    : undefined;
+  if (snapped === undefined) {
+    throw new Error(`--pin-render-scale must be one of 0.5, 0.75, 1, got ${JSON.stringify(raw)}`);
+  }
+  return snapped;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -265,6 +282,18 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--height': options.height = requirePositiveIntArg(arg, next()); break;
       case '--dpr': options.dpr = requirePositiveNumberArg(arg, next()); break;
       case '--min-frames': options.minFrames = requirePositiveIntArg(arg, next()); break;
+      case '--pin-render-scale': options.pinRenderScale = parsePinRenderScaleArg(next()); break;
+      case '--pin-auto-quality': {
+        const value = next().trim().toLowerCase();
+        if (value === 'off' || value === '0' || value === 'false' || value === 'disable' || value === 'disabled') {
+          options.pinAutoQuality = false;
+        } else if (value === 'on' || value === '1' || value === 'true' || value === 'enable' || value === 'enabled') {
+          options.pinAutoQuality = true;
+        } else {
+          throw new Error(`--pin-auto-quality must be "off" or "on", got ${JSON.stringify(value)}`);
+        }
+        break;
+      }
       case '--script-errors': {
         const value = next();
         if (value !== 'throw' && value !== 'record') {
@@ -303,6 +332,8 @@ export function formatSampleHelp() {
     '  --height <px>            Runner viewport height (default: 900)',
     '  --dpr <n>                Runner device pixel ratio applied to Chrome emulation and page config (default: 1)',
     '  --min-frames <n>         Rendered frames required for ready (default: 3)',
+    '  --pin-render-scale <n>   Pin the game render-scale setting to 0.5|0.75|1 before capture for deterministic captures (default: unpinned)',
+    '  --pin-auto-quality <m>   Pin the adaptive quality ladder: off disables it, on leaves it enabled (default: unpinned)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
@@ -388,6 +419,14 @@ export function parseSamplePollValue(rawVal) {
     runtimeErrors,
     runtimeErrorCount: typeof parsed.runtimeErrorCount === 'number' ? parsed.runtimeErrorCount : runtimeErrors.length,
     webhostErrorCount: typeof parsed.webhostErrorCount === 'number' ? parsed.webhostErrorCount : null,
+    qualityPin: isObjectLike(parsed.qualityPin)
+      ? {
+        renderScale: typeof parsed.qualityPin.renderScale === 'number' && Number.isFinite(parsed.qualityPin.renderScale)
+          ? parsed.qualityPin.renderScale
+          : null,
+        autoQuality: typeof parsed.qualityPin.autoQuality === 'boolean' ? parsed.qualityPin.autoQuality : null,
+      }
+      : { renderScale: null, autoQuality: null },
   };
 }
 
@@ -454,12 +493,160 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * `presentedFrames` are canvas2d presenter counters and stay 0 in `webgl2-3d`, where rendered
  * frames count into `sharedGlFrames` / `sharedGlPresentedFrames` instead; `presentSkipped` /
  * `presentErrors` are recorded for attribution (a persistent present throw also surfaces in
- * `diagnostics.errors`, which `buildSampleReport` gates on).
+ * `diagnostics.errors`, which `buildSampleReport` gates on). Media-gate evidence (M713):
+ * `mediaGatedFrames` mirrors `frames.mediaGatedFrames` (boot M683 R5); `pendingGameCallbacks`
+ * mirrors `lastFrame.pendingGameCallbacks` (the gated frame result) and falls back to
+ * `frameQueue.pending` when the last frame was not a gated frame — never fabricated.
+ * Media/image evidence (M728, follow-up to M696 gap #2/#5): `imageResources` carries a trimmed,
+ * bounded copy of the boot's media snapshot (`pending` / `gatedFrames` / gate timing counts,
+ * `docImages` loader counters, `svg` registry counters incl. `error` + `renderPlanSupported`,
+ * texture `uploaded`/`failed`/`pages`) so a standard sample report shows e.g. svg
+ * `error=14/renderPlanSupported=false` or a timed-out gate without a raw-diagnostics probe;
+ * per-source pending lists are reduced to counts (never copied verbatim). Assembly evidence
+ * (M728, M696 root-cause #1): `assembly` carries the runtime snapshot's `lastFrame` counters
+ * (`instanceCount` / `drawCalls` / `textureUploads`, normally under
+ * `diagnostics.assembly.diagnostics.lastFrame` or `diagnostics.assembly.stats.lastFrame`) plus
+ * `drawnBoxes` / `drawnTextRuns` / `drawnGlyphs`, so `instanceCount=0` on a pass is visible
+ * instead of reading as healthy. `layout` / `documentSync` carry their stats counters
+ * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. All shaped
+ * fields are recorded-only (never fail the report by themselves, M622/M713 precedent); missing
+ * or junk values stay `null`, never fabricated.
  */
+function finiteOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// M728: bounded counter shaping for the media/assembly/layout evidence blocks. Only finite
+// numbers, booleans and short strings survive; everything else (object/array payloads such as
+// per-source pending lists) is dropped instead of copied into the report.
+function shapeCountBlock(src, fields) {
+  if (!isObjectLike(src) || Array.isArray(src)) return null;
+  const out = {};
+  for (const field of fields) {
+    const v = src[field];
+    // Field kind is fixed by the boot contract: `timedOut` / `renderPlanSupported` are
+    // booleans, everything else in these blocks is a finite counter. Reading a number
+    // field as a string (or vice versa) is junk evidence and stays null.
+    if (field === 'timedOut' || field === 'renderPlanSupported') {
+      out[field] = typeof v === 'boolean' ? v : null;
+    } else if (typeof v === 'number') {
+      out[field] = finiteOrNull(v);
+    } else {
+      out[field] = null;
+    }
+  }
+  return out;
+}
+
+const IMAGE_RESOURCES_FIELDS = {
+  gate: ['timeoutMs', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames'],
+  docImages: ['loadCalls', 'decoded', 'failed', 'pending', 'fetchCalls', 'decodeCalls', 'dataUrlCalls'],
+  svg: ['entries', 'pending', 'ready', 'error', 'decodeInFlight', 'decodedTotal', 'failedTotal', 'renderPlanSupported'],
+  textures: ['uploaded', 'failed', 'pages', 'poolFree', 'poolRetired', 'reused', 'highWater'],
+};
+
+function shapeImageResourcesSummary(imageResources) {
+  if (!isObjectLike(imageResources)) return null;
+  const out = {
+    state: typeof imageResources.state === 'string' ? imageResources.state.slice(0, 64) : null,
+    pending: finiteOrNull(imageResources.pending),
+    gatedFrames: finiteOrNull(imageResources.gatedFrames),
+  };
+  for (const [section, fields] of Object.entries(IMAGE_RESOURCES_FIELDS)) {
+    out[section] = shapeCountBlock(imageResources[section], fields);
+  }
+  return out;
+}
+
+/**
+ * Shape the live stage backing evidence (M738): the boot-time `screenCanvas`
+ * snapshot (`diagnostics.screenCanvas.width/height`, `round(viewport × dpr)`;
+ * the AIR host canvas at boot size), the zero-DOM probe's current stage canvas
+ * backing (`zeroDom.stageBacking`, read at refresh time; `#stage` when a
+ * game-owned renderer canvas exists, else `#air-canvas`, else the largest
+ * visible canvas since M738 round 2), and the screenshot settle poll's last
+ * read (`captured.stageBacking`, the size the PNG was taken at, with the
+ * `canvasId` it observed). All recorded-only; absent/junk values stay null,
+ * never fabricated, and a mismatch between the boot snapshot and the live
+ * backing is visible instead of silently absorbed by a later CDP downscale.
+ * Comparing `boot*` (host canvas) against `live*`/`settle*` (game stage
+ * canvas) shows a resize whenever the game renderer diverges from boot size.
+ */
+function shapeStageSummary(diag, sampleZeroDom, capturedStageBacking) {
+  const boot = diag && isObjectLike(diag.screenCanvas) ? diag.screenCanvas : null;
+  const probe = sampleZeroDom && isObjectLike(sampleZeroDom.stageBacking) ? sampleZeroDom.stageBacking : null;
+  const settle = isObjectLike(capturedStageBacking) ? capturedStageBacking : null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  const bootW = boot ? num(boot.width) : null;
+  const bootH = boot ? num(boot.height) : null;
+  const live = probe
+    ? {
+      width: num(probe.width),
+      height: num(probe.height),
+      clientWidth: num(probe.clientWidth),
+      clientHeight: num(probe.clientHeight),
+      canvasId: typeof probe.canvasId === 'string' && probe.canvasId.length > 0 ? probe.canvasId : null,
+    }
+    : null;
+  const liveW = live ? live.width : null;
+  const liveH = live ? live.height : null;
+  const settleBacking = settle
+    ? {
+      width: num(settle.width),
+      height: num(settle.height),
+      canvasId: typeof settle.canvasId === 'string' && settle.canvasId.length > 0 ? settle.canvasId : null,
+    }
+    : null;
+  const resizedAfterBoot = bootW !== null && liveW !== null && bootH !== null && liveH !== null
+    ? (bootW !== liveW || bootH !== liveH)
+    : null;
+  return {
+    bootWidth: bootW,
+    bootHeight: bootH,
+    bootDpr: boot ? num(boot.dpr) : null,
+    liveWidth: liveW,
+    liveHeight: liveH,
+    liveClientWidth: live ? live.clientWidth : null,
+    liveClientHeight: live ? live.clientHeight : null,
+    liveCanvasId: live ? live.canvasId : null,
+    settleWidth: settleBacking ? settleBacking.width : null,
+    settleHeight: settleBacking ? settleBacking.height : null,
+    settleCanvasId: settleBacking ? settleBacking.canvasId : null,
+    resizedAfterBoot,
+  };
+}
+
+function shapeAssemblySummary(assembly) {
+  if (!isObjectLike(assembly)) return null;
+  const asmDiag = isObjectLike(assembly.diagnostics) ? assembly.diagnostics : null;
+  const asmStats = isObjectLike(assembly.stats) ? assembly.stats : null;
+  const asmLastFrame = (asmDiag && isObjectLike(asmDiag.lastFrame) ? asmDiag.lastFrame : null)
+    || (asmStats && isObjectLike(asmStats.lastFrame) ? asmStats.lastFrame : null);
+  const lastInstanceCount = finiteOrNull(asmStats ? asmStats.lastInstanceCount : null);
+  return {
+    present: true,
+    engine: asmDiag && typeof asmDiag.engine === 'string' ? asmDiag.engine.slice(0, 64) : null,
+    frameCount: finiteOrNull(asmDiag ? asmDiag.frameCount : null),
+    layoutCount: finiteOrNull(asmDiag ? asmDiag.layoutCount : null),
+    drawnBoxes: finiteOrNull(asmDiag ? asmDiag.drawnBoxes : null),
+    drawnTextRuns: finiteOrNull(asmDiag ? asmDiag.drawnTextRuns : null),
+    drawnGlyphs: finiteOrNull(asmDiag ? asmDiag.drawnGlyphs : null),
+    errorCount: finiteOrNull(asmDiag ? asmDiag.errorCount : null),
+    // `instanceCount` comes from the runtime lastFrame (diagnostics first, stats fallback);
+    // `lastInstanceCount` is the assembly stats twin — recorded separately, never merged.
+    instanceCount: asmLastFrame ? finiteOrNull(asmLastFrame.instanceCount) : lastInstanceCount,
+    lastInstanceCount,
+    drawCalls: asmLastFrame ? finiteOrNull(asmLastFrame.drawCalls) : finiteOrNull(asmDiag ? asmDiag.drawCalls : null),
+    textureUploads: asmLastFrame ? finiteOrNull(asmLastFrame.textureUploads) : null,
+  };
+}
+
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const frames = diag && isObjectLike(diag.frames) ? diag.frames : null;
+  const lastFrame = diag && isObjectLike(diag.lastFrame) ? diag.lastFrame : null;
+  const frameQueue = diag && isObjectLike(diag.frameQueue) ? diag.frameQueue : null;
   const scripts = diag && isObjectLike(diag.scripts) ? diag.scripts : null;
   const runtimeErrors = Array.isArray(s.runtimeErrors) ? s.runtimeErrors : [];
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
@@ -487,6 +674,10 @@ export function shapeDiagnosticsSummary(sample) {
     sharedGlPresentedFrames: frames && typeof frames.sharedGlPresentedFrames === 'number' && Number.isFinite(frames.sharedGlPresentedFrames) ? frames.sharedGlPresentedFrames : null,
     presentSkipped: frames && typeof frames.presentSkipped === 'number' && Number.isFinite(frames.presentSkipped) ? frames.presentSkipped : null,
     presentErrors: frames && typeof frames.presentErrors === 'number' && Number.isFinite(frames.presentErrors) ? frames.presentErrors : null,
+    mediaGatedFrames: frames && typeof frames.mediaGatedFrames === 'number' && Number.isFinite(frames.mediaGatedFrames) ? frames.mediaGatedFrames : null,
+    pendingGameCallbacks: lastFrame && typeof lastFrame.pendingGameCallbacks === 'number' && Number.isFinite(lastFrame.pendingGameCallbacks)
+      ? lastFrame.pendingGameCallbacks
+      : (frameQueue && typeof frameQueue.pending === 'number' && Number.isFinite(frameQueue.pending) ? frameQueue.pending : null),
     scripts: scripts
       ? {
         executed: typeof scripts.executed === 'number' ? scripts.executed : null,
@@ -503,6 +694,13 @@ export function shapeDiagnosticsSummary(sample) {
       : null,
     baseUrl: diag && typeof diag.baseUrl === 'string' ? diag.baseUrl : (typeof s.baseUrl === 'string' ? s.baseUrl : null),
     viewport: diag && isObjectLike(diag.viewport) ? diag.viewport : null,
+    // M728 evidence blocks (recorded-only, see shapeDiagnosticsSummary doc): media snapshot,
+    // assembly lastFrame counters, layout/documentSync stats. Absent sources stay null.
+    imageResources: diag ? shapeImageResourcesSummary(diag.imageResources) : null,
+    stage: shapeStageSummary(diag, s.zeroDom, s.stageBacking),
+    assembly: diag ? shapeAssemblySummary(diag.assembly) : null,
+    layout: diag ? shapeCountBlock(diag.layout, ['captures', 'boxes', 'providerCalls', 'hits', 'runtimeHits', 'runtimeQueries', 'fallbackHits', 'rootFallback', 'misses', 'pairedNodes']) : null,
+    documentSync: diag ? shapeCountBlock(diag.documentSync, ['pairedNodes', 'syncedRecords', 'styleRecords']) : null,
   };
 }
 
@@ -623,6 +821,12 @@ export function buildSampleReport(captured = {}, options = {}) {
     ? cap.screenshotErrors
     : (Array.isArray(shotMeta.errors) ? shotMeta.errors : []);
   const screenshotErrors = errorsSource.slice(0, 8).map((entry) => String(entry).slice(0, 240));
+  const screenshotStageBacking = isObjectLike(cap.stageBacking)
+    ? cap.stageBacking
+    : (isObjectLike(shotMeta.stageBacking) ? shotMeta.stageBacking : null);
+  const screenshotSettle = isObjectLike(cap.screenshotSettle)
+    ? cap.screenshotSettle
+    : (isObjectLike(shotMeta.settle) ? shotMeta.settle : null);
   const screenshot = screenshotBytes && screenshotBytes.byteLength > 0
     ? {
       present: true,
@@ -630,6 +834,21 @@ export function buildSampleReport(captured = {}, options = {}) {
       via: screenshotVia,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
+      stageBacking: screenshotStageBacking
+        ? {
+          width: finiteOrNull(screenshotStageBacking.width),
+          height: finiteOrNull(screenshotStageBacking.height),
+          canvasId: typeof screenshotStageBacking.canvasId === 'string' && screenshotStageBacking.canvasId.length > 0
+            ? screenshotStageBacking.canvasId
+            : null,
+        }
+        : { width: null, height: null, canvasId: null },
+      settleStable: screenshotSettle && typeof screenshotSettle.stable === 'boolean'
+        ? screenshotSettle.stable
+        : null,
+      settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
+        ? screenshotSettle.polls
+        : null,
     }
     : {
       present: false,
@@ -637,6 +856,21 @@ export function buildSampleReport(captured = {}, options = {}) {
       via: screenshotVia,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
+      stageBacking: screenshotStageBacking
+        ? {
+          width: finiteOrNull(screenshotStageBacking.width),
+          height: finiteOrNull(screenshotStageBacking.height),
+          canvasId: typeof screenshotStageBacking.canvasId === 'string' && screenshotStageBacking.canvasId.length > 0
+            ? screenshotStageBacking.canvasId
+            : null,
+        }
+        : { width: null, height: null, canvasId: null },
+      settleStable: screenshotSettle && typeof screenshotSettle.stable === 'boolean'
+        ? screenshotSettle.stable
+        : null,
+      settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
+        ? screenshotSettle.polls
+        : null,
     };
   if (!screenshot.present) {
     reasons.push('screenshot missing or empty (fail-closed)');
@@ -660,7 +894,19 @@ export function buildSampleReport(captured = {}, options = {}) {
       dpr: positiveNumber(opts.dpr, DEFAULT_RUNNER_VIEWPORT.dpr),
       minFrames,
       scriptErrors: opts.scriptErrors === 'record' ? 'record' : 'throw',
+      pinRenderScale: typeof opts.pinRenderScale === 'number' && Number.isFinite(opts.pinRenderScale)
+        ? PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - opts.pinRenderScale) < 1e-9) ?? null
+        : null,
+      pinAutoQuality: typeof opts.pinAutoQuality === 'boolean' ? opts.pinAutoQuality : null,
     },
+    qualityPin: sample && isObjectLike(sample.qualityPin)
+      ? {
+        renderScale: typeof sample.qualityPin.renderScale === 'number' && Number.isFinite(sample.qualityPin.renderScale)
+          ? sample.qualityPin.renderScale
+          : null,
+        autoQuality: typeof sample.qualityPin.autoQuality === 'boolean' ? sample.qualityPin.autoQuality : null,
+      }
+      : { renderScale: null, autoQuality: null },
     chromePath: typeof cap.chromePath === 'string' ? cap.chromePath : null,
     chromeVersion: typeof cap.chromeVersion === 'string' ? cap.chromeVersion : null,
     diagnostics,
@@ -895,7 +1141,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    baseUrl: typeof s.baseUrl === "string" ? s.baseUrl : null,',
       '    runtimeErrors: errors,',
       '    runtimeErrorCount: typeof s.runtimeErrorCount === "number" ? s.runtimeErrorCount : null,',
-      '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null',
+      '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null,',
+      '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null }',
       '  };',
       '})())',
     ].join('\n');
@@ -936,7 +1183,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, attempts: 0, errors: [] };
+    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null } };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId);
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
@@ -945,6 +1192,8 @@ export async function captureSampleInChrome(options, deps = {}) {
           via: typeof shot.via === 'string' ? shot.via : null,
           attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
+          stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
+          settle: isObjectLike(shot.settle) ? shot.settle : { stable: null, polls: null },
         };
       }
     } catch (err) {
@@ -953,10 +1202,16 @@ export async function captureSampleInChrome(options, deps = {}) {
         via: null,
         attempts: 0,
         errors: [err && err.message ? String(err.message) : String(err)],
+        stageBacking: { width: null, height: null, canvasId: null },
+        settle: { stable: null, polls: null },
       };
     }
     partial.screenshotBytes = screenshotBytes;
     partial.screenshot = screenshotMeta;
+    if (sample && isObjectLike(screenshotMeta.stageBacking)) {
+      sample.stageBacking = screenshotMeta.stageBacking;
+      partial.sample = sample;
+    }
 
     // Re-poll the live sample after the screenshot wait so post-ready runtime failures
     // (e.g. a game loop that throws on a later frame) are collected before the report.
@@ -971,6 +1226,7 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (late.runtimeErrors.length >= (sample.runtimeErrors || []).length) sample.runtimeErrors = late.runtimeErrors;
         if (typeof late.runtimeErrorCount === 'number') sample.runtimeErrorCount = Math.max(late.runtimeErrorCount, sample.runtimeErrorCount || 0);
         if (typeof late.webhostErrorCount === 'number') sample.webhostErrorCount = Math.max(late.webhostErrorCount, sample.webhostErrorCount || 0);
+        if (isObjectLike(late.qualityPin)) sample.qualityPin = late.qualityPin;
         partial.sample = sample;
       }
     } catch {
@@ -1031,6 +1287,12 @@ export function buildRunnerUrl(serverUrl, options) {
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
   params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');
+  if (typeof options.pinRenderScale === 'number' && Number.isFinite(options.pinRenderScale)) {
+    params.set('pin-render-scale', String(options.pinRenderScale));
+  }
+  if (typeof options.pinAutoQuality === 'boolean') {
+    params.set('pin-auto-quality', options.pinAutoQuality ? '1' : '0');
+  }
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
 
@@ -1134,6 +1396,9 @@ export async function runSample(options = {}, deps = {}) {
       chromeVersion: (captured && captured.chromeVersion) || null,
       sample: (captured && captured.sample) || null,
       probe: (captured && captured.probe) || null,
+      stageBacking: (captured && captured.screenshot && isObjectLike(captured.screenshot.stageBacking))
+        ? captured.screenshot.stageBacking
+        : null,
       screenshotBytes: screenshotBytesOut,
       screenshot: (captured && captured.screenshot) || null,
       consoleMessages: (captured && captured.consoleMessages) || [],
@@ -1150,6 +1415,9 @@ export async function runSample(options = {}, deps = {}) {
       chromeVersion: typeof partial.chromeVersion === 'string' ? partial.chromeVersion : null,
       sample: partial.sample || null,
       probe: partial.probe || null,
+      stageBacking: partial.screenshot && isObjectLike(partial.screenshot.stageBacking)
+        ? partial.screenshot.stageBacking
+        : null,
       screenshotBytes: partial.screenshotBytes || null,
       screenshot: partial.screenshot || null,
       consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],

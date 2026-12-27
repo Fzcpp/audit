@@ -19,6 +19,7 @@ import { UNIT } from '../air-contracts/style-contract.mjs';
 import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
 
 export const VAR_MAX_DEPTH = 10;
+const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
 
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 const FILTER_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -397,6 +398,100 @@ function parseLchColor(text) {
   return srgbFromLab(l, c * Math.cos(rad), c * Math.sin(rad), a);
 }
 
+function srgbLinearToGamma(clampedLinear) {
+  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  return enc(clampedLinear);
+}
+
+function parseColorMix(text, currentColor, depth = 0) {
+  if (!(depth <= COLOR_MIX_MAX_DEPTH)) return null;
+  const m = /^color-mix\(([\s\S]*)\)$/i.exec(String(text).trim());
+  if (!m) return null;
+  const inner = m[1].trim();
+  if (!inner) return null;
+  let rest = inner;
+  const inMatch = /^in\s+([a-z-]+(?:\s+[a-z-]+)?)\s*,/i.exec(rest);
+  if (!inMatch) return null;
+  const space = inMatch[1].trim().toLowerCase().replace(/\s+/g, ' ');
+  let interpolation = 'gamma';
+  if (space === 'srgb') interpolation = 'gamma';
+  else if (space === 'srgb-linear') interpolation = 'linear';
+  // Legacy gradient-path spellings (pre-M739): `in srgb linear` / `in srgb gamma`.
+  else if (space === 'srgb linear') interpolation = 'linear';
+  else if (space === 'srgb gamma') interpolation = 'gamma';
+  else return null;
+  rest = rest.slice(inMatch[0].length);
+  const parts = splitTopLevel(rest, ',').map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const parseSide = (side) => {
+    const tokens = splitValueTokens(side);
+    if (tokens.length < 1 || tokens.length > 2) return null;
+    let colorToken = null;
+    let percent = null;
+    for (const tok of tokens) {
+      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+        if (percent !== null) return null;
+        percent = Number(tok.slice(0, -1));
+        continue;
+      }
+      if (colorToken !== null) return null;
+      colorToken = tok;
+    }
+    if (colorToken === null) return null;
+    const color = parseColor(colorToken, currentColor, depth + 1);
+    if (!color) return null;
+    if (percent !== null && !(percent >= 0)) return null;
+    return { color, percent };
+  };
+  const a = parseSide(parts[0]);
+  const b = parseSide(parts[1]);
+  if (!a || !b) return null;
+  let pa = a.percent;
+  let pb = b.percent;
+  if (pa === null && pb === null) {
+    pa = 50;
+    pb = 50;
+  } else if (pa === null) {
+    pa = Math.max(0, 100 - pb);
+  } else if (pb === null) {
+    pb = Math.max(0, 100 - pa);
+  }
+  const sum = pa + pb;
+  if (!(sum > 0) || !Number.isFinite(sum)) return null;
+  const wa = pa / sum;
+  const wb = pb / sum;
+  const mixedA = (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100);
+  const unpremultiply = (ca, cb) => {
+    if (!(mixedA > 0)) return 0;
+    return (ca * a.color.a * wa + cb * b.color.a * wb) / mixedA;
+  };
+  if (interpolation === 'linear') {
+    const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+    const mixChannel = (ca, cb) => {
+      const la = lin(Math.max(0, Math.min(1, ca)));
+      const lb = lin(Math.max(0, Math.min(1, cb)));
+      const preA = la * a.color.a * wa;
+      const preB = lb * b.color.a * wb;
+      if (!(mixedA > 0)) return 0;
+      const linearMixed = (preA + preB) / mixedA;
+      const clamped = Math.max(0, Math.min(1, linearMixed));
+      return srgbLinearToGamma(clamped);
+    };
+    return rgba(
+      mixChannel(a.color.r, b.color.r),
+      mixChannel(a.color.g, b.color.g),
+      mixChannel(a.color.b, b.color.b),
+      mixedA,
+    );
+  }
+  return rgba(
+    unpremultiply(a.color.r, b.color.r),
+    unpremultiply(a.color.g, b.color.g),
+    unpremultiply(a.color.b, b.color.b),
+    mixedA,
+  );
+}
+
 function parseSrgbColorFunction(text) {
   const m = /^color\((.*)\)$/is.exec(text);
   if (!m) return null;
@@ -415,7 +510,9 @@ function parseSrgbColorFunction(text) {
 /**
  * Parse a CSS color into normalized `{ r, g, b, a }` floats (0..1 each).
  * Supports #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() both comma and space/slash
- * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(), color(srgb ...),
+ * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(), color(srgb ...)
+ * and color-mix(in srgb / srgb-linear, ...) in every color context (nested
+ * mixes included; other interpolation spaces yield null),
  * `transparent`, common named colors and `currentColor` (resolved from
  * the optional `currentColor` argument; when absent `currentColor` yields null).
  * Comma and space/slash forms are accepted where CSS defines them; `none`
@@ -429,14 +526,14 @@ function parseSrgbColorFunction(text) {
  * @param {{r:number,g:number,b:number,a:number}|string|null} [currentColor]
  * @returns {{r:number,g:number,b:number,a:number}|null}
  */
-export function parseColor(text, currentColor = null) {
+export function parseColor(text, currentColor = null, mixDepth = 0) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
   if (lower === 'currentcolor') {
     if (!currentColor) return null;
-    if (typeof currentColor === 'string') return parseColor(currentColor, null);
+    if (typeof currentColor === 'string') return parseColor(currentColor, null, mixDepth);
     if (typeof currentColor === 'object' && Number.isFinite(currentColor.r)) {
       return rgba(currentColor.r, currentColor.g, currentColor.b, currentColor.a === undefined ? 1 : currentColor.a);
     }
@@ -450,6 +547,7 @@ export function parseColor(text, currentColor = null) {
   if (/^oklch\(/i.test(trimmed)) return parseOklchColor(trimmed);
   if (/^lab\(/i.test(trimmed)) return parseLabColor(trimmed);
   if (/^lch\(/i.test(trimmed)) return parseLchColor(trimmed);
+  if (/^color-mix\(/i.test(trimmed)) return parseColorMix(trimmed, currentColor, mixDepth);
   if (/^color\(/i.test(trimmed)) return parseSrgbColorFunction(trimmed);
   const named = NAMED_COLORS[lower];
   if (named) return rgba(named[0] / 255, named[1] / 255, named[2] / 255, named[3]);
@@ -1711,65 +1809,8 @@ export function parseShadowList(text, opts = {}) {
   return layers;
 }
 
-function parseColorMix(text, fallbackColor) {
-  const m = /^color-mix\(\s*in\s+srgb(?:\s+(?:linear|gamma))?\s*,([\s\S]*)\)$/i.exec(String(text).trim());
-  if (!m) return null;
-  const parts = splitTopLevel(m[1], ',').map((p) => p.trim());
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-  const parseSide = (side) => {
-    const tokens = splitValueTokens(side);
-    if (tokens.length < 1 || tokens.length > 2) return null;
-    let colorToken = null;
-    let percent = null;
-    for (const tok of tokens) {
-      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
-        if (percent !== null) return null;
-        percent = Number(tok.slice(0, -1));
-        continue;
-      }
-      if (colorToken !== null) return null;
-      colorToken = tok;
-    }
-    if (colorToken === null) return null;
-    const color = parseColor(colorToken, fallbackColor);
-    if (!color) return null;
-    if (percent !== null && !(percent >= 0)) return null;
-    return { color, percent };
-  };
-  const a = parseSide(parts[0]);
-  const b = parseSide(parts[1]);
-  if (!a || !b) return null;
-  let pa = a.percent;
-  let pb = b.percent;
-  if (pa === null && pb === null) {
-    pa = 50;
-    pb = 50;
-  } else if (pa === null) {
-    pa = Math.max(0, 100 - pb);
-  } else if (pb === null) {
-    pb = Math.max(0, 100 - pa);
-  }
-  const sum = pa + pb;
-  if (!(sum > 0) || !Number.isFinite(sum)) return null;
-  const wa = pa / sum;
-  const wb = pb / sum;
-  const mixedA = (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100);
-  const unpremultiply = (ca, cb) => {
-    if (!(mixedA > 0)) return 0;
-    return (ca * a.color.a * wa + cb * b.color.a * wb) / mixedA;
-  };
-  return rgba(
-    unpremultiply(a.color.r, b.color.r),
-    unpremultiply(a.color.g, b.color.g),
-    unpremultiply(a.color.b, b.color.b),
-    mixedA,
-  );
-}
-
 function parseGradientColorStopToken(tok, fallbackColor) {
   if (tok.toLowerCase() === 'currentcolor') return { ...fallbackColor };
-  const mixed = parseColorMix(tok, fallbackColor);
-  if (mixed) return mixed;
   return parseColor(tok, fallbackColor);
 }
 
@@ -1806,8 +1847,8 @@ function parseGradientPositionToken(tok, type) {
  * Conic stops accept angle positions (`90deg`, `0.25turn`) normalized to fractions.
  * `calc()/clamp()/min()/max()` stop positions the evaluator can check keep
  * `position: null` and carry `length: { value: 0, unit: 'calc', expression }`.
- * `color-mix(in srgb, ...)` color stops resolve in sRGB in this parser only
- * (`parseColor` still returns null for `color-mix()`). Conic gradients return
+ * `color-mix(in srgb / srgb-linear, ...)` color stops resolve through
+ * `parseColor` (broad color-mix support). Conic gradients return
  * `{ type: 'conic', angle, descriptor, stops }` where `angle` is the `from`
  * angle in degrees (or null) and `descriptor` is the `at ...` position text
  * (or null); the frozen GRAD_REF / shader path has no conic kind, so callers
@@ -2681,6 +2722,10 @@ function parseClipPosition(tokens) {
  *
  * Returns null for `none`, unsupported shapes (`url()`, `path()`, boxes),
  * fewer than three polygon points, negative radii, or malformed input.
+ * Symbolic `calc()` coordinates stay symbolic here (parse-time regex
+ * lookahead cannot know the reference box); render consumers resolve them
+ * through `resolveClipPath` (M739) against the element box, which applies
+ * the per-axis clamp contract below before any stencil/shader use.
  *
  * @param {string} text
  * @returns {object|null}
@@ -2790,6 +2835,247 @@ export function parseClipPath(text) {
       if (!radiusX || !radiusY) return null;
     }
     return { type: 'ellipse', radiusX, radiusY, position };
+  }
+  return null;
+}
+
+function clipLengthValuePx(len, axisBase, ctx) {
+  if (!len || len.type !== 'length') return null;
+  if (len.unit === 'calc') {
+    const res = evaluateCalc(len.expression, {
+      parentFontSize: ctx.parentFontSize,
+      rootFontSize: ctx.rootFontSize,
+      viewport: ctx.viewport,
+      percentBase: axisBase,
+    });
+    if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) return null;
+    return res.value;
+  }
+  const parsed = { value: len.value, unit: len.unit };
+  const px = resolveLength(parsed, {
+    parentFontSize: ctx.parentFontSize,
+    rootFontSize: ctx.rootFontSize,
+    viewport: ctx.viewport,
+    percentBase: axisBase,
+  });
+  return px !== null && Number.isFinite(px) ? px : null;
+}
+
+function clipPositionPx(item, axisBase, ctx, isX) {
+  if (!item) return null;
+  if (item.type === 'length') return clipLengthValuePx(item, axisBase, ctx);
+  if (item.type === 'keyword') {
+    switch (item.value) {
+      case 'left': return isX ? 0 : null;
+      case 'right': return isX ? axisBase : null;
+      case 'top': return isX ? null : 0;
+      case 'bottom': return isX ? null : axisBase;
+      case 'center': return axisBase / 2;
+      default: return null;
+    }
+  }
+  return null;
+}
+
+function clipSideDistancePx(item, cx, cy, isX, ctx) {
+  if (!item || item.type !== 'keyword') return null;
+  if (item.value === 'closest-side' || item.value === 'farthest-side') {
+    if (isX === null) {
+      const distances = [cx, ctx.width - cx, cy, ctx.height - cy];
+      return item.value === 'closest-side' ? Math.min(...distances) : Math.max(...distances);
+    }
+    const base = isX ? ctx.width : ctx.height;
+    const c = isX ? cx : cy;
+    return item.value === 'closest-side' ? Math.min(c, base - c) : Math.max(c, base - c);
+  }
+  if (item.value === 'closest-corner') {
+    return Math.min(
+      Math.hypot(cx, cy),
+      Math.hypot(ctx.width - cx, cy),
+      Math.hypot(cx, ctx.height - cy),
+      Math.hypot(ctx.width - cx, ctx.height - cy),
+    );
+  }
+  if (item.value === 'farthest-corner') {
+    return Math.max(
+      Math.hypot(cx, cy),
+      Math.hypot(ctx.width - cx, cy),
+      Math.hypot(cx, ctx.height - cy),
+      Math.hypot(ctx.width - cx, ctx.height - cy),
+    );
+  }
+  return null;
+}
+
+function clipRadiusPx(item, cx, cy, isX, ctx) {
+  if (!item) return null;
+  if (item.type === 'length') {
+    const base = isX ? ctx.width : ctx.height;
+    const px = clipLengthValuePx(item, base, ctx);
+    if (px === null) return null;
+    return Math.max(0, px);
+  }
+  if (item.type === 'keyword') {
+    if (item.value === 'closest-side' || item.value === 'farthest-side') {
+      return clipSideDistancePx(item, cx, cy, isX, ctx);
+    }
+    return clipSideDistancePx(item, cx, cy, isX, ctx);
+  }
+  return null;
+}
+
+/**
+ * Resolve a parsed `clip-path` shape (from `parseClipPath`) against a
+ * concrete reference box into absolute px geometry (M739 consumption path).
+ *
+ * This is the render-consumption contract for symbolic coordinates:
+ * `calc()/clamp()/min()/max()` expressions (polygon points, inset offsets,
+ * round radii, circle/ellipse radii and `at` positions) are evaluated with
+ * `evaluateCalc` against the axis percent base (x/width-axis values use box
+ * width, y/height-axis values use box height; circle radius uses the
+ * percentage formula `sqrt(w²+h²)/sqrt(2)`; `em`/`rem`/`vw`/`vh` use the
+ * context font sizes / viewport). Plain px/%/em/rem/vw/vh lengths resolve
+ * through `resolveLength` with the same axis base. Keywords resolve as
+ * positions (`left/top=0`, `right/bottom=axis`, `center=axis/2`) or radii
+ * (`closest-side`/`farthest-side`/`closest-corner`/`farthest-corner`).
+ *
+ * Clamp contract (applied here, before any stencil/shader use):
+ *  - polygon coordinates: unclamped (CSS permits points outside the box;
+ *    the rasterizer clips to the canvas/viewport).
+ *  - inset offsets: unclamped (negative offsets expand the clip; CSS
+ *    allows overflow beyond the box).
+ *  - `inset() round` radii, circle radius, ellipse radii: clamped to >= 0
+ *    (a calc() evaluating negative, e.g. `circle(calc(50% - 2000px))` on a
+ *    small box, yields radius 0 — the empty shape — never a negative
+ *    radius handed to the shader). Elliptical corner radii are additionally
+ *    scaled down by the CSS Backgrounds corner-overlap rule so adjacent
+ *    radii never exceed the edge length (mirrors the noted
+ *    `roundedCoverage` behaviour in docs/03).
+ *  - positions: unclamped (centers may sit outside the box).
+ *
+ * Returns null when the shape is null/unknown, the box is non-positive or
+ * non-finite, or any coordinate cannot be evaluated. Inputs are not
+ * mutated; the returned object carries only px numbers:
+ *  - `{ type: 'polygon', fillRule, points: [{x, y}] }`
+ *  - `{ type: 'inset', top, right, bottom, left, round: {horizontal: [tl,tr,br,bl], vertical: [..]|null}|null }`
+ *  - `{ type: 'circle', radius, centerX, centerY }`
+ *  - `{ type: 'ellipse', radiusX, radiusY, centerX, centerY }`
+ *
+ * @param {object|null} shape parsed clip-path from `parseClipPath`
+ * @param {{width:number, height:number, viewport?:{width:number,height:number}, parentFontSize?:number, rootFontSize?:number}} box
+ * @returns {object|null}
+ */
+export function resolveClipPath(shape, box) {
+  if (!shape || typeof shape !== 'object') return null;
+  if (!box || typeof box !== 'object') return null;
+  const width = Number(box.width);
+  const height = Number(box.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  const ctx = {
+    width,
+    height,
+    viewport: box.viewport && typeof box.viewport === 'object' ? box.viewport : { width, height },
+    parentFontSize: box.parentFontSize === undefined ? 16 : box.parentFontSize,
+    rootFontSize: box.rootFontSize === undefined ? 16 : box.rootFontSize,
+  };
+  if (!Number.isFinite(Number(ctx.parentFontSize)) || !Number.isFinite(Number(ctx.rootFontSize))) return null;
+  ctx.parentFontSize = Number(ctx.parentFontSize);
+  ctx.rootFontSize = Number(ctx.rootFontSize);
+  if (shape.type === 'polygon') {
+    if (!Array.isArray(shape.points) || shape.points.length < 3) return null;
+    const points = [];
+    for (const pt of shape.points) {
+      const x = clipPositionPx(pt && pt.x, width, ctx, true);
+      const y = clipPositionPx(pt && pt.y, height, ctx, false);
+      if (x === null || y === null) return null;
+      points.push({ x, y });
+    }
+    const fillRule = shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
+    return { type: 'polygon', fillRule, points };
+  }
+  if (shape.type === 'inset') {
+    const top = clipLengthValuePx(shape.top, height, ctx);
+    const right = clipLengthValuePx(shape.right, width, ctx);
+    const bottom = clipLengthValuePx(shape.bottom, height, ctx);
+    const left = clipLengthValuePx(shape.left, width, ctx);
+    if (top === null || right === null || bottom === null || left === null) return null;
+    let round = null;
+    if (shape.round !== null && shape.round !== undefined) {
+      const horizItems = Array.isArray(shape.round.horizontal) ? shape.round.horizontal : [];
+      const vertItems = Array.isArray(shape.round.vertical) ? shape.round.vertical : null;
+      if (horizItems.length !== 4) return null;
+      const horizontal = [];
+      for (let i = 0; i < 4; i += 1) {
+        const px = clipLengthValuePx(horizItems[i], width, ctx);
+        if (px === null) return null;
+        horizontal.push(Math.max(0, px));
+      }
+      let vertical = null;
+      if (vertItems !== null) {
+        if (vertItems.length !== 4) return null;
+        vertical = [];
+        for (let i = 0; i < 4; i += 1) {
+          const px = clipLengthValuePx(vertItems[i], height, ctx);
+          if (px === null) return null;
+          vertical.push(Math.max(0, px));
+        }
+      }
+      const effH = vertical || horizontal;
+      const innerW = Math.max(0, width - left - right);
+      const innerH = Math.max(0, height - top - bottom);
+      let scale = 1;
+      const edgeChecks = [
+        [horizontal[0] + horizontal[1], innerW],
+        [horizontal[3] + horizontal[2], innerW],
+        [effH[0] + effH[3], innerH],
+        [effH[1] + effH[2], innerH],
+      ];
+      for (const [sum, edge] of edgeChecks) {
+        if (sum > edge && sum > 0) scale = Math.min(scale, edge / sum);
+      }
+      if (scale < 1) {
+        for (let i = 0; i < 4; i += 1) horizontal[i] *= scale;
+        if (vertical) {
+          for (let i = 0; i < 4; i += 1) vertical[i] *= scale;
+        }
+      }
+      round = { horizontal, vertical };
+    }
+    return { type: 'inset', top, right, bottom, left, round };
+  }
+  if (shape.type === 'circle' || shape.type === 'ellipse') {
+    const cx = clipPositionPx(shape.position && shape.position.x, width, ctx, true);
+    const cy = clipPositionPx(shape.position && shape.position.y, height, ctx, false);
+    if (cx === null || cy === null) return null;
+    if (shape.type === 'circle') {
+      let radius;
+      const item = shape.radius;
+      if (item && item.type === 'length') {
+        if (item.unit === '%' || item.unit === 'calc') {
+          const pctBase = Math.sqrt(width * width + height * height) / Math.SQRT2;
+          const px = clipLengthValuePx(item, pctBase, ctx);
+          if (px === null) return null;
+          radius = Math.max(0, px);
+        } else {
+          const px = clipLengthValuePx(item, width, ctx);
+          if (px === null) return null;
+          radius = Math.max(0, px);
+        }
+      } else if (item && item.type === 'keyword') {
+        // Circle radii are axis-agnostic: closest/farthest-side measure to the
+        // nearest/farthest edge in any dimension (isX null), unlike ellipse
+        // per-axis radii. Corner keywords already use all four corners.
+        const circleIsX = (item.value === 'closest-side' || item.value === 'farthest-side') ? null : true;
+        radius = clipSideDistancePx(item, cx, cy, circleIsX, ctx);
+        if (radius === null) return null;
+        radius = Math.max(0, radius);
+      } else return null;
+      return { type: 'circle', radius, centerX: cx, centerY: cy };
+    }
+    const radiusX = clipRadiusPx(shape.radiusX, cx, cy, true, ctx);
+    const radiusY = clipRadiusPx(shape.radiusY, cx, cy, false, ctx);
+    if (radiusX === null || radiusY === null) return null;
+    return { type: 'ellipse', radiusX, radiusY, centerX: cx, centerY: cy };
   }
   return null;
 }

@@ -58,11 +58,26 @@ export function multiplyColorMatrices(a, b) {
   return out;
 }
 
+function finiteStepArray(value, length, label) {
+  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
+    throw new TypeError(`${label} must be an array`);
+  }
+  if (value.length !== length) {
+    throw new TypeError(`${label} must have ${length} entries`);
+  }
+  return Array.from(value, (entry, index) => {
+    const n = Number(entry);
+    if (!Number.isFinite(n)) throw new RangeError(`${label}[${index}] must be finite`);
+    return n;
+  });
+}
+
 /**
  * Explicit offline single-matrix composition of an ordered step list. This is NOT equivalent to
  * the stepwise clamp pipeline required by W3C Filter Effects / docs/03 9.2 when intermediate values
  * can leave [0,1]; use the `steps` list returned by buildFilterState / buildFilterMatrix for rendering.
  */
+
 export function composeFilterMatrices(steps) {
   const matrix = identityMatrix();
   const offset = [0, 0, 0];
@@ -74,15 +89,24 @@ export function composeFilterMatrices(steps) {
     if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
       throw new TypeError('composeFilterMatrices: each step needs a 9-element matrix');
     }
-    const off = step.offset || step.offsets || [0, 0, 0];
-    const nextMatrix = multiplyColorMatrices(step.matrix, matrix);
+    const stepMatrix = finiteStepArray(step.matrix, 9, 'composeFilterMatrices: step.matrix');
+    const rawOffset = step.offset !== undefined && step.offset !== null
+      ? step.offset
+      : (step.offsets !== undefined && step.offsets !== null ? step.offsets : [0, 0, 0]);
+    const off = finiteStepArray(rawOffset, 3, 'composeFilterMatrices: step.offset');
+    const nextMatrix = multiplyColorMatrices(stepMatrix, matrix);
     const nextOffset = [0, 1, 2].map(
-      (r) => step.matrix[r * 3] * offset[0] + step.matrix[r * 3 + 1] * offset[1] + step.matrix[r * 3 + 2] * offset[2] + off[r],
+      (r) => stepMatrix[r * 3] * offset[0] + stepMatrix[r * 3 + 1] * offset[1] + stepMatrix[r * 3 + 2] * offset[2] + off[r],
     );
     for (let i = 0; i < 9; i += 1) matrix[i] = nextMatrix[i];
     for (let i = 0; i < 3; i += 1) offset[i] = nextOffset[i];
-    if (step.alpha !== undefined) alpha *= step.alpha;
+    if (step.alpha !== undefined && step.alpha !== null) {
+      const stepAlpha = Number(step.alpha);
+      if (!Number.isFinite(stepAlpha)) throw new RangeError('composeFilterMatrices: step.alpha must be finite');
+      alpha *= stepAlpha;
+    }
   }
+  if (!Number.isFinite(alpha)) throw new RangeError('composeFilterMatrices: alpha must be finite');
   return { matrix, offset, alpha };
 }
 
@@ -357,12 +381,19 @@ export function buildFilterMatrix(input, value) {
           }
           return n;
         });
+        let stepAlpha = 1;
+        if (step.alpha !== undefined && step.alpha !== null) {
+          stepAlpha = Number(step.alpha);
+          if (!Number.isFinite(stepAlpha)) {
+            throw new RangeError(`buildFilterMatrix: steps[${index}].alpha must be finite`);
+          }
+        }
         return {
           name: step.name || 'step',
           value: step.value,
           matrix,
           offset: normalizeFilterOffset(step),
-          alpha: 1,
+          alpha: stepAlpha,
         };
       });
       const alpha = input.alpha !== undefined ? Number(input.alpha) : 1;
@@ -489,6 +520,24 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   if (!rgb || typeof rgb.length !== 'number' || rgb.length < 3) {
     throw new TypeError('applyFilterMatrix: rgb must be [r, g, b] or [r, g, b, a]');
   }
+  // Fail closed on non-finite input channels instead of propagating NaN into shader-ready output
+  // (clamp01 leaves NaN untouched). Finite out-of-range channels still clamp as before.
+  for (let i = 0; i < Math.min(4, rgb.length); i += 1) {
+    if (!Number.isFinite(Number(rgb[i]))) {
+      throw new RangeError(`applyFilterMatrix: rgb[${i}] must be finite, got ${String(rgb[i])}`);
+    }
+  }
+  if (offset !== undefined && offset !== null) {
+    if (!Array.isArray(offset) && !ArrayBuffer.isView(offset)) {
+      throw new TypeError('applyFilterMatrix: offset must be a 3-element array');
+    }
+    if (offset.length < 3) throw new TypeError('applyFilterMatrix: offset must be a 3-element array');
+    for (let i = 0; i < 3; i += 1) {
+      if (!Number.isFinite(Number(offset[i]))) {
+        throw new RangeError(`applyFilterMatrix: offset[${i}] must be finite, got ${String(offset[i])}`);
+      }
+    }
+  }
   if (!matrixOrState || typeof matrixOrState !== 'object') {
     throw new TypeError('applyFilterMatrix: matrixOrState must be a filter descriptor, step object or 9-element array');
   }
@@ -500,17 +549,30 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
       if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
         throw new TypeError('applyFilterMatrix: each step needs a 9-element matrix');
       }
-      const stepOffset = step.offset || step.offsets || [0, 0, 0];
-      current = applyMatrixStep(step.matrix, stepOffset, current);
+      const matrix = finiteStepArray(step.matrix, 9, 'applyFilterMatrix: step.matrix');
+      const rawStepOffset = step.offset !== undefined && step.offset !== null
+        ? step.offset
+        : (step.offsets !== undefined && step.offsets !== null ? step.offsets : [0, 0, 0]);
+      const stepOffset = finiteStepArray(rawStepOffset, 3, 'applyFilterMatrix: step.offset');
+      if (step.alpha !== undefined && step.alpha !== null && !Number.isFinite(Number(step.alpha))) {
+        throw new RangeError('applyFilterMatrix: step.alpha must be finite');
+      }
+      current = applyMatrixStep(matrix, stepOffset, current);
     }
     color = current;
     filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState)) {
     if (matrixOrState.length !== 9) throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
-    color = applyMatrixStep(matrixOrState, readMetaOffset(matrixOrState, offset), rgb);
+    const matrix = finiteStepArray(matrixOrState, 9, 'applyFilterMatrix: matrix');
+    const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
+    const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
+    color = applyMatrixStep(matrix, off, rgb);
     filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState.matrix) && matrixOrState.matrix.length === 9) {
-    color = applyMatrixStep(matrixOrState.matrix, readMetaOffset(matrixOrState, offset), rgb);
+    const matrix = finiteStepArray(matrixOrState.matrix, 9, 'applyFilterMatrix: matrix');
+    const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
+    const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
+    color = applyMatrixStep(matrix, off, rgb);
     filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
   } else {
     throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');

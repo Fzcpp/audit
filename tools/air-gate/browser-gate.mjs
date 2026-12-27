@@ -1477,10 +1477,18 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
  */
 export function exitCodeForReport(report) {
   if (!report || typeof report !== 'object' || Array.isArray(report)) return 1;
+  if (report.schema !== BROWSER_GATE_SCHEMA) return 1;
   if (report.ok !== true) return 1;
   if (!Array.isArray(report.gates) || report.gates.length === 0) return 1;
+  const seen = new Set();
   for (const gate of report.gates) {
     if (!gate || typeof gate !== 'object' || typeof gate.id !== 'string' || gate.pass !== true) return 1;
+    if (seen.has(gate.id)) return 1;
+    seen.add(gate.id);
+    if (!BROWSER_GATE_IDS.includes(gate.id)) return 1;
+  }
+  for (const id of BROWSER_GATE_IDS) {
+    if (!seen.has(id)) return 1;
   }
   return 0;
 }

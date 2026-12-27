@@ -116,6 +116,7 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
         || spec.startsWith('../air-input/')
         || spec.startsWith('../air-assembly/')
         || spec.startsWith('../air-audio/')
+        || spec.startsWith('../air-composite/')
         || spec.startsWith('../air-svg/');
       assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
     }

@@ -159,7 +159,7 @@ import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './cs
 import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
-import { adaptBackgroundLayersForPaint } from './background-layers-adapter.mjs';
+import { adaptBackgroundLayersForPaint, adaptBoxExtrasForPaint } from './background-layers-adapter.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
 
@@ -757,14 +757,19 @@ export function createAir1RuntimeAssembly(options = {}) {
       metricsProvider: fontEngine.metricsProvider,
     };
     if (typeof styleResolver.getBoxExtras === 'function') {
-      deps.boxExtrasOf = (node) => styleResolver.getBoxExtras(node);
+      // M724: box extras can carry a backgroundLayers list that the render
+      // plan consumes ahead of the getBackgroundLayers provider, so run the
+      // same conic paint guard over extras records as over layer providers.
+      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(styleResolver.getBoxExtras(node));
     }
     if (
       typeof styleResolver.resolvePseudo === 'function'
       && typeof styleResolver.getPseudoContent === 'function'
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
-      deps.pseudoBoxExtrasOf = (node, pseudo) => styleResolver.getBoxExtras(node, pseudo);
+      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(
+        styleResolver.getBoxExtras(node, pseudo),
+      );
     }
     if (typeof styleResolver.getBackgroundLayers === 'function') {
       // M709 (M685 G6 follow-up): the resolver exposes conic gradient layers as metadata, but

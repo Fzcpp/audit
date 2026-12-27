@@ -1221,8 +1221,10 @@ test('browser-gate: two runs produce deep-equal, byte-identical JSON reports wit
 });
 
 test('browser-gate: exitCodeForReport cross-checks ok and gates and rejects forged/malformed reports', () => {
-  assert.equal(exitCodeForReport({ ok: true, gates: [{ id: 'a', pass: true }] }), 0);
-  assert.equal(exitCodeForReport({ ok: true, gates: [{ id: 'a', pass: false }] }), 1);
+  assert.equal(exitCodeForReport({ schema: 'air-browser-gate/1', ok: true, gates: BROWSER_GATE_IDS.map((id) => ({ id, pass: true, status: 'evaluated', reasons: [] })) }), 0);
+  assert.equal(exitCodeForReport({ ok: true, gates: [{ id: 'a', pass: true }] }), 1);
+  assert.equal(exitCodeForReport({ schema: 'air-browser-gate/1', ok: true, gates: [{ id: 'a', pass: true }] }), 1);
+  assert.equal(exitCodeForReport({ schema: 'air-browser-gate/1', ok: true, gates: BROWSER_GATE_IDS.map((id) => ({ id, pass: id === 'probe' ? false : true, status: 'evaluated', reasons: [] })) }), 1);
   assert.equal(exitCodeForReport({ ok: false, gates: [{ id: 'a', pass: true }] }), 1);
   assert.equal(exitCodeForReport({ ok: true, gates: [] }), 1);
   assert.equal(exitCodeForReport({ ok: true }), 1);
