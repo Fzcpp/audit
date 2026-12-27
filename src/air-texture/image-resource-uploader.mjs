@@ -75,7 +75,11 @@
 // resolution, normalization, or texture-manager failure for a known src is
 // recorded via getError(src) (failing closed on a previously published entry)
 // instead of propagating unrecorded, so getError/getStats stay authoritative
-// for every failure mode, including hostile doc/decoded getters.
+// for every failure mode, including hostile doc/decoded getters. M774
+// completes the last two: a sync-level missing-manager failure records
+// under every cached src, and an img-resolution throw with no trustworthy
+// src records under the empty src (observable via getError('')) instead of
+// propagating unrecorded.
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -731,6 +735,13 @@ export function createImageResourceUploader(options = {}) {
           failClosed(entries.get(fallbackSrc));
           throw recordError(fallbackSrc, err);
         }
+        // No trustworthy src to key the failure under (e.g. the img's own
+        // src getter threw in srcOfImg): record it under the empty src so
+        // it stays observable via getError('')/getStats() instead of
+        // vanishing until a generic catch (M774).
+        if (isObjectLike(srcOrImg)) {
+          throw recordError('', err);
+        }
         throw err;
       }
       const src = resolved.src;
@@ -797,7 +808,17 @@ export function createImageResourceUploader(options = {}) {
         // record under, so surface it instead of silently syncing nothing.
         throw err;
       }
-      if (srcs.length > 0) ensureTextureManager();
+      if (srcs.length > 0) {
+        try {
+          ensureTextureManager();
+        } catch (err) {
+          // Record the sync-level manager failure under every cached src
+          // (M774): getError(src)/errorCodes would otherwise under-report a
+          // failure that upload(src) alone records.
+          for (const src of srcs) recordError(src, err);
+          throw err;
+        }
+      }
       const live = new Set(srcs);
       const uploaded = [];
       const cache = docCache();

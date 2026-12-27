@@ -63,6 +63,17 @@
  *   解析阶段，记录层数值 2.0 与 2 同值同形，按服务产出规范整数接受；字符串
  *   形 count（如 '2'）不接受。
  *
+ * - clipPath（BoxExtras 字段，M775）：resolver getBoxExtras 交付 parseClipPath
+ *   符号形（polygon/inset/circle/ellipse）；normalizeBoxExtras 保留对象形。
+ *   校验：validateClipPathInner 按四形、长度载体与关键字形校验，非负半径拒绝
+ *   负值与 provablyNegative calc（与 parseClipLengthToken 同型）；未知 type
+ *   在契约层拒绝（render-plan 对未知 type 的宽容克隆属消费侧回退，不在此定义）。
+ * - resolvedClipPath / clipBox（BoxExtras 字段，M775）：air-assembly
+ *   attachResolvedClipPath 产出（resolveClipPathForBox 绝对 px 几何 + 归一化
+ *   参考盒）；normalizeBoxExtras 恒发（对象形克隆或 null），故声明进
+ *   BOX_EXTRAS_FIELDS 并按已解析几何形校验。孤儿几何由 render-plan 清理，
+ *   契约只保证单字段形合法，不在 BoxExtras 层强制 resolved 与 clip 配对。
+ *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
  *   本契约不新增 keyframes 字段，animation 只交付引用它的原文字符串。
@@ -93,7 +104,7 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
@@ -193,6 +204,11 @@ const MAX_TRACK_DEPTH = 8;
 const MAX_TRACK_LIST_LENGTH = 4096;
 const MAX_CALC_EXPRESSION_LENGTH = 4096;
 const MAX_CALC_DEPTH = 64;
+const CLIP_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh', 'calc']);
+const CLIP_RADIUS_KEYWORDS = Object.freeze(['closest-side', 'farthest-side', 'closest-corner', 'farthest-corner']);
+const CLIP_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
+const CLIP_FILL_RULES = Object.freeze(['nonzero', 'evenodd']);
+const MAX_CLIP_POLYGON_POINTS = 4096;
 const READ_FAILED = Symbol('read-failed');
 const OBJECT_PROTO = Object.prototype;
 
@@ -1418,6 +1434,357 @@ export function validateGridStyleRecord(record, options) {
   }
 }
 
+const CLIP_LENGTH_FIELDS = Object.freeze(['type', 'value', 'unit', 'expression']);
+const CLIP_KEYWORD_FIELDS = Object.freeze(['type', 'value']);
+const CLIP_POLYGON_FIELDS = Object.freeze(['type', 'fillRule', 'points']);
+const CLIP_INSET_FIELDS = Object.freeze(['type', 'top', 'right', 'bottom', 'left', 'round']);
+const CLIP_ROUND_FIELDS = Object.freeze(['horizontal', 'vertical']);
+const CLIP_CIRCLE_FIELDS = Object.freeze(['type', 'radius', 'position']);
+const CLIP_ELLIPSE_FIELDS = Object.freeze(['type', 'radiusX', 'radiusY', 'position']);
+const CLIP_POSITION_FIELDS = Object.freeze(['x', 'y']);
+
+function validateClipLengthInner(len, label, errors, opts) {
+  const nonNegative = opts && opts.nonNegative === true;
+  const strict = opts && opts.strict === true;
+  if (!isPlainRecord(len)) {
+    errors.push(`${label} must be a plain { type:'length', value, unit } object, got ${describeValue(len)}`);
+    return;
+  }
+  const typeRes = safeGet(len, 'type');
+  if (!typeRes.ok) { errors.push(`${label}.type could not be read`); return; }
+  if (typeRes.value !== 'length') {
+    errors.push(`${label}.type must be 'length', got ${describeValue(typeRes.value)}`);
+    return;
+  }
+  checkUnknownFields(len, CLIP_LENGTH_FIELDS, label, strict, errors);
+  const unitRes = safeGet(len, 'unit');
+  if (!unitRes.ok) { errors.push(`${label}.unit could not be read`); return; }
+  const unit = unitRes.value;
+  if (typeof unit !== 'string' || !CLIP_LENGTH_UNITS.includes(unit)) {
+    errors.push(`${label}.unit must be one of ${CLIP_LENGTH_UNITS.join('|')}, got ${describeValue(unit)}`);
+    return;
+  }
+  const valueRes = safeGet(len, 'value');
+  if (!valueRes.ok) { errors.push(`${label}.value could not be read`); return; }
+  if (!isFiniteNumber(valueRes.value)) {
+    errors.push(`${label}.value must be a finite number, got ${describeValue(valueRes.value)}`);
+    return;
+  }
+  if (unit === 'calc') {
+    if (valueRes.value !== 0) {
+      errors.push(`${label}.value must be 0 for calc lengths (producer always emits 0), got ${describeValue(valueRes.value)}`);
+    }
+    const exprRes = safeGet(len, 'expression');
+    if (!exprRes.ok) errors.push(`${label}.expression could not be read`);
+    else if (typeof exprRes.value !== 'string' || exprRes.value.trim() === '') {
+      errors.push(`${label}.expression must be a non-empty string for calc lengths, got ${describeValue(exprRes.value)}`);
+    } else {
+      const check = checkMathExpressionLocal(exprRes.value);
+      if (!check.valid) errors.push(`${label}.expression is not a valid CSS math expression: ${describeValue(exprRes.value)}`);
+      else if (nonNegative && check.provablyNegative) errors.push(`${label}.expression is provably negative: ${describeValue(exprRes.value)}`);
+    }
+    return;
+  }
+  if (strict) {
+    const keys = safeOwnKeys(len);
+    if (keys !== null && keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc lengths`);
+  }
+  if (nonNegative && valueRes.value < 0) {
+    errors.push(`${label}.value must be non-negative for radii, got ${describeValue(valueRes.value)}`);
+  }
+}
+
+function validateClipRadiusInner(radius, label, errors, strict) {
+  if (!isPlainRecord(radius)) {
+    errors.push(`${label} must be a plain clip radius object, got ${describeValue(radius)}`);
+    return;
+  }
+  const typeRes = safeGet(radius, 'type');
+  if (!typeRes.ok) { errors.push(`${label}.type could not be read`); return; }
+  if (typeRes.value === 'keyword') {
+    checkUnknownFields(radius, CLIP_KEYWORD_FIELDS, label, strict, errors);
+    const vRes = safeGet(radius, 'value');
+    if (!vRes.ok) errors.push(`${label}.value could not be read`);
+    else if (typeof vRes.value !== 'string' || !CLIP_RADIUS_KEYWORDS.includes(vRes.value)) {
+      errors.push(`${label}.value must be one of ${CLIP_RADIUS_KEYWORDS.join('|')}, got ${describeValue(vRes.value)}`);
+    }
+    return;
+  }
+  validateClipLengthInner(radius, label, errors, { nonNegative: true, strict });
+}
+
+function validateClipPositionInner(position, label, errors, strict) {
+  if (!isPlainRecord(position)) {
+    errors.push(`${label} must be a plain { x, y } position object, got ${describeValue(position)}`);
+    return;
+  }
+  checkUnknownFields(position, CLIP_POSITION_FIELDS, label, strict, errors);
+  for (const axis of CLIP_POSITION_FIELDS) {
+    const itemLabel = `${label}.${axis}`;
+    const res = safeGet(position, axis);
+    if (!res.ok) { errors.push(`${itemLabel} could not be read`); continue; }
+    const item = res.value;
+    if (!isPlainRecord(item)) {
+      errors.push(`${itemLabel} must be a plain keyword/length object, got ${describeValue(item)}`);
+      continue;
+    }
+    const typeRes = safeGet(item, 'type');
+    if (!typeRes.ok) { errors.push(`${itemLabel}.type could not be read`); continue; }
+    if (typeRes.value === 'keyword') {
+      checkUnknownFields(item, CLIP_KEYWORD_FIELDS, itemLabel, strict, errors);
+      const vRes = safeGet(item, 'value');
+      if (!vRes.ok) errors.push(`${itemLabel}.value could not be read`);
+      else if (typeof vRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(vRes.value)) {
+        errors.push(`${itemLabel}.value must be one of ${CLIP_POSITION_KEYWORDS.join('|')}, got ${describeValue(vRes.value)}`);
+      }
+    } else {
+      validateClipLengthInner(item, itemLabel, errors, { nonNegative: false, strict });
+    }
+  }
+}
+
+function validateClipPathInner(clipPath, strict) {
+  const errors = [];
+  if (clipPath === null || clipPath === undefined) return errors;
+  if (!isPlainRecord(clipPath)) {
+    errors.push(`clipPath must be a plain parseClipPath record or null, got ${describeValue(clipPath)}`);
+    return errors;
+  }
+  const typeRes = safeGet(clipPath, 'type');
+  if (!typeRes.ok) { errors.push('clipPath.type could not be read'); return errors; }
+  const type = typeRes.value;
+  if (type === 'polygon') {
+    checkUnknownFields(clipPath, CLIP_POLYGON_FIELDS, 'clipPath', strict, errors);
+    const fillRes = safeGet(clipPath, 'fillRule');
+    if (!fillRes.ok) errors.push('clipPath.fillRule could not be read');
+    else if (fillRes.value !== undefined && fillRes.value !== null
+      && (typeof fillRes.value !== 'string' || !CLIP_FILL_RULES.includes(fillRes.value))) {
+      errors.push(`clipPath.fillRule must be one of ${CLIP_FILL_RULES.join('|')}, got ${describeValue(fillRes.value)}`);
+    }
+    const pointsRes = safeGet(clipPath, 'points');
+    if (!pointsRes.ok) { errors.push('clipPath.points could not be read'); return errors; }
+    if (!safeIsArray(pointsRes.value)) {
+      errors.push(`clipPath.points must be an array, got ${describeValue(pointsRes.value)}`);
+      return errors;
+    }
+    const length = safeArrayLength(pointsRes.value);
+    if (length < 0) { errors.push('clipPath.points length could not be read'); return errors; }
+    if (length > MAX_CLIP_POLYGON_POINTS) {
+      errors.push(`clipPath.points has ${length} entries, exceeding the supported limit ${MAX_CLIP_POLYGON_POINTS}`);
+      return errors;
+    }
+    if (length < 3) errors.push(`clipPath.points must contain at least 3 points, got ${length}`);
+    for (let i = 0; i < length; i += 1) {
+      const pointLabel = `clipPath.points[${i}]`;
+      const entry = safeGet(pointsRes.value, i);
+      if (!entry.ok) { errors.push(`${pointLabel} could not be read`); continue; }
+      const point = entry.value;
+      if (!isPlainRecord(point)) {
+        errors.push(`${pointLabel} must be a plain { x, y } point, got ${describeValue(point)}`);
+        continue;
+      }
+      checkUnknownFields(point, CLIP_POSITION_FIELDS, pointLabel, strict, errors);
+      for (const axis of CLIP_POSITION_FIELDS) {
+        const axisRes = safeGet(point, axis);
+        if (!axisRes.ok) errors.push(`${pointLabel}.${axis} could not be read`);
+        else validateClipLengthInner(axisRes.value, `${pointLabel}.${axis}`, errors, { nonNegative: false, strict });
+      }
+    }
+    return errors;
+  }
+  if (type === 'inset') {
+    checkUnknownFields(clipPath, CLIP_INSET_FIELDS, 'clipPath', strict, errors);
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      const res = safeGet(clipPath, side);
+      if (!res.ok) errors.push(`clipPath.${side} could not be read`);
+      else validateClipLengthInner(res.value, `clipPath.${side}`, errors, { nonNegative: false, strict });
+    }
+    const roundRes = safeGet(clipPath, 'round');
+    if (!roundRes.ok) errors.push('clipPath.round could not be read');
+    else if (roundRes.value !== undefined && roundRes.value !== null) {
+      const round = roundRes.value;
+      if (!isPlainRecord(round)) {
+        errors.push(`clipPath.round must be a plain { horizontal, vertical } object or null, got ${describeValue(round)}`);
+      } else {
+        checkUnknownFields(round, CLIP_ROUND_FIELDS, 'clipPath.round', strict, errors);
+        for (const field of ['horizontal', 'vertical']) {
+          const label = `clipPath.round.${field}`;
+          const res = safeGet(round, field);
+          if (!res.ok) { errors.push(`${label} could not be read`); continue; }
+          if (res.value === undefined || res.value === null) {
+            if (field === 'horizontal') errors.push(`${label} must be an array of 4 radii`);
+            continue;
+          }
+          if (!safeIsArray(res.value)) { errors.push(`${label} must be an array of 4 radii, got ${describeValue(res.value)}`); continue; }
+          const len = safeArrayLength(res.value);
+          if (len !== 4) { errors.push(`${label} must contain exactly 4 radii, got ${len}`); continue; }
+          for (let i = 0; i < 4; i += 1) {
+            const entry = safeGet(res.value, i);
+            if (!entry.ok) errors.push(`${label}[${i}] could not be read`);
+            else validateClipLengthInner(entry.value, `${label}[${i}]`, errors, { nonNegative: true, strict });
+          }
+        }
+      }
+    }
+    return errors;
+  }
+  if (type === 'circle') {
+    checkUnknownFields(clipPath, CLIP_CIRCLE_FIELDS, 'clipPath', strict, errors);
+    const radiusRes = safeGet(clipPath, 'radius');
+    if (!radiusRes.ok) errors.push('clipPath.radius could not be read');
+    else validateClipRadiusInner(radiusRes.value, 'clipPath.radius', errors, strict);
+    const posRes = safeGet(clipPath, 'position');
+    if (!posRes.ok) errors.push('clipPath.position could not be read');
+    else validateClipPositionInner(posRes.value, 'clipPath.position', errors, strict);
+    return errors;
+  }
+  if (type === 'ellipse') {
+    checkUnknownFields(clipPath, CLIP_ELLIPSE_FIELDS, 'clipPath', strict, errors);
+    for (const field of ['radiusX', 'radiusY']) {
+      const res = safeGet(clipPath, field);
+      if (!res.ok) errors.push(`clipPath.${field} could not be read`);
+      else validateClipRadiusInner(res.value, `clipPath.${field}`, errors, strict);
+    }
+    const posRes = safeGet(clipPath, 'position');
+    if (!posRes.ok) errors.push('clipPath.position could not be read');
+    else validateClipPositionInner(posRes.value, 'clipPath.position', errors, strict);
+    return errors;
+  }
+  errors.push(`clipPath.type must be one of polygon|inset|circle|ellipse, got ${describeValue(type)}`);
+  return errors;
+}
+
+function validateResolvedClipPoint(point, label, errors) {
+  if (!isPlainRecord(point)) {
+    errors.push(`${label} must be a plain { x, y } point with finite numbers, got ${describeValue(point)}`);
+    return;
+  }
+  for (const axis of ['x', 'y']) {
+    const res = safeGet(point, axis);
+    if (!res.ok) errors.push(`${label}.${axis} could not be read`);
+    else if (!isFiniteNumber(res.value)) errors.push(`${label}.${axis} must be a finite number, got ${describeValue(res.value)}`);
+  }
+}
+
+function validateResolvedRadiusArray(list, label, errors) {
+  if (list === null || list === undefined) return;
+  if (!safeIsArray(list)) { errors.push(`${label} must be a 4-number array, got ${describeValue(list)}`); return; }
+  const len = safeArrayLength(list);
+  if (len !== 4) { errors.push(`${label} must contain exactly 4 numbers, got ${len}`); return; }
+  for (let i = 0; i < 4; i += 1) {
+    const entry = safeGet(list, i);
+    if (!entry.ok) errors.push(`${label}[${i}] could not be read`);
+    else if (!isFiniteNumber(entry.value) || entry.value < 0) errors.push(`${label}[${i}] must be a finite non-negative number, got ${describeValue(entry.value)}`);
+  }
+}
+
+function validateResolvedClipPathInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return errors;
+  if (!isPlainRecord(record)) {
+    errors.push(`resolvedClipPath must be a plain resolved-geometry object or null, got ${describeValue(record)}`);
+    return errors;
+  }
+  const typeRes = safeGet(record, 'type');
+  if (!typeRes.ok) { errors.push('resolvedClipPath.type could not be read'); return errors; }
+  const type = typeRes.value;
+  if (type === 'polygon') {
+    checkUnknownFields(record, Object.freeze(['type', 'fillRule', 'points']), 'resolvedClipPath', strict, errors);
+    const fillRes = safeGet(record, 'fillRule');
+    if (!fillRes.ok) errors.push('resolvedClipPath.fillRule could not be read');
+    else if (fillRes.value !== undefined && fillRes.value !== null
+      && (typeof fillRes.value !== 'string' || !CLIP_FILL_RULES.includes(fillRes.value))) {
+      errors.push(`resolvedClipPath.fillRule must be one of ${CLIP_FILL_RULES.join('|')}, got ${describeValue(fillRes.value)}`);
+    }
+    const pointsRes = safeGet(record, 'points');
+    if (!pointsRes.ok) { errors.push('resolvedClipPath.points could not be read'); return errors; }
+    if (!safeIsArray(pointsRes.value)) { errors.push(`resolvedClipPath.points must be an array, got ${describeValue(pointsRes.value)}`); return errors; }
+    const length = safeArrayLength(pointsRes.value);
+    if (length < 0) { errors.push('resolvedClipPath.points length could not be read'); return errors; }
+    if (length > MAX_CLIP_POLYGON_POINTS) {
+      errors.push(`resolvedClipPath.points has ${length} entries, exceeding the supported limit ${MAX_CLIP_POLYGON_POINTS}`);
+      return errors;
+    }
+    if (length < 3) errors.push(`resolvedClipPath.points must contain at least 3 points, got ${length}`);
+    for (let i = 0; i < length; i += 1) {
+      const entry = safeGet(pointsRes.value, i);
+      if (!entry.ok) errors.push(`resolvedClipPath.points[${i}] could not be read`);
+      else validateResolvedClipPoint(entry.value, `resolvedClipPath.points[${i}]`, errors);
+    }
+    return errors;
+  }
+  if (type === 'inset') {
+    checkUnknownFields(record, Object.freeze(['type', 'rect', 'round']), 'resolvedClipPath', strict, errors);
+    const rectRes = safeGet(record, 'rect');
+    if (!rectRes.ok) errors.push('resolvedClipPath.rect could not be read');
+    else if (!isPlainRecord(rectRes.value)) errors.push(`resolvedClipPath.rect must be a plain { x, y, w, h } object, got ${describeValue(rectRes.value)}`);
+    else {
+      checkUnknownFields(rectRes.value, Object.freeze(['x', 'y', 'w', 'h']), 'resolvedClipPath.rect', strict, errors);
+      for (const key of ['x', 'y', 'w', 'h']) {
+        const res = safeGet(rectRes.value, key);
+        if (!res.ok) errors.push(`resolvedClipPath.rect.${key} could not be read`);
+        else if (!isFiniteNumber(res.value)) errors.push(`resolvedClipPath.rect.${key} must be a finite number, got ${describeValue(res.value)}`);
+      }
+    }
+    const roundRes = safeGet(record, 'round');
+    if (!roundRes.ok) errors.push('resolvedClipPath.round could not be read');
+    else if (roundRes.value !== undefined && roundRes.value !== null) {
+      if (!isPlainRecord(roundRes.value)) errors.push(`resolvedClipPath.round must be a plain { horizontal, vertical } object or null, got ${describeValue(roundRes.value)}`);
+      else {
+        checkUnknownFields(roundRes.value, CLIP_ROUND_FIELDS, 'resolvedClipPath.round', strict, errors);
+        const hRes = safeGet(roundRes.value, 'horizontal');
+        if (!hRes.ok) errors.push('resolvedClipPath.round.horizontal could not be read');
+        else validateResolvedRadiusArray(hRes.value, 'resolvedClipPath.round.horizontal', errors);
+        const vRes = safeGet(roundRes.value, 'vertical');
+        if (!vRes.ok) errors.push('resolvedClipPath.round.vertical could not be read');
+        else validateResolvedRadiusArray(vRes.value, 'resolvedClipPath.round.vertical', errors);
+      }
+    }
+    return errors;
+  }
+  if (type === 'circle') {
+    checkUnknownFields(record, Object.freeze(['type', 'center', 'radius']), 'resolvedClipPath', strict, errors);
+    const centerRes = safeGet(record, 'center');
+    if (!centerRes.ok) errors.push('resolvedClipPath.center could not be read');
+    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors);
+    const radiusRes = safeGet(record, 'radius');
+    if (!radiusRes.ok) errors.push('resolvedClipPath.radius could not be read');
+    else if (!isFiniteNumber(radiusRes.value) || radiusRes.value < 0) errors.push(`resolvedClipPath.radius must be a finite non-negative number, got ${describeValue(radiusRes.value)}`);
+    return errors;
+  }
+  if (type === 'ellipse') {
+    checkUnknownFields(record, Object.freeze(['type', 'center', 'radiusX', 'radiusY']), 'resolvedClipPath', strict, errors);
+    const centerRes = safeGet(record, 'center');
+    if (!centerRes.ok) errors.push('resolvedClipPath.center could not be read');
+    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors);
+    for (const field of ['radiusX', 'radiusY']) {
+      const res = safeGet(record, field);
+      if (!res.ok) errors.push(`resolvedClipPath.${field} could not be read`);
+      else if (!isFiniteNumber(res.value) || res.value < 0) errors.push(`resolvedClipPath.${field} must be a finite non-negative number, got ${describeValue(res.value)}`);
+    }
+    return errors;
+  }
+  errors.push(`resolvedClipPath.type must be one of polygon|inset|circle|ellipse, got ${describeValue(type)}`);
+  return errors;
+}
+
+function validateClipBoxInner(box, strict) {
+  const errors = [];
+  if (box === null || box === undefined) return errors;
+  if (!isPlainRecord(box)) {
+    errors.push(`clipBox must be a plain { x, y, w, h } object or null, got ${describeValue(box)}`);
+    return errors;
+  }
+  checkUnknownFields(box, Object.freeze(['x', 'y', 'w', 'h']), 'clipBox', strict, errors);
+  for (const key of ['x', 'y', 'w', 'h']) {
+    const res = safeGet(box, key);
+    if (!res.ok) { errors.push(`clipBox.${key} could not be read`); continue; }
+    if (!isFiniteNumber(res.value)) errors.push(`clipBox.${key} must be a finite number, got ${describeValue(res.value)}`);
+    else if ((key === 'w' || key === 'h') && !(res.value > 0)) errors.push(`clipBox.${key} must be > 0, got ${describeValue(res.value)}`);
+  }
+  return errors;
+}
+
 function validateBoxExtrasInner(record, strict) {
   const errors = [];
   if (record === null || record === undefined) return { ok: true, errors };
@@ -1498,6 +1865,24 @@ function validateBoxExtrasInner(record, strict) {
     if (!tfcOk) {
       errors.push(`boxExtras.textFillColor must be an [r,g,b,a] array or {r,g,b,a} object with finite 0..1 components, got ${describeValue(tfc)}`);
     }
+  }
+  const clipPathField = safeGet(record, 'clipPath');
+  if (!clipPathField.ok) {
+    errors.push('boxExtras.clipPath could not be read');
+  } else if (clipPathField.value !== undefined) {
+    for (const e of validateClipPathInner(clipPathField.value, strict)) errors.push(e);
+  }
+  const resolvedClipPathField = safeGet(record, 'resolvedClipPath');
+  if (!resolvedClipPathField.ok) {
+    errors.push('boxExtras.resolvedClipPath could not be read');
+  } else if (resolvedClipPathField.value !== undefined) {
+    for (const e of validateResolvedClipPathInner(resolvedClipPathField.value, strict)) errors.push(e);
+  }
+  const clipBoxField = safeGet(record, 'clipBox');
+  if (!clipBoxField.ok) {
+    errors.push('boxExtras.clipBox could not be read');
+  } else if (clipBoxField.value !== undefined) {
+    for (const e of validateClipBoxInner(clipBoxField.value, strict)) errors.push(e);
   }
   const transformOrigin = safeGet(record, 'transformOrigin');
   if (!transformOrigin.ok) {
@@ -1632,5 +2017,56 @@ export function validateBoxExtrasRecord(record, options) {
     return validateBoxExtrasInner(record, readStrict(options));
   } catch {
     return { ok: false, errors: ['boxExtras: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a symbolic clip-path record (parseClipPath output, M775).
+ * null/undefined means no clip-path and passes. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateClipPathRecord(record, options) {
+  try {
+    const errors = validateClipPathInner(record, readStrict(options));
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['clipPath: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate resolved clip geometry (resolveClipPathForBox output, M775).
+ * null/undefined means unresolved and passes. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateResolvedClipPathRecord(record, options) {
+  try {
+    const errors = validateResolvedClipPathInner(record, readStrict(options));
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['resolvedClipPath: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a clipBox reference box { x, y, w, h } (M775): finite numbers, w/h > 0.
+ * null/undefined means no box and passes. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateClipBoxRecord(record, options) {
+  try {
+    const errors = validateClipBoxInner(record, readStrict(options));
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['clipBox: hostile input could not be validated'] };
   }
 }

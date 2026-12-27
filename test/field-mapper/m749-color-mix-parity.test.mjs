@@ -11,11 +11,14 @@
 //
 // Deliberate divergences from the air-style gradient path (field-mapper
 // throwing contract + spec forms the oracle cannot reach):
-// - `in srgb-linear` resolves in field-mapper (CSS Color 5 accepts the
-//   interpolation space; the sRGB blend values are the same approximation
-//   air-style documents for `in srgb`).
-// - Nested color-mix() resolves recursively here; air-style's stop-token
-//   splitter cannot nest and returns null.
+// - `in srgb-linear` linearises before blending (M778, air-style parity):
+//   channels are decoded to linear-light sRGB, premultiplied-blended and
+//   re-encoded, so the red/blue midpoint is ~0.7354, not the gamma-space
+//   0.5 the M749 build produced. Legacy `in srgb linear` / `in srgb gamma`
+//   spellings follow the same rule.
+// - Nested color-mix() resolves recursively here up to depth 10
+//   (air-style COLOR_MIX_MAX_DEPTH); deeper nesting rejects with RangeError
+//   instead of recursing unboundedly.
 // - Malformed input throws RangeError (field-mapper contract) where
 //   air-style returns null.
 import test from 'node:test';
@@ -102,9 +105,22 @@ test('M749 nested color-mix() resolves recursively', () => {
   );
 });
 
-test('M749 color-mix(in srgb-linear, …) resolves with the sRGB blend', () => {
-  assertRgbaClose(parseColor('color-mix(in srgb-linear, red, blue)'), [0.5, 0, 0.5, 1]);
-  assertRgbaClose(parseColor('color-mix(in srgb-linear, red 25%, blue)'), [0.25, 0, 0.75, 1]);
+test('M749 color-mix(in srgb-linear, …) linearises before blending (M778 parity)', () => {
+  // Linear-light midpoint of 1 and 0 is 0.5 -> gamma ~0.73536, twice the
+  // naive gamma-space 0.5: proves the linear branch really linearises.
+  const gammaMid = 1.055 * Math.pow(0.5, 1 / 2.4) - 0.055;
+  assertRgbaClose(parseColor('color-mix(in srgb-linear, red, blue)'), [gammaMid, 0, gammaMid, 1]);
+  const gammaQuarter = 1.055 * Math.pow(0.25, 1 / 2.4) - 0.055;
+  const gammaThreeQuarter = 1.055 * Math.pow(0.75, 1 / 2.4) - 0.055;
+  assertRgbaClose(parseColor('color-mix(in srgb-linear, red 25%, blue)'), [gammaQuarter, 0, gammaThreeQuarter, 1]);
+  // Oracle parity for the linear branch, incl. premultiplied alpha.
+  for (const css of [
+    'color-mix(in srgb-linear, #2ee6ff 42%, #232a55)',
+    'color-mix(in srgb-linear, rgba(255,0,0,0.5), blue)',
+    'color-mix(in srgb-linear, white, black)',
+    'color-mix(in srgb linear, red, blue)',
+    'color-mix(in srgb gamma, red, blue)',
+  ]) assertParityWithAirStyle(css);
 });
 
 test('M749 color-mix operands resolve var() and currentColor', () => {

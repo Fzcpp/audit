@@ -17,6 +17,9 @@ export {
   normalizeRadii,
   normalizeTintColor,
   computeBackdropComposite,
+  normalizeBackdropMask,
+  computeBackdropMaskCoverage,
+  MAX_MASK_POINTS,
   MAX_GAUSSIAN_KERNEL_RADIUS,
   MAX_GAUSSIAN_KERNEL_TAPS,
 } from './blur.mjs';
@@ -53,10 +56,12 @@ export {
   createBackdropBlurPassError,
   BACKDROP_BLUR_ERROR_CODES,
   BACKDROP_BLUR_PASS_ORDER,
+  BACKDROP_SUPPORTED_MASK_TYPES,
   BACKDROP_LIVE_CANVAS_CONTRACT,
   collectBackdropBlurItems,
   computeBackdropBlurRegion,
   isBackdropBlurItem,
+  extractBackdropSegmentItems,
 } from './backdrop-blur-pass.mjs';
 
 export {

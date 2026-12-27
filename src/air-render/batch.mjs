@@ -60,10 +60,15 @@
  *   `shadow` 编码或阴影标志位的 spec 不展开。`expandBoxShadowSpecs` /
  *   `normalizeBoxShadowLayers` / `writeInstanceWithBoxShadow` 为对应导出；
  *   `writeInstanceWithTextShadow` 现统一走组合展开（盒阴影与文本阴影互不影响）。
- * - 颜色函数（M700，M685 G11）：`parseColor` 接受 hsl/hsla、hwb、lab/lch、
- *   oklab/oklch 与 color(srgb …)，与 air-style/values.mjs 同口径（逗号与
- *   空格/斜杠形态、`none` 取初始值、Lab/OKLab 转 sRGB 并钳制）；畸形现代
- *   形态抛 RangeError，非颜色字符串仍抛 TypeError。
+ * - 盒阴影的 kind 门（M772）：LINEAR_GRAD / RADIAL_GRAD 渐变填充同样展开
+ *   （shader 阴影分支先于 kind 分支），纹理类 kind 仍不展开。
+ * - 颜色函数（M700，M685 G11；M772 补命名色）：`parseColor` 接受
+ *   hsl/hsla、hwb、lab/lch、oklab/oklch 与 color(srgb …)，与
+ *   air-style/values.mjs 同口径（逗号与空格/斜杠形态、`none` 取初始值、
+ *   Lab/OKLab 转 sRGB 并钳制）；畸形现代形态抛 RangeError，非颜色字符串仍抛
+ *   TypeError。M772 起另接受全部 148 个 CSS 命名颜色（air-style
+ *   NAMED_COLORS 的 47 个常用名是本表的子集且数值一致）；`currentColor` 仍抛 TypeError（裸 spec 无计算色可取，
+ *   阴影归一化层按不透明黑降级，见 resolveShadowLayerColor）。
  */
 
 import {
@@ -116,6 +121,87 @@ function finiteOr(value, fallback) {
 
 function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+// M772: CSS named colors — the full CSS Color 4 keyword set (148 names,
+// 0..255 sRGB triplets). air-style/values.mjs NAMED_COLORS carries only a
+// 47-name common subset, so this table is a superset of it (every shared
+// name has identical values; verified by the m772 parity test against both
+// tables). air-render parseColor historically threw TypeError on bare
+// names, so a shadow layer written `color: 'red'` silently degraded to
+// opaque black in the normalizers below while the style resolver painted
+// red. parseColor now accepts the keyword set; `currentColor` stays
+// unsupported here (it needs the element's computed color, which a bare
+// spec does not carry) and still throws TypeError so callers keep their
+// degrade-to-black fallback.
+const NAMED_COLORS_255 = Object.freeze({
+  aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
+  aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
+  bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
+  blue: [0, 0, 255], blueviolet: [138, 43, 226], brown: [165, 42, 42],
+  burlywood: [222, 184, 135], cadetblue: [95, 158, 160], chartreuse: [127, 255, 0],
+  chocolate: [210, 105, 30], coral: [255, 127, 80], cornflowerblue: [100, 149, 237],
+  cornsilk: [255, 248, 220], crimson: [220, 20, 60], cyan: [0, 255, 255],
+  darkblue: [0, 0, 139], darkcyan: [0, 139, 139], darkgoldenrod: [184, 134, 11],
+  darkgray: [169, 169, 169], darkgreen: [0, 100, 0], darkgrey: [169, 169, 169],
+  darkkhaki: [189, 183, 107], darkmagenta: [139, 0, 139], darkolivegreen: [85, 107, 47],
+  darkorange: [255, 140, 0], darkorchid: [153, 50, 204], darkred: [139, 0, 0],
+  darksalmon: [233, 150, 122], darkseagreen: [143, 188, 143], darkslateblue: [72, 61, 139],
+  darkslategray: [47, 79, 79], darkslategrey: [47, 79, 79], darkturquoise: [0, 206, 209],
+  darkviolet: [148, 0, 211], deeppink: [255, 20, 147], deepskyblue: [0, 191, 255],
+  dimgray: [105, 105, 105], dimgrey: [105, 105, 105], dodgerblue: [30, 144, 255],
+  firebrick: [178, 34, 34], floralwhite: [255, 250, 240], forestgreen: [34, 139, 34],
+  fuchsia: [255, 0, 255], gainsboro: [220, 220, 220], ghostwhite: [248, 248, 255],
+  gold: [255, 215, 0], goldenrod: [218, 165, 32], gray: [128, 128, 128],
+  green: [0, 128, 0], greenyellow: [173, 255, 47], grey: [128, 128, 128],
+  honeydew: [240, 255, 240], hotpink: [255, 105, 180], indianred: [205, 92, 92],
+  indigo: [75, 0, 130], ivory: [255, 255, 240], khaki: [240, 230, 140],
+  lavender: [230, 230, 250], lavenderblush: [255, 240, 245], lawngreen: [124, 252, 0],
+  lemonchiffon: [255, 250, 205], lightblue: [173, 216, 230], lightcoral: [240, 128, 128],
+  lightcyan: [224, 255, 255], lightgoldenrodyellow: [250, 250, 210], lightgray: [211, 211, 211],
+  lightgreen: [144, 238, 144], lightgrey: [211, 211, 211], lightpink: [255, 182, 193],
+  lightsalmon: [255, 160, 122], lightseagreen: [32, 178, 170], lightskyblue: [135, 206, 250],
+  lightslategray: [119, 136, 153], lightslategrey: [119, 136, 153], lightsteelblue: [176, 196, 222],
+  lightyellow: [255, 255, 224], lime: [0, 255, 0], limegreen: [50, 205, 50],
+  linen: [250, 240, 230], magenta: [255, 0, 255], maroon: [128, 0, 0],
+  mediumaquamarine: [102, 205, 170], mediumblue: [0, 0, 205], mediumorchid: [186, 85, 211],
+  mediumpurple: [147, 112, 219], mediumseagreen: [60, 179, 113], mediumslateblue: [123, 104, 238],
+  mediumspringgreen: [0, 250, 154], mediumturquoise: [72, 209, 204], mediumvioletred: [199, 21, 133],
+  midnightblue: [25, 25, 112], mintcream: [245, 255, 250], mistyrose: [255, 228, 225],
+  moccasin: [255, 228, 181], navajowhite: [255, 222, 173], navy: [0, 0, 128],
+  oldlace: [253, 245, 230], olive: [128, 128, 0], olivedrab: [107, 142, 35],
+  orange: [255, 165, 0], orangered: [255, 69, 0], orchid: [218, 112, 214],
+  palegoldenrod: [238, 232, 170], palegreen: [152, 251, 152], paleturquoise: [175, 238, 238],
+  palevioletred: [219, 112, 147], papayawhip: [255, 239, 213], peachpuff: [255, 218, 185],
+  peru: [205, 133, 63], pink: [255, 192, 203], plum: [221, 160, 221],
+  powderblue: [176, 224, 230], purple: [128, 0, 128], rebeccapurple: [102, 51, 153],
+  red: [255, 0, 0], rosybrown: [188, 143, 143], royalblue: [65, 105, 225],
+  saddlebrown: [139, 69, 19], salmon: [250, 128, 114], sandybrown: [244, 164, 96],
+  seagreen: [46, 139, 87], seashell: [255, 245, 238], sienna: [160, 82, 45],
+  silver: [192, 192, 192], skyblue: [135, 206, 235], slateblue: [106, 90, 205],
+  slategray: [112, 128, 144], slategrey: [112, 128, 144], snow: [255, 250, 250],
+  springgreen: [0, 255, 127], steelblue: [70, 130, 180], tan: [210, 180, 140],
+  teal: [0, 128, 128], thistle: [216, 191, 216], tomato: [255, 99, 71],
+  turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
+  white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
+  yellowgreen: [154, 205, 50],
+});
+
+// M772: shared shadow-layer color resolution for both normalizers. A CSS
+// `currentColor` token cannot be resolved without the element color, so it
+// degrades to opaque black (the pre-M772 behaviour for every named color);
+// any other unparseable color value also degrades to opaque black. A fully
+// transparent parse (alpha 0) drops the layer at the call site.
+function resolveShadowLayerColor(colorRaw) {
+  if (colorRaw === undefined || colorRaw === null) return [0, 0, 0, 1];
+  if (typeof colorRaw === 'string' && colorRaw.trim().toLowerCase() === 'currentcolor') {
+    return [0, 0, 0, 1];
+  }
+  try {
+    return parseColor(colorRaw);
+  } catch (_e) {
+    return [0, 0, 0, 1];
+  }
 }
 
 // M700 (M685 G11 follow-up): hsl/hwb/lab/lch/oklab/oklch and color(srgb …)
@@ -375,6 +461,12 @@ export function parseColor(input) {
   if (typeof input === 'string') {
     const s = input.trim().toLowerCase();
     if (s === 'transparent') return [0, 0, 0, 0];
+    // M772: CSS named colors (see NAMED_COLORS_255). `currentcolor` has no
+    // resolvable value here and still throws TypeError below.
+    if (hasOwn(NAMED_COLORS_255, s)) {
+      const named = NAMED_COLORS_255[s];
+      return [named[0] / 255, named[1] / 255, named[2] / 255, 1];
+    }
     if (s.startsWith('#')) {
       const hex = s.slice(1);
       if (hex.length === 3 || hex.length === 4) {
@@ -1322,11 +1414,7 @@ export function normalizeTextShadowLayers(raw) {
         colorRaw = layer.color;
       }
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
-      let color = null;
-      if (colorRaw !== undefined && colorRaw !== null) {
-        try { color = parseColor(colorRaw); } catch (_e) { color = null; }
-      }
-      if (!color) color = [0, 0, 0, 1];
+      const color = resolveShadowLayerColor(colorRaw);
       if (!(color[3] > 0)) continue;
       out.push({ x, y, blur, color });
     } catch (_e) {
@@ -1396,11 +1484,7 @@ export function normalizeBoxShadowLayers(raw) {
         colorRaw = layer.color;
       }
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || !Number.isFinite(spread)) continue;
-      let color = null;
-      if (colorRaw !== undefined && colorRaw !== null) {
-        try { color = parseColor(colorRaw); } catch (_e) { color = null; }
-      }
-      if (!color) color = [0, 0, 0, 1];
+      const color = resolveShadowLayerColor(colorRaw);
       if (!(color[3] > 0)) continue;
       out.push({ x, y, blur, spread, color, inset });
     } catch (_e) {
@@ -1451,8 +1535,14 @@ export function expandBoxShadowSpecs(spec) {
   const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
   // BOX is 1; kind 0 arrives from specs that use the legacy `kind: 0`
   // (= SOLID in hand-written fixtures, treated as BOX by
-  // createInstanceFields' default) — accept both as box specs.
-  if (kind !== RENDER_KIND.BOX && kind !== 0) return [spec];
+  // createInstanceFields' default) — accept both as box specs. M772:
+  // gradient fills (LINEAR_GRAD / RADIAL_GRAD) are box-shaped too and the
+  // shader checks the shadow flags before the kind branches, so a gradient
+  // element's box-shadow must expand like a BOX element's. Textured kinds
+  // (TEXTURE_QUAD / GLYPH / ART_TEXT_QUAD / SVG_QUAD / BACKDROP_BLUR /
+  // LAYER_QUAD) keep passing through untouched.
+  if (kind !== RENDER_KIND.BOX && kind !== 0
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD) return [spec];
   let layers = [];
   try {
     let raw = pickOuter('boxShadow');
@@ -1587,12 +1677,26 @@ export function expandBoxShadowSpecs(spec) {
 }
 
 // M741: combined expansion used by every batch/draw write path — box-shadow
-// copies for BOX specs, text-shadow copies for GLYPH specs. The two kinds
-// are disjoint (BOX vs GLYPH), so at most one expansion fires per spec;
-// the fill spec is the last element, byte-identical to the input.
+// copies for BOX-family specs, text-shadow copies for GLYPH specs. M772: a
+// spec carrying both layer lists expands both (box copies, then glyph
+// copies, then the fill), so neither list is silently dropped. The fill
+// spec is the last element, byte-identical to the input.
 export function expandShadowSpecs(spec) {
   const box = expandBoxShadowSpecs(spec);
-  if (box.length > 1) return box;
+  if (box.length > 1) {
+    // M772: a spec carrying both a box-shadow layer list and a text-shadow
+    // layer list (grouped resolver entries do this) must expand both, in
+    // paint order: box-shadow copies first (beneath the element box), then
+    // text-shadow copies, then the fill. The kinds are disjoint for a
+    // single spec today (BOX-family vs GLYPH), so the second call is a
+    // no-op there, but the combined entry must not silently drop one list
+    // when both are present.
+    const glyph = expandGlyphTextShadowSpecs(spec);
+    if (glyph.length > 1) {
+      return [...box.slice(0, -1), ...glyph.slice(0, -1), spec];
+    }
+    return box;
+  }
   return expandGlyphTextShadowSpecs(spec);
 }
 

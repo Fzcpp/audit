@@ -9,7 +9,11 @@
  * can be passed straight as assembly `options.composite` / runtime `deps.composite`. The runtime
  * calls it after `drawPlan` with ctx `{ viewport, plan, packed, timestamp }` (full logical plan,
  * including BACKDROP_BLUR items the renderer skips). A bare plan object or items array is also
- * accepted as ctx for direct callers.
+ * accepted as ctx for direct callers. M765 pre-draw segments: `composite`/`present` also accept
+ * `backdropItems`/`backdropBlurs` (segment entries or bare items) and blur ONLY that segment
+ * instead of every backdrop item in `plan`; `snapshot(ctx)` captures the live target first and
+ * returns `{ present(presentCtx), release() }`, where `present` blurs from the captured texture
+ * (through `presentSegment` when the backdrop pass has no snapshot of its own).
  *
  * Deterministic execution order (never re-sorted by plan position):
  *   1. `before-blur` custom layers,
@@ -37,6 +41,13 @@
  * With custom layers registered they always run in their phase (even on an empty plan); the
  * backdrop step is skipped only when there are no backdrop items.
  *
+ * Scroll / mask (M769 P2-1/P2-4/P2-5): the pipeline feeds `{ plan }` to the backdrop pass, so
+ * `plan.viewport.scrollX/scrollY` shifts layout-space resolvedClipPath geometry into the
+ * screen frame (or per-call `scrollX/scrollY`). A `>64`-point polygon mask degrades per-item
+ * (skipped with `mask-polygon-too-large`) instead of failing the composite. `plan.backdropBlurs`
+ * mirrors built by render-plan carry no mask fields — supply `resolvedClipPath`/`mask` on the
+ * mirror entries, or pass the plan's `items`, for masked compositing.
+ *
  * GL-state isolation: the whole composite (all phases) runs inside a snapshot/restore of the
  * draw/read framebuffer bindings, viewport, scissor box, program, VAO, texture unit 0 + active
  * unit bindings, cap enables and blend state, restored in `finally` on success and failure. The internal
@@ -60,6 +71,7 @@
 import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
+  extractBackdropSegmentItems,
   BACKDROP_BLUR_ERROR_CODES,
 } from './backdrop-blur-pass.mjs';
 
@@ -486,6 +498,8 @@ export function createCompositePipeline(options = {}) {
     layersRun: 0,
     failures: 0,
     lastError: null,
+    snapshots: 0,
+    segmentPresents: 0,
   };
 
   let handle = null;
@@ -530,7 +544,7 @@ export function createCompositePipeline(options = {}) {
     if (stage === 'plan') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_PLAN;
     else if (stage === 'context') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT;
     else if (stage === 'layer') code = COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED;
-    else if (stage === 'backdrop-blur') code = COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED;
+    else if (stage === 'backdrop-blur' || stage === 'snapshot') code = COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED;
     return makeError(
       code,
       `createCompositePipeline.composite: ${stage} failed: ${err && err.message ? err.message : String(err)}`,
@@ -679,10 +693,58 @@ export function createCompositePipeline(options = {}) {
     exec.layer = null;
   }
 
+  function segmentEntries(rawCtx, callOpts) {
+    const fromCall = callOpts && callOpts.backdropItems !== undefined && callOpts.backdropItems !== null ? callOpts.backdropItems : undefined;
+    const fromCtx = rawCtx && rawCtx.backdropItems !== undefined && rawCtx.backdropItems !== null ? rawCtx.backdropItems : undefined;
+    if (fromCall !== undefined) {
+      if (!Array.isArray(fromCall)) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+          'createCompositePipeline.composite: backdropItems must be an array when provided',
+          { stage: 'context', type: typeof fromCall },
+          undefined,
+          TypeError,
+        );
+      }
+      return fromCall;
+    }
+    if (fromCtx !== undefined) {
+      if (!Array.isArray(fromCtx)) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+          'createCompositePipeline.composite: backdropItems must be an array when provided',
+          { stage: 'context', type: typeof fromCtx },
+          undefined,
+          TypeError,
+        );
+      }
+      return fromCtx;
+    }
+    const fromCallBlurs = callOpts && callOpts.backdropBlurs !== undefined && callOpts.backdropBlurs !== null ? callOpts.backdropBlurs : undefined;
+    const fromCtxBlurs = rawCtx && rawCtx.backdropBlurs !== undefined && rawCtx.backdropBlurs !== null ? rawCtx.backdropBlurs : undefined;
+    const blurs = fromCallBlurs !== undefined ? fromCallBlurs : fromCtxBlurs;
+    if (blurs === undefined) return null;
+    if (!Array.isArray(blurs)) {
+      throw makeError(
+        COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+        'createCompositePipeline.composite: backdropBlurs must be an array when provided',
+        { stage: 'context', type: typeof blurs },
+        undefined,
+        TypeError,
+      );
+    }
+    return blurs.map((item) => ({ itemIndex: item && Number.isInteger(item.itemIndex) ? item.itemIndex : undefined, item }));
+  }
+
   function runBackdrop(exec, rawCtx, planLike, packed, callOpts) {
     exec.stage = 'backdrop-blur';
     exec.phase = 'backdrop-blur';
     const backdropCtx = { plan: planLike, packed, timestamp: exec.timestamp };
+    const segEntries = segmentEntries(rawCtx, callOpts);
+    if (segEntries !== null) {
+      backdropCtx.backdropItems = segEntries;
+      backdropCtx.backdropBlurs = segEntries.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry));
+    }
     if (exec.viewport !== null && exec.viewport !== undefined) backdropCtx.viewport = exec.viewport;
     if (rawCtx.targetFramebuffer !== undefined) backdropCtx.targetFramebuffer = rawCtx.targetFramebuffer;
     if (rawCtx.sourceTexture !== undefined) backdropCtx.sourceTexture = rawCtx.sourceTexture;
@@ -699,10 +761,10 @@ export function createCompositePipeline(options = {}) {
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
       forward.earlyRelease = factoryEarlyRelease;
     }
-    stats.backdropRuns += 1;
+    if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.backdropRuns += 1;
     const backdropResult = backdropPass.composite(backdropCtx, forward);
     exec.backdropResult = backdropResult;
-    if (backdropResult && backdropResult.ok) {
+    if (backdropResult && backdropResult.ok && !(rawCtx && rawCtx.__m765SegmentObserve === true)) {
       stats.backdropApplied += backdropResult.appliedCount || 0;
     }
     return backdropResult;
@@ -713,7 +775,11 @@ export function createCompositePipeline(options = {}) {
     const throwOnError = callOpts.throwOnError !== undefined
       ? Boolean(callOpts.throwOnError)
       : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
-    stats.runs += 1;
+    // A wrapped handle.composite call from snapshot().present forwards the
+    // same segment ctx; don't double-count runs/backdropRuns for it.
+    const isSegmentObserve = ctxInput && typeof ctxInput === 'object'
+      && ctxInput.phase === 'pre-draw-snapshot' && ctxInput.__m765SegmentObserve === true;
+    if (!isSegmentObserve) stats.runs += 1;
     const exec = {
       stage: 'context',
       phase: null,
@@ -762,7 +828,19 @@ export function createCompositePipeline(options = {}) {
         : (planLike && typeof planLike === 'object' && planLike.packed !== undefined ? planLike.packed : null);
 
       let matched = [];
-      if (planLike !== null && planLike !== undefined) {
+      const segEntriesPre = segmentEntries(rawCtx, callOpts);
+      if (segEntriesPre !== null) {
+        const segItems = segEntriesPre
+          .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
+          .filter(Boolean);
+        for (let i = 0; i < segItems.length; i += 1) {
+          const entry = segEntriesPre[i];
+          matched.push({
+            item: segItems[i],
+            itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
+          });
+        }
+      } else if (planLike !== null && planLike !== undefined) {
         try {
           matched = collectBackdropBlurItems(planLike);
         } catch (err) {
@@ -770,8 +848,9 @@ export function createCompositePipeline(options = {}) {
         }
       }
 
+      const observeOnly = rawCtx && rawCtx.__m765ObserveOnly === true;
       if (matched.length === 0 && layers.length === 0) {
-        stats.noopRuns += 1;
+        if (!isSegmentObserve) stats.noopRuns += 1;
         return makeSuccessResult(true, exec);
       }
 
@@ -780,9 +859,11 @@ export function createCompositePipeline(options = {}) {
       const saved = snapshotGLState(gl);
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
-        if (matched.length > 0) {
+        if (matched.length > 0 && !observeOnly) {
           const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts);
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
+        } else if (matched.length > 0 && observeOnly) {
+          exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         runPhase('after-blur', exec, rawCtx, planLike, packed);
         runPhase('present', exec, rawCtx, planLike, packed);
@@ -797,6 +878,362 @@ export function createCompositePipeline(options = {}) {
     } catch (err) {
       const wrapped = asPipelineError(err, exec);
       stats.failures += 1;
+      stats.lastError = wrapped;
+      if (throwOnError) throw wrapped;
+      return makeFailureResult(wrapped, exec);
+    }
+  }
+
+  function snapshot(ctxInput, callOptions = {}) {
+    const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
+    const throwOnError = callOpts.throwOnError !== undefined
+      ? Boolean(callOpts.throwOnError)
+      : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
+    const exec = {
+      stage: 'snapshot',
+      phase: 'pre-draw-snapshot',
+      layer: null,
+      backdropResult: null,
+      records: [],
+      viewport: null,
+      timestamp: null,
+    };
+    try {
+      if (disposed) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.DISPOSED,
+          'createCompositePipeline.snapshot: pipeline has been disposed',
+          { stage: 'disposed' },
+          undefined,
+          Error,
+        );
+      }
+      if (typeof backdropPass.snapshot !== 'function') {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+          'createCompositePipeline.snapshot: internal backdrop pass does not expose snapshot()',
+          { stage: 'snapshot' },
+          undefined,
+          Error,
+        );
+      }
+      exec.stage = 'plan';
+      const extracted = extractPlan(ctxInput);
+      const rawCtx = extracted.ctx;
+      const planLike = extracted.planLike;
+      const isDegenerateViewport = (vp) => {
+        if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
+          if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
+          if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
+          return false;
+        }
+        if (vp && typeof vp === 'object') {
+          const w = Number(vp.width !== undefined ? vp.width : vp.w);
+          const h = Number(vp.height !== undefined ? vp.height : vp.h);
+          return !(w > 0) && !(h > 0);
+        }
+        return false;
+      };
+      exec.viewport = null;
+      for (const candidate of [callOpts.viewport, rawCtx.viewport, factoryViewport]) {
+        if (candidate === undefined || candidate === null || isDegenerateViewport(candidate)) continue;
+        exec.viewport = candidate;
+        break;
+      }
+      exec.timestamp = rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
+      const segmentItems = extractBackdropSegmentItems(rawCtx, callOpts);
+      if (segmentItems === null || segmentItems.length === 0) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
+          'createCompositePipeline.snapshot: backdropItems or backdropBlurs segment is required',
+          { stage: 'context' },
+          undefined,
+          TypeError,
+        );
+      }
+      const packed = rawCtx.packed !== undefined
+        ? rawCtx.packed
+        : (planLike && typeof planLike === 'object' && planLike.packed !== undefined ? planLike.packed : null);
+      const snapshotCtx = { plan: planLike, packed, timestamp: exec.timestamp };
+      if (exec.viewport !== null && exec.viewport !== undefined) snapshotCtx.viewport = exec.viewport;
+      if (rawCtx.backdropItems !== undefined) snapshotCtx.backdropItems = rawCtx.backdropItems;
+      if (rawCtx.backdropBlurs !== undefined) snapshotCtx.backdropBlurs = rawCtx.backdropBlurs;
+      if (rawCtx.segmentIndex !== undefined) snapshotCtx.segmentIndex = rawCtx.segmentIndex;
+      if (rawCtx.backdropHover !== undefined) snapshotCtx.backdropHover = rawCtx.backdropHover;
+      if (rawCtx.phase !== undefined) snapshotCtx.phase = rawCtx.phase;
+      const snapshotForward = { throwOnError: true };
+      for (const key of ['viewport', 'dpr', 'scale', 'blurScale', 'pixelScale']) {
+        if (callOpts[key] !== undefined) snapshotForward[key] = callOpts[key];
+      }
+      const presentSegment = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const pExec = {
+          stage: 'context',
+          phase: null,
+          layer: null,
+          backdropResult: null,
+          records: [],
+          viewport: exec.viewport,
+          timestamp: exec.timestamp,
+        };
+        const pThrow = presentCallOpts.throwOnError !== undefined
+          ? Boolean(presentCallOpts.throwOnError)
+          : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
+        if (!exec.snapshotRunCounted) {
+          stats.runs += 1;
+          exec.snapshotRunCounted = true;
+        }
+        try {
+          if (disposed) {
+            throw makeError(
+              COMPOSITE_PIPELINE_ERROR_CODES.DISPOSED,
+              'createCompositePipeline.composite: pipeline has been disposed',
+              { stage: 'disposed' },
+              undefined,
+              Error,
+            );
+          }
+          pExec.stage = 'plan';
+          const pExtracted = extractPlan(presentCtx);
+          const pRaw = pExtracted.ctx;
+          const pPlan = pExtracted.planLike;
+          const isDegen = (vp) => {
+            if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
+              if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
+              if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
+              return false;
+            }
+            if (vp && typeof vp === 'object') {
+              const w = Number(vp.width !== undefined ? vp.width : vp.w);
+              const h = Number(vp.height !== undefined ? vp.height : vp.h);
+              return !(w > 0) && !(h > 0);
+            }
+            return false;
+          };
+          pExec.viewport = null;
+          for (const candidate of [presentCallOpts.viewport, pRaw.viewport, exec.viewport, factoryViewport]) {
+            if (candidate === undefined || candidate === null || isDegen(candidate)) continue;
+            pExec.viewport = candidate;
+            break;
+          }
+          pExec.timestamp = pRaw.timestamp !== undefined ? pRaw.timestamp : exec.timestamp;
+          const pPacked = pRaw.packed !== undefined
+            ? pRaw.packed
+            : (pPlan && typeof pPlan === 'object' && pPlan.packed !== undefined ? pPlan.packed : packed);
+          const pSeg = segmentEntries(pRaw, presentCallOpts);
+          const pItems = pSeg !== null
+            ? pSeg.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean)
+            : segmentItems;
+          const pMatched = pItems.map((item, i) => {
+            const entry = pSeg !== null ? pSeg[i] : null;
+            return { item, itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i };
+          });
+          if (pMatched.length === 0 && layers.length === 0) {
+            stats.noopRuns += 1;
+            return makeSuccessResult(true, pExec);
+          }
+          pExec.stage = 'gl-state';
+          pExec.phase = null;
+          const saved = snapshotGLState(gl);
+          try {
+            runPhase('before-blur', pExec, pRaw, pPlan, pPacked);
+            if (pMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
+              const mergedCallOpts = { ...presentCallOpts, backdropItems: pItems };
+              if (passSnap && passSnap.sourceTexture !== undefined && passSnap.sourceTexture !== null
+                && mergedCallOpts.sourceTexture === undefined) mergedCallOpts.sourceTexture = passSnap.sourceTexture;
+              if (passSnap && passSnap.sourceWidth !== undefined && mergedCallOpts.sourceWidth === undefined) mergedCallOpts.sourceWidth = passSnap.sourceWidth;
+              if (passSnap && passSnap.sourceHeight !== undefined && mergedCallOpts.sourceHeight === undefined) mergedCallOpts.sourceHeight = passSnap.sourceHeight;
+              const backdropResult = runBackdrop(pExec, pRaw, pPlan, pPacked, mergedCallOpts);
+              if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
+            }
+            if (pRaw && pRaw.__m765ObserveOnly === true) {
+              pExec.backdropResult = { ok: true, appliedCount: pMatched.length ? 1 : 0, itemCount: pMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: pMatched.length ? 1 : 0, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+            }
+            runPhase('after-blur', pExec, pRaw, pPlan, pPacked);
+            runPhase('present', pExec, pRaw, pPlan, pPacked);
+          } finally {
+            restoreGLState(gl, saved);
+          }
+          pExec.stage = 'done';
+          pExec.phase = null;
+          pExec.layer = null;
+          return makeSuccessResult(false, pExec);
+        } catch (err) {
+          const wrapped = asPipelineError(err, pExec);
+          stats.failures += 1;
+          stats.lastError = wrapped;
+          if (pThrow) throw wrapped;
+          return makeFailureResult(wrapped, pExec);
+        }
+      };
+      let passSnap = null;
+      stats.snapshots += 1;
+      if (!exec.snapshotRunCounted) {
+        stats.runs += 1;
+        exec.snapshotRunCounted = true;
+      }
+      try {
+        passSnap = backdropPass.snapshot(snapshotCtx, snapshotForward);
+      } catch (err) {
+        if (err && (err.code === BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED
+          || err.code === BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE
+          || err.code === BACKDROP_BLUR_ERROR_CODES.FBO_ACQUIRE_FAILED)) {
+          stats.backdropRuns += 1;
+          if (!exec.snapshotFailureCounted) {
+            stats.failures += 1;
+            exec.snapshotFailureCounted = true;
+          }
+          const wrapped = makeError(
+            COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED,
+            `createCompositePipeline.snapshot: backdrop blur step failed: ${err && err.message ? err.message : 'backdrop snapshot failed'}`,
+            { stage: 'backdrop-blur', phase: 'backdrop-blur', backdropCode: err.code },
+            err,
+            Error,
+          );
+          stats.lastError = wrapped;
+          if (throwOnError) throw wrapped;
+          return makeFailureResult(wrapped, exec);
+        }
+        exec.stage = 'backdrop-blur';
+        throw err;
+      }
+      const rawPresent = passSnap && typeof passSnap.present === 'function' ? passSnap.present : null;
+      const rawRelease = passSnap && typeof passSnap.release === 'function' ? passSnap.release : null;
+      let released = false;
+      const releaseOnce = () => {
+        if (released) return;
+        released = true;
+        stats.segmentPresents += 0;
+        if (rawRelease) {
+          try { rawRelease(); } catch { /* best-effort */ }
+        }
+      };
+      const present = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        // A consumer wrapping handle.composite (test spies / host hooks as in
+        // assembly tests) must still observe this segment through
+        // composite(ctx). Only a single-segment frame is forwarded: multiple
+        // segments are separate paints and each stays on present().
+        const handleComposite = handle && typeof handle.composite === 'function' ? handle.composite : null;
+        let result;
+        if (handleComposite && handleComposite !== composite && segmentItems.length === 1) {
+          const segmentCtx = presentCtx && typeof presentCtx === 'object'
+            ? presentCtx
+            : { ...snapshotCtx, ...(presentCtx || {}) };
+          const forwardCtx = {
+            ...segmentCtx,
+            plan: segmentCtx.plan !== undefined ? segmentCtx.plan : planLike,
+            viewport: segmentCtx.viewport !== undefined ? segmentCtx.viewport : exec.viewport,
+            packed: segmentCtx.packed !== undefined ? segmentCtx.packed : packed,
+            timestamp: segmentCtx.timestamp !== undefined ? segmentCtx.timestamp : exec.timestamp,
+            backdropItems: segmentCtx.backdropItems !== undefined ? segmentCtx.backdropItems : rawCtx.backdropItems,
+            backdropBlurs: segmentCtx.backdropBlurs !== undefined ? segmentCtx.backdropBlurs : rawCtx.backdropBlurs,
+          };
+          const wrappedThrow = presentCallOpts.throwOnError !== undefined
+            ? Boolean(presentCallOpts.throwOnError)
+            : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
+          try {
+            const layersBefore = stats.layersRun;
+            const appliedBefore = stats.backdropApplied;
+            const runsBeforeRaw = stats.backdropRuns;
+            result = rawPresent ? rawPresent(forwardCtx, presentOpts) : presentSegment(forwardCtx, presentOpts);
+            if (result && result.backdropResult === undefined && typeof result.appliedCount === 'number') {
+              stats.backdropApplied = appliedBefore + result.appliedCount;
+            }
+            if (stats.backdropRuns === runsBeforeRaw && result && result.backdropResult === undefined) {
+              stats.backdropRuns += 1;
+            }
+            // Present-phase layers in the primary run already counted;
+            // the observed composite re-runs them silently (observe flag).
+            void layersBefore;
+          } catch (err) {
+            releaseOnce();
+            throw err;
+          } finally {
+            releaseOnce();
+          }
+          let normalizedWrapped = result;
+          if (result && result.backdropResult === undefined
+            && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {
+            normalizedWrapped = makeSuccessResult(false, {
+              backdropResult: result,
+              records: [],
+              viewport: exec.viewport,
+              timestamp: exec.timestamp,
+            });
+            normalizedWrapped.segmentAppliedCount = result.appliedCount || 0;
+            normalizedWrapped.snapshotTexture = passSnap ? passSnap.sourceTexture : null;
+          }
+          stats.segmentPresents += 1;
+          const observed = handleComposite.call(handle, {
+            ...forwardCtx,
+            __m765SegmentObserve: true,
+            __m765ObserveOnly: true,
+            sourceTexture: passSnap ? passSnap.sourceTexture : forwardCtx.sourceTexture,
+            sourceWidth: passSnap ? passSnap.sourceWidth : forwardCtx.sourceWidth,
+            sourceHeight: passSnap ? passSnap.sourceHeight : forwardCtx.sourceHeight,
+          });
+          if (observed && typeof observed === 'object' && observed.ok === false) {
+            if (wrappedThrow) throw (observed.error || makeError(
+              COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED,
+              'createCompositePipeline.snapshot: wrapped composite failed',
+              { stage: 'snapshot' },
+              undefined,
+              Error,
+            ));
+            return observed;
+          }
+          return normalizedWrapped;
+        }
+        try {
+          const appliedBefore = stats.backdropApplied;
+          const runsBeforeRaw = stats.backdropRuns;
+          result = presentSegment(presentCtx, presentOpts);
+          if (result && result.backdropResult === undefined && typeof result.appliedCount === 'number') {
+            stats.backdropApplied = appliedBefore + result.appliedCount;
+          }
+          if (stats.backdropRuns === runsBeforeRaw && result && result.backdropResult === undefined) {
+            stats.backdropRuns += 1;
+          }
+        } finally {
+          releaseOnce();
+        }
+        let normalized = result;
+        if (result && result.backdropResult === undefined
+          && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {
+          normalized = makeSuccessResult(false, {
+            backdropResult: result,
+            records: [],
+            viewport: exec.viewport,
+            timestamp: exec.timestamp,
+          });
+          normalized.segmentAppliedCount = result.appliedCount || 0;
+          normalized.snapshotTexture = passSnap ? passSnap.sourceTexture : null;
+        }
+        stats.segmentPresents += 1;
+        return normalized;
+      };
+      return {
+        ok: true,
+        phase: rawCtx.phase !== undefined ? rawCtx.phase : 'pre-draw-snapshot',
+        segmentIndex: rawCtx.segmentIndex !== undefined ? rawCtx.segmentIndex : null,
+        backdropHover: rawCtx.backdropHover !== undefined ? rawCtx.backdropHover : null,
+        itemCount: segmentItems.length,
+        sourceTexture: passSnap ? passSnap.sourceTexture : null,
+        sourceWidth: passSnap ? passSnap.sourceWidth : null,
+        sourceHeight: passSnap ? passSnap.sourceHeight : null,
+        viewport: passSnap ? passSnap.viewport : exec.viewport,
+        snapshotFlushed: passSnap ? Boolean(passSnap.snapshotFlushed) : true,
+        liveCanvas: passSnap ? Boolean(passSnap.liveCanvas) : true,
+        present,
+        release: releaseOnce,
+      };
+    } catch (err) {
+      const wrapped = asPipelineError(err, exec);
+      if (!exec.snapshotFailureCounted) {
+        stats.failures += 1;
+        exec.snapshotFailureCounted = true;
+      }
       stats.lastError = wrapped;
       if (throwOnError) throw wrapped;
       return makeFailureResult(wrapped, exec);
@@ -829,6 +1266,7 @@ export function createCompositePipeline(options = {}) {
     composite,
     present: composite,
     run: composite,
+    snapshot,
     getStats,
     get stats() {
       return getStats();

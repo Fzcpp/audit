@@ -10,6 +10,7 @@ export { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
 export {
   collectScriptElements,
   createScriptRunner,
+  createSyntheticModuleForNamespace,
   decodeUtf8Bytes,
   detectModuleImportsExports,
 } from './scripts.mjs';

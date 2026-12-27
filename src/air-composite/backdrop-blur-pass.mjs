@@ -17,9 +17,26 @@
  *   2. runs the existing blur chain (`blur-snapshot-chain`, dual-kawase by default or separable
  *      gaussian) with `blurPx = item.blur * blurScale`;
  *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
- *      using the rounded-rect SDF coverage mask (per-corner `radius` scaled and clamped to half
- *      the region size, anti-aliased in `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
+ *      using the item's supported coverage mask (per-corner `radius` scaled and clamped to half
+ *      the region size for rounded-rect; polygon / inset / circle / ellipse geometry from the
+ *      item's `mask` / `resolvedClipPath` / polygon `clipPath` at the same scale, see
+ *      `normalizeBackdropMask` in `blur.mjs`; all anti-aliased in
+ *      `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
  *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
+ *   Resolved clip geometry is in layout (absolute, unscrolled) coords while
+ *   `bounds` is the scroll-subtracted screen rect (M769 P2-1): geometry is
+ *   shifted by `-scroll` (from `plan.viewport.scrollX/scrollY` or per-call
+ *   `scrollX/scrollY`, CSS px) before scaling, or the mask paints offset by
+ *   exactly the scroll amount. A polygon over the 64-point shader bound
+ *   (`MAX_MASK_POINTS`) degrades per-item (M769 P2-5): that item is skipped
+ *   with reason `mask-polygon-too-large` and the rest still composite —
+ *   every other invalid mask still fails the whole pass closed. Dual input
+ *   paths (M769 P2-4): `plan.items` and `plan.backdropBlurs` are the same
+ *   items; `backdropBlurs` mirrors built by render-plan carry only
+ *   `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity, ... }` (no
+ *   mask fields), so a bare `backdropBlurs` input composites the legacy
+ *   rounded-rect mask — supply `resolvedClipPath`/`mask` on the mirror
+ *   entries for masked compositing.
  * Because each item snapshots the live target when its turn runs, later items see the already
  * composited result of earlier items (deterministic sequential compositing). If the host draws
  * UI in a single batch after composite, pass `sourceTexture` for a pre-captured backdrop, or
@@ -47,6 +64,8 @@ import {
   runBackdropPass,
   normalizeRadii,
   normalizeTintColor,
+  normalizeBackdropMask,
+  MAX_MASK_POINTS,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 
@@ -99,6 +118,18 @@ export const BACKDROP_BLUR_PASS_ORDER = Object.freeze([
   'snapshot-bounds-from-current-target',
   'blur-snapshot-chain',
   'rounded-mask-composite-back',
+]);
+
+// Backed mask kinds for the composite-back step (M769): rounded-rect (the
+// legacy radii SDF), polygon, inset, circle and ellipse are all supported;
+// anything else fails closed at normalize time. See `normalizeBackdropMask`
+// in blur.mjs.
+export const BACKDROP_SUPPORTED_MASK_TYPES = Object.freeze([
+  'rounded-rect',
+  'polygon',
+  'inset',
+  'circle',
+  'ellipse',
 ]);
 
 /**
@@ -468,6 +499,56 @@ function parseRadii(rawRadius, width, height, scale) {
   );
 }
 
+// Resolve the clip mask for one item (M769). Precedence mirrors paint:
+// `item.mask` (explicit mask geometry) wins, then the resolved concrete
+// `item.resolvedClipPath`, then a `polygon` `item.clipPath` whose points are
+// already absolute numbers (unit-less resolved records use plain { x, y }
+// numbers; symbolic length records fail closed in normalizeBackdropMask).
+// Returns the blur.mjs normalized shape scaled by `scale`, or null for the
+// legacy rounded-rect radii mask. Failures are structured INVALID_ITEM —
+// except a polygon over the 64-point shader bound, which returns
+// `{ oversize: true, pointCount, mask }` so the caller can skip just this
+// item (M769 P2-5) instead of blanking every backdrop panel.
+// `itemMaskOffset` carries the scroll shift (CSS px): resolvedClipPath and
+// absolute polygon clipPath are layout coords, so they shift by `-scroll`;
+// an explicit `item.mask` may already be in screen coords — it shifts only
+// when `item.maskLayoutCoords === true`.
+function parseItemMask(item, scale, label, itemMaskOffset) {
+  const candidates = [];
+  if (item.mask !== undefined && item.mask !== null) {
+    candidates.push({ value: item.mask, layout: item.maskLayoutCoords === true });
+  }
+  if (item.resolvedClipPath !== undefined && item.resolvedClipPath !== null) {
+    candidates.push({ value: item.resolvedClipPath, layout: true });
+  }
+  if (item.clipPath !== undefined && item.clipPath !== null
+    && typeof item.clipPath === 'object' && item.clipPath.type === 'polygon') {
+    candidates.push({ value: item.clipPath, layout: true });
+  }
+  if (candidates.length === 0) return null;
+  const { value: candidate, layout } = candidates[0];
+  const offset = layout && itemMaskOffset
+    ? { offsetX: itemMaskOffset.x || 0, offsetY: itemMaskOffset.y || 0 }
+    : undefined;
+  try {
+    return normalizeBackdropMask(candidate, scale, offset);
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    const points = candidate && typeof candidate === 'object' ? candidate.points : undefined;
+    const pointCount = points && typeof points.length === 'number' ? points.length : null;
+    if (candidate && candidate.type === 'polygon' && pointCount !== null && pointCount > MAX_MASK_POINTS) {
+      return { oversize: true, pointCount, mask: candidate, reason: 'mask-polygon-too-large', message };
+    }
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `${label}: unsupported or invalid clip mask: ${message}`,
+      { mask: candidate },
+      err,
+      err && err.name === 'TypeError' ? TypeError : RangeError,
+    );
+  }
+}
+
 function parseTintColor(value, code) {
   try {
     return normalizeTintColor(value);
@@ -540,6 +621,49 @@ export function isBackdropBlurItem(item) {
   return item.blur !== undefined
     || item.backdropBlur !== undefined
     || (item.blurPx !== undefined && (item.bounds !== undefined || item.rect !== undefined));
+}
+
+export function extractBackdropSegmentItems(ctx, callOpts = {}) {
+  const callItems = callOpts && typeof callOpts === 'object' ? callOpts.backdropItems : undefined;
+  if (callItems !== undefined && callItems !== null) {
+    if (!Array.isArray(callItems)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropItems must be an array when provided',
+        { type: typeof callItems },
+        undefined,
+        TypeError,
+      );
+    }
+    return callItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+  }
+  const ctxItems = ctx && typeof ctx === 'object' ? ctx.backdropItems : undefined;
+  if (ctxItems !== undefined && ctxItems !== null) {
+    if (!Array.isArray(ctxItems)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropItems must be an array when provided',
+        { type: typeof ctxItems },
+        undefined,
+        TypeError,
+      );
+    }
+    return ctxItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+  }
+  const ctxBlurs = ctx && typeof ctx === 'object' ? ctx.backdropBlurs : undefined;
+  if (ctxBlurs !== undefined && ctxBlurs !== null) {
+    if (!Array.isArray(ctxBlurs)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropBlurs must be an array when provided',
+        { type: typeof ctxBlurs },
+        undefined,
+        TypeError,
+      );
+    }
+    return ctxBlurs.filter(Boolean);
+  }
+  return null;
 }
 
 function extractItemList(input) {
@@ -786,6 +910,43 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
   return { viewport: null, width: 0, height: 0, explicit: false };
 }
 
+// Scroll shift for resolved mask geometry (M769 P2-1): layout-coord
+// resolvedClipPath/polygon clipPath must shift by -scroll into the screen
+// frame of `bounds`. Sources in priority order: explicit call options
+// (`scrollX/scrollY` or `maskOffsetX/maskOffsetY`), then the plan viewport
+// (`viewport.scrollX/scrollY`, as render-plan emits). Returns null when
+// neither is present (zero scroll). Non-finite values fail closed.
+function maskOffsetFromSources(callOpts, viewportInput) {
+  const pick = (obj, keys) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const key of keys) {
+      const value = obj[key];
+      if (value !== undefined && value !== null) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+            `${key} must be a finite number, got ${String(value)}`,
+            { [key]: value },
+            undefined,
+            RangeError,
+          );
+        }
+        return n;
+      }
+    }
+    return null;
+  };
+  let x = pick(callOpts, ['scrollX', 'maskOffsetX']);
+  let y = pick(callOpts, ['scrollY', 'maskOffsetY']);
+  if ((x === null || y === null) && viewportInput && typeof viewportInput === 'object' && !Array.isArray(viewportInput) && !ArrayBuffer.isView(viewportInput)) {
+    if (x === null) x = pick(viewportInput, ['scrollX']);
+    if (y === null) y = pick(viewportInput, ['scrollY']);
+  }
+  if (x === null && y === null) return null;
+  return { x: x === null ? 0 : x, y: y === null ? 0 : y };
+}
+
 function computeRegionFromItem(item, context) {
   const {
     scale = 1,
@@ -862,24 +1023,38 @@ function computeRegionFromItem(item, context) {
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
   const radii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  // M769: validated even for skipped items so a bad mask fails closed before
+  // any GL work; the normalized shape rides along to the composite-back step.
+  // Scroll shift (P2-1): resolved geometry is layout coords; `bounds` is the
+  // screen rect, so shift by -scroll before scaling.
+  const parsedMask = parseItemMask(item, scale, label, context.maskOffset || null);
+  const maskOversize = Boolean(parsedMask && parsedMask.oversize);
+  const mask = maskOversize ? null : parsedMask;
+  const maskSkipReason = maskOversize ? 'mask-polygon-too-large' : null;
+  const skipped = skipForRegion || maskOversize;
+  const finalReason = skipForRegion ? reason : maskSkipReason;
   const blurPx = blurCss * blurScale;
 
   return {
     bounds: boundsCss,
     boundsTarget: scaledBounds,
     clipRect: clipRectTarget,
-    region: skipForRegion ? [0, 0, 0, 0] : region,
-    rect: skipForRegion ? [0, 0, 0, 0] : region.slice(),
+    region: skipped ? [0, 0, 0, 0] : region,
+    rect: skipped ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
     radii: radii.slice(),
+    mask,
+    maskType: mask ? mask.type : 'rounded-rect',
+    maskOversize,
+    maskPointCount: maskOversize ? parsedMask.pointCount : (mask && mask.type === 'polygon' ? mask.points.length : null),
     blurCss,
     blurPx,
     blur: blurPx,
     opacity,
     algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
     levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
-    skipped: skipForRegion,
-    reason,
+    skipped,
+    reason: finalReason,
   };
 }
 
@@ -925,6 +1100,7 @@ export function computeBackdropBlurRegion(item, options = {}) {
     viewportHeight: vpH,
     algorithm: opts.algorithm !== undefined ? opts.algorithm : 'kawase',
     levels: opts.levels !== undefined ? opts.levels : 2,
+    maskOffset: maskOffsetFromSources(opts, vpInput),
   });
   return {
     bounds: geo.bounds.slice(),
@@ -935,6 +1111,10 @@ export function computeBackdropBlurRegion(item, options = {}) {
     clampedRect: geo.region.slice(),
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
+    maskOversize: Boolean(geo.maskOversize),
+    maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -955,6 +1135,10 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     radius: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
+    maskOversize: Boolean(geo.maskOversize),
+    maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -1050,6 +1234,7 @@ export function createBackdropBlurPass(options = {}) {
 
   let ownedPool = null;
   let disposed = false;
+  let segmentObserveDepth = 0;
   const stats = {
     runs: 0,
     applied: 0,
@@ -1168,19 +1353,26 @@ export function createBackdropBlurPass(options = {}) {
     let currentItemIndex = null;
 
     try {
-      const extracted = extractItemList(input);
+      const segmentItems = extractBackdropSegmentItems(input, callOpts);
+      const extracted = segmentItems === null
+        ? extractItemList(input)
+        : { list: segmentItems, viewport: input && typeof input === 'object' ? input.viewport : undefined };
       const matched = [];
       for (let i = 0; i < extracted.list.length; i += 1) {
         const candidate = extracted.list[i];
         if (candidate === null || candidate === undefined) continue;
-        if (isBackdropBlurItem(candidate)) matched.push({ item: candidate, itemIndex: i });
+        const wrappedIndex = candidate && typeof candidate === 'object' && 'item' in candidate && candidate.item && Number.isInteger(candidate.itemIndex)
+          ? candidate.itemIndex
+          : i;
+        const bare = candidate && typeof candidate === 'object' && 'item' in candidate ? candidate.item : candidate;
+        if (bare && isBackdropBlurItem(bare)) matched.push({ item: bare, itemIndex: wrappedIndex });
       }
 
       result.itemCount = matched.length;
       result.count = matched.length;
 
       if (matched.length === 0) {
-        stats.runs += 1;
+        if (segmentObserveDepth === 0) stats.runs += 1;
         return result;
       }
 
@@ -1245,6 +1437,10 @@ export function createBackdropBlurPass(options = {}) {
         : resolveTargetViewport(gl, vpInput, scales.scale, 'apply');
       result.viewport = vpInfo.viewport ? vpInfo.viewport.slice() : null;
 
+      const maskOffset = maskOffsetFromSources(
+        callOpts,
+        extractedVpUsable ? extracted.viewport : vpInput,
+      );
       const prepared = [];
       for (let idx = 0; idx < precomputed.length; idx += 1) {
         const { item, itemIndex, itemForRegion } = precomputed[idx];
@@ -1259,19 +1455,20 @@ export function createBackdropBlurPass(options = {}) {
             viewportHeight: vpInfo.height,
             algorithm: callAlgorithm,
             levels,
+            maskOffset,
           }),
         });
       }
 
       if (prepared.every((entry) => entry.geo.skipped)) {
         for (const { item, itemIndex, geo } of prepared) {
-          stats.skipped += 1;
+          if (segmentObserveDepth === 0) stats.skipped += 1;
           const itemResult = makeSkippedItemResult(item, itemIndex, result.items.length, geo);
           result.skippedCount += 1;
           result.results.push(itemResult);
           result.items.push(itemResult);
         }
-        stats.runs += 1;
+        if (segmentObserveDepth === 0) stats.runs += 1;
         return result;
       }
 
@@ -1304,7 +1501,7 @@ export function createBackdropBlurPass(options = {}) {
       for (let order = 0; order < prepared.length; order += 1) {
         const { item, itemIndex, geo } = prepared[order];
         currentItemIndex = itemIndex;
-        stats.itemsSeen += 1;
+        if (segmentObserveDepth === 0) stats.itemsSeen += 1;
 
         const itemResult = {
           order,
@@ -1315,6 +1512,10 @@ export function createBackdropBlurPass(options = {}) {
           region: geo.region.slice(),
           rect: geo.region.slice(),
           radius: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
+          maskOversize: Boolean(geo.maskOversize),
+          maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           opacity: geo.opacity,
@@ -1331,7 +1532,7 @@ export function createBackdropBlurPass(options = {}) {
 
         if (geo.skipped) {
           result.skippedCount += 1;
-          stats.skipped += 1;
+          if (segmentObserveDepth === 0) stats.skipped += 1;
           result.results.push(itemResult);
           result.items.push(itemResult);
           continue;
@@ -1345,6 +1546,10 @@ export function createBackdropBlurPass(options = {}) {
           scaledBounds: geo.boundsTarget.slice(),
           radius: geo.radius.slice(),
           radii: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
+          maskOversize: Boolean(geo.maskOversize),
+          maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
@@ -1393,7 +1598,7 @@ export function createBackdropBlurPass(options = {}) {
         const itemSaved = snapshotGLState(gl);
         let blurResult;
         try {
-          stats.blurCalls += 1;
+          if (segmentObserveDepth === 0) stats.blurCalls += 1;
           blurResult = invokeBlur(executor, passOpts);
           if (blurResult && (typeof blurResult === 'object' || typeof blurResult === 'function') && typeof blurResult.then === 'function') {
             // Observe a rejecting thenable before failing closed so it never escapes unhandled.
@@ -1442,12 +1647,12 @@ export function createBackdropBlurPass(options = {}) {
         result.passCount += passes;
         result.drawCalls += draws;
         result.appliedCount += 1;
-        stats.applied += 1;
+        if (segmentObserveDepth === 0) stats.applied += 1;
         result.results.push(itemResult);
         result.items.push(itemResult);
       }
 
-      stats.runs += 1;
+      if (segmentObserveDepth === 0) stats.runs += 1;
       return result;
     } catch (err) {
       const wrapped = isBackdropPassError(err)
@@ -1456,7 +1661,7 @@ export function createBackdropBlurPass(options = {}) {
           itemIndex: currentItemIndex,
           appliedCount: result.appliedCount,
         });
-      stats.failures += 1;
+      if (segmentObserveDepth === 0) stats.failures += 1;
       stats.lastError = wrapped;
       result.ok = false;
       result.applied = false;
@@ -1488,7 +1693,128 @@ export function createBackdropBlurPass(options = {}) {
     for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
+    if (mergedOpts.backdropItems === undefined && ctx.backdropItems !== undefined) mergedOpts.backdropItems = ctx.backdropItems;
+    if (mergedOpts.backdropBlurs === undefined && ctx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = ctx.backdropBlurs;
     return apply(plan, mergedOpts);
+  }
+
+  function snapshot(ctxOrPlan, callOptions = {}) {
+    if (disposed) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.DISPOSED,
+        'createBackdropBlurPass.snapshot: pass has been disposed',
+        {},
+        undefined,
+        Error,
+      );
+    }
+    const ctx = ctxOrPlan && typeof ctxOrPlan === 'object' ? ctxOrPlan : {};
+    const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const segmentItems = extractBackdropSegmentItems(ctx, callOpts);
+    if (segmentItems === null) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'snapshot: backdropItems or backdropBlurs segment is required (full-plan snapshots are the legacy present path, not pre-draw)',
+        {},
+        undefined,
+        TypeError,
+      );
+    }
+    const pool = resolvePoolForCall(true);
+    const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
+    const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
+    const vpInfo = resolveTargetViewport(gl, vpInput, scales.scale, 'snapshot');
+    if (!vpInfo.viewport || vpInfo.width <= 0 || vpInfo.height <= 0) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+        'createBackdropBlurPass.snapshot: a positive target viewport is required',
+        { viewport: vpInfo.viewport },
+        undefined,
+        RangeError,
+      );
+    }
+    const saved = snapshotGLState(gl);
+    try {
+      callIf(gl, 'flush');
+      const handle = pool.acquire({ width: Math.ceil(vpInfo.width), height: Math.ceil(vpInfo.height), needDepth: false });
+      try {
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), handle.framebuffer);
+        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+        if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
+        callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), saved.drawFb || null);
+        if (typeof gl.blitFramebuffer === 'function' && typeof gl.copyTexSubImage2D !== 'function') {
+          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          gl.blitFramebuffer(
+            vpInfo.viewport[0], vpInfo.viewport[1], vpInfo.viewport[0] + vpInfo.width, vpInfo.viewport[1] + vpInfo.height,
+            0, 0, handle.width, handle.height,
+            enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST'),
+          );
+        } else if (typeof gl.copyTexSubImage2D === 'function') {
+          callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
+          callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);
+          gl.copyTexSubImage2D(
+            enumOf(gl, 'TEXTURE_2D'), 0, 0, 0,
+            vpInfo.viewport[0], vpInfo.viewport[1], Math.ceil(vpInfo.width), Math.ceil(vpInfo.height),
+          );
+          callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), null);
+        } else {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE,
+            'createBackdropBlurPass.snapshot: gl.copyTexSubImage2D or gl.blitFramebuffer is required',
+            {},
+            undefined,
+            Error,
+          );
+        }
+      } catch (err) {
+        try { pool.release(handle); } catch { /* best-effort */ }
+        throw err;
+      }
+      const sourceTexture = handle.texture;
+      const sourceWidth = handle.width;
+      const sourceHeight = handle.height;
+      const releaseSnapshot = () => {
+        try { pool.release(handle); } catch { /* best-effort */ }
+      };
+      const presentSegment = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const segItems = extractBackdropSegmentItems(presentCtx, presentCallOpts) || segmentItems;
+        const fullPlan = presentCtx && typeof presentCtx === 'object' && presentCtx.plan !== undefined ? presentCtx.plan : presentCtx;
+        const mergedOpts = { ...presentCallOpts, sourceTexture, sourceWidth, sourceHeight, earlyRelease: false };
+        if (mergedOpts.viewport === undefined && presentCtx && presentCtx.viewport !== undefined) mergedOpts.viewport = presentCtx.viewport;
+        if (mergedOpts.backdropItems === undefined && presentCtx && presentCtx.backdropItems !== undefined) mergedOpts.backdropItems = presentCtx.backdropItems;
+        if (mergedOpts.backdropBlurs === undefined && presentCtx && presentCtx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = presentCtx.backdropBlurs;
+        if (mergedOpts.phase === undefined && presentCtx && presentCtx.phase !== undefined) mergedOpts.phase = presentCtx.phase;
+        let result = null;
+        let caught = null;
+        try {
+          result = apply(fullPlan, { ...mergedOpts, backdropItems: segItems });
+        } catch (err) {
+          caught = err;
+        }
+        releaseSnapshot();
+        if (caught) throw caught;
+        return { ...result, segmentAppliedCount: result ? result.appliedCount || 0 : 0, snapshotTexture: sourceTexture };
+      };
+      return {
+        ok: true,
+        phase: 'pre-draw-snapshot',
+        segmentIndex: ctx.segmentIndex !== undefined ? ctx.segmentIndex : null,
+        backdropHover: ctx.backdropHover !== undefined ? ctx.backdropHover : null,
+        itemCount: segmentItems.length,
+        sourceTexture,
+        sourceWidth,
+        sourceHeight,
+        viewport: vpInfo.viewport.slice(),
+        snapshotFlushed: true,
+        liveCanvas: true,
+        present: presentSegment,
+        release: releaseSnapshot,
+      };
+    } finally {
+      restoreGLState(gl, saved);
+    }
   }
 
   function getStats() {
@@ -1524,6 +1850,50 @@ export function createBackdropBlurPass(options = {}) {
     process: apply,
     composite,
     present: composite,
+    snapshot: function snapshotWithWrapper(ctxOrPlan, callOptions = {}) {
+      const ownComposite = composite;
+      const current = handle.composite;
+      const snap = snapshot(ctxOrPlan, callOptions);
+      if (!snap || typeof snap.present !== 'function' || current === ownComposite) return snap;
+      const origPresent = snap.present;
+      snap.present = (presentCtx, presentOpts = {}) => {
+        const result = origPresent(presentCtx, presentOpts);
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const wrappedThrow = presentCallOpts.throwOnError !== undefined
+          ? Boolean(presentCallOpts.throwOnError)
+          : (presentCallOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
+        const segmentCtx = presentCtx && typeof presentCtx === 'object' ? presentCtx : ctxOrPlan;
+        let observed;
+        segmentObserveDepth += 1;
+        try {
+          observed = current.call(handle, segmentCtx);
+        } catch (err) {
+          segmentObserveDepth -= 1;
+          if (!wrappedThrow) {
+            return {
+              ok: false,
+              code: err && err.code,
+              reasonCode: err && err.code,
+              message: err && err.message ? err.message : String(err),
+              error: err,
+              errors: [err],
+              appliedCount: result ? result.appliedCount || 0 : 0,
+              items: result ? result.items || [] : [],
+              results: result ? result.results || [] : [],
+              backdropResult: result,
+            };
+          }
+          throw err;
+        }
+        segmentObserveDepth -= 1;
+        if (observed && typeof observed === 'object' && observed.ok === false) {
+          if (wrappedThrow) throw (observed.error || observed);
+          return observed;
+        }
+        return result;
+      };
+      return snap;
+    },
     getStats,
     get stats() {
       return getStats();

@@ -17,6 +17,10 @@
 // same Error getError() records (matching the uploader's M721 contract), and
 // a throwing texture-manager release never masks the load outcome — stale and
 // failure settles keep their code/identity and the entry lifecycle completes.
+// M774: registerResource replacement unaccounts the previous texture before
+// its (propagating) host release, so a throwing release still replaces the
+// entry instead of leaving the old ready texture registered under the new
+// descriptor.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -136,8 +140,11 @@ export function createImageRegistry(options = {}) {
     }
 
     const prev = resources.get(resourceId);
-    if (prev && prev.texId !== undefined && prev.texId !== null) {
-      releaseTexturePropagating(prev.texId);
+    const prevTexId = prev && prev.texId !== undefined && prev.texId !== null ? prev.texId : null;
+    if (prev) {
+      // Bump so an in-flight load of prev cannot settle ready onto the
+      // displaced entry after replacement below.
+      prev.generation += 1;
       prev.texId = null;
     }
 
@@ -158,6 +165,13 @@ export function createImageRegistry(options = {}) {
       generation,
     };
     resources.set(resourceId, entry);
+    // Release the displaced texture last (M774): the new entry stays
+    // installed even when the host release throws, so the old ready texture
+    // never stays registered under the new descriptor. The throw still
+    // surfaces to the caller (same contract as release()).
+    if (prevTexId !== null) {
+      releaseTexturePropagating(prevTexId);
+    }
     return resourceId;
   }
 

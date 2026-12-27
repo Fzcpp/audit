@@ -3,7 +3,11 @@
 // assembly evidence (lastFrame instanceCount/drawCalls drawn counts) that M696 had
 // to recover with a raw-diagnostics probe, plus layout/documentSync counters.
 // Recorded-only (M622/M713 precedent): these blocks never fail the report by
-// themselves; missing/junk values stay null and per-source lists are never copied.
+// themselves; missing/junk values stay null. Per-source lists/lastError/
+// resourceMap/baseUrl were dropped here under the M728 contract; M766 (M760 #4)
+// now surfaces them bounded (pendingSources capped at 5 with the full count in
+// ...Total, URLs/errors truncated, gate.pendingSince beside the counters) —
+// the dedicated assertions below follow the M766 contract, M728 counters unchanged.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -60,7 +64,7 @@ const BOXHEAD_IMAGE_RESOURCES = {
   resourceMap: { size: 14 },
 };
 
-test('m728 diagnostics: imageResources svg/gate/texture counters are surfaced, lists dropped', () => {
+test('m728 diagnostics: imageResources svg/gate/texture counters are surfaced (M766: lists bounded, resourceMap/lastError kept)', () => {
   const summary = shapeDiagnosticsSummary(sampleWithEvidence({
     imageResources: BOXHEAD_IMAGE_RESOURCES,
   }));
@@ -76,11 +80,23 @@ test('m728 diagnostics: imageResources svg/gate/texture counters are surfaced, l
   assert.equal(summary.imageResources.gate.timeouts, 0);
   assert.equal(summary.imageResources.textures.uploaded, 22);
   assert.equal(summary.imageResources.textures.failed, 0);
-  // Bounded shaping: per-source lists and non-whitelisted sections never leak in.
-  assert.equal('pendingSources' in summary.imageResources.svg, false);
-  assert.equal('pendingSources' in summary.imageResources.docImages, false);
-  assert.equal('resourceMap' in summary.imageResources, false);
-  assert.equal('lastError' in summary.imageResources.svg, false);
+  // M766 (M760 #4) superseded the M728 "lists dropped" shaping: per-source lists are
+  // now surfaced bounded (cap 5, full count in ...Total), svg.lastError/textures.lastError
+  // ride beside the counters, resourceMap counters and gate.pendingSince are kept, and
+  // the baseUrl block stays null when the boot omits it. The full M766 contract (cap,
+  // truncation, junk dropping) is pinned in m766-runner-diagnostics.test.mjs; here the
+  // boxhead probe's empty lists / lastError string / pendingSince=null pass through.
+  assert.deepEqual(summary.imageResources.svg.pendingSources, []);
+  assert.equal(summary.imageResources.svg.pendingSourcesTotal, 0);
+  assert.deepEqual(summary.imageResources.docImages.pendingSources, []);
+  assert.equal(summary.imageResources.docImages.pendingSourcesTotal, 0);
+  assert.equal(summary.imageResources.svg.lastError, 'decodeImage failed');
+  assert.equal(summary.imageResources.textures.lastError, null);
+  assert.equal(summary.imageResources.gate.pendingSince, null);
+  assert.deepEqual(summary.imageResources.resourceMap, {
+    size: 14, syncedSvg: null, syncedDoc: null, aliasedDoc: null, replaced: null, removed: null,
+  });
+  assert.equal(summary.imageResources.baseUrl, null);
 });
 
 test('m728 diagnostics: gate timeout evidence (timedOut/failOpenFrames) is carried verbatim', () => {
@@ -101,7 +117,13 @@ test('m728 diagnostics: gate timeout evidence (timedOut/failOpenFrames) is carri
   assert.equal(summary.imageResources.gate.failOpenFrames, 12);
   assert.equal(summary.imageResources.gate.oldestPendingAgeMs, 1600);
   assert.equal(summary.imageResources.docImages.pending, 2);
-  assert.equal('pendingSources' in summary.imageResources.docImages, false);
+  // M766: the per-source pending list is surfaced bounded instead of dropped (cap 5,
+  // full count in pendingSourcesTotal); this fixture's single entry rides verbatim
+  // except missing url/startedAt, which stay null.
+  assert.deepEqual(summary.imageResources.docImages.pendingSources, [
+    { id: 1, src: 'a.png', url: null, startedAt: null, ageMs: 1600 },
+  ]);
+  assert.equal(summary.imageResources.docImages.pendingSourcesTotal, 1);
 });
 
 test('m728 diagnostics: assembly lastFrame counters expose instanceCount=0 (M696 boxhead shape)', () => {

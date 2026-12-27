@@ -1530,7 +1530,8 @@ const ELLIPSIS_CHAR = '…';
 function normalizeTextOverflowValue(raw) {
   if (raw == null) return null;
   if (typeof raw === 'string') {
-    const v = raw.trim().toLowerCase();
+    // M771: a trailing !important is declaration-wide, not part of the value.
+    const v = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
     return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : null);
   }
   if (typeof raw === 'object') {
@@ -2007,7 +2008,10 @@ function computeInlineItemBorderH(env, item, cbH) {
   const E = edgesFor(env, item.node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padV = E.padV + E.borV;
-  return Math.max(0, isBorderBox ? specH : specH + padV);
+  // M771: declared height participates in min/max-height clamping like the
+  // width path (CSS Sizing §5.2); a clamped result still forces the height.
+  const raw = Math.max(0, isBorderBox ? specH : specH + padV);
+  return Math.max(0, clampHeightConstraint(S, E, raw, isBorderBox, cbH, env.viewport, env.rootFontSize));
 }
 
 function computeInlineItemBorderW(env, item, cbW) {
@@ -2215,7 +2219,15 @@ function layoutInlineRun(env, items, ctx) {
       outerW = borderW + ml + mr;
       wrapW = outerW;
     }
-    if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS) {
+    // M771: in a clipping nowrap line (ellipsis path), a lone overflowing
+    // text item stays on the current line and truncates instead of wrapping
+    // below its preceding inline siblings. Soft-wrap text keeps the wrap.
+    const isEllipsisCandidate = item.kind === 'text' && clipsOverflow
+      && containerWidth != null && Number.isFinite(containerWidth)
+      && textOverflowDeclaredInChain(env, item.node)
+      && !allowsSoftWrap((item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null)).whiteSpace)
+      && measured.lines.length <= 1;
+    if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate) {
       finishLine();
       itemBaseY = lineBottom;
       cursorX = 0;
@@ -2297,7 +2309,10 @@ function layoutInlineRun(env, items, ctx) {
         lineTop: itemBaseY,
         verticalAlign: verticalAlignOf(env, item.node, env.getStyle(item.node)),
       });
-      cursorX = startCursorX + outerW;
+      // M771: advance by the placed box width (a min/max-clamped empty
+      // inline is narrower/wider than its measured outerW; siblings must
+      // follow the clamped edge, matching the width clamping at placement).
+      cursorX = startCursorX + ml + box.w + mr;
     }
     inLine = true;
   }

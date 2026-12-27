@@ -160,9 +160,11 @@ test('M691 wordSpacing edges pinned: separators only, NBSP unbreakable, negative
   assert.deepEqual(nbsp.lines[0].glyphs.map((g) => g.advancePx), [10, 24, 10]);
   // Trailing NBSP is not trimmed:
   assert.equal(layout('a\u00a0', { wordSpacing: 5 }).lines[0].glyphs.length, 2);
-  // Fixed-width spaces and tabs excluded:
+  // Fixed-width spaces and tabs excluded from wordSpacing (M779: default tab stop
+  // expands the preserved tab to 22; tabSize: 0 restores the legacy [10,10,10]):
   assert.deepEqual(layout('a\u3000b', { wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
-  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 22, 10]);
+  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5, tabSize: 0 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
   // Negative and em/px string forms:
   assert.deepEqual(layout('a b', { wordSpacing: -3 }).lines[0].glyphs.map((g) => g.advancePx), [10, 1, 10]);
   assert.deepEqual(layout('a b', { wordSpacing: '0.5em' }).lines[0].glyphs.map((g) => g.advancePx), [10, 12, 10]);

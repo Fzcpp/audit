@@ -24,6 +24,12 @@
  *     `closest-corner` / `farthest-corner` keywords resolve from the
  *     positioned center (for a circle both radii, for an ellipse per axis).
  *
+ * Radii follow the air-style `resolveClipPath` clamp contract (M775):
+ * circle/ellipse radii and inset `round` radii that evaluate negative via
+ * `calc()` clamp to 0 (never negative geometry, never a spurious null);
+ * inset corner radii additionally scale down by the CSS Backgrounds
+ * corner-overlap rule so adjacent radii never exceed the inset rect edge.
+ *
  * Resolution is all-or-nothing: when any coordinate cannot be resolved to a
  * finite pixel value (missing/invalid box, unknown unit, malformed calc,
  * hostile record), the whole result is `null` so callers keep the symbolic
@@ -260,8 +266,11 @@ function resolveRadius(radius, axis, box, ctx, center) {
   else if (axis === 'y' || axis === 'ellipse-y') base = box.h;
   else base = Math.sqrt(box.w * box.w + box.h * box.h) / Math.sqrt(2);
   const px = resolveClipLengthPx(radius, base, ctx);
-  if (px === null || px < 0) return null;
-  return px;
+  if (px === null) return null;
+  // Clamp contract (M775): a calc() radius evaluating negative yields the
+  // empty shape (radius 0), matching air-style resolveClipPath, instead of
+  // failing the whole clip closed to null.
+  return Math.max(0, px);
 }
 
 function resolvePolygon(clipPath, box, ctx) {
@@ -291,10 +300,37 @@ function resolveFixedFour(list, axisBase, ctx) {
   const out = [];
   for (const entry of list) {
     const px = resolveClipLengthPx(entry, axisBase, ctx);
-    if (px === null || px < 0) return null;
-    out.push(px);
+    if (px === null) return null;
+    // Corner-overlap clamp contract (M775): a calc() round radius that
+    // evaluates negative clamps to 0 (the style oracle resolveClipPath
+    // behaviour), never fails the whole inset closed.
+    out.push(Math.max(0, px));
   }
   return out;
+}
+
+function scaleInsetRoundRadii(horizontal, vertical, rect) {
+  // CSS Backgrounds corner-overlap rule (M775): adjacent elliptical corner
+  // radii must not exceed the edge length; scale all radii down uniformly.
+  // Mirrors air-style resolveClipPath (values.mjs) so assembly and oracle agree.
+  const effV = vertical || horizontal;
+  const innerW = Math.max(0, rect.w);
+  const innerH = Math.max(0, rect.h);
+  let scale = 1;
+  const edgeChecks = [
+    [horizontal[0] + horizontal[1], innerW],
+    [horizontal[3] + horizontal[2], innerW],
+    [effV[0] + effV[3], innerH],
+    [effV[1] + effV[2], innerH],
+  ];
+  for (const [sum, edge] of edgeChecks) {
+    if (sum > edge && sum > 0) scale = Math.min(scale, edge / sum);
+  }
+  if (scale >= 1) return { horizontal, vertical };
+  return {
+    horizontal: horizontal.map((v) => v * scale),
+    vertical: vertical ? vertical.map((v) => v * scale) : null,
+  };
 }
 
 function resolveInset(clipPath, box, ctx) {
@@ -325,14 +361,19 @@ function resolveInset(clipPath, box, ctx) {
     }
     round = { horizontal, vertical };
   }
+  const rect = {
+    x: box.x + offsets.left,
+    y: box.y + offsets.top,
+    w: box.w - offsets.left - offsets.right,
+    h: box.h - offsets.top - offsets.bottom,
+  };
+  if (round !== null) {
+    const scaled = scaleInsetRoundRadii(round.horizontal, round.vertical, rect);
+    round = { horizontal: scaled.horizontal, vertical: scaled.vertical };
+  }
   return {
     type: 'inset',
-    rect: {
-      x: box.x + offsets.left,
-      y: box.y + offsets.top,
-      w: box.w - offsets.left - offsets.right,
-      h: box.h - offsets.top - offsets.bottom,
-    },
+    rect,
     round,
   };
 }
