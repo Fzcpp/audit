@@ -22,6 +22,11 @@
  * 相同时合成最短等价串，否则返回 ''。cssText 只序列化长手条目，因此
  * `length`/`item()`/`Object.keys()` 均按长手计。非 shorthand 属性（含
  * `--custom` 与未知属性名）保持既有原样存储语义。
+ * border/gap 简写（M751）：`gap`（row-gap/column-gap 双轴，与 overflow 同形）；
+ * `border` 与四侧 `border-top/right/bottom/left`，三元组 width/style/color
+ * 各至多一次、缺省补 medium/none/currentcolor，写入展开为 12（或单侧 3）
+ * 长手、读取在四侧三元组一致且同优先级时合成最短串（初始 width/style/color
+ * 尾部省略，全初始回 `'none'`）。含 var() 的 border 值仍走动态 pass-through。
  *
  * border-radius 斜杠语法（M673）：`H [/ V]`。顶层 `/` 只认一个
  * （括号/引号/转义内的 `/` 不算，如 `var(--x)`、`url(a/b)`）；`1px/2px`
@@ -109,7 +114,16 @@ const BOX_LONGHANDS = {
   borderColor: ['borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor'],
   borderRadius: ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'],
 };
-const SHORTHAND_LONGHANDS = Object.freeze({ ...BOX_LONGHANDS, overflow: ['overflowX', 'overflowY'] });
+const SHORTHAND_LONGHANDS = Object.freeze({
+  ...BOX_LONGHANDS,
+  overflow: ['overflowX', 'overflowY'],
+  gap: ['rowGap', 'columnGap'],
+  border: ['borderTopWidth', 'borderTopStyle', 'borderTopColor', 'borderRightWidth', 'borderRightStyle', 'borderRightColor', 'borderBottomWidth', 'borderBottomStyle', 'borderBottomColor', 'borderLeftWidth', 'borderLeftStyle', 'borderLeftColor'],
+  borderTop: ['borderTopWidth', 'borderTopStyle', 'borderTopColor'],
+  borderRight: ['borderRightWidth', 'borderRightStyle', 'borderRightColor'],
+  borderBottom: ['borderBottomWidth', 'borderBottomStyle', 'borderBottomColor'],
+  borderLeft: ['borderLeftWidth', 'borderLeftStyle', 'borderLeftColor'],
+});
 function shorthandLonghands(camelName) {
   return Object.prototype.hasOwnProperty.call(SHORTHAND_LONGHANDS, camelName)
     ? SHORTHAND_LONGHANDS[camelName]
@@ -175,10 +189,77 @@ const RADIUS_LONGHANDS = new Set(BOX_LONGHANDS.borderRadius);
  * 分隔的水平/垂直 1-4 token 双侧，并把每角规范化为单值或 `h v`。
  * 每 token 至多出现一次 var() 是 CSS 允许的，但本容错实现不做 var 特殊处理。
  */
+const BORDER_STYLE_KEYWORDS = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
+const BORDER_WIDTH_KEYWORDS = new Set(['thin', 'medium', 'thick']);
+const LENGTH_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[a-z%]+)?$/i;
+function isBorderWidthToken(tok) {
+  if (BORDER_WIDTH_KEYWORDS.has(tok.toLowerCase())) return true;
+  if (!LENGTH_TOKEN_RE.test(tok)) return false;
+  // 需为长度/百分比或 0（百分比宽度非法，由长手 grammar 在 _expandForWrite 拒）
+  return true;
+}
+function isBorderColorToken(tok) {
+  // 复用长手 grammar 的颜色判定：borderTopColor 接受者即颜色 token。
+  // 任意单 token 先试颜色（命名色/hex/函数已在 split 阶段保留完整函数串）。
+  return isValidLonghandValue('borderTopColor', tok);
+}
+/** border 三元组展开（M751）：1-3 个顶层 token，width/style/color 各至多一次，
+ *  缺省补 medium/none/currentcolor（CSS Backgrounds 初始值）。非法返回 null。 */
+function expandBorderValue(camelName, value) {
+  const longhands = shorthandLonghands(camelName);
+  const tokens = splitTopLevelWhitespace(String(value == null ? '' : value).trim());
+  if (tokens.length < 1 || tokens.length > 3) return null;
+  let width = 'medium'; let style = 'none'; let color = 'currentcolor';
+  let hasWidth = false; let hasStyle = false; let hasColor = false;
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (BORDER_STYLE_KEYWORDS.has(low)) {
+      if (hasStyle) return null;
+      style = tok; hasStyle = true; continue;
+    }
+    if (BORDER_WIDTH_KEYWORDS.has(low)) {
+      if (hasWidth) return null;
+      width = tok; hasWidth = true; continue;
+    }
+    // 长度 token 优先试宽度：颜色函数/命名色不是长度串，故无歧义；
+    // 数字长度与颜色函数互斥，顺序无关。
+    if (isBorderWidthToken(tok) && !isBorderColorToken(tok)) {
+      if (hasWidth) return null;
+      width = tok; hasWidth = true; continue;
+    }
+    if (isBorderColorToken(tok)) {
+      if (hasColor) return null;
+      color = tok; hasColor = true; continue;
+    }
+    if (isBorderWidthToken(tok)) {
+      if (hasWidth) return null;
+      width = tok; hasWidth = true; continue;
+    }
+    return null;
+  }
+  const sides = camelName === 'border' ? ['Top', 'Right', 'Bottom', 'Left'] : [camelName.slice('border'.length)];
+  const out = [];
+  for (const side of sides) {
+    out.push([`border${side}Width`, width], [`border${side}Style`, style], [`border${side}Color`, color]);
+  }
+  // longhands 顺序与 out 顺序一致（border 全量为 TRBL 三元组），仅校验用。
+  void longhands;
+  return out;
+}
 function expandShorthandValue(camelName, value) {
   const longhands = shorthandLonghands(camelName);
   if (!longhands) return null;
   const raw = String(value == null ? '' : value).trim();
+  if (camelName === 'gap') {
+    const tokens = splitTopLevelWhitespace(raw);
+    if (tokens.length < 1 || tokens.length > 2) return null;
+    const pair = tokens.length === 1 ? [tokens[0], tokens[0]] : tokens;
+    return longhands.map((name, i) => [name, pair[i]]);
+  }
+  if (camelName === 'border' || camelName === 'borderTop' || camelName === 'borderRight'
+    || camelName === 'borderBottom' || camelName === 'borderLeft') {
+    return expandBorderValue(camelName, value);
+  }
   if (camelName === 'borderRadius') {
     const slash = splitTopLevelSlash(raw);
     if (slash === 'invalid') return null;
@@ -296,6 +377,26 @@ export class VStyleDeclaration {
       if (prio === null) prio = hit[2] || '';
       else if ((hit[2] || '') !== prio) return null;
       values.push(hit[1]);
+    }
+    if (camelName === 'gap') {
+      return collapseLonghandValues(values);
+    }
+    if (camelName === 'border' || camelName === 'borderTop' || camelName === 'borderRight'
+      || camelName === 'borderBottom' || camelName === 'borderLeft') {
+      // values 按 TRBL 三元组（width,style,color）序；单侧只有一组。
+      // 合成：四侧三元组相等时只发一组；再按初始值省略尾部（color/style/width 初始省略）。
+      const triples = [];
+      for (let i = 0; i < values.length; i += 3) triples.push(values.slice(i, i + 3));
+      const [w0, s0, c0] = triples[0];
+      if (!triples.every(([w, s, c]) => w === w0 && s === s0 && c === c0)) return null;
+      const parts = [];
+      if (w0 !== 'medium' || s0 !== 'none' || c0 !== 'currentcolor') parts.push(w0);
+      if (s0 !== 'none' || c0 !== 'currentcolor') parts.push(s0);
+      if (c0 !== 'currentcolor') parts.push(c0);
+      // 至少保留 style 槽位（全初始时合成为 'medium none currentcolor' 同口径最短即 'none'?）
+      // 规范序列化：全初始省略后为空串不可达（get 返回 '' 表示不可合成），故全初始返回 'medium none currentcolor' 的最短 'none'。
+      if (parts.length === 0) return 'none';
+      return parts.join(' ');
     }
     if (camelName === 'borderRadius') {
       // 每角长手为 `h` 或 `h v`（历史直写两值原样保留语义）；拆水平/垂直四值。

@@ -851,6 +851,8 @@ function defaultNormalizedStyle() {
     fontFamilyList: null,
     fontFamilyCss: null,
     clipPath: null,
+    resolvedClipPath: null,
+    clipBox: null,
     filter: [],
     backdropFilter: [],
     fontVariantNumeric: null,
@@ -886,6 +888,8 @@ function normalizeStyleRecord(record, sideTables, extras) {
     objectPositionRaw: null,
     backdropBlur: Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0)),
     clipPath: null,
+    resolvedClipPath: null,
+    clipBox: null,
     filter: null,
     backdropFilter: null,
     fontVariantNumeric: null,
@@ -935,6 +939,8 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontFamilyList: fontFamilyInfo.list,
     fontFamilyCss: fontFamilyInfo.css,
     clipPath: boxFields.clipPath,
+    resolvedClipPath: boxFields.resolvedClipPath,
+    clipBox: boxFields.clipBox,
     filter: boxFields.filter,
     backdropFilter: boxFields.backdropFilter,
     fontVariantNumeric: boxFields.fontVariantNumeric,
@@ -3001,6 +3007,8 @@ export function normalizeBoxExtras(raw) {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
     clipPath: raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
+    resolvedClipPath: raw.resolvedClipPath && typeof raw.resolvedClipPath === 'object' && !Array.isArray(raw.resolvedClipPath) ? cloneExtraValue(raw.resolvedClipPath) : null,
+    clipBox: raw.clipBox && typeof raw.clipBox === 'object' && !Array.isArray(raw.clipBox) ? cloneExtraValue(raw.clipBox) : null,
     filter: normalizeFilterChain(raw.filter),
     backdropFilter: normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
     fontVariantNumeric: Array.isArray(fontVariantNumericRaw)
@@ -3057,6 +3065,12 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (box && box.backdropFilter.length > 0) backdropBlur = backdropBlurFromFilterChain(box.backdropFilter);
   let clipPath = explicit.clipPath !== undefined ? explicit.clipPath : null;
   if (clipPath === null && box && box.clipPath !== null) clipPath = box.clipPath;
+  // M745: resolved geometry only rides along with a symbolic clip it covers.
+  let resolvedClipPath = explicit.resolvedClipPath !== undefined ? explicit.resolvedClipPath : null;
+  if (resolvedClipPath === null && box && box.resolvedClipPath !== null) resolvedClipPath = box.resolvedClipPath;
+  let clipBox = explicit.clipBox !== undefined ? explicit.clipBox : null;
+  if (clipBox === null && box && box.clipBox !== null) clipBox = box.clipBox;
+  if (clipPath === null || resolvedClipPath === null) { resolvedClipPath = null; clipBox = null; }
   let filter = explicit.filter !== undefined ? explicit.filter : null;
   if (filter === null && box) filter = box.filter;
   let backdropFilter = explicit.backdropFilter !== undefined ? explicit.backdropFilter : null;
@@ -3085,6 +3099,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     objectPosition,
     backdropBlur,
     clipPath,
+    resolvedClipPath,
+    clipBox,
     filter: Array.isArray(filter) ? filter : [],
     backdropFilter: Array.isArray(backdropFilter) ? backdropFilter : [],
     fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
@@ -3106,6 +3122,8 @@ function explicitBoxFieldsFromStyle(s) {
     objectPositionRaw: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
     backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
     clipPath: s.clipPath && typeof s.clipPath === 'object' && !Array.isArray(s.clipPath) ? cloneExtraValue(s.clipPath) : null,
+    resolvedClipPath: s.resolvedClipPath && typeof s.resolvedClipPath === 'object' && !Array.isArray(s.resolvedClipPath) ? cloneExtraValue(s.resolvedClipPath) : null,
+    clipBox: s.clipBox && typeof s.clipBox === 'object' && !Array.isArray(s.clipBox) ? cloneExtraValue(s.clipBox) : null,
     filter: Array.isArray(s.filter) ? normalizeFilterChain(s.filter) : null,
     backdropFilter: Array.isArray(s.backdropFilter) ? normalizeFilterChain(s.backdropFilter) : null,
     fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
@@ -3133,6 +3151,8 @@ export function normalizeStyle(raw, sideTables, extras) {
       objectPositionRaw: null,
       backdropBlur: 0,
       clipPath: null,
+      resolvedClipPath: null,
+      clipBox: null,
       filter: null,
       backdropFilter: null,
       fontVariantNumeric: null,
@@ -3260,6 +3280,8 @@ export function normalizeStyle(raw, sideTables, extras) {
     fontFamilyList: sideInfo.list || plainList,
     fontFamilyCss: sideInfo.css || plainCss,
     clipPath: boxFields.clipPath,
+    resolvedClipPath: boxFields.resolvedClipPath,
+    clipBox: boxFields.clipBox,
     filter: boxFields.filter,
     backdropFilter: boxFields.backdropFilter,
     fontVariantNumeric: boxFields.fontVariantNumeric,
@@ -3285,6 +3307,17 @@ export function normalizeStyle(raw, sideTables, extras) {
       : {}),
     ...((s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined))
       ? { transitions: s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions }
+      : {}),
+    // M747: carry a plain-style creation instant through normalization so the
+    // runtime pause tracker can read it off the normalized (effective) style.
+    ...((typeof s.animationCreatedAtMs === 'number' || typeof s.animationCreatedAtMs === 'string')
+      ? { animationCreatedAtMs: s.animationCreatedAtMs }
+      : {}),
+    ...((typeof s.createdAtMs === 'number' || typeof s.createdAtMs === 'string')
+      ? { createdAtMs: s.createdAtMs }
+      : {}),
+    ...((typeof s.animationStartAtMs === 'number' || typeof s.animationStartAtMs === 'string')
+      ? { animationStartAtMs: s.animationStartAtMs }
       : {}),
   };
 }
@@ -5250,6 +5283,16 @@ export function buildRenderPlan(input = {}) {
         }
       }
       const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
+      // M747: the pause entry is also the removal signal — a tracked origin whose
+      // records vanished must clear its runtime origin state even when this visit
+      // has neither shorthand nor structured records to sample.
+      if (typeof input.animationPauseEntryOf === 'function' && !hasShorthand && !structured) {
+        try {
+          input.animationPauseEntryOf(originNode, pseudo, style);
+        } catch (_pauseError) {
+          // Removal notification is best-effort; sampling proceeds statically.
+        }
+      }
       if (hasShorthand || structured) {
         let effectiveStyle = style;
         if (structured) {
@@ -5410,6 +5453,12 @@ export function buildRenderPlan(input = {}) {
     if (fields.backdropBlur !== undefined) item.backdropBlur = fields.backdropBlur;
     if (fields.backdrop !== undefined) item.backdrop = fields.backdrop;
     if (fields.clipPath !== undefined && fields.clipPath !== null) item.clipPath = cloneExtraValue(fields.clipPath);
+    // M745: concrete clip geometry (absolute layout px) + its reference box,
+    // cloned like the symbolic clipPath so plans never alias provider records.
+    if (fields.resolvedClipPath !== undefined && fields.resolvedClipPath !== null) {
+      item.resolvedClipPath = cloneExtraValue(fields.resolvedClipPath);
+    }
+    if (fields.clipBox !== undefined && fields.clipBox !== null) item.clipBox = cloneExtraValue(fields.clipBox);
     if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
       item.filter = normalizeFilterChain(fields.filter);
     }
@@ -5454,13 +5503,23 @@ export function buildRenderPlan(input = {}) {
   function extrasItemFields(style) {
     if (!style || typeof style !== 'object') return null;
     const clipPath = style.clipPath !== undefined && style.clipPath !== null ? style.clipPath : null;
+    // M745: concrete clip geometry resolved by the assembly/runtime against
+    // the element border box (absolute layout px). Metadata only: the
+    // rectangular `clipRect` scissor is unchanged, so polygon cut corners
+    // still paint until a render consumer tessellates resolvedClipPath.
+    const resolvedClipPath = style.resolvedClipPath !== undefined && style.resolvedClipPath !== null
+      ? style.resolvedClipPath
+      : null;
+    const clipBox = style.clipBox !== undefined && style.clipBox !== null ? style.clipBox : null;
     const filter = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
     const backdropFilter = Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0 ? style.backdropFilter : null;
     const fontVariantNumeric = meaningfulFontVariantNumeric(style.fontVariantNumeric);
     const transformOrigin = normalizeTransformOriginRecord(style.transformOrigin);
-    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null && transformOrigin === null) return null;
+    if (clipPath === null && resolvedClipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null && transformOrigin === null) return null;
     const out = {};
     if (clipPath !== null) out.clipPath = clipPath;
+    if (resolvedClipPath !== null) out.resolvedClipPath = resolvedClipPath;
+    if (clipBox !== null) out.clipBox = clipBox;
     if (filter !== null) out.filter = filter;
     if (backdropFilter !== null) out.backdropFilter = backdropFilter;
     if (fontVariantNumeric !== null) out.fontVariantNumeric = fontVariantNumeric;

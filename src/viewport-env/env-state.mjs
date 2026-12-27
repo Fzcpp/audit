@@ -9,10 +9,19 @@ export const ENV_ORIENTATION = 1 << 7;
 export const ENV_ASPECT = 1 << 8;
 export const ENV_COLOR_GAMUT = 1 << 9;
 export const ENV_COLOR_SCHEME = 1 << 10;
+// Safe-area insets (CSS `env(safe-area-inset-*)`) change independently of the
+// viewport size: rotating a notched device can swap left/right insets without
+// a width/height change. Keep one bit per edge so invalidation stays precise.
+export const ENV_SAFE_AREA_INSET_TOP = 1 << 11;
+export const ENV_SAFE_AREA_INSET_RIGHT = 1 << 12;
+export const ENV_SAFE_AREA_INSET_BOTTOM = 1 << 13;
+export const ENV_SAFE_AREA_INSET_LEFT = 1 << 14;
 
 export const ENV_ALL = (
   ENV_W | ENV_H | ENV_DPR | ENV_ROOT_PX | ENV_HOVER | ENV_POINTER
   | ENV_REDUCED_MOTION | ENV_ORIENTATION | ENV_ASPECT | ENV_COLOR_GAMUT | ENV_COLOR_SCHEME
+  | ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_RIGHT
+  | ENV_SAFE_AREA_INSET_BOTTOM | ENV_SAFE_AREA_INSET_LEFT
 );
 
 export const ENV_BITS = Object.freeze({
@@ -27,6 +36,10 @@ export const ENV_BITS = Object.freeze({
   ENV_ASPECT,
   ENV_COLOR_GAMUT,
   ENV_COLOR_SCHEME,
+  ENV_SAFE_AREA_INSET_TOP,
+  ENV_SAFE_AREA_INSET_RIGHT,
+  ENV_SAFE_AREA_INSET_BOTTOM,
+  ENV_SAFE_AREA_INSET_LEFT,
   ENV_ALL,
 });
 
@@ -42,6 +55,10 @@ export const ENV_BIT_NAMES = Object.freeze({
   [ENV_ASPECT]: 'ENV_ASPECT',
   [ENV_COLOR_GAMUT]: 'ENV_COLOR_GAMUT',
   [ENV_COLOR_SCHEME]: 'ENV_COLOR_SCHEME',
+  [ENV_SAFE_AREA_INSET_TOP]: 'ENV_SAFE_AREA_INSET_TOP',
+  [ENV_SAFE_AREA_INSET_RIGHT]: 'ENV_SAFE_AREA_INSET_RIGHT',
+  [ENV_SAFE_AREA_INSET_BOTTOM]: 'ENV_SAFE_AREA_INSET_BOTTOM',
+  [ENV_SAFE_AREA_INSET_LEFT]: 'ENV_SAFE_AREA_INSET_LEFT',
 });
 
 export const SEC_ENV_BIND_TYPE = 0x0001;
@@ -141,6 +158,58 @@ function pickFirst(obj, keys) {
   return undefined;
 }
 
+export const SAFE_AREA_EDGES = Object.freeze(['top', 'right', 'bottom', 'left']);
+
+export const SAFE_AREA_ENV_NAMES = Object.freeze({
+  top: 'safe-area-inset-top',
+  right: 'safe-area-inset-right',
+  bottom: 'safe-area-inset-bottom',
+  left: 'safe-area-inset-left',
+});
+
+export const SAFE_AREA_EDGE_BITS = Object.freeze({
+  top: ENV_SAFE_AREA_INSET_TOP,
+  right: ENV_SAFE_AREA_INSET_RIGHT,
+  bottom: ENV_SAFE_AREA_INSET_BOTTOM,
+  left: ENV_SAFE_AREA_INSET_LEFT,
+});
+
+const SAFE_AREA_ENV_TO_EDGE = Object.freeze({
+  'safe-area-inset-top': 'top',
+  'safe-area-inset-right': 'right',
+  'safe-area-inset-bottom': 'bottom',
+  'safe-area-inset-left': 'left',
+});
+
+export function safeAreaEdgeForEnvName(name) {
+  if (typeof name !== 'string') return null;
+  const kebab = camelToKebab(name.trim()).replace(/_/g, '-').toLowerCase();
+  return hasOwn(SAFE_AREA_ENV_TO_EDGE, kebab) ? SAFE_AREA_ENV_TO_EDGE[kebab] : null;
+}
+
+function readSafeAreaInset(env, edge) {
+  if (!env || typeof env !== 'object') return 0;
+  const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
+  const kebab = `safe-area-inset-${edge}`;
+  let raw;
+  if (hasOwn(env, camel) && env[camel] !== undefined) raw = env[camel];
+  else if (hasOwn(env, kebab) && env[kebab] !== undefined) raw = env[kebab];
+  else if (env.safeAreaInsets && typeof env.safeAreaInsets === 'object'
+    && hasOwn(env.safeAreaInsets, edge) && env.safeAreaInsets[edge] !== undefined) {
+    raw = env.safeAreaInsets[edge];
+  } else if (env.safeArea && typeof env.safeArea === 'object'
+    && hasOwn(env.safeArea, edge) && env.safeArea[edge] !== undefined) {
+    raw = env.safeArea[edge];
+  } else if (env.safeArea && typeof env.safeArea === 'object'
+    && hasOwn(env.safeArea, kebab) && env.safeArea[kebab] !== undefined) {
+    raw = env.safeArea[kebab];
+  } else {
+    return 0;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function camelToKebab(name) {
   return String(name).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
 }
@@ -182,13 +251,102 @@ function normalizeFeatureName(name) {
     case 'preferscolorscheme':
     case 'colorscheme':
       return 'prefers-color-scheme';
-    default:
-      return null;
+    default: {
+      const edge = safeAreaEdgeForEnvName(raw);
+      return edge ? `safe-area-inset-${edge}` : null;
+    }
   }
 }
 
 export function isKnownEnvFeature(name) {
   return normalizeFeatureName(name) !== null;
+}
+
+function normalizeSafeAreaEdge(value, label) {
+  const edge = safeAreaEdgeForEnvName(typeof value === 'string' ? value : '');
+  if (edge) return edge;
+  const v = String(value).trim().toLowerCase();
+  if (SAFE_AREA_EDGES.includes(v)) return v;
+  throw new RangeError(`${label}: expected one of top|right|bottom|left (or safe-area-inset-*), got ${String(value)}`);
+}
+
+const SAFE_AREA_RECT_MARK = '__isWxSafeAreaRect';
+
+function normalizeSafeAreaInsetsInput(input, windowHint) {
+  const out = { top: 0, right: 0, bottom: 0, left: 0 };
+  if (input === undefined || input === null) return out;
+  if (typeof input !== 'object') {
+    throw new TypeError(`safeAreaInsets: expected an object { top, right, bottom, left }, got ${String(input)}`);
+  }
+  const fromRect = (rect, winW, winH) => {
+    // wx `getSystemInfoSync().safeArea` reports the safe rect's own
+    // left/top/right/bottom edges. The window size is NOT in the rect:
+    // right/bottom insets are only derivable when the window size is known.
+    const left = Number(rect.left);
+    const top = Number(rect.top);
+    const rightEdge = Number(rect.right);
+    const bottomEdge = Number(rect.bottom);
+    if (!Number.isFinite(left) || !Number.isFinite(top)
+      || !Number.isFinite(rightEdge) || !Number.isFinite(bottomEdge)) {
+      throw new TypeError('safeAreaInsets: safeArea rect must carry finite left/top/right/bottom');
+    }
+    return {
+      left: nonNegative(left, 'safeAreaInsets.left'),
+      top: nonNegative(top, 'safeAreaInsets.top'),
+      right: nonNegative(winW - rightEdge, 'safeAreaInsets.right'),
+      bottom: nonNegative(winH - bottomEdge, 'safeAreaInsets.bottom'),
+    };
+  };
+  let source = input;
+  // A wx `safeArea` rect is only recognised when explicitly marked
+  // (`__isWxSafeAreaRect: true`) or nested under a `safeArea` key; a bare
+  // `{top,right,bottom,left}` map is always inset distances. The window size
+  // for far-edge derivation comes from the caller's `windowHint` (the env
+  // state's own width/height) or an explicit windowWidth/windowHeight.
+  const rectCandidate = hasOwn(input, 'safeArea') && input.safeArea && typeof input.safeArea === 'object'
+    ? input.safeArea
+    : input;
+  const isMarkedRect = rectCandidate[SAFE_AREA_RECT_MARK] === true;
+  const isNestedRect = input.safeArea === rectCandidate;
+  if ((isMarkedRect || isNestedRect)
+    && hasOwn(rectCandidate, 'left') && hasOwn(rectCandidate, 'top')
+    && hasOwn(rectCandidate, 'right') && hasOwn(rectCandidate, 'bottom')) {
+    const winW = Number(
+      windowHint?.width ?? input.windowWidth ?? rectCandidate.windowWidth ?? input.width,
+    );
+    const winH = Number(
+      windowHint?.height ?? input.windowHeight ?? rectCandidate.windowHeight ?? input.height,
+    );
+    if (!Number.isFinite(winW) || winW <= 0 || !Number.isFinite(winH) || winH <= 0) {
+      throw new TypeError('safeAreaInsets: wx safeArea rect needs a window size (pass windowWidth/windowHeight on the env or use inset distances)');
+    }
+    const derived = fromRect(rectCandidate, winW, winH);
+    for (const edge of SAFE_AREA_EDGES) out[edge] = derived[edge];
+    return out;
+  }
+  if (hasOwn(input, 'insets')) {
+    if (!input.insets || typeof input.insets !== 'object') {
+      throw new TypeError('safeAreaInsets: expected an object { top, right, bottom, left }');
+    }
+    source = input.insets;
+  } else if (hasOwn(input, 'safeArea') && !SAFE_AREA_EDGES.some((e) => hasOwn(input, e))
+    && !hasOwn(input, 'safe-area-inset-top')) {
+    if (!input.safeArea || typeof input.safeArea !== 'object') {
+      throw new TypeError('safeAreaInsets: expected an object { top, right, bottom, left }');
+    }
+    source = input.safeArea;
+  }
+  for (const edge of SAFE_AREA_EDGES) {
+    const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
+    const kebab = `safe-area-inset-${edge}`;
+    let raw;
+    if (hasOwn(source, edge) && source[edge] !== undefined) raw = source[edge];
+    else if (hasOwn(source, camel) && source[camel] !== undefined) raw = source[camel];
+    else if (hasOwn(source, kebab) && source[kebab] !== undefined) raw = source[kebab];
+    else continue;
+    out[edge] = nonNegative(raw, `safeAreaInsets.${edge}`);
+  }
+  return out;
 }
 
 function readEnvFeature(env, feature) {
@@ -248,7 +406,22 @@ function readEnvFeature(env, feature) {
     const raw = pickFirst(env, ['prefersColorScheme', 'prefers-color-scheme', 'colorScheme']);
     return raw === undefined ? 'light' : String(raw).toLowerCase();
   }
+  if (typeof feature === 'string' && feature.startsWith('safe-area-inset-')) {
+    const edge = feature.slice('safe-area-inset-'.length);
+    if (SAFE_AREA_EDGES.includes(edge)) return readSafeAreaInset(env, edge);
+  }
   return undefined;
+}
+
+export function getSafeAreaInset(env, edgeOrName) {
+  const edge = normalizeSafeAreaEdge(edgeOrName, 'safeAreaInset');
+  return readSafeAreaInset(env, edge);
+}
+
+export function getSafeAreaInsets(env) {
+  const out = {};
+  for (const edge of SAFE_AREA_EDGES) out[edge] = readSafeAreaInset(env, edge);
+  return Object.freeze(out);
 }
 
 class EnvState {
@@ -270,6 +443,31 @@ class EnvState {
     );
     this.colorGamut = normalizeChoice(options.colorGamut ?? options['color-gamut'] ?? 'srgb', ['srgb', 'p3', 'rec2020'], 'color-gamut');
     this.colorScheme = normalizeChoice(options.colorScheme ?? options.prefersColorScheme ?? options['prefers-color-scheme'] ?? 'light', ['light', 'dark'], 'prefers-color-scheme');
+    // `env(safe-area-inset-*)` source. Accepted shapes are documented on
+    // `setSafeAreaInsets`; the default is all-zero (desktop, no notch), which
+    // is the historically observed "padding resolves to 0" behaviour. Probes
+    // for notched devices must pass a simulated inset explicitly.
+    this.safeAreaInsets = normalizeSafeAreaInsetsInput(
+      options.safeAreaInsets !== undefined
+        ? options.safeAreaInsets
+        : pickFirst(options, ['safeArea', 'safe-area']) !== undefined
+          ? { safeArea: pickFirst(options, ['safeArea', 'safe-area']) }
+          : (() => {
+            const flat = {};
+            let found = false;
+            for (const edge of SAFE_AREA_EDGES) {
+              if (options[`safe-area-inset-${edge}`] !== undefined) { flat[edge] = options[`safe-area-inset-${edge}`]; found = true; }
+              const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
+              if (options[camel] !== undefined) { flat[edge] = options[camel]; found = true; }
+            }
+            return found ? flat : undefined;
+          })(),
+      { width, height },
+    );
+    this.safeAreaInsetTop = this.safeAreaInsets.top;
+    this.safeAreaInsetRight = this.safeAreaInsets.right;
+    this.safeAreaInsetBottom = this.safeAreaInsets.bottom;
+    this.safeAreaInsetLeft = this.safeAreaInsets.left;
 
     this._orientationOverride = normalizeOrientation(options.orientation);
     this.orientation = this._orientationOverride || derivedOrientation(width, height);
@@ -312,6 +510,55 @@ class EnvState {
     this.anyPointer = this._anyPointerOverride || this.pointer;
   }
 
+  _syncSafeAreaMirrors() {
+    this.safeAreaInsetTop = this.safeAreaInsets.top;
+    this.safeAreaInsetRight = this.safeAreaInsets.right;
+    this.safeAreaInsetBottom = this.safeAreaInsets.bottom;
+    this.safeAreaInsetLeft = this.safeAreaInsets.left;
+  }
+
+  /**
+   * Replace (not merge) the simulated safe-area insets. Accepted inputs:
+   *  - `{ top, right, bottom, left }` / camelCase / kebab `env()` names,
+   *  - `{ safeArea }` or `{ insets }` wrappers around the above,
+   *  - a wx-style safe rect `{ left, top, right, bottom }` nested under
+   *    `safeArea` (or marked `__isWxSafeAreaRect: true`), where the insets
+   *    are derived against the current window size as `left`, `top`,
+   *    `windowWidth - right`, `windowHeight - bottom`. A bare
+   *    `{top,right,bottom,left}` map is always read as inset distances.
+   * Missing edges become 0; negative or non-finite values throw.
+   * @returns {number} changed-bits mask (one bit per changed edge)
+   */
+  setSafeAreaInsets(input) {
+    const next = normalizeSafeAreaInsetsInput(input, { width: this.width, height: this.height });
+    let mask = 0;
+    for (const edge of SAFE_AREA_EDGES) {
+      if (next[edge] !== this.safeAreaInsets[edge]) mask |= SAFE_AREA_EDGE_BITS[edge];
+    }
+    if (mask === 0) return 0;
+    this.safeAreaInsets = next;
+    this._syncSafeAreaMirrors();
+    return mask;
+  }
+
+  setSafeAreaInset(edgeOrName, value) {
+    const edge = normalizeSafeAreaEdge(edgeOrName, 'setSafeAreaInset');
+    const next = nonNegative(value, `safeAreaInsets.${edge}`);
+    if (next === this.safeAreaInsets[edge]) return 0;
+    this.safeAreaInsets = { ...this.safeAreaInsets, [edge]: next };
+    this._syncSafeAreaMirrors();
+    return SAFE_AREA_EDGE_BITS[edge];
+  }
+
+  getSafeAreaInset(edgeOrName) {
+    const edge = normalizeSafeAreaEdge(edgeOrName, 'getSafeAreaInset');
+    return this.safeAreaInsets[edge];
+  }
+
+  getSafeAreaInsets() {
+    return Object.freeze({ ...this.safeAreaInsets });
+  }
+
   setViewport(patch = {}) {
     if (!patch || typeof patch !== 'object') {
       throw new TypeError('setViewport: expected an object { width, height, dpr }');
@@ -342,6 +589,28 @@ class EnvState {
     this.width = nextWidth;
     this.height = nextHeight;
     this.dpr = nextDprValidated;
+    // A `safeArea`/`safeAreaInsets` patch on the viewport object updates the
+    // inset source for the same atomic call; callers that only pass geometry
+    // keep the previous insets (rotation handling lives in the caller, never
+    // guessed from width/height).
+    let insetMask = 0;
+    if (patch.safeAreaInsets !== undefined || patch.safeArea !== undefined || patch['safe-area'] !== undefined) {
+      const prevInsets = this.safeAreaInsets;
+      // A `safeArea`-keyed patch carries a wx safe RECT by contract, so wrap
+      // it as `{ safeArea: rect }` — passing the bare rect would be read as
+      // inset distances. Derive against the patched window size.
+      const nextInsets = normalizeSafeAreaInsetsInput(
+        patch.safeAreaInsets !== undefined
+          ? patch.safeAreaInsets
+          : { safeArea: patch.safeArea ?? patch['safe-area'] },
+        { width: nextWidth, height: nextHeight },
+      );
+      for (const edge of SAFE_AREA_EDGES) {
+        if (nextInsets[edge] !== prevInsets[edge]) insetMask |= SAFE_AREA_EDGE_BITS[edge];
+      }
+      this.safeAreaInsets = nextInsets;
+      this._syncSafeAreaMirrors();
+    }
     this._syncDerived();
 
     let mask = 0;
@@ -351,7 +620,7 @@ class EnvState {
     if (this.rootPx !== prevRootPx) mask |= ENV_ROOT_PX;
     if (this.orientation !== prevOrientation) mask |= ENV_ORIENTATION;
     if (Math.abs(aspectValue(this.width, this.height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
-    return mask;
+    return mask | insetMask;
   }
 
   setRootPx(px) {
@@ -429,6 +698,10 @@ class EnvState {
       this._syncDerived();
       return this.orientation !== prev ? ENV_ORIENTATION : 0;
     }
+    const safeEdge = safeAreaEdgeForEnvName(canonical);
+    if (safeEdge) {
+      return this.setSafeAreaInset(safeEdge, value);
+    }
     return 0;
   }
 
@@ -459,6 +732,7 @@ class EnvState {
       _orientationOverride: this._orientationOverride,
       _anyHoverOverride: this._anyHoverOverride,
       _anyPointerOverride: this._anyPointerOverride,
+      safeAreaInsets: { ...this.safeAreaInsets },
     };
   }
 
@@ -478,6 +752,8 @@ class EnvState {
     this._orientationOverride = state._orientationOverride;
     this._anyHoverOverride = state._anyHoverOverride;
     this._anyPointerOverride = state._anyPointerOverride;
+    this.safeAreaInsets = state.safeAreaInsets ? { ...state.safeAreaInsets } : { top: 0, right: 0, bottom: 0, left: 0 };
+    this._syncSafeAreaMirrors();
   }
 
   snapshot() {
@@ -498,6 +774,15 @@ class EnvState {
       aspectRatio: this.aspectRatio,
       anyHover: this.anyHover,
       anyPointer: this.anyPointer,
+      safeAreaInsets: Object.freeze({ ...this.safeAreaInsets }),
+      safeAreaInsetTop: this.safeAreaInsets.top,
+      safeAreaInsetRight: this.safeAreaInsets.right,
+      safeAreaInsetBottom: this.safeAreaInsets.bottom,
+      safeAreaInsetLeft: this.safeAreaInsets.left,
+      'safe-area-inset-top': this.safeAreaInsets.top,
+      'safe-area-inset-right': this.safeAreaInsets.right,
+      'safe-area-inset-bottom': this.safeAreaInsets.bottom,
+      'safe-area-inset-left': this.safeAreaInsets.left,
     });
   }
 
@@ -961,6 +1246,358 @@ export function evaluateMediaQuery(mqString, envState) {
   }
   const compiled = compileMediaQuery(mqString);
   return Boolean(compiled.evaluate(envState || {}));
+}
+
+/**
+ * Parse the first top-level comma argument of an `env()` call body, e.g.
+ * `safe-area-inset-top` out of `safe-area-inset-top, 8px`. Returns null when
+ * the body is empty or the name is not a `safe-area-inset-*` variable.
+ */
+export function parseSafeAreaEnvName(envBody) {
+  if (typeof envBody !== 'string') return null;
+  const comma = envBody.indexOf(',');
+  const name = (comma >= 0 ? envBody.slice(0, comma) : envBody).trim();
+  const edge = safeAreaEdgeForEnvName(name);
+  return edge ? SAFE_AREA_ENV_NAMES[edge] : null;
+}
+
+/**
+ * Resolve a CSS `env(safe-area-inset-*)` expression to pixels against an
+ * env-state-like object (plain snapshots work too; missing source reads 0,
+ * matching the desktop default). The `, fallback` argument is returned as
+ * its trimmed source text when the safe-area variable is unknown, so callers
+ * can re-parse it as a length; it is never silently coerced.
+ *
+ * @param {string|{envName?:string, name?:string, fallback?:string, raw?:string}} input
+ *   Either the full `env(...)` text or an already-parsed descriptor.
+ * @param {object} [env]
+ * @returns {{value:number|null, edge:string|null, name:string|null, fallback:string|null, known:boolean}|null}
+ *   `null` only for non-string / non-object input or text that is not an
+ *   `env()` call at all. Unknown variables resolve to `value: null` with
+ *   `known: false` (fail-closed: callers drop the declaration).
+ */
+export function resolveSafeAreaEnv(input, env) {
+  let body = null;
+  let providedFallback = null;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const m = /^env\(([\s\S]*)\)$/i.exec(trimmed);
+    if (!m) return null;
+    body = m[1];
+  } else if (input && typeof input === 'object') {
+    const name = input.envName ?? input.name ?? input.raw;
+    if (typeof name !== 'string' || !name.trim()) return null;
+    body = typeof name === 'string' && /^env\(/i.test(name.trim()) && name.trim().endsWith(')')
+      ? name.trim().slice(name.trim().indexOf('(') + 1, -1)
+      : name;
+    providedFallback = typeof input.fallback === 'string' ? input.fallback : null;
+  } else {
+    return null;
+  }
+  const comma = body.indexOf(',');
+  const nameText = (comma >= 0 ? body.slice(0, comma) : body).trim();
+  const fallbackText = providedFallback !== null
+    ? providedFallback
+    : (comma >= 0 ? body.slice(comma + 1).trim() : null);
+  const fallback = fallbackText ? fallbackText : null;
+  const edge = safeAreaEdgeForEnvName(nameText);
+  if (!edge) {
+    return { value: null, edge: null, name: nameText || null, fallback, known: false };
+  }
+  return {
+    value: readSafeAreaInset(env, edge),
+    edge,
+    name: SAFE_AREA_ENV_NAMES[edge],
+    fallback,
+    known: true,
+  };
+}
+
+/**
+ * Resolve a CSS length token that may be a plain length, a bare
+ * `env(safe-area-inset-*)`, or a math expression (`calc`/`clamp`/`min`/`max`)
+ * containing `env(...)` terms, to pixels. `env()` terms are substituted with
+ * their resolved pixel value before the math evaluator runs, so consumers
+ * keep a single evaluation path. Returns `null` when the token is not a
+ * resolvable length (unknown env variable without fallback, malformed math,
+ * or a bare number other than 0-with-unit) — never a fabricated 0.
+ *
+ * The optional `evaluateMath` hook is the caller's evaluator
+ * `(text, ctx) => ({ value, unit } | null)`; when omitted, a minimal built-in
+ * evaluator handles `px/em/rem/vw/vh/%` literals and `+ - * /` with
+ * parentheses so this module stays dependency-free. Production callers in
+ * `air-style` should pass their own evaluator; the safe-area substitution
+ * here is the viewport-env-owned half of the fix.
+ *
+ * @param {string} text
+ * @param {object} [env] env-state-like object carrying safe-area insets
+ * @param {{evaluateMath?:Function, lengthCtx?:object, viewport?:object, rootFontSize?:number, parentFontSize?:number, percentBase?:number}} [options]
+ * @returns {number|null}
+ */
+export function resolveSafeAreaLengthPx(text, env, options = {}) {
+  if (typeof text !== 'string') return null;
+  const opts = options && typeof options === 'object' ? options : {};
+  const ctx = {
+    ...(opts.lengthCtx && typeof opts.lengthCtx === 'object' ? opts.lengthCtx : {}),
+    viewport: opts.viewport || (opts.lengthCtx && opts.lengthCtx.viewport) || env || {},
+    rootFontSize: opts.rootFontSize ?? (opts.lengthCtx && opts.lengthCtx.rootFontSize) ?? readEnvFeature(env, 'rootPx'),
+    parentFontSize: opts.parentFontSize ?? (opts.lengthCtx && opts.lengthCtx.parentFontSize) ?? readEnvFeature(env, 'rootPx'),
+    percentBase: opts.percentBase ?? (opts.lengthCtx && opts.lengthCtx.percentBase),
+  };
+  const substituted = substituteSafeAreaEnvTerms(text, env);
+  if (substituted === null) return null;
+  if (substituted === text.trim()) {
+    return resolvePlainLengthPx(text, ctx);
+  }
+  if (typeof opts.evaluateMath === 'function') {
+    const res = opts.evaluateMath(substituted, ctx);
+    if (!res || typeof res !== 'object') return null;
+    const value = Number(res.value);
+    if (!Number.isFinite(value)) return null;
+    return res.unit !== undefined && res.unit !== 'px' && res.unit !== 'len' ? null : value;
+  }
+  return evaluateLengthMathPx(substituted, ctx);
+}
+
+function substituteSafeAreaEnvTerms(text, env) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n && text[i] !== quote) {
+        if (text[i] === '\\' && i + 1 < n) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        out += text[i];
+        i += 1;
+      }
+      if (i < n) {
+        out += text[i];
+        i += 1;
+      }
+      continue;
+    }
+    if ((ch === 'e' || ch === 'E')
+      && text.slice(i, i + 4).toLowerCase() === 'env('
+      && (i === 0 || !/[A-Za-z0-9_-]/.test(text[i - 1]))) {
+      let depth = 0;
+      let j = i;
+      let bodyEnd = -1;
+      for (; j < n; j += 1) {
+        if (text[j] === '(') depth += 1;
+        else if (text[j] === ')') {
+          depth -= 1;
+          if (depth === 0) {
+            bodyEnd = j;
+            break;
+          }
+        }
+      }
+      if (bodyEnd < 0) return null;
+      const resolved = resolveSafeAreaEnv(text.slice(i, bodyEnd + 1), env);
+      if (!resolved) return null;
+      if (!resolved.known) {
+        if (resolved.fallback === null) return null;
+        out += resolved.fallback;
+      } else {
+        out += `${resolved.value}px`;
+      }
+      i = bodyEnd + 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function resolvePlainLengthPx(text, ctx) {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (/^calc\(|^clamp\(|^min\(|^max\(/i.test(trimmed)) {
+    return evaluateLengthMathPx(trimmed, ctx);
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|%)?$/i.exec(trimmed);
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) return null;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === '') return value === 0 ? 0 : null;
+  const envLike = ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : {};
+  if (unit === 'px') return value;
+  if (unit === 'em') return value * ctx.parentFontSize;
+  if (unit === 'rem') return value * ctx.rootFontSize;
+  if (unit === 'vw') return (value * Number(readEnvFeature(envLike, 'width'))) / 100;
+  if (unit === 'vh') return (value * Number(readEnvFeature(envLike, 'height'))) / 100;
+  if (unit === '%') {
+    const base = ctx.percentBase === undefined ? Number(readEnvFeature(envLike, 'width')) : ctx.percentBase;
+    return (value / 100) * base;
+  }
+  return null;
+}
+
+function evaluateLengthMathPx(text, ctx) {
+  const source = text.trim();
+  if (!source) return null;
+  let pos = 0;
+  const n = source.length;
+  const envLike = ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : {};
+  const vwBase = Number(readEnvFeature(envLike, 'width')) || 0;
+  const vhBase = Number(readEnvFeature(envLike, 'height')) || 0;
+  const percentBase = ctx.percentBase === undefined ? vwBase : ctx.percentBase;
+  const skipWs = () => { while (pos < n && /\s/.test(source[pos])) pos += 1; };
+  const isDigit = (c) => c >= '0' && c <= '9';
+  const isAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  const parseNumber = () => {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigit(source[pos])) { pos += 1; sawDigit = true; }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigit(source[pos])) { pos += 1; sawDigit = true; }
+    }
+    if (!sawDigit) { pos = start; return null; }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigit(source[pos])) {
+        while (pos < n && isDigit(source[pos])) pos += 1;
+      } else pos = expStart;
+    }
+    const v = Number(source.slice(start, pos));
+    return Number.isFinite(v) ? v : null;
+  };
+  const parseNumberWithUnit = (sign) => {
+    if (pos >= n) return null;
+    const num = parseNumber();
+    if (num === null) return null;
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') { unit = '%'; pos += 1; }
+    else {
+      const uStart = pos;
+      while (pos < n && isAlpha(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return { kind: 'num', value: signed };
+      case 'px': return { kind: 'len', value: signed };
+      case 'em': return { kind: 'len', value: signed * ctx.parentFontSize };
+      case 'rem': return { kind: 'len', value: signed * ctx.rootFontSize };
+      case 'vw': return { kind: 'len', value: (signed * vwBase) / 100 };
+      case 'vh': return { kind: 'len', value: (signed * vhBase) / 100 };
+      case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
+      default: return null;
+    }
+  };
+  let parseSum;
+  const parseFunction = () => {
+    const nameStart = pos;
+    while (pos < n && (isAlpha(source[pos]) || isDigit(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return null;
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return null;
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return null;
+    const args = [];
+    while (true) {
+      const arg = parseSum();
+      if (!arg) return null;
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') { pos += 1; skipWs(); continue; }
+      if (source[pos] === ')') { pos += 1; break; }
+      return null;
+    }
+    if (name === 'calc') return args.length === 1 ? args[0] : null;
+    const kind = args[0].kind;
+    for (let k = 1; k < args.length; k += 1) if (args[k].kind !== kind) return null;
+    if (name === 'clamp') {
+      if (args.length !== 3) return null;
+      const value = Math.max(args[0].value, Math.min(args[1].value, args[2].value));
+      return Number.isFinite(value) ? { kind, value } : null;
+    }
+    let value = args[0].value;
+    for (let k = 1; k < args.length; k += 1) {
+      value = name === 'min' ? Math.min(value, args[k].value) : Math.max(value, args[k].value);
+    }
+    return Number.isFinite(value) ? { kind, value } : null;
+  };
+  const parseValue = () => {
+    skipWs();
+    if (pos >= n) return null;
+    const ch = source[pos];
+    if (ch === '(') {
+      pos += 1;
+      const inner = parseSum();
+      if (!inner) return null;
+      skipWs();
+      if (source[pos] !== ')') return null;
+      pos += 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') { pos += 1; return parseNumberWithUnit(ch === '-' ? -1 : 1); }
+    if (isDigit(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlpha(ch) || ch === '_' || ch === '-') return parseFunction();
+    return null;
+  };
+  const parseProduct = () => {
+    let left = parseValue();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue();
+      if (!right) return null;
+      let kind;
+      let value;
+      if (ch === '*') {
+        if (left.kind === 'len' && right.kind === 'len') return null;
+        kind = left.kind === 'len' || right.kind === 'len' ? 'len' : 'num';
+        value = left.value * right.value;
+      } else {
+        if (right.kind !== 'num' || right.value === 0) return null;
+        kind = left.kind;
+        value = left.value / right.value;
+      }
+      if (!Number.isFinite(value)) return null;
+      left = { kind, value };
+    }
+    return left;
+  };
+  parseSum = () => {
+    let left = parseProduct();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos += 1;
+      const right = parseProduct();
+      if (!right) return null;
+      if (left.kind !== right.kind) return null;
+      const value = ch === '+' ? left.value + right.value : left.value - right.value;
+      if (!Number.isFinite(value)) return null;
+      left = { kind: left.kind, value };
+    }
+    return left;
+  };
+  const result = parseSum();
+  if (!result) return null;
+  skipWs();
+  if (pos !== n || !Number.isFinite(result.value)) return null;
+  return result.kind === 'len' ? result.value : null;
 }
 
 export function computeEnvMaskFromMediaQueries(mqList) {

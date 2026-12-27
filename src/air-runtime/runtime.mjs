@@ -42,7 +42,12 @@
  *   - `deps.keyframesOf(name)` / `deps.getKeyframes(name)` (or `styleResolver.getKeyframes(name)`):
  *     `@keyframes` frames provider (function/Map/array/object; see `sampleAnimatedStyle`) sampled
  *     per frame in `buildRenderPlan` against the virtual clock (`animationTimeMs` = frame
- *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin).
+ *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin;
+ *     M747: with `animationAutoPlay` tracking on, each element/pseudo additionally measures
+ *     elapsed from its own creation instant (first sighting of its records; a changed record
+ *     list re-pins there; an explicit finite `animationCreatedAtMs`/`createdAtMs`/
+ *     `animationStartAtMs` timestamp on node/style/record wins), so later overlays/toasts
+ *     start at their own t=0 with `animation-delay` and fill modes applied on top).
  *     Animated opacity/transform/colors/border-color/border-width/border-style/box-shadow and
  *     background-color apply to elements and pseudo-elements; absent providers or clock leave
  *     plans byte-identical to the static-style path. When `styleResolver.getAnimationStyle`
@@ -118,6 +123,7 @@
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
+import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
@@ -436,6 +442,18 @@ export function createAirRuntime(deps) {
       forceNextRebuild: false,
       // originNode -> Map<pseudoKey('' for element, '::before' etc. for pseudo), Array<{ wasPaused, frozenElapsed }>>
       pauseByNode: new Map(),
+      // M747: per (origin, pseudo) creation instant on the elapsed clock. The first
+      // frame that sees a record pins its origin; a changed record list re-pins, so a
+      // later element (toast/overlay shown at t=5000) starts at its own t=0 instead
+      // of boot t=0. Keyed like pauseByNode and capped the same way.
+      creationByNode: new Map(),
+      // M747: per (origin, pseudo) record signature last seen, for restart detection.
+      signatureByNode: new Map(),
+      // M747: true once a frame has built successfully. Elements sighted during the
+      // first build keep the boot origin (elapsed clock unchanged, preserving the
+      // pre-M747 semantics for boot-time trees); elements first sighted afterwards
+      // pin their creation at that frame's elapsed instant.
+      hasBuiltAnimationFrame: false,
     };
   }
   let animState = makeAnimationState();
@@ -491,6 +509,130 @@ export function createAirRuntime(deps) {
     return !Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6;
   }
 
+  // M747: stable join of the fields that define an animation's identity. A change in
+  // name/duration/delay/timing/iteration/direction/fill/playState restarts the element
+  // at the current instant (CSS replaces the animation when its properties change).
+  function animationRecordSignature(spec) {
+    if (!spec || typeof spec !== 'object') return '';
+    return [
+      typeof spec.name === 'string' ? spec.name.trim() : '',
+      Number.isFinite(Number(spec.duration)) ? Number(spec.duration) : '',
+      Number.isFinite(Number(spec.delay)) ? Number(spec.delay) : '',
+      typeof spec.timingFunction === 'string' ? spec.timingFunction.trim().toLowerCase() : '',
+      spec.iterationCount === 'infinite' ? 'infinite' : (Number.isFinite(Number(spec.iterationCount)) ? Number(spec.iterationCount) : ''),
+      typeof spec.direction === 'string' ? spec.direction.trim().toLowerCase() : '',
+      typeof spec.fillMode === 'string' ? spec.fillMode.trim().toLowerCase() : '',
+      typeof spec.playState === 'string' ? spec.playState.trim().toLowerCase() : '',
+    ].join('|');
+  }
+
+  function animationRecordsSignature(records) {
+    return records.map(animationRecordSignature).join(';');
+  }
+
+  // M747 per-element origin: returns the elapsed-ms origin for this (origin, pseudo).
+  // First sight pins `elapsedNowMs`; a signature change re-pins there and resets any
+  // existing pause track so the new records start clean. An explicit finite timestamp on the
+  // node/style record (`animationCreatedAtMs` / `createdAtMs` / `animationStartAtMs`,
+  // or the same on structured records) wins and is never re-pinned by sighting.
+  function resolveAnimationOriginFor(originNode, pseudo, effectiveStyle, records, elapsedNowMs) {
+    const pseudoKey = pseudo ? String(pseudo) : '';
+    const signature = animationRecordsSignature(records);
+    const explicit = (() => {
+      const candidates = [];
+      if (originNode && typeof originNode === 'object') {
+        candidates.push(originNode.animationCreatedAtMs, originNode.createdAtMs, originNode.animationStartAtMs);
+      }
+      if (effectiveStyle && typeof effectiveStyle === 'object') {
+        candidates.push(effectiveStyle.animationCreatedAtMs, effectiveStyle.createdAtMs, effectiveStyle.animationStartAtMs);
+      }
+      for (const record of records) {
+        if (record && typeof record === 'object') {
+          candidates.push(record.animationCreatedAtMs, record.createdAtMs, record.animationStartAtMs);
+        }
+      }
+      for (const candidate of candidates) {
+        // `Number(undefined)` is NaN (skipped), but `Number(null)`/`Number('')`
+        // are 0 and would falsely pin creation at the origin; require a real
+        // finite number (or a string that parses to one) instead.
+        if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate;
+        if (typeof candidate === 'string' && candidate.trim() !== '' && Number.isFinite(Number(candidate))) return Number(candidate);
+      }
+      return null;
+    })();
+    // Absolute creation instant -> local elapsed on the frame clock
+    // (elapsedNowMs is already origin-relative: planTime - originMs).
+    if (explicit !== null) return elapsedNowMs - (explicit - (frameTracking.originMs || 0));
+    let perOrigin = animState.creationByNode.get(originNode);
+    if (!perOrigin) {
+      if (animState.creationByNode.size >= 4096) {
+        const oldest = animState.creationByNode.keys().next();
+        if (!oldest.done) animState.creationByNode.delete(oldest.value);
+      }
+      perOrigin = new Map();
+      animState.creationByNode.set(originNode, perOrigin);
+    }
+    let perSig = animState.signatureByNode.get(originNode);
+    if (!perSig) {
+      perSig = new Map();
+      animState.signatureByNode.set(originNode, perSig);
+    }
+    const prevSignature = perSig.get(pseudoKey);
+    if (prevSignature !== signature) {
+      perSig.set(pseudoKey, signature);
+      const existingCreated = perOrigin.get(pseudoKey);
+      // A pure playState flip (running <-> paused) is a pause/resume, not a CSS
+      // restart: keep the creation origin and the pause track (freeze/resume
+      // continuity in local elapsed units). Any other field change restarts.
+      const sigPrev = (prevSignature || '').split(';');
+      const sigNow = signature.split(';');
+      const onlyPlayStateChanged = prevSignature !== undefined
+        && sigNow.length === sigPrev.length
+        && sigNow.every((entry, i) => {
+          const a = entry.split('|');
+          const b = (sigPrev[i] || '').split('|');
+          return a.slice(0, 7).join('|') === b.slice(0, 7).join('|');
+        });
+      if (onlyPlayStateChanged && Number.isFinite(existingCreated)) {
+        return elapsedNowMs - existingCreated;
+      }
+      // Signature change after the first built frame = CSS restart: re-pin at now.
+      // During the first build the boot origin applies (creation 0), exactly as
+      // pre-M747, so a tree first rendered at t=500 still reads 500ms elapsed.
+      // Reset any existing pause track in place (never drop the map entry):
+      // `resumeOffsetMs`/`frozenElapsed` from a prior pause->resume history would
+      // otherwise leak into the restarted animation (running samples
+      // `localElapsed + staleOffset`; paused freezes at `local 0 + staleOffset`),
+      // while dropping the entry made `advancePauseStateFor` re-seed an
+      // already-running track on the *next* frame, losing the resume offset a
+      // paused-at-first-sight element froze at its start on resume (round-1 p2).
+      // Zeroing the offsets keeps the seated track (`wasPaused` is re-derived
+      // from the new records below) in the new local units: a fresh track is
+      // seeded from the new local origin (frozen at local 0 when paused), which
+      // is exactly what a never-seen element needs, and a previously existing
+      // track restarts at 0.
+      const createdAt = animState.hasBuiltAnimationFrame ? elapsedNowMs : 0;
+      perOrigin.set(pseudoKey, createdAt);
+      const pausedTracks = animState.pauseByNode.get(originNode);
+      const prevTrack = pausedTracks ? pausedTracks.get(pseudoKey) : undefined;
+      if (Array.isArray(prevTrack)) {
+        for (const track of prevTrack) {
+          if (track && typeof track === 'object') {
+            track.resumeOffsetMs = 0;
+            track.frozenElapsed = 0;
+          }
+        }
+      }
+      if (createdAt === 0) return elapsedNowMs;
+      return 0;
+    }
+    const existing = perOrigin.get(pseudoKey);
+    if (Number.isFinite(existing)) return elapsedNowMs - existing;
+    const createdAt = animState.hasBuiltAnimationFrame ? elapsedNowMs : 0;
+    perOrigin.set(pseudoKey, createdAt);
+    return createdAt === 0 ? elapsedNowMs : 0;
+  }
+
   // Called by `buildRenderPlan` once per element/pseudo visit on each animation-driven build.
   // Tracks `running -> paused` freeze instants and `paused -> running` resume continuity.
   // Returns `{ recordElapsedMs: (number|null)[] }` for the sampler and records whether any
@@ -512,10 +654,26 @@ export function createAirRuntime(deps) {
     if (records.length === 0) {
       perOrigin.delete(pseudoKey);
       if (perOrigin.size === 0) animState.pauseByNode.delete(originNode);
+      const created = animState.creationByNode.get(originNode);
+      if (created) {
+        created.delete(pseudoKey);
+        if (created.size === 0) animState.creationByNode.delete(originNode);
+      }
+      const signed = animState.signatureByNode.get(originNode);
+      if (signed) {
+        signed.delete(pseudoKey);
+        if (signed.size === 0) animState.signatureByNode.delete(originNode);
+      }
       return null;
     }
+    // M747: per-element elapsed clock. Boot-origin animations (creation pinned at the
+    // first frame) keep elapsed = frame elapsed; a later-created element measures
+    // from its own creation instant, with delay/fill applied on top by the sampler.
+    const localElapsedMs = resolveAnimationOriginFor(originNode, pseudo, effectiveStyle, records, elapsedNowMs);
     let prevRecords = perOrigin.get(pseudoKey);
     if (!Array.isArray(prevRecords) || prevRecords.length !== records.length) {
+      // M747: pause tracks are in local (per-element) elapsed units; a fresh track
+      // starts from the element's own origin (local 0), frozen at local 0 when paused.
       prevRecords = records.map((spec) => ({
         wasPaused: typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused',
         frozenElapsed: 0,
@@ -539,13 +697,15 @@ export function createAirRuntime(deps) {
         }
       }
       if (!isPaused) {
-        const resumeOffsetMs = prev.wasPaused ? prev.frozenElapsed - elapsedNowMs : prev.resumeOffsetMs;
-        const effectiveElapsed = elapsedNowMs + resumeOffsetMs;
+        const resumeOffsetMs = prev.wasPaused ? prev.frozenElapsed - localElapsedMs : prev.resumeOffsetMs;
+        const effectiveElapsed = localElapsedMs + resumeOffsetMs;
         if (hasFrames && isAnimationTimeDependentAt(spec, effectiveElapsed)) frameTracking.runningCount += 1;
-        recordElapsedMs.push(resumeOffsetMs !== 0 ? effectiveElapsed : null);
+        // M747: always override with the per-element elapsed so the sampler's
+        // boot-origin clock never leaks in; null was the old "use frame elapsed".
+        recordElapsedMs.push(effectiveElapsed);
         nextRecords.push({ wasPaused: false, frozenElapsed: 0, resumeOffsetMs });
       } else {
-        const frozenAt = prev.wasPaused ? prev.frozenElapsed : (Number.isFinite(elapsedNowMs) ? elapsedNowMs + prev.resumeOffsetMs : prev.resumeOffsetMs);
+        const frozenAt = prev.wasPaused ? prev.frozenElapsed : (Number.isFinite(localElapsedMs) ? localElapsedMs + prev.resumeOffsetMs : prev.resumeOffsetMs);
         recordElapsedMs.push(frozenAt);
         nextRecords.push({ wasPaused: true, frozenElapsed: frozenAt, resumeOffsetMs: prev.resumeOffsetMs });
       }
@@ -554,9 +714,10 @@ export function createAirRuntime(deps) {
     return { recordElapsedMs };
   }
 
-  const frameTracking = { elapsedMs: 0, runningCount: 0 };
+  const frameTracking = { elapsedMs: 0, runningCount: 0, originMs: 0 };
 
   let frameBoxExtrasCache = null;
+  let framePseudoBoxExtrasCache = null;
   let frameBackgroundLayersCache = null;
   let framePseudoBackgroundLayersCache = null;
   let frameSideTablesCache = null;
@@ -647,6 +808,48 @@ export function createAirRuntime(deps) {
     return merged;
   }
 
+  // M745: resolve symbolic clip-path lengths against the laid-out border box
+  // so plan items carry concrete `resolvedClipPath` geometry beside the
+  // untouched symbolic `clipPath`. Resolution needs this frame's layout and
+  // viewport; on the layout-needed path layoutOfFn is adopted before
+  // buildRenderPlan, and render-only frames reuse the adopted layout. Any
+  // failure (no layout yet, throwing provider/getters) keeps the record
+  // unchanged. Never throws into the frame path.
+  function attachClipResolution(extras, box) {
+    if (!extras || !extras.clipPath || !box) return extras;
+    try {
+      const rawStyle = styleOfValueForClip(box.node);
+      let fontSize = 16;
+      if (rawStyle && typeof rawStyle === 'object') {
+        const direct = Number(rawStyle.fontSize);
+        const slotted = Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE));
+        if (Number.isFinite(direct) && direct > 0) fontSize = direct;
+        else if (Number.isFinite(slotted) && slotted > 0) fontSize = slotted;
+      }
+      let rootFontSize = 16;
+      const resolver = deps.styleResolver;
+      if (resolver && typeof resolver.getRootFontSize === 'function') {
+        rootFontSize = Number(resolver.getRootFontSize(box.node, { viewport: frameClipViewport }));
+      }
+      if (!Number.isFinite(rootFontSize) || rootFontSize <= 0) rootFontSize = 16;
+      return attachResolvedClipPath(extras, box.rect, {
+        fontSize,
+        rootFontSize,
+        viewport: frameClipViewport,
+      });
+    } catch (_clipResolveError) {
+      return extras;
+    }
+  }
+
+  function styleOfValueForClip(node) {
+    try {
+      return styleOf(node);
+    } catch (_styleError) {
+      return null;
+    }
+  }
+
   function readBoxExtras(node) {
     if (!boxExtrasProvider || !node || typeof node !== 'object') return null;
     if (frameBoxExtrasCache && frameBoxExtrasCache.has(node)) return frameBoxExtrasCache.get(node);
@@ -657,8 +860,55 @@ export function createAirRuntime(deps) {
     } catch (_boxExtrasError) {
       value = null;
     }
+    if (value && value.clipPath) {
+      const box = readLayoutBoxOf(node);
+      if (box) value = attachClipResolution(value, { node, rect: box });
+    }
     if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
     return value;
+  }
+
+  function readPseudoBoxExtras(node, pseudo) {
+    const provider = deps.pseudoBoxExtrasOf;
+    if (typeof provider !== 'function' || !node || typeof node !== 'object') return null;
+    let byPseudo = null;
+    if (framePseudoBoxExtrasCache) {
+      byPseudo = framePseudoBoxExtrasCache.get(node);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        framePseudoBoxExtrasCache.set(node, byPseudo);
+      }
+      if (byPseudo.has(pseudo)) return byPseudo.get(pseudo);
+    }
+    let value = null;
+    try {
+      const raw = provider(node, pseudo);
+      value = raw && typeof raw === 'object' ? raw : null;
+    } catch (_pseudoBoxExtrasError) {
+      value = null;
+    }
+    if (value && value.clipPath) {
+      const pseudoBox = readPseudoLayoutBoxOf(node, pseudo);
+      if (pseudoBox) value = attachClipResolution(value, { node, rect: pseudoBox });
+    }
+    if (byPseudo) byPseudo.set(pseudo, value);
+    return value;
+  }
+
+  function readPseudoLayoutBoxOf(node, pseudo) {
+    // Pseudo boxes live in the adopted layout result's `pseudos` map; the
+    // runtime keeps the last map in `layoutPseudosMap` (set on layout adoption).
+    try {
+      if (layoutPseudosMap && typeof layoutPseudosMap.get === 'function') {
+        const byPseudo = layoutPseudosMap.get(node);
+        if (byPseudo && typeof byPseudo.get === 'function') {
+          return normalizeLayoutBox(byPseudo.get(pseudo));
+        }
+      }
+    } catch (_pseudoLayoutError) {
+      return null;
+    }
+    return null;
   }
 
   function readBackgroundLayers(node) {
@@ -1361,6 +1611,10 @@ export function createAirRuntime(deps) {
   let lastPacked = null;
   let drawPackScratch = null;
   let lastViewport = null;
+  // M745: this frame's viewport + adopted pseudo boxes for clip resolution
+  // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
+  let frameClipViewport = null;
+  let layoutPseudosMap = null;
   let dirtyBatches = 0;
   let dirtyEvents = 0;
   let framesAttempted = 0;
@@ -1577,6 +1831,7 @@ export function createAirRuntime(deps) {
     };
     diagnostics.beginFrame();
     frameBoxExtrasCache = new Map();
+    framePseudoBoxExtrasCache = new Map();
     frameBackgroundLayersCache = new Map();
     framePseudoBackgroundLayersCache = new Map();
     invalidateFrameSideTables();
@@ -1584,6 +1839,7 @@ export function createAirRuntime(deps) {
     try {
       const viewport = readViewport();
       lastViewport = viewport;
+      frameClipViewport = viewport;
       const frameDirtyNodes = [];
       const frameDirtyRecords = [];
       for (const [node, mask] of frameState.dirtyRecords) {
@@ -1645,6 +1901,14 @@ export function createAirRuntime(deps) {
             layoutMap = null;
           }
         }
+        // M745: keep this pass's pseudo boxes for clip resolution in
+        // readPseudoBoxExtras (layoutPseudos-style result or nodes+pseudos).
+        if (layoutResult && typeof layoutResult === 'object') {
+          const adoptedPseudos = layoutResult.pseudos;
+          layoutPseudosMap = adoptedPseudos && typeof adoptedPseudos.get === 'function'
+            ? adoptedPseudos
+            : null;
+        }
       }
 
       if (layoutNeeded) {
@@ -1661,6 +1925,7 @@ export function createAirRuntime(deps) {
       phase = 'build';
       const planTimeMs = resolveFrameTimestampMs(timestamp);
       const animOriginMs = Number.isFinite(Number(deps.animationStartMs)) ? Number(deps.animationStartMs) : 0;
+      frameTracking.originMs = animOriginMs;
       frameTracking.elapsedMs = planTimeMs !== null ? planTimeMs - animOriginMs : 0;
       frameTracking.runningCount = 0;
       animState.forceNextRebuild = false;
@@ -1678,7 +1943,7 @@ export function createAirRuntime(deps) {
         rootFontSize: deps.rootFontSize,
         maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
         pseudoElements: deps.pseudoElements,
-        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
+        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? readPseudoBoxExtras : undefined,
         keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
         animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
         animationStartMs: deps.animationStartMs,
@@ -1825,6 +2090,8 @@ export function createAirRuntime(deps) {
         if (animState.active) {
           scheduler.markDirty(transitionActive && !animationActive ? 'transition' : 'animation');
         }
+        // M747: subsequent frames pin later-sighted elements at their own creation.
+        animState.hasBuiltAnimationFrame = true;
       }
       fullResolve = false;
       styleDirty = false;

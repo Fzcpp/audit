@@ -1,0 +1,425 @@
+// M745: clip-path calc consumption + backdrop/composite ordering + pseudo
+// background-layer wiring at the assembly boundary.
+//
+// Unit pins cover resolveClipPathForBox (air-assembly/clip-path.mjs);
+// integration pins drive the real assembly (resolver -> layout -> runtime ->
+// render plan) so calc-bearing polygons, pseudo clips, backdrop blur over
+// pseudo gradient strips, and compositeOptions passthroughs cannot regress
+// silently. Mutation teeth: dropping the `expression` forward in clip-path
+// resolution turns the calc tests red; dropping the runtime attach turns the
+// integration tests red; dropping compositeOptions forwarding turns the
+// passthrough test red.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import {
+  attachResolvedClipPath,
+  resolveClipPathForBox,
+} from '../../src/air-assembly/clip-path.mjs';
+import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createBackdropCapableGL2,
+  createFakePlatform,
+  createMockGL2,
+  emitResize,
+  readFontShaperWasm,
+} from './helpers.mjs';
+
+const WASM = readFontShaperWasm();
+const BOX = { x: 10, y: 20, w: 100, h: 40 };
+const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
+
+function build(options = {}) {
+  const gl = options.gl || createMockGL2({});
+  const platform = createFakePlatform({
+    gl,
+    viewport: options.viewport || { width: 300, height: 200, dpr: 1 },
+  });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    html: options.html === undefined ? '' : options.html,
+    cssTexts: options.cssTexts,
+    composite: options.composite,
+    compositeOptions: options.compositeOptions,
+    viewport: options.pinnedViewport,
+  });
+  return { gl, platform, handle };
+}
+
+function capturePlans(handle) {
+  const plans = [];
+  const original = handle.renderer.drawPlan;
+  handle.renderer.drawPlan = function captureDrawPlan(input, packed, ctx) {
+    plans.push(input);
+    return original.call(handle.renderer, input, packed, ctx);
+  };
+  return plans;
+}
+
+function closeHandle(handle) {
+  try {
+    handle.dispose();
+  } catch (_error) {
+    // Ignore cleanup errors in tests that already asserted.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unit: resolveClipPathForBox / attachResolvedClipPath
+// ---------------------------------------------------------------------------
+
+test('M745 calc-bearing polygon resolves per axis against the border box', () => {
+  const resolved = resolveClipPathForBox(
+    parseClipPath('polygon(0 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(resolved, 'calc polygon must resolve');
+  assert.equal(resolved.type, 'polygon');
+  assert.equal(resolved.fillRule, 'nonzero');
+  // y: 20 + (40 - 14) = 46 ; x: 10 + (100 - 14) = 96
+  assert.deepEqual(resolved.points, [
+    { x: 10, y: 20 },
+    { x: 110, y: 20 },
+    { x: 110, y: 46 },
+    { x: 96, y: 60 },
+    { x: 10, y: 60 },
+  ]);
+});
+
+test('M745 clamp/em/rem/vw/vh lengths resolve through resolveLength', () => {
+  const clamped = resolveClipPathForBox(
+    parseClipPath('polygon(clamp(10px, 50%, 40px) 0, 0 0, 0 100%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(clamped);
+  assert.equal(clamped.points[0].x, 10 + 40, 'clamp(10px, 50% of 100, 40px) = 40');
+
+  const units = resolveClipPathForBox(
+    parseClipPath('polygon(2em 50vw, 1rem 2vh, 0 0)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(units);
+  assert.deepEqual(units.points[0], { x: 10 + 20, y: 20 + 150 });
+  assert.deepEqual(units.points[1], { x: 10 + 16, y: 20 + 4 });
+});
+
+test('M745 inset offsets and round radii resolve (negative offsets enlarge)', () => {
+  const inset = resolveClipPathForBox(parseClipPath('inset(10px 20% round 5px)'), BOX, CTX);
+  assert.ok(inset);
+  assert.deepEqual(inset.rect, { x: 30, y: 30, w: 60, h: 20 });
+  assert.deepEqual(inset.round, { horizontal: [5, 5, 5, 5], vertical: null });
+
+  const negative = resolveClipPathForBox(parseClipPath('inset(-5px)'), BOX, CTX);
+  assert.deepEqual(negative.rect, { x: 5, y: 15, w: 110, h: 50 });
+  assert.equal(negative.round, null);
+});
+
+test('M745 circle percentage radius uses the CSS diagonal formula; keywords resolve from center', () => {
+  const pct = resolveClipPathForBox(parseClipPath('circle(50% at 50% 50%)'), BOX, CTX);
+  assert.ok(pct);
+  assert.deepEqual(pct.center, { x: 60, y: 40 });
+  const expected = 0.5 * (Math.sqrt(100 * 100 + 40 * 40) / Math.sqrt(2));
+  assert.ok(Math.abs(pct.radius - expected) < 1e-9, `${pct.radius} ~= ${expected}`);
+
+  const corner = resolveClipPathForBox(parseClipPath('circle(farthest-corner at center)'), BOX, CTX);
+  assert.ok(Math.abs(corner.radius - Math.hypot(50, 20)) < 1e-9);
+
+  const offCenterClosest = resolveClipPathForBox(
+    parseClipPath('ellipse(closest-corner closest-corner at 25% 50%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(offCenterClosest, 'off-center closest-corner ellipse must resolve');
+  assert.deepEqual(offCenterClosest.center, { x: 35, y: 40 });
+  // Chosen corner is a left corner (dx=25); dy is 20 either way, so the
+  // per-axis sqrt(2) rule gives rx != ry and the ellipse passes through it.
+  // The old symmetric form returned hypot(25, 20) = 32.016 for both axes.
+  assert.ok(Math.abs(offCenterClosest.radiusX - 25 * Math.SQRT2) < 1e-9, `${offCenterClosest.radiusX} ~= ${25 * Math.SQRT2}`);
+  assert.ok(Math.abs(offCenterClosest.radiusY - 20 * Math.SQRT2) < 1e-9, `${offCenterClosest.radiusY} ~= ${20 * Math.SQRT2}`);
+  assert.ok(
+    Math.abs((25 ** 2) / (offCenterClosest.radiusX ** 2) + (20 ** 2) / (offCenterClosest.radiusY ** 2) - 1) < 1e-9,
+    'closest-corner ellipse passes through the chosen corner',
+  );
+
+  const offCenterFarthest = resolveClipPathForBox(
+    parseClipPath('ellipse(farthest-corner farthest-corner at 25% 50%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(offCenterFarthest, 'off-center farthest-corner ellipse must resolve');
+  // Chosen corner is a right corner (dx=75), dy=20: rx = sqrt(2)*75.
+  assert.ok(Math.abs(offCenterFarthest.radiusX - 75 * Math.SQRT2) < 1e-9, `${offCenterFarthest.radiusX} ~= ${75 * Math.SQRT2}`);
+  assert.ok(Math.abs(offCenterFarthest.radiusY - 20 * Math.SQRT2) < 1e-9, `${offCenterFarthest.radiusY} ~= ${20 * Math.SQRT2}`);
+  assert.ok(
+    Math.abs((75 ** 2) / (offCenterFarthest.radiusX ** 2) + (20 ** 2) / (offCenterFarthest.radiusY ** 2) - 1) < 1e-9,
+    'farthest-corner ellipse passes through the chosen corner',
+  );
+
+  const centeredCorner = resolveClipPathForBox(
+    parseClipPath('ellipse(closest-corner closest-corner at center)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(centeredCorner, 'centered closest-corner ellipse must resolve');
+  assert.ok(Math.abs(centeredCorner.radiusX - 50 * Math.SQRT2) < 1e-9);
+  assert.ok(Math.abs(centeredCorner.radiusY - 20 * Math.SQRT2) < 1e-9);
+
+  const side = resolveClipPathForBox(parseClipPath('ellipse(closest-side closest-side at center)'), BOX, CTX);
+  assert.deepEqual(side, { type: 'ellipse', center: { x: 60, y: 40 }, radiusX: 50, radiusY: 20 });
+
+  const loneTop = resolveClipPathForBox(parseClipPath('circle(10px at top)'), BOX, CTX);
+  assert.deepEqual(loneTop.center, { x: 60, y: 20 });
+});
+
+test('M745 resolution fails closed (null) on missing box, bad units, hostile records', () => {
+  const poly = parseClipPath('polygon(0 0, 100% 0, 0 100%)');
+  assert.equal(resolveClipPathForBox(poly, null, CTX), null);
+  assert.equal(resolveClipPathForBox(poly, { x: 0, y: 0, w: 0, h: 10 }, CTX), null);
+  assert.equal(resolveClipPathForBox(null, BOX, CTX), null);
+  assert.equal(resolveClipPathForBox({ type: 'path', d: 'M0 0' }, BOX, CTX), null);
+  const badUnit = {
+    type: 'polygon',
+    points: [
+      { x: { type: 'length', value: 1, unit: 'zz' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 1, unit: 'px' } },
+    ],
+  };
+  assert.equal(resolveClipPathForBox(badUnit, BOX, CTX), null);
+  const hostile = {};
+  Object.defineProperty(hostile, 'points', { get() { throw new Error('boom'); } });
+  assert.equal(resolveClipPathForBox({ type: 'polygon', ...hostile }, BOX, CTX), null);
+});
+
+test('M745 attachResolvedClipPath copies with resolved geometry and preserves symbolic clipPath', () => {
+  const extras = {
+    clipPath: parseClipPath('polygon(0 0, 100% calc(100% - 14px), 0 100%)'),
+    filter: [],
+  };
+  const attached = attachResolvedClipPath(extras, BOX, CTX);
+  assert.notEqual(attached, extras);
+  assert.equal(attached.clipPath, extras.clipPath, 'symbolic clip preserved verbatim');
+  assert.deepEqual(attached.clipBox, BOX);
+  assert.ok(attached.resolvedClipPath);
+  assert.equal(attached.resolvedClipPath.points[1].y, 20 + 26);
+  assert.equal('resolvedClipPath' in extras, false, 'input never mutated');
+
+  const noClip = { filter: [] };
+  assert.equal(attachResolvedClipPath(noClip, BOX, CTX), noClip);
+  assert.equal(attachResolvedClipPath(null, BOX, CTX), null);
+  const hostile = {};
+  Object.defineProperty(hostile, 'clipPath', { get() { throw new Error('boom'); } });
+  assert.equal(attachResolvedClipPath(hostile, BOX, CTX), hostile);
+});
+
+// ---------------------------------------------------------------------------
+// Integration: assembly wiring
+// ---------------------------------------------------------------------------
+
+test('M745 assembled plan carries resolvedClipPath for a calc polygon (symbolic kept, scissor untouched)', async () => {
+  const { handle } = build({
+    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:polygon(0 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%)"></div>',
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    const item = plans[0].items.find((entry) => entry.role === 'background');
+    assert.ok(item);
+    assert.equal(item.clipPath.type, 'polygon');
+    assert.equal(
+      item.clipPath.points.find((p) => p.x.unit === 'calc' || p.y.unit === 'calc') !== undefined,
+      true,
+      'symbolic calc coordinate preserved',
+    );
+    assert.deepEqual(item.resolvedClipPath.points, [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 26 },
+      { x: 86, y: 40 },
+      { x: 0, y: 40 },
+    ]);
+    assert.deepEqual(item.clipBox, { x: 0, y: 0, w: 100, h: 40 });
+    assert.equal(item.clipRect, null, 'rectangular scissor unchanged (metadata only)');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 pseudo-element clip-path resolves against the pseudo box', async () => {
+  const { handle } = build({
+    html: '<div class="card"></div>',
+    cssTexts: [
+      '.card { width: 120px; height: 60px; background: #334455; }',
+      '.card::before { content: ""; display: block; width: 100px; height: 30px; background: #ff0000; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }',
+    ],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    const pseudo = plans[0].items.find((entry) => entry.pseudo === '::before');
+    assert.ok(pseudo, 'pseudo item emitted');
+    assert.deepEqual(pseudo.resolvedClipPath.points, [
+      { x: 50, y: 0 },
+      { x: 100, y: 15 },
+      { x: 50, y: 30 },
+      { x: 0, y: 15 },
+    ]);
+    assert.deepEqual(pseudo.clipBox, { x: 0, y: 0, w: 100, h: 30 });
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 plain elements gain no resolvedClipPath fields (byte-identical legacy items)', async () => {
+  const { handle } = build({
+    html: '<div style="width:100px;height:40px;background:#ff0000"></div>',
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    for (const item of plans[0].items) {
+      assert.equal('resolvedClipPath' in item, false, `item ${item.role} must not expose resolvedClipPath`);
+      assert.equal('clipBox' in item, false, `item ${item.role} must not expose clipBox`);
+    }
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 parent clip-path does not leak resolved geometry onto descendants (documented gap pin)', async () => {
+  const { handle } = build({
+    html: '<div style="width:100px;height:80px;background:#111111;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)"><div style="width:50px;height:20px;background:#ff0000"></div></div>',
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    const items = plans[0].items.filter((entry) => entry.role === 'background');
+    assert.equal(items.length, 2);
+    assert.ok(items[0].resolvedClipPath, 'parent carries resolved geometry');
+    assert.equal(items[1].resolvedClipPath, undefined, 'child has no clip metadata today');
+    assert.equal(items[1].clipRect, null, 'child is not scissored by parent clip-path today');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 pseudo repeating-gradient strip + backdrop-filter composites after the 3D-style draw', async () => {
+  const gl = createBackdropCapableGL2();
+  const { handle } = build({
+    gl,
+    html: '<div class="panel"></div>',
+    cssTexts: [
+      '.panel { width: 200px; height: 80px; background: rgba(16,42,54,0.42); backdrop-filter: blur(5px); }',
+      '.panel::after { content: ""; display: block; width: 120px; height: 12px; opacity: 0.9; background: repeating-linear-gradient(90deg, transparent 0 26px, rgba(255,255,255,0.85) 26px 44px, transparent 44px 70px), #4b5059; }',
+    ],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const compositeCalls = [];
+    const originalComposite = handle.composite.composite;
+    handle.composite.composite = function spyComposite(ctx) {
+      const result = originalComposite.call(handle.composite, ctx);
+      compositeCalls.push({ ctx, result });
+      return result;
+    };
+    const plans = capturePlans(handle);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true, result.error || 'frame failed');
+    const plan = plans[0];
+    const strip = plan.items.filter((entry) => entry.pseudo === '::after' && entry.kind === RENDER_KIND.LINEAR_GRAD);
+    assert.ok(strip.length >= 1, 'repeating pseudo strip tiles paint');
+    assert.ok(strip.every((entry) => Math.abs(entry.opacity - 0.9) < 1e-6), 'pseudo opacity applies to gradient items');
+    assert.equal(compositeCalls.length, 1);
+    assert.equal(compositeCalls[0].result.applied, true, 'backdrop blur applied after draw');
+    assert.ok(compositeCalls[0].ctx.plan.backdropBlurs.length >= 1);
+    assert.equal(
+      plan.items.some((entry) => entry.kind === RENDER_KIND.BACKDROP_BLUR),
+      false,
+      'renderer draw view excludes BACKDROP_BLUR items',
+    );
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 compositeOptions passthroughs reach the default pipeline; invalid values fail closed', async () => {
+  const layerRuns = [];
+  const gl = createBackdropCapableGL2();
+  const { handle } = build({
+    gl,
+    html: '<div style="width:80px;height:30px;background:#112233;backdrop-filter:blur(4px)"></div>',
+    compositeOptions: {
+      layers: [{
+        name: 'm745-present-probe',
+        phase: 'present',
+        run(layerCtx) {
+          layerRuns.push(layerCtx);
+          return { probed: true };
+        },
+      }],
+    },
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const calls = [];
+    const originalComposite = handle.composite.composite;
+    handle.composite.composite = function spyComposite(ctx) {
+      const compositeResult = originalComposite.call(handle.composite, ctx);
+      calls.push(compositeResult);
+      return compositeResult;
+    };
+    assert.equal(handle.renderFrame(10).rendered, true);
+    assert.equal(layerRuns.length, 1, 'present-phase layer from compositeOptions ran');
+    assert.equal(layerRuns[0].phase, 'present');
+    assert.ok(layerRuns[0].backdropResult, 'layer runs after the backdrop step');
+    assert.equal(calls[0].layers.length, 1);
+    assert.equal(calls[0].applied, true);
+  } finally {
+    closeHandle(handle);
+  }
+
+  assert.throws(
+    () => build({ compositeOptions: 'nope' }),
+    (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS',
+  );
+});
+
+test('M745 pinned viewport keeps composite ctx viewport identical across platform resize', async () => {
+  const gl = createBackdropCapableGL2();
+  const { platform, handle } = build({
+    gl,
+    pinnedViewport: { width: 300, height: 200, dpr: 1 },
+    html: '<div style="width:80px;height:30px;background:#112233;backdrop-filter:blur(4px)"></div>',
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const calls = [];
+    const originalComposite = handle.composite.composite;
+    handle.composite.composite = function spyComposite(ctx) {
+      const compositeResult = originalComposite.call(handle.composite, ctx);
+      calls.push({ viewport: { ...ctx.viewport }, applied: compositeResult.applied });
+      return compositeResult;
+    };
+    assert.equal(handle.renderFrame(10).rendered, true);
+    emitResize(platform, { width: 640, height: 480, dpr: 2 });
+    handle.styleResolver.invalidateAll();
+    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
+    assert.equal(handle.renderFrame(20).rendered, true);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].viewport, calls[0].viewport, 'pinned viewport never drifts');
+    assert.equal(calls[1].viewport.width, 300);
+    assert.equal(handle.getViewport().width, 300);
+  } finally {
+    closeHandle(handle);
+  }
+});

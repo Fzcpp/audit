@@ -750,19 +750,21 @@ test('options collection is live and identity-stable across DOM mutations', () =
   assert.deepEqual(opts2.map((o) => o.value), ['c']);
   assert.equal(sel.length, 2);
   assert.equal(sel2.length, 1);
-  // index writes are read-only no-ops. (M723: options.length now forwards
-  // to the select.length setter — see m723-gap-fixes.test.mjs.)
+  // Index writes replace per HTMLOptionsCollection's legacy indexed setter
+  // (M751; supersedes the M697 read-only no-op contract — see
+  // m751-gap-fixes.test.mjs). (M723: options.length forwards to the
+  // select.length setter — see m723-gap-fixes.test.mjs.)
   opts[0] = g1;
   assert.equal(opts.length, 2);
-  assert.equal(opts[0].value, 'a');
+  assert.equal(opts[0].value, 'e');
   // array methods operate on fresh live snapshots.
   const seen = [];
   opts.forEach((o, i) => seen.push(`${i}:${o.value}`));
-  assert.deepEqual(seen, ['0:a', '1:b']);
+  assert.deepEqual(seen, ['0:e', '1:b']);
   assert.deepEqual([...opts.keys()], [0, 1]);
-  assert.equal(opts.slice(0, 1)[0].value, 'a');
+  assert.equal(opts.slice(0, 1)[0].value, 'e');
   assert.equal(opts.some((o) => o.value === 'b'), true);
-  assert.deepEqual(opts.filter((o) => o.value === 'a').map((o) => o.value), ['a']);
+  assert.deepEqual(opts.filter((o) => o.value === 'e').map((o) => o.value), ['e']);
   assert.equal(opts.lastIndexOf(opts[0]), 0);
 });
 

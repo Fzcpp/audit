@@ -211,3 +211,44 @@ export function canonicalAttrName(name, isSvg) {
   }
   return lower;
 }
+
+/**
+ * 是否被祖先 `<fieldset disabled>` 禁用（M751，HTML 标准「disabled form
+ * controls」/ fieldset 规则）：沿 parentNode 上溯，遇到首个 `<legend>` 父级
+ * 时豁免该 fieldset；legend 必须是 fieldset 的直接 element 子级（取首个
+ * legend element child，含跳过文本/注释节点）。自身 `disabled` 属性不经此
+ * 函数判定（调用方先查自身）。仅供 nodes/query 共享计算 effective-disabled。
+ * @param {object} el
+ * @returns {boolean}
+ */
+export function isAncestorFieldsetDisabled(el) {
+  if (!el || el.nodeType !== 1) return false;
+  let cur = el.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tagLower === 'fieldset') {
+      if (cur._attrs && cur._attrs.has('disabled')) {
+        // 直接子级 legend 中的后代豁免（仅当该 legend 是首个 legend element 子级）。
+        let par = el.parentNode;
+        let inFirstLegend = false;
+        while (par && par !== cur) {
+          if (par.nodeType === 1 && par._tagLower === 'legend' && par.parentNode === cur) {
+            // 须是首个 legend element 子级
+            let firstLegend = null;
+            for (const c of cur.childNodes || []) {
+              if (c.nodeType === 1 && c._tagLower === 'legend') { firstLegend = c; break; }
+            }
+            inFirstLegend = firstLegend === par;
+            break;
+          }
+          par = par.parentNode;
+        }
+        if (!inFirstLegend) return true;
+      }
+    } else if (cur.nodeType === 1 && cur._tagLower === 'legend') {
+      // legend 本身或其后代：继续上溯由上方 fieldset 分支统一判豁免，
+      // 这里不直接返回 false（外层 fieldset 仍可能禁用）。
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}

@@ -20,8 +20,8 @@
  * fields plus src, so entries with a src but no textureRef resolve with
  * textureRef/page 0. registry.entries is the live Map from resource key to
  * entry record:
- *   { key, node, width, height, dpr, color, version, status, resource,
- *     error, src }
+ *   { key, node, width, height, dpr, color, colorExplicit, customProps,
+ *     scopeKey, version, status, resource, error, src }
  * status is 'pending' (registered, not yet decoded), 'ready' (resource is
  * set and present in resourceMap) or 'error' (decode failed or the raster
  * size is undeterminable; error holds the failure). Only ready entries
@@ -39,6 +39,13 @@
  * color option becomes a root color override that is actually serialized
  * (replacing any authored/resolved root color), so the key color segment
  * always matches the baked root color. Empty means no concrete root color.
+ * A variant whose color (explicit or derived) contains `var(...)` is
+ * keyed by the resolved color when the variant's `customProps` scope (or
+ * the inline ancestor scope) resolves it, and the entry stores that
+ * resolved color; the authored token stays in `colorExplicit`. The
+ * effective scope is additionally fingerprinted into the variant id
+ * (`|<scope>` segment, M742-r2 P2-1) whenever it is non-empty, so two
+ * scopes for the same token never share one entry's bitmap.
  * version is a per-node counter that bumps whenever the node is
  * invalidated or its subtree signature changes under refresh().
  * Undeterminable sizes use an 'auto' segment and fail closed with
@@ -105,7 +112,10 @@
  */
 
 import { createSvgRasterCache, SvgRasterError } from './raster-cache.mjs';
-import { rootEffectiveColor, resolvedStyleSignature } from './serialize.mjs';
+import {
+  rootEffectiveColor, resolvedStyleSignature,
+  mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue,
+} from './serialize.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 
 const DEFAULT_MAX_ENTRIES = 256;
@@ -249,9 +259,30 @@ function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
   return { width, height };
 }
 
-function rootColorFor(node, resolveStyle) {
+function rootColorFor(node, resolveStyle, customProps) {
   try {
-    return rootEffectiveColor(node, { resolveStyle });
+    return rootEffectiveColor(node, { resolveStyle, customProps });
+  } catch {
+    return '';
+  }
+}
+
+// M742-r2 P2-1: deterministic fingerprint of the effective var() scope
+// a variant bakes against. The scope is built exactly like
+// serializeSvgNode's boot scope (inline ancestors above the svg root,
+// refined by the caller's customProps), so two ensure() calls that
+// supply the same token with different scopes — {--paper: #111111} vs
+// {--paper: #222222} — hash to different identities and never share one
+// entry's bitmap. Entries are sorted by name; values are encoded so
+// separators cannot collide. An empty scope fingerprints to ''.
+function customScopeFingerprint(node, customProps) {
+  try {
+    const scope = buildCustomScopeFor(node, customProps);
+    if (!(scope instanceof Map) || scope.size === 0) return '';
+    const names = [...scope.keys()].sort();
+    return names
+      .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(String(scope.get(name)))}`)
+      .join('&');
   } catch {
     return '';
   }
@@ -491,7 +522,13 @@ export function createSvgResourceRegistry(options = {}) {
   function variantIdFor(spec) {
     const w = spec.width === null ? 'auto' : String(spec.width);
     const h = spec.height === null ? 'auto' : String(spec.height);
-    return `${w}x${h}@${spec.dpr}|${encodeURIComponent(spec.color)}`;
+    const base = `${w}x${h}@${spec.dpr}|${encodeURIComponent(spec.color)}`;
+    // M742-r2 P2-1: a non-empty effective scope always contributes its
+    // fingerprint, so the same authored color token under two scopes
+    // ({--paper: #111111} vs {--paper: #222222}) maps to two variants.
+    // The key segment is omitted when the scope is empty, keeping the
+    // pre-M742 key shape for plain variants.
+    return spec.scopeKey ? `${base}|${spec.scopeKey}` : base;
   }
 
   function defaultSpecFor(node) {
@@ -502,6 +539,8 @@ export function createSvgResourceRegistry(options = {}) {
       dpr: defaultDpr,
       color: rootColorFor(node, resolveStyle),
       explicitColor: null,
+      customProps: null,
+      scopeKey: '',
     };
   }
 
@@ -521,19 +560,60 @@ export function createSvgResourceRegistry(options = {}) {
     } else if (v.color !== null && v.color !== undefined && typeof v.color !== 'string') {
       throw new SvgRegistryError('BAD_DIMENSIONS', 'createSvgResourceRegistry: color must be a string');
     }
-    const color = explicitColor !== null ? explicitColor : rootColorFor(node, resolveStyle);
+    const customProps = v.customProps !== null && v.customProps !== undefined
+      ? v.customProps
+      : null;
+    if (customProps !== null
+      && !(customProps instanceof Map)
+      && (typeof customProps !== 'object' || Array.isArray(customProps))) {
+      throw new SvgRegistryError(
+        'BAD_DIMENSIONS',
+        'createSvgResourceRegistry: customProps must be an object or a Map',
+      );
+    }
+    // M742-r2 P2-1: variant identity reflects the effective scope. The
+    // scope fingerprint (inline ancestors + customProps, mirroring the
+    // serializer boot scope) is part of every variant key when
+    // non-empty, and a `var(--x)` color that resolves in that scope is
+    // keyed/stored by its resolved value (the authored token remains in
+    // `explicitColor`). Unresolvable tokens keep the authored form and
+    // still fail closed with SERIALIZE_FAILED at rasterize time.
+    const scopeKey = customScopeFingerprint(node, customProps);
+    let color;
+    if (explicitColor !== null) {
+      color = explicitColor;
+      if (/var\(/i.test(explicitColor)) {
+        let resolved = null;
+        try {
+          resolved = resolveVarTokenValue(
+            explicitColor,
+            buildCustomScopeFor(node, customProps),
+          );
+        } catch {
+          resolved = null;
+        }
+        if (resolved !== null && resolved.trim()) color = resolved.trim();
+      }
+    } else {
+      color = rootColorFor(node, resolveStyle, customProps);
+    }
     const explicitWidth = v.width !== null && v.width !== undefined;
     const explicitHeight = v.height !== null && v.height !== undefined;
     if (explicitWidth !== explicitHeight) {
       const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
-      return { width: scaled.width, height: scaled.height, dpr, color, explicitColor };
+      return {
+        width: scaled.width, height: scaled.height, dpr, color, explicitColor, customProps, scopeKey,
+      };
     }
-    return { width, height, dpr, color, explicitColor };
+    return {
+      width, height, dpr, color, explicitColor, customProps, scopeKey,
+    };
   }
 
   function hasVariantOptions(v) {
     if (!v || typeof v !== 'object') return false;
-    return v.width != null || v.height != null || v.dpr != null || v.color != null;
+    return v.width != null || v.height != null || v.dpr != null || v.color != null
+      || v.customProps != null;
   }
 
   function removeEntry(entry) {
@@ -597,6 +677,10 @@ export function createSvgResourceRegistry(options = {}) {
       colorExplicit: spec.explicitColor !== null && spec.explicitColor !== undefined
         ? spec.explicitColor
         : null,
+      customProps: spec.customProps !== null && spec.customProps !== undefined
+        ? spec.customProps
+        : null,
+      scopeKey: spec.scopeKey ?? '',
       version: state.version,
       status: 'pending',
       resource: null,
@@ -839,6 +923,9 @@ export function createSvgResourceRegistry(options = {}) {
     } else if (spec.color) {
       rasterOptions.color = spec.color;
     }
+    if (spec.customProps !== null && spec.customProps !== undefined) {
+      rasterOptions.customProps = spec.customProps;
+    }
     return rasterOptions;
   }
 
@@ -861,6 +948,10 @@ export function createSvgResourceRegistry(options = {}) {
     entry.colorExplicit = spec.explicitColor !== null && spec.explicitColor !== undefined
       ? spec.explicitColor
       : null;
+    entry.customProps = spec.customProps !== null && spec.customProps !== undefined
+      ? spec.customProps
+      : null;
+    entry.scopeKey = spec.scopeKey ?? '';
     const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
     const textureRef = typeof v.textureRef === 'number' && Number.isFinite(v.textureRef)
       ? v.textureRef
@@ -987,6 +1078,8 @@ export function createSvgResourceRegistry(options = {}) {
         dpr: entry.dpr,
         color: entry.color,
         explicitColor: entry.colorExplicit ?? null,
+        customProps: entry.customProps ?? null,
+        scopeKey: entry.scopeKey ?? '',
       };
       try {
         await decodeEntry(entry.node, entry, spec, variantOptions);

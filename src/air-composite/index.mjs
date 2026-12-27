@@ -53,6 +53,7 @@ export {
   createBackdropBlurPassError,
   BACKDROP_BLUR_ERROR_CODES,
   BACKDROP_BLUR_PASS_ORDER,
+  BACKDROP_LIVE_CANVAS_CONTRACT,
   collectBackdropBlurItems,
   computeBackdropBlurRegion,
   isBackdropBlurItem,
