@@ -57,6 +57,36 @@
  *     Track shapes are described on `parseGridTrackList` in values.mjs
  *     (length/fr/auto/min-content/max-content/minmax/fit-content/repeat/line-names).
  *
+ *   resolver.getFlexBasis(node, pseudoElementOrOptions?) -> FlexBasis | null
+ *     Returns the resolved `flex-basis` of a node (optionally a resolved
+ *     pseudo-element of that node) in the air-layout `options.getFlexBasis`
+ *     contract shape: number (px) | string ('50%' | 'auto' | 'content') |
+ *     `{ unit, value }` | null. It is `{ unit: 'px', value }` when the winning
+ *     declaration is a plain px length or a resolvable calc() evaluated to
+ *     px, the keyword string for `auto` / `content`, or a normalized
+ *     length object (`{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value }`, or
+ *     `{ unit: 'calc', value: 0, expression }` for a calc() that cannot be
+ *     evaluated against the resolve context). Returns null when the node is
+ *     unresolved / not an element, or has no effective `flex-basis` or `flex`
+ *     declaration (explicit initial/inherit resets count; `initial` yields
+ *     `'auto'`). `flex-basis` is not inherited, so `inherit` copies the
+ *     parent's resolved value explicitly. It defaults to null so air-layout
+ *     falls back to the item's main-size property / content size. The `flex`
+ *     shorthand also feeds the FLEX_GROW / FLEX_SHRINK StyleRecord slots
+ *     exactly as before.
+ *     The second argument accepts either a pseudo-element string (looked up
+ *     in the resolved pseudo cache like `getGridStyle`) or a plain options
+ *     object `{ viewport, pseudoStates }` mirroring `getRootFontSize(node,
+ *     options)` — the assembly layout bridge calls
+ *     `getFlexBasis(node, { viewport })`, which resolves/refreshes the
+ *     element entry on demand and returns its flex-basis.
+ *     Negative-length rule: literal negative lengths and calc() expressions
+ *     that are provably negative are rejected by `parseFlexBasis`, and a
+ *     remaining calc() that evaluates to a negative px length in the
+ *     element's own resolve context is also treated as an invalid declaration
+ *     and ignored by the cascade (a valid lower-priority `flex-basis` wins).
+ *     Negative calc() results are never clamped to 0px.
+ *
  *   resolver.getBoxExtras(node, pseudoElement?) -> BoxExtras | null
  *     Returns the box-extras side record for a resolved node (optionally a
  *     resolved pseudo-element), or null when unresolved / not an element / no
@@ -129,6 +159,7 @@ import {
   parseClipPath,
   parseColor,
   parseFilterList,
+  parseFlexBasis,
   parseFontVariantNumeric,
   parseGradient,
   parseGridAutoFlow,
@@ -1011,6 +1042,7 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'transition',
 ]);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
+const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
 
 const SIDE_TABLE_CASCADE_PROPS = new Set([
   ...GRID_TRACK_PROPS,
@@ -1027,6 +1059,7 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   'gap',
   'grid-gap',
   ...BOX_EXTRAS_PROPS,
+  ...FLEX_CASCADE_PROPS,
 ]);
 
 function isSideTableCascadeProp(prop) {
@@ -1071,10 +1104,27 @@ function isValidSideTableValue(prop, value, filterOpts) {
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
+  if (prop === 'flex-basis') {
+    const parsed = parseFlexBasis(text);
+    if (parsed === null) return false;
+    if (typeof parsed === 'object' && parsed.unit === 'calc') {
+      const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
+      const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
+      const percentBase = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase;
+      const res = evaluateCalc(parsed.expression, { ...baseCtx, percentBase });
+      return !!(res && res.unit === 'px' && Number.isFinite(res.value) && res.value >= 0);
+    }
+    return true;
+  }
   return true;
 }
 
 function isValidSideTableShorthand(prop, value, filterOpts) {
+  if (prop === 'flex') {
+    const expanded = expandShorthand(prop, value);
+    if (!expanded) return false;
+    return isValidSideTableValue('flex-basis', expanded['flex-basis'], filterOpts);
+  }
   if (prop === 'place-items' || prop === 'place-self') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
@@ -1213,6 +1263,29 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     animation: animationRaw === undefined ? null : animationRaw,
     transition: transitionRaw === undefined ? null : transitionRaw,
   };
+}
+
+function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewport) {
+  if (!hasDeclaration) return null;
+  const raw = effective.get('flex-basis');
+  if (raw === undefined) return 'auto';
+  const parsed = parseFlexBasis(raw);
+  if (parsed === null) return 'auto';
+  if (typeof parsed === 'string') return parsed;
+  if (parsed.unit === 'calc') {
+    const px = resolveLength({ value: 0, unit: 'calc', expression: parsed.expression }, {
+      parentFontSize: fontSize,
+      rootFontSize,
+      viewport,
+      percentBase: viewport.width,
+    });
+    if (px === null || !Number.isFinite(px)) return parsed;
+    // Negative calc() results are invalid (ignored by the cascade); this only
+    // guards inherited raw values re-resolved in a smaller child context.
+    if (px < 0) return null;
+    return { unit: 'px', value: px };
+  }
+  return { unit: parsed.unit, value: parsed.value };
 }
 
 function writeColor(rec, baseSlot, color) {
@@ -1700,13 +1773,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const inheritedEntries = [];
   for (const [k, v] of inheritedEffective) inheritedEntries.push([k, v]);
   inheritedEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  const inheritedFingerprint = JSON.stringify({
-    fs: fontSize,
-    rfs: rootFontSizeForChildren,
-    color: [color.r, color.g, color.b, color.a],
-    custom: customEntries,
-    inh: inheritedEntries,
-  });
 
   const hasLonghandDeclaration = new Set(longhands.keys());
   for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
@@ -1721,6 +1787,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color);
+  const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
+  // `fb` covers explicit `flex-basis: inherit` on descendants: when the parent's resolved
+  // flex-basis changes (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
+  const inheritedFingerprint = JSON.stringify({
+    fs: fontSize,
+    rfs: rootFontSizeForChildren,
+    color: [color.r, color.g, color.b, color.a],
+    custom: customEntries,
+    inh: inheritedEntries,
+    fb: flexBasis,
+  });
 
   return {
     node,
@@ -1743,6 +1820,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     boxExtras,
+    flexBasis,
   };
 }
 
@@ -1878,6 +1956,55 @@ export class StyleResolver {
       return byPseudo ? (byPseudo.get(wanted) || null) : null;
     }
     return this._cache.get(node) || null;
+  }
+
+  /**
+   * Read the resolved `flex-basis` of a node (or of its resolved
+   * pseudo-element when `pseudoElement` is given), in the air-layout
+   * `options.getFlexBasis` contract shape: number (px) | string (`'50%'` |
+   * `'auto'` | `'content'`) | `{ unit, value }` | null. It is
+   * `{ unit: 'px', value }` for plain px lengths and for calc() expressions
+   * evaluated against the resolve context, the keyword string for
+   * `auto` / `content` (and for an explicit `initial` reset), or a normalized
+   * length object (`{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value }`, plus
+   * `{ unit: 'calc', value: 0, expression }` for a calc() that could not be
+   * evaluated). Returns null when the node is not resolved, is not an
+   * element, was dropped from the cache, or has no effective `flex-basis` /
+   * `flex` declaration (`flex-basis` is not inherited; an explicit `inherit`
+   * copies the parent value). Shape details are described in the module
+   * header.
+   *
+   * The second argument accepts either a pseudo-element selector string
+   * (looked up after `resolvePseudo`, like `getGridStyle`) or a resolve
+   * options object `{ viewport, pseudoStates }` mirroring
+   * `getRootFontSize(node, options)`: the element entry is resolved/refreshed
+   * on demand with those options, which is the contract used by the assembly
+   * layout bridge (`resolver.getFlexBasis(node, { viewport })`).
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {object|string|null}
+   */
+  getFlexBasis(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      return entry ? entry.flexBasis : null;
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    return entry ? entry.flexBasis : null;
   }
 
   /**

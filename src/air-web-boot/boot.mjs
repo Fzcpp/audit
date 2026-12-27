@@ -32,7 +32,15 @@
  *  10. Create the AIR1 runtime assembly (`createAir1RuntimeAssembly`) for the page DOM UI using
  *      the live document's serialized HTML (script mutations included, `<style>` elements
  *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
- *      composite hook. For `canvas2d` also create the air-canvas-host texture presenter.
+ *      composite hook. Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
+ *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, `resourceMap`, ...) are validated
+ *      by the factory and forwarded verbatim; explicit host options (`contextAttributes`,
+ *      `canvas`, `gl`) are validated and forwarded to host creation. For `canvas2d` also create
+ *      the air-canvas-host texture presenter.
+ *  10b. Optional WebAudio shim: `options.audio` / `options.installAudio` (boolean or shim options
+ *      object, `false`/`enabled:false` opts out) creates `air-audio` `createAudioShim()` and
+ *      installs its `AudioContext` / `webkitAudioContext` globals on the webhost virtual window
+ *      before game scripts run; `dispose()` closes contexts and uninstalls the globals.
  *
  * Pipeline modes (frame ordering in `render(timestamp)`):
  *   - dom-ui: drain queued game rAF/timers -> `assembly.renderFrame(timestamp)`. The AIR1
@@ -41,9 +49,13 @@
  *     (dirty-version driven) -> `assembly.renderFrame(timestamp)`. Inside the assembly frame,
  *     the renderer beginFrame is wrapped: the original beginFrame clears the buffer, then the
  *     upload/present hook draws the game canvas texture underneath, then the AIR1 renderer
- *     draws the remaining DOM UI overlays on top. The draw hook is `options.present(ctx)` or
- *     `options.drawGameTexture` via `presenter.draw(...)`; without a hook the uploaded texture
- *     is kept ready and the present step is reported as skipped in frame diagnostics.
+ *     draws the remaining DOM UI overlays on top. The draw hook is `options.present(ctx)`,
+ *     `options.drawGameTexture` via `presenter.draw({ drawFn, ... })`, a renderer
+ *     `drawTextureQuad`/`compositeLayer`, or the presenter's built-in GL textured-quad draw
+ *     `presenter.draw(presentCtx)` when the presenter exposes built-in draw capability
+ *     (`drawBuiltIn`/`drawQuad`/`present`) and a shared GL context exists; without any of these
+ *     (no presenter, no GL, not ready, or a custom presenter without built-in draw) the present
+ *     step is reported as skipped in frame diagnostics.
  *   - webgl2-3d: game and AIR1 share the host WebGL2 context (`getSharedWebGLContext()` /
  *     `canvasBackend` passthrough). `start()`/`render()` drive the assembly overlay with
  *     `clear: false` injected into `renderer.beginFrame` (unless `options.clearOnWebGL2: true`),
@@ -61,8 +73,10 @@
  * `:focus` / `:active` pseudo states for every lookup (including per-text-node `resolveNode`
  * calls), and the input bridge's style lookup recomputes changed live nodes on demand so
  * between-render inline `display:none` / `pointer-events:none` mutations mask hit testing
- * immediately. Layout boxes are captured per pass from the assembled tree and resolved
- * through the same node pairing.
+ * immediately. Layout boxes are answered from the AIR1 runtime's own `runtime.getLayoutBox` /
+ * `runtime.layoutBoxes` query (resolved through the doc-sync live->assembly node pairing) when
+ * the runtime provides it, falling back to the per-pass layout result snapshot paired
+ * structurally with the assembly document.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -79,14 +93,16 @@
  * created, applied by recreating the owned host with the same screen canvas. Explicit host
  * options (`contextAttributes` / `canvas` / `gl`) are forwarded to `createBrowserHost(env, options)`.
  *
- * Shared-context presentation: `webgl2-3d` frames mark the assembly root dirty with a
- * STYLE-only mask so the AIR1 DOM UI overlay is redrawn over the game's 3D pass each
- * presented frame without invalidating the whole style tree; `canvas2d` frames do the same
- * whenever the game rAF ran or a new canvas texture uploaded. Inside the wrapped
- * renderer.beginFrame the canvas2d present hook runs after the clear; its GL state changes
- * are isolated by invalidating the renderer's per-frame state caches so drawPlan re-applies
- * viewport/blend/caps/VAO/program/uniforms/textures before the UI draw (and endFrame
- * restores the pre-frame context snapshot).
+ * Shared-context presentation: `webgl2-3d` frames request a render-only redraw
+ * (`runtime.markRenderOnlyDirty(reason)`, M547) so the AIR1 DOM UI overlay is rebuilt and
+ * redrawn over the game's 3D pass each presented frame without re-running style resolution or
+ * layout; `canvas2d` frames do the same whenever the game rAF ran or a new canvas texture
+ * uploaded. When the assembly runtime does not expose `markRenderOnlyDirty()`, the previous
+ * STYLE-only root dirty mark (`runtime.handleDirty` with `DIRTY.STYLE` and no mask widening) is
+ * used as the fallback. Inside the wrapped renderer.beginFrame the canvas2d present hook runs
+ * after the clear; its GL state changes are isolated by invalidating the renderer's per-frame
+ * state caches so drawPlan re-applies viewport/blend/caps/VAO/program/uniforms/textures before
+ * the UI draw (and endFrame restores the pre-frame context snapshot).
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -102,6 +118,8 @@ import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
+import { normalizeImageDescriptors } from '../air-assembly/image-resources.mjs';
+import { createAudioShim } from '../air-audio/index.mjs';
 import {
   AIR_WEB_BOOT_VERSION,
   AIR_WEB_BOOT_ERROR as CODES,
@@ -238,6 +256,7 @@ function validateFactoryInput(input) {
   validateFn('drawGameTexture', options.drawGameTexture);
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
+  validateFn('decodeImage', options.decodeImage);
   if (options.hostOptions !== undefined && options.hostOptions !== null
     && (!isObjectLike(options.hostOptions) || Array.isArray(options.hostOptions))) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.hostOptions must be an object');
@@ -245,6 +264,70 @@ function validateFactoryInput(input) {
   if (options.getLayoutOf !== undefined && options.getLayoutOf !== null) {
     if (typeof options.getLayoutOf !== 'function' && typeof options.getLayoutOf !== 'object') {
       throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.getLayoutOf must be a function or layout provider object');
+    }
+  }
+
+  const isPlainObjectOption = (value) => isObjectLike(value) && typeof value !== 'function' && !Array.isArray(value);
+  if (options.fontFaces !== undefined && options.fontFaces !== null) {
+    if (!Array.isArray(options.fontFaces)) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.fontFaces must be an array of face descriptors');
+    }
+    for (let i = 0; i < options.fontFaces.length; i += 1) {
+      if (!isPlainObjectOption(options.fontFaces[i])) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.fontFaces[${i}] must be a face descriptor object`);
+      }
+    }
+  }
+  if (options.fontFamilies !== undefined && options.fontFamilies !== null) {
+    const chain = Array.isArray(options.fontFamilies) ? options.fontFamilies : [options.fontFamilies];
+    for (let i = 0; i < chain.length; i += 1) {
+      const entry = chain[i];
+      const isNameList = Array.isArray(entry) && entry.every((name) => typeof name === 'string');
+      if (typeof entry !== 'string' && !isNameList && !isPlainObjectOption(entry)) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.fontFamilies[${i}] must be a family name, name list or descriptor object`);
+      }
+    }
+  }
+  if (options.images !== undefined && options.images !== null) {
+    try {
+      normalizeImageDescriptors(options.images);
+    } catch (err) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.images is invalid: ${errorMessage(err)}`, { cause: err });
+    }
+  }
+  if (options.layoutOptions !== undefined && options.layoutOptions !== null && !isPlainObjectOption(options.layoutOptions)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.layoutOptions must be an object');
+  }
+  if (options.resourceMap !== undefined && options.resourceMap !== null && typeof options.resourceMap !== 'object') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.resourceMap must be a Map, array or object');
+  }
+  if (options.contextAttributes !== undefined && options.contextAttributes !== null && !isPlainObjectOption(options.contextAttributes)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.contextAttributes must be an object');
+  }
+  if (options.canvas !== undefined && options.canvas !== null && (typeof options.canvas !== 'object' || Array.isArray(options.canvas))) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.canvas must be a canvas-like object');
+  }
+  if (options.gl !== undefined && options.gl !== null && typeof options.gl !== 'object') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.gl must be a WebGL2 context object');
+  }
+  for (const key of ['audio', 'installAudio']) {
+    const value = options[key];
+    if (value !== undefined && value !== null && typeof value !== 'boolean'
+      && (!isObjectLike(value) || Array.isArray(value) || typeof value === 'function')) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.${key} must be a boolean or options object`);
+    }
+  }
+  let audioSpec = null;
+  const audioRaw = options.audio !== undefined && options.audio !== null
+    ? options.audio
+    : (options.installAudio !== undefined && options.installAudio !== null ? options.installAudio : null);
+  if (audioRaw === true) {
+    audioSpec = {};
+  } else if (isObjectLike(audioRaw) && !Array.isArray(audioRaw) && typeof audioRaw !== 'function') {
+    if (audioRaw.enabled !== false && audioRaw.install !== false) {
+      audioSpec = { ...audioRaw };
+      delete audioSpec.enabled;
+      delete audioSpec.install;
     }
   }
 
@@ -337,6 +420,7 @@ function validateFactoryInput(input) {
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
+    audioSpec,
   };
 }
 
@@ -367,6 +451,10 @@ export function createAirGameBoot(input = {}) {
   let resizeUnsubscribe = null;
   let mainCanvas = null;
   let rendererHookRecord = null;
+  let audioShim = null;
+  let audioInstall = null;
+  let audioDisposed = false;
+  let audioFinalStats = null;
   let presentError = null;
   let presentSuspended = 0;
   let sharedGlState = { attempted: false, gl: null, error: null };
@@ -411,6 +499,8 @@ export function createAirGameBoot(input = {}) {
     documentSync: null,
     layout: null,
     frameQueue: null,
+    audio: null,
+    audioInstalled: false,
     screenCanvas: null,
     screenCanvasSize: null,
     html: null,
@@ -726,6 +816,23 @@ export function createAirGameBoot(input = {}) {
     markAssemblyDirtyRecords([{ node: handle.root, mask }]);
   }
 
+  // M547 render-only invalidation for overlay redraw frames: ask the runtime for a render-plan
+  // rebuild + redraw without style resolution or layout; a runtime without markRenderOnlyDirty
+  // (or rejecting the request) keeps the previous STYLE-only root dirty mark as the fallback.
+  function markOverlayDirty(reason) {
+    const runtime = handle && handle.runtime;
+    if (runtime && typeof runtime.markRenderOnlyDirty === 'function') {
+      try {
+        const result = runtime.markRenderOnlyDirty(reason);
+        if (result && result.accepted === true) return { renderOnly: true, result };
+      } catch (err) {
+        pushError({ phase: 'dirty-mark', message: errorMessage(err) });
+      }
+    }
+    markRootDirty();
+    return { renderOnly: false, result: null };
+  }
+
   function syncLiveDocument() {
     if (!docSync || disposed) return null;
     let result = null;
@@ -869,32 +976,44 @@ export function createAirGameBoot(input = {}) {
     return result || { uploaded: false };
   }
 
-  function presentInsideFrame(timestamp) {
-    if (disposed) return { presented: false, reason: 'disposed' };
-    if (resolvedMode !== 'canvas2d' || !presenter) return { presented: false, reason: 'mode' };
-    const hook = typeof options.present === 'function'
-      ? options.present
-      : (typeof deps.present === 'function' ? deps.present : null);
+  function buildPresentContext(timestamp) {
     let info = null;
     try {
       info = typeof presenter.getTextureInfo === 'function' ? presenter.getTextureInfo() : null;
     } catch {
       info = null;
     }
+    return {
+      presenter,
+      handle,
+      renderer: handle ? handle.renderer : null,
+      gl: sharedGlState.gl,
+      backend,
+      doc,
+      mode: resolvedMode,
+      timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null,
+      viewport: { ...viewport },
+      info,
+      frameIndex: renderCalls,
+    };
+  }
+
+  function presenterHasBuiltInDraw() {
+    if (!presenter || typeof presenter.draw !== 'function') return false;
+    return typeof presenter.drawBuiltIn === 'function'
+      || typeof presenter.drawQuad === 'function'
+      || typeof presenter.present === 'function';
+  }
+
+  function presentInsideFrame(timestamp) {
+    if (disposed) return { presented: false, reason: 'disposed' };
+    if (resolvedMode !== 'canvas2d' || !presenter) return { presented: false, reason: 'mode' };
+    const ctx = buildPresentContext(timestamp);
+    const hook = typeof options.present === 'function'
+      ? options.present
+      : (typeof deps.present === 'function' ? deps.present : null);
+    const info = ctx.info;
     if (hook) {
-      const ctx = {
-        presenter,
-        handle,
-        renderer: handle ? handle.renderer : null,
-        gl: sharedGlState.gl,
-        backend,
-        doc,
-        mode: resolvedMode,
-        timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null,
-        viewport: { ...viewport },
-        info,
-        frameIndex: renderCalls,
-      };
       const result = hook(ctx);
       stats.presentCalls += 1;
       stats.presentedFrames += 1;
@@ -926,6 +1045,17 @@ export function createAirGameBoot(input = {}) {
       stats.presentCalls += 1;
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
+    }
+    // Default built-in presenter draw path (M546): `presenter.draw(presentCtx)` draws the
+    // uploaded game canvas as a WebGL2 textured quad. Only presenters exposing built-in draw
+    // entry points (drawBuiltIn/drawQuad/present) with a shared GL context take this path;
+    // custom presenters without built-in draw and frames without presenter/GL keep the
+    // presentSkipped accounting below.
+    if (ready && ctx.gl && presenterHasBuiltInDraw()) {
+      const result = presenter.draw(ctx);
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'builtIn', result };
     }
     stats.presentSkipped += 1;
     return { presented: false, reason: ready ? 'no-present-hook' : 'not-ready' };
@@ -1041,14 +1171,14 @@ export function createAirGameBoot(input = {}) {
       const gameRan = drain.invoked > 0;
       if (resolvedMode === 'canvas2d' && (uploaded || gameRan)) {
         // A newly uploaded game canvas frame (or any game rAF tick in canvas2d mode) must be
-        // presented even when the DOM UI is unchanged; marking the assembly root dirty
-        // bypasses the runtime clean-frame shortcut.
-        markRootDirty();
+        // presented even when the DOM UI is unchanged; the runtime render-only request
+        // bypasses the clean-frame shortcut without re-running style resolution or layout.
+        markOverlayDirty('canvas2d-present');
       } else if (resolvedMode === 'webgl2-3d') {
         // Shared WebGL2-3D canvas: the game redraws its 3D pass every frame while the AIR1 UI
         // overlay lives in the same buffer, so the UI pass is re-rendered on every presented
         // frame instead of short-circuiting on `reason: "clean"`.
-        markRootDirty();
+        markOverlayDirty('webgl2-3d-overlay');
       }
       presentError = null;
       let assemblyResult;
@@ -1131,6 +1261,22 @@ export function createAirGameBoot(input = {}) {
       const bridge = inputBridge;
       inputBridge = null;
       attempt('inputBridge', () => { if (typeof bridge.dispose === 'function') bridge.dispose(); });
+    }
+    if (audioShim) {
+      const shim = audioShim;
+      const installHandle = audioInstall;
+      audioShim = null;
+      audioInstall = null;
+      boot.audioInstalled = false;
+      boot.audio = null;
+      if (typeof shim.diagnostics === 'function') {
+        try { audioFinalStats = shim.diagnostics(); } catch { audioFinalStats = null; }
+      }
+      attempt('audio', () => {
+        if (typeof shim.dispose === 'function') shim.dispose();
+        else if (installHandle && typeof installHandle.uninstall === 'function') installHandle.uninstall();
+      });
+      audioDisposed = true;
     }
     if (webhost) {
       const wh = webhost;
@@ -1324,6 +1470,36 @@ export function createAirGameBoot(input = {}) {
     boot.webhost = webhost;
     boot.window = webhost.window;
 
+    // 7b. Optional WebAudio shim installed on the virtual window before game scripts execute
+    if (cfg.audioSpec) {
+      const createShimFn = typeof deps.createAudioShim === 'function' ? deps.createAudioShim : createAudioShim;
+      const shimOptions = { env, ...cfg.audioSpec };
+      if (shimOptions.env === undefined || shimOptions.env === null) shimOptions.env = env;
+      let createdShim = null;
+      try {
+        createdShim = createShimFn(shimOptions);
+      } catch (err) {
+        throw airWebBootError(CODES.AUDIO_FAILED, `air-web-boot: audio shim creation failed: ${errorMessage(err)}`, { cause: err });
+      }
+      if (!createdShim || typeof createdShim.installOn !== 'function') {
+        if (createdShim && typeof createdShim.dispose === 'function') {
+          try { createdShim.dispose(); } catch { /* best effort */ }
+        }
+        throw airWebBootError(CODES.AUDIO_FAILED, 'air-web-boot: audio shim is missing installOn()');
+      }
+      try {
+        audioInstall = createdShim.installOn(webhost.window);
+      } catch (err) {
+        try {
+          if (typeof createdShim.dispose === 'function') createdShim.dispose();
+        } catch { /* best effort */ }
+        throw airWebBootError(CODES.AUDIO_FAILED, `air-web-boot: audio shim install failed: ${errorMessage(err)}`, { cause: err });
+      }
+      audioShim = createdShim;
+      boot.audio = createdShim;
+      boot.audioInstalled = true;
+    }
+
     // 8. Script execution (classic inline/external then deferred module, then lifecycle events)
     const scriptErrorsMode = cfg.scriptErrorsMode;
     try {
@@ -1493,7 +1669,8 @@ export function createAirGameBoot(input = {}) {
     }
     if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
     for (const key of [
-      'shaper', 'fontBytes', 'fontFamily', 'loadFont', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
+      'shaper', 'fontBytes', 'fontFaces', 'fontFamilies', 'fontFamily', 'loadFont',
+      'rasterizeGlyph', 'rasterizeMissingGlyphs', 'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
       'atlasOptions', 'metricsProvider', 'passThroughUnknownFamily', 'defaultFontSizePx',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
@@ -1717,6 +1894,28 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  function audioDiagnostics() {
+    if (!cfg.audioSpec) {
+      return {
+        enabled: false, installed: false, disposed: false,
+        contextCount: 0, nodeCount: 0, bufferCount: 0, edgeCount: 0,
+      };
+    }
+    let snap = audioFinalStats;
+    if (audioShim && typeof audioShim.diagnostics === 'function') {
+      try { snap = audioShim.diagnostics(); } catch { snap = audioFinalStats; }
+    }
+    return {
+      enabled: true,
+      installed: audioShim !== null && boot.audioInstalled === true,
+      disposed: audioDisposed || Boolean(snap && snap.disposed === true),
+      contextCount: snap && typeof snap.contextCount === 'number' ? snap.contextCount : 0,
+      nodeCount: snap && typeof snap.nodeCount === 'number' ? snap.nodeCount : 0,
+      bufferCount: snap && typeof snap.bufferCount === 'number' ? snap.bufferCount : 0,
+      edgeCount: snap && typeof snap.edgeCount === 'number' ? snap.edgeCount : 0,
+    };
+  }
+
   function getDiagnostics() {
     const activeHandle = boot.runtimeHandle;
     const activeBackend = boot.canvasBackend;
@@ -1770,6 +1969,7 @@ export function createAirGameBoot(input = {}) {
       presenter: activePresenter && typeof activePresenter.getStats === 'function'
         ? safeCall(() => activePresenter.getStats(), null)
         : (boot.presenter && typeof boot.presenter.getStats === 'function' ? safeCall(() => boot.presenter.getStats(), null) : null),
+      audio: audioDiagnostics(),
       input: activeBridge && typeof activeBridge.getState === 'function'
         ? safeCall(() => {
           const stateSnap = activeBridge.getState();

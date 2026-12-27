@@ -3,6 +3,66 @@ import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 
 export { createMockGL2, fetchInstancedAttribute };
 
+/**
+ * Wrap a mock GL2 with the minimal framebuffer/render-target surface the M548 backdrop blur pass
+ * uses (default FBO pool + blur programs) while inheriting the base mock's instanced-draw recording.
+ * Lets assembly tests pass `createBackdropBlurPass({ gl })` without a custom blur hook or external
+ * page-0 texture shim.
+ */
+export function createBackdropCapableGL2(baseGl = createMockGL2({})) {
+  const gl = Object.create(baseGl);
+  const state = { drawFb: null, readFb: null, nextId: 1, passDraws: [] };
+  gl.FRAMEBUFFER = baseGl.FRAMEBUFFER === undefined ? 0x8d40 : baseGl.FRAMEBUFFER;
+  gl.DRAW_FRAMEBUFFER = baseGl.DRAW_FRAMEBUFFER === undefined ? 0x8ca9 : baseGl.DRAW_FRAMEBUFFER;
+  gl.READ_FRAMEBUFFER = baseGl.READ_FRAMEBUFFER === undefined ? 0x8ca8 : baseGl.READ_FRAMEBUFFER;
+  gl.FRAMEBUFFER_BINDING = 0x8ca6;
+  gl.DRAW_FRAMEBUFFER_BINDING = 0x8ca6;
+  gl.READ_FRAMEBUFFER_BINDING = 0x8ca8;
+  gl.COLOR_ATTACHMENT0 = 0x8ce0;
+  gl.FRAMEBUFFER_COMPLETE = 0x8cd5;
+  gl.RENDERBUFFER = 0x8d41;
+  gl.DEPTH24_STENCIL8 = 0x88f0;
+  gl.DEPTH_STENCIL_ATTACHMENT = 0x821a;
+  gl.bindFramebuffer = (target, framebuffer) => {
+    if (target === gl.READ_FRAMEBUFFER) state.readFb = framebuffer || null;
+    else if (target === gl.DRAW_FRAMEBUFFER) state.drawFb = framebuffer || null;
+    else {
+      state.drawFb = framebuffer || null;
+      state.readFb = framebuffer || null;
+    }
+  };
+  const inheritedGetParameter = baseGl.getParameter;
+  gl.getParameter = (pname) => {
+    if (pname === gl.DRAW_FRAMEBUFFER_BINDING || pname === gl.FRAMEBUFFER_BINDING) return state.drawFb;
+    if (pname === gl.READ_FRAMEBUFFER_BINDING) return state.readFb;
+    return typeof inheritedGetParameter === 'function' ? inheritedGetParameter.call(baseGl, pname) : undefined;
+  };
+  gl.createFramebuffer = () => ({ __mockFramebuffer: true, id: state.nextId++, attachments: new Map() });
+  gl.deleteFramebuffer = () => {};
+  gl.framebufferTexture2D = (target, attachment, _textarget, texture) => {
+    const fb = target === gl.READ_FRAMEBUFFER ? state.readFb : state.drawFb;
+    if (fb && fb.attachments) fb.attachments.set(attachment, texture);
+  };
+  gl.framebufferRenderbuffer = () => {};
+  gl.checkFramebufferStatus = () => gl.FRAMEBUFFER_COMPLETE;
+  gl.drawBuffers = () => {};
+  gl.createRenderbuffer = () => ({ __mockRenderbuffer: true, id: state.nextId++ });
+  gl.bindRenderbuffer = () => {};
+  gl.renderbufferStorage = () => {};
+  gl.deleteRenderbuffer = () => {};
+  gl.texImage2D = () => {};
+  gl.copyTexSubImage2D = () => {};
+  gl.blitFramebuffer = () => {};
+  gl.drawArrays = (mode, first, count) => {
+    state.passDraws.push({ mode, first, count });
+    return undefined;
+  };
+  gl.uniform1fv = () => {};
+  gl.uniform4f = () => {};
+  gl.__backdropState = state;
+  return gl;
+}
+
 const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
 
 export function readFontShaperWasm() {

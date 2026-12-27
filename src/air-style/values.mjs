@@ -949,11 +949,47 @@ function expandTrbl(p, value) {
   return { [keys[0]]: t, [keys[1]]: r, [keys[2]]: b, [keys[3]]: l };
 }
 
-function isFlexBasisToken(tok) {
-  const low = tok.toLowerCase();
-  if (low === 'auto' || low === 'content') return true;
-  const len = parseLength(tok);
-  return !!(len && len.unit !== 'auto' && len.unit !== 'none');
+/**
+ * Parse a CSS `flex-basis` value into a normalized form compatible with the
+ * air-layout `options.getFlexBasis(node)` contract:
+ *   - `'auto'` / `'content'` keyword strings (returned verbatim, lowercased);
+ *   - `{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value: number }` for a plain
+ *     length (unitless zero maps to px);
+ *   - `{ unit: 'calc', value: 0, expression }` for a `calc()/clamp()/min()/max()`
+ *     expression (kept symbolic; resolve with `evaluateCalc` / `resolveLength`).
+ * Negative lengths, `none`, malformed math and multi-token values yield null
+ * so the cascade can ignore the declaration. Math expressions that are
+ * provably negative in every context are rejected here; expressions whose
+ * sign depends on the resolve context (`calc(50% - 2000px)`) are kept
+ * symbolic for the caller to evaluate and reject before use (the resolver
+ * ignores declarations that evaluate negative in the element's own context).
+ * `var()` is not resolved here; callers run `resolveVars` first.
+ *
+ * @param {string} text
+ * @returns {string|object|null}
+ */
+export function parseFlexBasis(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const low = trimmed.toLowerCase();
+  if (low === 'auto' || low === 'content') return low;
+  const len = parseLength(trimmed);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc') {
+    const check = checkMathExpression(len.expression);
+    if (!check.valid || check.provablyNegative) return null;
+    return { unit: 'calc', value: 0, expression: len.expression };
+  }
+  if (!(len.value >= 0)) return null;
+  return { unit: len.unit, value: len.value };
+}
+
+function flexFactorValue(text) {
+  const s = String(text).trim();
+  if (!isNumberToken(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? s : null;
 }
 
 function expandFlex(value) {
@@ -963,18 +999,25 @@ function expandFlex(value) {
   if (lower === 'initial') return { 'flex-grow': '0', 'flex-shrink': '1', 'flex-basis': 'auto' };
   const tokens = splitValueTokens(value);
   if (tokens.length === 1) {
-    if (isNumberToken(tokens[0])) return { 'flex-grow': tokens[0].trim(), 'flex-shrink': '1', 'flex-basis': '0%' };
-    if (isFlexBasisToken(tokens[0])) return { 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': tokens[0] };
+    const grow = flexFactorValue(tokens[0]);
+    if (grow !== null) return { 'flex-grow': grow, 'flex-shrink': '1', 'flex-basis': '0%' };
+    if (parseFlexBasis(tokens[0]) !== null) return { 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': tokens[0] };
     return null;
   }
   if (tokens.length === 2) {
-    if (isNumberToken(tokens[0]) && isNumberToken(tokens[1])) return { 'flex-grow': tokens[0].trim(), 'flex-shrink': tokens[1].trim(), 'flex-basis': '0%' };
-    if (isNumberToken(tokens[0]) && isFlexBasisToken(tokens[1])) return { 'flex-grow': tokens[0].trim(), 'flex-shrink': '1', 'flex-basis': tokens[1] };
+    const grow = flexFactorValue(tokens[0]);
+    if (grow === null) return null;
+    const shrink = flexFactorValue(tokens[1]);
+    if (shrink !== null) return { 'flex-grow': grow, 'flex-shrink': shrink, 'flex-basis': '0%' };
+    if (parseFlexBasis(tokens[1]) !== null) return { 'flex-grow': grow, 'flex-shrink': '1', 'flex-basis': tokens[1] };
     return null;
   }
   if (tokens.length === 3) {
-    if (isNumberToken(tokens[0]) && isNumberToken(tokens[1]) && isFlexBasisToken(tokens[2])) {
-      return { 'flex-grow': tokens[0].trim(), 'flex-shrink': tokens[1].trim(), 'flex-basis': tokens[2] };
+    const grow = flexFactorValue(tokens[0]);
+    const shrink = flexFactorValue(tokens[1]);
+    if (grow === null || shrink === null) return null;
+    if (parseFlexBasis(tokens[2]) !== null) {
+      return { 'flex-grow': grow, 'flex-shrink': shrink, 'flex-basis': tokens[2] };
     }
     return null;
   }

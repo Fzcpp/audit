@@ -249,7 +249,7 @@ test('real assembly in webgl2-3d mode shares the host context and skips renderer
   }
 });
 
-test('real assembly with canvas2d and no present hook still uploads and reports the skipped present step', async () => {
+test('real assembly with canvas2d and no present hook draws the built-in presenter quad by default', async () => {
   const html = '<html><body><canvas id="game" width="32" height="16"></canvas><script>paint</script></body></html>';
   const evaluator = createRecordingEvaluator({
     run(record) {
@@ -274,8 +274,13 @@ test('real assembly with canvas2d and no present hook still uploads and reports 
     assert.equal(result.uploaded, true);
     assert.equal(boot.presenter.getTextureInfo().ready, true);
     const diag = boot.getDiagnostics();
-    assert.equal(diag.frames.presentCalls, 0);
-    assert.equal(diag.frames.presentSkipped, 1);
+    assert.equal(diag.frames.presentCalls, 1, 'default built-in presenter draw path ran');
+    assert.equal(diag.frames.presentSkipped, 0);
+    assert.equal(boot.presenter.getStats().builtInDrawCalls, 1, 'M546 built-in GL textured quad draw executed');
+    assert.ok(
+      gl.state.draws.some((draw) => draw.type === 'drawArrays' && draw.mode === gl.TRIANGLE_STRIP && draw.count === 4),
+      'built-in presenter submitted its TRIANGLE_STRIP(4) textured quad draw',
+    );
     // Manual present hook remains available to the host.
     const draws = [];
     const manual = boot.presentGameCanvas({ drawFn: (handle, info) => { draws.push({ handle, info }); } });
