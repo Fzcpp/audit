@@ -1055,7 +1055,8 @@ test('grid: percentage width item min-content contribution ignores percentage wi
   const b = el({ height: 20 });
   const root = el({ display: 'grid', width: 300 }, [a, b]);
   const res = gridLayout(root, [[root, { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' }]], { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(box(res, a), [0, 0, 40, 20]);
+  // M557: inline text wrap — 8×10px text inside the 40px item wraps to 2 lines (height 40).
+  assert.deepEqual(box(res, a), [0, 0, 40, 40]);
   assert.deepEqual(box(res, b), [80, 0, 220, 20]);
 });
 

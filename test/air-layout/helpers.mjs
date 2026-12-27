@@ -10,6 +10,7 @@ import {
   POSITION,
   STYLE_U32,
   UNIT,
+  WHITE_SPACE,
   createStyleRecord,
   writeStyleF32,
   writeStyleU32,
@@ -67,6 +68,13 @@ const JUSTIFY_NAMES = {
   'space-evenly': JUSTIFY.SPACE_EVENLY,
   normal: JUSTIFY.NORMAL,
 };
+const WHITE_SPACE_NAMES = {
+  normal: WHITE_SPACE.NORMAL,
+  nowrap: WHITE_SPACE.NOWRAP,
+  pre: WHITE_SPACE.PRE,
+  'pre-wrap': WHITE_SPACE.PRE_WRAP,
+  'pre-line': WHITE_SPACE.PRE_LINE,
+};
 const UNIT_NAMES = {
   px: UNIT.PX, '%': UNIT.PCT, pct: UNIT.PCT, auto: UNIT.AUTO, em: UNIT.EM,
   rem: UNIT.REM, vw: UNIT.VW, vh: UNIT.VH, none: UNIT.NONE,
@@ -121,7 +129,10 @@ const ENUM_PROPS = {
   flexWrap: ['FLEX_WRAP', FLEX_WRAP_NAMES],
   alignItems: ['ALIGN_ITEMS', ALIGN_NAMES],
   justifyContent: ['JUSTIFY', JUSTIFY_NAMES],
+  whiteSpace: ['WHITE_SPACE', WHITE_SPACE_NAMES],
 };
+
+const AUTO_MARGIN_KEYS = { marginTop: 'MT', marginLeft: 'ML', marginRight: 'MR', marginBottom: 'MB' };
 
 export function makeStyle(spec = {}) {
   const rec = createStyleRecord();
@@ -129,7 +140,13 @@ export function makeStyle(spec = {}) {
     if (spec[prop] !== undefined) setLen(rec, key, spec[prop]);
   }
   for (const [prop, key] of Object.entries(F32_PROPS)) {
-    if (spec[prop] !== undefined) writeStyleF32(rec, STYLE_U32[key], spec[prop]);
+    if (spec[prop] === undefined) continue;
+    if (spec[prop] === 'auto' && AUTO_MARGIN_KEYS[prop]) {
+      // M557: NaN in the margin float slot marks an auto margin.
+      writeStyleF32(rec, STYLE_U32[key], NaN);
+    } else {
+      writeStyleF32(rec, STYLE_U32[key], spec[prop]);
+    }
   }
   for (const [prop, [key, table]] of Object.entries(ENUM_PROPS)) {
     if (spec[prop] === undefined) continue;

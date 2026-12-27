@@ -924,6 +924,7 @@ export function shorthandLonghands(prop) {
   if (p === 'overflow') return ['overflow-x', 'overflow-y'];
   if (p === 'font') return ['font-style', 'font-weight', 'font-size', 'line-height', 'font-family'];
   if (p === 'background') return ['background-color', 'background-image'];
+  if (p === 'text-stroke') return ['text-stroke-width', 'text-stroke-color'];
   if (p === 'place-items') return ['align-items', 'justify-items'];
   if (p === 'place-self') return ['align-self', 'justify-self'];
   if (p === 'grid-column') return ['grid-column-start', 'grid-column-end'];
@@ -1110,32 +1111,74 @@ function expandFont(value) {
   return out;
 }
 
+const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial)-gradient\(/i;
+
 function expandBackground(value) {
-  const tokens = splitValueTokens(value);
-  if (tokens.length === 0) return null;
+  const layerTexts = splitTopLevel(value, ',');
+  if (layerTexts.length === 0) return null;
   let color = null;
-  let image = null;
+  const images = [];
   let sawNone = false;
-  for (const tok of tokens) {
-    const low = tok.toLowerCase();
-    if (low === 'none') {
-      sawNone = true;
-      continue;
+  for (const layerText of layerTexts) {
+    const tokens = splitValueTokens(layerText.trim());
+    if (tokens.length === 0) return null;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      if (low === 'none') {
+        sawNone = true;
+        continue;
+      }
+      if (/^url\(/i.test(tok) || GRADIENT_FUNCTION_START_RE.test(tok)) {
+        images.push(tok);
+        continue;
+      }
+      if (low === 'currentcolor' || parseColor(tok) !== null) {
+        if (color === null) color = tok;
+        continue;
+      }
+      // repeat / position / size / attachment / box keywords are ignored
     }
-    if (/^url\(/i.test(tok) || /^(?:linear|radial)-gradient\(/i.test(tok)) {
-      if (image === null) image = tok;
-      continue;
-    }
-    if (low === 'currentcolor' || parseColor(tok) !== null) {
-      if (color === null) color = tok;
-      continue;
-    }
-    // repeat / position / size / attachment / box keywords are ignored
   }
-  if (color === null && image === null && !sawNone) return null;
+  if (color === null && images.length === 0 && !sawNone) return null;
   return {
     'background-color': color !== null ? color : 'transparent',
-    'background-image': image !== null ? image : 'none',
+    'background-image': images.length > 0 ? images.join(', ') : 'none',
+  };
+}
+
+function expandTextStroke(value) {
+  const tokens = splitValueTokens(value);
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  let width = null;
+  let color = null;
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === 'currentcolor') {
+      if (color !== null) return null;
+      color = tok;
+      continue;
+    }
+    const parsedColor = parseColor(tok, null);
+    if (parsedColor !== null) {
+      if (color !== null) return null;
+      color = tok;
+      continue;
+    }
+    if (width !== null) return null;
+    const len = parseLength(tok);
+    if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return null;
+    if (len.unit === 'calc') {
+      const check = checkMathExpression(len.expression);
+      if (!check.valid || check.provablyNegative) return null;
+    } else if (!(len.value >= 0)) {
+      return null;
+    }
+    width = tok;
+  }
+  if (width === null && color === null) return null;
+  return {
+    'text-stroke-width': width !== null ? width : '0',
+    'text-stroke-color': color !== null ? color : 'currentcolor',
   };
 }
 
@@ -1149,7 +1192,8 @@ function expandBackground(value) {
  * Supported: margin, padding, inset, border-width, border-radius (no `/`),
  * border + border-top/right/bottom/left (width style color), flex (none/auto/
  * single/two/three values), font (style weight size/line-height family),
- * gap (1-2), background (color + image part), overflow (1-2).
+ * gap (1-2), background (comma-separated image layers + color), text-stroke
+ * (width + color), overflow (1-2).
  *
  * @param {string} prop
  * @param {string} value
@@ -1174,6 +1218,7 @@ export function expandShorthand(prop, value) {
   }
   if (p === 'font') return expandFont(v);
   if (p === 'background') return expandBackground(v);
+  if (p === 'text-stroke') return expandTextStroke(v);
   if (p === 'place-items' || p === 'place-self') return expandPlace(p, v);
   if (p === 'grid-column' || p === 'grid-row') return expandGridLineShorthand(p, v);
   if (p === 'grid-area') return expandGridArea(v);
@@ -1197,6 +1242,7 @@ export const SHORTHAND_PROPS = Object.freeze([
   'gap',
   'grid-gap',
   'background',
+  'text-stroke',
   'overflow',
   'place-items',
   'place-self',
@@ -1402,9 +1448,14 @@ export function parseShadowList(text, opts = {}) {
 }
 
 /**
- * Parse a `linear-gradient()` / `radial-gradient()` string.
- * Returns `{ type, angle?, descriptor?, stops: [{ color, position }] }` where
- * `position` is a 0..1 fraction or null when omitted.
+ * Parse a `linear-gradient()` / `radial-gradient()` string (optionally prefixed
+ * with `-webkit-` / `-moz-` / `-ms-`, and optionally `repeating-`).
+ * Returns `{ type, angle?, descriptor?, stops: [{ color, position, length? }] }`
+ * where `position` is a 0..1 fraction or null when omitted. Non-percentage length
+ * positions (`0 1px`, `transparent 1px 3px`, ...) keep `position: null` and carry
+ * `length: { value, unit }` so pixel-period repeating gradients stay representable.
+ * Repeating functions add `repeating: true` (omitted for non-repeating input so
+ * existing shapes stay unchanged).
  *
  * @param {string} text
  * @param {{currentColor?:{r:number,g:number,b:number,a:number}}} [opts]
@@ -1413,10 +1464,11 @@ export function parseShadowList(text, opts = {}) {
 export function parseGradient(text, opts = {}) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
-  const m = /^(linear|radial)-gradient\((.*)\)$/is.exec(s);
+  const m = /^(?:-(?:webkit|moz|ms)-)?(repeating-)?(linear|radial)-gradient\((.*)\)$/is.exec(s);
   if (!m) return null;
-  const type = m[1].toLowerCase();
-  const inner = m[2].trim();
+  const repeating = m[1] !== undefined;
+  const type = m[2].toLowerCase();
+  const inner = m[3].trim();
   if (!inner) return null;
   const fallbackColor = opts.currentColor || { r: 0, g: 0, b: 0, a: 1 };
   const parts = splitTopLevel(inner, ',');
@@ -1461,22 +1513,84 @@ export function parseGradient(text, opts = {}) {
         continue;
       }
       if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
-        positions.push(Number(tok.slice(0, -1)) / 100);
+        positions.push({ position: Number(tok.slice(0, -1)) / 100 });
         continue;
       }
       if (tok === '0') {
-        positions.push(0);
+        positions.push({ position: 0 });
+        continue;
+      }
+      const len = parseLength(tok);
+      if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
+        positions.push({ position: null, length: { value: len.value, unit: len.unit } });
         continue;
       }
       return null;
     }
     if (!color) return null;
     if (positions.length === 0) stops.push({ color, position: null });
-    else for (const pos of positions) stops.push({ color: { ...color }, position: pos });
+    else {
+      for (const pos of positions) {
+        const stop = { color: { ...color }, position: pos.position };
+        if (pos.length) stop.length = { value: pos.length.value, unit: pos.length.unit };
+        stops.push(stop);
+      }
+    }
   }
   if (stops.length < 2) return null;
-  if (type === 'linear') return { type, angle, stops };
-  return { type, descriptor, stops };
+  if (type === 'linear') {
+    return repeating ? { type, repeating: true, angle, stops } : { type, angle, stops };
+  }
+  return repeating ? { type, repeating: true, descriptor, stops } : { type, descriptor, stops };
+}
+
+function parseUrlFunction(text) {
+  const m = /^url\(\s*(.*?)\s*\)$/i.exec(String(text).trim());
+  if (!m) return null;
+  let inner = m[1].trim();
+  if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+    inner = inner.slice(1, -1);
+  }
+  return inner || null;
+}
+
+/**
+ * Parse a comma-separated `background-image` layer list into structured metadata.
+ * Order is preserved (CSS first layer is topmost). Each layer is either
+ * `{ type: 'gradient', gradient }` (gradient shape from `parseGradient`) or
+ * `{ type: 'url', url }`. `none` yields `[]`; an empty string, an unknown
+ * function, or any invalid layer yields `null` (fail-safe: callers keep the
+ * existing single-gradient / single-url behavior untouched).
+ *
+ * @param {string} text
+ * @param {{currentColor?:{r:number,g:number,b:number,a:number}}} [opts]
+ * @returns {Array<object>|null}
+ */
+export function parseBackgroundImageLayers(text, opts = {}) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s) return null;
+  if (s.toLowerCase() === 'none') return [];
+  const parts = splitTopLevel(s, ',');
+  const layers = [];
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) return null;
+    if (/^url\(/i.test(part)) {
+      const url = parseUrlFunction(part);
+      if (url === null) return null;
+      layers.push({ type: 'url', url });
+      continue;
+    }
+    if (GRADIENT_FUNCTION_START_RE.test(part)) {
+      const gradient = parseGradient(part, opts);
+      if (gradient === null) return null;
+      layers.push({ type: 'gradient', gradient });
+      continue;
+    }
+    return null;
+  }
+  return layers;
 }
 
 function parseAngleDegrees(text) {

@@ -12,6 +12,14 @@
  * 的 installCanvasSurface 注释：getContext(canvasEl, kind, attrs) / toDataURL(canvasEl, type, quality)，
  * 默认 null；无后端时 canvas.getContext 返回 null、canvas.toDataURL 返回 'data:,'。
  *
+ * 图片加载（M559）：setImageLoader(loader) / options.imageLoader 或直接赋值
+ * `doc._imageLoader` 注入图片解码钩子（契约见 nodes.mjs 的 installImageSurface 注释：
+ * `load(src, img)` 返回或 resolve `{ image?, width, height }`）。img 的 src 变更会同步
+ * 经 loader 解码、更新 complete/naturalWidth/naturalHeight、触发 load/error 事件并标脏；
+ * loader 缺失或不可用时图片保持未完成态且不触发事件。解码结果按 src 缓存，文档级
+ * `getDecodedImage(src)` / `getDecodedImageFor(img)` 供 assembly resourceMap 按 src 或
+ * img 节点取回（也查 `_imageCache`）。
+ *
  * 脏批次契约（对应 air-contracts/vnode-contract.mjs 的 onDirtyBatch）：
  * - `_enqueueDirty` 用 Map<node, record> + 保序数组 O(1) 合并（首次出现顺序）；
  * - `onDirtyBatch(cb)` 订阅合并脏批次，返回取消订阅函数；
@@ -33,6 +41,26 @@ import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+
+/**
+ * 解码结果归一化（与 nodes.mjs 的 normalizeDecodedImage 同口径）：{ image, width, height, src }。
+ * 解码结果没有 image 句柄时以结果对象本身为句柄（宿主预解码的原始句柄如 ImageBitmap
+ * 自带 width/height，归一化后 image 即该句柄本身，不会是 null）。
+ */
+function normalizedDecodedEntry(src, decoded) {
+  if (!decoded || typeof decoded !== 'object') return null;
+  const width = Number(decoded.width !== undefined && decoded.width !== null
+    ? decoded.width
+    : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : NaN));
+  const height = Number(decoded.height !== undefined && decoded.height !== null
+    ? decoded.height
+    : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : NaN));
+  if (!Number.isFinite(width) || width < 0 || !Number.isFinite(height) || height < 0) return null;
+  const image = decoded.image !== undefined && decoded.image !== null
+    ? decoded.image
+    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
+  return { image, width: Math.trunc(width), height: Math.trunc(height), src };
+}
 
 /** document.fonts 的纯 JS Set-like 桩（不访问宿主字体系统）。 */
 function createFontFaceSet() {
@@ -72,6 +100,9 @@ export class VirtualDocument extends VNode {
     this._eventErrorHandler = null;
     this._layoutProvider = null;
     this._canvasBackend = null;
+    this._imageLoader = null;
+    this._imageCache = new Map();
+    this._imageInflight = new Map();
     this._hidden = false;
     this._visibilityState = 'visible';
     this.fonts = createFontFaceSet();
@@ -87,6 +118,7 @@ export class VirtualDocument extends VNode {
       if (options.frameScheduler) this._frameScheduler = options.frameScheduler;
       if (options.platform) this._platform = options.platform;
       if (options.canvasBackend !== undefined) this.setCanvasBackend(options.canvasBackend);
+      if (options.imageLoader !== undefined) this.setImageLoader(options.imageLoader);
     }
     // 骨架：html > head + body（建完后清空脏队列，初始骨架不计入脏批次）。
     const html = this.createElement('html');
@@ -422,6 +454,45 @@ export class VirtualDocument extends VNode {
     this._canvasBackend = backend && (typeof backend === 'object' || typeof backend === 'function')
       ? backend : null;
     return this._canvasBackend;
+  }
+  /**
+   * 注入图片解码钩子（契约见 nodes.mjs installImageSurface 注释）。loader 为
+   * null/undefined 时清空：此后 img 保持未完成态。loader 也可以是函数本身
+   * `(src, img) => ...`、带 `load` 方法的对象，或带 `decodeImage` 方法的对象
+   * （平台 decodeImage 风格）。返回当前 loader。
+   */
+  setImageLoader(loader) {
+    this._imageLoader = loader && (typeof loader === 'object' || typeof loader === 'function')
+      ? loader : null;
+    return this._imageLoader;
+  }
+  /** 已解码图片缓存只读视图（src -> 已解码结果）；assembly 可按 src 取图建 resourceMap。 */
+  get imageCache() { return this._imageCache; }
+  /**
+   * 按 src 查已解码图片：解码结果不带 image 句柄时 image 为解码结果本身，归一化为
+   * { image, width, height, src }；src 从未解码返回 null。结果对象同时是 img 的 `_decodedImage`。
+   */
+  getDecodedImage(src) {
+    const key = src == null ? '' : String(src);
+    if (!this._imageCache || !this._imageCache.has(key)) return null;
+    return this._imageCache.get(key);
+  }
+  /** 按 img 节点查已解码图片：节点自身 `_decodedImage` 优先，其次按当前 src 查缓存。 */
+  getDecodedImageFor(img) {
+    if (!img || typeof img !== 'object') return null;
+    if (img._decodedImage) return img._decodedImage;
+    const src = img._attrs && typeof img._attrs.get === 'function' ? img._attrs.get('src') : undefined;
+    return src !== undefined && src !== null ? this.getDecodedImage(String(src)) : null;
+  }
+  /** 缓存预解码图片（供宿主直接塞字节解码结果；同时标记该 src 之后 img 加载命中缓存）。 */
+  setDecodedImage(src, decoded) {
+    const key = src == null ? '' : String(src);
+    if (!decoded || typeof decoded !== 'object' || !key) return null;
+    const entry = normalizedDecodedEntry(key, decoded);
+    if (!entry) return null;
+    if (!this._imageCache) this._imageCache = new Map();
+    this._imageCache.set(key, entry);
+    return entry;
   }
   setEventListenerErrorHandler(fn) {
     this._eventErrorHandler = typeof fn === 'function' ? fn : null;

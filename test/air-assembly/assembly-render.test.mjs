@@ -193,7 +193,7 @@ test('attribute selectors and descendant class rules apply through the cascade',
     html: '<div class="panel" data-role="lead"><span class="tag"></span></div>',
     cssTexts: [
       '[data-role="lead"] { width: 90px; height: 30px; background: #ff8000; }',
-      '.panel .tag { width: 20px; height: 20px; background: #0000ff; }',
+      '.panel .tag { display: block; width: 20px; height: 20px; background: #0000ff; }',
     ],
   });
   try {

@@ -98,7 +98,7 @@ test('StyleResolver calc root font-size feeds layout rem/em chain at multiple vi
   resolver.setRules([
     { selector: ':root', declarations: { '--ui-scale': '1.5', fontSize: 'calc(clamp(12px,1.6vh,36px)*var(--ui-scale))' } },
     { selector: '.app', declarations: { width: '2rem', height: '1rem' } },
-    { selector: '.app .item', declarations: { width: '2em', height: 'calc(1rem + 5px)' } },
+    { selector: '.app .item', declarations: { display: 'block', width: '2em', height: 'calc(1rem + 5px)' } },
   ]);
   const item = vnode('SPAN', 'item');
   const app = vnode('DIV', 'app', [item]);

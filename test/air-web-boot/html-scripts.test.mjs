@@ -152,10 +152,12 @@ test('inline styles and linked stylesheets are collected in document order and f
     assert.equal(boot.assemblyHtmlInfo.fallback, false);
     assert.deepEqual(fetchTable.requests.map((r) => r.url), [
       BASE,
-      'https://games.test/box/js/game.js',
       'https://games.test/box/css/theme.css',
       'https://cdn.test/normalize.css',
-    ]);
+      'https://games.test/box/js/game.js',
+    ], 'initial stylesheets are prefetched before game scripts execute');
+    assert.equal(boot.cssSources[1].prefetched, true);
+    assert.equal(boot.cssSources[3].prefetched, true);
   } finally {
     boot.dispose();
   }
@@ -259,9 +261,9 @@ test('external scripts and stylesheets resolve relative to <base href>', async (
     await boot.init();
     assert.deepEqual(fetchTable.requests.map((r) => r.url), [
       BASE,
-      'https://games.test/assets/js/game.js',
       'https://games.test/assets/css/x.css',
-    ]);
+      'https://games.test/assets/js/game.js',
+    ], 'base-href stylesheet is prefetched before the script');
     assert.deepEqual(evaluator.calls.map((c) => c.meta.url), ['https://games.test/assets/js/game.js']);
     assert.deepEqual(boot.cssTexts, ['.x{color:#123456}']);
     assert.equal(boot.cssSources[0].href, 'css/x.css');

@@ -250,6 +250,8 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       }
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
+      case '--system-fonts': options.systemFonts = true; break;
+      case '--fonts-dir': options.fontsDir = next(); break;
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -279,6 +281,8 @@ export function formatSampleHelp() {
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
+    '  --system-fonts           Serve local system fonts (Windows Fonts msyh/segoeui/...) read-only at /fonts/manifest for font-metric parity',
+    '  --fonts-dir <dir>        System fonts directory for --system-fonts (default: <SystemRoot>/Fonts)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
 }
@@ -1038,6 +1042,8 @@ export async function runSample(options = {}, deps = {}) {
       gamesRoot: options.gamesRoot,
       port: 0,
       host: '127.0.0.1',
+      systemFonts: options.systemFonts === true,
+      ...(typeof options.fontsDir === 'string' && options.fontsDir.length > 0 ? { fontsDir: options.fontsDir } : {}),
     });
     const url = buildRunnerUrl(server.url, { ...options, gameId });
 

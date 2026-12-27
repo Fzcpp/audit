@@ -1,16 +1,25 @@
 /**
  * Runtime style resolver: rule cascade, inheritance, shorthand expansion,
  * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
- * side tables for shadows / transforms / gradients / images / font families
- * and two node-keyed side tables for grid layout and box extras.
+ * side tables for shadows / transforms / gradients / images / font families /
+ * background layer metadata and node-keyed side tables for grid layout, box
+ * extras and background layers.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
  *
- * Cascade priority (low -> high): order -> specificity -> inline style ->
- * !important. Inherited properties: color, font-size, font-weight, font-family,
- * line-height, letter-spacing, text-align, white-space, text-transform,
- * visibility, pointer-events, text-shadow, font-variant-numeric.
+ * Cascade priority (low -> high): HTML UA defaults -> author order ->
+ * specificity -> inline style -> !important. UA defaults are tagName-keyed
+ * rules (`UA_DEFAULT_RULES`) and rank below every author declaration (even `*`);
+ * `new StyleResolver({ uaDefaults: false })` disables them. They cover inline
+ * vs block display (span/a/b/strong/em/i/kbd/small/code/label/sub/sup/mark and
+ * HTML5 blocks; button/input/select/textarea inline-block), bold font-weight
+ * (b/strong/h1..h6/th), heading font sizes and margins, monospace font-family
+ * (kbd/code/pre/samp), and basic margins (p/headings/ul/ol/pre/blockquote/
+ * figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
+ * font-family, line-height, letter-spacing, text-align, white-space,
+ * text-transform, visibility, pointer-events, text-shadow,
+ * font-variant-numeric, text-stroke-width, text-stroke-color.
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -91,7 +100,8 @@
  *     Returns the box-extras side record for a resolved node (optionally a
  *     resolved pseudo-element), or null when unresolved / not an element / no
  *     relevant declaration was set on it (explicit initial/inherit resets
- *     count). Shape (every field always present):
+ *     count). Shape (every field always present, plus `textStroke` only when a
+ *     text-stroke declaration or inherited stroke is effective):
  *       {
  *         objectFit: string,          // fill|contain|cover|none|scale-down, default 'fill'
  *         objectPosition: string,     // normalized 'x y', default '50% 50%'
@@ -101,9 +111,30 @@
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
  *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
  *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
+ *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
+ *     `text-stroke` / `text-stroke-width` / `text-stroke-color` (and their
+ *     `-webkit-` spellings) resolve width to px (em against the element's own
+ *     font-size, rem against root, non-negative lengths / calc only) and color
+ *     via parseColor with currentColor = element color. Both longhands are
+ *     inherited; omitted fields fall back to the inherited stroke (width 0 and
+ *     currentColor otherwise). Invalid declarations are ignored by the cascade.
  *     Clip-path and filter shapes are described on `parseClipPath` and
  *     `parseFilterList` in values.mjs.
+ *
+ *   resolver.getBackgroundLayers(node, pseudoElement?) -> Layer[] | null
+ *     Returns the parsed `background-image` layer list (order preserved, CSS
+ *     first layer topmost) from `parseBackgroundImageLayers`: each layer is
+ *     `{ type: 'gradient', gradient }` (gradient shape from `parseGradient`,
+ *     with `repeating: true` for repeating gradients) or `{ type: 'url', url }`.
+ *     `none` yields `[]`; no declaration or an invalid/unsupported value yields
+ *     null. The same layer arrays are interned in
+ *     `resolveTree(...).sideTables.backgroundLayers`. Single-gradient `GRAD_REF`
+ *     behavior is unchanged for representable gradients (including repeating
+ *     gradients whose stops are fractional); pixel/length-stop repeating
+ *     gradients stay metadata-only because fractional stop slots cannot encode
+ *     them. Multi-layer lists never write `GRAD_REF` (metadata only). Single
+ *     `url()` keeps `BG_IMAGE_RES_ID`; multi-URL lists stay metadata-only.
  *
  * Side records are computed with each cached entry from the post-cascade
  * longhand map, so specificity/order/!important/inline priority, var()
@@ -156,6 +187,7 @@ import {
   isShorthand,
   normalizeGridLine,
   parseAlignmentKeyword,
+  parseBackgroundImageLayers,
   parseClipPath,
   parseColor,
   parseFilterList,
@@ -190,6 +222,8 @@ const INHERITED_PROPS = Object.freeze([
   'pointer-events',
   'text-shadow',
   'font-variant-numeric',
+  'text-stroke-width',
+  'text-stroke-color',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -345,6 +379,44 @@ const INHERITED_ENUM_SLOTS = Object.freeze([
   ['pointer-events', STYLE_U32.POINTER_EVENTS, POINTER_EVENTS_MAP, POINTER_EVENTS.AUTO],
 ]);
 
+function freezeUaRule(selector, declarations) {
+  return Object.freeze({ selector, declarations: Object.freeze(declarations) });
+}
+
+/**
+ * Lowest-priority HTML UA default rules applied by tag name. They rank below
+ * every author declaration (including `*` and low-specificity selectors),
+ * inline styles and `!important`; only properties the author leaves unset are
+ * affected. `StyleResolver({ uaDefaults: false })` disables them.
+ */
+export const UA_DEFAULT_RULES = Object.freeze([
+  freezeUaRule(
+    'span, a, b, strong, em, i, kbd, small, code, label, sub, sup, mark, samp, var, abbr, cite, q, u, s, del, ins, time, dfn, font',
+    { display: 'inline' },
+  ),
+  freezeUaRule(
+    'div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, body, html, section, article, header, footer, nav, main, aside, figure, figcaption, blockquote, pre, hr, form, fieldset, legend, dl, dt, dd, address, details, summary',
+    { display: 'block' },
+  ),
+  freezeUaRule('button, input, select, textarea', { display: 'inline-block' }),
+  freezeUaRule('b, strong, h1, h2, h3, h4, h5, h6, th', { 'font-weight': 'bold' }),
+  freezeUaRule('h1', { 'font-size': '2em', margin: '1.34em 0' }),
+  freezeUaRule('h2', { 'font-size': '1.5em', margin: '1.245em 0' }),
+  freezeUaRule('h3', { 'font-size': '1.17em', margin: '1.17em 0' }),
+  freezeUaRule('h4', { 'font-size': '1em', margin: '1.33em 0' }),
+  freezeUaRule('h5', { 'font-size': '0.83em', margin: '1.3861em 0' }),
+  freezeUaRule('h6', { 'font-size': '0.67em', margin: '1.5611em 0' }),
+  freezeUaRule('kbd, code, pre, samp, tt', { 'font-family': 'monospace' }),
+  freezeUaRule('pre', { 'white-space': 'pre' }),
+  // `body`/`html` default to display:block only; the browser's 8px body margin is
+  // intentionally omitted so existing layout fixtures keep their elements at (0, 0).
+  freezeUaRule('p, dl, pre', { margin: '1em 0' }),
+  freezeUaRule('ul, ol', { margin: '1em 0', padding: '0 0 0 40px' }),
+  freezeUaRule('blockquote, figure', { margin: '1em 40px' }),
+  freezeUaRule('dd', { 'margin-left': '40px' }),
+  freezeUaRule('hr', { margin: '0.5em 0' }),
+]);
+
 const FONT_SIZE_KEYWORDS = Object.freeze({
   'xx-small': 9,
   'x-small': 10,
@@ -490,9 +562,7 @@ function normalizePropertyName(prop) {
   if (!p) return '';
   if (p.startsWith('--')) return p;
   p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
-  if (p.startsWith('-webkit-') || p.startsWith('-moz-') || p.startsWith('-ms-')) {
-    p = p.replace(/^-(webkit|moz|ms)-/, '');
-  }
+  p = p.replace(/^-(webkit|moz|ms)-/, '').replace(/^(webkit|moz|ms)-/, '');
   return p;
 }
 
@@ -609,6 +679,44 @@ function normalizeDeclarations(declarations) {
   throw new TypeError('declarations must be an object, array, or CSS text string');
 }
 
+const UA_DECLS_BY_TAG = (() => {
+  const byTag = new Map();
+  for (let ruleIndex = 0; ruleIndex < UA_DEFAULT_RULES.length; ruleIndex += 1) {
+    const rule = UA_DEFAULT_RULES[ruleIndex];
+    const declarations = normalizeDeclarations(rule.declarations);
+    const tags = rule.selector.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+    for (const tag of tags) {
+      let list = byTag.get(tag);
+      if (!list) {
+        list = [];
+        byTag.set(tag, list);
+      }
+      for (let j = 0; j < declarations.length; j += 1) {
+        const d = declarations[j];
+        list.push(Object.freeze({
+          prop: d.prop,
+          value: d.value,
+          important: d.important,
+          inline: false,
+          ua: true,
+          specificity: [0, 0, 1],
+          order: -1000000 + ruleIndex,
+          index: j,
+        }));
+      }
+    }
+  }
+  return byTag;
+})();
+
+function collectUaDeclarations(node, out) {
+  const tag = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+  if (!tag) return;
+  const list = UA_DECLS_BY_TAG.get(tag);
+  if (!list) return;
+  for (let i = 0; i < list.length; i += 1) out.push(list[i]);
+}
+
 function collectInlineDeclarations(node, out) {
   const style = node ? node.style : null;
   if (!style) return;
@@ -649,6 +757,9 @@ function collectInlineDeclarations(node, out) {
 }
 
 function compareDeclPriority(a, b) {
+  const aUa = a.ua === true;
+  const bUa = b.ua === true;
+  if (aUa !== bUa) return aUa ? -1 : 1;
   if (a.important !== b.important) return a.important ? 1 : -1;
   if (a.inline !== b.inline) return a.inline ? 1 : -1;
   for (let i = 0; i < 3; i++) {
@@ -948,16 +1059,6 @@ export function parseTransform(text, ctx = {}) {
   return cleanMatrix(combined);
 }
 
-function extractUrl(text) {
-  const m = /^url\(\s*(.*?)\s*\)$/i.exec(text.trim());
-  if (!m) return null;
-  let inner = m[1].trim();
-  if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
-    inner = inner.slice(1, -1);
-  }
-  return inner;
-}
-
 function createSideTables() {
   return {
     shadows: [],
@@ -965,12 +1066,14 @@ function createSideTables() {
     gradients: [],
     images: [],
     fontFamilies: [],
+    backgroundLayers: [],
     keys: {
       shadows: new Map(),
       transforms: new Map(),
       gradients: new Map(),
       images: new Map(),
       fontFamilies: new Map(),
+      backgroundLayers: new Map(),
     },
   };
 }
@@ -1007,6 +1110,10 @@ function internFontFamily(table, family) {
   return internIn(table, 'fontFamilies', family, family);
 }
 
+function internBackgroundLayers(table, layers) {
+  return internIn(table, 'backgroundLayers', JSON.stringify(layers), layers);
+}
+
 function sideTablesView(table) {
   return {
     shadows: table.shadows,
@@ -1014,6 +1121,7 @@ function sideTablesView(table) {
     gradients: table.gradients,
     images: table.images,
     fontFamilies: table.fontFamilies,
+    backgroundLayers: table.backgroundLayers,
   };
 }
 
@@ -1058,6 +1166,9 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   'place-self',
   'gap',
   'grid-gap',
+  'text-stroke',
+  'text-stroke-width',
+  'text-stroke-color',
   ...BOX_EXTRAS_PROPS,
   ...FLEX_CASCADE_PROPS,
 ]);
@@ -1104,6 +1215,23 @@ function isValidSideTableValue(prop, value, filterOpts) {
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
+  if (prop === 'text-stroke-width') {
+    const len = parseLength(text);
+    if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return false;
+    if (len.unit === 'calc') {
+      const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
+      const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
+      const percentBase = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase;
+      const res = evaluateCalc(len.expression, { ...baseCtx, percentBase });
+      return !!(res && res.unit === 'px' && Number.isFinite(res.value) && res.value >= 0);
+    }
+    return Number.isFinite(len.value) && len.value >= 0;
+  }
+  if (prop === 'text-stroke-color') {
+    if (low === 'currentcolor') return true;
+    const fallback = filterOpts && filterOpts.currentColor ? filterOpts.currentColor : { r: 0, g: 0, b: 0, a: 1 };
+    return parseColor(text, fallback) !== null;
+  }
   if (prop === 'flex-basis') {
     const parsed = parseFlexBasis(text);
     if (parsed === null) return false;
@@ -1126,6 +1254,12 @@ function isValidSideTableShorthand(prop, value, filterOpts) {
     return isValidSideTableValue('flex-basis', expanded['flex-basis'], filterOpts);
   }
   if (prop === 'place-items' || prop === 'place-self') return expandShorthand(prop, value) !== null;
+  if (prop === 'text-stroke') {
+    const expanded = expandShorthand(prop, value);
+    if (!expanded) return false;
+    return isValidSideTableValue('text-stroke-width', expanded['text-stroke-width'], filterOpts)
+      && isValidSideTableValue('text-stroke-color', expanded['text-stroke-color'], filterOpts);
+  }
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
   if (prop === 'gap' || prop === 'grid-gap') {
@@ -1202,12 +1336,43 @@ function buildGridStyle(effective, declared, displayEnum, fontSize, rootFontSize
   };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color) {
-  let relevant = false;
-  for (const prop of BOX_EXTRAS_PROPS) {
-    if (declared.has(prop) || effective.has(prop)) {
-      relevant = true;
-      break;
+function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, parentEntry, fontSize, rootFontSize, viewport, color) {
+  const parentStroke = parentEntry ? parentEntry.textStroke : null;
+  if (!widthTouched && !colorTouched && !parentStroke) return null;
+  let width;
+  if (widthTouched && !widthInherited) {
+    const raw = effective.get('text-stroke-width');
+    if (raw === undefined) {
+      width = 0;
+    } else {
+      const len = parseLength(raw);
+      let px = null;
+      if (len && len.unit !== 'auto' && len.unit !== 'none' && len.unit !== '%') {
+        px = resolveLength(len, { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width });
+      }
+      width = (px !== null && Number.isFinite(px) && px >= 0) ? px : (parentStroke ? parentStroke.width : 0);
+    }
+  } else {
+    width = parentStroke ? parentStroke.width : 0;
+  }
+  let strokeColor = { r: color.r, g: color.g, b: color.b, a: color.a };
+  const rawColor = effective.get('text-stroke-color');
+  if (rawColor !== undefined) {
+    const parsed = parseColor(rawColor, color);
+    if (parsed) strokeColor = parsed;
+    else if (parentStroke) strokeColor = { ...parentStroke.color };
+  }
+  return { width, color: strokeColor };
+}
+
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke) {
+  let relevant = textStroke !== null && textStroke !== undefined;
+  if (!relevant) {
+    for (const prop of BOX_EXTRAS_PROPS) {
+      if (declared.has(prop) || effective.has(prop)) {
+        relevant = true;
+        break;
+      }
     }
   }
   if (!relevant) return null;
@@ -1253,7 +1418,7 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   }
   const animationRaw = effective.get('animation');
   const transitionRaw = effective.get('transition');
-  return {
+  const extras = {
     objectFit,
     objectPosition,
     clipPath,
@@ -1263,6 +1428,8 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     animation: animationRaw === undefined ? null : animationRaw,
     transition: transitionRaw === undefined ? null : transitionRaw,
   };
+  if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
+  return extras;
 }
 
 function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewport) {
@@ -1352,6 +1519,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const decls = [];
   if (pseudoElement === null) {
     collectMatchingDeclarations(resolver, node, ctx, decls);
+    if (resolver._uaDefaults !== false) collectUaDeclarations(node, decls);
     collectInlineDeclarations(node, decls);
   } else {
     collectPseudoDeclarations(resolver, node, pseudoElement, ctx, decls);
@@ -1475,6 +1643,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const effective = new Map();
   const initialSet = new Set();
+  const inheritedLonghands = new Set();
   for (const [p, info] of longhands) {
     const v = info.value;
     const lv = v.toLowerCase();
@@ -1483,6 +1652,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       continue;
     }
     if (lv === 'inherit') {
+      inheritedLonghands.add(p);
       if (parentEntry) {
         const pv = parentEntry.effective.has(p) ? parentEntry.effective.get(p) : parentEntry.inheritedEffective.get(p);
         if (pv !== undefined) effective.set(p, pv);
@@ -1641,20 +1811,26 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
 
+  let backgroundLayers = null;
   const bgImageRaw = effective.get('background-image');
   if (bgImageRaw !== undefined) {
-    const trimmed = bgImageRaw.trim();
-    if (/^(linear|radial)-gradient\(/i.test(trimmed)) {
-      const grad = parseGradient(trimmed, { currentColor: color });
-      if (grad) {
-        const handle = internGradient(table, grad);
-        writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
-      }
-    } else if (/^url\(/i.test(trimmed)) {
-      const url = extractUrl(trimmed);
-      if (url !== null) {
-        const handle = internImage(table, url);
-        writeStyleU32(rec, STYLE_U32.BG_IMAGE_RES_ID, handle);
+    const parsedLayers = parseBackgroundImageLayers(bgImageRaw, { currentColor: color });
+    if (parsedLayers !== null) {
+      backgroundLayers = parsedLayers;
+      if (parsedLayers.length > 0) internBackgroundLayers(table, parsedLayers);
+      if (parsedLayers.length === 1) {
+        const layer = parsedLayers[0];
+        if (layer.type === 'gradient') {
+          const grad = layer.gradient;
+          const hasLengthStop = grad.stops.some((stop) => stop.length !== undefined);
+          if (!hasLengthStop) {
+            const handle = internGradient(table, grad);
+            writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
+          }
+        } else if (layer.type === 'url') {
+          const handle = internImage(table, layer.url);
+          writeStyleU32(rec, STYLE_U32.BG_IMAGE_RES_ID, handle);
+        }
       }
     }
   }
@@ -1778,6 +1954,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
   for (const lp of declaredSideProps) hasLonghandDeclaration.add(lp);
   for (const lp of allDeclProps) hasLonghandDeclaration.add(lp);
+  const textStroke = buildTextStroke(
+    declaredSideProps.has('text-stroke-width'),
+    declaredSideProps.has('text-stroke-color'),
+    inheritedLonghands.has('text-stroke-width'),
+    effective,
+    parentEntry,
+    fontSize,
+    remBase,
+    viewport,
+    color,
+  );
   const gridStyle = buildGridStyle(
     effective,
     hasLonghandDeclaration,
@@ -1786,10 +1973,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     remBase,
     viewport,
   );
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke);
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
-  // `fb` covers explicit `flex-basis: inherit` on descendants: when the parent's resolved
-  // flex-basis changes (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
+  // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
+  // text-stroke: when the parent's resolved value changes (DIRTY.STYLE-only update),
+  // its fingerprint changes and children re-resolve.
   const inheritedFingerprint = JSON.stringify({
     fs: fontSize,
     rfs: rootFontSizeForChildren,
@@ -1797,6 +1985,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     custom: customEntries,
     inh: inheritedEntries,
     fb: flexBasis,
+    ts: textStroke,
   });
 
   return {
@@ -1821,6 +2010,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     gridStyle,
     boxExtras,
     flexBasis,
+    textStroke,
+    backgroundLayers,
   };
 }
 
@@ -1849,6 +2040,7 @@ function maxSpecificityList(selectors) {
 export class StyleResolver {
   constructor(options = {}) {
     this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
+    this._uaDefaults = options.uaDefaults !== false;
     this._rules = [];
     this._pseudoRules = [];
     this._cache = new Map();
@@ -2026,13 +2218,32 @@ export class StyleResolver {
   }
 
   /**
+   * Read the parsed `background-image` layer metadata of a resolved node (or
+   * of its resolved pseudo-element when `pseudoElement` is given). Returns the
+   * layer array produced by `parseBackgroundImageLayers` (`[]` for `none`,
+   * each layer `{ type: 'gradient', gradient }` or `{ type: 'url', url }`),
+   * or null when the node is unresolved / not an element / has no valid
+   * `background-image` declaration. The same layer arrays are interned in
+   * `resolveTree(...).sideTables.backgroundLayers`.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {Array<object>|null}
+   */
+  getBackgroundLayers(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.backgroundLayers : null;
+  }
+
+  /**
    * Read the box-extras side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
-   * `backdrop-filter` function chains, `font-variant-numeric` keywords and
-   * the verbatim `animation` / `transition` declarations. Returns null when
-   * the node is not resolved, is not an element, was dropped from the cache,
-   * or none of those properties is effective on it. Shape and defaults are
+   * `backdrop-filter` function chains, `font-variant-numeric` keywords,
+   * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
+   * verbatim `animation` / `transition` declarations. Returns null when the
+   * node is not resolved, is not an element, was dropped from the cache, or
+   * none of those properties is effective on it. Shape and defaults are
    * described in the module header.
    *
    * @param {object} node

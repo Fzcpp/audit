@@ -13,9 +13,11 @@ const expectedSrcFiles = [
   'boot.mjs',
   'doc-sync.mjs',
   'errors.mjs',
+  'gl-sources.mjs',
   'index.mjs',
   'layout.mjs',
   'platform.mjs',
+  'present-split.mjs',
   'resources.mjs',
 ];
 

@@ -1,0 +1,456 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import {
+  expandShorthand,
+  parseBackgroundImageLayers,
+  parseGradient,
+} from '../../src/air-style/values.mjs';
+import {
+  AUX_NONE,
+  STYLE_RECORD_BYTES,
+  STYLE_STRIDE_U32,
+  STYLE_U32,
+  readStyleF32,
+  readStyleU32,
+} from '../../src/air-contracts/style-contract.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { approx, doc, el } from './helpers.mjs';
+
+const VP = { width: 1000, height: 800 };
+
+const CRT_GRADIENT = 'repeating-linear-gradient(0deg, rgba(0, 0, 0, .12) 0 1px, transparent 1px 3px)';
+const SCREEN_TITLE_GRADIENT = 'linear-gradient(90deg, rgba(4, 8, 14, .88) 0%, rgba(4, 8, 14, .6) 48%, rgba(4, 8, 14, .12) 100%), radial-gradient(circle at 80% 24%, rgba(255, 176, 58, .1), transparent 40%)';
+const SCREEN_BACKGROUND = 'radial-gradient(circle at 18% 12%, rgba(255, 176, 58, .07), transparent 36%), radial-gradient(circle at 82% 82%, rgba(93, 232, 255, .06), transparent 40%), rgba(4, 8, 14, .55)';
+
+function resolveAll(rules, nodes, options = {}) {
+  const resolver = new StyleResolver(options);
+  resolver.setRules(rules);
+  const res = resolver.resolveTree(doc(nodes), { viewport: VP });
+  return { resolver, res };
+}
+
+const u = (res, node, slot) => readStyleU32(res.styles.get(node), STYLE_U32[slot]);
+const f = (res, node, slot) => readStyleF32(res.styles.get(node), STYLE_U32[slot]);
+
+test('parseGradient parses repeating-linear-gradient with percent stops', () => {
+  const g = parseGradient('repeating-linear-gradient(90deg, red 0%, blue 25%)');
+  assert.equal(g.type, 'linear');
+  assert.equal(g.repeating, true);
+  assert.equal(g.angle, 90);
+  assert.equal(g.stops.length, 2);
+  assert.equal(g.stops[0].position, 0);
+  assert.equal(g.stops[1].position, 0.25);
+  const plain = parseGradient('linear-gradient(90deg, red 0%, blue 25%)');
+  assert.equal(plain.repeating, undefined);
+  assert.equal('repeating' in plain, false);
+});
+
+test('parseGradient accepts -webkit-repeating-linear-gradient and repeating-radial-gradient', () => {
+  const webkit = parseGradient('-webkit-repeating-linear-gradient(0deg, red 0%, blue 10%)');
+  assert.equal(webkit.type, 'linear');
+  assert.equal(webkit.repeating, true);
+  assert.equal(webkit.angle, 0);
+  assert.equal(webkit.stops[1].position, 0.1);
+  const webkitPlain = parseGradient('-webkit-linear-gradient(red, blue)');
+  assert.equal(webkitPlain.type, 'linear');
+  assert.equal('repeating' in webkitPlain, false);
+  assert.equal(webkitPlain.angle, null);
+  const radial = parseGradient('repeating-radial-gradient(circle, red 0%, blue 10%)');
+  assert.equal(radial.type, 'radial');
+  assert.equal(radial.repeating, true);
+  assert.equal(radial.descriptor, 'circle');
+  assert.equal(radial.stops.length, 2);
+});
+
+test('parseGradient captures pixel stop lengths for repeating scanline gradients', () => {
+  const g = parseGradient(CRT_GRADIENT);
+  assert.ok(g);
+  assert.equal(g.type, 'linear');
+  assert.equal(g.repeating, true);
+  assert.equal(g.angle, 0);
+  assert.equal(g.stops.length, 4);
+  assert.equal(g.stops[0].position, 0);
+  assert.equal(g.stops[0].length, undefined);
+  approx(g.stops[0].color.a, 0.12);
+  assert.equal(g.stops[1].position, null);
+  assert.deepEqual(g.stops[1].length, { value: 1, unit: 'px' });
+  assert.equal(g.stops[1].color.a, 0.12);
+  assert.equal(g.stops[2].position, null);
+  assert.deepEqual(g.stops[2].length, { value: 1, unit: 'px' });
+  assert.equal(g.stops[2].color.a, 0);
+  assert.equal(g.stops[3].position, null);
+  assert.deepEqual(g.stops[3].length, { value: 3, unit: 'px' });
+  assert.equal(g.stops[3].color.a, 0);
+});
+
+test('parseGradient preserves existing single-gradient shapes and rejects malformed input', () => {
+  const g1 = parseGradient('linear-gradient(45deg, #f00 0%, #00f 100%)');
+  assert.deepEqual(g1, {
+    type: 'linear',
+    angle: 45,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+    ],
+  });
+  const g2 = parseGradient('linear-gradient(to right, red, blue)');
+  assert.equal(g2.angle, 90);
+  assert.deepEqual(g2.stops.map((s) => s.position), [null, null]);
+  const g3 = parseGradient('radial-gradient(circle, red, blue)');
+  assert.deepEqual(g3, {
+    type: 'radial',
+    descriptor: 'circle',
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null },
+    ],
+  });
+  for (const bad of [
+    '',
+    'nope',
+    'linear-gradient(red)',
+    'repeating-linear-gradient(red)',
+    'linear-gradient(red, blue), radial-gradient(red, blue)',
+    'linear-gradient(red, blue',
+    'linear-gradient(red 10deg, blue)',
+  ]) {
+    assert.equal(parseGradient(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(parseGradient(null), null);
+});
+
+test('parseBackgroundImageLayers returns ordered gradient layers', () => {
+  const layers = parseBackgroundImageLayers(SCREEN_TITLE_GRADIENT);
+  assert.ok(Array.isArray(layers));
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].type, 'gradient');
+  assert.equal(layers[0].gradient.type, 'linear');
+  assert.equal(layers[0].gradient.angle, 90);
+  assert.equal(layers[0].gradient.stops.length, 3);
+  assert.equal(layers[1].type, 'gradient');
+  assert.equal(layers[1].gradient.type, 'radial');
+  assert.equal(layers[1].gradient.descriptor, 'circle at 80% 24%');
+  assert.equal(layers[1].gradient.stops.length, 2);
+  approx(layers[1].gradient.stops[1].position, 0.4);
+});
+
+test('parseBackgroundImageLayers handles none urls and mixed layer kinds', () => {
+  assert.deepEqual(parseBackgroundImageLayers('none'), []);
+  assert.deepEqual(parseBackgroundImageLayers('NONE'), []);
+  assert.deepEqual(parseBackgroundImageLayers('url("img/a.png")'), [{ type: 'url', url: 'img/a.png' }]);
+  assert.deepEqual(parseBackgroundImageLayers('url(img/b.png)'), [{ type: 'url', url: 'img/b.png' }]);
+  assert.deepEqual(parseBackgroundImageLayers('url("data:image/png;base64,a,b")'), [
+    { type: 'url', url: 'data:image/png;base64,a,b' },
+  ]);
+  const mixed = parseBackgroundImageLayers('url(a.png), linear-gradient(red, blue), url("b,c.png")');
+  assert.equal(mixed.length, 3);
+  assert.deepEqual(mixed[0], { type: 'url', url: 'a.png' });
+  assert.equal(mixed[1].type, 'gradient');
+  assert.equal(mixed[1].gradient.type, 'linear');
+  assert.deepEqual(mixed[2], { type: 'url', url: 'b,c.png' });
+  assert.equal(parseBackgroundImageLayers(undefined), null);
+  assert.equal(parseBackgroundImageLayers(42), null);
+});
+
+test('parseBackgroundImageLayers rejects empty invalid and mixed-none lists', () => {
+  for (const bad of [
+    '',
+    '   ',
+    'bogus',
+    'linear-gradient(red, blue), bogus(1)',
+    'bogus(1), linear-gradient(red, blue)',
+    'url(), linear-gradient(red, blue)',
+    'none, linear-gradient(red, blue)',
+    'linear-gradient(red)',
+    'linear-gradient(red, blue),',
+    'url(a.png), url()',
+    'image-set("a.png" 1x)',
+  ]) {
+    assert.equal(parseBackgroundImageLayers(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('expandShorthand background parses multi-layer gradients and final color', () => {
+  const screen = expandShorthand('background', SCREEN_BACKGROUND);
+  assert.equal(screen['background-color'], 'rgba(4, 8, 14, .55)');
+  const screenLayers = parseBackgroundImageLayers(screen['background-image']);
+  assert.equal(screenLayers.length, 2);
+  assert.equal(screenLayers[0].gradient.type, 'radial');
+  assert.equal(screenLayers[1].gradient.type, 'radial');
+  const title = expandShorthand('background', SCREEN_TITLE_GRADIENT);
+  assert.equal(title['background-color'], 'transparent');
+  assert.equal(parseBackgroundImageLayers(title['background-image']).length, 2);
+  const crt = expandShorthand('background', CRT_GRADIENT);
+  assert.equal(crt['background-color'], 'transparent');
+  assert.equal(crt['background-image'], CRT_GRADIENT);
+  const mixed = expandShorthand('background', 'url(a.png) no-repeat center, linear-gradient(red, blue)');
+  assert.equal(mixed['background-image'], 'url(a.png), linear-gradient(red, blue)');
+  assert.equal(expandShorthand('background', 'none')['background-image'], 'none');
+  assert.equal(expandShorthand('background', 'linear-gradient(red, blue)')['background-image'], 'linear-gradient(red, blue)');
+});
+
+test('resolver keeps existing single linear and radial gradient GRAD_REF behavior', () => {
+  const linear = el('div', { className: 'l' });
+  const radial = el('div', { className: 'r' });
+  const { resolver, res } = resolveAll([
+    { selector: '.l', declarations: { backgroundImage: 'linear-gradient(90deg, red 0%, blue 100%)' } },
+    { selector: '.r', declarations: { backgroundImage: 'radial-gradient(circle, red, blue)' } },
+  ], [linear, radial]);
+  const lh = u(res, linear, 'GRAD_REF');
+  assert.notEqual(lh, AUX_NONE);
+  assert.equal(res.sideTables.gradients[lh].type, 'linear');
+  assert.equal(res.sideTables.gradients[lh].angle, 90);
+  assert.equal(res.sideTables.gradients[lh].stops.length, 2);
+  const rh = u(res, radial, 'GRAD_REF');
+  assert.notEqual(rh, AUX_NONE);
+  assert.equal(res.sideTables.gradients[rh].type, 'radial');
+  assert.deepEqual(resolver.getBackgroundLayers(linear), parseBackgroundImageLayers('linear-gradient(90deg, red 0%, blue 100%)'));
+  assert.equal(resolver.getBackgroundLayers(radial).length, 1);
+  assert.equal(res.sideTables.backgroundLayers.length, 2);
+});
+
+test('resolver keeps single url BG_IMAGE_RES_ID and parses url and none metadata', () => {
+  const quoted = el('div', { className: 'q' });
+  const bare = el('div', { className: 'b' });
+  const none = el('div', { className: 'n' });
+  const plain = el('div');
+  const { resolver, res } = resolveAll([
+    { selector: '.q', declarations: { backgroundImage: 'url("img/a.png")' } },
+    { selector: '.b', declarations: { backgroundImage: 'url(img/b.png)' } },
+    { selector: '.n', declarations: { backgroundImage: 'none' } },
+  ], [quoted, bare, none, plain]);
+  const qh = u(res, quoted, 'BG_IMAGE_RES_ID');
+  assert.notEqual(qh, AUX_NONE);
+  assert.equal(res.sideTables.images[qh], 'img/a.png');
+  const bh = u(res, bare, 'BG_IMAGE_RES_ID');
+  assert.notEqual(bh, AUX_NONE);
+  assert.equal(res.sideTables.images[bh], 'img/b.png');
+  assert.deepEqual(resolver.getBackgroundLayers(quoted), [{ type: 'url', url: 'img/a.png' }]);
+  assert.equal(u(res, none, 'BG_IMAGE_RES_ID'), AUX_NONE);
+  assert.deepEqual(resolver.getBackgroundLayers(none), []);
+  assert.equal(resolver.getBackgroundLayers(plain), null);
+  assert.equal(resolver.getBackgroundLayers(null), null);
+});
+
+test('resolver single repeating gradient with fractional stops sets GRAD_REF with repeating flag', () => {
+  const node = el('div', { className: 'rep' });
+  const { resolver, res } = resolveAll([
+    { selector: '.rep', declarations: { backgroundImage: 'repeating-linear-gradient(90deg, red 0%, blue 25%)' } },
+  ], [node]);
+  const handle = u(res, node, 'GRAD_REF');
+  assert.notEqual(handle, AUX_NONE);
+  const grad = res.sideTables.gradients[handle];
+  assert.equal(grad.type, 'linear');
+  assert.equal(grad.repeating, true);
+  assert.equal(grad.angle, 90);
+  const layers = resolver.getBackgroundLayers(node);
+  assert.equal(layers.length, 1);
+  assert.equal(layers[0].gradient.repeating, true);
+  assert.equal(layers[0].gradient.stops[1].position, 0.25);
+});
+
+test('resolver -webkit-repeating-linear-gradient via background shorthand resolves like unprefixed', () => {
+  const prefixed = el('div', { className: 'p' });
+  const bare = el('div', { className: 'b' });
+  const { resolver, res } = resolveAll([
+    { selector: '.p', declarations: { background: '-webkit-repeating-linear-gradient(0deg, red 0%, blue 10%)' } },
+    { selector: '.b', declarations: { background: 'repeating-linear-gradient(0deg, red 0%, blue 10%)' } },
+  ], [prefixed, bare]);
+  const ph = u(res, prefixed, 'GRAD_REF');
+  const bh = u(res, bare, 'GRAD_REF');
+  assert.notEqual(ph, AUX_NONE);
+  assert.equal(ph, bh);
+  assert.equal(res.sideTables.gradients[ph].repeating, true);
+  assert.equal(res.sideTables.gradients[ph].angle, 0);
+  assert.deepEqual(resolver.getBackgroundLayers(prefixed), resolver.getBackgroundLayers(bare));
+  assert.equal(resolver.getBackgroundLayers(prefixed)[0].gradient.repeating, true);
+});
+
+test('resolver pixel-stop repeating gradient stays metadata-only when stops cannot be fractions', () => {
+  const node = el('div', { className: 'crt' });
+  const { resolver, res } = resolveAll([
+    { selector: '.crt', declarations: { background: CRT_GRADIENT } },
+  ], [node]);
+  assert.equal(u(res, node, 'GRAD_REF'), AUX_NONE);
+  assert.equal(u(res, node, 'BG_IMAGE_RES_ID'), AUX_NONE);
+  assert.equal(res.sideTables.gradients.length, 0);
+  const layers = resolver.getBackgroundLayers(node);
+  assert.equal(layers.length, 1);
+  const grad = layers[0].gradient;
+  assert.equal(grad.repeating, true);
+  assert.equal(grad.angle, 0);
+  assert.equal(grad.stops.length, 4);
+  assert.deepEqual(grad.stops.map((s) => s.length || null), [
+    null,
+    { value: 1, unit: 'px' },
+    { value: 1, unit: 'px' },
+    { value: 3, unit: 'px' },
+  ]);
+  assert.equal(res.sideTables.backgroundLayers.length, 1);
+  assert.deepEqual(res.sideTables.backgroundLayers[0], layers);
+});
+
+test('resolver multi-layer background-image yields ordered metadata and no GRAD_REF', () => {
+  const a = el('div', { className: 'title' });
+  const b = el('div', { className: 'title' });
+  const { resolver, res } = resolveAll([
+    { selector: '.title', declarations: { background: SCREEN_TITLE_GRADIENT } },
+  ], [a, b]);
+  assert.equal(u(res, a, 'GRAD_REF'), AUX_NONE);
+  assert.equal(u(res, a, 'BG_IMAGE_RES_ID'), AUX_NONE);
+  assert.equal(res.sideTables.gradients.length, 0);
+  const layers = resolver.getBackgroundLayers(a);
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].gradient.type, 'linear');
+  assert.equal(layers[1].gradient.type, 'radial');
+  assert.deepEqual(resolver.getBackgroundLayers(b), layers);
+  assert.equal(res.sideTables.backgroundLayers.length, 1, 'identical layer lists intern once');
+  assert.deepEqual(res.sideTables.backgroundLayers[0], layers);
+});
+
+test('resolver multi-layer background shorthand preserves background color', () => {
+  const node = el('div', { className: 'screen' });
+  const { resolver, res } = resolveAll([
+    { selector: '.screen', declarations: { background: SCREEN_BACKGROUND } },
+  ], [node]);
+  approx(f(res, node, 'BG_COLOR_R'), 4 / 255);
+  approx(f(res, node, 'BG_COLOR_G'), 8 / 255);
+  approx(f(res, node, 'BG_COLOR_B'), 14 / 255);
+  approx(f(res, node, 'BG_COLOR_A'), 0.55);
+  assert.equal(u(res, node, 'GRAD_REF'), AUX_NONE);
+  const layers = resolver.getBackgroundLayers(node);
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].gradient.type, 'radial');
+  assert.equal(layers[1].gradient.type, 'radial');
+});
+
+test('resolver multi-url background-image yields metadata and clears single image ref', () => {
+  const multi = el('div', { className: 'm' });
+  const single = el('div', { className: 's' });
+  const { resolver, res } = resolveAll([
+    { selector: '.m', declarations: { backgroundImage: 'url(a.png), url(b.png)' } },
+    { selector: '.s', declarations: { backgroundImage: 'url(s.png)' } },
+  ], [multi, single]);
+  assert.equal(u(res, multi, 'BG_IMAGE_RES_ID'), AUX_NONE);
+  assert.deepEqual(resolver.getBackgroundLayers(multi), [
+    { type: 'url', url: 'a.png' },
+    { type: 'url', url: 'b.png' },
+  ]);
+  const sh = u(res, single, 'BG_IMAGE_RES_ID');
+  assert.notEqual(sh, AUX_NONE);
+  assert.equal(res.sideTables.images[sh], 's.png');
+  assert.equal(res.sideTables.images.length, 1);
+});
+
+test('resolver invalid multi-layer background falls back without metadata or refs', () => {
+  const bad = el('div', { className: 'bad' });
+  const { resolver, res } = resolveAll([
+    { selector: '.bad', declarations: { backgroundImage: 'linear-gradient(red, blue), bogus(1)' } },
+  ], [bad]);
+  assert.equal(resolver.getBackgroundLayers(bad), null);
+  assert.equal(u(res, bad, 'GRAD_REF'), AUX_NONE);
+  assert.equal(u(res, bad, 'BG_IMAGE_RES_ID'), AUX_NONE);
+  assert.equal(res.sideTables.backgroundLayers.length, 0);
+  assert.equal(res.sideTables.gradients.length, 0);
+});
+
+test('background layers honor cascade inline priority var() and initial reset', () => {
+  const v = el('span', { className: 'v' });
+  const inline = el('span', { className: 'v', style: { backgroundImage: 'radial-gradient(red, blue)' } });
+  const imp = el('span', { className: 'imp', style: { backgroundImage: 'radial-gradient(red, blue)' } });
+  const init = el('span', { className: 'init' });
+  const { resolver, res } = resolveAll([
+    { selector: '.v', declarations: { '--bg': 'linear-gradient(red, blue), radial-gradient(red, blue)', backgroundImage: 'var(--bg)' } },
+    { selector: '.imp', declarations: { backgroundImage: 'linear-gradient(red, blue), radial-gradient(red, blue) !important' } },
+    { selector: '.init', declarations: { backgroundImage: 'linear-gradient(red, blue)', backgroundColor: 'red' } },
+    { selector: '.init', declarations: { backgroundImage: 'initial' } },
+  ], [v, inline, imp, init]);
+  assert.equal(resolver.getBackgroundLayers(v).length, 2);
+  assert.equal(resolver.getBackgroundLayers(inline).length, 1);
+  assert.equal(resolver.getBackgroundLayers(inline)[0].gradient.type, 'radial');
+  assert.notEqual(u(res, inline, 'GRAD_REF'), AUX_NONE);
+  assert.equal(resolver.getBackgroundLayers(imp).length, 2);
+  assert.equal(u(res, imp, 'GRAD_REF'), AUX_NONE);
+  assert.equal(resolver.getBackgroundLayers(init), null);
+  assert.equal(u(res, init, 'GRAD_REF'), AUX_NONE);
+  approx(f(res, init, 'BG_COLOR_A'), 1);
+});
+
+test('background layers resolve on pseudo-elements via getBackgroundLayers', () => {
+  const q = el('div', { className: 'q' });
+  const { resolver } = resolveAll([
+    { selector: '.q::before', declarations: { content: '""', backgroundImage: 'linear-gradient(red, blue), radial-gradient(red, blue)' } },
+  ], [q]);
+  assert.equal(resolver.getBackgroundLayers(q), null);
+  assert.ok(resolver.resolvePseudo(q, '::before', { viewport: VP }));
+  const layers = resolver.getBackgroundLayers(q, '::before');
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].gradient.type, 'linear');
+  assert.equal(layers[1].gradient.type, 'radial');
+  assert.equal(resolver.getBackgroundLayers(q, '::after'), null);
+});
+
+test('resolveDirty style-only updates background layers and side table', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.d', declarations: { backgroundImage: 'linear-gradient(red, blue)' } },
+  ]);
+  const node = el('div', { className: 'd' });
+  const first = r.resolveTree(doc([node]), { viewport: VP });
+  assert.equal(first.recomputedCount, 1);
+  assert.equal(r.getBackgroundLayers(node).length, 1);
+  assert.notEqual(u(first, node, 'GRAD_REF'), AUX_NONE);
+  assert.equal(first.sideTables.backgroundLayers.length, 1);
+
+  node.style = { backgroundImage: 'linear-gradient(red, blue), radial-gradient(red, blue)' };
+  const dirty = r.resolveDirty([{ node, mask: DIRTY.STYLE }], { viewport: VP });
+  assert.equal(dirty.recomputedCount, 1);
+  assert.equal(r.getBackgroundLayers(node).length, 2);
+  assert.equal(u(dirty, node, 'GRAD_REF'), AUX_NONE);
+  assert.equal(dirty.sideTables.backgroundLayers.length, 2);
+});
+
+test('side tables dedupe identical gradients and background layer lists', () => {
+  const rules = [
+    { selector: '.multi', declarations: { backgroundImage: 'linear-gradient(red, blue), radial-gradient(red, blue)' } },
+    { selector: '.single', declarations: { backgroundImage: 'linear-gradient(red, blue)' } },
+  ];
+  const nodes = [
+    el('div', { className: 'multi' }),
+    el('div', { className: 'multi' }),
+    el('div', { className: 'single' }),
+    el('div', { className: 'single' }),
+  ];
+  const { resolver, res } = resolveAll(rules, nodes);
+  assert.equal(res.sideTables.backgroundLayers.length, 2);
+  assert.deepEqual(resolver.getBackgroundLayers(nodes[0]), res.sideTables.backgroundLayers[0]);
+  assert.deepEqual(resolver.getBackgroundLayers(nodes[2]), res.sideTables.backgroundLayers[1]);
+  assert.equal(res.sideTables.gradients.length, 1);
+  assert.notEqual(u(res, nodes[2], 'GRAD_REF'), AUX_NONE);
+  assert.equal(u(res, nodes[2], 'GRAD_REF'), u(res, nodes[3], 'GRAD_REF'));
+});
+
+test('StyleRecord stays 80 words for styled elements with stroke and layered backgrounds', () => {
+  const node = el('span', { className: 'all' });
+  const { res } = resolveAll([
+    { selector: '.all', declarations: { '-webkit-text-stroke': '2px red', background: SCREEN_TITLE_GRADIENT } },
+  ], [node]);
+  const rec = res.styles.get(node);
+  assert.equal(rec.u32.length, STYLE_STRIDE_U32);
+  assert.equal(STYLE_STRIDE_U32, 80);
+  assert.equal(rec.buffer.byteLength, STYLE_RECORD_BYTES);
+});
+
+test('currentColor inside multi-layer gradients resolves against element color', () => {
+  const node = el('div', { className: 'c' });
+  const { resolver } = resolveAll([
+    { selector: '.c', declarations: { color: '#ff0000', backgroundImage: 'linear-gradient(red, currentColor), radial-gradient(currentColor, transparent)' } },
+  ], [node]);
+  const layers = resolver.getBackgroundLayers(node);
+  assert.equal(layers.length, 2);
+  assert.deepEqual(layers[0].gradient.stops[1].color, { r: 1, g: 0, b: 0, a: 1 });
+  assert.deepEqual(layers[1].gradient.stops[0].color, { r: 1, g: 0, b: 0, a: 1 });
+  assert.deepEqual(layers[1].gradient.stops[1].color, { r: 0, g: 0, b: 0, a: 0 });
+});
