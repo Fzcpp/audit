@@ -1689,11 +1689,26 @@ export function createBackdropBlurPass(options = {}) {
     if (ctx.sourceTexture !== undefined && mergedOpts.sourceTexture === undefined) {
       mergedOpts.sourceTexture = ctx.sourceTexture;
     }
-    if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
+    if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined && mergedOpts.clip === undefined) {
+      mergedOpts.clipRect = ctx.clipRect;
+    }
+    // M826-r2 (#4): `apply()` accepts `clipRect ?? clip`; mirror the `clip`
+    // alias at the ctx layer so ctx hosts using the short name are not left
+    // unclipped. Precedence: call opts (either key) > ctx clipRect > ctx clip.
+    if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && ctx.clip !== undefined) {
+      mergedOpts.clipRect = ctx.clip;
+    }
     for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
     for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
+      if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
+    }
+    // M826: ctx-level blur controls. `apply()` already honors these via call
+    // opts and the pipeline forwards the call-opts forms, but `composite(ctx)`
+    // hosts pass them on the ctx object (like scroll/viewport above), so
+    // merge them here too; explicit call opts keep precedence.
+    for (const key of ['tintColor', 'earlyRelease', 'levels', 'algorithm']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
     if (mergedOpts.backdropItems === undefined && ctx.backdropItems !== undefined) mergedOpts.backdropItems = ctx.backdropItems;
@@ -1789,6 +1804,20 @@ export function createBackdropBlurPass(options = {}) {
         if (mergedOpts.backdropItems === undefined && presentCtx && presentCtx.backdropItems !== undefined) mergedOpts.backdropItems = presentCtx.backdropItems;
         if (mergedOpts.backdropBlurs === undefined && presentCtx && presentCtx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = presentCtx.backdropBlurs;
         if (mergedOpts.phase === undefined && presentCtx && presentCtx.phase !== undefined) mergedOpts.phase = presentCtx.phase;
+        // M826: keep present(ctx, opts) ctx-level blur controls reachable,
+        // mirroring composite(ctx) above. `earlyRelease` stays forced false
+        // so the snapshot texture outlives the present pass.
+        for (const key of ['tintColor', 'levels', 'algorithm', 'targetViewport', 'targetOriginX', 'targetOriginY',
+          'sourceBounds', 'sourceWidth', 'sourceHeight', 'scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
+          if (mergedOpts[key] === undefined && presentCtx && presentCtx[key] !== undefined) mergedOpts[key] = presentCtx[key];
+        }
+        if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clipRect !== undefined) {
+          mergedOpts.clipRect = presentCtx.clipRect;
+        }
+        // M826-r2 (#4): mirror the `clip` alias at the present-ctx layer too.
+        if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clip !== undefined) {
+          mergedOpts.clipRect = presentCtx.clip;
+        }
         let result = null;
         let caught = null;
         try {

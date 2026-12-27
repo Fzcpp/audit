@@ -87,7 +87,7 @@ test('M712 end-to-end fields: brick stroke width/alpha reach the instance slots 
     textStroke: BRICK_STROKE,
     uvRect: [0, 0, 0.5, 0.5],
   });
-  assert.deepEqual(f.aExtra, [1.6, 1.5, 0, 0]);
+  assert.deepEqual(f.aExtra, [1.6, 1.0, 0, 0]); // M820 narrowed default
   assert.ok(Math.abs(f.aBorderColor[0] - 237 / 255) < 1e-9);
   assert.ok(Math.abs(f.aBorderColor[1] - 245 / 255) < 1e-9);
   assert.ok(Math.abs(f.aBorderColor[2] - 250 / 255) < 1e-9);

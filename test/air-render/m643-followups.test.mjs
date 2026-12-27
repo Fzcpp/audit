@@ -148,7 +148,7 @@ test('M643 R2: glyph with raw shadow flags + stroke keeps shadow slots (incl. fl
 test('M643 R2 teeth: stroke-only glyph still strokes after the guard', () => {
   const f = createInstanceFields(glyphSpec({ textStroke: { width: 2, color: [1, 0, 0, 1] } }));
   assert.equal(f.aParams[3] & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
-  assert.deepEqual(f.aExtra, [2, 1.5, 0, 0]);
+  assert.deepEqual(f.aExtra, [2, 1.0, 0, 0]); // M820 narrowed default
   assert.deepEqual(f.aBorderColor, [1, 0, 0, 1]);
 });
 
@@ -174,8 +174,8 @@ test('M643 R3 pin: gradient.repeat alias stays ignored (repeating is the contrac
 });
 
 test('M643 mask pin: known mask covers bits 0..6 and shader consumes GRADIENT_REPEAT in both branches', () => {
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0xff); // M788: bit7 CLIP_PATH added
-  for (const bit of Object.values(INSTANCE_FLAGS)) {
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x1ff); // M820: bit8 GLYPH_GRADIENT_FILL added (M788 bit7)
+  for (const bit of [INSTANCE_FLAGS.OUTER_SHADOW, INSTANCE_FLAGS.INSET_SHADOW, INSTANCE_FLAGS.ALPHA_FROM_R, INSTANCE_FLAGS.GRADIENT_REPEAT, INSTANCE_FLAGS.UV_FLIP_Y, INSTANCE_FLAGS.GLYPH_RGBA, INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.CLIP_PATH, INSTANCE_FLAGS.GLYPH_GRADIENT_FILL]) {
     assert.equal(INSTANCE_FLAGS_KNOWN_MASK & bit, bit, `mask must cover flag bit ${bit}`);
   }
   assert.equal((MAIN_FRAGMENT_SHADER.match(/t = fract\(t\);/g) || []).length, 2);

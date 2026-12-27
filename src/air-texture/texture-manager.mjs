@@ -222,7 +222,17 @@ export function createTextureManager(options = {}) {
     const queried = readActiveTextureEnum();
     const restoreEnum = queried !== null ? queried : lastKnownActiveEnum;
     const targetEnum = TEXTURE0 + targetUnit;
-    gl.activeTexture(targetEnum);
+    // A throwing switch to the target unit propagates with no state
+    // recorded (fn never ran) and known-active tracking dropped, since
+    // the active unit is now unknown (M829). Without this the tracking
+    // assignment below was unreachable on throw but a stale non-null
+    // value survived, letting a later restore target the wrong unit.
+    try {
+      gl.activeTexture(targetEnum);
+    } catch (switchError) {
+      lastKnownActiveEnum = null;
+      throw switchError;
+    }
     lastKnownActiveEnum = targetEnum;
     let result;
     let fnError;
@@ -459,6 +469,9 @@ export function createTextureManager(options = {}) {
         nativeSource = unwrapSource(createOptions.source);
       }
 
+      // A throwing gl.createTexture (M829) propagates as the operation
+      // failure with no accounting recorded and none to roll back,
+      // mirroring the empty-handle guard below.
       const handle = gl.createTexture();
       if (!handle) {
         throw new Error('createTexture: gl.createTexture returned no texture handle');

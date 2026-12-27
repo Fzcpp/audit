@@ -913,6 +913,14 @@ export function createAirGameBoot(input = {}) {
     compositeSnapshotCalls: 0,
     compositeBackdropRuns: 0,
     loopTicks: 0,
+    // M840: per-tick game-drain honesty counters. `drainedCallbacks`/
+    // `drainedFrames` aggregate every presented tick's drain (immediate,
+    // split-point and fallback alike) so a `sharedGlPresentedFrames` total
+    // can no longer mask ticks whose game pass invoked nothing. Gated and
+    // aborted ticks never drain and never count here.
+    drainedCallbacks: 0,
+    drainedFrames: 0,
+    emptyDrainFrames: 0,
     modeSwitches: 0,
     mediaGatedFrames: 0,
     mediaGateTimeouts: 0,
@@ -1784,8 +1792,31 @@ export function createAirGameBoot(input = {}) {
   // ASSEMBLY svg node through doc-sync to its paired LIVE node and then to
   // the registry entry key. Unpaired/unknown nodes resolve to null and the
   // plan falls back to the legacy walk. Never throws into the plan builder.
-  function stampSvgBridge(target) {
-    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  // M824: remember every map the bridge was stamped on so re-stamping is
+  // idempotent and a frozen target records nothing. The bridge itself
+  // closes over live state (svgRegistry/docSync), so a boot-svg map that
+  // becomes the runtime map needs no second stamp — attachRuntimeResourceMap
+  // must not clobber a caller-provided bridge on that shared map.
+  const svgBridgeStampedTargets = new WeakSet();
+
+  function stampSvgBridge(target, { force = false } = {}) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return false;
+    if (!force && svgBridgeStampedTargets.has(target)) return true;
+    // Never clobber a caller-provided bridge: a user resourceMap may carry
+    // its own `svgResourceOf`/`getSvgResource` member (render-plan reads the
+    // input's member before the map's), and boot's bridge must only fill a
+    // missing slot. A pre-existing member on a fresh target is adopted as
+    // already-stamped so later calls stay idempotent.
+    try {
+      const existing = target.svgResourceOf;
+      if (typeof existing === 'function' && !svgBridgeStampedTargets.has(target)) {
+        svgBridgeStampedTargets.add(target);
+        return true;
+      }
+    } catch {
+      // Hostile getter: fall through to the defineProperty attempt below,
+      // which fails closed into the legacy walk.
+    }
     try {
       Object.defineProperty(target, 'svgResourceOf', {
         value: (assemblyNode) => {
@@ -1807,8 +1838,11 @@ export function createAirGameBoot(input = {}) {
         configurable: true,
         writable: true,
       });
+      svgBridgeStampedTargets.add(target);
+      return true;
     } catch {
       // A frozen/shared target simply keeps the bridge-less legacy behavior.
+      return false;
     }
   }
 
@@ -1822,8 +1856,10 @@ export function createAirGameBoot(input = {}) {
     boot.resourceMap = runtimeResourceMap;
     // M764: keep the plan bridge on the live runtime map even when the
     // assembly returned its own merged container (the boot map stamp does
-    // not survive that copy).
-    if (runtimeResourceMap && runtimeResourceMap !== bootResourceMap) stampSvgBridge(runtimeResourceMap);
+    // not survive that copy). M824: stampSvgBridge is now idempotent and
+    // never clobbers a caller bridge, so the same-map case is a no-op and
+    // a distinct runtime map gets its own bridge exactly once.
+    if (runtimeResourceMap) stampSvgBridge(runtimeResourceMap);
     return runtimeResourceMap;
   }
 
@@ -2768,6 +2804,22 @@ export function createAirGameBoot(input = {}) {
     detectedMode = nextDetected;
     boot.detectedMode = nextDetected;
     if (nextDetected === resolvedMode) return false;
+    // M824 (mode-flip fail-safe): entering canvas2d acquires the presenter
+    // BEFORE the flip is committed, so a presenter-creation failure leaves
+    // `resolvedMode`/`boot.mode` on the previous mode (and its hooks intact)
+    // instead of half-flipping into canvas2d with no presenter and counting
+    // a switch that never landed. ensurePresenter() caches a live presenter,
+    // so re-entry after a transient GL failure retries cleanly next tick.
+    // A failure here is recorded, never thrown into the frame: the previous
+    // mode keeps presenting this tick and the flip retries on a later tick.
+    if (nextDetected === 'canvas2d' && !presenter) {
+      try {
+        ensurePresenter();
+      } catch (err) {
+        pushError({ phase: 'mode-switch', message: errorMessage(err) });
+        return false;
+      }
+    }
     resolvedMode = nextDetected;
     boot.mode = resolvedMode;
     if (resolvedMode === 'canvas2d') {
@@ -3746,6 +3798,17 @@ export function createAirGameBoot(input = {}) {
         }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
+      // M840: aggregate this tick's drain into the honesty counters exactly
+      // once per presented tick (immediate, split-point and fallback drains
+      // all funnel through `drain`). Gated ticks returned earlier and
+      // aborted/disposed ticks return above, so neither inflates the totals.
+      // A presented tick that invoked nothing is an empty drain — visible
+      // here instead of being masked by sharedGlPresentedFrames.
+      if (rendered) {
+        stats.drainedFrames += 1;
+        stats.drainedCallbacks += drain.invoked;
+        if (drain.invoked <= 0) stats.emptyDrainFrames += 1;
+      }
       if (rendered) {
         renderedFrames += 1;
         if (resolvedMode === 'webgl2-3d') {
@@ -4480,8 +4543,20 @@ export function createAirGameBoot(input = {}) {
       snapshot(ctx, options) {
         stats.compositeSnapshotCalls += 1;
         boot.lastComposite = ctx || null;
-        if (userComposite && typeof userComposite.snapshot === 'function') {
-          return userComposite.snapshot(ctx, options);
+        // M824 (M737 ownership symmetry): an explicit caller composite owns
+        // the whole composite pass on the composite() route, so it owns the
+        // snapshot route too. A caller `snapshot()` wins verbatim; a caller
+        // with only `composite()`/`present()` gets `null` here (the runtime
+        // classic fallback re-enters the caller's own composite per segment)
+        // instead of the boot-owned pipeline silently snapshotting segments
+        // the caller never sees — and no boot pipeline is constructed for a
+        // caller-owned pass. Only the no-caller-composite route below may
+        // build/forward to the boot-owned default pipeline.
+        if (userComposite) {
+          if (typeof userComposite.snapshot === 'function') {
+            return userComposite.snapshot(ctx, options);
+          }
+          return null;
         }
         ensureBootCompositePipeline();
         if (!bootCompositePipeline || typeof bootCompositePipeline.snapshot !== 'function') return null;
@@ -4891,6 +4966,14 @@ export function createAirGameBoot(input = {}) {
         presentedFrames: stats.presentedFrames,
         sharedGlFrames: stats.sharedGlFrames,
         sharedGlPresentedFrames: stats.presentedFrames + stats.sharedGlFrames,
+        // M840: aggregated per-tick game drains over presented ticks.
+        // `drainedFrames` counts presented ticks, `drainedCallbacks` the
+        // total game rAF callbacks they invoked, `emptyDrainFrames` the
+        // presented ticks that invoked none — the drain-starvation signal
+        // sharedGlPresentedFrames alone cannot express.
+        drainedCallbacks: stats.drainedCallbacks,
+        drainedFrames: stats.drainedFrames,
+        emptyDrainFrames: stats.emptyDrainFrames,
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,

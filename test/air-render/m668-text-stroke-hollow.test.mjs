@@ -46,8 +46,8 @@ const GLSL_FORMULA_FRAGMENTS = Object.freeze([
   'float fillCov = clamp(texel.a, 0.0, 1.0);',
   'float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);',
   'vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
-  'vec4 fillPremul = toPremul(vColor) * fillCov;',
-  'vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter * clipCov;', // M788: clip multiplier appended
+  'vec4 fillPremul = gradFill ? glyphGradientPremul(vLayoutPx, flags) * fillCov : toPremul(vColor) * fillCov;', // M820 gradient-aware fill (solid path preserved)
+  'vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * strokeBoxCov * clipCov;', // M820 gradient-aware box cov (== covOuter when solid)
 ]);
 
 function makeR8Page(width, height, fillFn) {
@@ -475,7 +475,8 @@ test('M668 end-to-end: .title-outline style -> emitGlyphQuads -> packRenderPlan 
     const fBatch = createInstanceFields(items[i]);
     const fPlan = renderPlanItemToInstanceFields(items[i]);
     assert.deepEqual(fBatch.aParams, fPlan.aParams);
-    assert.deepEqual(fBatch.aExtra, fPlan.aExtra);
+    assert.deepEqual(fBatch.aExtra, [1.6, 1.0, 0, 0]); // M820 narrowed batch default
+    assert.deepEqual(fPlan.aExtra, [1.6, 1.5, 0, 0]); // packRenderPlan still encodes legacy 1.5 (out-of-scope follow-up)
     assert.deepEqual(fBatch.aBorderColor, fPlan.aBorderColor);
     assert.deepEqual(fBatch.aColor, [0, 0, 0, 0]);
     assert.equal(fBatch.aParams[3] & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
@@ -488,7 +489,7 @@ test('M668 end-to-end: .title-outline style -> emitGlyphQuads -> packRenderPlan 
     assert.equal(Math.round(packed.buffer[base + 23]) & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
     assert.deepEqual(
       Array.from(packed.buffer.slice(base + offExtra, base + offExtra + 4)).map((v) => +v.toFixed(6)),
-      [1.6, 1.5, 0, 0],
+      [1.6, 1.5, 0, 0], // packRenderPlan legacy default (see above)
     );
     for (let k = 0; k < 4; k += 1) {
       assert.ok(Math.abs(packed.buffer[base + offBorder + k] - BRICK_STROKE_ARR[k]) < 1e-6);

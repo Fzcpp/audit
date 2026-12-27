@@ -677,6 +677,14 @@ function makeMetricReader(metricsProvider, fontSpec) {
   // 需 Rust shaper（GSUB/fvar）与宿主栅格化协同（M678 G8/G9），不在此伪造度量或字形；
   // 但请求字段必须原样透传给 metricsProvider，使其可按 face 自行选择真实 face/特性，
   // 且不静默丢失。此处仅透传，不改变缺省 face 键集（无字段时不新增键）。
+  // 回退链（fallbackFamilies / fallbacks / fallbackFamily）与完整 family 列表
+  // （familyList / fontFamilyList / familyCss / fontFamilyCss / familyName）同理必须抵达
+  // metricsProvider（M818）：AirFontShaper.toMetricsProvider 的回退解析只读 face 上的回退键，
+  // air-assembly 的多 face 解析只读 face 上的列表键——此前 makeMetricReader 只透传
+  // variant/feature/synthesis 字段，直接调用 layoutText({ font: { family, fallbackFamilies } })
+  // 或带 familyList 的 font 描述会静默丢失回退链/列表（主 family 未注册时误抛 FACE_NOT_FOUND
+  // 或误取默认 face），混合 CJK/Latin 回退度量因此不可达。仅在调用方显式给出时透传，
+  // 缺省 face 键集与既有测试钉住的形状不变。
   const face = {
     family,
     fontFamily: family,
@@ -690,14 +698,36 @@ function makeMetricReader(metricsProvider, fontSpec) {
     'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures',
     'fontVariantPosition', 'fontVariantEastAsian', 'fontVariantAlternates',
     'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis',
+    'fallbackFamilies', 'fallbacks', 'fallbackFamily',
+    'familyList', 'fontFamilyList', 'familyCss', 'fontFamilyCss', 'familyName',
+    'fontStretch', 'stretch',
   ]) {
     if (fontSpec[key] !== undefined) face[key] = fontSpec[key];
   }
 
-  // 根据 getAdvance.length 探测参数签名：标准契约 (face, codePoint) length>=2；简化假 provider (cp) length===1
-  // provider 在一次 layoutText 内为纯函数（结果只取决于固定 face 描述），故按 codePoint / (left,right) 备忘，
-  // 重复字符不再反复跨 provider 调用；输出与逐字查询逐位一致。
-  const advanceTakesFace = metricsProvider.getAdvance.length >= 2;
+  // 参数签名探测（M818）：标准契约 (face, codePoint) / (face, left, right)，简化假 provider
+  // 为 (codePoint) / (left, right)，按 .length 定案（>=faceArity 取 face 形态，否则 solo 形态）。
+  // 唯一 length 无法定案的是 rest 参数函数（length===0，如 getAdvance(...args)）：它按 length
+  // 会被误判为 solo 形态、把 face 对象当 codePoint 传错（度量全错/NaN→0）。故只对 length===0
+  // 做一次 face 形态探针：不抛错即 face 形态（探针只定形态、不取数值，不进备忘/输出），
+  // 抛错则回退 solo 形态。中间长度（advance===1 / kern===2）直接信任声明 arity——带默认值的
+  // face 形参（如 getAdvance(face, cp = 0)，length===1）属契约外形态：JS 无法从 length 或
+  // 抛错与否区分它与真 solo 函数（探针实测：宽容的 solo 实现对两种调用都不抛错，强行探针反而
+  // 会把严格校验入参的真 solo provider 误判成 face 形态）。provider 在一次 layoutText 内为纯函数
+  // （结果只取决于固定 face 描述），故按 codePoint / (left,right) 备忘，重复字符不再反复跨
+  // provider 调用；输出与逐字查询逐位一致。
+  function probeTakesFace(fn, faceArity) {
+    if (fn.length >= faceArity) return true;
+    if (fn.length !== 0) return false;
+    try {
+      fn(face, 0x41, 0x56);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  const advanceTakesFace = probeTakesFace(metricsProvider.getAdvance, 2);
   const advanceCache = new Map();
   const getAdvance = (cp) => {
     if (advanceCache.has(cp)) return advanceCache.get(cp);
@@ -713,7 +743,7 @@ function makeMetricReader(metricsProvider, fontSpec) {
 
   let kernFn = null;
   if (typeof metricsProvider.getKern === 'function') {
-    const takesFace = metricsProvider.getKern.length >= 3;
+    const takesFace = probeTakesFace(metricsProvider.getKern, 3);
     const kernCache = new Map();
     kernFn = (a, b) => {
       const cacheKey = `${a},${b}`;

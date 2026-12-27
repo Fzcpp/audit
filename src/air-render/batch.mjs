@@ -42,6 +42,14 @@
  *   GLYPH、与阴影位同置、spec 已被本函数拒绝的 alpha<=0/无效色）清位但不改槽位
  *   内容。未带该位的 spec 行为逐字不变。aParams 已预打包的数组路径（writeRenderInstance
  *   数组入参 / RenderBatcher.batch 的 Float32Array 输入）不经本函数，按原样拷贝。
+ * - 渐变透字填充（M820，background-clip:text）：GLYPH spec 携带 `textGradient`
+ *   （render-plan 规范形 `{kind, angle, stops:[{offset,color}], repeating?, ...}`、
+ *   `{ stops }` 或 stops 数组）与 `textGradientFrame`（元素框 `{x,y,w,h}` /
+ *   `[x,y,w,h]` 布局 CSS px，缺省回退字形 rect）时置 GLYPH_GRADIENT_FILL：
+ *   stops intern 进 GradientTableBuilder，`aColor=[cx,cy,angle|rx,len|ry]`、
+ *   `aRadius=[stopBase,stopCount,mode,0]`（见 shaders.mjs bit8）；repeating 同置
+ *   GRADIENT_REPEAT。无有效 stops 保持旧行为；与阴影位互斥（阴影优先、清位）；
+ *   可与文本描边共存（描边仍占 aExtra/aBorderColor）。
  * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
  *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
  * - 文本阴影（M700，M684 F6）：GLYPH spec 携带
@@ -890,6 +898,99 @@ function extractStops(pick, gradientSpec, inlineStops) {
   return stops || undefined;
 }
 
+// M820: normalize a glyph gradient-through-text source (render-plan
+// textGradient shape) into {kind, repeating, stops} or null. Accepts
+// {stops}, a stops array, {gradient:{stops}}, and render-plan normalized
+// gradients ({kind:'linear'|'radial', angle, stops:[{offset,color}]},
+// repeating, radius/rx/ry, centerX/centerY). Stop colors go through
+// parseColor; unparseable entries are dropped. Never throws (hostile
+// input -> null), mirroring the stroke degrade contract.
+export function normalizeGlyphGradientSpec(raw) {
+  try {
+    if (raw === null || raw === undefined) return null;
+    let spec = raw;
+    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw) && raw && typeof raw === 'object'
+      && raw.gradient && typeof raw.gradient === 'object' && Array.isArray(raw.gradient.stops)) {
+      spec = raw.gradient;
+    }
+    let stopsRaw;
+    if (Array.isArray(spec) || ArrayBuffer.isView(spec)) stopsRaw = spec;
+    else if (spec && typeof spec === 'object' && Array.isArray(spec.stops)) stopsRaw = spec.stops;
+    else return null;
+    if (!stopsRaw.length) return null;
+    const isObj = spec && typeof spec === 'object' && !Array.isArray(spec) && !ArrayBuffer.isView(spec);
+    const kind = isObj && (spec.kind === 'radial' || spec.type === 'radial' || spec.gradientType === 'radial') ? 'radial' : 'linear';
+    const stops = [];
+    for (let i = 0; i < stopsRaw.length; i += 1) {
+      try {
+        const parsed = parseStopEntry(stopsRaw[i], i);
+        stops.push({ pos: parsed.pos === undefined ? null : parsed.pos, color: parsed.color });
+      } catch (_e) { /* drop unparseable stop */ }
+    }
+    if (!stops.length) return null;
+    return {
+      kind,
+      repeating: !!(isObj && spec.repeating === true),
+      angle: isObj ? finiteOr(spec.angle !== undefined ? spec.angle : spec.angleDeg, 180) : 180,
+      radius: isObj ? finiteOr(spec.radius, NaN) : NaN,
+      rx: isObj ? finiteOr(spec.rx, NaN) : NaN,
+      ry: isObj ? finiteOr(spec.ry, NaN) : NaN,
+      centerX: isObj ? finiteOr(spec.centerX !== undefined ? spec.centerX : spec.cx, NaN) : NaN,
+      centerY: isObj ? finiteOr(spec.centerY !== undefined ? spec.centerY : spec.cy, NaN) : NaN,
+      stops,
+    };
+  } catch (_e) { return null; }
+}
+
+// M820: gradient frame geometry (CPU mirror of glyphGradientPremul in
+// shaders.mjs). Linear: CSS angle (180 = downward) over the frame; center =
+// frame center. Radial: explicit rx/ry/radius when positive, else
+// farthest-corner (mirrors render-plan radialGeometryOf defaults).
+export function glyphGradientFrameGeometry(norm, frame) {
+  if (!norm || !frame) return null;
+  const fx = finiteOr(frame[0], NaN);
+  const fy = finiteOr(frame[1], NaN);
+  const fw = finiteOr(frame[2], NaN);
+  const fh = finiteOr(frame[3], NaN);
+  if (![fx, fy, fw, fh].every(Number.isFinite) || !(fw > 0) || !(fh > 0)) return null;
+  const cx = fx + fw / 2;
+  const cy = fy + fh / 2;
+  if (norm.kind === 'radial') {
+    const offX = Number.isFinite(norm.centerX) ? norm.centerX : 0;
+    const offY = Number.isFinite(norm.centerY) ? norm.centerY : 0;
+    let rx = Number.isFinite(norm.rx) && norm.rx > 0 ? norm.rx : NaN;
+    let ry = Number.isFinite(norm.ry) && norm.ry > 0 ? norm.ry : NaN;
+    if (!Number.isFinite(rx) && !Number.isFinite(ry) && Number.isFinite(norm.radius) && norm.radius > 0) {
+      rx = norm.radius;
+      ry = norm.radius;
+    }
+    if (!Number.isFinite(rx) || !Number.isFinite(ry)) {
+      const dxL = Math.max(0, fw / 2 + offX);
+      const dxR = Math.max(0, fw / 2 - offX);
+      const dyT = Math.max(0, fh / 2 + offY);
+      const dyB = Math.max(0, fh / 2 - offY);
+      const baseRx = !Number.isFinite(rx) ? Math.max(dxL, dxR) : rx;
+      const baseRy = !Number.isFinite(ry) ? Math.max(dyT, dyB) : ry;
+      const sRx = baseRx > 0 ? baseRx : 1;
+      const sRy = baseRy > 0 ? baseRy : 1;
+      const k = Math.max(
+        Math.hypot(dxL / sRx, dyT / sRy), Math.hypot(dxL / sRx, dyB / sRy),
+        Math.hypot(dxR / sRx, dyT / sRy), Math.hypot(dxR / sRx, dyB / sRy),
+      );
+      if (!Number.isFinite(rx)) rx = baseRx * k;
+      if (!Number.isFinite(ry)) ry = baseRy * k;
+    }
+    rx = Math.max(rx, 0.0001);
+    ry = Math.max(ry, 0.0001);
+    return { mode: 1, color: [cx + offX, cy + offY, rx, ry] };
+  }
+  const angle = finiteOr(norm.angle, 180);
+  const rad = (angle * Math.PI) / 180;
+  const len = Math.abs(fw * Math.sin(rad)) + Math.abs(fh * Math.cos(rad));
+  if (!(len > 0) || !Number.isFinite(len)) return null;
+  return { mode: 0, color: [cx, cy, angle, len] };
+}
+
 export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const spec = specInput && typeof specInput === 'object' ? specInput : {};
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
@@ -1322,7 +1423,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
         if (radiusRaw === undefined && tsBox) {
           try { radiusRaw = tsBox.sdfRadius; } catch (_e) { radiusRaw = undefined; }
         }
-        const sdfRadius = Math.min(MAX_TEXT_STROKE_WIDTH_PX, Math.max(0.0001, finiteOr(radiusRaw, 1.5)));
+        // M820 (M754 LOW residual): narrow the soft edge toward the raster
+        // AA scale. No explicit radius (missing/zero/non-finite/negative)
+        // now defaults to 1.0 instead of 1.5; explicit radii clamp to
+        // [0.25, 1.0] so a legacy 1.5 default can no longer widen the band.
+        const explicitRadius = finiteOr(radiusRaw, NaN);
+        const sdfRadius = Number.isFinite(explicitRadius) && explicitRadius > 0
+          ? Math.min(1.0, Math.max(0.25, Math.min(MAX_TEXT_STROKE_WIDTH_PX, explicitRadius)))
+          : 1.0;
         flags |= INSTANCE_FLAGS.GLYPH_STROKE;
         aExtra = [Math.min(strokeW, MAX_TEXT_STROKE_WIDTH_PX), sdfRadius, 0, 0];
         aBorderColor = strokeColor;
@@ -1373,6 +1481,78 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   } else if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
     const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pick('auxHandle'), -1));
     if (clipShapeRaw !== null || !(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
+  }
+
+  // M820 gradient-through-glyph fill (background-clip:text): GLYPH-only.
+  // Occupies aColor/aRadius (see shaders.mjs bit8); aExtra/aBorderColor stay
+  // available for the stroke encoding above, so stroke+gradient composes.
+  // Shadow bits win (shader checks shadow first; aRadius/aColor would be
+  // misread) — the fill contribution is skipped and the bit cleared.
+  if (kind === RENDER_KIND.GLYPH) {
+    const hasShadowBitG = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+    let gradNorm = null;
+    let gradFrame = null;
+    try {
+      const tgOuter = hasOwn(spec, 'textGradient') && spec.textGradient !== undefined ? spec.textGradient : undefined;
+      const tgInner = inner && typeof inner === 'object' && hasOwn(inner, 'textGradient') ? inner.textGradient : undefined;
+      gradNorm = normalizeGlyphGradientSpec(tgOuter !== undefined ? tgOuter : tgInner);
+      const frameOuter = pick('textGradientFrame');
+      const frameObj = frameOuter !== undefined && frameOuter !== null ? frameOuter : null;
+      if (frameObj && typeof frameObj === 'object' && typeof frameObj.length === 'number' && frameObj.length >= 4) {
+        gradFrame = [finiteOr(frameObj[0], NaN), finiteOr(frameObj[1], NaN), finiteOr(frameObj[2], NaN), finiteOr(frameObj[3], NaN)];
+      } else if (frameObj && typeof frameObj === 'object') {
+        gradFrame = [
+          finiteOr(frameObj.x, NaN), finiteOr(frameObj.y, NaN),
+          finiteOr(frameObj.w !== undefined ? frameObj.w : frameObj.width, NaN),
+          finiteOr(frameObj.h !== undefined ? frameObj.h : frameObj.height, NaN),
+        ];
+      }
+    } catch (_e) {
+      gradNorm = null;
+      gradFrame = null;
+    }
+    if (gradNorm && !gradFrame) gradFrame = posSize.slice();
+    if (gradNorm && gradFrame && !hasShadowBitG) {
+      const geom = glyphGradientFrameGeometry(gradNorm, gradFrame);
+      if (geom) {
+        let stopBase = 0;
+        let stopCount = 0;
+        const explicitBase = pick('glyphGradientStopBase');
+        if (explicitBase !== undefined && Number.isFinite(finiteOr(explicitBase, NaN))) {
+          stopBase = Math.max(0, Math.round(finiteOr(explicitBase, 0)));
+          const explicitCount = pick('glyphGradientStopCount');
+          stopCount = explicitCount !== undefined
+            ? Math.min(Math.max(0, Math.round(finiteOr(explicitCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS)
+            : Math.min(gradNorm.stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
+        } else if (gradientTableBuilder && typeof gradientTableBuilder.addStops === 'function') {
+          const stopsForTable = gradNorm.stops.map((st) => ({
+            pos: st.pos === null ? undefined : st.pos,
+            offset: st.pos === null ? undefined : st.pos,
+            color: st.color.slice(),
+          }));
+          stopBase = gradientTableBuilder.addStops(stopsForTable);
+          stopCount = Math.min(gradNorm.stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
+        }
+        if (stopCount > 0) {
+          flags |= INSTANCE_FLAGS.GLYPH_GRADIENT_FILL;
+          if (gradNorm.repeating) flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+          aColor = geom.color.slice();
+          fields.aRadius = [stopBase, stopCount, geom.mode, 0];
+        }
+      }
+    }
+    // M820 pack-time reconciliation for a caller-supplied fill bit with no
+    // valid payload we just packed (mirrors the M660 stroke reconcile).
+    if ((flags & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) {
+      const hasShadowBit = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      const packedCount = fields.aRadius ? finiteOr(fields.aRadius[1], 0) : 0;
+      const packedMode = fields.aRadius ? finiteOr(fields.aRadius[2], 0) : 0;
+      const packedLen = aColor ? finiteOr(aColor[3], 0) : 0;
+      if (hasShadowBit || !(packedCount > 0) || !(packedMode === 0 || packedMode === 1) || !(packedLen > 0)) {
+        flags &= ~INSTANCE_FLAGS.GLYPH_GRADIENT_FILL;
+        flags &= ~INSTANCE_FLAGS.GRADIENT_REPEAT;
+      }
+    }
   }
 
   const texPage = Math.max(0, Math.round(finiteOr(
@@ -2150,7 +2330,9 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const gradKey = gradTableRef === undefined ? DEFAULT_GRAD_KEY : gradTableRef;
 
     const scissor = m && m.scissor !== undefined ? m.scissor : (options.scissor !== undefined ? options.scissor : null);
-    const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD;
+      // M820: glyph gradient fills sample the same grad table.
+      const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD
+        || ((Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0);
     // M788: clip slots are per-instance shader state (flat varying), so
     // instances with different slots merge freely; the batch flag only
     // tells the renderer to bind the clip data texture for this batch.

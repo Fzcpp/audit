@@ -832,7 +832,7 @@ export function evaluateCalc(text, ctx = {}) {
 const MATH_FN_RE = /^(?:calc|clamp|min|max)\(/i;
 const NUM_TOKEN_RE = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-z%]*)/gi;
 
-function hasOnlyPercentageMathTerms(text) {
+export function hasOnlyPercentageMathTerms(text) {
   NUM_TOKEN_RE.lastIndex = 0;
   let sawPercent = false;
   let m;
@@ -1210,8 +1210,25 @@ export function parseOpacity(raw, ctx) {
     return clamp01(raw);
   }
   if (typeof raw !== 'string') throw new TypeError(`${label}: opacity must be string or number`);
-  const text = normalizeNewlines(raw).trim();
+  let text = normalizeNewlines(raw).trim();
   if (text.includes('var(')) return parseOpacity(resolveCssVars(text, context, label), context);
+  if (MATH_FN_RE.test(text) || /^calc\(/i.test(text)) {
+    if (typeof context.resolveCalc === 'function') {
+      const resolved = context.resolveCalc(text);
+      return parseOpacity(resolved, context);
+    }
+    // M831: air-style parseNumberOrPercent only accepts a 'number'-kind
+    // math result (`res.unit !== 'number'` -> null); a percentage-dimensioned
+    // expression evaluates as 'px' in this module's evaluator and is NOT an
+    // opacity, so it rejects through the same per-term base gate.
+    const missing = missingCalcBase(text, context);
+    if (missing) {
+      throw new RangeError(`${label}: calc() opacity '${text}' ${missing.unit} term requires ctx.${missing.ctxName}`);
+    }
+    const res = evaluateCalc(text, context);
+    if (res && res.unit === 'number' && Number.isFinite(res.value)) return clamp01(res.value);
+    throw new RangeError(`${label}: invalid calc() opacity '${text}' (expected a unitless number)`);
+  }
   if (/%$/.test(text)) {
     const pct = toFiniteNumber(text.slice(0, -1), label);
     return clamp01(pct / 100);

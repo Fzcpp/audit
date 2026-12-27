@@ -18,8 +18,9 @@
  *   failure, reporting) independently; the run finishes only after the serial
  *   queue and every started async script have settled. `nomodule` classic
  *   scripts are skipped in this module-capable host (pass
- *   `supportsModules: false` to runScripts to emulate a legacy host that
- *   executes them). Static import/export
+ *   `supportsModules: false` to runScripts to emulate a legacy host:
+ *   `nomodule` classics then run and `type="module"` scripts are
+ *   skipped instead). Static import/export
  *   syntax is supported by rewriting the
  *   module source into a strict wrapper evaluated by the injected evaluator (see
  *   modules.mjs):
@@ -284,7 +285,12 @@ function classifyScript(el, options) {
   // `type="module"` ignores `nomodule` natively.
   const supportsModules = !(options && options.supportsModules === false);
   const type = normalizeScriptType(attrOf(el, 'type'));
-  if (type === 'module') return { kind: 'module', reason: null };
+  if (type === 'module') {
+    if (!supportsModules) {
+      return { kind: 'unsupported', reason: 'skipped due to type="module" in a host with supportsModules: false' };
+    }
+    return { kind: 'module', reason: null };
+  }
   if (JS_MIME_TYPES.has(type)) {
     if (supportsModules && hasBooleanAttribute(el, 'nomodule')) {
       return { kind: 'unsupported', reason: 'skipped due to nomodule attribute in module-capable host' };

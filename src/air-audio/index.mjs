@@ -4,7 +4,7 @@
 // { AudioContext, webkitAudioContext, installOn(win), dispose, diagnostics }.
 // The returned AudioContext constructor builds a recorded node graph
 // (gain / oscillator / buffer-source / biquad / compressor / stereo-panner /
-// delay / analyser / channel merger+splitter) whose AudioParam automation is
+// panner / delay / analyser / channel merger+splitter) whose AudioParam automation is
 // captured event-by-event; nothing produces sound unless a real host sink is
 // injected via output.sink. installOn(window) wires AudioContext and
 // webkitAudioContext onto the given window-like object and returns an
@@ -39,6 +39,7 @@ import {
   DynamicsCompressorNodeShim,
   GainNodeShim,
   OscillatorNodeShim,
+  PannerNodeShim,
   StereoPannerNodeShim,
 } from './audio.mjs';
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
@@ -56,6 +57,7 @@ export {
   DynamicsCompressorNodeShim,
   GainNodeShim,
   OscillatorNodeShim,
+  PannerNodeShim,
   StereoPannerNodeShim,
 } from './audio.mjs';
 

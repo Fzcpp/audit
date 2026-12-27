@@ -18,6 +18,8 @@ import {
   normalizeCssPropertyName,
   resolveCssVars,
   evaluateCalc,
+  missingCalcBase,
+  hasOnlyPercentageMathTerms,
 } from './values.mjs';
 
 export const VEC_STRIDE_BYTES = 208;
@@ -374,6 +376,74 @@ const makeQuadDescriptor = (property, baseOffset, offsetsMap, mask, allowNegativ
   },
 });
 
+const TRANSFORM_MATH_FN_RE = /^(?:calc|clamp|min|max)\(/i;
+
+function resolveTransformVarAndCalc(token, ctx, label) {
+  let t = String(token).trim();
+  if (/var\(/i.test(t)) t = resolveCssVars(t, ctx || {}, label).trim();
+  if (TRANSFORM_MATH_FN_RE.test(t) && ctx && typeof ctx.resolveCalc === 'function') {
+    const resolved = ctx.resolveCalc(t);
+    if (typeof resolved === 'string') t = resolved.trim();
+    else if (typeof resolved === 'number' && Number.isFinite(resolved)) t = String(resolved);
+  }
+  return t;
+}
+
+function mathNumberValue(token, ctx, label) {
+  const context = ctx || {};
+  const t = resolveTransformVarAndCalc(token, context, label);
+  if (TRANSFORM_MATH_FN_RE.test(t)) {
+    const res = evaluateCalc(t, context);
+    if (res && res.unit === 'number' && Number.isFinite(res.value)) return res.value;
+    throw new RangeError(`${label}: invalid math number '${token}' (expected a unitless number)`);
+  }
+  return toFiniteNumber(t, label);
+}
+
+function scaleFactorValue(token, ctx, label) {
+  const context = ctx || {};
+  const t = resolveTransformVarAndCalc(token, context, label);
+  if (!TRANSFORM_MATH_FN_RE.test(t) && t.endsWith('%')) {
+    return toFiniteNumber(t.slice(0, -1), label) / 100;
+  }
+  if (TRANSFORM_MATH_FN_RE.test(t) && hasOnlyPercentageMathTerms(t)) {
+    const res = evaluateCalc(t, { ...context, percentBasePx: 100 });
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value / 100;
+    throw new RangeError(`${label}: invalid math number '${token}' (expected a unitless number)`);
+  }
+  return mathNumberValue(t, context, label);
+}
+
+function angleTokenToRadians(token, ctx, label) {
+  const context = ctx || {};
+  let t = String(token).trim();
+  if (/var\(/i.test(t)) t = resolveCssVars(t, context, label).trim();
+  if (TRANSFORM_MATH_FN_RE.test(t) && context && typeof context.resolveCalc === 'function') {
+    const resolved = context.resolveCalc(t);
+    if (typeof resolved === 'number' && Number.isFinite(resolved)) return (resolved * Math.PI) / 180;
+    if (typeof resolved === 'string') t = resolved.trim();
+  }
+  if (TRANSFORM_MATH_FN_RE.test(t)) {
+    let sawAngle = false;
+    const converted = t.replace(/([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|turn|grad)\b/gi, (_m, num, unit) => {
+      sawAngle = true;
+      const v = Number(num);
+      const u = unit.toLowerCase();
+      const deg = u === 'rad' ? (v * 180) / Math.PI : u === 'turn' ? v * 360 : u === 'grad' ? v * 0.9 : v;
+      return `(${deg})`;
+    });
+    if (!sawAngle) throw new RangeError(`${label}: invalid rotate angle '${token}'`);
+    const res = evaluateCalc(converted, context);
+    if (res && res.unit === 'number' && Number.isFinite(res.value)) return (res.value * Math.PI) / 180;
+    throw new RangeError(`${label}: invalid rotate angle '${token}'`);
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|turn|grad)?$/i.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid rotate angle '${token}'`);
+  const v = Number(m[1]);
+  const unit = (m[2] || 'deg').toLowerCase();
+  return unit === 'rad' ? v : unit === 'turn' ? v * 2 * Math.PI : unit === 'grad' ? (v * Math.PI) / 200 : (v * Math.PI) / 180;
+}
+
 function parseTransformMatrix(raw, ctx) {
   const context = ctx || {};
   const label = context.label || 'transform';
@@ -382,8 +452,8 @@ function parseTransformMatrix(raw, ctx) {
     if (m.length !== 6) throw new RangeError(`${label}: matrix must have 6 numbers`);
     return m;
   }
-  const text = normalizeNewlines(String(raw === undefined || raw === null ? '' : raw)).trim().toLowerCase();
-  if (!text || text === 'none') return [1, 0, 0, 1, 0, 0];
+  const text = normalizeNewlines(String(raw === undefined || raw === null ? '' : raw)).trim();
+  if (!text || text.toLowerCase() === 'none') return [1, 0, 0, 1, 0, 0];
   const functions = [];
   const re = /([a-z0-9]+)\s*\(/gi;
   let cursor = 0;
@@ -421,31 +491,41 @@ function parseTransformMatrix(raw, ctx) {
     let m;
     if (fn.name === 'matrix') {
       if (args.length !== 6) throw new RangeError(`${label}: matrix() expects 6 args`);
-      m = args.map((a) => toFiniteNumber(a, label));
+      m = args.map((a) => mathNumberValue(a, context, label));
     } else if (fn.name === 'translate') {
       if (args.length < 1 || args.length > 2) throw new RangeError(`${label}: translate() expects 1 or 2 args`);
       const tx = parseLengthPx(args[0], context, { label: `${label}.translateX` });
       const ty = args[1] !== undefined ? parseLengthPx(args[1], context, { label: `${label}.translateY` }) : 0;
       m = [1, 0, 0, 1, tx, ty];
     } else if (fn.name === 'translatex') {
+      if (args.length !== 1) throw new RangeError(`${label}: translateX() expects 1 arg`);
       m = [1, 0, 0, 1, parseLengthPx(args[0], context, { label: `${label}.translateX` }), 0];
     } else if (fn.name === 'translatey') {
+      if (args.length !== 1) throw new RangeError(`${label}: translateY() expects 1 arg`);
       m = [1, 0, 0, 1, 0, parseLengthPx(args[0], context, { label: `${label}.translateY` })];
-    } else if (fn.name === 'scale') {
-      const sx = toFiniteNumber(args[0], label);
-      const sy = args[1] !== undefined ? toFiniteNumber(args[1], label) : sx;
-      m = [sx, 0, 0, sy, 0, 0];
-    } else if (fn.name === 'scalex') {
-      m = [toFiniteNumber(args[0], label), 0, 0, 1, 0, 0];
-    } else if (fn.name === 'scaley') {
-      m = [1, 0, 0, toFiniteNumber(args[0], label), 0, 0];
+    } else if (fn.name === 'scale' || fn.name === 'scale3d' || fn.name === 'scalex' || fn.name === 'scaley' || fn.name === 'scalez') {
+      const vals = args.map((a) => scaleFactorValue(a, context, label));
+      if (fn.name === 'scale') {
+        if (vals.length < 1 || vals.length > 2) throw new RangeError(`${label}: scale() expects 1 or 2 args`);
+        const sx = vals[0];
+        const sy = vals[1] !== undefined ? vals[1] : sx;
+        m = [sx, 0, 0, sy, 0, 0];
+      } else if (fn.name === 'scale3d') {
+        if (vals.length !== 3) throw new RangeError(`${label}: scale3d() expects 3 args`);
+        m = [vals[0], 0, 0, vals[1], 0, 0];
+      } else if (fn.name === 'scalex') {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleX() expects 1 arg`);
+        m = [scaleFactorValue(args[0], context, label), 0, 0, 1, 0, 0];
+      } else if (fn.name === 'scaley') {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleY() expects 1 arg`);
+        m = [1, 0, 0, scaleFactorValue(args[0], context, label), 0, 0];
+      } else {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleZ() expects 1 arg`);
+        m = [1, 0, 0, 1, 0, 0];
+      }
     } else if (fn.name === 'rotate') {
-      const rawAngle = args[0].trim();
-      const unitMatch = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|turn|grad)?$/.exec(rawAngle);
-      if (!unitMatch) throw new RangeError(`${label}: invalid rotate angle '${args[0]}'`);
-      const v = Number(unitMatch[1]);
-      const unit = unitMatch[2] || 'deg';
-      const rad = unit === 'rad' ? v : unit === 'turn' ? v * 2 * Math.PI : unit === 'grad' ? (v * Math.PI) / 200 : (v * Math.PI) / 180;
+      if (args.length !== 1) throw new RangeError(`${label}: rotate() expects 1 arg`);
+      const rad = angleTokenToRadians(args[0], context, label);
       const c = Math.cos(rad);
       const s = Math.sin(rad);
       m = [Math.abs(c) < 1e-15 ? 0 : c, Math.abs(s) < 1e-15 ? 0 : s, Math.abs(s) < 1e-15 ? 0 : -s, Math.abs(c) < 1e-15 ? 0 : c, 0, 0];
@@ -508,7 +588,16 @@ function parseCornerRadiiPairs(raw, ctx) {
       if (pct < 0) throw new RangeError(`border-radius${axis}: negative percentage '${t}' is not allowed`);
       return (pct / 100) * base;
     }
-    return parseLengthPx(t, context, { label: `border-radius${axis}`, allowNegative: false });
+    // M831: a math token (`calc(...)`) mixing `%` with px terms resolves
+    // against this axis's box size — the same base a bare `N%` token uses
+    // (axis X -> box width, axis Y -> box height). Bare em/rem/vw/vh terms
+    // keep flowing through parseLengthPx untouched.
+    const mathCtx = (typeof base === 'number' && Number.isFinite(base))
+      ? { ...context, percentBasePx: base }
+      : context;
+    const px = parseLengthPx(t, mathCtx, { label: `border-radius${axis}`, allowNegative: false });
+    if (px < 0) throw new RangeError(`border-radius${axis}: negative radius '${t}' is not allowed`);
+    return px;
   };
   const keys = ['top', 'right', 'bottom', 'left'];
   return keys.map((key) => [resolveAxis(h[key], boxW, 'X'), resolveAxis(v[key], boxH, 'Y')]);
@@ -646,6 +735,8 @@ function isLengthUnitToken(text) {
   return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%|em|rem|vw|vh)$/i.test(text);
 }
 
+const UNITLESS_NUMBER_MATH_PROPS = new Set(['flex-grow', 'flex-shrink', 'order']);
+
 function layoutKeywordTransform(prop, keywords, allowKeywords = ['auto', 'none', 'normal']) {
   return (raw, ctx) => {
     const context = ctx || {};
@@ -655,6 +746,26 @@ function layoutKeywordTransform(prop, keywords, allowKeywords = ['auto', 'none',
     const text = normalizeNewlines(String(raw)).trim();
     if (!text) throw new RangeError(`${label}: empty value`);
     if (/var\(|calc\(|min\(|max\(|clamp\(/i.test(text)) {
+      // M831: unitless-number properties accept a number-kind math result
+      // (air-style resolver evaluates flex-grow/flex-shrink calc() the same
+      // way and rejects length results). Everything else keeps the length
+      // path and its percentBasePx-throwing contract untouched.
+      if (UNITLESS_NUMBER_MATH_PROPS.has(prop)) {
+        let t = text;
+        if (/var\(/i.test(t)) t = resolveCssVars(t, context, label).trim();
+        if (typeof context.resolveCalc === 'function' && /^(?:calc|clamp|min|max)\(/i.test(t)) {
+          const resolved = context.resolveCalc(t);
+          if (typeof resolved === 'string') t = resolved.trim();
+          else if (typeof resolved === 'number' && Number.isFinite(resolved)) return resolved;
+        }
+        if (/^(?:calc|clamp|min|max)\(/i.test(t)) {
+          const res = evaluateCalc(t, context);
+          if (res && res.unit === 'number' && Number.isFinite(res.value)) return res.value;
+          throw new RangeError(`${label}: invalid ${prop} math expression '${text}' (expected a unitless number)`);
+        }
+        if (/var\(/i.test(t)) throw new Error(`${label}: unresolved var() in '${text}'`);
+        return toFiniteNumber(t, label);
+      }
       return parseLengthPx(text, context, { label });
     }
     const lower = text.toLowerCase().replace(/\s+/g, ' ');
@@ -1051,12 +1162,8 @@ addDesc(makeDescriptor({
   dirtyClass: 'geom|field', directFieldWrite: false,
   transformValue: (raw) => String(raw).trim(),
 }));
-function parseAngleRadians(token, label) {
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|turn|grad)?$/i.exec(token.trim());
-  if (!m) throw new RangeError(`${label}: invalid angle '${token}'`);
-  const v = toFiniteNumber(m[1], label);
-  const unit = (m[2] || 'deg').toLowerCase();
-  return unit === 'rad' ? v : unit === 'turn' ? v * 2 * Math.PI : unit === 'grad' ? (v * Math.PI) / 200 : (v * Math.PI) / 180;
+function parseAngleRadians(token, label, ctx) {
+  return angleTokenToRadians(token, ctx || {}, label);
 }
 
 function matrixToSlotValues(m, ctx) {
@@ -1079,8 +1186,8 @@ function matrixToSlotValues(m, ctx) {
 function independentTransformMatrix(prop, raw, ctx) {
   const context = ctx || {};
   const label = prop;
-  const text = normalizeNewlines(String(raw)).trim().toLowerCase();
-  if (text === 'none' || text === '') return [1, 0, 0, 1, 0, 0];
+  const text = normalizeNewlines(String(raw)).trim();
+  if (text.toLowerCase() === 'none' || text === '') return [1, 0, 0, 1, 0, 0];
   let m;
   if (prop === 'translate') {
     const tokens = splitTopLevelWords(text);
@@ -1091,7 +1198,7 @@ function independentTransformMatrix(prop, raw, ctx) {
   } else if (prop === 'rotate') {
     const tokens = splitTopLevelWords(text);
     if (tokens.length === 1) {
-      const rad = parseAngleRadians(tokens[0], label);
+      const rad = parseAngleRadians(tokens[0], label, context);
       const c = Math.cos(rad);
       const s = Math.sin(rad);
       m = [c, s, -s, c, 0, 0];
@@ -1101,7 +1208,7 @@ function independentTransformMatrix(prop, raw, ctx) {
         throw new RangeError(`${label}: 3D non-Z rotation axis [${axis}] is not representable as a 2D affine matrix`);
       }
       const sign = axis[2] < 0 ? -1 : 1;
-      const rad = parseAngleRadians(tokens[0], label) * sign;
+      const rad = parseAngleRadians(tokens[0], label, context) * sign;
       const c = Math.cos(rad);
       const s = Math.sin(rad);
       m = [c, s, -s, c, 0, 0];
@@ -1111,8 +1218,8 @@ function independentTransformMatrix(prop, raw, ctx) {
   } else if (prop === 'scale') {
     const tokens = splitTopLevelWords(text);
     if (tokens.length < 1 || tokens.length > 2) throw new RangeError(`${label}: scale expects 1 or 2 numbers, got '${raw}'`);
-    const sx = toFiniteNumber(tokens[0], label);
-    const sy = tokens.length === 2 ? toFiniteNumber(tokens[1], label) : sx;
+    const sx = scaleFactorValue(tokens[0], context, label);
+    const sy = tokens.length === 2 ? scaleFactorValue(tokens[1], context, label) : sx;
     m = [sx, 0, 0, sy, 0, 0];
   }
   if (context.baseMatrix && Array.isArray(context.baseMatrix) && context.baseMatrix.length === 6) {
@@ -1275,6 +1382,38 @@ for (const prop of ['font-size', 'line-height', 'letter-spacing', 'word-spacing'
         if (lower === 'normal') return 'normal';
         if (typeof lower === 'string' && NUMERIC_KEYWORD.test(lower)) {
           return toFiniteNumber(lower, prop) * (ctx && ctx.fontSizePx !== undefined ? ctx.fontSizePx : 16);
+        }
+        // M831: air-style resolveLineHeight evaluates calc(): a number-kind
+        // result scales by the font size (`calc(1.5)` == `1.5`), a length
+        // result is absolute (`calc(120%)` = 1.2 * fontSize through the
+        // percent base). An absolute px/em/rem result floors at 0 like the
+        // bare path does through allowNegative.
+        if (typeof raw === 'string' && /^(?:calc|clamp|min|max)\(/i.test(raw.trim())) {
+          let t = raw.trim();
+          if (/var\(/i.test(t)) t = resolveCssVars(t, ctx || {}, prop).trim();
+          const fontSize = ctx && ctx.fontSizePx !== undefined ? ctx.fontSizePx : 16;
+          const calcCtx = { ...(ctx || {}), percentBasePx: (ctx && ctx.percentBasePx !== undefined ? ctx.percentBasePx : fontSize) };
+          if (/^(?:calc|clamp|min|max)\(/i.test(t)) {
+            if (typeof (ctx && ctx.resolveCalc) === 'function') {
+              const resolved = ctx.resolveCalc(t);
+              if (typeof resolved === 'string') {
+                const trimmed = resolved.trim();
+                if (NUMERIC_KEYWORD.test(trimmed)) return Math.max(0, toFiniteNumber(trimmed, prop) * fontSize);
+                return parseLengthPx(trimmed, calcCtx, { label: prop, allowNegative: false });
+              }
+              if (typeof resolved === 'number' && Number.isFinite(resolved)) return Math.max(0, resolved * fontSize);
+            }
+            const miss = missingCalcBase(t, calcCtx);
+            if (miss) throw new RangeError(`${prop}: calc() line-height '${raw}' ${miss.unit} term requires ctx.${miss.ctxName}`);
+            const res = evaluateCalc(t, calcCtx);
+            if (!res || !Number.isFinite(res.value)) {
+              throw new RangeError(`${prop}: invalid calc() line-height '${raw}'`);
+            }
+            if (res.unit === 'number') return Math.max(0, res.value * fontSize);
+            return Math.max(0, res.value);
+          }
+          if (NUMERIC_KEYWORD.test(t)) return Math.max(0, toFiniteNumber(t, prop) * fontSize);
+          return parseLengthPx(t, calcCtx, { label: prop, allowNegative: false });
         }
         return parseLengthPx(raw, ctx, { label: prop, allowNegative: false });
       }

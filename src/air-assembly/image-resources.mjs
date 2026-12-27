@@ -302,6 +302,18 @@ export function createImageResourceLoader(options = {}) {
   }
 
   const merged = createMergedContainer(opts.resourceMap);
+  // M821: mark the live merged container so the assembly svg loader can
+  // reuse it by identity (its descriptor entries publish asynchronously).
+  try {
+    Object.defineProperty(merged.container, '__airAssemblyImageMap', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch (_markError) {
+    // A frozen container simply keeps the pre-M821 copy behaviour.
+  }
   let disposed = false;
   let loadStarted = false;
   let loadedCount = 0;

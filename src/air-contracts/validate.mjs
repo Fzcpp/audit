@@ -170,7 +170,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -219,6 +219,8 @@ export function validateSideRecordContracts(overrides) {
     ['validateGridStyleRecord', 'rejects its canonical shape', () => validators.validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical verbatim-string shape', () => validators.validateBoxExtrasRecord({ animation: 'fade 1s', transition: 'opacity .2s' }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical fontStyle shape', () => validators.validateBoxExtrasRecord({ fontStyle: 'italic' }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical typography keywords shape', () => validators.validateBoxExtrasRecord({ whiteSpace: 'break-spaces', wordBreak: 'keep-all', overflowWrap: 'anywhere' }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical shadow layers shape', () => validators.validateBoxExtrasRecord({ boxShadow: [{ offsetX: 2, offsetY: 3, blur: 4, spread: 0, color: { r: 0, g: 0, b: 0, a: 1 }, inset: false }], textShadow: [{ offsetX: 0, offsetY: 1, blur: 0, spread: 0, color: { r: 1, g: 0, b: 0, a: 1 }, inset: false }] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical backgroundClip/textFillColor shape', () => validators.validateBoxExtrasRecord({ backgroundClip: 'text', textFillColor: [0, 0, 0, 0] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical clip-path/resolved shape', () => validators.validateBoxExtrasRecord({ clipPath: { type: 'circle', radius: { type: 'length', value: 10, unit: 'px' }, position: { x: { type: 'keyword', value: 'center' }, y: { type: 'keyword', value: 'center' } } }, resolvedClipPath: { type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, clipBox: { x: 0, y: 0, w: 100, h: 40 } }, { strict: true })],
     ['validateClipPathRecord', 'rejects its canonical shape', () => validators.validateClipPathRecord({ type: 'polygon', fillRule: 'nonzero', points: [{ x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } }] }, { strict: true })],

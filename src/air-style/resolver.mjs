@@ -25,10 +25,14 @@
  * (p/headings/ul/ol/pre/blockquote/figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
  * font-family, font-style, line-height, letter-spacing, text-align, white-space,
  * text-transform, visibility, pointer-events, text-shadow,
- * font-variant-numeric, text-stroke-width, text-stroke-color. There is no
- * FONT_STYLE StyleRecord slot (stride is frozen at 80 words); the computed
- * font-style ('normal' | 'italic' | 'oblique') is exposed additively as
- * `getBoxExtras().fontStyle` (`oblique <angle>` normalizes to 'oblique').
+ * font-variant-numeric, text-stroke-width, text-stroke-color, word-break,
+ * overflow-wrap. There is no FONT_STYLE StyleRecord slot (stride is frozen at
+ * 80 words); the computed font-style ('normal' | 'italic' | 'oblique') is
+ * exposed additively as `getBoxExtras().fontStyle` (`oblique <angle>`
+ * normalizes to 'oblique'). `word-break` / `overflow-wrap` likewise have no
+ * StyleRecord slot: the computed keyword strings are exposed as M819
+ * `getBoxExtras().wordBreak` / `.overflowWrap` / `.whiteSpace` side fields
+ * (see below; additive-only, backward-compatible).
  *
  * Media queries: `matchesMedia` supports width/height features plus
  * `prefers-reduced-motion` (`reduce` / `no-preference` / bare feature),
@@ -129,9 +133,14 @@
  *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
  *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
+ *         whiteSpace: string,         // computed keyword mirror of the WHITE_SPACE u32 slot (break-spaces preserved verbatim); default 'normal', inherited
+ *         wordBreak: string,          // computed 'normal'|'break-all'|'keep-all'|'break-word'; default 'normal', inherited
+ *         overflowWrap: string,       // computed 'normal'|'break-word'|'anywhere'; default 'normal', inherited
  *         animation: string|null,     // composed `animation` shorthand; verbatim when only the shorthand is set, null when unset / all-default
  *         transition: string|null,    // composed `transition` shorthand; verbatim when only the shorthand is set, null when unset / all-default
  *         transformOrigin?: { x: string, y: string, z: string|null }, // normalized tokens; emitted only when effective
+ *         boxShadow?: ShadowLayer[],  // M819: box-shadow layers; emitted only when non-empty effective
+ *         textShadow?: ShadowLayer[], // M819: text-shadow layers (inherited); emitted only when non-empty effective
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
  *     The `animation` / `transition` fields are the shorthand + longhand
@@ -318,6 +327,8 @@ const INHERITED_PROPS = Object.freeze([
   'text-stroke-width',
   'text-stroke-color',
   'text-fill-color',
+  'word-break',
+  'overflow-wrap',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -466,6 +477,50 @@ const POINTER_EVENTS_MAP = Object.freeze({
   auto: POINTER_EVENTS.AUTO,
   none: POINTER_EVENTS.NONE,
 });
+
+// M819 typography keywords. `white-space`: the frozen WHITE_SPACE u32 enum has
+// no BREAK_SPACES slot, so `break-spaces` keeps the StyleRecord bit at NORMAL
+// while the computed string field preserves it verbatim for layout consumers
+// (air-layout already branches on the `break-spaces` string). `word-break`
+// and `overflow-wrap` have no StyleRecord slot at all (frozen stride 80).
+const WHITE_SPACE_BY_ENUM = Object.freeze({
+  [WHITE_SPACE.NORMAL]: 'normal',
+  [WHITE_SPACE.NOWRAP]: 'nowrap',
+  [WHITE_SPACE.PRE]: 'pre',
+  [WHITE_SPACE.PRE_WRAP]: 'pre-wrap',
+  [WHITE_SPACE.PRE_LINE]: 'pre-line',
+});
+const WHITE_SPACE_KEYWORDS = new Set(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+const WORD_BREAK_KEYWORDS = new Set(['normal', 'break-all', 'keep-all', 'break-word']);
+const OVERFLOW_WRAP_KEYWORDS = new Set(['normal', 'break-word', 'anywhere']);
+
+function normalizeWhiteSpaceKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return WHITE_SPACE_KEYWORDS.has(low) ? low : fallback;
+}
+
+function normalizeWordBreakKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return WORD_BREAK_KEYWORDS.has(low) ? low : fallback;
+}
+
+function normalizeOverflowWrapKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return OVERFLOW_WRAP_KEYWORDS.has(low) ? low : fallback;
+}
+
+function cloneShadowLayers(layers) {
+  if (!layers || layers.length === 0) return layers;
+  return layers.map((layer) => {
+    if (!layer || typeof layer !== 'object') return layer;
+    const cloned = { ...layer };
+    if (layer.color && typeof layer.color === 'object') cloned.color = { ...layer.color };
+    return cloned;
+  });
+}
 
 const BORDER_STYLE_MAP = Object.freeze({
   none: BORDER_STYLE.NONE,
@@ -744,6 +799,8 @@ function objectId(obj) {
   return id;
 }
 
+const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+
 function normalizePropertyName(prop) {
   let p = String(prop).trim();
   if (!p) return '';
@@ -753,7 +810,7 @@ function normalizePropertyName(prop) {
   // Lowercase afterwards: CSS property names are ASCII case-insensitive.
   p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
   p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
-  return p;
+  return PROPERTY_ALIASES[p] || p;
 }
 
 function splitImportant(rawValue, important) {
@@ -1530,7 +1587,24 @@ function internTransform(table, matrix) {
 
 function internShadow(table, group) {
   const key = JSON.stringify(group);
-  return internIn(table, 'shadows', key, group);
+  const handle = table.keys.shadows.get(key);
+  if (handle !== undefined) return handle;
+  // Deep-copy on intern so the cached side-table record never aliases layer
+  // objects held by a resolve entry (which the box-extras/accessor emit path
+  // copies from); consumer mutation of any emitted record stays isolated.
+  const stored = {
+    boxShadow: (group.boxShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+    textShadow: (group.textShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+  };
+  return internIn(table, 'shadows', key, stored);
 }
 
 function internGradient(table, gradient) {
@@ -1585,6 +1659,11 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'backdrop-filter',
   'font-variant-numeric',
   'font-style',
+  'white-space',
+  'word-break',
+  'overflow-wrap',
+  'box-shadow',
+  'text-shadow',
   'animation',
   'transition',
   'transform-origin',
@@ -1724,6 +1803,14 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'text-fill-color') return low === 'currentcolor' || parseColor(text, filterOpts?.currentColor ?? null) !== null;
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
+  if (prop === 'white-space') return WHITE_SPACE_KEYWORDS.has(low);
+  if (prop === 'word-break') return WORD_BREAK_KEYWORDS.has(low);
+  if (prop === 'overflow-wrap') return OVERFLOW_WRAP_KEYWORDS.has(low);
+  if (prop === 'box-shadow' || prop === 'text-shadow') {
+    if (low === 'none') return true;
+    const ctx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : undefined;
+    return parseShadowList(text, { currentColor: filterOpts?.currentColor, lengthCtx: ctx }) !== null;
+  }
   if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
   if (prop === 'animation') return parseAnimationShorthand(text) !== null;
   if (prop === 'transition') return parseTransitionShorthand(text) !== null;
@@ -1965,7 +2052,7 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null) {
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null, layoutExtras = {}) {
   // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
   // the box-extras record relevant even without a `transform-origin` longhand, so
   // the record can carry the CSS-default origin token explicitly. Downstream
@@ -1973,7 +2060,11 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   // the center origin (CSS default 50% 50%) instead of falling back to (0, 0);
   // the old behavior returned null here and every consumer defaulted the skew/
   // rotate origin to the box top-left (~13px left for .title-slash).
-  let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined);
+  let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined)
+    || (layoutExtras && ((layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0)
+      || (layoutExtras.textShadow && layoutExtras.textShadow.length > 0)
+      || (layoutExtras.wordBreak !== undefined && layoutExtras.wordBreak !== null && layoutExtras.wordBreak !== 'normal')
+      || (layoutExtras.overflowWrap !== undefined && layoutExtras.overflowWrap !== null && layoutExtras.overflowWrap !== 'normal')));
   if (!relevant && effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') relevant = true;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
@@ -2052,11 +2143,16 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     backdropFilter,
     fontVariantNumeric,
     fontStyle,
+    whiteSpace: layoutExtras && layoutExtras.whiteSpace !== undefined ? layoutExtras.whiteSpace : 'normal',
+    wordBreak: layoutExtras && layoutExtras.wordBreak !== undefined ? layoutExtras.wordBreak : 'normal',
+    overflowWrap: layoutExtras && layoutExtras.overflowWrap !== undefined ? layoutExtras.overflowWrap : 'normal',
     animation,
     transition,
     backgroundClip,
     textFillColor,
   };
+  if (layoutExtras && layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0) extras.boxShadow = cloneShadowLayers(layoutExtras.boxShadow);
+  if (layoutExtras && layoutExtras.textShadow && layoutExtras.textShadow.length > 0) extras.textShadow = cloneShadowLayers(layoutExtras.textShadow);
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
     if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
@@ -2445,10 +2541,25 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (parsed) boxShadow = parsed;
     }
   }
+  let shadowGroup = null;
+  let shadowRef = null;
   if (textShadow.length > 0 || boxShadow.length > 0) {
-    const handle = internShadow(table, { boxShadow, textShadow });
-    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, handle);
+    shadowGroup = { boxShadow, textShadow };
+    shadowRef = internShadow(table, shadowGroup);
+    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, shadowRef);
   }
+  // M819 computed typography strings. white-space mirrors the u32 slot written
+  // above from enumComputed, except unmapped keywords (break-spaces) survive
+  // verbatim; word-break / overflow-wrap resolve through the effective
+  // inherited string, default 'normal'. The legacy `word-wrap` spelling is
+  // folded onto `overflow-wrap` in normalizePropertyName, so both names
+  // compete in one cascade (priority decides across the alias).
+  const whiteSpace = normalizeWhiteSpaceKeyword(
+    effective.get('white-space'),
+    WHITE_SPACE_BY_ENUM[enumComputed['white-space']] || 'normal',
+  );
+  const wordBreak = normalizeWordBreakKeyword(effective.get('word-break'), 'normal');
+  const overflowWrap = normalizeOverflowWrapKeyword(effective.get('overflow-wrap'), 'normal');
 
   const transformRaw = effective.get('transform');
   if (transformRaw !== undefined) {
@@ -2672,7 +2783,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry, { boxShadow, textShadow, whiteSpace, wordBreak, overflowWrap });
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -2698,6 +2809,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     ma: marginAuto,
     ct: contentRaw,
     cp: boxExtras ? boxExtras.clipPath : null,
+    bs: shadowGroup ? shadowGroup.boxShadow : EMPTY_SHADOWS,
+    ts: textShadow,
+    ws: whiteSpace,
+    wb: wordBreak,
+    ow: overflowWrap,
   });
 
   return {
@@ -2718,6 +2834,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     inheritedEffective,
     inheritedFingerprint,
     textShadow,
+    boxShadow,
+    shadowGroup,
+    shadowRef,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
     enumComputed,
     gridStyle,
     boxExtras,
@@ -3083,10 +3205,13 @@ export class StyleResolver {
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
    * `backdrop-filter` function chains, `font-variant-numeric` keywords, the
-   * inherited computed `font-style`,
+   * inherited computed `font-style` / `white-space` / `word-break` /
+   * `overflow-wrap` keywords (M819),
    * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
    * composed `animation` / `transition` shorthands (see `getAnimationStyle`
-   * for the structured cascade result). Returns null when the
+   * for the structured cascade result). `box-shadow` / `text-shadow` layers
+   * ride the same record as `boxShadow` / `textShadow` (M819, emitted only
+   * when non-empty effective). Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or
    * none of those properties is effective on it. Shape and defaults are
    * described in the module header.
@@ -3097,7 +3222,70 @@ export class StyleResolver {
    */
   getBoxExtras(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
-    return entry ? entry.boxExtras : null;
+    if (!entry || !entry.boxExtras) return null;
+    // Copy-on-read for the shadow layer arrays (M819 r2): the cached record
+    // is the single object every caller shares, and its layers must never
+    // alias the interned side table or the entry's own arrays — a consumer
+    // normalizing layers in place would otherwise corrupt shared state
+    // across nodes. All other fields keep their cached-record identity.
+    const extras = entry.boxExtras;
+    if (!extras.boxShadow && !extras.textShadow) return extras;
+    const copy = { ...extras };
+    if (extras.boxShadow) copy.boxShadow = cloneShadowLayers(extras.boxShadow);
+    if (extras.textShadow) copy.textShadow = cloneShadowLayers(extras.textShadow);
+    return copy;
+  }
+
+  /**
+   * Read the resolved shadow layers of a node (or of its resolved
+   * pseudo-element when `pseudoElement` is given) without requiring a
+   * box-extras record (M819): extras-based consumers previously had to know
+   * the StyleRecord `AUX_SHADOW_REF` handle plus the `resolveTree` side
+   * table to reach `box-shadow` / `text-shadow` layers. Returns
+   * `{ boxShadow, textShadow, shadowRef }` where the layer arrays are the
+   * parsed `parseShadowList` layers (empty arrays when that side has no
+   * effective shadow; `textShadow` inherits, `boxShadow` does not), and
+   * `shadowRef` is the interned side-table handle also written to the
+   * element's StyleRecord `AUX_SHADOW_REF` slot (0xffffffff / `AUX_NONE`
+   * when no shadow applies). Returns null only when the node is unresolved,
+   * not an element, was dropped from the cache, or the pseudo-element name
+   * is malformed / not resolved — mirroring `getMarginAuto`'s null contract,
+   * so a resolved node without shadows still yields the empty layers.
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{boxShadow: object[], textShadow: object[], shadowRef: number}|null}
+   */
+  getStyleShadows(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      if (!entry) return null;
+      return {
+        boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+        textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
+        shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
+      };
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    if (!entry) return null;
+    return {
+      boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+      textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
+      shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
+    };
   }
 
   /**

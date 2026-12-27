@@ -84,6 +84,19 @@
 // correctly-typed arrays and fail with a structured INVALID_ARGUMENT instead
 // of a raw TypeError; BufferSource.buffer assignments fail closed on
 // non-buffer-like shapes with INVALID_STATE, matching start().
+//
+// Localized follow-ups (M837): createPanner() is a dedicated PannerNodeShim
+// (M617 gap 7, deferred by M729/M805) with spec-default position/orientation
+// AudioParams, validated panningModel/distanceModel enums and finite
+// refDistance/maxDistance/rolloff/cone fields, plus legacy
+// setPosition/setOrientation setters; the AudioListener gains the legacy
+// setPosition/setOrientation setters over its existing nine params; every
+// node exposes numberOfInputs/numberOfOutputs and gain-destination channel
+// counts (destination.numberOfChannels) for port-arity checks; connect/
+// disconnect additionally reject output/input selectors at or beyond the
+// node's channel count; AnalyserNode float get*Data now fill only the
+// available samples instead of the whole oversized array. Natural-end /
+// onended timeline scheduling (M617 gap 5/6) still has no playback timeline.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -93,8 +106,10 @@ const DEFAULT_SAMPLE_RATE = 48000;
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
-  'dynamics-compressor', 'stereo-panner',
+  'dynamics-compressor', 'stereo-panner', 'panner',
 ]);
+const PANNING_MODELS = new Set(['equalpower', 'HRTF']);
+const DISTANCE_MODELS = new Set(['linear', 'inverse', 'exponential']);
 const BIQUAD_TYPES = new Set([
   'lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass',
 ]);
@@ -461,6 +476,22 @@ function validatePortSelector(value, label) {
   }
 }
 
+// Port-arity guard (M837): a provided output/input selector must be below
+// the channel count on its side of the edge. channelCount=0 ('explicit'
+// mono upmix in the spec) permits only the omitted-selector form, which is
+// the port the M805 perf guard exercises; any explicit index >= 1 still
+// fails, and index 0 on a 0-channel node is accepted as that omitted form.
+function assertPortWithinChannels(node, selector, label, kind) {
+  if (selector === undefined || !node) return;
+  const count = node.channelCount;
+  if (typeof count === 'number' && !(count === 0 && Number(selector) === 0)
+    && Number(selector) >= count) {
+    throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+      label + ' ' + selector + ' is at or beyond the node channelCount ' + count,
+      { selector, channelCount: count, kind });
+  }
+}
+
 function brandNode(node) {
   Object.defineProperty(node, '__airAudio', {
     value: true, enumerable: false, configurable: true,
@@ -533,6 +564,32 @@ export class AudioNodeShim {
     if (o.channelInterpretation !== undefined) {
       this.channelInterpretation = o.channelInterpretation;
     }
+    // Port counts (M837): numberOfInputs/numberOfOutputs are part of the
+    // public WebAudio surface. Merger/splitter already expose their element
+    // counts; every other node here is 1-in/1-out except sources and the
+    // destination. connect/disconnect port-arity checks read these.
+    let inputs = 1;
+    let outputs = 1;
+    if (kind === 'buffer-source' || kind === 'oscillator') inputs = 0;
+    if (kind === 'destination') outputs = 0;
+    if (kind === 'channel-merger') {
+      inputs = Number.isInteger(o.numberOfInputs) && o.numberOfInputs >= 1
+        ? o.numberOfInputs : 1;
+      outputs = 1;
+    }
+    if (kind === 'channel-splitter') {
+      inputs = 1;
+      outputs = Number.isInteger(o.numberOfOutputs) && o.numberOfOutputs >= 1
+        ? o.numberOfOutputs : 1;
+    }
+    Object.defineProperty(this, 'numberOfInputs', {
+      enumerable: true, configurable: true,
+      value: inputs, writable: false,
+    });
+    Object.defineProperty(this, 'numberOfOutputs', {
+      enumerable: true, configurable: true,
+      value: outputs, writable: false,
+    });
     brandNode(this);
   }
 
@@ -543,13 +600,16 @@ export class AudioNodeShim {
     // output/input selectors are accepted for signature compatibility but the
     // silent graph records a single edge per (source, destination) pair.
     // Provided selectors must still be non-negative integers (M805): negative
-    // or NaN selectors were silently ignored before.
+    // or NaN selectors were silently ignored before. Selectors at or beyond
+    // the channel count are rejected too (M837).
     validatePortSelector(output, 'connect output');
     validatePortSelector(input, 'connect input');
+    assertPortWithinChannels(this, output, 'connect output', this._kind);
     // Real WebAudio also allows connecting a node output into an AudioParam
     // (e.g. an LFO oscillator -> gain.gain). The silent graph records that as
     // a param edge and returns the param, mirroring the node-chain return.
     if (destination instanceof AudioParamShim) {
+      assertPortWithinChannels(this, input, 'connect input', this._kind);
       assertContextOpen(this._context, 'connect', this._kind);
       const owner = destination._owner;
       // Owner is usually a node (context via owner._context); listener params
@@ -575,6 +635,7 @@ export class AudioNodeShim {
     }
     assertContextOpen(this._context, 'connect', this._kind);
     assertContextOpen(destination._context, 'connect', this._kind);
+    assertPortWithinChannels(destination, input, 'connect input', this._kind);
     assertSameContext(this, destination, 'connect');
     if (!this._connections.has(destination)) {
       this._connections.add(destination);
@@ -589,12 +650,14 @@ export class AudioNodeShim {
   disconnect(destination, output, input) {
     validatePortSelector(output, 'disconnect output');
     validatePortSelector(input, 'disconnect input');
+    assertPortWithinChannels(this, output, 'disconnect output', this._kind);
     assertContextOpen(this._context, 'disconnect', this._kind);
     // Edge-kind symmetry: disconnect(param) removes only that param edge,
     // disconnect(node) removes only that node edge, disconnect() removes all
     // edges. A targeted disconnect against an absent edge throws
     // NOT_CONNECTED, mirroring the node-edge convention.
     if (destination instanceof AudioParamShim) {
+      assertPortWithinChannels(this, input, 'disconnect input', this._kind);
       if (!this._paramConnections.has(destination)) {
         throw createAirAudioError(Error, CODES.NOT_CONNECTED,
           'node is not connected to the given destination', { kind: this._kind });
@@ -1005,12 +1068,129 @@ export class DestinationNodeShim extends AudioNodeShim {
     super(context, 'destination', hooks);
     // maxChannelCount is read-only in the spec (M805): a writable plain field
     // accepted maxChannelCount = 99 silently (probe). Getter-only accessor.
+    // numberOfChannels mirrors the destination's playback channel count
+    // (M837): games branch on it to pick mono/stereo assets.
     let maxChannelCountValue = 2;
     Object.defineProperty(this, 'maxChannelCount', {
       enumerable: true, configurable: true,
       get() { return maxChannelCountValue; },
     });
+    Object.defineProperty(this, 'numberOfChannels', {
+      enumerable: true, configurable: true,
+      get() { return maxChannelCountValue; },
+    });
     void maxChannelCountValue;
+  }
+}
+
+// Dedicated PannerNode class (M837, M617 gap 7): position/orientation are
+// AudioParams with spec defaults, panningModel/distanceModel are validated
+// enums, and refDistance/maxDistance/rolloffFactor/cone* are finite validated
+// fields. Legacy setPosition/setOrientation write the params.
+export class PannerNodeShim extends AudioNodeShim {
+  constructor(context, hooks) {
+    super(context, 'panner', hooks);
+    const onParam = hooks && hooks.onParam;
+    const param = (name, intrinsic) => (new AudioParamShim(this, name, intrinsic, { onEvent: onParam }));
+    this.positionX = param('positionX', 0);
+    this.positionY = param('positionY', 0);
+    this.positionZ = param('positionZ', 0);
+    this.orientationX = param('orientationX', 1);
+    this.orientationY = param('orientationY', 0);
+    this.orientationZ = param('orientationZ', 0);
+    let panningModelValue = 'equalpower';
+    let distanceModelValue = 'inverse';
+    let refDistanceValue = 1;
+    let maxDistanceValue = 10000;
+    let rolloffFactorValue = 1;
+    let coneInnerAngleValue = 360;
+    let coneOuterAngleValue = 360;
+    let coneOuterGainValue = 0;
+    const finiteField = (label, initial, assign) => {
+      Object.defineProperty(this, label, {
+        enumerable: true, configurable: true,
+        get() { return assign.get(); },
+        set(next) { assign.set(next); },
+      });
+      void initial;
+    };
+    Object.defineProperty(this, 'panningModel', {
+      enumerable: true, configurable: true,
+      get() { return panningModelValue; },
+      set(next) {
+        const model = String(next);
+        if (!PANNING_MODELS.has(model)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported panningModel: ' + model, { panningModel: next });
+        }
+        panningModelValue = model;
+      },
+    });
+    Object.defineProperty(this, 'distanceModel', {
+      enumerable: true, configurable: true,
+      get() { return distanceModelValue; },
+      set(next) {
+        const model = String(next);
+        if (!DISTANCE_MODELS.has(model)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported distanceModel: ' + model, { distanceModel: next });
+        }
+        distanceModelValue = model;
+      },
+    });
+    const numericField = (label, getValue, setValue, isValid, rule) => {
+      finiteField(label, undefined, {
+        get: getValue,
+        set(next) {
+          const n = coerceFinite(next);
+          if (n === null || !isValid(n)) {
+            throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+              'PannerNode ' + label + ' must be ' + rule, { [label]: next });
+          }
+          setValue(n);
+        },
+      });
+    };
+    numericField('refDistance', () => refDistanceValue, (n) => { refDistanceValue = n; },
+      (n) => n > 0, 'positive and finite');
+    numericField('maxDistance', () => maxDistanceValue, (n) => { maxDistanceValue = n; },
+      (n) => n > 0, 'positive and finite');
+    numericField('rolloffFactor', () => rolloffFactorValue, (n) => { rolloffFactorValue = n; },
+      (n) => n >= 0, 'finite and non-negative');
+    numericField('coneInnerAngle', () => coneInnerAngleValue, (n) => { coneInnerAngleValue = n; },
+      (n) => n >= 0 && n <= 360, 'finite and in [0, 360]');
+    numericField('coneOuterAngle', () => coneOuterAngleValue, (n) => { coneOuterAngleValue = n; },
+      (n) => n >= 0 && n <= 360, 'finite and in [0, 360]');
+    numericField('coneOuterGain', () => coneOuterGainValue, (n) => { coneOuterGainValue = n; },
+      (n) => n >= 0 && n <= 1, 'finite and in [0, 1]');
+  }
+
+  setPosition(x, y, z) {
+    const px = finiteNumber(x);
+    const py = finiteNumber(y);
+    const pz = finiteNumber(z);
+    if (px === null || py === null || pz === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'PannerNode.setPosition requires finite x/y/z', { kind: this._kind });
+    }
+    this.positionX.value = px;
+    this.positionY.value = py;
+    this.positionZ.value = pz;
+    return this;
+  }
+
+  setOrientation(x, y, z) {
+    const ox = finiteNumber(x);
+    const oy = finiteNumber(y);
+    const oz = finiteNumber(z);
+    if (ox === null || oy === null || oz === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'PannerNode.setOrientation requires finite x/y/z', { kind: this._kind });
+    }
+    this.orientationX.value = ox;
+    this.orientationY.value = oy;
+    this.orientationZ.value = oz;
+    return this;
   }
 }
 
@@ -1178,17 +1358,45 @@ export class AudioContextShim {
   get sampleRate() { return this._sampleRate; }
   get listener() {
     if (!this._listener) {
-      this._listener = {
-        positionX: new AudioParamShim(this, 'positionX', 0, { onEvent: this._hooks.onParam }),
-        positionY: new AudioParamShim(this, 'positionY', 0, { onEvent: this._hooks.onParam }),
-        positionZ: new AudioParamShim(this, 'positionZ', 0, { onEvent: this._hooks.onParam }),
-        forwardX: new AudioParamShim(this, 'forwardX', 0, { onEvent: this._hooks.onParam }),
-        forwardY: new AudioParamShim(this, 'forwardY', 0, { onEvent: this._hooks.onParam }),
-        forwardZ: new AudioParamShim(this, 'forwardZ', -1, { onEvent: this._hooks.onParam }),
-        upX: new AudioParamShim(this, 'upX', 0, { onEvent: this._hooks.onParam }),
-        upY: new AudioParamShim(this, 'upY', 0, { onEvent: this._hooks.onParam }),
-        upZ: new AudioParamShim(this, 'upZ', 1, { onEvent: this._hooks.onParam }),
+      const onParam = this._hooks.onParam;
+      const listener = {
+        positionX: new AudioParamShim(this, 'positionX', 0, { onEvent: onParam }),
+        positionY: new AudioParamShim(this, 'positionY', 0, { onEvent: onParam }),
+        positionZ: new AudioParamShim(this, 'positionZ', 0, { onEvent: onParam }),
+        forwardX: new AudioParamShim(this, 'forwardX', 0, { onEvent: onParam }),
+        forwardY: new AudioParamShim(this, 'forwardY', 0, { onEvent: onParam }),
+        forwardZ: new AudioParamShim(this, 'forwardZ', -1, { onEvent: onParam }),
+        upX: new AudioParamShim(this, 'upX', 0, { onEvent: onParam }),
+        upY: new AudioParamShim(this, 'upY', 0, { onEvent: onParam }),
+        upZ: new AudioParamShim(this, 'upZ', 1, { onEvent: onParam }),
+        // Legacy setters (M837): older WebAudio game code calls
+        // listener.setPosition/setOrientation instead of writing params.
+        setPosition(x, y, z) {
+          const px = finiteNumber(x);
+          const py = finiteNumber(y);
+          const pz = finiteNumber(z);
+          if (px === null || py === null || pz === null) {
+            throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+              'AudioListener.setPosition requires finite x/y/z');
+          }
+          this.positionX.value = px;
+          this.positionY.value = py;
+          this.positionZ.value = pz;
+        },
+        setOrientation(x, y, z) {
+          const ox = finiteNumber(x);
+          const oy = finiteNumber(y);
+          const oz = finiteNumber(z);
+          if (ox === null || oy === null || oz === null) {
+            throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+              'AudioListener.setOrientation requires finite x/y/z');
+          }
+          this.forwardX.value = ox;
+          this.forwardY.value = oy;
+          this.forwardZ.value = oz;
+        },
       };
+      this._listener = listener;
     }
     return this._listener;
   }
@@ -1265,6 +1473,11 @@ export class AudioContextShim {
   createStereoPanner() {
     this._assertOpen('createStereoPanner');
     return this._track(new StereoPannerNodeShim(this, this._hooks));
+  }
+
+  createPanner() {
+    this._assertOpen('createPanner');
+    return this._track(new PannerNodeShim(this, this._hooks));
   }
 
   createDelay(maxDelayTime) {
@@ -1420,10 +1633,16 @@ export class AudioContextShim {
       return true;
     };
     node.getFloatFrequencyData = (arr) => {
-      if (requireAnalyserArray(arr, Float32Array, 'getFloatFrequencyData')) arr.fill(-100);
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatFrequencyData')) {
+        // Fill only the available bins (M837): an oversized array keeps its
+        // tail, matching the byte variants' subarray copy above.
+        arr.subarray(0, node.frequencyBinCount).fill(-100);
+      }
     };
     node.getFloatTimeDomainData = (arr) => {
-      if (requireAnalyserArray(arr, Float32Array, 'getFloatTimeDomainData')) arr.fill(0);
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatTimeDomainData')) {
+        arr.subarray(0, node.fftSize).fill(0);
+      }
     };
     node.getByteFrequencyData = (arr) => {
       if (requireAnalyserArray(arr, Uint8Array, 'getByteFrequencyData')) {

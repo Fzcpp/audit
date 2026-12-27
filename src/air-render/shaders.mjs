@@ -58,6 +58,16 @@
  *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
  *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
  *                            远处空白 strokeCov=0 被 discard，只画空心描边，不铺灰底。非 GLYPH 忽略本位。
+ *   bit8 (256) GLYPH_GRADIENT_FILL 渐变透字填充（M820，background-clip:text）：仅 GLYPH 类生效；
+ *                            填充色不再取 aColor tint，而是按片元布局坐标在元素框内求渐变。
+ *                            打包约定（batch.mjs createInstanceFields）：aColor 复用为
+ *                            [gradCenterX, gradCenterY, angleDeg|radialRx, gradLen|radialRy]
+ *                            （线性：中心为元素框中心 CSS px、gradLen 为渐变线长；径向：
+ *                            中心为绝对中心 CSS px、rx/ry 为椭圆半径 CSS px），
+ *                            aRadius 复用为 [stopBase, stopCount, mode(0 线性/1 径向), 0]
+ *                            （本模式下 aRadius 不作圆角，covOuter 按零圆角计算）。
+ *                            GRADIENT_REPEAT 位同理控制 t 的 fract/clamp。描边与渐变填充
+ *                            可同置：描边仍占 aExtra/aBorderColor，填充在描边分支改取渐变色。
  *   bit7 (128) CLIP_PATH    具体 clip-path 形状裁剪（M788）：aParams.z（auxHandle）为 clip 数据
  *                            纹理行槽，形状在 uClipTable（TEXTURE_UNIT_CLIP=2）中按
  *                            CLIP_TABLE_LAYOUT 布局；片元在全部 kind/阴影分支发射前以
@@ -89,9 +99,13 @@ export const INSTANCE_FLAGS = Object.freeze({
   GLYPH_RGBA: 32,
   GLYPH_STROKE: 64,
   CLIP_PATH: 128,
+  // M820: gradient-through-glyph fill (background-clip:text). Bit 8 keeps the
+  // low-8-bit range used by M788 so older masks/tests still describe bits 0..7;
+  // INSTANCE_FLAGS_KNOWN_MASK below widens to 0x1ff.
+  GLYPH_GRADIENT_FILL: 256,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0xff;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x1ff;
 
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
@@ -185,6 +199,7 @@ export const MAIN_VERTEX_SHADER = [
   'out vec2 vHalfSizePx;',
   'out vec2 vScreenPos;',
   'out vec2 vQuadUv;',
+  'out vec2 vLayoutPx;',
   'flat out vec4 vSizePx;',
   'flat out vec4 vRadius;',
   'flat out vec4 vColor;',
@@ -217,6 +232,7 @@ export const MAIN_VERTEX_SHADER = [
   '  vHalfSizePx = halfSize * uDpr;',
   '  vSizePx = vec4(size * uDpr, 0.0, 0.0);',
   '  vScreenPos = screenPos;',
+  '  vLayoutPx = screenPos + uClipScroll;',
   '  vQuadUv = aQuadPos;',
   '  vRadius = aRadius;',
   '  vColor = aColor;',
@@ -242,6 +258,7 @@ export const MAIN_FRAGMENT_SHADER = [
   'in vec2 vHalfSizePx;',
   'in vec2 vScreenPos;',
   'in vec2 vQuadUv;',
+  'in vec2 vLayoutPx;',
   'flat in vec4 vSizePx;',
   'flat in vec4 vRadius;',
   'flat in vec4 vColor;',
@@ -271,6 +288,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`,
   `const int FLAG_GLYPH_STROKE = ${INSTANCE_FLAGS.GLYPH_STROKE};`,
   `const int FLAG_CLIP_PATH = ${INSTANCE_FLAGS.CLIP_PATH};`,
+  `const int FLAG_GLYPH_GRADIENT_FILL = ${INSTANCE_FLAGS.GLYPH_GRADIENT_FILL};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -343,6 +361,26 @@ export const MAIN_FRAGMENT_SHADER = [
   '    p0 = pi;',
   '  }',
   '  return fallbackPremul;',
+  '}',
+  '// M820: gradient-through-glyph fill color (premultiplied) at a layout-frame',
+  '// point. Packing (batch.mjs): vColor=[cx, cy, angle|rx, len|ry] (CSS px),',
+  '// vRadius=[stopBase, stopCount, mode(0 linear/1 radial), 0]. Linear t follows',
+  '// the LINEAR_GRAD branch geometry; radial t is the elliptical distance.',
+  'vec4 glyphGradientPremul(vec2 p, int flags) {',
+  '  int stopBase = int(vRadius.x + 0.5);',
+  '  int stopCount = int(vRadius.y + 0.5);',
+  '  float t;',
+  '  if (vRadius.z > 0.5) {',
+  '    vec2 radii = max(vColor.zw, vec2(0.0001));',
+  '    t = length((p - vColor.xy) / radii);',
+  '  } else {',
+  '    float angleRad = radians(vColor.z);',
+  '    vec2 dir = vec2(sin(angleRad), -cos(angleRad));',
+  '    float len = max(vColor.w, 0.0001);',
+  '    t = dot(p - vColor.xy, dir) / len + 0.5;',
+  '  }',
+  '  t = ((flags & FLAG_GRADIENT_REPEAT) != 0) ? fract(t) : clamp(t, 0.0, 1.0);',
+  '  return sampleGradientPremul(t, stopBase, stopCount);',
   '}',
   'vec4 combineFillAndBorder(vec4 unitPremulFill, float covOuter, float covInner, float borderW, vec4 bCol) {',
   '  if (borderW <= 0.0 || bCol.a <= 0.0) {',
@@ -558,6 +596,14 @@ export const MAIN_FRAGMENT_SHADER = [
   '      texel = vec4(1.0, 1.0, 1.0, texel.r);',
   '    }',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_GRADIENT_FILL) != 0 && (flags & FLAG_GLYPH_STROKE) == 0) {',
+  '      float sharpCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, vec4(0.0)), 0.0, 1.0);',
+  '      vec4 gradFill = glyphGradientPremul(vLayoutPx, flags) * clamp(texel.a, 0.0, 1.0);',
+  '      vec4 gradOutG = gradFill * sharpCov * clipCov;',
+  '      if (gradOutG.a <= 0.0) discard;',
+  '      outColor = gradOutG;',
+  '      return;',
+  '    }',
   '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_STROKE) != 0) {',
   '      // -webkit-text-stroke (M668): cells store coverage, not SDF. Estimate',
   '      // signed distance from an 8-tap coverage ring, then band to width strokeW',
@@ -585,8 +631,10 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float fillCov = clamp(texel.a, 0.0, 1.0);',
   '      float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);',
   '      vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
-  '      vec4 fillPremul = toPremul(vColor) * fillCov;',
-  '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter * clipCov;',
+  '      bool gradFill = (flags & FLAG_GLYPH_GRADIENT_FILL) != 0;',
+  '      vec4 fillPremul = gradFill ? glyphGradientPremul(vLayoutPx, flags) * fillCov : toPremul(vColor) * fillCov;',
+  '      float strokeBoxCov = gradFill ? clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, vec4(0.0)), 0.0, 1.0) : covOuter;',
+  '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * strokeBoxCov * clipCov;',
   '      if (outC.a <= 0.0) {',
   '        discard;',
   '      }',

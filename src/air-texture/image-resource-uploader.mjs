@@ -225,8 +225,19 @@ export function createImageResourceUploader(options = {}) {
   let textureManager = options.textureManager !== undefined && options.textureManager !== null
     ? options.textureManager
     : null;
-  if (textureManager !== null && (typeof textureManager.createTexture !== 'function')) {
-    throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
+  if (textureManager !== null) {
+    // A throwing createTexture getter must fail with the documented
+    // validation error, not leak the raw getter throw (M829, mirroring
+    // releaseTex's guarded-read contract).
+    let createTextureFn;
+    try {
+      createTextureFn = textureManager.createTexture;
+    } catch (_createReadError) {
+      createTextureFn = undefined;
+    }
+    if (typeof createTextureFn !== 'function') {
+      throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
+    }
   }
   const gl = options.gl !== undefined && options.gl !== null ? options.gl : null;
 
@@ -502,7 +513,20 @@ export function createImageResourceUploader(options = {}) {
 
     let texId;
     try {
-      texId = manager.createTexture(createOptions);
+      // Read the method guarded (M829): a manager whose createTexture getter
+      // throws after construction must record/fail-closed with the getter's
+      // own error (M750 contract), not propagate unrecorded or be masked
+      // behind a generic missing-method error.
+      const createTextureFn = safeManagerRead(manager, 'createTexture');
+      if (createTextureFn === undefined) {
+        // Guarded read failed (throwing getter): re-read unguarded inside
+        // this try so the getter's own error is what records.
+        texId = manager.createTexture(createOptions);
+      } else if (typeof createTextureFn !== 'function') {
+        throw new TypeError('createImageResourceUploader: textureManager must provide createTexture');
+      } else {
+        texId = createTextureFn.call(manager, createOptions);
+      }
     } catch (err) {
       // Fail closed: a failed re-allocation unpublishes any previously
       // published entry for the src so no stale quad can draw (P2-1).
@@ -1049,9 +1073,12 @@ export function createImageResourceUploader(options = {}) {
         entry = entries.get(String(srcOrPage)) || null;
       }
       if (!entry) return null;
-      if (!textureManager || typeof textureManager.getTextureHandle !== 'function') return null;
+      // Guard the read as well as the call (M829): a throwing
+      // getTextureHandle getter must degrade to the documented null.
+      const getHandleFn = safeManagerRead(textureManager, 'getTextureHandle');
+      if (typeof getHandleFn !== 'function') return null;
       try {
-        return textureManager.getTextureHandle(entry.texId);
+        return getHandleFn.call(textureManager, entry.texId);
       } catch (_handleError) {
         return null;
       }

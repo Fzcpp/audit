@@ -184,6 +184,8 @@ export function createFakeCdpClient(options = {}) {
                     ? sample.qualityPin
                     : { renderScale: null, autoQuality: null },
                   audioRequested: typeof sample.audioRequested === 'boolean' ? sample.audioRequested : null,
+                  embedded: typeof sample.embedded === 'boolean' ? sample.embedded : null,
+                  frozenClockMs: typeof sample.frozenClockMs === 'number' ? sample.frozenClockMs : null,
                   bootOptions: sample.bootOptions && typeof sample.bootOptions === 'object' ? sample.bootOptions : null,
                 }),
               },

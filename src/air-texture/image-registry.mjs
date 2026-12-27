@@ -95,9 +95,17 @@ function buildTextureOptions(entry, decoded) {
   return opts;
 }
 
+function safeCreateTextureRead(manager) {
+  try {
+    return manager ? manager.createTexture : undefined;
+  } catch (_createReadError) {
+    return undefined;
+  }
+}
+
 export function createImageRegistry(options = {}) {
   if (!isObjectLike(options) || !isObjectLike(options.textureManager)
-    || typeof options.textureManager.createTexture !== 'function') {
+    || typeof safeCreateTextureRead(options.textureManager) !== 'function') {
     throw new TypeError('createImageRegistry: options.textureManager with createTexture is required');
   }
   const decodeImageBytes = options.decodeImageBytes;
@@ -204,7 +212,19 @@ export function createImageRegistry(options = {}) {
           decoded = await decodeImageBytes(entry.bytes, entry.mime);
         }
 
-        texId = textureManager.createTexture(buildTextureOptions(entry, decoded));
+        // Guarded read (M829): a createTexture getter flipped to throw
+        // after construction settles as a normal load error (state
+        // 'error', getError/getStats recorded) instead of escaping run().
+        // On a failed read, re-read unguarded inside this try so the
+        // getter's own error is the recorded settle.
+        const createTextureFn = safeCreateTextureRead(textureManager);
+        if (createTextureFn === undefined) {
+          texId = textureManager.createTexture(buildTextureOptions(entry, decoded));
+        } else if (typeof createTextureFn !== 'function') {
+          throw new TypeError('image-registry.load: textureManager.createTexture is not available');
+        } else {
+          texId = createTextureFn.call(textureManager, buildTextureOptions(entry, decoded));
+        }
 
         if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
           releaseTextureBestEffort(texId);

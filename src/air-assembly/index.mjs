@@ -16,6 +16,7 @@ export * from './background-layers-adapter.mjs';
 export * from './clip-path.mjs';
 export * from './pseudo-elements.mjs';
 export * from './image-resources.mjs';
+export * from './svg-resources.mjs';
 export * from './texture-pipeline.mjs';
 export * from './assembly.mjs';
 export * from './browser-bootstrap.mjs';

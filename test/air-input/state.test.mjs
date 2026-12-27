@@ -701,7 +701,7 @@ test('focus transition from an externally focused element enqueues PSEUDO_CLASS 
   const h = focusScene();
   h.btn.focus();
   assert.equal(h.d.activeElement, h.btn);
-  assert.equal(h.btn._hasPseudo('focus'), false, 'VNode focus() only sets activeElement');
+  assert.equal(h.btn._hasPseudo('focus'), true, 'M842: VNode focus() now lands :focus itself (bare focus, no bridge round-trip)');
   batchOf(h.d);
 
   assert.equal(h.bridge.handleInput(ev('pointerdown', 150, 20, { pointerId: 1, buttons: 1, timeStamp: 1000 })), true);

@@ -38,7 +38,7 @@ test('M613 createInstanceFields: GLYPH textStroke sets flag, aExtra and border c
     textStroke: { width: 2, color: { r: 1, g: 0, b: 0, a: 1 } },
   }));
   assert.equal(f.aParams[3] & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
-  assert.deepEqual(f.aExtra, [2, 1.5, 0, 0]);
+  assert.deepEqual(f.aExtra, [2, 1.0, 0, 0]); // M820: default soft edge narrowed 1.5 -> 1.0
   assert.deepEqual(f.aBorderColor, [1, 0, 0, 1]);
   assert.deepEqual(f.aColor, [1, 1, 1, 1]); // fill tint untouched
 
@@ -46,7 +46,7 @@ test('M613 createInstanceFields: GLYPH textStroke sets flag, aExtra and border c
     strokeWidth: 3, strokeColor: [0, 1, 0, 0.5], sdfRadiusPx: 2.5,
   }));
   assert.equal(flat.aParams[3] & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
-  assert.deepEqual(flat.aExtra, [3, 2.5, 0, 0]);
+  assert.deepEqual(flat.aExtra, [3, 1.0, 0, 0]); // M820: explicit 2.5 clamps to AA scale
   assert.deepEqual(flat.aBorderColor, [0, 1, 0, 0.5]);
 
   const radiusInBox = createInstanceFields(glyphSpec({
@@ -173,7 +173,7 @@ test('M613 renderer: stroked glyph instances upload with flag/extra/border intac
   const flags1 = Math.round(uploaded[base1 + 23]); // aParams.w at offset 20+3
   assert.equal(flags0 & INSTANCE_FLAGS.GLYPH_STROKE, 0);
   assert.equal(flags1 & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
-  assert.deepEqual([uploaded[base1 + OFF_EXTRA], uploaded[base1 + OFF_EXTRA + 1]], [2, 1.5]);
+  assert.deepEqual([uploaded[base1 + OFF_EXTRA], uploaded[base1 + OFF_EXTRA + 1]], [2, 1.0]); // M820 narrowed default
   assert.deepEqual(
     [uploaded[base1 + OFF_BORDER], uploaded[base1 + OFF_BORDER + 1], uploaded[base1 + OFF_BORDER + 2], uploaded[base1 + OFF_BORDER + 3]],
     [1, 0, 0, 1],

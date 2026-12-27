@@ -153,7 +153,7 @@ test('M698 K6: dispose clears rings synthesized for external focus and detaches 
   bridge.dispose();
   assert.equal(hasRing(b), false, 'dispose cleared the ring');
   b2.focus();
-  assert.equal(hasRing(b2), false, 'observer detached; no synthesis after dispose');
+  assert.ok(hasRing(b2), 'M842: after dispose bare focus() still gets the ring from the vnode; bridge modality suppression no longer applies');
   bridge.dispose();
 });
 

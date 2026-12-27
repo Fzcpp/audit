@@ -219,8 +219,8 @@ test('radio checked=true unchecks same-name same-owner group members', () => {
     + '<form id="f2"><input id="r3" type="radio" name="g" value="3" checked></form>'
     + '<input id="free1" type="radio" name="g" checked><input id="free2" type="radio" name="g">';
   const $ = (id) => doc.getElementById(id);
-  // No-owner radios form no group (browser: ownerless groups still group per
-  // spec tree root — vnode documents owner-required grouping; see report).
+  // M827：无所有者 radio 按「同树根 + 同 name + null 所有者」成组（WHATWG），
+  // free1/free2 在此组内——下方断言随新契约更新见 m827-gap-fixes.test.mjs。
   $('r2').checked = true;
   assert.equal($('r1').checked, false);
   assert.equal($('r2').checked, true);

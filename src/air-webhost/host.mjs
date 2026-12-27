@@ -209,6 +209,7 @@ export function createAirWebHost(options = {}) {
   const resizeObserverService = createResizeObserverService({
     doc,
     nativeCtor: nativeResizeObserverCtor,
+    getDevicePixelRatio: () => currentViewport.dpr,
     isDisposed: () => disposed,
     onCallbackError: (err) => {
       hostConsole.error('ResizeObserver callback threw:', err);

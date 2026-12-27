@@ -316,6 +316,7 @@ function planItemRequiresCanonicalization(item) {
   // (the raw resolver/plan array form, which `packRenderPlan` writes as a
   // plain fill with no shadow slots) needs the same repack so its layers
   // become OUTER/INSET_SHADOW instances instead of vanishing.
+  if (planItemHasGlyphGradient(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
@@ -329,6 +330,19 @@ function planItemRequiresCanonicalization(item) {
 // expansion guardrails (box-shadow carriers, transparent fills, missing
 // rects) live in expandGlyphTextShadowSpecs, so a non-expanding item keeps
 // returning false here and never forces a needless repack.
+// M820: a GLYPH plan item carrying a textGradient source must go through
+// the repack path so createInstanceFields interns its stops and stamps
+// GLYPH_GRADIENT_FILL (mirrors the text-shadow/box-shadow repack triggers).
+function planItemHasGlyphGradient(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const tg = item.textGradient !== undefined ? item.textGradient : (inner ? inner.textGradient : undefined);
+    if (tg === undefined || tg === null) return false;
+    const kind = item.kind !== undefined ? Math.round(finiteNumber(item.kind, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+    return kind === RENDER_KIND.GLYPH;
+  } catch (_e) { return false; }
+}
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
@@ -1261,6 +1275,7 @@ export class WebGL2InstancedRenderer {
         else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
+      if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) out.needGrad = true; // M820
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
         const page = Math.round(instances[base + PARAMS_OFFSET + 1]);

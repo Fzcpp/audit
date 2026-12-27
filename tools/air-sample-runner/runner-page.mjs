@@ -42,6 +42,24 @@
  *                         (M812, M736-B3 follow-up: default installs the air-audio
  *                         shim before game scripts run). `1`/`true` (and omit)
  *                         install the shim.
+ *   ?embedded=0            present the virtual game window as standalone (M816,
+ *                         M796 gap #4): the webhost always installs an embedded
+ *                         parent/top proxy, so iframe-detecting games render their
+ *                         hub-exit affordances (boxhead「返回游戏厅」label swap,
+ *                         fruit-ninja footer exit button) that a standalone Chrome
+ *                         original never shows. `0`/`false`/`off` (and the
+ *                         alias `?standalone=1`) patch the virtual window's
+ *                         parent/top to itself before boot so those affordances
+ *                         stay hidden, matching the standalone original. Default
+ *                         (and omit) keeps the embedded presentation.
+ *   ?frozen-clock=<ms>     frozen-clock capture (M816, M796 gap #5): pin the
+ *                         boot virtual clock at `<ms>` (non-negative finite,
+ *                         forwarded as `virtualTime`) so canvas-phase animations
+ *                         capture at a fixed phase instead of wherever the wall
+ *                         clock lands. `1`/`true` pin at 0; omitted leaves the
+ *                         live clock untouched. Junk values are refused at the
+ *                         page layer (recorded as null, never snapped to 0
+ *                         silently for a malformed number).
  *
  * When the sample server runs with `--system-fonts` (opt-in local font parity), the runner
  * config carries `fontsManifestUrl: '/fonts/manifest'` so `browser-boot.mjs` loads the served
@@ -119,6 +137,49 @@ function parseAudioDisabled(raw) {
   return v === '0' || v === 'false' || v === 'off' || v === 'no' || v === 'disable' || v === 'disabled';
 }
 
+// M816 (M796 gap #4): embedded presentation is the runner default (the webhost
+// always installs an embedded parent/top proxy). Only an explicit opt-out
+// (`?embedded=0`) — or its alias `?standalone=1` — requests the standalone
+// presentation that matches a top-level Chrome original. Mirror of the audio
+// explicit-value opt-out: junk never disables.
+function parseEmbeddedDisabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '0' || v === 'false' || v === 'off' || v === 'no' || v === 'disable' || v === 'disabled';
+}
+
+function parseStandaloneEnabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on' || v === 'yes';
+}
+
+// M816 (M796 gap #5): frozen-clock capture pins the boot virtual clock.
+// `?frozen-clock=<ms>` forwards the ms seed; `1`/`true`/`on`/`yes` pin at 0.
+// Returns `{ frozenClockMs }` with null when unset/junk — a bare
+// `?frozen-clock` flag (boolean true from a query parser) does not pin, and
+// a malformed number is recorded null rather than silently snapped to 0.
+const FROZEN_CLOCK_TRUE_VALUES = new Set(['1', 'true', 'on', 'yes']);
+const FROZEN_CLOCK_MAX_MS = 3600000;
+
+function parseFrozenClockMs(raw) {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim();
+  if (v === '') return null;
+  if (FROZEN_CLOCK_TRUE_VALUES.has(v.toLowerCase())) return 0;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_MS) return null;
+  return n;
+}
+
+// Last-resort sanitiser for a frozen-clock value arriving as a JSON number
+// (report/options layer): finite non-negative within the same cap survives,
+// anything else is null (never fabricated).
+function sanitizeFrozenClockMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > FROZEN_CLOCK_MAX_MS) return null;
+  return value;
+}
+
 /**
  * Resolve the runner page configuration from the server options + query parameters.
  * `options`: `{ gameId, gameDir, baseUrl, query }` (query values are already decoded strings).
@@ -161,6 +222,17 @@ export function resolveRunnerConfig(options = {}) {
   // audio installs by default (M736-B3) and only an explicit opt-out disables.
   const holdClockWhileMediaGated = parseHoldClockEnabled(query['hold-clock']);
   const audio = parseAudioDisabled(query.audio) ? false : true;
+  // M816 (M796 gap #4): embedded presentation is the default; `?embedded=0`
+  // (or the alias `?standalone=1`) requests standalone. Programmatic callers
+  // may pass `options.embedded === false` / `options.standalone === true`.
+  const embedded = !(parseEmbeddedDisabled(query.embedded)
+    || parseStandaloneEnabled(query.standalone)
+    || options.embedded === false
+    || options.standalone === true);
+  // M816 (M796 gap #5): frozen-clock pin. Query wins; programmatic callers
+  // may pass a numeric `options.frozenClockMs` (sanitised, junk -> null).
+  const frozenClockMs = parseFrozenClockMs(query['frozen-clock'])
+    ?? sanitizeFrozenClockMs(options.frozenClockMs);
   return {
     gameId,
     gameBaseUrl,
@@ -176,6 +248,8 @@ export function resolveRunnerConfig(options = {}) {
     pinAutoQuality,
     holdClockWhileMediaGated,
     audio,
+    embedded,
+    frozenClockMs,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -203,6 +277,11 @@ export function renderRunnerPage(options = {}) {
     // the audio default is explicit in the page config.
     holdClockWhileMediaGated: cfg.holdClockWhileMediaGated,
     audio: cfg.audio,
+    // M816 (M796 gaps #4/#5): always carry the resolved embedded presentation
+    // so the default is explicit in the page config; the frozen-clock pin is
+    // carried only when requested (its absence means the live clock).
+    embedded: cfg.embedded,
+    ...(cfg.frozenClockMs !== null ? { frozenClockMs: cfg.frozenClockMs } : {}),
   });
   const lines = [
     '<!doctype html>',

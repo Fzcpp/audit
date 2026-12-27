@@ -64,6 +64,87 @@ export function rootBackgroundPrefixCount(items, rootIds) {
 }
 
 /**
+ * Count the leading full-viewport paint layers that belong *below* the
+ * present/drain insert, past the root prefix (M840). The legacy prefix
+ * stops at the first non-root node, but the live boxhead plan leads with
+ * [body bg][opaque bg][gradient a=0][gradient a=0][veil a=0.85]
+ * [veil a=0.96][glyph]...: the opaque background propagation and the
+ * zero-alpha gradients paint immediately after the root backgrounds. The
+ * game canvas is body's first child in the real page, so root-propagation
+ * backgrounds paint below it while later siblings (the `#scr-title` veil)
+ * composite over it. Extension therefore sweeps consecutive full-viewport
+ * paint layers whose effective alpha is opaque (>= 1) or a no-op (<= 0) —
+ * those are below-canvas paints — and stops at the first translucent
+ * (0 < alpha < 1) full-viewport layer: the veil. The drain then lands
+ * before the veil, so the veil blends over the stage exactly as in the
+ * browser (darkening the left, transparent on the right where the cast
+ * stands). Items without rect/alpha hints are never swept, so synthetic
+ * stub plans keep the legacy split.
+ */
+export function fullViewportVeilCount(items, rootIds, instances) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const start = rootBackgroundPrefixCount(items, rootIds);
+  if (start <= 0 || start >= items.length) return 0;
+  const viewport = viewportRectOf(items[0]);
+  if (!viewport) return 0;
+  let count = start;
+  while (count < items.length) {
+    if (!isBelowCanvasFullViewportItem(items[count], instances, count, viewport)) break;
+    count += 1;
+  }
+  return count - start;
+}
+
+function viewportRectOf(item) {
+  if (!item || typeof item !== 'object' || !Array.isArray(item.rect) || item.rect.length < 4) return null;
+  const [x, y, w, h] = item.rect;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  if (w <= 0 || h <= 0) return null;
+  return [x, y, w, h];
+}
+
+// Effective paint alpha of a plan item: the packed instance color alpha
+// (aColor.w at INSTANCE_STRIDE offset 16+3) when instances are available,
+// else the item's own opacity / color hint. Returns 1 (opaque) when no
+// hint exists, so unkitted items are never swept under the insert.
+function itemAlpha(item, instances, index) {
+  if (instances && Number.isInteger(index) && index >= 0) {
+    const base = index * INSTANCE_STRIDE_FLOATS;
+    if (base + 19 < instances.length) {
+      const a = Number(instances[base + 19]);
+      if (Number.isFinite(a)) return a;
+    }
+  }
+  if (typeof item.opacity === 'number' && Number.isFinite(item.opacity)) {
+    const colorA = Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])
+      ? item.color[3] : 1;
+    return item.opacity * colorA;
+  }
+  if (Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])) {
+    return item.color[3];
+  }
+  if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) return item.alpha;
+  return 1;
+}
+
+function isBelowCanvasFullViewportItem(item, instances, index, viewport) {
+  if (!item || typeof item !== 'object') return false;
+  // Only paint layers can sit below the stage; glyph/text/border items never do.
+  if (item.role !== undefined && item.role !== null
+    && item.role !== 'background' && item.role !== 'gradient'
+    && item.role !== 'background-image') return false;
+  if (item.pseudo !== undefined && item.pseudo !== null && item.pseudo !== '::before') return false;
+  const [x, y, w, h] = viewportRectOf(item) || [NaN, NaN, NaN, NaN];
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return false;
+  if (x !== viewport[0] || y !== viewport[1] || w < viewport[2] || h < viewport[3]) return false;
+  const alpha = itemAlpha(item, instances, index);
+  // Below-canvas paints are opaque (root-propagated body background) or
+  // no-ops (zero-alpha gradient layers). A genuinely translucent veil
+  // (0 < alpha < 1) belongs above the stage and stops the extension.
+  return alpha >= 1 || alpha <= 0;
+}
+
+/**
  * Inspect a renderer drawPlan input and report how it can be split around the present step.
  * Returns `{ prefix, total }` whenever at least one leading item belongs to a root element
  * (`1 <= prefix <= total`), including a root-only plan where `prefix === total` (draw the
@@ -81,7 +162,11 @@ export function planPresentSplit(planArg, rootIds) {
   if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
   const declaredCount = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
   if (declaredCount !== undefined && declaredCount !== total) return null;
-  return { prefix, total };
+  // M840: extend the below-insert prefix over consecutive below-canvas
+  // full-viewport layers (opaque propagation + zero-alpha gradients) so
+  // the drain lands before the translucent veil that composites over it.
+  const veil = fullViewportVeilCount(items, rootIds, instances);
+  return { prefix: prefix + veil, total };
 }
 
 /**
