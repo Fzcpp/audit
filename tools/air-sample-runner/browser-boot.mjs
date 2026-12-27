@@ -738,6 +738,9 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  still fails closed when diagnostics report failed scripts/boot errors)
  *   minFrames      rendered frames required for `ready` (default 3)
  *   timeoutMs      frame wait budget (default 15000)
+ *   preserveDrawingBuffer  true merges `preserveDrawingBuffer: true` into
+ *                  `bootOptions.contextAttributes` (M566 runner screenshot request; existing
+ *                  caller context attributes are kept, `preserveDrawingBuffer` is forced true)
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -1027,6 +1030,12 @@ export async function bootSampleInPage(options = {}) {
       mode,
       scriptErrors,
     };
+    if (options.preserveDrawingBuffer === true) {
+      const callerAttrs = isObjectLike(bootOptions.contextAttributes) && !Array.isArray(bootOptions.contextAttributes)
+        ? bootOptions.contextAttributes
+        : {};
+      bootOptions.contextAttributes = { ...callerAttrs, preserveDrawingBuffer: true };
+    }
     if (systemFonts && systemFonts.faces.length > 0) {
       const callerFaces = Array.isArray(bootOptions.fontFaces) ? bootOptions.fontFaces.slice() : null;
       const callerHasBytes = bootOptions.fontBytes !== undefined && bootOptions.fontBytes !== null;

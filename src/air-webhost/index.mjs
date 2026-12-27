@@ -13,3 +13,9 @@ export {
   decodeUtf8Bytes,
   detectModuleImportsExports,
 } from './scripts.mjs';
+export {
+  MODULE_RUNTIME_KEY,
+  MODULE_ERROR_CODES,
+  resolveModuleSpecifier,
+  transformModuleSource,
+} from './modules.mjs';

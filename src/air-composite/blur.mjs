@@ -19,6 +19,7 @@ const GL_FALLBACK = Object.freeze({
   STENCIL_TEST: 0x0b90,
   DEPTH_TEST: 0x0b71,
   SCISSOR_TEST: 0x0c11,
+  SCISSOR_BOX: 0x0c10,
   SRC_ALPHA: 0x0302,
   ONE_MINUS_SRC_ALPHA: 0x0303,
   ONE: 1,
@@ -640,12 +641,34 @@ in vec2 v_uv;
 uniform sampler2D u_texture;
 uniform float u_opacity;
 uniform vec4 u_uvRect;
+uniform vec4 u_radius;
+uniform vec2 u_layerSizePx;
 out vec4 outColor;
+float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
+  vec2 q = abs(p) - (halfSize - vec2(r));
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float cornerRadiusFor(vec2 localPos, vec2 size) {
+  float r = u_radius.x;
+  if (localPos.x > size.x - r && localPos.y < r) r = u_radius.y;
+  else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = u_radius.z;
+  else if (localPos.x <= r && localPos.y >= size.y - r) r = u_radius.w;
+  return r;
+}
 void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
   vec4 src = texture(u_texture, uv);
   float a = clamp(src.a, 0.0, 1.0);
-  outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity;
+  vec2 size = u_layerSizePx;
+  vec2 localPos = vec2(v_uv.x, 1.0 - v_uv.y) * size;
+  float maxR = max(u_radius.x, max(u_radius.y, max(u_radius.z, u_radius.w)));
+  float coverage = 1.0;
+  if (maxR > 0.0 && size.x > 0.0 && size.y > 0.0) {
+    float r = cornerRadiusFor(localPos, size);
+    float d = roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
+    coverage = clamp(0.5 - d, 0.0, 1.0);
+  }
+  outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity * coverage;
 }
 `;
 
@@ -707,22 +730,33 @@ function compileShader(gl, type, source) {
 
 function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
   const program = gl.createProgram();
-  const vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
-  const fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  if (typeof gl.deleteShader === 'function') {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-  }
-  if (typeof gl.getProgramParameter === 'function') {
-    const ok = gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'));
-    if (ok === false) {
-      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
-      callIf(gl, 'deleteProgram', program);
-      throw new Error(`blur: program link failed: ${String(log || '')}`);
+  let vs = null;
+  let fs = null;
+  try {
+    vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
+    fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (typeof gl.deleteShader === 'function') {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      vs = null;
+      fs = null;
     }
+    if (typeof gl.getProgramParameter === 'function') {
+      const ok = gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'));
+      if (ok === false) {
+        const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
+        callIf(gl, 'deleteProgram', program);
+        throw new Error(`blur: program link failed: ${String(log || '')}`);
+      }
+    }
+  } catch (err) {
+    if (vs) callIf(gl, 'deleteShader', vs);
+    if (fs) callIf(gl, 'deleteShader', fs);
+    callIf(gl, 'deleteProgram', program);
+    throw err;
   }
   return program;
 }
@@ -800,6 +834,10 @@ function snapshotGLState(gl) {
   const readFb = readRaw === undefined ? drawFb : readRaw;
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewport = vpRaw && vpRaw.length >= 4 ? [vpRaw[0], vpRaw[1], vpRaw[2], vpRaw[3]] : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined ? texture0 : activeRaw;
@@ -837,6 +875,7 @@ function snapshotGLState(gl) {
     drawFb,
     readFb,
     viewport,
+    scissorBox,
     activeTex,
     unit0Binding: unit0Raw === undefined ? null : unit0Raw,
     activeBinding: activeRawTex === undefined ? null : activeRawTex,
@@ -859,6 +898,9 @@ function restoreGLState(gl, saved) {
   }
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  if (saved.scissorBox) {
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
   callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== null && typeof gl.bindVertexArray === 'function') {
@@ -957,6 +999,7 @@ export function runBackdropPass(options = {}) {
   plan.needsCopy = !sourceTexture;
   const [wx, wy, ww, wh] = plan.windowRect;
 
+  const earlyRelease = options.earlyRelease === true;
   const result = {
     passCount: 0,
     drawCalls: 0,
@@ -971,6 +1014,8 @@ export function runBackdropPass(options = {}) {
     passes: [],
     acquired: 0,
     released: 0,
+    peakInUse: 0,
+    earlyRelease,
     tintColor: normalizeTintColor(tintColor),
     plan,
   };
@@ -988,14 +1033,27 @@ export function runBackdropPass(options = {}) {
 
   const saved = snapshotGLState(gl);
   const savedViewport = saved.viewport || [0, 0, plan.viewportWidth, plan.viewportHeight];
-  const acquiredHandles = [];
+  const acquiredHandles = new Set();
   const state = { drawCalls: 0 };
 
   const acquireTracked = (w, h) => {
     const handle = pool.acquire({ width: w, height: h, needDepth: false });
-    acquiredHandles.push(handle);
+    acquiredHandles.add(handle);
     result.acquired += 1;
+    if (result.acquired - result.released > result.peakInUse) {
+      result.peakInUse = result.acquired - result.released;
+    }
     return handle;
+  };
+
+  const releaseTracked = (handle) => {
+    try {
+      pool.release(handle);
+      result.released += 1;
+    } catch {
+      // pool may have been resized/disposed externally
+    }
+    acquiredHandles.delete(handle);
   };
 
   try {
@@ -1144,6 +1202,7 @@ export function runBackdropPass(options = {}) {
         }
       }
       working = {
+        handle: snapHandle,
         texture: snapHandle.texture,
         // Window-local UV (0..1) maps linearly to snapshot texels [0, ww) x [0, wh): texel
         // (w, h) is always window pixel (w, h), because copyTexSubImage2D places the clipped
@@ -1187,12 +1246,15 @@ export function runBackdropPass(options = {}) {
         height: step.height,
         target: dst,
       });
+      const consumedHandle = working.handle || null;
       working = {
+        handle: dst,
         texture: dst.texture,
         uvRect: [0, 0, step.width / dst.width, step.height / dst.height],
         logicalW: step.width,
         logicalH: step.height,
       };
+      if (earlyRelease && consumedHandle) releaseTracked(consumedHandle);
     }
 
     const targetFramebuffer = options.targetFramebuffer !== undefined
@@ -1260,13 +1322,8 @@ export function runBackdropPass(options = {}) {
     result.targetFramebuffer = targetFramebuffer;
     return result;
   } finally {
-    for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {
-      try {
-        pool.release(acquiredHandles[i]);
-        result.released += 1;
-      } catch {
-        // pool may have been resized/disposed externally
-      }
+    for (const handle of Array.from(acquiredHandles)) {
+      releaseTracked(handle);
     }
     restoreGLState(gl, saved);
   }

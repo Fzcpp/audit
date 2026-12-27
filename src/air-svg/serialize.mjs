@@ -3,7 +3,11 @@
  *
  * serializeSvgNode turns an <svg> VNode subtree into a standalone SVG string:
  * xmlns is always present, viewBox is preserved, width/height come from the
- * options, then the root attributes, then the viewBox size. Presentation
+ * options, then the root attributes, then the viewBox size. Root inline
+ * width/height declarations are dropped when an option or an authored
+ * attribute already determines that dimension (inline CSS would otherwise
+ * override the baked standalone size); they survive only when neither
+ * exists. Presentation
  * attributes and sanitized inline style declarations are kept, and
  * `currentColor` paint values are baked to the element's effective color so
  * the string renders the same outside the host tree. An optional
@@ -37,7 +41,11 @@
  * other than validated xlink:href are removed; href/src/xlink:href attributes
  * only survive as #fragment or data:image/* references; CSS url(...) tokens
  * (including unclosed or CSS-escaped forms) must be well-formed local
- * fragments, and image-set()/-webkit-image-set()/image()/src() arguments may
+ * fragments or safe data:image/* references (the same data:image/* forms
+ * href/src attributes may carry); a <style> element may additionally carry
+ * safe data:font/* or data:application/font-* references (embedded
+ * @font-face sources, M634), and
+ * image-set()/-webkit-image-set()/image()/src() arguments may
  * only carry local fragments or safe data:image strings; CSS comments are
  * recognized only on unescaped `/*` outside strings and unquoted `url(...)`
  * tokens (whose `/*` text is literal URL content per CSS Syntax 3) before
@@ -715,7 +723,7 @@ function scanCssUrls(decoded) {
           break;
         }
         if (c === '"' || c === "'" || c === '(' || c === '\\'
-          || c === ';' || c === '{' || c === '}' || c === '<' || c === '>'
+          || c === '{' || c === '}' || c === '<' || c === '>'
           || c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
           || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f) {
           break;
@@ -731,6 +739,21 @@ function scanCssUrls(decoded) {
     i = Math.max(j, idx + 3);
   }
   return { urls, malformed };
+}
+
+function maskCssUrlTokens(s, urls) {
+  const str = String(s ?? '');
+  if (!urls || urls.length === 0) return str;
+  let out = '';
+  let last = 0;
+  for (const u of urls) {
+    if (u.start < last) continue;
+    out += str.slice(last, u.start);
+    out += 'url()';
+    last = u.end;
+  }
+  out += str.slice(last);
+  return out;
 }
 
 const RESOURCE_FN_NAMES = new Set(['image-set', 'image', 'src']);
@@ -965,6 +988,20 @@ function isSafeDataImageUrl(value) {
   return !/[\s"'()<>\\]/.test(t);
 }
 
+function isSafeDataFontUrl(value) {
+  const t = normalizeUrlProbe(value);
+  if (!/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*;/i.test(t)
+    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*$/i.test(t)
+    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*,/i.test(t)) {
+    return false;
+  }
+  return !/[\s"'()<>\\]/.test(t);
+}
+
+function isSafeStyleUrlTarget(value) {
+  return isSafeFragmentUrl(value) || isSafeDataImageUrl(value) || isSafeDataFontUrl(value);
+}
+
 function isSafeUrlAttrValue(value) {
   const probe = normalizeUrlProbe(value);
   if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
@@ -976,9 +1013,9 @@ function isSafeUrlAttrValue(value) {
 function analyzeCssTokens(value, { allowDataImage = false, rejectStrayQuotes = false } = {}) {
   const raw = String(value ?? '').trim();
   if (!raw) return { ok: false, value: null };
-  if (/[;{}=]/.test(raw)) return { ok: false, value: null };
+  if (/[;{}=]/.test(maskCssUrlTokens(raw, scanCssUrls(raw).urls))) return { ok: false, value: null };
   const decoded = decodeCssForScan(raw);
-  if (/[;{}=]/.test(decoded)) return { ok: false, value: null };
+  if (/[;{}=]/.test(maskCssUrlTokens(decoded, scanCssUrls(decoded).urls))) return { ok: false, value: null };
   if (/expression\s*\(/i.test(decoded)) return { ok: false, value: null };
   if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return { ok: false, value: null };
   if (/@import\b/i.test(decoded)) return { ok: false, value: null };
@@ -1013,31 +1050,33 @@ function sanitizeCssPaintValue(raw) {
     return null;
   }
   if (!s) return null;
-  if (/[;{}\\\r\n<>]/.test(s)) return null;
-  if (s.includes('/*') || s.includes('*/')) return null;
+  const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
+  if (/[;{}\\\r\n<>]/.test(masked)) return null;
+  if (masked.includes('/*') || masked.includes('*/')) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
-  const check = analyzeCssTokens(s, { allowDataImage: false, rejectStrayQuotes: true });
+  const check = analyzeCssTokens(s, { allowDataImage: true, rejectStrayQuotes: true });
   return check.ok ? s : null;
 }
 
 function sanitizeCssDeclarationValue(raw) {
   const s = xmlSafeText(raw).trim();
   if (!s) return null;
-  if (/[;{}]/.test(s)) return null;
-  if (s.includes('/*') || s.includes('*/')) return null;
+  const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
+  if (/[;{}]/.test(masked)) return null;
+  if (masked.includes('/*') || masked.includes('*/')) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
   if (hasOddTrailingBackslash(s)) return null;
   if (hasStructuralCssEscape(s)) return null;
   if (hasUnclosedCssString(s)) return null;
   const decoded = decodeCssForScan(s);
-  if (/[;{}]/.test(decoded)) return null;
+  if (/[;{}]/.test(maskCssUrlTokens(decoded, scanCssUrls(decoded).urls))) return null;
   if (/expression\s*\(/i.test(decoded)) return null;
   if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return null;
   if (/@import\b/i.test(decoded)) return null;
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return null;
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return null;
+    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return null;
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return null;
   return s;
@@ -1059,7 +1098,7 @@ function isSafeAttrValue(nameLower, rawValue) {
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return false;
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return false;
+    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return false;
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return false;
   return true;
@@ -1516,6 +1555,78 @@ function resolveStyleFor(node, resolveStyle) {
   return null;
 }
 
+/**
+ * Effective authored/resolved root color of an <svg> node, mirroring the
+ * color resolution serializeSvgNode applies at the root (StyleRecord and
+ * resolveStyle values included). Returns '' when the root declares no
+ * concrete color.
+ * @param {object} node
+ * @param {{resolveStyle?: *}} [options]
+ * @returns {string}
+ */
+export function rootEffectiveColor(node, options = {}) {
+  if (!node || typeof node !== 'object') return '';
+  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+  const ctx = {
+    resolveStyle,
+    width: null,
+    height: null,
+    color: null,
+    usesXlink: false,
+    derived: { width: null, height: null },
+  };
+  let resolved = null;
+  try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
+  let inlineDecls = [];
+  try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
+  let attrs;
+  try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
+  const inlineColor = declValue(inlineDecls, 'color');
+  const attrColor = attrs.has('color') ? attrs.get('color').value : null;
+  let ownColor = resolved && resolved.color !== undefined
+    ? normalizeColorCandidate(resolved.color)
+    : null;
+  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
+  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  if (ownColor === null) return '';
+  if (ownColor === 'inherit' || ownColor === 'unset'
+    || ownColor === 'currentcolor' || ownColor === 'initial') return '';
+  return ownColor;
+}
+
+/**
+ * Deterministic signature of the resolved computed style serializeSvgNode
+ * would apply to one element, or '' when no resolveStyle is configured.
+ * @param {object} node
+ * @param {*} resolveStyle
+ * @returns {string}
+ */
+export function resolvedStyleSignature(node, resolveStyle) {
+  if (resolveStyle === null || resolveStyle === undefined) return '';
+  let resolved;
+  try {
+    resolved = resolveStyleFor(node, resolveStyle);
+  } catch (err) {
+    return `!err:${err && err.message ? err.message : String(err)}`;
+  }
+  if (!resolved) return '';
+  const parts = [];
+  for (const prop of PRESENTATION_PROPS) {
+    const value = resolved[prop];
+    if (value === null || value === undefined) continue;
+    parts.push(`${prop}=${typeof value === 'string' ? value : String(value)}`);
+  }
+  if (resolved[RECORD_NORMALIZED]) parts.push('#record');
+  if (resolved[RECORD_OPACITY_CASCADE]) parts.push('#opacity-cascade');
+  const resets = resolved[RESOLVED_RESETS];
+  if (resets && typeof resets === 'object') {
+    for (const key of Object.keys(resets).sort()) {
+      parts.push(`~${key}=${String(resets[key])}`);
+    }
+  }
+  return parts.join('\u0001');
+}
+
 function normalizeColorCandidate(v) {
   if (v === null || v === undefined) return null;
   const s = String(v).trim();
@@ -1542,7 +1653,7 @@ function serializeStyleElement(node, ctx, tag) {
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return '';
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return '';
+    if (!isSafeStyleUrlTarget(u.target)) return '';
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return '';
   const attrs = buildAttrMap(node, ctx);
@@ -1635,12 +1746,19 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
 
   const inlineColor = declValue(inlineDecls, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
-  let effectiveColor = inheritedColor;
-  let ownColor = resolved && resolved.color !== undefined
-    ? normalizeColorCandidate(resolved.color)
+  const rootOverride = isRoot && ctx.overrideColor !== null && ctx.overrideColor !== undefined
+    ? ctx.overrideColor
     : null;
-  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
-  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  let effectiveColor = inheritedColor;
+  let ownColor = rootOverride !== null
+    ? normalizeColorCandidate(rootOverride)
+    : (resolved && resolved.color !== undefined
+      ? normalizeColorCandidate(resolved.color)
+      : null);
+  if (rootOverride === null) {
+    if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
+    if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  }
   if (ownColor !== null) {
     if (ownColor === 'inherit' || ownColor === 'unset' || ownColor === 'currentcolor') {
       effectiveColor = inheritedColor;
@@ -1685,6 +1803,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       overrides.set(prop, v);
     }
   }
+  if (rootOverride !== null) {
+    overrides.set('color', bakeCurrentColor(rootOverride, effectiveColor));
+  }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
     finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
@@ -1718,8 +1839,20 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   }
 
   if (isRoot) {
+    const authoredWidth = attrs.has('width');
+    const authoredHeight = attrs.has('height');
     applyRootDim(attrs, 'width', ctx.width, ctx.derived.width);
     applyRootDim(attrs, 'height', ctx.height, ctx.derived.height);
+    for (const [dimName, dimOpt, dimAuthored] of [
+      ['width', ctx.width, authoredWidth],
+      ['height', ctx.height, authoredHeight],
+    ]) {
+      if ((dimOpt !== null && dimOpt !== undefined) || dimAuthored) {
+        finalInlineDecls = finalInlineDecls.filter(
+          (d) => d.prop.toLowerCase() !== dimName,
+        );
+      }
+    }
     if (ctx.color !== null
       && !attrs.has('color')
       && declValue(finalInlineDecls, 'color') === null
@@ -1780,11 +1913,14 @@ function deriveDims(node) {
  *
  * @param {object} svgNode element node whose tag is `svg`
  * @param {{width?:number|string, height?:number|string, color?:string,
+ *   overrideColor?:string,
  *   resolveStyle?:Function|Map|WeakMap|{resolveNode:Function}}} [options]
  *   width/height override the root size attributes (or derive from viewBox
  *   when absent everywhere); `color` seeds the inherited color used to bake
  *   currentColor and is emitted as a root `color` attribute when the root
- *   has no cascaded color of its own; `resolveStyle` supplies computed
+ *   has no cascaded color of its own; `overrideColor` forces the root's
+ *   effective color (and its emitted `color` attribute, replacing any
+ *   authored/resolved root color); `resolveStyle` supplies computed
  *   fill/stroke/color/opacity values per element.
  * @returns {string} standalone SVG markup (always carries xmlns)
  */
@@ -1818,6 +1954,23 @@ export function serializeSvgNode(svgNode, options = {}) {
     }
   }
 
+  let overrideColor = null;
+  if (opts.overrideColor !== null && opts.overrideColor !== undefined) {
+    if (typeof opts.overrideColor !== 'string') {
+      throw new TypeError('serializeSvgNode: overrideColor must be a string');
+    }
+    const t = opts.overrideColor.trim();
+    if (!t) throw new TypeError('serializeSvgNode: overrideColor must be a non-empty string');
+    if (isCurrentColorValue(t)) {
+      throw new TypeError('serializeSvgNode: overrideColor must be a concrete CSS color value');
+    }
+    const safeOverride = sanitizeCssPaintValue(t);
+    if (safeOverride === null) {
+      throw new TypeError('serializeSvgNode: overrideColor must be a safe CSS color value');
+    }
+    overrideColor = safeOverride;
+  }
+
   const resolveStyle = opts.resolveStyle ?? null;
   if (resolveStyle !== null
     && typeof resolveStyle !== 'function'
@@ -1832,6 +1985,7 @@ export function serializeSvgNode(svgNode, options = {}) {
     width,
     height,
     color,
+    overrideColor,
     usesXlink: false,
     derived: deriveDims(svgNode),
   };

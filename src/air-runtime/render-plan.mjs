@@ -71,7 +71,7 @@
  * handle index, or -1 when none / inline.
  *
  * Box extras (`resolver.getBoxExtras(node)` shape: `{ objectFit, objectPosition, clipPath, filter, backdropFilter,
- * fontVariantNumeric, animation, transition }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
+ * fontVariantNumeric, animation, transition, textStroke }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
  * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
  * `normalizeStyle(raw, sideTables, extras)`:
  *   - `objectFit` / `objectPosition`: extras supply normalized style fields when the raw style has no valid
@@ -91,12 +91,88 @@
  *     of exactly `['normal']` normalizes to null. Emitted element items expose the meaningful ones as metadata:
  *     `clipPath`, `filter`, `backdropFilter`, `fontVariantNumeric`. `clipPath` is the CSS clip-path value,
  *     distinct from the `clipRect` scissor rectangle. Absent/empty/default-only extras add no item fields.
+ *   - `textStroke` (`-webkit-text-stroke`, M613/M625): the resolver/extras stroke is validated by
+ *     `normalizeTextStrokeRecord` into `{ width, color: [r,g,b,a] }` and carried on every normalized
+ *     style (`style.textStroke`, null when absent/invalid). GLYPH items expose it as `textStroke`
+ *     (per-glyph quad stroke > run stroke > own/inherited style stroke, alpha premultiplied by the
+ *     accumulated opacity); `renderPlanItemToInstanceFields` encodes it exactly like the air-render
+ *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
+ *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
+ *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
+ *   - Animation sampling (M639): when `buildRenderPlan` receives both a keyframes provider
+ *     (`keyframesOf` / `getKeyframes`: function `(name) => frames | null`, Map, `{ name, frames }`
+ *     array, or name-keyed object; frames are `[{ offset, declarations }]` as produced by
+ *     `parseKeyframes`) and a virtual clock (`animationTimeMs` / `timeMs`, origin `animationStartMs`
+ *     default 0), each element/pseudo style's `animation` shorthand (carried above) is sampled
+ *     per frame via `sampleAnimatedStyle` (air-style sampler: delay/iteration/direction/fill +
+ *     timing) and the animated `opacity` / `transform` / `color` / `background-color` /
+ *     `border-color` replace the static values for that visit (descendants, shadows, gradients
+ *     and backdrop-blur inherit through the accumulated opacity/matrix). The timing function
+ *     eases each keyframe segment's local fraction. Missing clock or
+ *     keyframes, unknown names, malformed records, and fill-none outside the active phase all
+ *     fall through to the static style, so no-animation plans stay byte-identical.
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
  * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
  * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
  * already-normalized style keeps the complete chain.
+ *
+ * Background image layers (M574): `buildRenderPlan` consumes the air-style `parseBackgroundImageLayers` metadata
+ * (`[{ type: 'gradient', gradient }, { type: 'url', url }]`, CSS first layer topmost) from one of:
+ *   - the normalized style `backgroundLayers` field (fed by `boxExtras.backgroundLayers` / `background_layers`,
+ *     a pseudo descriptor's `backgroundLayers`, or a plain style object `backgroundLayers`); or
+ *   - optional providers `backgroundLayersOf(node)` (alias `getBackgroundLayers`) for elements and
+ *     `pseudoBackgroundLayersOf(node, pseudo)` (alias `getPseudoBackgroundLayers`) for `::before`/`::after`,
+ *     for example `(node) => styleResolver.getBackgroundLayers(node)`. Element results are cached per node per
+ *     plan, pseudo results per origin + pseudo; provider exceptions are swallowed as null. Providers are not
+ *     called for a node whose normalized style already carries `backgroundLayers`. The air-style interned
+ *     `sideTables.backgroundLayers` array carries no per-node handle in the StyleRecord, so node-keyed
+ *     `getBackgroundLayers` (auto-wired by the runtime) is the supported bridge to that side table.
+ * The legacy `GRAD_REF` / `BG_IMAGE_RES_ID` paint path stays byte-identical whenever the resolved list is
+ * absent, empty, or has no valid gradient layer, so side-table-only plans keep exactly their historical items
+ * and `plan.backgroundLayers` stays `[]`. When the list carries at least one gradient layer the whole list is
+ * painted as background layers: the last CSS layer first (bottom) and the first CSS layer last (top); each
+ * gradient layer emits `LINEAR_GRAD` / `RADIAL_GRAD` items over the element/pseudo box using the legacy shader
+ * fields (`extra`, `uvRect`, `gradient.stopBase/stopCount`, opacity-scaled stops in `plan.gradTable`).
+ *   - `px` / `em` (element font-size) / `rem` (`rootFontSize` option, default 16) / `vw` / `vh` stop lengths
+ *     resolve to gradient-line fractions (`|w·sin θ|+|h·cos θ|` for linear; ending-shape horizontal radius `rx`
+ *     for radial). Prefixed `-webkit-` / `-moz-` / `-ms-` gradients and `to <side>` / `to <corner>` keyword
+ *     directions are consumed from the parsed metadata; a raw linear layer without a finite `angle` may also
+ *     carry a `direction` string (`to right` and legacy bare/`from` side keywords, e.g. `from bottom` = 0deg).
+ *     air-style `parseGradient` only emits a numeric angle for angle units and `to <side>` / `<corner>`
+ *     keyword forms; a bare legacy `-webkit-linear-gradient(top, ...)` value fails upstream parsing and stays
+ *     metadata-absent (legacy path unchanged). Unresolvable lengths distribute as omitted positions and record
+ *     `gradientFallback: 'length-stop-unresolved'`.
+ *   - A visible `background-color` paints as a `BOX` role `background` item below the layers, then the layer items
+ *     bottom-to-top, then the border `BOX` (layer-free plans keep the legacy single box behavior).
+ *   - Repeating gradients: the period is `last - first` stop offset per CSS Images 3 §3.3, anchored at the
+ *     first stop (§3.4.3 fixup keeps negative positions; repeats extend in both directions). A period
+ *     spanning the whole line stays one `GRADIENT_REPEAT` item when the stops already lie in `[0, 1]`
+ *     (legacy-compatible); a period ≥ 1 that overflows or starts past 0 clips the phase-shifted ramp
+ *     (including the preceding-cycle segment before the first stop) to `[0, 1]`
+ *     (`gradientRepeat: 'clipped'`). Radial gradients with 0 < period < 1 scale stops by `1/period`
+ *     (cycle-relative) and radii by `period` (`gradientRepeat: 'scaled'`); a nonzero first stop there
+ *     cannot be expressed by one `fract()` item and records `gradientFallback: 'cycle-phase'` with the
+ *     cycle-relative scaled stops/radii. Axis-aligned linear gradients with 0 < period < 1 and a zero
+ *     radius tile the box into repeated gradient quads in gradient-line start order (`tileIndex`,
+ *     `tileCount`, `gradientRepeat: 'tiles'`): tiles are phased by the first stop (a partial
+ *     preceding-cycle head tile when the first-stop phase inside its cycle is positive) with
+ *     cycle-relative stops on cycle-aligned tiles and CSS-span slices on the rest (negative or
+ *     beyond-line first stops), and the remainder tile slices stops to its visible cycle fraction.
+ *     Slice endpoints resolve on the authored stops at the CSS cycle phase so hard-stop pairs on a cut
+ *     keep their interior color. Angled repeating gradients, rounded boxes
+ *     (`radius` any > 0), and tile counts above `maxGradientRepeatTiles` (default 512, clamped to 4096)
+ *     fall back to one `GRADIENT_REPEAT` item documented with `gradientRepeat: 'fallback'`,
+ *     `gradientFallback` (`angled-repeating` / `rounded-corners` / `tile-budget` / `zero-period` /
+ *     `length-stop-unresolved`).
+ *   - `url()` layers in a gradient-bearing list paint as `TEXTURE_QUAD` role `background-image` items when
+ *     `resourceMap` resolves the URL, otherwise they stay metadata-only (`reason: 'resource-unresolved'`).
+ *   - Multi-layer items carry `layerIndex` (CSS layer index, 0 = topmost) and `layerCount`. `plan.backgroundLayers`
+ *     mirrors every node painted through the layer path as `{ nodeId, pseudo?, layerCount, layers: [{ index, type,
+ *     repeat?, paint, itemIndex?, itemCount?, tileCount?, gradientRepeat?, gradientFallback?, reason?, url? }] }`
+ *     in CSS layer order (`paint`: `single` / `tiles` / `scaled` / `fallback` / `image` / `metadata-only`);
+ *     `createDrawRenderPlan` remaps each mirror `itemIndex` when backdrop-blur items are excluded.
  *
  * Renderer draw views: `RENDER_KIND.BACKDROP_BLUR` items are composite-pass inputs (`plan.items` /
  * `plan.backdropBlurs`), not textured draws. `createDrawRenderPlan(plan)` returns `plan` unchanged when no
@@ -122,6 +198,123 @@
  * shared `gradTableBuilder` (see `createGradientTableBuilder`) reuses the backing `Float32Array` and descriptor
  * identity across frames and bumps `version` only when stop data changes; plans without gradients emit
  * `gradTable: null` so renderers bind their default table instead of allocating/uploads.
+ *
+ * Pseudo-elements (M565): `buildRenderPlan` accepts an optional `pseudoElements` paint input; absent, null,
+ * empty or resolver-returning-nothing input leaves the plan byte-identical to the element-only path.
+ * Accepted container shapes:
+ *   - an array (or Set) of descriptor records;
+ *   - a Map keyed by origin node (or integer nodeId) whose values are a descriptor, an array of descriptors
+ *     or a pseudo-keyed record `{ '::before'?: descriptor|descriptor[], '::after'?: ... }`. In a
+ *     pseudo-keyed record, keys that are not `::before` / `::after` (e.g. `::placeholder`, `::marker`
+ *     entries of a broader pseudo dictionary) are skipped individually; recognized entries still paint;
+ *   - one descriptor record;
+ *   - a resolver function `(originNode)` returning any of the above. Resolver output is collected in a
+ *     pre-pass over the visited elements (text nodes, `display: none` subtrees and depth beyond the plan
+ *     limit are skipped; each visited element is queried once, in paint order) before the paint walk, so
+ *     returned descriptors default their origin to that element when no explicit `originNode` is present,
+ *     while an explicit `originNode` — node object or integer nodeId — is honored and painted at its own
+ *     origin in its natural paint position. Descriptors may therefore target descendants, ancestors or
+ *     earlier siblings regardless of which visited element returned them. Resolver output is
+ *     deduplicated per resolved origin + pseudo (object and matching integer nodeId forms count as the
+ *     same origin); the first descriptor returned for an origin's `::before` or `::after` wins and later
+ *     returns of the same pseudo are ignored, so returning one shared/precomputed
+ *     `preparePseudoElements` batch from every call paints each descriptor exactly once and is skipped
+ *     by identity on later visits (the pre-pass stays linear in visits; only survivors are normalized).
+ * Descriptors for one origin may mix node-object and integer-nodeId `originNode` forms; both forms are
+ * merged per origin and sorted by `(order, input position)`.
+ * Descriptor record contract:
+ *   {
+ *     originNode,        // originating element node, or integer nodeId (Map keys / resolver calls may supply
+ *                        // it instead); descriptors for origins outside the visited tree are not painted
+ *     pseudo,            // '::before' | '::after' (also ':before' / ':after' / 'before' / 'after'); any other
+ *                        // pseudo-element name is ignored
+ *     style,             // raw style: StyleRecord ({ buffer, f32, u32, i32 }) or plain resolved style object;
+ *                        // normalized once through the shared normalizeStyle(raw, sideTables, extras) path
+ *     layoutBox,         // { x, y, w, h } / [x, y, w, h] in layout logical px (same space as layoutOf); null or
+ *                        // an invalid (non-finite / unparseable) box falls back to the origin element's layout
+ *                        // rect; a zero or negative-size box paints nothing (no box items and no content)
+ *     content?,          // resolved text or CSS content string; a quoted CSS string literal (or adjacent
+ *                        // literal sequence) is decoded once, `none` / `normal` / quote keywords and any
+ *                        // value carrying an attr(...) / counter(...) / url(...) function outside quotes
+ *                        // produce no text; already-resolved plain text is preserved as given (including
+ *                        // meaningful leading/trailing spaces)
+ *     text?,             // explicit text override; non-empty text wins over content
+ *     order?,            // finite sort key among descriptors of the same origin + pseudo; defaults to the
+ *                        // descriptor's input position; equal keys tie-break by input position
+ *     runs? / textRuns? / contentRuns? / glyphs?, // optional precomputed content runs/glyphs (first present
+ *                        // wins; same shapes as text-provider output, bypasses the provider call)
+ *     clipRect?,         // optional extra clip in layout logical px, intersected with the origin clip
+ *     boxExtras?,        // optional box-extras record fed to normalizeStyle for this pseudo
+ *   }
+ * Normalization: extras are `descriptor.boxExtras`, else `pseudoBoxExtrasOf(originNode, pseudo)` (alias
+ * `getPseudoBoxExtras`) when that optional provider is supplied, else null; `boxExtrasOf` is never applied to
+ * pseudo-elements (its record describes the origin element). Paint emission:
+ *   - background / border / shadow / gradient / background-image / backdrop-blur items reuse the element
+ *     paint path (same roles, field layout, side-table lookups, gradient-table stops, `boxes` / `images` /
+ *     `backdropBlurs` mirrors) with the pseudo box rect, pseudo transform (`matrix`), pseudo radius/border/
+ *     colors and opacity = accumulated origin opacity * pseudo opacity. Element IMG quads are never emitted
+ *     for pseudo-elements;
+ *   - the pseudo box is the descriptor `layoutBox` (normalized) or the origin's layout rect; `clipRect` is
+ *     the origin's child clip (origin overflow content box intersected with ancestor clips, scroll
+ *     subtracted) further intersected with `descriptor.clipRect` when present; boxes outside the clip emit
+ *     no box items and shadows are culled against that clip like elements;
+ *   - content text: when content is non-empty (or descriptor `runs`/`glyphs` are supplied), a synthetic text
+ *     node `{ nodeId: originId, nodeType: 3, tagName: '#TEXT', textContent: content, pseudo, originNode }` is
+ *     handed to the existing text provider (`textRunsProvider` / `fontGlyphsOf` / runtime adapter) with
+ *     provider context `{ node, style, rawStyle, rect, viewport, pseudo, originNode, content, descriptor }`
+ *     where `rect` is the pseudo **content box** (M625: descriptor/origin border box inset by the
+ *     pseudo style's border widths + padding widths, falling back to the border box when the insets
+ *     would invert it), so M514 `lines` results anchor at the content origin rather than the border
+ *     origin; the placeholder box below uses the same content rect;
+ *     descriptor `runs` / `glyphs` bypass the provider. Resulting glyph runs emit GLYPH items through the
+ *     existing emission path and mirror into `plan.textRuns` with `nodeId` + `pseudo` fields. When no run
+ *     yields any glyph (no provider, provider returns null, or runs carry zero glyphs) the placeholder box
+ *     contract applies: one BOX item role `'pseudo-content'` with `rect` = pseudo content box, `color` = pseudo
+ *     style color scaled by accumulated opacity, `text` = content, `opacity`, `fontSize`, `letterSpacing`,
+ *     `placeholder: true` and `pseudo`, plus a matching `plan.boxes` entry (`role: 'pseudo-content'`,
+ *     `text`, `placeholder: true`, `pseudo`). Runs whose glyphs are all clipped emit neither glyphs nor a
+ *     placeholder;
+ *   - `::before` acts as the origin's first generated child and `::after` as its last: both join the same
+ *     sibling ordering as real children (negative zIndex ascending, then zIndex 0 in order, then positive
+ *     zIndex ascending; ties break by child order, so `::before` precedes all children of equal z and
+ *     `::after` follows them). Pseudo style `display: none` is skipped; visibility follows the element
+ *     rule (`visibilityExplicit` ? pseudo visibility === visible : inherited from the origin context) and a
+ *     `display: none` origin skips its pseudo-elements entirely;
+ *   - `plan.boxes`, `plan.images`, `plan.textRuns` and `plan.backdropBlurs` entries produced for a pseudo
+ *     carry `pseudo` (their `nodeId` is the origin node id); items carry `pseudo` at the end of the item
+ *     record. Non-pseudo items / entries gain no fields;
+ *   - deterministic: descriptors sort by `(order, input position)` per origin and pseudo and identical
+ *     input reproduces identical item order, rects, colors and gradient stops.
+ *
+ * `preparePseudoElements(root, { getPseudoStyle, layoutPseudoBox?, contentOf? / getPseudoContent?,
+ * boxExtrasOf? / getPseudoBoxExtras? })` (M565): walks `root` in pre-order (`childNodes`, else `children`),
+ * calls `getPseudoStyle(element, '::before')` then `getPseudoStyle(element, '::after')` for every element
+ * node (`nodeType === 1` or a tagName not starting with '#'), keeps non-null results and returns an array of
+ * descriptor records ready for `buildRenderPlan({ pseudoElements })`. `getPseudoStyle` may return a
+ * StyleRecord, a plain style object, or a wrapper `{ style, content?, text?, layoutBox?, boxExtras?,
+ * runs? / glyphs?, clipRect? }` so a resolver record can travel with its resolved content and geometry.
+ * Defaults: `layoutBox` = `normalizeRect(layoutPseudoBox(element, pseudo, style))` when supplied, else null;
+ * `content` = explicit `text`, else explicit `content`, else `contentOf(element, pseudo, style)` (string or
+ * `{ content?, text? }`), else ''; `order` = 0, 1, 2, ... in visit order. Content is passed through verbatim
+ * (buildRenderPlan performs the single decode); box extras come from `boxExtrasOf(element, pseudo, style)`
+ * when supplied. A non-object `root` or missing `getPseudoStyle` throws TypeError.
+ *
+ * Wiring the helper into the engine (follow-up outside this module): `src/air-assembly/assembly.mjs` (or the
+ * boot layer) builds descriptors per frame and passes them to the runtime as `deps.pseudoElements` (the
+ * runtime forwards the value verbatim to `buildRenderPlan`; direct `buildRenderPlan` callers pass
+ * `pseudoElements` themselves):
+ *   preparePseudoElements(root, {
+ *     getPseudoStyle: (node, pseudo) => styleResolver.resolvePseudo(node, pseudo, { viewport, pseudoStates }),
+ *     getPseudoContent: (node, pseudo) => resolvedPseudoContent(node, pseudo), // StyleResolver records carry no content slot
+ *     layoutPseudoBox: (node, pseudo) => layoutOfPseudo(node, pseudo),          // once air-layout exposes pseudo boxes
+ *     boxExtrasOf: (node, pseudo) => styleResolver.getBoxExtras(node, pseudo),
+ *   });
+ * Until `air-layout` produces pseudo boxes, omit `layoutPseudoBox`: descriptors carry `layoutBox: null` and
+ * pseudo paint falls back to the origin element's layout rect (card bars / bullets paint at the origin box;
+ * labels paint as placeholder boxes where no glyph provider handles the synthetic text node). Once layout
+ * exposes pseudo geometry in the same logical px space as `layoutOf`, supplying `layoutPseudoBox` is enough.
+ * Passing a resolver function directly as `pseudoElements` is the alternative when enumeration should follow
+ * only the elements the plan actually visits.
  */
 import {
   AUX_NONE,
@@ -145,6 +338,13 @@ import {
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
+import {
+  evaluateTimingFunction,
+  parseAnimationShorthand,
+  parseColor,
+  sampleAnimationProgress,
+} from '../air-style/values.mjs';
+import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -169,12 +369,17 @@ export const INSTANCE_FLAGS = Object.freeze({
   ALPHA_FROM_R: 4,
   GRADIENT_REPEAT: 8,
   UV_FLIP_Y: 16,
+  GLYPH_STROKE: 64,
 });
 
 const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
 const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
 const GRADIENT_TABLE_MAX_STOPS = 64;
 const GRADIENT_TABLE_INITIAL_TEXELS = 16;
+const DEFAULT_GRADIENT_REPEAT_MAX_TILES = 512;
+const MAX_GRADIENT_REPEAT_MAX_TILES = 4096;
+const DEFAULT_ROOT_FONT_SIZE = 16;
+const GRADIENT_REPEAT_EPSILON = 1e-9;
 
 const OVERFLOW_BY_NAME = Object.freeze({
   visible: OVERFLOW.VISIBLE,
@@ -484,6 +689,7 @@ function defaultNormalizedStyle() {
     transformRef: null,
     shadowRef: null,
     gradRef: null,
+    backgroundLayers: null,
     bgImageResId: null,
     objectFit: null,
     objectPosition: null,
@@ -504,6 +710,8 @@ function defaultNormalizedStyle() {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    textStroke: null,
+    paddingWidths: [0, 0, 0, 0],
     whiteSpace: 'normal',
     textAlign: 'left',
     textTransform: 'none',
@@ -532,6 +740,8 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    backgroundLayers: null,
+    textStroke: null,
   }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
@@ -557,6 +767,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     transformRef: refValue(u(STYLE_U32.TRANSFORM_REF)),
     shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
+    backgroundLayers: boxFields.backgroundLayers,
     bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -577,6 +788,13 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    textStroke: boxFields.textStroke,
+    paddingWidths: [
+      Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PR), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PB), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PL), 0)),
+    ],
     whiteSpace: enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(u(STYLE_U32.TEXT_ALIGN), TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(u(STYLE_U32.TEXT_TRANSFORM), TEXT_TRANSFORM, 'none'),
@@ -1041,8 +1259,347 @@ export function backdropBlurFromFilterChain(chain) {
 }
 
 /**
+ * Pure: normalize a `-webkit-text-stroke` side record into the runtime form
+ * `{ width, color: [r,g,b,a] }` (M613/M625). Accepts the air-style resolver shape
+ * `{ width, color: { r, g, b, a } }` and runtime array-color/widthPx forms (colors
+ * read through `normalizeColor4`, so string colors are rejected). Returns null for
+ * non-objects, non-finite or non-positive widths, unparseable colors, and
+ * fully transparent strokes; never throws on hostile getters. A missing color
+ * stays null here (callers may fall back to the fill color).
+ */
+export function normalizeTextStrokeRecord(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
+  let width = 0;
+  try {
+    width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
+  } catch (_e) {
+    return null;
+  }
+  if (!Number.isFinite(width) || width <= 0) return null;
+  let color = null;
+  try {
+    color = normalizeColor4(raw.color !== undefined ? raw.color : raw.strokeColor, null);
+  } catch (_e) {
+    return null;
+  }
+  if (!color) return null;
+  if (color[3] <= 0) return null;
+  return { width, color };
+}
+
+// Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
+// `(name) => frames | null`, a Map keyed by lowercase name, an array of `{ name, frames }`
+// blocks, or a plain object keyed by name. Lookups are case-insensitive (resolver.mjs
+// lowercases registry keys) and never throw: hostile providers yield null frames.
+function keyframesLookupOf(provider) {
+  if (provider === null || provider === undefined) return null;
+  if (typeof provider === 'function') {
+    return (name) => {
+      try {
+        const frames = provider(name);
+        return Array.isArray(frames) && frames.length > 0 ? frames : null;
+      } catch (_keyframesError) {
+        return null;
+      }
+    };
+  }
+  if (provider instanceof Map) {
+    return (name) => {
+      const lowered = name.trim().toLowerCase();
+      const frames = provider.get(lowered) !== undefined ? provider.get(lowered) : provider.get(name);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  if (Array.isArray(provider)) {
+    const byName = new Map();
+    for (const block of provider) {
+      if (!block || typeof block !== 'object' || typeof block.name !== 'string') continue;
+      if (Array.isArray(block.frames) && block.frames.length > 0) {
+        byName.set(block.name.trim().toLowerCase(), block.frames);
+      }
+    }
+    return (name) => byName.get(name.trim().toLowerCase()) || null;
+  }
+  if (typeof provider === 'object') {
+    return (name) => {
+      const lowered = name.trim().toLowerCase();
+      const frames = Object.prototype.hasOwnProperty.call(provider, lowered)
+        ? provider[lowered]
+        : (Object.prototype.hasOwnProperty.call(provider, name) ? provider[name] : null);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  return null;
+}
+
+function animatedPropertyValue(keyframeDecls, prop) {
+  if (!keyframeDecls || typeof keyframeDecls !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(keyframeDecls, prop)) return keyframeDecls[prop];
+  return undefined;
+}
+
+// CSS keyframe property endpoint synthesis: collect the (offset, value) stops for one
+// property from the frames, sorted by offset with duplicate offsets keeping the last
+// declaration (CSS cascade inside @keyframes). Missing 0/1 endpoints fall back to the
+// element's static value supplied by the caller.
+function keyframeStopsFor(frames, prop) {
+  const byOffset = new Map();
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) continue;
+    const value = animatedPropertyValue(frame.declarations, prop);
+    if (value === undefined) continue;
+    byOffset.set(offset, value);
+  }
+  if (byOffset.size === 0) return null;
+  return [...byOffset.entries()]
+    .map(([offset, value]) => ({ offset, value }))
+    .sort((a, b) => a.offset - b.offset);
+}
+
+function parseAnimatedOpacity(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? clamp01(raw) : null;
+  if (typeof raw !== 'string') return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? clamp01(n) : null;
+}
+
+function parseAnimatedColor(raw, currentColor) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') {
+    const normalized = normalizeColor4(raw, null);
+    return normalized ? normalized.slice() : null;
+  }
+  let parsed = null;
+  try {
+    parsed = parseColor(raw, currentColor || null);
+  } catch (_colorError) {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const color = normalizeColor4(parsed, null);
+  return color ? color.slice() : null;
+}
+
+function parseAnimatedTransform(raw, ctx) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return normalizeMatrix(raw);
+  const text = raw.trim();
+  if (!text || text.toLowerCase() === 'none') return IDENTITY_MATRIX.slice();
+  let parsed = null;
+  try {
+    parsed = parseCssTransform(text, ctx);
+  } catch (_transformError) {
+    return null;
+  }
+  return normalizeMatrix(parsed);
+}
+
+// Premultiplied color interpolation matching the shader mix used for gradient stops.
+function mixAnimatedColors(c0, c1, f) {
+  const a0 = c0[3];
+  const a1 = c1[3];
+  const a = a0 + (a1 - a0) * f;
+  if (a <= 0) return [0, 0, 0, 0];
+  const r = (c0[0] * a0 + (c1[0] * a1 - c0[0] * a0) * f) / a;
+  const g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
+  const b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal) {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress <= first.offset) return parseValue(first.value);
+  if (progress >= last.offset) return parseValue(last.value);
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const a = parseValue(prev.value);
+    const b = parseValue(next.value);
+    if (a === null || a === undefined || b === null || b === undefined) {
+      return discreteValue(local < 0.5 ? prev.value : next.value);
+    }
+    // CSS Animations applies the timing function to the segment-local fraction
+    // between the two surrounding keyframes, so authored keyframes are hit exactly
+    // at their offsets under any timing function (including the default ease).
+    return mixValues(a, b, easeLocal ? easeLocal(local) : local);
+  }
+  return parseValue(last.value);
+}
+
+/**
+ * Pure: sample the structured `animation` shorthand of a normalized style at a virtual
+ * clock time and return the paint-relevant animated overrides
+ * (`{ opacity?, transform?, color?, bgColor?, borderColor? }`), or null when no animation
+ * applies (no/invalid shorthand, unknown keyframes, malformed record, or a fill-mode
+ * that yields no value at `timeMs`). `keyframesOf` accepts a provider function
+ * `(name) => frames | null`, a Map, an array of `{ name, frames }` blocks, or a
+ * name-keyed object (lookups are case-insensitive; frames are
+ * `[{ offset, declarations }]` with kebab-case string values, as produced by
+ * `parseKeyframes`). Delay/iteration/direction/fill are honored via the air-style
+ * sampler; the animation-level timing function eases the segment-local fraction
+ * between the two surrounding keyframes (CSS Animations per-segment easing, so
+ * intermediate keyframes are hit exactly at their offsets).
+ * Animated `opacity`/`color`/`background-color`/`border-color` interpolate
+ * numerically (colors premultiplied); `transform` interpolates component-wise
+ * between parsed matrices, with mismatched/unparseable endpoints flipping
+ * discretely at the segment midpoint (CSS interpolation fallback). Missing
+ * keyframe endpoints synthesize from the static style values. Multiple comma
+ * animations compose with later records winning per property.
+ *
+ * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: * }} input
+ * @returns {{ opacity?: number, transform?: number[], color?: number[], bgColor?: number[], borderColor?: number[] } | null}
+ */
+export function sampleAnimatedStyle(input = {}) {
+  const style = input && typeof input.style === 'object' ? input.style : null;
+  if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return null;
+  const timeMs = Number(input.timeMs);
+  if (!Number.isFinite(timeMs)) return null;
+  const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
+  const lookup = keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
+  if (!lookup) return null;
+  let parsed = null;
+  try {
+    parsed = parseAnimationShorthand(style.animation);
+  } catch (_parseError) {
+    return null;
+  }
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const elapsedMs = timeMs - startMs;
+  const transformCtx = {
+    viewport: input.viewport && typeof input.viewport === 'object'
+      ? input.viewport
+      : { width: 0, height: 0 },
+    parentFontSize: Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0
+      ? Number(style.fontSize)
+      : 16,
+    rootFontSize: Number.isFinite(Number(input.rootFontSize)) ? Number(input.rootFontSize) : DEFAULT_ROOT_FONT_SIZE,
+  };
+  const currentColor = Array.isArray(style.color)
+    ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
+    : null;
+  // Static transform for missing-endpoint synthesis: an explicit `staticTransform`
+  // input wins, then the inline matrix, then a side-table `transformRef` — normalized
+  // styles carry the ref with `transform: null`, so the raw ref must resolve rather
+  // than defaulting to identity.
+  let resolvedStaticTransform = null;
+  try {
+    resolvedStaticTransform = normalizeMatrix(input.staticTransform);
+  } catch (_matrixError) {
+    resolvedStaticTransform = null;
+  }
+  if (!resolvedStaticTransform && style.transform !== undefined && style.transform !== null) {
+    resolvedStaticTransform = normalizeMatrix(style.transform);
+  }
+  if (!resolvedStaticTransform && style.transformRef !== undefined && style.transformRef !== null) {
+    try {
+      resolvedStaticTransform = normalizeMatrix(resolveSideRef(input.sideTables, 'transform', style.transformRef));
+    } catch (_refError) {
+      resolvedStaticTransform = null;
+    }
+  }
+  let out = null;
+  for (const spec of records) {
+    if (!spec || typeof spec !== 'object') continue;
+    const name = typeof spec.name === 'string' && spec.name.trim() ? spec.name.trim() : null;
+    if (!name) continue;
+    const frames = lookup(name);
+    if (!frames) continue;
+    let sampled = null;
+    try {
+      sampled = sampleAnimationProgress(spec, elapsedMs);
+    } catch (_sampleError) {
+      sampled = null;
+    }
+    if (!sampled || !Number.isFinite(sampled.progress)) continue;
+    const easeLocal = (local) => {
+      try {
+        const evaluated = evaluateTimingFunction(spec.timingFunction, local);
+        return Number.isFinite(evaluated) ? Math.min(1, Math.max(0, evaluated)) : local;
+      } catch (_timingError) {
+        // Keep the segment fraction when the timing spec cannot be evaluated.
+        return local;
+      }
+    };
+    const applySegments = (prop, synthValue, parseValue, mixValues) => {
+      const stops = keyframeStopsFor(frames, prop);
+      if (!stops) return null;
+      const full = stops.slice();
+      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue });
+      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue });
+      return interpolateAnimatedStops(
+        full,
+        Math.min(1, Math.max(0, sampled.progress)),
+        parseValue,
+        mixValues,
+        parseValue,
+        easeLocal,
+      );
+    };
+    const opacityStops = keyframeStopsFor(frames, 'opacity');
+    if (opacityStops) {
+      const value = applySegments(
+        'opacity',
+        Number.isFinite(Number(style.opacity)) ? Number(style.opacity) : 1,
+        parseAnimatedOpacity,
+        (a, b, f) => clamp01(a + (b - a) * f),
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out.opacity = value;
+      }
+    }
+    const transformStops = keyframeStopsFor(frames, 'transform');
+    if (transformStops) {
+      const value = applySegments(
+        'transform',
+        resolvedStaticTransform || 'none',
+        (raw) => parseAnimatedTransform(raw, transformCtx),
+        (a, b, f) => [
+          a[0] + (b[0] - a[0]) * f,
+          a[1] + (b[1] - a[1]) * f,
+          a[2] + (b[2] - a[2]) * f,
+          a[3] + (b[3] - a[3]) * f,
+          a[4] + (b[4] - a[4]) * f,
+          a[5] + (b[5] - a[5]) * f,
+        ],
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out.transform = value.slice();
+      }
+    }
+    const colorProps = [
+      ['color', 'color', style.color],
+      ['background-color', 'bgColor', style.bgColor],
+      ['border-color', 'borderColor', style.borderColor],
+    ];
+    for (const [prop, field, synth] of colorProps) {
+      if (!keyframeStopsFor(frames, prop)) continue;
+      const value = applySegments(
+        prop,
+        synth !== undefined && synth !== null ? synth : [0, 0, 0, 0],
+        (raw) => parseAnimatedColor(raw, currentColor),
+        mixAnimatedColors,
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out[field] = value.slice();
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
- * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition }`).
+ * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
  */
 export function normalizeBoxExtras(raw) {
@@ -1050,6 +1607,7 @@ export function normalizeBoxExtras(raw) {
   const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
   const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
   const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
+  const backgroundLayersRaw = raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers;
   return {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
@@ -1061,6 +1619,8 @@ export function normalizeBoxExtras(raw) {
       : null,
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
+    backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
   };
 }
 
@@ -1116,6 +1676,10 @@ function mergeBoxExtrasFields(explicit, extras) {
   const transition = explicit.transition !== undefined && explicit.transition !== null
     ? explicit.transition
     : (box ? box.transition : null);
+  let backgroundLayers = explicit.backgroundLayers !== undefined ? explicit.backgroundLayers : null;
+  if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
+  let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
+  if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
   return {
     objectFit,
     objectPosition,
@@ -1126,6 +1690,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
     animation,
     transition,
+    backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
+    textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
   };
 }
 
@@ -1142,6 +1708,8 @@ function explicitBoxFieldsFromStyle(s) {
     fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
+    backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
+    textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
   };
 }
 
@@ -1159,6 +1727,7 @@ export function normalizeStyle(raw, sideTables, extras) {
       fontVariantNumeric: null,
       animation: null,
       transition: null,
+      backgroundLayers: null,
     }, extras);
     return { ...base, ...fields };
   }
@@ -1236,6 +1805,7 @@ export function normalizeStyle(raw, sideTables, extras) {
     transformRef,
     shadowRef,
     gradRef,
+    backgroundLayers: boxFields.backgroundLayers,
     bgImageResId,
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -1256,6 +1826,12 @@ export function normalizeStyle(raw, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    textStroke: boxFields.textStroke,
+    paddingWidths: normalizeSides4(
+      s.paddingWidths !== undefined ? s.paddingWidths
+        : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
+      ZERO4,
+    ).map((v) => Math.max(0, v)),
     whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
@@ -1446,6 +2022,514 @@ function resolveGradientStopOffsets(entries) {
     prev = offset;
     return { offset, color: entry.color };
   });
+}
+
+function normalizeRootFontSize(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_ROOT_FONT_SIZE;
+}
+
+function normalizeRepeatTileLimit(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return DEFAULT_GRADIENT_REPEAT_MAX_TILES;
+  return Math.min(MAX_GRADIENT_REPEAT_MAX_TILES, Math.max(1, Math.floor(value)));
+}
+
+function resolveGradientLengthPx(length, ctx) {
+  if (!length || typeof length !== 'object') return null;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return null;
+  const unit = typeof length.unit === 'string' ? length.unit.trim().toLowerCase() : 'px';
+  let px;
+  if (unit === 'px') px = value;
+  else if (unit === 'em') px = value * ctx.fontSize;
+  else if (unit === 'rem') px = value * ctx.rootFontSize;
+  else if (unit === 'vw') px = (value * ctx.viewport.width) / 100;
+  else if (unit === 'vh') px = (value * ctx.viewport.height) / 100;
+  else return null;
+  return Number.isFinite(px) ? px : null;
+}
+
+function axisAlignedSinCos(angleDeg) {
+  const normalized = normalizeGradientAngle(angleDeg);
+  if (normalized <= 1e-6) return [0, 1];
+  if (Math.abs(normalized - 90) <= 1e-6) return [1, 0];
+  if (Math.abs(normalized - 180) <= 1e-6) return [0, -1];
+  if (Math.abs(normalized - 270) <= 1e-6) return [-1, 0];
+  const rad = (normalized * Math.PI) / 180;
+  return [Math.sin(rad), Math.cos(rad)];
+}
+
+function linearGradientLineLength(angleDeg, w, h) {
+  const [sin, cos] = axisAlignedSinCos(angleDeg);
+  return Math.abs(w * sin) + Math.abs(h * cos);
+}
+
+function normalizeGradientAngle(angle) {
+  if (typeof angle !== 'number' || !Number.isFinite(angle)) return 180;
+  const mod = angle % 360;
+  return mod < 0 ? mod + 360 : mod;
+}
+
+// Legacy CSS gradient direction strings: modern `to <side>` / corner forms plus the old -webkit bare-side
+// (`top` = start at top, going down) and `from <side>` spellings. Returns CSS degrees or null.
+function parseGradientDirectionDegrees(text) {
+  if (typeof text !== 'string') return null;
+  const norm = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  const modern = {
+    'to top': 0,
+    'to right': 90,
+    'to bottom': 180,
+    'to left': 270,
+    'to top right': 45,
+    'to right top': 45,
+    'to bottom right': 135,
+    'to right bottom': 135,
+    'to bottom left': 225,
+    'to left bottom': 225,
+    'to top left': 315,
+    'to left top': 315,
+  };
+  if (Object.prototype.hasOwnProperty.call(modern, norm)) return modern[norm];
+  // Legacy syntax names the starting side: gradient runs from that side toward the opposite side.
+  const legacy = {
+    top: 180,
+    'from top': 180,
+    bottom: 0,
+    'from bottom': 0,
+    left: 90,
+    'from left': 90,
+    right: 270,
+    'from right': 270,
+    'top left': 135,
+    'from top left': 135,
+    'left top': 135,
+    'from left top': 135,
+    'bottom left': 45,
+    'from bottom left': 45,
+    'left bottom': 45,
+    'from left bottom': 45,
+    'top right': 225,
+    'from top right': 225,
+    'right top': 225,
+    'from right top': 225,
+    'bottom right': 315,
+    'from bottom right': 315,
+    'right bottom': 315,
+    'from right bottom': 315,
+  };
+  return Object.prototype.hasOwnProperty.call(legacy, norm) ? legacy[norm] : null;
+}
+
+function gradientAxisAlignedKind(angle) {
+  const normalized = normalizeGradientAngle(angle);
+  if (normalized <= 1e-6) return 'y-reverse';
+  if (Math.abs(normalized - 90) <= 1e-6) return 'x';
+  if (Math.abs(normalized - 180) <= 1e-6) return 'y';
+  if (Math.abs(normalized - 270) <= 1e-6) return 'x-reverse';
+  return null;
+}
+
+// Premultiplied interpolation matching the shader's `mix(toPremul(c0), toPremul(ci), f)`, returned as
+// unpremultiplied storage color for a gradient table stop.
+function mixGradientStorageColors(c0, c1, f) {
+  const a0 = c0[3];
+  const a1 = c1[3];
+  const a = a0 + (a1 - a0) * f;
+  if (a <= 0) return [0, 0, 0, 0];
+  const r = (c0[0] * a0 + (c1[0] * a1 - c0[0] * a0) * f) / a;
+  const g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
+  const b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+function gradientColorAt(stops, pos) {
+  if (stops.length === 0) return [0, 0, 0, 0];
+  if (pos <= stops[0].offset) return stops[0].color.slice();
+  const last = stops[stops.length - 1];
+  if (pos >= last.offset) return last.color.slice();
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (pos <= next.offset) {
+      const span = next.offset - prev.offset;
+      const f = span > 0 ? (pos - prev.offset) / span : 0;
+      return mixGradientStorageColors(prev.color, next.color, f);
+    }
+  }
+  return last.color.slice();
+}
+
+// Re-maps the visible [0, fraction] portion of a normalized [0, 1] stop list onto [0, 1], adding an
+// interpolated endpoint stop and a leading stop at 0 when needed. Used for clipped/remainder gradient quads.
+// Two normalized offsets from independent float paths (stop fraction vs tile remainder) count as the
+// same position when they agree to a few ulps, so remainder slicing keeps hard-stop pairs on the cut.
+function gradientOffsetEpsilon(a, b) {
+  return Math.max(Math.abs(a), Math.abs(b), 1) * 1e-12;
+}
+
+// Spacing between adjacent float32 values at `v` (gradient-table positions are stored as float32, so a
+// double-space nudge below one float32 ulp would round back onto its neighbour).
+function float32Spacing(v) {
+  const a = Math.abs(v);
+  if (!(a > 0) || !Number.isFinite(a)) return 0;
+  return Math.pow(2, Math.floor(Math.log2(a)) - 23);
+}
+
+function sliceGradientStops(stops, fraction) {
+  const out = [];
+  for (let i = 0; i < stops.length; i++) {
+    const stop = stops[i];
+    if (stop.offset < fraction - gradientOffsetEpsilon(stop.offset, fraction)) {
+      out.push({ offset: stop.offset / fraction, color: stop.color.slice() });
+    } else {
+      break;
+    }
+  }
+  const endColor = gradientColorAt(stops, fraction);
+  const lastKept = out[out.length - 1];
+  if (lastKept && lastKept.offset >= 1 - gradientOffsetEpsilon(lastKept.offset, 1)) {
+    out[out.length - 1] = { offset: 1, color: endColor };
+  } else {
+    out.push({ offset: 1, color: endColor });
+  }
+  if (out[0].offset > 0) out.unshift({ offset: 0, color: out[0].color.slice() });
+  return out;
+}
+
+// Position of `pos` inside one repetition cycle, in [0, period): the CSS (§3.3) phase of a line position
+// whose cycle starts at `pFirst`. Cycle stops authored at the phase join (the last stop of one cycle and
+// the first stop of the next share a position) stay split there instead of leaking across the cut.
+function cyclePhasePosition(pos, pFirst, period) {
+  let phasePos = (pos - pFirst) % period;
+  if (phasePos < 0) phasePos += period;
+  return pFirst + phasePos;
+}
+
+// Repeating gradients allow stop positions outside [0, 1] (one period may exceed the gradient line and the
+// first stop may be negative), so this fills omitted positions with only the §3.4.3 non-decreasing fixup
+// and no [0, 1] clamp, unlike resolveGradientStopOffsets.
+function fillRepeatingStopPositions(positions) {
+  const n = positions.length;
+  const pos = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = positions[i];
+    pos[i] = typeof p === 'number' && Number.isFinite(p) ? p : null;
+  }
+  if (n === 0) return pos;
+  if (n >= 2) {
+    if (pos[0] === null) pos[0] = 0;
+    if (pos[n - 1] === null) pos[n - 1] = 1;
+  } else if (pos[0] === null) {
+    pos[0] = 0;
+  }
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    if (pos[i] === null) continue;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
+  }
+  let i = 0;
+  while (i < n) {
+    if (pos[i] !== null) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (end < n && pos[end] === null) end += 1;
+    if (end >= n || start < 0) {
+      const fallback = start >= 0 ? pos[start] : (end < n ? pos[end] : 0);
+      for (let k = i; k < n; k++) pos[k] = fallback;
+      break;
+    }
+    const p0 = pos[start];
+    const p1 = pos[end];
+    const span = end - start;
+    for (let k = i; k < end; k++) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
+    i = end;
+  }
+  let prev = null;
+  for (let k = 0; k < n; k++) {
+    let v = pos[k];
+    if (typeof v !== 'number' || !Number.isFinite(v)) v = prev === null ? 0 : prev;
+    if (prev !== null && v < prev) v = prev;
+    pos[k] = v;
+    prev = v;
+  }
+  return pos;
+}
+
+// Normalizes one air-style gradient layer into the legacy normalizeGradient descriptor shape plus resolved
+// stop fractions, radial geometry and unresolved-length flag. Mirrors normalizeGradient field-for-field so a
+// single layer without lengths is byte-compatible with the legacy GRAD_REF item.
+function normalizeLayerGradient(raw, ctx) {
+  if (!raw || typeof raw !== 'object') return null;
+  const kindRaw = raw.kind !== undefined ? raw.kind : (raw.type !== undefined ? raw.type : raw.gradientType);
+  const kind = kindRaw === 'radial' ? 'radial' : 'linear';
+  const stopsRaw = Array.isArray(raw.stops) ? raw.stops : [];
+  if (stopsRaw.length === 0) return null;
+  const entries = [];
+  let lengthUnresolved = false;
+  for (const stop of stopsRaw) {
+    let offset = null;
+    let length = null;
+    let colorRaw = null;
+    if (Array.isArray(stop) && stop.length >= 2) {
+      const rawOffset = stop[0] === null || stop[0] === undefined ? null : Number(stop[0]);
+      offset = Number.isFinite(rawOffset) ? rawOffset : null;
+      colorRaw = stop[1];
+    } else if (stop && typeof stop === 'object') {
+      offset = readStopOffset(stop);
+      colorRaw = stop.color;
+      if (stop.length && typeof stop.length === 'object') length = { value: stop.length.value, unit: stop.length.unit };
+    } else {
+      continue;
+    }
+    const color = normalizeColor4(colorRaw, [0, 0, 0, 1]);
+    if (length !== null) {
+      entries.push({ offset: null, lengthPx: resolveGradientLengthPx(length, ctx), hasLength: true, color });
+    } else {
+      entries.push({ offset, lengthPx: null, hasLength: false, color });
+    }
+  }
+  if (entries.length === 0) return null;
+  const rawAngle = raw.angle !== null ? raw.angle : raw.angleDeg;
+  let angle = finiteOr(rawAngle, finiteOr(raw.angleDeg, null));
+  if (angle === null) {
+    const direction = raw.direction !== undefined ? raw.direction : (raw.from !== undefined ? `from ${raw.from}` : null);
+    const parsedDirection = parseGradientDirectionDegrees(direction);
+    angle = parsedDirection !== null ? parsedDirection : 180;
+  }
+  const explicitRadius = typeof raw.radius === 'number' && Number.isFinite(raw.radius) && raw.radius > 0 ? raw.radius : null;
+  const descriptor = typeof raw.descriptor === 'string' ? raw.descriptor : null;
+  const repeating = raw.repeating === true;
+  const gradient = {
+    kind,
+    stops: [],
+    angle,
+    descriptor,
+    radius: explicitRadius,
+    rx: optionalNumber(raw.rx),
+    ry: optionalNumber(raw.ry),
+    centerX: optionalNumber(raw.centerX !== undefined ? raw.centerX : raw.cx),
+    centerY: optionalNumber(raw.centerY !== undefined ? raw.centerY : raw.cy),
+    repeating,
+  };
+  let geometry = null;
+  let pxScale = 0;
+  let hasUsableScale = false;
+  if (kind === 'radial') {
+    geometry = radialGeometryOf(gradient, ctx.rect);
+    if (geometry.rx > 0 && Number.isFinite(geometry.rx)) {
+      pxScale = 1 / geometry.rx;
+      hasUsableScale = true;
+    }
+  } else {
+    const lineLength = linearGradientLineLength(angle, ctx.rect.w, ctx.rect.h);
+    if (lineLength > 0 && Number.isFinite(lineLength)) {
+      pxScale = 1 / lineLength;
+      hasUsableScale = true;
+    }
+  }
+  const rawOffsets = [];
+  for (const entry of entries) {
+    if (entry.hasLength) {
+      if (entry.lengthPx === null || !hasUsableScale) {
+        lengthUnresolved = true;
+        rawOffsets.push(null);
+      } else {
+        rawOffsets.push(entry.lengthPx * pxScale);
+      }
+    } else {
+      rawOffsets.push(entry.offset);
+    }
+  }
+  if (repeating) {
+    const filled = fillRepeatingStopPositions(rawOffsets);
+    gradient.stops = filled.map((offset, i) => ({ offset, color: entries[i].color }));
+  } else {
+    gradient.stops = resolveGradientStopOffsets(rawOffsets.map((offset, i) => ({ offset, color: entries[i].color })));
+  }
+  return { gradient, geometry, lengthUnresolved };
+}
+
+// Slices the repeated stops to the span [lineStart, lineStart+lineFraction] of the gradient line and
+// remaps it onto [0, 1] for the tile quad. The ramp repeats every `period` starting at pFirst (CSS Images
+// 3 §3.3, in both directions), so a span crossing a cycle boundary keeps the boundary stops and the
+// preceding-cycle segment before pFirst. Endpoint colors are evaluated on the full repeated list (span
+// start resolves to the right-limit color, span end to the shader color at the cut). Interior cycle joins
+// keep authored order (preceding-cycle last stop, then next-cycle first stop), with the trailing authored
+// cluster nudged just below the join offset: coincident offsets alone would let the shader's <= walk paint
+// the left color at the join, and float sorting can flip a join pair whose endpoints differ by an ulp.
+function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
+  const pLast = pFirst + period;
+  const endLine = lineStart + lineFraction;
+  // Generate the repeated cycles (in line units) that can touch the span, plus one cycle of margin on
+  // each side for endpoint interpolation. Callers keep lineFraction <= period (tiles) or period >= 1
+  // (clipped), so the generated list stays O(stops). Stops accumulate in authored cycle order (cycles in
+  // increasing order, stops in authored order), never float-sorted: a join pair computed via independent
+  // float paths (a px-length conversion vs a cycle shift) can differ by an ulp, and sorting would then
+  // emit the next cycle's first stop before the preceding cycle's last stop, poisoning both segments.
+  const kMin = Math.floor((lineStart - pLast) / period) - 1;
+  const kMax = Math.ceil((endLine - pFirst) / period) + 1;
+  const cycleStops = [];
+  for (let k = kMin; k <= kMax; k++) {
+    const shift = k * period;
+    for (let s = 0; s < stops.length; s++) {
+      cycleStops.push({ offset: stops[s].offset + shift, color: stops[s].color, cycle: k, stopIndex: s });
+    }
+  }
+  const start = lineStart;
+  const fraction = lineFraction;
+  const endOffset = endLine;
+  // Snap the span ends onto nearby stops within ulp tolerance so a hard-stop pair sitting on the cut is
+  // consumed once (as the endpoint) instead of leaking a next-cycle stop into the span.
+  const snapToStop = (pos) => {
+    for (const stop of cycleStops) {
+      if (Math.abs(stop.offset - pos) <= gradientOffsetEpsilon(stop.offset, pos)) return stop.offset;
+    }
+    return pos;
+  };
+  const snappedStart = snapToStop(start);
+  const snappedEnd = snapToStop(endOffset);
+  const inWindow = (stop) => stop.offset >= snappedStart - gradientOffsetEpsilon(stop.offset, snappedStart)
+    && stop.offset <= snappedEnd + gradientOffsetEpsilon(stop.offset, snappedEnd);
+  // Endpoint colors resolve on the authored base stops at the CSS cycle phase, never on the generated
+  // list: float sorting can flip a hard-stop pair whose two offsets differ by an ulp (one from a px-length
+  // conversion, one from a cycle shift), which as the span-end color would paint a fade to the next
+  // segment. The wrap join keeps the adjacent cycle in the phase, so a span starting on the join (its
+  // authored position wraps to one period earlier) resolves inside the preceding cycle's last segment.
+  const baseColorAtPhase = (pos, atStart) => {
+    const phasePos = cyclePhasePosition(pos, pFirst, period);
+    const baseStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color }));
+    const inCluster = (stop) => Math.abs(stop.offset - phasePos) <= gradientOffsetEpsilon(stop.offset, phasePos);
+    const cluster = baseStops.filter(inCluster);
+    if (cluster.length > 0) {
+      // A cut landing on a cycle join sits between the preceding cycle's last stop and this cycle's
+      // first stop, which share the position but not the color: the span start takes the right limit
+      // (this cycle's first stop), the span end the left limit (preceding cycle's last stop). The join
+      // phase-wraps to either pFirst or pFirst + period depending on float rounding, so test both.
+      const atJoin = Math.abs(phasePos - pFirst) <= gradientOffsetEpsilon(phasePos, pFirst)
+        || Math.abs(phasePos - (pFirst + period)) <= gradientOffsetEpsilon(phasePos, pFirst + period);
+      if (atJoin) {
+        return atStart
+          ? [{ offset: phasePos, color: baseStops[0].color }]
+          : [{ offset: phasePos, color: baseStops[baseStops.length - 1].color }];
+      }
+      return cluster;
+    }
+    // No base stop within an ulp here: field a one-stop cluster at the CSS color clamped to this cycle.
+    // phasePos only leaves [pFirst, pFirst+period] at the join, where the clamp yields the base ends.
+    const clamped = Math.min(pFirst + period, Math.max(pFirst, phasePos));
+    return [{ offset: phasePos, color: gradientColorAt(baseStops, clamped) }];
+  };
+  const startCluster = baseColorAtPhase(start, true);
+  const endCluster = baseColorAtPhase(endOffset, false);
+  // Start color is the right limit (cluster's last authored stop; the join case is already a single
+  // this-cycle-first stop), end color the left limit (cluster's first authored stop).
+  const out = [{ offset: 0, color: startCluster[startCluster.length - 1].color.slice() }];
+  for (let i = 0; i < cycleStops.length; i++) {
+    const stop = cycleStops[i];
+    if (!inWindow(stop)) continue;
+    const local = (stop.offset - start) / fraction;
+    if (local <= gradientOffsetEpsilon(local, 0) || local >= 1 - gradientOffsetEpsilon(local, 1)) continue;
+    out.push({ offset: local, color: stop.color.slice() });
+    // Interior cycle join: this stop opens cycle k+1 at (within an ulp of) the preceding cycle's last
+    // authored cluster position. Collapse the pair onto this stop's offset for the following segment, but
+    // shift the trailing preceding-cycle cluster just below the join (by more than a float32 ulp, since
+    // gradient-table positions are stored as float32): at the join itself the shader's <= walk must land
+    // on this stop's color (the CSS right limit), and coincident or ulp-split offsets instead paint the
+    // preceding segment's end color across the whole following segment. Only a float32-ulp sliver on each
+    // side of the join shifts color.
+    const prev = cycleStops[i - 1];
+    const isJoinStart = stop.stopIndex === 0
+      && prev !== undefined
+      && prev.stopIndex === stops.length - 1
+      && prev.cycle === stop.cycle - 1
+      && Math.abs(stop.offset - prev.offset) <= gradientOffsetEpsilon(stop.offset, prev.offset);
+    if (isJoinStart) {
+      const stepLocal = Math.max(
+        float32Spacing(stop.offset) * 4,
+        gradientOffsetEpsilon(stop.offset, prev.offset) * 2,
+      ) / fraction;
+      for (let j = out.length - 2; j >= 1 && local - out[j].offset <= gradientOffsetEpsilon(local, out[j].offset); j--) {
+        out[j] = { offset: out[j].offset - stepLocal, color: out[j].color };
+      }
+    }
+  }
+  out.push({ offset: 1, color: endCluster[0].color.slice() });
+  return out;
+}
+
+// Splits the box into consecutive period-sized gradient quads along the gradient line start edge, phased by
+// `phasePx` (the first stop position): the first tile is the partial preceding-cycle head [0, phasePx) when
+// the phase is positive, and each later tile carries its cycle-relative slice. Returns null when the tile
+// count would exceed `maxTiles` (or geometry is degenerate) without allocating them.
+function planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxTiles) {
+  if (!(periodPx > 0) || !Number.isFinite(periodPx)) return null;
+  const alongY = axis === 'y' || axis === 'y-reverse';
+  const axisSize = alongY ? rect.h : rect.w;
+  if (!(axisSize > 0) || !Number.isFinite(axisSize)) return null;
+  const phase = Number.isFinite(phasePx) ? phasePx : 0;
+  const tol = Math.max(axisSize, periodPx) * 1e-12;
+  // Head is the first-stop phase inside its own cycle: a phase past one period (or past the whole axis)
+  // does not make the head a full period; the following tiles then slice their CSS span directly, so
+  // they stay painted correctly even when no tile starts cycle-aligned.
+  let head = 0;
+  if (phase > tol) {
+    const phaseInCycle = phase % periodPx;
+    if (phaseInCycle > tol && phaseInCycle < periodPx - tol) head = phaseInCycle;
+    else if (phaseInCycle >= periodPx - tol) head = Math.min(periodPx, axisSize);
+  }
+  const tiles = [];
+  if (head > 0) {
+    if (axisSize <= head + tol) {
+      tiles.push(makeRepeatingTileRect(axis, rect, 0, axisSize, -1));
+      return tiles.length > maxTiles ? null : tiles;
+    }
+    tiles.push(makeRepeatingTileRect(axis, rect, 0, head, -1));
+  }
+  const remaining = axisSize - head;
+  let full = Math.floor(remaining / periodPx + 1e-9);
+  let remainder = remaining - full * periodPx;
+  if (remainder <= tol || remainder <= periodPx * 1e-12) remainder = 0;
+  else if (remainder > periodPx) remainder = periodPx;
+  if (full < 0) full = 0;
+  const total = tiles.length + full + (remainder > 0 ? 1 : 0);
+  if (total < 1 || total > maxTiles) return null;
+  for (let i = 0; i < full; i++) {
+    tiles.push(makeRepeatingTileRect(axis, rect, head + i * periodPx, periodPx, 1));
+  }
+  if (remainder > 0) {
+    tiles.push(makeRepeatingTileRect(axis, rect, head + full * periodPx, remainder, remainder / periodPx));
+  }
+  return tiles;
+}
+
+// Distance of a tile's gradient-line-start edge from the box's start edge (0 for the first tile), used to
+// phase cycle-relative tile slices without recomputing tile positions.
+function tilePlanStartPx(axis, rect, tile) {
+  if (axis === 'y') return tile.rect.y - rect.y;
+  if (axis === 'y-reverse') return rect.y + rect.h - tile.rect.y - tile.rect.h;
+  if (axis === 'x') return tile.rect.x - rect.x;
+  return rect.x + rect.w - tile.rect.x - tile.rect.w;
+}
+
+function makeRepeatingTileRect(axis, rect, offset, extent, fraction) {
+  const x = rect.x;
+  const y = rect.y;
+  const w = rect.w;
+  const h = rect.h;
+  let tile;
+  if (axis === 'y') {
+    tile = { x, y: y + offset, w, h: extent };
+  } else if (axis === 'y-reverse') {
+    tile = { x, y: y + h - offset - extent, w, h: extent };
+  } else if (axis === 'x') {
+    tile = { x: x + offset, y, w: extent, h };
+  } else {
+    tile = { x: x + w - offset - extent, y, w: extent, h };
+  }
+  return { rect: tile, fraction };
 }
 
 function optionalNumber(value) {
@@ -1872,6 +2956,37 @@ function toScreenRect(rect, viewport) {
   return [rect.x - viewport.scrollX, rect.y - viewport.scrollY, rect.w, rect.h];
 }
 
+// M625: clone a normalized text stroke with its alpha premultiplied by the accumulated
+// opacity (mirrors glyph fill opacity scaling); null when absent or fully transparent after scaling.
+function scaledStroke(stroke, opacity) {
+  if (!stroke || typeof stroke !== 'object') return null;
+  const color = Array.isArray(stroke.color) ? stroke.color.slice() : null;
+  if (!color || !(stroke.width > 0)) return null;
+  color[3] = clamp01(finiteOr(color[3], 1) * opacity);
+  if (color[3] <= 0) return null;
+  return { width: stroke.width, color };
+}
+
+function stylePaddingWidths(style) {
+  const widths = style && Array.isArray(style.paddingWidths) ? style.paddingWidths : ZERO4;
+  return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(widths[i]), 0)));
+}
+
+// M625/G3: content-box rect of a border-box rect, inset by border + padding. Falls back to the
+// border box when the insets would invert the box (defensive against inconsistent layout input).
+function contentBoxRect(rect, style) {
+  if (!rect) return rect;
+  const [borderTop, borderRight, borderBottom, borderLeft] = style.borderWidths || ZERO4;
+  const [padTop, padRight, padBottom, padLeft] = stylePaddingWidths(style);
+  const insetX = borderLeft + padLeft;
+  const insetY = borderTop + padTop;
+  const w = rect.w - insetX - (borderRight + padRight);
+  const h = rect.h - insetY - (borderBottom + padBottom);
+  if (w <= 0 || h <= 0) return rect;
+  if (insetX === 0 && insetY === 0) return rect;
+  return { x: rect.x + insetX, y: rect.y + insetY, w, h };
+}
+
 function contentClipRect(rect, style, parentClip) {
   const clips = style.overflowX !== OVERFLOW.VISIBLE || style.overflowY !== OVERFLOW.VISIBLE;
   if (!clips) return parentClip;
@@ -1939,6 +3054,7 @@ function normalizeGlyph(raw) {
     uvs,
     textureRef,
     color: normalizeColor4(raw.color, null),
+    textStroke: normalizeTextStrokeRecord(raw.textStroke),
   };
 }
 
@@ -2040,6 +3156,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     glyphCount: glyphs.length,
     color: normalizeColor4(raw.color, null),
     textureRef: rawPageRef,
+    textStroke: normalizeTextStrokeRecord(raw.textStroke),
   }];
 }
 
@@ -2093,6 +3210,7 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       glyphCount,
       color: normalizeColor4(run.color, null),
       textureRef,
+      textStroke: normalizeTextStrokeRecord(run.textStroke),
     });
   }
   return runs;
@@ -2120,6 +3238,273 @@ function classifyChildren(children, getStyle) {
   return ordered;
 }
 
+const PSEUDO_BEFORE = '::before';
+const PSEUDO_AFTER = '::after';
+const PSEUDO_PAINT_ORDER = Object.freeze([PSEUDO_BEFORE, PSEUDO_AFTER]);
+const PSEUDO_NAME_BY_KEY = Object.freeze({ before: PSEUDO_BEFORE, after: PSEUDO_AFTER });
+const PSEUDO_DESCRIPTOR_KEYS = new Set([
+  'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
+  'content', 'text', 'order', 'runs', 'textRuns', 'contentRuns', 'glyphs', 'boxExtras', 'clipRect',
+  'backgroundLayers',
+]);
+const PSEUDO_CONTENT_KEYWORDS = new Set([
+  'none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote',
+]);
+const PSEUDO_UNRESOLVABLE_FUNCTION = /\b(?:attr|counters?|url)\s*\(/i;
+
+// Returns `s` with string-literal spans blanked out, so unresolvable CSS content functions are
+// detected outside quotes without mistaking literal text such as `"counter(x)"` for a function.
+function pseudoContentOutsideQuotes(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < s.length && s[i] !== quote) {
+        if (s[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Pure: normalize a pseudo-element selector name to the supported paintable set (`'::before'` / `'::after'`).
+ * Accepts `'::before'`, `':before'`, `'before'`, `'::AFTER'` (trimmed, case-insensitive); returns null for
+ * any other pseudo-element name or malformed input.
+ */
+export function normalizePseudoElementName(value) {
+  if (value === PSEUDO_BEFORE || value === PSEUDO_AFTER) return value;
+  if (typeof value !== 'string') return null;
+  let s = value.trim().toLowerCase();
+  if (s.startsWith('::')) s = s.slice(2);
+  else if (s.startsWith(':')) s = s.slice(1);
+  return Object.prototype.hasOwnProperty.call(PSEUDO_NAME_BY_KEY, s) ? PSEUDO_NAME_BY_KEY[s] : null;
+}
+
+// Decodes a CSS content value made of one or more adjacent string literals (`"a" "b"` -> 'ab'), handling
+// simple and hex escapes; returns null when the text is not a well-formed literal sequence.
+function decodeCssContentStrings(text) {
+  const s = text.trim();
+  if (!s) return null;
+  let i = 0;
+  let out = '';
+  let sawString = false;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    if (i >= s.length) break;
+    const quote = s[i];
+    if (quote !== '"' && quote !== "'") return null;
+    sawString = true;
+    i += 1;
+    let closed = false;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < s.length) {
+        const next = s[i + 1];
+        if (/[0-9a-fA-F]/.test(next)) {
+          let j = i + 1;
+          let hex = '';
+          while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
+            hex += s[j];
+            j += 1;
+          }
+          if (j < s.length && /\s/.test(s[j])) j += 1;
+          const codePoint = parseInt(hex, 16);
+          out += codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '\ufffd';
+          i = j;
+          continue;
+        }
+        if (next === 'n') out += '\n';
+        else if (next === 't') out += '\t';
+        else if (next !== '\n') out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      out += ch;
+      i += 1;
+    }
+    if (!closed) return null;
+  }
+  return sawString ? out : null;
+}
+
+// Resolves descriptor content/text into the text painted for a pseudo-element. Non-empty `text` wins.
+// A CSS string literal sequence is decoded once; keywords and content carrying an unresolvable
+// attr()/counter()/url() function outside quotes yield ''. Already-resolved plain text is preserved
+// as given (meaningful leading/trailing spaces), so only its emptiness test uses a trimmed copy.
+function normalizePseudoContent(content, text) {
+  if (typeof text === 'string' && text.length > 0) return text;
+  if (typeof content !== 'string') return '';
+  const trimmed = content.trim();
+  if (!trimmed) return '';
+  if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
+  if (PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
+  const decoded = decodeCssContentStrings(content);
+  return decoded !== null ? decoded : content;
+}
+
+function intersectScreenClip(a, b) {
+  const x = Math.max(a[0], b[0]);
+  const y = Math.max(a[1], b[1]);
+  const right = Math.min(a[0] + a[2], b[0] + b[2]);
+  const bottom = Math.min(a[1] + a[3], b[1] + b[3]);
+  return [x, y, Math.max(0, right - x), Math.max(0, bottom - y)];
+}
+
+function isElementLikeNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 1) return true;
+  return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+}
+
+function isPseudoOriginKey(value) {
+  if (value && typeof value === 'object') return true;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, sequence) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const originCandidate = raw.originNode !== undefined
+    ? raw.originNode
+    : (raw.origin !== undefined ? raw.origin : fallbackOrigin);
+  if (!isPseudoOriginKey(originCandidate)) return null;
+  const pseudoRaw = raw.pseudo !== undefined ? raw.pseudo : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
+  const pseudo = normalizePseudoElementName(pseudoRaw);
+  if (pseudo === null) return null;
+  const rawStyle = raw.style !== undefined ? raw.style : (raw.rawStyle !== undefined ? raw.rawStyle : null);
+  const boxRaw = raw.layoutBox !== undefined ? raw.layoutBox : (raw.box !== undefined ? raw.box : raw.rect);
+  const layoutBox = boxRaw === undefined || boxRaw === null ? null : normalizeRect(boxRaw);
+  const clipRaw = raw.clipRect;
+  const clipRect = clipRaw === undefined || clipRaw === null ? null : normalizeRect(clipRaw);
+  let runsRaw = null;
+  for (const key of ['runs', 'textRuns', 'contentRuns', 'glyphs']) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      runsRaw = raw[key];
+      break;
+    }
+  }
+  const order = typeof raw.order === 'number' && Number.isFinite(raw.order) ? raw.order : sequence;
+  return {
+    originNode: originCandidate,
+    pseudo,
+    rawStyle: rawStyle && typeof rawStyle === 'object' ? rawStyle : null,
+    layoutBox,
+    clipRect,
+    content: normalizePseudoContent(raw.content, raw.text),
+    runsRaw,
+    order,
+    sequence,
+    boxExtras: raw.boxExtras !== undefined ? raw.boxExtras : null,
+    backgroundLayers: Array.isArray(raw.backgroundLayers) ? cloneExtraValue(raw.backgroundLayers) : null,
+    descriptor: raw,
+    styleReady: false,
+    normalizedStyle: null,
+  };
+}
+
+/**
+ * Pure: enumerate elements of `root` that resolve a non-null `::before` / `::after` style and synthesize
+ * descriptor records for `buildRenderPlan({ pseudoElements })`. See the module header for the callback
+ * contract (`getPseudoStyle`, `layoutPseudoBox`, `contentOf`/`getPseudoContent`, `boxExtrasOf`/
+ * `getPseudoBoxExtras`), defaults (layoutBox null, content '', sequential order) and engine wiring notes.
+ */
+export function preparePseudoElements(root, options = {}) {
+  if (!root || typeof root !== 'object') throw new TypeError('preparePseudoElements: root is required');
+  const opts = options && typeof options === 'object' ? options : {};
+  const getPseudoStyle = opts.getPseudoStyle;
+  if (typeof getPseudoStyle !== 'function') {
+    throw new TypeError('preparePseudoElements: options.getPseudoStyle(node, pseudo) is required');
+  }
+  const layoutPseudoBox = typeof opts.layoutPseudoBox === 'function' ? opts.layoutPseudoBox : null;
+  const contentOf = typeof opts.contentOf === 'function'
+    ? opts.contentOf
+    : (typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null);
+  const boxExtrasOf = typeof opts.boxExtrasOf === 'function'
+    ? opts.boxExtrasOf
+    : (typeof opts.getPseudoBoxExtras === 'function' ? opts.getPseudoBoxExtras : null);
+  const descriptors = [];
+  let order = 0;
+  const stack = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    const kids = childrenOf(node);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    if (!isElementLikeNode(node)) continue;
+    for (const pseudo of PSEUDO_PAINT_ORDER) {
+      const raw = getPseudoStyle(node, pseudo);
+      if (!raw || typeof raw !== 'object') continue;
+      let wrapper = null;
+      let style = raw;
+      if (!isStyleRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'style')) {
+        wrapper = raw;
+        style = raw.style;
+      }
+      if (!style || typeof style !== 'object') continue;
+      const holder = wrapper || raw;
+      const hasOwn = (key) => Object.prototype.hasOwnProperty.call(holder, key);
+      let content;
+      if (hasOwn('text') && typeof holder.text === 'string') content = holder.text;
+      else if (hasOwn('content') && typeof holder.content === 'string') content = holder.content;
+      if (content === undefined && contentOf) {
+        const provided = contentOf(node, pseudo, style);
+        if (typeof provided === 'string') content = provided;
+        else if (provided && typeof provided === 'object') {
+          if (typeof provided.text === 'string') content = provided.text;
+          else if (typeof provided.content === 'string') content = provided.content;
+        }
+      }
+      if (content === undefined) content = '';
+      let layoutBox = null;
+      if (hasOwn('layoutBox')) {
+        layoutBox = holder.layoutBox === null || holder.layoutBox === undefined ? null : normalizeRect(holder.layoutBox);
+      } else if (layoutPseudoBox) {
+        layoutBox = normalizeRect(layoutPseudoBox(node, pseudo, style));
+      }
+      let boxExtras = null;
+      if (hasOwn('boxExtras')) boxExtras = holder.boxExtras;
+      else if (boxExtrasOf) boxExtras = boxExtrasOf(node, pseudo, style);
+      let runs;
+      for (const key of ['runs', 'textRuns', 'contentRuns', 'glyphs']) {
+        if (hasOwn(key) && holder[key] !== undefined && holder[key] !== null) {
+          runs = holder[key];
+          break;
+        }
+      }
+      const clipRect = hasOwn('clipRect') && holder.clipRect !== null && holder.clipRect !== undefined
+        ? normalizeRect(holder.clipRect)
+        : null;
+      const descriptor = {
+        originNode: node,
+        pseudo,
+        style,
+        layoutBox,
+        content,
+        order: order++,
+      };
+      if (boxExtras !== null && boxExtras !== undefined) descriptor.boxExtras = boxExtras;
+      if (runs !== undefined) descriptor.runs = runs;
+      if (clipRect !== null) descriptor.clipRect = clipRect;
+      descriptors.push(descriptor);
+    }
+  }
+  return descriptors;
+}
+
 function defaultTextRunProvider() {
   return null;
 }
@@ -2129,7 +3514,7 @@ function defaultTextRunProvider() {
  * `RENDER_KIND.BACKDROP_BLUR` item as `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }`,
  * where `bounds` is the element screen rect `[x, y, w, h]` (the same value as the item's `rect`/`bounds`)
  * and `blur` is the blur radius in px (the same value as the item's `blur`/`backdropBlur`).
- * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], itemCount: number, texturePages: number[], viewport: object }}
+ * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], backgroundLayers: object[], itemCount: number, texturePages: number[], viewport: object }}
  */
 export function buildRenderPlan(input = {}) {
   const { root, styleOf } = input || {};
@@ -2142,15 +3527,47 @@ export function buildRenderPlan(input = {}) {
   const sideTables = input.sideTables || null;
   const resourceMap = input.resourceMap || null;
   const viewport = normalizeViewport(input.viewport);
+  const rootFontSize = normalizeRootFontSize(input.rootFontSize);
+  const maxGradientRepeatTiles = normalizeRepeatTileLimit(input.maxGradientRepeatTiles);
   const rawBoxExtrasOf = typeof input.boxExtrasOf === 'function'
     ? input.boxExtrasOf
     : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
+  const rawPseudoBoxExtrasOf = typeof input.pseudoBoxExtrasOf === 'function'
+    ? input.pseudoBoxExtrasOf
+    : (typeof input.getPseudoBoxExtras === 'function' ? input.getPseudoBoxExtras : null);
+  const rawBackgroundLayersOf = typeof input.backgroundLayersOf === 'function'
+    ? input.backgroundLayersOf
+    : (typeof input.getBackgroundLayers === 'function' ? input.getBackgroundLayers : null);
+  const rawPseudoBackgroundLayersOf = typeof input.pseudoBackgroundLayersOf === 'function'
+    ? input.pseudoBackgroundLayersOf
+    : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
+  const animationKeyframesLookup = keyframesLookupOf(
+    input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes,
+  );
+  const animationTimeMsRaw = input.animationTimeMs !== undefined ? input.animationTimeMs : input.timeMs;
+  const animationTimeMs = Number.isFinite(Number(animationTimeMsRaw)) ? Number(animationTimeMsRaw) : null;
+  const animationSamplingActive = animationKeyframesLookup !== null && animationTimeMs !== null;
+  const animationStartMs = Number.isFinite(Number(input.animationStartMs)) ? Number(input.animationStartMs) : 0;
+  const pseudoByNode = new Map();
+  const pseudoByNodeId = new Map();
+  let pseudoResolver = null;
+  let pseudoSequence = 0;
+  const pseudoInput = input.pseudoElements;
+  if (typeof pseudoInput === 'function') {
+    pseudoResolver = pseudoInput;
+  } else if (pseudoInput !== undefined && pseudoInput !== null) {
+    const initialPseudoEntries = [];
+    appendPseudoValue(pseudoInput, null, null, initialPseudoEntries);
+    registerPseudoEntries(initialPseudoEntries);
+  }
+  const pseudoInputActive = pseudoResolver !== null || pseudoByNode.size > 0 || pseudoByNodeId.size > 0;
 
   const items = [];
   const boxes = [];
   const textRuns = [];
   const images = [];
   const backdropBlurs = [];
+  const backgroundLayersMirror = [];
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -2163,6 +3580,8 @@ export function buildRenderPlan(input = {}) {
   const rawStyleCache = new Map();
   const layoutCache = new Map();
   const boxExtrasCache = new Map();
+  const backgroundLayersCache = new Map();
+  const pseudoBackgroundLayersCache = new Map();
 
   function getBoxExtrasOptional(node) {
     if (!rawBoxExtrasOf || !node || typeof node !== 'object') return null;
@@ -2175,6 +3594,41 @@ export function buildRenderPlan(input = {}) {
       value = null;
     }
     boxExtrasCache.set(node, value);
+    return value;
+  }
+
+  // Optional background-image layer provider (element or pseudo). Cached per node / origin+pseudo per plan.
+  function getBackgroundLayersOptional(node, pseudo) {
+    if (!node || typeof node !== 'object') return null;
+    const pseudoKey = typeof pseudo === 'string' && pseudo.length > 0 ? pseudo : null;
+    if (pseudoKey === null) {
+      if (!rawBackgroundLayersOf) return null;
+      if (backgroundLayersCache.has(node)) return backgroundLayersCache.get(node);
+      let value = null;
+      try {
+        const raw = rawBackgroundLayersOf(node);
+        value = Array.isArray(raw) ? raw : null;
+      } catch (_backgroundLayersError) {
+        value = null;
+      }
+      backgroundLayersCache.set(node, value);
+      return value;
+    }
+    if (!rawPseudoBackgroundLayersOf) return null;
+    let byPseudo = pseudoBackgroundLayersCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      pseudoBackgroundLayersCache.set(node, byPseudo);
+    }
+    if (byPseudo.has(pseudoKey)) return byPseudo.get(pseudoKey);
+    let value = null;
+    try {
+      const raw = rawPseudoBackgroundLayersOf(node, pseudoKey);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_pseudoBackgroundLayersError) {
+      value = null;
+    }
+    byPseudo.set(pseudoKey, value);
     return value;
   }
 
@@ -2206,6 +3660,41 @@ export function buildRenderPlan(input = {}) {
 
   function getStyle(node) {
     return getStyleOptional(node) || defaultNormalizedStyle();
+  }
+
+  // M639: per-frame animation sampling. Returns a shallow style copy carrying the
+  // sampled paint overrides (opacity/transform/colors), or the base style
+  // unchanged when sampling is inactive (no clock/keyframes input) or no
+  // animation applies — keeping no-animation plans byte-identical.
+  function sampledStyleFor(style) {
+    if (!animationSamplingActive || !style || typeof style.animation !== 'string' || !style.animation.trim()) {
+      return style;
+    }
+    let animated = null;
+    try {
+      animated = sampleAnimatedStyle({
+        style,
+        keyframesOf: animationKeyframesLookup,
+        timeMs: animationTimeMs,
+        startMs: animationStartMs,
+        viewport: { width: viewport.width, height: viewport.height },
+        rootFontSize,
+        sideTables,
+      });
+    } catch (_sampleError) {
+      animated = null;
+    }
+    if (!animated) return style;
+    const out = { ...style };
+    if (animated.opacity !== undefined) out.opacity = animated.opacity;
+    if (animated.transform !== undefined) {
+      out.transform = animated.transform.slice();
+      out.transformRef = null;
+    }
+    if (animated.color !== undefined) out.color = animated.color.slice();
+    if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
+    if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
+    return out;
   }
 
   function getLayoutRect(node) {
@@ -2267,6 +3756,17 @@ export function buildRenderPlan(input = {}) {
     if (fields.fontVariantNumeric !== undefined && Array.isArray(fields.fontVariantNumeric)) {
       item.fontVariantNumeric = fields.fontVariantNumeric.slice();
     }
+    if (fields.textStroke !== undefined && fields.textStroke !== null) {
+      item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
+    }
+    if (fields.layerIndex !== undefined) item.layerIndex = fields.layerIndex;
+    if (fields.layerCount !== undefined) item.layerCount = fields.layerCount;
+    if (fields.tileIndex !== undefined) item.tileIndex = fields.tileIndex;
+    if (fields.tileCount !== undefined) item.tileCount = fields.tileCount;
+    if (fields.gradientRepeat !== undefined) item.gradientRepeat = fields.gradientRepeat;
+    if (fields.gradientFallback !== undefined) item.gradientFallback = fields.gradientFallback;
+    if (fields.pseudo !== undefined) item.pseudo = fields.pseudo;
+    if (fields.placeholder === true) item.placeholder = true;
     const index = items.length;
     items.push(item);
     return index;
@@ -2289,146 +3789,747 @@ export function buildRenderPlan(input = {}) {
     return out;
   }
 
-  function visitTextNode(node, ctx) {
-    const rawOwn = getRawStyle(node);
-    const ownStyle = getStyleOptional(node);
-    // A style resolver may hand text nodes their ancestor's computed record; that record's opacity and
-    // visibility are already applied by the element walk, so do not apply them a second time. The
-    // parent's normalized style also carries its box extras (e.g. inherited font-variant-numeric).
-    const distinctOwn = ownStyle !== null && rawOwn !== ctx.parentRawStyle;
-    const effectiveStyle = ownStyle
-      ? (rawOwn === ctx.parentRawStyle && ctx.parentStyle ? ctx.parentStyle : ownStyle)
-      : (ctx.parentStyle || defaultNormalizedStyle());
-    const visible = distinctOwn
-      ? (ownStyle.visibilityExplicit ? ownStyle.visibility === VISIBILITY.VISIBLE : ctx.visible !== false)
-      : ctx.visible !== false;
-    if (!visible) return;
-    if (!provider) return;
-    const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
-    const providerCtx = { node, style: effectiveStyle, rawStyle: rawOwn, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
-    const raw = provider(node, providerCtx);
-    const runs = normalizeTextRuns(node, raw, layoutRect);
-    const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
-    const textExtras = extrasItemFields(effectiveStyle);
-    for (const run of runs) {
-      const runRectScreen = toScreenRect(run.rect, viewport);
-      if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
-      const baseColor = run.color ? run.color.slice() : effectiveStyle.color.slice();
-      let firstGlyphIndex = -1;
-      for (const glyph of run.glyphs) {
-        const glyphScreen = toScreenRect(glyph.rect, viewport);
-        if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
-        const glyphBase = glyph.color ? glyph.color : baseColor;
-        const color = glyphBase.slice();
-        color[3] = clamp01(color[3] * opacity);
-        const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
-        const index = emitItem({
-          kind: RENDER_KIND.GLYPH,
-          role: 'glyph',
-          nodeId: nodeIdOf(node),
-          rect: glyphScreen,
-          radius: ZERO4,
-          color,
-          borderColor: TRANSPARENT,
-          borderWidth: 0,
-          matrix: IDENTITY_MATRIX,
-          clipRect: ctx.clipScreen,
-          textureRef,
-          texOrAtlasPage: textureRef,
-          glyphUvs: glyph.uvs || DEFAULT_UV,
-          auxHandle: -1,
-          flags: 0,
-          opacity,
-          extra: ZERO4,
-          fontSize: effectiveStyle.fontSize,
-          letterSpacing: effectiveStyle.letterSpacing,
-          text: run.text,
-          ...(textExtras || {}),
-        });
-        if (firstGlyphIndex < 0) firstGlyphIndex = index;
+  // Emits one gradient shader item for the layer path with the legacy field layout (opacity-scaled stops in
+  // the shared gradient table, `extra` / `uvRect` shader slots, stopBase/stopCount attached to `gradient`).
+  function emitGradientItem(gradient, opts) {
+    const kindCode = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+    const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
+    firstColor[3] = clamp01(firstColor[3] * opts.opacity);
+    const tableStops = gradient.stops.map((stop) => ({
+      offset: stop.offset,
+      color: [stop.color[0], stop.color[1], stop.color[2], clamp01(stop.color[3] * opts.opacity)],
+    }));
+    const placed = gradientTable.addStops(tableStops);
+    gradient.stopBase = placed.stopBase;
+    gradient.stopCount = placed.stopCount;
+    let extra;
+    let uvRect = null;
+    if (kindCode === RENDER_KIND.RADIAL_GRAD) {
+      const geom = opts.geometry || radialGeometryOf(gradient, opts.localRect);
+      extra = [geom.rx, geom.ry, geom.cx, geom.cy];
+      uvRect = [placed.stopBase, placed.stopCount, 0, 0];
+    } else {
+      extra = [gradient.angle, placed.stopBase, placed.stopCount, 0];
+    }
+    return emitItem({
+      kind: kindCode,
+      role: 'gradient',
+      nodeId: opts.nodeId,
+      rect: opts.screenRect,
+      radius: opts.radius,
+      color: firstColor,
+      borderColor: TRANSPARENT,
+      borderWidth: 0,
+      matrix: opts.matrix,
+      clipRect: opts.clipScreen,
+      textureRef: null,
+      auxHandle: opts.auxHandle,
+      flags: opts.flags,
+      opacity: opts.opacity,
+      uvRect,
+      extra,
+      gradient,
+      ...(opts.meta || {}),
+    });
+  }
+
+  // Emits one prepared gradient layer (single item, radial-scaled repeat, axis-aligned tiled repeat, or the
+  // documented single-item fallback) and returns its plan.backgroundLayers mirror entry.
+  function emitPreparedGradientLayer(entry, opts) {
+    const { nodeId, style, rect, screen, clipScreen, localMatrix, opacity, baseMeta, singleAux, index } = opts;
+    const gradient = entry.norm.gradient;
+    const lengthUnresolved = entry.norm.lengthUnresolved;
+    const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
+      nodeId,
+      screenRect: screen,
+      localRect: rect,
+      radius: style.radius,
+      matrix: localMatrix,
+      clipScreen,
+      opacity,
+      auxHandle: singleAux,
+      flags,
+      geometry: geometry || null,
+      meta: extraMeta ? { ...baseMeta, ...extraMeta } : baseMeta,
+    });
+    const mirrorBase = { index, type: 'gradient', repeat: gradient.repeating === true };
+    if (gradient.repeating !== true) {
+      const itemIndex = single(gradient, 0, lengthUnresolved ? { gradientFallback: 'length-stop-unresolved' } : null);
+      return {
+        itemIndex,
+        itemCount: 1,
+        mirror: {
+          ...mirrorBase,
+          paint: 'single',
+          itemIndex,
+          itemCount: 1,
+          ...(lengthUnresolved ? { gradientFallback: 'length-stop-unresolved' } : {}),
+        },
+      };
+    }
+    const stops = gradient.stops;
+    const pFirst = stops.length > 0 ? stops[0].offset : 0;
+    const pLast = stops.length > 0 ? stops[stops.length - 1].offset : 0;
+    const period = pLast - pFirst;
+    const fallback = (reason) => {
+      const itemIndex = single(gradient, INSTANCE_FLAGS.GRADIENT_REPEAT, {
+        gradientRepeat: 'fallback',
+        gradientFallback: reason,
+      });
+      return {
+        itemIndex,
+        itemCount: 1,
+        mirror: { ...mirrorBase, paint: 'fallback', gradientRepeat: 'fallback', gradientFallback: reason, itemIndex, itemCount: 1 },
+      };
+    };
+    if (lengthUnresolved) return fallback('length-stop-unresolved');
+    if (!(period > 0)) return fallback('zero-period');
+    // Stops already ordered within [0, 1] with the cycle spanning the whole line: one fract() item paints
+    // the CSS cycles exactly (legacy-compatible when the first stop sits at 0).
+    const inBoxOrdered = pFirst >= -GRADIENT_REPEAT_EPSILON
+      && pLast <= 1 + GRADIENT_REPEAT_EPSILON
+      && period >= 1 - GRADIENT_REPEAT_EPSILON;
+    if (inBoxOrdered) {
+      const exact = pLast === 1 && pFirst === 0
+        ? gradient
+        : {
+          ...gradient,
+          stops: stops.map((stop) => ({
+            offset: Math.min(1, Math.max(0, stop.offset)),
+            color: stop.color,
+          })),
+        };
+      const itemIndex = single(exact, INSTANCE_FLAGS.GRADIENT_REPEAT, null);
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', itemIndex, itemCount: 1 } };
+    }
+    // One cycle covers/overflows the whole line (period >= 1): no fract wrap is visible, so paint the CSS
+    // ramp clipped to [0, 1] including any preceding-cycle segment before pFirst. The span slice keeps
+    // only the stops on [0, 1] with both endpoint colors interpolated on the current cycle.
+    if (period >= 1 - GRADIENT_REPEAT_EPSILON) {
+      const clippedStops = sliceCycleWindow(stops, pFirst, period, 0, 1);
+      const clipped = { ...gradient, stops: clippedStops };
+      const itemIndex = single(clipped, 0, { gradientRepeat: 'clipped' });
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', gradientRepeat: 'clipped', itemIndex, itemCount: 1 } };
+    }
+    if (gradient.kind === 'radial') {
+      const scaledStops = stops.map((stop) => {
+        let offset = (stop.offset - pFirst) / period;
+        if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+        if (Math.abs(offset) <= 1e-9) offset = 0;
+        return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
+      });
+      const scaledGradient = { ...gradient, stops: scaledStops };
+      const geom = entry.norm.geometry || radialGeometryOf(gradient, rect);
+      const scaledGeometry = {
+        rx: Math.max(geom.rx * period, 0.0001),
+        ry: Math.max(geom.ry * period, 0.0001),
+        cx: geom.cx,
+        cy: geom.cy,
+      };
+      // fract(t) wraps at scaled-radius multiples while the CSS cycle starts at pFirst of the unscaled
+      // radius; with a nonzero phase the inner disc [0, pFirst) would paint the first stop solid instead
+      // of the preceding-cycle ramp, which one fract() item cannot express. That is the documented
+      // fallback shape for the phased radial case.
+      const phased = Math.abs(pFirst) > GRADIENT_REPEAT_EPSILON;
+      const itemIndex = single(scaledGradient, INSTANCE_FLAGS.GRADIENT_REPEAT, phased
+        ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' }
+        : { gradientRepeat: 'scaled' }, scaledGeometry);
+      const paint = phased ? 'fallback' : 'scaled';
+      const repeatMeta = phased ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' } : { gradientRepeat: 'scaled' };
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint, ...repeatMeta, itemIndex, itemCount: 1 } };
+    }
+    const axis = gradientAxisAlignedKind(gradient.angle);
+    if (axis === null) return fallback('angled-repeating');
+    if (style.radius.some((value) => value > 0)) return fallback('rounded-corners');
+    const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
+    const periodPx = period * axisLength;
+    const phasePx = pFirst * axisLength;
+    const tilePlan = planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxGradientRepeatTiles);
+    if (!tilePlan) return fallback('tile-budget');
+    const fullStops = stops.map((stop) => {
+      let offset = (stop.offset - pFirst) / period;
+      if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+      if (Math.abs(offset) <= 1e-9) offset = 0;
+      return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
+    });
+    // A full-period tile paints cycle-relative stops exactly only when its line start is congruent to
+    // pFirst modulo the period (the head plan phases tiles that way, but a negative or beyond-line first
+    // stop leaves every tile offset by the phase); otherwise the tile must slice its CSS span. Aligned
+    // tiles reuse the shared cycle-relative stop list so the gradient table dedupes them to one group.
+    const cycleAligned = (lineStart) => {
+      const phasePos = cyclePhasePosition(lineStart, pFirst, period);
+      const distance = Math.min(
+        Math.abs(phasePos - pFirst),
+        Math.abs(phasePos - (pFirst + period)),
+      );
+      return distance <= Math.max(gradientOffsetEpsilon(phasePos, pFirst), period * 1e-9);
+    };
+    const tileCount = tilePlan.length;
+    let firstIndex = -1;
+    for (let tileIndex = 0; tileIndex < tileCount; tileIndex++) {
+      const tile = tilePlan[tileIndex];
+      const alongY = axis === 'y' || axis === 'y-reverse';
+      const tileStartPx = tilePlanStartPx(axis, rect, tile);
+      const tileLineStart = tileStartPx / axisLength;
+      const tileLineFraction = (alongY ? tile.rect.h : tile.rect.w) / axisLength;
+      const tileStops = tile.fraction < 0
+        ? sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction)
+        : tile.fraction >= 1 - gradientOffsetEpsilon(tile.fraction, 1) && cycleAligned(tileLineStart)
+          ? fullStops.map((stop) => ({ offset: stop.offset, color: stop.color }))
+          : sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction);
+      const itemIndex = emitGradientItem({ ...gradient, stops: tileStops }, {
+        nodeId,
+        screenRect: toScreenRect(tile.rect, viewport),
+        localRect: tile.rect,
+        radius: ZERO4,
+        matrix: localMatrix,
+        clipScreen,
+        opacity,
+        auxHandle: -1,
+        flags: 0,
+        geometry: null,
+        meta: { ...baseMeta, tileIndex, tileCount, gradientRepeat: 'tiles' },
+      });
+      if (firstIndex < 0) firstIndex = itemIndex;
+    }
+    return {
+      itemIndex: firstIndex,
+      itemCount: tileCount,
+      mirror: { ...mirrorBase, paint: 'tiles', gradientRepeat: 'tiles', tileCount, itemIndex: firstIndex, itemCount: tileCount },
+    };
+  }
+
+  // Recursively normalizes the accepted `pseudoElements` shapes (descriptor, array/Set, Map, pseudo-keyed
+  // record) into descriptor entries, defaulting origin / pseudo from the enclosing container or key.
+  function appendPseudoValue(value, fallbackOrigin, forcedPseudo, out) {
+    if (value === null || value === undefined) return;
+    if (Array.isArray(value) || value instanceof Set) {
+      for (const item of value) appendPseudoValue(item, fallbackOrigin, forcedPseudo, out);
+      return;
+    }
+    if (value instanceof Map) {
+      for (const [key, inner] of value) {
+        const keyOrigin = isPseudoOriginKey(key) ? key : fallbackOrigin;
+        appendPseudoValue(inner, keyOrigin, forcedPseudo, out);
       }
-      if (firstGlyphIndex >= 0) {
-        textRuns.push({
-          text: run.text,
-          rect: runRectScreen,
-          glyphCount: run.glyphCount,
-          source: 'air',
-          instanceIndex: firstGlyphIndex,
-        });
+      return;
+    }
+    if (typeof value !== 'object') return;
+    const keys = Object.keys(value);
+    let isDescriptor = false;
+    for (const key of keys) {
+      if (PSEUDO_DESCRIPTOR_KEYS.has(key)) {
+        isDescriptor = true;
+        break;
+      }
+    }
+    if (!isDescriptor) {
+      if (keys.length === 0) return;
+      // Pseudo-keyed record: skip keys that are not ::before / ::after individually (e.g. a broader
+      // pseudo dictionary carrying ::placeholder / ::marker entries) instead of dropping valid pairs.
+      const pairs = [];
+      for (const key of keys) {
+        const pseudo = normalizePseudoElementName(key);
+        if (pseudo === null) continue;
+        pairs.push([pseudo, value[key]]);
+      }
+      if (pairs.length === 0) return;
+      for (const [pseudo, inner] of pairs) appendPseudoValue(inner, fallbackOrigin, pseudo, out);
+      return;
+    }
+    const entry = normalizePseudoDescriptor(value, fallbackOrigin, forcedPseudo, pseudoSequence);
+    if (!entry) return;
+    pseudoSequence += 1;
+    out.push(entry);
+  }
+
+  function registerPseudoEntries(entries) {
+    for (const entry of entries) {
+      const origin = entry.originNode;
+      let bucket = null;
+      if (origin && typeof origin === 'object') {
+        bucket = pseudoByNode.get(origin);
+        if (!bucket) {
+          bucket = { before: [], after: [] };
+          pseudoByNode.set(origin, bucket);
+        }
+      } else if (typeof origin === 'number' && Number.isInteger(origin) && origin >= 0) {
+        bucket = pseudoByNodeId.get(origin);
+        if (!bucket) {
+          bucket = { before: [], after: [] };
+          pseudoByNodeId.set(origin, bucket);
+        }
+      } else {
+        continue;
+      }
+      (entry.pseudo === PSEUDO_BEFORE ? bucket.before : bucket.after).push(entry);
+    }
+  }
+
+  // Normalizes the descriptor style once per plan through the shared normalizeStyle sideTables/boxExtras path.
+  function pseudoStyleFor(entry) {
+    if (entry.styleReady) return entry.normalizedStyle;
+    let extras = entry.boxExtras !== undefined && entry.boxExtras !== null ? entry.boxExtras : null;
+    if (extras === null && rawPseudoBoxExtrasOf) {
+      try {
+        const rawExtras = rawPseudoBoxExtrasOf(entry.originNode, entry.pseudo);
+        extras = rawExtras && typeof rawExtras === 'object' ? rawExtras : null;
+      } catch (_pseudoExtrasError) {
+        extras = null;
+      }
+    }
+    entry.normalizedStyle = normalizeStyle(entry.rawStyle, sideTables, extras);
+    if (Array.isArray(entry.backgroundLayers)) {
+      entry.normalizedStyle = { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers };
+    }
+    entry.styleReady = true;
+    return entry.normalizedStyle;
+  }
+
+  function sortPseudoEntries(list) {
+    return list.slice().sort((a, b) => (a.order - b.order) || (a.sequence - b.sequence));
+  }
+
+  // Collects the descriptor buckets for `node` from both key forms. Descriptors may address the same
+  // origin by node object and by integer nodeId; the two forms are merged (never mutually exclusive)
+  // and sorted by (order, sequence) so cross-form descriptors keep deterministic order.
+  function mergedPseudoBuckets(node) {
+    const beforeList = [];
+    const afterList = [];
+    const bucket = pseudoByNode.get(node) || null;
+    if (bucket) {
+      beforeList.push(...bucket.before);
+      afterList.push(...bucket.after);
+    }
+    const id = nodeIdOf(node);
+    if (id >= 0) {
+      const idBucket = pseudoByNodeId.get(id) || null;
+      if (idBucket) {
+        beforeList.push(...idBucket.before);
+        afterList.push(...idBucket.after);
+      }
+    }
+    return { beforeList, afterList, id };
+  }
+
+  // Resolver output is collected once per visited element before the paint walk, so descriptors may
+  // target descendants as well as already-visited origins (ancestors / earlier siblings) and still
+  // paint at their own origin in its natural paint position. Deduplicated per resolved origin + pseudo
+  // on the raw descriptor values before normalization: shared/precomputed batches returned on multiple
+  // visits register each descriptor once, and the first descriptor returned for an origin's ::before /
+  // ::after wins over later duplicates (object originNode and its matching integer nodeId count as the
+  // same origin). Containers whose walk does not depend on the incoming fallback origin or forced pseudo
+  // are remembered by identity and skipped in O(1) on later visits, so a shared `() => prepared` batch
+  // keeps the pre-pass linear in visits; only surviving descriptors pay normalizePseudoDescriptor, once
+  // per plan. Descriptors omitting `pseudo`/`pseudoElement` depend on the forced pseudo, so containers
+  // holding them are never memoized (a shared array under both ::before / ::after keys paints both).
+  function collectResolverPseudoEntries(rootNode) {
+    // Bitmask per canonical origin: 1 = ::before seen, 2 = ::after seen.
+    const seenById = new Map();
+    const seenByObject = new Map();
+    const skipContainers = new WeakSet();
+    // Dependence bits returned by walkValue / considerDescriptor: a container is identity-memoized
+    // only when its walk needed neither context input (bitmask 0). An origin-keyed Map entry
+    // supplies its own fallback origin internally, so only the origin bit is masked out there;
+    // the forced-pseudo bit still comes from outside the Map and must keep propagating.
+    const DEP_ORIGIN = 1;
+    const DEP_PSEUDO = 2;
+    const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
+    // Most descriptor records carry one of these enumerable own keys; checking them first avoids an
+    // Object.keys allocation on the repeated-batch path while staying identical to the Object.keys scan.
+    const fastDescriptorKeys = ['originNode', 'pseudo', 'style', 'content', 'layoutBox', 'rawStyle', 'text', 'order'];
+
+    function considerDescriptor(raw, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
+      const usesFallback = raw.originNode === undefined && raw.origin === undefined;
+      // A descriptor omitting both pseudo spellings reads the forced pseudo supplied by the enclosing
+      // pseudo-keyed record (or the bare walk's null), so its container can never be remembered as
+      // context-independent: the same shared array under ::before / ::after keys, or bare before a
+      // pseudo key, must be walked again under each forced pseudo.
+      const usesForcedPseudo = raw.pseudo === undefined && raw.pseudoElement === undefined;
+      const depends = (usesFallback ? DEP_ORIGIN : 0) | (usesForcedPseudo ? DEP_PSEUDO : 0);
+      let origin = usesFallback ? fallbackOrigin : (raw.originNode !== undefined ? raw.originNode : raw.origin);
+      if (!isPseudoOriginKey(origin)) return depends;
+      if (origin === visitNode || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) origin = visitNode;
+      const pseudoRaw = raw.pseudo !== undefined
+        ? raw.pseudo
+        : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
+      const pseudo = normalizePseudoElementName(pseudoRaw);
+      if (pseudo === null) return depends;
+      const mask = pseudo === PSEUDO_BEFORE ? 1 : 2;
+      let seenMap;
+      let originKey;
+      if (origin !== null && typeof origin === 'object') {
+        const originId = nodeIdOf(origin);
+        if (originId >= 0) {
+          seenMap = seenById;
+          originKey = originId;
+        } else {
+          seenMap = seenByObject;
+          originKey = origin;
+        }
+      } else {
+        seenMap = seenById;
+        originKey = origin;
+      }
+      const seenMask = seenMap.get(originKey) || 0;
+      if (seenMask & mask) return depends;
+      const entry = normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, pseudoSequence);
+      if (!entry) return depends;
+      seenMap.set(originKey, seenMask | mask);
+      pseudoSequence += 1;
+      if (entry.originNode === visitNode
+        || (typeof entry.originNode === 'number' && queriedId >= 0 && entry.originNode === queriedId)) {
+        entry.originNode = visitNode;
+      }
+      registerPseudoEntries([entry]);
+      return depends;
+    }
+
+    // Walks one resolver result and returns a dependence bitmask of the context inputs the outcome
+    // depended on: DEP_ORIGIN (the fallback origin — visit node, or a Map key for values nested inside
+    // that Map) and/or DEP_PSEUDO (the forced pseudo). Only containers with mask 0 are remembered in
+    // `skipContainers`, so a shared precomputed batch is skipped in O(1) on later visits while reused
+    // containers reached from another context (e.g. one array shared under two Map-key origins, shared
+    // bare and inside a Map, or shared under ::before / ::after keys) are still walked for that context.
+    function walkValue(value, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
+      if (value === null || value === undefined || typeof value !== 'object') return 0;
+      if (skipContainers.has(value)) return 0;
+      if (Array.isArray(value) || value instanceof Set) {
+        let depends = 0;
+        for (const item of value) {
+          depends |= walkValue(item, visitNode, queriedId, fallbackOrigin, forcedPseudo);
+        }
+        if (!depends) skipContainers.add(value);
+        return depends;
+      }
+      if (value instanceof Map) {
+        let depends = 0;
+        for (const [key, inner] of value) {
+          if (isPseudoOriginKey(key)) {
+            // The key is part of this Map, so fallback use inside its value is internal to the Map;
+            // dependence on the forced pseudo (supplied from outside the Map) must still propagate.
+            depends |= walkValue(inner, visitNode, queriedId, key, forcedPseudo) & ~DEP_ORIGIN;
+          } else {
+            depends |= walkValue(inner, visitNode, queriedId, fallbackOrigin, forcedPseudo);
+          }
+        }
+        if (!depends) skipContainers.add(value);
+        return depends;
+      }
+      let keys = null;
+      let isDescriptor = false;
+      for (let i = 0; i < fastDescriptorKeys.length; i++) {
+        if (propertyIsEnumerable.call(value, fastDescriptorKeys[i])) {
+          isDescriptor = true;
+          break;
+        }
+      }
+      if (!isDescriptor) {
+        keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i++) {
+          if (PSEUDO_DESCRIPTOR_KEYS.has(keys[i])) {
+            isDescriptor = true;
+            break;
+          }
+        }
+      }
+      if (isDescriptor) return considerDescriptor(value, visitNode, queriedId, fallbackOrigin, forcedPseudo);
+      // Pseudo-keyed record: skip keys that are not ::before / ::after individually; an empty record or
+      // irrelevant dictionary yields no descriptors and is safe to skip by identity.
+      let depends = 0;
+      for (let i = 0; i < keys.length; i++) {
+        const pseudo = normalizePseudoElementName(keys[i]);
+        if (pseudo === null) continue;
+        depends |= walkValue(value[keys[i]], visitNode, queriedId, fallbackOrigin, pseudo);
+      }
+      if (!depends) skipContainers.add(value);
+      return depends;
+    }
+
+    const stack = [{ node: rootNode, depth: 0 }];
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      const node = frame.node;
+      if (!node || typeof node !== 'object') continue;
+      if (frame.depth > MAX_DEPTH) continue;
+      if (isTextNode(node)) continue;
+      getRawStyle(node);
+      const style = getStyle(node);
+      if (style.display === DISPLAY.NONE) continue;
+      const produced = pseudoResolver(node);
+      if (produced !== null && produced !== undefined) {
+        walkValue(produced, node, nodeIdOf(node), node, null);
+      }
+      const children = childrenOf(node);
+      if (children.length === 0) continue;
+      const ordered = classifyChildren(children, getStyle);
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        stack.push({ node: ordered[i], depth: frame.depth + 1 });
       }
     }
   }
 
-  function visit(node, ctx) {
-    if (!node || typeof node !== 'object') return;
-    if (ctx.depth > MAX_DEPTH) return;
-    if (isTextNode(node)) {
-      visitTextNode(node, ctx);
-      return;
+  function pseudoBucketsFor(node) {
+    const merged = mergedPseudoBuckets(node);
+    const beforeList = merged.beforeList;
+    const afterList = merged.afterList;
+    if ((beforeList.length === 0) && (afterList.length === 0)) return null;
+    const resolvedBefore = beforeList.map((entry) => (typeof entry.originNode === 'number'
+      ? { ...entry, originNode: node, styleReady: false, normalizedStyle: null }
+      : entry));
+    const resolvedAfter = afterList.map((entry) => (typeof entry.originNode === 'number'
+      ? { ...entry, originNode: node, styleReady: false, normalizedStyle: null }
+      : entry));
+    return {
+      before: sortPseudoEntries(resolvedBefore),
+      after: sortPseudoEntries(resolvedAfter),
+    };
+  }
+
+  // Sibling paint order shared by real children and generated ::before (first) / ::after (last) children:
+  // negative zIndex ascending, then zIndex 0 in order, then positive zIndex ascending; ties keep order.
+  function orderPaintEntries(children, pseudoBuckets, styleOfChild) {
+    const entries = [];
+    const beforeCount = pseudoBuckets.before.length;
+    for (let i = 0; i < beforeCount; i++) {
+      const pe = pseudoBuckets.before[i];
+      const ps = pseudoStyleFor(pe);
+      entries.push({ pseudoEntry: pe, order: i - beforeCount, z: Number.isFinite(ps.zIndex) ? ps.zIndex : 0 });
     }
-    const rawStyle = getRawStyle(node);
-    const style = getStyle(node);
-    if (style.display === DISPLAY.NONE) return;
-    const rect = getLayoutRect(node);
-    const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
-    const opacity = clamp01(ctx.opacity * style.opacity);
+    for (let order = 0; order < children.length; order++) {
+      const child = children[order];
+      const style = child && typeof child === 'object' ? styleOfChild(child) : null;
+      const z = style && Number.isFinite(style.zIndex) ? style.zIndex : 0;
+      entries.push({ child, order, z });
+    }
+    for (let i = 0; i < pseudoBuckets.after.length; i++) {
+      const pe = pseudoBuckets.after[i];
+      const ps = pseudoStyleFor(pe);
+      entries.push({ pseudoEntry: pe, order: children.length + i, z: Number.isFinite(ps.zIndex) ? ps.zIndex : 0 });
+    }
+    const negative = [];
+    const zero = [];
+    const positive = [];
+    for (const e of entries) {
+      if (e.z < 0) negative.push(e);
+      else if (e.z > 0) positive.push(e);
+      else zero.push(e);
+    }
+    negative.sort((a, b) => a.z - b.z || a.order - b.order);
+    positive.sort((a, b) => a.z - b.z || a.order - b.order);
+    zero.sort((a, b) => a.order - b.order);
+    return negative.concat(zero, positive);
+  }
+
+  // Shared element / pseudo-element box paint: shadows, gradient / background-image / background+border box,
+  // IMG image quad (elements only) and backdrop-blur item in legacy emission order. `meta` ({ pseudo }) is
+  // null for elements so element items / mirrors gain no fields.
+  function paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta) {
     const nodeId = nodeIdOf(node);
-    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
-    const styleExtras = extrasItemFields(style);
+    const pseudoFields = meta ? { pseudo: meta.pseudo } : null;
+    const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
+    const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
+    for (const shadow of shadows) {
+      // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
+      // aExtra carries [blur, spread, offsetX, offsetY].
+      const reach = Math.max(shadow.blur, 0) + Math.abs(shadow.spread) + Math.hypot(shadow.x, shadow.y) + 1;
+      const cullRect = {
+        x: rect.x + shadow.x - shadow.spread - reach,
+        y: rect.y + shadow.y - shadow.spread - reach,
+        w: rect.w + shadow.spread * 2 + reach * 2,
+        h: rect.h + shadow.spread * 2 + reach * 2,
+      };
+      if (!rectIntersectsClip(toScreenRect(cullRect, viewport), clipScreen)) continue;
+      const shadowColor = shadow.color.slice();
+      shadowColor[3] = clamp01(shadowColor[3] * opacity);
+      emitItem({
+        kind: RENDER_KIND.BOX,
+        role: 'shadow',
+        nodeId,
+        rect: screen,
+        radius: style.radius,
+        color: shadowColor,
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        auxHandle: numericHandle(style.shadowRef),
+        flags: shadow.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
+        opacity,
+        extra: [shadow.blur, shadow.spread, shadow.x, shadow.y],
+        shadow,
+        ...(pseudoFields || {}),
+        ...(styleExtras || {}),
+      });
+    }
 
-    if (visible && rect && rect.w > 0 && rect.h > 0) {
-      const screen = toScreenRect(rect, viewport);
-      const clipScreen = ctx.clipScreen;
-      const inClip = rectIntersectsClip(screen, clipScreen);
+    const borderVisible = style.borderWidth > 0 && style.borderStyle !== BORDER_STYLE.NONE && style.borderColor[3] > 0;
+    const bgColor = style.bgColor;
+    const bgVisible = bgColor[3] > 0;
 
-      if (inClip) {
-        const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
-        const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
-        for (const shadow of shadows) {
-          // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
-          // aExtra carries [blur, spread, offsetX, offsetY].
-          const reach = Math.max(shadow.blur, 0) + Math.abs(shadow.spread) + Math.hypot(shadow.x, shadow.y) + 1;
-          const cullRect = {
-            x: rect.x + shadow.x - shadow.spread - reach,
-            y: rect.y + shadow.y - shadow.spread - reach,
-            w: rect.w + shadow.spread * 2 + reach * 2,
-            h: rect.h + shadow.spread * 2 + reach * 2,
-          };
-          if (!rectIntersectsClip(toScreenRect(cullRect, viewport), clipScreen)) continue;
-          const shadowColor = shadow.color.slice();
-          shadowColor[3] = clamp01(shadowColor[3] * opacity);
-          emitItem({
-            kind: RENDER_KIND.BOX,
-            role: 'shadow',
+    const layerList = Array.isArray(style.backgroundLayers)
+      ? style.backgroundLayers
+      : getBackgroundLayersOptional(node, meta ? meta.pseudo : null);
+    let layerPrepared = null;
+    if (Array.isArray(layerList) && layerList.length > 0) {
+      const layerCtx = {
+        rect,
+        fontSize: finiteOr(style.fontSize, 16),
+        rootFontSize,
+        viewport: { width: viewport.width, height: viewport.height },
+      };
+      const prepared = new Array(layerList.length);
+      let gradientReady = false;
+      for (let i = 0; i < layerList.length; i++) {
+        const layer = layerList[i];
+        if (!layer || typeof layer !== 'object') {
+          prepared[i] = { index: i, type: 'invalid', paintable: false, reason: 'invalid-layer' };
+          continue;
+        }
+        if (layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          const norm = normalizeLayerGradient(layer.gradient, layerCtx);
+          if (norm) {
+            prepared[i] = { index: i, type: 'gradient', norm, paintable: true };
+            gradientReady = true;
+          } else {
+            prepared[i] = { index: i, type: 'gradient', paintable: false, reason: 'invalid-gradient' };
+          }
+          continue;
+        }
+        if (layer.type === 'url' && typeof layer.url === 'string') {
+          const resource = resolveResource(resourceMap, layer.url);
+          if (resource) prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
+          else prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
+          continue;
+        }
+        prepared[i] = { index: i, type: typeof layer.type === 'string' ? layer.type : 'invalid', paintable: false, reason: 'unsupported-layer' };
+      }
+      if (gradientReady) layerPrepared = prepared;
+    }
+
+    let backgroundEmitted = false;
+    if (layerPrepared) {
+      // CSS background-color paints below every background image layer.
+      if (bgVisible) {
+        const fill = bgColor.slice();
+        fill[3] = clamp01(fill[3] * opacity);
+        const index = emitItem({
+          kind: RENDER_KIND.BOX,
+          role: 'background',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: fill,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: ZERO4,
+          ...(pseudoFields || {}),
+          ...(styleExtras || {}),
+        });
+        boxes.push({
+          nodeId,
+          itemIndex: index,
+          role: 'background',
+          rect: screen.slice(),
+          radius: style.radius.slice(),
+          color: fill.slice(),
+          borderColor: TRANSPARENT.slice(),
+          borderWidth: 0,
+          ...(pseudoFields || {}),
+        });
+      }
+      const multiLayer = layerPrepared.length > 1;
+      const mirrorLayers = new Array(layerPrepared.length);
+      // CSS paints the last listed background layer first (bottom); the first listed layer is topmost.
+      for (let i = layerPrepared.length - 1; i >= 0; i--) {
+        const entry = layerPrepared[i];
+        const layerMeta = multiLayer ? { layerIndex: entry.index, layerCount: layerPrepared.length } : null;
+        const baseMeta = { ...(layerMeta || {}), ...(styleExtras || {}), ...(pseudoFields || {}) };
+        if (entry.type === 'gradient' && entry.paintable) {
+          const singleAux = multiLayer ? -1 : numericHandle(style.gradRef);
+          const result = emitPreparedGradientLayer(entry, {
+            nodeId,
+            style,
+            rect,
+            screen,
+            clipScreen,
+            localMatrix,
+            opacity,
+            baseMeta,
+            singleAux,
+            index: entry.index,
+          });
+          mirrorLayers[entry.index] = result.mirror;
+          continue;
+        }
+        if (entry.type === 'url' && entry.paintable) {
+          const resource = entry.resource;
+          const uv = resource.uvRect || DEFAULT_UV;
+          const resourceId = resource.resourceId !== undefined && resource.resourceId !== null ? resource.resourceId : entry.url;
+          const index = emitItem({
+            kind: RENDER_KIND.TEXTURE_QUAD,
+            role: 'background-image',
             nodeId,
             rect: screen,
             radius: style.radius,
-            color: shadowColor,
+            color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
             matrix: localMatrix,
             clipRect: clipScreen,
-            textureRef: null,
-            auxHandle: numericHandle(style.shadowRef),
-            flags: shadow.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
+            textureRef: resource.textureRef,
+            texOrAtlasPage: resource.page,
+            uvRect: uv,
+            auxHandle: -1,
+            flags: 0,
             opacity,
-            extra: [shadow.blur, shadow.spread, shadow.x, shadow.y],
-            shadow,
-            ...(styleExtras || {}),
+            extra: ZERO4,
+            resourceId,
+            src: resource.src,
+            ...baseMeta,
           });
+          images.push({
+            nodeId,
+            itemIndex: index,
+            rect: screen.slice(),
+            resourceId,
+            textureRef: resource.textureRef,
+            src: resource.src,
+            uvRect: uv.slice(),
+            ...(pseudoFields || {}),
+          });
+          mirrorLayers[entry.index] = { index: entry.index, type: 'url', paint: 'image', itemIndex: index, itemCount: 1 };
+          continue;
         }
+        mirrorLayers[entry.index] = {
+          index: entry.index,
+          type: entry.type,
+          paint: 'metadata-only',
+          ...(entry.reason ? { reason: entry.reason } : {}),
+          ...(entry.url ? { url: entry.url } : {}),
+        };
       }
+      backgroundLayersMirror.push({
+        nodeId,
+        ...(pseudoFields || {}),
+        layerCount: layerPrepared.length,
+        layers: mirrorLayers,
+      });
+      backgroundEmitted = true;
+    }
 
-      const borderVisible = style.borderWidth > 0 && style.borderStyle !== BORDER_STYLE.NONE && style.borderColor[3] > 0;
-      const bgColor = style.bgColor;
-      const bgVisible = bgColor[3] > 0;
-
+    if (!backgroundEmitted) {
       const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
       const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
       const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
-
-      let backgroundEmitted = false;
-      if (inClip && gradient) {
+      if (gradient) {
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
         const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
@@ -2469,10 +4570,11 @@ export function buildRenderPlan(input = {}) {
           uvRect,
           extra,
           gradient,
+          ...(pseudoFields || {}),
           ...(styleExtras || {}),
         });
         backgroundEmitted = true;
-      } else if (inClip && imageResource) {
+      } else if (imageResource) {
         const uv = imageResource.uvRect || DEFAULT_UV;
         const bgResourceId = imageResource.resourceId !== undefined && imageResource.resourceId !== null ? imageResource.resourceId : style.bgImageResId;
         const index = emitItem({
@@ -2495,6 +4597,7 @@ export function buildRenderPlan(input = {}) {
           extra: ZERO4,
           resourceId: bgResourceId,
           src: imageResource.src,
+          ...(pseudoFields || {}),
           ...(styleExtras || {}),
         });
         backgroundEmitted = true;
@@ -2506,187 +4609,462 @@ export function buildRenderPlan(input = {}) {
           textureRef: imageResource.textureRef,
           src: imageResource.src,
           uvRect: uv.slice(),
+          ...(pseudoFields || {}),
         });
       }
+    }
 
-      if (inClip && !backgroundEmitted && (bgVisible || borderVisible)) {
-        const fill = bgVisible ? bgColor.slice() : TRANSPARENT.slice();
-        fill[3] = clamp01(fill[3] * opacity);
-        const borderColor = borderVisible ? style.borderColor.slice() : TRANSPARENT.slice();
-        borderColor[3] = clamp01(borderColor[3] * opacity);
-        const borderWidth = borderVisible ? style.borderWidth : 0;
-        const role = bgVisible ? 'background' : 'border';
-        const index = emitItem({
-          kind: RENDER_KIND.BOX,
-          role,
-          nodeId,
-          rect: screen,
-          radius: style.radius,
-          color: fill,
-          borderColor,
-          borderWidth,
-          matrix: localMatrix,
-          clipRect: clipScreen,
-          textureRef: null,
-          auxHandle: -1,
-          flags: 0,
-          opacity,
-          extra: [borderWidth, 0, 0, 0],
-          ...(styleExtras || {}),
-        });
-        boxes.push({
-          nodeId,
-          itemIndex: index,
-          role,
-          rect: screen.slice(),
-          radius: style.radius.slice(),
-          color: fill.slice(),
-          borderColor: borderColor.slice(),
-          borderWidth,
-        });
-      } else if (inClip && backgroundEmitted && borderVisible) {
-        const borderColor = style.borderColor.slice();
-        borderColor[3] = clamp01(borderColor[3] * opacity);
-        const index = emitItem({
-          kind: RENDER_KIND.BOX,
-          role: 'border',
-          nodeId,
-          rect: screen,
-          radius: style.radius,
-          color: TRANSPARENT,
-          borderColor,
-          borderWidth: style.borderWidth,
-          matrix: localMatrix,
-          clipRect: clipScreen,
-          textureRef: null,
-          auxHandle: -1,
-          flags: 0,
-          opacity,
-          extra: [style.borderWidth, 0, 0, 0],
-          ...(styleExtras || {}),
-        });
-        boxes.push({
-          nodeId,
-          itemIndex: index,
-          role: 'border',
-          rect: screen.slice(),
-          radius: style.radius.slice(),
-          color: TRANSPARENT.slice(),
-          borderColor: borderColor.slice(),
-          borderWidth: style.borderWidth,
-        });
-      }
+    if (!backgroundEmitted && (bgVisible || borderVisible)) {
+      const fill = bgVisible ? bgColor.slice() : TRANSPARENT.slice();
+      fill[3] = clamp01(fill[3] * opacity);
+      const borderColor = borderVisible ? style.borderColor.slice() : TRANSPARENT.slice();
+      borderColor[3] = clamp01(borderColor[3] * opacity);
+      const borderWidth = borderVisible ? style.borderWidth : 0;
+      const role = bgVisible ? 'background' : 'border';
+      const index = emitItem({
+        kind: RENDER_KIND.BOX,
+        role,
+        nodeId,
+        rect: screen,
+        radius: style.radius,
+        color: fill,
+        borderColor,
+        borderWidth,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: [borderWidth, 0, 0, 0],
+        ...(pseudoFields || {}),
+        ...(styleExtras || {}),
+      });
+      boxes.push({
+        nodeId,
+        itemIndex: index,
+        role,
+        rect: screen.slice(),
+        radius: style.radius.slice(),
+        color: fill.slice(),
+        borderColor: borderColor.slice(),
+        borderWidth,
+        ...(pseudoFields || {}),
+      });
+    } else if (backgroundEmitted && borderVisible) {
+      const borderColor = style.borderColor.slice();
+      borderColor[3] = clamp01(borderColor[3] * opacity);
+      const index = emitItem({
+        kind: RENDER_KIND.BOX,
+        role: 'border',
+        nodeId,
+        rect: screen,
+        radius: style.radius,
+        color: TRANSPARENT,
+        borderColor,
+        borderWidth: style.borderWidth,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: [style.borderWidth, 0, 0, 0],
+        ...(pseudoFields || {}),
+        ...(styleExtras || {}),
+      });
+      boxes.push({
+        nodeId,
+        itemIndex: index,
+        role: 'border',
+        rect: screen.slice(),
+        radius: style.radius.slice(),
+        color: TRANSPARENT.slice(),
+        borderColor: borderColor.slice(),
+        borderWidth: style.borderWidth,
+        ...(pseudoFields || {}),
+      });
+    }
 
-      const isImageNode = node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0);
-      if (inClip && isImageNode) {
-        const src = attributeOf(node, 'src');
-        const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
-        if (imageRes) {
-          const resourceUv = imageRes.uvRect || DEFAULT_UV;
-          const [borderTop, borderRight, borderBottom, borderLeft] = style.borderWidths;
-          const contentRect = {
-            x: rect.x + borderLeft,
-            y: rect.y + borderTop,
-            w: Math.max(0, rect.w - borderLeft - borderRight),
-            h: Math.max(0, rect.h - borderTop - borderBottom),
-          };
-          const natural = naturalSizeOf(imageRes, node);
-          const geometry = style.objectFit !== null && natural !== null
-            ? resolveObjectFitGeometry({
-              fit: style.objectFit,
-              position: style.objectPosition,
-              contentRect,
-              natural,
-              resourceUv,
-            })
-            : null;
-          const imageRectScreen = geometry ? toScreenRect(geometry.rect, viewport) : screen;
-          const uv = geometry ? geometry.uvRect : (imageRes.uvRect || DEFAULT_UV);
-          let imageClipScreen = clipScreen;
-          if (geometry) {
-            const contentScreen = toScreenRect(geometry.contentRect, viewport);
-            imageClipScreen = clipScreen
-              ? intersectRect({ x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] }, { x: clipScreen[0], y: clipScreen[1], w: clipScreen[2], h: clipScreen[3] })
-              : { x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] };
-          }
-          const imageClipRect = geometry
-            ? [imageClipScreen.x, imageClipScreen.y, imageClipScreen.w, imageClipScreen.h]
-            : clipScreen;
-          const index = emitItem({
-            kind: RENDER_KIND.TEXTURE_QUAD,
-            role: 'image',
-            nodeId,
-            rect: imageRectScreen,
-            radius: style.radius,
-            color: [1, 1, 1, opacity],
-            borderColor: TRANSPARENT,
-            borderWidth: 0,
-            matrix: localMatrix,
-            clipRect: imageClipRect,
-            textureRef: imageRes.textureRef,
-            texOrAtlasPage: imageRes.page,
-            uvRect: uv,
-            auxHandle: -1,
-            flags: 0,
-            opacity,
-            extra: ZERO4,
-            resourceId: src,
-            src: imageRes.src,
-            ...(geometry ? {
-              objectFit: geometry.fit,
-              objectPosition: style.objectPosition,
-              contentRect: toScreenRect(geometry.contentRect, viewport),
-            } : {}),
-            ...(styleExtras || {}),
-          });
-          images.push({
-            nodeId,
-            itemIndex: index,
-            rect: imageRectScreen.slice(),
-            resourceId: src,
-            textureRef: imageRes.textureRef,
-            src: imageRes.src,
-            uvRect: uv.slice(),
-            ...(geometry ? { objectFit: geometry.fit, objectPosition: style.objectPosition } : {}),
-          });
+    const isImageNode = !meta && (node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0));
+    if (isImageNode) {
+      const src = attributeOf(node, 'src');
+      const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
+      if (imageRes) {
+        const resourceUv = imageRes.uvRect || DEFAULT_UV;
+        const [borderTop, borderRight, borderBottom, borderLeft] = style.borderWidths;
+        const contentRect = {
+          x: rect.x + borderLeft,
+          y: rect.y + borderTop,
+          w: Math.max(0, rect.w - borderLeft - borderRight),
+          h: Math.max(0, rect.h - borderTop - borderBottom),
+        };
+        const natural = naturalSizeOf(imageRes, node);
+        const geometry = style.objectFit !== null && natural !== null
+          ? resolveObjectFitGeometry({
+            fit: style.objectFit,
+            position: style.objectPosition,
+            contentRect,
+            natural,
+            resourceUv,
+          })
+          : null;
+        const imageRectScreen = geometry ? toScreenRect(geometry.rect, viewport) : screen;
+        const uv = geometry ? geometry.uvRect : (imageRes.uvRect || DEFAULT_UV);
+        let imageClipScreen = clipScreen;
+        if (geometry) {
+          const contentScreen = toScreenRect(geometry.contentRect, viewport);
+          imageClipScreen = clipScreen
+            ? intersectRect({ x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] }, { x: clipScreen[0], y: clipScreen[1], w: clipScreen[2], h: clipScreen[3] })
+            : { x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] };
         }
-      }
-
-      if (inClip && style.backdropBlur > 0) {
-        const blurPx = style.backdropBlur;
-        const backdropIndex = emitItem({
-          kind: RENDER_KIND.BACKDROP_BLUR,
-          role: 'backdrop-blur',
+        const imageClipRect = geometry
+          ? [imageClipScreen.x, imageClipScreen.y, imageClipScreen.w, imageClipScreen.h]
+          : clipScreen;
+        const index = emitItem({
+          kind: RENDER_KIND.TEXTURE_QUAD,
+          role: 'image',
           nodeId,
-          rect: screen,
+          rect: imageRectScreen,
           radius: style.radius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
           matrix: localMatrix,
-          clipRect: clipScreen,
-          textureRef: null,
-          texOrAtlasPage: 0,
-          uvRect: DEFAULT_UV,
+          clipRect: imageClipRect,
+          textureRef: imageRes.textureRef,
+          texOrAtlasPage: imageRes.page,
+          uvRect: uv,
           auxHandle: -1,
           flags: 0,
           opacity,
-          extra: [blurPx, 0, 0, 0],
-          bounds: screen,
-          blur: blurPx,
-          backdropBlur: blurPx,
-          backdrop: { blur: blurPx, radius: style.radius.slice() },
+          extra: ZERO4,
+          resourceId: src,
+          src: imageRes.src,
+          ...(geometry ? {
+            objectFit: geometry.fit,
+            objectPosition: style.objectPosition,
+            contentRect: toScreenRect(geometry.contentRect, viewport),
+          } : {}),
           ...(styleExtras || {}),
         });
-        backdropBlurs.push({
+        images.push({
           nodeId,
-          itemIndex: backdropIndex,
-          bounds: screen.slice(),
-          rect: screen.slice(),
-          radius: style.radius.slice(),
-          blur: blurPx,
-          opacity,
+          itemIndex: index,
+          rect: imageRectScreen.slice(),
+          resourceId: src,
+          textureRef: imageRes.textureRef,
+          src: imageRes.src,
+          uvRect: uv.slice(),
+          ...(geometry ? { objectFit: geometry.fit, objectPosition: style.objectPosition } : {}),
         });
+      }
+    }
+
+    if (style.backdropBlur > 0) {
+      const blurPx = style.backdropBlur;
+      const backdropIndex = emitItem({
+        kind: RENDER_KIND.BACKDROP_BLUR,
+        role: 'backdrop-blur',
+        nodeId,
+        rect: screen,
+        radius: style.radius,
+        color: [1, 1, 1, opacity],
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        texOrAtlasPage: 0,
+        uvRect: DEFAULT_UV,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: [blurPx, 0, 0, 0],
+        bounds: screen,
+        blur: blurPx,
+        backdropBlur: blurPx,
+        backdrop: { blur: blurPx, radius: style.radius.slice() },
+        ...(pseudoFields || {}),
+        ...(styleExtras || {}),
+      });
+      backdropBlurs.push({
+        nodeId,
+        itemIndex: backdropIndex,
+        bounds: screen.slice(),
+        rect: screen.slice(),
+        radius: style.radius.slice(),
+        blur: blurPx,
+        opacity,
+        ...(pseudoFields || {}),
+      });
+    }
+  }
+
+  function emitPseudoContent(entry, style, rect, clipScreen, localMatrix, opacity, styleExtras, meta, nodeId) {
+    const content = entry.content;
+    // M625/G3: content text anchors at the content box (border box inset by border + padding),
+    // not the border box — the M514 bridge lays lines out from the provider rect origin.
+    const contentRect = contentBoxRect(rect, style);
+    const synthetic = {
+      nodeId,
+      nodeType: 3,
+      tagName: '#TEXT',
+      textContent: content,
+      childNodes: [],
+      pseudo: meta.pseudo,
+      originNode: entry.originNode,
+    };
+    let raw = entry.runsRaw;
+    if (raw === null || raw === undefined) {
+      if (provider) {
+        const providerCtx = {
+          node: synthetic,
+          style,
+          rawStyle: entry.rawStyle,
+          rect: contentRect,
+          viewport: { width: viewport.width, height: viewport.height },
+          pseudo: meta.pseudo,
+          originNode: entry.originNode,
+          content,
+          descriptor: entry.descriptor,
+        };
+        raw = provider(synthetic, providerCtx);
+      }
+    }
+    const runs = raw !== null && raw !== undefined ? normalizeTextRuns(synthetic, raw, contentRect) : [];
+    let totalGlyphs = 0;
+    for (const run of runs) totalGlyphs += run.glyphs.length;
+    const pseudoFields = { pseudo: meta.pseudo };
+    if (totalGlyphs > 0) {
+      for (const run of runs) {
+        const runRectScreen = toScreenRect(run.rect, viewport);
+        if (!rectIntersectsClip(runRectScreen, clipScreen)) continue;
+        const baseColor = run.color ? run.color.slice() : style.color.slice();
+        let firstGlyphIndex = -1;
+        for (const glyph of run.glyphs) {
+          const glyphScreen = toScreenRect(glyph.rect, viewport);
+          if (!rectIntersectsClip(glyphScreen, clipScreen)) continue;
+          const glyphBase = glyph.color ? glyph.color : baseColor;
+          const color = glyphBase.slice();
+          color[3] = clamp01(color[3] * opacity);
+          const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
+            ? glyph.textureRef
+            : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
+          const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || style.textStroke, opacity);
+          const index = emitItem({
+            kind: RENDER_KIND.GLYPH,
+            role: 'glyph',
+            nodeId,
+            rect: glyphScreen,
+            radius: ZERO4,
+            color,
+            borderColor: TRANSPARENT,
+            borderWidth: 0,
+            matrix: localMatrix,
+            clipRect: clipScreen,
+            textureRef,
+            texOrAtlasPage: textureRef,
+            glyphUvs: glyph.uvs || DEFAULT_UV,
+            auxHandle: -1,
+            flags: 0,
+            opacity,
+            extra: ZERO4,
+            fontSize: style.fontSize,
+            letterSpacing: style.letterSpacing,
+            text: run.text,
+            ...(glyphStroke ? { textStroke: glyphStroke } : null),
+            ...pseudoFields,
+            ...(styleExtras || {}),
+          });
+          if (firstGlyphIndex < 0) firstGlyphIndex = index;
+        }
+        if (firstGlyphIndex >= 0) {
+          textRuns.push({
+            text: run.text,
+            rect: runRectScreen,
+            glyphCount: run.glyphCount,
+            source: 'air',
+            instanceIndex: firstGlyphIndex,
+            nodeId,
+            pseudo: meta.pseudo,
+          });
+        }
+      }
+      return;
+    }
+    // Placeholder box contract: no glyph runs (no provider, null provider output or zero glyphs) -> one
+    // BOX role 'pseudo-content' carrying the text so labels stay visible without an atlas.
+    if (content === '') return;
+    const screen = toScreenRect(contentRect, viewport);
+    if (!rectIntersectsClip(screen, clipScreen)) return;
+    const fill = style.color.slice();
+    fill[3] = clamp01(fill[3] * opacity);
+    const index = emitItem({
+      kind: RENDER_KIND.BOX,
+      role: 'pseudo-content',
+      nodeId,
+      rect: screen,
+      radius: style.radius,
+      color: fill,
+      borderColor: TRANSPARENT,
+      borderWidth: 0,
+      matrix: localMatrix,
+      clipRect: clipScreen,
+      textureRef: null,
+      auxHandle: -1,
+      flags: 0,
+      opacity,
+      extra: ZERO4,
+      fontSize: style.fontSize,
+      letterSpacing: style.letterSpacing,
+      text: content,
+      placeholder: true,
+      ...pseudoFields,
+      ...(styleExtras || {}),
+    });
+    boxes.push({
+      nodeId,
+      itemIndex: index,
+      role: 'pseudo-content',
+      rect: screen.slice(),
+      radius: style.radius.slice(),
+      color: fill.slice(),
+      borderColor: TRANSPARENT.slice(),
+      borderWidth: 0,
+      text: content,
+      placeholder: true,
+      ...pseudoFields,
+    });
+  }
+
+  function visitPseudo(entry, ctx) {
+    const style = sampledStyleFor(pseudoStyleFor(entry));
+    if (style.display === DISPLAY.NONE) return;
+    const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
+    if (!visible) return;
+    const originNode = entry.originNode && typeof entry.originNode === 'object' ? entry.originNode : null;
+    if (!originNode) return;
+    const nodeId = nodeIdOf(originNode);
+    const originRect = getLayoutRect(originNode);
+    const rect = entry.layoutBox !== null ? entry.layoutBox : originRect;
+    if (!rect || !(rect.w > 0) || !(rect.h > 0)) return;
+    const meta = { pseudo: entry.pseudo };
+    const opacity = clamp01(ctx.opacity * style.opacity);
+    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+    const styleExtras = extrasItemFields(style);
+    let clipScreen = ctx.clipScreen;
+    if (entry.clipRect !== null) {
+      const extraClip = [entry.clipRect.x - viewport.scrollX, entry.clipRect.y - viewport.scrollY, entry.clipRect.w, entry.clipRect.h];
+      clipScreen = clipScreen ? intersectScreenClip(clipScreen, extraClip) : extraClip;
+    }
+    const screen = toScreenRect(rect, viewport);
+    if (rectIntersectsClip(screen, clipScreen)) {
+      paintBoxSurface(originNode, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta);
+    }
+    if (entry.content !== '' || entry.runsRaw !== null) {
+      emitPseudoContent(entry, style, rect, clipScreen, localMatrix, opacity, styleExtras, meta, nodeId);
+    }
+  }
+
+  function visitTextNode(node, ctx) {
+    const rawOwn = getRawStyle(node);
+    const ownStyle = getStyleOptional(node);
+    // A style resolver may hand text nodes their ancestor's computed record; that record's opacity and
+    // visibility are already applied by the element walk, so do not apply them a second time. The
+    // parent's normalized style also carries its box extras (e.g. inherited font-variant-numeric).
+    const distinctOwn = ownStyle !== null && rawOwn !== ctx.parentRawStyle;
+    const effectiveStyle = ownStyle
+      ? (rawOwn === ctx.parentRawStyle && ctx.parentStyle ? ctx.parentStyle : ownStyle)
+      : (ctx.parentStyle || defaultNormalizedStyle());
+    const visible = distinctOwn
+      ? (ownStyle.visibilityExplicit ? ownStyle.visibility === VISIBILITY.VISIBLE : ctx.visible !== false)
+      : ctx.visible !== false;
+    if (!visible) return;
+    if (!provider) return;
+    const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
+    const providerCtx = { node, style: effectiveStyle, rawStyle: rawOwn, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
+    const raw = provider(node, providerCtx);
+    const runs = normalizeTextRuns(node, raw, layoutRect);
+    const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
+    // M625: -webkit-text-stroke inherits. A text node's own normalized style wins when it carries
+    // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
+    // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
+    const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
+    const textExtras = extrasItemFields(effectiveStyle);
+    for (const run of runs) {
+      const runRectScreen = toScreenRect(run.rect, viewport);
+      if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
+      const baseColor = run.color ? run.color.slice() : effectiveStyle.color.slice();
+      let firstGlyphIndex = -1;
+      for (const glyph of run.glyphs) {
+        const glyphScreen = toScreenRect(glyph.rect, viewport);
+        if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
+        const glyphBase = glyph.color ? glyph.color : baseColor;
+        const color = glyphBase.slice();
+        color[3] = clamp01(color[3] * opacity);
+        const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
+        const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || inheritedStroke, opacity);
+        const index = emitItem({
+          kind: RENDER_KIND.GLYPH,
+          role: 'glyph',
+          nodeId: nodeIdOf(node),
+          rect: glyphScreen,
+          radius: ZERO4,
+          color,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: IDENTITY_MATRIX,
+          clipRect: ctx.clipScreen,
+          textureRef,
+          texOrAtlasPage: textureRef,
+          glyphUvs: glyph.uvs || DEFAULT_UV,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: ZERO4,
+          fontSize: effectiveStyle.fontSize,
+          letterSpacing: effectiveStyle.letterSpacing,
+          text: run.text,
+          ...(glyphStroke ? { textStroke: glyphStroke } : null),
+          ...(textExtras || {}),
+        });
+        if (firstGlyphIndex < 0) firstGlyphIndex = index;
+      }
+      if (firstGlyphIndex >= 0) {
+        textRuns.push({
+          text: run.text,
+          rect: runRectScreen,
+          glyphCount: run.glyphCount,
+          source: 'air',
+          instanceIndex: firstGlyphIndex,
+        });
+      }
+    }
+  }
+
+  function visit(node, ctx) {
+    if (!node || typeof node !== 'object') return;
+    if (ctx.depth > MAX_DEPTH) return;
+    if (isTextNode(node)) {
+      visitTextNode(node, ctx);
+      return;
+    }
+    const rawStyle = getRawStyle(node);
+    const style = sampledStyleFor(getStyle(node));
+    if (style.display === DISPLAY.NONE) return;
+    const rect = getLayoutRect(node);
+    const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
+    const opacity = clamp01(ctx.opacity * style.opacity);
+    const nodeId = nodeIdOf(node);
+    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+    const styleExtras = extrasItemFields(style);
+
+    if (visible && rect && rect.w > 0 && rect.h > 0) {
+      const screen = toScreenRect(rect, viewport);
+      const clipScreen = ctx.clipScreen;
+      if (rectIntersectsClip(screen, clipScreen)) {
+        paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, null);
       }
     }
 
@@ -2700,26 +5078,37 @@ export function buildRenderPlan(input = {}) {
       }
     }
     const children = childrenOf(node);
-    if (children.length === 0) return;
-    const ordered = classifyChildren(children, getStyle);
+    const pseudoBuckets = pseudoInputActive ? pseudoBucketsFor(node) : null;
+    if (children.length === 0 && !pseudoBuckets) return;
     const childCtx = {
       clip: childClip,
       clipScreen: childClipScreen,
       opacity,
       visible,
+      inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
       depth: ctx.depth + 1,
     };
-    for (const child of ordered) visit(child, childCtx);
+    if (!pseudoBuckets) {
+      for (const child of classifyChildren(children, getStyle)) visit(child, childCtx);
+      return;
+    }
+    for (const entry of orderPaintEntries(children, pseudoBuckets, getStyle)) {
+      if (entry.pseudoEntry) visitPseudo(entry.pseudoEntry, childCtx);
+      else visit(entry.child, childCtx);
+    }
   }
+
+  if (pseudoResolver) collectResolverPseudoEntries(root);
 
   visit(root, {
     clip: null,
     clipScreen: null,
     opacity: 1,
     visible: true,
+    inheritedTextStroke: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
@@ -2736,6 +5125,7 @@ export function buildRenderPlan(input = {}) {
     textRuns,
     images,
     backdropBlurs,
+    backgroundLayers: backgroundLayersMirror,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -2753,7 +5143,7 @@ export function renderPlanItemToInstanceFields(item) {
   const values = [0, 1, 2, 3].map((i) => finiteOr(Number(rect[i]), 0));
   const matrix = Array.isArray(item.matrix) && item.matrix.length === 6
     ? item.matrix.map((v) => finiteOr(Number(v), 0))
-    : IDENTITY_MATRIX;
+    : IDENTITY_MATRIX.slice();
   if (!Array.isArray(item.matrix) || item.matrix.length !== 6) {
     matrix[0] = 1;
     matrix[1] = 0;
@@ -2780,7 +5170,20 @@ export function renderPlanItemToInstanceFields(item) {
   const kind = finiteOr(Number(item.kind), RENDER_KIND.BOX);
   const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
   const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
-  const flags = exactInt(item.flags, 0);
+  let flags = exactInt(item.flags, 0);
+  let packedExtra = extra;
+  let packedBorderColor = borderColor;
+  // M625: GLYPH text-stroke encodes exactly like air-render batch.mjs (flag bit 6,
+  // aExtra [width, sdfRadiusPx=1.5, 0, 0], stroke color in aBorderColor). Items without
+  // a valid stroke keep their historical flags/extra/borderColor byte-identically.
+  if (kind === RENDER_KIND.GLYPH) {
+    const stroke = normalizeTextStrokeRecord(item.textStroke);
+    if (stroke) {
+      flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+      packedExtra = [stroke.width, 1.5, 0, 0];
+      packedBorderColor = stroke.color;
+    }
+  }
   return {
     aPosSize: values,
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
@@ -2788,8 +5191,8 @@ export function renderPlanItemToInstanceFields(item) {
     aRadius: radius,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
-    aExtra: extra,
-    aBorderColor: borderColor,
+    aExtra: packedExtra,
+    aBorderColor: packedBorderColor,
     aClipRect: clip,
     aUVRect: uv,
   };
@@ -2839,12 +5242,22 @@ export function createDrawRenderPlan(plan) {
   const images = Array.isArray(plan.images)
     ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
     : plan.images;
+  const backgroundLayers = Array.isArray(plan.backgroundLayers)
+    ? plan.backgroundLayers.map((entry) => {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
+      return {
+        ...entry,
+        layers: entry.layers.map((layer) => (layer && Number.isInteger(layer.itemIndex) ? { ...layer, itemIndex: remap(layer.itemIndex) } : layer)),
+      };
+    })
+    : plan.backgroundLayers;
   return {
     ...plan,
     items: drawItems,
     boxes,
     textRuns,
     images,
+    backgroundLayers,
     itemCount: drawItems.length,
     texturePages: [...pageSet].sort((a, b) => a - b),
   };
@@ -2883,12 +5296,16 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
   createGradientTableBuilder,
   createDrawRenderPlan,
+  preparePseudoElements,
+  normalizePseudoElementName,
   isBackdropBlurRenderItem,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   resolveObjectFitGeometry,
   normalizeStyle,
   normalizeBoxExtras,
+  normalizeTextStrokeRecord,
+  sampleAnimatedStyle,
   backdropBlurFromFilterChain,
   normalizeRect,
   normalizeColor4,

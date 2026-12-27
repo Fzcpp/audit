@@ -38,7 +38,7 @@
  * uTexture (sampler2D)、uGradTable (sampler2D)。全部片元分支统一输出预乘 alpha，配合
  * blendFunc(ONE, ONE_MINUS_SRC_ALPHA) 使用。
  *
- * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 6 位 0..5，高位保留给扩展）：
+ * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 7 位 0..6，高位保留给扩展）：
  *   bit0 (1)  OUTER_SHADOW   外阴影：aExtra=[blur, spread, offsetX, offsetY]，矩形为未外扩元素盒。
  *   bit1 (2)  INSET_SHADOW   内阴影：aExtra 同上，矩形为未外扩元素盒。
  *   bit2 (4)  ALPHA_FROM_R   任意纹理类按 R8 覆盖度采样：texel 取 vec4(1,1,1,texel.r)。
@@ -46,6 +46,14 @@
  *   bit4 (16) UV_FLIP_Y      纹理 UV 垂直翻转。
  *   bit5 (32) GLYPH_RGBA     GLYPH 使用 RGBA 纹理；未设置时 GLYPH 默认按 R8 取 .r 作为覆盖度
  *                            （M514 air-font R8 图集约定）。TEXTURE_QUAD 仍走普通 RGBA 采样。
+ *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613）：仅 GLYPH 类生效；
+ *                            aExtra = [strokeWidthPx, sdfRadiusPx, 0, 0]（CSS px），
+ *                            aBorderColor 为描边色（非预乘 RGBA），aColor 仍为填充 tint。
+ *                            片元：fillCov 取 texel 原始覆盖度（与无描边路径逐像素一致，
+ *                            平面 R8 覆盖图内层 a=1 时 fillCov=1 不透光）；strokeCov 为在
+ *                            覆盖度基础上向外膨胀 strokeWidth（sdfRadius 软边）后的覆盖，
+ *                            并下限取 fillCov；输出 = stroke 色 * strokeCov 与填充色 *
+ *                            fillCov 的预乘合成（描边在下、填充在上）。非 GLYPH 忽略本位。
  * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
  * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
  * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
@@ -68,9 +76,10 @@ export const INSTANCE_FLAGS = Object.freeze({
   GRADIENT_REPEAT: 8,
   UV_FLIP_Y: 16,
   GLYPH_RGBA: 32,
+  GLYPH_STROKE: 64,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0x3f;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x7f;
 
 export const GRADIENT_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_STOP: 2,
@@ -196,6 +205,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_GRADIENT_REPEAT = ${INSTANCE_FLAGS.GRADIENT_REPEAT};`,
   `const int FLAG_UV_FLIP_Y = ${INSTANCE_FLAGS.UV_FLIP_Y};`,
   `const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`,
+  `const int FLAG_GLYPH_STROKE = ${INSTANCE_FLAGS.GLYPH_STROKE};`,
   `const int MAX_GRADIENT_STOPS = ${GRADIENT_TABLE_LAYOUT.MAX_STOPS};`,
   'float cornerRadiusAt(vec2 p, vec4 r) {',
   '  if (p.x < 0.0) {',
@@ -388,8 +398,28 @@ export const MAIN_FRAGMENT_SHADER = [
   '    if (coverageFromR) {',
   '      texel = vec4(1.0, 1.0, 1.0, texel.r);',
   '    }',
-  '    vec4 combined = texel * vColor;',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_STROKE) != 0) {',
+  '      // -webkit-text-stroke (M613): aExtra=[strokeWidthPx, sdfRadiusPx,0,0],',
+  '      // aBorderColor=stroke color, aColor=fill tint. Fill coverage is the raw',
+  '      // texel coverage so hard-edged R8 cells stay fully opaque inside the ink',
+  '      // (legacy parity); stroke coverage inflates it outward by strokeWidth',
+  '      // with an sdfRadius soft edge, floored at fillCov, drawn under fill.',
+  '      float strokeW = max(vExtra.x * uDpr, 0.0);',
+  '      float sdfRadius = max(vExtra.y * uDpr, 0.0001);',
+  '      float fillCov = clamp(texel.a, 0.0, 1.0);',
+  '      float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);',
+  '      float strokeCov = max(fillCov, inflatedCov);',
+  '      vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
+  '      vec4 fillPremul = toPremul(vColor) * fillCov;',
+  '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter;',
+  '      if (outC.a <= 0.0) {',
+  '        discard;',
+  '      }',
+  '      outColor = outC;',
+  '      return;',
+  '    }',
+  '    vec4 combined = texel * vColor;',
   '    vec4 outC = toPremul(combined) * covOuter;',
   '    if (outC.a <= 0.0) {',
   '      discard;',

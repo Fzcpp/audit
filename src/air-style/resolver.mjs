@@ -3,7 +3,7 @@
  * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
  * side tables for shadows / transforms / gradients / images / font families /
  * background layer metadata and node-keyed side tables for grid layout, box
- * extras and background layers.
+ * extras, background layers, margin auto markers and pseudo-element content.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -17,9 +17,12 @@
  * (b/strong/h1..h6/th), heading font sizes and margins, monospace font-family
  * (kbd/code/pre/samp), and basic margins (p/headings/ul/ol/pre/blockquote/
  * figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
- * font-family, line-height, letter-spacing, text-align, white-space,
+ * font-family, font-style, line-height, letter-spacing, text-align, white-space,
  * text-transform, visibility, pointer-events, text-shadow,
- * font-variant-numeric, text-stroke-width, text-stroke-color.
+ * font-variant-numeric, text-stroke-width, text-stroke-color. There is no
+ * FONT_STYLE StyleRecord slot (stride is frozen at 80 words); the computed
+ * font-style ('normal' | 'italic' | 'oblique') is exposed additively as
+ * `getBoxExtras().fontStyle` (`oblique <angle>` normalizes to 'oblique').
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -34,8 +37,10 @@
  * and `::placeholder` are accepted by the selector parser. Rules containing
  * them are split out of the element cascade and stored as pseudo rules;
  * `resolvePseudo(node, '::before', { viewport })` computes a StyleRecord for
- * the originating element's pseudo-element (null when no rule matches) and
- * `getPseudoRules()` lists the captured pseudo rules.
+ * the originating element's pseudo-element (null when no rule matches),
+ * `getPseudoRules()` lists the captured pseudo rules and
+ * `getPseudoContent(node, pseudoElement)` exposes the parsed winning `content`
+ * declaration (see below).
  *
  * Node-keyed side tables (StyleRecord stays 80 words; none of these add slots):
  *
@@ -109,10 +114,23 @@
  *         filter: FilterFunction[],   // parsed function chain; [] for none/invalid/unset
  *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
- *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
- *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
+ *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
+ *         animation: string|null,     // composed `animation` shorthand; verbatim when only the shorthand is set, null when unset / all-default
+ *         transition: string|null,    // composed `transition` shorthand; verbatim when only the shorthand is set, null when unset / all-default
+ *         transformOrigin?: { x: string, y: string, z: string|null }, // normalized tokens; emitted only when effective
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
+ *     The `animation` / `transition` fields are the shorthand + longhand
+ *     cascade result: a shorthand-only declaration is kept verbatim, while
+ *     any longhand (`animation-duration`, `transition-delay`, ...) composes
+ *     through the per-longhand cascade (shorthand sets every longhand, later
+ *     longhands override per list item) and serializes back to canonical
+ *     shorthand text via `serializeAnimationShorthand` /
+ *     `serializeTransitionShorthand`; an all-initial composition yields null.
+ *     `resolver.getAnimationStyle(node, pseudoElement?)` exposes the same
+ *     result as structured records `{ animations, transitions }` (either
+ *     side null when irrelevant; each record serializes to the matching
+ *     BoxExtras string).
  *     `text-stroke` / `text-stroke-width` / `text-stroke-color` (and their
  *     `-webkit-` spellings) resolve width to px (em against the element's own
  *     font-size, rem against root, non-negative lengths / calc only) and color
@@ -135,6 +153,42 @@
  *     gradients stay metadata-only because fractional stop slots cannot encode
  *     them. Multi-layer lists never write `GRAD_REF` (metadata only). Single
  *     `url()` keeps `BG_IMAGE_RES_ID`; multi-URL lists stay metadata-only.
+ *
+ *   resolver.getMarginAuto(node, pseudoElement?) -> { top, right, bottom, left }
+ *     Returns a frozen boolean map flagging the sides whose computed margin is
+ *     the CSS `auto` keyword, read from the winning `margin` / `margin-*`
+ *     cascade: shorthand and longhand declarations, inline style, var(),
+ *     !important, `inherit` copying the parent/origin element computed value
+ *     and `initial`/`unset` resetting to non-auto. Invalid declarations are
+ *     ignored by the cascade, so a valid lower-priority declaration still
+ *     wins. The 80-word StyleRecord layout is unchanged: the MT/ML/MR/MB float
+ *     slots keep their existing value 0 for `auto` margins. A resolved element
+ *     (or a resolved pseudo-element when `pseudoElement` is given, e.g.
+ *     `'::before'`) without auto margins yields the shared all-false object;
+ *     null is returned when the node is unresolved / not an element or the
+ *     pseudo-element name is malformed / not resolved. The second argument
+ *     also accepts `{ viewport, pseudoStates }` options to resolve the element
+ *     on demand (mirrors `getFlexBasis`).
+ *
+ *   resolver.getPseudoContent(node, pseudoElement, options?) -> ContentInfo | null
+ *     Returns the parsed winning `content` declaration of a pseudo-element as
+ *     `{ kind, raw, text, unsupported }`:
+ *       - `kind: 'string'`: one or more CSS string literals; `text` is the
+ *         decoded concatenation (hex/character escapes, line continuations);
+ *       - `kind: 'none'` / `'normal'`: those keywords, with empty `text`;
+ *       - `kind: 'unsupported'`: `attr()`, `counter()`, `counters()`, `url()`
+ *         or quote keywords (`open-quote`, ...) appear outside strings; `text`
+ *         is empty so the runtime treats it as no text and `unsupported` lists
+ *         the encountered names. Mixed values (`"x" attr(data-y)`) are
+ *         unsupported as a whole.
+ *     `raw` is the trimmed winning declaration value. Same cascade, cache
+ *     validation and optional `{ viewport, pseudoStates }` context as
+ *     `resolvePseudo`; without `options` the cached pseudo entry populated by
+ *     `resolvePseudo` is read (null when not resolved). Invalid content
+ *     declarations are ignored by the cascade. Returns null when the node is
+ *     unresolved / not an element, the pseudo-element has no matching rule or
+ *     is not resolved, or no effective content declaration exists (absent or
+ *     `content: initial`).
  *
  * Side records are computed with each cached entry from the post-cascade
  * longhand map, so specificity/order/!important/inline priority, var()
@@ -182,26 +236,38 @@ import {
   resolvePseudoStates,
 } from './selector.mjs';
 import {
+  ANIMATION_LONGHAND_PROPS,
+  TRANSITION_LONGHAND_PROPS,
   evaluateCalc,
   expandShorthand,
   isShorthand,
   normalizeGridLine,
   parseAlignmentKeyword,
+  parseAnimationLonghands,
+  parseAnimationShorthand,
   parseBackgroundImageLayers,
   parseClipPath,
   parseColor,
+  parseCssContent,
   parseFilterList,
   parseFlexBasis,
+  parseFontStyle,
   parseFontVariantNumeric,
   parseGradient,
+  parseKeyframes,
   parseGridAutoFlow,
   parseGridTrackList,
   parseLength,
   parseObjectPosition,
   parseShadowList,
+  parseTransitionLonghands,
+  parseTransitionShorthand,
   resolveLength,
   resolveVars,
+  serializeAnimationShorthand,
+  serializeTransitionShorthand,
   shorthandLonghands,
+  splitValueTokens,
 } from './values.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32 };
@@ -213,6 +279,7 @@ const INHERITED_PROPS = Object.freeze([
   'font-size',
   'font-weight',
   'font-family',
+  'font-style',
   'line-height',
   'letter-spacing',
   'text-align',
@@ -407,6 +474,9 @@ export const UA_DEFAULT_RULES = Object.freeze([
   freezeUaRule('h5', { 'font-size': '0.83em', margin: '1.3861em 0' }),
   freezeUaRule('h6', { 'font-size': '0.67em', margin: '1.5611em 0' }),
   freezeUaRule('kbd, code, pre, samp, tt', { 'font-family': 'monospace' }),
+  freezeUaRule('em, i', { 'font-style': 'italic' }),
+  freezeUaRule('small', { 'font-size': 'smaller' }),
+  freezeUaRule('sub, sup', { 'font-size': 'smaller', 'line-height': 'normal' }),
   freezeUaRule('pre', { 'white-space': 'pre' }),
   // `body`/`html` default to display:block only; the browser's 8px body margin is
   // intentionally omitted so existing layout fixtures keep their elements at (0, 0).
@@ -787,7 +857,9 @@ function buildLonghandMap(sortedWinners, lookup) {
     value = value.trim();
     if (!value) continue;
     let lower = value.toLowerCase();
-    if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    if (lower === 'unset' || lower === 'revert' || lower === 'revert-layer') {
+      lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    }
     if (lower === 'initial') {
       for (const lp of shorthandLonghands(d.prop)) {
         resetLonghands.add(lp);
@@ -972,9 +1044,134 @@ function cleanMatrix(m) {
 }
 
 /**
+ * Parse a CSS `transform-origin` value into a normalized `{ x, y, z }`
+ * record of verbatim length tokens (`z` is null when no third value is
+ * present). Keywords map to percentages (`left`/`top` -> `0%`,
+ * `center` -> `50%`, `right`/`bottom` -> `100%`); a lone horizontal keyword
+ * or length centers the y axis, a lone `top`/`bottom` centers the x axis.
+ * Length tokens accept px/em/rem/%/vw/vh and `calc()`/`clamp()`/`min()`/
+ * `max()` expressions containing only those units (a bare number must be
+ * `0`). More than three tokens, conflicting same-axis keywords, angle
+ * tokens and unknown keywords return null. Callers resolve the tokens
+ * against a concrete box (see air-input `resolveTransformOrigin`).
+ *
+ * @param {string} text
+ * @returns {{x:string, y:string, z:string|null}|null}
+ */
+export function parseTransformOrigin(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s) return null;
+  const tokens = splitValueTokens(s);
+  if (tokens.length === 0 || tokens.length > 3) return null;
+  const keywordAxis = (tok) => {
+    const low = tok.toLowerCase();
+    if (low === 'left' || low === 'right') return 'x';
+    if (low === 'top' || low === 'bottom') return 'y';
+    return null;
+  };
+  const keywordValue = (tok) => {
+    const low = tok.toLowerCase();
+    if (low === 'left' || low === 'top') return '0%';
+    if (low === 'center') return '50%';
+    if (low === 'right' || low === 'bottom') return '100%';
+    return null;
+  };
+  const hasSpacedCalcOps = (tok) => {
+    let depth = 0;
+    for (let i = 0; i < tok.length; i += 1) {
+      const ch = tok[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (depth >= 1 && (ch === '+' || ch === '-')) {
+        let prevIdx = i - 1;
+        while (prevIdx >= 0 && /\s/.test(tok[prevIdx])) prevIdx -= 1;
+        if (prevIdx < 0) continue;
+        const prevChar = tok[prevIdx];
+        if (prevChar === '(' || prevChar === ',' || prevChar === '+' || prevChar === '-' || prevChar === '*' || prevChar === '/') continue;
+        if ((prevChar === 'e' || prevChar === 'E') && prevIdx >= 1 && /[0-9.]/.test(tok[prevIdx - 1])) continue;
+        if (!/\s/.test(tok[i - 1] || '') || !/\s/.test(tok[i + 1] || '')) return false;
+      }
+    }
+    return true;
+  };
+  const isLengthToken = (tok) => {
+    const len = parseLength(tok);
+    if (!len) return false;
+    if (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === '%' || len.unit === 'vw' || len.unit === 'vh') return true;
+    if (len.unit === 'calc') return hasSpacedCalcOps(tok) && checkMathExpressionValid(len.expression);
+    return false;
+  };
+  const classify = (tok) => {
+    const kw = keywordValue(tok);
+    if (kw !== null) return { kind: 'keyword', axis: keywordAxis(tok), value: kw };
+    if (isLengthToken(tok)) return { kind: 'length', axis: null, value: tok };
+    return null;
+  };
+  const parsed = tokens.map(classify);
+  if (parsed.some((p) => p === null)) return null;
+  let x = null;
+  let y = null;
+  let z = null;
+  if (tokens.length === 1) {
+    const only = parsed[0];
+    if (only.kind === 'keyword' && only.axis === 'y') {
+      x = '50%';
+      y = only.value;
+    } else if (only.kind === 'keyword') {
+      x = only.value;
+      y = '50%';
+    } else {
+      x = only.value;
+      y = '50%';
+    }
+  } else {
+    const positional = parsed.slice(0, 2);
+    const firstAxis = positional[0].axis;
+    const secondAxis = positional[1].axis;
+    if (firstAxis === 'y' && secondAxis !== 'y') {
+      y = positional[0].value;
+      x = positional[1].value;
+    } else if (secondAxis === 'x' && firstAxis !== 'x') {
+      x = positional[1].value;
+      y = positional[0].value;
+    } else {
+      const axes = positional.map((p) => p.axis);
+      if (axes[0] && axes[1] && axes[0] === axes[1]) return null;
+      if (axes[0] === 'y' || axes[1] === 'x') return null;
+      x = positional[0].value;
+      y = positional[1].value;
+    }
+    if (tokens.length === 3) {
+      if (parsed[2].kind !== 'length') return null;
+      z = parsed[2].value;
+    }
+  }
+  return { x, y, z };
+}
+
+function checkMathExpressionValid(expression) {
+  const res = evaluateCalc(expression, {
+    parentFontSize: 0,
+    rootFontSize: 0,
+    viewport: { width: 0, height: 0 },
+    percentBase: 0,
+  });
+  return !!(res && Number.isFinite(res.value));
+}
+
+/**
  * Parse a CSS transform list into a 2D affine matrix `[a, b, c, d, tx, ty]`.
  * Supports translate/translateX/translateY, scale/scaleX/scaleY, rotate,
- * skew/skewX/skewY, matrix. Returns null for `none` or malformed input.
+ * skew/skewX/skewY, matrix, plus the exact 2D projections translateZ
+ * (identity), scaleZ (identity) and rotateZ (== rotate). 3D functions are
+ * accepted only when their exact 2D projection is representable: rotateX/
+ * rotateY/rotate3d at 0deg (or full turns), rotate3d about Z (== rotate),
+ * translate3d/scale3d by their x/y components, matrix3d whose off-plane
+ * terms vanish (column-major, bottom row `[0,0,0,1]`). `perspective()`
+ * anywhere in the list and every other true-3D value return null because
+ * the frozen 2D matrix shape cannot represent them. Returns null for
+ * `none` or malformed input.
  *
  * @param {string} text
  * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} [ctx]
@@ -994,7 +1191,7 @@ export function parseTransform(text, ctx = {}) {
   while (pos < s.length) {
     while (pos < s.length && /[\s,]/.test(s[pos])) pos += 1;
     if (pos >= s.length) break;
-    const nameMatch = /^([a-zA-Z]+)\(/.exec(s.slice(pos));
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9]*)\(/.exec(s.slice(pos));
     if (!nameMatch) return null;
     const fn = nameMatch[1].toLowerCase();
     const open = pos + nameMatch[0].length;
@@ -1011,32 +1208,89 @@ export function parseTransform(text, ctx = {}) {
     consumed += 1;
     const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
     let m;
-    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey') {
+    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez' || fn === 'translate3d') {
       if (fn === 'translate') {
         if (args.length < 1 || args.length > 2) return null;
+      } else if (fn === 'translate3d') {
+        if (args.length !== 3) return null;
       } else if (args.length !== 1) return null;
-      const txRaw = fn === 'translatey' ? '0' : args[0];
-      const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
-      const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
-      const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
-      if (tx === null || ty === null) return null;
-      m = [1, 0, 0, 1, tx, ty];
-    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley') {
+      if (fn === 'translatez') {
+        if (parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
+        m = identityMatrix();
+      } else if (fn === 'translate3d') {
+        if (parseTransformLength(args[2], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
+        const tx = parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width);
+        const ty = parseTransformLength(args[1], parentFontSize, rootFontSize, viewport, viewport.height);
+        if (tx === null || ty === null) return null;
+        m = [1, 0, 0, 1, tx, ty];
+      } else {
+        const txRaw = fn === 'translatey' ? '0' : args[0];
+        const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
+        const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
+        const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
+        if (tx === null || ty === null) return null;
+        m = [1, 0, 0, 1, tx, ty];
+      }
+    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley' || fn === 'scalez' || fn === 'scale3d') {
       if (fn === 'scale') {
         if (args.length < 1 || args.length > 2) return null;
+      } else if (fn === 'scale3d') {
+        if (args.length !== 3) return null;
       } else if (args.length !== 1) return null;
-      const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
-      const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
-      if (sx === null || sy === null) return null;
-      m = [sx, 0, 0, sy, 0, 0];
-    } else if (fn === 'rotate') {
-      if (args.length !== 1) return null;
-      const deg = parseAngleDegrees(args[0]);
-      if (deg === null) return null;
-      const rad = (deg * Math.PI) / 180;
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      m = [cos, sin, -sin, cos, 0, 0];
+      if (fn === 'scalez') {
+        if (parseScaleFactor(args[0]) === null) return null;
+        m = identityMatrix();
+      } else if (fn === 'scale3d') {
+        const sx = parseScaleFactor(args[0]);
+        const sy = parseScaleFactor(args[1]);
+        if (sx === null || sy === null || parseScaleFactor(args[2]) === null) return null;
+        m = [sx, 0, 0, sy, 0, 0];
+      } else {
+        const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
+        const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
+        if (sx === null || sy === null) return null;
+        m = [sx, 0, 0, sy, 0, 0];
+      }
+    } else if (fn === 'rotate' || fn === 'rotatez' || fn === 'rotatex' || fn === 'rotatey' || fn === 'rotate3d') {
+      if (fn === 'rotate3d') {
+        if (args.length !== 4) return null;
+        const axis = args.slice(0, 3).map((a) => Number(a));
+        if (axis.some((n) => !Number.isFinite(n))) return null;
+        const deg = parseAngleDegrees(args[3]);
+        if (deg === null) return null;
+        const isFullTurn = Math.abs(deg % 360) < 1e-9;
+        if (axis[0] === 0 && axis[1] === 0 && axis[2] !== 0) {
+          const rad = ((deg * Math.sign(axis[2])) * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          m = [cos, sin, -sin, cos, 0, 0];
+        } else if (isFullTurn) {
+          m = identityMatrix();
+        } else {
+          return null;
+        }
+      } else {
+        if (args.length !== 1) return null;
+        const deg = parseAngleDegrees(args[0]);
+        if (deg === null) return null;
+        if (fn === 'rotatex' || fn === 'rotatey') {
+          if (Math.abs(deg % 360) >= 1e-9) return null;
+          m = identityMatrix();
+        } else {
+          const rad = (deg * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          m = [cos, sin, -sin, cos, 0, 0];
+        }
+      }
+    } else if (fn === 'matrix3d') {
+      if (args.length !== 16) return null;
+      const nums = args.map((a) => Number(a));
+      if (nums.some((n) => !Number.isFinite(n))) return null;
+      if (nums[2] !== 0 || nums[6] !== 0 || nums[8] !== 0 || nums[9] !== 0
+        || nums[10] !== 1 || nums[11] !== 0 || nums[14] !== 0 || nums[15] !== 1
+        || nums[3] !== 0 || nums[7] !== 0) return null;
+      m = [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]];
     } else if (fn === 'skew' || fn === 'skewx' || fn === 'skewy') {
       if (fn === 'skew') {
         if (args.length < 1 || args.length > 2) return null;
@@ -1146,13 +1400,25 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'filter',
   'backdrop-filter',
   'font-variant-numeric',
+  'font-style',
   'animation',
   'transition',
+  'transform-origin',
+  ...ANIMATION_LONGHAND_PROPS,
+  ...TRANSITION_LONGHAND_PROPS,
 ]);
+const ANIMATION_LONGHAND_SET = new Set(ANIMATION_LONGHAND_PROPS);
+const TRANSITION_LONGHAND_SET = new Set(TRANSITION_LONGHAND_PROPS);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
 const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
+const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
+const MARGIN_LONGHAND_SET = new Set(MARGIN_LONGHANDS);
+const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
 
 const SIDE_TABLE_CASCADE_PROPS = new Set([
+  ...MARGIN_LONGHANDS,
+  'margin',
+  'content',
   ...GRID_TRACK_PROPS,
   ...GRID_LINE_PROPS,
   ...GRID_AUTO_FLOW_PROPS,
@@ -1175,6 +1441,61 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
 
 function isSideTableCascadeProp(prop) {
   return SIDE_TABLE_CASCADE_PROPS.has(prop) || GRID_EXTRA_LONGHANDS.has(prop);
+}
+
+const MARGIN_LENGTH_UNITS = new Set([
+  'px', 'em', 'rem', '%', 'vw', 'vh',
+  'in', 'cm', 'mm', 'q', 'pt', 'pc',
+  'ch', 'ex', 'cap', 'ic', 'lh', 'rlh',
+  'vi', 'vb', 'vmin', 'vmax',
+  'svw', 'svh', 'lvw', 'lvh', 'dvw', 'dvh',
+]);
+const MARGIN_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
+
+function isCssWideKeyword(lower) {
+  return lower === 'inherit' || lower === 'initial' || lower === 'unset'
+    || lower === 'revert' || lower === 'revert-layer';
+}
+
+const EXTENDED_CALC_UNIT_RE = /([+-]?(?:\d+\.?\d*|\.\d+))(?:svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|in|cm|mm|q|pt|pc|ch|ex|cap|ic|lh|rlh)(?![a-zA-Z%])/gi;
+
+function substituteExtendedLengthUnits(expression) {
+  if (typeof expression !== 'string') return null;
+  let changed = false;
+  const result = expression.replace(EXTENDED_CALC_UNIT_RE, (match, num) => {
+    changed = true;
+    return `${num}px`;
+  });
+  return changed ? result : null;
+}
+
+function isValidMarginValue(value, filterOpts) {
+  const text = typeof value === 'string' ? value.trim() : String(value);
+  if (!text) return false;
+  if (text.toLowerCase() === 'auto') return true;
+  const len = parseLength(text);
+  if (len && len.unit === 'none') return false;
+  if (!len) {
+    const m = MARGIN_LENGTH_RE.exec(text);
+    if (!m) return false;
+    const num = Number(m[1]);
+    if (!Number.isFinite(num)) return false;
+    const unit = m[2].toLowerCase();
+    if (unit === '') return num === 0;
+    return MARGIN_LENGTH_UNITS.has(unit);
+  }
+  if (len.unit === 'calc') {
+    const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
+    const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
+    const percentBase = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase;
+    const res = evaluateCalc(len.expression, { ...baseCtx, percentBase });
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return true;
+    const substituted = substituteExtendedLengthUnits(len.expression);
+    if (substituted === null) return false;
+    const retry = evaluateCalc(substituted, { ...baseCtx, percentBase });
+    return !!(retry && retry.unit === 'px' && Number.isFinite(retry.value));
+  }
+  return Number.isFinite(len.value);
 }
 
 function isValidSideTableValue(prop, value, filterOpts) {
@@ -1214,7 +1535,14 @@ function isValidSideTableValue(prop, value, filterOpts) {
     return parseFilterList(text, filterOpts || {}) !== null;
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
-  if (prop === 'animation' || prop === 'transition') return true;
+  if (prop === 'font-style') return parseFontStyle(text) !== null;
+  if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
+  if (prop === 'animation') return parseAnimationShorthand(text) !== null;
+  if (prop === 'transition') return parseTransitionShorthand(text) !== null;
+  if (ANIMATION_LONGHAND_SET.has(prop)) return parseAnimationLonghands({ [prop]: text }) !== null;
+  if (TRANSITION_LONGHAND_SET.has(prop)) return parseTransitionLonghands({ [prop]: text }) !== null;
+  if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
+  if (prop === 'content') return parseCssContent(text) !== null;
   if (prop === 'text-stroke-width') {
     const len = parseLength(text);
     if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return false;
@@ -1248,6 +1576,14 @@ function isValidSideTableValue(prop, value, filterOpts) {
 }
 
 function isValidSideTableShorthand(prop, value, filterOpts) {
+  if (prop === 'margin') {
+    const expanded = expandShorthand(prop, value);
+    if (!expanded) return false;
+    for (const lp of MARGIN_LONGHANDS) {
+      if (!isValidSideTableValue(lp, expanded[lp], filterOpts)) return false;
+    }
+    return true;
+  }
   if (prop === 'flex') {
     const expanded = expandShorthand(prop, value);
     if (!expanded) return false;
@@ -1262,6 +1598,8 @@ function isValidSideTableShorthand(prop, value, filterOpts) {
   }
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
+  if (prop === 'animation') return parseAnimationShorthand(value) !== null;
+  if (prop === 'transition') return parseTransitionShorthand(value) !== null;
   if (prop === 'gap' || prop === 'grid-gap') {
     const expanded = expandShorthand(prop, value);
     if (!expanded) return false;
@@ -1365,7 +1703,56 @@ function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, 
   return { width, color: strokeColor };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke) {
+function isDefaultAnimationRecord(rec) {
+  return rec.name === null && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease' && rec.iterationCount === 1
+    && rec.direction === 'normal' && rec.fillMode === 'none' && rec.playState === 'running';
+}
+
+function isDefaultTransitionRecord(rec) {
+  return rec.property === 'all' && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease';
+}
+
+function buildAnimationStyle(effective, declared, shorthandRaws) {
+  const recordsFor = (props, parseLonghands) => {
+    let relevant = false;
+    const declsMap = {};
+    for (const p of props) {
+      if (declared.has(p) || effective.has(p)) relevant = true;
+      if (effective.has(p)) declsMap[p] = effective.get(p);
+    }
+    if (!relevant || Object.keys(declsMap).length === 0) return null;
+    return parseLonghands(declsMap);
+  };
+  const animations = recordsFor(ANIMATION_LONGHAND_PROPS, parseAnimationLonghands);
+  const transitions = recordsFor(TRANSITION_LONGHAND_PROPS, parseTransitionLonghands);
+  let animationText = null;
+  if (animations !== null) {
+    if (shorthandRaws && shorthandRaws.animationRaw) {
+      animationText = shorthandRaws.animationRaw;
+    } else {
+      const list = Array.isArray(animations) ? animations : [animations];
+      if (!list.every(isDefaultAnimationRecord)) {
+        animationText = serializeAnimationShorthand(animations);
+      }
+    }
+  }
+  let transitionText = null;
+  if (transitions !== null) {
+    if (shorthandRaws && shorthandRaws.transitionRaw) {
+      transitionText = shorthandRaws.transitionRaw;
+    } else {
+      const list = Array.isArray(transitions) ? transitions : [transitions];
+      if (!list.every(isDefaultTransitionRecord)) {
+        transitionText = serializeTransitionShorthand(transitions);
+      }
+    }
+  }
+  return { animations, transitions, animationText, transitionText };
+}
+
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle) {
   let relevant = textStroke !== null && textStroke !== undefined;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
@@ -1416,8 +1803,15 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     const parsed = parseFontVariantNumeric(fvnRaw);
     if (parsed !== null) fontVariantNumeric = parsed;
   }
-  const animationRaw = effective.get('animation');
-  const transitionRaw = effective.get('transition');
+  const fontStyleRaw = effective.get('font-style');
+  let fontStyle = 'normal';
+  if (fontStyleRaw !== undefined) {
+    const parsedStyle = parseFontStyle(fontStyleRaw);
+    if (parsedStyle !== null) fontStyle = parsedStyle;
+  }
+  const animation = animationStyle ? animationStyle.animationText : null;
+  const transition = animationStyle ? animationStyle.transitionText : null;
+  const originRaw = effective.get('transform-origin');
   const extras = {
     objectFit,
     objectPosition,
@@ -1425,11 +1819,29 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     filter,
     backdropFilter,
     fontVariantNumeric,
-    animation: animationRaw === undefined ? null : animationRaw,
-    transition: transitionRaw === undefined ? null : transitionRaw,
+    fontStyle,
+    animation,
+    transition,
   };
+  if (originRaw !== undefined) {
+    const parsedOrigin = parseTransformOrigin(originRaw);
+    if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
+  }
   if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
   return extras;
+}
+
+function isAutoMarginRaw(raw) {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'auto';
+}
+
+function buildMarginAuto(effective) {
+  const top = isAutoMarginRaw(effective.get('margin-top'));
+  const right = isAutoMarginRaw(effective.get('margin-right'));
+  const bottom = isAutoMarginRaw(effective.get('margin-bottom'));
+  const left = isAutoMarginRaw(effective.get('margin-left'));
+  if (!top && !right && !bottom && !left) return NO_MARGIN_AUTO;
+  return Object.freeze({ top, right, bottom, left });
 }
 
 function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewport) {
@@ -1559,7 +1971,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         value = value.trim();
         if (!value) continue;
         const lowerColor = value.toLowerCase();
-        if (lowerColor === 'inherit' || lowerColor === 'initial' || lowerColor === 'unset') {
+        if (isCssWideKeyword(lowerColor)) {
           accepted.set(prop, d);
           continue;
         }
@@ -1579,7 +1991,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       value = value.trim();
       if (!value) continue;
       const lower = value.toLowerCase();
-      if (lower === 'inherit' || lower === 'initial' || lower === 'unset') {
+      if (isCssWideKeyword(lower)) {
         accepted.set(prop, d);
         continue;
       }
@@ -1823,7 +2235,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         if (layer.type === 'gradient') {
           const grad = layer.gradient;
           const hasLengthStop = grad.stops.some((stop) => stop.length !== undefined);
-          if (!hasLengthStop) {
+          if (!hasLengthStop && grad.type !== 'conic') {
             const handle = internGradient(table, grad);
             writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
           }
@@ -1954,6 +2366,34 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
   for (const lp of declaredSideProps) hasLonghandDeclaration.add(lp);
   for (const lp of allDeclProps) hasLonghandDeclaration.add(lp);
+  let animationRawText = null;
+  let transitionRawText = null;
+  let anyAnimationLonghand = false;
+  let anyTransitionLonghand = false;
+  for (const d of decls) {
+    if (ANIMATION_LONGHAND_SET.has(d.prop)) anyAnimationLonghand = true;
+    if (TRANSITION_LONGHAND_SET.has(d.prop)) anyTransitionLonghand = true;
+  }
+  for (const d of sortedWinners) {
+    if (d.prop !== 'animation' && d.prop !== 'transition') continue;
+    const rv = resolveVars(d.value, lookup);
+    if (rv === null) continue;
+    const t = rv.trim();
+    if (!t || isCssWideKeyword(t.toLowerCase())) {
+      if (d.prop === 'animation') {
+        animationRawText = t.toLowerCase() === 'inherit' && parentEntry ? (parentEntry.animationShorthandRaw || null) : null;
+      } else {
+        transitionRawText = t.toLowerCase() === 'inherit' && parentEntry ? (parentEntry.transitionShorthandRaw || null) : null;
+      }
+      continue;
+    }
+    if (d.prop === 'animation') animationRawText = t;
+    else transitionRawText = t;
+  }
+  const animationStyleResult = buildAnimationStyle(effective, hasLonghandDeclaration, {
+    animationRaw: anyAnimationLonghand ? null : animationRawText,
+    transitionRaw: anyTransitionLonghand ? null : transitionRawText,
+  });
   const textStroke = buildTextStroke(
     declaredSideProps.has('text-stroke-width'),
     declaredSideProps.has('text-stroke-color'),
@@ -1973,11 +2413,18 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     remBase,
     viewport,
   );
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult);
+  const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
+    ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
+    : null;
+  const marginAuto = buildMarginAuto(effective);
+  const contentRaw = effective.has('content') ? effective.get('content') : null;
+  const contentInfo = contentRaw === null ? null : parseCssContent(contentRaw);
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
-  // text-stroke: when the parent's resolved value changes (DIRTY.STYLE-only update),
-  // its fingerprint changes and children re-resolve.
+  // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
+  // descendants and pseudo-elements: when the parent's resolved value changes
+  // (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
   const inheritedFingerprint = JSON.stringify({
     fs: fontSize,
     rfs: rootFontSizeForChildren,
@@ -1985,7 +2432,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     custom: customEntries,
     inh: inheritedEntries,
     fb: flexBasis,
+    an: animationStyle,
     ts: textStroke,
+    ma: marginAuto,
+    ct: contentRaw,
   });
 
   return {
@@ -2009,10 +2459,35 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     boxExtras,
+    animationStyle,
+    animationShorthandRaw: animationStyleResult && !anyAnimationLonghand ? animationRawText : null,
+    transitionShorthandRaw: animationStyleResult && !anyTransitionLonghand ? transitionRawText : null,
+    marginAuto,
+    contentInfo,
     flexBasis,
     textStroke,
     backgroundLayers,
   };
+}
+
+function normalizeKeyframeBlock(block) {
+  if (!block || typeof block !== 'object' || typeof block.name !== 'string' || !block.name.trim()) return null;
+  if (!Array.isArray(block.frames) || block.frames.length === 0) return null;
+  const frames = [];
+  for (const frame of block.frames) {
+    if (!frame || typeof frame !== 'object') return null;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) return null;
+    if (!frame.declarations || typeof frame.declarations !== 'object') return null;
+    const declarations = {};
+    for (const [prop, value] of Object.entries(frame.declarations)) {
+      if (typeof value !== 'string' && typeof value !== 'number') return null;
+      declarations[String(prop).toLowerCase()] = String(value);
+    }
+    if (Object.keys(declarations).length === 0) return null;
+    frames.push({ offset, declarations });
+  }
+  return { name: block.name.trim().toLowerCase(), frames };
 }
 
 function astComplexList(ast) {
@@ -2047,7 +2522,45 @@ export class StyleResolver {
     this._pseudoCache = new Map();
     this._tables = createSideTables();
     this._styles = null;
+    this._keyframes = new Map();
     this.stats = { recomputedCount: 0, cacheHitCount: 0 };
+  }
+
+  /**
+   * Replace the `@keyframes` registry. Accepts structured blocks
+   * (`[{ name, frames: [{ offset, declarations }] }]`, as produced by
+   * `parseKeyframes`) or one or more `@keyframes` CSS blocks as a string.
+   * Invalid entries are skipped; later blocks with the same name replace
+   * earlier ones. Empty input clears the registry.
+   * @param {Array<{name:string, frames:Array<{offset:number, declarations:object}>}>|string|null|undefined} blocks
+   */
+  setKeyframes(blocks) {
+    this._keyframes = new Map();
+    if (blocks === null || blocks === undefined) return this;
+    let list = blocks;
+    if (typeof blocks === 'string') {
+      const parsed = parseKeyframes(blocks);
+      list = parsed === null ? [] : parsed;
+    }
+    if (!Array.isArray(list)) return this;
+    for (const block of list) {
+      const normalized = normalizeKeyframeBlock(block);
+      if (normalized) this._keyframes.set(normalized.name, normalized.frames);
+    }
+    return this;
+  }
+
+  /**
+   * Read the captured frames for an animation name (case-insensitive).
+   * Returns the frames array (`[{ offset, declarations }]` with kebab-case
+   * string declarations) or null when the name is absent or malformed.
+   * @param {string} name
+   * @returns {Array<{offset:number, declarations:object}>|null}
+   */
+  getKeyframes(name) {
+    if (typeof name !== 'string' || !name.trim()) return null;
+    const frames = this._keyframes.get(name.trim().toLowerCase());
+    return frames === undefined ? null : frames;
   }
 
   /**
@@ -2200,6 +2713,49 @@ export class StyleResolver {
   }
 
   /**
+   * Read the auto-margin marker map of a resolved node (or of its resolved
+   * pseudo-element when `pseudoElement` is given): `{ top, right, bottom, left }`
+   * booleans flagging the sides whose computed margin is `auto`. Derived from
+   * the winning `margin` / `margin-*` cascade (shorthand/longhand, inline,
+   * var(), !important, inherit copying the parent computed value, initial/unset
+   * resetting to non-auto, invalid declarations ignored). The 80-word
+   * StyleRecord layout is unchanged and its MT/ML/MR/MB float slots stay 0 for
+   * `auto` margins. Returns null when the node is unresolved, not an element,
+   * or the pseudo-element name is malformed / not resolved; a resolved node
+   * without auto margins yields the shared all-false object.
+   *
+   * The second argument accepts either a pseudo-element selector string
+   * (looked up after `resolvePseudo`, like `getGridStyle`) or a resolve
+   * options object `{ viewport, pseudoStates }` mirroring `getFlexBasis` that
+   * resolves/refreshes the element entry on demand.
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{top:boolean, right:boolean, bottom:boolean, left:boolean}|null}
+   */
+  getMarginAuto(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      return entry ? entry.marginAuto : null;
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    return entry ? entry.marginAuto : null;
+  }
+
+  /**
    * Read the grid side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given, e.g. `'::before'`).
    * Returns null when the node is not resolved, is not an element, was
@@ -2236,12 +2792,34 @@ export class StyleResolver {
   }
 
   /**
+   * Read the structured animation/transition side record of a resolved node
+   * (or of its resolved pseudo-element when `pseudoElement` is given): the
+   * shorthand + longhand cascade result as `{ animations, transitions }`
+   * structured records (parser shapes from values.mjs; a single record is
+   * unwrapped, comma lists are arrays, either side is null when no related
+   * declaration is effective). Returns null when the node is not resolved,
+   * is not an element, was dropped from the cache, or neither side applies.
+   * Each side serializes to the matching `getBoxExtras()` string field via
+   * `serializeAnimationShorthand` / `serializeTransitionShorthand`.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|null}
+   */
+  getAnimationStyle(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.animationStyle : null;
+  }
+
+  /**
    * Read the box-extras side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
-   * `backdrop-filter` function chains, `font-variant-numeric` keywords,
+   * `backdrop-filter` function chains, `font-variant-numeric` keywords, the
+   * inherited computed `font-style`,
    * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
-   * verbatim `animation` / `transition` declarations. Returns null when the
+   * composed `animation` / `transition` shorthands (see `getAnimationStyle`
+   * for the structured cascade result). Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or
    * none of those properties is effective on it. Shape and defaults are
    * described in the module header.
@@ -2253,6 +2831,39 @@ export class StyleResolver {
   getBoxExtras(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
     return entry ? entry.boxExtras : null;
+  }
+
+  /**
+   * Read the parsed winning `content` declaration of a pseudo-element (same
+   * cascade/cache validation as `resolvePseudo`). Returns
+   * `{ kind, raw, text, unsupported }` where `kind` is `'string'` (one or more
+   * CSS string literals, `text` decoded), `'none'` / `'normal'` (keywords,
+   * empty `text`) or `'unsupported'` (`attr()` / `counter()` / `counters()` /
+   * `url()` or quote keywords, empty `text`, names in `unsupported`), `raw` is
+   * the trimmed winning declaration value. Returns null when the node is
+   * unresolved / not an element, the pseudo-element name is malformed or has
+   * no matching rule / is not resolved, or no effective content declaration
+   * exists. Without `options` the clean cached pseudo entry populated by
+   * `resolvePseudo` is read (null when not resolved); passing
+   * `{ viewport, pseudoStates }` resolves/refreshes it through the same cache
+   * validation as `resolvePseudo`.
+   *
+   * @param {object} node
+   * @param {string} pseudoElement e.g. '::before', ':after'
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*}} [options]
+   * @returns {{kind:'string'|'none'|'normal'|'unsupported', raw:string, text:string, unsupported:string[]}|null}
+   */
+  getPseudoContent(node, pseudoElement, options) {
+    if (!isElementNode(node)) return null;
+    const wanted = normalizePseudoElement(pseudoElement);
+    if (wanted === null) return null;
+    if (options === undefined || options === null) {
+      const byPseudo = this._pseudoCache.get(node);
+      const cached = byPseudo ? byPseudo.get(wanted) : null;
+      return cached && cached.pseudoElement === wanted ? (cached.contentInfo || null) : null;
+    }
+    const entry = this._resolvePseudoEntry(node, pseudoElement, options);
+    return entry ? entry.contentInfo : null;
   }
 
   /** Clear cached entries (side tables stay valid and deduplicated). */
@@ -2411,6 +3022,11 @@ export class StyleResolver {
    * @returns {object|null} StyleRecord (`{buffer,f32,u32,i32}`)
    */
   resolvePseudo(node, pseudoElement, options = {}) {
+    const entry = this._resolvePseudoEntry(node, pseudoElement, options);
+    return entry ? entry.record : null;
+  }
+
+  _resolvePseudoEntry(node, pseudoElement, options = {}) {
     if (!isElementNode(node)) return null;
     const wanted = normalizePseudoElement(pseudoElement);
     if (wanted === null) return null;
@@ -2442,11 +3058,12 @@ export class StyleResolver {
       cached.pseudoElement === wanted
     ) {
       this.stats.cacheHitCount += 1;
-      return cached.record;
+      return cached;
     }
-    byPseudo.set(wanted, computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted));
+    const entry = computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted);
+    byPseudo.set(wanted, entry);
     this.stats.recomputedCount += 1;
-    return byPseudo.get(wanted).record;
+    return entry;
   }
 
   /**

@@ -148,6 +148,28 @@ export function elementChainOf(node) {
 }
 
 /**
+ * 把 wheel 增量归一化到逻辑 CSS px：`deltaMode` 0=像素原样、1=行（×16）、2=页（×视口尺寸）。
+ * 非法增量按 0、未知模式按像素处理；页模式缺视口尺寸时回退行高口径（×16）。
+ * @param {number} deltaX
+ * @param {number} deltaY
+ * @param {number} deltaMode
+ * @param {{ width?: number, height?: number }} [viewport]
+ * @returns {{ x: number, y: number }}
+ */
+export function normalizeWheelDeltas(deltaX, deltaY, deltaMode, viewport) {
+  const dx = typeof deltaX === 'number' && Number.isFinite(deltaX) ? deltaX : 0;
+  const dy = typeof deltaY === 'number' && Number.isFinite(deltaY) ? deltaY : 0;
+  const mode = typeof deltaMode === 'number' && Number.isFinite(deltaMode) ? Math.trunc(deltaMode) : 0;
+  if (mode === 1) return { x: dx * 16, y: dy * 16 };
+  if (mode === 2) {
+    const w = viewport && typeof viewport.width === 'number' && Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : 16;
+    const h = viewport && typeof viewport.height === 'number' && Number.isFinite(viewport.height) && viewport.height > 0 ? viewport.height : 16;
+    return { x: dx * w, y: dy * h };
+  }
+  return { x: dx, y: dy };
+}
+
+/**
  * 层叠排序键比较：键为扁平数字数组 `[layer, z, order, ...]`，按字典序比较（越大越在上层）。
  * 任一方不是数组时按空键处理。
  * @param {number[]} a

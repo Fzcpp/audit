@@ -23,13 +23,38 @@
  *   document._imageLoader 解码（M559，契约见 installImageSurface 注释）并触发 load/error；
  *   canvas 反射 width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
  * - onclick/onload/onerror 等 on* 事件处理器 IDL 属性经 events.mjs 监听器表分发
- *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）。
+ *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）；
+ * - 命名空间面（M599）：`namespaceURI`/`localName`/`prefix` 按创建时固定的
+ *   SVG/HTML 身份派生（SVG -> SVG_NS + 规范标签本地名；HTML -> HTML_NS + 小写标签），
+ *   `getAttributeNS`/`setAttributeNS`/`hasAttributeNS`/`removeAttributeNS` 是按
+ *   qualified 名路由到同一属性表的别名（null/空 ns 与本地名一律走既有规范化，
+ *   非空外来 ns 不降级、返回 null/false 不写表）；`document.createCDATASection`
+ *   返回 nodeType 4 的 VCDataSection（data/nodeValue 与 VText 同形，序列化输出
+ *   `<![CDATA[...]]>`，textContent 按文本计入、normalize 不合并）；
+ * - `<template>` 的 `content` 是指向自身 `childNodes` 的 DocumentFragment 视图
+ *   （含 ownerDocument）：`template.innerHTML =` 写入该视图，`template.content.*`
+ *   查询/插入直达同一批子节点；模板为 inert 容器，`appendChild`/`insertBefore`/
+ *   `removeChild`/`replaceChild`/`replaceChildren`/`append`/`prepend` 及
+ *   `textContent` 写入都落到视图子节点而非模板本体（M614：remove/replace 委托视图）。
+ *   文档/祖先作用域查询与 id 索引跳过 template 内容（query.mjs/document.mjs）；
+ *   `innerHTML` 读在已接入时返回模板内容序列化；克隆深拷贝内容。
+ * - `focus()`/`blur()` 只发不冒泡的 focus/blur 本体（M614 评估后保留）：
+ *   air-input 桥已为其驱动的焦点合成 focusin/focusout 并明确约定外部
+ *   `node.focus()/blur()` 不由桥合成对偶（bridge.mjs 焦点节 + M581 测试锁定），
+ *   若 vnode 层再发对偶将与桥路径双发、破坏该契约；外部调用的冒泡对偶留待
+ *   桥/vnode 协同任务（见 audit/out/undefined/report.md E3）。
+ * - void 元素可经 DOM 挂载子节点（容错、与 Parsed void 相同）：`appendChild` 等不
+ *   拒绝；但序列化改为保留可见子内容（`<br>x</br>`）而非静默丢弃，`outerHTML`/
+ *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
+ *   静态 HTML 解析的 void 子内容仍由解析器规则决定）。
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
+  ASCII_WHITESPACE_RE,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
+import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
 import {
   addListener, removeListener, dispatchTo, VEvent, installEventHandlerProperties,
 } from './events.mjs';
@@ -74,6 +99,11 @@ function assertNodeArg(node, label) {
     throw new TypeError(`${label} must be a VNode`);
   }
 }
+/** `<template>` 的内容视图：自身 childNodes 的单一来源（M599）。 */
+function templateViewOf(node) {
+  if (node && node.nodeType === 1 && node._tagLower === 'template') return node.content;
+  return null;
+}
 function makeTextFor(contextNode, str) {
   const doc = contextNode ? contextNode.ownerDocument : null;
   if (doc && typeof doc.createTextNode === 'function') return doc.createTextNode(str);
@@ -86,6 +116,7 @@ function normalizeNodeItems(contextNode, items) {
   for (const item of items) {
     if (item === null || item === undefined) continue;
     if (typeof item === 'string') out.push(makeTextFor(contextNode, item));
+    else if (item instanceof VCDataSection) out.push(item);
     else if (typeof item === 'object' && typeof item.nodeType === 'number') out.push(item);
     else out.push(makeTextFor(contextNode, String(item)));
   }
@@ -518,6 +549,12 @@ export class VNode {
     while (cur.parentNode) cur = cur.parentNode;
     return cur.nodeType === 9;
   }
+  get namespaceURI() { return null; }
+  set namespaceURI(_v) {}
+  get localName() { return null; }
+  set localName(_v) {}
+  get prefix() { return null; }
+  set prefix(_v) {}
   get firstChild() { return this.childNodes.length ? this.childNodes[0] : null; }
   get lastChild() { return this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null; }
   get nextSibling() {
@@ -548,7 +585,9 @@ export class VNode {
     for (let k = i - 1; k >= 0; k--) if (sibs[k].nodeType === 1) return sibs[k];
     return null;
   }
-  get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+  get children() {
+    return makeNodeList(this.childNodes.filter((c) => c.nodeType === 1));
+  }
   get childElementCount() { return this.childNodes.reduce((n, c) => n + (c.nodeType === 1 ? 1 : 0), 0); }
   get firstElementChild() {
     for (const c of this.childNodes) if (c.nodeType === 1) return c;
@@ -559,17 +598,17 @@ export class VNode {
     return null;
   }
   get textContent() {
-    if (this.nodeType === 3 || this.nodeType === 8) return this.data ?? '';
+    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) return this.data ?? '';
     let out = '';
     for (const c of this.childNodes) {
-      if (c.nodeType === 3) out += c.data ?? '';
+      if (c.nodeType === 3 || c.nodeType === 4) out += c.data ?? '';
       else if (c.nodeType === 1 || c.nodeType === 11) out += c.textContent;
     }
     return out;
   }
   set textContent(value) {
     const v = value == null ? '' : String(value);
-    if (this.nodeType === 3 || this.nodeType === 8) {
+    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) {
       if ((this.data ?? '') === v) return;
       this.data = v;
       this._enqueueDirty(DIRTY.SUBTREE);
@@ -661,6 +700,8 @@ export class VNode {
   }
   appendChild(node) {
     assertNodeArg(node, 'appendChild argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl) return _tpl.appendChild(node);
     if (node.nodeType === 11) {
       const kids = [...node.childNodes];
       for (const k of kids) this.appendChild(k);
@@ -677,6 +718,8 @@ export class VNode {
   }
   insertBefore(node, ref) {
     assertNodeArg(node, 'insertBefore argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl) return _tpl.insertBefore(node, ref);
     if (ref === null || ref === undefined) return this.appendChild(node);
     if (node === ref) return node;
     if (!this.childNodes.includes(ref)) throw new TypeError('reference node is not a child of this node');
@@ -698,12 +741,16 @@ export class VNode {
     return node;
   }
   removeChild(child) {
+    const _tpl = templateViewOf(this);
+    if (_tpl && child && child.parentNode === _tpl) return _tpl.removeChild(child);
     if (!child || child.parentNode !== this) throw new TypeError('node is not a child of this node');
     this._detachChild(child);
     return child;
   }
   replaceChild(newNode, oldChild) {
     assertNodeArg(newNode, 'replaceChild argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl && oldChild && oldChild.parentNode === _tpl) return _tpl.replaceChild(newNode, oldChild);
     if (!oldChild || oldChild.parentNode !== this) throw new TypeError('old child is not a child of this node');
     if (newNode === oldChild) return oldChild;
     const idx = this.childNodes.indexOf(oldChild);
@@ -712,6 +759,8 @@ export class VNode {
     return oldChild;
   }
   append(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.append(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (!nodes.length) return;
     assertInsertableNodes(nodes, this);
@@ -719,6 +768,8 @@ export class VNode {
     if (frag.childNodes.length) this.appendChild(frag);
   }
   prepend(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.prepend(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (!nodes.length) return;
     assertInsertableNodes(nodes, this);
@@ -729,6 +780,8 @@ export class VNode {
     if (frag.childNodes.length) this.insertBefore(frag, ref);
   }
   replaceChildren(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.replaceChildren(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (nodes.length) assertInsertableNodes(nodes, this);
     const old = [...this.childNodes];
@@ -824,6 +877,28 @@ export class VText extends VNode {
     return c;
   }
 }
+export class VCDataSection extends VNode {
+  constructor(data = '') {
+    super(4, '#cdata-section');
+    this._data = String(data ?? '');
+  }
+  get data() { return this._data; }
+  set data(value) {
+    const s = value == null ? '' : String(value);
+    if (s === this._data) return;
+    this._data = s;
+    this._enqueueDirty(DIRTY.TEXT);
+  }
+  get nodeValue() { return this._data; }
+  set nodeValue(v) { this.data = v; }
+  get length() { return this._data.length; }
+  cloneNode() {
+    const c = new VCDataSection(this._data);
+    c.ownerDocument = this.ownerDocument;
+    return c;
+  }
+}
+
 export class VComment extends VNode {
   constructor(data = '') {
     super(8, '#comment');
@@ -852,6 +927,60 @@ export class VFragment extends VNode {
     if (deep) for (const k of this.childNodes) linkChild(c, k.cloneNode(true));
     return c;
   }
+  // Fragment-scoped queries (M633): same walk as elements, root-exclusive.
+  querySelector(selector) { return queryOne(this, selector, false); }
+  querySelectorAll(selector) { return queryAll(this, selector, false); }
+  getElementsByTagName(tag) {
+    const t = String(tag).toUpperCase();
+    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+  }
+  getElementsByTagNameNS(ns, localName) {
+    return getElementsByTagNameNSImpl(this, false, ns, localName);
+  }
+  getElementsByClassName(cls) {
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+    if (!tokens.length) return makeNodeList([]);
+    return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
+  }
+}
+
+// Listed form controls (M649): descendants owned by a <form> ancestor.
+// `form` attribute association and fieldset/legend disabling are not modelled.
+const FORM_LISTED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
+export function formElementsOf(formEl) {
+  const out = [];
+  if (!formEl || formEl.nodeType !== 1) return makeNodeList(out);
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType !== 1) {
+        if (c.nodeType === 11) walk(c);
+        continue;
+      }
+      if (FORM_LISTED_TAGS.has(c._tagLower) && (c._tagLower !== 'fieldset' || c !== formEl)) {
+        // Nearest owner form wins; a nested form's controls are not ours.
+        let owner = c.parentNode;
+        while (owner && !(owner.nodeType === 1 && owner._tagLower === 'form')) owner = owner.parentNode;
+        if (owner === formEl) out.push(c);
+      }
+      walk(c);
+    }
+  };
+  walk(formEl);
+  return makeNodeList(out);
+}
+
+/** Shared getElementsByTagNameNS walk (element/document/fragment scopes, M633). */
+export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
+  const n = ns == null ? '' : String(ns);
+  const ln = localName == null ? '' : String(localName);
+  const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
+  return makeNodeList(collectElements(root, includeRoot).filter((e) => {
+    const elNs = e.namespaceURI ?? '';
+    if (n !== '' && elNs !== n) return false;
+    if (wantLocal === '*') return true;
+    const local = String(e.localName ?? e._tagLower ?? '').toLowerCase();
+    return local === wantLocal;
+  }));
 }
 
 /** dataset 代理：驼峰键 <-> data-kebab 属性双向映射。 */
@@ -900,17 +1029,26 @@ function createDataset(el) {
  */
 function createAttributesView(el) {
   const target = el._attrs;
+  // 键名与 getAttribute/setAttribute 同口径规范化（HTML 小写 / SVG 白名单），
+  // 使 view.get('ID') 与 getAttribute('ID') 一致命中同一属性。
+  const keyOf = (key) => (typeof el._attrKey === 'function' ? el._attrKey(String(key)) : String(key));
   const proxy = new Proxy(target, {
     get(t, prop) {
       if (prop === 'set') {
         return (key, value) => {
-          el.setAttribute(String(key), value == null ? '' : String(value));
+          el.setAttribute(keyOf(key), value == null ? '' : String(value));
           return proxy;
         };
       }
+      if (prop === 'get') {
+        return (key) => t.get(keyOf(key));
+      }
+      if (prop === 'has') {
+        return (key) => t.has(keyOf(key));
+      }
       if (prop === 'delete') {
         return (key) => {
-          const k = String(key);
+          const k = keyOf(key);
           const had = el.hasAttribute(k);
           if (had) el.removeAttribute(k);
           return had;
@@ -965,9 +1103,15 @@ export class VElement extends VNode {
     this.style = this._styleDecl;
     this.dataset = createDataset(this);
     const self = this;
-    this.classList = {
+    // Proxy-backed DOMTokenList: numeric indexing + iterators read live
+    // `_cls` (M633); method surface below stays the single implementation.
+    this.classList = new Proxy({
       get length() { return self._cls.length; },
-      item(i) { return self._cls[Number(i)] ?? null; },
+      item(i) {
+        const n = Number(i);
+        if (!Number.isInteger(n) || n < 0 || n >= self._cls.length) return null;
+        return self._cls[n];
+      },
       contains(t) { return self._cls.includes(String(t)); },
       add(...tokens) {
         let changed = false;
@@ -1012,14 +1156,32 @@ export class VElement extends VNode {
         const api = this;
         self._cls.slice().forEach((token, index) => cb.call(thisArg, token, index, api));
       },
+      entries() { return self._cls.entries(); },
+      keys() { return self._cls.keys(); },
+      values() { return self._cls.values(); },
       get value() { return self._cls.join(' '); },
       set value(v) {
         self._cls = parseClassList(v == null ? '' : String(v));
         self._syncClassAttr(DIRTY.CLASS);
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
+      // DOMTokenList.supports (M649): only `forced-colors` is modelled; any
+      // other token reports false (never throws for empty/whitespace-only).
+      supports(token) {
+        const t = String(token == null ? '' : token).trim();
+        if (!t || ASCII_WHITESPACE_RE.test(t)) return false;
+        return t === 'forced-colors';
+      },
       toString() { return self._cls.join(' '); },
-    };
+    }, {
+      get(target, prop) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          const v = self._cls[Number(prop)];
+          return v === undefined ? undefined : v;
+        }
+        return Reflect.get(target, prop, target);
+      },
+    });
     if (lower === 'img') installImageSurface(this);
     else if (lower === 'canvas') installCanvasSurface(this);
   }
@@ -1154,6 +1316,95 @@ export class VElement extends VNode {
   }
   hasAttribute(name) { return this._attrs.has(this._attrKey(name)); }
   removeAttribute(name) { this._removeAttrRaw(name); }
+  get namespaceURI() { return this._svgNamespace ? _SVG_NS : _HTML_NS; }
+  set namespaceURI(_v) {}
+  get localName() {
+    const raw = String(this._tagCanonical || this._tagLower || '');
+    const ci = raw.indexOf(':');
+    return ci >= 0 ? raw.slice(ci + 1) : raw;
+  }
+  set localName(_v) {}
+  get prefix() {
+    const raw = String(this._tagCanonical || this._tagLower || '');
+    const ci = raw.indexOf(':');
+    return ci > 0 ? raw.slice(0, ci) : null;
+  }
+  set prefix(_v) {}
+  get content() {
+    if (this._tagLower !== 'template') return undefined;
+    if (this.ownerDocument && this._templateContent) {
+      this._templateContent.ownerDocument = this.ownerDocument;
+    }
+    if (!this._templateContent) {
+      const frag = new VFragment();
+      if (this.ownerDocument) frag.ownerDocument = this.ownerDocument;
+      const view = this;
+      Object.defineProperty(frag, 'childNodes', {
+        configurable: true,
+        get() { return view.childNodes; },
+        set(v) { view.childNodes = v; },
+      });
+      frag.querySelector = function (sel) { return queryOne(this, sel, false); };
+      frag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
+      frag.getElementsByTagName = function (tag) {
+        const t = String(tag).toUpperCase();
+        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+      };
+      frag.getElementsByTagNameNS = function (ns, localName) {
+        return getElementsByTagNameNSImpl(this, false, ns, localName);
+      };
+      frag.getElementsByClassName = function (cls) {
+        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (!tokens.length) return makeNodeList([]);
+        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+      };
+      this._templateContent = frag;
+    }
+    return this._templateContent;
+  }
+  set content(_v) {}
+  setAttributeNS(ns, qualifiedName, value) {
+    const q = qualifiedName == null ? '' : String(qualifiedName);
+    if (!q) throw new TypeError('setAttributeNS: qualifiedName must not be empty');
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      this.setAttribute(q, value == null ? '' : String(value));
+      return;
+    }
+    throw new TypeError(`setAttributeNS: foreign namespace "${n}" is not supported`);
+  }
+  getAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      return this.getAttribute(localName == null ? '' : String(localName));
+    }
+    return null;
+  }
+  hasAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      return this.hasAttribute(localName == null ? '' : String(localName));
+    }
+    return false;
+  }
+  removeAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      this.removeAttribute(localName == null ? '' : String(localName));
+    }
+  }
+  // `form.elements` (M649): listed controls owned by this <form> (undefined
+  // on other elements by design); `form.length` mirrors its count.
+  get elements() {
+    if (this._tagLower !== 'form') return undefined;
+    return formElementsOf(this);
+  }
+  set elements(_v) {}
+  get length() {
+    if (this._tagLower !== 'form') return undefined;
+    return formElementsOf(this).length;
+  }
+  set length(_v) {}
   toggleAttribute(name, force) {
     const key = this._attrKey(name);
     const has = this._attrs.has(key);
@@ -1211,6 +1462,18 @@ export class VElement extends VNode {
     return this.childNodes.map((c) => serializeNode(c)).join('');
   }
   set innerHTML(html) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) {
+      const s2 = html == null ? '' : String(html);
+      const old2 = [..._tpl.childNodes];
+      for (const c of old2) _tpl._detachChild(c);
+      if (s2) {
+        const frag2 = parseHtmlFragment(s2, { ownerDocument: this.ownerDocument, contextElement: this });
+        for (const c of [...frag2.childNodes]) _tpl.appendChild(c);
+      }
+      this._enqueueDirty(DIRTY.CHILD_LIST | DIRTY.SUBTREE);
+      return;
+    }
     const s = html == null ? '' : String(html);
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
@@ -1354,8 +1617,11 @@ export class VElement extends VNode {
     const t = String(tag).toUpperCase();
     return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
+  getElementsByTagNameNS(ns, localName) {
+    return getElementsByTagNameNSImpl(this, false, ns, localName);
+  }
   getElementsByClassName(cls) {
-    const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
     if (!tokens.length) return makeNodeList([]);
     return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
   }
@@ -1363,13 +1629,37 @@ export class VElement extends VNode {
   closest(selector) {
     let cur = this;
     while (cur) {
-      if (cur.nodeType === 1 && matchesElement(cur, selector)) return cur;
+      if (cur.nodeType === 1 && matchesElement(cur, selector, this)) return cur;
       cur = cur.parentNode;
     }
     return null;
   }
   cloneNode(deep) {
     const copy = new VElement(this._tagLower, { svgNamespace: this._svgNamespace, fixed: this._svgFixed });
+    if (this._templateContent) {
+      const tfrag = new VFragment();
+      if (this.ownerDocument) tfrag.ownerDocument = this.ownerDocument;
+      Object.defineProperty(tfrag, 'childNodes', {
+        configurable: true,
+        get() { return copy.childNodes; },
+        set(v) { copy.childNodes = v; },
+      });
+      tfrag.querySelector = function (sel) { return queryOne(this, sel, false); };
+      tfrag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
+      tfrag.getElementsByTagName = function (tag) {
+        const t = String(tag).toUpperCase();
+        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+      };
+      tfrag.getElementsByTagNameNS = function (ns, localName) {
+        return getElementsByTagNameNSImpl(this, false, ns, localName);
+      };
+      tfrag.getElementsByClassName = function (cls) {
+        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (!tokens.length) return makeNodeList([]);
+        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+      };
+      copy._templateContent = tfrag;
+    }
     if (this._svgNamespace && this._tagCanonical) {
       copy._tagCanonical = this._tagCanonical;
       copy.tagName = this._tagCanonical;
@@ -1387,6 +1677,15 @@ export class VElement extends VNode {
     copy._disabled = this._disabled;
     copy._scrollTop = this._scrollTop;
     copy._scrollLeft = this._scrollLeft;
+    if (this._tagLower === 'img') {
+      // img 克隆保留已解码状态：自然尺寸/complete/解码句柄随克隆走（与浏览器 constructed-state 一致）。
+      copy._naturalWidth = this._naturalWidth;
+      copy._naturalHeight = this._naturalHeight;
+      copy._imgComplete = this._imgComplete;
+      copy._imgLoadedOnce = this._imgLoadedOnce;
+      copy._imgLastSrc = this._imgLastSrc;
+      copy._decodedImage = this._decodedImage;
+    }
     copy.ownerDocument = this.ownerDocument;
     if (deep) for (const c of this.childNodes) linkChild(copy, c.cloneNode(true));
     return copy;

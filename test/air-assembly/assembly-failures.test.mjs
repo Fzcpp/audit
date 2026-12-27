@@ -343,7 +343,7 @@ function stripNonCode(source) {
   return out;
 }
 
-test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM tokens, no air-composite dependency', () => {
+test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM tokens, air-composite only in assembly', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const srcDir = path.resolve(testDir, '../../src/air-assembly');
   const files = readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
@@ -378,7 +378,11 @@ test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM
     assert.doesNotMatch(raw, /\beval\s*\(/, `${file} must not use eval`);
     assert.doesNotMatch(raw, /\bnew\s+Function\s*\(/, `${file} must not use new Function`);
     assert.doesNotMatch(raw, /\b[A-Za-z]:[\\/]/, `${file} must not hardcode drive-letter paths`);
-    assert.doesNotMatch(raw, /air-composite/, `${file} must not import or reference air-composite`);
+    if (file === 'assembly.mjs') {
+      assert.match(raw, /from '\.\.\/air-composite\/composite-pipeline\.mjs'/, 'assembly imports the default composite factory');
+    } else {
+      assert.doesNotMatch(raw, /air-composite/, `${file} must not import or reference air-composite`);
+    }
     assert.doesNotMatch(raw, /tools\/air-compiler/, `${file} must not depend on tools/air-compiler`);
     assert.doesNotMatch(raw, /['"]doc['"]\s*\+\s*['"]ument['"]/, `${file} must not obfuscate host option keys with string concatenation`);
     const codeOnly = stripNonCode(raw);

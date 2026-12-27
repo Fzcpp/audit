@@ -1,7 +1,8 @@
 /**
  * 紧凑扁平 StyleRecord 布局契约。
  *
- * 每行 = STYLE_STRIDE_U32(80) 个 uint32 word = 320B，共享同一 ArrayBuffer：
+ * 每行 = STYLE_STRIDE_U32(80) 个 uint32 word = 320B，共享同一 ArrayBuffer（80 字为冻结 ABI，
+ * 由 contracts.test.mjs 对 STYLE_STRIDE_U32===80 的锁死断言钉住）：
  *   - 整数枚举 / UNIT 单位 / 句柄 ref / flags：用 `rec.u32[index]` 读写；
  *   - float 数值（`_V` 槽位、margin/padding/borderWidth 23..34、颜色、透明度、字号等）：用 `rec.f32[index]` 读写，
  *     或对 u32 数组调 `readStyleF32`（按 IEEE754 位解释，不是把 u32 整数值转成浮点！）；
@@ -11,6 +12,11 @@
  * 附加变长数据（多重阴影、transform 矩阵、渐变 stops）存侧表，由 AUX_SHADOW_REF / TRANSFORM_REF / GRAD_REF
  * 存句柄索引，无引用时为 AUX_NONE (0xFFFFFFFF)。
  * transform 2D 矩阵约定为 6 元组 `[a, b, c, d, tx, ty]`，对应 CSS `matrix(a, b, c, d, e, f)`（tx=e, ty=f）。
+ *
+ * 记录层没有 transform-origin / text-stroke / animation / grid 槽：这四类语义以
+ * 旁路侧表 shape 契约随记录同行（见 ./side-records.mjs）。不往记录加槽的原因是
+ * 80 字 ABI 已冻结且既存 80-word 记录必须继续被接受；加槽迁移需另立任务同步
+ * 全部锁死断言、二进制布局与 Rust 侧，本任务只做加性旁路契约。
  */
 
 export const STYLE_STRIDE_U32 = 80;
@@ -63,6 +69,58 @@ export const BOX_SIZING = Object.freeze({
 });
 export const BORDER_STYLE = Object.freeze({
   NONE: 0, SOLID: 1, DASHED: 2, DOTTED: 3,
+});
+
+/**
+ * transform-origin 的旁路语义枚举（shape 契约见 ./side-records.mjs）。
+ * 0 表示未声明，回退 CSS 默认 50% 50% 盒中心；它不是 top-left 的表达。
+ * 单关键字条目（TOP_LEFT 等 1..9）对应 keywords 对的一种写法，LENGTH_PAIR
+ * 对应 lengths 对；整数值只为二进制侧表预留编号。JS 侧契约与 air-input
+ * resolveTransformOrigin 的实际输出形对齐，是已解析的盒内像素 `{ x, y }`
+ * （有限数），而不是这些枚举整数。
+ */
+export const TRANSFORM_ORIGIN = Object.freeze({
+  DEFAULT_CENTER: 0,
+  TOP_LEFT: 1,
+  TOP: 2,
+  TOP_RIGHT: 3,
+  LEFT: 4,
+  CENTER: 5,
+  RIGHT: 6,
+  BOTTOM_LEFT: 7,
+  BOTTOM: 8,
+  BOTTOM_RIGHT: 9,
+  LENGTH_PAIR: 10,
+});
+
+/**
+ * grid-auto-flow 的旁路语义枚举（shape 契约见 ./side-records.mjs）。
+ * 字符串值域与 air-style values.mjs 的 parseGridAutoFlow 输出逐字对齐。
+ */
+export const GRID_AUTO_FLOW = Object.freeze({
+  ROW: 0,
+  ROW_DENSE: 1,
+  COLUMN: 2,
+  COLUMN_DENSE: 3,
+});
+
+/**
+ * Grid 轨道类型的旁路枚举：键 ↔ air-style values.mjs parseSingleTrack /
+ * parseGridTrackList 的 type 字符串逐一对应（length/fr/auto/min-content/
+ * max-content/minmax/fit-content/repeat/line-names）。JS 侧表记录仍用 type
+ * 字符串，本枚举只为二进制侧表预留整数编号；side-records 导出
+ * GRID_TRACK_KIND_NAMES 并由 validateAllContracts 校验与本枚举 1:1 对应。
+ */
+export const GRID_TRACK_KIND = Object.freeze({
+  LENGTH: 0,
+  FR: 1,
+  AUTO: 2,
+  MIN_CONTENT: 3,
+  MAX_CONTENT: 4,
+  MINMAX: 5,
+  FIT_CONTENT: 6,
+  REPEAT: 7,
+  LINE_NAMES: 8,
 });
 
 export const STYLE_U32 = Object.freeze({

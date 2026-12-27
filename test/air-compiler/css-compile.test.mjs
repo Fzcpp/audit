@@ -101,6 +101,7 @@ function buildFakeDocument() {
   const sheet2 = makeSheet([
     makeStyleRule(':has(.x)', [['color', 'red']]),
     makeStyleRule('a::before', [['color', 'blue']]),
+    makeStyleRule(':has(:has(.x))', [['color', 'pink']]),
     makeStyleRule('li:nth-child(2n + 1)', [['width', 'calc(100% - 4px)']]),
     makeStyleRule('[data-x="y" i]', [['display', 'block']]),
   ], 'second.css');
@@ -234,9 +235,9 @@ test('parseSelectorText parses :not() simple selector list', () => {
 
 test('parseSelectorText rejects invalid selectors with positioned SelectorCompileError', () => {
   const invalid = [
-    '', '   ', '.a,', 'a >', '.a > > .b', 'a[href', 'a[href="x]', 'a::before', 'a:has(.b)',
+    '', '   ', '.a,', 'a >', '.a > > .b', 'a[href', 'a[href="x]', 'a::before',
     ':not(.a .b)', ':not(:not(.a))', ':not()', ':not(.a, )', 'a:nth-child(foo)', 'a:nth-child()',
-    'a:nth-child', '> .a', 'a..b', 'a +', 'a[b!=c]', ':unknown-pseudo', 'a:nth-of-type(2n)',
+    'a:nth-child', '> .a', 'a..b', 'a +', 'a[b!=c]', ':unknown-pseudo', ':not(:is(.a))',
     '*div', 'a > , .b',
   ];
   for (const selectorText of invalid) {
@@ -342,7 +343,11 @@ test('compileSelector returns JSON-serializable deterministic output', () => {
 
 test('compileSelector throws SelectorCompileError on invalid input', () => {
   assert.throws(() => compileSelector('a::after'), (err) => err instanceof SelectorCompileError && err.position === 1);
-  assert.throws(() => compileSelector('a:has(.b)'), SelectorCompileError);
+  assert.throws(() => compileSelector(':has(:has(.b))'), SelectorCompileError);
+  // :has() is supported since M597: anchor + complex argument, counted at
+  // the specificity of its most specific argument selector.
+  assert.equal(compileSelector('a:has(.b)').key, 'a:has(.b)');
+  assert.deepEqual(compileSelector('a:has(.b)').specificity, [0, 1, 1]);
 });
 
 test('normalizeMediaQuery treats empty/all/screen as match-all null', () => {
@@ -408,7 +413,8 @@ test('normalizeMediaQuery marks unsupported media types and features', () => {
 test('normalizeMediaQuery marks malformed or non-px constraints unsupported', () => {
   assert.deepEqual(normalizeMediaQuery('screen and (min-width: 50em)'), { unsupported: ['(min-width: 50em)'] });
   assert.deepEqual(normalizeMediaQuery('screen and (min-width)'), { unsupported: ['(min-width)'] });
-  assert.deepEqual(normalizeMediaQuery('screen and (width >= 600px)'), { unsupported: ['(width >= 600px)'] });
+  // MQ4 range syntax is supported since M597.
+  assert.deepEqual(normalizeMediaQuery('screen and (width >= 600px)'), { minWidth: 600 });
   assert.deepEqual(normalizeMediaQuery('screen and (min-width: -10px)'), { unsupported: ['(min-width: -10px)'] });
   assert.deepEqual(normalizeMediaQuery(123), { unsupported: ['123'] });
 });
@@ -621,22 +627,25 @@ test('extractRulesFromPage flattens style/media/supports/layer/nested rules in o
     '.parent',
     '.parent:hover',
     '.parent .child',
+    ':has(.x)',
     'li:nth-child(odd)',
     '[data-x="y" i]',
   ]);
-  assert.deepEqual(data.rules.map((rule) => rule.order), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(data.rules.map((rule) => rule.order), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal(data.rules[0].media, null);
   assert.deepEqual(data.rules[1].media, { minWidth: 600 });
   assert.deepEqual(data.rules[2].media, { minWidth: 600 });
-  for (const index of [3, 4, 5, 6, 7, 8, 9]) {
+  for (const index of [3, 4, 5, 6, 7, 9, 10]) {
     assert.equal(data.rules[index].media, null, `rule ${index} media`);
   }
+  assert.equal(data.rules[3].supports, '(display: grid)');
   assert.deepEqual(data.stats, {
-    ruleCount: 10,
-    selectorCount: 11,
+    ruleCount: 11,
+    selectorCount: 12,
     mediaRuleCount: 1,
     skippedSheets: 1,
     parseErrors: 2,
+    droppedUnsupportedMedia: 0,
   });
   assert.equal(data.parseErrorDetails.length, 2);
   assert.equal(data.skippedSheetDetails.length, 1);
@@ -668,7 +677,7 @@ test('extractRulesFromPage normalizes declarations preserving custom properties 
   assert.deepEqual(data.rules[2].declarations[1], {
     prop: 'text-decoration', raw: 'none', important: true, kind: 'shorthand', normalized: 'none',
   });
-  const calcDecl = data.rules[8].declarations[0];
+  const calcDecl = data.rules[9].declarations[0];
   assert.equal(calcDecl.prop, 'width');
   assert.equal(calcDecl.raw, 'calc(100% - 4px)');
   assert.equal(calcDecl.important, false);
@@ -679,16 +688,14 @@ test('extractRulesFromPage normalizes declarations preserving custom properties 
 test('extractRulesFromPage records selector parse errors and continues', async () => {
   const data = await extractRulesFromPage(fakeEvaluate(buildFakeDocument()));
   assert.equal(data.stats.parseErrors, 2);
-  assert.equal(data.parseErrorDetails[0].selectorText, ':has(.x)');
-  assert.equal(data.parseErrorDetails[0].position, 0);
-  assert.equal(data.parseErrorDetails[0].orderInPage, 8);
-  assert.ok(data.parseErrorDetails[0].message.includes('unsupported'));
-  assert.equal(data.parseErrorDetails[1].selectorText, 'a::before');
-  assert.equal(data.parseErrorDetails[1].position, 1);
-  assert.equal(data.parseErrorDetails[1].orderInPage, 9);
-  assert.ok(data.parseErrorDetails[1].message.includes('pseudo-element'));
-  assert.equal(data.rules[8].selectorKey, 'li:nth-child(odd)');
-  assert.equal(data.rules[8].order, 8);
+  assert.equal(data.parseErrorDetails[0].selectorText, 'a::before');
+  assert.equal(data.parseErrorDetails[0].position, 1);
+  assert.equal(data.parseErrorDetails[0].orderInPage, 9);
+  assert.ok(data.parseErrorDetails[0].message.includes('pseudo-element'));
+  assert.equal(data.parseErrorDetails[1].selectorText, ':has(:has(.x))');
+  assert.equal(data.parseErrorDetails[1].orderInPage, 10);
+  assert.equal(data.rules[9].selectorKey, 'li:nth-child(odd)');
+  assert.equal(data.rules[9].order, 9);
 });
 
 test('extractRulesFromPage computes selector stats, specificity and selectorKey', async () => {
@@ -698,7 +705,8 @@ test('extractRulesFromPage computes selector stats, specificity and selectorKey'
   assert.equal(data.rules[1].selectorKey, '.card, #main .card');
   assert.deepEqual(data.rules[2].specificity, [0, 1, 1]);
   assert.equal(data.rules[2].selectorKey, 'a:hover');
-  assert.deepEqual(data.rules[9].specificity, [0, 1, 0]);
+  assert.deepEqual(data.rules[10].specificity, [0, 1, 0]);
+  assert.deepEqual(data.rules[8].specificity, [0, 1, 0]);
   assert.deepEqual(data.rules[5].specificity, [0, 1, 0]);
   assert.deepEqual(data.rules[6].specificity, [0, 2, 0]);
   assert.deepEqual(data.rules[7].specificity, [0, 2, 0]);
@@ -713,7 +721,7 @@ test('extractRulesFromPage handles empty sheets and nested media queries', async
   const empty = await extractRulesFromPage(fakeEvaluate({ styleSheets: [] }));
   assert.deepEqual(empty.rules, []);
   assert.deepEqual(empty.stats, {
-    ruleCount: 0, selectorCount: 0, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0,
+    ruleCount: 0, selectorCount: 0, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0, droppedUnsupportedMedia: 0,
   });
   assert.deepEqual(empty.parseErrorDetails, []);
   const doc = {

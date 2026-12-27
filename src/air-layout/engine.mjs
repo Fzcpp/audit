@@ -50,6 +50,7 @@ export const WASM_MIGRATION_GAPS = Object.freeze([
   'flex-basis-and-align-self: StyleRecord 无 flex-basis / align-self / align-content 槽位；内核若继续吃 80-word 记录，需要契约先加槽位或由宿主经侧表传入（当前 JS 通过 options.getFlexBasis 注入）。',
   'grid-style-side-table: StyleRecord 无 grid-template-columns/rows、grid-auto-flow、grid-auto-columns/rows、grid-column/row 线与 span、align-self/justify-self 槽位；当前由宿主经 options.getGridStyle(node) 传入原始 CSS 声明对象（camelCase/kebab-case 键，如 {gridTemplateColumns, gridColumn, gridAutoFlow, columnGap, alignItems}；与 air-style StyleResolver#getGridStyle 的结构化 Track[] 侧表 schema 不同，接线需适配器），由 JS 网格算法消费；Rust 内核需契约补槽位或侧表。JS 近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 只算 1 次；fit-content(x)→minmax(auto,x)；单轴显式+隐式轨道上限 1000（超限线号/跨度钳制）；轨道解析嵌套深度上限 32（超限截断）且单次解析子项访问预算 10000；项百分比 width 在 intrinsic contribution 中按 auto；justify/align-content 仅控制 auto 轨道拉伸。',
   'overlap-paint-order: 需要输出确定性绘制/命中序（含 position:fixed 逃逸 overflow 裁剪、absolute 按包含块 padding-box 定位且 clipRect 只沿包含块链交集），现有输出无裁剪/层叠语义字段。',
+  'pseudo-element-box-layout: ::before/::after 生成内容盒由 JS 引擎按宿主回调 options.getPseudoStyle / options.getPseudoBox / options.getPseudoContent 合成（伪元素 StyleRecord + 内容文本经 measureTextRun 测量，作为源元素首/尾子项进入块/行内/flex/grid/定位/裁剪流程），结果在 result.pseudos 以 Map<originNode, Map<"::before"|"::after", LayoutBox>> 暴露；Rust ABI 需增加按源节点的伪元素样式/内容输入通道与伪元素盒输出记录。',
 ]);
 
 function isExportObject(exportsObj) {
@@ -135,7 +136,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -143,8 +144,9 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto? })`
- *     → `{ nodes: Map<node, LayoutBox>, source: 'js'|'wasm', stats }`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
+ *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, source: 'js'|'wasm', stats }`
+ *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
  *   - `resetStats()`
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
@@ -154,7 +156,12 @@ export function createWasmLayoutAdapter(options = {}) {
  * content 宽度（`maxWidth` 与 `availableWidth` 同值）；返回 `{ width, height, lines? }`。
  * `getMarginAuto(node)` 可返回对象 / 数组 / 字符串（CSS 简写或边名列表）/ 布尔 `true` 以标记
  * auto margin；也可由 StyleRecord 的 NaN margin 槽位或 style 字符串字段提供（见 js-layout.mjs）。
- * `measureTextRun`、`getMarginAuto` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
+ * 伪元素回调 `getPseudoStyle(originNode, '::before'|'::after')` 返回伪元素 StyleRecord（或
+ * `{ style, content?, marginAuto? }` 描述对象）；`getPseudoBox` 为同一契约别名（优先于 getPseudoStyle）；
+ * `getPseudoContent(originNode, pseudo)` 返回 CSS content / 原始文本 / `{ content | text }`。伪元素盒
+ * 以源元素首（::before）/尾（::after）子项参与布局并写入 `pseudos`；未提供伪元素回调时 `pseudos` 为空
+ * Map 且节点布局与旧行为一致。`measureTextRun`、`getMarginAuto`、`getPseudoStyle`、`getPseudoBox`、
+ * `getPseudoContent` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -165,6 +172,9 @@ export function createLayoutEngine(options = {}) {
     getRootFontSize: opts.getRootFontSize,
     rootFontSize: opts.rootFontSize,
     getMarginAuto: opts.getMarginAuto,
+    getPseudoStyle: opts.getPseudoStyle,
+    getPseudoBox: opts.getPseudoBox,
+    getPseudoContent: opts.getPseudoContent,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,
@@ -180,15 +190,21 @@ export function createLayoutEngine(options = {}) {
     const res = js.layoutTree(rootNode, callOptions);
     return {
       nodes: res.nodes,
+      pseudos: res.pseudos,
       source: LAYOUT_ENGINE_SOURCE,
       stats: res.stats,
     };
+  }
+
+  function layoutPseudos(rootNode, callOptions = {}) {
+    return js.layoutTree(rootNode, callOptions).pseudos;
   }
 
   return {
     name: LAYOUT_ENGINE_NAME,
     source: LAYOUT_ENGINE_SOURCE,
     layoutTree,
+    layoutPseudos,
     getStats() {
       return js.getStats();
     },

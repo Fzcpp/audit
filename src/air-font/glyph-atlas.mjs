@@ -117,6 +117,82 @@ function makeContractObject(enumerableFields, extraFields) {
   return obj;
 }
 
+// Normalizes the optional `-webkit-text-stroke` side-channel for emitGlyphQuads.
+// Input is the air-style / air-contracts shape `{ width: px, color: { r, g, b, a } }`
+// (width absent -> 0, color absent -> the fill color); array colors
+// `[r, g, b, a]` / `[r, g, b]` and `{ r, g, b }` are accepted too. Returns
+// `{ width, color: [r,g,b,a], visible }` or null when no stroke is requested
+// (null/undefined input, non-finite or non-positive clamped width, fully
+// transparent stroke color). Never throws: hostile input is treated as absent.
+export function normalizeTextStrokeInput(textStroke, fallbackColor) {
+  const normalized = normalizeTextStroke(textStroke, fallbackColor);
+  return normalized;
+}
+
+function cloneStrokeColor(raw) {
+  // Never throws: hostile getters / proxies on color inputs degrade to null so
+  // normalizeTextStroke's never-throws contract holds end-to-end (N2).
+  try {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let a = 1;
+    let hasAlpha = false;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 3) return null;
+      r = Number(raw[0]);
+      g = Number(raw[1]);
+      b = Number(raw[2]);
+      if (raw.length > 3) {
+        a = Number(raw[3]);
+        hasAlpha = true;
+      }
+    } else if (raw && typeof raw === 'object') {
+      r = Number(raw.r);
+      g = Number(raw.g);
+      b = Number(raw.b);
+      if (raw.a !== undefined) {
+        a = Number(raw.a);
+        hasAlpha = true;
+      }
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    if (hasAlpha && !Number.isFinite(a)) return null;
+    if (!hasAlpha) a = 1;
+    const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
+    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+  } catch (_e) {
+    return null;
+  }
+}
+
+function normalizeTextStroke(textStroke, fallbackColor) {
+  if (!textStroke || typeof textStroke !== 'object') return null;
+  if (Array.isArray(textStroke) || ArrayBuffer.isView(textStroke)) return null;
+  let width = 0;
+  try {
+    width = Number(textStroke.width);
+  } catch (_e) {
+    return null;
+  }
+  if (!Number.isFinite(width) || width <= 0) return null;
+  let rawColor;
+  try {
+    rawColor = textStroke.color;
+  } catch (_e) {
+    return null;
+  }
+  let color = rawColor !== undefined && rawColor !== null ? cloneStrokeColor(rawColor) : null;
+  if (!color) {
+    color = cloneStrokeColor(fallbackColor);
+    if (!color) return null;
+  }
+  if (color[3] <= 0) return null;
+  return { width, color, visible: true };
+}
+
 function createBlankShelfState(pad) {
   return {
     cursorX: pad,
@@ -126,18 +202,42 @@ function createBlankShelfState(pad) {
 }
 
 // 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
-// family 必填非空字符串（缺省 'font'）、weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+// family 必填非空字符串（缺省 'font'，首尾空白裁掉，与 bake 侧 normalizeFamily 同口径）、
+// weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+function normalizeAtlasWeight(value) {
+  if (typeof value === 'string') {
+    const w = value.trim().toLowerCase();
+    if (w === 'normal') return 400;
+    if (w === 'bold') return 700;
+    const n = Number(w);
+    if (Number.isFinite(n) && n > 0) return n;
+    return 400;
+  }
+  const weightNum = Number(value);
+  return Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+}
+
 function fontFields(font) {
   const f = font && typeof font === 'object' ? font : {};
   const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
     : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
-  const family = String(rawFamily);
-  const weightNum = Number(f.weight);
-  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
-  const style = typeof f.style === 'string' && f.style.length > 0 ? f.style : 'normal';
+  const family = String(rawFamily).trim() || 'font';
+  const weight = normalizeAtlasWeight(f.weight);
+  const style = typeof f.style === 'string' && f.style.trim()
+    ? f.style.trim().toLowerCase().split(/\s+/)[0]
+    : 'normal';
   const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
   const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
   return { family, weight, style, sizePx };
+}
+
+// 传给平台栅格化器的归一化描述：与 fontFields 同口径（weight 关键字 bold→700、style 小写 trim、sizePx 归一），
+// 保证栅格化器拿到的描述与预算竖线键一致。不能把原始描述直接透传：M519 normalizeFontDescriptor 对关键字
+// `Number('bold')` 得 NaN→400 且保留 style 大小写，会栅格化出 400 字形却挂在 `|700|` 键下（污染缓存）。
+function canonicalPlatformFont(font) {
+  if (!font || typeof font !== 'object') return font;
+  const { family, weight, style, sizePx } = fontFields(font);
+  return { ...font, family, weight, style, sizePx };
 }
 
 // 与 M519 browser-glyph-rasterizer 的 key 格式一致（竖线分隔）；冒号格式作为历史兼容候选。
@@ -156,6 +256,27 @@ function fontKeyCandidates(font, cp) {
   cands.push(`${family}|${weight}|${style}|${sizePx}|${cp}`);
   cands.push(`${family}:${weight}:${style}:${sizePx}:${cp}`);
   return cands;
+}
+
+// Four-phase (1/4px) subpixel candidates, mirroring the bake key format
+// `${prefix}|${cp}|p${phase}` (tools/air-font-bake/atlas-plan.mjs). Only
+// generated when emitGlyphQuads runs with phases:4, so default lookups stay
+// byte-identical to the phase-less candidates above.
+function fontKeyCandidatesForPhase(font, cp, phase) {
+  const base = fontKeyCandidates(font, cp);
+  const out = [];
+  for (const b of base) out.push(`${b}|p${phase}`);
+  return out;
+}
+
+// Skia-style 1/4px quantization (same formula as atlas-plan selectPhase):
+// q = round(penX * 4); phase = ((q % 4) + 4) % 4. penX here is the device-px
+// pen position the caller passes via glyph.x / glyph.penX (block-relative).
+function phaseForPenX(penX) {
+  const pen = Number(penX);
+  if (!Number.isFinite(pen)) return 0;
+  const q = Math.round(pen * 4);
+  return ((q % 4) + 4) % 4;
 }
 
 function resolvePlatformAdvance(raster, font, cp, extra) {
@@ -324,7 +445,13 @@ export function createGlyphAtlas(options = {}) {
     Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
     glyphs.set(key, record);
     placements.push(placement);
-    page.glyphCount += 1;
+    // 替换已有 key 时 prev 已摘除旧 placement：跨页替换先扣减旧页计数，新 key 才增加当前页计数，
+    // 避免 page.glyphCount 与 getStats().glyphCount 漂移（同页重录或同批重复 key 不重复计数）。
+    if (prev && prev.pageIndex !== page.pageIndex) {
+      const prevPage = pages[prev.pageIndex];
+      if (prevPage && prevPage.glyphCount > 0) prevPage.glyphCount -= 1;
+    }
+    if (!prev || prev.pageIndex !== page.pageIndex) page.glyphCount += 1;
 
     // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
     if (!isPreset && entry.data != null) {
@@ -492,7 +619,10 @@ export function createGlyphAtlas(options = {}) {
     lastError = null;
 
     const existing = glyphs.get(glyph.key);
-    if (existing) return publicGlyphInfo(existing);
+    if (existing) {
+      existing.lastUsed = ++clock;
+      return publicGlyphInfo(existing);
+    }
 
     // 0x0 空字形（如空格）不占图集像素，放在页首 0,0 大小为 0 的 UV 区间
     if (width === 0 || height === 0) {
@@ -544,7 +674,10 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function hasGlyph(key) {
-    return lookupRecord(key) !== null;
+    const rec = lookupRecord(key);
+    if (!rec) return false;
+    rec.lastUsed = ++clock;
+    return true;
   }
 
   function getPages() {
@@ -677,8 +810,10 @@ export function createGlyphAtlas(options = {}) {
      *   从而 quad.x + raster.bearingX === penX、quad.y + raster.baselineY === baselineScreenY。
      * - advancePx 优先级：extra.advancePx → raster.advancePx/raster.advance → extra.metricsProvider(或 extra.shaper /
      *   extra.fontMetricsProvider).getAdvance(font, cp)；全部缺失时记为 null（绝不回退为位图 width）。
-     * - key：extra.key 优先；否则预算竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}`（与 M519 raster key 同格式），
-     *   raster 结果自带 key 时以 raster.key 为准并把预算键登记为别名。
+     * - key：extra.key 优先；否则预算竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}`（weight 关键字 bold→700、
+     *   style 小写，与 M519 raster key 同格式），raster 结果自带 key 时以 raster.key 为准并把预算键登记为别名。
+     * - 栅格化前先把 font 归一化为 canonicalPlatformFont（数值 weight、小写 style），rasterizeGlyph 收到的描述与
+     *   预算键一致，避免关键字 `bold` 被栅格化器当 400 却向 `|700|` 键登记别名。
      * - extra.anchorX / extra.anchorY 可显式覆盖栅格结果的锚点。
      */
     addGlyphFromPlatform: (platformOrFn, codePoint, font, extra = {}) => {
@@ -696,7 +831,8 @@ export function createGlyphAtlas(options = {}) {
       const hit = getGlyph(provisionalKey);
       if (hit) return hit;
 
-      const raster = rasterize(cp, font);
+      const rasterFont = canonicalPlatformFont(font);
+      const raster = rasterize(cp, rasterFont);
       if (!raster || typeof raster !== 'object') {
         return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph returned no glyph for codePoint ${cp}`);
       }
@@ -718,7 +854,7 @@ export function createGlyphAtlas(options = {}) {
             : (Number(height) + (Number(raster.bearingY) || 0))));
       const anchorY = Number.isFinite(rawAnchorY) ? rawAnchorY : 0;
 
-      const advance = resolvePlatformAdvance(raster, font, cp, extraOpts);
+      const advance = resolvePlatformAdvance(raster, rasterFont, cp, extraOpts);
       const canonicalKey = extraOpts.key !== undefined
         ? extraOpts.key
         : (typeof raster.key === 'string' && raster.key.length > 0 ? raster.key : provisionalKey);
@@ -757,8 +893,8 @@ export function createGlyphAtlas(options = {}) {
 /**
  * 把 layoutText 输出的 lines 展开为按图集对齐的纹理四边形列表。
  *
- * 参数（除任务书标准字段外，可选 font 与 keyResolver 便于直接从 codePoint 查图集）：
- *   lines, atlas, originX=0, originY=0, color=[1,1,1,1], clipRect, font, lineHeightPx, keyResolver, skipMissing=true
+ * 参数（除任务书标准字段外，可选 font、fallbackFonts 与 keyResolver 便于直接从 codePoint 查图集）：
+ *   lines, atlas, originX=0, originY=0, color=[1,1,1,1], clipRect, font, lineHeightPx, keyResolver, fallbackFonts=[], skipMissing=true
  *
  * 基线定位规则：
  *   baselineScreenY：优先 line.baselineY（layoutText 的 baselineY 本身就是相对排版容器顶部的屏幕 y 坐标，
@@ -775,12 +911,31 @@ export function createGlyphAtlas(options = {}) {
  *   - 给了 keyResolver：用其返回的 key 查图集。
  *   - 给了 font：只接受与 font 精确匹配的 key（竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}` 优先，
  *     兼容冒号键及 font.keyPrefix / font.cacheKey 前缀），未命中即 missing，不会拿其它字号/字体的同 codePoint 字形顶替。
+ *   - 给了 fallbackFonts（仅在没有 glyph.key 且没有 keyResolver 时生效）：主 font 未命中后按序尝试回退项；
+ *     字符串项按字体族名归一为 `{ family }`（空串与空对象跳过），每项仍走精确 font key 查找，绝不回退裸 codePoint。
+ *     显式 glyph.key 与 keyResolver 优先于 font/fallbackFonts：给出 keyResolver 时解析键未命中即 missing，
+ *     不会再尝试 fallbackFonts（需要回退时请勿传 keyResolver，或在解析器内自行包含回退候选）。
+ *   - phases:4（默认 1）：按字形笔位（glyph.x，设备像素）以 Skia 1/4 量化选相位，
+ *     只查烘焙键 `${fontKey}|${cp}|p${phase}`（无回退到其它相位/无相位键），
+ *     供四相位预置图集（tools/air-font-bake/atlas-plan）直接消费；缺相位即 missing。
  *   - 无 font：接受 glyph.char、单字符键、数字 codePoint、`cp:<codePoint>` 约定的 codePoint 键。
  *   - 位图左上角：quadLeft = penScreenX + penOffsetX（常规字形 penOffsetX = bearingX；平台栅格化字形 = -anchorX），
  *     quadTop = baselineScreenY - baselineY。
  *
  * 返回数组元素（契约字段齐全，另附 pageIndex/key/codePoint 便于纹理页分组）：
  *   { x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint }
+ *
+ * 文本描边（`-webkit-text-stroke`）旁路：options.textStroke 或单字形
+ * glyph.textStroke（单字形优先）可携带 air-style 规范形
+ * `{ width: CSSpx, color: { r, g, b, a } }`（数组色与缺 alpha 亦可，见
+ * normalizeTextStrokeInput）。无描边时返回的 quad 与旧版本逐字段一致；有描边
+ * 时每个命中的字形 quad 附非枚举字段 `textStroke: { width, color: [r,g,b,a] }`
+ * 与 `strokeVisible: true`（ enumerable 键集不变），并把 quad 矩形按 width
+ * 向外扩张（x/y 减 width、w/h 加 2*width），UV 同步按扩张比平移使字形本体
+ * 采样位置不变——扩张区采到的是同一栅格字形的页内邻接像素，空气 render 端
+ * 的 SDF 分支（FLAG_GLYPH_STROKE）负责把扩张带着色为描边色。缺失字形
+ * （missing）绝不生成描边 quad；描边色缺省回退填充色、width 缺省为 0
+ * （即无描边）。本函数不做任何颜色到页面的烘焙，普通无描边文本零开销。
  */
 export function emitGlyphQuads(options = {}) {
   const {
@@ -794,7 +949,13 @@ export function emitGlyphQuads(options = {}) {
     keyResolver,
     skipMissing = true,
     advanceMissing = false,
+    fallbackFonts = [],
+    textStroke,
+    phases = 1,
   } = options || {};
+  // Only phases:4 switches to subpixel phase keys (bake `|p{phase}` suffix);
+  // every other value keeps the historical phase-less lookup byte-identical.
+  const fourPhase = phases === 4;
 
   const quads = [];
   if (!atlas || typeof atlas.getGlyph !== 'function' || !Array.isArray(lines)) return quads;
@@ -841,7 +1002,32 @@ export function emitGlyphQuads(options = {}) {
         resolvedKey = keyResolver(g, line, font);
         info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
       } else {
-        info = findGlyphForCodePoint(atlas, g, cp, font);
+        // phases:4 selects the subpixel variant by the glyph pen position
+        // (glyph.x block-relative, or glyph.penX when present); x is quantized
+        // exactly like atlas-plan selectPhase. The quad geometry itself is
+        // unchanged: the baked phase cell already carries its pen offset.
+        let glyphPhase;
+        if (fourPhase) {
+          const penForPhase = g.penX !== undefined && Number.isFinite(Number(g.penX))
+            ? Number(g.penX)
+            : (g.x !== undefined ? Number(g.x) : 0);
+          glyphPhase = phaseForPenX(penForPhase);
+        }
+        // Phase mode with fallbackFonts but no primary font: the bare-codepoint
+        // lookup would return an arbitrary phase variant, so go straight to the
+        // exact-phase fallback chain instead.
+        info = (glyphPhase !== undefined && !font && Array.isArray(fallbackFonts) && fallbackFonts.length > 0)
+          ? null
+          : findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
+        // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
+        if (!info && Array.isArray(fallbackFonts)) {
+          for (const rawFb of fallbackFonts) {
+            const fbFont = normalizeFallbackFont(rawFb);
+            if (!fbFont || fbFont === font) continue;
+            info = findGlyphForCodePoint(atlas, g, cp, fbFont, glyphPhase);
+            if (info) break;
+          }
+        }
         resolvedKey = info ? info.key : undefined;
       }
 
@@ -874,39 +1060,100 @@ export function emitGlyphQuads(options = {}) {
         : (Number(info.bearingX) || 0);
       const quadLeft = penScreenX + penOffset;
       const quadTop = baselineScreenY - (Number(info.baselineY) || 0);
-      quads.push(makeContractObject(
-        {
-          x: quadLeft,
-          y: quadTop,
-          w: info.width,
-          h: info.height,
-          u0: info.u0,
-          v0: info.v0,
-          u1: info.u1,
-          v1: info.v1,
-          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
-        },
-        {
+
+      // Per-glyph textStroke wins over the run-level option; missing glyphs
+      // never reach here, so stroke quads always pair with a real glyph cell.
+      let stroke = null;
+      const rawStroke = g.textStroke !== undefined && g.textStroke !== null ? g.textStroke : textStroke;
+      if (rawStroke !== undefined && rawStroke !== null) {
+        stroke = normalizeTextStroke(rawStroke, defaultColor);
+      }
+
+      let emitX = quadLeft;
+      let emitY = quadTop;
+      let emitW = info.width;
+      let emitH = info.height;
+      let emitU0 = info.u0;
+      let emitV0 = info.v0;
+      let emitU1 = info.u1;
+      let emitV1 = info.v1;
+      if (stroke && info.width > 0 && info.height > 0) {
+        // Expand the quad by width on every side so the renderer's SDF
+        // stroke branch has pixels to color; shift UVs by the same ratio so
+        // the glyph body samples identically. The expanded ring samples the
+        // page neighborhood (padding/transparent), never the glyph ink.
+        const sw = stroke.width;
+        const pageW = info.width / Math.max(1e-9, info.u1 - info.u0 || 1);
+        const pageH = info.height / Math.max(1e-9, info.v1 - info.v0 || 1);
+        emitX = quadLeft - sw;
+        emitY = quadTop - sw;
+        emitW = info.width + sw * 2;
+        emitH = info.height + sw * 2;
+        emitU0 = info.u0 - sw / pageW;
+        emitV0 = info.v0 - sw / pageH;
+        emitU1 = info.u1 + sw / pageW;
+        emitV1 = info.v1 + sw / pageH;
+      } else {
+        stroke = null;
+      }
+      const strokeExtra = stroke
+        ? {
           pageIndex: info.pageIndex,
           key: info.key,
           codePoint: cp,
+          textStroke: { width: stroke.width, color: stroke.color.slice() },
+          strokeVisible: true,
+        }
+        : {
+          pageIndex: info.pageIndex,
+          key: info.key,
+          codePoint: cp,
+        };
+      quads.push(makeContractObject(
+        {
+          x: emitX,
+          y: emitY,
+          w: emitW,
+          h: emitH,
+          u0: emitU0,
+          v0: emitV0,
+          u1: emitU1,
+          v1: emitV1,
+          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
+          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
         },
+        strokeExtra,
       ));
     }
   }
   return quads;
 }
 
-function findGlyphForCodePoint(atlas, g, cp, font) {
+// fallbackFonts 条目归一：字符串族名转 `{ family }`（与空串/空白/非对象/无标识对象一律跳过），对象原样保留。
+function normalizeFallbackFont(fb) {
+  if (typeof fb === 'string') {
+    const family = fb.trim();
+    return family ? { family } : null;
+  }
+  if (!fb || typeof fb !== 'object') return null;
+  const hasFamily = (fb.family !== undefined && fb.family !== null && fb.family !== '')
+    || (fb.fontFamily !== undefined && fb.fontFamily !== null && fb.fontFamily !== '');
+  if (!hasFamily && fb.keyPrefix === undefined && fb.cacheKey === undefined) return null;
+  return fb;
+}
+
+function findGlyphForCodePoint(atlas, g, cp, font, phase) {
   if (font && typeof font === 'object') {
     if (cp === undefined) return null;
-    for (const k of fontKeyCandidates(font, cp)) {
+    const candidates = phase === undefined || phase === null
+      ? fontKeyCandidates(font, cp)
+      : fontKeyCandidatesForPhase(font, cp, phase);
+    for (const k of candidates) {
       const info = atlas.getGlyph(k);
       if (info) return info;
     }
     // 显式指定 font 但图集里没有该 font/size 的字形：返回 null 交由 skipMissing 处理，
-    // 绝不按裸 codePoint 回退到其它字号或字体的字形。
+    // 绝不按裸 codePoint 回退到其它字号或字体的字形；相位模式下同样不回退其它相位。
     return null;
   }
   if (cp === undefined) {

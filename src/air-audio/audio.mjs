@@ -26,10 +26,50 @@
 // regardless of the requested time (the silent graph has no playback
 // timeline); onended therefore fires while currentTime may still be earlier
 // than `when`. Callers must not rely on timeline-accurate end timing.
+//
+// Localized gaps implemented (M592): connect() also accepts an AudioParam
+// destination (recorded as a param edge, returns the param); disconnect(x)
+// mirrors the edge kind — a param target removes only that param edge, a node
+// target removes only that node edge, and no argument removes every edge —
+// and each removed param edge notifies sink.onDisconnect exactly like a node
+// edge, on disconnect(), close() and dispose() alike; osc/buffer-source
+// start/stop reject negative times; BufferSource.start() rejects a non-buffer
+// buffer shape; decodeAudioData rejects on a closed context through
+// errorCallback as well as the promise, and rejects non-finite / negative
+// byteLength views up front. Autoplay gating stays permissive by design:
+// contexts start `running` and start() is accepted while `suspended` — games
+// that gate playback on a user gesture call resume() themselves, and the shim
+// records the scheduling either way (see report).
+//
+// Localized follow-ups (M602): re-connecting an already-recorded edge is a
+// no-op for the sink (one edge, one onConnect), diagnostics count param edges
+// alongside node edges, a throwing injected clock / decoder clock can no
+// longer break currentTime, suspend(), resume() or close() (falling back to
+// the last known time), and decoder results with non-finite or negative
+// durations, a malformed wrap sampleRate, or an oversized wrap length fail
+// closed as DECODE_FAILED instead of leaking a raw RangeError or silently
+// wrapping to a zero-length buffer.
+//
+// Localized gaps (M617): DynamicsCompressor params clamp to their spec
+// ranges; BufferSource loopStart/loopEnd clamp to [0, buffer.duration] and
+// reject non-finite or (while looping) inverted ranges; setValueCurveAtTime
+// rejects empty curves, zero durations and non-finite entries; channel
+// merger/splitter expose the public numberOfInputs/numberOfOutputs counts.
+// Natural end-of-buffer onended timing and suspended-state scheduling still
+// have no playback timeline (see the lifecycle note above, and the report).
+//
+// Localized follow-ups (M651): AnalyserNode fftSize is a validated accessor
+// (power of two in 32..32768) with frequencyBinCount derived as fftSize/2;
+// enabling BufferSource loop over an inverted range throws like an inverted
+// assignment while looping; decodeAudioData failures are counted per context
+// (decodeFailures in diagnostics).
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
 const DEFAULT_SAMPLE_RATE = 48000;
+// Largest frame count the plain decoder-result wrap will allocate
+// (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
+const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
   'dynamics-compressor', 'stereo-panner',
@@ -99,6 +139,10 @@ function teardownConnections(context) {
       notifyDisconnect(node, dest);
     }
     node._connections.clear();
+    for (const param of Array.from(node._paramConnections)) {
+      notifyDisconnect(node, param);
+    }
+    node._paramConnections.clear();
   }
   for (const node of nodes) {
     if (Array.isArray(node._inputs)) node._inputs.length = 0;
@@ -310,15 +354,19 @@ export class AudioParamShim {
   setValueCurveAtTime(values, startTime, duration) {
     const t = this._requireTime('setValueCurveAtTime', startTime);
     const d = coerceFinite(duration);
-    if (!values || typeof values.length !== 'number' || d === null || d < 0) {
+    if (!values || typeof values.length !== 'number' || d === null || d <= 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'setValueCurveAtTime requires curve values, startTime and duration', { param: this._name });
+        'setValueCurveAtTime requires curve values, startTime and a positive duration', { param: this._name });
     }
     const curve = Array.from(values);
-    if (curve.length > 0) {
-      const last = coerceFinite(curve[curve.length - 1]);
-      if (last !== null) this._value = this._clamp(last);
+    // An empty curve or a zero duration is a spec exception: fail closed
+    // instead of silently recording a no-op automation event.
+    if (curve.length === 0 || curve.some((entry) => coerceFinite(entry) === null)) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'setValueCurveAtTime requires a non-empty curve of finite numbers', { param: this._name });
     }
+    const last = coerceFinite(curve[curve.length - 1]);
+    if (last !== null) this._value = this._clamp(last);
     return this._record({ type: 'setValueCurveAtTime', values: curve, time: t, duration: d });
   }
 
@@ -355,6 +403,7 @@ export class AudioNodeShim {
     this._context = context;
     this._kind = kind;
     this._connections = new Set();
+    this._paramConnections = new Set();
     this._inputs = [];
     this._onConnect = typeof o.onConnect === 'function' ? o.onConnect : null;
     this._onDisconnect = typeof o.onDisconnect === 'function' ? o.onDisconnect : null;
@@ -371,6 +420,29 @@ export class AudioNodeShim {
     // output/input selectors are accepted for signature compatibility but the
     // silent graph records a single edge per (source, destination) pair.
     void output; void input;
+    // Real WebAudio also allows connecting a node output into an AudioParam
+    // (e.g. an LFO oscillator -> gain.gain). The silent graph records that as
+    // a param edge and returns the param, mirroring the node-chain return.
+    if (destination instanceof AudioParamShim) {
+      assertContextOpen(this._context, 'connect', this._kind);
+      const owner = destination._owner;
+      // Owner is usually a node (context via owner._context); listener params
+      // are owned by the AudioContext itself (no _context hop).
+      const destCtx = owner && (owner._context
+        || (owner instanceof AudioContextShim ? owner : null));
+      if (destCtx) assertContextOpen(destCtx, 'connect', this._kind);
+      assertSameContext(this, destCtx
+        ? { _context: destCtx, _kind: this._kind } : null, 'connect');
+      // One recorded edge, one sink notification: re-connecting the same
+      // param is a graph no-op and must not double-notify the host sink.
+      if (!this._paramConnections.has(destination)) {
+        this._paramConnections.add(destination);
+        if (this._onConnect) {
+          try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+        }
+      }
+      return destination;
+    }
     if (!isObjectLike(destination) || destination.__airAudio !== true) {
       throw createAirAudioError(TypeError, CODES.INVALID_NODE,
         'connect requires an audio node destination', { kind: this._kind });
@@ -378,10 +450,12 @@ export class AudioNodeShim {
     assertContextOpen(this._context, 'connect', this._kind);
     assertContextOpen(destination._context, 'connect', this._kind);
     assertSameContext(this, destination, 'connect');
-    this._connections.add(destination);
-    if (!destination._inputs.includes(this)) destination._inputs.push(this);
-    if (this._onConnect) {
-      try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+    if (!this._connections.has(destination)) {
+      this._connections.add(destination);
+      if (!destination._inputs.includes(this)) destination._inputs.push(this);
+      if (this._onConnect) {
+        try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+      }
     }
     return destination;
   }
@@ -389,10 +463,23 @@ export class AudioNodeShim {
   disconnect(destination, output, input) {
     void output; void input;
     assertContextOpen(this._context, 'disconnect', this._kind);
+    // Edge-kind symmetry: disconnect(param) removes only that param edge,
+    // disconnect(node) removes only that node edge, disconnect() removes all
+    // edges. A targeted disconnect against an absent edge throws
+    // NOT_CONNECTED, mirroring the node-edge convention.
+    if (destination instanceof AudioParamShim) {
+      if (!this._paramConnections.has(destination)) {
+        throw createAirAudioError(Error, CODES.NOT_CONNECTED,
+          'node is not connected to the given destination', { kind: this._kind });
+      }
+      this._paramConnections.delete(destination);
+      notifyDisconnect(this, destination);
+      return this;
+    }
     if (destination !== undefined && destination !== null) {
       if (!isObjectLike(destination) || destination.__airAudio !== true) {
         throw createAirAudioError(TypeError, CODES.INVALID_NODE,
-          'disconnect requires an audio node destination or no argument', { kind: this._kind });
+          'disconnect requires an audio node, AudioParam destination or no argument', { kind: this._kind });
       }
       if (!this._connections.has(destination)) {
         throw createAirAudioError(Error, CODES.NOT_CONNECTED,
@@ -406,6 +493,10 @@ export class AudioNodeShim {
         notifyDisconnect(this, dest);
       }
       this._connections.clear();
+      for (const param of Array.from(this._paramConnections)) {
+        notifyDisconnect(this, param);
+      }
+      this._paramConnections.clear();
     }
     return this;
   }
@@ -465,9 +556,9 @@ export class OscillatorNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'oscillator start time must be finite', { kind: this.kind });
+        'oscillator start time must be finite and non-negative', { kind: this.kind });
     }
     this._started = true;
     this._startTime = t;
@@ -489,9 +580,9 @@ export class OscillatorNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'oscillator stop time must be finite', { kind: this.kind });
+        'oscillator stop time must be finite and non-negative', { kind: this.kind });
     }
     this._stopped = true;
     this._stopTime = t;
@@ -523,13 +614,19 @@ export class OscillatorNodeShim extends AudioNodeShim {
   }
 }
 
+function isBufferLike(value) {
+  return Boolean(value) && typeof value === 'object'
+    && typeof value.duration === 'number' && Number.isFinite(value.duration) && value.duration >= 0
+    && typeof value.getChannelData === 'function';
+}
+
 export class BufferSourceNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'buffer-source', hooks);
     this.buffer = null;
-    this.loop = false;
-    this.loopStart = 0;
-    this.loopEnd = 0;
+    this._loop = false;
+    this._loopStart = 0;
+    this._loopEnd = 0;
     this.playbackRate = new AudioParamShim(this, 'playbackRate', 1, {
       minValue: 0, maxValue: Infinity, onEvent: hooks && hooks.onParam,
     });
@@ -544,6 +641,60 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     this._onStop = hooks && hooks.onBufferSourceStop;
   }
 
+  // Loop points clamp to [0, buffer.duration] (buffer duration 0 until a
+  // buffer is assigned); non-finite assignments fail closed. While looping,
+  // a range whose end is not after its start throws and keeps the old value.
+  _loopDurationCap() {
+    const buffer = this.buffer;
+    return (buffer && typeof buffer.duration === 'number'
+      && Number.isFinite(buffer.duration) && buffer.duration > 0)
+      ? buffer.duration : 0;
+  }
+
+  get loop() { return this._loop; }
+  set loop(next) {
+    const enabled = Boolean(next);
+    // Enabling loop over an inverted range must fail closed like an inverted
+    // assignment while looping (previously loop=true after setting
+    // loopStart > loopEnd was accepted silently); the flag keeps its old
+    // value when the range is invalid.
+    if (enabled && this._loopEnd > 0 && this._loopStart >= this._loopEnd) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be before loopEnd while looping', { kind: this.kind });
+    }
+    this._loop = enabled;
+  }
+
+  get loopStart() { return this._loopStart; }
+  set loopStart(next) {
+    const n = coerceFinite(next);
+    if (n === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be a finite number', { kind: this.kind });
+    }
+    const value = Math.min(Math.max(n, 0), this._loopDurationCap());
+    if (this.loop && this._loopEnd > 0 && value >= this._loopEnd) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be before loopEnd while looping', { kind: this.kind });
+    }
+    this._loopStart = value;
+  }
+
+  get loopEnd() { return this._loopEnd; }
+  set loopEnd(next) {
+    const n = coerceFinite(next);
+    if (n === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopEnd must be a finite number', { kind: this.kind });
+    }
+    const value = Math.min(Math.max(n, 0), this._loopDurationCap());
+    if (this.loop && value > 0 && value <= this._loopStart) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopEnd must be after loopStart while looping', { kind: this.kind });
+    }
+    this._loopEnd = value;
+  }
+
   start(when, offset, duration) {
     assertContextOpen(this._context, 'bufferSource.start', this.kind);
     if (this._started) {
@@ -554,13 +705,18 @@ export class BufferSourceNodeShim extends AudioNodeShim {
       throw createAirAudioError(Error, CODES.INVALID_STATE,
         'buffer source start() requires a buffer', { kind: this.kind });
     }
+    if (!isBufferLike(this.buffer)) {
+      throw createAirAudioError(Error, CODES.INVALID_STATE,
+        'buffer source start() requires a buffer with duration and getChannelData', { kind: this.kind });
+    }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
     const off = offset === undefined ? 0 : coerceFinite(offset);
     const dur = duration === undefined ? null : coerceFinite(duration);
-    if (t === null || off === null || (duration !== undefined && dur === null)) {
+    if (t === null || t < 0 || off === null || off < 0
+      || (duration !== undefined && (dur === null || dur < 0))) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'buffer source start times must be finite', { kind: this.kind });
+        'buffer source start times must be finite and non-negative', { kind: this.kind });
     }
     this._started = true;
     this._startTime = t;
@@ -584,9 +740,9 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'buffer source stop time must be finite', { kind: this.kind });
+        'buffer source stop time must be finite and non-negative', { kind: this.kind });
     }
     this._stopped = true;
     this._stopTime = t;
@@ -654,11 +810,23 @@ export class DynamicsCompressorNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'dynamics-compressor', hooks);
     const onParam = hooks && hooks.onParam;
-    this.threshold = new AudioParamShim(this, 'threshold', -24, { onEvent: onParam });
-    this.knee = new AudioParamShim(this, 'knee', 30, { onEvent: onParam });
-    this.ratio = new AudioParamShim(this, 'ratio', 12, { onEvent: onParam });
-    this.attack = new AudioParamShim(this, 'attack', 0.003, { onEvent: onParam });
-    this.release = new AudioParamShim(this, 'release', 0.25, { onEvent: onParam });
+    // Spec ranges: threshold -100..0 dB, knee 0..40 dB, ratio 1..20,
+    // attack/release 0..1 s. Automation and direct sets clamp alike.
+    this.threshold = new AudioParamShim(this, 'threshold', -24, {
+      minValue: -100, maxValue: 0, onEvent: onParam,
+    });
+    this.knee = new AudioParamShim(this, 'knee', 30, {
+      minValue: 0, maxValue: 40, onEvent: onParam,
+    });
+    this.ratio = new AudioParamShim(this, 'ratio', 12, {
+      minValue: 1, maxValue: 20, onEvent: onParam,
+    });
+    this.attack = new AudioParamShim(this, 'attack', 0.003, {
+      minValue: 0, maxValue: 1, onEvent: onParam,
+    });
+    this.release = new AudioParamShim(this, 'release', 0.25, {
+      minValue: 0, maxValue: 1, onEvent: onParam,
+    });
     this._reduction = 0;
   }
 
@@ -712,6 +880,7 @@ export class AudioContextShim {
     this._nodes = new Set();
     this._buffers = [];
     this._decodes = [];
+    this._decodeFailures = 0;
     this._onStateChange = typeof d.onStateChange === 'function' ? d.onStateChange : null;
     this._onParam = typeof d.onParam === 'function' ? d.onParam : undefined;
     this._onConnect = typeof d.onConnect === 'function' ? d.onConnect : null;
@@ -765,26 +934,44 @@ export class AudioContextShim {
   }
 
   _rawNow() {
-    const nowFn = this._deps.now;
-    if (typeof nowFn === 'function') {
-      // Injected now() returns seconds (the AudioContext time base).
-      const v = coerceFinite(nowFn());
-      if (v !== null) return v;
+    // Fail-safe clock reads: a throwing injected now()/clock/env hook must
+    // not break currentTime or the state transitions that read it
+    // (suspend/resume/close). Fall back through the remaining sources,
+    // finally to the last successfully read time.
+    const fallback = typeof this._lastNow === 'number' && Number.isFinite(this._lastNow)
+      ? this._lastNow : 0;
+    const sources = [];
+    try {
+      const deps = this._deps || {};
+      if (typeof deps.now === 'function') {
+        // Injected now() returns seconds (the AudioContext time base).
+        sources.push(() => coerceFinite(deps.now()));
+      }
+      if (deps.clock && typeof deps.clock.now === 'function') {
+        sources.push(() => coerceFinite(deps.clock.now()));
+      }
+      const env = deps.env && typeof deps.env === 'object' ? deps.env : null;
+      if (env && env.performance && typeof env.performance.now === 'function') {
+        sources.push(() => {
+          const v = coerceFinite(env.performance.now());
+          return v === null ? null : v / 1000;
+        });
+      }
+      if (env && typeof env.now === 'function') {
+        sources.push(() => coerceFinite(env.now()));
+      }
+    } catch {
+      return fallback;
     }
-    if (this._deps.clock && typeof this._deps.clock.now === 'function') {
-      const v = coerceFinite(this._deps.clock.now());
-      if (v !== null) return v;
+    for (const read of sources) {
+      let v = null;
+      try { v = read(); } catch { v = null; }
+      if (v !== null) {
+        this._lastNow = v;
+        return v;
+      }
     }
-    const env = this._deps.env && typeof this._deps.env === 'object' ? this._deps.env : null;
-    if (env && env.performance && typeof env.performance.now === 'function') {
-      const v = coerceFinite(env.performance.now());
-      if (v !== null) return v / 1000;
-    }
-    if (env && typeof env.now === 'function') {
-      const v = coerceFinite(env.now());
-      if (v !== null) return v;
-    }
-    return 0;
+    return fallback;
   }
 
   _track(node) {
@@ -950,6 +1137,11 @@ export class AudioContextShim {
       }
       node._numberOfInputs = n;
     }
+    // Public readonly count (WebAudio surface); the private field above is
+    // kept for existing diagnostics/tests that read it.
+    Object.defineProperty(node, 'numberOfInputs', {
+      value: node._numberOfInputs, writable: false, enumerable: true, configurable: false,
+    });
     return this._track(node);
   }
 
@@ -967,6 +1159,9 @@ export class AudioContextShim {
       }
       node._numberOfOutputs = n;
     }
+    Object.defineProperty(node, 'numberOfOutputs', {
+      value: node._numberOfOutputs, writable: false, enumerable: true, configurable: false,
+    });
     return this._track(node);
   }
 
@@ -974,8 +1169,31 @@ export class AudioContextShim {
     this._assertOpen('createAnalyser');
     const node = new AudioNodeShim(this, 'analyser', this._hooks);
     const onParam = this._hooks.onParam;
-    node.fftSize = 2048;
-    node.frequencyBinCount = 1024;
+    // fftSize is a validated accessor (power of two in 32..32768, as in the
+    // spec): invalid assignments throw and keep the old value, valid ones
+    // resize the backing stores and the derived frequencyBinCount (fftSize/2,
+    // read-only). Previously both were plain fields, so fftSize=9999 was
+    // accepted with a stale bin count.
+    let fftSizeValue = 2048;
+    Object.defineProperty(node, 'fftSize', {
+      enumerable: true, configurable: true,
+      get() { return fftSizeValue; },
+      set(next) {
+        const n = Number(next);
+        if (!Number.isInteger(n) || n < 32 || n > 32768 || (n & (n - 1)) !== 0) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'AnalyserNode fftSize must be a power of two in 32..32768', { fftSize: next });
+        }
+        if (n === fftSizeValue) return;
+        fftSizeValue = n;
+        node._freqData = new Uint8Array(n / 2);
+        node._timeData = new Uint8Array(n);
+      },
+    });
+    Object.defineProperty(node, 'frequencyBinCount', {
+      enumerable: true, configurable: true,
+      get() { return fftSizeValue / 2; },
+    });
     node.minDecibels = -100;
     node.maxDecibels = -30;
     node.smoothingTimeConstant = 0.8;
@@ -1013,8 +1231,21 @@ export class AudioContextShim {
   }
 
   async decodeAudioData(data, successCallback, errorCallback) {
-    this._assertOpen('decodeAudioData');
-    if (!data || typeof data.byteLength !== 'number') {
+    // Closed-context failure takes the same callback channel as decode
+    // failures (legacy callers pass only errorCallback and ignore promises);
+    // the returned promise still rejects for modern callers.
+    if (this._state === 'closed') {
+      this._decodeFailures += 1;
+      const err = createAirAudioError(Error, CODES.CLOSED,
+        'AudioContext.decodeAudioData called on a closed context', { method: 'decodeAudioData' });
+      if (typeof errorCallback === 'function') {
+        try { errorCallback(err); } catch { /* isolated */ }
+      }
+      throw err;
+    }
+    if (!data || typeof data.byteLength !== 'number'
+      || !Number.isFinite(data.byteLength) || data.byteLength < 0) {
+      this._decodeFailures += 1;
       const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'decodeAudioData requires an ArrayBuffer-like value with byteLength');
       if (typeof errorCallback === 'function') {
@@ -1040,6 +1271,7 @@ export class AudioContextShim {
       try {
         buffer = await decoder.call(decoderOwner, data, this);
       } catch (cause) {
+        this._decodeFailures += 1;
         const err = createAirAudioError(Error, CODES.DECODE_FAILED,
           'injected decodeAudioData failed: ' + (cause && cause.message ? cause.message : String(cause)), {}, cause);
         if (typeof errorCallback === 'function') {
@@ -1047,25 +1279,49 @@ export class AudioContextShim {
         }
         throw err;
       }
-      if (!buffer || typeof buffer.duration !== 'number' || typeof buffer.getChannelData !== 'function') {
+      // A decoder result must carry a finite, non-negative duration. An
+      // infinite/negative/NaN duration fails closed as DECODE_FAILED below
+      // instead of leaking a raw RangeError from the wrap allocation or
+      // silently wrapping to a zero-length buffer. The wrap rate and the
+      // derived frame count are validated before allocating: a present but
+      // non-positive/non-finite sampleRate, or a duration*rate beyond the
+      // maximum wrap length, takes the same DECODE_FAILED branch (an absent
+      // sampleRate still falls back to the context rate, as before).
+      const durationValid = Boolean(buffer) && typeof buffer === 'object'
+        && typeof buffer.duration === 'number' && Number.isFinite(buffer.duration)
+        && buffer.duration >= 0;
+      let wrapFailed = !durationValid;
+      if (durationValid && typeof buffer.getChannelData !== 'function') {
         // Tolerate plain { duration, sampleRate, ... } shapes by wrapping.
-        if (buffer && typeof buffer === 'object' && typeof buffer.duration === 'number') {
-          const len = Math.max(0, Math.floor((buffer.duration || 0) * (buffer.sampleRate || this._sampleRate)));
+        const rawRate = buffer.sampleRate;
+        const rate = rawRate === undefined || rawRate === null ? this._sampleRate : rawRate;
+        const rateValid = typeof rate === 'number' && Number.isFinite(rate) && rate > 0;
+        const len = rateValid ? Math.floor(buffer.duration * rate) : -1;
+        const lenValid = Number.isInteger(len) && len >= 0 && len <= MAX_DECODE_WRAP_FRAMES;
+        if (rateValid && lenValid) {
           const channels = Number.isInteger(buffer.numberOfChannels) && buffer.numberOfChannels > 0
             ? buffer.numberOfChannels : 1;
-          buffer = new AudioBufferShim({
-            numberOfChannels: channels,
-            sampleRate: buffer.sampleRate || this._sampleRate,
-            channelData: Array.from({ length: channels }, () => new Float32Array(len)),
-          });
-        } else {
-          const err = createAirAudioError(Error, CODES.DECODE_FAILED,
-            'injected decodeAudioData returned an invalid buffer');
-          if (typeof errorCallback === 'function') {
-            try { errorCallback(err); } catch { /* isolated */ }
+          try {
+            buffer = new AudioBufferShim({
+              numberOfChannels: channels,
+              sampleRate: rate,
+              channelData: Array.from({ length: channels }, () => new Float32Array(len)),
+            });
+          } catch {
+            wrapFailed = true;
           }
-          throw err;
+        } else {
+          wrapFailed = true;
         }
+      }
+      if (wrapFailed) {
+        this._decodeFailures += 1;
+        const err = createAirAudioError(Error, CODES.DECODE_FAILED,
+          'injected decodeAudioData returned an invalid buffer');
+        if (typeof errorCallback === 'function') {
+          try { errorCallback(err); } catch { /* isolated */ }
+        }
+        throw err;
       }
     } else {
       // No decoder injected: estimate a silent buffer. Duration derives from

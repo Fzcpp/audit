@@ -22,7 +22,7 @@ function stripCommentsAndStrings(text) {
 
 test('air-input source has the expected module set, non-empty, LF-only line endings', () => {
   const files = srcFiles();
-  assert.deepEqual(files, ['bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-test.mjs', 'index.mjs']);
+  assert.deepEqual(files, ['bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-test.mjs', 'index.mjs', 'transform.mjs']);
   for (const file of files) {
     const raw = readFileSync(join(srcDir, file), 'utf8');
     assert.ok(raw.length > 0, `${file} must not be empty`);
@@ -91,6 +91,18 @@ test('air-input index exports the documented surface without side effects', asyn
     'elementChainOf',
     'compareStackKeys',
     'finiteNumber',
+    'normalizeTransformMatrix',
+    'multiplyTransforms',
+    'isIdentityTransform',
+    'inverseTransform',
+    'transformPoint',
+    'inverseTransformPoint',
+    'resolveTransformOrigin',
+    'composeTransformMatrix',
+    'transformRectAabb',
+    'getHitRect',
+    'resolveTransformRef',
+    'readStyleTransform',
     'tabIndexAttribute',
     'isNaturallyFocusable',
     'tabIndexOf',
@@ -106,9 +118,12 @@ test('air-input index exports the documented surface without side effects', asyn
   for (const name of [
     'DEFAULT_CLICK_THRESHOLD_PX', 'DEFAULT_CLICK_INTERVAL_MS', 'COMPAT_MOUSE_POINTER_TYPES',
     'POINTER_EVENT_TYPES', 'MOUSE_EVENT_TYPES', 'TOUCH_EVENT_TYPES', 'TOUCH_TO_POINTER_MAP', 'BRIDGE_INPUT_TYPES',
+    'IDENTITY_TRANSFORM', 'DEFAULT_TRANSFORM_ORIGIN', 'TRANSFORM_DETERMINANT_EPSILON',
   ]) {
     assert.ok(name in mod, `missing exported constant ${name}`);
   }
+  assert.deepEqual([...mod.IDENTITY_TRANSFORM], [1, 0, 0, 1, 0, 0]);
+  assert.deepEqual([...mod.DEFAULT_TRANSFORM_ORIGIN], [0.5, 0.5]);
   assert.equal(mod.DEFAULT_CLICK_THRESHOLD_PX, 4);
   assert.equal(mod.DEFAULT_CLICK_INTERVAL_MS, 500);
   assert.deepEqual([...mod.POINTER_EVENT_TYPES], ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']);

@@ -37,8 +37,8 @@
  * `errorMode: 'return'` (or factory `throwOnError: false` / `errorMode: 'return'`) is set, in
  * which case `{ ok: false, code, reasonCode, message, error, errors, failedItemIndex, ... }` is
  * returned. Item geometry is pre-validated before any GL work so invalid input never causes
- * partial compositing. GL state is snapshotted/restored in `finally` and all pooled FBO handles
- * acquired by `blur.mjs` are released on success and failure.
+ * partial compositing. GL state (including the scissor box) is snapshotted/restored in
+ * `finally` and all pooled FBO handles acquired by `blur.mjs` are released on success and failure.
  *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero DOM globals, zero eval, LF endings.
  */
@@ -67,6 +67,7 @@ const GL_FALLBACK = Object.freeze({
   COLOR_CLEAR_VALUE: 0x0c22,
   BLEND: 0x0be2,
   SCISSOR_TEST: 0x0c11,
+  SCISSOR_BOX: 0x0c10,
   STENCIL_TEST: 0x0b90,
   DEPTH_TEST: 0x0b71,
   BLEND_SRC_RGB: 0x80c9,
@@ -193,6 +194,10 @@ function snapshotGLState(gl) {
   const viewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
     ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
     : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && typeof scissorRaw.length === 'number' && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
@@ -206,6 +211,10 @@ function snapshotGLState(gl) {
   }
   callIf(gl, 'activeTexture', activeTex);
 
+  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const clearColor = clearRaw && clearRaw.length >= 4
+    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
+    : null;
   const caps = {};
   if (typeof gl.isEnabled === 'function') {
     for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
@@ -225,11 +234,13 @@ function snapshotGLState(gl) {
     drawFb: drawFb || null,
     readFb: readFb === undefined ? (drawFb || null) : readFb,
     viewport,
+    scissorBox,
     activeTex,
     unit0Binding: unit0Raw === undefined ? null : unit0Raw,
     activeBinding: activeBinding === undefined ? null : activeBinding,
     prog: safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null,
     vao: safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')),
+    clearColor,
     caps,
     blend,
   };
@@ -250,9 +261,15 @@ function restoreGLState(gl, saved) {
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
+  if (saved.scissorBox) {
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
+  }
   callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
     callIf(gl, 'bindVertexArray', saved.vao || null);
+  }
+  if (saved.clearColor && typeof gl.clearColor === 'function') {
+    gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
@@ -1268,6 +1285,7 @@ export function createBackdropBlurPass(options = {}) {
           algorithm: geo.algorithm,
           levels: geo.levels,
           tintColor: tintColor.slice(),
+          earlyRelease: Boolean(callOpts.earlyRelease),
           viewportWidth: vpInfo.width > 0 ? vpInfo.width : (geo.region[2] || geo.boundsTarget[2] || 1),
           viewportHeight: vpInfo.height > 0 ? vpInfo.height : (geo.region[3] || geo.boundsTarget[3] || 1),
           item,

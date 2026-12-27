@@ -2,6 +2,8 @@
  * 选择器查询引擎：tag、#id、.class、[attr 及 = / ~= / |= / ^= / $= / *= 运算]、
  * `*` 与后代/`>`/`+`/`~` 组合、逗号列表、`:not(simple)`、`:first-child`、`:last-child`、
  * `:only-child`、`:nth-child(an+b|odd|even)`、`:nth-last-child(...)`、
+ * `:first-of-type`/`:last-of-type`/`:only-of-type`、`:nth-of-type(...)`/`:nth-last-of-type(...)`、
+ * `:empty`（无子元素与非空白文本）、`:root`（文档根元素）、`:scope`（作用域元素本身）、
  * `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:visited`/`:target`、
  * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional` 等状态伪类。
  *
@@ -11,6 +13,8 @@
  * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
  * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
  * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
+ * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
+ * 仅 template 自身作用域与其 content 视图可查到内容元素。
  */
 import { parseClassList } from './helpers.mjs';
 
@@ -240,7 +244,11 @@ const STATE_PSEUDOS = new Set([
   'default', 'read-only', 'read-write', 'placeholder-shown', 'autofill',
   'user-invalid', 'user-valid',
 ]);
-const STRUCTURAL_PSEUDOS = new Set(['first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child']);
+const STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
+  'first-of-type', 'last-of-type', 'only-of-type', 'nth-of-type', 'nth-last-of-type',
+  'empty', 'root', 'scope',
+]);
 
 function findClosingBracket(s, start, selector) {
   let quote = null;
@@ -324,10 +332,12 @@ export function parseCompound(text, selector) {
           if (inner.unsupported) compound.unsupported = true;
           compound.pseudos.push({ name, arg: inner });
         }
-      } else if (name === 'first-child' || name === 'last-child' || name === 'only-child') {
+      } else if (name === 'first-child' || name === 'last-child' || name === 'only-child'
+        || name === 'first-of-type' || name === 'last-of-type' || name === 'only-of-type'
+        || name === 'empty' || name === 'root' || name === 'scope') {
         if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
         compound.pseudos.push({ name });
-      } else if (name === 'nth-child' || name === 'nth-last-child') {
+      } else if (name === 'nth-child' || name === 'nth-last-child' || name === 'nth-of-type' || name === 'nth-last-of-type') {
         if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires an argument`, selector);
         if (hasNthOfClause(arg)) {
           // CSS4 `:nth-child(An+B of <selector>)`：语法合法但本实现不展开，按未实现处理。
@@ -340,7 +350,7 @@ export function parseCompound(text, selector) {
         if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
         compound.pseudos.push({ name });
       } else {
-        // 合法但未实现的伪类（如 :is/:where/:has/:nth-of-type/:dir）：不抛错，按不匹配处理。
+        // 合法但未实现的伪类（如 :is/:where/:has/:dir）：不抛错，按不匹配处理。
         compound.unsupported = true;
       }
       i += consumed; continue;
@@ -455,6 +465,10 @@ function elementSiblings(el) {
   if (!el.parentNode) return [el];
   return el.parentNode.childNodes.filter(isElement);
 }
+function sameTypeSiblings(el) {
+  const tag = String(el.tagName || '').toUpperCase();
+  return elementSiblings(el).filter((s) => String(s.tagName || '').toUpperCase() === tag);
+}
 function prevElementSibling(el) {
   if (!el.parentNode) return null;
   const kids = el.parentNode.childNodes;
@@ -468,8 +482,8 @@ function isDisableable(el) {
   const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
   return DISABLEABLE_TAGS.has(tag);
 }
-function matchesPseudo(el, p) {
-  if (p.name === 'not') return !matchesCompound(el, p.arg);
+function matchesPseudo(el, p, scopeRoot) {
+  if (p.name === 'not') return !matchesCompound(el, p.arg, scopeRoot);
   if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
   if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
   if (p.name === 'only-child') { const sibs = elementSiblings(el); return sibs.length === 1 && sibs[0] === el; }
@@ -482,6 +496,35 @@ function matchesPseudo(el, p) {
     const sibs = elementSiblings(el);
     const idx = sibs.indexOf(el);
     return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
+  }
+  if (p.name === 'first-of-type') { const sibs = sameTypeSiblings(el); return sibs[0] === el; }
+  if (p.name === 'last-of-type') { const sibs = sameTypeSiblings(el); return sibs[sibs.length - 1] === el; }
+  if (p.name === 'only-of-type') { const sibs = sameTypeSiblings(el); return sibs.length === 1 && sibs[0] === el; }
+  if (p.name === 'nth-of-type') {
+    const sibs = sameTypeSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(idx + 1, p.a, p.b);
+  }
+  if (p.name === 'nth-last-of-type') {
+    const sibs = sameTypeSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
+  }
+  if (p.name === 'empty') {
+    for (const c of el.childNodes || []) {
+      if (c.nodeType === 1) return false;
+      if (c.nodeType === 3 && String(c.data ?? '').length > 0) return false;
+    }
+    return true;
+  }
+  if (p.name === 'root') {
+    const doc = el.ownerDocument;
+    return !!(doc && doc.documentElement === el);
+  }
+  if (p.name === 'scope') {
+    if (scopeRoot) return el === scopeRoot;
+    const doc = el.ownerDocument;
+    return !!(doc && doc.documentElement === el);
   }
   if (p.name === 'checked') return isChecked(el);
   if (p.name === 'disabled') return isDisableable(el) && isDisabled(el);
@@ -512,7 +555,7 @@ function matchesAttr(el, a) {
   if (a.caseInsensitive) { val = val.toLowerCase(); expected = expected.toLowerCase(); }
   switch (a.op) {
     case '=': return val === expected;
-    case '~=': return expected !== '' && !/\s/.test(expected) && val.split(/\s+/).includes(expected);
+    case '~=': return expected !== '' && !/[\t\n\f\r ]/.test(expected) && val.split(/[\t\n\f\r ]+/).includes(expected);
     case '|=': return val === expected || val.startsWith(`${expected}-`);
     case '^=': return expected !== '' && val.startsWith(expected);
     case '$=': return expected !== '' && val.endsWith(expected);
@@ -520,7 +563,7 @@ function matchesAttr(el, a) {
     default: return false;
   }
 }
-export function matchesCompound(el, compound) {
+export function matchesCompound(el, compound, scopeRoot) {
   if (!isElement(el)) return false;
   if (compound.unsupported) return false;
   if (compound.tag && compound.tag !== '*' && String(el.tagName || '').toUpperCase() !== compound.tag) return false;
@@ -533,48 +576,57 @@ export function matchesCompound(el, compound) {
     if (!matchesAttr(el, a)) return false;
   }
   for (const p of compound.pseudos) {
-    if (!matchesPseudo(el, p)) return false;
+    if (!matchesPseudo(el, p, scopeRoot)) return false;
   }
   return true;
 }
-function matchesComplexAt(el, parts, idx) {
-  if (!matchesCompound(el, parts[idx].compound)) return false;
+function matchesComplexAt(el, parts, idx, scopeRoot) {
+  if (!matchesCompound(el, parts[idx].compound, scopeRoot)) return false;
   if (idx === 0) return true;
   const comb = parts[idx].combinator;
   if (comb === '>') {
     const p = el.parentNode;
-    return isElement(p) && matchesComplexAt(p, parts, idx - 1);
+    return isElement(p) && matchesComplexAt(p, parts, idx - 1, scopeRoot);
   }
   if (comb === ' ') {
     let p = el.parentNode;
     while (p) {
-      if (isElement(p) && matchesComplexAt(p, parts, idx - 1)) return true;
+      if (isElement(p) && matchesComplexAt(p, parts, idx - 1, scopeRoot)) return true;
       p = p.parentNode;
     }
     return false;
   }
   if (comb === '+') {
     const sib = prevElementSibling(el);
-    return sib ? matchesComplexAt(sib, parts, idx - 1) : false;
+    return sib ? matchesComplexAt(sib, parts, idx - 1, scopeRoot) : false;
   }
   if (comb === '~') {
     let sib = prevElementSibling(el);
     while (sib) {
-      if (matchesComplexAt(sib, parts, idx - 1)) return true;
+      if (matchesComplexAt(sib, parts, idx - 1, scopeRoot)) return true;
       sib = prevElementSibling(sib);
     }
     return false;
   }
   return false;
 }
-export function matchesAnyGroup(el, groups) {
-  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1));
+export function matchesAnyGroup(el, groups, scopeRoot) {
+  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1, scopeRoot));
 }
+/**
+ * 收集作用域内的元素（文档序）。`<template>` 内容是惰性的：其子节点位于
+ * template.content 视图下，浏览器中文档/祖先作用域的查询与 getElementsBy*
+ * 均不可见；仅当查询根本身就是 template（或其 content 视图）时才走入其子树。
+ * 实现上：根即 template 时正常遍历；遍历途中遇到的嵌套 template 只登记
+ * template 元素自身、不进入其子节点（其内容须经 template.content 查询）。
+ */
 export function collectElements(root, includeRoot) {
   const out = [];
   const walk = (node, includeSelf) => {
     if (includeSelf && isElement(node)) out.push(node);
-    if (node && node.childNodes) {
+    // content 视图（nodeType 11）的 childNodes 即 template.childNodes，照常遍历。
+    const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
+    if (!skipChildren && node && node.childNodes) {
       for (const c of node.childNodes) {
         if (isElement(c)) out.push(c);
         walk(c, false);
@@ -584,7 +636,7 @@ export function collectElements(root, includeRoot) {
   walk(root, includeRoot);
   return out;
 }
-/** 给结果数组挂上非枚举的 item(index) 方法（NodeList 兼容）。 */
+/** 给结果数组挂上非枚举的 item(index) 方法与 namedItem(name)（HTMLCollection 兼容）。 */
 export function makeNodeList(items) {
   const list = Array.isArray(items) ? items.slice() : Array.from(items);
   Object.defineProperty(list, 'item', {
@@ -592,6 +644,19 @@ export function makeNodeList(items) {
       const i = Number(index);
       if (!Number.isInteger(i) || i < 0 || i >= this.length) return null;
       return this[i];
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(list, 'namedItem', {
+    value: function namedItem(name) {
+      const n = String(name);
+      for (const el of this) {
+        if (el && el.nodeType === 1
+          && (readAttr(el, 'id') === n || (readAttr(el, 'name') ?? null) === n)) return el;
+      }
+      return null;
     },
     enumerable: false,
     configurable: true,
@@ -624,7 +689,7 @@ function queryDocumentById(root, id) {
 export function queryAll(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
   const groups = compiled.groups;
-  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups)));
+  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups, root)));
 }
 export function queryOne(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
@@ -633,17 +698,17 @@ export function queryOne(root, selector, includeRoot) {
   }
   const groups = compiled.groups;
   for (const el of collectElements(root, includeRoot)) {
-    if (matchesAnyGroup(el, groups)) return el;
+    if (matchesAnyGroup(el, groups, root)) return el;
   }
   return null;
 }
-export function matchesElement(el, selector) {
+export function matchesElement(el, selector, scopeRoot = el) {
   const compiled = compileSelector(selector);
   if (compiled.idList) {
     if (!isElement(el)) return false;
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
-  return matchesAnyGroup(el, compiled.groups);
+  return matchesAnyGroup(el, compiled.groups, scopeRoot);
 }
 export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };

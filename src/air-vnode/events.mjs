@@ -6,6 +6,7 @@
  * - passive 监听器内 preventDefault() 不生效（defaultPrevented 不变）；
  * - 支持 options.signal（AbortSignal 兼容对象）：abort 后自动解绑且不再触发；
  * - once 监听器在回调执行前即标记移除，回调内同步重发同类型事件不会重入；
+ * - `composedPath()` 在派发期间返回传播路径（target 起、无 window 段），派发后返回空数组；
  * - defaultView 作为传播路径末端参与 capture/bubble（VNode 形态）或以保持 target
  *   不变的包装事件投递给宿主视图（仅冒泡阶段、且未被 stopPropagation 阻断）；
  * - 监听器异常路由到 doc._eventErrorHandler 或模块级 setEventListenerErrorHandler，
@@ -58,6 +59,10 @@ export class VEvent {
   }
   stopPropagation() { this._stop = true; }
   stopImmediatePropagation() { this._stop = true; this._stopImmediate = true; }
+  /** 派发期间的传播路径（target 起）；非派发期返回空数组（与浏览器派发后清空一致）。 */
+  composedPath() {
+    return this._dispatchPath ? [...this._dispatchPath] : [];
+  }
 }
 export const Event = VEvent;
 export const EVENT_PHASE = Object.freeze({ NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
@@ -339,6 +344,7 @@ export function dispatchTo(target, event) {
   let cur = target;
   while (cur) { path.push(cur); cur = cur.parentNode || null; }
   // path[0]=target, path[last]=root
+  event._dispatchPath = path;
   try {
     // 捕获：宿主视图(VNode 形态) -> root -> target 的父
     if (dvIsNode && !event._stop) runListeners(dv, event, EVENT_PHASE_CAPTURING, onError);
@@ -363,6 +369,7 @@ export function dispatchTo(target, event) {
     event.currentTarget = null;
     event.eventPhase = EVENT_PHASE_NONE;
     event._inDispatch = false;
+    event._dispatchPath = null;
   }
   return !event.defaultPrevented;
 }

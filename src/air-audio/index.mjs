@@ -195,29 +195,37 @@ export function createAudioShim(options = {}) {
     let nodeCount = 0;
     let bufferCount = 0;
     let edgeCount = 0;
+    let paramEdgeCount = 0;
     const byKind = {};
     const ctxSummaries = [];
     for (const ctx of contexts) {
       let ctxNodes = 0;
       let ctxEdges = 0;
+      let ctxParamEdges = 0;
       for (const node of ctx._nodes) {
         ctxNodes += 1;
         byKind[node.kind] = (byKind[node.kind] || 0) + 1;
         ctxEdges += node._connections.size;
+        ctxParamEdges += node._paramConnections.size;
       }
       // Destination connections live on source nodes; count edges from sources.
+      // Param edges (node -> AudioParam) are counted separately so edgeCount
+      // keeps its node-edge meaning for existing consumers.
       ctxSummaries.push({
         state: ctx.state,
         sampleRate: ctx.sampleRate,
         currentTime: ctx.currentTime,
         nodes: ctxNodes,
         edges: ctxEdges,
+        paramEdges: ctxParamEdges,
         buffers: ctx._buffers.length,
         decodes: ctx._decodes.length,
+        decodeFailures: ctx._decodeFailures || 0,
       });
       nodeCount += ctxNodes;
       bufferCount += ctx._buffers.length;
       edgeCount += ctxEdges;
+      paramEdgeCount += ctxParamEdges;
     }
     return {
       disposed,
@@ -229,6 +237,8 @@ export function createAudioShim(options = {}) {
       nodeCount,
       bufferCount,
       edgeCount,
+      paramEdgeCount,
+      decodeFailures: ctxSummaries.reduce((sum, c) => sum + (c.decodeFailures || 0), 0),
       nodesByKind: byKind,
       automation: automationLog.map((e) => ({ ...e })),
       automationCount: automationLog.length,

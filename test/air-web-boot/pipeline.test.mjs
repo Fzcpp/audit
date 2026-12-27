@@ -125,6 +125,8 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
       uploadedFrames: 2,
       presentCalls: 2,
       presentedFrames: 2,
+      sharedGlFrames: 0,
+      sharedGlPresentedFrames: 2,
       presentSkipped: 0,
       presentErrors: 0,
       compositeCalls: 2,

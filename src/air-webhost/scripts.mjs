@@ -9,24 +9,97 @@
  *   Response-like results supported with non-ok failures rejected, relative URLs
  *   resolved against the document <base href> / virtual location).
  * - Module scripts (type="module") defer until after every classic script and then
- *   run in document order. Static import/export and dynamic import syntax are not
- *   supported: the script fails with a structured MODULE_IMPORT_EXPORT_UNSUPPORTED
- *   error instead of reaching the evaluator.
+ *   run in document order. Static import/export syntax is supported by rewriting the
+ *   module source into a strict wrapper evaluated by the injected evaluator (see
+ *   modules.mjs):
+ *     - relative (./, ../), root (/), protocol-relative (//) and absolute URL
+ *       specifiers resolve against the importing module URL via resolveUrl()
+ *       (inline modules use the document base URL); bare specifiers fail with
+ *       MODULE_IMPORT_UNRESOLVED;
+ *     - the dependency graph is loaded through the same injected loader, fetched
+ *       depth-first in source order and evaluated post-order (dependencies before
+ *       importers) with a per-run dedup cache keyed by absolute URL; inline entry
+ *       modules are distinct records that share the document base URL; cycles share
+ *       a placeholder namespace object and never recurse or evaluate twice;
+ *       passthrough modules without module syntax are registered in the same URL
+ *       cache so repeated <script src> tags or static imports evaluate them once;
+ *     - after the graph is prepared, link validation rejects imports or named
+ *       re-exports of names the dependency does not export (MODULE_SYNTAX_ERROR,
+ *       phase module-syntax) before any module in the graph evaluates;
+ *     - imports become `let` binding snapshots refreshed once after the graph
+ *       settles, namespace imports hold the shared namespace object, exports are
+ *       exposed through namespace getters (local `let`/`var` mutations stay visible
+ *       through the namespace), named/namespace/star re-exports are forwarded, and
+ *       `export *` excludes `default` and names provided ambiguously by two or more
+ *       distinct star sources (an explicit local export wins); `import.meta` is
+ *       exposed as a frozen `{ url, resolve }` object whose `url` is the
+ *       module URL and whose `resolve(specifier)` resolves against it;
+ *     - namespaces and raw export maps are null-prototype objects tagged
+ *       `[object Module]`, so only own exports exist (`"toString" in ns` and
+ *       `import { constructor }` cannot leak Object.prototype members);
+ *     - dynamic import(...) resolves against the importing module URL and
+ *       loads through the same per-run URL cache (fetched once, evaluated
+ *       once; failures are cached and re-reject for later callers with the
+ *       current importer attribution); calls are serialized in call order so
+ *       concurrent dynamic imports cannot race the cache; a dynamic import
+ *       returns a promise for the target namespace and rejects with the
+ *       structured MODULE_LOAD_ERROR / MODULE_IMPORT_UNRESOLVED /
+ *       MODULE_SYNTAX_ERROR / MODULE_EVALUATE_ERROR codes; passing
+ *       { allowDynamicImport: false } to runScripts restores the legacy
+ *       transform-time MODULE_DYNAMIC_IMPORT_UNSUPPORTED failure; malformed
+ *       import/export syntax fails with MODULE_SYNTAX_ERROR before the
+ *       evaluator runs; top-level await, import maps and attributes other than
+ *       `type: "json"` and truly live imported named bindings are not supported
+ *       (best-effort snapshots refreshed after graph evaluation; cyclic
+ *       top-level reads of an unfinished exporter observe undefined). JSON
+ *       modules (`type: "json"` or a `.json` pathname) are parsed by the loader
+ *       and exposed as a frozen sealed namespace whose `default` is a frozen
+ *       deep clone of the parsed value, with one named export per top-level
+ *       key (frozen deep clones, identity-stable across reads).
+ *   Module entries record `moduleUrl`, `exports` (namespace keys), `imports` (per
+ *   declaration specifier/url/bindings) and `dependencies` (post-order URLs).
+ *   Module scripts without any module syntax still pass their raw text to the
+ *   evaluator, preserving the classic sync path.
  * - After scripts finish, DOMContentLoaded dispatches on the document (window
  *   capture runs before document listeners, window bubble after them), then load
  *   dispatches on the window (and window.onload).
  * - Script load/evaluation errors are reported through the injected reportError
  *   callback (window error event + host error list) and subsequent scripts continue
- *   unless stopOnError is set.
+ *   unless stopOnError is set. Module graph errors use structured codes/phases:
+ *   MODULE_LOAD_ERROR (module-load), MODULE_IMPORT_UNRESOLVED (module-resolve),
+ *   MODULE_SYNTAX_ERROR / MODULE_DYNAMIC_IMPORT_UNSUPPORTED (module-syntax) and
+ *   MODULE_EVALUATE_ERROR (module-evaluate); an entry module's own evaluation
+ *   throw keeps the classic phase 'evaluate' / SCRIPT_EVALUATION_ERROR behavior.
+ *   A cached dependency failure is re-attributed to the entry currently reporting
+ *   it (importerUrl / "imported by" reflect that entry, while moduleUrl/filename
+ *   keep pointing at the failing dependency); a cached passthrough module that
+ *   failed earlier as its own entry shares this dependency attribution when later
+ *   imported (while repeated direct script entries keep the classic evaluate
+ *   phase). Source load failures are cached by URL as well: a direct
+ *   <script type="module" src> entry of that URL reports the classic load phase /
+ *   SCRIPT_LOAD_ERROR with the raw loader error, later direct entries reuse that
+ *   cached error without refetching, and importers get a fresh MODULE_LOAD_ERROR
+ *   naming their own specifier/importerUrl, so a failing URL is fetched once
+ *   across direct src tags and module imports.
  * - runScripts always returns a Promise. When every script/evaluator/loader is
- *   synchronous, scripts and lifecycle events complete before the call returns and
- *   the promise is already resolved; asynchronous steps continue via promise
- *   continuations in the same order.
+ *   synchronous, classic scripts and lifecycle events complete before the call
+ *   returns and the promise is already resolved; asynchronous steps continue via
+ *   promise continuations in the same order.
  *
  * No eval / new Function / dynamic import here: the evaluator is always injected.
  */
 import { VEvent } from '../air-vnode/events.mjs';
 import { resolveUrl } from './url.mjs';
+import {
+  MODULE_ERROR_CODES,
+  MODULE_RUNTIME_KEY,
+  createModuleError,
+  detectModuleImportsExports,
+  resolveModuleSpecifier,
+  transformModuleSource,
+} from './modules.mjs';
+
+export { detectModuleImportsExports };
 
 function tagLowerOf(node) {
   return typeof node._tagLower === 'string'
@@ -124,88 +197,6 @@ function classifyScript(el) {
   return { kind: 'unsupported', reason: `unsupported script type "${type}"` };
 }
 
-function stripCommentsAndStrings(source) {
-  const s = String(source == null ? '' : source);
-  let out = '';
-  let i = 0;
-  const n = s.length;
-  while (i < n) {
-    const ch = s[i];
-    const next = s[i + 1];
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < n && s[i] !== '\n') i += 1;
-      out += ' ';
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < n && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
-      i = Math.min(n, i + 2);
-      out += ' ';
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += quote + quote;
-      i += 1;
-      while (i < n) {
-        const c = s[i];
-        if (c === '\\') { i += 2; continue; }
-        if (c === quote) { i += 1; break; }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '/') {
-      const trimmed = out.replace(/\s+$/, '');
-      const prevChar = trimmed[trimmed.length - 1] || '';
-      const prevWordMatch = /([A-Za-z_$][\w$]*)$/.exec(trimmed);
-      const prevWord = prevWordMatch ? prevWordMatch[1] : '';
-      const regexAllowed = prevChar === ''
-        || '([{,;:=!&|?+-*%^~<>'.includes(prevChar)
-        || /^(?:return|typeof|instanceof|in|of|new|delete|void|case|do|else|yield|await|throw)$/.test(prevWord);
-      if (regexAllowed) {
-        let j = i + 1;
-        let inClass = false;
-        while (j < n) {
-          const c = s[j];
-          if (c === '\\') { j += 2; continue; }
-          if (c === '[') inClass = true;
-          else if (c === ']') inClass = false;
-          else if (c === '/' && !inClass) { j += 1; break; }
-          else if (c === '\n') break;
-          j += 1;
-        }
-        out += '';
-        i = j;
-        continue;
-      }
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * Detect static import/export declarations and dynamic import syntax in module
- * code (comments, strings, template literals and regex literals are ignored).
- * @param {string} source
- * @returns {null|{construct:'import'|'export', detail:string}}
- */
-export function detectModuleImportsExports(source) {
-  const code = stripCommentsAndStrings(source);
-  const importHit = /(?:^|[^$\w.])(?:import\s*[({*'"`]|import\s+[\w$]|import\s*\.)/.exec(code);
-  if (importHit) {
-    const isDynamic = /(?:^|[^$\w.])import\s*\(/.test(importHit[0]);
-    return { construct: 'import', detail: isDynamic ? 'dynamic import' : 'import declaration' };
-  }
-  const exportHit = /(?:^|[^$\w.])export(?:\s*\{|\s*\*|\s+[\w$])/.exec(code);
-  if (exportHit) return { construct: 'export', detail: 'export declaration' };
-  return null;
-}
-
 /**
  * Pure JS UTF-8 decoding (string passthrough for string loaders).
  * Supports Uint8Array / Buffer / ArrayBuffer / ArrayBuffer views / byte arrays.
@@ -296,8 +287,57 @@ function responseLoadError(response, url) {
   return err;
 }
 
+function unsupportedLoadedError(url) {
+  const err = new Error(`Script load failed for ${url}: loader returned unsupported data`);
+  err.code = 'SCRIPT_LOAD_ERROR';
+  return err;
+}
+
 function isThenable(value) {
   return !!value && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
+}
+
+function errorText(err) {
+  if (err && err.message !== undefined) return String(err.message);
+  return String(err);
+}
+
+function moduleFailurePhase(code) {
+  if (code === MODULE_ERROR_CODES.LOAD) return 'module-load';
+  if (code === MODULE_ERROR_CODES.RESOLVE) return 'module-resolve';
+  if (code === MODULE_ERROR_CODES.SYNTAX || code === MODULE_ERROR_CODES.DYNAMIC_IMPORT) return 'module-syntax';
+  if (code === MODULE_ERROR_CODES.EVALUATE) return 'module-evaluate';
+  return 'evaluate';
+}
+
+function moduleErrorFields(err) {
+  const fields = {};
+  if (!err || typeof err !== 'object') return fields;
+  for (const key of ['moduleUrl', 'dependencyUrl', 'importerUrl', 'specifier']) {
+    if (typeof err[key] === 'string') fields[key] = err[key];
+  }
+  if (typeof err.line === 'number' && Number.isFinite(err.line)) fields.line = err.line;
+  return fields;
+}
+
+function failureAttributedToEntry(err, entryUrl) {
+  if (!err || typeof err !== 'object' || typeof entryUrl !== 'string' || entryUrl.length === 0) return err;
+  if (typeof err.importerUrl !== 'string' || err.importerUrl.length === 0) return err;
+  if (err.importerUrl === entryUrl || err.moduleUrl === entryUrl) return err;
+  if (err.moduleUrl === err.importerUrl) return err;
+  const previousImporter = err.importerUrl;
+  let message = err.message !== undefined ? String(err.message) : String(err);
+  const needle = `imported by ${previousImporter}`;
+  if (message.indexOf(needle) >= 0) message = message.split(needle).join(`imported by ${entryUrl}`);
+  else if (message.indexOf(entryUrl) < 0) message = `${message} (imported by ${entryUrl})`;
+  const fields = { importerUrl: entryUrl };
+  if (typeof err.moduleUrl === 'string') fields.moduleUrl = err.moduleUrl;
+  if (typeof err.dependencyUrl === 'string') fields.dependencyUrl = err.dependencyUrl;
+  if (typeof err.specifier === 'string') fields.specifier = err.specifier;
+  if (typeof err.line === 'number') fields.line = err.line;
+  if (err.cause !== undefined) fields.cause = err.cause;
+  const code = typeof err.code === 'string' && err.code.length > 0 ? err.code : MODULE_ERROR_CODES.EVALUATE;
+  return createModuleError(code, message, fields);
 }
 
 /**
@@ -357,6 +397,7 @@ export function createScriptRunner(context) {
     }
     const loadBytes = resolveLoader(options);
     const stopOnError = options.stopOnError === true;
+    const allowDynamicImport = options.allowDynamicImport !== false;
 
     const runErrors = [];
     let executed = 0;
@@ -387,173 +428,942 @@ export function createScriptRunner(context) {
 
     if (doc && typeof doc === 'object') doc.readyState = 'loading';
 
-    function fail(plan, phase, error, filename, extra = {}) {
-      failed += 1;
-      const record = reportError({
-        phase,
-        error,
-        message: extra.message !== undefined ? extra.message : (error && error.message ? error.message : String(error)),
-        filename,
-        lineno: 0,
-        colno: 0,
-        code: extra.code || (error && error.code ? error.code : null),
-        src: extra.src !== undefined ? extra.src : (plan.entry.src || null),
-        index: plan.index,
-      });
-      if (record) runErrors.push(record);
-      plan.entry.status = 'failed';
-      plan.entry.error = record || { phase, message: extra.message || String(error), code: extra.code || null };
-      return false;
-    }
+    // ---- module graph state (per runScripts call) ----
+    const moduleCache = new Map();
+    const moduleRuntime = { active: null };
+    let runtimeInstalled = false;
+    let runtimePreviousDescriptor = null;
 
-    function failLoad(plan, url, rawError) {
-      const message = `Script load failed for ${url}: ${rawError && rawError.message ? rawError.message : String(rawError)}`;
-      const wrapped = new Error(message);
-      wrapped.code = 'SCRIPT_LOAD_ERROR';
-      wrapped.cause = rawError;
-      return fail(plan, 'load', wrapped, url, { code: wrapped.code, src: url });
-    }
-
-    function unsupportedLoadedError(url) {
-      const err = new Error(`Script load failed for ${url}: loader returned unsupported data`);
-      err.code = 'SCRIPT_LOAD_ERROR';
-      return err;
-    }
-
-    function executePlan(plan, done) {
-      const entry = plan.entry;
-      const pageHref = getHref();
-      const documentBase = resolveDocumentBase(doc, pageHref);
-      let url = pageHref;
-      if (plan.external) {
-        url = resolveUrl(plan.rawSrc, documentBase);
-        entry.src = url;
+    function installModuleRuntime() {
+      if (runtimeInstalled) return true;
+      if (!win || (typeof win !== 'object' && typeof win !== 'function')) return false;
+      try {
+        runtimePreviousDescriptor = Object.getOwnPropertyDescriptor(win, MODULE_RUNTIME_KEY);
+        Object.defineProperty(win, MODULE_RUNTIME_KEY, {
+          value: moduleRuntime,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+        runtimeInstalled = true;
+        return true;
+      } catch {
+        runtimeInstalled = false;
+        runtimePreviousDescriptor = null;
+        return false;
       }
-      const meta = {
-        index: plan.index,
-        kind: plan.kind === 'module' ? 'module' : 'classic',
-        type: entry.kind,
-        src: plan.external ? url : null,
-        rawSrc: plan.rawSrc,
+    }
+
+    function uninstallModuleRuntime() {
+      if (!runtimeInstalled) return;
+      moduleRuntime.active = null;
+      runtimeInstalled = false;
+      try {
+        if (runtimePreviousDescriptor) Object.defineProperty(win, MODULE_RUNTIME_KEY, runtimePreviousDescriptor);
+        else delete win[MODULE_RUNTIME_KEY];
+      } catch {
+        // Restoring the window descriptor is best-effort.
+      }
+      runtimePreviousDescriptor = null;
+    }
+
+    function normalizeModuleFailure(err, record) {
+      if (err && typeof err === 'object' && err.__airModuleError === true) return err;
+      if (err && typeof err === 'object' && typeof err.code === 'string' && err.code.startsWith('MODULE_')) {
+        try {
+          Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
+        } catch {
+          // ignore non-extensible error objects
+        }
+        return err;
+      }
+      const target = record && record.url ? record.url : '(unknown module)';
+      return createModuleError(
+        MODULE_ERROR_CODES.EVALUATE,
+        `Module execution failed for ${target}: ${errorText(err)}`,
+        { moduleUrl: record && record.url ? record.url : undefined, cause: err },
+      );
+    }
+
+    function createModuleRecord(key, url, inline) {
+      return {
+        key,
         url,
-        deferred: plan.kind === 'module',
+        inline: !!inline,
+        source: null,
+        sourceLoaded: false,
+        parsed: null,
+        state: 'new',
+        visitState: 'new',
+        failure: null,
+        failureKind: null,
+        ownEvaluationError: null,
+        ownLoadError: null,
+        namespace: null,
+        attributeType: null,
+        jsonValue: undefined,
+        hasJsonValue: false,
+        rawExports: null,
+        refreshImports: null,
+        namespaceTagged: false,
       };
+    }
 
-      function markExecuted() {
-        entry.status = 'executed';
-        executed += 1;
-        done(true);
+    function getOrCreateDependencyRecord(url) {
+      const key = 'url:' + url;
+      let record = moduleCache.get(key);
+      if (!record) {
+        record = createModuleRecord(key, url, false);
+        moduleCache.set(key, record);
       }
+      return record;
+    }
 
-      function failEvaluate(err) {
-        done(fail(plan, 'evaluate', err, url, {
-          code: err && err.code ? err.code : 'SCRIPT_EVALUATION_ERROR',
-          src: plan.external ? url : null,
-        }));
+    function cacheModuleLoadFailure(url, rawError) {
+      if (typeof url !== 'string' || url.length === 0) return null;
+      const key = 'url:' + url;
+      let record = moduleCache.get(key);
+      if (!record) {
+        record = createModuleRecord(key, url, false);
+        moduleCache.set(key, record);
       }
+      if (record.state === 'failed') return record;
+      const loadError = rawError === undefined || rawError === null
+        ? new Error(`load failed for ${url}`)
+        : rawError;
+      record.state = 'failed';
+      record.failureKind = 'load';
+      record.visitState = 'failed';
+      record.ownLoadError = loadError;
+      record.failure = createModuleError(
+        MODULE_ERROR_CODES.LOAD,
+        `Module ${url} failed to load: ${errorText(loadError)}`,
+        { moduleUrl: url, dependencyUrl: url, cause: loadError },
+      );
+      return record;
+    }
 
-      function afterCode(code) {
-        if (plan.kind === 'module') {
-          const hit = detectModuleImportsExports(code);
-          if (hit) {
-            const err = new Error(`Module script ${plan.external ? url : 'inline'} uses unsupported ${hit.construct} syntax (${hit.detail})`);
-            err.code = 'MODULE_IMPORT_EXPORT_UNSUPPORTED';
-            err.construct = hit.construct;
-            done(fail(plan, 'module-syntax', err, url, { code: err.code, src: plan.external ? url : null }));
-            return;
+    function importMetadataOf(parsed) {
+      return (parsed && Array.isArray(parsed.imports) ? parsed.imports : []).map((imp) => ({
+        specifier: imp.specifier,
+        url: imp.url,
+        bindings: (imp.bindings || []).map((b) => ({ imported: b.imported, local: b.local })),
+      }));
+    }
+
+    function dependencyOrderOf(record) {
+      const out = [];
+      const seen = new Set();
+      if (record && record.key) seen.add(record.key);
+      const visit = (rec) => {
+        if (!rec) return;
+        for (const edge of (rec.parsed && rec.parsed.dependencies) || []) {
+          const dep = moduleCache.get('url:' + edge.url);
+          if (!dep || seen.has(dep.key)) continue;
+          seen.add(dep.key);
+          visit(dep);
+          out.push(dep.url);
+        }
+      };
+      visit(record);
+      return out;
+    }
+
+    function fillModuleEntry(entry, record) {
+      entry.moduleUrl = record.url;
+      entry.exports = record.namespace ? Object.keys(record.namespace) : [];
+      entry.imports = importMetadataOf(record.parsed);
+      entry.dependencies = dependencyOrderOf(record);
+    }
+
+    function defineExportGetter(ns, name, getter) {
+      if (Object.prototype.hasOwnProperty.call(ns, name)) return;
+      Object.defineProperty(ns, name, { enumerable: true, configurable: true, get: getter });
+    }
+
+    function nullPrototypeFrom(source) {
+      const out = Object.create(null);
+      if (!source || typeof source !== 'object') return out;
+      for (const key of Object.keys(source)) {
+        const descriptor = Object.getOwnPropertyDescriptor(source, key);
+        if (!descriptor) continue;
+        try {
+          Object.defineProperty(out, key, descriptor);
+        } catch {
+          // Non-copyable export descriptors are skipped.
+        }
+      }
+      return out;
+    }
+
+    function computeStaticExports(record, cache) {
+      if (cache.has(record)) return cache.get(record);
+      const result = { names: new Set(), ambiguous: new Set() };
+      cache.set(record, result);
+      const parsed = record.parsed;
+      if (!parsed || parsed.passthrough) return result;
+      if (parsed.json || record.attributeType === 'json') {
+        for (const name of parsed.staticExportNames || ['default']) result.names.add(name);
+        return result;
+      }
+      for (const spec of parsed.exportSpecs || []) result.names.add(spec.exported);
+      const starSources = new Map();
+      for (const spec of parsed.starReexports || []) {
+        const dep = moduleCache.get('url:' + spec.url);
+        if (!dep) continue;
+        const depResult = computeStaticExports(dep, cache);
+        for (const name of depResult.names) {
+          if (name === 'default') continue;
+          let sources = starSources.get(name);
+          if (!sources) {
+            sources = new Set();
+            starSources.set(name, sources);
+          }
+          sources.add(spec.url);
+        }
+      }
+      for (const [name, sources] of starSources) {
+        if (result.names.has(name)) continue;
+        if (sources.size > 1) {
+          result.ambiguous.add(name);
+          continue;
+        }
+        result.names.add(name);
+      }
+      return result;
+    }
+
+    function missingExportFailure(record, dep, name, specifier, kind) {
+      const phrase = kind === 'reexport' ? 're-exported by' : 'imported by';
+      return createModuleError(
+        MODULE_ERROR_CODES.SYNTAX,
+        `The requested module '${dep.url}' does not provide an export named '${name}' (${phrase} ${record.url})`,
+        {
+          moduleUrl: record.url,
+          dependencyUrl: dep.url,
+          importerUrl: record.url,
+          specifier,
+        },
+      );
+    }
+
+    function validateModuleLinks(record, seen) {
+      if (!record || seen.has(record.key)) return;
+      seen.add(record.key);
+      const parsed = record.parsed;
+      if (!parsed || parsed.passthrough || parsed.json) return;
+      for (const edge of parsed.dependencies || []) {
+        const dep = moduleCache.get('url:' + edge.url);
+        if (dep) validateModuleLinks(dep, seen);
+      }
+      const exportCache = new Map();
+      function recordLinkFailure(failure) {
+        record.state = 'failed';
+        record.failure = failure;
+        record.failureKind = 'module';
+        record.visitState = 'failed';
+        throw failure;
+      }
+      for (const imp of parsed.imports || []) {
+        const dep = moduleCache.get('url:' + imp.url);
+        if (!dep) continue;
+        const depExports = computeStaticExports(dep, exportCache);
+        for (const binding of imp.bindings || []) {
+          if (binding.imported === '*') continue;
+          if (depExports.names.has(binding.imported)) continue;
+          recordLinkFailure(missingExportFailure(record, dep, binding.imported, imp.specifier, 'import'));
+        }
+      }
+      for (const reexport of parsed.namedReexports || []) {
+        const dep = moduleCache.get('url:' + reexport.url);
+        if (!dep) continue;
+        const depExports = computeStaticExports(dep, exportCache);
+        if (depExports.names.has(reexport.imported)) continue;
+        recordLinkFailure(missingExportFailure(record, dep, reexport.imported, reexport.specifier, 'reexport'));
+      }
+    }
+
+    function finalizeModuleNamespace(record) {
+      const ns = record.namespace;
+      if (!ns) return;
+      if (!record.namespaceTagged) {
+        record.namespaceTagged = true;
+        if (typeof Symbol === 'function' && Symbol.toStringTag) {
+          try {
+            Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
+          } catch {
+            // Symbol tagging is best-effort.
           }
         }
-        let result;
-        try {
-          result = evaluate.call(win, code, win, meta);
-        } catch (err) {
-          failEvaluate(err);
-          return;
-        }
-        if (isThenable(result)) {
-          Promise.resolve(result).then(markExecuted, failEvaluate);
-          return;
-        }
-        markExecuted();
       }
-
-      function afterData(data) {
-        const decoded = decodeUtf8Bytes(data);
-        if (decoded === null) {
-          done(fail(plan, 'load', unsupportedLoadedError(url), url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
-          return;
+      const parsed = record.parsed;
+      if (!parsed) return;
+      for (const spec of parsed.exportSpecs || []) {
+        if (spec.kind === 'local') {
+          const exported = spec.exported;
+          defineExportGetter(ns, exported, () => (record.rawExports ? record.rawExports[exported] : undefined));
+        } else if (spec.kind === 'named') {
+          const depRecord = moduleCache.get('url:' + spec.url) || null;
+          const imported = spec.imported;
+          defineExportGetter(ns, spec.exported, () => (depRecord && depRecord.namespace ? depRecord.namespace[imported] : undefined));
+        } else if (spec.kind === 'namespace') {
+          const depRecord = moduleCache.get('url:' + spec.url) || null;
+          defineExportGetter(ns, spec.exported, () => (depRecord ? depRecord.namespace : undefined));
         }
-        afterCode(decoded);
       }
-
-      function afterResponse(response) {
-        const rejected = response.ok === false
-          || (response.ok === undefined && Number.isFinite(response.status) && response.status >= 400);
-        if (rejected) {
-          const err = responseLoadError(response, url);
-          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
-          return;
-        }
-        let read;
-        try {
-          read = typeof response.arrayBuffer === 'function' ? response.arrayBuffer() : response.text();
-        } catch (err) {
-          done(failLoad(plan, url, err));
-          return;
-        }
-        if (isThenable(read)) {
-          Promise.resolve(read).then(afterData, (err) => { done(failLoad(plan, url, err)); });
-          return;
-        }
-        afterData(read);
+      for (const exp of parsed.localExports || []) {
+        const exported = exp.exported;
+        defineExportGetter(ns, exported, () => (record.rawExports ? record.rawExports[exported] : undefined));
       }
-
-      function afterLoaded(loaded) {
-        if (isResponseLike(loaded)) {
-          afterResponse(loaded);
-          return;
+      if (record.rawExports && typeof record.rawExports === 'object') {
+        for (const name of Object.keys(record.rawExports)) {
+          defineExportGetter(ns, name, () => (record.rawExports ? record.rawExports[name] : undefined));
         }
-        afterData(loaded);
       }
-
-      if (plan.external) {
-        if (typeof loadBytes !== 'function') {
-          const err = new Error(`AirWebHost.runScripts: no loader available for script ${url}`);
-          err.code = 'SCRIPT_LOADER_MISSING';
-          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
-          return;
+      const starSources = new Map();
+      for (const spec of parsed.starReexports || []) {
+        const depRecord = moduleCache.get('url:' + spec.url) || null;
+        if (!depRecord) continue;
+        const keys = new Set();
+        if (depRecord.parsed && Array.isArray(depRecord.parsed.staticExportNames)) {
+          for (const key of depRecord.parsed.staticExportNames) keys.add(key);
         }
-        let loaded;
-        try {
-          loaded = loadBytes(url, meta);
-        } catch (err) {
-          done(failLoad(plan, url, err));
-          return;
+        if (depRecord.namespace) {
+          for (const key of Object.keys(depRecord.namespace)) keys.add(key);
         }
-        if (isThenable(loaded)) {
-          Promise.resolve(loaded).then(afterLoaded, (err) => { done(failLoad(plan, url, err)); });
-          return;
+        for (const key of keys) {
+          if (key === 'default') continue;
+          if (Object.prototype.hasOwnProperty.call(ns, key)) continue;
+          let sources = starSources.get(key);
+          if (!sources) {
+            sources = new Set();
+            starSources.set(key, sources);
+          }
+          sources.add(spec.url);
         }
-        afterLoaded(loaded);
-        return;
       }
-      afterCode(String(plan.el.textContent == null ? '' : plan.el.textContent));
+      for (const [key, sources] of starSources) {
+        if (sources.size !== 1) continue;
+        const sourceUrl = sources.values().next().value;
+        const depRecord = moduleCache.get('url:' + sourceUrl) || null;
+        defineExportGetter(ns, key, () => (depRecord && depRecord.namespace ? depRecord.namespace[key] : undefined));
+      }
     }
 
-    let index = 0;
-    let asyncMode = false;
-    let finished = false;
-    let syncSummary = null;
-    let resolveOuter = null;
-    let rejectOuter = null;
-    const outer = new Promise((resolve, reject) => {
-      resolveOuter = resolve;
-      rejectOuter = reject;
-    });
+    function buildModuleEvalMeta(record, evalContext) {
+      const parsed = record.parsed;
+      const imports = importMetadataOf(parsed);
+      const exportNames = parsed && Array.isArray(parsed.staticExportNames)
+        ? parsed.staticExportNames.slice()
+        : [];
+      if (record === evalContext.entryRecord) {
+        return Object.assign({}, evalContext.entryMeta, {
+          kind: 'module',
+          moduleRole: 'entry',
+          moduleUrl: record.url,
+          imports,
+          exportNames,
+        });
+      }
+      return {
+        index: evalContext.index,
+        kind: 'module',
+        type: 'dependency',
+        src: record.url,
+        rawSrc: null,
+        url: record.url,
+        deferred: true,
+        moduleRole: 'dependency',
+        importerUrl: evalContext.entryRecord.url,
+        moduleUrl: record.url,
+        imports,
+        exportNames,
+      };
+    }
+
+    async function fetchDependencySource(record, importerInfo) {
+      const info = importerInfo && typeof importerInfo === 'object' ? importerInfo : {};
+      const importerUrl = info.importerUrl || null;
+      const specifier = info.specifier === undefined ? null : info.specifier;
+      const describe = `Module import ${JSON.stringify(specifier || record.url)} (${record.url}) imported by ${importerUrl || 'entry module'}`;
+      const fields = {
+        moduleUrl: record.url,
+        dependencyUrl: record.url,
+        importerUrl: importerUrl || undefined,
+        specifier: specifier === null ? undefined : specifier,
+      };
+      if (typeof loadBytes !== 'function') {
+        const cause = new Error(`no loader available for module ${record.url}`);
+        cause.code = 'SCRIPT_LOADER_MISSING';
+        throw createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `${describe} failed to load: no loader available for module ${record.url}`,
+          Object.assign({ cause }, fields),
+        );
+      }
+      const loadMeta = {
+        index: info.index === undefined ? null : info.index,
+        kind: 'module',
+        type: 'dependency',
+        src: record.url,
+        rawSrc: null,
+        url: record.url,
+        deferred: true,
+        moduleRole: 'dependency',
+        importerUrl,
+        specifier,
+      };
+      let loaded;
+      try {
+        loaded = await loadBytes(record.url, loadMeta);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `${describe} failed to load: ${errorText(err)}`,
+          Object.assign({ cause: err }, fields),
+        );
+      }
+      try {
+        let decoded;
+        if (isResponseLike(loaded)) {
+          const rejected = loaded.ok === false
+            || (loaded.ok === undefined && Number.isFinite(loaded.status) && loaded.status >= 400);
+          if (rejected) throw responseLoadError(loaded, record.url);
+          const read = typeof loaded.arrayBuffer === 'function' ? loaded.arrayBuffer() : loaded.text();
+          const data = isThenable(read) ? await read : read;
+          decoded = decodeUtf8Bytes(data);
+          if (decoded === null) throw unsupportedLoadedError(record.url);
+        } else {
+          decoded = decodeUtf8Bytes(loaded);
+          if (decoded === null) throw unsupportedLoadedError(record.url);
+        }
+        return decoded;
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `${describe} failed to load: ${errorText(err)}`,
+          Object.assign({ cause: err }, fields),
+        );
+      }
+    }
+
+    function moduleDependencyFailure(dep, importerRecord, edge) {
+      const importerUrl = importerRecord ? importerRecord.url : undefined;
+      const specifier = edge && edge.specifier !== undefined ? edge.specifier : null;
+      if (dep && dep.failureKind === 'load' && dep.ownLoadError) {
+        return createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `Module import ${JSON.stringify(specifier === null ? dep.url : specifier)} (${dep.url}) imported by ${importerUrl || 'entry module'} failed to load: ${errorText(dep.ownLoadError)}`,
+          {
+            moduleUrl: dep.url,
+            dependencyUrl: dep.url,
+            importerUrl: importerUrl || undefined,
+            specifier: specifier === null ? undefined : specifier,
+            cause: dep.ownLoadError,
+          },
+        );
+      }
+      if (!dep || !dep.failure) {
+        const target = dep && dep.url ? dep.url : '(unknown module)';
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${target} imported by ${importerUrl || 'entry module'} failed to evaluate`,
+          { moduleUrl: dep && dep.url ? dep.url : undefined, importerUrl },
+        );
+      }
+      if (dep.failureKind === 'entry-evaluate') {
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${dep.url} imported by ${importerUrl} failed to evaluate: ${errorText(dep.failure)}`,
+          { moduleUrl: dep.url, importerUrl, cause: dep.failure },
+        );
+      }
+      if (dep.ownEvaluationError) {
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${dep.url} imported by ${importerUrl} failed to evaluate: ${errorText(dep.ownEvaluationError)}`,
+          { moduleUrl: dep.url, importerUrl, cause: dep.ownEvaluationError },
+        );
+      }
+      return dep.failure;
+    }
+
+    function cloneJsonValue(value) {
+      if (Array.isArray(value)) return value.map(cloneJsonValue);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value)) out[key] = cloneJsonValue(value[key]);
+        return out;
+      }
+      return value;
+    }
+
+    function freezeJsonValue(value) {
+      if (value && typeof value === 'object') {
+        for (const key of Object.keys(value)) freezeJsonValue(value[key]);
+        Object.freeze(value);
+      }
+      return value;
+    }
+
+    function parseJsonModuleSource(source, moduleUrl) {
+      const text = String(source === null || source === undefined ? '' : source).replace(/^﻿/, '');
+      let value;
+      try {
+        value = JSON.parse(text);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.SYNTAX,
+          `Module syntax error in ${moduleUrl}: invalid JSON module: ${errorText(err)}`,
+          { moduleUrl, cause: err },
+        );
+      }
+      const exportNames = ['default'];
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const key of Object.keys(value)) {
+          if (key !== 'default') exportNames.push(key);
+        }
+      }
+      return {
+        code: '',
+        passthrough: false,
+        json: true,
+        url: moduleUrl,
+        usesImportMeta: false,
+        usesDynamicImport: false,
+        dynamicImportCount: 0,
+        imports: [],
+        dependencies: [],
+        localExports: [],
+        namedReexports: [],
+        namespaceReexports: [],
+        starReexports: [],
+        exportSpecs: [],
+        exportNames,
+        staticExportNames: exportNames.slice(),
+        jsonValue: value,
+      };
+    }
+
+    function markJsonDependency(record, attributeType) {
+      if (attributeType === 'json' && record && !record.hasJsonValue) {
+        record.attributeType = 'json';
+      }
+    }
+
+    function finalizeJsonNamespace(record) {
+      const ns = record.namespace;
+      if (!ns || record.namespaceTagged) return;
+      record.namespaceTagged = true;
+      try {
+        Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
+      } catch {
+        // Symbol tagging is best-effort.
+      }
+      const value = record.jsonValue;
+      const defaultClone = freezeJsonValue(cloneJsonValue(value));
+      defineExportGetter(ns, 'default', () => defaultClone);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const key of Object.keys(value)) {
+          if (key === 'default') continue;
+          const keyClone = freezeJsonValue(cloneJsonValue(value[key]));
+          defineExportGetter(ns, key, () => keyClone);
+        }
+      }
+      Object.freeze(ns);
+    }
+
+    async function prepareModuleRecord(record, importerInfo) {
+      if (record.state === 'failed') throw record.failure;
+      if (record.state !== 'new') return;
+      record.state = 'preparing';
+      try {
+        if (!record.sourceLoaded) {
+          record.source = await fetchDependencySource(record, importerInfo);
+          record.sourceLoaded = true;
+        }
+        if (record.attributeType === 'json') {
+          record.parsed = parseJsonModuleSource(record.source, record.url);
+        } else {
+          record.parsed = transformModuleSource(record.source, {
+            url: record.url,
+            resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+            allowDynamicImport,
+          });
+        }
+        record.state = 'prepared';
+      } catch (err) {
+        const failure = normalizeModuleFailure(err, record);
+        record.state = 'failed';
+        record.failure = failure;
+        record.failureKind = 'module';
+        if (failure && failure.code === MODULE_ERROR_CODES.LOAD) {
+          record.ownLoadError = failure.cause !== undefined ? failure.cause : failure;
+          record.failureKind = 'load';
+        }
+        throw failure;
+      }
+    }
+
+    async function visitModuleGraph(record, entryIndex) {
+      if (record.state === 'failed') throw record.failure;
+      if (record.visitState === 'done' || record.visitState === 'visiting') return;
+      if (record.state === 'new') {
+        await prepareModuleRecord(record, { specifier: null, importerUrl: null, index: entryIndex });
+      }
+      if (record.state === 'failed') throw record.failure;
+      record.visitState = 'visiting';
+      try {
+        const deps = (record.parsed && record.parsed.dependencies) || [];
+        for (const edge of deps) {
+          const dep = getOrCreateDependencyRecord(edge.url);
+          markJsonDependency(dep, edge.attributeType);
+          if (dep.state === 'new') {
+            await prepareModuleRecord(dep, {
+              specifier: edge.specifier,
+              importerUrl: record.url,
+              index: entryIndex,
+            });
+          } else if (dep.state === 'failed') {
+            throw moduleDependencyFailure(dep, record, edge);
+          }
+          if (dep.visitState !== 'done' && dep.visitState !== 'visiting') {
+            await visitModuleGraph(dep, entryIndex);
+          }
+          if (dep.state === 'failed') throw moduleDependencyFailure(dep, record, edge);
+        }
+        record.visitState = 'done';
+      } catch (err) {
+        const failure = normalizeModuleFailure(err, record);
+        if (record.state !== 'failed') {
+          record.state = 'failed';
+          record.failure = failure;
+          record.failureKind = 'module';
+        }
+        record.visitState = 'failed';
+        throw record.failure || failure;
+      }
+    }
+
+    let dynamicQueue = Promise.resolve();
+    function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext) {
+      const run = () => loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext);
+      const result = dynamicQueue.then(run, run);
+      dynamicQueue = result.catch(() => undefined);
+      return result;
+    }
+
+    async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext) {
+      return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext);
+    }
+
+    async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext) {
+      const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      const importer = typeof importerUrl === 'string' && importerUrl.length > 0
+        ? importerUrl
+        : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let targetUrl;
+      try {
+        targetUrl = resolveModuleSpecifier(rawSpecifier, importer);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.__airModuleError === true) throw err;
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier "${rawSpecifier}" imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { specifier: rawSpecifier, importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
+      const dep = getOrCreateDependencyRecord(targetUrl);
+      if (targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json')) markJsonDependency(dep, 'json');
+      const edge = { specifier: rawSpecifier, url: targetUrl };
+      if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
+      if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
+      try {
+        if (dep.state === 'new') {
+          await prepareModuleRecord(dep, {
+            specifier: rawSpecifier,
+            importerUrl: importer,
+            index: ownerContext ? ownerContext.index : null,
+          });
+        }
+        await visitModuleGraph(dep, ownerContext ? ownerContext.index : null);
+        validateModuleLinks(dep, new Set());
+        const graphContext = ownerContext && ownerContext.entryRecord
+          ? ownerContext
+          : { index: ownerContext ? ownerContext.index : null, entryRecord: dep, entryMeta: {}, evaluatedOrder: [] };
+        await evaluateModuleGraph(dep, graphContext);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.__airModuleError === true) throw err;
+        if (dep.state === 'failed' && dep.failure) throw moduleDependencyFailure(dep, importerRecord, edge);
+        throw normalizeModuleFailure(err, dep);
+      }
+      if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
+      if (!dep.namespace) dep.namespace = Object.create(null);
+      return dep.namespace;
+    }
+
+    async function evaluateModuleGraph(entryRecord, evalContext) {
+      function recordEvaluationError(record, err) {
+        record.ownEvaluationError = err;
+        if (record === evalContext.entryRecord) {
+          record.state = 'failed';
+          record.failure = err;
+          record.failureKind = 'entry-evaluate';
+          throw err;
+        }
+        const wrapped = createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${record.url} imported by ${evalContext.entryRecord.url} failed to evaluate: ${errorText(err)}`,
+          { moduleUrl: record.url, importerUrl: evalContext.entryRecord.url, cause: err },
+        );
+        record.state = 'failed';
+        record.failure = wrapped;
+        record.failureKind = 'module';
+        throw wrapped;
+      }
+
+      async function evaluateRecord(record) {
+        if (record.state === 'evaluated') return record.namespace;
+        if (record.state === 'failed') throw record.failure;
+        if (record.state === 'evaluating') return record.namespace;
+        record.state = 'evaluating';
+        if (!record.namespace) record.namespace = Object.create(null);
+        try {
+          const deps = (record.parsed && record.parsed.dependencies) || [];
+          for (const edge of deps) {
+            const dep = moduleCache.get('url:' + edge.url);
+            if (!dep) {
+              throw createModuleError(
+                MODULE_ERROR_CODES.LOAD,
+                `Module import "${edge.specifier}" (${edge.url}) is missing from the module cache`,
+                {
+                  moduleUrl: record.url,
+                  dependencyUrl: edge.url,
+                  importerUrl: record.url,
+                  specifier: edge.specifier,
+                },
+              );
+            }
+            if (dep.state === 'failed') throw moduleDependencyFailure(dep, record, edge);
+            await evaluateRecord(dep);
+          }
+          const importsMap = Object.create(null);
+          for (const edge of deps) {
+            const dep = moduleCache.get('url:' + edge.url);
+            if (dep && dep.namespace) importsMap[edge.url] = dep.namespace;
+          }
+          const parsed = record.parsed;
+          if (parsed && parsed.json) {
+            record.jsonValue = parsed.jsonValue;
+            record.hasJsonValue = true;
+            try {
+              finalizeJsonNamespace(record);
+            } catch (err) {
+              recordEvaluationError(record, err);
+            }
+            record.state = 'evaluated';
+            evalContext.evaluatedOrder.push(record);
+            return record.namespace;
+          }
+          const evalMeta = buildModuleEvalMeta(record, evalContext);
+          if (parsed && parsed.passthrough) {
+            try {
+              const result = evaluate.call(win, parsed.code, win, evalMeta);
+              if (isThenable(result)) await result;
+            } catch (err) {
+              recordEvaluationError(record, err);
+            }
+          } else {
+            if (!installModuleRuntime()) {
+              throw createModuleError(
+                MODULE_ERROR_CODES.EVALUATE,
+                `Module runtime could not be installed for ${record.url}`,
+                { moduleUrl: record.url },
+              );
+            }
+            const slot = {
+              imports: importsMap,
+              rawExports: null,
+              refreshImports: null,
+              dynamicImport: (specifier, importerUrl) => loadDynamicModule(specifier, importerUrl, record, evalContext),
+              resolveMeta: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+            };
+            moduleRuntime.active = slot;
+            try {
+              const result = evaluate.call(win, parsed.code, win, evalMeta);
+              if (isThenable(result)) await result;
+            } catch (err) {
+              moduleRuntime.active = null;
+              recordEvaluationError(record, err);
+            }
+            moduleRuntime.active = null;
+            record.rawExports = slot.rawExports && typeof slot.rawExports === 'object'
+              ? nullPrototypeFrom(slot.rawExports)
+              : null;
+            record.refreshImports = typeof slot.refreshImports === 'function' ? slot.refreshImports : null;
+          }
+          finalizeModuleNamespace(record);
+          record.state = 'evaluated';
+          evalContext.evaluatedOrder.push(record);
+          return record.namespace;
+        } catch (err) {
+          if (record.state !== 'failed') {
+            const failure = normalizeModuleFailure(err, record);
+            record.state = 'failed';
+            record.failure = failure;
+            record.failureKind = 'module';
+          }
+          throw record.failure;
+        }
+      }
+
+      await evaluateRecord(entryRecord);
+      for (const rec of evalContext.evaluatedOrder) {
+        if (rec && typeof rec.refreshImports === 'function') {
+          try {
+            rec.refreshImports();
+          } catch {
+            // Import binding refresh is best-effort; keep the last snapshot on failure.
+          }
+        }
+      }
+    }
+
+    function handleModuleEntry(plan, code, moduleBase, meta, hooks) {
+      const entry = plan.entry;
+      const isExternal = !!plan.external;
+      entry.moduleUrl = moduleBase;
+      entry.exports = [];
+      entry.imports = [];
+      entry.dependencies = [];
+      meta.moduleRole = 'entry';
+      meta.moduleUrl = moduleBase;
+      const recordKey = isExternal ? ('url:' + moduleBase) : ('inline:' + plan.index);
+      if (isExternal) {
+        const cached = moduleCache.get(recordKey);
+        if (cached && cached.state === 'evaluated') {
+          fillModuleEntry(entry, cached);
+          hooks.markExecuted();
+          return;
+        }
+        if (cached && cached.state === 'failed') {
+          entry.imports = importMetadataOf(cached.parsed);
+          entry.dependencies = dependencyOrderOf(cached);
+          hooks.reportModuleFailure(cached, cached.failure);
+          return;
+        }
+      }
+      let parsed;
+      try {
+        parsed = transformModuleSource(code, {
+          url: moduleBase,
+          resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+          allowDynamicImport,
+        });
+      } catch (err) {
+        const failure = normalizeModuleFailure(err, { url: moduleBase });
+        let failedRecord = isExternal ? moduleCache.get(recordKey) : null;
+        if (!failedRecord) {
+          failedRecord = createModuleRecord(recordKey, moduleBase, !isExternal);
+          if (isExternal) moduleCache.set(recordKey, failedRecord);
+        }
+        failedRecord.source = code;
+        failedRecord.sourceLoaded = true;
+        failedRecord.state = 'failed';
+        failedRecord.failure = failure;
+        failedRecord.failureKind = 'module';
+        hooks.reportModuleFailure(failedRecord, failure);
+        return;
+      }
+      if (parsed.passthrough) {
+        let record = moduleCache.get(recordKey) || null;
+        if (!record) {
+          record = createModuleRecord(recordKey, moduleBase, !isExternal);
+          moduleCache.set(recordKey, record);
+        }
+        record.source = code;
+        record.sourceLoaded = true;
+        record.parsed = parsed;
+        record.failure = null;
+        record.failureKind = null;
+        record.state = 'evaluating';
+        record.visitState = 'done';
+        hooks.evaluateRaw(code, (error) => {
+          if (error) {
+            record.state = 'failed';
+            record.failure = error;
+            record.failureKind = 'entry-evaluate';
+            record.ownEvaluationError = error;
+            record.visitState = 'failed';
+            return;
+          }
+          record.state = 'evaluated';
+          if (!record.namespace) record.namespace = Object.create(null);
+          record.namespaceTagged = true;
+          if (typeof Symbol === 'function' && Symbol.toStringTag) {
+            try {
+              Object.defineProperty(record.namespace, Symbol.toStringTag, { value: 'Module', configurable: true });
+            } catch {
+              // Symbol tagging is best-effort.
+            }
+          }
+          fillModuleEntry(entry, record);
+        });
+        return;
+      }
+      entry.imports = importMetadataOf(parsed);
+      meta.imports = importMetadataOf(parsed);
+      meta.exportNames = parsed.staticExportNames.slice();
+      let record = isExternal ? (moduleCache.get(recordKey) || null) : null;
+      if (!record) {
+        record = createModuleRecord(recordKey, moduleBase, !isExternal);
+        moduleCache.set(recordKey, record);
+      }
+      record.source = code;
+      record.sourceLoaded = true;
+      record.parsed = parsed;
+      record.state = 'prepared';
+      record.visitState = 'new';
+      record.failure = null;
+      record.failureKind = null;
+      record.ownEvaluationError = null;
+      record.ownLoadError = null;
+      record.namespace = null;
+      record.rawExports = null;
+      record.refreshImports = null;
+      record.namespaceTagged = false;
+      const evalContext = {
+        index: plan.index,
+        entryRecord: record,
+        entryMeta: meta,
+        evaluatedOrder: [],
+      };
+      (async () => {
+        await visitModuleGraph(record, plan.index);
+        try {
+          validateModuleLinks(record, new Set());
+        } catch (err) {
+          if (record.state !== 'failed') {
+            record.state = 'failed';
+            record.failure = err;
+            record.failureKind = 'module';
+          }
+          throw err;
+        }
+        await evaluateModuleGraph(record, evalContext);
+      })().then(() => {
+        fillModuleEntry(entry, record);
+        hooks.markExecuted();
+      }, () => {
+        entry.dependencies = dependencyOrderOf(record);
+        hooks.reportModuleFailure(record, record.failure);
+      });
+    }
 
     function finishRun() {
       if (finished) return;
       finished = true;
+      uninstallModuleRuntime();
       if (stopped) {
         for (const plan of plans) {
           if (plan.entry.status === 'pending') plan.entry.status = 'stopped';
@@ -598,6 +1408,261 @@ export function createScriptRunner(context) {
       else syncSummary = summary;
     }
 
+    function executePlan(plan, done) {
+      const entry = plan.entry;
+      const pageHref = getHref();
+      const documentBase = resolveDocumentBase(doc, pageHref);
+      let url = pageHref;
+      if (plan.external) {
+        url = resolveUrl(plan.rawSrc, documentBase);
+        entry.src = url;
+      }
+      const meta = {
+        index: plan.index,
+        kind: plan.kind === 'module' ? 'module' : 'classic',
+        type: entry.kind,
+        src: plan.external ? url : null,
+        rawSrc: plan.rawSrc,
+        url,
+        deferred: plan.kind === 'module',
+      };
+
+      function markExecuted() {
+        entry.status = 'executed';
+        executed += 1;
+        done(true);
+      }
+
+      function failEvaluate(err) {
+        done(fail(plan, 'evaluate', err, url, {
+          code: err && err.code ? err.code : 'SCRIPT_EVALUATION_ERROR',
+          src: plan.external ? url : null,
+        }));
+      }
+
+      function reportModuleFailure(record, failure) {
+        const kind = record ? record.failureKind : null;
+        if (kind === 'entry-evaluate') {
+          failEvaluate(failure);
+          return;
+        }
+        if (kind === 'load' && plan.external && record && record.url === moduleBase) {
+          done(failLoad(plan, record.url, record.ownLoadError || failure));
+          return;
+        }
+        if (plan.external && record && record.ownEvaluationError && record.url === moduleBase) {
+          failEvaluate(record.ownEvaluationError);
+          return;
+        }
+        const baseErr = failure !== null && failure !== undefined
+          ? failure
+          : createModuleError(
+            MODULE_ERROR_CODES.EVALUATE,
+            `Module execution failed for ${record && record.url ? record.url : url}`,
+            { moduleUrl: record && record.url ? record.url : undefined },
+          );
+        const err = failureAttributedToEntry(baseErr, moduleBase || url);
+        const code = typeof err === 'object' && err && typeof err.code === 'string' && err.code
+          ? err.code
+          : MODULE_ERROR_CODES.EVALUATE;
+        const phase = moduleFailurePhase(code);
+        const filename = (err && typeof err.moduleUrl === 'string' && err.moduleUrl)
+          || (err && typeof err.dependencyUrl === 'string' && err.dependencyUrl)
+          || url;
+        done(fail(plan, phase, err, filename, {
+          code,
+          message: err && err.message !== undefined ? String(err.message) : String(err),
+          src: plan.external ? url : null,
+          fields: moduleErrorFields(err),
+        }));
+      }
+
+      let moduleBase = null;
+      if (plan.kind === 'module') {
+        moduleBase = plan.external ? url : documentBase;
+        entry.moduleUrl = moduleBase;
+        entry.exports = [];
+        entry.imports = [];
+        entry.dependencies = [];
+        meta.moduleRole = 'entry';
+        meta.moduleUrl = moduleBase;
+        if (plan.external) {
+          const cached = moduleCache.get('url:' + moduleBase);
+          if (cached && cached.state === 'evaluated') {
+            fillModuleEntry(entry, cached);
+            markExecuted();
+            return;
+          }
+          if (cached && cached.state === 'failed') {
+            entry.imports = importMetadataOf(cached.parsed);
+            entry.dependencies = dependencyOrderOf(cached);
+            reportModuleFailure(cached, cached.failure);
+            return;
+          }
+        }
+      }
+
+      function fail(planRef, phase, error, filename, extra = {}) {
+        failed += 1;
+        const record = reportError({
+          phase,
+          error,
+          message: extra.message !== undefined ? extra.message : (error && error.message ? error.message : String(error)),
+          filename,
+          lineno: 0,
+          colno: 0,
+          code: extra.code || (error && error.code ? error.code : null),
+          src: extra.src !== undefined ? extra.src : (planRef.entry.src || null),
+          index: planRef.index,
+        });
+        if (record) {
+          if (extra.fields && typeof extra.fields === 'object' && typeof record === 'object') {
+            for (const key of Object.keys(extra.fields)) {
+              if (record[key] === undefined) {
+                try { record[key] = extra.fields[key]; } catch { /* ignore read-only records */ }
+              }
+            }
+          }
+          runErrors.push(record);
+        }
+        planRef.entry.status = 'failed';
+        planRef.entry.error = record || { phase, message: extra.message || String(error), code: extra.code || null };
+        return false;
+      }
+
+      function failLoad(planRef, failedUrl, rawError) {
+        if (rawError && rawError.code === 'SCRIPT_LOADER_MISSING') {
+          if (planRef.kind === 'module' && moduleBase && failedUrl === moduleBase) {
+            cacheModuleLoadFailure(moduleBase, rawError);
+          }
+          return fail(planRef, 'load', rawError, failedUrl, { code: rawError.code, src: failedUrl });
+        }
+        if (planRef.kind === 'module' && moduleBase && failedUrl === moduleBase) {
+          cacheModuleLoadFailure(moduleBase, rawError);
+        }
+        const rawMessage = rawError && rawError.message ? String(rawError.message) : String(rawError);
+        const prefix = `Script load failed for ${failedUrl}: `;
+        const message = rawMessage.startsWith(prefix) ? rawMessage : prefix + rawMessage;
+        const wrapped = new Error(message);
+        wrapped.code = 'SCRIPT_LOAD_ERROR';
+        wrapped.cause = rawError;
+        return fail(planRef, 'load', wrapped, failedUrl, { code: wrapped.code, src: failedUrl });
+      }
+
+      function evaluateRawCode(code, onSettled) {
+        let result;
+        try {
+          result = evaluate.call(win, code, win, meta);
+        } catch (err) {
+          if (typeof onSettled === 'function') onSettled(err);
+          failEvaluate(err);
+          return;
+        }
+        if (isThenable(result)) {
+          Promise.resolve(result).then(() => {
+            if (typeof onSettled === 'function') onSettled(null);
+            markExecuted();
+          }, (err) => {
+            if (typeof onSettled === 'function') onSettled(err);
+            failEvaluate(err);
+          });
+          return;
+        }
+        if (typeof onSettled === 'function') onSettled(null);
+        markExecuted();
+      }
+
+      function afterCode(code) {
+        if (plan.kind === 'module') {
+          handleModuleEntry(plan, code, moduleBase, meta, {
+            markExecuted,
+            failEvaluate,
+            evaluateRaw: evaluateRawCode,
+            reportModuleFailure,
+          });
+          return;
+        }
+        evaluateRawCode(code);
+      }
+
+      function afterData(data) {
+        const decoded = decodeUtf8Bytes(data);
+        if (decoded === null) {
+          const err = unsupportedLoadedError(url);
+          if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else done(fail(plan, 'load', err, url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
+          return;
+        }
+        afterCode(decoded);
+      }
+
+      function afterResponse(response) {
+        const rejected = response.ok === false
+          || (response.ok === undefined && Number.isFinite(response.status) && response.status >= 400);
+        if (rejected) {
+          const err = responseLoadError(response, url);
+          if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else done(fail(plan, 'load', err, url, { code: err.code, src: url }));
+          return;
+        }
+        let read;
+        try {
+          read = typeof response.arrayBuffer === 'function' ? response.arrayBuffer() : response.text();
+        } catch (err) {
+          done(failLoad(plan, url, err));
+          return;
+        }
+        if (isThenable(read)) {
+          Promise.resolve(read).then(afterData, (err) => { done(failLoad(plan, url, err)); });
+          return;
+        }
+        afterData(read);
+      }
+
+      function afterLoaded(loaded) {
+        if (isResponseLike(loaded)) {
+          afterResponse(loaded);
+          return;
+        }
+        afterData(loaded);
+      }
+
+      if (plan.external) {
+        if (typeof loadBytes !== 'function') {
+          const err = new Error(`AirWebHost.runScripts: no loader available for script ${url}`);
+          err.code = 'SCRIPT_LOADER_MISSING';
+          if (plan.kind === 'module') cacheModuleLoadFailure(moduleBase, err);
+          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
+          return;
+        }
+        let loaded;
+        try {
+          loaded = loadBytes(url, meta);
+        } catch (err) {
+          done(failLoad(plan, url, err));
+          return;
+        }
+        if (isThenable(loaded)) {
+          Promise.resolve(loaded).then(afterLoaded, (err) => { done(failLoad(plan, url, err)); });
+          return;
+        }
+        afterLoaded(loaded);
+        return;
+      }
+      afterCode(String(plan.el.textContent == null ? '' : plan.el.textContent));
+    }
+
+    let index = 0;
+    let asyncMode = false;
+    let finished = false;
+    let syncSummary = null;
+    let resolveOuter = null;
+    let rejectOuter = null;
+    const outer = new Promise((resolve, reject) => {
+      resolveOuter = resolve;
+      rejectOuter = reject;
+    });
+
     function runLoop() {
       while (!stopped && index < queue.length) {
         const plan = queue[index];
@@ -629,6 +1694,7 @@ export function createScriptRunner(context) {
     try {
       runLoop();
     } catch (err) {
+      uninstallModuleRuntime();
       return Promise.reject(err);
     }
     if (asyncMode) return outer;

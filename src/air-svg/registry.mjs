@@ -1,0 +1,1087 @@
+/**
+ * Per-root SVG resource registry for inline <svg> icons and logos.
+ *
+ * createSvgResourceRegistry({ doc, decodeImage, resolveStyle?, maxEntries?,
+ * dpr? }) scans a duck-typed vnode tree (a nodeType 9 host root or any
+ * subtree root) for <svg> elements, registers one lazily-decoded resource
+ * entry per svg node and variant, and exposes the results in the shape the
+ * render plan consumes through its resourceMap.
+ *
+ * Resource shape (render-plan compatible): registry.resourceMap is a Map
+ * keyed by resource key whose values are
+ *   { image, width, height, naturalWidth, naturalHeight,
+ *     src, resourceId, textureRef?, page? }
+ * where width/height are the logical raster size requested for the entry,
+ * naturalWidth/naturalHeight are the decoded bitmap pixel size reported by
+ * decodeImage, image is the host decode handle, src and resourceId equal
+ * the entry key, and textureRef/page are only present when the caller
+ * passes them to ensure(). The render-plan resource resolver accepts a Map
+ * keyed by string and normalizes plain objects by reading image-side
+ * fields plus src, so entries with a src but no textureRef resolve with
+ * textureRef/page 0. registry.entries is the live Map from resource key to
+ * entry record:
+ *   { key, node, width, height, dpr, color, version, status, resource,
+ *     error, src }
+ * status is 'pending' (registered, not yet decoded), 'ready' (resource is
+ * set and present in resourceMap) or 'error' (decode failed or the raster
+ * size is undeterminable; error holds the failure). Only ready entries
+ * appear in resourceMap.
+ *
+ * Keys are deterministic within one registry: each node object gets a
+ * stable token from a per-registry identity counter on first registration
+ * (duck-typed nodeId/id values are not trusted because fake/cloned nodes
+ * may repeat them), and the key is
+ *   svg:n<token>:<width>x<height>@<dpr>|<color>|v<version>
+ * with width/height falling back to the width/height attributes and then
+ * the viewBox size. color is the effective root color serializeSvgNode
+ * bakes: resolved style color first (StyleRecord values are formatted like
+ * serialize), then inline style / color attribute; an explicit variant
+ * color option becomes a root color override that is actually serialized
+ * (replacing any authored/resolved root color), so the key color segment
+ * always matches the baked root color. Empty means no concrete root color.
+ * version is a per-node counter that bumps whenever the node is
+ * invalidated or its subtree signature changes under refresh().
+ * Undeterminable sizes use an 'auto' segment and fail closed with
+ * BAD_DIMENSIONS at decode time.
+ *
+ * Decoding is lazy: scanning only registers pending entries. ensure(node,
+ * options?) rasterizes through the shared createSvgRasterCache (so
+ * identical markup/size/color shares one decode across registries only
+ * when they share a cache; each registry owns one cache) and resolves
+ * with the entry resource. get(node, options?) is the synchronous lookup
+ * and never decodes. ensureAll() decodes every registered entry in order
+ * and resolves with the resourceMap. ensure() fails closed with
+ * NOT_IN_DOCUMENT whenever the node is not currently inside the registered
+ * root, even if it still has a registered entry from before it was
+ * detached.
+ *
+ * Invalidation: when the host root exposes onDirtyBatch(cb), the registry
+ * subscribes once. Any dirty record touching a registered svg (the svg
+ * itself, a descendant, every registered svg ancestor whose serialized
+ * subtree contains it, or every registered svg inside a dirtied ancestor)
+ * bumps that node's version, drops its raster cache entries and
+ * re-registers a fresh pending entry. Registry-internal invalidation drops
+ * raster cache entries by exact node (see the raster cache header), so
+ * invalidating an outer svg never stales an in-flight decode of a nested
+ * svg whose own subtree is unchanged; the public registry.markDirty()
+ * still invalidates every registered svg it touches. When exactly one of
+ * width/height is given explicitly to ensure(), the other dimension
+ * scales proportionally to the viewBox aspect (or the authored
+ * width/height pair aspect when there is no usable viewBox) instead of
+ * falling back to the raw other dimension; the scaled dimension is
+ * rounded to an integer logical size, matching the raster cache. Newly
+ * appearing svg subtrees under a
+ * dirty node are registered, and entries whose node left the tree are
+ * dropped. markDirty(node) applies the same rule to one node eagerly and
+ * returns how many svg nodes it invalidated. refresh(doc?) reconciles
+ * against the current tree (optionally rebinding to a new root): removed
+ * nodes are dropped, silent subtree changes (DOM attributes/text plus
+ * resolved-style values from resolveStyle, at any depth up to the
+ * signature node budget) bump the version, new nodes are registered.
+ * An ensure() that is in flight when its node is invalidated rejects with
+ * the raster cache STALE error; callers retry.
+ *
+ * Caps and disposal: maxEntries (default 256) bounds the entries Map.
+ * Scanning beyond the cap leaves excess nodes unregistered and reports
+ * them in the scan summary errors with CAP_EXCEEDED; passive registration
+ * (scan, refresh, dirty batches) never evicts existing entries and their
+ * cap errors are exposed through registry.lastErrors. ensure() for a new
+ * variant/node at the cap evicts the least recently used settled entry
+ * (ready or error); when every entry is pending it rejects with
+ * CAP_EXCEEDED instead. Eviction drops the registry entry only and leaves
+ * the shared decode cache for reuse (node invalidation/clear/dispose still
+ * clears it). dispose() unsubscribes the dirty listener, clears the raster
+ * cache and empties both maps; it is idempotent, and later
+ * ensure/scan/refresh calls fail closed with DISPOSED. Missing or invalid
+ * doc/decodeImage/resolveStyle/maxEntries options throw TypeError/Set
+ * RangeError in the constructor (fail closed, like the raster cache).
+ * Dirty handling is mask-agnostic (any record touching the subtree
+ * invalidates) and refresh() never consumes the host dirty queue.
+ *
+ * Pure JS: no host builtin imports, no host globals, no DOM access.
+ * Duck-typed nodes ({nodeType, tagName/_tagLower, childNodes, _attrs Map,
+ * attributes Map, getAttributeNames/getAttribute, style, parentNode})
+ * work as well as real vnodes.
+ */
+
+import { createSvgRasterCache, SvgRasterError } from './raster-cache.mjs';
+import { rootEffectiveColor, resolvedStyleSignature } from './serialize.mjs';
+import { SVG_NS } from '../air-vnode/helpers.mjs';
+
+const DEFAULT_MAX_ENTRIES = 256;
+const MAX_SCAN_NODES = 80000;
+const MAX_SIGNATURE_NODES = 20000;
+
+export class SvgRegistryError extends Error {
+  constructor(code, message, options = {}) {
+    super(message);
+    this.name = 'SvgRegistryError';
+    this.code = code;
+    if (options.key !== undefined) this.key = options.key;
+    if (options.node !== undefined) this.node = options.node;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+function tagLowerOf(node) {
+  if (typeof node._tagLower === 'string' && node._tagLower) {
+    return node._tagLower.toLowerCase();
+  }
+  const t = typeof node.tagName === 'string'
+    ? node.tagName
+    : (typeof node.nodeName === 'string' ? node.nodeName : '');
+  return t.toLowerCase();
+}
+
+function isSvgElement(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return false;
+  if (tagLowerOf(node) !== 'svg') return false;
+  if (node._svgNamespace === false) return false;
+  const ns = node.namespaceURI;
+  if (typeof ns === 'string' && ns && ns !== SVG_NS) return false;
+  return true;
+}
+
+function childrenOf(node) {
+  return node && Array.isArray(node.childNodes) ? node.childNodes : [];
+}
+
+function attrEntriesOf(node) {
+  try {
+    if (node._attrs instanceof Map) return [...node._attrs.entries()];
+  } catch { /* fall through */ }
+  try {
+    if (node.attributes instanceof Map) return [...node.attributes.entries()];
+  } catch { /* fall through */ }
+  try {
+    if (typeof node.getAttributeNames === 'function') {
+      const out = [];
+      for (const name of node.getAttributeNames()) {
+        let v = '';
+        try { v = node.getAttribute(name); } catch { v = ''; }
+        out.push([name, v ?? '']);
+      }
+      return out;
+    }
+  } catch { /* fall through */ }
+  try {
+    if (node.attributes && typeof node.attributes === 'object') {
+      return Object.entries(node.attributes);
+    }
+  } catch { /* fall through */ }
+  return [];
+}
+
+function mapAttrValue(node, lowerName) {
+  for (const [k, v] of attrEntriesOf(node)) {
+    if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+  }
+  return null;
+}
+
+function attrValue(node, lowerName) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute(lowerName);
+      if (typeof v === 'string') return v;
+      if (v !== null && v !== undefined) return String(v);
+    } catch { /* fall through to attribute maps */ }
+  }
+  return mapAttrValue(node, lowerName);
+}
+
+function viewBoxRaw(node) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute('viewBox') ?? node.getAttribute('viewbox');
+      if (typeof v === 'string') return v;
+    } catch { /* fall through */ }
+  }
+  const fromMap = mapAttrValue(node, 'viewbox');
+  return typeof fromMap === 'string' ? fromMap : null;
+}
+
+function parseSizeAttr(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function viewBoxSize(node) {
+  const vb = viewBoxRaw(node);
+  if (typeof vb !== 'string') return null;
+  const parts = vb.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  return { width: parts[2], height: parts[3] };
+}
+
+function deriveSize(node) {
+  let w = parseSizeAttr(attrValue(node, 'width'));
+  let h = parseSizeAttr(attrValue(node, 'height'));
+  const vb = viewBoxSize(node);
+  if (w === null && vb && vb.width > 0) w = vb.width;
+  if (h === null && vb && vb.height > 0) h = vb.height;
+  if (w === null || h === null) return null;
+  return { width: w, height: h };
+}
+
+function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
+  const vb = viewBoxSize(node);
+  const authored = deriveSize(node);
+  let ratioW = 0;
+  let ratioH = 0;
+  if (vb && vb.width > 0 && vb.height > 0) {
+    ratioW = vb.width;
+    ratioH = vb.height;
+  } else if (authored && authored.width > 0 && authored.height > 0) {
+    ratioW = authored.width;
+    ratioH = authored.height;
+  }
+  if (!(ratioW > 0 && ratioH > 0)) return { width, height };
+  if (explicitWidth && !explicitHeight && width !== null) {
+    return { width, height: Math.round((width * ratioH) / ratioW) };
+  }
+  if (explicitHeight && !explicitWidth && height !== null) {
+    return { width: Math.round((height * ratioW) / ratioH), height };
+  }
+  return { width, height };
+}
+
+function rootColorFor(node, resolveStyle) {
+  try {
+    return rootEffectiveColor(node, { resolveStyle });
+  } catch {
+    return '';
+  }
+}
+
+function styleSignatureFor(node, resolveStyle) {
+  try {
+    return resolvedStyleSignature(node, resolveStyle);
+  } catch {
+    return '!err';
+  }
+}
+
+function inlineStyleSignatureOf(node) {
+  const style = node && node.style;
+  if (typeof style === 'string') return style ? `;${style}` : '';
+  if (!style || typeof style !== 'object') return '';
+  if (typeof style.cssText === 'string' && style.cssText) return `;${style.cssText}`;
+  let parts = '';
+  try {
+    for (const key of Object.keys(style)) {
+      if (key === 'cssText' || key === 'length') continue;
+      const val = style[key];
+      if (val === null || val === undefined || typeof val === 'function') continue;
+      if (typeof val === 'object') {
+        if (typeof val.value === 'string' && val.value) {
+          parts += `;${String(key)}=${val.value}${val.important === true ? '!important' : ''}`;
+        }
+        continue;
+      }
+      const text = String(val).trim();
+      if (text) parts += `;${String(key)}=${text}`;
+    }
+  } catch { return ';?style'; }
+  return parts;
+}
+
+function signatureOf(root, resolveStyle) {
+  if (!root || typeof root !== 'object') return '?';
+  let out = '';
+  let budget = MAX_SIGNATURE_NODES;
+  let capped = false;
+  const active = new Set();
+  const stack = [{ node: root, stage: 0 }];
+  while (stack.length > 0 && !capped) {
+    const frame = stack[stack.length - 1];
+    const node = frame.node;
+    if (frame.stage === 0) {
+      if (!node || typeof node !== 'object') {
+        out += '?';
+        stack.pop();
+        continue;
+      }
+      if (active.has(node)) {
+        out += '^';
+        stack.pop();
+        continue;
+      }
+      if (budget <= 0) {
+        out += '#cap';
+        capped = true;
+        break;
+      }
+      budget -= 1;
+      if (node.nodeType === 3) {
+        const text = typeof node.data === 'string'
+          ? node.data
+          : (typeof node.textContent === 'string' ? node.textContent : '');
+        out += `#text:${text.length}:${text}`;
+        stack.pop();
+        continue;
+      }
+      const parts = [];
+      try {
+        for (const [k, v] of attrEntriesOf(node)) {
+          parts.push(`${String(k)}=${v == null ? '' : String(v)}`);
+        }
+      } catch {
+        parts.push('?');
+      }
+      parts.sort();
+      out += `<${tagLowerOf(node)}[${parts.join('\u0001')}]`;
+      out += inlineStyleSignatureOf(node);
+      const styleSig = styleSignatureFor(node, resolveStyle);
+      if (styleSig) out += `{${styleSig}}`;
+      const kids = childrenOf(node);
+      if (kids.length === 0) {
+        out += '/>';
+        stack.pop();
+        continue;
+      }
+      active.add(node);
+      frame.stage = 1;
+      frame.kids = kids;
+      frame.index = 0;
+      continue;
+    }
+    if (frame.index < frame.kids.length) {
+      const child = frame.kids[frame.index];
+      frame.index += 1;
+      stack.push({ node: child, stage: 0 });
+      continue;
+    }
+    out += `</${tagLowerOf(node)}>`;
+    active.delete(node);
+    stack.pop();
+  }
+  if (capped) out += '#truncated';
+  return out;
+}
+
+function collectSvgNodes(root) {
+  const out = [];
+  if (!root || typeof root !== 'object') return out;
+  const seen = new Set();
+  const stack = [root];
+  let visited = 0;
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    visited += 1;
+    if (visited > MAX_SCAN_NODES) break;
+    if (isSvgElement(node)) out.push(node);
+    const kids = childrenOf(node);
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return out;
+}
+
+function svgAncestorsOf(node) {
+  const out = [];
+  const seen = new Set();
+  let cur = node;
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    if (isSvgElement(cur)) out.push(cur);
+    cur = cur.parentNode;
+  }
+  return out;
+}
+
+function normalizeMaxEntries(value) {
+  if (value === null || value === undefined) return DEFAULT_MAX_ENTRIES;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new RangeError('createSvgResourceRegistry: maxEntries must be a positive integer');
+  }
+  return value;
+}
+
+function normalizeDpr(value, label) {
+  if (value === null || value === undefined) return 1;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new SvgRegistryError('BAD_DIMENSIONS', `${label} must be a positive number`);
+  }
+  return n;
+}
+
+function normalizeExplicitDim(value, label) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new SvgRegistryError('BAD_DIMENSIONS', `${label} must be a positive number`);
+  }
+  return value;
+}
+
+/**
+ * @param {{doc: object, decodeImage: Function, resolveStyle?: *,
+ *   maxEntries?: number, dpr?: number}} options
+ * @returns registry object (see module header for the full contract)
+ */
+export function createSvgResourceRegistry(options = {}) {
+  const opts = options && typeof options === 'object' ? options : null;
+  if (!opts) {
+    throw new TypeError('createSvgResourceRegistry: options object with { doc, decodeImage } is required');
+  }
+  const initialDoc = opts.doc;
+  if (!initialDoc || typeof initialDoc !== 'object'
+    || (initialDoc.nodeType !== 9 && initialDoc.nodeType !== 1
+      && initialDoc.nodeType !== 11 && !Array.isArray(initialDoc.childNodes))) {
+    throw new TypeError('createSvgResourceRegistry: options.doc (host root node) is required');
+  }
+  if (typeof opts.decodeImage !== 'function') {
+    throw new TypeError('createSvgResourceRegistry: options.decodeImage function is required');
+  }
+  const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
+  if (resolveStyle !== null
+    && typeof resolveStyle !== 'function'
+    && typeof resolveStyle !== 'object') {
+    throw new TypeError(
+      'createSvgResourceRegistry: resolveStyle must be a function, a Map/WeakMap, or a resolver object with resolveNode()',
+    );
+  }
+  const maxEntries = normalizeMaxEntries(opts.maxEntries);
+  const defaultDpr = normalizeDpr(opts.dpr, 'createSvgResourceRegistry: dpr');
+
+  const rasterCache = createSvgRasterCache({ decodeImage: opts.decodeImage });
+
+  let disposed = false;
+  let currentDoc = initialDoc;
+  let unsubscribe = null;
+  let lastErrors = [];
+
+  const entries = new Map();
+  const resourceMapView = new Map();
+  const byNode = new Map();
+  const nodeTokens = new WeakMap();
+  let nextToken = 1;
+
+  function tokenFor(node) {
+    let token = nodeTokens.get(node);
+    if (token === undefined) {
+      token = nextToken;
+      nextToken += 1;
+      nodeTokens.set(node, token);
+    }
+    return token;
+  }
+
+  function scanRootOf(root) {
+    if (root && root.nodeType === 9) return root.documentElement || root;
+    return root;
+  }
+
+  function isContained(node) {
+    const seen = new Set();
+    let cur = node;
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      if (cur === currentDoc || cur === scanRootOf(currentDoc)) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function variantIdFor(spec) {
+    const w = spec.width === null ? 'auto' : String(spec.width);
+    const h = spec.height === null ? 'auto' : String(spec.height);
+    return `${w}x${h}@${spec.dpr}|${encodeURIComponent(spec.color)}`;
+  }
+
+  function defaultSpecFor(node) {
+    const size = deriveSize(node);
+    return {
+      width: size ? size.width : null,
+      height: size ? size.height : null,
+      dpr: defaultDpr,
+      color: rootColorFor(node, resolveStyle),
+      explicitColor: null,
+    };
+  }
+
+  function specFor(node, variantOptions) {
+    const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
+    const derived = deriveSize(node);
+    const width = normalizeExplicitDim(v.width, 'createSvgResourceRegistry: width')
+      ?? (derived ? derived.width : null);
+    const height = normalizeExplicitDim(v.height, 'createSvgResourceRegistry: height')
+      ?? (derived ? derived.height : null);
+    const dpr = (v.dpr === null || v.dpr === undefined)
+      ? defaultDpr
+      : normalizeDpr(v.dpr, 'createSvgResourceRegistry: dpr');
+    let explicitColor = null;
+    if (typeof v.color === 'string' && v.color.trim()) {
+      explicitColor = v.color.trim();
+    } else if (v.color !== null && v.color !== undefined && typeof v.color !== 'string') {
+      throw new SvgRegistryError('BAD_DIMENSIONS', 'createSvgResourceRegistry: color must be a string');
+    }
+    const color = explicitColor !== null ? explicitColor : rootColorFor(node, resolveStyle);
+    const explicitWidth = v.width !== null && v.width !== undefined;
+    const explicitHeight = v.height !== null && v.height !== undefined;
+    if (explicitWidth !== explicitHeight) {
+      const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
+      return { width: scaled.width, height: scaled.height, dpr, color, explicitColor };
+    }
+    return { width, height, dpr, color, explicitColor };
+  }
+
+  function hasVariantOptions(v) {
+    if (!v || typeof v !== 'object') return false;
+    return v.width != null || v.height != null || v.dpr != null || v.color != null;
+  }
+
+  function removeEntry(entry) {
+    if (!entry) return false;
+    let removed = false;
+    if (entries.get(entry.key) === entry) {
+      entries.delete(entry.key);
+      removed = true;
+    }
+    if (resourceMapView.get(entry.key) === entry.resource && entry.resource) {
+      resourceMapView.delete(entry.key);
+    }
+    const state = byNode.get(entry.node);
+    if (state) {
+      for (const [vid, variant] of state.variants) {
+        if (variant === entry) state.variants.delete(vid);
+      }
+      if (state.defaultVariantId
+        && state.variants.get(state.defaultVariantId) === undefined) {
+        const first = state.variants.keys().next();
+        state.defaultVariantId = first.done ? null : first.value;
+      }
+      if (state.variants.size === 0) byNode.delete(entry.node);
+    }
+    return removed;
+  }
+
+  function touch(entry) {
+    if (entries.get(entry.key) !== entry) return;
+    entries.delete(entry.key);
+    entries.set(entry.key, entry);
+  }
+
+  function tryEvict() {
+    for (const entry of entries.values()) {
+      if (entry.status === 'pending') continue;
+      removeEntry(entry);
+      return true;
+    }
+    return false;
+  }
+
+  function capError(node) {
+    return new SvgRegistryError(
+      'CAP_EXCEEDED',
+      `createSvgResourceRegistry: maxEntries (${maxEntries}) reached`,
+      { node },
+    );
+  }
+
+  function makeEntry(node, state, spec) {
+    const variantId = variantIdFor(spec);
+    const key = `svg:n${tokenFor(node)}:${variantId}|v${state.version}`;
+    const entry = {
+      key,
+      node,
+      width: spec.width,
+      height: spec.height,
+      dpr: spec.dpr,
+      color: spec.color,
+      colorExplicit: spec.explicitColor !== null && spec.explicitColor !== undefined
+        ? spec.explicitColor
+        : null,
+      version: state.version,
+      status: 'pending',
+      resource: null,
+      error: null,
+      src: key,
+      promise: null,
+    };
+    if (spec.width === null || spec.height === null) {
+      entry.status = 'error';
+      entry.error = new SvgRegistryError(
+        'BAD_DIMENSIONS',
+        'createSvgResourceRegistry: could not determine raster size for <svg> node',
+        { key, node },
+      );
+    }
+    entries.set(key, entry);
+    state.variants.set(variantId, entry);
+    if (state.defaultVariantId === null || state.defaultVariantId === undefined) {
+      state.defaultVariantId = variantId;
+    }
+    return entry;
+  }
+
+  function freshState(node, version) {
+    const state = {
+      version,
+      signature: signatureOf(node, resolveStyle),
+      variants: new Map(),
+      defaultVariantId: null,
+    };
+    byNode.set(node, state);
+    return state;
+  }
+
+  function ensureState(node) {
+    let state = byNode.get(node);
+    if (!state) state = freshState(node, 1);
+    return state;
+  }
+
+  function registerDefault(node, registrationOptions = {}) {
+    const allowEvict = registrationOptions.allowEvict === true;
+    const spec = defaultSpecFor(node);
+    const variantId = variantIdFor(spec);
+    const existingState = byNode.get(node);
+    if (existingState && existingState.variants.size > 0) {
+      const existing = existingState.variants.get(variantId);
+      if (existing) return { entry: existing, error: null };
+    }
+    if (entries.size >= maxEntries) {
+      if (!(allowEvict && tryEvict())) {
+        if (existingState && existingState.variants.size === 0) byNode.delete(node);
+        return { entry: null, error: capError(node) };
+      }
+    }
+    let state = byNode.get(node);
+    if (!state || state.variants.size === 0) {
+      if (state) state.signature = signatureOf(node, resolveStyle);
+      else state = ensureState(node);
+    }
+    const entry = makeEntry(node, state, spec);
+    return { entry, error: null };
+  }
+
+  function invalidateNode(node) {
+    const state = byNode.get(node);
+    if (!state) return 0;
+    const nextVersion = state.version + 1;
+    for (const entry of [...state.variants.values()]) removeEntry(entry);
+    byNode.delete(node);
+    // Exact-node drop only: invalidation bookkeeping above already visits
+    // every affected svg individually (ancestors, descendants), so a
+    // walking markDirty would also stale nested svg entries whose own
+    // subtree did not change.
+    rasterCache.markDirtyExact(node);
+    freshState(node, nextVersion);
+    const registered = registerDefault(node);
+    if (registered.error) byNode.delete(node);
+    return 1;
+  }
+
+  function removeNode(node) {
+    const state = byNode.get(node);
+    if (!state) return 0;
+    for (const entry of [...state.variants.values()]) removeEntry(entry);
+    byNode.delete(node);
+    rasterCache.markDirtyExact(node);
+    return 1;
+  }
+
+  function clearAll() {
+    for (const node of [...byNode.keys()]) rasterCache.markDirtyExact(node);
+    entries.clear();
+    resourceMapView.clear();
+    byNode.clear();
+    lastErrors = [];
+  }
+
+  function assertAlive(operation) {
+    if (disposed) {
+      throw new SvgRegistryError(
+        'DISPOSED',
+        `createSvgResourceRegistry.${operation}: registry has been disposed`,
+      );
+    }
+  }
+
+  function reconcile() {
+    const svgs = collectSvgNodes(scanRootOf(currentDoc));
+    const svgSet = new Set(svgs);
+    let added = 0;
+    let removed = 0;
+    let changed = 0;
+    let unchanged = 0;
+    const errors = [];
+    for (const node of [...byNode.keys()]) {
+      if (!svgSet.has(node) && removeNode(node)) removed += 1;
+    }
+    for (const node of svgs) {
+      const state = byNode.get(node);
+      if (!state || state.variants.size === 0) {
+        const registered = registerDefault(node, { allowEvict: false });
+        if (registered.error) errors.push({ node, error: registered.error });
+        else added += 1;
+        continue;
+      }
+      const signature = signatureOf(node, resolveStyle);
+      if (signature !== state.signature) {
+        invalidateNode(node);
+        changed += 1;
+      } else {
+        unchanged += 1;
+      }
+    }
+    const nodes = svgs.filter((node) => {
+      const state = byNode.get(node);
+      return Boolean(state && state.variants.size > 0);
+    });
+    lastErrors = errors.map((item) => ({ node: item.node, error: item.error }));
+    return { added, removed, changed, unchanged, nodes, errors };
+  }
+
+  function onDirtyBatch(batch) {
+    if (disposed || !Array.isArray(batch)) return;
+    const affected = new Set();
+    const candidates = new Set();
+    for (const record of batch) {
+      if (!record || typeof record !== 'object') continue;
+      const node = record.node;
+      if (!node || typeof node !== 'object') continue;
+      for (const ancestor of svgAncestorsOf(node)) {
+        if (byNode.has(ancestor)) affected.add(ancestor);
+      }
+      for (const svg of collectSvgNodes(node)) {
+        if (byNode.has(svg)) affected.add(svg);
+        else candidates.add(svg);
+      }
+    }
+    for (const svg of affected) {
+      if (isContained(svg)) invalidateNode(svg);
+      else removeNode(svg);
+    }
+    for (const node of [...byNode.keys()]) {
+      if (!isContained(node)) removeNode(node);
+    }
+    const errors = [];
+    for (const svg of candidates) {
+      if (byNode.has(svg) || !isContained(svg)) continue;
+      const registered = registerDefault(svg, { allowEvict: false });
+      if (registered.error) errors.push({ node: svg, error: registered.error });
+    }
+    lastErrors = errors;
+  }
+
+  function dirtySourceOf(root) {
+    if (root && typeof root.onDirtyBatch === 'function') return root;
+    const hostDoc = root ? root.ownerDocument : null;
+    if (hostDoc && typeof hostDoc.onDirtyBatch === 'function') return hostDoc;
+    return null;
+  }
+
+  function subscribe() {
+    unsubscribe = null;
+    const source = dirtySourceOf(currentDoc);
+    if (source) {
+      try {
+        const off = source.onDirtyBatch(onDirtyBatch);
+        if (typeof off === 'function') unsubscribe = off;
+      } catch {
+        unsubscribe = null;
+      }
+    }
+  }
+
+  function unsubscribeDirty() {
+    const off = unsubscribe;
+    unsubscribe = null;
+    if (off) {
+      try { off(); } catch { /* disposal stays best-effort */ }
+    }
+  }
+
+  function applyTextureOptions(entry, variantOptions) {
+    const resource = entry.resource;
+    if (!resource || !variantOptions || typeof variantOptions !== 'object') return;
+    if (typeof variantOptions.textureRef === 'number'
+      && Number.isFinite(variantOptions.textureRef)) {
+      resource.textureRef = variantOptions.textureRef;
+      entry.textureRef = variantOptions.textureRef;
+    }
+    if (typeof variantOptions.page === 'number' && Number.isFinite(variantOptions.page)) {
+      resource.page = variantOptions.page;
+      entry.page = variantOptions.page;
+    }
+  }
+
+  function get(node, variantOptions) {
+    if (disposed || !node || typeof node !== 'object') return undefined;
+    const state = byNode.get(node);
+    if (!state) return undefined;
+    if (hasVariantOptions(variantOptions)) {
+      const spec = specFor(node, variantOptions);
+      return state.variants.get(variantIdFor(spec));
+    }
+    if (state.defaultVariantId === null || state.defaultVariantId === undefined) {
+      return undefined;
+    }
+    return state.variants.get(state.defaultVariantId);
+  }
+
+  function buildRasterOptions(spec) {
+    const rasterOptions = {
+      width: spec.width === null ? undefined : spec.width,
+      height: spec.height === null ? undefined : spec.height,
+      dpr: spec.dpr,
+      resolveStyle: resolveStyle === null ? undefined : resolveStyle,
+    };
+    if (spec.explicitColor !== null && spec.explicitColor !== undefined) {
+      rasterOptions.overrideColor = spec.explicitColor;
+    } else if (spec.color) {
+      rasterOptions.color = spec.color;
+    }
+    return rasterOptions;
+  }
+
+  async function decodeEntry(node, entry, spec, variantOptions) {
+    if (entry.status === 'ready' && entry.resource) {
+      applyTextureOptions(entry, variantOptions);
+      touch(entry);
+      return entry.resource;
+    }
+    if (entry.status === 'error' && entry.error
+      && entry.error.code === 'BAD_DIMENSIONS'
+      && (entry.width === null || entry.height === null)) {
+      throw entry.error;
+    }
+    if (entry.promise) return entry.promise;
+
+    entry.status = 'pending';
+    entry.error = null;
+    entry.color = spec.color;
+    entry.colorExplicit = spec.explicitColor !== null && spec.explicitColor !== undefined
+      ? spec.explicitColor
+      : null;
+    const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
+    const textureRef = typeof v.textureRef === 'number' && Number.isFinite(v.textureRef)
+      ? v.textureRef
+      : undefined;
+    const page = typeof v.page === 'number' && Number.isFinite(v.page)
+      ? v.page
+      : undefined;
+
+    entry.promise = (async () => {
+      try {
+        const decoded = await rasterCache.rasterize(node, buildRasterOptions(spec));
+        if (disposed || entries.get(entry.key) !== entry) {
+          throw new SvgRegistryError(
+            'STALE',
+            'createSvgResourceRegistry.ensure: entry was invalidated while decoding',
+            { key: entry.key, node },
+          );
+        }
+        const resource = {
+          image: decoded.image,
+          width: spec.width,
+          height: spec.height,
+          naturalWidth: decoded.width,
+          naturalHeight: decoded.height,
+          src: entry.key,
+          resourceId: entry.key,
+        };
+        if (textureRef !== undefined) {
+          resource.textureRef = textureRef;
+          entry.textureRef = textureRef;
+        }
+        if (page !== undefined) {
+          resource.page = page;
+          entry.page = page;
+        }
+        entry.resource = resource;
+        entry.status = 'ready';
+        entry.error = null;
+        resourceMapView.set(entry.key, resource);
+        touch(entry);
+        return resource;
+      } catch (err) {
+        if (!disposed && entries.get(entry.key) === entry) {
+          entry.status = 'error';
+          entry.error = err;
+        }
+        throw err;
+      } finally {
+        entry.promise = null;
+      }
+    })();
+    entry.promise.catch(() => {});
+    return entry.promise;
+  }
+
+  async function ensure(node, variantOptions = {}) {
+    assertAlive('ensure');
+    if (!node || typeof node !== 'object' || node.nodeType !== 1) {
+      throw new SvgRegistryError(
+        'BAD_NODE',
+        'createSvgResourceRegistry.ensure: an <svg> node is required',
+        { node: node ?? undefined },
+      );
+    }
+    if (!isSvgElement(node)) {
+      throw new SvgRegistryError(
+        'NOT_SVG',
+        'createSvgResourceRegistry.ensure: node is not an <svg> element',
+        { node },
+      );
+    }
+    if (!isContained(node)) {
+      throw new SvgRegistryError(
+        'NOT_IN_DOCUMENT',
+        'createSvgResourceRegistry.ensure: <svg> node is not inside the registered root',
+        { node },
+      );
+    }
+    const spec = specFor(node, variantOptions);
+    const variantId = variantIdFor(spec);
+    let state = byNode.get(node);
+    if (state && state.variants.size === 0) {
+      byNode.delete(node);
+      state = undefined;
+    }
+    const priorState = state;
+    let entry = state ? state.variants.get(variantId) : undefined;
+    if (!entry) {
+      if (entries.size >= maxEntries && !tryEvict()) throw capError(node);
+      let target = byNode.get(node);
+      if (!target) {
+        target = ensureState(node);
+        if (priorState) {
+          target.version = priorState.version;
+          target.signature = priorState.signature;
+        }
+      }
+      state = target;
+      entry = state.variants.get(variantId);
+      if (!entry) entry = makeEntry(node, state, spec);
+    }
+    return decodeEntry(node, entry, spec, variantOptions);
+  }
+
+  async function ensureAll(variantOptions = {}) {
+    assertAlive('ensureAll');
+    const snapshot = [...entries.values()];
+    let firstError = null;
+    for (const entry of snapshot) {
+      if (entries.get(entry.key) !== entry) continue;
+      if (!isContained(entry.node)) {
+        if (!firstError) {
+          firstError = new SvgRegistryError(
+            'NOT_IN_DOCUMENT',
+            'createSvgResourceRegistry.ensureAll: <svg> node is not inside the registered root',
+            { node: entry.node },
+          );
+        }
+        continue;
+      }
+      const spec = {
+        width: entry.width,
+        height: entry.height,
+        dpr: entry.dpr,
+        color: entry.color,
+        explicitColor: entry.colorExplicit ?? null,
+      };
+      try {
+        await decodeEntry(entry.node, entry, spec, variantOptions);
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+    }
+    if (firstError) throw firstError;
+    return resourceMapView;
+  }
+
+  function scan() {
+    assertAlive('scan');
+    return reconcile();
+  }
+
+  function refresh(nextDoc) {
+    assertAlive('refresh');
+    if (nextDoc !== undefined && nextDoc !== null) {
+      if (typeof nextDoc !== 'object'
+        || (nextDoc.nodeType !== 9 && nextDoc.nodeType !== 1
+          && nextDoc.nodeType !== 11 && !Array.isArray(nextDoc.childNodes))) {
+        throw new TypeError('createSvgResourceRegistry.refresh: doc must be a host root node');
+      }
+      if (nextDoc !== currentDoc) {
+        unsubscribeDirty();
+        clearAll();
+        currentDoc = nextDoc;
+        subscribe();
+      }
+    }
+    const summary = reconcile();
+    summary.doc = currentDoc;
+    return summary;
+  }
+
+  function markDirty(node) {
+    if (disposed || !node || typeof node !== 'object') return 0;
+    const affected = new Set();
+    for (const ancestor of svgAncestorsOf(node)) {
+      if (byNode.has(ancestor)) affected.add(ancestor);
+    }
+    for (const svg of collectSvgNodes(node)) {
+      if (byNode.has(svg)) affected.add(svg);
+    }
+    let invalidated = 0;
+    for (const svg of affected) {
+      if (isContained(svg)) invalidated += invalidateNode(svg);
+      else invalidated += removeNode(svg);
+    }
+    return invalidated;
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    unsubscribeDirty();
+    clearAll();
+    rasterCache.clear();
+  }
+
+  subscribe();
+  reconcile();
+
+  return {
+    entries,
+    resourceMap: resourceMapView,
+    rasterCache,
+    get maxEntries() { return maxEntries; },
+    get disposed() { return disposed; },
+    get doc() { return currentDoc; },
+    get lastErrors() { return lastErrors.map((item) => ({ node: item.node, error: item.error })); },
+    get(node, variantOptions) { return get(node, variantOptions); },
+    has(node, variantOptions) { return get(node, variantOptions) !== undefined; },
+    ensure,
+    ensureAll,
+    scan,
+    refresh,
+    markDirty,
+    dispose,
+    clear() {
+      if (disposed) return;
+      clearAll();
+      rasterCache.clear();
+    },
+    size() { return entries.size; },
+    keys() { return [...entries.keys()]; },
+    nodes() {
+      const out = [];
+      for (const entry of entries.values()) {
+        if (!out.includes(entry.node)) out.push(entry.node);
+      }
+      return out;
+    },
+  };
+}
+
+export { SvgRasterError };

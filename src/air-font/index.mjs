@@ -4,6 +4,7 @@
  */
 
 export {
+  DEFAULT_METRICS_CACHE_LIMIT,
   FONT_SHAPER_REQUIRED_EXPORTS,
   FONT_SHAPER_REQUIRED_FUNCTIONS,
   FONT_SHAPER_ERROR,
@@ -36,4 +37,5 @@ export {
   ATLAS_DEFAULTS,
   createGlyphAtlas,
   emitGlyphQuads,
+  normalizeTextStrokeInput,
 } from './glyph-atlas.mjs';

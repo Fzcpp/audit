@@ -12,6 +12,7 @@ export * from './css-text.mjs';
 export * from './font-engine.mjs';
 export * from './font-faces.mjs';
 export * from './layout-options.mjs';
+export * from './pseudo-elements.mjs';
 export * from './image-resources.mjs';
 export * from './texture-pipeline.mjs';
 export * from './assembly.mjs';

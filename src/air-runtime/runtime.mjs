@@ -39,6 +39,25 @@
  *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
  *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
  *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.keyframesOf(name)` / `deps.getKeyframes(name)` (or `styleResolver.getKeyframes(name)`):
+ *     `@keyframes` frames provider (function/Map/array/object; see `sampleAnimatedStyle`) sampled
+ *     per frame in `buildRenderPlan` against the virtual clock (`animationTimeMs` = frame
+ *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin).
+ *     Animated opacity/transform/colors apply to elements and pseudo-elements; absent providers
+ *     or clock leave plans byte-identical to the static-style path.
+ *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
+ *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
+ *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
+ *     `deps.pseudoBackgroundLayersOf(node, pseudo)` / `deps.getPseudoBackgroundLayers` or the resolver's
+ *     `getBackgroundLayers(node, pseudo)`. Results are cached per node / origin+pseudo per frame. Explicit
+ *     `backgroundLayers` on the style extras or a pseudo descriptor still take precedence inside the plan.
+ *     `deps.rootFontSize` (rem base, default 16) and `deps.maxGradientRepeatTiles` (repeat-tile cap, default 512)
+ *     are forwarded to `buildRenderPlan`. Absent providers leave layer-free plans unchanged.
+ *   - `deps.pseudoElements` (optional): pseudo-element paint input forwarded verbatim to `buildRenderPlan`
+ *     as `pseudoElements` (descriptor array / Map / per-origin resolver function, for example the output of
+ *     `preparePseudoElements`; see the render-plan pseudo-element contract). Absent leaves frame plans
+ *     unchanged. `deps.pseudoBoxExtrasOf(node, pseudo)` (optional) is forwarded as `pseudoBoxExtrasOf`, for
+ *     example `(node, pseudo) => styleResolver.getBoxExtras(node, pseudo)`.
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
  *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
  *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
@@ -88,6 +107,7 @@ import {
   createGlyphsUnavailableError,
   formatFontFamilyList,
   normalizeStyle,
+  normalizeTextStrokeRecord,
   packRenderPlan,
   parseFontFamilyList,
   resolveFontFamilyCss,
@@ -326,7 +346,36 @@ export function createAirRuntime(deps) {
   if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
     boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
   }
+  const directBackgroundLayersOf = typeof deps.backgroundLayersOf === 'function'
+    ? deps.backgroundLayersOf
+    : (typeof deps.getBackgroundLayers === 'function' ? deps.getBackgroundLayers : null);
+  let backgroundLayersProvider = directBackgroundLayersOf;
+  if (!backgroundLayersProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBackgroundLayers === 'function') {
+    backgroundLayersProvider = (node) => styleResolver.getBackgroundLayers(node);
+  }
+  const directPseudoBackgroundLayersOf = typeof deps.pseudoBackgroundLayersOf === 'function'
+    ? deps.pseudoBackgroundLayersOf
+    : (typeof deps.getPseudoBackgroundLayers === 'function' ? deps.getPseudoBackgroundLayers : null);
+  let pseudoBackgroundLayersProvider = directPseudoBackgroundLayersOf;
+  if (!pseudoBackgroundLayersProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBackgroundLayers === 'function') {
+    pseudoBackgroundLayersProvider = (node, pseudo) => styleResolver.getBackgroundLayers(node, pseudo);
+  }
+  // M639: animation keyframes channel (virtual-clock sampling in the render plan).
+  // Explicit deps win over the resolver registry (`getKeyframes(name)`), mirroring
+  // the box-extras / background-layers provider resolution above. Absent providers
+  // leave frames byte-identical to the static-style path.
+  const directKeyframesOf = deps.keyframesOf !== undefined
+    ? deps.keyframesOf
+    : (deps.getKeyframes !== undefined ? deps.getKeyframes : null);
+  let keyframesProvider = directKeyframesOf;
+  if ((keyframesProvider === null || keyframesProvider === undefined)
+    && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getKeyframes === 'function') {
+    keyframesProvider = (name) => styleResolver.getKeyframes(name);
+  }
+  if (keyframesProvider === undefined) keyframesProvider = null;
   let frameBoxExtrasCache = null;
+  let frameBackgroundLayersCache = null;
+  let framePseudoBackgroundLayersCache = null;
   let frameSideTablesCache = null;
   let frameSideTablesComputed = false;
 
@@ -426,6 +475,47 @@ export function createAirRuntime(deps) {
       value = null;
     }
     if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
+    return value;
+  }
+
+  function readBackgroundLayers(node) {
+    if (!backgroundLayersProvider || !node || typeof node !== 'object') return null;
+    if (frameBackgroundLayersCache && frameBackgroundLayersCache.has(node)) return frameBackgroundLayersCache.get(node);
+    let value = null;
+    try {
+      const raw = backgroundLayersProvider(node);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_backgroundLayersError) {
+      value = null;
+    }
+    if (frameBackgroundLayersCache) frameBackgroundLayersCache.set(node, value);
+    return value;
+  }
+
+  function readPseudoBackgroundLayers(node, pseudo) {
+    if (!pseudoBackgroundLayersProvider || !node || typeof node !== 'object') return null;
+    if (!framePseudoBackgroundLayersCache) {
+      try {
+        const raw = pseudoBackgroundLayersProvider(node, pseudo);
+        return Array.isArray(raw) ? raw : null;
+      } catch (_pseudoBackgroundLayersError) {
+        return null;
+      }
+    }
+    let byPseudo = framePseudoBackgroundLayersCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      framePseudoBackgroundLayersCache.set(node, byPseudo);
+    }
+    if (byPseudo.has(pseudo)) return byPseudo.get(pseudo);
+    let value = null;
+    try {
+      const raw = pseudoBackgroundLayersProvider(node, pseudo);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_pseudoBackgroundLayersError) {
+      value = null;
+    }
+    byPseudo.set(pseudo, value);
     return value;
   }
 
@@ -953,6 +1043,9 @@ export function createAirRuntime(deps) {
     const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
       || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
     const keyResolver = explicitResolver || makeGlyphKeyResolver(atlas, options.font);
+    // M625: forward the node's inherited/resolved -webkit-text-stroke so the atlas
+    // emitter expands quads (M613); absent/invalid strokes omit the option entirely.
+    const stroke = ctx && ctx.style ? normalizeTextStrokeRecord(ctx.style.textStroke) : null;
     const quads = emit({
       lines,
       atlas,
@@ -963,6 +1056,7 @@ export function createAirRuntime(deps) {
       font: options.font,
       keyResolver,
       skipMissing: true,
+      ...(stroke ? { textStroke: { width: stroke.width, color: { r: stroke.color[0], g: stroke.color[1], b: stroke.color[2], a: stroke.color[3] } } } : null),
     });
     if (!Array.isArray(quads)) return null;
     return quads;
@@ -1276,6 +1370,8 @@ export function createAirRuntime(deps) {
     };
     diagnostics.beginFrame();
     frameBoxExtrasCache = new Map();
+    frameBackgroundLayersCache = new Map();
+    framePseudoBackgroundLayersCache = new Map();
     invalidateFrameSideTables();
     let phase = 'viewport';
     try {
@@ -1365,6 +1461,17 @@ export function createAirRuntime(deps) {
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
         boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
+        backgroundLayersOf: backgroundLayersProvider ? readBackgroundLayers : undefined,
+        pseudoBackgroundLayersOf: pseudoBackgroundLayersProvider ? readPseudoBackgroundLayers : undefined,
+        rootFontSize: deps.rootFontSize,
+        maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
+        pseudoElements: deps.pseudoElements,
+        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
+        keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
+        animationTimeMs: typeof timestamp === 'number' && Number.isFinite(timestamp)
+          ? timestamp
+          : (readNow() === null ? undefined : readNow()),
+        animationStartMs: deps.animationStartMs,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });

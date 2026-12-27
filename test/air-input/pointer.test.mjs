@@ -728,7 +728,8 @@ test('multi-touch hover tracks each active touch target and falls back to remain
   assert.equal(a._hasPseudo('hover'), true);
   assert.equal(b._hasPseudo('hover'), false);
   touch('pointermove', 160, 11, 1012);
-  assert.equal(h.bridge.getState().hovered, b, 'remaining touch hover follows its move target');
+  // M637 隐式触摸捕获：活动 touch 的 move 重定向到其按下目标（a），不再按裸命中跟随 b。
+  assert.equal(h.bridge.getState().hovered, a, 'implicit touch capture keeps the remaining touch hover on its down target');
   touch('pointercancel', 160, 11, 1016);
   assert.equal(h.bridge.getState().hovered, null);
   assert.equal(a._hasPseudo('hover'), false);

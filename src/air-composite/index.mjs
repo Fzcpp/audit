@@ -26,6 +26,7 @@ export {
   groupLayerShaderSources,
   normalizeLayerBlendMode,
   classifyLayerBlendMode,
+  normalizeBlendHook,
   normalizeMatrix2D,
   multiplyAffine2D,
   IDENTITY_MATRIX_2D,
@@ -56,3 +57,10 @@ export {
   computeBackdropBlurRegion,
   isBackdropBlurItem,
 } from './backdrop-blur-pass.mjs';
+
+export {
+  createCompositePipeline,
+  createCompositePipelineError,
+  COMPOSITE_PIPELINE_ERROR_CODES,
+  COMPOSITE_PIPELINE_PHASES,
+} from './composite-pipeline.mjs';
