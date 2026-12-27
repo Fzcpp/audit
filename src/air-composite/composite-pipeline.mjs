@@ -553,6 +553,14 @@ export function createCompositePipeline(options = {}) {
       appliedCount: backdropResult ? backdropResult.appliedCount || 0 : 0,
       skippedCount: backdropResult ? backdropResult.skippedCount || 0 : 0,
       itemCount: backdropResult ? backdropResult.itemCount || 0 : 0,
+      // Live-canvas reporting (M746): surfaced from the backdrop step so hosts can
+      // assert menu-scrim blur snapshotted the live canvas in frame order.
+      liveCanvas: backdropResult ? Boolean(backdropResult.liveCanvas) : false,
+      liveCanvasItems: backdropResult ? backdropResult.liveCanvasItems || 0 : 0,
+      flushedSnapshots: backdropResult ? backdropResult.flushedSnapshots || 0 : 0,
+      snapshotSources: backdropResult && Array.isArray(backdropResult.snapshotSources)
+        ? backdropResult.snapshotSources.slice()
+        : [],
       backdrop: backdropResult,
       backdropBlur: backdropResult,
       backdropResult,
@@ -580,6 +588,12 @@ export function createCompositePipeline(options = {}) {
       failedLayerName: exec && exec.layer ? exec.layer.name : null,
       failedLayerIndex: exec && exec.layer ? exec.layer.index : null,
       failedItemIndex: backdropResult && backdropResult.failedItemIndex !== undefined ? backdropResult.failedItemIndex : null,
+      liveCanvas: backdropResult ? Boolean(backdropResult.liveCanvas) : false,
+      liveCanvasItems: backdropResult ? backdropResult.liveCanvasItems || 0 : 0,
+      flushedSnapshots: backdropResult ? backdropResult.flushedSnapshots || 0 : 0,
+      snapshotSources: backdropResult && Array.isArray(backdropResult.snapshotSources)
+        ? backdropResult.snapshotSources.slice()
+        : [],
       appliedCount: backdropResult ? backdropResult.appliedCount || 0 : 0,
       backdrop: backdropResult,
       backdropBlur: backdropResult,

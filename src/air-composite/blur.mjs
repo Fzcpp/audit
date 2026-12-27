@@ -1,6 +1,7 @@
 import { createFboPool } from './fbo-pool.mjs';
 
 const GL_FALLBACK = Object.freeze({
+  FLUSH: 0xaa11,
   TEXTURE_2D: 0x0de1,
   TEXTURE0: 0x84c0,
   TEXTURE_BINDING_2D: 0x8069,
@@ -1059,6 +1060,11 @@ export function runBackdropPass(options = {}) {
   const [wx, wy, ww, wh] = plan.windowRect;
 
   const earlyRelease = options.earlyRelease === true;
+  // Live-canvas snapshot ordering (M746): `liveCanvas` reports whether the backdrop was
+  // snapshotted from the default (live canvas) framebuffer; `snapshotFlushed` records that the
+  // pre-snapshot flush() ran. Both are pure reporting fields (no GL reads) so empty/sourceless
+  // passes stay byte-identical apart from these two fields. Hosts that own frame ordering must
+  // still call the pass after the live canvas content is drawn (M735 link 3).
   const result = {
     passCount: 0,
     drawCalls: 0,
@@ -1077,6 +1083,9 @@ export function runBackdropPass(options = {}) {
     earlyRelease,
     tintColor: tint,
     plan,
+    liveCanvas: !sourceTexture,
+    snapshotFlushed: false,
+    snapshotSource: sourceTexture ? 'sourceTexture' : 'live-canvas',
   };
 
   if (plan.empty) {
@@ -1236,6 +1245,13 @@ export function runBackdropPass(options = {}) {
         throw new Error('runBackdropPass: gl.copyTexSubImage2D or gl.blitFramebuffer is required for framebuffer snapshots');
       }
       if (copyW > 0 && copyH > 0) {
+        // Live-canvas ordering (M746, from M731 P0 / M733 P1 / M735 B1): the backdrop source is
+        // usually the shared live WebGL2 canvas the game just painted this tick (default
+        // framebuffer). Issue flush() so the game pass is submitted before the snapshot copy
+        // reads the drawing buffer; the per-item sequential snapshot already reads the target
+        // after earlier items composited, so no cross-frame stale capture is possible here.
+        callIf(gl, 'flush');
+        result.snapshotFlushed = true;
         // Copy from the caller's DRAW framebuffer (explicit null for the default framebuffer).
         // READ_FRAMEBUFFER must never be the snapshot FBO: its color attachment is the copy target
         // texture, which would form a WebGL2 feedback loop (INVALID_OPERATION).

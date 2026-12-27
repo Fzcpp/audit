@@ -219,6 +219,30 @@ function normalizeComposite(value) {
   return value;
 }
 
+const COMPOSITE_OPTION_PASSTHROUGHS = Object.freeze([
+  'fboPool', 'blur', 'layers', 'throwOnError', 'errorMode', 'earlyRelease',
+  'algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'tintColor',
+]);
+
+// M745: options.compositeOptions tunes the assembly-owned default composite
+// pipeline (forwarded keys only; `viewport`/`gl` stay assembly-owned so a
+// resize can never fight the factory viewport). Ignored entirely when an
+// explicit options.composite hook is supplied (caller-owned wins).
+function normalizeCompositeOptions(value) {
+  if (value === undefined || value === null) return {};
+  if (!isPlainObject(value)) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.compositeOptions must be a plain object',
+    );
+  }
+  const out = {};
+  for (const key of COMPOSITE_OPTION_PASSTHROUGHS) {
+    if (value[key] !== undefined) out[key] = value[key];
+  }
+  return out;
+}
+
 // True when the resolver exposes pseudo resolution/content accessors AND currently captured at
 // least one pseudo-element rule. StyleResolver keeps the parsed pseudo rules in `_pseudoRules`
 // (checked without allocating the copied array `getPseudoRules()` returns); custom resolvers fall
@@ -303,6 +327,10 @@ function resolverSideTablesView(resolver) {
  * @param {function} [options.loadFont] override for `platform.loadFont(family, bytes)`
  * @param {boolean} [options.rasterizeMissingGlyphs] default true
  * @param {object} [options.composite] optional composite hook object
+ * @param {object} [options.compositeOptions] default-pipeline passthroughs (M745):
+ *   `fboPool`/`blur`/`layers`/`throwOnError`/`errorMode`/`earlyRelease`/
+ *   `algorithm`/`levels`/`dpr`/`scale`/`blurScale`/`tintColor`; ignored when
+ *   `options.composite` is supplied
  * @param {object} [options.resourceMap] image resource table passed to render plan
  * @param {Array|Map|object|string} [options.images] image descriptors decoded into textures and
  *   merged into the render-plan resource map (see image-resources.mjs)
@@ -343,6 +371,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   const html = normalizeHtml(options.html);
   const cssTexts = normalizeCssTexts(options.cssTexts);
   const composite = normalizeComposite(options.composite);
+  const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
   const imageSpecs = normalizeImageDescriptors(options.images);
   const viewportPinned = options.viewport !== undefined && options.viewport !== null;
@@ -615,12 +644,21 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     // Explicit options.composite wins and stays caller-owned; otherwise create the default
     // air-composite pipeline (no-op for plans without backdrop-blur items / layers) and own its
-    // disposal.
+    // disposal. M745: air-composite prefers the per-frame ctx viewport (the
+    // runtime reads the live platform viewport every frame) and only falls
+    // back to the factory viewport, so the factory value is a cold-start
+    // fallback — a pinned viewport leaves ctx and fallback identical.
+    // compositeOptions passthroughs tune the default pipeline
+    // (fboPool/layers/blur...); viewport/gl stay assembly-owned.
     if (composite) {
       runtimeComposite = composite;
     } else {
       try {
-        compositePipeline = createCompositePipeline({ gl, viewport: initialViewport });
+        compositePipeline = createCompositePipeline({
+          ...compositeOptions,
+          gl,
+          viewport: resolvedViewport,
+        });
         runtimeComposite = compositePipeline;
       } catch (err) {
         throw airAssemblyError(

@@ -10,6 +10,11 @@ import {
   ENV_ASPECT,
   ENV_COLOR_GAMUT,
   ENV_COLOR_SCHEME,
+  ENV_SAFE_AREA_INSET_TOP,
+  ENV_SAFE_AREA_INSET_RIGHT,
+  ENV_SAFE_AREA_INSET_BOTTOM,
+  ENV_SAFE_AREA_INSET_LEFT,
+  SAFE_AREA_EDGE_BITS,
   createEnvState,
   computeEnvMaskFromMediaQueries,
   compileMediaQuery,
@@ -31,7 +36,14 @@ const ENV_BIT_LIST = [
   ENV_ASPECT,
   ENV_COLOR_GAMUT,
   ENV_COLOR_SCHEME,
+  ENV_SAFE_AREA_INSET_TOP,
+  ENV_SAFE_AREA_INSET_RIGHT,
+  ENV_SAFE_AREA_INSET_BOTTOM,
+  ENV_SAFE_AREA_INSET_LEFT,
 ];
+
+const SAFE_AREA_MASK = ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_RIGHT
+  | ENV_SAFE_AREA_INSET_BOTTOM | ENV_SAFE_AREA_INSET_LEFT;
 
 function maskBits(mask) {
   const bits = [];
@@ -84,9 +96,27 @@ function normalizeEnvInput(envOrOptions) {
   return createEnvState(envOrOptions || {});
 }
 
-function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compiledQueries) {
+function safeAreaMaskFromValues(values) {
+  let mask = 0;
+  if (!values || typeof values !== 'object') return mask;
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (value === true) {
+      mask |= SAFE_AREA_MASK;
+      continue;
+    }
+    const text = String(value);
+    for (const edge of ['top', 'right', 'bottom', 'left']) {
+      if (text.includes(`safe-area-inset-${edge}`)) mask |= SAFE_AREA_EDGE_BITS[edge];
+    }
+    void key;
+  }
+  return mask;
+}
+
+function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compiledQueries, extraLayoutMask = 0) {
   const mediaMask = computeEnvMaskFromMediaQueries(mediaQueries);
-  let layoutMask = 0;
+  let layoutMask = extraLayoutMask;
   if (usesRootPx) layoutMask |= ENV_ROOT_PX;
   if (usesDpr) layoutMask |= ENV_DPR;
   const envMask = mediaMask | layoutMask;
@@ -96,6 +126,10 @@ function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compi
   if (envMask & ENV_H) dependencies.push('height');
   if (envMask & ENV_DPR) dependencies.push('dpr');
   if (envMask & ENV_ROOT_PX) dependencies.push('rootPx');
+  if (envMask & ENV_SAFE_AREA_INSET_TOP) dependencies.push('safe-area-inset-top');
+  if (envMask & ENV_SAFE_AREA_INSET_RIGHT) dependencies.push('safe-area-inset-right');
+  if (envMask & ENV_SAFE_AREA_INSET_BOTTOM) dependencies.push('safe-area-inset-bottom');
+  if (envMask & ENV_SAFE_AREA_INSET_LEFT) dependencies.push('safe-area-inset-left');
 
   const subscriptions = compiledQueries.map((compiled) => Object.freeze({
     query: compiled.query,
@@ -233,6 +267,29 @@ export class EnvDependencyRegistry {
     ]);
     const usesRootPx = Boolean(opts.usesRootPx ?? opts.dependsOnRootPx ?? false);
     const usesDpr = Boolean(opts.usesDpr ?? opts.dependsOnDpr ?? false);
+    const usesSafeArea = opts.usesSafeArea !== undefined ? Boolean(opts.usesSafeArea)
+      : opts.dependsOnSafeArea !== undefined ? Boolean(opts.dependsOnSafeArea)
+      : null;
+    const safeAreaLayoutMask = (() => {
+      let mask = 0;
+      const candidates = [
+        opts.safeAreaValues,
+        opts.envValues,
+        opts.values,
+        opts.declarations,
+      ];
+      for (const candidate of candidates) {
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          mask |= safeAreaMaskFromValues(candidate);
+        }
+      }
+      if (usesSafeArea === true) mask |= SAFE_AREA_MASK;
+      if (opts.usesSafeAreaInsetTop === true || opts.dependsOnSafeAreaInsetTop === true) mask |= ENV_SAFE_AREA_INSET_TOP;
+      if (opts.usesSafeAreaInsetRight === true || opts.dependsOnSafeAreaInsetRight === true) mask |= ENV_SAFE_AREA_INSET_RIGHT;
+      if (opts.usesSafeAreaInsetBottom === true || opts.dependsOnSafeAreaInsetBottom === true) mask |= ENV_SAFE_AREA_INSET_BOTTOM;
+      if (opts.usesSafeAreaInsetLeft === true || opts.dependsOnSafeAreaInsetLeft === true) mask |= ENV_SAFE_AREA_INSET_LEFT;
+      return mask;
+    })();
 
     const extraMask = (() => {
       let mask = 0;
@@ -248,13 +305,15 @@ export class EnvDependencyRegistry {
       && existing.usesRootPx === usesRootPx
       && existing.usesDpr === usesDpr
       && existing._extraMask === extraMask
+      && existing._safeAreaLayoutMask === safeAreaLayoutMask
       && existing.mediaQueries.length === mediaQueries.length
       && existing.mediaQueries.every((q, i) => q === mediaQueries[i])) {
       return existing.record;
     }
 
     const compiledQueries = mediaQueries.map((q) => compileMediaQuery(q));
-    const entry = buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compiledQueries);
+    const entry = buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compiledQueries, safeAreaLayoutMask);
+    entry._safeAreaLayoutMask = safeAreaLayoutMask;
     entry._extraMask = extraMask;
     if (extraMask) {
       entry.envMask |= extraMask;
@@ -264,6 +323,10 @@ export class EnvDependencyRegistry {
     if (extraMask & ENV_H) entry.dependencies = [...new Set([...entry.dependencies, 'height'])];
     if (extraMask & ENV_DPR) entry.dependencies = [...new Set([...entry.dependencies, 'dpr'])];
     if (extraMask & ENV_ROOT_PX) entry.dependencies = [...new Set([...entry.dependencies, 'rootPx'])];
+    if (extraMask & ENV_SAFE_AREA_INSET_TOP) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-top'])];
+    if (extraMask & ENV_SAFE_AREA_INSET_RIGHT) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-right'])];
+    if (extraMask & ENV_SAFE_AREA_INSET_BOTTOM) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-bottom'])];
+    if (extraMask & ENV_SAFE_AREA_INSET_LEFT) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-left'])];
 
     const record = makePublicRecord(entry, this.envState);
     entry.record = record;
@@ -383,6 +446,12 @@ export class EnvDependencyRegistry {
     if (Math.abs(prev.aspectRatio - next.aspectRatio) > 1e-12) bits |= ENV_ASPECT;
     if (prev.colorGamut !== next.colorGamut) bits |= ENV_COLOR_GAMUT;
     if (prev.colorScheme !== next.colorScheme) bits |= ENV_COLOR_SCHEME;
+    const prevInsets = prev.safeAreaInsets || {};
+    const nextInsets = next.safeAreaInsets || {};
+    if (prevInsets.top !== nextInsets.top) bits |= ENV_SAFE_AREA_INSET_TOP;
+    if (prevInsets.right !== nextInsets.right) bits |= ENV_SAFE_AREA_INSET_RIGHT;
+    if (prevInsets.bottom !== nextInsets.bottom) bits |= ENV_SAFE_AREA_INSET_BOTTOM;
+    if (prevInsets.left !== nextInsets.left) bits |= ENV_SAFE_AREA_INSET_LEFT;
     return bits;
   }
 
@@ -394,8 +463,31 @@ export class EnvDependencyRegistry {
     if (partial.viewport && typeof partial.viewport === 'object') {
       Object.assign(vpPatch, partial.viewport);
     }
-    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation']) {
+    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area']) {
       if (partial[key] !== undefined) vpPatch[key] = partial[key];
+    }
+    // Fold the inset patch into the same setViewport call as the geometry:
+    // a `safeArea`-keyed rect must derive against the PATCHED window size,
+    // and bare rect edges must never reach the normalizer unwrapped (a bare
+    // {top,right,bottom,left} map is read as inset distances). Precedence:
+    // top-level keys win over viewport-nested keys, safeAreaInsets wins over
+    // the safeArea rect form.
+    if (partial.viewport && typeof partial.viewport === 'object') {
+      if (partial.viewport.safeArea !== undefined || partial.viewport['safe-area'] !== undefined) {
+        vpPatch.safeArea = partial.viewport.safeArea ?? partial.viewport['safe-area'];
+      }
+      if (partial.viewport.safeAreaInsets !== undefined) {
+        delete vpPatch.safeArea;
+        vpPatch.safeAreaInsets = partial.viewport.safeAreaInsets;
+      }
+    }
+    if (partial.safeArea !== undefined || partial['safe-area'] !== undefined) {
+      delete vpPatch.safeAreaInsets;
+      vpPatch.safeArea = partial.safeArea ?? partial['safe-area'];
+    }
+    if (partial.safeAreaInsets !== undefined) {
+      delete vpPatch.safeArea;
+      vpPatch.safeAreaInsets = partial.safeAreaInsets;
     }
     if (Object.keys(vpPatch).length > 0) env.setViewport(vpPatch);
 
@@ -411,7 +503,7 @@ export class EnvDependencyRegistry {
 
     const handled = new Set([
       'viewport', 'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
-      'feature', 'name', 'value', 'features',
+      'feature', 'name', 'value', 'features', 'safeArea', 'safeAreaInsets', 'safe-area',
     ]);
     for (const [key, value] of Object.entries(partial)) {
       if (handled.has(key) || value === undefined) continue;
@@ -429,6 +521,14 @@ export class EnvDependencyRegistry {
 
   setFeature(name, value) {
     return this.applyEnvChange({ feature: name, value });
+  }
+
+  setSafeAreaInsets(input) {
+    return this.applyEnvChange({ safeAreaInsets: input });
+  }
+
+  setSafeAreaInset(edgeOrName, value) {
+    return this.applyEnvChange({ feature: edgeOrName, value });
   }
 
   applyEnvChange(nextEnvPartial = {}, options = {}) {
@@ -551,6 +651,7 @@ export class EnvDependencyRegistry {
 
   _instanceAxisHit(entry, info, changedEnvBits) {
     if (!info) return true;
+    if ((changedEnvBits & SAFE_AREA_MASK & entry.envMask) !== 0) return true;
     if ((changedEnvBits & NON_AXIS_MASK & entry.envMask) !== 0) return true;
     if (info.dependsOnViewport === false) return false;
     if (Array.isArray(info.dims) && info.dims.length > 0) {
@@ -593,7 +694,12 @@ export class EnvDependencyRegistry {
       if ((changedEnvBits & entry.envMask & ENV_H) !== 0) labels.push('ENV_H(height)');
       if ((changedEnvBits & entry.envMask & ENV_DPR) !== 0) labels.push('ENV_DPR');
       if (rootHit) labels.push('ENV_ROOT_PX(rootPx)');
-      if ((changedEnvBits & entry.envMask & ~(ENV_W | ENV_H | ENV_DPR | ENV_ROOT_PX)) !== 0) labels.push(`envBits(${changedEnvBits & entry.envMask})`);
+      if ((changedEnvBits & entry.envMask & SAFE_AREA_MASK) !== 0) {
+        for (const edge of ['top', 'right', 'bottom', 'left']) {
+          if ((changedEnvBits & entry.envMask & SAFE_AREA_EDGE_BITS[edge]) !== 0) labels.push(`safe-area-inset-${edge}`);
+        }
+      }
+      if ((changedEnvBits & entry.envMask & ~(ENV_W | ENV_H | ENV_DPR | ENV_ROOT_PX | SAFE_AREA_MASK)) !== 0) labels.push(`envBits(${changedEnvBits & entry.envMask})`);
       const reasonPrefix = rootHit ? 'rootPx-dependency-changed' : 'env-dependency-changed';
       return {
         ...base,

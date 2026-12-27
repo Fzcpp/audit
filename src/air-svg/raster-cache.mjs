@@ -7,7 +7,10 @@
  * by the serialized markup plus target size, device-pixel ratio and color,
  * so identical renders decode once. The optional `color` option seeds the
  * inherited color (serializeSvgNode semantics); `overrideColor` forces the
- * root color and overrides any authored/resolved root color. Concurrent
+ * root color and overrides any authored/resolved root color; `customProps`
+ * (plain object or Map) supplies the var() scope for both (M742 — values
+ * containing `var(...)` resolve against the scope and reject with
+ * SERIALIZE_FAILED when they remain unresolvable). Concurrent
  * requests for the same key share one in-flight decode; failures reject with
  * a structured `SvgRasterError` and are never cached. markDirty(node)
  * drops every entry derived from the given node and from any registered
@@ -306,6 +309,7 @@ export function createSvgRasterCache(options = {}) {
         height,
         color,
         overrideColor,
+        customProps: opts.customProps,
         resolveStyle: opts.resolveStyle,
       });
     } catch (err) {

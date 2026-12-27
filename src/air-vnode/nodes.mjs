@@ -84,7 +84,7 @@
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
-  ASCII_WHITESPACE_RE,
+  ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
@@ -624,6 +624,136 @@ function installGenericReflection(el) {
       set(v) { this.setAttribute('name', v == null ? '' : String(v)); },
     });
   }
+  // M751 表单反射面（均按内容属性直读/直写，与既有 title/name 同口径；
+  // 布尔属性缺失为 false；maxlength/minlength 为 signed long，-1 表示无限制；
+  // 数字属性非法/缺失回退规范默认值）。
+  const tag = el._tagLower;
+  const defineStr = (prop, attr, fallback = '') => {
+    Object.defineProperty(el, prop, {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get(attr); return v === undefined ? fallback : v; },
+      set(v) { this.setAttribute(attr, v == null ? '' : String(v)); },
+    });
+  };
+  const defineBool = (prop, attr) => {
+    Object.defineProperty(el, prop, {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has(attr); },
+      set(v) { if (Boolean(v)) this.setAttribute(attr, ''); else this.removeAttribute(attr); },
+    });
+  };
+  const defineLong = (prop, attr, fallback) => {
+    Object.defineProperty(el, prop, {
+      configurable: true, enumerable: false,
+      get() {
+        const raw = this._attrs.get(attr);
+        if (raw === undefined) return fallback;
+        const n = parseHtmlFloatLikeInt(raw);
+        return n === null ? fallback : n;
+      },
+      set(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw new TypeError(`${prop} must be a finite number on <${el._tagLower}>`);
+        this.setAttribute(attr, String(Math.trunc(n)));
+      },
+    });
+  };
+  if (tag === 'input' || tag === 'button') defineBool('autofocus', 'autofocus');
+  if (tag === 'input' || tag === 'textarea') defineBool('readOnly', 'readonly');
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') defineBool('required', 'required');
+  if (tag === 'input' || tag === 'textarea') {
+    defineLong('maxLength', 'maxlength', -1);
+    defineLong('minLength', 'minlength', -1);
+  }
+  if (tag === 'input') {
+    // size 为 unsigned long，反射默认 20（规范 HTMLInputElement.size）。
+    Object.defineProperty(el, 'size', {
+      configurable: true, enumerable: false,
+      get() { return readUnsignedAttr(this, 'size', 20); },
+      set(v) { this.setAttribute('size', String(toUnsignedInt(v, 0))); },
+    });
+    defineStr('placeholder', 'placeholder');
+    defineStr('alt', 'alt');
+    defineStr('autocomplete', 'autocomplete');
+    defineStr('pattern', 'pattern');
+    defineStr('list', 'list');
+    defineStr('accept', 'accept');
+    defineStr('dirName', 'dirname');
+    defineStr('src', 'src');
+  }
+  if (tag === 'textarea') {
+    Object.defineProperty(el, 'rows', {
+      configurable: true, enumerable: false,
+      get() { return readUnsignedAttr(this, 'rows', 2); },
+      set(v) { this.setAttribute('rows', String(toUnsignedInt(v, 0))); },
+    });
+    Object.defineProperty(el, 'cols', {
+      configurable: true, enumerable: false,
+      get() { return readUnsignedAttr(this, 'cols', 20); },
+      set(v) { this.setAttribute('cols', String(toUnsignedInt(v, 0))); },
+    });
+    defineStr('placeholder', 'placeholder');
+    defineStr('wrap', 'wrap', 'soft');
+    defineStr('autocomplete', 'autocomplete');
+    defineStr('dirName', 'dirname');
+  }
+  if (tag === 'button') {
+    // button.type（M751）：枚举 IDL，缺失/非法回退 'submit'，合法值小写读回；
+    // setter 非法值不写属性（枚举反射的规范容忍）。
+    Object.defineProperty(el, 'type', {
+      configurable: true, enumerable: false,
+      get() {
+        const v = (this._attrs.get('type') || 'submit').toLowerCase();
+        return v === 'submit' || v === 'reset' || v === 'button' ? v : 'submit';
+      },
+      set(v) {
+        const s = v == null ? '' : String(v).toLowerCase();
+        if (s === 'submit' || s === 'reset' || s === 'button') this.setAttribute('type', s);
+      },
+    });
+    defineStr('formAction', 'formaction');
+    // formMethod/formEnctype/formTarget 读取规范化小写并回退默认（get/post、
+    // application/x-www-form-urlencoded、_self）；setter 只认合法枚举外忽略近似：
+    // 合法值写回小写，非法值按规范不写属性（枚举 setter 无效值被忽略）。
+    Object.defineProperty(el, 'formMethod', {
+      configurable: true, enumerable: false,
+      get() {
+        const v = (this._attrs.get('formmethod') || 'get').toLowerCase();
+        return v === 'post' || v === 'dialog' ? v : 'get';
+      },
+      set(v) {
+        const s = v == null ? '' : String(v).toLowerCase();
+        if (s === 'get' || s === 'post' || s === 'dialog') this.setAttribute('formmethod', s);
+      },
+    });
+    defineStr('formEnctype', 'formenctype', 'application/x-www-form-urlencoded');
+    defineStr('formTarget', 'formtarget', '_self');
+    defineBool('formNoValidate', 'formnovalidate');
+    // button.value 走原型 value 存取（_value 脏模型），不在此重定义。
+  }
+  if (tag === 'form') {
+    defineStr('action', 'action');
+    defineStr('method', 'method');
+    defineStr('enctype', 'enctype', 'application/x-www-form-urlencoded');
+    defineStr('target', 'target', '_self');
+    defineStr('acceptCharset', 'accept-charset');
+    defineStr('autocomplete', 'autocomplete');
+    defineStr('name', 'name');
+    defineStr('rel', 'rel');
+  }
+  if (tag === 'label') {
+    defineStr('htmlFor', 'for');
+  }
+  if (tag === 'optgroup') {
+    defineStr('label', 'label');
+  }
+  if (tag === 'option') {
+    // option.label/disabled 已有单一定义（label 在 installOptionSurface，
+    // disabled 走原型访问器只反射自身内容属性），此处不重复定义以免遮蔽。
+  }
+  if (tag === 'fieldset') {
+    defineStr('name', 'name');
+  }
 }
 
 /**
@@ -1043,6 +1173,13 @@ function createLiveOptionCollection(selectEl, selectedOnly) {
     configurable: true,
     writable: true,
   });
+  // M751 HTMLOptionsCollection.selectedIndex：转发 select.selectedIndex
+  // （读为首个选中序号，无选中 -1；写同 select 语义）。selectedOptions 只读。
+  Object.defineProperty(target, 'selectedIndex', {
+    configurable: true, enumerable: false,
+    get() { return selectedOnly ? undefined : selectEl.selectedIndex; },
+    set(v) { if (!selectedOnly) selectEl.selectedIndex = v; },
+  });
   for (const name of LIVE_ARRAY_METHODS) {
     const fn = Array.prototype[name];
     if (typeof fn !== 'function') continue;
@@ -1097,7 +1234,38 @@ function createLiveOptionCollection(selectEl, selectedOnly) {
         if (!selectedOnly) selectEl.length = value;
         return true;
       }
-      if (isIndexKey(prop)) return true;
+      if (isIndexKey(prop)) {
+        if (selectedOnly) return true;
+        // M751: HTMLOptionsCollection 索引赋值（规范 legacy indexed setter）：
+        // 值为 option 元素时替换该位置（原 option 脱离父节点、新 option 按
+        // selectOptionList 位置语义插入）；值为 null 按规范删除该位置？
+        // 实证：options[i]=null 在浏览器中删除该 option？——WHATWG indexed
+        // setter 规定 null 删除、元素则替换。非 option 元素抛 TypeError。
+        // 越界（i>length）忽略（规范：大于长度的索引以空 option 填充？——
+        // legacy 处理按「替换缺失位置」不填充，vnode 取忽略更安全）。
+        const i = Number(prop);
+        if (i < 0) return true;
+        const list = selectOptionList(selectEl);
+        if (value === null || value === undefined) {
+          if (i >= list.length) return true;
+          const victim = list[i];
+          if (victim && victim.parentNode) victim.parentNode._detachChild(victim);
+          return true;
+        }
+        if (!value || value.nodeType !== 1 || value._tagLower !== 'option') {
+          throw new TypeError('HTMLOptionsCollection index assignment requires an option element or null');
+        }
+        if (i >= list.length) return true;
+        const victim = list[i];
+        if (victim === value) return true;
+        const parent = victim.parentNode;
+        // 插入新 option 到 victim 之前再摘除 victim（保持选区设定后运行）。
+        if (parent) parent.insertBefore(value, victim);
+        else selectEl.appendChild(value);
+        if (victim.parentNode) victim.parentNode._detachChild(victim);
+        runSelectSelectednessSetting(selectEl);
+        return true;
+      }
       return Reflect.set(t, prop, value);
     },
   });
@@ -1480,7 +1648,9 @@ const VALIDITY_FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooL
 function isValidationCandidate(el) {
   const tag = el._tagLower;
   if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'button') return false;
-  if (el._attrs.has('disabled')) return false;
+  // M751: effective-disabled（含 fieldset 祖先继承，legend 豁免）barred from validation。
+  // .disabled IDL 只反映自身属性，故此处显式并入祖先继承判定。
+  if (el._attrs.has('disabled') || isAncestorFieldsetDisabled(el)) return false;
   if ((tag === 'input' || tag === 'textarea') && el._attrs.has('readonly')) return false;
   if (tag === 'input') {
     const t = inputEffectiveType(el);
@@ -1510,6 +1680,25 @@ function computeValidity(el) {
   } else if (tag === 'input' || tag === 'textarea') {
     const v = el.value === undefined ? '' : el.value;
     const type = tag === 'input' ? inputEffectiveType(el) : 'textarea';
+    // M751 badInput：值净化把非空原始输入吞为 '' 的类型（number/range 与日期家族），
+    // 且原始串非空时置 badInput（规范：user agent 无法把输入解析为值）。
+    // 原始串来源与 value getter 同口径：_valueDirty 时 _value，否则内容属性 value，
+    // 再回落到 _value（见 VElement.value getter）。空串不算 badInput。
+    // 注意：setAttribute('value','abc') 在未脏时写 _value='abc'，故同口径可捕获。
+    if (tag === 'input' && v === '') {
+      const badType = type === 'number' || type === 'range' || type === 'date'
+        || type === 'month' || type === 'week' || type === 'time' || type === 'datetime-local';
+      if (badType) {
+        let raw = '';
+        if (el._valueDirty && el._value !== undefined) raw = el._value;
+        else {
+          const a = el._attrs.get('value');
+          if (a !== undefined) raw = a;
+          else if (el._value !== undefined) raw = el._value;
+        }
+        if (raw !== '' && raw !== null && raw !== undefined) out.badInput = true;
+      }
+    }
     if (required && v === '') out.valueMissing = true;
     if (v !== '') {
       if (type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) out.typeMismatch = true;
@@ -2378,6 +2567,148 @@ function radioNodeListFor(formEl, name) {
   return formEl._radioNodeLists.get(name);
 }
 
+/** M751: <form> 命名访问器单点（HTMLFormElement named getter）。与
+ *  HTMLFormControlsCollection 的 namedItem 同匹配口径（元素 id 或 name），
+ *  但无匹配返回 undefined（namedItem 返回 null），多匹配返回稳定
+ *  RadioNodeList、唯一匹配返回元素本身。内置面（elements/length/submit/
+ *  requestSubmit/reset/checkValidity/reportValidity/noValidate 与全部反射/
+ *  原型面）由调用方先行短路，此处只在 `!(prop in target)` 时被调用。 */
+function formNamedItem(formEl, name) {
+  const matches = formElementsOf(formEl).filter(
+    (el) => el._attrs.get('id') === name || (el._attrs.get('name') ?? null) === name,
+  );
+  if (matches.length === 0) return undefined;
+  if (matches.length === 1) return matches[0];
+  return radioNodeListFor(formEl, name);
+}
+
+/** M751: fieldset 后代 listed 控件（树序，含嵌套 fieldset 内的控件；
+ *  控件本身即视为后代，不含 fieldset 自身）。与 formElementsOf 同口径
+ *  返回 NodeList 快照供 live 集合每次读取重算。 */
+function fieldsetElementsOf(fieldsetEl) {
+  const out = [];
+  if (!fieldsetEl || fieldsetEl.nodeType !== 1) return makeNodeList(out);
+  const visit = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType === 1) {
+        if (FORM_LISTED_TAGS.has(c._tagLower)) out.push(c);
+        visit(c);
+      } else if (c.nodeType === 11) visit(c);
+    }
+  };
+  visit(fieldsetEl);
+  return makeNodeList(out);
+}
+
+/** M751: fieldset.elements live 集合（镜像 createLiveFormElements 形态，
+ *  稳定身份、length/索引/item 与数组方法每次读取重算；HTMLFieldSetElement
+ *  的 elements 无 namedItem，多 id/name 匹配只经索引访问）。 */
+function createLiveFieldsetElements(fieldsetEl) {
+  const read = () => fieldsetElementsOf(fieldsetEl);
+  const target = [];
+  Object.defineProperty(target, 'item', {
+    value: function item(index) {
+      const list = read();
+      const i = Math.trunc(Number(index));
+      if (!Number.isFinite(i) || i < 0 || i >= list.length) return null;
+      return list[i];
+    },
+    enumerable: false, configurable: true, writable: true,
+  });
+  for (const name of LIVE_ARRAY_METHODS) {
+    const fn = Array.prototype[name];
+    if (typeof fn !== 'function') continue;
+    Object.defineProperty(target, name, {
+      value: function liveArrayMethod(...args) { return fn.apply(read(), args); },
+      enumerable: false, configurable: true, writable: true,
+    });
+  }
+  Object.defineProperty(target, Symbol.iterator, {
+    value: function liveIterator() { return read()[Symbol.iterator](); },
+    enumerable: false, configurable: true, writable: true,
+  });
+  const isIndexKey = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  return new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'length') return read().length;
+      if (isIndexKey(prop)) return read()[Number(prop)];
+      return Reflect.get(t, prop, t);
+    },
+    has(t, prop) {
+      if (prop === 'length') return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return Reflect.has(t, prop);
+    },
+    ownKeys(t) {
+      const list = read();
+      const keys = [];
+      for (let i = 0; i < list.length; i++) keys.push(String(i));
+      keys.push('length');
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (prop === 'length') {
+        return { value: read().length, writable: true, enumerable: false, configurable: false };
+      }
+      if (isIndexKey(prop)) {
+        const list = read();
+        const i = Number(prop);
+        return i < list.length ? { value: list[i], writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, value) {
+      if (prop === 'length' || isIndexKey(prop)) return true;
+      return Reflect.set(t, prop, value);
+    },
+  });
+}
+
+/** M751: <label> 的 labeled control。for 非空时按同树首个 id 匹配（命中
+ *  非 labelable 元素返回 null，与规范 labeled control algorithm 一致）；
+ *  否则取首个 labelable 后代（树序）；无则 null。 */
+function labeledControlOf(labelEl) {
+  const isLabelable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const t = el._tagLower;
+    if (t === 'textarea' || t === 'select' || t === 'button') return true;
+    if (t === 'input') return inputEffectiveType(el) !== 'hidden';
+    return false;
+  };
+  const forAttr = labelEl._attrs.get('for');
+  if (forAttr !== undefined && forAttr !== '') {
+    const root = rootOfNode(labelEl);
+    let found = null;
+    const visit = (node) => {
+      if (found) return;
+      if (node.nodeType === 1 && node._attrs.get('id') === forAttr) { found = node; return; }
+      for (const c of node.childNodes || []) {
+        if (found) return;
+        if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+      }
+    };
+    if (root) visit(root);
+    return found && isLabelable(found) ? found : null;
+  }
+  let result = null;
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (result) return;
+      if (c.nodeType === 1) {
+        if (isLabelable(c)) { result = c; return; }
+        walk(c);
+      } else if (c.nodeType === 11) walk(c);
+    }
+  };
+  walk(labelEl);
+  return result;
+}
+
+/** M751: el 是否为 lab 的 labeled control（供 .labels 过滤复用单点口径）。 */
+function labelForElement(lab, el) {
+  return labeledControlOf(lab) === el;
+}
+
 /** Shared getElementsByTagNameNS walk (element/document/fragment scopes, M633). */
 export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
   const n = ns == null ? '' : String(ns);
@@ -2615,6 +2946,49 @@ export class VElement extends VNode {
         return Reflect.get(target, prop, target);
       },
     });
+    if (lower === 'form') {
+      // M751: HTMLFormElement 命名访问器需在实例层拦截未定义属性名；仅 form
+      // 元素包一层 get 陷阱代理（其余面经 Reflect 透传，this 保持 receiver）。
+      // 陷阱只在目标无同名自有/原型面时才查命名匹配，内置面永不遮蔽。
+      const formSelf = this;
+      const installRest = () => {
+        if (lower === 'img') installImageSurface(formSelf);
+        else if (lower === 'canvas') installCanvasSurface(formSelf);
+        else if (lower === 'progress') installProgressSurface(formSelf);
+        else if (lower === 'meter') installMeterSurface(formSelf);
+        else if (lower === 'output') installOutputSurface(formSelf);
+        else if (lower === 'option') installOptionSurface(formSelf);
+        else if (lower === 'select') installSelectSurface(formSelf);
+        if (lower === 'input') installInputSurface(formSelf);
+        if (lower === 'input' || lower === 'textarea' || lower === 'select' || lower === 'button') installValidationSurface(formSelf);
+        if (lower === 'form') installFormSurface(formSelf);
+      };
+      installGenericReflection(this);
+      installRest();
+      // 陷阱内必须用代理自身做所有者身份比较：树内 parentNode 链存的是代理
+      // 对象，传 raw target 给 formElementsOf 会恒不匹配（M751 实证）。
+      let selfProxy = null;
+      const proxy = new Proxy(this, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && !(prop in target)) {
+            const hit = formNamedItem(selfProxy || target, prop);
+            if (hit !== null && hit !== undefined) return hit;
+            return undefined;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+        has(target, prop) {
+          if (Reflect.has(target, prop)) return true;
+          if (typeof prop === 'string') {
+            const hit = formNamedItem(selfProxy || target, prop);
+            return hit !== null && hit !== undefined;
+          }
+          return false;
+        },
+      });
+      selfProxy = proxy;
+      return proxy;
+    }
     installGenericReflection(this);
     if (lower === 'img') installImageSurface(this);
     else if (lower === 'canvas') installCanvasSurface(this);
@@ -2880,16 +3254,59 @@ export class VElement extends VNode {
   // controls owned by this <form> (undefined on other elements by design);
   // `form.length` mirrors its count.
   get elements() {
-    if (this._tagLower !== 'form') return undefined;
-    if (!this._formElementsCollection) this._formElementsCollection = createLiveFormElements(this);
-    return this._formElementsCollection;
+    if (this._tagLower === 'form') {
+      if (!this._formElementsCollection) this._formElementsCollection = createLiveFormElements(this);
+      return this._formElementsCollection;
+    }
+    if (this._tagLower === 'fieldset') {
+      // M751: fieldset.elements 为字段集后代 listed 控件的 live 集合（稳定身份，镜像 form）。
+      if (!this._fieldsetElementsCollection) this._fieldsetElementsCollection = createLiveFieldsetElements(this);
+      return this._fieldsetElementsCollection;
+    }
+    return undefined;
   }
   set elements(_v) {}
   get length() {
-    if (this._tagLower !== 'form') return undefined;
-    return formElementsOf(this).length;
+    if (this._tagLower === 'form') return formElementsOf(this).length;
+    if (this._tagLower === 'fieldset') return fieldsetElementsOf(this).length;
+    return undefined;
   }
   set length(_v) {}
+  // M751: <form> 命名访问器（HTMLFormElement named getter）：按
+  // HTMLFormControlsCollection 规则解析 id/name 匹配。内置属性面优先：
+  // elements/length/submit/requestSubmit/reset/checkValidity/reportValidity/
+  // noValidate 及反射面（action/method/.../id/name）与方法不被同名控件遮蔽；
+  // 其余名称唯一匹配返回元素、多匹配返回 RadioNodeList、无匹配 undefined，
+  // 与 form.elements.namedItem 同口径（namedItem 无匹配为 null，此处 undefined）。
+  // 非 form 元素不走此面。
+  get labels() {
+    // M751: labelable 元素的标签列表（input 非 hidden/textarea/select/button）。
+    // 收集规则：for=id 匹配（同树首个 id 命中本元素）、祖先 <label> 包裹、
+    // 同一 <label> 的 for 指向本元素。返回 live NodeList（快照式，makeNodeList）。
+    const tag = this._tagLower;
+    const labelable = tag === 'textarea' || tag === 'select' || tag === 'button'
+      || (tag === 'input' && inputEffectiveType(this) !== 'hidden');
+    if (!labelable) return undefined;
+    const out = [];
+    const root = rootOfNode(this);
+    const visit = (node) => {
+      if (node.nodeType === 1 && node._tagLower === 'label') out.push(node);
+      for (const c of node.childNodes || []) {
+        if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+      }
+    };
+    if (root) visit(root);
+    const filtered = out.filter((lab) => labelForElement(lab, this));
+    return makeNodeList(filtered);
+  }
+  set labels(_v) {}
+  get control() {
+    // M751: <label>.control —— label 的 labeled control（for 优先，其次首个
+    // labelable 后代）。非 label 元素返回 undefined（与浏览器面一致）。
+    if (this._tagLower !== 'label') return undefined;
+    return labeledControlOf(this);
+  }
+  set control(_v) {}
   toggleAttribute(name, force) {
     const key = this._attrKey(name);
     const has = this._attrs.has(key);
@@ -2919,7 +3336,13 @@ export class VElement extends VNode {
     else this._attrs.delete('hidden');
     this._enqueueDirty(DIRTY.ATTR);
   }
-  get disabled() { return this._disabled; }
+  get disabled() {
+    // M751: `.disabled` IDL 按规范只反射自身 disabled 内容属性；祖先
+    // <fieldset disabled> 继承（legend 豁免）体现在 effective-disabled，
+    // 供 :disabled/:enabled 与 willValidate 使用（见 isValidationCandidate /
+    // query.mjs isDisabled），不改变本属性。
+    return this._disabled;
+  }
   set disabled(v) {
     const b = Boolean(v);
     this._disabled = b;

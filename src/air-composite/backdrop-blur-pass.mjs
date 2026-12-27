@@ -101,6 +101,41 @@ export const BACKDROP_BLUR_PASS_ORDER = Object.freeze([
   'rounded-mask-composite-back',
 ]);
 
+/**
+ * Live-canvas backdrop contract (M746, from M731 P0 / M733 P1 / M735 B1).
+ *
+ * `backdrop-filter` over a live WebGL2 canvas (menu scrims in clash-royale,
+ * crossy-road, metro-dash) is only correct when the snapshot reads the canvas
+ * content drawn this tick. This pass therefore:
+ *   1. snapshots from the caller's current DRAW framebuffer at apply time
+ *      (default framebuffer = live canvas; an explicit `sourceTexture` opts
+ *      out and must be a pre-captured fresh frame),
+ *   2. flushes (`gl.flush()`, M746) before the snapshot copy so the game pass
+ *      is submitted first (frame ordering),
+ *   3. snapshots sequentially per item, so later scrims see earlier scrims'
+ *      composited result (never re-sorted, never a stale cross-frame grab).
+ *
+ * Hosts that draw UI before the pass must schedule it between the backdrop
+ * content draw and the foreground draw — or pass `sourceTexture`. The
+ * per-item result carries `liveCanvas` / `snapshotFlushed` / `snapshotSource`
+ * (see `blur.mjs` `runBackdropPass`) so callers can assert the ordering
+ * contract held; the pass result aggregates them as `liveCanvasItems` /
+ * `flushedSnapshots` / `snapshotSources`.
+ *
+ * Out of scope here (filed as findings, not fixed in air-composite): the
+ * air-web-boot stats-only composite hook that shadows the assembly default
+ * pipeline (M735 B1 links 1–2) and the runtime composite-after-drawPlan
+ * ordering in `webgl2-3d` shared-buffer mode (M735 B1 link 3). Those live in
+ * `air-web-boot` / `air-runtime` / `air-assembly`.
+ */
+export const BACKDROP_LIVE_CANVAS_CONTRACT = Object.freeze({
+  snapshotSourceDefault: 'live-canvas',
+  snapshotSourceTexture: 'sourceTexture',
+  flushBeforeSnapshot: true,
+  sequentialPerItem: true,
+  afterLiveCanvasDraw: true,
+});
+
 function enumOf(gl, key) {
   const value = gl ? gl[key] : undefined;
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
@@ -1119,6 +1154,10 @@ export function createBackdropBlurPass(options = {}) {
       errors: [],
       algorithm: factoryAlgorithm,
       passOrder: BACKDROP_BLUR_PASS_ORDER.slice(),
+      liveCanvas: true,
+      liveCanvasItems: 0,
+      flushedSnapshots: 0,
+      snapshotSources: [],
     };
 
     let outerSaved = null;
@@ -1255,6 +1294,9 @@ export function createBackdropBlurPass(options = {}) {
       const sourceTexture = callOpts.sourceTexture !== undefined
         ? callOpts.sourceTexture
         : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
+      // Live-canvas mode (M746): true only when no pre-captured texture overrides
+      // the snapshot, i.e. each item snapshots the current (live canvas) target.
+      result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
       const tintColor = callOpts.tintColor !== undefined && callOpts.tintColor !== null
         ? parseTintColor(callOpts.tintColor, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS)
         : defaultTint.slice();
@@ -1282,6 +1324,9 @@ export function createBackdropBlurPass(options = {}) {
           result: null,
           passCount: 0,
           drawCalls: 0,
+          liveCanvas: sourceTexture === undefined || sourceTexture === null,
+          snapshotFlushed: false,
+          snapshotSource: sourceTexture !== undefined && sourceTexture !== null ? 'sourceTexture' : 'live-canvas',
         };
 
         if (geo.skipped) {
@@ -1383,6 +1428,17 @@ export function createBackdropBlurPass(options = {}) {
         itemResult.result = blurResult || null;
         itemResult.passCount = passes;
         itemResult.drawCalls = draws;
+        // Live-canvas reporting (M746): mirror the blur result's snapshot provenance
+        // when present; a custom executor that snapshots from the live target reports
+        // liveCanvas/flushed itself, otherwise fall back to the pass-level mode.
+        if (blurResult && typeof blurResult === 'object') {
+          if (typeof blurResult.liveCanvas === 'boolean') itemResult.liveCanvas = blurResult.liveCanvas;
+          if (typeof blurResult.snapshotFlushed === 'boolean') itemResult.snapshotFlushed = blurResult.snapshotFlushed;
+          if (typeof blurResult.snapshotSource === 'string') itemResult.snapshotSource = blurResult.snapshotSource;
+        }
+        if (itemResult.liveCanvas) result.liveCanvasItems += 1;
+        if (itemResult.snapshotFlushed) result.flushedSnapshots += 1;
+        result.snapshotSources.push(itemResult.snapshotSource);
         result.passCount += passes;
         result.drawCalls += draws;
         result.appliedCount += 1;
