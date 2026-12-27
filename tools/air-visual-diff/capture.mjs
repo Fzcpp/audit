@@ -582,8 +582,11 @@ function unwrapEvaluateValue(evalRes) {
 
 /**
  * Race a promise against a real wall-clock timer (never the injectable `sleep`,
- * which tests clamp to a few ms). Always clears and unrefs the timer so a
- * resolved load never leaves a pending timer behind.
+ * which tests clamp to a few ms). The timer stays ref'd while pending: the
+ * load promise may be the only outstanding work (e.g. fake-CDP tests with no
+ * socket/child handles), and an unref'd timer would let the event loop drain
+ * and abandon the race before `ms` elapses. `.finally()` always clears it, so
+ * a resolved load never leaves a pending timer behind.
  */
 function withWallClockTimeout(promise, ms, onTimeout) {
   let timer = null;
@@ -592,7 +595,6 @@ function withWallClockTimeout(promise, ms, onTimeout) {
       timer = null;
       resolve(typeof onTimeout === 'function' ? onTimeout() : 'timeout');
     }, ms);
-    if (timer && typeof timer.unref === 'function') timer.unref();
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer !== null) {
