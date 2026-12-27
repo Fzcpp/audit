@@ -226,49 +226,127 @@ function parseTransformString(text, options) {
   return combined.map((v) => (Math.abs(v) < ZERO_EPSILON ? 0 : v));
 }
 
+// M947: `{matrix, pctW, pctH}` percentage-translate record coefficients.
+// Mirrors air-style `resolveTransformPercentMatrix` semantics locally so
+// air-input keeps its zero cross-package dependency hygiene contract.
+// `pctW`/`pctH` are [dx, dy] percent-unit coefficient vectors (`px = base + pct/100 * box`);
+// legacy `{ pctX, pctY }` maps to `pctW=[pctX, 0], pctH=[0, pctY]`.
+function percentCoeffsOf(record) {
+  let wx = 0;
+  let wy = 0;
+  let hx = 0;
+  let hy = 0;
+  try {
+    const pair = (v) => {
+      if (!v || typeof v !== 'object') return null;
+      const a = Number(v[0]);
+      const b = Number(v[1]);
+      return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+    };
+    const pw = pair(record.pctW);
+    const ph = pair(record.pctH);
+    if (pw) { wx = pw[0]; wy = pw[1]; }
+    if (ph) { hx = ph[0]; hy = ph[1]; }
+    if (!pw && typeof record.pctX === 'number' && Number.isFinite(record.pctX)) wx = record.pctX;
+    if (!ph && typeof record.pctY === 'number' && Number.isFinite(record.pctY)) hy = record.pctY;
+  } catch {
+    return null;
+  }
+  return [wx, wy, hx, hy];
+}
+
+function resolvePercentRecordMatrix(record, matrix, opts, depth, seen) {
+  const base = normalizeTransformMatrixInner(matrix, opts, depth + 1, seen);
+  if (!base) return null;
+  const coeffs = percentCoeffsOf(record);
+  if (!coeffs) return base;
+  const wRaw = opts.boxWidth !== undefined ? opts.boxWidth : opts.width;
+  const hRaw = opts.boxHeight !== undefined ? opts.boxHeight : opts.height;
+  const w = Number.isFinite(Number(wRaw)) ? Number(wRaw) : 0;
+  const h = Number.isFinite(Number(hRaw)) ? Number(hRaw) : 0;
+  const out = base.slice();
+  out[4] += (coeffs[0] * w + coeffs[2] * h) / 100;
+  out[5] += (coeffs[1] * w + coeffs[3] * h) / 100;
+  return matrixFromSix(out[0], out[1], out[2], out[3], out[4], out[5]);
+}
+
+function normalizeTransformMatrixInner(raw, opts, depth, seen) {
+  if (raw === null || raw === undefined) return null;
+  if (depth > 16 || seen.has(raw)) return null;
+  if (typeof raw === 'string') return parseTransformString(raw, opts);
+  if (isArrayLike(raw)) {
+    try {
+      if (raw.length !== 6) return null;
+      const out = matrixFromSix(
+        finiteNumberValue(raw[0]),
+        finiteNumberValue(raw[1]),
+        finiteNumberValue(raw[2]),
+        finiteNumberValue(raw[3]),
+        finiteNumberValue(raw[4]),
+        finiteNumberValue(raw[5]),
+      );
+      if (!out) return null;
+      const coeffs = percentCoeffsOf(raw);
+      if (!coeffs || (coeffs[0] === 0 && coeffs[1] === 0 && coeffs[2] === 0 && coeffs[3] === 0)) return out;
+      const wRaw = opts.boxWidth !== undefined ? opts.boxWidth : opts.width;
+      const hRaw = opts.boxHeight !== undefined ? opts.boxHeight : opts.height;
+      const w = Number.isFinite(Number(wRaw)) ? Number(wRaw) : 0;
+      const h = Number.isFinite(Number(hRaw)) ? Number(hRaw) : 0;
+      return matrixFromSix(
+        out[0], out[1], out[2], out[3],
+        out[4] + (coeffs[0] * w + coeffs[2] * h) / 100,
+        out[5] + (coeffs[1] * w + coeffs[3] * h) / 100,
+      );
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object') {
+    seen.add(raw);
+    try {
+      if (raw.matrix !== undefined) {
+        return resolvePercentRecordMatrix(raw, raw.matrix, opts, depth, seen);
+      }
+      const a = raw.a !== undefined ? raw.a : raw[0];
+      const b = raw.b !== undefined ? raw.b : raw[1];
+      const c = raw.c !== undefined ? raw.c : raw[2];
+      const d = raw.d !== undefined ? raw.d : raw[3];
+      const tx = raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]);
+      const ty = raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5]);
+      return matrixFromSix(
+        finiteNumberValue(a),
+        finiteNumberValue(b),
+        finiteNumberValue(c),
+        finiteNumberValue(d),
+        finiteNumberValue(tx),
+        finiteNumberValue(ty),
+      );
+    } catch {
+      return null;
+    } finally {
+      seen.delete(raw);
+    }
+  }
+  return null;
+}
+
 /**
  * 归一化 2D 变换矩阵为 6 元组 `[a, b, c, d, tx, ty]`。
- * 接受：6 长度数组 / TypedArray、`{ a,b,c,d,tx,ty }` / `{ a,b,c,d,e,f }` / `{ matrix }`、
- * CSS 字符串（`matrix(...)` 及 translate/scale/rotate/skew 函数列表；`none` 返回 null）。
- * `options.boxWidth` / `options.boxHeight`（或 `width`/`height`）用于解析 translate 百分比。
- * 非法或 `none` 返回 null。
+ * 接受：6 长度数组 / TypedArray、`{ matrix, pctW, pctH }` 百分比平移记录、`{ a,b,c,d,tx,ty }` /
+ * `{ a,b,c,d,e,f }` / `{ matrix }`、CSS 字符串（`matrix(...)` 及 translate/scale/rotate/skew 函数列表；`none` 返回 null）。
+ * `options.boxWidth` / `options.boxHeight`（或 `width`/`height`）用于解析 translate 百分比（缺尺寸时按 0 回退，与布局解析一致）。
+ * 非法、循环引用或 `none` 返回 null，绝不抛错。
  * @param {any} raw
  * @param {{ boxWidth?: number, boxHeight?: number, width?: number, height?: number, fontSize?: number, viewport?: {width:number,height:number} }} [options]
  * @returns {number[]|null}
  */
 export function normalizeTransformMatrix(raw, options = {}) {
-  if (raw === null || raw === undefined) return null;
   const opts = options && typeof options === 'object' ? options : {};
-  if (typeof raw === 'string') return parseTransformString(raw, opts);
-  if (isArrayLike(raw)) {
-    if (raw.length !== 6) return null;
-    return matrixFromSix(
-      finiteNumberValue(raw[0]),
-      finiteNumberValue(raw[1]),
-      finiteNumberValue(raw[2]),
-      finiteNumberValue(raw[3]),
-      finiteNumberValue(raw[4]),
-      finiteNumberValue(raw[5]),
-    );
+  try {
+    return normalizeTransformMatrixInner(raw, opts, 0, new Set());
+  } catch {
+    return null;
   }
-  if (typeof raw === 'object') {
-    if (raw.matrix !== undefined && raw.matrix !== raw) return normalizeTransformMatrix(raw.matrix, opts);
-    const a = raw.a !== undefined ? raw.a : raw[0];
-    const b = raw.b !== undefined ? raw.b : raw[1];
-    const c = raw.c !== undefined ? raw.c : raw[2];
-    const d = raw.d !== undefined ? raw.d : raw[3];
-    const tx = raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]);
-    const ty = raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5]);
-    return matrixFromSix(
-      finiteNumberValue(a),
-      finiteNumberValue(b),
-      finiteNumberValue(c),
-      finiteNumberValue(d),
-      finiteNumberValue(tx),
-      finiteNumberValue(ty),
-    );
-  }
-  return null;
 }
 
 /**

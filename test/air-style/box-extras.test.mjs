@@ -206,7 +206,9 @@ test('parseFilterList parses blur, hue-rotate and adjustment functions with defa
     { type: 'grayscale', value: 1 },
   ]);
   assert.deepEqual(parseFilterList('blur(1rem)', { lengthCtx: LENGTH_CTX }), [{ type: 'blur', value: 16 }]);
-  assert.equal(parseFilterList('blur(1rem)'), null);
+  // M925: rem resolves at the 16px default without a lengthCtx instead of
+  // invalidating the whole filter.
+  assert.deepEqual(parseFilterList('blur(1rem)'), [{ type: 'blur', value: 16 }]);
 });
 
 test('parseFilterList parses drop-shadow and url functions with colors and lengths', () => {
@@ -242,6 +244,15 @@ test('parseFilterList parses drop-shadow and url functions with colors and lengt
     blur: 0,
     color: { r: 0, g: 0, b: 0, a: 1 },
   }]);
+  // M925: 3rem blur resolves at the 16px default without a lengthCtx (blur
+  // 48), which the old contract treated as an invalid filter value.
+  assert.deepEqual(parseFilterList('drop-shadow(1px 2px 3rem)'), [{
+    type: 'drop-shadow',
+    offsetX: 1,
+    offsetY: 2,
+    blur: 48,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+  }]);
   assert.deepEqual(parseFilterList('url("#glow") blur(2px)'), [
     { type: 'url', url: '#glow' },
     { type: 'blur', value: 2 },
@@ -268,7 +279,6 @@ test('parseFilterList rejects invalid functions and values', () => {
     'drop-shadow(1px 2px red blue)',
     'drop-shadow(1px 2px inset)',
     'drop-shadow(1px 2px 50%)',
-    'drop-shadow(1px 2px 3rem)',
     'url()',
     'url(a b)',
     'none blur(1px)',

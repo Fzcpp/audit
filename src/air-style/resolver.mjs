@@ -1469,6 +1469,89 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
+// M922: percentage lengths inside translate functions reference the
+// element's OWN border-box size (CSS Transforms L1 §5.2), which is unknown
+// at style-resolve time. A translate length is therefore split into an
+// absolute px part (every non-% term, evaluated now) and a percentage
+// coefficient part (`pct`, in percent units: px = abs + pct/100 * box).
+// `calc()`/`clamp()`/`min()`/`max()` expressions are affine in the percent
+// base only when no % term sits under a division or a min/max/clamp branch
+// decision, so the coefficient is recovered by evaluating the expression
+// twice (percentBase 0 and 100) and requiring linearity at a third probe
+// (percentBase 37): a nonlinear result yields null parts (treated as an
+// invalid transform, exactly like an unparsable length today). Plain `%`
+// tokens resolve algebraically the same way (abs 0, pct = the number).
+function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewport) {
+  const s = String(raw).trim();
+  if (s === '0') return { abs: 0, pct: 0 };
+  const len = parseLength(s);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  const at = (percentBase) => resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
+  const v0 = at(0);
+  if (v0 === null || !Number.isFinite(v0)) return null;
+  const v100 = at(100);
+  if (v100 === null || !Number.isFinite(v100)) return null;
+  const pct = v100 - v0;
+  const v37 = at(37);
+  if (v37 === null || !Number.isFinite(v37)) return null;
+  if (Math.abs(v37 - (v0 + (pct * 37) / 100)) > 1e-6 * (1 + Math.abs(v37))) return null;
+  return { abs: v0, pct };
+}
+
+// M922: resolve a `{ matrix, pctW, pctH }` record (or a plain 6-number
+// matrix, optionally carrying non-enumerable `pctW`/`pctH` coefficient
+// vectors) against a concrete border-box size. The translation column of
+// `matrix` holds only the absolute px parts; the percentage parts enter
+// through the same column weighted by the linear prefix preceding each
+// translate function, pre-accumulated by parseTransform into `pctW`
+// (coefficient vector per unit box width) and `pctH` (per unit box
+// height), both in percent units: tx += (pctW[0]*W + pctH[0]*H)/100,
+// ty += (pctW[1]*W + pctH[1]*H)/100. A legacy `{ pctX, pctY }` pair is
+// accepted as pctW=[pctX,0], pctH=[0,pctY]. Non-finite box sizes and
+// coefficients count as 0, mirroring air-input's percent fallback.
+export function resolveTransformPercentMatrix(record, boxWidth, boxHeight) {
+  if (!record || typeof record !== 'object') return null;
+  let matrix = null;
+  let wx = 0;
+  let wy = 0;
+  let hx = 0;
+  let hy = 0;
+  const pair = (value) => {
+    if (!value || typeof value !== 'object') return null;
+    const a = Number(value[0]);
+    const b = Number(value[1]);
+    return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+  };
+  try {
+    if (Array.isArray(record) || ArrayBuffer.isView(record)) {
+      if (record.length !== 6) return null;
+      matrix = record;
+    } else {
+      matrix = record.matrix;
+    }
+    const pw = pair(record.pctW);
+    const ph = pair(record.pctH);
+    if (pw) { wx = pw[0]; wy = pw[1]; }
+    if (ph) { hx = ph[0]; hy = ph[1]; }
+    if (!pw && typeof record.pctX === 'number' && Number.isFinite(record.pctX)) wx = record.pctX;
+    if (!ph && typeof record.pctY === 'number' && Number.isFinite(record.pctY)) hy = record.pctY;
+  } catch (_recordError) {
+    return null;
+  }
+  if (!matrix || matrix.length !== 6) return null;
+  const out = new Array(6);
+  for (let i = 0; i < 6; i += 1) {
+    const v = Number(matrix[i]);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  const w = Number.isFinite(Number(boxWidth)) ? Number(boxWidth) : 0;
+  const h = Number.isFinite(Number(boxHeight)) ? Number(boxHeight) : 0;
+  out[4] += (wx * w + hx * h) / 100;
+  out[5] += (wy * w + hy * h) / 100;
+  return cleanMatrix(out);
+}
+
 function parseScaleFactor(raw, ctx) {
   const s = String(raw).trim();
   if (s.endsWith('%')) {
@@ -1673,9 +1756,31 @@ function checkMathExpressionValid(expression) {
  * shared calc evaluator has no angle unit). Returns null for
  * `none` or malformed input.
  *
+ * Percentage translates (M922): per CSS Transforms L1 §5.2 a percentage in
+ * translate/translateX/translateY/translate3d resolves against the
+ * element's OWN border-box width/height — a size style resolution cannot
+ * know. When the list contains a %-bearing translate length, this function
+ * returns a record `{ matrix, pctW, pctH }` instead of a bare matrix:
+ * `matrix` carries the fully composed list with every percentage term
+ * zeroed (its translation column holds only the absolute px parts), and
+ * `pctW`/`pctH` are the translation-column coefficient vectors (percent
+ * units) that each percentage translate contributes after the linear
+ * prefix preceding it in the list (a `scale(2)` before `translateX(50%)`
+ * makes the term contribute [100, 0] — exactly as if the percentage had
+ * been resolved to px before composition). `resolveTransformPercentMatrix(
+ * record, boxW, boxH)` folds a record (or a plain matrix carrying
+ * non-enumerable `pctW`/`pctH`, see below) back into a plain 6-number
+ * matrix once the border box is known. Lists without `%` translates keep
+ * returning a plain 6-number matrix with non-enumerable zero `pctW`/`pctH`
+ * vectors attached, so `Array.isArray` stays true, iteration and
+ * serialization see exactly six numbers, and record readers can treat
+ * every result uniformly. `matrix()`/`matrix3d()` parameters are unitless
+ * numbers per spec — a `%` there is a scale factor (handled by the number
+ * parser), never a translate length.
+ *
  * @param {string} text
  * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} [ctx]
- * @returns {number[]|null}
+ * @returns {number[]|{matrix:number[], pctW:number[], pctH:number[]}|null}
  */
 export function parseTransform(text, ctx = {}) {
   if (typeof text !== 'string') return null;
@@ -1687,6 +1792,12 @@ export function parseTransform(text, ctx = {}) {
   const rootFontSize = ctx.rootFontSize === undefined ? 16 : ctx.rootFontSize;
   const mathCtx = { parentFontSize, rootFontSize, viewport };
   let combined = identityMatrix();
+  // M922: translation-column coefficient vectors (percent units) for the
+  // %-bearing translate terms, accumulated against the linear prefix
+  // composed so far (i.e. the `combined` matrix before this function).
+  let pctW = [0, 0];
+  let pctH = [0, 0];
+  let hasPercent = false;
   let pos = 0;
   let consumed = 0;
   while (pos < s.length) {
@@ -1720,20 +1831,36 @@ export function parseTransform(text, ctx = {}) {
         m = identityMatrix();
       } else if (fn === 'translate3d') {
         if (parseTransformLength(args[2], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
-        const tx = parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width);
-        const ty = parseTransformLength(args[1], parentFontSize, rootFontSize, viewport, viewport.height);
-        if (tx === null || ty === null) return null;
-        m = [1, 0, 0, 1, tx, ty];
+        const txParts = parseTransformTranslateParts(args[0], parentFontSize, rootFontSize, viewport);
+        const tyParts = parseTransformTranslateParts(args[1], parentFontSize, rootFontSize, viewport);
+        if (txParts === null || tyParts === null) return null;
+        m = [1, 0, 0, 1, txParts.abs, tyParts.abs];
+        if (txParts.pct !== 0 || tyParts.pct !== 0) {
+          hasPercent = true;
+          // The composed translation contribution is A_prefix * t_pct,
+          // where t_pct = (pctX% * boxW, pctY% * boxH) / 100.
+          pctW[0] += combined[0] * txParts.pct;
+          pctW[1] += combined[1] * txParts.pct;
+          pctH[0] += combined[2] * tyParts.pct;
+          pctH[1] += combined[3] * tyParts.pct;
+        }
       } else {
         const txRaw = fn === 'translatey' ? '0' : args[0];
         // M712: translateY's single argument is the Y length; the old
         // `args.length > 1 ? args[1] : '0'` always yielded '0', silently
         // dropping e.g. .title-slash `translateY(.05em)`.
         const tyRaw = fn === 'translatey' ? args[0] : (fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0'));
-        const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
-        const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
-        if (tx === null || ty === null) return null;
-        m = [1, 0, 0, 1, tx, ty];
+        const txParts = parseTransformTranslateParts(txRaw, parentFontSize, rootFontSize, viewport);
+        const tyParts = parseTransformTranslateParts(tyRaw, parentFontSize, rootFontSize, viewport);
+        if (txParts === null || tyParts === null) return null;
+        m = [1, 0, 0, 1, txParts.abs, tyParts.abs];
+        if (txParts.pct !== 0 || tyParts.pct !== 0) {
+          hasPercent = true;
+          pctW[0] += combined[0] * txParts.pct;
+          pctW[1] += combined[1] * txParts.pct;
+          pctH[0] += combined[2] * tyParts.pct;
+          pctH[1] += combined[3] * tyParts.pct;
+        }
       }
     } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley' || fn === 'scalez' || fn === 'scale3d') {
       if (fn === 'scale') {
@@ -1814,7 +1941,21 @@ export function parseTransform(text, ctx = {}) {
     combined = multiplyMatrices(combined, m);
   }
   if (consumed === 0) return null;
-  return cleanMatrix(combined);
+  const cleaned = cleanMatrix(combined);
+  const cleanVec = (v) => v.map((n) => (Math.abs(n) < 1e-12 ? 0 : n));
+  pctW = cleanVec(pctW);
+  pctH = cleanVec(pctH);
+  if (hasPercent) {
+    return { matrix: cleaned, pctW, pctH };
+  }
+  // M922: keep the uniform record surface on the plain-matrix path without
+  // disturbing array consumers — non-enumerable zero vectors ride along;
+  // length, indexing, iteration, spread and JSON see a plain 6-matrix.
+  Object.defineProperties(cleaned, {
+    pctW: { value: pctW, enumerable: false },
+    pctH: { value: pctH, enumerable: false },
+  });
+  return cleaned;
 }
 
 function createSideTables() {
@@ -1845,9 +1986,29 @@ function internIn(table, bucket, key, value) {
   return handle;
 }
 
-function internTransform(table, matrix) {
-  const key = matrix.map((v) => v.toFixed(6)).join(',');
-  return internIn(table, 'transforms', key, matrix.slice());
+// M922: intern a parseTransform result. Plain matrices intern exactly as
+// before (slice copy, 6-number key). A `{ matrix, pctW, pctH }` record (a
+// %-bearing translate list) interns as that record shape under a
+// `pct:`-prefixed key that also encodes both coefficient vectors, so
+// distinct percentage parts never collide with a plain matrix or with
+// each other. Consumers that read a bare 6-matrix keep working: they see
+// the absolute-parts matrix and resolve percentages themselves via
+// resolveTransformPercentMatrix when a border box is available.
+function internTransform(table, parsed) {
+  if (Array.isArray(parsed)) {
+    const key = parsed.map((v) => v.toFixed(6)).join(',');
+    return internIn(table, 'transforms', key, parsed.slice());
+  }
+  const matrix = parsed.matrix;
+  const pctW = parsed.pctW;
+  const pctH = parsed.pctH;
+  const fmt = (v) => (Array.isArray(v) ? v.map((n) => Number(n).toFixed(6)).join('/') : 'x');
+  const key = `pct:${matrix.map((v) => v.toFixed(6)).join(',')}|${fmt(pctW)}|${fmt(pctH)}`;
+  return internIn(table, 'transforms', key, {
+    matrix: matrix.slice(),
+    pctW: pctW.slice(),
+    pctH: pctH.slice(),
+  });
 }
 
 function internShadow(table, group) {
@@ -2949,11 +3110,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   let letterSpacing = initialSet.has('letter-spacing') ? 0 : (parentEntry ? parentEntry.letterSpacing : 0);
   const lsRaw = effective.get('letter-spacing');
-  if (lsRaw !== undefined) {
+  if (lsRaw !== undefined && !inheritedLonghands.has('letter-spacing') && !(parentInherited && parentEntry && parentInherited.has('letter-spacing') && !longhands.has('letter-spacing'))) {
     const s = lsRaw.trim().toLowerCase();
     if (s === 'normal') letterSpacing = 0;
     else {
-      const px = resolvePxValue(lsRaw, parentFontSize, remBase, viewport);
+      const px = resolvePxValue(lsRaw, fontSize, remBase, viewport);
       if (px !== null) letterSpacing = px;
     }
   }

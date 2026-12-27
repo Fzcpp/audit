@@ -1133,12 +1133,14 @@ const GROUP_LAYER_VERTEX = `#version 300 es
 precision highp float;
 uniform mat3 u_matrix;
 uniform vec2 u_layerSize;
+uniform vec2 u_quadSizePx;
 uniform vec4 u_viewport;
 out vec2 v_uv;
 void main() {
   vec2 q = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
   v_uv = q;
-  vec2 localPx = vec2(q.x, 1.0 - q.y) * u_layerSize;
+  vec2 quadSize = (u_quadSizePx.x > 0.0 && u_quadSizePx.y > 0.0) ? u_quadSizePx : u_layerSize;
+  vec2 localPx = vec2(q.x, 1.0 - q.y) * quadSize;
   vec2 page = (u_matrix * vec3(localPx, 1.0)).xy;
   vec2 win = vec2(u_viewport.x + page.x, u_viewport.y + u_viewport.w - page.y);
   vec2 ndc = ((win - u_viewport.xy) / u_viewport.zw) * 2.0 - 1.0;
@@ -1161,6 +1163,25 @@ uniform vec2 u_backdropFrameSize;
 uniform int u_blendId;
 uniform int u_premult;
 uniform int u_backdropPremult;
+// M872 element-filter stepwise uniforms (docs/03 §9.2): up to FILTER_MAX_OPS=8
+// row-major 3x3 matrices + offsets packed flat (clamp after every step), plus the
+// folded opacity() multiplier. u_filterStepCount=0 with u_filterAlpha=1 keeps the
+// pre-M872 path byte-identical. u_contentOffsetPx/u_quadSizePx let one quad span a
+// snapshot window larger than the element content rect (blur/shadow reach margin):
+// localPos is window-local minus the content offset; both default to the legacy
+// full-layer behaviour (offset 0, quad = content) when not uploaded.
+//
+// CUSTOM-PROGRAM CONTRACT (M872 P2-4): hosts compiling this fragment MUST
+// upload u_filterAlpha = 1 for identity (WebGL default is 0.0, which blanks
+// the group); there is no 0-as-1 sentinel because opacity(0) is valid. The
+// built-in paths in group-layer.mjs and filter-exec.mjs upload it; external
+// custom programs own the same upload. See blur.mjs module docs.
+uniform int u_filterStepCount;
+uniform float u_filterAlpha;
+uniform float u_filterMatrixData[72];
+uniform float u_filterOffsetData[24];
+uniform vec2 u_contentOffsetPx;
+uniform vec2 u_quadSizePx;
 out vec4 outColor;
 float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
   vec2 q = abs(p) - (halfSize - vec2(r));
@@ -1255,12 +1276,26 @@ vec3 blendColor(vec3 cb, vec3 cs, int id) {
   if (id == 15) return setLum(cb, blendLum(cs));
   return cs;
 }
+vec3 applyFilterSteps(vec3 c) {
+  for (int i = 0; i < 8; i++) {
+    if (i >= u_filterStepCount) break;
+    int m = i * 9;
+    vec3 next = vec3(
+      u_filterMatrixData[m] * c.r + u_filterMatrixData[m + 1] * c.g + u_filterMatrixData[m + 2] * c.b + u_filterOffsetData[i * 3],
+      u_filterMatrixData[m + 3] * c.r + u_filterMatrixData[m + 4] * c.g + u_filterMatrixData[m + 5] * c.b + u_filterOffsetData[i * 3 + 1],
+      u_filterMatrixData[m + 6] * c.r + u_filterMatrixData[m + 7] * c.g + u_filterMatrixData[m + 8] * c.b + u_filterOffsetData[i * 3 + 2]);
+    c = clamp(next, 0.0, 1.0);
+  }
+  return c;
+}
 void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
   vec4 src = texture(u_texture, uv);
   float a = clamp(src.a, 0.0, 1.0);
   vec2 size = u_layerSizePx;
-  vec2 localPos = vec2(v_uv.x, 1.0 - v_uv.y) * size;
+  vec2 quadSize = (u_quadSizePx.x > 0.0 && u_quadSizePx.y > 0.0) ? u_quadSizePx : size;
+  vec2 windowPos = vec2(v_uv.x, 1.0 - v_uv.y) * quadSize;
+  vec2 localPos = windowPos - u_contentOffsetPx;
   float maxR = max(u_radius.x, max(u_radius.y, max(u_radius.z, u_radius.w)));
   float coverage = 1.0;
   if (maxR > 0.0 && size.x > 0.0 && size.y > 0.0) {
@@ -1268,13 +1303,17 @@ void main() {
     float d = roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
     coverage = clamp(0.5 - d, 0.0, 1.0);
   }
+  float filterAlpha = clamp(u_filterAlpha, 0.0, 1.0);
   if (u_blendId == 0) {
-    outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity * coverage;
+    vec3 plain = clamp(src.rgb, 0.0, 1.0);
+    vec3 filtered = u_filterStepCount > 0 && a > 0.0 ? applyFilterSteps(plain / a) * a : plain;
+    outColor = vec4(filtered, a) * (u_opacity * coverage * filterAlpha);
     return;
   }
-  float sa = a * u_opacity * coverage;
+  float sa = a * u_opacity * coverage * filterAlpha;
   vec3 srgb = clamp(src.rgb, 0.0, 1.0);
   vec3 cs = u_premult == 1 ? (a > 0.0 ? srgb / a : vec3(0.0)) : srgb;
+  if (u_filterStepCount > 0) cs = applyFilterSteps(cs);
   vec2 page = (u_matrix * vec3(localPos, 1.0)).xy;
   vec2 backdropFrame = u_backdropFrameSize.x > 0.0 && u_backdropFrameSize.y > 0.0 ? u_backdropFrameSize : u_backdropRect.zw;
   vec2 buv = vec2((page.x - u_backdropRect.x) / backdropFrame.x, 1.0 - (page.y - u_backdropRect.y) / backdropFrame.y);
@@ -1286,6 +1325,27 @@ void main() {
   float ao = sa + ba - sa * ba;
   vec3 co = sa * (1.0 - ba) * cs + sa * ba * blended + (1.0 - sa) * ba * cb;
   outColor = vec4(co, ao);
+}
+`;
+
+// M872: solid-colour silhouette composite for `drop-shadow()` (element-filter
+// execution). The fragment reads the (already blurred) source alpha and emits
+// the shadow colour premultiplied by that alpha times `u_shadowAlpha`, so an
+// opaque shadow colour never writes a solid rectangle: transparent source
+// pixels stay transparent, half-covered pixels stay half-strength. Blending is
+// the caller's fixed-function premult-over (ONE, ONE_MINUS_SRC_ALPHA).
+const SHADOW_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_texture;
+uniform vec4 u_uvRect;
+uniform vec4 u_shadowColor;
+uniform float u_shadowAlpha;
+out vec4 outColor;
+void main() {
+  vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
+  float a = clamp(texture(u_texture, uv).a, 0.0, 1.0) * clamp(u_shadowAlpha, 0.0, 1.0);
+  outColor = vec4(u_shadowColor.rgb * a, a);
 }
 `;
 
@@ -1304,6 +1364,8 @@ export const shaderSources = Object.freeze({
   backdropCompositeFragment: BACKDROP_COMPOSITE_FRAGMENT,
   roundedCompositeFragment: BACKDROP_COMPOSITE_FRAGMENT,
   groupLayerFragment: GROUP_LAYER_FRAGMENT,
+  shadowFragment: SHADOW_FRAGMENT,
+  dropShadowFragment: SHADOW_FRAGMENT,
 });
 
 export const shaders = shaderSources;
@@ -1395,6 +1457,7 @@ export function createCompositePrograms(gl) {
     up: createProgram(gl, DUAL_KAWASE_UP_FRAGMENT),
     composite: createProgram(gl, BACKDROP_COMPOSITE_FRAGMENT),
     groupLayer: createProgram(gl, GROUP_LAYER_FRAGMENT, GROUP_LAYER_VERTEX),
+    shadow: createProgram(gl, SHADOW_FRAGMENT),
     locations: new Map(),
   };
   PROGRAM_CACHE.set(gl, programs);
@@ -2072,4 +2135,24 @@ export function runBackdropPass(options = {}) {
     }
     restoreGLState(gl, saved);
   }
+}
+
+/**
+ * JS reference for SHADOW_FRAGMENT: premultiplied shadow output for a source
+ * alpha sample. `color` is NON-premultiplied RGBA (0..1); alpha is clamped
+ * after scaling (mirrors the shader's clamp on both factors).
+ */
+export function computeDropShadowComposite({ alpha = 0, color = [0, 0, 0, 1], shadowAlpha = 1 } = {}) {
+  const channel = (value, label) => {
+    const n = strictFiniteNumber(value);
+    if (!Number.isFinite(n)) throw new RangeError(`computeDropShadowComposite: ${label} must be finite, got ${String(value)}`);
+    return n;
+  };
+  const a = clamp01(channel(alpha, 'alpha')) * clamp01(channel(shadowAlpha, 'shadowAlpha'));
+  return [
+    channel(color[0], 'color[0]') * a,
+    channel(color[1], 'color[1]') * a,
+    channel(color[2], 'color[2]') * a,
+    a,
+  ];
 }

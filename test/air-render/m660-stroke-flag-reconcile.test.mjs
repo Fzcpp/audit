@@ -205,18 +205,23 @@ test('M660 renderer (mock-GL): reconciled instances upload with order and batche
   gl.clearCallLog();
   const stats = r.drawPlan({ ...out, textures: [tex] });
   r.endFrame();
-  assert.equal(stats.instanceCount, 3);
+  // M923 R2 (rev-m923-rc07 P2-2): the spec-built stroked glyph expands to
+  // [hollow stroke copy, fill], so the frame uploads 4 instances:
+  // bare-raw (reconciled), stroke copy, fill, pre-packed.
+  assert.equal(stats.instanceCount, 4);
   assert.equal(stats.drawCalls, 1, 'same-page instances keep one instanced draw (paint order preserved)');
-  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= 3 * INSTANCE_STRIDE_FLOATS);
+  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= 4 * INSTANCE_STRIDE_FLOATS);
   assert.ok(uploaded, 'instance buffer uploaded');
   const flagsAt = (i) => Math.round(uploaded[i * INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]);
   assert.equal(flagsAt(0) & STROKE_BIT, 0, 'bare raw bit cleared at pack time');
-  assert.equal(flagsAt(1) & STROKE_BIT, STROKE_BIT, 'spec-built stroke intact');
-  assert.equal(flagsAt(2) & STROKE_BIT, STROKE_BIT, 'pre-packed stroke intact');
+  assert.equal(flagsAt(1) & STROKE_BIT, STROKE_BIT, 'hollow stroke copy carries the stroke');
+  assert.equal(flagsAt(2) & STROKE_BIT, STROKE_BIT, 'fill keeps spec-built stroke intact');
+  assert.equal(flagsAt(3) & STROKE_BIT, STROKE_BIT, 'pre-packed stroke intact');
   assert.equal(uploaded[1 * INSTANCE_STRIDE_FLOATS + OFF_EXTRA], 2);
-  assert.equal(uploaded[2 * INSTANCE_STRIDE_FLOATS + OFF_EXTRA], 3);
+  assert.equal(uploaded[2 * INSTANCE_STRIDE_FLOATS + OFF_EXTRA], 2);
+  assert.equal(uploaded[3 * INSTANCE_STRIDE_FLOATS + OFF_EXTRA], 3);
   assert.deepEqual(
-    [uploaded[2 * INSTANCE_STRIDE_FLOATS + OFF_BORDER], uploaded[2 * INSTANCE_STRIDE_FLOATS + OFF_BORDER + 1]],
+    [uploaded[3 * INSTANCE_STRIDE_FLOATS + OFF_BORDER], uploaded[3 * INSTANCE_STRIDE_FLOATS + OFF_BORDER + 1]],
     [0, 1],
   );
   r.dispose();

@@ -87,7 +87,11 @@ test('m650: opacity-0 skipped params carry the same passthrough shape as the dra
   assert.equal(params.skipped, true);
   assert.equal(params.blendHook !== null && typeof params.blendHook === 'object', true, 'blendHook present on skipped params');
   assert.deepEqual(params.blendHook.factors, [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO]);
-  assert.equal(params.filter, filter);
+  // M872: group filters are normalized fail-closed at beginGroup (empty
+  // stepwise descriptors collapse to the identity null instead of passing
+  // through by reference); a real step chain surfaces as a normalized
+  // descriptor on params (covered by m872-filter-exec tests).
+  assert.equal(params.filter, null, 'empty filter-steps normalizes to identity (null), not raw passthrough');
   assert.deepEqual(params.radii, [8, 8, 8, 8]);
   assert.equal(params.clipPath !== null && typeof params.clipPath === 'object', true);
   assert.deepEqual(params.stencil, { op: 'notequal' });

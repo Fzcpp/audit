@@ -1,4 +1,5 @@
 import { createCompositePrograms, normalizeRadii, shaderSources } from './blur.mjs';
+import { buildFilterMatrix } from './filters.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -430,6 +431,174 @@ function normalizeClipPath(clipPath, width, height) {
   return Object.freeze({ kind: 'rounded-rect', radii, mode: 'sdf' });
 }
 
+const FILTER_UNIFORM_MAX_STEPS = 8;
+
+/**
+ * M872: normalize a group `filter` option into the stepwise descriptor the
+ * default groupLayer shader consumes (`u_filterStepCount` /
+ * `u_filterMatrixData[72]` / `u_filterOffsetData[24]` / `u_filterAlpha`), or
+ * `null` when absent/empty. Accepted inputs mirror `buildFilterMatrix`:
+ * CSS chain strings, `buildFilterState` states, stepwise descriptors,
+ * `{ matrix, offset, alpha }` objects, the M851 `item.filter` alias
+ * (`{ steps, alpha, state }` — the nested `state` wins when present so
+ * blur/drop-shadow metadata survives), and single-function forms. Hostile or
+ * non-finite step data fails closed (TypeError/RangeError from
+ * `buildFilterMatrix`) BEFORE any FBO is acquired, exactly like
+ * `normalizeBlendHook`. Steps beyond the 8-slot shader bound fail closed
+ * instead of truncating silently (the builder already caps at
+ * `FILTER_MAX_OPS` for string inputs; hand-built descriptors are checked).
+ *
+ * Fail-closed classification (M872 P2-A, mirroring the element-filter pass):
+ * a descriptor the builder marks `supported: false` with any unsupported
+ * entry other than `drop-shadow` throws a RangeError instead of returning
+ * an executable descriptor — `url(...)` and unknown function names must not
+ * composite their surviving steps. A truncated chain (`truncated: true`, a
+ * `chain>8` unsupported entry, or more steps than the 8-slot bound) throws
+ * the same RangeError so the first-8 steps never silently run as the whole
+ * chain. One deliberate exception: `drop-shadow` is reported unsupported by
+ * `filters.mjs` (no colour step executes for it in this shader), so a
+ * drop-shadow-only descriptor still normalizes (shadow geometry remains a
+ * filter-exec concern); `supported: false` is blocked unless the unsupported
+ * list is drop-shadow-only.
+ */
+export function normalizeGroupFilter(filter) {
+  if (filter === undefined || filter === null) return null;
+  if (typeof filter === 'string' && filter.trim() === '') return null;
+  let source = filter;
+  if (source && typeof source === 'object' && !Array.isArray(source)
+    && source.state && typeof source.state === 'object' && Array.isArray(source.state.steps)) {
+    source = source.state;
+  }
+  const descriptor = buildFilterMatrix(source);
+  const rawSteps = Array.isArray(descriptor.steps) ? descriptor.steps : [];
+  if (rawSteps.length > FILTER_UNIFORM_MAX_STEPS) {
+    throw new RangeError(
+      `beginGroup: filter steps (${rawSteps.length}) exceed the group shader bound (${FILTER_UNIFORM_MAX_STEPS})`,
+    );
+  }
+  // M872 P2-A: fail closed on unsupported/truncated descriptors (same
+  // classification as the element-filter pass). The drop-shadow-only case is
+  // allowed through: no colour step executes for drop-shadow in this shader
+  // (shadow geometry is a filter-exec concern), so nothing runs silently.
+  const descriptorUnsupported = Array.isArray(descriptor.unsupported) ? descriptor.unsupported : [];
+  const blockingUnsupported = descriptorUnsupported.filter((entry) => entry !== 'drop-shadow');
+  const chainTooLong = Boolean(descriptor.truncated)
+    || descriptorUnsupported.some((entry) => typeof entry === 'string' && entry.startsWith('chain>'));
+  if (chainTooLong) {
+    throw new RangeError(
+      'beginGroup: filter chain exceeds the 8-step group shader bound (truncated steps never run)',
+    );
+  }
+  const onlyDropShadowUnsupported = descriptorUnsupported.length > 0
+    && descriptorUnsupported.every((entry) => entry === 'drop-shadow');
+  if (blockingUnsupported.length > 0
+    || (descriptor.supported === false && !onlyDropShadowUnsupported)) {
+    throw new RangeError(
+      `beginGroup: unsupported filter function(s) [${blockingUnsupported.join(', ')}] fail closed`,
+    );
+  }
+  const matrices = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9);
+  const offsets = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3);
+  const steps = rawSteps.map((step, index) => {
+    const matrix = Array.from(step.matrix, (entry, entryIndex) => {
+      const n = Number(entry);
+      if (!Number.isFinite(n)) {
+        throw new RangeError(`beginGroup: filter.steps[${index}].matrix[${entryIndex}] must be finite, got ${String(entry)}`);
+      }
+      return n;
+    });
+    const offsetRaw = Array.isArray(step.offset) ? step.offset : [0, 0, 0];
+    const offset = [0, 1, 2].map((entryIndex) => {
+      const n = Number(offsetRaw[entryIndex] === undefined ? 0 : offsetRaw[entryIndex]);
+      if (!Number.isFinite(n)) {
+        throw new RangeError(`beginGroup: filter.steps[${index}].offset[${entryIndex}] must be finite, got ${String(offsetRaw[entryIndex])}`);
+      }
+      return n;
+    });
+    for (let i = 0; i < 9; i += 1) matrices[index * 9 + i] = matrix[i];
+    for (let i = 0; i < 3; i += 1) offsets[index * 3 + i] = offset[i];
+    return { name: step.name || 'step', value: step.value, matrix, offset, alpha: 1 };
+  });
+  const alphaRaw = descriptor.alpha !== undefined && descriptor.alpha !== null ? Number(descriptor.alpha) : 1;
+  if (!Number.isFinite(alphaRaw)) {
+    throw new RangeError(`beginGroup: filter alpha must be finite, got ${String(descriptor.alpha)}`);
+  }
+  const alpha = alphaRaw < 0 ? 0 : alphaRaw > 1 ? 1 : alphaRaw;
+  const blurRaw = descriptor.blurPx !== undefined && descriptor.blurPx !== null ? Number(descriptor.blurPx) : 0;
+  const blurPx = Number.isFinite(blurRaw) && blurRaw > 0 ? blurRaw : 0;
+  if (steps.length === 0 && alpha === 1 && blurPx <= 0) return null;
+  return Object.freeze({
+    kind: 'filter-steps',
+    steps: Object.freeze(steps.map((step) => Object.freeze({
+      name: step.name,
+      value: step.value,
+      matrix: Object.freeze(step.matrix.slice()),
+      offset: Object.freeze(step.offset.slice()),
+      alpha: 1,
+    }))),
+    clampEachStep: true,
+    stepCount: steps.length,
+    alpha,
+    filterAlpha: alpha,
+    blurPx,
+    needsOffscreenPass: Boolean(descriptor.needsOffscreenPass) || blurPx > 0
+      || (Array.isArray(descriptor.functions)
+        && descriptor.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))),
+    supported: descriptor.supported !== false,
+    unsupported: Array.isArray(descriptor.unsupported) ? Object.freeze(descriptor.unsupported.slice()) : Object.freeze([]),
+    truncated: Boolean(descriptor.truncated),
+    functions: Array.isArray(descriptor.functions) ? descriptor.functions : [],
+    matrices,
+    offsets,
+  });
+}
+
+// M872: upload the normalized stepwise filter (normalizeGroupFilter) to the
+// bound group program. Uniforms the program does not declare (custom
+// programs, renderer hooks) resolve to null and are skipped silently, matching
+// the u_matrix/u_opacity contract. Absent filters upload the identity
+// defaults (stepCount 0, alpha 1, zero content offset, legacy quad size) so a
+// stale value from a previous filtered draw on the same program can never
+// tint an unfiltered group.
+//
+// CUSTOM-PROGRAM CONTRACT (M872 P2-4): hosts passing `options.program`
+// compiled from `shaderSources.groupLayerFragment` MUST upload
+// `u_filterAlpha` themselves on every composite (1 for identity) — WebGL
+// defaults it to 0.0, which blanks the group, and `opacity(0)` being valid
+// forbids a 0-as-1 sentinel. This helper uploads it on the built-in path
+// (and for custom programs too, when the uniform is declared on the bound
+// program); hosts that bypass the compositor's upload entirely (own draw
+// loop) own the `u_filterAlpha = 1` identity upload. See the contract note
+// above `GROUP_LAYER_FRAGMENT` in `blur.mjs`.
+function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, quadSizePx) {
+  const stepCountLoc = getLocation('u_filterStepCount');
+  if (stepCountLoc !== null && stepCountLoc !== undefined && typeof gl.uniform1i === 'function') {
+    gl.uniform1i(stepCountLoc, filter ? filter.stepCount : 0);
+  }
+  const alphaLoc = getLocation('u_filterAlpha');
+  if (alphaLoc !== null && alphaLoc !== undefined && typeof gl.uniform1f === 'function') {
+    gl.uniform1f(alphaLoc, filter ? filter.alpha : 1);
+  }
+  const matrixLoc = getLocation('u_filterMatrixData');
+  if (matrixLoc !== null && matrixLoc !== undefined && typeof gl.uniform1fv === 'function') {
+    gl.uniform1fv(matrixLoc, filter ? filter.matrices : new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9));
+  }
+  const offsetLoc = getLocation('u_filterOffsetData');
+  if (offsetLoc !== null && offsetLoc !== undefined && typeof gl.uniform1fv === 'function') {
+    gl.uniform1fv(offsetLoc, filter ? filter.offsets : new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3));
+  }
+  const contentLoc = getLocation('u_contentOffsetPx');
+  if (contentLoc !== null && contentLoc !== undefined && typeof gl.uniform2f === 'function') {
+    const off = contentOffsetPx || [0, 0];
+    gl.uniform2f(contentLoc, off[0] || 0, off[1] || 0);
+  }
+  const quadLoc = getLocation('u_quadSizePx');
+  if (quadLoc !== null && quadLoc !== undefined && typeof gl.uniform2f === 'function') {
+    const size = quadSizePx || [0, 0];
+    gl.uniform2f(quadLoc, size[0] || 0, size[1] || 0);
+  }
+}
+
 function interiorBlendFactors(gl, premultiplied) {
   if (premultiplied) {
     return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
@@ -625,6 +794,7 @@ export function createLayerCompositor(options = {}) {
   let openedCount = 0;
   let closedCount = 0;
   let compositeDraws = 0;
+  let filteredGroupCount = 0;
   let skippedDraws = 0;
   let acquireCount = 0;
   let releaseCount = 0;
@@ -766,7 +936,11 @@ export function createLayerCompositor(options = {}) {
 
   function buildCompositeParams(entry) {
     const rect = entry.rect;
-    const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
+    // M872 extended quads: the layer FBO covers `layerRect` (the extent), so
+    // the sampled uv spans the whole attachment; content-local coordinates in
+    // the shader come from subtracting `contentOffsetPx` (u_contentOffsetPx).
+    const layerRect = entry.layerRect || rect;
+    const uvRect = [0, 0, layerRect.width / entry.fboHandle.width, layerRect.height / entry.fboHandle.height];
     // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
     // - Each group's layer is rasterized in page coordinates inside `rect` (layer FBO).
     // - The composite draws a unit quad whose layer-local pixels (top-left origin, y down) are
@@ -780,8 +954,11 @@ export function createLayerCompositor(options = {}) {
     //   default groupLayer program and caller-supplied custom programs.
     const placement = transformRectBounds(rect, entry.localMatrix);
     const drawViewport = entry.parentViewport.slice();
-    const quadMatrix = layerQuadMatrix(rect, entry.localMatrix);
-    const layerSize = [rect.width, rect.height];
+    // Vertex quad spans the layer (extent) rect: layer-local pixels are
+    // extent-local, and `layerQuadMatrix` anchors them at the extent origin.
+    // Content placement (placementRect) above stays on the content rect.
+    const quadMatrix = layerQuadMatrix(layerRect, entry.localMatrix);
+    const layerSize = entry.quadSizePx ? entry.quadSizePx.slice() : [rect.width, rect.height];
     const params = {
       groupId: entry.groupId,
       texture: entry.fboHandle.texture,
@@ -809,6 +986,9 @@ export function createLayerCompositor(options = {}) {
       layerViewport: entry.layerViewport.slice(),
       parentAttachmentSize: entry.parentAttachmentSize ? entry.parentAttachmentSize.slice() : null,
       filter: entry.filter || null,
+      isolated: Boolean(entry.isolated),
+      contentOffsetPx: entry.contentOffsetPx ? entry.contentOffsetPx.slice() : [0, 0],
+      quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
       radii: entry.radii || [0, 0, 0, 0],
       clipPath: entry.clipPath || null,
       stencil: entry.stencil || null,
@@ -1054,6 +1234,7 @@ export function createLayerCompositor(options = {}) {
         ((uniformLocation(program, 'u_blendId') !== null && uniformLocation(program, 'u_blendId') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_blendId'), blendId));
         ((uniformLocation(program, 'u_premult') !== null && uniformLocation(program, 'u_premult') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_premult'), entry.premultiplied ? 1 : 0));
         ((uniformLocation(program, 'u_backdropPremult') !== null && uniformLocation(program, 'u_backdropPremult') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_backdropPremult'), 1));
+        uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
         callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
         params.backdropTexture = backdropTexture;
         params.backdropFrameWidth = backdropFrameWidth;
@@ -1134,6 +1315,7 @@ export function createLayerCompositor(options = {}) {
     if (sizePxLoc !== null && sizePxLoc !== undefined && typeof gl.uniform2f === 'function') {
       gl.uniform2f(sizePxLoc, layerSize[0], layerSize[1]);
     }
+    uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
     compositeDraws += 1;
@@ -1182,6 +1364,16 @@ export function createLayerCompositor(options = {}) {
       : (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : (currentFb === undefined ? null : currentFb));
 
     const rect = computeTargetRect(opts.bounds, frameW, frameH);
+    // M872: filter normalization is fail-closed BEFORE any FBO acquire (same
+    // ordering as normalizeBlendHook above). `isolated` records the CSS
+    // `isolation: isolate` group boundary (G18): members composite inside this
+    // layer FBO first, so a nested CSS-blend snapshot reads only this group's
+    // accumulation (parent layer FBO) instead of the root backdrop. The flag
+    // is metadata today (the offscreen capture already isolates by
+    // construction); it is surfaced on params/stack snapshots so hosts can
+    // assert the boundary held.
+    const groupFilter = normalizeGroupFilter(opts.filter);
+    const isolated = Boolean(opts.isolated) || groupFilter !== null;
     const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
@@ -1204,10 +1396,50 @@ export function createLayerCompositor(options = {}) {
       return n;
     });
 
+    // M872 extended quad: callers (element-filter execution) may rasterize a
+    // window larger than the element content rect (blur/drop-shadow reach).
+    // `opts.extent` is the full axis-aligned window in page coords; the layer
+    // FBO covers the extent while `rect`/uvRect/radii keep describing the
+    // content rect, and the composite uploads the content offset so the
+    // default shader maps window pixels back to content-local coordinates.
+    // Full rects are clamped exactly like computeTargetRect (fail-closed on
+    // non-finite / non-positive sizes, before any acquire). Without `extent`
+    // this is the legacy single-rect path, byte-identical.
+    let layerRect = rect;
+    let contentOffsetPx = [0, 0];
+    let quadSizePx = null;
+    const hasExtent = opts.extent !== undefined && opts.extent !== null;
+    const hasContentOffset = opts.contentOffsetPx !== undefined && opts.contentOffsetPx !== null
+      && !(Array.isArray(opts.contentOffsetPx) && opts.contentOffsetPx.length === 2
+        && Number(opts.contentOffsetPx[0]) === 0 && Number(opts.contentOffsetPx[1]) === 0);
+    if (hasExtent || hasContentOffset) {
+      const extentSrc = hasExtent ? opts.extent : opts.bounds;
+      const extentRect = computeTargetRect(extentSrc, frameW, frameH);
+      const lockedOffset = hasContentOffset
+        ? [Number(opts.contentOffsetPx[0]), Number(opts.contentOffsetPx[1])]
+        : [rect.x - extentRect.x, rect.y - extentRect.y];
+      if (!lockedOffset.every(Number.isFinite)) {
+        throw new RangeError(`beginGroup: contentOffsetPx must be finite numbers, got [${lockedOffset.join(', ')}]`);
+      }
+      if (lockedOffset[0] < 0 || lockedOffset[1] < 0
+        || lockedOffset[0] + rect.width > extentRect.width + 0.5
+        || lockedOffset[1] + rect.height > extentRect.height + 0.5) {
+        throw new RangeError(
+          `beginGroup: content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}] does not fit inside extent [${extentRect.x}, ${extentRect.y}, ${extentRect.width}, ${extentRect.height}] at offset [${lockedOffset.join(', ')}]`,
+        );
+      }
+      layerRect = extentRect;
+      contentOffsetPx = lockedOffset;
+      quadSizePx = [extentRect.width, extentRect.height];
+    }
+
     // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
     // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
-    const coordOffX = rect.x === 0 ? 0 : -rect.x;
-    const coordOffY = rect.y + rect.height;
+    // With an extended quad the negative offset anchors on the EXTENT origin so
+    // the whole window rasterizes into the layer FBO; content pixels land at
+    // `(page - extentOrigin)` and the shader subtracts `contentOffsetPx`.
+    const coordOffX = layerRect.x === 0 ? 0 : -layerRect.x;
+    const coordOffY = layerRect.y + layerRect.height;
     const layerViewport = [coordOffX, coordOffY - frameH, frameW, frameH];
 
     const savedState = snapshotState(gl);
@@ -1216,8 +1448,8 @@ export function createLayerCompositor(options = {}) {
     let pushed = false;
     try {
       fboHandle = fboPool.acquire({
-        width: rect.width,
-        height: rect.height,
+        width: layerRect.width,
+        height: layerRect.height,
         needDepth: opts.needDepth !== undefined && opts.needDepth !== null ? Boolean(opts.needDepth) : true,
       });
       acquireCount += 1;
@@ -1235,7 +1467,11 @@ export function createLayerCompositor(options = {}) {
         matrix: worldMatrix,
         localMatrix,
         bounds: opts.bounds !== undefined ? opts.bounds : null,
+        extent: hasExtent ? opts.extent : null,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
+        contentOffsetPx,
+        quadSizePx,
         frameSize: [frameW, frameH],
         layerViewport,
         coordOffX,
@@ -1252,7 +1488,8 @@ export function createLayerCompositor(options = {}) {
         baseViewport,
         parentGroupId: parentEntry ? parentEntry.groupId : null,
         depth: stack.length + 1,
-        filter: opts.filter !== undefined ? opts.filter : null,
+        filter: groupFilter,
+        isolated,
         radii: normalizeRadii(
           opts.radii !== undefined
             ? opts.radii
@@ -1298,6 +1535,7 @@ export function createLayerCompositor(options = {}) {
       applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
 
       blendModesUsed.add(blendInfo.cssBlendMode);
+      if (groupFilter !== null) filteredGroupCount += 1;
       stack.push(entry);
       pushed = true;
       if (renderer && typeof renderer.onBeginGroup === 'function') {
@@ -1423,8 +1661,13 @@ export function createLayerCompositor(options = {}) {
       blendMode: entry.blendMode,
       depth: entry.depth,
       rect: { ...entry.rect },
+      layerRect: entry.layerRect ? { ...entry.layerRect } : { ...entry.rect },
+      contentOffsetPx: entry.contentOffsetPx ? entry.contentOffsetPx.slice() : [0, 0],
+      quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
       slotId: entry.slotId,
       parentGroupId: entry.parentGroupId,
+      isolated: Boolean(entry.isolated),
+      filter: entry.filter || null,
     }));
   }
 
@@ -1443,6 +1686,7 @@ export function createLayerCompositor(options = {}) {
       releaseCount,
       leaked: acquireCount - releaseCount,
       blendModes: Array.from(blendModesUsed),
+      filteredGroups: filteredGroupCount,
       disposed,
       poolInUse: poolStats ? poolStats.inUse : null,
       poolAllocated: poolStats ? poolStats.allocated : null,

@@ -227,6 +227,42 @@ export class AuditKernelSessionError extends Error {
     this.code = info.code || 'AUDIT_KERNEL_ERROR';
     if (info.treeKey !== undefined) this.treeKey = info.treeKey;
     if (info.status !== undefined) this.status = info.status;
+    if (info.cause !== undefined) this.cause = info.cause;
+  }
+}
+
+// M916: wrap a wasm call so a trap (Rust panic/abort on wasm32, host-side
+// TypeError from a mock export, RangeError from a detached buffer, ...) never
+// escapes as a raw engine error and never leaves a half-applied JS model: the
+// caller rolls back its interns, marks the tree not-live, and the next delta
+// rebuilds through a canonical Full. Memory views are always re-created from
+// api.memory.buffer at each call site of _callWasm/_callWasmStep (never cached
+// across a step/ensure_capacity call, which may grow memory and detach them).
+function _wasmCallError(err, what) {
+  const detail = err && err.message ? String(err.message) : String(err && err.name ? err.name : err);
+  return new AuditKernelSessionError(`wasm ${what} trapped: ${detail}`, {
+    code: 'WASM_TRAP',
+    status: AUDIT_STATUS_PROTOCOL_ERROR,
+    cause: err,
+  });
+}
+
+function _callWasm(api, fn, args, what) {
+  try {
+    return fn.apply(api, args);
+  } catch (err) {
+    if (err instanceof AuditKernelSessionError) throw err;
+    throw _wasmCallError(err, what);
+  }
+}
+
+// Trap -> PROTOCOL_ERROR(2) result instead of a throw, so the existing
+// non-OK result path (needsFull + rollback + next-delta Full heal) applies.
+function _callWasmStepStatus(api, sessionId, kind, count, width, height) {
+  try {
+    return api.audit_step(sessionId, kind, count, width, height) | 0;
+  } catch (err) {
+    throw _wasmCallError(err, 'audit_step');
   }
 }
 
@@ -987,13 +1023,13 @@ function emptyLineSoa(available) {
 function readLineOutputSoa(api, status, keyByNodeId) {
   if (!hasLineOutputExports(api)) return emptyLineSoa(false);
   if (status !== AUDIT_STATUS_OK) return emptyLineSoa(true);
-  const stride = api.audit_line_output_stride() >>> 0;
-  const lineCount = api.audit_line_output_count() >>> 0;
+  const stride = _callWasm(api, api.audit_line_output_stride, [], 'audit_line_output_stride') >>> 0;
+  const lineCount = _callWasm(api, api.audit_line_output_count, [], 'audit_line_output_count') >>> 0;
   if (lineCount === 0) return emptyLineSoa(true);
   if (stride !== AUDIT_LINE_STRIDE) {
     throw new AuditKernelSessionError(`audit_line_output_stride() must be ${AUDIT_LINE_STRIDE}, got ${stride}`, { code: 'WASM_ABI', status });
   }
-  const ptr = api.audit_line_output_ptr() >>> 0;
+  const ptr = _callWasm(api, api.audit_line_output_ptr, [], 'audit_line_output_ptr') >>> 0;
   const byteLength = lineCount * stride * 4;
   const buffer = api.memory && api.memory.buffer;
   if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
@@ -1736,26 +1772,29 @@ export class AuditKernelSession {
 
   _writeBuffersToWasm(inputByteLength, styleByteLength) {
     const api = this.exports;
-    api.audit_input_ensure_capacity(Math.max(64, inputByteLength));
-    api.audit_style_ensure_capacity(Math.max(64, styleByteLength, 4));
-    api.audit_aux_ensure_capacity(Math.max(64, this._auxLength));
+    // M916: ensure_capacity may grow wasm memory (detaching any view created
+    // before it). Re-read api.memory.buffer only AFTER all three calls, and
+    // never cache a Uint8Array/Float32Array across them.
+    _callWasm(api, api.audit_input_ensure_capacity, [Math.max(64, inputByteLength)], 'audit_input_ensure_capacity');
+    _callWasm(api, api.audit_style_ensure_capacity, [Math.max(64, styleByteLength, 4)], 'audit_style_ensure_capacity');
+    _callWasm(api, api.audit_aux_ensure_capacity, [Math.max(64, this._auxLength)], 'audit_aux_ensure_capacity');
 
-    this._stats.maxInputCapacity = Math.max(this._stats.maxInputCapacity, api.audit_input_capacity() >>> 0);
-    this._stats.maxStyleCapacity = Math.max(this._stats.maxStyleCapacity, api.audit_style_capacity() >>> 0);
-    this._stats.maxAuxCapacity = Math.max(this._stats.maxAuxCapacity, api.audit_aux_capacity() >>> 0);
+    this._stats.maxInputCapacity = Math.max(this._stats.maxInputCapacity, _callWasm(api, api.audit_input_capacity, [], 'audit_input_capacity') >>> 0);
+    this._stats.maxStyleCapacity = Math.max(this._stats.maxStyleCapacity, _callWasm(api, api.audit_style_capacity, [], 'audit_style_capacity') >>> 0);
+    this._stats.maxAuxCapacity = Math.max(this._stats.maxAuxCapacity, _callWasm(api, api.audit_aux_capacity, [], 'audit_aux_capacity') >>> 0);
 
     const buffer = api.memory.buffer;
     if (inputByteLength > 0) {
-      const inputPtr = api.audit_input_ptr() >>> 0;
+      const inputPtr = _callWasm(api, api.audit_input_ptr, [], 'audit_input_ptr') >>> 0;
       new Uint8Array(buffer, inputPtr, inputByteLength).set(this._inputScratch.subarray(0, inputByteLength));
     }
     const styleWriteLen = Math.max(4, styleByteLength);
     {
-      const stylePtr = api.audit_style_ptr() >>> 0;
+      const stylePtr = _callWasm(api, api.audit_style_ptr, [], 'audit_style_ptr') >>> 0;
       new Uint8Array(buffer, stylePtr, styleWriteLen).set(this._styleScratch.subarray(0, styleWriteLen));
     }
     if (this._auxLength > 0) {
-      const auxPtr = api.audit_aux_ptr() >>> 0;
+      const auxPtr = _callWasm(api, api.audit_aux_ptr, [], 'audit_aux_ptr') >>> 0;
       new Uint8Array(buffer, auxPtr, this._auxLength).set(this._auxScratch.subarray(0, this._auxLength));
     }
   }
@@ -2098,7 +2137,16 @@ export class AuditKernelSession {
   _runCanonicalFull(record, model) {
     const api = this.exports;
     const viewport = model.viewport;
-    api.audit_session_new(record.sessionId, viewport.width, viewport.height, viewport.dpr || 1);
+    // M916: audit_session_new returns 2 on a non-positive/non-finite viewport
+    // (it does not register the session). normalizeViewport allows 0 width /
+    // height, so check the return: a rejected new must surface as a non-OK
+    // Full (needsFull + rollback in the caller), never as a silently-lost
+    // session whose following step could be misread as OK.
+    const newStatus = _callWasm(api, api.audit_session_new, [record.sessionId, viewport.width, viewport.height, viewport.dpr || 1], 'audit_session_new') | 0;
+    if (newStatus !== AUDIT_STATUS_OK) {
+      this._stats.fullCount += 1;
+      return newStatus;
+    }
     const records = this._buildFullRecords(model);
     const count = records.length;
     const byteLength = count * AUDIT_NODE_STRIDE;
@@ -2113,7 +2161,7 @@ export class AuditKernelSession {
     const allStyleIds = Array.from(this._stylesById.keys());
     const styleByteLength = this._writeStyleBuffer(allStyleIds);
     this._writeBuffersToWasm(byteLength, styleByteLength);
-    const status = api.audit_step(record.sessionId, AUDIT_STEP_FULL, count, viewport.width, viewport.height) | 0;
+    const status = _callWasmStepStatus(api, record.sessionId, AUDIT_STEP_FULL, count, viewport.width, viewport.height);
     this._stats.fullCount += 1;
     if (status === AUDIT_STATUS_OK) {
       record.knownStyleIds = new Set(allStyleIds);
@@ -2171,13 +2219,27 @@ export class AuditKernelSession {
       this._rollbackUncommittedInterns(internMark);
       throw err;
     }
-    const status = this._runCanonicalFull(record, model);
+    let status;
+    try {
+      status = this._runCanonicalFull(record, model);
+    } catch (err) {
+      // M916: a wasm trap must not leave a phantom committed tree behind.
+      this._rollbackUncommittedInterns(internMark);
+      record.live = false;
+      // A brand-new treeKey never committed: drop the uncommitted record so
+      // hasTree/sessionInfo stay false (mirrors the non-OK path below).
+      if (!hadRecord) this._trees.delete(treeKey);
+      throw err;
+    }
     if (status === AUDIT_STATUS_OK) {
       this._trees.set(treeKey, record);
       this._commitModel(record, model);
     } else {
       this._rollbackUncommittedInterns(internMark);
       if (hadRecord) record.live = false;
+      // M916: a fresh treeKey whose Full failed (incl. rejected
+      // audit_session_new) must not linger as a mounted-but-empty record.
+      if (!hadRecord) this._trees.delete(treeKey);
     }
     return this._makeResult(status, model.viewport, {
       kind: 'full',
@@ -2935,13 +2997,13 @@ export class AuditKernelSession {
     const styleByteLength = this._writeStyleBuffer(newStyles);
     this._writeBuffersToWasm(byteLength, styleByteLength);
 
-    const status = api.audit_step(
+    const status = _callWasmStepStatus(api,
       record.sessionId,
       AUDIT_STEP_DELTA,
       records.length,
       model.viewport.width,
       model.viewport.height,
-    ) | 0;
+    );
     if (status === AUDIT_STATUS_OK) {
       for (const id of newStyles) record.knownStyleIds.add(id);
     }
@@ -3048,6 +3110,12 @@ export class AuditKernelSession {
       });
     } catch (err) {
       this._rollbackUncommittedInterns(internMark);
+      // M916: a trap out of _runDeltaBatch/_runCanonicalFull (or any other
+      // wasm call) must not leave the tree marked live on a model that was
+      // never committed. Force the next delta through a canonical Full,
+      // matching the non-OK status path. Non-wasm JS errors keep prior live
+      // state (they never reached the kernel).
+      if (err && err.code === 'WASM_TRAP') record.live = false;
       throw err;
     }
   }
@@ -3101,12 +3169,25 @@ export class AuditKernelSession {
 
   _makeResult(status, viewport, meta = {}) {
     const api = this.exports;
-    const boxCount = status === AUDIT_STATUS_OK ? (api.audit_box_count() >>> 0) : 0;
+    const boxCount = status === AUDIT_STATUS_OK ? (_callWasm(api, api.audit_box_count, [], 'audit_box_count') >>> 0) : 0;
     let nodeKeysPreset;
     if (boxCount > 0) {
-      const stride = api.audit_output_stride() >>> 0;
-      const ptr = api.audit_output_ptr() >>> 0;
-      const sharedFloats = new Float32Array(api.memory.buffer, ptr, boxCount * stride);
+      const stride = _callWasm(api, api.audit_output_stride, [], 'audit_output_stride') >>> 0;
+      if (stride !== AUDIT_OUTPUT_STRIDE || boxCount > Math.floor(Number.MAX_SAFE_INTEGER / 4 / stride)) {
+        throw new AuditKernelSessionError(`audit output geometry out of bounds (boxCount=${boxCount}, stride=${stride})`, { code: 'WASM_ABI', status });
+      }
+      const ptr = _callWasm(api, api.audit_output_ptr, [], 'audit_output_ptr') >>> 0;
+      const byteLength = boxCount * stride * 4;
+      // Re-read memory.buffer at this call (a prior ensure_capacity may have
+      // grown/detached it) and bounds-check before constructing the view.
+      const buffer = api.memory && api.memory.buffer;
+      if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
+        throw new AuditKernelSessionError(
+          `audit_output_ptr()/${boxCount} rows out of bounds (ptr=${ptr}, bytes=${byteLength}, memory=${buffer ? buffer.byteLength : 0})`,
+          { code: 'WASM_ABI', status },
+        );
+      }
+      const sharedFloats = new Float32Array(buffer, ptr, boxCount * stride);
       nodeKeysPreset = copySharedOutputToSoa(this._soa, sharedFloats, boxCount, stride, meta.keyByNodeId || null);
     } else {
       this._soa.boxCount = 0;
@@ -3129,21 +3210,51 @@ export class AuditKernelSession {
   rawOutputView() {
     this._assertAlive();
     const api = this.exports;
-    const count = api.audit_box_count() >>> 0;
-    const stride = api.audit_output_stride() >>> 0;
-    return new Float32Array(api.memory.buffer, api.audit_output_ptr() >>> 0, count * stride);
+    const count = _callWasm(api, api.audit_box_count, [], 'audit_box_count') >>> 0;
+    const stride = _callWasm(api, api.audit_output_stride, [], 'audit_output_stride') >>> 0;
+    if (count === 0) return new Float32Array(0);
+    // M916: a lying stride (mock/corrupt wasm) previously fed copySharedOutputToSoa
+    // wrong columns silently. The ABI stride is frozen at 12; reject anything else.
+    if (stride !== AUDIT_OUTPUT_STRIDE || count > Math.floor(Number.MAX_SAFE_INTEGER / 4 / stride)) {
+      throw new AuditKernelSessionError(`audit output geometry out of bounds (boxCount=${count}, stride=${stride})`, { code: 'WASM_ABI' });
+    }
+    const ptr = _callWasm(api, api.audit_output_ptr, [], 'audit_output_ptr') >>> 0;
+    const byteLength = count * stride * 4;
+    const buffer = api.memory && api.memory.buffer;
+    if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
+      throw new AuditKernelSessionError(
+        `audit_output_ptr()/${count} rows out of bounds (ptr=${ptr}, bytes=${byteLength}, memory=${buffer ? buffer.byteLength : 0})`,
+        { code: 'WASM_ABI' },
+      );
+    }
+    return new Float32Array(buffer, ptr, count * stride);
   }
 
   // Zero-copy live view over the kernel line buffer (valid until the next audit_step).
   // Returns an empty view when the loaded wasm predates the M522 line-output exports.
+  // The returned view is detached by any later memory.grow (ensure_capacity /
+  // kernel allocation): re-call this method after the next step instead of
+  // caching the view across steps.
   rawLineOutputView() {
     this._assertAlive();
     const api = this.exports;
     if (!hasLineOutputExports(api)) return new Float32Array(0);
-    const count = api.audit_line_output_count() >>> 0;
-    const stride = api.audit_line_output_stride() >>> 0;
+    const count = _callWasm(api, api.audit_line_output_count, [], 'audit_line_output_count') >>> 0;
+    const stride = _callWasm(api, api.audit_line_output_stride, [], 'audit_line_output_stride') >>> 0;
     if (count === 0) return new Float32Array(0);
-    return new Float32Array(api.memory.buffer, api.audit_line_output_ptr() >>> 0, count * stride);
+    if (stride === 0 || count > Math.floor(Number.MAX_SAFE_INTEGER / 4 / stride)) {
+      throw new AuditKernelSessionError(`audit line output geometry out of bounds (lineCount=${count}, stride=${stride})`, { code: 'WASM_ABI' });
+    }
+    const ptr = _callWasm(api, api.audit_line_output_ptr, [], 'audit_line_output_ptr') >>> 0;
+    const byteLength = count * stride * 4;
+    const buffer = api.memory && api.memory.buffer;
+    if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
+      throw new AuditKernelSessionError(
+        `audit_line_output_ptr()/${count} rows out of bounds (ptr=${ptr}, bytes=${byteLength}, memory=${buffer ? buffer.byteLength : 0})`,
+        { code: 'WASM_ABI' },
+      );
+    }
+    return new Float32Array(buffer, ptr, count * stride);
   }
 
   sessionInfo(treeKey) {
@@ -3169,10 +3280,19 @@ export class AuditKernelSession {
     }
     const record = this._trees.get(treeKey);
     if (!record) return false;
-    this.exports.audit_session_free(record.sessionId);
+    // M916: free is best-effort — a trapping audit_session_free must not
+    // strand the JS record (leaked sessionId) or abort disposeAll partway.
+    // The wasm-side session is dropped by the next audit_session_new on
+    // reuse of the id, and the JS registry entry is always removed.
+    let freed = true;
+    try {
+      this.exports.audit_session_free(record.sessionId);
+    } catch {
+      freed = false;
+    }
     this._trees.delete(treeKey);
     this._stats.sessionFreeCount += 1;
-    return true;
+    return freed;
   }
 
   disposeAll() {

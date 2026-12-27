@@ -497,7 +497,10 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
-import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
+import {
+  parseTransform as parseCssTransform,
+  resolveTransformPercentMatrix,
+} from '../air-style/resolver.mjs';
 import { buildFilterState } from '../air-composite/filters.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
@@ -871,26 +874,50 @@ function normalizeRadius(value) {
   return ZERO4.slice();
 }
 
-function normalizeMatrix(raw) {
-  if (!raw) return null;
-  let vals = null;
-  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    vals = raw;
-  } else if (typeof raw === 'string') {
-    const match = /^matrix\(([^)]*)\)$/.exec(raw.trim());
-    if (match) vals = match[1].split(',').map((s) => Number(s.trim()));
-  } else if (typeof raw === 'object') {
-    if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix);
-    vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
+function matrixRecordCoeffs(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  try {
+    const live = (v) => Array.isArray(v) && (Number(v[0]) !== 0 || Number(v[1]) !== 0);
+    if (live(raw.pctW) || live(raw.pctH)) return true;
+    if (typeof raw.pctX === 'number' && Number.isFinite(raw.pctX) && raw.pctX !== 0) return true;
+    if (typeof raw.pctY === 'number' && Number.isFinite(raw.pctY) && raw.pctY !== 0) return true;
+    return !Array.isArray(raw) && !ArrayBuffer.isView(raw) && raw.matrix !== undefined
+      && (raw.pctW !== undefined || raw.pctH !== undefined || raw.pctX !== undefined || raw.pctY !== undefined);
+  } catch (_coeffError) {
+    return false;
   }
-  if (!vals || vals.length !== 6) return null;
-  const out = [];
-  for (let i = 0; i < 6; i++) {
-    const v = Number(vals[i]);
-    if (!Number.isFinite(v)) return null;
-    out.push(v);
+}
+
+function normalizeMatrix(raw, boxWidth, boxHeight, depth = 0) {
+  if (!raw || depth > 16) return null;
+  try {
+    if (matrixRecordCoeffs(raw)) {
+      const resolved = resolveTransformPercentMatrix(raw, boxWidth, boxHeight);
+      return Array.isArray(resolved) && resolved.length === 6
+        ? normalizeMatrix(resolved, boxWidth, boxHeight, depth + 1)
+        : null;
+    }
+    let vals = null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      vals = raw;
+    } else if (typeof raw === 'string') {
+      const match = /^matrix\(([^)]*)\)$/.exec(raw.trim());
+      if (match) vals = match[1].split(',').map((s) => Number(s.trim()));
+    } else if (typeof raw === 'object') {
+      if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix, boxWidth, boxHeight, depth + 1);
+      vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
+    }
+    if (!vals || vals.length !== 6) return null;
+    const out = [];
+    for (let i = 0; i < 6; i++) {
+      const v = Number(vals[i]);
+      if (!Number.isFinite(v)) return null;
+      out.push(v);
+    }
+    return out;
+  } catch (_normalizeMatrixError) {
+    return null;
   }
-  return out;
 }
 
 function isStyleRecord(raw) {
@@ -4130,7 +4157,7 @@ export function normalizeStyle(raw, sideTables, extras) {
   let transform = null;
   let transformRef = null;
   if (s.transform !== undefined && s.transform !== null) {
-    transform = normalizeMatrix(s.transform);
+    transform = matrixRecordCoeffs(s.transform) ? s.transform : normalizeMatrix(s.transform);
     if (!transform && typeof s.transform === 'number') transformRef = refValue(s.transform);
   }
   if (s.transformRef !== undefined && s.transformRef !== null) {
@@ -6549,6 +6576,7 @@ export function buildRenderPlan(input = {}) {
   const styleCache = new Map();
   const rawStyleCache = new Map();
   const layoutCache = new Map();
+  const layoutRawCache = new Map();
   const layoutMetricsCache = new Map();
   const boxExtrasCache = new Map();
   const backgroundLayersCache = new Map();
@@ -6774,11 +6802,47 @@ export function buildRenderPlan(input = {}) {
   function getLayoutRect(node) {
     if (node && typeof node === 'object') {
       if (layoutCache.has(node)) return layoutCache.get(node);
-      const normalized = normalizeRect(layoutOf(node));
+      const raw = layoutOf(node);
+      const normalized = normalizeRect(raw);
       layoutCache.set(node, normalized);
+      layoutRawCache.set(node, raw);
       return normalized;
     }
     return normalizeRect(layoutOf(node));
+  }
+
+  // M947: layout boxes that resolved a %-bearing pure-translation transform at
+  // layout time (M922) have ALREADY had `resolvedTransform`'s (tx, ty) baked into
+  // their layout records (and their descendants' records). Returning the resolved
+  // matrix as the item matrix therefore pairs with the pre-transform rect so the
+  // shader applies the translation exactly once (rect.x - tx + tx = rect.x), while
+  // item.matrix still carries the resolved `-100px` rather than dropping `%` or
+  // double-shifting. Non-translation matrices never shifted layout boxes.
+  function layoutBoxResolvedTransform(node) {
+    if (!node || typeof node !== 'object') return null;
+    const raw = layoutRawCache.get(node);
+    if (!raw || typeof raw !== 'object') return null;
+    let rt = null;
+    try { rt = raw.resolvedTransform; } catch (_rtError) { return null; }
+    if (!rt) return null;
+    return normalizeMatrix(rt);
+  }
+
+  function isPureTranslation(m) {
+    return Array.isArray(m) && m.length === 6
+      && m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
+  }
+
+  function elementLocalTransform(node, style, rect, pseudo = false) {
+    const boxW = rect ? rect.w : undefined;
+    const boxH = rect ? rect.h : undefined;
+    const fromLayout = pseudo ? null : layoutBoxResolvedTransform(node);
+    let matrix = fromLayout
+      || (style.transform !== undefined && style.transform !== null ? normalizeMatrix(style.transform, boxW, boxH) : null)
+      || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef), boxW, boxH);
+    if (!matrix) return { matrix: IDENTITY_MATRIX, bakedShift: null };
+    const bakedShift = fromLayout && isPureTranslation(fromLayout) ? [fromLayout[4], fromLayout[5]] : null;
+    return { matrix, bakedShift };
   }
 
   // M850: full layout metrics (rect + contentW + M740 ellipsis flag) for ellipsis paint
@@ -8432,7 +8496,7 @@ export function buildRenderPlan(input = {}) {
     if (!rect || !(rect.w > 0) || !(rect.h > 0)) return;
     const meta = { pseudo: entry.pseudo };
     const opacity = clamp01(ctx.opacity * style.opacity);
-    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+    const localMatrix = elementLocalTransform(originNode, style, rect, true).matrix;
     const styleExtras = extrasItemFields(style);
     let clipScreen = ctx.clipScreen;
     if (entry.clipRect !== null) {
@@ -8657,15 +8721,22 @@ export function buildRenderPlan(input = {}) {
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
-    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+    const { matrix: localMatrix, bakedShift } = elementLocalTransform(node, style, rect, false);
     const styleExtras = extrasItemFields(style);
 
     const savedTextGradient = activeTextGradient;
     if (visible && rect && rect.w > 0 && rect.h > 0) {
       const screen = toScreenRect(rect, viewport);
+      const paintRect = bakedShift && (bakedShift[0] !== 0 || bakedShift[1] !== 0)
+        ? { x: rect.x - bakedShift[0], y: rect.y - bakedShift[1], w: rect.w, h: rect.h }
+        : rect;
+      const paintScreen = paintRect === rect ? screen : toScreenRect(paintRect, viewport);
       const clipScreen = ctx.clipScreen;
       if (rectIntersectsClip(screen, clipScreen)) {
-        paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, null);
+        paintBoxSurface(node, style, paintRect, paintScreen, clipScreen, localMatrix, opacity, styleExtras, null);
+        if (activeTextGradient && paintRect !== rect) {
+          activeTextGradient = { ...activeTextGradient, rect };
+        }
       } else if (style.backgroundClip === 'text') {
         // M791: culled element box — publish its clipped-text gradient frame for descendant text.
         const resolved = textGradientForStyle(style, node, null, rect);

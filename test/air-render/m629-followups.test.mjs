@@ -180,6 +180,9 @@ test('M629 perf: repeated stroke/repeat field construction stays linear', () => 
   const batcher = new RenderBatcher();
   const out = batcher.batch(specs);
   const elapsed = Date.now() - t0;
-  assert.equal(out.count, 4000);
-  assert.ok(elapsed < 3000, `4000-instance batch took ${elapsed}ms (quadratic suspected)`);
+  // M923 R2: the 2000 stroked glyph specs each split into [hollow
+  // stroke, fill]; the 2000 gradient specs stay single. 6000 instances,
+  // still one linear pass.
+  assert.equal(out.count, 6000);
+  assert.ok(elapsed < 3000, `4000-spec batch took ${elapsed}ms (quadratic suspected)`);
 });

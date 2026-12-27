@@ -59,6 +59,7 @@
  *     [--timeout-ms <ms>] [--cdp-timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
  *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
  *     [--audio|--no-audio] [--standalone|--embedded] [--frozen-clock <ms>|--freeze-clock|--no-frozen-clock]
+ *     [--min-game-age-ms <ms>] [--settle-ms <ms>]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *     [--steps-file <steps.json>|--steps-json <json>] [--steps-timeout-ms <ms>]
  *
@@ -681,6 +682,46 @@ export function sanitizeFrozenClockMs(value) {
   return value;
 }
 
+// M938: minimum game-clock age before readiness + screenshot wall settle.
+// `--min-game-age-ms <ms>` holds `window.__airSample.ready` until the
+// game-visible clock has advanced that far past the stage-ready instant
+// (frozen mode pumps synthesized +16ms ticks; live mode waits out real
+// frames) — default 0 keeps the legacy frame-count readiness exactly.
+// `--settle-ms <ms>` sleeps that long before the first screenshot capture
+// (parity with the original capture tool's post-load settle). Both refuse
+// junk as usage errors (exit 2), never silently snap to defaults; the
+// report/options sanitiser below mirrors the frozen-clock cap doctrine.
+export const MIN_GAME_AGE_MAX_MS = 3600000;
+export const DEFAULT_MIN_GAME_AGE_MS = 0;
+export const SETTLE_MAX_MS = 300000;
+export const DEFAULT_SETTLE_MS = 0;
+
+export function parseMinGameAgeArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > MIN_GAME_AGE_MAX_MS) {
+    throw new Error(`--min-game-age-ms must be a finite non-negative number of ms (<= ${MIN_GAME_AGE_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export function parseSettleMsArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > SETTLE_MAX_MS) {
+    throw new Error(`--settle-ms must be a finite non-negative number of ms (<= ${SETTLE_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+export function sanitizeMinGameAgeMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MIN_GAME_AGE_MAX_MS) return null;
+  return value;
+}
+
+export function sanitizeSettleMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > SETTLE_MAX_MS) return null;
+  return value;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -748,6 +789,10 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--frozen-clock': options.frozenClockMs = parseFrozenClockArg(next()); break;
       case '--freeze-clock': options.frozenClockMs = 0; break;
       case '--no-frozen-clock': options.frozenClockMs = null; break;
+      // M938: game-clock age gate + screenshot wall settle. Both refuse
+      // junk as usage errors (exit 2), never silently snap to defaults.
+      case '--min-game-age-ms': options.minGameAgeMs = parseMinGameAgeArg(next()); break;
+      case '--settle-ms': options.settleMs = parseSettleMsArg(next()); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
@@ -797,6 +842,8 @@ export function formatSampleHelp() {
     '  --frozen-clock <ms>      Pin the boot virtual clock at <ms> for deterministic canvas-phase captures (M816 gap #5; default: live clock)',
     '  --freeze-clock           Shorthand for --frozen-clock 0 (M816)',
     '  --no-frozen-clock        Explicitly leave the live clock (M816)',
+    '  --min-game-age-ms <ms>   Hold ready until the game clock advanced >= <ms> past stage-ready (M938; frozen pumps +16ms ticks, live waits real frames; default: 0 = legacy frame-count readiness)',
+    '  --settle-ms <ms>         Sleep <ms> wall-clock before the screenshot capture (M938; default: 0 = no sleep)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
@@ -901,6 +948,16 @@ export function parseSamplePollValue(rawVal) {
     // page never published them — pre-M816 boots; junk never fabricates).
     embedded: typeof parsed.embedded === 'boolean' ? parsed.embedded : null,
     frozenClockMs: sanitizeFrozenClockMs(parsed.frozenClockMs),
+    // M938: game-age gate + measured age (null on pre-M938 boots; junk
+    // never fabricates an age).
+    minGameAgeMs: sanitizeMinGameAgeMs(parsed.minGameAgeMs),
+    gameAgeMs: typeof parsed.gameAgeMs === 'number' && Number.isFinite(parsed.gameAgeMs) && parsed.gameAgeMs >= 0
+      ? parsed.gameAgeMs
+      : null,
+    gameAgePumpedFrames: typeof parsed.gameAgePumpedFrames === 'number'
+      && Number.isInteger(parsed.gameAgePumpedFrames) && parsed.gameAgePumpedFrames >= 0
+      ? parsed.gameAgePumpedFrames
+      : null,
     bootOptions: isObjectLike(parsed.bootOptions)
       ? {
         holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1023,6 +1080,12 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  */
 function finiteOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// M938: bounded game-age shaping for the diagnostics summary. The age is
+// recorded-only (never fails the report by itself); junk/absent stays null.
+function gameAgeOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
 // M812 round-2 (review P2-2): the boot audio surface is boolean-or-plain-object
@@ -1385,6 +1448,14 @@ export function shapeDiagnosticsSummary(sample) {
     // shapers above). Absent sources stay null, never fabricated.
     audio: diag ? shapeAudioSummary(diag.audio) : null,
     clockHold: diag ? shapeClockHoldSummary(shapedImageResources, diag.clock) : null,
+    // M938: game-clock age evidence (recorded-only; absent on pre-M938
+    // boots, never fabricated).
+    minGameAgeMs: sanitizeMinGameAgeMs(s.minGameAgeMs),
+    gameAgeMs: gameAgeOrNull(s.gameAgeMs),
+    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === 'number'
+      && Number.isInteger(s.gameAgePumpedFrames) && s.gameAgePumpedFrames >= 0
+      ? s.gameAgePumpedFrames
+      : null,
   };
 }
 
@@ -1533,6 +1604,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
         ? screenshotSettle.polls
         : null,
+      settleMs: typeof shotMeta.settleMs === 'number' ? sanitizeSettleMs(shotMeta.settleMs) : null,
     }
     : {
       present: false,
@@ -1555,6 +1627,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       settlePolls: screenshotSettle && typeof screenshotSettle.polls === 'number' && Number.isFinite(screenshotSettle.polls)
         ? screenshotSettle.polls
         : null,
+      settleMs: typeof shotMeta.settleMs === 'number' ? sanitizeSettleMs(shotMeta.settleMs) : null,
     };
   if (!screenshot.present) {
     reasons.push('screenshot missing or empty (fail-closed)');
@@ -1607,6 +1680,25 @@ export function buildSampleReport(captured = {}, options = {}) {
   const effectiveFrozenClockMs = sampleFrozenClockMs !== null
     ? sampleFrozenClockMs
     : sanitizeFrozenClockMs(opts.frozenClockMs);
+  // M938: effective game-age gate + wall settle (page-reported values win
+  // over the CLI request, same doctrine). `minGameAgeMs` records 0 for the
+  // legacy default when no source published one; `settleMs` falls back to
+  // 0 (no sleep) — junk at every layer sanitises out, never a wait.
+  const sampleMinGameAgeMs = sample && typeof sample.minGameAgeMs === 'number'
+    ? sanitizeMinGameAgeMs(sample.minGameAgeMs)
+    : null;
+  const effectiveMinGameAgeMs = sampleMinGameAgeMs !== null
+    ? sampleMinGameAgeMs
+    : (sanitizeMinGameAgeMs(opts.minGameAgeMs) ?? DEFAULT_MIN_GAME_AGE_MS);
+  const sampleSettleMs = sample && typeof sample.settleMs === 'number'
+    ? sanitizeSettleMs(sample.settleMs)
+    : null;
+  const capturedSettleMs = typeof cap.settleMs === 'number' ? sanitizeSettleMs(cap.settleMs) : null;
+  const screenshotSettleMs = typeof shotMeta.settleMs === 'number'
+    ? sanitizeSettleMs(shotMeta.settleMs)
+    : null;
+  const effectiveSettleMs = sampleSettleMs ?? capturedSettleMs ?? screenshotSettleMs
+    ?? (sanitizeSettleMs(opts.settleMs) ?? DEFAULT_SETTLE_MS);
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -1637,6 +1729,8 @@ export function buildSampleReport(captured = {}, options = {}) {
       // is the sanitised seed or `null` for the live clock.
       embedded: effectiveEmbedded,
       frozenClockMs: effectiveFrozenClockMs,
+      minGameAgeMs: effectiveMinGameAgeMs,
+      settleMs: effectiveSettleMs,
       // M904: effective per-CDP-call timeout that was (or would be) used for
       // this run — explicit --cdp-timeout-ms wins, otherwise scaled from the
       // overall boot budget (see resolveCdpTimeoutMs). The older hard
@@ -1688,6 +1782,13 @@ export function buildSampleReport(captured = {}, options = {}) {
     // (null when the page never published them — pre-M816 boots).
     embedded: sampleEmbedded,
     frozenClockMs: sampleFrozenClockMs,
+    // M938: the in-page resolved game-age gate + measured age + pumped
+    // frozen ticks (null when the page never published them). `settleMs`
+    // rides the effective wall settle used for this capture.
+    minGameAgeMs: sampleMinGameAgeMs,
+    gameAgeMs: diagnostics.gameAgeMs,
+    gameAgePumpedFrames: diagnostics.gameAgePumpedFrames,
+    settleMs: effectiveSettleMs,
     bootOptions: sampleBootOptions
       ? {
         holdClockWhileMediaGated: typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
@@ -2195,6 +2296,8 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           shot = await captureSampleScreenshot(cdp, sessionId, {
             settleStableReads: c.settleStableReads,
             settleMaxPolls: c.settleMaxPolls,
+            settleMs: c.settleMs,
+            sleep: c.sleep,
           });
         } catch (err) {
           shotError = err;
@@ -2473,6 +2576,9 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
       '    embedded: typeof s.embedded === "boolean" ? s.embedded : null,',
       '    frozenClockMs: typeof s.frozenClockMs === "number" ? s.frozenClockMs : null,',
+      '    minGameAgeMs: typeof s.minGameAgeMs === "number" ? s.minGameAgeMs : null,',
+      '    gameAgeMs: typeof s.gameAgeMs === "number" ? s.gameAgeMs : null,',
+      '    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === "number" ? s.gameAgePumpedFrames : null,',
       '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
@@ -2530,6 +2636,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           sleep,
           settleStableReads: options.settleStableReads,
           settleMaxPolls: options.settleMaxPolls,
+          settleMs: options.settleMs,
         }, stepsInput, Date.now());
       } catch (err) {
         stepsResult = {
@@ -2555,11 +2662,13 @@ export async function captureSampleInChrome(options, deps = {}) {
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null } };
+    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId, {
         settleStableReads: options.settleStableReads,
         settleMaxPolls: options.settleMaxPolls,
+        settleMs: options.settleMs,
+        sleep,
       });
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
       if (shot && typeof shot === 'object') {
@@ -2569,6 +2678,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
           stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
           settle: isObjectLike(shot.settle) ? shot.settle : { stable: null, polls: null },
+          settleMs: sanitizeSettleMs(typeof shot.settleMs === 'number' ? shot.settleMs : options.settleMs) ?? 0,
         };
       }
     } catch (err) {
@@ -2579,6 +2689,7 @@ export async function captureSampleInChrome(options, deps = {}) {
         errors: [err && err.message ? String(err.message) : String(err)],
         stageBacking: { width: null, height: null, canvasId: null },
         settle: { stable: null, polls: null },
+        settleMs: sanitizeSettleMs(options.settleMs) ?? 0,
       };
     }
     partial.screenshotBytes = screenshotBytes;
@@ -2605,6 +2716,9 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.audioRequested === 'boolean') sample.audioRequested = late.audioRequested;
         if (typeof late.embedded === 'boolean') sample.embedded = late.embedded;
         if (typeof late.frozenClockMs === 'number') sample.frozenClockMs = late.frozenClockMs;
+        if (typeof late.minGameAgeMs === 'number') sample.minGameAgeMs = late.minGameAgeMs;
+        if (typeof late.gameAgeMs === 'number') sample.gameAgeMs = late.gameAgeMs;
+        if (typeof late.gameAgePumpedFrames === 'number') sample.gameAgePumpedFrames = late.gameAgePumpedFrames;
         if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
         partial.sample = sample;
       }
@@ -2617,6 +2731,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       chromeVersion,
       chromeArgs,
       cdpTimeoutMs,
+      settleMs: sanitizeSettleMs(options.settleMs) ?? 0,
       dpr,
       sample,
       probe,
@@ -2734,6 +2849,12 @@ export function buildRunnerUrl(serverUrl, options) {
   const frozenClockMs = sanitizeFrozenClockMs(options.frozenClockMs);
   if (frozenClockMs !== null) {
     params.set('frozen-clock', String(frozenClockMs));
+  }
+  // M938: game-age gate on request only (sanitised; 0/default stays
+  // implicit so the runner page's resolved default applies).
+  const minGameAgeMs = sanitizeMinGameAgeMs(options.minGameAgeMs);
+  if (minGameAgeMs !== null && minGameAgeMs > 0) {
+    params.set('min-game-age-ms', String(minGameAgeMs));
   }
   // M921: storage preset from scripted steps — seeded in-page before game
   // scripts run. Only a non-empty sanitised preset is spelled into the URL.

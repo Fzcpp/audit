@@ -50,6 +50,7 @@
 import {
   StyleResolver,
   parseTransform,
+  resolveTransformPercentMatrix,
 } from '../air-style/resolver.mjs';
 import {
   ANIMATION_LONGHAND_PROPS,
@@ -550,22 +551,129 @@ function unitSlotToCss(record, slot, viewport) {
   }
 }
 
-function sideTransformMatrix(entry) {
-  if (!entry || !entry.record) return null;
-  const ref = readStyleU32(entry.record, STYLE_U32.TRANSFORM_REF);
-  if (ref === AUX_NONE || ref === undefined || ref === null) return null;
-  let transforms = null;
-  if (entry.sideTables && Array.isArray(entry.sideTables.transforms)) {
-    transforms = entry.sideTables.transforms;
-  } else if (entry.tables && Array.isArray(entry.tables.transforms)) {
-    transforms = entry.tables.transforms;
+function lookupTransformTableEntry(table, ref) {
+  if (table === null || table === undefined) return undefined;
+  try {
+    if (typeof table === 'function') return table(ref);
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[ref];
+    if (typeof table.get === 'function') return table.get(ref);
+    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
+  } catch {
+    return undefined;
   }
-  const matrix = transforms ? transforms[ref] : null;
-  if (!matrix || matrix.length !== 6) return null;
-  return matrix.map((v) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : 0;
-  });
+  return undefined;
+}
+
+function sideTransformMatrix(entry, boxContext) {
+  if (!entry || !entry.record) return null;
+  let ref;
+  try {
+    ref = readStyleU32(entry.record, STYLE_U32.TRANSFORM_REF);
+  } catch {
+    return null;
+  }
+  if (ref === AUX_NONE || ref === undefined || ref === null || ref === 0xffffffff) return null;
+  let raw = null;
+  const holders = [entry.sideTables, entry.tables];
+  for (const holder of holders) {
+    if (!holder || typeof holder !== 'object') continue;
+    try {
+      raw = lookupTransformTableEntry(holder.transforms, ref);
+      if (raw === undefined || raw === null) raw = lookupTransformTableEntry(holder.transform, ref);
+    } catch {
+      raw = null;
+    }
+    if (raw !== undefined && raw !== null) break;
+    raw = null;
+  }
+  if (!raw) return null;
+  try {
+    return resolveTransformPercentMatrix(
+      raw,
+      boxContext && boxContext.width,
+      boxContext && boxContext.height,
+    );
+  } catch {
+    return null;
+  }
+}
+
+function validMatrixSix(raw) {
+  try {
+    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return null;
+    if (raw.length !== 6) return null;
+    const out = [];
+    for (let i = 0; i < 6; i += 1) {
+      const n = Number(raw[i]);
+      if (!Number.isFinite(n)) return null;
+      out.push(n);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function boxDimsFromRaw(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  try {
+    const wRaw = raw.w !== undefined ? raw.w : raw.width;
+    const hRaw = raw.h !== undefined ? raw.h : raw.height;
+    const w = Number(wRaw);
+    const h = Number(hRaw);
+    return {
+      width: Number.isFinite(w) && w >= 0 ? w : undefined,
+      height: Number.isFinite(h) && h >= 0 ? h : undefined,
+      resolvedTransform: validMatrixSix(raw.resolvedTransform),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveElementBoxContext(entry, targetElement, layoutOfFn) {
+  const candidates = [];
+  if (entry && entry.layoutBox) candidates.push(entry.layoutBox);
+  if (entry && entry.box) candidates.push(entry.box);
+  const nodes = [];
+  if (entry && entry.node && typeof entry.node === 'object') nodes.push(entry.node);
+  if (targetElement && typeof targetElement === 'object' && !nodes.includes(targetElement)) {
+    nodes.push(targetElement);
+  }
+  if (typeof layoutOfFn === 'function') {
+    for (const node of nodes) {
+      try {
+        const raw = layoutOfFn(node);
+        const dims = boxDimsFromRaw(raw);
+        if (dims) candidates.push(raw);
+      } catch { /* try next geometry source */ }
+    }
+  }
+  for (const node of nodes) {
+    if (typeof node._layoutRect === 'function') {
+      try {
+        const rawRect = node._layoutRect();
+        if (rawRect && typeof rawRect === 'object') candidates.push(rawRect);
+      } catch { /* ignore */ }
+    }
+  }
+  // Prefer candidates that carry layout resolvedTransform or non-zero size.
+  let fallbackDims = null;
+  for (const raw of candidates) {
+    const dims = boxDimsFromRaw(raw);
+    if (!dims) continue;
+    if (dims.resolvedTransform || (dims.width !== undefined && dims.width > 0)) return dims;
+    if (!fallbackDims) fallbackDims = dims;
+  }
+  for (const node of nodes) {
+    if (typeof node.getBoundingClientRect === 'function') {
+      try {
+        const dims = boxDimsFromRaw(node.getBoundingClientRect());
+        if (dims && dims.width !== undefined && dims.width > 0) return dims;
+      } catch { /* ignore */ }
+    }
+  }
+  return fallbackDims || { width: undefined, height: undefined, resolvedTransform: null };
 }
 
 function formatMatrix(matrix) {
@@ -741,6 +849,8 @@ function buildSnapshotValues(input) {
     viewport,
     allStyleTexts,
     ownedResolver,
+    targetElement,
+    layoutOfFn,
   } = input;
   const values = {};
   for (const [key, value] of Object.entries(INITIAL_VALUES)) values[key] = value;
@@ -1037,7 +1147,10 @@ function buildSnapshotValues(input) {
   }
 
   const transformRaw = effTrim('transform');
-  const matrix = sideTransformMatrix(entry);
+  const transformBox = resolveElementBoxContext(entry, targetElement, layoutOfFn);
+  const boxW = transformBox ? transformBox.width : undefined;
+  const boxH = transformBox ? transformBox.height : undefined;
+  let matrix = (transformBox && transformBox.resolvedTransform) || sideTransformMatrix(entry, transformBox);
   if (matrix) {
     values.transform = formatMatrix(matrix);
   } else if (transformRaw !== undefined && transformRaw.trim() !== '') {
@@ -1045,12 +1158,26 @@ function buildSnapshotValues(input) {
     if (low === 'none') values.transform = 'none';
     else if (low === 'inherit') values.transform = transformRaw;
     else {
-      const parsedMatrix = parseTransform(transformRaw, {
-        parentFontSize,
-        rootFontSize,
-        viewport,
-      });
-      values.transform = parsedMatrix ? formatMatrix(parsedMatrix) : transformRaw;
+      let parsedMatrix = null;
+      try {
+        parsedMatrix = parseTransform(transformRaw, {
+          parentFontSize,
+          rootFontSize,
+          viewport,
+        });
+      } catch {
+        parsedMatrix = null;
+      }
+      if (parsedMatrix) {
+        try {
+          const resolved = resolveTransformPercentMatrix(parsedMatrix, boxW, boxH);
+          values.transform = resolved ? formatMatrix(resolved) : transformRaw;
+        } catch {
+          values.transform = transformRaw;
+        }
+      } else {
+        values.transform = transformRaw;
+      }
     }
   } else {
     values.transform = 'none';
@@ -1394,6 +1521,9 @@ export function createComputedStyleService(options = {}) {
   const getPseudoStatesFn = typeof options.getPseudoStates === 'function'
     ? options.getPseudoStates
     : null;
+  const layoutOfFn = typeof options.layoutOf === 'function'
+    ? options.layoutOf
+    : (typeof options.getLayoutBox === 'function' ? options.getLayoutBox : null);
 
   let borrowedResolver = options.resolver && typeof options.resolver === 'object' ? options.resolver : null;
   let nodeMapper = typeof options.mapNode === 'function' ? options.mapNode : null;
@@ -1629,6 +1759,8 @@ export function createComputedStyleService(options = {}) {
       viewport,
       allStyleTexts: null,
       ownedResolver: borrowedResolver ? null : resolver,
+      targetElement: element,
+      layoutOfFn,
     });
     return new ComputedStyleSnapshot(data);
   }

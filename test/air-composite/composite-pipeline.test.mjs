@@ -82,7 +82,9 @@ test('exports: createCompositePipeline is exported from module and index without
   assert.equal(typeof indexModule.createLayerCompositor, 'function');
   assert.ok(Object.isFrozen(COMPOSITE_PIPELINE_ERROR_CODES));
   assert.ok(Object.isFrozen(COMPOSITE_PIPELINE_PHASES));
-  assert.deepEqual([...COMPOSITE_PIPELINE_PHASES], ['before-blur', 'backdrop-blur', 'after-blur', 'present']);
+  // M872: 'element-filter' internal phase sits between backdrop blur and
+  // after-blur layers (element filter items execute there).
+  assert.deepEqual([...COMPOSITE_PIPELINE_PHASES], ['before-blur', 'backdrop-blur', 'element-filter', 'after-blur', 'present']);
 });
 
 test('error factory: createCompositePipelineError carries name, code, details and cause', () => {
@@ -156,7 +158,7 @@ test('handle shape: composite/present/run aliases, phases and backdropPass expos
   assert.equal(handle.composite, handle.present);
   assert.equal(handle.run, handle.composite);
   assert.equal(handle.gl, env.gl);
-  assert.deepEqual(handle.phases, ['before-blur', 'backdrop-blur', 'after-blur', 'present']);
+  assert.deepEqual(handle.phases, ['before-blur', 'backdrop-blur', 'element-filter', 'after-blur', 'present']);
   assert.deepEqual(handle.passOrder, handle.phases);
   assert.equal(typeof handle.backdropPass.composite, 'function');
   assert.equal(handle.disposed, false);
@@ -272,7 +274,7 @@ test('ordering: before-blur (by order) -> backdrop items in paint order -> after
   assert.deepEqual(seq, ['before-early', 'before-late', 'blur:2', 'blur:5', 'after-1', 'present-a', 'present-b']);
   assert.equal(res.appliedCount, 2);
   assert.equal(blurSpy.calls.length, 2);
-  assert.deepEqual(res.phaseOrder, ['before-blur', 'backdrop-blur', 'after-blur', 'present']);
+  assert.deepEqual(res.phaseOrder, ['before-blur', 'backdrop-blur', 'element-filter', 'after-blur', 'present']);
   assert.deepEqual(
     res.layers.map((l) => l.name),
     ['before-early', 'before-late', 'after-1', 'present-a', 'present-b'],

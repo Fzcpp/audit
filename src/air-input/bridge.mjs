@@ -278,6 +278,19 @@
  * - `dispose()` 终止：断开订阅、清理瞬态状态并移除安装到节点上的捕获便捷方法；之后 `handleInput`
  *   返回 false、`connect` 返回 false（不抛错）。
  * - `getState()` 返回状态与统计快照（数组与统计对象均为副本，修改返回值不影响桥内部状态）。
+ *
+ * ## 指针位移与共合并/预测事件（M960）
+ * - 指针事件（`pointer*`、`gotpointercapture`/`lostpointercapture`）与鼠标事件（`mousedown/move/up`、
+ *   `click`/`dblclick`/`auxclick`/`contextmenu` 及兼容鼠标族）携带 `movementX`/`movementY`（文档坐标系增量）。
+ *   按 pointerId 分别记录上一次已派发移动事件（或按下点）的文档坐标：`pointerdown`/`mousedown`
+ *   记录基线且自身 `movementX`/`movementY` 为 0；后续 `pointermove` 为当前位置减该 pointerId
+ *   上次记录位置（无基线的新 pointerId 首移为 0）；指针通道合成的兼容 `mousemove` 直接复用本次
+ *   `pointermove` 的位移值，不二次推进基线。显式鼠标通道（`handleMouseMove`）使用独立的鼠标设备键，
+ *   与指针按压共享既有重复投递去重且不互相污染基线。`pointerup`/`pointercancel`（含 touch-action
+ *   手势接管取消与手势取消残留序列收口）清除该 pointerId 记录，位置表上限 64 项按最旧淘汰，
+ *   `disconnect`/`dispose` 清空。
+ * - 指针事件附非枚举 `getCoalescedEvents()` / `getPredictedEvents()`：宿主未提供共合并/预测批次，
+ *   每次调用返回新的单元素数组（元素为当前事件对象的浅快照副本），调用方修改返回数组或元素不污染后续调用。
  */
 
 import { VEvent } from '../air-vnode/events.mjs';
@@ -321,6 +334,15 @@ export const BRIDGE_INPUT_TYPES = Object.freeze([
 ]);
 
 export const KEY_EVENT_TYPES = Object.freeze(['keydown', 'keyup', 'keypress']);
+
+// M960：位移基线表上限（pointerId / 显式鼠标设备键 → 上次记录坐标），防长会话累积泄漏。
+const MOVEMENT_TRACKER_MAX_ENTRIES = 64;
+const EXPLICIT_MOUSE_MOVEMENT_KEY = 'mouse:explicit';
+const POINTER_FAMILY_TYPES = new Set([
+  ...POINTER_EVENT_TYPES,
+  'gotpointercapture',
+  'lostpointercapture',
+]);
 
 // M909：键盘事件字段派生表。keyName 归一键名 -> keyCode（UI Events 遗留码）。
 const KEY_NAME_TO_KEYCODE = new Map(Object.entries({
@@ -630,6 +652,7 @@ export function createAirInputBridge(options = {}) {
     // 同 identifier 的新 pointerdown 亦清理（宿主复用 id）。
     touchScrollCancelled: new Set(),
     pointerTypes: new Map(),
+    movementPositions: new Map(),
     duplicateMouse: new Map(),
     captureApi: new Map(),
     lastHit: null,
@@ -1366,6 +1389,130 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 事件构造与派发 ----
+  // M960：按 pointerId 读写位移基线（键 `p:<pointerId>`，与显式鼠标键隔离）。
+  function movementTrackerKeyForPointer(pointerId) {
+    return `p:${pointerId}`;
+  }
+
+  function rememberMovementPosition(trackKey, x, y) {
+    const map = state.movementPositions;
+    if (map.has(trackKey)) map.delete(trackKey);
+    while (map.size >= MOVEMENT_TRACKER_MAX_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    map.set(trackKey, { x, y });
+  }
+
+  function forgetMovementPosition(trackKey) {
+    state.movementPositions.delete(trackKey);
+  }
+
+  function consumeMovement(trackKey, x, y) {
+    const prev = state.movementPositions.get(trackKey);
+    rememberMovementPosition(trackKey, x, y);
+    if (!prev) return { movementX: 0, movementY: 0 };
+    return { movementX: x - prev.x, movementY: y - prev.y };
+  }
+
+  function snapshotEventForSequence(ev) {
+    // 浅快照：复制事件自有数据字段（不含桥内部 `_` 字段）并附带安全可调用的方法副本。
+    const snapshot = {};
+    try {
+      for (const key of Object.keys(ev)) {
+        if (key.startsWith('_')) continue;
+        try {
+          const val = ev[key];
+          if (typeof val !== 'function') snapshot[key] = val;
+        } catch {
+          // 单个字段读取异常跳过
+        }
+      }
+    } catch {
+      // 自有键枚举异常兜底仍返回可用对象
+    }
+    // 快照上的 preventDefault/stop* 只作用于快照自身（浏览器中合成事件不阻断原事件派发），
+    // 不回调 ev，避免宿主遍历 getCoalescedEvents() 调 preventDefault 意外取消主事件。
+    for (const name of ['preventDefault', 'stopPropagation', 'stopImmediatePropagation', 'composedPath', 'getModifierState']) {
+      let fn = null;
+      try {
+        if (name === 'composedPath' && ev && typeof ev.composedPath === 'function') {
+          fn = (...args) => {
+            try {
+              const p = Reflect.apply(ev.composedPath, ev, args);
+              return Array.isArray(p) ? p.slice() : [];
+            } catch {
+              return snapshot.target ? [snapshot.target] : [];
+            }
+          };
+        } else if (name === 'preventDefault') {
+          fn = () => {
+            try {
+              if (snapshot.cancelable !== false) snapshot.defaultPrevented = true;
+            } catch { /* ignore */ }
+          };
+        } else if (name === 'stopPropagation' || name === 'stopImmediatePropagation') {
+          fn = () => {
+            try { snapshot._stop = true; } catch { /* ignore */ }
+          };
+        } else if (name === 'getModifierState') {
+          fn = (key) => {
+            try {
+              if (key === 'Shift') return !!snapshot.shiftKey;
+              if (key === 'Control') return !!snapshot.ctrlKey;
+              if (key === 'Alt') return !!snapshot.altKey;
+              if (key === 'Meta') return !!snapshot.metaKey;
+            } catch { /* ignore */ }
+            return false;
+          };
+        }
+      } catch {
+        fn = () => undefined;
+      }
+      Object.defineProperty(snapshot, name, {
+        value: fn,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+    Object.defineProperty(snapshot, 'getCoalescedEvents', {
+      value: function getSnapshotCoalesced() {
+        return [snapshotEventForSequence(snapshot)];
+      },
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    Object.defineProperty(snapshot, 'getPredictedEvents', {
+      value: function getSnapshotPredicted() {
+        return [snapshotEventForSequence(snapshot)];
+      },
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    return snapshot;
+  }
+
+  function attachPointerSequenceMethods(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    try {
+      const makeList = () => {
+        try {
+          return [snapshotEventForSequence(ev)];
+        } catch {
+          return [ev];
+        }
+      };
+      defineHiddenMethod(ev, 'getCoalescedEvents', makeList);
+      defineHiddenMethod(ev, 'getPredictedEvents', makeList);
+    } catch {
+      // defineProperty 失败不影响事件派发
+    }
+  }
+
   function buildEvent(type, init = {}) {
     const bubbles = init.bubbles !== false;
     const cancelable = init.cancelable !== false;
@@ -1407,6 +1554,11 @@ export function createAirInputBridge(options = {}) {
     if (init.deltaMode !== undefined) ev.deltaMode = init.deltaMode;
     if (init.relatedTarget !== undefined) ev.relatedTarget = init.relatedTarget;
     if (init.fromKeyboard !== undefined) ev.fromKeyboard = !!init.fromKeyboard;
+    // M960：movementX/Y 为数值字段（与 clientX/pointerId 同为实例数据属性）；
+    // 指针方法经 defineHiddenMethod 非枚举挂载，避免污染 for-in/Object.keys。
+    ev.movementX = (init.movementX !== undefined ? finiteOrNull(init.movementX) : null) ?? 0;
+    ev.movementY = (init.movementY !== undefined ? finiteOrNull(init.movementY) : null) ?? 0;
+    if (POINTER_FAMILY_TYPES.has(type)) attachPointerSequenceMethods(ev);
     return ev;
   }
 
@@ -1463,6 +1615,8 @@ export function createAirInputBridge(options = {}) {
         pointerType,
         isPrimary: press ? press.isPrimary : true,
         timeStamp,
+        movementX: 0,
+        movementY: 0,
       });
       dispatchEventSafe(dispatchTarget, ev);
     } finally {
@@ -2069,6 +2223,9 @@ export function createAirInputBridge(options = {}) {
   function cancelTouchPressForScroll(pointerId, press, captureTarget, x, y, norm) {
     const target = captureTarget || press.downTarget;
     ensureCaptureApiOnPath(target);
+    const prevPos = state.movementPositions.get(movementTrackerKeyForPointer(pointerId));
+    const lastX = prevPos ? prevPos.x : press.lastX;
+    const lastY = prevPos ? prevPos.y : press.lastY;
     const ev = buildEvent('pointercancel', {
       bubbles: true,
       cancelable: false,
@@ -2085,6 +2242,8 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX: x - lastX,
+      movementY: y - lastY,
     });
     dispatchEventSafe(target, ev);
     if (state.captures.has(pointerId)) {
@@ -2093,6 +2252,7 @@ export function createAirInputBridge(options = {}) {
       });
     }
     state.presses.delete(press.key);
+    forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
     state.implicitSuppressed.delete(pointerId);
     state.touchScrollCancelled.add(pointerId);
     dropTouchHover(pointerId);
@@ -2640,6 +2800,10 @@ export function createAirInputBridge(options = {}) {
   function dispatchCompatMouse(type, target, info) {
     const { x, y, button, buttons, norm } = info;
     if (!isMouseCompatiblePointer(info.pointerType, compatEnabled)) return null;
+    // M960：合成兼容 mousemove 直接复用同一次 pointermove 算出的位移（不二次推进基线、不翻倍）；
+    // mousedown/mouseup 与浏览器一致位移为 0。
+    const movementX = type === 'mousemove' && typeof info.movementX === 'number' ? info.movementX : 0;
+    const movementY = type === 'mousemove' && typeof info.movementY === 'number' ? info.movementY : 0;
     const ev = buildEvent(type, {
       bubbles: true,
       cancelable: true,
@@ -2653,6 +2817,8 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX,
+      movementY,
     });
     dispatchEventSafe(target, ev);
     rememberCompatMouse(type, norm, button);
@@ -2854,7 +3020,10 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX: 0,
+      movementY: 0,
     });
+    rememberMovementPosition(movementTrackerKeyForPointer(pointerId), x, y);
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
     press.compatSuppressed = press.defaultPrevented;
@@ -2889,6 +3058,7 @@ export function createAirInputBridge(options = {}) {
     // 与 handleInput 入口 touchmove 统计一致——仅 pointermove 本体不派发）。
     // 按压删除后 press 为 null，故 cancelled 标记本身即残留判据（不得再要求 press）。
     if (state.touchScrollCancelled.has(pointerId)) {
+      forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
       stats.pointermove += 1;
       return false;
     }
@@ -2940,6 +3110,7 @@ export function createAirInputBridge(options = {}) {
       ? press.isPrimary
       : (norm.isPrimaryRaw !== null ? norm.isPrimaryRaw : pointerType === 'mouse');
     ensureCaptureApiOnPath(target);
+    const delta = consumeMovement(movementTrackerKeyForPointer(pointerId), x, y);
     const ev = buildEvent('pointermove', {
       bubbles: true,
       cancelable: true,
@@ -2956,10 +3127,15 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX: delta.movementX,
+      movementY: delta.movementY,
     });
     dispatchEventSafe(target, ev);
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && !(press && press.compatSuppressed)) {
-      dispatchCompatMouse('mousemove', target, { x, y, button: norm.button, buttons, norm, pointerType });
+      dispatchCompatMouse('mousemove', target, {
+        x, y, button: norm.button, buttons, norm, pointerType,
+        movementX: delta.movementX, movementY: delta.movementY,
+      });
     }
     stats.pointermove += 1;
     recordLastEvent('pointermove', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
@@ -2982,6 +3158,7 @@ export function createAirInputBridge(options = {}) {
     // 仅清理残留标记并计入 pointerup 口径。
     if (state.touchScrollCancelled.has(pointerId)) {
       state.touchScrollCancelled.delete(pointerId);
+      forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
       stats.pointerup += 1;
       return false;
     }
@@ -3043,6 +3220,7 @@ export function createAirInputBridge(options = {}) {
     }
     state.presses.delete(key);
     state.implicitSuppressed.delete(pointerId);
+    forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -3078,6 +3256,7 @@ export function createAirInputBridge(options = {}) {
     // 不再重复派发；清理残留标记）。
     if (state.touchScrollCancelled.has(pointerId)) {
       state.touchScrollCancelled.delete(pointerId);
+      forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
       stats.pointercancel += 1;
       return false;
     }
@@ -3114,6 +3293,7 @@ export function createAirInputBridge(options = {}) {
     }
     state.presses.delete(key);
     state.implicitSuppressed.delete(pointerId);
+    forgetMovementPosition(movementTrackerKeyForPointer(pointerId));
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -3183,7 +3363,10 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX: 0,
+      movementY: 0,
     });
+    rememberMovementPosition(EXPLICIT_MOUSE_MOVEMENT_KEY, x, y);
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
     if (!ev.defaultPrevented && button === 2) {
@@ -3216,6 +3399,9 @@ export function createAirInputBridge(options = {}) {
         press.moved = true;
       }
     }
+    // M960：显式鼠标通道用独立设备基线（不与 pointerId 指针按压互相污染）；
+    // 同一次宿主重复投递已被上方 consumeDuplicateMouse 去重吞掉，不会二次推进基线。
+    const delta = consumeMovement(EXPLICIT_MOUSE_MOVEMENT_KEY, x, y);
     const ev = buildEvent('mousemove', {
       bubbles: true,
       cancelable: true,
@@ -3229,6 +3415,8 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp: norm.timeStamp,
       detail: 0,
+      movementX: delta.movementX,
+      movementY: delta.movementY,
     });
     dispatchEventSafe(target, ev);
     stats.mousemove += 1;
@@ -3995,6 +4183,7 @@ export function createAirInputBridge(options = {}) {
     // M887：断开/销毁清理手势取消残留标记（序列随瞬态一并结束）。
     state.touchScrollCancelled.clear();
     state.pointerTypes.clear();
+    state.movementPositions.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
     // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），

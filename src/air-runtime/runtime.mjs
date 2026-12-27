@@ -1089,6 +1089,36 @@ export function createAirRuntime(deps) {
     frameSideTablesComputed = false;
   }
 
+  let attachedSideTablesDoc = null;
+  function ensureDocumentSideTables(rootNode) {
+    let doc = null;
+    try {
+      doc = rootNode && rootNode.ownerDocument && typeof rootNode.ownerDocument === 'object'
+        ? rootNode.ownerDocument
+        : null;
+    } catch (_docError) {
+      doc = null;
+    }
+    if (!doc || doc === attachedSideTablesDoc) return;
+    try {
+      if (doc._transformSideTables !== undefined && doc._transformSideTables !== null) return;
+      doc._transformSideTables = () => currentSideTables() || null;
+      attachedSideTablesDoc = doc;
+    } catch (_attachError) {
+      // Document may be non-extensible; explicit sideTables/getSideTables still work.
+    }
+  }
+
+  function releaseDocumentSideTables() {
+    if (!attachedSideTablesDoc) return;
+    try {
+      delete attachedSideTablesDoc._transformSideTables;
+    } catch (_releaseError) {
+      // Best-effort teardown.
+    }
+    attachedSideTablesDoc = null;
+  }
+
   function adoptStyleResult(result) {
     if (!result || typeof result !== 'object') return;
     if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
@@ -1394,13 +1424,22 @@ export function createAirRuntime(deps) {
     const h = Number(hRaw);
     if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
     const contentW = raw.contentW !== undefined ? Number(raw.contentW) : NaN;
-    return {
+    const box = {
       x,
       y,
       w,
       h,
       contentW: Number.isFinite(contentW) && contentW >= 0 ? contentW : null,
     };
+    try {
+      const rt = raw.resolvedTransform;
+      if (Array.isArray(rt) && rt.length === 6 && rt.every((v) => Number.isFinite(Number(v)))) {
+        box.resolvedTransform = rt.map(Number);
+      }
+    } catch (_rtError) {
+      // Malformed resolvedTransform is omitted; base box geometry is unaffected.
+    }
+    return box;
   }
 
   function readLayoutBoxOf(node) {
@@ -2693,6 +2732,12 @@ export function createAirRuntime(deps) {
           timestamp,
         };
         if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+        const layoutSideTables = currentSideTables();
+        if (layoutSideTables !== undefined) {
+          layoutOptions.sideTables = layoutSideTables;
+          layoutOptions.getSideTables = () => currentSideTables() || layoutSideTables;
+        }
+        ensureDocumentSideTables(root);
         const layoutResult = layoutTreeFn(root, layoutOptions);
         if (typeof deps.layoutOf !== 'function') {
           const source = layoutSourceFromResult(layoutResult);
@@ -3222,6 +3267,7 @@ export function createAirRuntime(deps) {
   }
 
   function stop() {
+    releaseDocumentSideTables();
     if (typeof unsubscribeDirty === 'function') {
       try {
         unsubscribeDirty();

@@ -40,6 +40,21 @@
  *   同 spec 若已置阴影位（M643 R2），描边贡献整体跳过——阴影与描边共用
  *   `aExtra`/`aBorderColor` 槽位且 shader 阴影分支优先，置位会毁掉阴影编码；
  *   真正的阴影+描边组合需两条实例（follow-up F1）。
+ *   M923 落实 F1 与宽度口径：stroke width 一律按 CSS px 读取（数值或
+ *   "1.6px" 字符串均可，`normalizeTextStrokeSpec` 与本函数同口径），原样
+ *   写入 aExtra，绝不在 CPU 侧乘 DPR（shader 的 `vExtra.x * uDpr` 是唯一
+ *   缩放点）；0/负/非有限/非 px 宽度与 alpha<=0 描边色均不置位。填充色
+ *   透明（a=0）时仅空心描边绘制（M668 既有语义保持）；`-webkit-text-fill-color`
+ *   由 render-plan 解析为填充色（color 为 currentColor 时的回退），本层
+ *   只消费最终填充色。携带 textShadow 的描边 spec 经
+ *   `expandGlyphTextShadowSpecs` 展开为 [阴影晕..., 空心描边副本, 填充]，
+ *   描边恒在填充之下（见文本阴影条）；无阴影层、填充可见的描边 spec 经
+ *   `expandGlyphStrokeSpecs`（`expandGlyphTextShadowSpecs` 无层路径转调，
+ *   故所有展开写路径与 renderer repack 判据一致）展开为
+ *   [空心描边副本, 填充]，使 stroke-before-fill 在实例批次顺序中显式
+ *   （rev-m923-rc07 P2-2）；填充已透明的空心描边本身即单实例、保持不变；
+ *   空心副本剥除 textGradient 载荷只画描边带（渐变填充仍由填充实例的
+ *   合并编码绘制）。`writeRenderInstance` 本身仍不展开（同文本阴影口径）。
  * - 描边位打包时对账（M660）：调用方直接置 `GLYPH_STROKE`（flags/aParams）而无
  *   有效描边 spec 时，打包后按「是否真的编码了描边」裁决——合法预打包（GLYPH +
  *   aExtra[0]>0 + aBorderColor.a>0 且无阴影位）原样保留；其余（零 payload、非
@@ -63,6 +78,15 @@
  *   乘填充 alpha、不带描边）。`writeRenderInstance` 本身仍单实例原样写；
  *   多实例展开走 `writeInstanceWithTextShadow` / `expandGlyphTextShadowSpecs`。
  *   已带 box-shadow 编码（`shadow` 对象或阴影标志位）的 spec 不展开。
+ *   M923 补齐模糊晕与透明填充：CSS 字符串层（"0 0 18px rgba(...)"、多层
+ *   逗号分隔、"none"、颜色在前/在后）经 `parseTextShadowString` 解析，对象/
+ *   元组层的字符串长度（"12px"）同样按 px 读取；blur>4px 的层按
+ *   `textShadowBlurSteps` 展开为至多 MAX_TEXT_SHADOW_HALO_STEPS(8) 层高斯
+ *   衰减晕（最外层先画，与盒阴影同 sigma=blur/2 口径），blur<=4 与 blur=0
+ *   保持单副本旧形状逐字不变；填充透明但带有效描边的 spec 不再被吞掉
+ *   阴影（空心标题的发光晕按层 alpha 全额绘制），无描边的全透明填充保持
+ *   M700 的原样直通。畸形层（NaN 长度、负 blur、inset、多余 token）逐层
+ *   丢弃、永不抛错。
  * - 盒阴影（M741，M730 fruit-ninja B2）：BOX spec 携带
  *   `boxShadow: [{ x|offsetX, y|offsetY, blur, spread, color, inset }]`
  *   （resolver/plan 层数组，单对象或 `[x,y,blur,spread,color]` 元组亦可）时，
@@ -178,6 +202,15 @@ function attribOffset(name) {
 }
 
 export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
+
+// M923: bounds for the text-stroke / text-shadow CPU-side emission.
+// Stroke width is consumed in CSS px (the shader multiplies by uDpr once);
+// values are clamped here (not scaled) so a CSS-px width cannot be
+// device-scaled twice. Shadow blur layers expand to at most this many
+// stepped halos per CSS layer, keeping draw count bounded.
+export const MAX_TEXT_SHADOW_BLUR_PX = 256;
+export const MAX_TEXT_SHADOW_HALO_STEPS = 8;
+export const MIN_TEXT_SHADOW_HALO_ALPHA = 1 / 64;
 
 // M852: CSS outline widths clamp to the same Float32-safe bound as text
 // stroke; offsets (which may be negative) clamp to a wider symmetric bound.
@@ -1746,10 +1779,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       } catch (_e) { return undefined; }
     };
     const flatWidth = pick('strokeWidth');
-    const flatW = flatWidth !== undefined ? finiteOr(flatWidth, 0) : 0;
+    // M923: stroke widths are CSS px. Accept px-suffixed strings ("1.6px")
+    // via shadowLengthPx alongside plain numbers, exactly like
+    // normalizeTextStrokeSpec, so the two readers can never disagree on
+    // whether a spec strokes. Zero/negative/non-finite/non-px widths mean
+    // no stroke (CSS -webkit-text-stroke: 0 paints nothing).
+    const flatPx = flatWidth !== undefined ? shadowLengthPx(flatWidth) : NaN;
+    const flatW = Number.isFinite(flatPx) && flatPx > 0 ? flatPx : 0;
     const boxWidthRaw = readBoxWidth();
-    const boxW = boxWidthRaw !== undefined ? finiteOr(boxWidthRaw, 0) : 0;
-    const strokeW = flatW > 0 && Number.isFinite(flatW) ? flatW : boxW;
+    const boxPx = boxWidthRaw !== undefined ? shadowLengthPx(boxWidthRaw) : NaN;
+    const boxW = Number.isFinite(boxPx) && boxPx > 0 ? boxPx : 0;
+    const strokeW = flatW > 0 ? flatW : boxW;
     if (strokeW > 0 && Number.isFinite(strokeW)) {
       let strokeColorRaw = pick('strokeColor');
       if (strokeColorRaw === undefined && tsBox) {
@@ -2463,6 +2503,64 @@ export function expandOutlineSpecs(spec) {
   return [copy, fill];
 }
 
+// M923: one CSS length token -> finite px number, never throws. Accepts
+// numbers, "12", "12px", "-4.5px", ".5px" and bare "0"; rejects NaN/Infinity,
+// percent/em/rem/var()/calc() forms and hostile valueOf/Symbol inputs. CSS
+// text-shadow lengths are absolute (px in computed styles), so non-px units
+// degrade to "not a length" instead of silently changing magnitude.
+function shadowLengthPx(raw) {
+  try {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+    if (typeof raw !== 'string') return NaN;
+    const t = raw.trim();
+    if (!t) return NaN;
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/i.exec(t);
+    if (!m) return NaN;
+    const v = Number(m[1]);
+    return Number.isFinite(v) ? v : NaN;
+  } catch (_e) { return NaN; }
+}
+
+// M923: split one text-shadow layer string on top-level commas only (commas
+// inside rgb()/hsl()/oklch() stay part of the color token). Never throws.
+function splitShadowList(text) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+// M923: tokenize one text-shadow layer string on whitespace outside parens
+// so functional colors ("rgba(255, 176, 58, .3)") stay one token. Never
+// throws; unterminated parens extend the current token to end of string.
+function splitShadowTokens(text) {
+  const tokens = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') { depth += 1; cur += ch; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (depth === 0 && /\s/.test(ch)) {
+      if (cur) { tokens.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
 // M700 (M684 F6): normalized text-shadow layers for one GLYPH spec.
 // Accepted layer shapes mirror render-plan normalizeShadowLayer:
 // `{ x|offsetX, y|offsetY, blur, spread (ignored: CSS text-shadow has no
@@ -2473,6 +2571,18 @@ export function expandOutlineSpecs(spec) {
 // hostile input degrades to "no layers" instead of throwing.
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
+  // M923: CSS string form ("0 0 18px rgba(255, 176, 58, .3)",
+  // "0 0 28px rgba(255, 207, 92, .34), 0 4px 0 rgba(0, 0, 0, .24)", "none").
+  // Grammatically each layer is [offsetX offsetY [blur] [color]] with the
+  // color allowed first or last; `inset` is invalid for text-shadow and any
+  // extra token invalidates that layer only. Never throws. A bare color
+  // word with no lengths ("red") is a color, not a layer: it yields no
+  // layers here (parseTextShadowString drops sub-2-length layers), which
+  // keeps the historical "strings are not layer lists" non-layer inputs
+  // inert while real CSS shadow strings now parse.
+  if (typeof raw === 'string') {
+    return parseTextShadowString(raw);
+  }
   let list = null;
   try {
     if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
@@ -2496,35 +2606,133 @@ export function normalizeTextShadowLayers(raw) {
     return [];
   }
   const out = [];
-  for (const layer of list) {
-    try {
-      if (!layer || typeof layer !== 'object') continue;
-      let x;
-      let y;
-      let blur;
-      let colorRaw;
-      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
-        x = Number(layer[0]);
-        y = Number(layer[1]);
-        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
-        colorRaw = layer[4];
-      } else {
-        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
-        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
-        const blurRaw = layer.blur !== undefined ? layer.blur
-          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
-        blur = Math.max(0, finiteOr(blurRaw, 0));
-        colorRaw = layer.color;
+  try {
+    for (const layer of list) {
+      try {
+        if (typeof layer === 'string') {
+          out.push(...parseTextShadowString(layer));
+          continue;
+        }
+        if (!layer || typeof layer !== 'object') continue;
+        let x;
+        let y;
+        let blur;
+        let colorRaw;
+        if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+          // M923: string lengths in tuple/object forms ("12px") parse as px
+          // instead of degrading the whole layer to a drop.
+          x = shadowLengthPx(layer[0]);
+          y = shadowLengthPx(layer[1]);
+          blur = shadowLengthPx(layer[2]);
+          if (Number.isNaN(blur)) blur = 0;
+          blur = Math.max(0, blur);
+          colorRaw = layer[4];
+        } else {
+          x = shadowLengthPx(layer.x !== undefined ? layer.x : layer.offsetX);
+          y = shadowLengthPx(layer.y !== undefined ? layer.y : layer.offsetY);
+          const blurRaw = layer.blur !== undefined ? layer.blur
+            : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+          blur = shadowLengthPx(blurRaw);
+          if (Number.isNaN(blur)) blur = 0;
+          blur = Math.max(0, blur);
+          colorRaw = layer.color;
+        }
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
+        blur = Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX);
+        const color = resolveShadowLayerColor(colorRaw);
+        if (!(color[3] > 0)) continue;
+        out.push({ x, y, blur, color });
+      } catch (_e) {
+        continue;
       }
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
-      const color = resolveShadowLayerColor(colorRaw);
-      if (!(color[3] > 0)) continue;
-      out.push({ x, y, blur, color });
-    } catch (_e) {
-      continue;
     }
+  } catch (_e) {
+    return out;
   }
   return out;
+}
+
+// M923: parse a CSS `text-shadow` string into normalized layers. "none"
+// (and empty/whitespace) yields no layers. A layer needs at least two
+// length tokens (offsetX offsetY), an optional third (blur, clamped >= 0
+// and to MAX_TEXT_SHADOW_BLUR_PX), and at most one color token (first or
+// last). Malformed layers (too few/many tokens, non-finite lengths, a
+// second color, `inset`, negative blur) are dropped without affecting
+// sibling layers. Missing color defaults to opaque black, matching the
+// object-form normalizer's resolveShadowLayerColor fallback. Never throws
+// on any input class (hostile strings, huge token counts, NaN text).
+export function parseTextShadowString(raw) {
+  const out = [];
+  try {
+    if (typeof raw !== 'string') return out;
+    const text = raw.trim();
+    if (!text || text.toLowerCase() === 'none') return out;
+    for (const part of splitShadowList(text)) {
+      try {
+        const trimmed = part.trim();
+        if (!trimmed || trimmed.toLowerCase() === 'none') continue;
+        const tokens = splitShadowTokens(trimmed);
+        if (tokens.length < 2 || tokens.length > 4) continue;
+        const lengths = [];
+        let colorRaw;
+        let ok = true;
+        for (const tok of tokens) {
+          if (tok.toLowerCase() === 'inset') { ok = false; break; }
+          const len = shadowLengthPx(tok);
+          if (!Number.isNaN(len)) { lengths.push(len); continue; }
+          if (colorRaw !== undefined) { ok = false; break; }
+          colorRaw = tok;
+        }
+        if (!ok || lengths.length < 2 || lengths.length > 3) continue;
+        const x = lengths[0];
+        const y = lengths[1];
+        let blur = lengths.length > 2 ? lengths[2] : 0;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
+        if (blur < 0) continue;
+        blur = Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX);
+        const color = resolveShadowLayerColor(colorRaw);
+        if (!(color[3] > 0)) continue;
+        out.push({ x, y, blur, color });
+      } catch (_e) {
+        continue;
+      }
+    }
+  } catch (_e) {
+    return out;
+  }
+  return out;
+}
+
+// M923: halo profile for one text-shadow layer: `steps` rings from the
+// sharp core (grow 0) out to grow = blur, outermost first (CSS paints
+// later-listed shadows beneath; within one layer the outermost halo must
+// paint first so inner rings composite over it). Each ring's alpha follows
+// a Gaussian falloff in ring radius (sigma = blur/2, the same convention
+// as the shader's gaussianTail for box shadows), floored so the outermost
+// ring stays faintly visible instead of hard-clipping. Blur 0 (and any
+// blur <= 4px) yields the single legacy sharp copy — a sub-4px blur is
+// indistinguishable from the raster AA edge, and the historical single-copy
+// contract (one instance per layer, rect grown by the blur) is preserved
+// exactly there. Deterministic and bounded: steps is clamped to
+// MAX_TEXT_SHADOW_HALO_STEPS and every returned value is finite.
+// `alphaFactor` is the already-multiplied layer alpha (layer * fill);
+// rings scale it by their gauss factor.
+export function textShadowBlurSteps(blur, layerAlpha) {
+  const b = Number.isFinite(blur) && blur > 0 ? Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX) : 0;
+  const a = Number.isFinite(layerAlpha) ? clamp01(layerAlpha) : 1;
+  if (!(b > 4) || !(a > 0)) return [{ grow: b, alphaFactor: a }];
+  const steps = Math.min(MAX_TEXT_SHADOW_HALO_STEPS,
+    Math.max(1, Math.ceil(b / 4)));
+  const sigma = b * 0.5;
+  const rings = [];
+  for (let i = steps; i >= 1; i -= 1) {
+    const grow = (b * i) / steps;
+    const gauss = Math.exp(-(grow * grow) / (2 * sigma * sigma));
+    const shaped = Math.max(gauss, MIN_TEXT_SHADOW_HALO_ALPHA);
+    rings.push({ grow, alphaFactor: clamp01(a * shaped) });
+  }
+  rings.push({ grow: 0, alphaFactor: a });
+  return rings;
 }
 
 // M741 (M730 fruit-ninja B2): normalized box-shadow layers for one BOX spec.
@@ -2780,6 +2988,63 @@ export function expandBoxShadowSpecs(spec) {
   return copies;
 }
 
+// M923: normalized text-stroke payload for one GLYPH spec, or null when
+// the spec paints no stroke. Mirrors the createInstanceFields reading
+// exactly: a flat finite-positive `strokeWidth` wins over the boxed
+// `textStroke.{width|widthPx}`; zero/NaN/Infinity/negative widths mean no
+// stroke; the color comes from flat `strokeColor`, then the box
+// `color`/`strokeColor`, and must parse with alpha > 0. Width is returned
+// in CSS px verbatim (clamped to MAX_TEXT_STROKE_WIDTH_PX, never scaled —
+// the shader applies uDpr once). Non-GLYPH kinds never stroke. Never
+// throws (hostile getters degrade to null).
+export function normalizeTextStrokeSpec(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
+    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    const pick = (key) => {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    let kindRaw = pick('kind');
+    if (kindRaw === undefined) {
+      const params = pick('aParams');
+      kindRaw = params ? params[0] : undefined;
+    }
+    const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, NaN)) : NaN;
+    if (kind !== RENDER_KIND.GLYPH) return null;
+    const tsOuter = hasOwn(spec, 'textStroke') && spec.textStroke !== undefined ? spec.textStroke : undefined;
+    const tsInner = inner && typeof inner === 'object' && hasOwn(inner, 'textStroke') ? inner.textStroke : undefined;
+    const tsBox = tsOuter !== undefined && tsOuter !== null && typeof tsOuter === 'object' && !Array.isArray(tsOuter)
+      ? tsOuter
+      : (tsInner !== undefined && tsInner !== null && typeof tsInner === 'object' && !Array.isArray(tsInner) ? tsInner : null);
+    const flatW = shadowLengthPx(pick('strokeWidth'));
+    let boxW = NaN;
+    if (tsBox) {
+      try {
+        const raw = tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
+        boxW = shadowLengthPx(raw);
+      } catch (_e) { boxW = NaN; }
+    }
+    const width = Number.isFinite(flatW) && flatW > 0 ? flatW : boxW;
+    if (!Number.isFinite(width) || !(width > 0)) return null;
+    let colorRaw = pick('strokeColor');
+    if (colorRaw === undefined && tsBox) {
+      try { colorRaw = tsBox.color; } catch (_e) { colorRaw = undefined; }
+    }
+    if (colorRaw === undefined && tsBox) {
+      try { colorRaw = tsBox.strokeColor; } catch (_e) { colorRaw = undefined; }
+    }
+    if (colorRaw === undefined || colorRaw === null) return null;
+    let color = null;
+    try { color = parseColor(colorRaw); } catch (_e) { color = null; }
+    if (!color || !(color[3] > 0)) return null;
+    return { width: Math.min(width, MAX_TEXT_STROKE_WIDTH_PX), color: color.slice() };
+  } catch (_e) {
+    return null;
+  }
+}
+
 // M741: combined expansion used by every batch/draw write path — box-shadow
 // copies for BOX-family specs, text-shadow copies for GLYPH specs. M772: a
 // spec carrying both layer lists expands both (box copies, then glyph
@@ -2834,7 +3099,10 @@ export function expandShadowSpecs(spec) {
     // when both are present.
     const glyph = expandGlyphTextShadowSpecs(spec);
     if (glyph.length > 1) {
-      return [...box.slice(0, -1), ...glyph.slice(0, -1), spec];
+      // M923 R2: glyph[last] is the spec itself on every glyph expansion
+      // path (shadow copies / stroke pair), so splicing box copies before
+      // the glyph list keeps exactly one fill at the tail.
+      return [...box.slice(0, -1), ...glyph];
     }
     // M852: box-shadow copies first (beneath the element), then the
     // outline band (outside the border box), then the stripped fill. The
@@ -2962,7 +3230,13 @@ export function expandGlyphTextShadowSpecs(spec) {
   } catch (_e) {
     layers = [];
   }
-  if (layers.length === 0) return [spec];
+  // M923 R2 (rev-m923-rc07 P2-2): a stroke-only spec (no paintable
+  // text-shadow layers) still needs explicit stroke-before-fill instance
+  // order. Hand off to the shared hollow-stroke expansion below so the
+  // emitted batch is [hollow stroke copy, fill] instead of one combined
+  // shader instance. Unpaintable/partial fills and stroke-free specs pass
+  // through byte-identically inside the helper.
+  if (layers.length === 0) return expandGlyphStrokeSpecs(spec);
   let flags = 0;
   try {
     let flagsRaw = pick('flags');
@@ -3021,18 +3295,107 @@ export function expandGlyphTextShadowSpecs(spec) {
   } catch (_e) {
     fillAlpha = 1;
   }
-  if (!rect || !(fillAlpha > 0)) {
+  // M923: a transparent fill (hollow -webkit-text-stroke title text,
+  // color:[r,g,b,0]) must NOT suppress its text-shadow — Chrome paints the
+  // shadow of the stroked glyph shape beneath the hollow fill. The legacy
+  // `!(fillAlpha > 0)` early-return deleted exactly those layers (fruit
+  // .title-outline: transparent fill + 38px shadow). Halo alpha therefore
+  // uses layer alpha * element opacity (the CSS-correct premultiply; the
+  // fill's own alpha does not scale its shadow in Chrome), with ONE
+  // compatibility carve-out pinned by the M700 suite: a spec whose fill
+  // alpha is exactly 0 AND that carries no paintable stroke still passes
+  // through untouched (an invisible glyph with a shadow was the historical
+  // no-op, and expanding it would only burn instances). A hollow spec
+  // WITH a valid stroke (flags bit or textStroke payload with alpha > 0)
+  // expands with full layer alpha.
+  let hasPaintableStroke = false;
+  try {
+    if ((flags & INSTANCE_FLAGS.GLYPH_STROKE) !== 0) hasPaintableStroke = true;
+    const tsOuter = hasOwn(spec, 'textStroke') && spec.textStroke !== undefined ? spec.textStroke : undefined;
+    const tsInner = inner && typeof inner === 'object' && hasOwn(inner, 'textStroke') ? inner.textStroke : undefined;
+    const tsBox = tsOuter !== undefined && tsOuter !== null && typeof tsOuter === 'object' && !Array.isArray(tsOuter)
+      ? tsOuter
+      : (tsInner !== undefined && tsInner !== null && typeof tsInner === 'object' && !Array.isArray(tsInner) ? tsInner : null);
+    if (tsBox) {
+      const wRaw = tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
+      const w = shadowLengthPx(wRaw);
+      if (Number.isFinite(w) && w > 0) {
+        let scRaw;
+        try { scRaw = tsBox.color; } catch (_e) { scRaw = undefined; }
+        if (scRaw !== undefined && scRaw !== null) {
+          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { hasPaintableStroke = false; }
+        } else {
+          hasPaintableStroke = true;
+        }
+      }
+    }
+    if (!hasPaintableStroke) {
+      const sw = shadowLengthPx(pick('strokeWidth'));
+      if (Number.isFinite(sw) && sw > 0) {
+        let scRaw = pick('strokeColor');
+        if (scRaw !== undefined && scRaw !== null) {
+          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { hasPaintableStroke = false; }
+        }
+      }
+    }
+  } catch (_e) {
+    hasPaintableStroke = false;
+  }
+  if (!rect) return [spec];
+  if (!(fillAlpha > 0) && !hasPaintableStroke) {
     return [spec];
+  }
+  // Element-opacity factor for halo alpha: plan items already carry
+  // premultiplied color and their fillAlpha above excludes opacity, so
+  // this is 1 for plan shapes; non-plan specs fold opacity in. When the
+  // fill is transparent-but-stroked, fillAlpha is 0 and cannot supply the
+  // factor, so recompute it from opacity alone.
+  let opacityFactor = 1;
+  try {
+    const opacityRaw = pick('opacity');
+    const planShape2 = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+    if (opacityRaw !== undefined && !planShape2) {
+      opacityFactor = clamp01(finiteOr(opacityRaw, 1));
+    }
+  } catch (_e) {
+    opacityFactor = 1;
   }
   const bx = rect[0];
   const by = rect[1];
   const bw = rect[2];
   const bh = rect[3];
   const strokeBit = INSTANCE_FLAGS.GLYPH_STROKE;
+  const gradFillBit = INSTANCE_FLAGS.GLYPH_GRADIENT_FILL;
+  const gradRepeatBit = INSTANCE_FLAGS.GRADIENT_REPEAT;
+  // M923 halo alpha factor: legacy layer*fillAlpha for visible fills
+  // (M700 contract); layer*opacityFactor for hollow stroked fills whose
+  // fill alpha is 0 (Chrome does not scale the shadow by fill alpha).
+  const haloFactor = fillAlpha > 0 ? fillAlpha : opacityFactor;
+  // M923 stroke-under-fill composition (F1): when the fill spec carries a
+  // paintable text stroke AND text-shadow layers, the stroked spec itself
+  // is emitted between the shadow copies and the fill. The stroke copy
+  // keeps the stroke encoding but paints with a fully transparent fill,
+  // so the shader's combined stroke+fill branch draws only the contour
+  // band (hollow), then the real fill instance paints over it — stroke
+  // strictly beneath fill, glyph counters stay open. Specs without a
+  // stroke keep the legacy [shadow copies..., fill] shape byte-identically
+  // (the stroke copy is inserted only when it paints). Copy construction
+  // mirrors the shadow copies below (spread + fields clone + slot zeroing
+  // where needed) and degrades to the no-stroke-copy shape on any hostile
+  // getter instead of throwing.
+  let strokeCopy = null;
+  if (hasPaintableStroke) {
+    strokeCopy = buildHollowStrokeCopy(spec);
+  }
   const copies = [];
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    const grow = layer.blur;
+    // M923: one CSS layer expands to a bounded stepped-blur halo profile
+    // (outermost ring first) instead of a single hard-edged copy grown by
+    // the full blur radius. Blur <= 4 keeps the legacy single sharp copy.
+    const rings = textShadowBlurSteps(layer.blur, layer.color[3] * haloFactor);
+    for (const ring of rings) {
+    const grow = ring.grow;
     // M700 R3: spread invokes every own-enumerable getter, so an accessor
     // spec — even on a key irrelevant to expansion — must degrade this spec
     // to the identity/no-expansion path instead of throwing out of the
@@ -3051,6 +3414,10 @@ export function expandGlyphTextShadowSpecs(spec) {
     delete copy.strokeWidth;
     delete copy.strokeColor;
     delete copy.sdfRadiusPx;
+    delete copy.textGradient;
+    delete copy.textGradientFrame;
+    delete copy.glyphGradientStopBase;
+    delete copy.glyphGradientStopCount;
     if (copy.fields && typeof copy.fields === 'object') {
       let fieldsCopy = null;
       try {
@@ -3065,38 +3432,184 @@ export function expandGlyphTextShadowSpecs(spec) {
       delete fieldsCopy.strokeWidth;
       delete fieldsCopy.strokeColor;
       delete fieldsCopy.sdfRadiusPx;
+      delete fieldsCopy.textGradient;
+      delete fieldsCopy.textGradientFrame;
+      delete fieldsCopy.glyphGradientStopBase;
+      delete fieldsCopy.glyphGradientStopCount;
       if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit;
+        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
       }
       if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
         const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
         fieldsCopy.aParams = p;
       }
       if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
       if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
       if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
       // Outer copy.color (set below) must win the pick('aColor') race.
       if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
       copy.fields = fieldsCopy;
     }
-    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit;
+    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
     if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
       const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
       copy.aParams = p;
     }
+    if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
     copy.rect = [bx + layer.x - grow, by + layer.y - grow, Math.max(0, bw + grow * 2), Math.max(0, bh + grow * 2)];
     if (hasPosSize) copy.aPosSize = copy.rect;
-    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * fillAlpha)];
+    // M923: ring alpha = layer alpha * fill alpha * ring gauss factor
+    // (precomputed as ring.alphaFactor); identical to the legacy single
+    // copy for blur 0 (factor 1).
+    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(ring.alphaFactor)];
     if (copy.aColor !== undefined) copy.aColor = copy.color;
     copies.push(copy);
+    }
   }
+  // M923: stroke-under-fill — the hollow stroke copy paints after every
+  // shadow halo and before the fill.
+  if (strokeCopy) copies.push(strokeCopy);
   copies.push(spec);
   return copies;
+}
+
+// M923 R2 helpers (rev-m923-rc07 P2-2): shared hollow stroke-copy
+// construction for the text-shadow expansion above and the stroke-only
+// expansion below. A hollow copy carries the full stroke encoding with a
+// fully transparent fill and no textShadow/textGradient payloads, so the
+// shader's combined stroke branch paints only the contour band beneath
+// the real fill. Construction failures (hostile getters, spread throws)
+// degrade to null so callers keep their legacy single/copy shapes.
+function buildHollowStrokeCopy(spec) {
+  try {
+    const strokeNorm = normalizeTextStrokeSpec(spec);
+    if (!strokeNorm) return null;
+    let sc = { ...spec };
+    if (!sc || typeof sc !== 'object') return null;
+    const gradMask = ~(INSTANCE_FLAGS.GLYPH_GRADIENT_FILL | INSTANCE_FLAGS.GRADIENT_REPEAT);
+    delete sc.textShadow;
+    delete sc.textShadows;
+    delete sc.textGradient;
+    delete sc.textGradientFrame;
+    delete sc.glyphGradientStopBase;
+    delete sc.glyphGradientStopCount;
+    if (sc.flags !== undefined) sc.flags = sanitizeInstanceFlags(sc.flags) & gradMask;
+    if (Array.isArray(sc.aParams) || ArrayBuffer.isView(sc.aParams)) {
+      const p = Array.from(sc.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & gradMask;
+      sc.aParams = p;
+    }
+    if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
+    if (sc.fields && typeof sc.fields === 'object') {
+      let fieldsCopy = null;
+      try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
+      if (fieldsCopy && typeof fieldsCopy === 'object') {
+        delete fieldsCopy.textShadow;
+        delete fieldsCopy.textShadows;
+        delete fieldsCopy.textGradient;
+        delete fieldsCopy.textGradientFrame;
+        delete fieldsCopy.glyphGradientStopBase;
+        delete fieldsCopy.glyphGradientStopCount;
+        if (fieldsCopy.flags !== undefined) fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & gradMask;
+        if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+          const p = Array.from(fieldsCopy.aParams);
+          if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & gradMask;
+          fieldsCopy.aParams = p;
+        }
+        if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+        sc.fields = fieldsCopy;
+      }
+    }
+    sc.color = [0, 0, 0, 0];
+    if (sc.aColor !== undefined) sc.aColor = sc.color;
+    if (sc.fields && typeof sc.fields === 'object' && sc.fields.aColor !== undefined) {
+      const fc = { ...sc.fields };
+      delete fc.aColor;
+      sc.fields = fc;
+    }
+    // A caller-supplied raw GLYPH_STROKE bit (flags/aParams on either
+    // carrier) must survive into the copy so prepacked-slot specs keep
+    // packing as stroke instances; the M660 reconciliation still clears
+    // bit-only packing with no payload downstream.
+    sc.textStroke = { width: strokeNorm.width, color: strokeNorm.color.slice() };
+    return sc;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M923 R2 (rev-m923-rc07 P2-2): stroke-only specs. A GLYPH spec with a
+// paintable stroke and a *visible* fill expands to [hollow stroke copy,
+// fill] so stroke-between-order is explicit in emitted batch order on
+// every path (the shader-level fill-over-stroke composition used to be
+// the only ordering guarantee for this common shape). Deterministic
+// pass-throughs (single identity element, byte-identical packing):
+// non-GLYPH kinds, no paintable stroke (zero/negative/non-finite/non-px
+// width or alpha-0 stroke color), specs whose fill cannot be proven
+// visible (fill alpha resolution mirrors expandGlyphTextShadowSpecs:
+// aColor then color, times non-plan opacity; missing/invalid color reads
+// as opaque so plain glyph specs still split), already-hollow fills
+// (fill alpha exactly 0 paints only the band on the single instance),
+// specs already encoded as shadow instances, and hostile getters.
+// Partial fills (0 < fillAlpha < 1) DO split: the hollow copy paints the
+// full stroke band and the translucent fill instance composites over
+// it, matching the shader's own per-pixel composition order. Copy
+// construction failure degrades to the legacy single instance.
+export function expandGlyphStrokeSpecs(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+    const norm = normalizeTextStrokeSpec(spec);
+    if (!norm) return [spec];
+    let inner = null;
+    try {
+      inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    } catch (_e) { inner = null; }
+    const pick = (key) => {
+      try {
+        if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      } catch (_e) { /* fall through to nested */ }
+      try {
+        if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      } catch (_e) { /* ignore */ }
+      return undefined;
+    };
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    const flags = sanitizeInstanceFlags(flagsRaw);
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
+    let fillAlpha = 1;
+    try {
+      let colorRaw = pick('aColor');
+      if (colorRaw === undefined) colorRaw = pick('color');
+      if (colorRaw !== undefined && colorRaw !== null) {
+        fillAlpha = clamp01(parseColor(colorRaw)[3]);
+      }
+      const opacityRaw = pick('opacity');
+      const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+      if (opacityRaw !== undefined && !planShape) {
+        fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
+      }
+    } catch (_e) {
+      return [spec];
+    }
+    if (!(fillAlpha > 0)) return [spec];
+    const copy = buildHollowStrokeCopy(spec);
+    if (!copy) return [spec];
+    return [copy, spec];
+  } catch (_e) {
+    return [spec];
+  }
 }
 
 // M788 pack-time clip interning: when a spec carries a resolved
@@ -4773,5 +5286,15 @@ export function expandFormControlSpecs(spec) {
 }
 
 export function writeInstanceWithFormControl(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
+}
+
+// M923 R2 (rev-m923-rc07 P2-2): write one GLYPH spec plus its explicit
+// stroke-before-fill pair (see expandGlyphStrokeSpecs). Specs without a
+// paintable stroke (or already hollow) write exactly one instance,
+// byte-identical to writeRenderInstance. Routes through the combined
+// expansion, so text-shadow halos still precede the stroke copy and the
+// fill on specs carrying both layers.
+export function writeInstanceWithTextStroke(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
   return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }

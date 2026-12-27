@@ -16,11 +16,21 @@
  *   pseudo-element := ::before ::after ::placeholder ::part(name) ...
  *                     legacy :before :after :first-line :first-letter :selection
  *                     :placeholder :marker :backdrop :cue :file-selector-button
- * Pseudo-elements are accepted as the final simple selector of a complex selector
- * and are recorded on `complex.pseudoElement` (normalized lower-case, `::name`).
+ * Pseudo-elements are recorded on `complex.pseudoElement` (normalized lower-case,
+ * `::name`). Only user-action pseudo-classes (`:hover`, `:active`, `:focus`,
+ * `:focus-visible`, `:focus-within`) may follow a pseudo-element (CSS Selectors 4
+ * §3.2, e.g. `::-webkit-scrollbar-thumb:hover`), counted once as `(0,0,1)` plus
+ * `(0,1,0)` for the pseudo-class; they must still end the complex selector.
  * Element matching (`matchSelector` / `matches`) ignores pseudo-element selectors;
  * `matchPseudoElementSelector` matches the originating element for one pseudo-element.
- * Invalid syntax throws SelectorError.
+ * Specificity rules: `*` is `[0,0,0]`; `:not()`/`:is()` add the max specificity of
+ * their selector list without counting `:not`/`:is` itself (CSS Selectors 4 §9;
+ * `:not(a, .b)` has specificity `(0,1,0)` and negates matching ANY list member);
+ * `:where()` is `[0,0,0]`; `:nth-child()` is `(0,1,0)` (plus max of `of S` if given),
+ * never its An+B argument; pseudo-elements count `(0,0,1)` each.
+ * `parseSelectorList` throws SelectorError on invalid syntax; `specificityOf`,
+ * `matches`, `matchSelector`, `matchSelectorAst` and `matchPseudoElementSelector`
+ * never throw on malformed/hostile input and fail closed (`false` / `[0,0,0]`).
  */
 
 export class SelectorError extends Error {
@@ -95,6 +105,9 @@ export function normalizePseudoElement(value) {
 const STATE_PSEUDOS = new Set(['hover', 'active', 'focus', 'focus-visible', 'focus-within']);
 const EMPTY_STATES = Object.freeze([]);
 const EMPTY_PARTS = Object.freeze([]);
+const MAX_SELECTOR_DEPTH = 64;
+const MAX_COMPLEX_PARTS = 256;
+const MAX_MATCH_DEPTH = 512;
 
 function isWs(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
@@ -278,7 +291,7 @@ function findTopLevelOfKeyword(content) {
   return -1;
 }
 
-function parseNth(raw, source, position) {
+function parseNth(raw, source, position, depth = 0) {
   const text = String(raw).trim();
   if (!text) throw new SelectorError('Empty :nth-child() argument', { selector: source, position });
   const ofAt = findTopLevelOfKeyword(text);
@@ -293,16 +306,21 @@ function parseNth(raw, source, position) {
     if (secondOf >= 0 && isWs(ofText[secondOf - 1] || '')) {
       throw new SelectorError(`Invalid :nth-child() argument '${text}'`, { selector: source, position });
     }
-    ofSelectors = parseSelectorList(ofText).selectors;
+    ofSelectors = parseSelectorList(ofText, depth + 1).selectors;
   }
   const compact = anPlusB.replace(/\s+/g, '').toLowerCase();
   if (!compact) throw new SelectorError('Empty :nth-child() argument', { selector: source, position });
+  const safeInt = (s) => {
+    const n = Number(s);
+    if (!Number.isSafeInteger(n)) throw new SelectorError(`Invalid :nth-child() argument '${text}'`, { selector: source, position });
+    return n;
+  };
   let result = null;
   if (compact === 'odd') result = { a: 2, b: 1 };
   else if (compact === 'even') result = { a: 2, b: 0 };
   else {
     let m = /^([+-]?\d+)$/.exec(compact);
-    if (m) result = { a: 0, b: parseInt(m[1], 10) };
+    if (m) result = { a: 0, b: safeInt(m[1]) };
     else {
       m = /^([+-]?\d*)n([+-]\d+)?$/.exec(compact);
       if (m) {
@@ -310,8 +328,8 @@ function parseNth(raw, source, position) {
         let a;
         if (aStr === '' || aStr === '+') a = 1;
         else if (aStr === '-') a = -1;
-        else a = parseInt(aStr, 10);
-        const b = m[2] ? parseInt(m[2], 10) : 0;
+        else a = safeInt(aStr);
+        const b = m[2] ? safeInt(m[2]) : 0;
         result = { a, b };
       }
     }
@@ -407,7 +425,8 @@ function parseAttribute(text, pos) {
   };
 }
 
-function parseRelativeSelectorList(content) {
+function parseRelativeSelectorList(content, depth = 0) {
+  if (depth > MAX_SELECTOR_DEPTH) throw new SelectorError('Selector nesting too deep', { selector: content });
   const segments = [];
   let depthParen = 0;
   let depthBracket = 0;
@@ -442,14 +461,17 @@ function parseRelativeSelectorList(content) {
       body = body.slice(1).trim();
       if (!body) throw new SelectorError(':has() requires a selector after combinator', { selector: content });
     }
-    const ast = parseSelectorList(body);
+    const ast = parseSelectorList(body, depth + 1);
     if (ast.selectors.length !== 1) throw new SelectorError('Invalid :has() argument', { selector: content });
     relatives.push({ anchor, selector: ast.selectors[0] });
   }
   return relatives;
 }
 
-function parseCompound(text, startPos) {
+function parseCompound(text, startPos, depth = 0) {
+  if (depth > MAX_SELECTOR_DEPTH) {
+    throw new SelectorError('Selector nesting too deep', { selector: text, position: startPos });
+  }
   let pos = startPos;
   const simples = [];
   let pseudoElement = null;
@@ -457,7 +479,17 @@ function parseCompound(text, startPos) {
     const ch = text[pos];
     if (isWs(ch) || ch === ',' || ch === '>' || ch === '+' || ch === '~') break;
     if (pseudoElement !== null) {
-      throw new SelectorError(`Unexpected content after pseudo-element '${pseudoElement}'`, { selector: text, position: pos });
+      if (ch !== ':' || text[pos + 1] === ':') {
+        throw new SelectorError(`Unexpected content after pseudo-element '${pseudoElement}'`, { selector: text, position: pos });
+      }
+      const afterRes = readIdent(text, pos + 1);
+      const afterName = afterRes.name.toLowerCase();
+      if (text[afterRes.pos] === '(' || !STATE_PSEUDOS.has(afterName)) {
+        throw new SelectorError(`Only user-action pseudo-classes may follow pseudo-element '${pseudoElement}'`, { selector: text, position: pos });
+      }
+      simples.push({ kind: 'pseudo', name: afterName, specificity: [0, 1, 0] });
+      pos = afterRes.pos;
+      continue;
     }
     if (ch === '*') {
       if (simples.length !== 0) throw new SelectorError('Universal selector must come first', { selector: text, position: pos });
@@ -516,7 +548,7 @@ function parseCompound(text, startPos) {
         if (name === 'not' || name === 'is' || name === 'where') {
           const inner = paren.content.trim();
           if (!inner) throw new SelectorError(`:${name}() requires a selector`, { selector: text, position: pos });
-          const innerAst = parseSelectorList(inner);
+          const innerAst = parseSelectorList(inner, depth + 1);
           simples.push({
             kind: 'pseudo',
             name,
@@ -528,7 +560,7 @@ function parseCompound(text, startPos) {
         if (name === 'has') {
           const relatives = !paren.content.trim()
             ? null
-            : parseRelativeSelectorList(paren.content);
+            : parseRelativeSelectorList(paren.content, depth);
           if (!relatives || relatives.length === 0) {
             throw new SelectorError(':has() requires a selector', { selector: text, position: pos });
           }
@@ -542,7 +574,7 @@ function parseCompound(text, startPos) {
           continue;
         }
         if (NTH_PSEUDOS.has(name)) {
-          const nth = parseNth(paren.content, text, pos);
+          const nth = parseNth(paren.content, text, pos, depth);
           const simple = {
             kind: 'pseudo',
             name,
@@ -590,8 +622,8 @@ function parseCompound(text, startPos) {
   };
 }
 
-function parseComplex(text, startPos) {
-  const first = parseCompound(text, startPos);
+function parseComplex(text, startPos, depth = 0) {
+  const first = parseCompound(text, startPos, depth);
   const parts = [first.compound];
   const combinators = [];
   let pos = first.pos;
@@ -611,7 +643,10 @@ function parseComplex(text, startPos) {
       if (pos >= text.length || text[pos] === ',' || text[pos] === '>' || text[pos] === '+' || text[pos] === '~') {
         throw new SelectorError(`Dangling combinator '${ch}'`, { selector: text, position: pos });
       }
-      const next = parseCompound(text, pos);
+      if (parts.length >= MAX_COMPLEX_PARTS) {
+        throw new SelectorError('Too many compound selectors in chain', { selector: text, position: pos });
+      }
+      const next = parseCompound(text, pos, depth);
       combinators.push(ch);
       parts.push(next.compound);
       if (next.pseudoElement !== null) pseudoElement = next.pseudoElement;
@@ -619,7 +654,10 @@ function parseComplex(text, startPos) {
       continue;
     }
     if (hadWs) {
-      const next = parseCompound(text, pos);
+      if (parts.length >= MAX_COMPLEX_PARTS) {
+        throw new SelectorError('Too many compound selectors in chain', { selector: text, position: pos });
+      }
+      const next = parseCompound(text, pos, depth);
       combinators.push(' ');
       parts.push(next.compound);
       if (next.pseudoElement !== null) pseudoElement = next.pseudoElement;
@@ -648,9 +686,10 @@ function parseComplex(text, startPos) {
  * @param {string} text
  * @returns {SelectorAst}
  */
-export function parseSelectorList(text) {
+export function parseSelectorList(text, depth = 0) {
   if (typeof text !== 'string') throw new SelectorError('Selector text must be a string');
   const source = text;
+  if (depth > MAX_SELECTOR_DEPTH) throw new SelectorError('Selector nesting too deep', { selector: source, position: 0 });
   let pos = skipWs(source, 0);
   if (pos >= source.length) throw new SelectorError('Empty selector list', { selector: source, position: 0 });
   const selectors = [];
@@ -659,7 +698,7 @@ export function parseSelectorList(text) {
     if (pos >= source.length) {
       throw new SelectorError('Expected a selector after comma', { selector: source, position: pos });
     }
-    const r = parseComplex(source, pos);
+    const r = parseComplex(source, pos, depth);
     selectors.push(r.complex);
     pos = skipWs(source, r.pos);
     if (pos >= source.length) break;
@@ -674,37 +713,80 @@ export function parseSelectorList(text) {
   return { kind: 'list', selectors, specificity: spec, text: source.trim() };
 }
 
+function specComponent(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
 /**
- * Compute the max specificity of a selector string or AST.
+ * Compute the max specificity of a selector string or AST. Never throws:
+ * malformed selector strings or invalid AST values yield `[0, 0, 0]`.
  * @param {string|object} selectorOrAst
  * @returns {number[]}
  */
 export function specificityOf(selectorOrAst) {
-  if (typeof selectorOrAst === 'string') return parseSelectorList(selectorOrAst).specificity.slice();
-  if (selectorOrAst && Array.isArray(selectorOrAst.specificity)) return selectorOrAst.specificity.slice();
-  throw new TypeError('Expected a selector string or parsed AST');
+  try {
+    if (typeof selectorOrAst === 'string') return parseSelectorList(selectorOrAst).specificity.slice();
+    if (selectorOrAst && typeof selectorOrAst === 'object' && Array.isArray(selectorOrAst.specificity)) {
+      const s = selectorOrAst.specificity;
+      return [specComponent(s[0]), specComponent(s[1]), specComponent(s[2])];
+    }
+  } catch {
+    return [0, 0, 0];
+  }
+  return [0, 0, 0];
 }
 
 /**
  * Element test shared with resolver: virtual nodes whose tagName starts with
- * '#' ('#DOCUMENT' / '#FRAGMENT' / '#TEXT') are treated as non-elements.
+ * '#' ('#DOCUMENT' / '#FRAGMENT' / '#TEXT') or whose numeric `nodeType` is not
+ * 1 are treated as non-elements.
  * @param {object} node
  * @returns {boolean}
  */
 export function isElementNode(node) {
-  return !!node && typeof node === 'object' && typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+  try {
+    if (!node || typeof node !== 'object') return false;
+    if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false;
+    return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+  } catch {
+    return false;
+  }
+}
+
+function isArrayLike(v) {
+  return !!v && (typeof v === 'object' || typeof v === 'function')
+    && typeof v.length === 'number' && Number.isFinite(v.length) && v.length >= 0;
+}
+
+function childNodeList(parent) {
+  if (!parent || typeof parent !== 'object') return null;
+  try {
+    if (isArrayLike(parent.childNodes)) return parent.childNodes;
+    if (isArrayLike(parent.children)) return parent.children;
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function childElements(parent) {
-  const list = parent && Array.isArray(parent.childNodes) ? parent.childNodes : EMPTY_PARTS;
+  const list = childNodeList(parent) || EMPTY_PARTS;
+  const len = Math.min(list.length, 1000000);
   const out = [];
-  for (const c of list) if (isElementNode(c)) out.push(c);
+  for (let i = 0; i < len; i++) {
+    const c = list[i];
+    if (isElementNode(c)) out.push(c);
+  }
   return out;
 }
 
 export function parentElement(node) {
-  const p = node ? node.parentNode : null;
-  return isElementNode(p) ? p : null;
+  try {
+    const p = node ? node.parentNode : null;
+    return isElementNode(p) ? p : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeAttrValue(v) {
@@ -714,19 +796,42 @@ function normalizeAttrValue(v) {
 }
 
 function lookupAttributeRaw(node, lowerName) {
-  const attrs = node.attributes;
-  if (!attrs) return null;
-  if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
-    if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
-    for (const [k, v] of attrs) {
-      if (typeof k === 'string' && k.toLowerCase() === lowerName) return normalizeAttrValue(v);
+  if (!node || typeof node !== 'object') return null;
+  try {
+    const attrs = node.attributes;
+    if (attrs) {
+      if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
+        if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
+        for (const [k, v] of attrs) {
+          if (typeof k === 'string' && k.toLowerCase() === lowerName) return normalizeAttrValue(v);
+        }
+        return null;
+      }
+      if (typeof attrs.getNamedItem === 'function') {
+        const direct = attrs.getNamedItem(lowerName);
+        if (direct) return normalizeAttrValue(direct.value !== undefined ? direct.value : direct.nodeValue);
+        if (isArrayLike(attrs)) {
+          for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
+            const item = attrs[i];
+            if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+              return normalizeAttrValue(item.value !== undefined ? item.value : item.nodeValue);
+            }
+          }
+        }
+        return null;
+      }
+      if (typeof attrs === 'object' && !Array.isArray(attrs)) {
+        for (const k of Object.keys(attrs)) {
+          if (k.toLowerCase() === lowerName) return normalizeAttrValue(attrs[k]);
+        }
+      }
     }
+    if (typeof node.getAttribute === 'function') {
+      const v = node.getAttribute(lowerName);
+      return normalizeAttrValue(v);
+    }
+  } catch {
     return null;
-  }
-  if (typeof attrs === 'object') {
-    for (const k of Object.keys(attrs)) {
-      if (k.toLowerCase() === lowerName) return normalizeAttrValue(attrs[k]);
-    }
   }
   return null;
 }
@@ -739,29 +844,37 @@ function lookupAttributeRaw(node, lowerName) {
  * @returns {string|null}
  */
 export function getAttribute(node, name) {
-  if (!node) return null;
-  const lower = String(name).toLowerCase();
-  const raw = lookupAttributeRaw(node, lower);
-  if (raw !== null) return raw;
-  if (lower === 'class') {
-    if (typeof node.className === 'string' && node.className) return node.className;
-    if (node.classList && typeof node.classList.forEach === 'function') {
-      const names = [];
-      node.classList.forEach((c) => names.push(String(c)));
-      if (names.length > 0) return names.join(' ');
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+  try {
+    const lower = String(name).toLowerCase();
+    const raw = lookupAttributeRaw(node, lower);
+    if (raw !== null) return raw;
+    if (lower === 'class') {
+      if (typeof node.className === 'string' && node.className) return node.className;
+      if (node.classList && typeof node.classList.forEach === 'function') {
+        const names = [];
+        node.classList.forEach((c) => names.push(String(c)));
+        if (names.length > 0) return names.join(' ');
+      }
+      return null;
     }
-    return null;
-  }
-  if (lower === 'id') {
-    if (node.id !== undefined && node.id !== null && node.id !== '') return String(node.id);
+    if (lower === 'id') {
+      if (node.id !== undefined && node.id !== null && node.id !== '') return String(node.id);
+      return null;
+    }
+  } catch {
     return null;
   }
   return null;
 }
 
 export function getClassName(node) {
-  if (!node) return '';
-  if (typeof node.className === 'string' && node.className) return node.className;
+  if (!node || typeof node !== 'object') return '';
+  try {
+    if (typeof node.className === 'string' && node.className) return node.className;
+  } catch {
+    return '';
+  }
   const raw = lookupAttributeRaw(node, 'class');
   return raw === null ? '' : raw;
 }
@@ -770,13 +883,17 @@ function classSet(node) {
   const raw = getClassName(node);
   const set = new Set();
   if (!raw) return set;
-  for (const part of raw.split(/\s+/)) if (part) set.add(part);
+  for (const part of raw.split(/[\t\n\f\r ]+/)) if (part) set.add(part);
   return set;
 }
 
 function getId(node) {
-  if (!node) return '';
-  if (typeof node.id === 'string' && node.id) return node.id;
+  if (!node || typeof node !== 'object') return '';
+  try {
+    if (typeof node.id === 'string' && node.id) return node.id;
+  } catch {
+    return '';
+  }
   const raw = lookupAttributeRaw(node, 'id');
   return raw === null ? '' : raw;
 }
@@ -841,13 +958,16 @@ export function resolvePseudoStates(pseudoStates, node) {
 function elementSiblings(node) {
   const p = node ? node.parentNode : null;
   if (!p) return [node];
-  return childElements(p);
+  const list = childElements(p);
+  return list.includes(node) ? list : [node];
 }
 
 function elementIndex(node) {
-  const siblings = elementSiblings(node);
+  const p = node ? node.parentNode : null;
+  if (!p) return 1;
+  const siblings = childElements(p);
   const idx = siblings.indexOf(node);
-  return idx < 0 ? 1 : idx + 1;
+  return idx < 0 ? 0 : idx + 1;
 }
 
 function isRootElement(node) {
@@ -855,20 +975,21 @@ function isRootElement(node) {
   const parent = node.parentNode;
   if (!parent) return true;
   if (isElementNode(parent)) return false;
-  const kids = Array.isArray(parent.childNodes) ? parent.childNodes : null;
+  const kids = childNodeList(parent);
   if (!kids) return true;
-  for (const k of kids) {
-    if (isElementNode(k)) return k === node;
+  for (let i = 0; i < Math.min(kids.length, 1000000); i++) {
+    if (isElementNode(kids[i])) return kids[i] === node;
   }
   return false;
 }
 
 function prevElementSibling(node) {
   const p = node ? node.parentNode : null;
-  if (!p || !Array.isArray(p.childNodes)) return null;
+  const kids = childNodeList(p);
+  if (!kids) return null;
   let found = false;
-  for (let i = p.childNodes.length - 1; i >= 0; i--) {
-    const c = p.childNodes[i];
+  for (let i = Math.min(kids.length, 1000000) - 1; i >= 0; i--) {
+    const c = kids[i];
     if (c === node) {
       found = true;
       continue;
@@ -887,10 +1008,11 @@ function matchesNth(index, a, b) {
 
 function nextElementSibling(node) {
   const p = node ? node.parentNode : null;
-  if (!p || !Array.isArray(p.childNodes)) return null;
+  const kids = childNodeList(p);
+  if (!kids) return null;
   let found = false;
-  for (let i = 0; i < p.childNodes.length; i++) {
-    const c = p.childNodes[i];
+  for (let i = 0; i < Math.min(kids.length, 1000000); i++) {
+    const c = kids[i];
     if (c === node) {
       found = true;
       continue;
@@ -903,19 +1025,26 @@ function nextElementSibling(node) {
 function descendantsOf(node) {
   const out = [];
   const stack = [];
-  const kids = Array.isArray(node.childNodes) ? node.childNodes : EMPTY_PARTS;
-  for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-  while (stack.length > 0) {
+  const seen = new Set([node]);
+  const kids = childNodeList(node) || EMPTY_PARTS;
+  for (let i = Math.min(kids.length, 1000000) - 1; i >= 0; i--) stack.push(kids[i]);
+  while (stack.length > 0 && out.length < 100000) {
     const cur = stack.pop();
-    if (!isElementNode(cur)) continue;
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (!isElementNode(cur)) {
+      const nk = childNodeList(cur) || EMPTY_PARTS;
+      for (let i = Math.min(nk.length, 100000) - 1; i >= 0; i--) stack.push(nk[i]);
+      continue;
+    }
     out.push(cur);
-    const ck = Array.isArray(cur.childNodes) ? cur.childNodes : EMPTY_PARTS;
-    for (let i = ck.length - 1; i >= 0; i--) stack.push(ck[i]);
+    const ck = childNodeList(cur) || EMPTY_PARTS;
+    for (let i = Math.min(ck.length, 100000) - 1; i >= 0; i--) stack.push(ck[i]);
   }
   return out;
 }
 
-function filteredSiblings(simple, node, pseudoStates) {
+function filteredSiblings(simple, node, pseudoStates, depth = 0) {
   const sibs = elementSiblings(node);
   let list = sibs;
   if (simple.name === 'nth-of-type' || simple.name === 'nth-last-of-type'
@@ -924,14 +1053,14 @@ function filteredSiblings(simple, node, pseudoStates) {
     const tag = String(node.tagName).toUpperCase();
     list = sibs.filter((s) => String(s.tagName).toUpperCase() === tag);
   }
-  if (simple.of) {
-    list = list.filter((s) => simple.of.some((c) => matchComplex(c, s, pseudoStates)));
+  if (Array.isArray(simple.of)) {
+    list = list.filter((s) => simple.of.some((c) => matchComplex(c, s, pseudoStates, depth + 1)));
   }
   return list;
 }
 
-function matchNthPseudo(simple, node, pseudoStates) {
-  const list = filteredSiblings(simple, node, pseudoStates);
+function matchNthPseudo(simple, node, pseudoStates, depth = 0) {
+  const list = filteredSiblings(simple, node, pseudoStates, depth + 1);
   const idx = list.indexOf(node);
   if (idx < 0) return false;
   let index;
@@ -944,13 +1073,17 @@ function matchNthPseudo(simple, node, pseudoStates) {
 }
 
 function isEmptyElement(node) {
-  const kids = Array.isArray(node.childNodes) ? node.childNodes : null;
+  const kids = childNodeList(node);
   if (kids) {
-    for (const c of kids) {
+    for (let i = 0; i < Math.min(kids.length, 1000000); i++) {
+      const c = kids[i];
+      if (!c || typeof c !== 'object') continue;
       if (isElementNode(c)) return false;
-      const tag = typeof c.tagName === 'string' ? c.tagName : '';
-      if (tag === '#TEXT' || tag === '#CDATA_SECTION_NODE') {
-        const txt = typeof c.textContent === 'string' ? c.textContent : '';
+      const tag = typeof c.tagName === 'string' ? c.tagName.toUpperCase() : '';
+      const isText = tag === '#TEXT' || tag === '#CDATA_SECTION_NODE'
+        || c.nodeType === 3 || c.nodeType === 4;
+      if (isText) {
+        const txt = typeof c.textContent === 'string' ? c.textContent : (typeof c.data === 'string' ? c.data : '');
         if (txt.length > 0) return false;
       }
     }
@@ -960,47 +1093,54 @@ function isEmptyElement(node) {
   return txt.length === 0;
 }
 
-function matchHasRelative(relative, scope, pseudoStates) {
+function matchHasRelative(relative, scope, pseudoStates, depth = 0) {
+  if (!relative || typeof relative !== 'object' || !relative.selector || typeof relative.selector !== 'object') return false;
   const { anchor, selector } = relative;
   const parts = selector.kind === 'compound' ? [selector] : selector.parts;
   const combinators = selector.kind === 'compound' ? [] : selector.combinators;
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > MAX_COMPLEX_PARTS || !Array.isArray(combinators)) return false;
   let candidates;
   if (anchor === '+' || anchor === '~') {
     candidates = [];
     let sib = nextElementSibling(scope);
-    if (anchor === '+') {
-      if (sib) candidates.push(sib, ...descendantsOf(sib));
-    } else {
-      while (sib) {
-        candidates.push(sib, ...descendantsOf(sib));
-        sib = nextElementSibling(sib);
-      }
+    const seen = new Set([scope]);
+    while (sib && !seen.has(sib) && candidates.length < 100000) {
+      seen.add(sib);
+      if (anchor === '+') candidates.push(sib, ...descendantsOf(sib));
+      else candidates.push(sib, ...descendantsOf(sib));
+      if (anchor === '+') break;
+      sib = nextElementSibling(sib);
     }
   } else {
     candidates = descendantsOf(scope);
   }
   for (const cand of candidates) {
-    if (matchHasChainFrom(parts, combinators, parts.length - 1, cand, scope, anchor, pseudoStates)) return true;
+    if (matchHasChainFrom(parts, combinators, parts.length - 1, cand, scope, anchor, pseudoStates, depth + 1)) return true;
   }
   return false;
 }
 
-function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseudoStates) {
-  if (!matchCompound(parts[index], node, pseudoStates)) return false;
+function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseudoStates, depth = 0) {
+  if (depth > MAX_MATCH_DEPTH || index < 0 || index >= parts.length || !Array.isArray(combinators)) return false;
+  if (!matchCompound(parts[index], node, pseudoStates, depth + 1)) return false;
   if (index === 0) {
     if (anchor === '>') return parentElement(node) === scope;
     if (anchor === '+') return prevElementSibling(node) === scope;
     if (anchor === '~') {
+      const seen = new Set([node]);
       let prev = prevElementSibling(node);
-      while (prev) {
+      while (prev && !seen.has(prev)) {
         if (prev === scope) return true;
+        seen.add(prev);
         prev = prevElementSibling(prev);
       }
       return false;
     }
+    const seen = new Set([node]);
     let p = parentElement(node);
-    while (p) {
+    while (p && !seen.has(p)) {
       if (p === scope) return true;
+      seen.add(p);
       p = parentElement(p);
     }
     return false;
@@ -1008,24 +1148,28 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
   const comb = combinators[index - 1];
   if (comb === '>') {
     const p = parentElement(node);
-    return p ? matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates) : false;
+    return p ? matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates, depth + 1) : false;
   }
   if (comb === ' ') {
+    const seen = new Set([node]);
     let p = parentElement(node);
-    while (p) {
-      if (matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates)) return true;
+    while (p && !seen.has(p)) {
+      if (matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates, depth + 1)) return true;
+      seen.add(p);
       p = parentElement(p);
     }
     return false;
   }
   if (comb === '+') {
     const prev = prevElementSibling(node);
-    return prev ? matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates) : false;
+    return prev ? matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates, depth + 1) : false;
   }
   if (comb === '~') {
+    const seen = new Set([node]);
     let prev = prevElementSibling(node);
-    while (prev) {
-      if (matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates)) return true;
+    while (prev && !seen.has(prev)) {
+      if (matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates, depth + 1)) return true;
+      seen.add(prev);
       prev = prevElementSibling(prev);
     }
     return false;
@@ -1045,7 +1189,7 @@ function matchAttribute(simple, node) {
   }
   switch (simple.op) {
     case '=': return a === b;
-    case '~=': return b !== '' && !/\s/.test(b) && a.split(/\s+/).includes(b);
+    case '~=': return b !== '' && !/[\t\n\f\r ]/.test(b) && a.split(/[\t\n\f\r ]+/).includes(b);
     case '^=': return b !== '' && a.startsWith(b);
     case '$=': return b !== '' && a.endsWith(b);
     case '*=': return b !== '' && a.includes(b);
@@ -1053,7 +1197,8 @@ function matchAttribute(simple, node) {
   }
 }
 
-function matchSimple(simple, node, pseudoStates) {
+function matchSimple(simple, node, pseudoStates, depth = 0) {
+  if (depth > MAX_MATCH_DEPTH) return false;
   switch (simple.kind) {
     case 'universal':
       return true;
@@ -1077,37 +1222,47 @@ function matchSimple(simple, node, pseudoStates) {
       if (name === 'checked') return getAttribute(node, 'checked') !== null || node.checked === true;
       if (name === 'first-child') return elementIndex(node) === 1;
       if (name === 'last-child') {
-        const sibs = elementSiblings(node);
+        const p = node ? node.parentNode : null;
+        if (!p) return true;
+        const sibs = childElements(p);
         return sibs.length > 0 && sibs[sibs.length - 1] === node;
       }
-      if (name === 'only-child') return elementSiblings(node).length === 1;
+      if (name === 'only-child') {
+        const p = node ? node.parentNode : null;
+        if (!p) return true;
+        const sibs = childElements(p);
+        return sibs.length === 1 && sibs[0] === node;
+      }
       if (name === 'first-of-type') {
-        const list = filteredSiblings(simple, node, pseudoStates);
+        const list = filteredSiblings(simple, node, pseudoStates, depth);
         return list.length > 0 && list[0] === node;
       }
       if (name === 'last-of-type') {
-        const list = filteredSiblings(simple, node, pseudoStates);
+        const list = filteredSiblings(simple, node, pseudoStates, depth);
         return list.length > 0 && list[list.length - 1] === node;
       }
-      if (name === 'only-of-type') return filteredSiblings(simple, node, pseudoStates).length === 1;
+      if (name === 'only-of-type') return filteredSiblings(simple, node, pseudoStates, depth).length === 1;
       if (name === 'empty') return isEmptyElement(node);
       if (name === 'root') return isRootElement(node);
-      if (NTH_PSEUDOS.has(name)) return matchNthPseudo(simple, node, pseudoStates);
+      if (NTH_PSEUDOS.has(name)) return matchNthPseudo(simple, node, pseudoStates, depth + 1);
       if (name === 'not') {
+        if (!Array.isArray(simple.selectors)) return false;
         for (const complex of simple.selectors) {
-          if (matchComplex(complex, node, pseudoStates)) return false;
+          if (matchComplex(complex, node, pseudoStates, depth + 1)) return false;
         }
         return true;
       }
       if (name === 'is' || name === 'where') {
+        if (!Array.isArray(simple.selectors)) return false;
         for (const complex of simple.selectors) {
-          if (matchComplex(complex, node, pseudoStates)) return true;
+          if (matchComplex(complex, node, pseudoStates, depth + 1)) return true;
         }
         return false;
       }
       if (name === 'has') {
+        if (!Array.isArray(simple.relatives)) return false;
         for (const relative of simple.relatives) {
-          if (matchHasRelative(relative, node, pseudoStates)) return true;
+          if (matchHasRelative(relative, node, pseudoStates, depth + 1)) return true;
         }
         return false;
       }
@@ -1118,38 +1273,47 @@ function matchSimple(simple, node, pseudoStates) {
   }
 }
 
-function matchCompound(compound, node, pseudoStates) {
+function matchCompound(compound, node, pseudoStates, depth = 0) {
+  if (!compound || typeof compound !== 'object' || !Array.isArray(compound.simples)) return false;
+  if (depth > MAX_MATCH_DEPTH) return false;
   if (!isElementNode(node)) return false;
   for (const simple of compound.simples) {
-    if (!matchSimple(simple, node, pseudoStates)) return false;
+    if (!simple || typeof simple !== 'object') return false;
+    if (!matchSimple(simple, node, pseudoStates, depth + 1)) return false;
   }
   return true;
 }
 
-function matchComplexFrom(complex, index, node, pseudoStates) {
-  if (!matchCompound(complex.parts[index], node, pseudoStates)) return false;
+function matchComplexFrom(complex, index, node, pseudoStates, depth = 0) {
+  if (depth > MAX_MATCH_DEPTH || !Array.isArray(complex.parts) || index < 0 || index >= complex.parts.length) return false;
+  if (!matchCompound(complex.parts[index], node, pseudoStates, depth + 1)) return false;
   if (index === 0) return true;
+  if (!Array.isArray(complex.combinators)) return false;
   const comb = complex.combinators[index - 1];
   if (comb === '>') {
     const p = parentElement(node);
-    return p ? matchComplexFrom(complex, index - 1, p, pseudoStates) : false;
+    return p ? matchComplexFrom(complex, index - 1, p, pseudoStates, depth + 1) : false;
   }
   if (comb === ' ') {
+    const seen = new Set([node]);
     let p = parentElement(node);
-    while (p) {
-      if (matchComplexFrom(complex, index - 1, p, pseudoStates)) return true;
+    while (p && !seen.has(p)) {
+      if (matchComplexFrom(complex, index - 1, p, pseudoStates, depth + 1)) return true;
+      seen.add(p);
       p = parentElement(p);
     }
     return false;
   }
   if (comb === '+') {
     const prev = prevElementSibling(node);
-    return prev ? matchComplexFrom(complex, index - 1, prev, pseudoStates) : false;
+    return prev ? matchComplexFrom(complex, index - 1, prev, pseudoStates, depth + 1) : false;
   }
   if (comb === '~') {
+    const seen = new Set([node]);
     let prev = prevElementSibling(node);
-    while (prev) {
-      if (matchComplexFrom(complex, index - 1, prev, pseudoStates)) return true;
+    while (prev && !seen.has(prev)) {
+      if (matchComplexFrom(complex, index - 1, prev, pseudoStates, depth + 1)) return true;
+      seen.add(prev);
       prev = prevElementSibling(prev);
     }
     return false;
@@ -1157,78 +1321,106 @@ function matchComplexFrom(complex, index, node, pseudoStates) {
   return false;
 }
 
-function matchComplex(complex, node, pseudoStates) {
-  if (complex.kind === 'compound') return matchCompound(complex, node, pseudoStates);
-  return matchComplexFrom(complex, complex.parts.length - 1, node, pseudoStates);
+function matchComplex(complex, node, pseudoStates, depth = 0) {
+  if (!complex || typeof complex !== 'object' || depth > MAX_MATCH_DEPTH) return false;
+  if (complex.kind === 'compound') return matchCompound(complex, node, pseudoStates, depth + 1);
+  if (!Array.isArray(complex.parts) || complex.parts.length === 0 || complex.parts.length > MAX_COMPLEX_PARTS) return false;
+  if (!Array.isArray(complex.combinators) || complex.combinators.length !== complex.parts.length - 1) return false;
+  return matchComplexFrom(complex, complex.parts.length - 1, node, pseudoStates, depth + 1);
 }
 
 function toComplexList(ast) {
-  if (!ast || typeof ast !== 'object') throw new TypeError('Expected a parsed selector AST');
-  if (ast.kind === 'list') return ast.selectors;
+  if (!ast || typeof ast !== 'object') return null;
+  if (ast.kind === 'list') return Array.isArray(ast.selectors) ? ast.selectors : null;
   if (ast.kind === 'complex') return [ast];
-  if (ast.kind === 'compound') return [{ kind: 'complex', parts: [ast], combinators: [], specificity: ast.specificity }];
-  throw new TypeError('Unsupported selector AST kind');
+  if (ast.kind === 'compound' && Array.isArray(ast.simples)) {
+    return [{ kind: 'complex', parts: [ast], combinators: [], specificity: ast.specificity }];
+  }
+  return null;
+}
+
+function resolveAstForMatch(astOrText) {
+  if (typeof astOrText === 'string') return parseCached(astOrText);
+  return astOrText;
+}
+
+function complexMatchSpec(complex) {
+  const s = complex && Array.isArray(complex.specificity) ? complex.specificity : null;
+  if (!s) return [0, 0, 0];
+  return [specComponent(s[0]), specComponent(s[1]), specComponent(s[2])];
 }
 
 /**
- * Match against an AST and report the highest specificity among the complex
- * selectors that matched. Used by the resolver for cascade specificity.
- * Complex selectors carrying a pseudo-element are skipped: they target the
- * pseudo-element, not the element itself.
+ * Match against an AST (or selector string) and report the highest specificity
+ * among the complex selectors that matched. Used by the resolver for cascade
+ * specificity. Complex selectors carrying a pseudo-element are skipped: they
+ * target the pseudo-element, not the element itself. Never throws: malformed
+ * selectors or ASTs fail closed to `{ matched: false, specificity: [0,0,0] }`.
  *
- * @param {object} ast
+ * @param {object|string} ast
  * @param {object} vnode
  * @param {*} [pseudoStates]
  * @returns {{matched: boolean, specificity: number[]}}
  */
 export function matchSelector(ast, vnode, pseudoStates = null) {
-  const complexes = toComplexList(ast);
-  let matched = false;
-  let best = [0, 0, 0];
-  for (const complex of complexes) {
-    if (complex.pseudoElement) continue;
-    if (!matchComplex(complex, vnode, pseudoStates)) continue;
-    const spec = Array.isArray(complex.specificity) ? complex.specificity : [0, 0, 0];
-    if (!matched || compareSpecificity(spec, best) > 0) {
-      matched = true;
-      best = spec.slice();
+  try {
+    const complexes = toComplexList(resolveAstForMatch(ast));
+    if (!complexes) return { matched: false, specificity: [0, 0, 0] };
+    let matched = false;
+    let best = [0, 0, 0];
+    for (const complex of complexes) {
+      if (!complex || typeof complex !== 'object' || complex.pseudoElement) continue;
+      if (!matchComplex(complex, vnode, pseudoStates)) continue;
+      const spec = complexMatchSpec(complex);
+      if (!matched || compareSpecificity(spec, best) > 0) {
+        matched = true;
+        best = spec;
+      }
     }
+    return { matched, specificity: matched ? best : [0, 0, 0] };
+  } catch {
+    return { matched: false, specificity: [0, 0, 0] };
   }
-  return { matched, specificity: best };
 }
 
 /**
  * Match pseudo-element selectors against their originating element. Complex
  * selectors whose pseudo-element equals the normalized `pseudoElement` are
  * tested; the pseudo-element marker itself matches the origin element.
+ * Never throws on malformed selectors or arguments.
  *
- * @param {object} ast
+ * @param {object|string} ast
  * @param {object} vnode originating element
  * @param {string} pseudoElement e.g. '::before', ':after', 'before', '::placeholder'
  * @param {*} [pseudoStates]
  * @returns {{matched: boolean, specificity: number[]}}
  */
 export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStates = null) {
-  const wanted = normalizePseudoElement(pseudoElement);
-  if (wanted === null) return { matched: false, specificity: [0, 0, 0] };
-  const complexes = toComplexList(ast);
-  let matched = false;
-  let best = [0, 0, 0];
-  for (const complex of complexes) {
-    if (complex.pseudoElement !== wanted) continue;
-    if (!matchComplex(complex, vnode, pseudoStates)) continue;
-    const spec = Array.isArray(complex.specificity) ? complex.specificity : [0, 0, 0];
-    if (!matched || compareSpecificity(spec, best) > 0) {
-      matched = true;
-      best = spec.slice();
+  try {
+    const wanted = normalizePseudoElement(pseudoElement);
+    if (wanted === null) return { matched: false, specificity: [0, 0, 0] };
+    const complexes = toComplexList(resolveAstForMatch(ast));
+    if (!complexes) return { matched: false, specificity: [0, 0, 0] };
+    let matched = false;
+    let best = [0, 0, 0];
+    for (const complex of complexes) {
+      if (!complex || typeof complex !== 'object' || complex.pseudoElement !== wanted) continue;
+      if (!matchComplex(complex, vnode, pseudoStates, 0)) continue;
+      const spec = complexMatchSpec(complex);
+      if (!matched || compareSpecificity(spec, best) > 0) {
+        matched = true;
+        best = spec;
+      }
     }
+    return { matched, specificity: matched ? best : [0, 0, 0] };
+  } catch {
+    return { matched: false, specificity: [0, 0, 0] };
   }
-  return { matched, specificity: best };
 }
 
 /**
- * Boolean matcher for a parsed AST.
- * @param {object} ast
+ * Boolean matcher for a parsed AST or selector string. Never throws.
+ * @param {object|string} ast
  * @param {object} vnode
  * @param {*} [pseudoStates]
  * @returns {boolean}
@@ -1249,13 +1441,18 @@ function parseCached(text) {
 }
 
 /**
- * Convenience matcher accepting a selector string or parsed AST.
+ * Convenience matcher accepting a selector string or parsed AST. Never throws
+ * on malformed selector strings or hostile input: returns `false`.
  * @param {object} vnode
  * @param {string|object} astOrText
  * @param {*} [pseudoStates]
  * @returns {boolean}
  */
 export function matches(vnode, astOrText, pseudoStates = null) {
-  const ast = typeof astOrText === 'string' ? parseCached(astOrText) : astOrText;
-  return matchSelectorAst(ast, vnode, pseudoStates);
+  try {
+    const ast = typeof astOrText === 'string' ? parseCached(astOrText) : astOrText;
+    return matchSelectorAst(ast, vnode, pseudoStates);
+  } catch {
+    return false;
+  }
 }

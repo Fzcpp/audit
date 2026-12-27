@@ -22,6 +22,36 @@
  * reports set `windowValid=false`, `perfClaim=false`. No bytes ever touch
  * `reports/`; callers pass output paths guarded by `assertVisualDiffPathAllowed`
  * (defined here, shared with `compare.mjs`).
+ *
+ * Frozen clock (M939, opt-in): `--frozen-clock [<seedMs>]` injects a virtual
+ * clock init script via `Page.addScriptToEvaluateOnNewDocument` BEFORE
+ * navigation, so `performance.now()`, `Date.now()`, `new Date()`,
+ * `requestAnimationFrame` timestamps and `setTimeout`/`setInterval` deadlines
+ * all read one deterministic virtual timeline starting at `seedMs` (bare
+ * `--frozen-clock` = seed 0, matching the AIR runner's `--freeze-clock`).
+ * Before the screenshot the virtual clock is advanced by `--advance-ms`
+ * virtual ms (default: the `--settle-ms` value) in `--virtual-step-ms` steps
+ * (default 16ms, exact remainder on the last step) via
+ * `window.__advanceVirtual(stepMs)`. Inside each step, due virtual timers
+ * fire at their virtual deadlines in `(due, insertionSeq)` order, then the
+ * pending rAF batch fires once at the step's target instant. Game rAF
+ * callbacks and virtual timers NEVER fire on real wall-clock/compositor
+ * scheduling — host compositor frames do not tick the game, so tick count
+ * and `dt` sequences are independent of host load. `advanceMs: 0` still
+ * flushes one rAF batch at the seed (`__advanceVirtual(0)`) before the
+ * screenshot so an initial frame is drawn. `--advance-ms` or
+ * `--virtual-step-ms` without `--frozen-clock` imply seed 0.
+ * Limitations disclosed: `Date` is wrapped by a `FrozenDate` function
+ * (`Object.setPrototypeOf(FrozenDate, RealDate)`, `FrozenDate.prototype =
+ * RealDate.prototype`, `RealDate.prototype.constructor = FrozenDate`, and
+ * `Reflect.construct(RealDate, args, new.target)` for construction) so
+ * `instanceof`, `class X extends Date`, static `Date.parse`/`Date.UTC` and
+ * `Date.prototype.constructor` behave normally, but identity comparisons
+ * against a pre-injection cached `Date` reference differ. Microtasks
+ * (`Promise.then`, `queueMicrotask`) still run on real JS microtask turns
+ * (drained between CDP steps), not synchronously inside `__advanceVirtual`.
+ * Without the flag no init script is sent and the capture flow is
+ * byte-identical to the legacy path.
  */
 
 import fs from 'node:fs';
@@ -47,6 +77,259 @@ export const MODULE_PATH = fileURLToPath(import.meta.url);
 export const CAPTURE_SCHEMA = 'air-visual-diff-capture/1';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 30000;
 export const DEFAULT_PAGE_SETTLE_MS = 1500;
+
+/**
+ * Frozen-clock virtual time (M939). Bare `--frozen-clock` pins at seed 0,
+ * matching the AIR sample runner's `--freeze-clock` shorthand. The seed cap
+ * mirrors run-sample's `FROZEN_CLOCK_MAX_MS` (one hour) so both arms accept
+ * the same range; the step default mirrors browser-boot's 16ms frame step.
+ */
+export const FROZEN_CLOCK_DEFAULT_SEED_MS = 0;
+export const FROZEN_CLOCK_MAX_MS = 3600000;
+export const FROZEN_CLOCK_MAX_ADVANCE_MS = 3600000;
+export const FROZEN_CLOCK_DEFAULT_STEP_MS = 16;
+export const FROZEN_CLOCK_MAX_STEP_MS = 3600000;
+
+/**
+ * Validate a `--frozen-clock` seed token (CLI). Throws on junk, numbers
+ * below 0 or above the cap; never silently snaps to 0.
+ */
+export function parseFrozenClockSeed(raw) {
+  const n = Number(raw);
+  if (typeof raw === 'string' && raw.trim() === '') {
+    throw new Error(`--frozen-clock must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+  }
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new Error(`--frozen-clock must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+  }
+  if (!Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_MS) {
+    throw new Error(`--frozen-clock must be a finite number >= 0 (<= ${FROZEN_CLOCK_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/**
+ * Sanitiser for programmatic frozen-clock options: returns a finite
+ * in-range number or throws on present-but-invalid values. `undefined` /
+ * `null` mean the option is absent (legacy live-clock path).
+ */
+function coerceFrozenNumber(raw, label, minExclusive, max) {
+  const bound = minExclusive ? '> 0' : '>= 0';
+  const msg = `${label} must be a finite number ${bound} (<= ${max}), got ${JSON.stringify(raw)}`;
+  if (typeof raw !== 'number' && typeof raw !== 'string') throw new Error(msg);
+  if (typeof raw === 'string' && raw.trim() === '') throw new Error(msg);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || (minExclusive ? n <= 0 : n < 0) || n > max) throw new Error(msg);
+  return n;
+}
+
+export function sanitizeFrozenClockOption(raw, label = 'frozenClockMs') {
+  if (raw === undefined || raw === null) return null;
+  return coerceFrozenNumber(raw, label, false, FROZEN_CLOCK_MAX_MS);
+}
+
+export function sanitizeFrozenAdvance(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  return coerceFrozenNumber(raw, 'advanceMs', false, FROZEN_CLOCK_MAX_ADVANCE_MS);
+}
+
+export function sanitizeFrozenStep(raw, fallback = FROZEN_CLOCK_DEFAULT_STEP_MS) {
+  if (raw === undefined || raw === null) return fallback;
+  return coerceFrozenNumber(raw, 'virtualStepMs', true, FROZEN_CLOCK_MAX_STEP_MS);
+}
+
+export function parseFrozenAdvanceArg(raw, label = '--advance-ms') {
+  const msg = `${label} must be a finite number >= 0 (<= ${FROZEN_CLOCK_MAX_ADVANCE_MS}), got ${JSON.stringify(raw)}`;
+  if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(msg);
+  if (typeof raw === 'string' && raw.trim() === '') throw new Error(msg);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_ADVANCE_MS) throw new Error(msg);
+  return n;
+}
+
+export function parseVirtualStepArg(raw, label = '--virtual-step-ms') {
+  const msg = `${label} must be a finite number > 0 (<= ${FROZEN_CLOCK_MAX_STEP_MS}), got ${JSON.stringify(raw)}`;
+  if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(msg);
+  if (typeof raw === 'string' && raw.trim() === '') throw new Error(msg);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || n > FROZEN_CLOCK_MAX_STEP_MS) throw new Error(msg);
+  return n;
+}
+
+/**
+ * Resolve the frozen-clock options for one capture. Returns `null` when all
+ * frozen options are absent (legacy path, zero side effects). When any of
+ * `frozenClockMs`/`frozenClock`, `advanceMs`/`virtualAdvanceMs` or
+ * `virtualStepMs`/`frozenStepMs` is given, returns `{ seedMs, advanceMs,
+ * stepMs }` with `seedMs` defaulting to 0 and `advanceMs` defaulting to
+ * `settleMs` (the virtual analogue of the legacy settle sleep). Throws on
+ * invalid frozen options so callers fail closed before launching Chrome.
+ */
+export function resolveFrozenClockOptions(options = {}, settleMs = DEFAULT_PAGE_SETTLE_MS) {
+  const opts = isObjectLike(options) ? options : {};
+  const seed = sanitizeFrozenClockOption(
+    opts.frozenClockMs !== undefined ? opts.frozenClockMs : opts.frozenClock,
+    'frozenClockMs',
+  );
+  const hasAdvance = opts.advanceMs !== undefined || opts.virtualAdvanceMs !== undefined;
+  const hasStep = opts.virtualStepMs !== undefined || opts.frozenStepMs !== undefined;
+  if (seed === null && !hasAdvance && !hasStep) return null;
+  const fallbackAdvance = Number.isInteger(settleMs) && settleMs >= 0 ? settleMs : DEFAULT_PAGE_SETTLE_MS;
+  return {
+    seedMs: seed === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : seed,
+    advanceMs: sanitizeFrozenAdvance(opts.advanceMs !== undefined ? opts.advanceMs : opts.virtualAdvanceMs, fallbackAdvance),
+    stepMs: sanitizeFrozenStep(opts.virtualStepMs !== undefined ? opts.virtualStepMs : opts.frozenStepMs),
+  };
+}
+
+/**
+ * Build the frozen-clock init script injected before navigation (M939,
+ * adapted from the M928 probe with deterministic pump-only scheduling).
+ * One virtual timeline `vnow` starts at `seedMs`. `performance.now()`,
+ * `performance.timeOrigin` (0, so `timeOrigin + now() === Date.now()`),
+ * `Date.now()` and `new Date()` read it; `requestAnimationFrame` callbacks
+ * fire ONLY from `__advanceVirtual(ms)` / `__setVirtual(t)` (never from host
+ * compositor rAF), receiving `vnow` and firing at most once per pump call;
+ * `setTimeout`/`setInterval` deadlines also live on `vnow` and fire at
+ * `(due, insertionSeq)` order before the rAF batch at each advance target.
+ * Interval timers re-arm from the firing instant (`vnow + delay`, min 1ms)
+ * and timer callbacks per `__advanceVirtual` are capped (10000) to prevent
+ * runaway catch-up storms. Returns the number of rAF callbacks fired.
+ * `window.__virtualNow()` reads the clock, `window.__pendingRaf()` and
+ * `window.__pendingTimers()` report queue sizes, and callback errors are
+ * recorded on `window.__virtualClockErrors` (never rethrown into the page).
+ */
+export function buildFrozenClockInitScript(seedMs) {
+  const seed = sanitizeFrozenClockOption(seedMs === undefined ? FROZEN_CLOCK_DEFAULT_SEED_MS : seedMs, 'seedMs');
+  const json = JSON.stringify(seed === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : seed);
+  return [
+    '(function () {',
+    `  var vnow = ${json};`,
+    '  var rafQueue = [];',
+    '  var nextRafId = 1;',
+    '  var timerQueue = [];',
+    '  var nextTimerId = 1;',
+    '  var timerSeq = 0;',
+    '  var MAX_TIMER_FIRES_PER_STEP = 10000;',
+    '  function recordError(e) {',
+    '    try { (window.__virtualClockErrors = window.__virtualClockErrors || []).push(String((e && e.message) || e)); } catch (e2) {}',
+    '  }',
+    '  function normalizeDelay(d) {',
+    '    var n = Number(d);',
+    '    return Number.isFinite(n) && n > 0 ? n : 0;',
+    '  }',
+    '  function fireTimer(rec) {',
+    '    try {',
+    '      if (typeof rec.cb === "function") rec.cb.apply(null, rec.args);',
+    '      else (0, eval)(String(rec.cb));',
+    '    } catch (e) { recordError(e); }',
+    '  }',
+    '  function runDueTimers(target) {',
+    '    var fired = 0;',
+    '    while (fired < MAX_TIMER_FIRES_PER_STEP) {',
+    '      var bestIdx = -1;',
+    '      for (var i = 0; i < timerQueue.length; i++) {',
+    '        var rec = timerQueue[i];',
+    '        if (rec.due > target) continue;',
+    '        if (bestIdx === -1 || rec.due < timerQueue[bestIdx].due || (rec.due === timerQueue[bestIdx].due && rec.seq < timerQueue[bestIdx].seq)) bestIdx = i;',
+    '      }',
+    '      if (bestIdx === -1) break;',
+    '      var dueRec = timerQueue.splice(bestIdx, 1)[0];',
+    '      if (dueRec.due > vnow) vnow = dueRec.due;',
+    '      if (dueRec.interval > 0) {',
+    '        dueRec.due = vnow + Math.max(1, dueRec.interval);',
+    '        dueRec.seq = timerSeq++;',
+    '        timerQueue.push(dueRec);',
+    '      }',
+    '      fired++;',
+    '      fireTimer(dueRec);',
+    '    }',
+    '    return fired;',
+    '  }',
+    '  function fireRafBatch() {',
+    '    var batch = rafQueue; rafQueue = [];',
+    '    for (var i = 0; i < batch.length; i++) {',
+    '      if (typeof batch[i].cb !== "function") continue;',
+    '      try { batch[i].cb(vnow); } catch (e) { recordError(e); }',
+    '    }',
+    '    return batch.length;',
+    '  }',
+    '  window.requestAnimationFrame = function (cb) {',
+    '    var id = nextRafId++;',
+    '    rafQueue.push({ id: id, cb: cb });',
+    '    return id;',
+    '  };',
+    '  window.cancelAnimationFrame = function (id) {',
+    '    for (var i = 0; i < rafQueue.length; i++) {',
+    '      if (rafQueue[i].id === id) { rafQueue.splice(i, 1); break; }',
+    '    }',
+    '  };',
+    '  window.setTimeout = function (cb, delay) {',
+    '    var id = nextTimerId++;',
+    '    timerQueue.push({ id: id, cb: cb, args: Array.prototype.slice.call(arguments, 2), interval: 0, due: vnow + normalizeDelay(delay), seq: timerSeq++ });',
+    '    return id;',
+    '  };',
+    '  window.setInterval = function (cb, delay) {',
+    '    var id = nextTimerId++;',
+    '    var d = Math.max(1, normalizeDelay(delay));',
+    '    timerQueue.push({ id: id, cb: cb, args: Array.prototype.slice.call(arguments, 2), interval: d, due: vnow + d, seq: timerSeq++ });',
+    '    return id;',
+    '  };',
+    '  window.clearTimeout = window.clearInterval = function (id) {',
+    '    for (var i = 0; i < timerQueue.length; i++) {',
+    '      if (timerQueue[i].id === id) { timerQueue.splice(i, 1); break; }',
+    '    }',
+    '  };',
+    '  window.__advanceVirtual = function (ms) {',
+    '    var n = Number(ms);',
+    '    if (!Number.isFinite(n) || n < 0) throw new Error("advanceVirtual ms must be finite >= 0");',
+    '    var target = vnow + n;',
+    '    runDueTimers(target);',
+    '    vnow = target;',
+    '    return fireRafBatch();',
+    '  };',
+    '  window.__setVirtual = function (t) {',
+    '    var n = Number(t);',
+    '    if (!Number.isFinite(n)) throw new Error("setVirtual t must be finite");',
+    '    if (n >= vnow) { runDueTimers(n); vnow = n; } else { vnow = n; }',
+    '    return fireRafBatch();',
+    '  };',
+    '  window.__virtualNow = function () { return vnow; };',
+    '  window.__pendingRaf = function () { return rafQueue.length; };',
+    '  window.__pendingTimers = function () { return timerQueue.length; };',
+    '  if (window.performance) {',
+    '    try {',
+    "      Object.defineProperty(window.performance, 'now', { value: function () { return vnow; }, configurable: true, writable: true });",
+    '    } catch (e) {',
+    '      try { window.performance.now = function () { return vnow; }; } catch (e2) {}',
+    '    }',
+    '    try {',
+    "      Object.defineProperty(window.performance, 'timeOrigin', { value: 0, configurable: true });",
+    '    } catch (e) {',
+    '      try { window.performance.timeOrigin = 0; } catch (e2) {}',
+    '    }',
+    '  }',
+    '  var RealDate = window.Date || Date;',
+    '  function FrozenDate() {',
+    '    if (!(this instanceof FrozenDate)) return new RealDate(vnow).toString();',
+    '    var target = (typeof new.target === "function") ? new.target : FrozenDate;',
+    '    var args = Array.prototype.slice.call(arguments);',
+    '    if (args.length === 0) args = [vnow];',
+    '    return Reflect.construct(RealDate, args, target);',
+    '  }',
+    '  try {',
+    '    Object.setPrototypeOf(FrozenDate, RealDate);',
+    '    FrozenDate.prototype = RealDate.prototype;',
+    '    Object.defineProperty(RealDate.prototype, "constructor", { value: FrozenDate, writable: true, configurable: true });',
+    '    FrozenDate.now = function () { return vnow; };',
+    '    FrozenDate.parse = RealDate.parse;',
+    '    FrozenDate.UTC = RealDate.UTC;',
+    '    window.Date = FrozenDate;',
+    '  } catch (e) {}',
+    '})();',
+    '',
+  ].join('\n');
+}
 
 /**
  * Derive the budget for waiting on the new document's `load` signal from the
@@ -659,9 +942,14 @@ async function evaluateJson(cdp, expression, sessionId) {
  *      (fail-closed upstream), never silently diffed.
  *   5. Optional `waitForExpression` (bounded by the remaining `timeoutMs`
  *      budget) so callers can wait for app readiness before screenshotting.
- *   6. Settle `settleMs`, bring the target to front, wait two rAFs (bounded
- *      with a `timeout` parameter and an outer wall-clock race so a hidden
- *      page cannot hang the capture), then `Page.captureScreenshot` with
+ *   6. Settle `settleMs` (legacy real sleep; with a frozen clock, a
+ *      deterministic virtual advance of `advanceMs` in `stepMs` steps plus
+ *      a zero-delta `__advanceVirtual(0)` rAF flush instead — see
+ *      `resolveFrozenClockOptions`), bring the target to front, wait two
+ *      host rAFs (legacy path only, bounded with a `timeout` parameter; the
+ *      frozen-clock path already pumped the draw rAFs at exact `vnow` and
+ *      captures directly so virtualized rAF cannot hang the wait), then
+ *      `Page.captureScreenshot` with
  *      `captureBeyondViewport: false` at `Emulation.setDeviceMetricsOverride`
  *      dimensions.
  *
@@ -683,6 +971,7 @@ export async function capturePageInChrome(options, deps = {}) {
   const settleMs = Number.isInteger(options.settleMs) && options.settleMs >= 0
     ? options.settleMs
     : DEFAULT_PAGE_SETTLE_MS;
+  const frozenClock = resolveFrozenClockOptions(options, settleMs);
   const width = positiveInt(options.width, DEFAULT_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_VIEWPORT.height);
   const dpr = positiveNumber(options.dpr, DEFAULT_VIEWPORT.dpr);
@@ -903,6 +1192,14 @@ export async function capturePageInChrome(options, deps = {}) {
       // Page.getFrameTree unavailable: fall back to navigateResult.frameId.
     }
 
+    if (frozenClock) {
+      // M939: the virtual-clock init script must land before the first
+      // navigation so every game script observes the frozen timeline.
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: buildFrozenClockInitScript(frozenClock.seedMs),
+      }, sessionId);
+    }
+
     navigationStarted = true;
     const navResult = await cdp.send('Page.navigate', { url: targetUrl }, sessionId);
     if (navResult && typeof navResult.frameId === 'string' && navResult.frameId) mainFrameId = navResult.frameId;
@@ -975,18 +1272,61 @@ export async function capturePageInChrome(options, deps = {}) {
       }
     }
 
-    if (settleMs > 0) await sleep(settleMs);
+    if (frozenClock) {
+      // M939: deterministic virtual advance replaces the real settle sleep:
+      // pump `advanceMs` in `stepMs` steps (final step may be shorter so
+      // the total is exact). Game rAF callbacks and virtual timers fire
+      // ONLY inside `__advanceVirtual`, never on host compositor rAF, so
+      // host frame timing between CDP round-trips cannot add `dt=0` ticks.
+      const totalAdvance = frozenClock.advanceMs;
+      const step = frozenClock.stepMs;
+      let remaining = totalAdvance;
+      while (remaining > 0) {
+        const delta = Math.min(step, remaining);
+        const evalRes = await cdp.send('Runtime.evaluate', {
+          expression: `window.__advanceVirtual(${JSON.stringify(delta)})`,
+          returnByValue: true,
+        }, sessionId);
+        if (evalRes && evalRes.exceptionDetails) {
+          throw new Error('frozen-clock virtual advance failed (page exception)');
+        }
+        remaining -= delta;
+        // Yield briefly between steps so microtask-scheduled work and
+        // promise chains scheduled by game callbacks settle before the next
+        // virtual instant. Yields never tick rAF or virtual timers.
+        await sleep(0);
+      }
+      // Flush one final rAF batch at the exact target virtual instant (even
+      // when advanceMs is 0 or the game queued its draw call in a microtask
+      // after the last step) so the frame drawn at `seed + advanceMs` is
+      // painted before capture. Zero-delta advance never moves `vnow`.
+      const flushRes = await cdp.send('Runtime.evaluate', {
+        expression: 'window.__advanceVirtual(0)',
+        returnByValue: true,
+      }, sessionId);
+      if (flushRes && flushRes.exceptionDetails) {
+        throw new Error('frozen-clock final rAF flush failed (page exception)');
+      }
+    } else if (settleMs > 0) await sleep(settleMs);
     try { await cdp.send('Page.bringToFront', {}, sessionId); } catch { /* non-fatal */ }
 
     let screenshotBytes = null;
     try {
-      const rafExpression = 'new Promise((r) => { let done = false; const finish = (v) => { if (!done) { done = true; r(v); } }; setTimeout(() => finish("timeout"), 2000); requestAnimationFrame(() => requestAnimationFrame(() => finish("raf"))); })';
-      await cdp.send('Runtime.evaluate', {
-        expression: rafExpression,
-        awaitPromise: true,
-        returnByValue: true,
-        timeout: 4000,
-      }, sessionId);
+      if (frozenClock) {
+        // Legacy double-rAF presentation wait would queue onto the virtual
+        // pump and burn the 2s real timeout (and `setTimeout` is virtualized).
+        // The pump above already fired the draw callbacks at the exact final
+        // `vnow`; `Page.captureScreenshot({ fromSurface: true })` composites
+        // the current DOM/canvas state directly without host rAF ticks.
+      } else {
+        const rafExpression = 'new Promise((r) => { let done = false; const finish = (v) => { if (!done) { done = true; r(v); } }; setTimeout(() => finish("timeout"), 2000); requestAnimationFrame(() => requestAnimationFrame(() => finish("raf"))); })';
+        await cdp.send('Runtime.evaluate', {
+          expression: rafExpression,
+          awaitPromise: true,
+          returnByValue: true,
+          timeout: 4000,
+        }, sessionId);
+      }
       const shotRes = await cdp.send('Page.captureScreenshot', {
         format: 'png',
         fromSurface: true,
@@ -1021,6 +1361,7 @@ export async function capturePageInChrome(options, deps = {}) {
       consoleMessages,
       pageErrors,
       timedOut,
+      ...(frozenClock ? { frozenClock } : {}),
       stderrTail: stderrText.slice(-400),
     };
   } catch (err) {
@@ -1206,6 +1547,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       pageErrors: partialEvidence.pageErrors,
       timedOut: false,
       consoleErrors: [],
+      ...(captured && isObjectLike(captured.frozenClock) ? { frozenClock: captured.frozenClock } : {}),
       error: null,
     };
   } catch (err) {
@@ -1365,13 +1707,6 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
     };
-    const consumeNumber = () => {
-      const raw = next();
-      if (String(raw).trim() === '') throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
-      const n = Number(raw);
-      if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
-      return n;
-    };
     const consumePositiveIntNumber = (label) => {
       const raw = next();
       if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
@@ -1393,6 +1728,17 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
       return n;
     };
+    const peekFrozenSeed = () => {
+      // Bare `--frozen-clock` (no `=value`, next token absent or a flag)
+      // pins at the default seed 0; an explicit numeric next-token is the
+      // seed. `--frozen-clock=<junk>` stays a usage error via parse.
+      if (inline !== undefined) return inline;
+      const following = argv[i + 1];
+      if (following === undefined) return null;
+      if (String(following).trim() === '' || !Number.isFinite(Number(following))) return null;
+      i += 1;
+      return following;
+    };
     switch (arg) {
       case '--game': options.gameId = next(); break;
       case '--game-dir': options.gameDir = next(); break;
@@ -1409,6 +1755,14 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
       case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
       case '--wait-for': options.waitForExpression = next(); break;
+      case '--frozen-clock': {
+        const seedToken = peekFrozenSeed();
+        options.frozenClockMs = seedToken === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : parseFrozenClockSeed(seedToken);
+        break;
+      }
+      case '--freeze-clock': options.frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS; break;
+      case '--advance-ms': options.advanceMs = parseFrozenAdvanceArg(next(), arg); break;
+      case '--virtual-step-ms': options.virtualStepMs = parseVirtualStepArg(next(), arg); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--help':
@@ -1443,6 +1797,11 @@ export function formatCaptureHelp() {
     '  --dpr <n>                Device pixel ratio, finite number > 0 (default: 1)',
     '  --timeout-ms <ms>        Overall capture budget, positive integer (default: 30000)',
     '  --settle-ms <ms>         Post-load settle wait, non-negative integer (default: 1500)',
+    '  --frozen-clock [<ms>]    Deterministic virtual clock pinned at <ms> (default: 0 when bare; capped at 3600000); replaces the settle sleep with a virtual advance of performance.now/Date.now/rAF/setTimeout/setInterval',
+    '  --freeze-clock           Shorthand for --frozen-clock 0',
+    '  --advance-ms <ms>        Virtual ms >= 0 to advance the frozen clock before screenshot (default: --settle-ms value; implies --frozen-clock 0 when given alone)',
+    '  --virtual-step-ms <ms>   Virtual step size > 0 for the frozen-clock advance pump (default: 16; implies --frozen-clock 0 when given alone)',
+    '  Frozen clock notes: rAF and timers fire ONLY from virtual pump steps (host compositor rAF never ticks game callbacks); Date.now/performance.now share one timeline (timeOrigin=0); microtasks drain between CDP steps on real turns.',
     '  <out>                    Positional alias for --out (refused when --out is also given, given twice, or multiple positionals given)',
     '  --wait-for <js-expr>     Optional JS boolean expression polled after load before screenshot',
     '  --keep-profile           Keep temporary Chrome user-data-dir',

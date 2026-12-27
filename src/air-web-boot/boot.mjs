@@ -359,7 +359,8 @@ import {
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
-import { collectRootNodeIds, planPresentSplit, sliceDrawPlanView } from './present-split.mjs';
+import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
+import { collectRootNodeIds, fullViewportVeilCount, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -972,6 +973,10 @@ export function createAirGameBoot(input = {}) {
     resizeCoalesced: 0,
     resizeApplied: 0,
     resizeFlushCapped: 0,
+    // M933: later-segment backdrop prefix skips on webgl2-3d (cumulative
+    // replay segments whose leading root items the drain already passed).
+    segmentPrefixSkips: 0,
+    segmentPrefixSkippedInstances: 0,
   };
 
   const boot = {
@@ -3184,11 +3189,113 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    // M933 (crossy runtime backdrop segments): the air-runtime backdrop path
+    // draws a tick as cumulative-replay segments — every segment carries the
+    // FULL plan items on the draw input (`runtime.mjs` drawSegmentPart passes
+    // `{ ...segDrawPlan, items: drawPlan.items }`) while the packed buffer
+    // grows cumulatively. Segment 0 therefore fails planPresentSplit's
+    // declared-count guard (190 packed != 337 items) and takes the
+    // drain-then-whole-plan fallback, which is exactly the backdrop ordering
+    // the split exists to avoid. Segment 1's cumulative pack coincides with
+    // the full count (337 == 337), so the split suddenly fires there: its
+    // 2-instance prefix repaints the opaque propagated html/body background
+    // (#7ecdf2), the once-per-tick drain is already consumed (no-op), and the
+    // 335-instance suffix repaints the same backdrop over the 3D scene.
+    // Decide the split/drain against the SAME packed space the renderer
+    // draws: when the declared count disagrees with items.length but the
+    // packed buffer still holds a leading prefix of that same plan
+    // (segment 0; instances match items[0..count) — packed meta when the
+    // runtime carries it, else the leading full-viewport opaque/zero-alpha
+    // paints the veil sweep recognizes), drain AFTER that buffered prefix
+    // instead of before the whole draw. The prefix paints, the game pass
+    // runs over it, and the segment-local instances after it (the segment's
+    // own UI, never the root backdrop) paint above the scene; segment-local
+    // buffers (count < items.length after the segment offset) keep the
+    // legacy fallback. Fail closed to the legacy path on any other shape.
+    function bufferedSegmentSplit(planArg, rootIds) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return null;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return null;
+        const total = items.length;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        const buffered = Number.isInteger(declared) && declared >= 0 && declared <= total
+          ? declared
+          : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+        if (!Number.isInteger(buffered) || buffered <= 0 || buffered >= total) return null;
+        if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return null;
+        const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
+        if (meta && meta.length >= buffered) {
+          let aligned = true;
+          for (let i = 0; i < buffered; i += 1) {
+            if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+          }
+          if (!aligned) return null;
+        }
+        const rootPrefix = rootBackgroundPrefixCount(items, rootIds);
+        const veil = fullViewportVeilCount(items, rootIds, instances);
+        const prefix = rootPrefix + veil;
+        if (prefix <= 0 || prefix > buffered) return null;
+        return { prefix, total: buffered };
+      } catch {
+        return null;
+      }
+    }
+
+    // M933: on a later cumulative segment (segmentIndex >= 1) the drain is
+    // already consumed, so a firing split must not re-emit the leading root
+    // prefix + veil over the presented scene. Skip exactly that below-insert
+    // prefix (computed in the same item space) and draw only the suffix;
+    // foreground items at/above the cut still paint. Any other shape keeps
+    // the legacy full draw. Never throws in the frame loop.
+    function laterSegmentSkip(planArg, rootIds) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return null;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return null;
+        const total = items.length;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        if (declared !== undefined && declared !== total) return null;
+        const prefix = rootBackgroundPrefixCount(items, rootIds)
+          + fullViewportVeilCount(items, rootIds, instances);
+        if (prefix <= 0 || prefix >= total) return null;
+        return prefix;
+      } catch {
+        return null;
+      }
+    }
+
+    function segmentIndexOf(ctxArg) {
+      if (!ctxArg || typeof ctxArg !== 'object') return null;
+      const idx = ctxArg.segmentIndex;
+      return Number.isInteger(idx) && idx >= 0 ? idx : null;
+    }
+
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
-      const split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      const segmentIndex = segmentIndexOf(ctxArg);
+      // M933: later cumulative-replay segments on webgl2-3d never re-emit the
+      // below-insert prefix over the scene (see bufferedSegmentSplit above).
+      // Segment 0 / segment-less draws keep the full split behaviour.
+      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
+        const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
+        if (skip !== null) {
+          const view = sliceDrawPlanView(planArg, packedArg, skip, planArg.items.length);
+          stats.segmentPrefixSkips += 1;
+          stats.segmentPrefixSkippedInstances += skip;
+          return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+        }
+      }
+      let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      if (!split && needsSplitDrain && rootIds.size > 0) {
+        split = bufferedSegmentSplit(planArg, rootIds);
+      }
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
@@ -5452,6 +5559,13 @@ export function createAirGameBoot(input = {}) {
         // M737: default-pipeline forwards (0 when a user composite owns the
         // pass or no GL was reachable at assembly creation).
         compositeBackdropRuns: stats.compositeBackdropRuns,
+        // M933: later-segment root-prefix skips (cumulative replay guard);
+        // present only once a skip actually fired so legacy frames keep
+        // their exact diagnostics shape.
+        ...(stats.segmentPrefixSkips > 0 ? {
+          segmentPrefixSkips: stats.segmentPrefixSkips,
+          segmentPrefixSkippedInstances: stats.segmentPrefixSkippedInstances,
+        } : {}),
         // M683 R5: mirror imageResources.gatedFrames beside the other frame counters.
         mediaGatedFrames: stats.mediaGatedFrames,
         loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,

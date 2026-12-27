@@ -164,20 +164,31 @@ test('M613 renderer: stroked glyph instances upload with flag/extra/border intac
   gl.clearCallLog();
   const stats = r.drawPlan({ ...out, textures: [tex] });
   r.endFrame();
-  assert.equal(stats.instanceCount, 2);
+  // M923 R2 (rev-m923-rc07 P2-2): the stroked glyph now expands to an
+  // explicit [hollow stroke copy, fill] pair, so the frame uploads
+  // plain + stroke copy + fill = 3 instances in paint order.
+  assert.equal(stats.instanceCount, 3);
   assert.equal(stats.drawCalls, 1); // same page/program: one instanced draw, order preserved
-  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= 2 * INSTANCE_STRIDE_FLOATS);
+  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= 3 * INSTANCE_STRIDE_FLOATS);
   assert.ok(uploaded, 'instance buffer uploaded');
   const flags0 = Math.round(uploaded[OFF_COLOR + 4 + 3]);
   const base1 = INSTANCE_STRIDE_FLOATS;
   const flags1 = Math.round(uploaded[base1 + 23]); // aParams.w at offset 20+3
-  assert.equal(flags0 & INSTANCE_FLAGS.GLYPH_STROKE, 0);
-  assert.equal(flags1 & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
+  const flags2 = Math.round(uploaded[2 * base1 + 23]);
+  assert.equal(flags0 & INSTANCE_FLAGS.GLYPH_STROKE, 0, 'instance 0: plain glyph');
+  assert.equal(flags1 & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE, 'instance 1: hollow stroke copy');
+  assert.equal(flags2 & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE, 'instance 2: fill (combined encoding)');
+  assert.deepEqual(
+    [uploaded[base1 + OFF_COLOR], uploaded[base1 + OFF_COLOR + 1], uploaded[base1 + OFF_COLOR + 2], uploaded[base1 + OFF_COLOR + 3]],
+    [0, 0, 0, 0], 'stroke copy fill is hollow');
   assert.deepEqual([uploaded[base1 + OFF_EXTRA], uploaded[base1 + OFF_EXTRA + 1]], [2, 1.0]); // M820 narrowed default
   assert.deepEqual(
     [uploaded[base1 + OFF_BORDER], uploaded[base1 + OFF_BORDER + 1], uploaded[base1 + OFF_BORDER + 2], uploaded[base1 + OFF_BORDER + 3]],
     [1, 0, 0, 1],
   );
+  assert.deepEqual(
+    [uploaded[2 * base1 + OFF_COLOR], uploaded[2 * base1 + OFF_COLOR + 1], uploaded[2 * base1 + OFF_COLOR + 2], uploaded[2 * base1 + OFF_COLOR + 3]],
+    [1, 1, 1, 1], 'fill instance paints last over the stroke band');
   r.dispose();
 });
 
@@ -190,8 +201,10 @@ test('M613 perf: 1000 stroked glyphs batch in linear time', () => {
   const batcher = new RenderBatcher();
   const out = batcher.batch(specs);
   const elapsed = Date.now() - t0;
-  assert.equal(out.count, 1000);
-  assert.ok(elapsed < 2000, `1000-instance batch took ${elapsed}ms (quadratic suspected)`);
+  // M923 R2: each stroke-only spec expands to [hollow stroke, fill], so
+  // 1000 specs pack 2000 instances, still in one linear pass.
+  assert.equal(out.count, 2000);
+  assert.ok(elapsed < 2000, `1000-spec batch took ${elapsed}ms (quadratic suspected)`);
   const flagged = out.instances[23];
   assert.equal(Math.round(flagged) & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
 });

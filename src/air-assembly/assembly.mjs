@@ -344,9 +344,19 @@ function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseud
   }
 }
 
-function clipDeclarationForNode(resolver, node, pseudo, recoveredRules) {
+function clipLookupSideEntry(resolver, node, pseudo) {
   try {
-    if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return null;
+    if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
+    const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationForNode(resolver, node, pseudo, recoveredRules, entry) {
+  try {
+    if (!node || typeof node !== 'object') return null;
     if (!pseudo) {
       const fromStyle = clipDeclarationFromNodeStyle(node);
       if (fromStyle !== null) return fromStyle;
@@ -358,35 +368,11 @@ function clipDeclarationForNode(resolver, node, pseudo, recoveredRules) {
       const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
       if (fromRules !== null) return fromRules;
     }
-    // Pseudo-elements (and fake nodes without an inline style surface) keep
-    // their winning declaration on the computed entry's effective map.
-    let entry = null;
-    if (typeof resolver._lookupSideEntry === 'function') {
-      try {
-        entry = pseudo
-          ? resolver._lookupSideEntry(node, pseudo)
-          : resolver._lookupSideEntry(node);
-      } catch {
-        entry = null;
-      }
-    }
-    if (!entry || typeof entry !== 'object') {
-      if (pseudo && typeof resolver.resolvePseudo === 'function') {
-        try { resolver.resolvePseudo(node, pseudo); } catch { /* fall through */ }
-      } else if (!pseudo && typeof resolver.resolveNode === 'function') {
-        try { resolver.resolveNode(node); } catch { /* fall through */ }
-      }
-      entry = null;
-      if (typeof resolver._lookupSideEntry === 'function') {
-        try {
-          entry = pseudo
-            ? resolver._lookupSideEntry(node, pseudo)
-            : resolver._lookupSideEntry(node);
-        } catch {
-          entry = null;
-        }
-      }
-    }
+    // Read-only peek at the resolver's side table. Never call resolveNode /
+    // resolvePseudo here: this runs inside boxExtrasOf for every node (including
+    // text nodes during render-plan child classification), and resolving with a
+    // missing/default viewport would overwrite viewport-keyed cache entries and
+    // force full-tree StyleRecord recomputes on every frame.
     if (!entry || typeof entry !== 'object') return null;
     const effectiveRes = clipExtrasSafeGet(entry, 'effective');
     if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
@@ -434,44 +420,117 @@ function clipReferenceInsetsForEntry(entry) {
   }
 }
 
-function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, viewport, recoveredRules) {
+function sameClipInsets(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (const group of ['border', 'padding']) {
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      if (a[group][side] !== b[group][side]) return false;
+    }
+  }
+  return true;
+}
+
+const CLIP_PARSE_CACHE_LIMIT = 1024;
+
+function cachedParseBasicClipPath(raw, parseCache) {
+  try {
+    if (parseCache.has(raw)) return parseCache.get(raw);
+    const parsed = parseBasicClipPath(raw);
+    if (parseCache.size >= CLIP_PARSE_CACHE_LIMIT) parseCache.clear();
+    parseCache.set(raw, parsed);
+    return parsed;
+  } catch {
+    return parseBasicClipPath(raw);
+  }
+}
+
+function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches) {
   try {
     if (extras && typeof extras !== 'object') return extras;
     const existing = extras ? clipExtrasSafeGet(extras, 'clipPath') : { ok: true, value: null };
     if (existing.ok && existing.value && typeof existing.value === 'object') return extras;
-    const raw = clipDeclarationForNode(resolver, node, pseudo, recoveredRules);
+    if (!node || typeof node !== 'object') return extras;
+    const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+    if (!isElement) return extras;
+    const entry = clipLookupSideEntry(resolver, node, pseudo);
+    const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
+    const raw = clipDeclarationForNode(resolver, node, pseudo, rules, entry);
     if (raw === null) return extras;
-    const parsed = parseBasicClipPath(raw);
-    if (parsed === null) return extras;
-    const base = extras && typeof extras === 'object' ? extras : {
-      objectFit: 'fill',
-      objectPosition: '50% 50%',
-      filter: [],
-      backdropFilter: [],
-      fontVariantNumeric: ['normal'],
-    };
-    const out = { ...base, clipPath: parsed };
-    const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
-    if (refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box')) {
-      let entry = null;
-      if (resolver && typeof resolver._lookupSideEntry === 'function') {
-        try {
-          entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
-        } catch {
-          entry = null;
+
+    const pseudoKey = pseudo ? String(pseudo).trim().toLowerCase() : '';
+    let byPseudo = null;
+    let cached = null;
+    if (caches && caches.byNode) {
+      try {
+        byPseudo = caches.byNode.get(node) || null;
+        cached = byPseudo ? (byPseudo.get(pseudoKey) || null) : null;
+      } catch {
+        byPseudo = null;
+        cached = null;
+      }
+    }
+
+    let insets = null;
+    let insetsFresh = false;
+    if (cached && cached.raw === raw && cached.baseExtras === extras) {
+      if (cached.needsInsets) {
+        if (cached.entry === entry) return cached.result;
+        insets = clipReferenceInsetsForEntry(entry);
+        insetsFresh = true;
+        if (sameClipInsets(cached.insets, insets)) return cached.result;
+      } else {
+        return cached.result;
+      }
+    }
+
+    const parsed = cached && cached.raw === raw
+      ? cached.parsed
+      : cachedParseBasicClipPath(raw, caches && caches.parseCache);
+    let out = extras;
+    let needsInsets = false;
+    if (parsed !== null) {
+      const base = extras && typeof extras === 'object' ? extras : {
+        objectFit: 'fill',
+        objectPosition: '50% 50%',
+        filter: [],
+        backdropFilter: [],
+        fontVariantNumeric: ['normal'],
+      };
+      out = { ...base, clipPath: parsed };
+      const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
+      needsInsets = !!(refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box'));
+      if (needsInsets) {
+        if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry);
+        if (insets) {
+          try {
+            Object.defineProperty(out, 'clipReferenceInsets', {
+              value: insets,
+              enumerable: false,
+              configurable: true,
+              writable: true,
+            });
+          } catch { /* resolution then fails closed for that shape */ }
         }
       }
-      const insets = clipReferenceInsetsForEntry(entry);
-      if (insets) {
-        try {
-          Object.defineProperty(out, 'clipReferenceInsets', {
-            value: insets,
-            enumerable: false,
-            configurable: true,
-            writable: true,
-          });
-        } catch { /* resolution then fails closed for that shape */ }
-      }
+    }
+
+    if (caches && caches.byNode) {
+      try {
+        if (!byPseudo) {
+          byPseudo = new Map();
+          caches.byNode.set(node, byPseudo);
+        }
+        byPseudo.set(pseudoKey, {
+          raw,
+          baseExtras: extras,
+          entry,
+          needsInsets,
+          insets,
+          parsed,
+          result: out,
+        });
+      } catch { /* cache is best-effort */ }
     }
     return out;
   } catch {
@@ -675,6 +734,14 @@ function resolverSideTablesView(resolver) {
   };
 }
 
+function withResolverTransformTable(callerTables, resolver) {
+  const base = resolverSideTablesView(resolver);
+  if (!callerTables || typeof callerTables !== 'object') return callerTables || base;
+  if (callerTables.transforms !== undefined || callerTables.transform !== undefined) return callerTables;
+  if (!base || base.transforms === undefined) return callerTables;
+  return { ...callerTables, transforms: base.transforms };
+}
+
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
@@ -775,13 +842,18 @@ export function createAir1RuntimeAssembly(options = {}) {
   let doc = null;
   // M915: stylesheet clip-path declarations the resolver cascade rejects
   // (geometry-box prefixes, rect(), xywh()) kept for extras recovery; the
-  // resolver's own rule list still drives every other property.
+  // resolver's own rule list still drives every other property. Element and
+  // pseudo-element rules are split once so per-frame recovery never scans
+  // irrelevant rules when no recovered rules exist.
   let recoveredClipRules = [];
+  let recoveredPseudoClipRules = [];
+  const clipExtrasCaches = { byNode: new WeakMap(), parseCache: new Map() };
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
   let originalLayoutPseudos = null;
+  let attachedDocTransformSideTables = false;
   let wrappedLayoutTree = null;
   let wrappedLayoutPseudos = null;
   let fontEngine = null;
@@ -901,6 +973,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     // extras recovery (forms the resolver cascade rejects never reach the
     // computed entry); recovery re-parses with clip-path.mjs at extras time.
     recoveredClipRules = [];
+    recoveredPseudoClipRules = [];
     for (const rule of compiled.rules || []) {
       try {
         let winning = null;
@@ -910,7 +983,12 @@ export function createAir1RuntimeAssembly(options = {}) {
             winning = decl.value.trim();
           }
         }
-        if (winning !== null) recoveredClipRules.push({ selector: rule.selector, value: winning });
+        if (winning !== null) {
+          const selectorText = String(rule.selector || '').trim();
+          const item = { selector: rule.selector, value: winning };
+          if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoClipRules.push(item);
+          else recoveredClipRules.push(item);
+        }
       } catch { /* skip hostile rule records */ }
     }
     cssStats = {
@@ -952,6 +1030,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
       layoutEngineOptions.getMarginAuto = (node) => layoutHooks.getMarginAuto(node, resolvedViewport);
     }
+    // M947: transform side tables are injected per call in wrappedLayoutTreeCall
+    // because air-layout's createLayoutEngine forwards only a fixed list of
+    // engine-level options into createJsLayout (not sideTables/getSideTables).
     // Resolver-backed pseudo hooks are deliberately NOT installed as engine-level defaults:
     // createJsLayout backfills engine defaults into every call context that omits them, which
     // would bypass the per-call pseudoEnabled gate (rules removed after construction would keep
@@ -973,6 +1054,34 @@ export function createAir1RuntimeAssembly(options = {}) {
       const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
         pseudoEnabled,
       });
+      // M947: supply resolver transform side tables on every direct layoutTree
+      // call so `TRANSFORM_REF` percentage records resolve (`resolvedTransform`).
+      // Per-call `sideTables` / `getSideTables` win over `options.layoutOptions`,
+      // which win over the resolver default; partial caller side tables still
+      // inherit the resolver's `transforms` table rather than hiding it.
+      try {
+        if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
+          if (typeof userLayoutOptions.getSideTables === 'function') {
+            const userGet = userLayoutOptions.getSideTables;
+            callContext.getSideTables = () => withResolverTransformTable(userGet(), styleResolver);
+          } else if (userLayoutOptions.sideTables !== undefined) {
+            const userTables = typeof userLayoutOptions.sideTables === 'function'
+              ? userLayoutOptions.sideTables()
+              : userLayoutOptions.sideTables;
+            callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
+          } else {
+            callContext.getSideTables = () => resolverSideTablesView(styleResolver);
+          }
+        } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
+          callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
+        } else if (typeof callContext.getSideTables === 'function') {
+          // Per-call getSideTables without a `transforms` table still inherits it.
+          const callerGet = callContext.getSideTables;
+          callContext.getSideTables = (...args) => withResolverTransformTable(callerGet(...args), styleResolver);
+        }
+      } catch (_sideTableWiringError) {
+        // Leave hostile caller hooks untouched; layout handles them fail-soft.
+      }
       const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
       // so painted pseudo descriptors use the same style/content source as layout.
@@ -1397,8 +1506,9 @@ export function createAir1RuntimeAssembly(options = {}) {
         styleResolver,
         node,
         undefined,
-        resolvedViewport,
         recoveredClipRules,
+        recoveredPseudoClipRules,
+        clipExtrasCaches,
       ));
     }
     if (
@@ -1411,8 +1521,9 @@ export function createAir1RuntimeAssembly(options = {}) {
         styleResolver,
         node,
         pseudo,
-        resolvedViewport,
         recoveredClipRules,
+        recoveredPseudoClipRules,
+        clipExtrasCaches,
       ));
     }
     if (typeof styleResolver.getBackgroundLayers === 'function') {
@@ -1432,6 +1543,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       };
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
+    try {
+      if (doc && doc._transformSideTables === undefined) {
+        doc._transformSideTables = () => resolverSideTablesView(styleResolver);
+        attachedDocTransformSideTables = true;
+      }
+    } catch (_docSideTablesError) {
+      // Non-extensible document: runtime layout still receives getSideTables via deps.
+    }
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
     if (runtimeComposite) deps.composite = runtimeComposite;
     if (effectiveResourceMap !== undefined) deps.resourceMap = effectiveResourceMap;
@@ -1939,6 +2058,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (attachedDocTransformSideTables && doc) {
+        try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+        attachedDocTransformSideTables = false;
+      }
       if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
         try {
           layoutEngine.layoutTree = originalLayoutTree;
@@ -2092,6 +2215,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     };
     return handle;
   } catch (err) {
+    if (attachedDocTransformSideTables && doc) {
+      try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+      attachedDocTransformSideTables = false;
+    }
     if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
       try {
         layoutEngine.layoutTree = originalLayoutTree;

@@ -17,6 +17,7 @@ export {
   normalizeRadii,
   normalizeTintColor,
   computeBackdropComposite,
+  computeDropShadowComposite,
   normalizeBackdropMask,
   computeBackdropMaskCoverage,
   MAX_MASK_POINTS,
@@ -27,6 +28,7 @@ export {
 export {
   createLayerCompositor,
   groupLayerShaderSources,
+  normalizeGroupFilter,
   normalizeLayerBlendMode,
   classifyLayerBlendMode,
   normalizeBlendHook,
@@ -66,7 +68,20 @@ export {
   computeBackdropBlurRegion,
   isBackdropBlurItem,
   extractBackdropSegmentItems,
+  resolveSnapshotSegmentItems,
 } from './backdrop-blur-pass.mjs';
+
+export {
+  createElementFilterPass,
+  createElementFilterPassError,
+  ELEMENT_FILTER_ERROR_CODES,
+  ELEMENT_FILTER_PASS_ORDER,
+  ELEMENT_FILTER_SKIP_REASONS,
+  collectFilterItems,
+  computeElementFilterRegion,
+  extractFilterSegmentItems,
+  isElementFilterItem,
+} from './filter-exec.mjs';
 
 export {
   createCompositePipeline,

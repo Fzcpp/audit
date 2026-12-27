@@ -83,7 +83,7 @@
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
  *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
- * - `text-align`（M817/R2，CSS Text 3 §5.1）：块流行内运行（`layoutInlineRun`）按物理行结算
+ * - `text-align`（M817/R2，CSS Text 3 §5.1；M940：行末对齐 extent、盒宽与内在宽均保持未裁减的折叠宽度，与 Chrome 一致）：块流行内运行（`layoutInlineRun`）按物理行结算
  *   横向偏移——多行文本按行框逐行平移（非整盒统一偏移），尾行同行兄弟按行分组、`justify`
  *   拉伸非末行（含单节点多行文本的行框加宽；有折叠空格时空格吸收）；`left`/`start` 与未声明（默认 0）保持既存顶齐行为。文本项本身
  *   已由宿主在 `measureTextRun` 内按对齐盒定位行框（行框 x 非零）时引擎只透传不二次偏移；
@@ -273,6 +273,7 @@
 
 import {
   ALIGN,
+  AUX_NONE,
   BOX_SIZING,
   DISPLAY,
   FLEX_DIRECTION,
@@ -289,6 +290,7 @@ import {
   readStyleI32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = 'js';
 export const LAYOUT_EPS = 1e-6;
@@ -311,6 +313,7 @@ export const LAYOUT_SPEC = Object.freeze({
   gridAutoRepeat: 'M844: repeat(auto-fill|auto-fit) counts from container available width/height + min track size + gap, capped at GRID_MAX_TRACKS per axis',
   gridStyleVia: 'options.getGridStyle',
   remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
+  transformPercentVia: 'M922: StyleRecord TRANSFORM_REF -> options.sideTables.transforms (array/Map/object/function shapes): a {matrix,pctW,pctH} record resolves its % translates against the element border box and the resolved translation shifts the laid-out subtree records (pure-translation matrices only; LayoutBox gains resolvedTransform when a % translate applied); string-node transforms never shift layout boxes',
   autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
   whitespaceCollapse: 'collapsed-whitespace-text-nodes-skipped',
   inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
@@ -318,7 +321,7 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
-  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
+  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame on untrimmed extents, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
   replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling; M841 inline <svg> viewBox/authored-attr intrinsic size and ratio)',
@@ -1072,6 +1075,85 @@ function getSnapshot(env, record) {
   return snap;
 }
 
+// ---------------------------------------------------------------------------
+// M922 transform percentage translates（声明 own border-box 为百分比基准）
+// ---------------------------------------------------------------------------
+// Style resolution cannot fold `%` translate lengths: CSS Transforms L1
+// §5.2 resolves them against the element's own border-box width/height,
+// which only layout knows. The resolver therefore interns such lists as
+// `{ matrix, pctW, pctH }` records (absolute parts composed, percentage
+// parts kept as translation-column coefficient vectors) behind
+// TRANSFORM_REF. Layout resolves the record against the final border box
+// and, when the resolved matrix is a pure translation, shifts the whole
+// subtree record span by (tx, ty) — children, lines and padding boxes
+// ride along exactly like a relative-position offset — exposing the
+// resolved matrix on the LayoutBox as `resolvedTransform` (the same
+// finalization pattern as sticky metadata). Non-translation matrices
+// (rotate/scale/skew/matrix with linear terms) never move layout boxes:
+// they stay paint-time transforms, but the resolved matrix is still
+// published so paint can prefer it over the raw side-table record. Hosts
+// that do not pass `options.sideTables` (or a `getSideTables` hook) keep
+// the historical behavior: no layout shift and no resolvedTransform, so
+// existing layout consumers are unaffected. All reads are fail-soft:
+// throwing getters, hostile side tables and malformed records resolve to
+// "no percent transform" instead of failing the layout pass.
+
+function transformSideEntryAt(env, ref) {
+  const table = env.transformSideTables;
+  if (!table || typeof table !== 'object') return undefined;
+  try {
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[ref];
+    if (typeof table.get === 'function') return table.get(ref);
+    if (Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
+  } catch (_sideEntryError) {
+    return undefined;
+  }
+  return undefined;
+}
+
+function percentTransformRecordOf(env, record) {
+  if (record == null || typeof record !== 'object') return null;
+  let ref;
+  try {
+    ref = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
+  } catch (_refError) {
+    return null;
+  }
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  const entry = transformSideEntryAt(env, ref);
+  if (!entry || typeof entry !== 'object') return null;
+  // A plain 6-number array carries no percentage parts (the resolver's
+  // non-enumerable zero vectors included); only the record shape — or an
+  // array with real enumerable coefficient vectors — qualifies.
+  let hasPct = false;
+  try {
+    const pw = entry.pctW;
+    const ph = entry.pctH;
+    const live = (v) => Array.isArray(v) && (Number(v[0]) !== 0 || Number(v[1]) !== 0);
+    hasPct = live(pw) || live(ph);
+  } catch (_pctError) {
+    return null;
+  }
+  return hasPct ? entry : null;
+}
+
+function resolvedPercentTransformOf(env, record, boxW, boxH) {
+  const entry = percentTransformRecordOf(env, record);
+  if (!entry) return null;
+  let resolved = null;
+  try {
+    resolved = resolveTransformPercentMatrix(entry, boxW, boxH);
+  } catch (_resolveError) {
+    return null;
+  }
+  if (!resolved) return null;
+  return resolved;
+}
+
+function isPureTranslationMatrix(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
+}
+
 function edgesOf(S) {
   const padL = nonNegFinite(S.pl);
   const padR = nonNegFinite(S.pr);
@@ -1558,14 +1640,20 @@ function widthCacheKey(maxWidth) {
   return Number.isFinite(maxWidth) && maxWidth >= 0 ? 'w' + maxWidth : 'n';
 }
 
-// M710: trailing letter-spacing at the end of a text run does not advance the
-// run's width in Chrome (CSS Text 3 §7.2 trims it at line end / run end for
-// inline sizing); the font engine folds it into the last glyph advance, so a
-// measured width overshoots by exactly one letterSpacing. Subtract one
-// spacing when a run's measured width still carries it: detected by checking
-// whether the host kept the trailing spacing (width ends with it) — hosts
-// that already trim (width == trimmed) are left untouched by the callers'
-// `trimmedWidth` guard in measureRunRaw/measureCollapsedSpace below.
+// M710/M940 trailing letter-spacing: the font engine folds letter-spacing
+// into the last glyph advance, so a measured run width carries one extra
+// spacing past the last glyph's ink, and Chrome keeps that folded extent in
+// the inline box AND in the line-alignment extent (Chrome span rect 64.8125
+// for `开始斩击` @15px ls1.2; centered/right glyph pen origins use untrimmed
+// 64.81). The spacing is therefore recorded as informational `trailingTrim`
+// and never subtracted from `measured.width`, last line `w`, or line
+// alignment extents: intrinsic sizing, flex bases, wrap limits and
+// center/right/end positions all use the untrimmed width (M927 proved
+// trimming intrinsic width hands a span a 63.6 wrap limit for a 64.8 run,
+// forcing a CJK soft wrap).
+// Detection: probe whether the host folds ls (single-char delta == ls);
+// hosts that ignore letter-spacing report folded=false and keep
+// trailingTrim unset (0).
 function letterSpacingOf(style) {
   const ls = style && Number.isFinite(style.letterSpacing) ? style.letterSpacing : 0;
   return ls !== 0 ? ls : 0;
@@ -1610,13 +1698,11 @@ function measureRunRaw(env, text, style, record, maxWidth) {
       input.availableWidth = maxWidth;
     }
     const measured = normalizeMeasured(env.measureTextRun(input));
-    // M710: drop the trailing letter-spacing folded into the last advance.
-    // A host that already trims it (its width equals the trimmed width) is
-    // detected by measuring the same text without trailing content: when the
-    // measured width minus one spacing still leaves a positive width that
-    // matches a re-measure would be wasteful, so instead only trim when the
-    // host reports a width strictly greater than the trimmed expectation
-    // derived from a single-spacing probe cached per (style record).
+    // M710/M940: record the trailing letter-spacing folded into the last
+    // advance as informational `trailingTrim`; `measured.width`, line frames
+    // and alignment extents all stay untrimmed so intrinsic/flex/wrap
+    // budgets and line positions match Chrome. A host that ignores
+    // letterSpacing probes as not folded and keeps trailingTrim unset.
     const ls = letterSpacingOf(style);
     const isCollapsedSpaceProbe = maxWidth == null && text === ' ';
     if (!isCollapsedSpaceProbe && ls !== 0 && typeof text === 'string' && text.length > 0) {
@@ -1650,11 +1736,7 @@ function measureRunRaw(env, text, style, record, maxWidth) {
           probe = folded;
           cache.set(probeKey, folded);
         }
-        if (probe) {
-          const last = measured.lines[measured.lines.length - 1];
-          if (last) last.w = Math.max(0, last.w - ls);
-          measured.width = Math.max(0, measured.width - ls);
-        }
+        if (probe) measured.trailingTrim = ls;
       }
     }
     return measured;
@@ -1899,7 +1981,7 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     if (w > maxW) maxW = w;
     outLines.push({ x: 0, y: i * lineH, w, h: lineH });
   }
-  return { width: maxW, height: outLines.length * lineH, lines: outLines };
+  return { width: maxW, height: outLines.length * lineH, lines: outLines, trailingTrim: 0 };
 }
 
 function measureText(env, node, maxWidth, styleOverride) {
@@ -1927,9 +2009,26 @@ function measureText(env, node, maxWidth, styleOverride) {
   // 无界测量已经覆盖：① white-space nowrap/pre 不允许软折行，maxWidth 不改变测量结果；
   // ② 已有无界结果且单行宽度不超过 maxWidth，传入 maxWidth 不会折行也不改变结果。
   // 两种情况都直接复用无界缓存，避免对同一文本节点重复调用昂贵的 measureTextRun（字形整形）。
+  // M940: exact-fit reuse for center/right styles. When the container width
+  // equals the unbounded width (a flex item sized to its own max-content —
+  // the fruit-ninja `开始斩击` shape), a bounded re-measure cannot change
+  // the result (any honest host alignment offset is 0 at exact fit), so
+  // reuse the unbounded frames instead of re-shaping at the same limit.
+  // Wider containers keep the bounded re-measure: hosts that self-align
+  // inside maxWidth report container-wide boxes there (M561 contract).
+  const boundedUnchanged = (base) => !!base && base.lines.length <= 1
+    && Math.abs(base.width - maxWidth) <= LAYOUT_EPS
+    && (base.lines.length === 0 || Math.abs(finiteOr(base.lines[0].x, 0)) <= LAYOUT_EPS);
   if (bounded && !alignSensitive && (!softWrap || maxWidth > 0)) {
     const base = byNode.get(unboundedKey);
     if (base && (!softWrap || (base.lines.length <= 1 && base.width <= maxWidth + LAYOUT_EPS))) {
+      byNode.set(wKey, base);
+      return base;
+    }
+  }
+  if (bounded && alignSensitive && softWrap && maxWidth > 0) {
+    const base = byNode.get(unboundedKey);
+    if (boundedUnchanged(base)) {
       byNode.set(wKey, base);
       return base;
     }
@@ -1951,7 +2050,7 @@ function measureCollapsedSpace(env, node, style) {
   if (env.spaceCache.has(recKey)) return env.spaceCache.get(recKey);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
   let measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
-  // M710: a lone collapsed space measured under normal white-space collapses
+  // M710/M940: a lone collapsed space measured under normal white-space collapses
   // to width 0 in the font engine (edge-space trim). When the layout engine
   // needs the separator width between inline siblings, fall back to a
   // flanked probe ('X X' minus the two glyph advances) and synthesize the
@@ -1966,7 +2065,7 @@ function measureCollapsedSpace(env, node, style) {
     const sepW = flanked.width - glyph.width - glyphNoLs.width;
     if (Number.isFinite(sepW) && sepW > 0) {
       const h = measured.height > 0 ? measured.height : estimateLineHeight(style || {});
-      measured = { width: sepW, height: h, lines: [{ x: 0, y: 0, w: sepW, h }] };
+      measured = { width: sepW, height: h, lines: [{ x: 0, y: 0, w: sepW, h }], trailingTrim: 0 };
     }
   }
   env.spaceCache.set(recKey, measured);
@@ -2177,6 +2276,7 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
           width: availableWidth,
           height: lineH,
           lines: [{ x: 0, y: 0, w: availableWidth, h: lineH }],
+          trailingTrim: 0,
         };
         ellipsisApplied = true;
       }
@@ -2209,6 +2309,11 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     selfClip: null,
   };
   if (ellipsisApplied) box.ellipsis = true;
+  // M940: informational folded trailing letter-spacing (never consumed by
+  // widths or alignment extents, so host-aligned and unaligned boxes agree).
+  if (typeof measured.trailingTrim === 'number' && Number.isFinite(measured.trailingTrim) && measured.trailingTrim !== 0) {
+    box.trailingTrim = measured.trailingTrim;
+  }
   env.records.push(box);
   if (env.stack.length > 0) env.stack[env.stack.length - 1].children.push(box);
   return box;
@@ -6929,6 +7034,21 @@ function layoutElement(env, node, S, input) {
   const pbY = ignoreBoxProps ? box.y : box.y + E.borT;
   box.paddingBox = [box.x + E.borL, pbY, pbW, pbH];
 
+  // M922: resolve %-bearing translate records against the final border
+  // box. Pure translations shift the whole subtree span (including the
+  // padding box just computed, so absolutely-positioned descendants laid
+  // out below against it land in visual space); other matrices stay
+  // paint-time transforms and only publish `resolvedTransform`.
+  if (env.speculativeDepth === 0 && env.transformSideTables) {
+    const resolved = resolvedPercentTransformOf(env, env.getStyle(node), box.w, box.h);
+    if (resolved) {
+      box.resolvedTransform = resolved;
+      if (isPureTranslationMatrix(resolved) && (resolved[4] !== 0 || resolved[5] !== 0)) {
+        shiftRecords(env, startIdx, resolved[4], resolved[5]);
+      }
+    }
+  }
+
   if (frame.pendingAbs.length) {
     for (let i = 0; i < frame.pendingAbs.length; i++) {
       const pend = frame.pendingAbs[i];
@@ -7092,6 +7212,10 @@ function finalizeRecords(env) {
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
     if (rec.ellipsis) out.ellipsis = true;
+    if (rec.resolvedTransform) out.resolvedTransform = rec.resolvedTransform.slice();
+    // M940: informational trailing letter-spacing, surfaced like ellipsis
+    // so hosts/tests can observe it without it affecting widths/positions.
+    if (rec.trailingTrim !== undefined) out.trailingTrim = rec.trailingTrim;
     nodes.set(node, out);
   }
   for (let i = 0; i < pseudoRecs.length; i++) {
@@ -7114,6 +7238,7 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
+    if (rec.trailingTrim !== undefined) box.trailingTrim = rec.trailingTrim;
     if (textRec && textRec.ellipsis) box.ellipsis = true;
     let byPseudo = pseudos.get(origin);
     if (!byPseudo) {
@@ -7181,6 +7306,27 @@ function performLayout(env, rootNode, options) {
   env.getTableSpan = typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null;
   env.tableStyleCache = new Map();
   env.tableSpanCache = new Map();
+  // M922: host side tables for TRANSFORM_REF %-records. Accepted channels,
+  // in order: options.sideTables.transforms / .transform (object or
+  // function returning one), options.getSideTables() returning the same.
+  // Read once per pass, fail-soft (throwing hooks yield no table).
+  env.transformSideTables = null;
+  {
+    let tables = null;
+    try {
+      const raw = typeof opts.getSideTables === 'function' ? opts.getSideTables() : opts.sideTables;
+      tables = typeof raw === 'function' ? raw() : raw;
+    } catch (_sideTablesError) {
+      tables = null;
+    }
+    try {
+      if (tables && typeof tables === 'object') {
+        env.transformSideTables = tables.transforms !== undefined ? tables.transforms : tables.transform;
+      }
+    } catch (_sideTableFieldError) {
+      env.transformSideTables = null;
+    }
+  }
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
   const baseGetStyle = resolveBaseGetStyle(opts);
@@ -7282,6 +7428,8 @@ export function createJsLayout(options = {}) {
     defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
     defaultGetTableStyle: typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null,
     defaultGetTableSpan: typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null,
+    defaultSideTables: opts.sideTables !== undefined ? opts.sideTables : null,
+    defaultGetSideTables: typeof opts.getSideTables === 'function' ? opts.getSideTables : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -7301,6 +7449,11 @@ export function createJsLayout(options = {}) {
     env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
     env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
     const mergedOpts = Object.assign({}, callOpts);
+    // M922: per-call side tables win over engine-level defaults.
+    if (callOpts.sideTables === undefined && typeof callOpts.getSideTables !== 'function') {
+      if (baseEnv.defaultGetSideTables) mergedOpts.getSideTables = baseEnv.defaultGetSideTables;
+      else if (baseEnv.defaultSideTables !== null) mergedOpts.sideTables = baseEnv.defaultSideTables;
+    }
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
     }
