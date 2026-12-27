@@ -1228,11 +1228,23 @@ function evaluateSampleGateInner(input = {}, options = {}) {
  */
 export function exitCodeForSampleGateReport(report) {
   if (!isPlainObjectLike(report)) return 1;
+  if (report.schema !== SAMPLE_GATE_SCHEMA) return 1;
   if (report.pass !== true || report.ok !== true) return 1;
+  if (!Array.isArray(report.reasons) || report.reasons.length > 0) return 1;
+  if (!isPlainObjectLike(report.thresholds)) return 1;
+  for (const key of THRESHOLD_KEYS) {
+    const value = report.thresholds[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 1;
+  }
+  if (report.thresholds.tolerance > 255) return 1;
+  if (!Number.isInteger(report.thresholds.maxHotspotTiles)) return 1;
   if (!isPlainObjectLike(report.checks)) return 1;
   for (const id of SAMPLE_GATE_CHECK_IDS) {
     const check = report.checks[id];
     if (!isPlainObjectLike(check) || check.id !== id || check.pass !== true || !Array.isArray(check.reasons) || check.reasons.length > 0) return 1;
+  }
+  for (const key of Object.keys(report.checks)) {
+    if (!SAMPLE_GATE_CHECK_IDS.includes(key)) return 1;
   }
   if (!Array.isArray(report.failedChecks) || report.failedChecks.length > 0) return 1;
   return 0;
@@ -1512,6 +1524,7 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
   const options = { thresholds: {} };
   const positional = [];
   let hasThresholds = false;
+  let sawReportPath = false;
   for (let i = 0; i < argv.length; i += 1) {
     const rawArg = String(argv[i]);
     const eqIndex = rawArg.indexOf('=');
@@ -1524,9 +1537,45 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
     };
-    const consumeNumber = () => Number(consume());
+    const consumeNumber = () => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumePositiveIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) throw new Error(`${label} must be a positive integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeNonNegativeIntNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeThresholdNumber = (label) => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeToleranceNumber = () => {
+      const raw = consume();
+      if (String(raw).trim() === '') throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(raw)}`);
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0 || n > 255) throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(raw)}`);
+      return n;
+    };
     const setThreshold = (key) => {
-      options.thresholds[key] = consumeNumber();
+      options.thresholds[key] = key === 'maxHotspotTiles'
+        ? consumeNonNegativeIntNumber('threshold maxHotspotTiles')
+        : consumeThresholdNumber(`threshold ${key}`);
       hasThresholds = true;
     };
     switch (arg) {
@@ -1540,19 +1589,25 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
       case '--sample-report': options.sampleReportPath = consume(); break;
       case '--air-runner-report': options.airRunnerReportPath = consume(); break;
       case '--out-dir': options.outDir = consume(); break;
-      case '--out': options.reportPath = consume(); break;
-      case '--report': options.reportPath = consume(); break;
+      case '--out':
+        if (sawReportPath) throw new Error('--out and --report are mutually exclusive; pass only one');
+        sawReportPath = true;
+        options.reportPath = consume(); break;
+      case '--report':
+        if (sawReportPath) throw new Error('--out and --report are mutually exclusive; pass only one');
+        sawReportPath = true;
+        options.reportPath = consume(); break;
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
-      case '--width': options.width = consumeNumber(); break;
-      case '--height': options.height = consumeNumber(); break;
+      case '--width': options.width = consumePositiveIntNumber('width'); break;
+      case '--height': options.height = consumePositiveIntNumber('height'); break;
       case '--dpr': options.dpr = consumeNumber(); break;
-      case '--tolerance': options.tolerance = consumeNumber(); break;
-      case '--tile-size': options.tileSize = consumeNumber(); break;
-      case '--top-regions': options.topRegions = consumeNumber(); break;
-      case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
-      case '--settle-ms': options.settleMs = consumeNumber(); break;
-      case '--min-frames': options.minFrames = consumeNumber(); break;
+      case '--tolerance': options.tolerance = consumeToleranceNumber(); break;
+      case '--tile-size': options.tileSize = consumePositiveIntNumber('tileSize'); break;
+      case '--top-regions': options.topRegions = consumeNonNegativeIntNumber('topRegions'); break;
+      case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
+      case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
+      case '--min-frames': options.minFrames = consumePositiveIntNumber('minFrames'); break;
       case '--max-diff-pixels': setThreshold('maxDiffPixels'); break;
       case '--max-diff-ratio': setThreshold('maxDiffRatio'); break;
       case '--max-channel-diff': setThreshold('maxChannelDiff'); break;
@@ -1572,7 +1627,13 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
     }
   }
   if (!hasThresholds) delete options.thresholds;
+  if (positional.length > 1) {
+    throw new Error(`expected at most one positional <out-dir>, got ${positional.length}`);
+  }
   if (positional.length > 0) options.positional = positional;
+  if (options.positional && options.positional.length > 0 && options.outDir) {
+    throw new Error('positional outDir and --out-dir both given; pass only one');
+  }
   return options;
 }
 
@@ -1589,7 +1650,8 @@ export function formatSampleGateHelp() {
     '  --sample-report <json>   Existing air-sample-runner/1 report JSON (offline mode)',
     '  --air-runner-report <f>  Where the sample runner writes its report in capture mode (default: out/air-sample-runner/<game>/report.json)',
     '  --out-dir <dir>          Output directory inside an out/ directory (default: out/air-sample-gate/<game>; reports/ and non-out paths refused)',
-    '  --report/--out <file>    Gate report JSON path (default: <out-dir>/report.json)',
+    '  <out-dir>                Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
+    '  --report/--out <file>    Gate report JSON path (default: <out-dir>/report.json; --report and --out are mutually exclusive)',
     '  --original-out <file>    Original screenshot output in capture mode (default: <out-dir>/original.png)',
     '  --air-out <file>         AIR screenshot output in capture mode (default: <out-dir>/air.png)',
     '  --width <px>             Viewport width (default: 1000)',

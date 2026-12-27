@@ -3,11 +3,93 @@
  * `assign` / `replace` / `href` setter resolve relative references against the
  * current href and notify optional navigation hooks so the history stack stays
  * in sync with location navigation (`_applyHref` updates silently for history
- * traversal and pushState/replaceState).
+ * traversal and pushState/replaceState). The `hash` / `search` setters rewrite
+ * only that component of the current document URL (like real Location setters:
+ * an empty value clears the component, a lone `#` / `?` keeps an empty
+ * component present in the href while the getter reads `''`); the `pathname`
+ * setter root-normalizes dot segments like native (empty becomes `/` for
+ * special or slash-rooted URLs, `''` for non-special authority URLs, and the
+ * value is ignored for opaque-path URLs). Component setters navigate through
+ * the same hooks, so the history stack stays in sync; the host layer turns a
+ * fragment-only change into a `hashchange` event.
  */
-import { defaultBaseHref, parseUrl, resolveUrl } from './url.mjs';
+import { defaultBaseHref, encodeUrlText, parseUrl, resolveUrl } from './url.mjs';
 
 const LOCATION_COMPONENTS = Object.freeze(['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']);
+const LOCATION_WRITABLE = Object.freeze(['pathname', 'search', 'hash']);
+
+function isSingleDotSegment(seg) {
+  return seg === '.' || /^%2e$/i.test(seg);
+}
+
+function isDoubleDotSegment(seg) {
+  return seg === '..' || /^(?:\.|%2e)(?:\.|%2e)$/i.test(seg);
+}
+
+// Dot-segment normalization for a rooted pathname value, retaining empty
+// segments (native pathname setter: '/a//../b' -> '/a/b', '//a' stays '//a').
+function normalizeRootedPath(path) {
+  const segments = path.split('/');
+  const last = segments[segments.length - 1];
+  const trailingSlash = path.endsWith('/') || isSingleDotSegment(last) || isDoubleDotSegment(last);
+  const stack = [];
+  for (let i = 1; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (isSingleDotSegment(segment)) continue;
+    if (isDoubleDotSegment(segment)) {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  let out = '/' + stack.join('/');
+  if (trailingSlash && !out.endsWith('/')) out += '/';
+  return out;
+}
+
+function authorityPartOf(current) {
+  return current.href.startsWith(current.protocol + '//') ? '//' + current.host : '';
+}
+
+function searchPartOf(current) {
+  return current.hasSearch ? (current.search || '?') : (current.search || '');
+}
+
+function hashPartOf(current) {
+  return current.hasHash ? (current.hash || '#') : (current.hash || '');
+}
+
+function isSpecialScheme(scheme) {
+  return scheme === 'http' || scheme === 'https' || scheme === 'ws' || scheme === 'wss' || scheme === 'ftp' || scheme === 'file';
+}
+
+function withComponent(current, prop, value) {
+  const originPart = current.protocol + authorityPartOf(current);
+  if (prop === 'hash') {
+    const raw = String(value == null ? '' : value);
+    if (raw === '') return originPart + current.pathname + searchPartOf(current);
+    const fragment = raw.startsWith('#') ? raw.slice(1) : raw;
+    return originPart + current.pathname + searchPartOf(current) + '#' + encodeUrlText(fragment, 'hash');
+  }
+  if (prop === 'search') {
+    const raw = String(value == null ? '' : value);
+    if (raw === '') return originPart + current.pathname + hashPartOf(current);
+    const query = raw.startsWith('?') ? raw.slice(1) : raw;
+    return originPart + current.pathname + '?' + encodeUrlText(query, 'query') + hashPartOf(current);
+  }
+  const hasAuthority = current.href.startsWith(current.protocol + '//');
+  if (!hasAuthority && !(current.pathname || '').startsWith('/')) return current.href;
+  let path = String(value == null ? '' : value);
+  if (isSpecialScheme(current.scheme)) path = path.replace(/\\/g, '/');
+  if (path === '') {
+    const rooted = isSpecialScheme(current.scheme)
+      || (!hasAuthority && (current.pathname || '').startsWith('/'));
+    return originPart + (rooted ? '/' : '') + searchPartOf(current) + hashPartOf(current);
+  }
+  const rootedPath = path.startsWith('/') ? path : '/' + path;
+  const nextPath = encodeUrlText(normalizeRootedPath(rootedPath), 'path');
+  return originPart + nextPath + searchPartOf(current) + hashPartOf(current);
+}
 
 /**
  * @param {string} [baseUrl]
@@ -34,6 +116,11 @@ export function createLocation(baseUrl, options) {
     return { next, previous };
   }
 
+  function componentNavigate(prop, value) {
+    const { next, previous } = navigate(withComponent(current, prop, value));
+    if (onAssign) onAssign(next, previous);
+  }
+
   const loc = {
     assign(url) {
       const { next, previous } = navigate(url);
@@ -53,11 +140,21 @@ export function createLocation(baseUrl, options) {
     value(input) { return applyUrl(input); },
   });
   for (const prop of LOCATION_COMPONENTS) {
-    Object.defineProperty(loc, prop, {
+    const descriptor = {
       enumerable: true,
       configurable: true,
-      get() { return current[prop]; },
-    });
+      get() {
+        // Native getters read '' for a bare trailing '?' / '#' even though
+        // the href retains the separator.
+        if (prop === 'search' && current.search === '?') return '';
+        if (prop === 'hash' && current.hash === '#') return '';
+        return current[prop];
+      },
+    };
+    if (LOCATION_WRITABLE.includes(prop)) {
+      descriptor.set = (value) => { componentNavigate(prop, value); };
+    }
+    Object.defineProperty(loc, prop, descriptor);
   }
   Object.defineProperty(loc, 'href', {
     enumerable: true,

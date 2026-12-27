@@ -454,12 +454,102 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * `presentedFrames` are canvas2d presenter counters and stay 0 in `webgl2-3d`, where rendered
  * frames count into `sharedGlFrames` / `sharedGlPresentedFrames` instead; `presentSkipped` /
  * `presentErrors` are recorded for attribution (a persistent present throw also surfaces in
- * `diagnostics.errors`, which `buildSampleReport` gates on).
+ * `diagnostics.errors`, which `buildSampleReport` gates on). Media-gate evidence (M713):
+ * `mediaGatedFrames` mirrors `frames.mediaGatedFrames` (boot M683 R5); `pendingGameCallbacks`
+ * mirrors `lastFrame.pendingGameCallbacks` (the gated frame result) and falls back to
+ * `frameQueue.pending` when the last frame was not a gated frame — never fabricated.
+ * Media/image evidence (M728, follow-up to M696 gap #2/#5): `imageResources` carries a trimmed,
+ * bounded copy of the boot's media snapshot (`pending` / `gatedFrames` / gate timing counts,
+ * `docImages` loader counters, `svg` registry counters incl. `error` + `renderPlanSupported`,
+ * texture `uploaded`/`failed`/`pages`) so a standard sample report shows e.g. svg
+ * `error=14/renderPlanSupported=false` or a timed-out gate without a raw-diagnostics probe;
+ * per-source pending lists are reduced to counts (never copied verbatim). Assembly evidence
+ * (M728, M696 root-cause #1): `assembly` carries the runtime snapshot's `lastFrame` counters
+ * (`instanceCount` / `drawCalls` / `textureUploads`, normally under
+ * `diagnostics.assembly.diagnostics.lastFrame` or `diagnostics.assembly.stats.lastFrame`) plus
+ * `drawnBoxes` / `drawnTextRuns` / `drawnGlyphs`, so `instanceCount=0` on a pass is visible
+ * instead of reading as healthy. `layout` / `documentSync` carry their stats counters
+ * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. All shaped
+ * fields are recorded-only (never fail the report by themselves, M622/M713 precedent); missing
+ * or junk values stay `null`, never fabricated.
  */
+function finiteOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// M728: bounded counter shaping for the media/assembly/layout evidence blocks. Only finite
+// numbers, booleans and short strings survive; everything else (object/array payloads such as
+// per-source pending lists) is dropped instead of copied into the report.
+function shapeCountBlock(src, fields) {
+  if (!isObjectLike(src) || Array.isArray(src)) return null;
+  const out = {};
+  for (const field of fields) {
+    const v = src[field];
+    // Field kind is fixed by the boot contract: `timedOut` / `renderPlanSupported` are
+    // booleans, everything else in these blocks is a finite counter. Reading a number
+    // field as a string (or vice versa) is junk evidence and stays null.
+    if (field === 'timedOut' || field === 'renderPlanSupported') {
+      out[field] = typeof v === 'boolean' ? v : null;
+    } else if (typeof v === 'number') {
+      out[field] = finiteOrNull(v);
+    } else {
+      out[field] = null;
+    }
+  }
+  return out;
+}
+
+const IMAGE_RESOURCES_FIELDS = {
+  gate: ['timeoutMs', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames'],
+  docImages: ['loadCalls', 'decoded', 'failed', 'pending', 'fetchCalls', 'decodeCalls', 'dataUrlCalls'],
+  svg: ['entries', 'pending', 'ready', 'error', 'decodeInFlight', 'decodedTotal', 'failedTotal', 'renderPlanSupported'],
+  textures: ['uploaded', 'failed', 'pages', 'poolFree', 'poolRetired', 'reused', 'highWater'],
+};
+
+function shapeImageResourcesSummary(imageResources) {
+  if (!isObjectLike(imageResources)) return null;
+  const out = {
+    state: typeof imageResources.state === 'string' ? imageResources.state.slice(0, 64) : null,
+    pending: finiteOrNull(imageResources.pending),
+    gatedFrames: finiteOrNull(imageResources.gatedFrames),
+  };
+  for (const [section, fields] of Object.entries(IMAGE_RESOURCES_FIELDS)) {
+    out[section] = shapeCountBlock(imageResources[section], fields);
+  }
+  return out;
+}
+
+function shapeAssemblySummary(assembly) {
+  if (!isObjectLike(assembly)) return null;
+  const asmDiag = isObjectLike(assembly.diagnostics) ? assembly.diagnostics : null;
+  const asmStats = isObjectLike(assembly.stats) ? assembly.stats : null;
+  const asmLastFrame = (asmDiag && isObjectLike(asmDiag.lastFrame) ? asmDiag.lastFrame : null)
+    || (asmStats && isObjectLike(asmStats.lastFrame) ? asmStats.lastFrame : null);
+  const lastInstanceCount = finiteOrNull(asmStats ? asmStats.lastInstanceCount : null);
+  return {
+    present: true,
+    engine: asmDiag && typeof asmDiag.engine === 'string' ? asmDiag.engine.slice(0, 64) : null,
+    frameCount: finiteOrNull(asmDiag ? asmDiag.frameCount : null),
+    layoutCount: finiteOrNull(asmDiag ? asmDiag.layoutCount : null),
+    drawnBoxes: finiteOrNull(asmDiag ? asmDiag.drawnBoxes : null),
+    drawnTextRuns: finiteOrNull(asmDiag ? asmDiag.drawnTextRuns : null),
+    drawnGlyphs: finiteOrNull(asmDiag ? asmDiag.drawnGlyphs : null),
+    errorCount: finiteOrNull(asmDiag ? asmDiag.errorCount : null),
+    // `instanceCount` comes from the runtime lastFrame (diagnostics first, stats fallback);
+    // `lastInstanceCount` is the assembly stats twin — recorded separately, never merged.
+    instanceCount: asmLastFrame ? finiteOrNull(asmLastFrame.instanceCount) : lastInstanceCount,
+    lastInstanceCount,
+    drawCalls: asmLastFrame ? finiteOrNull(asmLastFrame.drawCalls) : finiteOrNull(asmDiag ? asmDiag.drawCalls : null),
+    textureUploads: asmLastFrame ? finiteOrNull(asmLastFrame.textureUploads) : null,
+  };
+}
+
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const frames = diag && isObjectLike(diag.frames) ? diag.frames : null;
+  const lastFrame = diag && isObjectLike(diag.lastFrame) ? diag.lastFrame : null;
+  const frameQueue = diag && isObjectLike(diag.frameQueue) ? diag.frameQueue : null;
   const scripts = diag && isObjectLike(diag.scripts) ? diag.scripts : null;
   const runtimeErrors = Array.isArray(s.runtimeErrors) ? s.runtimeErrors : [];
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
@@ -487,6 +577,10 @@ export function shapeDiagnosticsSummary(sample) {
     sharedGlPresentedFrames: frames && typeof frames.sharedGlPresentedFrames === 'number' && Number.isFinite(frames.sharedGlPresentedFrames) ? frames.sharedGlPresentedFrames : null,
     presentSkipped: frames && typeof frames.presentSkipped === 'number' && Number.isFinite(frames.presentSkipped) ? frames.presentSkipped : null,
     presentErrors: frames && typeof frames.presentErrors === 'number' && Number.isFinite(frames.presentErrors) ? frames.presentErrors : null,
+    mediaGatedFrames: frames && typeof frames.mediaGatedFrames === 'number' && Number.isFinite(frames.mediaGatedFrames) ? frames.mediaGatedFrames : null,
+    pendingGameCallbacks: lastFrame && typeof lastFrame.pendingGameCallbacks === 'number' && Number.isFinite(lastFrame.pendingGameCallbacks)
+      ? lastFrame.pendingGameCallbacks
+      : (frameQueue && typeof frameQueue.pending === 'number' && Number.isFinite(frameQueue.pending) ? frameQueue.pending : null),
     scripts: scripts
       ? {
         executed: typeof scripts.executed === 'number' ? scripts.executed : null,
@@ -503,6 +597,12 @@ export function shapeDiagnosticsSummary(sample) {
       : null,
     baseUrl: diag && typeof diag.baseUrl === 'string' ? diag.baseUrl : (typeof s.baseUrl === 'string' ? s.baseUrl : null),
     viewport: diag && isObjectLike(diag.viewport) ? diag.viewport : null,
+    // M728 evidence blocks (recorded-only, see shapeDiagnosticsSummary doc): media snapshot,
+    // assembly lastFrame counters, layout/documentSync stats. Absent sources stay null.
+    imageResources: diag ? shapeImageResourcesSummary(diag.imageResources) : null,
+    assembly: diag ? shapeAssemblySummary(diag.assembly) : null,
+    layout: diag ? shapeCountBlock(diag.layout, ['captures', 'boxes', 'providerCalls', 'hits', 'runtimeHits', 'runtimeQueries', 'fallbackHits', 'rootFallback', 'misses', 'pairedNodes']) : null,
+    documentSync: diag ? shapeCountBlock(diag.documentSync, ['pairedNodes', 'syncedRecords', 'styleRecords']) : null,
   };
 }
 

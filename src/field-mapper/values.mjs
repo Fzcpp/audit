@@ -216,6 +216,7 @@ function parseRgbChannel(token, label) {
 }
 
 function parseAlphaChannel(token, label) {
+  if (String(token).trim().toLowerCase() === 'none') return 1;
   const match = NUM_PREFIX_RE.exec(token);
   if (!match) throw new RangeError(`${label}: invalid alpha channel ${token}`);
   const value = Number(match[1]);
@@ -284,10 +285,13 @@ function parseFunctionalHsl(name, body, label) {
   let lToken;
   let aToken;
   if (text.includes(',')) {
+    // Legacy comma syntax: hsl()/hsla() are aliases (CSS Color 4) — a 4th
+    // comma component is alpha and 3 components need no alpha, whichever
+    // name is used. A slash alpha may not be mixed with comma channels.
     if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash in ${name}()`);
     const parts = text.split(',').map((part) => part.trim());
-    if (parts.length !== (name === 'hsla' ? 4 : 3)) {
-      throw new RangeError(`${label}: ${name}() expects ${name === 'hsla' ? 4 : 3} components`);
+    if (parts.length !== 3 && parts.length !== 4) {
+      throw new RangeError(`${label}: ${name}() expects 3 components, or 4 with alpha`);
     }
     [hToken, sToken, lToken, aToken] = parts;
   } else {
@@ -296,18 +300,31 @@ function parseFunctionalHsl(name, body, label) {
     const channels = slash[0].trim().split(/\s+/).filter(Boolean);
     if (channels.length !== 3) throw new RangeError(`${label}: hsl space syntax requires 3 channels`);
     [hToken, sToken, lToken] = channels;
-    if (slash.length === 2) aToken = slash[1].trim();
+    if (slash.length === 2) {
+      aToken = slash[1].trim();
+      if (!aToken || /\s/.test(aToken)) throw new RangeError(`${label}: invalid alpha token in ${name}(${body})`);
+    }
   }
-  const hm = NUM_PREFIX_RE.exec(hToken || '');
-  if (!hm) throw new RangeError(`${label}: invalid hue ${hToken}`);
-  const h = hueToRgbHue(Number(hm[1]), hm[2].toLowerCase(), label);
-  const sMatch = NUM_PREFIX_RE.exec(sToken || '');
-  const lMatch = NUM_PREFIX_RE.exec(lToken || '');
-  if (!sMatch || sMatch[2] !== '%' || !lMatch || lMatch[2] !== '%') {
-    throw new RangeError(`${label}: hsl saturation/lightness must be percentages`);
+  // `none` components take their initial value (hue 0, saturation/lightness
+  // 0%, alpha 1), matching air-style. parseColor lowercases the input unless
+  // a var() reference is present, so this also covers direct NONE tokens.
+  const isNone = (token) => String(token || '').trim().toLowerCase() === 'none';
+  let h = 0;
+  if (!isNone(hToken)) {
+    const hm = NUM_PREFIX_RE.exec(hToken || '');
+    if (!hm) throw new RangeError(`${label}: invalid hue ${hToken}`);
+    h = hueToRgbHue(Number(hm[1]), hm[2].toLowerCase(), label);
   }
-  const s = clamp01(Number(sMatch[1]) / 100);
-  const l = clamp01(Number(lMatch[1]) / 100);
+  const parseHslPercent = (token) => {
+    if (isNone(token)) return 0;
+    const match = NUM_PREFIX_RE.exec(token || '');
+    if (!match || match[2] !== '%') {
+      throw new RangeError(`${label}: hsl saturation/lightness must be percentages`);
+    }
+    return clamp01(Number(match[1]) / 100);
+  };
+  const s = parseHslPercent(sToken);
+  const l = parseHslPercent(lToken);
   const a = aToken !== undefined ? parseAlphaChannel(aToken, label) : 1;
   if (s === 0) return [l, l, l, a];
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
@@ -620,10 +637,13 @@ export function parseColor(raw, ctx) {
       const slash = fn.args.trim().split('/');
       if (slash.length > 2) throw new RangeError(`${label}: invalid color() form color(${fn.args})`);
       const tokens = slash[0].trim().split(/\s+/).filter(Boolean);
-      if (tokens[0] !== 'srgb' || tokens.length !== 4) {
+      if (tokens[0]?.toLowerCase() !== 'srgb' || tokens.length !== 4) {
         throw new RangeError(`${label}: unsupported color() form color(${fn.args})`);
       }
+      // `none` components take their initial value (0; alpha 1), matching
+      // air-style. parseAlphaChannel already handles `none` for the alpha.
       const srgb = tokens.slice(1, 4).map((tok) => {
+        if (tok.trim().toLowerCase() === 'none') return 0;
         if (tok.endsWith('%')) return clamp01(toFiniteNumber(tok.slice(0, -1), label) / 100);
         return clamp01(toFiniteNumber(tok, label));
       });

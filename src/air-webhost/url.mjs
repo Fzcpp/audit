@@ -68,7 +68,7 @@ function utf8PercentEncode(cp) {
   return out;
 }
 
-function encodeUrlText(text, mode) {
+export function encodeUrlText(text, mode) {
   let out = '';
   const s = String(text == null ? '' : text);
   for (let i = 0; i < s.length; i += 1) {
@@ -141,30 +141,35 @@ export function parseUrl(input) {
       rest = '';
     }
   }
-  let hash = '';
+  let rawHash = null;
   const hashIdx = rest.indexOf('#');
   if (hashIdx >= 0) {
-    hash = rest.slice(hashIdx);
+    rawHash = rest.slice(hashIdx + 1);
     rest = rest.slice(0, hashIdx);
   }
-  let search = '';
+  let rawSearch = null;
   const queryIdx = rest.indexOf('?');
   if (queryIdx >= 0) {
-    search = rest.slice(queryIdx);
+    rawSearch = rest.slice(queryIdx + 1);
     rest = rest.slice(0, queryIdx);
   }
   let pathname = rest;
   if (special && hasAuthority && pathname === '') pathname = '/';
   const { host, hostname, port } = splitAuthority(authority, scheme);
   pathname = encodeUrlText(pathname, 'path');
-  search = search === '' ? '' : '?' + encodeUrlText(search.slice(1), 'query');
-  hash = hash === '' ? '' : '#' + encodeUrlText(hash.slice(1), 'hash');
+  const hasSearch = rawSearch !== null;
+  const search = hasSearch ? '?' + encodeUrlText(rawSearch, 'query') : '';
+  const hasHash = rawHash !== null;
+  const hash = hasHash ? '#' + encodeUrlText(rawHash, 'hash') : '';
+  // Trailing '?' / '#' (empty query/fragment) stay in the href like native
+  // URLs, with search/hash getters reading '' respectively; the hasSearch /
+  // hasHash flags let the location component setters preserve them.
   const href = protocol + (hasAuthority ? '//' + host : '') + pathname + search + hash;
   let origin = 'null';
   if (hasAuthority && host && (scheme === 'http' || scheme === 'https' || scheme === 'ws' || scheme === 'wss' || scheme === 'ftp')) {
     origin = protocol + '//' + host;
   }
-  return { href, protocol, host, hostname, port, pathname, search, hash, origin, scheme };
+  return { href, protocol, host, hostname, port, pathname, search, hash, origin, scheme, hasSearch, hasHash };
 }
 
 function isSingleDotSegment(seg) {
@@ -217,26 +222,29 @@ export function resolveUrl(input, baseHref) {
     return base.protocol + authority + base.pathname + base.search + '#' + encodeUrlText(rawInput.slice(1), 'hash');
   }
   if (rawInput === '') {
-    return base.protocol + authority + base.pathname + base.search;
+    // Empty reference drops the base fragment (native) but keeps a bare
+    // trailing '?' (empty query stays present).
+    return base.protocol + authority + base.pathname + (base.hasSearch ? base.search : '');
   }
   let rest = rawInput;
   if (isSpecialScheme(base.scheme)) rest = rest.replace(/\\/g, '/');
-  let hash = '';
+  let fragment = null;
   const hashIdx = rest.indexOf('#');
   if (hashIdx >= 0) {
-    hash = rest.slice(hashIdx);
+    fragment = rest.slice(hashIdx + 1);
     rest = rest.slice(0, hashIdx);
   }
-  let rawSearch = '';
+  let query = null;
   const queryIdx = rest.indexOf('?');
   if (queryIdx >= 0) {
-    rawSearch = rest.slice(queryIdx);
+    query = rest.slice(queryIdx + 1);
     rest = rest.slice(0, queryIdx);
   }
-  const search = rawSearch === '' ? '' : '?' + encodeUrlText(rawSearch.slice(1), 'query');
-  const hashOut = hash === '' ? '' : '#' + encodeUrlText(hash.slice(1), 'hash');
+  const search = query === null ? '' : '?' + encodeUrlText(query, 'query');
+  const hashOut = fragment === null ? '' : '#' + encodeUrlText(fragment, 'hash');
   if (rest === '') {
-    return base.protocol + authority + base.pathname + (rawSearch !== '' ? search : base.search) + hashOut;
+    const keptSearch = query !== null ? search : (base.hasSearch ? base.search : '');
+    return base.protocol + authority + base.pathname + keptSearch + hashOut;
   }
   let pathname;
   if (rest.startsWith('/')) {
@@ -396,9 +404,14 @@ export class VURLSearchParams {
     this._entries.push([String(name), String(value)]);
   }
 
-  delete(name) {
+  delete(name, value) {
     const target = String(name);
-    this._entries = this._entries.filter(([key]) => key !== target);
+    if (value === undefined) {
+      this._entries = this._entries.filter(([key]) => key !== target);
+      return;
+    }
+    const targetValue = String(value);
+    this._entries = this._entries.filter(([key, existing]) => key !== target || existing !== targetValue);
   }
 
   get(name) {
@@ -414,9 +427,11 @@ export class VURLSearchParams {
     return out;
   }
 
-  has(name) {
+  has(name, value) {
     const target = String(name);
-    return this._entries.some(([key]) => key === target);
+    if (value === undefined) return this._entries.some(([key]) => key === target);
+    const targetValue = String(value);
+    return this._entries.some(([key, existing]) => key === target && existing === targetValue);
   }
 
   set(name, value) {
@@ -446,7 +461,10 @@ export class VURLSearchParams {
     if (typeof callback !== 'function') {
       throw new TypeError('URLSearchParams.forEach requires a callback function');
     }
-    for (const [key, value] of this._entries.slice()) callback.call(thisArg, value, key, this);
+    for (let index = 0; index < this._entries.length; index += 1) {
+      const [key, value] = this._entries[index];
+      callback.call(thisArg, value, key, this);
+    }
   }
 
   *keys() {

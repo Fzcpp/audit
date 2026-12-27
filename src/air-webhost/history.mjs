@@ -4,16 +4,28 @@
  * external location.assign/replace navigation records new/replaced entries via
  * the internal _recordPush/_recordReplace hooks, keeping the stack consistent.
  * Traversal dispatches `popstate` on the window via the injected
- * `dispatchPopState(state)` callback.
+ * `dispatchPopState(state, previousUrl, nextUrl)` callback, where
+ * `previousUrl` is the URL of the entry being left (captured before the index
+ * moves), so the host can attribute a fragment-only traversal to the correct
+ * oldURL instead of relying on any separately tracked href — silent
+ * pushState/replaceState moves never disturb that attribution. pushState /
+ * replaceState throw a SecurityError synchronously when the resolved URL is
+ * cross-origin (or has a different origin) relative to the current location,
+ * leaving the stack and location untouched, like real History methods.
  */
-import { resolveUrl } from './url.mjs';
+import { parseUrl, resolveUrl } from './url.mjs';
+
+function originOf(href) {
+  const parsed = parseUrl(String(href == null ? '' : href));
+  return parsed ? parsed.origin : 'null';
+}
 
 function normalizeState(state) {
   return state === undefined ? null : state;
 }
 
 /**
- * @param {{ location: object, dispatchPopState: (state: any) => void }} options
+ * @param {{ location: object, dispatchPopState: (state: any, previousUrl?: string, nextUrl?: string) => void }} options
  */
 export function createHistory(options) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -41,10 +53,23 @@ export function createHistory(options) {
     entries[index] = { url, state: null };
   }
 
+  function resolvePushUrl(url) {
+    const entryUrl = resolveUrl(String(url), loc.href);
+    const nextOrigin = originOf(entryUrl);
+    const currentOrigin = originOf(loc.href);
+    if (nextOrigin !== currentOrigin) {
+      const err = new Error(`Cannot access a cross-origin state object from location '${currentOrigin}' for '${entryUrl}'`);
+      err.name = 'SecurityError';
+      err.code = 18;
+      throw err;
+    }
+    return entryUrl;
+  }
+
   function pushState(state, _title, url) {
     let entryUrl = loc.href;
     if (url !== undefined && url !== null) {
-      entryUrl = resolveUrl(String(url), loc.href);
+      entryUrl = resolvePushUrl(url);
       applyLocation(entryUrl);
     }
     entries.length = index + 1;
@@ -55,7 +80,7 @@ export function createHistory(options) {
   function replaceState(state, _title, url) {
     let entryUrl = entries[index].url;
     if (url !== undefined && url !== null) {
-      entryUrl = resolveUrl(String(url), loc.href);
+      entryUrl = resolvePushUrl(url);
       applyLocation(entryUrl);
     }
     entries[index] = { url: entryUrl, state: normalizeState(state) };
@@ -66,9 +91,10 @@ export function createHistory(options) {
     if (!Number.isFinite(n) || n === 0) return;
     const target = index + Math.trunc(n);
     if (target < 0 || target >= entries.length || target === index) return;
+    const previousUrl = entries[index].url;
     index = target;
     applyLocation(entries[index].url);
-    dispatchPopState(entries[index].state);
+    dispatchPopState(entries[index].state, previousUrl, entries[index].url);
   }
 
   const history = {

@@ -475,6 +475,9 @@ function restoreState(gl, saved) {
 const UNIFORM_LOCATIONS = new WeakMap();
 
 export function createLayerCompositor(options = {}) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('createLayerCompositor: options object is required');
+  }
   const { gl, fboPool, renderer = null } = options;
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
     throw new TypeError('createLayerCompositor: gl is required');

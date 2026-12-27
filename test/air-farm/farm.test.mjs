@@ -119,7 +119,7 @@ test('parseArgs 解析 node-tests 默认值与全部 flag', () => {
   assert.equal(def.timeoutMs, 180000);
   assert.equal(def.keep, false);
   assert.equal(def.host, 'audit-tencent');
-  assert.deepEqual(def.include, ['src', 'tools', 'test', 'package.json']);
+  assert.deepEqual(def.include, ['src', 'tools', 'test', 'crates', 'package.json']);
 
   const custom = parseArgs([
     'node-tests', '--dir=/a/b', '--shards', '3', '--pattern', 'a,b/*', '--timeout-ms=5000',

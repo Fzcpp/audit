@@ -98,9 +98,15 @@
  *   每个被处理的输入与焦点切换也会对账。
  *   仅桥驱动的焦点切换（指针按压、Tab）在不冒泡的 `blur`/`focus` 之后附加冒泡的
  *   `focusout`/`focusin`（不可取消，`relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属
- *   原元素时派发，避免重入改焦后过期）。已知边界：桥外的程序化 `node.focus()/blur()` 只发不冒泡
- *   事件，桥不为其合成 `focusin`/`focusout`（文档捕获观察仅做 `:focus` 伪类对账；给外部调用补齐
- *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
+ *   原元素时派发，避免重入改焦后过期）。M722 收口：桥外的程序化 `node.focus()/blur()`
+ *   同样完整——常驻捕获观察按 lastExternalFocusOwner 在目标派发前补齐本体事件的
+ *   `relatedTarget`（blur→当前 activeElement、focus→前任归属者，前任为 body 时 null），
+ *   切换时先给前任补发非冒泡 `blur`+冒泡 `focusout` 再走目标 `focus`/`focusin`，落定后
+ *   补发冒泡对偶（不可取消，重入深度上限 8；重复 focus()/无归属 blur() 不合成对偶）。
+ *   已知残差：祖先捕获在文档观察者之后 stopPropagation 时，本体不抵达目标而
+ *   观察者已合成的对偶成为悬挂通知（浏览器中本体与对偶由同一 focusing steps
+ *   派发、拦截只影响本体传播）；不绕过用户传播控制，伪类对账仍由
+ *   handleInput 入口 reconcile 兜底。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   `dispose()` 时移除该监听。
  * - 焦点环语义（M662，M671 模态提升、M687 同元素对账）：桥驱动焦点（指针按压、Tab）同步
@@ -142,8 +148,13 @@
  *   `doc.defaultView`（经 air-vnode events.mjs 的 defaultView 路径）。
  * - `Tab` / `Shift+Tab`（keydown 未被阻止时）：按 Tab 顺序循环移动焦点（正值 tabindex 优先，其后 DOM 序；
  *   跳过 disabled/hidden/样式隐藏与负 tabindex），派发 blur/focus 并同步 `:focus`。
- * - `Enter` / 空格（keydown 未被阻止且非 repeat）在可激活的焦点元素（button、按钮型 input、
- *   带 href 的 a/area、summary、role=button）上合成 click（`detail: 0`、`fromKeyboard: true`）。
+ * - `Enter`（keydown 未被阻止且非 repeat）在链接/按钮/summary/role=button 上合成 click
+ *   （`detail: 0`、`fromKeyboard: true`）；checkbox/radio 上 Enter 不切换（浏览器行为）。
+ *   空格在 **keyup** 时合成 click（keydown 未被阻止且非 repeat、抬起时焦点未易主才激活）：
+ *   作用于 button/role=button/checkbox/radio，不作用于链接（M722 对齐浏览器时序分工）。
+ *   M722：click 目标为 details 的首个 summary 子元素时，在 click 派发后切换其
+ *   `details` 父元素的 `open` 属性（有则删、无则置空串），对齐浏览器 summary 激活；
+ *   click 被 preventDefault 时不切换。
  *
  * ## 指针捕获
  * - 显式释放触摸按压上的捕获后隐式捕获不再复活（见上文触摸映射），下文「后续重定向」
@@ -187,7 +198,7 @@ import {
   defaultGetLayoutOf, defaultStyleOfNode, hitTestDocument, readStyleInfo,
 } from './hit-test.mjs';
 import {
-  collectRadioGroupMembers,
+  collectRadioGroupMembers, firstSummaryChildOf,
   isActivatableElement, isDisabledForInteraction, isFocusableElement,
   isLabelableElement, nearestFocusable, nextTabTarget, tabIndexAttribute,
 } from './focus.mjs';
@@ -338,6 +349,14 @@ export function createAirInputBridge(options = {}) {
   let labelActivationDepth = 0;
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
+  // M722：外部程序化 focus()/blur() 的追踪态（收口 bridge.mjs 旧「已知边界」）。
+  // lastExternalFocusOwner：桥外最后观察到的真实焦点归属者（元素或 body/null），
+  // 用于在捕获阶段为外部 focus/blur 补 relatedTarget 并在派发后合成冒泡对偶。
+  // externalFocusPairDepth：合成对偶派发期间的重入深度上限（与桥驱动对齐 8）。
+  let lastExternalFocusOwner = null;
+  let externalFocusPairDepth = 0;
+  // M722：Space keydown 记下待激活元素，keyup 时（未被阻止且焦点未易主）才合成 click。
+  let spacePressPending = null;
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -707,6 +726,117 @@ export function createAirInputBridge(options = {}) {
     syncFocusObserver();
   }
 
+  // M722：外部程序化 focus()/blur() 观察（捕获阶段，doc 级）。
+  //
+  // 浏览器中 node.focus()/blur() 同样派发完整的 blur/focusout→focus/focusin
+  // 序列且各事件 relatedTarget 指向新/旧焦点元素；air-vnode 的 focus()/blur()
+  // 只发不冒泡本体且 relatedTarget 为 undefined（见 nodes.mjs）。桥在捕获阶段
+  // （目标派发前）按 lastExternalFocusOwner 补齐 relatedTarget，并据派发后
+  // activeElement 是否仍归属目标，在同一调用栈内补发冒泡的 focusout/focusin
+  // 对偶（不可取消，relatedTarget 与本体一致）。仅当本次外部调用确实改变了
+  // 焦点归属时才合成对偶：对已聚焦元素的重复 focus()、对未聚焦元素的
+  // blur() 只对账伪类、不合成对偶（与桥驱动同元素路径不重发焦点事件一致）。
+  // 桥自有派发（syntheticFocusPairDepth>0）不经本路径：focusElement 已先行
+  // 更新归属跟踪，本观察者只做 lastExternalFocusOwner 同步（捕获时 activeElement
+  // 已经是新元素）。
+  function observeExternalFocusBlur(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    const type = ev.type;
+    if (type !== 'focus' && type !== 'blur') return;
+    const target = ev.target;
+    if (!target || typeof target !== 'object' || target.nodeType !== 1) return;
+    const relatedForBlur = () => {
+      const nowActive = activeElementNode();
+      // 失焦落到 body/null 时浏览器 relatedTarget 为 null（不指向 body 元素）。
+      return nowActive && nowActive !== target && nowActive !== doc.body ? nowActive : null;
+    };
+    // M722：文档捕获观察者在祖先捕获之前运行（仅当祖先在桥创建后才注册捕获
+    // 监听时顺序才可能被改写）。合成对偶前无法预知后续拦截，故对 blur 本体
+    // 派发完成后的实际抵达结果在落定检查中核验——见下方注释块（保持简单）：
+    // 若祖先后续 stopPropagation，本体不抵达目标且观察者已发的对偶成为
+    // 悬挂通知；已知残差（见 bridge 头注释），不绕过用户传播控制。
+    if (syntheticFocusPairDepth > 0 || externalFocusPairDepth > 0) {
+      // 桥驱动（或本观察者补发对偶）的本体派发：捕获时已切换/未切换，只同步归属。
+      lastExternalFocusOwner = activeElementNode() || null;
+      reconcileFocusPseudo();
+      return;
+    }
+    if (type === 'blur') {
+      const prevOwner = lastExternalFocusOwner;
+      const wasOwner = prevOwner === target;
+      const related = wasOwner ? relatedForBlur() : null;
+      try { ev.relatedTarget = related; } catch { /* 只读事件：放弃补齐 */ }
+      reconcileFocusPseudo();
+      if (wasOwner && activeElementNode() !== target) {
+        // 最后一个归属者在本次 blur 后仍是 activeElement 时（处理器内重入改焦
+        // 把焦点抢回 target），与桥驱动口径一致不发过期 focusout，并把归属
+        // 同步到真实 activeElement（外部调用的后续补偿由其自身 focus 观察处理）。
+        dispatchExternalFocusPair('focusout', target, related);
+        stats.blurChanges += 1;
+      }
+      lastExternalFocusOwner = activeElementNode() || null;
+      return;
+    }
+    // type === 'focus'
+    const prevOwner = lastExternalFocusOwner;
+    const changed = prevOwner !== target;
+    const related = changed
+      ? (prevOwner && prevOwner !== doc.body ? prevOwner : null)
+      : null;
+    // 重复 focus()（未切换）也补齐 relatedTarget=null（air-vnode 本体为 undefined）。
+    try { ev.relatedTarget = related; } catch { /* 只读事件：放弃补齐 */ }
+    if (changed) {
+      // air-vnode focus() 不对前任派发 blur：切换时先在前任元素上补发
+      // blur（不冒泡，relatedTarget=新元素）+ focusout，再走目标 focus/focusin，
+      // 与浏览器 focusing steps 的事件顺序一致。前任已脱离文档时跳过前任对偶。
+      if (prevOwner && prevOwner !== doc.body && prevOwner !== target
+        && connectedToDoc(prevOwner)) {
+        dispatchExternalBlurBody(prevOwner, target);
+        dispatchExternalFocusPair('focusout', prevOwner, target);
+        stats.blurChanges += 1;
+      }
+    }
+    reconcileFocusPseudo();
+    if (changed && activeElementNode() === target) {
+      dispatchExternalFocusPair('focusin', target, related);
+      stats.focusChanges += 1;
+    }
+    lastExternalFocusOwner = activeElementNode() || null;
+  }
+
+  // 外部切换时给前任元素补发的非冒泡 blur 本体（depth 守卫使嵌套观察只同步归属）。
+  function dispatchExternalBlurBody(target, relatedTarget) {
+    if (!target || externalFocusPairDepth >= 8) return;
+    externalFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent('blur', {
+        bubbles: false,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      externalFocusPairDepth -= 1;
+    }
+  }
+
+  function dispatchExternalFocusPair(bubbleType, target, relatedTarget) {
+    if (externalFocusPairDepth >= 8) return;
+    externalFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent(bubbleType, {
+        bubbles: true,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      externalFocusPairDepth -= 1;
+    }
+  }
+
   function reconcileFocusPseudo() {
     const active = activeElementNode();
     for (const node of [...bridgeFocusNodes]) {
@@ -760,8 +890,8 @@ export function createAirInputBridge(options = {}) {
     if (shouldAttach === focusObserverAttached) return;
     if (shouldAttach) {
       try {
-        doc.addEventListener('blur', reconcileFocusPseudo, true);
-        doc.addEventListener('focus', reconcileFocusPseudo, true);
+        doc.addEventListener('blur', observeExternalFocusBlur, true);
+        doc.addEventListener('focus', observeExternalFocusBlur, true);
         focusObserverAttached = true;
       } catch {
         stats.errors += 1;
@@ -770,8 +900,8 @@ export function createAirInputBridge(options = {}) {
     }
     try {
       if (typeof doc.removeEventListener === 'function') {
-        doc.removeEventListener('blur', reconcileFocusPseudo, true);
-        doc.removeEventListener('focus', reconcileFocusPseudo, true);
+        doc.removeEventListener('blur', observeExternalFocusBlur, true);
+        doc.removeEventListener('focus', observeExternalFocusBlur, true);
       }
     } catch {
       stats.errors += 1;
@@ -1315,6 +1445,9 @@ export function createAirInputBridge(options = {}) {
     setFocusPseudo(el, true);
     syncFocusRingPseudos(el, lastFocusModality);
     dispatchFocusEvent('focus', el, relatedTarget || prevFocused);
+    // M722：桥驱动切换落地后同步外部归属跟踪（后续外部 focus()/blur() 的
+    // relatedTarget 与对偶合成以真实归属为准；重入改焦时以派发后实际归属为准）。
+    lastExternalFocusOwner = activeElementNode() || null;
     scrollIntoViewForFocus(el);
     stats.focusChanges += 1;
     return true;
@@ -1328,6 +1461,7 @@ export function createAirInputBridge(options = {}) {
     clearFocusRingPseudos();
     if (doc.activeElement === prev) doc.activeElement = doc.body || doc.documentElement || null;
     dispatchFocusEvent('blur', prev, relatedTarget);
+    lastExternalFocusOwner = activeElementNode() || null;
     stats.blurChanges += 1;
     return true;
   }
@@ -1563,6 +1697,23 @@ export function createAirInputBridge(options = {}) {
           } else if (changed && isNodeChecked(target)) {
             fireInputAndChange(target);
           }
+        }
+      }
+      // M722：summary 激活行为——click 目标为 details 首个 summary 子元素且未被
+      // preventDefault 时切换父 details 的 open 属性（与 checkbox 预切换同段，原子）。
+      // 规范口径：仅 details 的第一个元素子 summary 的激活切换 open，其余 summary
+      // 点击只派发 click 不切换（focus.mjs isFocusableSummary 同口径）。
+      if (tagUpper(target) === 'SUMMARY' && connectedToDoc(target)) {
+        const parent = target.parentNode;
+        if (parent && parent.nodeType === 1 && tagUpper(parent) === 'DETAILS'
+          && firstSummaryChildOf(parent) === target
+          && typeof parent.getAttribute === 'function'
+          && typeof parent.setAttribute === 'function'
+          && typeof parent.removeAttribute === 'function') {
+          try {
+            if (parent.getAttribute('open') !== null) parent.removeAttribute('open');
+            else parent.setAttribute('open', '');
+          } catch { /* 宿主只读属性忽略 */ }
         }
       }
       // label 激活行为：对非 interactive 后代的 label 点击聚焦并转发 click 到 labeled control。
@@ -2368,6 +2519,30 @@ export function createAirInputBridge(options = {}) {
     return key === 'Enter' || key === ' ' || key === 'Spacebar' || code === 'Space' || code === 'NumpadEnter';
   }
 
+  // M722：键盘激活的浏览器分工——Enter 激活链接/按钮/summary（非 checkbox/radio，
+  // 浏览器中 Enter 不切换勾选）；Space 仅在 keyup 激活按钮/role=button/checkbox/radio，
+  // 且不激活链接（Space 在链接上滚动页面）。`isActivatableForKey(el, isSpace)` 按此分工。
+  function isSpaceActivationKey(key, code) {
+    return key === ' ' || key === 'Spacebar' || code === 'Space';
+  }
+
+  function isActivatableForKey(el, isSpace) {
+    if (!el || typeof el !== 'object') return false;
+    if (isSpace) {
+      const type = inputTypeLower(el);
+      if (type === 'checkbox' || type === 'radio') return true;
+      const tag = tagUpper(el);
+      if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
+      if (tag === 'A' || tag === 'AREA') return false;
+      const role = readAttrSafe(el, 'role');
+      return role !== null && role.trim().toLowerCase() === 'button';
+    }
+    // Enter：链接/按钮/summary 可激活；checkbox/radio 不激活。
+    const type = inputTypeLower(el);
+    if (type === 'checkbox' || type === 'radio') return false;
+    return isActivatableElement(el);
+  }
+
   function isStyleDisplayNone(node) {
     return styleInfoOf(node).displayNone;
   }
@@ -2481,18 +2656,36 @@ export function createAirInputBridge(options = {}) {
       buttons: 0,
     });
     dispatchEventSafe(target, ev);
+    // M722：Space 在 keyup 时激活（浏览器在按下与抬起之间保持按钮 :active 态的时序；
+    // Enter 在 keydown 激活）。两者都要求对应相位事件未被 preventDefault。
+    // Space keydown 排空既有待激活状态（keydown 被阻止或焦点在按压期间易主时不激活）。
+    if (phase === 'keydown' && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
+      spacePressPending = activeFocusable && !ev.defaultPrevented
+        && isActivatableForKey(active, true) ? active : null;
+    }
     if (phase === 'keydown' && !ev.defaultPrevented) {
       if (norm.key === 'Tab') {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
       } else if (isRadioArrowKey(norm.key) && activeFocusable
         && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
         moveRadioSelectionByArrow(active, norm.key);
-      } else if (isActivationKey(norm.key, norm.code) && !norm.repeat) {
-        // 激活键（Space/Enter）同样经顶部 qualifying-keydown 路径提升键盘模态（M687/M698）。
-        if (activeFocusable && isActivatableElement(active)) {
+      } else if (isActivationKey(norm.key, norm.code) && !isSpaceActivationKey(norm.key, norm.code)
+        && !norm.repeat) {
+        // Enter（非 Space 家族）：keydown 激活链接/按钮/summary（M687/M698 提升保留）。
+        if (activeFocusable && isActivatableForKey(active, false)) {
           dispatchKeyboardClick(active, norm);
         }
       }
+    } else if (phase === 'keyup' && !ev.defaultPrevented
+      && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
+      const toClick = spacePressPending;
+      spacePressPending = null;
+      if (toClick && activeFocusable && active === toClick
+        && isActivatableForKey(toClick, true)) {
+        dispatchKeyboardClick(toClick, norm);
+      }
+    } else if (phase === 'keyup') {
+      spacePressPending = null;
     }
     stats[phase] += 1;
     recordLastEvent(phase, { timeStamp: norm.timeStamp, key: norm.key, code: norm.code });

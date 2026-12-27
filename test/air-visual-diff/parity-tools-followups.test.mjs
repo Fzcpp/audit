@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 
 import {
   PARITY_SCHEMA,
+  PARITY_SCHEMA_VERSION,
   evaluateParityCell,
   buildParitySummary,
   exitCodeForParityReport,
@@ -35,13 +36,13 @@ function matrixCell(label, diffPixels) {
 
 function greenParity() {
   return {
-    schema: PARITY_SCHEMA, pass: true, ok: true,
+    schema: PARITY_SCHEMA, schemaVersion: PARITY_SCHEMA_VERSION, pass: true, ok: true,
     windowValid: false, perfClaim: false,
     cellCount: 1, passedCells: 1, failedCells: 0, failedChecks: [],
     thresholds: { maxDiffPixels: 0, maxDiffRatio: 0, maxChannelDiff: 0, maxInkMass: 0, maxHotspotTiles: 0, tolerance: 0 },
     thresholdsUniform: true, reasons: [],
     cells: [{
-      pass: true, visualPass: true, samplePass: true, reasons: [],
+      pass: true, ok: true, visualPass: true, samplePass: true, reasons: [],
       sample: { pass: true, failedChecks: [], checks: { visual: { pass: true, reasonCount: 0, status: 'evaluated' } } },
       visual: { diffPixels: 0, thresholdPass: true },
     }],
@@ -76,7 +77,7 @@ test('M695 G3: CLI numeric garbage refused at parse time (finite; thresholds >= 
   assert.throws(() => parseMatrixArgs(['--max-diff-ratio', '-1']), /threshold maxDiffRatio/);
   assert.throws(() => parseCompareArgs(['--max-ink-mass', 'xyz']), /threshold maxInkMass/);
   assert.throws(() => parseCompareArgs(['--tolerance', '-5']), /threshold tolerance/);
-  assert.throws(() => parseCompareArgs(['--width', 'abc']), /must be a finite number/);
+  assert.throws(() => parseCompareArgs(['--width', 'abc']), /width must be a positive integer/);
   // Valid values still parse.
   assert.deepEqual(parseMatrixArgs(['--max-diff-pixels', '3', '--tolerance', '4']).thresholds, { maxDiffPixels: 3 });
   assert.equal(parseCompareArgs(['--tolerance', '255']).tolerance, 255);

@@ -435,10 +435,13 @@ test('Enter and Space activate focused button-like controls with detail 0 click'
 
   clicks.length = 0;
   assert.equal(key(' '), true);
-  assert.deepEqual(clicks, [[btn, 0, true, true, true]]);
+  assert.deepEqual(clicks, [], 'M722: Space activates on keyup, not keydown');
+  h.bridge.handleInput(ev('keyup', 0, 0, { key: ' ', timeStamp: 5001 }));
+  assert.deepEqual(clicks, [[btn, 0, true, true, true]], 'Space keyup activates the button');
 
   clicks.length = 0;
   assert.equal(key('Spacebar', { code: 'Space' }), true);
+  h.bridge.handleInput(ev('keyup', 0, 0, { key: 'Spacebar', code: 'Space', timeStamp: 5002 }));
   assert.deepEqual(clicks, [[btn, 0, true, true, true]]);
 
   clicks.length = 0;
@@ -466,6 +469,8 @@ test('Enter and Space activate focused button-like controls with detail 0 click'
   focusViaPointer(210, 10, 3000);
   clicks.length = 0;
   key(' ');
+  assert.deepEqual(clicks, [], 'M722: Space on role=button waits for keyup');
+  h.bridge.handleInput(ev('keyup', 0, 0, { key: ' ', timeStamp: 5003 }));
   assert.deepEqual(clicks, [[roleBtn, 0, true, true, true]]);
 
   focusViaPointer(310, 10, 4000);

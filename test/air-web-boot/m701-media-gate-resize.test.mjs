@@ -535,7 +535,7 @@ test('m701 R6: resize fired from a present hook does not nest a frame; applied o
     assert.equal(t.harness.renderFrameTimestamps[0], 16);
     assert.equal(t.harness.presentCalls, 1, 'deferred layout pass suspends the canvas2d present hook');
     let resizeDiag = t.boot.getDiagnostics().resize;
-    assert.deepEqual(resizeDiag, { pending: null, deferred: 1, coalesced: 0, applied: 1 });
+    assert.deepEqual(resizeDiag, { pending: null, deferred: 1, coalesced: 0, applied: 1, flushCapped: 0 });
 
     // Resizes outside a frame keep the M561 synchronous behavior.
     t.hostBundle.emitResize({ width: 640, height: 360, dpr: 1 });
@@ -544,7 +544,7 @@ test('m701 R6: resize fired from a present hook does not nest a frame; applied o
     assert.equal(t.harness.renderFrameTimestamps.length, 3);
     assert.equal(t.harness.presentCalls, 1);
     resizeDiag = t.boot.getDiagnostics().resize;
-    assert.deepEqual(resizeDiag, { pending: null, deferred: 1, coalesced: 0, applied: 2 });
+    assert.deepEqual(resizeDiag, { pending: null, deferred: 1, coalesced: 0, applied: 2, flushCapped: 0 });
   } finally {
     t.boot.dispose();
   }
@@ -582,7 +582,7 @@ test('m701 R6: resizes fired from a game rAF callback during the drain coalesce 
     assert.equal(t.boot.window.innerWidth, 700);
     assert.equal(t.harness.renderFrameTimestamps.length, 2, 'outer frame + single coalesced deferred layout pass');
     assert.equal(t.harness.presentCalls, 1);
-    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 3, coalesced: 2, applied: 1 });
+    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 3, coalesced: 2, applied: 1, flushCapped: 0 });
   } finally {
     t.boot.dispose();
   }
@@ -615,7 +615,7 @@ test('m701 R6: a deferred resize that returns to the applied viewport cancels th
     assert.deepEqual(t.boot.viewport, { width: 800, height: 600, dpr: 1 });
     assert.equal(t.harness.renderFrameTimestamps.length, 1, 'no deferred layout pass for a cancelled resize');
     assert.equal(t.harness.presentCalls, 1);
-    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 1, coalesced: 1, applied: 0 });
+    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 1, coalesced: 1, applied: 0, flushCapped: 0 });
   } finally {
     t.boot.dispose();
   }
@@ -649,7 +649,7 @@ test('m701 R6: a resize emitted from inside the deferred flush is coalesced into
     assert.ok(reentrant, 'render() called from the resize listener ran');
     assert.equal(reentrant.rendered, false);
     assert.equal(reentrant.reason, 'render-in-progress', 'flush keeps the reentrancy guard armed');
-    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 2, coalesced: 0, applied: 2 });
+    assert.deepEqual(t.boot.getDiagnostics().resize, { pending: null, deferred: 2, coalesced: 0, applied: 2, flushCapped: 0 });
   } finally {
     t.boot.dispose();
   }

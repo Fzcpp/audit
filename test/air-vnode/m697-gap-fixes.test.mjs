@@ -750,8 +750,8 @@ test('options collection is live and identity-stable across DOM mutations', () =
   assert.deepEqual(opts2.map((o) => o.value), ['c']);
   assert.equal(sel.length, 2);
   assert.equal(sel2.length, 1);
-  // length/index writes are read-only no-ops.
-  opts.length = 99;
+  // index writes are read-only no-ops. (M723: options.length now forwards
+  // to the select.length setter — see m723-gap-fixes.test.mjs.)
   opts[0] = g1;
   assert.equal(opts.length, 2);
   assert.equal(opts[0].value, 'a');

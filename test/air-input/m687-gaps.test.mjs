@@ -74,9 +74,11 @@ test('M687 FV-B: Space on pointer-focused button promotes :focus-visible and sti
   release(bridge, 10, 10, 1005);
   assert.equal(clicks, 1, 'pointer click');
   assert.equal(pseudos(b).includes('focus-visible'), false);
-  key(bridge, ' ', 1100);
-  assert.ok(pseudos(b).includes('focus-visible'), 'Space promotes the ring (M687)');
-  assert.equal(clicks, 2, 'keyboard click still synthesized');
+  bridge.handleInput({ type: 'keydown', key: ' ', timeStamp: 1100 });
+  assert.ok(pseudos(b).includes('focus-visible'), 'Space keydown promotes the ring (M687)');
+  assert.equal(clicks, 1, 'M722: Space click happens on keyup');
+  bridge.handleInput({ type: 'keyup', key: ' ', timeStamp: 1105 });
+  assert.equal(clicks, 2, 'keyboard click synthesized on keyup (M722)');
   assert.equal(bridge.getState().stats.keyboardClicks, 1);
   bridge.dispose();
 });

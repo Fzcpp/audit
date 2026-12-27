@@ -35,7 +35,7 @@ const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
 // so the CPU replica cannot silently drift from the shipped shader.
 const GLSL_FORMULA_FRAGMENTS = Object.freeze([
   'float halfW = strokeW * 0.5;',
-  'float soft = clamp(sdfRadius, 0.5, max(halfW * 2.0, 0.5));',
+  'float soft = clamp(sdfRadius, 0.5, 1.0);',
   'float tapR = max(halfW + soft * 0.5, 1.0);',
   'vec2 uvSpan = vUVRect.zw - vUVRect.xy;',
   'vec2 uvDir = vec2(uvSpan.x, (flags & FLAG_UV_FLIP_Y) != 0 ? -uvSpan.y : uvSpan.y);',
@@ -129,7 +129,7 @@ function sampleStrokeFragment(page, fields, quadUv, uDpr = 1, covOuter = 1, over
   const strokeW = Math.max(vExtra[0] * uDpr, 0.0);
   const sdfRadius = Math.max(vExtra[1] * uDpr, 0.0001);
   const halfW = strokeW * 0.5;
-  const soft = Math.min(Math.max(sdfRadius, 0.5), Math.max(halfW * 2.0, 0.5));
+  const soft = Math.min(Math.max(sdfRadius, 0.5), 1.0);
   const tapR = Math.max(halfW + soft * 0.5, 1.0);
   const uvSpan = [vUVRect[2] - vUVRect[0], vUVRect[3] - vUVRect[1]];
   const uvDir = [

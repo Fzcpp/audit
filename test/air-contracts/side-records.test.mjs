@@ -888,3 +888,34 @@ test('linear() stop grammar and animation name ident checks (M652)', () => {
   }
   assert.equal(validateAnimationRecord({ name: null }).ok, true);
 });
+
+test('boxExtras backgroundLayers layer shape and kind-carrier conflicts (M724)', () => {
+  const conicLayer = { type: 'gradient', gradient: { type: 'conic', angle: null, stops: [] } };
+  const adaptedLayer = { type: 'conic-gradient', gradient: { type: 'conic', stops: [] } };
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [conicLayer] }, { strict: true }).ok, true, 'conic metadata itself is a legal layer shape');
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [adaptedLayer] }, { strict: true }).ok, true, 'assembly unsupported marker is a legal layer shape');
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [{ type: 'url', url: 'a.png' }] }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: null }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [] }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [{ type: 'gradient', gradient: { kind: 'radial' } }] }, { strict: true }).ok, true, 'kind-only carrier is legal');
+  assert.equal(validateBoxExtrasRecord({ backgroundLayers: [{ type: 'gradient', gradient: { type: 'conic', kind: 'conic' } }] }, { strict: true }).ok, true, 'agreeing carriers are legal');
+
+  for (const bad of [
+    { backgroundLayers: [{ type: 'gradient', gradient: { type: 'linear', kind: 'conic' } }] },
+    { backgroundLayers: [{ type: 'gradient', gradient: { type: 'conic', kind: 'linear' } }] },
+    { backgroundLayers: [{ type: 'gradient', gradient: null }] },
+    { backgroundLayers: [{ type: 123 }] },
+    { backgroundLayers: [{ type: 'url', url: '' }] },
+    { backgroundLayers: 'nope' },
+    { backgroundLayers: [42] },
+  ]) {
+    const r = validateBoxExtrasRecord(bad, { strict: true });
+    assert.equal(r.ok, false, `${JSON.stringify(bad)} must reject`);
+    assert.match(r.errors.join(' '), /backgroundLayers/);
+  }
+
+  const hostile = { backgroundLayers: [{ get type() { throw new Error('boom'); } }] };
+  assert.equal(validateBoxExtrasRecord(hostile).ok, false, 'throwing layer getter yields a structured error, never a throw');
+  const hostileKind = { backgroundLayers: [{ type: 'gradient', gradient: { get kind() { throw new Error('boom-kind'); } } }] };
+  assert.equal(validateBoxExtrasRecord(hostileKind).ok, false);
+});

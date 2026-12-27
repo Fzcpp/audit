@@ -25,6 +25,14 @@
  *   M697：formElementsOf 按与 formOwnerOf 相同的所有者算法遍历整棵根树，
  *   外部 form="id" 关联控件因此进入 form.elements/checkValidity/reportValidity/
  *   reset/requestSubmit/length（不再只限后代）；
+ *   M723：form.elements 为稳定身份实时集合（createLiveFormElements，镜像
+ *   options 的 M697 形态）；namedItem 按 HTMLFormControlsCollection 规则 —
+ *   唯一匹配返回元素本身、同名多于一个返回 RadioNodeList（value 派生当前
+ *   选中/首个成员、length/index/item 实时、value setter 只选中匹配成员）；
+ *   重复 id 的 form= 关联与 .form 一致取同树树序首个 <form>；
+ *   HTMLOptionsCollection 补 add/remove 变异面（委托 select 的同名面）；
+ *   week 净化接受 ISO 53 周年份的 W53；validity 为每控件稳定身份对象，
+ *   flags 实时派生、valid 取反，setCustomValidity 只存串；
  * - data/meter/progress/output/select/option 面（M673）：data.value 字符串属性
  *   反射（无 _value 态）；meter/progress 数值反射含量规/进度钳制读（ReflectSetter
  *   写属性、getter 钳制，position=-1 未定）；output.value/defaultValue 由文本
@@ -543,8 +551,12 @@ function sanitizeInputValue(el, raw) {
   if (type === 'date') return isValidDateString(s) ? s : '';
   if (type === 'month') return /^\d{4,}-(0[1-9]|1[0-2])$/.test(s) ? s : '';
   if (type === 'week') {
-    const m = /^(\d{4,})-W(0[1-9]|[1-4]\d|5[0-2])$/.exec(s);
-    return m ? s : '';
+    // M723：W53 只在该 ISO 年份确有 53 周时合法（Jan 1 为周四，或闰年 Jan 1 为周三）。
+    const m = /^(\d{4,})-W(0[1-9]|[1-4]\d|5[0-3])$/.exec(s);
+    if (!m) return '';
+    const week = Number(m[2]);
+    if (week === 53 && !isoYearHas53Weeks(Number(m[1]))) return '';
+    return s;
   }
   if (type === 'time') return isValidTimeString(s) ? s : '';
   if (type === 'datetime-local') {
@@ -562,6 +574,12 @@ function isValidDateString(s) {
   const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
   const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
   return d <= dim;
+}
+/** ISO 8601：年份有 53 个周当且仅当 Jan 1（weekday 周四），或闰年 Jan 1 为周三（M723 week 净化）。 */
+function isoYearHas53Weeks(year) {
+  const jan1 = new Date(Date.UTC(year, 0, 1)).getUTCDay(); // 0=Sun..6=Sat
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  return jan1 === 4 || (leap && jan1 === 3);
 }
 function isValidTimeString(s) {
   const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s);
@@ -960,8 +978,11 @@ function installOptionSurface(el) {
  *  sel.options === sel.options），长度、索引、item/namedItem 与常用数组方法
  *  每次读取都基于当前树/选中态重新求值，因此 append/remove/optgroup 变化或
  *  option.selected / select.value 变化对已取得的引用立即可见。
- *  对象本身是数组形态（Array.isArray 为 true，兼容既有 [...options] 用法），
- *  写入 length/索引为只读空操作。 */
+ *  对象本身是数组形态（Array.isArray 为 true，兼容既有 [...options] 用法）。
+ *  M723 补 HTMLOptionsCollection 变异面：options.add/remove 委托 select
+ *  同名面（selectedOptions 只读、add/remove 与索引写均为忽略空操作）；
+ *  options.length 写按规范转发 select.length setter（小于截断末尾、大于追加
+ *  空 option）。 */
 const LIVE_ARRAY_METHODS = [
   'at', 'concat', 'entries', 'every', 'filter', 'find', 'findIndex', 'findLast',
   'findLastIndex', 'flat', 'flatMap', 'forEach', 'includes', 'indexOf', 'join', 'keys',
@@ -993,6 +1014,31 @@ function createLiveOptionCollection(selectEl, selectedOnly) {
       }
       return null;
     },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  // M723 HTMLOptionsCollection mutators: options.add/remove delegate to the
+  // select surface (selectedOptions is a read-only view in browsers).
+  Object.defineProperty(target, 'add', {
+    value: selectedOnly
+      ? function add() {}
+      : function add(element, before) { return selectEl.add(element, before); },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(target, 'remove', {
+    value: selectedOnly
+      ? function remove() {}
+      : function remove(index) {
+          if (arguments.length === 0) {
+            // HTMLOptionsCollection.remove() requires an index; a no-arg call
+            // is a WebIDL TypeError in browsers — mirror as a throw.
+            throw new TypeError('HTMLOptionsCollection.remove requires an index argument');
+          }
+          return selectEl.remove(index);
+        },
     enumerable: false,
     configurable: true,
     writable: true,
@@ -1044,7 +1090,14 @@ function createLiveOptionCollection(selectEl, selectedOnly) {
       return Reflect.getOwnPropertyDescriptor(t, prop);
     },
     set(t, prop, value) {
-      if (prop === 'length' || isIndexKey(prop)) return true;
+      if (prop === 'length') {
+        // M723: HTMLOptionsCollection.length is writable and forwards to the
+        // select.length setter (truncate / pad with empty options);
+        // selectedOptions stays read-only.
+        if (!selectedOnly) selectEl.length = value;
+        return true;
+      }
+      if (isIndexKey(prop)) return true;
       return Reflect.set(t, prop, value);
     },
   });
@@ -1108,10 +1161,12 @@ function installSelectSurface(el) {
       configurable: true, enumerable: false,
       get() { return selectOptionList(this).length; },
       set(v) {
-        // select.length setter（M673）：数值 > 现有长度时追加空 option；
-        // 小于时持续移除末尾 option（规范 select.length setter）。
+        // select.length setter（M673）/HTMLOptionsCollection.length（M723）：
+        // 规范要求 >100000 的值被忽略；小于现有长度时截断末尾，大于时
+        // 追加空 option（上限亦为 100000，见下）。M723 R2 在此统一加守卫，
+        // 避免 options.length=200000 经转发命中无界 pad 循环挂起。
         const n = Number(v);
-        if (!Number.isFinite(n) || n < 0) return;
+        if (!Number.isFinite(n) || n < 0 || n > 100000) return;
         const want = Math.trunc(n);
         let opts = selectOptionList(this);
         if (want > opts.length) {
@@ -1486,6 +1541,25 @@ function computeValidity(el) {
   out.valid = VALIDITY_FLAGS.every((f) => !out[f]);
   return out;
 }
+/** ValidityState live view (M723): one stable object per control; every flag
+ *  read re-derives from current state, `valid` is the negation of any flag.
+ *  Writes are ignored (read-only in browsers). */
+function createValidityState(control) {
+  const state = {};
+  for (const flag of VALIDITY_FLAGS) {
+    Object.defineProperty(state, flag, {
+      configurable: true, enumerable: true,
+      get() { return computeValidity(control)[flag]; },
+      set() {},
+    });
+  }
+  Object.defineProperty(state, 'valid', {
+    configurable: true, enumerable: true,
+    get() { return computeValidity(control).valid; },
+    set() {},
+  });
+  return state;
+}
 function installValidationSurface(el) {
   Object.defineProperties(el, {
     willValidate: {
@@ -1495,7 +1569,12 @@ function installValidationSurface(el) {
     },
     validity: {
       configurable: true, enumerable: false,
-      get() { return computeValidity(this); },
+      get() {
+        // M723: stable-identity live ValidityState — flags re-derive on each
+        // read, so a held reference reflects later value/attribute changes.
+        if (!this._validityState) this._validityState = createValidityState(this);
+        return this._validityState;
+      },
       set() {},
     },
     validationMessage: {
@@ -2126,6 +2205,178 @@ export function formElementsOf(formEl) {
   visit(root);
   return makeNodeList(out);
 }
+/** form.elements 实时集合（M723)：与 live options 同一形态——每 form 一个
+ *  稳定身份集合（form.elements === form.elements)，长度/索引/item 与常用
+ *  数组方法每次读取重算（根树内按所有者语义收集，故外部 form= 控件与
+ *  DOM 增删、form/id/name 属性变化对已持引用立即可见）；indexed/length
+ *  写为只读空操作。namedItem 按 HTMLFormControlsCollection 规则（M723)：
+ *  唯一 id/name 匹配返回元素本身；多于一个匹配返回稳定的 RadioNodeList
+ *  视图（长度/索引/item 实时，value 见 createRadioNodeList 头注）；
+ *  无匹配返回 null。 */
+function createLiveFormElements(formEl) {
+  const read = () => formElementsOf(formEl);
+  const target = [];
+  Object.defineProperty(target, 'item', {
+    value: function item(index) {
+      const list = read();
+      const i = Math.trunc(Number(index));
+      if (!Number.isFinite(i) || i < 0 || i >= list.length) return null;
+      return list[i];
+    },
+    enumerable: false, configurable: true, writable: true,
+  });
+  Object.defineProperty(target, 'namedItem', {
+    value: function namedItem(name) {
+      const n = String(name);
+      const matches = read().filter(
+        (el) => el._attrs.get('id') === n || (el._attrs.get('name') ?? null) === n,
+      );
+      if (matches.length === 0) return null;
+      if (matches.length === 1) return matches[0];
+      return radioNodeListFor(formEl, n);
+    },
+    enumerable: false, configurable: true, writable: true,
+  });
+  for (const name of LIVE_ARRAY_METHODS) {
+    const fn = Array.prototype[name];
+    if (typeof fn !== 'function') continue;
+    Object.defineProperty(target, name, {
+      value: function liveArrayMethod(...args) { return fn.apply(read(), args); },
+      enumerable: false, configurable: true, writable: true,
+    });
+  }
+  Object.defineProperty(target, Symbol.iterator, {
+    value: function liveIterator() { return read()[Symbol.iterator](); },
+    enumerable: false, configurable: true, writable: true,
+  });
+  const isIndexKey = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  return new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'length') return read().length;
+      if (isIndexKey(prop)) return read()[Number(prop)];
+      return Reflect.get(t, prop, t);
+    },
+    has(t, prop) {
+      if (prop === 'length') return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return Reflect.has(t, prop);
+    },
+    ownKeys(t) {
+      const list = read();
+      const keys = [];
+      for (let i = 0; i < list.length; i++) keys.push(String(i));
+      keys.push('length');
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (prop === 'length') {
+        return { value: read().length, writable: true, enumerable: false, configurable: false };
+      }
+      if (isIndexKey(prop)) {
+        const list = read();
+        const i = Number(prop);
+        return i < list.length ? { value: list[i], writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, value) {
+      if (prop === 'length' || isIndexKey(prop)) return true;
+      return Reflect.set(t, prop, value);
+    },
+  });
+}
+/** RadioNodeList 成员值（M723/R2)：HTML 规范下 radio input 的 value 是其
+ *  value 内容属性，无属性时 IDL 值（经 input.value 净化，本 vnode 返回 ''）
+ *  不能代替缺失——缺失时按规范缺省 'on'。成员值口径（仅 radio 成员）：
+ *  `value` 内容属性存在则取属性串，否则 'on'。
+ *  注：当 radio 无 value 属性但 `_valueDirty` 为真（JS `el.value = ...`），
+ *  浏览器 IDL value 亦会返回该 JS 值而 RadioNodeList 仍按内容属性走 'on'；
+ *  本 vnode 不单独建模 RadioNodeList 与 IDL value 在该情形下的分歧，
+ *  以内容属性为准，与规范步骤一致。 */
+function radioMemberValue(member) {
+  if (!member || member._tagLower !== 'input' || inputEffectiveType(member) !== 'radio') return '';
+  const attr = member._attrs.get('value');
+  return attr === undefined ? 'on' : String(attr);
+}
+/** RadioNodeList 视图（M723)：name 匹配的多成员组稳定身份视图；length/
+ *  索引/item 每次读取重算（成员集合按 id/name 匹配）。value 按 WHATWG
+ *  HTML §2.6.4.2 RadioNodeList/value 步骤：getter 只认 radio input 成员，
+ *  返回首个 checked radio 的值（无则 ''）；setter 只把值匹配的第一个
+ *  radio 设 checked=true，其余成员（含非 radio）选中态不变。成员值见
+ *  radioMemberValue（无 value 属性的 radio 为 'on'）。 */
+function createRadioNodeList(formEl, name) {
+  const read = () => formElementsOf(formEl).filter(
+    (el) => el._attrs.get('id') === name || (el._attrs.get('name') ?? null) === name,
+  );
+  const readRadios = () => read().filter(
+    (el) => el._tagLower === 'input' && inputEffectiveType(el) === 'radio',
+  );
+  const target = [];
+  // Array `length` is non-configurable on the target; the proxy get trap
+  // below serves the live length instead of a defined accessor.
+  Object.defineProperties(target, {
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        for (const m of readRadios()) if (m.checked) return radioMemberValue(m);
+        return '';
+      },
+      set(v) {
+        const want = v == null ? '' : String(v);
+        for (const m of readRadios()) {
+          if (radioMemberValue(m) === want) { m.checked = true; break; }
+        }
+      },
+    },
+    item: {
+      configurable: true, enumerable: false, writable: true,
+      value: function item(index) {
+        const list = read();
+        const i = Math.trunc(Number(index));
+        if (!Number.isFinite(i) || i < 0 || i >= list.length) return null;
+        return list[i];
+      },
+    },
+  });
+  const isIndexKey = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  return new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'length') return read().length;
+      if (isIndexKey(prop)) return read()[Number(prop)];
+      return Reflect.get(t, prop, t);
+    },
+    has(t, prop) {
+      if (prop === 'length') return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return Reflect.has(t, prop);
+    },
+    ownKeys(t) {
+      const list = read();
+      const keys = [];
+      for (let i = 0; i < list.length; i++) keys.push(String(i));
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (isIndexKey(prop)) {
+        const list = read();
+        const i = Number(prop);
+        return i < list.length ? { value: list[i], writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, value) {
+      if (isIndexKey(prop)) return true;
+      return Reflect.set(t, prop, value);
+    },
+  });
+}
+function radioNodeListFor(formEl, name) {
+  if (!formEl._radioNodeLists) formEl._radioNodeLists = new Map();
+  if (!formEl._radioNodeLists.has(name)) {
+    formEl._radioNodeLists.set(name, createRadioNodeList(formEl, name));
+  }
+  return formEl._radioNodeLists.get(name);
+}
 
 /** Shared getElementsByTagNameNS walk (element/document/fragment scopes, M633). */
 export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
@@ -2625,11 +2876,13 @@ export class VElement extends VNode {
   // `form` 所有者（M689）：listed 控件的只读 form 属性；其余元素为 undefined。
   get form() { return formOwnerOf(this); }
   set form(_v) {}
-  // `form.elements` (M649): listed controls owned by this <form> (undefined
-  // on other elements by design); `form.length` mirrors its count.
+  // `form.elements` (M649; M723 live stable-identity collection): listed
+  // controls owned by this <form> (undefined on other elements by design);
+  // `form.length` mirrors its count.
   get elements() {
     if (this._tagLower !== 'form') return undefined;
-    return formElementsOf(this);
+    if (!this._formElementsCollection) this._formElementsCollection = createLiveFormElements(this);
+    return this._formElementsCollection;
   }
   set elements(_v) {}
   get length() {

@@ -298,6 +298,7 @@ const INHERITED_PROPS = Object.freeze([
   'font-variant-numeric',
   'text-stroke-width',
   'text-stroke-color',
+  'text-fill-color',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -1295,7 +1296,10 @@ export function parseTransform(text, ctx = {}) {
         m = [1, 0, 0, 1, tx, ty];
       } else {
         const txRaw = fn === 'translatey' ? '0' : args[0];
-        const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
+        // M712: translateY's single argument is the Y length; the old
+        // `args.length > 1 ? args[1] : '0'` always yielded '0', silently
+        // dropping e.g. .title-slash `translateY(.05em)`.
+        const tyRaw = fn === 'translatey' ? args[0] : (fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0'));
         const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
         const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
         if (tx === null || ty === null) return null;
@@ -1467,6 +1471,8 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'object-fit',
   'object-position',
   'clip-path',
+  'background-clip',
+  'text-fill-color',
   'filter',
   'backdrop-filter',
   'font-variant-numeric',
@@ -1480,6 +1486,7 @@ const BOX_EXTRAS_PROPS = Object.freeze([
 const ANIMATION_LONGHAND_SET = new Set(ANIMATION_LONGHAND_PROPS);
 const TRANSITION_LONGHAND_SET = new Set(TRANSITION_LONGHAND_PROPS);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
+const BACKGROUND_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
 const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
 const MARGIN_LONGHAND_SET = new Set(MARGIN_LONGHANDS);
@@ -1489,6 +1496,7 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   ...MARGIN_LONGHANDS,
   'margin',
   'content',
+  'background-clip',
   ...GRID_TRACK_PROPS,
   ...GRID_LINE_PROPS,
   ...GRID_AUTO_FLOW_PROPS,
@@ -1604,6 +1612,8 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'filter' || prop === 'backdrop-filter') {
     return parseFilterList(text, filterOpts || {}) !== null;
   }
+  if (prop === 'background-clip') return BACKGROUND_CLIP_KEYWORDS.has(low);
+  if (prop === 'text-fill-color') return low === 'currentcolor' || parseColor(text, filterOpts?.currentColor ?? null) !== null;
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
   if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
@@ -1773,6 +1783,31 @@ function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, 
   return { width, color: strokeColor };
 }
 
+function buildTextPaint(effective, declared, parentEntry, color) {
+  const clipTouched = declared.has('background-clip');
+  const fillTouched = declared.has('text-fill-color');
+  const parentPaint = parentEntry ? parentEntry.textPaint : null;
+  if (!clipTouched && !fillTouched && !parentPaint) return null;
+  let backgroundClip = null; // background-clip is not inherited (CSS Backgrounds 3)
+  const clipRaw = effective.get('background-clip');
+  if (clipRaw !== undefined) {
+    const low = clipRaw.trim().toLowerCase();
+    if (BACKGROUND_CLIP_KEYWORDS.has(low)) backgroundClip = low;
+  }
+  let textFillColor = parentPaint && parentPaint.textFillColor ? [...parentPaint.textFillColor] : null;
+  const fillRaw = effective.get('text-fill-color');
+  if (fillRaw !== undefined) {
+    const parsed = parseColor(fillRaw, color);
+    if (parsed) textFillColor = [parsed.r, parsed.g, parsed.b, parsed.a];
+    else if (fillRaw.trim().toLowerCase() === 'currentcolor') textFillColor = [color.r, color.g, color.b, color.a];
+  }
+  if (backgroundClip === null || backgroundClip === 'border-box') {
+    if (textFillColor === null) return null;
+    return { backgroundClip: null, textFillColor };
+  }
+  return { backgroundClip, textFillColor };
+}
+
 function isDefaultAnimationRecord(rec) {
   return rec.name === null && rec.duration === 0 && rec.delay === 0
     && rec.timingFunction === 'ease' && rec.iterationCount === 1
@@ -1822,8 +1857,16 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle) {
-  let relevant = textStroke !== null && textStroke !== undefined;
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint) {
+  // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
+  // the box-extras record relevant even without a `transform-origin` longhand, so
+  // the record can carry the CSS-default origin token explicitly. Downstream
+  // consumers that resolve the side record against the layout box must then apply
+  // the center origin (CSS default 50% 50%) instead of falling back to (0, 0);
+  // the old behavior returned null here and every consumer defaulted the skew/
+  // rotate origin to the box top-left (~13px left for .title-slash).
+  let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined);
+  if (!relevant && effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') relevant = true;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
       if (declared.has(prop) || effective.has(prop)) {
@@ -1881,6 +1924,8 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   }
   const animation = animationStyle ? animationStyle.animationText : null;
   const transition = animationStyle ? animationStyle.transitionText : null;
+  const backgroundClip = textPaint ? textPaint.backgroundClip : null;
+  const textFillColor = textPaint ? textPaint.textFillColor : null;
   const originRaw = effective.get('transform-origin');
   const extras = {
     objectFit,
@@ -1892,10 +1937,16 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     fontStyle,
     animation,
     transition,
+    backgroundClip,
+    textFillColor,
   };
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
     if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
+  } else if (effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') {
+    // No transform-origin longhand: emit the CSS initial value so side-record
+    // consumers resolve the origin against the box center, not (0, 0) (M712).
+    extras.transformOrigin = { x: '50%', y: '50%', z: null };
   }
   if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
   return extras;
@@ -2495,7 +2546,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     remBase,
     viewport,
   );
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult);
+  const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint);
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -2516,6 +2568,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     fb: flexBasis,
     an: animationStyle,
     ts: textStroke,
+    tp: textPaint,
     ma: marginAuto,
     ct: contentRaw,
   });
@@ -2548,6 +2601,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     contentInfo,
     flexBasis,
     textStroke,
+    textPaint,
     backgroundLayers,
   };
 }

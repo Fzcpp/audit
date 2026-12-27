@@ -244,6 +244,145 @@ test('M581: focusout handlers cannot block blur-to-body and re-entrant focus is 
   h2.bridge.dispose();
 });
 
+test('M722: external focus()/blur() synthesize bubble pairs with relatedTarget (M581 boundary superseded)', () => {
+  const relId = (e) => (e.relatedTarget ? (e.relatedTarget.id || 'body') : null);
+  function scene(withWrap) {
+    const h = makeHarness();
+    h.d.body.innerHTML = withWrap
+      ? '<div id="wrap"><button id="b1">1</button><button id="b2">2</button></div>'
+      : '<button id="b1">1</button><button id="b2">2</button>';
+    const b1 = h.d.getElementById('b1');
+    const b2 = h.d.getElementById('b2');
+    if (withWrap) h.setRect(h.d.getElementById('wrap'), rect(0, 0, 300, 100));
+    h.setRect(b1, rect(0, 0, 100, 40));
+    h.setRect(b2, rect(120, 0, 100, 40));
+    const log = [];
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      b1.addEventListener(type, (e) => log.push([type, 'b1', relId(e)]));
+      b2.addEventListener(type, (e) => log.push([type, 'b2', relId(e)]));
+      h.d.addEventListener(type, (e) => log.push([type, 'doc', relId(e)]));
+    }
+    return { h, b1, b2, log };
+  }
+  const clickB1 = (h) => {
+    h.bridge.handleInput(ev('pointerdown', 10, 10, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
+    h.bridge.handleInput(ev('pointerup', 10, 10, { pointerId: 1, buttons: 0, timeStamp: 1005 }));
+  };
+
+  // Fresh bridge: external focus gets focusin pair; external blur gets focusout.
+  {
+    const { h, b1, log } = scene(false);
+    b1.focus();
+    b1.blur();
+    assert.deepEqual(log, [
+      ['focusin', 'b1', null],
+      ['focusin', 'doc', null],
+      ['focus', 'b1', null],
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+      ['blur', 'b1', null],
+    ], 'M722: fresh external focus/blur emit bubbling pairs (was M581 no-pair boundary)');
+    h.bridge.dispose();
+  }
+
+  // Wrap-ancestor sequence: external switch order blur->focusout->focusin->focus.
+  {
+    const { h, b1, b2, log } = scene(true);
+    const wrap = h.d.getElementById('wrap');
+    const wrapLog = [];
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      wrap.addEventListener(type, (e) => wrapLog.push([type, e.target.id, relId(e)]));
+    }
+    b1.focus();
+    log.length = 0; wrapLog.length = 0;
+    b2.focus();
+    assert.deepEqual(log, [
+      ['blur', 'b1', 'b2'],
+      ['focusout', 'b1', 'b2'],
+      ['focusout', 'doc', 'b2'],
+      ['focusin', 'b2', 'b1'],
+      ['focusin', 'doc', 'b1'],
+      ['focus', 'b2', 'b1'],
+    ], 'M722: external switch synthesizes prev blur+focusout then focusin+focus');
+    assert.deepEqual(wrapLog, [
+      ['focusout', 'b1', 'b2'],
+      ['focusin', 'b2', 'b1'],
+    ], 'wrap observes only the bubbling pair events');
+    h.bridge.dispose();
+  }
+
+  // Bridge-focused b1: external blur/focus switch + no-op calls: repeat
+  // focus() and stray blur() emit only their (non-bubbling) bodies.
+  {
+    const { h, b1, b2, log } = scene(false);
+    clickB1(h);
+    assert.equal(h.d.activeElement, b1);
+    log.length = 0;
+    b1.blur();
+    b2.focus();
+    b2.focus();
+    b1.blur();
+    assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+      ['blur', 'b1', null],
+      ['focusin', 'b2', null],
+      ['focusin', 'doc', null],
+      ['focus', 'b2', null],
+      ['focus', 'b2', null],
+      ['blur', 'b1', null],
+    ], 'M722: owned blur/focus synthesize pairs; no-op focus/stray blur do not');
+    assert.equal(b1._hasPseudo('focus'), false, 'external blur still reconciles :focus pseudo');
+    h.bridge.dispose();
+  }
+
+  // Ancestor capture stopPropagation registered AFTER bridge creation: the
+  // doc observer runs first (registration order at same node), so the pair is
+  // synthesized before the block; the body never reaches the target — the
+  // documented dangling-pair residual (nothing queued for later input).
+  {
+    const { h, b1, b2, log } = scene(true);
+    const wrap = h.d.getElementById('wrap');
+    clickB1(h);
+    wrap.addEventListener('blur', (e) => e.stopPropagation(), true);
+    log.length = 0;
+    b1.blur();
+    assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+    ], 'M722 residual: doc observer synthesizes pair before ancestor block; body swallowed');
+    assert.equal(b1._hasPseudo('focus'), false, 'doc capture reconcile still clears :focus');
+    b2.focus();
+    h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
+    assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+      ['focusin', 'b2', null],
+      ['focusin', 'doc', null],
+      ['focus', 'b2', null],
+    ], 'no stale delivery beyond the dangling pair on the unrelated pointermove');
+    h.bridge.dispose();
+  }
+
+  // Target stopImmediatePropagation: the synthesized pair already dispatched
+  // in the capture phase; nothing is queued for later input (P1-2 kept).
+  {
+    const { h, b1, log } = scene(false);
+    clickB1(h);
+    b1.addEventListener('blur', (e) => { log.push(['blur-stop', 'b1', null]); e.stopImmediatePropagation(); });
+    log.length = 0;
+    b1.blur();
+    h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
+    assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+      ['blur', 'b1', null],
+      ['blur-stop', 'b1', null],
+    ], 'stopImmediatePropagation leaves no queued pair for later input');
+    h.bridge.dispose();
+  }
+});
+
 test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom, no stale late delivery', () => {
   const relId = (e) => (e.relatedTarget ? (e.relatedTarget.id || 'body') : null);
   function scene(withWrap) {
@@ -269,21 +408,23 @@ test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom,
     h.bridge.handleInput(ev('pointerup', 10, 10, { pointerId: 1, buttons: 0, timeStamp: 1005 }));
   };
 
-  // Fresh bridge, never bridge-focused: external focus/blur are observed only
-  // for :focus pseudo reconciliation; no bubbling pair is synthesized.
+  // Fresh bridge (M722 supersedes the old no-pair boundary; see M722 test above).
   {
     const { h, b1, log } = scene(false);
     b1.focus();
     b1.blur();
     assert.deepEqual(log, [
+      ['focusin', 'b1', null],
+      ['focusin', 'doc', null],
       ['focus', 'b1', null],
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
       ['blur', 'b1', null],
-    ], 'fresh-bridge external focus/blur emit only the non-bubbling originals');
+    ], 'M722: fresh external focus/blur emit bubbling pairs');
     h.bridge.dispose();
   }
 
-  // Bridge-focused b1: external blur/focus switch and no-op focus()/blur()
-  // emit no phantom focusin/focusout (only the air-vnode originals).
+  // Bridge-focused b1: external blur/focus switch + no-op calls (M722 pairs).
   {
     const { h, b1, b2, log } = scene(false);
     clickB1(h);
@@ -294,17 +435,22 @@ test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom,
     b2.focus();
     b1.blur();
     assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
       ['blur', 'b1', null],
+      ['focusin', 'b2', null],
+      ['focusin', 'doc', null],
       ['focus', 'b2', null],
       ['focus', 'b2', null],
       ['blur', 'b1', null],
-    ], 'external switch and no-op calls add no focusin/focusout');
+    ], 'M722: owned blur/focus synthesize pairs; no-op calls do not');
     assert.equal(b1._hasPseudo('focus'), false, 'external blur still reconciles :focus pseudo');
     h.bridge.dispose();
   }
 
-  // Ancestor capture stopPropagation on external blur: nothing is queued, so
-  // no stale focusout can arrive later on unrelated input (regression P1-2).
+  // Ancestor capture stopPropagation after bridge creation (M722 residual:
+  // pair synthesized by the doc observer before the block; body swallowed;
+  // nothing queued for later input — P1-2 regression kept).
   {
     const { h, b1, b2, log } = scene(true);
     const wrap = h.d.getElementById('wrap');
@@ -312,18 +458,25 @@ test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom,
     wrap.addEventListener('blur', (e) => e.stopPropagation(), true);
     log.length = 0;
     b1.blur();
-    assert.deepEqual(log, [], 'capture stopPropagation swallows the external blur entirely');
+    assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+    ], 'M722 residual: pair synthesized before ancestor block; body swallowed');
     assert.equal(b1._hasPseudo('focus'), false, 'doc capture reconcile still clears :focus');
     b2.focus();
     h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
     assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
+      ['focusin', 'b2', null],
+      ['focusin', 'doc', null],
       ['focus', 'b2', null],
     ], 'no stale focusout delivered on the unrelated pointermove');
     h.bridge.dispose();
   }
 
-  // Target stopImmediatePropagation on external blur: likewise no queued pair
-  // and no late delivery on unrelated input.
+  // Target stopImmediatePropagation on external blur (M722: the synthesized
+  // pair already dispatched during capture; nothing queued for later input).
   {
     const { h, b1, log } = scene(false);
     clickB1(h);
@@ -332,6 +485,8 @@ test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom,
     b1.blur();
     h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
     assert.deepEqual(log, [
+      ['focusout', 'b1', null],
+      ['focusout', 'doc', null],
       ['blur', 'b1', null],
       ['blur-stop', 'b1', null],
     ], 'stopImmediatePropagation leaves no queued pair for later input');

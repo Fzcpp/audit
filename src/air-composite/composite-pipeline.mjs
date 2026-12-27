@@ -676,6 +676,8 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.sourceBounds !== undefined) backdropCtx.sourceBounds = rawCtx.sourceBounds;
     if (rawCtx.sourceWidth !== undefined) backdropCtx.sourceWidth = rawCtx.sourceWidth;
     if (rawCtx.sourceHeight !== undefined) backdropCtx.sourceHeight = rawCtx.sourceHeight;
+    if (rawCtx.targetOriginX !== undefined) backdropCtx.targetOriginX = rawCtx.targetOriginX;
+    if (rawCtx.targetOriginY !== undefined) backdropCtx.targetOriginY = rawCtx.targetOriginY;
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];

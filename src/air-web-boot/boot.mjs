@@ -216,6 +216,14 @@
  *     disabled), pendingSince, elapsedMs, timedOut, oldestPendingAgeMs, timeouts,
  *     failOpenFrames }`, and per-source ages are `docImages.pendingSources` (`{ id, src, url,
  *     startedAt, ageMs }`) plus `svg.pendingSources` (`{ key, startedAt, ageMs }`).
+ *     M717: the episode is keyed to the pending set identity — when the sources an
+ *     episode timed out on have all settled and a different source is pending (an
+ *     `<img src>` swap with no zero-pending tick in between), the budget/latch restart
+ *     for the new source. A `STALE`/`CAP_EXCEEDED` SVG ensure rejection (entry
+ *     invalidated/capped while decoding) is not a decode failure and never lands in
+ *     `svg.lastError`/`svgFailedTotal`. `options.svgOptions.maxEntries` forwards a
+ *     positive-integer cap to the SVG registry (default registry cap otherwise); cap
+ *     overflow surfaced during scan stays in the registry's own errors, never boot's.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -229,7 +237,9 @@
  * screen canvas sizing, one layout pass, then one `webhost.resize()` dispatch — bounded to a
  * few passes when the dispatch itself emits another resize, with `rendering` still armed so a
  * reentrant `render()` from a resize listener fails closed. Resizes between frames keep the
- * synchronous path. Diagnostics expose `resize: { pending, deferred, coalesced, applied }`.
+ * synchronous path. Diagnostics expose `resize: { pending, deferred, coalesced, applied,
+ * flushCapped }` — `flushCapped` counts flushes that exhausted the pass bound with a
+ * target still queued (listener emitting a fresh viewport on every pass, M717).
  * At init, canvas pipeline modes run one direct layout pass and notify the virtual
  * window of a resize (step 14b) so game scripts that sized their canvases before the assembly
  * existed re-read the real viewport-sized layout boxes.
@@ -350,7 +360,11 @@ const MAX_DEFERRED_RESIZE_PASSES = 8;
 // framebuffer that is read back asynchronously (canvas `toDataURL` and compositor screenshots
 // taken after the frame), so a non-preserved buffer can be cleared before the readback lands
 // and yield an empty capture. Game `canvas.getContext('webgl2', attrs)` requests and explicit
-// `options.contextAttributes` override these before the shared context is created.
+// `options.contextAttributes` override these before the shared context is created, with one
+// exception (M733): a game-side `preserveDrawingBuffer: false` never downgrades the boot
+// default. Three.js always sends an explicit boolean for this key (false when unset), so
+// honoring it would silently recreate the M609 zero-byte capture shape for every Three.js
+// game; only an explicit `options.contextAttributes` may opt out.
 const BOOT_WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   depth: true,
   antialias: true,
@@ -369,6 +383,12 @@ function filterRequestedContextAttributes(attrs) {
   for (let i = 0; i < WEBGL2_BOOLEAN_ATTRIBUTE_KEYS.length; i += 1) {
     const key = WEBGL2_BOOLEAN_ATTRIBUTE_KEYS[i];
     if (typeof attrs[key] === 'boolean') {
+      // M733: ignore a game-side preserveDrawingBuffer:false. Three.js passes
+      // an explicit false whenever the game does not opt in, which would
+      // otherwise downgrade the M609 boot default and reintroduce empty
+      // async readbacks. Explicit options.contextAttributes still win in
+      // mergeRequestedContextAttributes below.
+      if (key === 'preserveDrawingBuffer' && attrs[key] === false) continue;
       out[key] = attrs[key];
       count += 1;
     }
@@ -610,6 +630,18 @@ function validateFactoryInput(input) {
       }
     }
   }
+  if (options.svgOptions !== undefined && options.svgOptions !== null
+    && (!isObjectLike(options.svgOptions) || Array.isArray(options.svgOptions))) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions must be an object');
+  }
+  const svgOptions = options.svgOptions && typeof options.svgOptions === 'object' ? options.svgOptions : null;
+  let svgMaxEntries;
+  if (svgOptions && svgOptions.maxEntries !== undefined && svgOptions.maxEntries !== null) {
+    if (typeof svgOptions.maxEntries !== 'number' || !Number.isInteger(svgOptions.maxEntries) || svgOptions.maxEntries < 1) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions.maxEntries must be a positive integer');
+    }
+    svgMaxEntries = svgOptions.maxEntries;
+  }
   const mediaGateTimeoutRaw = options.mediaGateTimeoutMs;
   let mediaGateTimeoutMs = DEFAULT_MEDIA_GATE_TIMEOUT_MS;
   if (mediaGateTimeoutRaw !== undefined && mediaGateTimeoutRaw !== null) {
@@ -647,6 +679,7 @@ function validateFactoryInput(input) {
     virtualTime: virtualTime === undefined ? null : virtualTime,
     clockOption: options.clock !== undefined && options.clock !== null ? options.clock : null,
     mediaGateTimeoutMs,
+    svgMaxEntries,
   };
 }
 
@@ -719,6 +752,10 @@ export function createAirGameBoot(input = {}) {
   // M701 R4: media-gate budget episode state (boot-clock ms).
   let mediaGatePendingSinceMs = null;
   let mediaGateTimedOut = false;
+  // M717: identity of the pending set the current gate episode belongs to ('' when no
+  // episode). Compared per tick so a source swap with no zero-pending gap restarts the
+  // budget instead of inheriting the old source's fail-open latch.
+  let mediaGatePendingSignature = '';
   let mediaDisposed = false;
   let bootResourceMap = null;
   let runtimeResourceMap = null;
@@ -788,6 +825,7 @@ export function createAirGameBoot(input = {}) {
     resizeDeferred: 0,
     resizeCoalesced: 0,
     resizeApplied: 0,
+    resizeFlushCapped: 0,
   };
 
   const boot = {
@@ -1514,6 +1552,7 @@ export function createAirGameBoot(input = {}) {
         doc: svgScanRoot,
         decodeImage: svgDecoder,
         resolveStyle: svgStyleBridge,
+        maxEntries: cfg.svgMaxEntries,
       });
       boot.svgRegistry = svgRegistry;
     } catch (err) {
@@ -1592,6 +1631,17 @@ export function createAirGameBoot(input = {}) {
           svgEnsurePromises.delete(key);
           svgEnsureStartedAt.delete(key);
           const still = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.get(key) : null;
+          // M717: a STALE/CAP_EXCEEDED rejection is not a decode failure of the live entry.
+          // STALE means the key was removed (node invalidated/removed while decoding); the
+          // replacement entry is ensured by the refresh that invalidated it. Counting it as
+          // lastSvgError / svgFailedTotal (or latching the dead key in svgEnsureRejected)
+          // polluted diagnostics — `svg.lastError` showed a stale-invalidation message next
+          // to error:0. Only real failures of a still-registered entry count.
+          const code = err && typeof err === 'object' ? err.code : undefined;
+          if (code === 'STALE' || code === 'CAP_EXCEEDED') {
+            if (!mediaDisposed) ensureSvgResources();
+            return;
+          }
           lastSvgError = errorMessage(err);
           if (still && still.status === 'error') svgFailedTotal += 1;
           else svgEnsureRejected.add(key);
@@ -2139,6 +2189,31 @@ export function createAirGameBoot(input = {}) {
     } catch {
       return null;
     }
+  }
+
+  // M717: stable identity of the in-flight media set for gate-episode bookkeeping. A
+  // pending episode is defined by WHICH sources are pending, not merely by a nonzero
+  // count: when the stuck source settles and a different source is already pending (no
+  // tick ever observed zero), the fail-open latch and budget must restart for the new
+  // source instead of carrying over. The signature is built from the same per-source
+  // identities the diagnostics snapshot exposes (doc load id/src/url, svg entry key);
+  // `startedAt` is excluded so one source's identity is stable for its whole lifetime.
+  function pendingMediaSignature() {
+    const parts = [];
+    if (docImageLoader && typeof docImageLoader.getPendingEntries === 'function') {
+      let entries = null;
+      try { entries = docImageLoader.getPendingEntries(); } catch { entries = null; }
+      if (Array.isArray(entries)) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (!entry || typeof entry !== 'object') continue;
+          parts.push(`doc:${String(entry.id)}:${String(entry.src)}:${String(entry.url)}`);
+        }
+      }
+    }
+    for (const key of svgEnsurePromises.keys()) parts.push(`svg:${key}`);
+    parts.sort();
+    return parts.join('\n');
   }
 
   // M701 R4: per-source pending ages for diagnostics. Doc image entries come from the
@@ -2780,6 +2855,11 @@ export function createAirGameBoot(input = {}) {
     } finally {
       resizeFlushActive = false;
     }
+    // M717: a resize listener that keeps emitting a new viewport on every flush pass
+    // exhausts the bound with a target still queued. Dropping it silently (the pre-M717
+    // behavior) stranded the applied viewport and lost the final size with no signal, so
+    // count the cap in diagnostics; the next presented frame / host resize re-applies.
+    if (pendingResize && !disposed) stats.resizeFlushCapped += 1;
     return passes > 0;
   }
 
@@ -2967,13 +3047,18 @@ export function createAirGameBoot(input = {}) {
   // when the gate first observes pending media and is measured on the boot clock; once
   // it reaches `options.mediaGateTimeoutMs` the gate fails open for the rest of that
   // episode (`timedOut` latches until pending drops to 0) so a never-settling source can
-  // no longer starve the queued game rAF callbacks. Returns `{ pending, gated, timedOut,
-  // elapsedMs }`; `gated` is true only while the gate should still hold the frame.
+  // no longer starve the queued game rAF callbacks. M717: the episode is keyed to the
+  // pending SET identity — when every source the episode timed out on has settled and a
+  // different source is pending (the common <img src> swap, with no tick ever observing
+  // zero), the budget and latch restart for the new source instead of failing it open
+  // for free. Returns `{ pending, gated, timedOut, elapsedMs }`; `gated` is true only
+  // while the gate should still hold the frame.
   function evaluateMediaGate(pendingCount) {
     if (pendingCount <= 0) {
       const hadEpisode = mediaGatePendingSinceMs !== null || mediaGateTimedOut;
       mediaGatePendingSinceMs = null;
       mediaGateTimedOut = false;
+      mediaGatePendingSignature = '';
       if (hadEpisode && !mediaDisposed) {
         lastMediaSnapshot = buildMediaSnapshot();
         boot.imageResources = lastMediaSnapshot;
@@ -2981,13 +3066,39 @@ export function createAirGameBoot(input = {}) {
       return { pending: 0, gated: false, timedOut: false, elapsedMs: 0 };
     }
     const now = nowMs();
-    if (mediaGatePendingSinceMs === null) mediaGatePendingSinceMs = now;
+    const signature = pendingMediaSignature();
+    const episodeStale = mediaGatePendingSinceMs !== null
+      && signature !== ''
+      && mediaGatePendingSignature !== ''
+      && signature !== mediaGatePendingSignature
+      && !signatureHasTimedOutSource(signature, mediaGatePendingSignature);
+    if (mediaGatePendingSinceMs === null || episodeStale) {
+      mediaGatePendingSinceMs = now;
+      mediaGateTimedOut = false;
+      mediaGatePendingSignature = signature;
+    } else if (mediaGatePendingSignature === '') {
+      mediaGatePendingSignature = signature;
+    }
     const elapsedMs = Math.max(0, now - mediaGatePendingSinceMs);
     if (!mediaGateTimedOut && elapsedMs >= cfg.mediaGateTimeoutMs) {
       mediaGateTimedOut = true;
       stats.mediaGateTimeouts += 1;
     }
     return { pending: pendingCount, gated: !mediaGateTimedOut, timedOut: mediaGateTimedOut, elapsedMs };
+  }
+
+  // True while at least one source the gate episode started with is still pending, so
+  // the episode legitimately continues (a second source joining later shares the
+  // episode's remaining elapsed budget by design — the whole-gate budget is
+  // elapsed-based from the episode's first pending tick, not per-source).
+  function signatureHasTimedOutSource(currentSignature, episodeSignature) {
+    if (!currentSignature || !episodeSignature) return false;
+    const current = new Set(currentSignature.split('\n'));
+    const episode = episodeSignature.split('\n');
+    for (let i = 0; i < episode.length; i += 1) {
+      if (episode[i] && current.has(episode[i])) return true;
+    }
+    return false;
   }
 
   function buildAbortedFrameResult(frameIndex, ts, drainInvoked, uploadResult, reason) {
@@ -4196,6 +4307,7 @@ export function createAirGameBoot(input = {}) {
         deferred: stats.resizeDeferred,
         coalesced: stats.resizeCoalesced,
         applied: stats.resizeApplied,
+        flushCapped: stats.resizeFlushCapped,
       },
       glSourceUnwrap: glSourceUnwrap ? {
         installed: glSourceUnwrap.installed === true,

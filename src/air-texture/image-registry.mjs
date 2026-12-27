@@ -9,10 +9,25 @@
 // M705: a settled load failure always records a truthy Error on the entry (a
 // falsy thrown value is wrapped), so states.error and the errorCodes breakdown
 // stay reconciled and getError() never returns a falsy error for an error state.
+// M721: error-code reads are defensive (a throwing .code getter maps to
+// UNKNOWN instead of crashing getStats), and loads invalidated by a
+// release/re-register settle as their own not-ready error while still
+// counting in loadErrors without entering the live error state or errorCodes.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
+
+function safeErrorCode(err) {
+  try {
+    const rawCode = err !== null && err !== undefined ? err.code : undefined;
+    return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+  } catch (_codeError) {
+    return 'UNKNOWN';
+  }
+}
+
+const STALE_LOAD_CODE = 'ERR_AIR_TEXTURE_STALE_LOAD';
 
 function buildTextureOptions(entry, decoded) {
   const opts = {};
@@ -154,7 +169,10 @@ export function createImageRegistry(options = {}) {
         if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
           releaseTexture(texId);
           texId = null;
-          throw new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+          const staleError = new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+          staleError.code = STALE_LOAD_CODE;
+          staleError.stale = true;
+          throw staleError;
         }
 
         entry.texId = texId;
@@ -162,6 +180,9 @@ export function createImageRegistry(options = {}) {
         entry.error = null;
         return texId;
       } catch (err) {
+        // Stale (released/replaced mid-flight) settles count as settled load
+        // errors (M692) but are not live entry failures: the captured entry
+        // is gone or replaced, so keep them out of entry.error/states.error.
         loadErrorCount += 1;
         if (texId !== null && texId !== undefined) {
           releaseTexture(texId);
@@ -252,8 +273,7 @@ export function createImageRegistry(options = {}) {
         // Count every entry settled in the error state (state is the source of
         // truth), reading code defensively since a decoder may throw any value.
         if (entry.state === 'error') {
-          const rawCode = entry.error !== null && entry.error !== undefined ? entry.error.code : undefined;
-          const code = typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+          const code = safeErrorCode(entry.error);
           errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
         }
       }

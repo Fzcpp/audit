@@ -694,7 +694,7 @@ export function buildParityHtmlReport(summary) {
     '</head>',
     '<body>',
     '<h1>AIR parity report</h1>',
-    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
+    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(formatNum(s.cellCount))} (${escapeHtml(formatNum(s.passedCells))} passed, ${escapeHtml(formatNum(s.failedCells))} failed) · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
     `<p>thresholds (resolved ladder): ${escapeHtml(thresholdsLine)}</p>`,
     `<table><tr><th>game</th><th>viewport</th><th>pass</th><th>visual</th><th>sample</th><th>failed checks</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th><th>maxChannelDiff</th><th>hotspotTiles</th><th>tolerance</th><th>ladder</th></tr>${bodyRows}</table>`,
     reasons ? `<h2>Reasons</h2><ul>${reasons}</ul>` : '',
@@ -719,21 +719,30 @@ export function exitCodeForParityReport(summary) {
   if (!Array.isArray(summary.cells) || summary.cells.length === 0) return 1;
   if (summary.cellCount !== summary.cells.length || summary.passedCells !== summary.cells.length || summary.failedCells !== 0) return 1;
   if (!Array.isArray(summary.failedChecks) || summary.failedChecks.length > 0) return 1;
-  if (!isObjectLike(summary.thresholds)) return 1;
-  if (summary.thresholdsUniform === false) return 1;
-  if (Array.isArray(summary.reasons) && summary.reasons.length > 0) return 1;
+  if (Array.isArray(summary.thresholds) || !isObjectLike(summary.thresholds)) return 1;
+  if (summary.schemaVersion !== PARITY_SCHEMA_VERSION) return 1;
+  if (summary.thresholdsUniform !== true) return 1;
+  for (const key of ['maxDiffPixels', 'maxDiffRatio', 'maxChannelDiff', 'maxInkMass', 'maxHotspotTiles', 'tolerance']) {
+    const value = summary.thresholds[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 1;
+  }
+  if (summary.thresholds.tolerance > 255) return 1;
+  if (!Number.isInteger(summary.thresholds.maxHotspotTiles)) return 1;
+  if (!Array.isArray(summary.reasons) || summary.reasons.length > 0) return 1;
   for (const cell of summary.cells) {
-    if (!isObjectLike(cell) || cell.pass !== true || cell.visualPass !== true || cell.samplePass !== true) return 1;
+    if (!isObjectLike(cell) || cell.pass !== true || cell.ok !== true || cell.visualPass !== true || cell.samplePass !== true) return 1;
     if (!isObjectLike(cell.sample) || cell.sample.pass !== true) return 1;
     if (!Array.isArray(cell.sample.failedChecks) || cell.sample.failedChecks.length > 0) return 1;
-    if (Array.isArray(cell.reasons) && cell.reasons.length > 0) return 1;
+    if (!Array.isArray(cell.reasons) || cell.reasons.length > 0) return 1;
+    if (!isObjectLike(cell.visual)) return 1;
     if (isObjectLike(cell.sample.checks)) {
       for (const chk of Object.values(cell.sample.checks)) {
         if (!isObjectLike(chk) || chk.pass !== true) return 1;
         if (typeof chk.reasonCount === 'number' && chk.reasonCount > 0) return 1;
+        if (Array.isArray(chk.reasons) && chk.reasons.length > 0) return 1;
       }
     }
-    if (isObjectLike(cell.visual) && cell.visual.thresholdPass === false) return 1;
+    if (cell.visual.thresholdPass === false) return 1;
   }
   return 0;
 }

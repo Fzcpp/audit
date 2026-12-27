@@ -98,7 +98,8 @@ function isInsideHidden(el) {
 }
 
 // details 的第一个元素子 summary（规范：details 内仅首个 summary 可交互/聚焦）。
-function firstSummaryChildOf(parent) {
+// M722 导出供 bridge 的 summary 激活行为（仅首个 summary 切换 open）同口径复用。
+export function firstSummaryChildOf(parent) {
   if (!parent || !Array.isArray(parent.childNodes)) return null;
   for (let i = 0; i < parent.childNodes.length; i += 1) {
     const kid = parent.childNodes[i];

@@ -29,6 +29,8 @@ function extrasDefaults(overrides = {}) {
     fontStyle: 'normal',
     animation: null,
     transition: null,
+    backgroundClip: null,
+    textFillColor: null,
     ...overrides,
   };
 }

@@ -1328,8 +1328,22 @@ export function createBackdropBlurPass(options = {}) {
           passOpts.targetFramebuffer = targetFramebuffer;
           if (vpInfo.viewport) passOpts.targetViewport = vpInfo.viewport.slice();
         }
-        if (callOpts.targetOriginX !== undefined) passOpts.targetOriginX = Number(callOpts.targetOriginX);
-        if (callOpts.targetOriginY !== undefined) passOpts.targetOriginY = Number(callOpts.targetOriginY);
+        for (const [key, label] of [['targetOriginX', 'targetOriginX'], ['targetOriginY', 'targetOriginY']]) {
+          const rawOrigin = callOpts[key] !== undefined ? callOpts[key] : (input && typeof input === 'object' ? input[key] : undefined);
+          if (rawOrigin !== undefined && rawOrigin !== null) {
+            const n = Number(rawOrigin);
+            if (!Number.isFinite(n)) {
+              throw createBackdropBlurPassError(
+                BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+                `createBackdropBlurPass: ${label} must be a finite number, got ${String(rawOrigin)}`,
+                { [key]: rawOrigin },
+                undefined,
+                RangeError,
+              );
+            }
+            passOpts[key] = n;
+          }
+        }
 
         const itemSaved = snapshotGLState(gl);
         let blurResult;
@@ -1415,7 +1429,7 @@ export function createBackdropBlurPass(options = {}) {
       mergedOpts.sourceTexture = ctx.sourceTexture;
     }
     if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
-    for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight']) {
+    for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
     return apply(plan, mergedOpts);

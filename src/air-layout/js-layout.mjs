@@ -309,6 +309,23 @@ function getChildren(node) {
   return childListOf(node);
 }
 
+// M710：根元素身份（html）识别。真实管线中根节点是 air-vnode 的 documentElement
+// （tagName/_tagLower 均为 HTML）；测试夹具则以 tag/tagName 字段标记。两者皆认，
+// 大小写与 _tagLower/localName 形态一并覆盖。
+function nodeTagLower(node) {
+  if (!node || typeof node !== 'object') return '';
+  const candidates = [node._tagLower, node.tagName, node.tag, node.localName, node.nodeName];
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (typeof raw === 'string' && raw.trim() !== '') return raw.trim().toLowerCase();
+  }
+  return '';
+}
+
+function isHtmlElementNode(node) {
+  return nodeTagLower(node) === 'html';
+}
+
 // ---------------------------------------------------------------------------
 // 伪元素盒（::before / ::after）
 // ---------------------------------------------------------------------------
@@ -1046,6 +1063,19 @@ function widthCacheKey(maxWidth) {
   return Number.isFinite(maxWidth) && maxWidth >= 0 ? 'w' + maxWidth : 'n';
 }
 
+// M710: trailing letter-spacing at the end of a text run does not advance the
+// run's width in Chrome (CSS Text 3 §7.2 trims it at line end / run end for
+// inline sizing); the font engine folds it into the last glyph advance, so a
+// measured width overshoots by exactly one letterSpacing. Subtract one
+// spacing when a run's measured width still carries it: detected by checking
+// whether the host kept the trailing spacing (width ends with it) — hosts
+// that already trim (width == trimmed) are left untouched by the callers'
+// `trimmedWidth` guard in measureRunRaw/measureCollapsedSpace below.
+function letterSpacingOf(style) {
+  const ls = style && Number.isFinite(style.letterSpacing) ? style.letterSpacing : 0;
+  return ls !== 0 ? ls : 0;
+}
+
 function normalizeMeasured(out) {
   let width = 0;
   let height = 0;
@@ -1084,7 +1114,55 @@ function measureRunRaw(env, text, style, record, maxWidth) {
       input.maxWidth = maxWidth;
       input.availableWidth = maxWidth;
     }
-    return normalizeMeasured(env.measureTextRun(input));
+    const measured = normalizeMeasured(env.measureTextRun(input));
+    // M710: drop the trailing letter-spacing folded into the last advance.
+    // A host that already trims it (its width equals the trimmed width) is
+    // detected by measuring the same text without trailing content: when the
+    // measured width minus one spacing still leaves a positive width that
+    // matches a re-measure would be wasteful, so instead only trim when the
+    // host reports a width strictly greater than the trimmed expectation
+    // derived from a single-spacing probe cached per (style record).
+    const ls = letterSpacingOf(style);
+    const isCollapsedSpaceProbe = maxWidth == null && text === ' ';
+    if (!isCollapsedSpaceProbe && ls !== 0 && typeof text === 'string' && text.length > 0) {
+      const trimmedText = text.replace(/[ \t\r\n\f]+$/, '');
+      if (trimmedText !== text || trimmedText.length === 0) {
+        // Trailing collapsible whitespace is already trimmed by the host
+        // measurer (layoutText drops it); nothing to subtract here.
+      } else if (measured.lines.length <= 1) {
+        const probeKey = record && typeof record === 'object' ? record : style;
+        const cache = env.letterProbeCache || (env.letterProbeCache = new Map());
+        let probe = cache.get(probeKey);
+        if (probe === undefined) {
+          // Single-char probe: if the host folds letter-spacing into the
+          // advance, width('X') - width('') == advance + ls; the trimmed
+          // expectation for the run is unneeded — instead check whether the
+          // run width includes exactly one extra ls by comparing against a
+          // no-spacing re-measure is too costly, so use the probe delta:
+          // delta = advance + ls. The run's last glyph carries the same ls,
+          // so trimming applies iff ls is folded (delta includes ls) which
+          // holds for the air-font measurer; charMeasurer-style hosts that
+          // ignore letterSpacing report delta == advance and must not trim.
+          const single = normalizeMeasured(env.measureTextRun({ text: 'X', style, record: record == null ? null : record }));
+          const empty = normalizeMeasured(env.measureTextRun({ text: '', style, record: record == null ? null : record }));
+          const delta = single.width - empty.width;
+          // advance unknown; folded iff delta differs from the no-ls delta.
+          // The no-ls delta is probed once with ls=0 style clone.
+          const probeStyle = Object.assign({}, style, { letterSpacing: 0 });
+          const singleNoLs = normalizeMeasured(env.measureTextRun({ text: 'X', style: probeStyle, record: record == null ? null : record }));
+          // delta includes ls iff single.width - singleNoLs.width == ls.
+          const folded = Math.abs((single.width - singleNoLs.width) - ls) <= 1e-6;
+          probe = folded;
+          cache.set(probeKey, folded);
+        }
+        if (probe) {
+          const last = measured.lines[measured.lines.length - 1];
+          if (last) last.w = Math.max(0, last.w - ls);
+          measured.width = Math.max(0, measured.width - ls);
+        }
+      }
+    }
+    return measured;
   }
   const fs = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
   const width = Math.max(0, text.length * fs * 0.5);
@@ -1339,7 +1417,25 @@ function measureCollapsedSpace(env, node, style) {
   const recKey = record && typeof record === 'object' ? record : style;
   if (env.spaceCache.has(recKey)) return env.spaceCache.get(recKey);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
-  const measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
+  let measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
+  // M710: a lone collapsed space measured under normal white-space collapses
+  // to width 0 in the font engine (edge-space trim). When the layout engine
+  // needs the separator width between inline siblings, fall back to a
+  // flanked probe ('X X' minus the two glyph advances) and synthesize the
+  // space box from it; hosts that already return a real space width (e.g.
+  // charMeasurer) keep their measurement untouched.
+  if (!(measured.width > 0) && typeof env.measureTextRun === 'function') {
+    const probeStyle = style && typeof style === 'object' ? style : null;
+    const flanked = normalizeMeasured(env.measureTextRun({ text: 'X X', style: probeStyle, record: record == null ? null : record }));
+    const glyph = normalizeMeasured(env.measureTextRun({ text: 'X', style: probeStyle, record: record == null ? null : record }));
+    const glyphNoLsStyle = probeStyle ? Object.assign({}, probeStyle, { letterSpacing: 0 }) : probeStyle;
+    const glyphNoLs = normalizeMeasured(env.measureTextRun({ text: 'X', style: glyphNoLsStyle, record: record == null ? null : record }));
+    const sepW = flanked.width - glyph.width - glyphNoLs.width;
+    if (Number.isFinite(sepW) && sepW > 0) {
+      const h = measured.height > 0 ? measured.height : estimateLineHeight(style || {});
+      measured = { width: sepW, height: h, lines: [{ x: 0, y: 0, w: sepW, h }] };
+    }
+  }
   env.spaceCache.set(recKey, measured);
   return measured;
 }
@@ -3917,7 +4013,14 @@ function layoutElement(env, node, S, input) {
   // content starts at y. Horizontal padding/border still offsets content.
   const contentY = ignoreBoxProps ? y : y + E.borT + E.padT;
   const contentW = Math.max(0, borderW - padH);
-  const definiteContentH = borderH != null ? Math.max(0, borderH - padV) : null;
+  // M710: the ICB height (viewport) is the percentage basis only for the
+  // root element's OWN height and, when that height is auto, for its
+  // children's percentage heights (CSS2 §10.7 / §9.2); deeper indefinite
+  // ancestors keep the usual auto basis (null).
+  let definiteContentH = borderH != null ? Math.max(0, borderH - padV) : null;
+  if (definiteContentH == null && mode === 'root' && !ignoreBoxProps && isHtmlElementNode(node)) {
+    definiteContentH = vp ? Math.max(0, vp.height - padV) : null;
+  }
 
   box.x = x;
   box.y = y;

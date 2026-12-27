@@ -67,7 +67,10 @@
 // byteLength. maxTextureBytes in options is forwarded when building the
 // texture manager from gl. Explicit overrides passed to updateImageTexture
 // pin the entry like upload(src, decoded); syncFromDoc only mass-prunes when
-// the doc exposes an enumerable cache or getDecodedImage(src).
+// the doc exposes an enumerable cache or getDecodedImage(src). As in the
+// image registry (M721), a manager throwing a falsy value records a truthy
+// Error instead, and error-code reads are defensive, so errors/errorCodes
+// reconcile and getError never returns a falsy recorded error.
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -352,8 +355,22 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function recordError(src, err) {
-    errors.set(src, err);
-    return err;
+    // A manager may throw a falsy value (null/undefined/''/0/false); recording
+    // it as-is would make getError(src) indistinguishable from "no error" and
+    // break the recorded-errors == errorCodes invariant (M721, mirroring the
+    // M705 image-registry normalization).
+    const recorded = err ? err : new Error('createImageResourceUploader: texture operation threw a falsy value');
+    errors.set(src, recorded);
+    return recorded;
+  }
+
+  function safeErrorCode(err) {
+    try {
+      const rawCode = err !== null && err !== undefined ? err.code : undefined;
+      return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
+    } catch (_codeError) {
+      return 'UNKNOWN';
+    }
   }
 
   function invalidDimsError(src, decoded) {
@@ -896,7 +913,7 @@ export function createImageResourceUploader(options = {}) {
       }
       const errorCodeCounts = new Map();
       for (const err of errors.values()) {
-        const code = err && typeof err.code === 'string' && err.code ? err.code : 'UNKNOWN';
+        const code = safeErrorCode(err);
         errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
       }
       return {

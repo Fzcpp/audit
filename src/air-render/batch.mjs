@@ -850,8 +850,47 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   const mat2Raw = pick('aMatLoc2');
   const origin = pick('origin') || pick('transformOrigin');
-  const ox = origin && origin.length >= 2 ? finiteOr(origin[0], 0) : finiteOr(pick('originX'), 0);
-  const oy = origin && origin.length >= 2 ? finiteOr(origin[1], 0) : finiteOr(pick('originY'), 0);
+  // M712: a `{x, y}` object origin (air-input resolveTransformOrigin output, or a
+  // resolver token object) previously fell through `origin.length` and silently
+  // became (0, 0) — the box top-left instead of the CSS default center — shifting
+  // skew/rotate paint by up to half the box (.title-slash skewX(-18deg) read
+  // ~13px left). Numeric object axes are honored verbatim; keyword/percentage
+  // object axes resolve against the instance rect (left/right/center horizontally,
+  // top/bottom/center vertically), matching air-input resolveTransformOrigin.
+  // Array origins keep the historical `[ox, oy]` px behavior byte-identically.
+  const originTokenPx = (tok, axis) => {
+    if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
+    if (typeof tok !== 'string') return null;
+    const t = tok.trim().toLowerCase();
+    const base = axis === 'x' ? posSize[2] : posSize[3];
+    if (t === 'center') return base * 0.5;
+    if (axis === 'x') {
+      if (t === 'left') return 0;
+      if (t === 'right') return base;
+    } else {
+      if (t === 'top') return 0;
+      if (t === 'bottom') return base;
+    }
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+    if (!m) return null;
+    const v = Number(m[1]);
+    if (!Number.isFinite(v)) return null;
+    return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
+  };
+  let ox;
+  let oy;
+  if (origin && typeof origin === 'object' && origin.length >= 2) {
+    ox = finiteOr(origin[0], 0);
+    oy = finiteOr(origin[1], 0);
+  } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
+    const oxObj = originTokenPx(origin.x, 'x');
+    const oyObj = originTokenPx(origin.y, 'y');
+    ox = oxObj === null ? finiteOr(pick('originX'), 0) : oxObj;
+    oy = oyObj === null ? finiteOr(pick('originY'), 0) : oyObj;
+  } else {
+    ox = finiteOr(pick('originX'), 0);
+    oy = finiteOr(pick('originY'), 0);
+  }
   const txDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[4], 0) : finiteOr(pick('tx'), 0);
   const tyDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[5], 0) : finiteOr(pick('ty'), 0);
   const aMatLoc2 = mat2Raw

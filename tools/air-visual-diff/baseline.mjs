@@ -173,6 +173,18 @@ export function parseBaseline(text) {
   for (const key of Object.keys(parsed.entries).sort()) {
     const entry = parsed.entries[key];
     if (!isObjectLike(entry)) throw new BaselineConfigError(`baseline entry ${JSON.stringify(key)} must be an object`);
+    for (const field of ['diffPixels', 'hotspotTiles']) {
+      const value = entry[field];
+      if (value !== undefined && value !== null && !(Number.isInteger(value) && value >= 0)) {
+        throw new BaselineConfigError(`baseline entry ${JSON.stringify(key)} ${field} must be a non-negative integer or null, got ${JSON.stringify(value)}`);
+      }
+    }
+    for (const field of ['diffRatio', 'inkMass', 'maxChannelDiff']) {
+      const value = entry[field];
+      if (value !== undefined && value !== null && !(typeof value === 'number' && Number.isFinite(value) && value >= 0)) {
+        throw new BaselineConfigError(`baseline entry ${JSON.stringify(key)} ${field} must be a finite number >= 0 or null, got ${JSON.stringify(value)}`);
+      }
+    }
     entries[key] = entry;
   }
   return { schema: BASELINE_SCHEMA, schemaVersion: BASELINE_SCHEMA_VERSION, entries };

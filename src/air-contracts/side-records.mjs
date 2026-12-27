@@ -22,8 +22,14 @@
  *   null）。本契约在 BoxExtras 中只接受「字符串或 null」，与生产/消费两端一致。
  * - backgroundLayers（BoxExtras 字段）：air-runtime normalizeBoxExtras 恒发
  *   归一化后的图层数组或 null（resolver getBoxExtras 本身不发该字段，图层经
- *   getBackgroundLayers/侧表单独交付）。元素形状由生产方负责，本契约仅声明
- *   字段存在性（与 filter/clipPath 的浅校验同型）。
+ *   getBackgroundLayers/侧表单独交付）。M724 起按图层形校验：只接受数组
+ *   或 null；每层须为普通对象且 `type` 为字符串（'gradient' | 'url' |
+ *   'conic-gradient' 适配标记 | 其它运行时不支持标记），gradient 层须带
+ *   普通对象 `gradient` 且其 kind 载体（type/kind/gradientType）至多一个
+ *   读得出非空字符串——多个可读载体彼此冲突时（含与 type 冲突的 conic）
+ *   整条记录判红，堵住「conic 藏在次级载体后被归一为 linear 绘制」的
+ *   形状绕行；url 层须带非空字符串 `url`。conic 元数据本身合法（resolver
+ *   正常产出，只是不可绘制），paint 安全由 air-assembly 适配层负责。
  * - fontStyle（BoxExtras 字段）：resolver getBoxExtras 恒发（非 null 记录内
  *   始终存在）parseFontStyle 的规范输出 'normal' | 'italic' | 'oblique'
  *   （`oblique <angle>` 归一化为 'oblique'，默认 'normal'，可继承）。
@@ -82,7 +88,8 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'textStroke', 'backgroundLayers']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
@@ -1314,6 +1321,41 @@ function validateBoxExtrasInner(record, strict) {
       errors.push(`boxExtras.fontStyle must be one of ${FONT_STYLE_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(fontStyle.value)}`);
     }
   }
+  const backgroundClip = safeGet(record, 'backgroundClip');
+  if (!backgroundClip.ok) {
+    errors.push('boxExtras.backgroundClip could not be read');
+  } else if (backgroundClip.value !== undefined && backgroundClip.value !== null) {
+    if (typeof backgroundClip.value !== 'string' || !BACKGROUND_CLIP_KEYWORDS.includes(backgroundClip.value)) {
+      errors.push(`boxExtras.backgroundClip must be one of ${BACKGROUND_CLIP_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(backgroundClip.value)}`);
+    }
+  }
+  const textFillColor = safeGet(record, 'textFillColor');
+  if (!textFillColor.ok) {
+    errors.push('boxExtras.textFillColor could not be read');
+  } else if (textFillColor.value !== undefined && textFillColor.value !== null) {
+    const tfc = textFillColor.value;
+    let tfcOk = false;
+    if (safeIsArray(tfc)) {
+      const lenRes = safeGet(tfc, 'length');
+      const len = lenRes.ok ? lenRes.value : -1;
+      if (len === 3 || len === 4) {
+        tfcOk = true;
+        for (let i = 0; i < len; i += 1) {
+          const ch = safeGet(tfc, i);
+          if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
+        }
+      }
+    } else if (isPlainRecord(tfc)) {
+      tfcOk = true;
+      for (const channel of TEXT_STROKE_COLOR_FIELDS) {
+        const ch = safeGet(tfc, channel);
+        if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
+      }
+    }
+    if (!tfcOk) {
+      errors.push(`boxExtras.textFillColor must be an [r,g,b,a] array or {r,g,b,a} object with finite 0..1 components, got ${describeValue(tfc)}`);
+    }
+  }
   const transformOrigin = safeGet(record, 'transformOrigin');
   if (!transformOrigin.ok) {
     errors.push('boxExtras.transformOrigin could not be read');
@@ -1321,7 +1363,102 @@ function validateBoxExtrasInner(record, strict) {
     const result = validateBoxExtrasTransformOriginInner(transformOrigin.value, strict);
     for (const e of result.errors) errors.push(e);
   }
+  const backgroundLayers = safeGet(record, 'backgroundLayers');
+  if (!backgroundLayers.ok) {
+    errors.push('boxExtras.backgroundLayers could not be read');
+  } else if (backgroundLayers.value !== undefined && backgroundLayers.value !== null) {
+    for (const e of validateBackgroundLayersInner(backgroundLayers.value)) errors.push(e);
+  }
   return { ok: errors.length === 0, errors };
+}
+
+const BACKGROUND_LAYER_GRADIENT_KIND_FIELDS = Object.freeze(['type', 'kind', 'gradientType']);
+const MAX_BACKGROUND_LAYERS = 4096;
+
+/**
+ * backgroundLayers 图层形校验（内部，M724）：只接受数组（或调用方已排除
+ * 的 null/缺席）。每层须为普通对象、`type` 须为字符串；gradient 层须带
+ * 普通对象 `gradient`，kind 载体（type/kind/gradientType）中可读出的
+ * 非空字符串至多一种取值——载体冲突（含 type 与 kind 一 conic 一 linear）
+ * 判红；url 层须带非空字符串 `url`；其它 type（含 air-assembly 的
+ * `conic-gradient` 不支持标记）仅校验 type 为字符串。conic 元数据本身
+ * 合法。 hostile 读取转为结构化错误，永不抛错。
+ */
+function validateBackgroundLayersInner(layers) {
+  const errors = [];
+  if (!safeIsArray(layers)) {
+    errors.push(`boxExtras.backgroundLayers must be an array or null, got ${describeValue(layers)}`);
+    return errors;
+  }
+  const lengthRes = safeGet(layers, 'length');
+  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  if (length < 0) {
+    errors.push('boxExtras.backgroundLayers length could not be read');
+    return errors;
+  }
+  if (length > MAX_BACKGROUND_LAYERS) {
+    errors.push(`boxExtras.backgroundLayers has ${length} entries, exceeding the supported limit ${MAX_BACKGROUND_LAYERS}`);
+    return errors;
+  }
+  for (let i = 0; i < length; i += 1) {
+    const label = `boxExtras.backgroundLayers[${i}]`;
+    const entry = safeGet(layers, i);
+    if (!entry.ok) {
+      errors.push(`${label} could not be read`);
+      continue;
+    }
+    const layer = entry.value;
+    if (!isPlainRecord(layer)) {
+      errors.push(`${label} must be a plain layer object, got ${describeValue(layer)}`);
+      continue;
+    }
+    const typeRes = safeGet(layer, 'type');
+    if (!typeRes.ok) {
+      errors.push(`${label}.type could not be read`);
+      continue;
+    }
+    if (typeof typeRes.value !== 'string' || typeRes.value === '') {
+      errors.push(`${label}.type must be a non-empty string, got ${describeValue(typeRes.value)}`);
+      continue;
+    }
+    if (typeRes.value === 'gradient') {
+      const gradientRes = safeGet(layer, 'gradient');
+      if (!gradientRes.ok) {
+        errors.push(`${label}.gradient could not be read`);
+        continue;
+      }
+      if (!isPlainRecord(gradientRes.value)) {
+        errors.push(`${label}.gradient must be a plain object, got ${describeValue(gradientRes.value)}`);
+        continue;
+      }
+      const declaredKinds = new Set();
+      let kindUnreadable = false;
+      for (const field of BACKGROUND_LAYER_GRADIENT_KIND_FIELDS) {
+        const kindRes = safeGet(gradientRes.value, field);
+        if (!kindRes.ok) {
+          kindUnreadable = true;
+          continue;
+        }
+        if (typeof kindRes.value === 'string' && kindRes.value.trim() !== '') {
+          declaredKinds.add(kindRes.value.trim().toLowerCase());
+        }
+      }
+      if (kindUnreadable) errors.push(`${label}.gradient kind could not be read`);
+      if (declaredKinds.size > 1) {
+        errors.push(`${label}.gradient kind carriers conflict (${[...declaredKinds].join(' vs ')}); declare the gradient kind on exactly one carrier`);
+      }
+      continue;
+    }
+    if (typeRes.value === 'url') {
+      const urlRes = safeGet(layer, 'url');
+      if (!urlRes.ok) {
+        errors.push(`${label}.url could not be read`);
+      } else if (typeof urlRes.value !== 'string' || urlRes.value === '') {
+        errors.push(`${label}.url must be a non-empty string, got ${describeValue(urlRes.value)}`);
+      }
+    }
+  }
+  return errors;
 }
 
 /**
@@ -1333,7 +1470,9 @@ function validateBoxExtrasInner(record, strict) {
  * null（resolver 级联序列化与 normalizeBoxExtras 都只保留字符串），结构化
  * 对象不是合法 BoxExtras 值——结构化 animation / transition 分别用
  * validateAnimationRecord / validateTransitionRecord 校验。backgroundLayers
- * 由 normalizeBoxExtras 恒发（数组或 null），仅作字段存在性声明。fontStyle 按
+ * 由 normalizeBoxExtras 恒发（数组或 null），按图层形校验（M724）：数组
+ * 元素须为普通对象且 type 为字符串，gradient 层 kind 载体不得冲突，
+ * url 层须带非空 url；conic 元数据本身合法。fontStyle 按
  * FONT_STYLE_KEYWORDS 枚举校验（resolver 恒发的规范输出，null/缺席视为
  * 未声明；注意 normalizeBoxExtras 当前丢弃 fontStyle，缺席合法）。
  * transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），出现时同时

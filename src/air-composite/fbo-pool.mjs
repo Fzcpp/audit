@@ -51,6 +51,9 @@ export const FBO_DEPTH_STENCIL_BYTES_PER_PIXEL = 4;
 export const FBO_DEFAULT_BUCKET_SIZE = 32;
 
 export function createFboPool(options = {}) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('createFboPool: options object is required');
+  }
   const { gl } = options;
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
     throw new TypeError('createFboPool: gl context is required');
@@ -503,7 +506,12 @@ export function createFboPool(options = {}) {
     getStats,
     clearIdle,
     dispose,
-    computeBucket: (width, height) => computeBucket(Math.ceil(width), Math.ceil(height)),
+    computeBucket: (width, height) => {
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        throw new RangeError(`fboPool.computeBucket: width and height must be positive finite numbers, got ${String(width)}x${String(height)}`);
+      }
+      return computeBucket(Math.ceil(width), Math.ceil(height));
+    },
     get disposed() {
       return disposed;
     },
