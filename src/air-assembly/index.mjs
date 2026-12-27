@@ -13,6 +13,7 @@ export * from './font-engine.mjs';
 export * from './font-faces.mjs';
 export * from './layout-options.mjs';
 export * from './background-layers-adapter.mjs';
+export * from './background-geometry.mjs';
 export * from './clip-path.mjs';
 export * from './pseudo-elements.mjs';
 export * from './image-resources.mjs';

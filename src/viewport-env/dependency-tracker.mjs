@@ -201,6 +201,13 @@ function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compi
   if (envMask & ENV_H) dependencies.push('height');
   if (envMask & ENV_DPR) dependencies.push('dpr');
   if (envMask & ENV_ROOT_PX) dependencies.push('rootPx');
+  if (envMask & ENV_HOVER) dependencies.push('hover');
+  if (envMask & ENV_POINTER) dependencies.push('pointer');
+  if (envMask & ENV_REDUCED_MOTION) dependencies.push('prefers-reduced-motion');
+  if (envMask & ENV_ORIENTATION) dependencies.push('orientation');
+  if (envMask & ENV_ASPECT) dependencies.push('aspect-ratio');
+  if (envMask & ENV_COLOR_GAMUT) dependencies.push('color-gamut');
+  if (envMask & ENV_COLOR_SCHEME) dependencies.push('prefers-color-scheme');
   if (envMask & ENV_SAFE_AREA_INSET_TOP) dependencies.push('safe-area-inset-top');
   if (envMask & ENV_SAFE_AREA_INSET_RIGHT) dependencies.push('safe-area-inset-right');
   if (envMask & ENV_SAFE_AREA_INSET_BOTTOM) dependencies.push('safe-area-inset-bottom');
@@ -392,6 +399,10 @@ export class EnvDependencyRegistry {
       if (opts.usesWidth === true || opts.dependsOnWidth === true) mask |= ENV_W;
       if (opts.usesHeight === true || opts.dependsOnHeight === true) mask |= ENV_H;
       if (opts.usesViewport === true || opts.dependsOnViewport === true) mask |= (ENV_W | ENV_H);
+      if (opts.usesHover === true || opts.dependsOnHover === true) mask |= ENV_HOVER;
+      if (opts.usesPointer === true || opts.dependsOnPointer === true) mask |= ENV_POINTER;
+      if (opts.usesAspectRatio === true || opts.dependsOnAspectRatio === true) mask |= ENV_ASPECT;
+      if (opts.usesOrientation === true || opts.dependsOnOrientation === true) mask |= ENV_ORIENTATION;
       mask |= declarationLayoutMask;
       return mask;
     })();
@@ -419,6 +430,10 @@ export class EnvDependencyRegistry {
     if (extraMask & ENV_H) entry.dependencies = [...new Set([...entry.dependencies, 'height'])];
     if (extraMask & ENV_DPR) entry.dependencies = [...new Set([...entry.dependencies, 'dpr'])];
     if (extraMask & ENV_ROOT_PX) entry.dependencies = [...new Set([...entry.dependencies, 'rootPx'])];
+    if (extraMask & ENV_HOVER) entry.dependencies = [...new Set([...entry.dependencies, 'hover'])];
+    if (extraMask & ENV_POINTER) entry.dependencies = [...new Set([...entry.dependencies, 'pointer'])];
+    if (extraMask & ENV_ASPECT) entry.dependencies = [...new Set([...entry.dependencies, 'aspect-ratio'])];
+    if (extraMask & ENV_ORIENTATION) entry.dependencies = [...new Set([...entry.dependencies, 'orientation'])];
     if (extraMask & ENV_SAFE_AREA_INSET_TOP) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-top'])];
     if (extraMask & ENV_SAFE_AREA_INSET_RIGHT) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-right'])];
     if (extraMask & ENV_SAFE_AREA_INSET_BOTTOM) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-bottom'])];
@@ -559,7 +574,7 @@ export class EnvDependencyRegistry {
     if (partial.viewport && typeof partial.viewport === 'object') {
       Object.assign(vpPatch, partial.viewport);
     }
-    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area', ...FLAT_INSET_KEYS]) {
+    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer', 'aspectRatio', 'aspect-ratio', ...FLAT_INSET_KEYS]) {
       if (partial[key] !== undefined) vpPatch[key] = partial[key];
     }
     // Fold the inset patch into the same setViewport call as the geometry:
@@ -600,6 +615,8 @@ export class EnvDependencyRegistry {
     const handled = new Set([
       'viewport', 'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
       'feature', 'name', 'value', 'features', 'safeArea', 'safeAreaInsets', 'safe-area',
+      'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer',
+      'aspectRatio', 'aspect-ratio',
       ...FLAT_INSET_KEYS,
     ]);
     for (const [key, value] of Object.entries(partial)) {

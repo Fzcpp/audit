@@ -53,12 +53,17 @@
 // - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
 //   backing setter returns the last known version; syncElement/getContext keep
 //   the structured SIZE_SYNC_FAILED throw.
-// - Record lookups (M795): markDirty / release / syncElement / getDirtyVersion /
-//   getHostCanvas resolve the same aliases the upload/readback paths already
-//   accepted — the record's element, its minted host canvas, a `{ __raw }`
-//   wrapper of either, or a `{ canvas }` / `{ element }` wrapper naming one.
-//   syncElement through a host-canvas alias syncs from the record's element
-//   attributes exactly like syncElement(element).
+// - Record lookups (M795, extended M860): markDirty / release / syncElement /
+//   getDirtyVersion / getHostCanvas / getContext resolve the same aliases the
+//   upload/readback paths already accepted — the record's element, its minted
+//   host canvas, a `{ __raw }` wrapper of either, or a wrapper naming one via
+//   any backing field (`{ canvas }` / `{ element }` / `{ canvasEl }` /
+//   `{ mainCanvas }` / `{ elementOrCanvas }` / `{ canvasElement }` /
+//   `{ source }` / `{ hostCanvas }` / `{ backing }`). Direct element/host hits
+//   win first; a wrapper around an unknown element is canonicalized to that
+//   element so getContext never mints a second record/backing for the same
+//   canvas. syncElement through a host-canvas alias syncs from the record's
+//   element attributes exactly like syncElement(element).
 // - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
 //   context, the wrapper fans dirty callbacks out to every live owner (M635)
 //   and resolves drawImage/createPattern/putImageData sources through each
@@ -756,13 +761,17 @@ export function createCanvasBackend(options = {}) {
     assertUsable('getContext');
     getContextCalls += 1;
     const type = kind === undefined || kind === null ? '2d' : String(kind).toLowerCase();
+    // M860: canonicalize alias spellings ({ canvasEl } / { __raw } / host
+    // canvas / any backing-field wrapper) to the record element so every
+    // spelling of one canvas shares a single record, context, and backing.
+    const element = canonicalizeContextElement(canvasEl);
     if (type === '2d') {
-      const existing = isObjectLike(canvasEl) ? records.get(canvasEl) : null;
+      const existing = isObjectLike(element) ? records.get(element) : null;
       if (existing && existing.context2d) contextCacheHits += 1;
-      return getContext2D(canvasEl, attrs);
+      return getContext2D(element, attrs);
     }
     if (type === 'webgl2') {
-      return getContextWebGL2(canvasEl, attrs);
+      return getContextWebGL2(element, attrs);
     }
     unsupportedKindRequests += 1;
     return null;
@@ -923,10 +932,17 @@ export function createCanvasBackend(options = {}) {
     }
   }
 
-  // M795: resolve a record from any accepted alias — the element itself, its
-  // minted host canvas, a `{ __raw }` wrapper of either, or a
-  // `{ canvas }` / `{ element }` wrapper naming one. Direct element/host
-  // hits win; wrappers are tried in __raw, canvas, element order.
+  // M795 + M860: resolve a record from any accepted alias — the element itself,
+  // its minted host canvas, a `{ __raw }` wrapper of either, or a wrapper
+  // naming one via any backing field. The field list mirrors the presenter
+  // upload/readback vocabulary (`canvasEl` / `mainCanvas` / `elementOrCanvas` /
+  // `canvasElement` / `source` / `hostCanvas` / `backing` join `canvas` /
+  // `element`) so one canvas can never fork into a second backend record
+  // through a differently-spelled alias. Direct element/host hits win;
+  // `__raw` is tried first, then the backing fields in order, unwrapping one
+  // nested `__raw` per field.
+  const WRAPPER_FIELDS = ['canvas', 'element', 'canvasEl', 'mainCanvas', 'elementOrCanvas', 'canvasElement', 'source', 'hostCanvas', 'backing'];
+
   function lookupRecord(input) {
     if (!isObjectLike(input)) return null;
     const direct = records.get(input);
@@ -936,7 +952,7 @@ export function createCanvasBackend(options = {}) {
       const byRaw = records.get(raw);
       if (byRaw) return byRaw;
     }
-    for (const field of ['canvas', 'element']) {
+    for (const field of WRAPPER_FIELDS) {
       const inner = input[field];
       if (!isObjectLike(inner) || inner === input) continue;
       const byInner = records.get(inner);
@@ -946,6 +962,83 @@ export function createCanvasBackend(options = {}) {
         const byInnerRaw = records.get(innerRaw);
         if (byInnerRaw) return byInnerRaw;
       }
+    }
+    return null;
+  }
+
+  // M860 + M860-r2: canonicalize a getContext target to the record's element
+  // (or the wrapped element itself) so alias spellings share one record/
+  // context instead of minting a parallel record keyed by the wrapper object.
+  // A wrapper observed before its element has any record resolves to the
+  // inner element/host canvas; an unresolvable input stays as-is (the
+  // existing INVALID_ELEMENT / FACTORY_MISSING paths then apply unchanged).
+  // Mutually-wrapping wrappers ({ a.canvasEl = b; b.canvasEl = a }) carry a
+  // visited set, mirroring the presenter `_seen` guard: a revisited node
+  // aborts to the input itself so the caller raises the structured
+  // INVALID_ELEMENT error instead of recursing to a RangeError. Multi-field
+  // hybrids prefer a field whose canonicalization hits a tracked record
+  // over the first positional field, mirroring lookupRecord, so a dead
+  // first field never forks a record away from a tracked later field.
+  function canonicalizeContextElement(input, _seen) {
+    if (!isObjectLike(input)) return input;
+    const seen = _seen || new Set();
+    // Cycle abort: a revisited wrapper names no element; null flows into
+    // getOrCreateRecord's structured INVALID_ELEMENT error in getContext.
+    if (seen.has(input)) return null;
+    seen.add(input);
+    if (records.has(input)) {
+      const rec = records.get(input);
+      // A minted host canvas keyed directly (records maps host -> rec too)
+      // canonicalizes to its element, matching getContext(host) behavior.
+      return rec ? rec.element : input;
+    }
+    const raw = input.__raw;
+    if (isObjectLike(raw) && raw !== input && !seen.has(raw)) {
+      const byRaw = records.get(raw);
+      if (byRaw) return byRaw.element;
+      // One level: { __raw: { canvasEl } } style chains resolve through the
+      // same field list before falling back to the raw value itself (via the
+      // `__raw` tail of canonicalizeContextObject below).
+      const inner = canonicalizeContextObject(raw, seen);
+      if (inner !== null) return inner;
+    }
+    const resolved = canonicalizeContextObject(input, seen);
+    if (resolved !== null) return resolved;
+    // Wrapper-shaped input whose fields all dead-end (mutual cycle) names no
+    // element: null -> INVALID_ELEMENT. A bare object is the element itself.
+    return isWrapperShaped(input) ? null : input;
+  }
+
+  function isWrapperShaped(input) {
+    if (isObjectLike(input.__raw)) return true;
+    for (const field of WRAPPER_FIELDS) {
+      if (isObjectLike(input[field])) return true;
+    }
+    return false;
+  }
+
+  // Canonicalize a wrapper object (no direct record / `__raw` handled by the
+  // caller): try every backing field in order, preferring one that lands on
+  // a tracked record, then fall back to the first field whose canonical form
+  // differs from the input. `__raw` chains are followed with the visited
+  // guard. Returns null when nothing resolves (mutual-cycle abort included).
+  function canonicalizeContextObject(input, seen) {
+    let firstUnwrapped = null;
+    for (const field of WRAPPER_FIELDS) {
+      const inner = input[field];
+      if (!isObjectLike(inner) || inner === input || seen.has(inner)) continue;
+      const resolved = canonicalizeContextElement(inner, seen);
+      if (!isObjectLike(resolved) || resolved === input) continue;
+      if (records.has(resolved)) return resolved;
+      if (firstUnwrapped === null) firstUnwrapped = resolved;
+    }
+    if (firstUnwrapped !== null) return firstUnwrapped;
+    const raw = input.__raw;
+    if (isObjectLike(raw) && raw !== input && !seen.has(raw)) {
+      const byRaw = records.get(raw);
+      if (byRaw) return byRaw.element;
+      const resolved = canonicalizeContextElement(raw, seen);
+      if (isObjectLike(resolved) && resolved !== input) return resolved;
     }
     return null;
   }

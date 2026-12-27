@@ -70,6 +70,25 @@
  *   `writeInstanceWithTextShadow` 现统一走组合展开（盒阴影与文本阴影互不影响）。
  * - 盒阴影的 kind 门（M772）：LINEAR_GRAD / RADIAL_GRAD 渐变填充同样展开
  *   （shader 阴影分支先于 kind 分支），纹理类 kind 仍不展开。
+ * - CSS outline 空心带（M852，M836 G9）：专用实例（plan `role: 'outline'`，或裸 spec
+ *   `outline: { width|outlineWidth, color|outlineColor, offset|outlineOffset, style }`
+ *   / `outlineWidths` 平面别名）打包为 BOX kind + OUTLINE 位（bit9），
+ *   `aExtra = [outlineWidthPx, outlineOffsetPx, 0, 0]`，`aColor` 为描边色与 `aRadius`
+ *   为元素边框盒圆角；片元只画外缘（盒+offset+width）与内缘（盒+offset）之间的环带。
+ *   `normalizeOutlineSpec` / `expandOutlineSpecs` / `writeInstanceWithOutline` 为导出；
+ *   `expandOutlineSpecs` 在填充 spec 前写出描边副本（描边在下、填充在上），
+ *   并从所有副本剥除 outline 载荷避免重复展开。`style` 为 `none/hidden` 或宽度 <=0 /
+ *   非有限 / 颜色透明时不绘制（不置位）；`dashed/dotted/double/groove/ridge/inset/
+ *   outset/auto` 等非 solid 样式同样不置位、不绘制（实边近似为后续跟进，文档明示）。
+ *   阴影位与 OUTLINE 位同置时阴影优先并清掉 OUTLINE 位（shader 阴影分支先行），打包
+ *   对账同 M660/M820：无合法描边载荷的裸 OUTLINE 位一律清位、槽位逐字不变。
+ *   render-plan 挂载点：M850 不在本 scope 内，render-plan 尚未产出 outline item
+ *   时，本 helper 即为其消费契约——产出 `role: 'outline'` 纯带 item（`extra =
+ *   [widthPx, offsetPx, 0, 0]`，`color` 为描边色，`radius` 为元素圆角），或在填充
+ *   item 上携带 `outline` 对象（`{ width|outlineWidth, color|outlineColor,
+ *   offset|outlineOffset, style }`，扁平 outlineWidths 同理），renderer 的 repack
+ *   （`planItemHasOutline`）与本模块的组合展开保证它落屏；非 solid 样式在打包层
+ *   声明不绘制，待 M850/render-plan 给出分段策略后再跟进。
  * - 颜色函数（M700，M685 G11；M772 补命名色）：`parseColor` 接受
  *   hsl/hsla、hwb、lab/lch、oklab/oklch 与 color(srgb …)，与
  *   air-style/values.mjs 同口径（逗号与空格/斜杠形态、`none` 取初始值、
@@ -105,6 +124,11 @@ function attribOffset(name) {
 }
 
 export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
+
+// M852: CSS outline widths clamp to the same Float32-safe bound as text
+// stroke; offsets (which may be negative) clamp to a wider symmetric bound.
+export const MAX_OUTLINE_WIDTH_PX = 1024;
+export const MAX_OUTLINE_OFFSET_PX = 4096;
 
 const OFF_PARAMS = attribOffset('aParams');
 const DEFAULT_GRAD_KEY = Object.freeze({ defaultGradTable: true });
@@ -1555,6 +1579,51 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
   }
 
+  // M852 CSS outline hollow band: a pure outline instance (plan role
+  // 'outline', or a bare spec carrying an `outline` object / flat
+  // outlineWidths) packs as BOX kind with the OUTLINE flag, the outline
+  // color in aColor and aExtra [widthPx, offsetPx, 0, 0]; the shader draws
+  // only the band between the offset box and the offset+width box. The
+  // normalization is delegated to normalizeOutlinePackSpec below (defined
+  // after createInstanceFields; function declarations hoist). A caller-
+  // supplied OUTLINE bit with no valid payload is reconciled below,
+  // mirroring the M660 stroke / M820 glyph-fill pack-time reconciliation:
+  // the bit is cleared and every slot stays byte-identical.
+  let outlinePack = null;
+  if (kind === RENDER_KIND.BOX) {
+    try {
+      outlinePack = normalizeOutlinePackSpec(spec, inner, pick);
+    } catch (_e) {
+      outlinePack = null;
+    }
+    if (outlinePack && outlinePack.valid) {
+      const hasShadowBitO = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      if (!hasShadowBitO) {
+        flags |= INSTANCE_FLAGS.OUTLINE;
+        aExtra = [outlinePack.width, outlinePack.offset, 0, 0];
+        aColor = outlinePack.color.slice();
+        aBorderColor = [0, 0, 0, 0];
+      }
+    }
+    if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) {
+      const hasShadowBitO = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      const packedW = aExtra ? finiteOr(aExtra[0], 0) : 0;
+      const packedOff = aExtra ? finiteOr(aExtra[1], NaN) : NaN;
+      const packedAlpha = aColor ? finiteOr(aColor[3], 0) : 0;
+      const okPacked = outlinePack && outlinePack.valid
+        && Math.abs(packedW - outlinePack.width) < 1e-9
+        && Math.abs(packedOff - outlinePack.offset) < 1e-9;
+      if (hasShadowBitO || !(packedW > 0) || !(packedAlpha > 0) || !okPacked) {
+        flags &= ~INSTANCE_FLAGS.OUTLINE;
+      }
+    }
+  } else if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) {
+    // OUTLINE is a BOX-kind band only; any other kind carrying the bit is
+    // cleared here so the shader never reads outline slots off a texture /
+    // glyph / gradient packing.
+    flags &= ~INSTANCE_FLAGS.OUTLINE;
+  }
+
   const texPage = Math.max(0, Math.round(finiteOr(
     pick('texOrAtlasPage') !== undefined ? pick('texOrAtlasPage')
       : (pick('texturePage') !== undefined ? pick('texturePage') : pick('page')),
@@ -1572,6 +1641,444 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   fields.aClipRect = aClipRect;
   fields.aUVRect = aUVRect;
   return fields;
+}
+
+// M852: normalized CSS outline for one BOX-family spec. Accepted shapes:
+// - an `outline` object `{ width|outlineWidth, color|outlineColor,
+//   offset|outlineOffset, style }` (plan/resolver token forms included;
+//   a `currentColor` color degrades to opaque black like the shadow
+//   layers, because a bare spec carries no computed color);
+// - flat aliases `outlineWidth` / `outlineColor` / `outlineOffset` /
+//   `outlineStyle` on the spec (or on `fields`); the flat width wins only
+//   when it is a finite positive number (0/NaN/Infinity fall back to the
+//   box width), mirroring the M629 text-stroke flat-width rule;
+// - a plan item with `role: 'outline'` (M850 render-plan hook): the item's
+//   own color/rect/radius are the outline paint, with width/offset from
+//   `outlineWidth`/`extra[0..1]`/`aExtra[0..1]` in that order.
+// Returns `{ valid: true, width, offset, color }`, or
+// `{ valid: false, present }` where `present` marks that an outline was
+// declared but does not paint (style none/hidden, non-solid style,
+// zero/negative/non-finite width, or a fully transparent/unparseable
+// color). `present: false` means no outline was declared at all.
+// Non-solid styles (dashed/dotted/double/groove/ridge/inset/outset/auto)
+// are declared-but-not-painted here; approximating them as solid bands is
+// a documented follow-up, not a silent substitution. Never throws
+// (hostile getters degrade to not-present), mirroring the M613/M820
+// degrade contracts.
+export const OUTLINE_PAINT_STYLES = Object.freeze(['solid']);
+export const OUTLINE_DECLARED_STYLES = Object.freeze([
+  'none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset', 'auto',
+]);
+
+function readOutlineWidthRaw(box) {
+  if (!box || typeof box !== 'object') return undefined;
+  try {
+    if (box.width !== undefined) return box.width;
+    if (box.outlineWidth !== undefined) return box.outlineWidth;
+    if (box.w !== undefined) return box.w;
+  } catch (_e) { return undefined; }
+  return undefined;
+}
+
+function readOutlineOffsetRaw(box) {
+  if (!box || typeof box !== 'object') return undefined;
+  try {
+    if (box.offset !== undefined) return box.offset;
+    if (box.outlineOffset !== undefined) return box.outlineOffset;
+  } catch (_e) { return undefined; }
+  return undefined;
+}
+
+function readOutlineColorRaw(box) {
+  if (!box || typeof box !== 'object') return undefined;
+  try {
+    if (box.color !== undefined) return box.color;
+    if (box.outlineColor !== undefined) return box.outlineColor;
+  } catch (_e) { return undefined; }
+  return undefined;
+}
+
+function readOutlineStyleRaw(box) {
+  if (!box || typeof box !== 'object') return undefined;
+  try {
+    if (box.style !== undefined) return box.style;
+    if (box.outlineStyle !== undefined) return box.outlineStyle;
+  } catch (_e) { return undefined; }
+  return undefined;
+}
+
+function outlineStyleKeyword(raw) {
+  if (raw === undefined || raw === null) return null;
+  const t = String(raw).trim().toLowerCase();
+  if (!t) return null;
+  // A shorthand string ("2px solid red") contributes only its style token.
+  const tokens = t.split(/\s+/);
+  for (const tok of tokens) {
+    if (OUTLINE_DECLARED_STYLES.includes(tok)) return tok;
+  }
+  return null;
+}
+
+export function normalizeOutlineSpec(raw, fallbackColor) {
+  try {
+    if (raw === null || raw === undefined) return { valid: false, present: false };
+    let box = null;
+    let declared = false;
+    if (typeof raw === 'string') {
+      // Shorthand string form: "2px solid rgb(255 0 0)" / "none". Only the
+      // width/style tokens are recovered here; the color token is the
+      // trailing remainder (functional colors contain spaces, so parse
+      // from the first '(' when present).
+      const text = raw.trim();
+      if (!text) return { valid: false, present: false };
+      declared = true;
+      let widthRaw;
+      let style = null;
+      let colorRaw;
+      const parenIdx = text.indexOf('(');
+      const head = (parenIdx >= 0 ? text.slice(0, parenIdx) : text).trim();
+      for (const tok of head.split(/\s+/).filter(Boolean)) {
+        if (style === null && OUTLINE_DECLARED_STYLES.includes(tok.toLowerCase())) {
+          style = tok.toLowerCase();
+        } else if (widthRaw === undefined && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%)?$/i.test(tok)) {
+          widthRaw = tok.toLowerCase().endsWith('px') ? tok.slice(0, -2) : tok;
+        }
+      }
+      if (parenIdx >= 0) {
+        const open = text.indexOf('(');
+        const close = text.lastIndexOf(')');
+        // The color is the function token itself (rgb/hsl/var/...); the
+        // slice must start at the function name, not at the parenthesis.
+        let fnStart = open;
+        while (fnStart > 0 && /[A-Za-z0-9_-]/.test(text[fnStart - 1])) fnStart -= 1;
+        colorRaw = close > open ? text.slice(fnStart, close + 1) : undefined;
+      } else {
+        const tail = head.split(/\s+/).filter(Boolean)
+          .filter((tok) => !OUTLINE_DECLARED_STYLES.includes(tok.toLowerCase())
+            && !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%)?$/i.test(tok));
+        colorRaw = tail.length ? tail[tail.length - 1] : undefined;
+      }
+      box = { width: widthRaw, offset: undefined, color: colorRaw, style };
+    } else if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 1) return { valid: false, present: false };
+      // Tuple mirrors the plan extra layout: [widthPx, offsetPx, color?].
+      declared = true;
+      box = { width: raw[0], offset: raw.length > 1 ? raw[1] : undefined, color: raw.length > 2 ? raw[2] : undefined, style: undefined };
+    } else if (typeof raw === 'object') {
+      declared = true;
+      box = raw;
+    } else {
+      return { valid: false, present: false };
+    }
+    const style = outlineStyleKeyword(readOutlineStyleRaw(box));
+    if (style === 'none' || style === 'hidden') return { valid: false, present: true };
+    if (style !== null && style !== 'solid') return { valid: false, present: true };
+    // Width: only an explicit finite value paints. Box width (clamped)
+    // wins over a zero/NaN/Infinity flat alias only when the flat value is
+    // not a finite positive number (M629 mirror).
+    const widthRaw = readOutlineWidthRaw(box);
+    const widthNum = widthRaw !== undefined ? finiteOr(widthRaw, NaN) : NaN;
+    const width = Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 0;
+    if (!(width > 0)) return { valid: false, present: declared };
+    const offsetNum = finiteOr(readOutlineOffsetRaw(box), 0);
+    const offset = Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, Number.isFinite(offsetNum) ? offsetNum : 0));
+    let colorRaw = readOutlineColorRaw(box);
+    if (colorRaw === undefined && fallbackColor !== undefined) colorRaw = fallbackColor;
+    const color = resolveShadowLayerColor(colorRaw);
+    if (!(color[3] > 0)) return { valid: false, present: true };
+    return {
+      valid: true,
+      present: true,
+      width: Math.min(width, MAX_OUTLINE_WIDTH_PX),
+      offset,
+      color,
+      style: style || 'solid',
+    };
+  } catch (_e) {
+    return { valid: false, present: false };
+  }
+}
+
+// Internal pack-time resolver for createInstanceFields: decide whether this
+// spec paints an outline band and with which width/offset/color. `pick`
+// is createInstanceFields' outer-then-fields reader. A `role: 'outline'`
+// plan item is a pure band instance (its color is the outline color);
+// any other spec paints only when it declares an `outline` object/string/
+// tuple or flat outlineWidths. Never throws.
+function normalizeOutlinePackSpec(spec, inner, pick) {
+  try {
+    const roleRaw = (() => {
+      try { return pick('role'); } catch (_e) { return undefined; }
+    })();
+    const isOutlineRole = roleRaw === 'outline';
+    let outlineBox = null;
+    let declared = false;
+    try {
+      const outer = hasOwn(spec, 'outline') && spec.outline !== undefined ? spec.outline : undefined;
+      const nested = inner && typeof inner === 'object' && hasOwn(inner, 'outline') ? inner.outline : undefined;
+      outlineBox = outer !== undefined ? outer : nested;
+      declared = outlineBox !== undefined && outlineBox !== null;
+    } catch (_e) { /* fall through to flat aliases */ }
+    let flatWidth;
+    let flatColor;
+    let flatOffset;
+    let flatStyle;
+    try {
+      flatWidth = pick('outlineWidth');
+      flatColor = pick('outlineColor');
+      flatOffset = pick('outlineOffset');
+      flatStyle = pick('outlineStyle');
+    } catch (_e) { /* hostile pick degrades below */ }
+    const hasFlat = flatWidth !== undefined || flatColor !== undefined
+      || flatOffset !== undefined || flatStyle !== undefined;
+    if (!declared && !hasFlat && !isOutlineRole) return { valid: false, present: false };
+    // Precedence: an explicit outline box wins as a whole; flat aliases
+    // fill only the fields the box leaves undefined (width precedence
+    // still requires a finite positive flat value, via normalizeOutlineSpec).
+    let merged = null;
+    if (declared && outlineBox && typeof outlineBox === 'object'
+      && !Array.isArray(outlineBox) && !ArrayBuffer.isView(outlineBox)) {
+      merged = { ...outlineBox };
+      if (merged.width === undefined && merged.outlineWidth === undefined && flatWidth !== undefined) merged.width = flatWidth;
+      if (merged.color === undefined && merged.outlineColor === undefined && flatColor !== undefined) merged.color = flatColor;
+      if (merged.offset === undefined && merged.outlineOffset === undefined && flatOffset !== undefined) merged.offset = flatOffset;
+      if (merged.style === undefined && merged.outlineStyle === undefined && flatStyle !== undefined) merged.style = flatStyle;
+    }
+    const fallbackColor = (() => {
+      try {
+        const c = pick('aColor') !== undefined ? pick('aColor') : pick('color');
+        return c;
+      } catch (_e) { return undefined; }
+    })();
+    let norm;
+    if (merged) {
+      norm = normalizeOutlineSpec(merged, fallbackColor);
+    } else if (declared) {
+      norm = normalizeOutlineSpec(outlineBox, fallbackColor);
+      // A tuple/string/shorthand box may leave width implicit as 0 while a
+      // finite positive flat width exists; the flat value then paints.
+      if (!norm.valid && hasFlat) {
+        const flatNorm = normalizeOutlineSpec({
+          width: flatWidth, color: flatColor, offset: flatOffset, style: flatStyle,
+        }, fallbackColor);
+        if (flatNorm.valid) norm = flatNorm;
+      }
+    } else if (hasFlat) {
+      norm = normalizeOutlineSpec({
+        width: flatWidth, color: flatColor, offset: flatOffset, style: flatStyle,
+      }, fallbackColor);
+    } else {
+      norm = { valid: false, present: false };
+    }
+    if (isOutlineRole && !norm.valid) {
+      // Pure outline item: width/offset fall back to the plan extra slots
+      // ([widthPx, offsetPx, ...]) and aExtra; color is the item color.
+      let wRaw;
+      let oRaw;
+      try {
+        const extra0 = pick('extra');
+        const aExtra0 = pick('aExtra');
+        if (Array.isArray(extra0) || ArrayBuffer.isView(extra0)) {
+          wRaw = Number(extra0[0]);
+          oRaw = extra0.length > 1 ? Number(extra0[1]) : undefined;
+        }
+        if (!(Number.isFinite(wRaw) && wRaw > 0) && (Array.isArray(aExtra0) || ArrayBuffer.isView(aExtra0))) {
+          wRaw = Number(aExtra0[0]);
+          oRaw = aExtra0.length > 1 ? Number(aExtra0[1]) : oRaw;
+        }
+      } catch (_e) { /* keep undefined */ }
+      if (Number.isFinite(wRaw) && wRaw > 0) {
+        const offsetN = Number.isFinite(oRaw)
+          ? Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, oRaw))
+          : 0;
+        let col = null;
+        try { col = resolveShadowLayerColor(fallbackColor); } catch (_e) { col = null; }
+        if (col && col[3] > 0) {
+          norm = {
+            valid: true,
+            present: true,
+            width: Math.min(wRaw, MAX_OUTLINE_WIDTH_PX),
+            offset: offsetN,
+            color: col,
+            style: 'solid',
+          };
+        }
+      }
+    }
+    return norm;
+  } catch (_e) {
+    return { valid: false, present: false };
+  }
+}
+
+// M852: one BOX-family spec plus its CSS outline expands to outline copy +
+// fill: the outline band paints beneath the element box (CSS paints outline
+// outside the border box, before the background/borders of the element
+// itself; a negative offset band overlaps the border-box edge and the fill
+// still covers its inner half, matching CSS paint order). The copy keeps
+// the element rect/radius/matrix/clip, packs exactly like a pure outline
+// instance (BOX kind, OUTLINE flag, aExtra [width, offset, 0, 0], outline
+// color in aColor, transparent border), and carries no shadow/gradient/
+// text payload. The fill spec is returned last, byte-identical in paint
+// terms except that every copy (and the fill clone kept by the combined
+// expander) has the outline declaration stripped so nothing re-expands.
+// Specs without a paintable outline, non-BOX-family kinds, specs already
+// carrying an outline encoding (OUTLINE flag / role 'outline' pure band),
+// and hostile specs pass through untouched (identity element). A spec
+// already carrying a shadow encoding still expands: the shadow copies (in
+// expandBoxShadowSpecs) paint beneath everything and the outline band is
+// independent of the shadow slots, so neither is dropped.
+export function expandOutlineSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) { inner = null; }
+  const pickOuter = (key) => {
+    try {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    } catch (_e) { /* fall through to nested */ }
+    return undefined;
+  };
+  const pick = (key) => {
+    const outer = pickOuter(key);
+    if (outer !== undefined) return outer;
+    try {
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    } catch (_e) { /* ignore */ }
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  if (kind !== RENDER_KIND.BOX && kind !== 0
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD) return [spec];
+  // A pure outline band instance (role 'outline' or a prepacked OUTLINE
+  // bit) is itself the paint; never expand it again.
+  try {
+    if (pick('role') === 'outline') return [spec];
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    if (typeof flagsRaw === 'number' && Number.isFinite(flagsRaw)
+      && (Math.round(flagsRaw) & INSTANCE_FLAGS.OUTLINE) !== 0) return [spec];
+  } catch (_e) { return [spec]; }
+  let norm = null;
+  try {
+    norm = normalizeOutlinePackSpec(spec, inner, pick);
+  } catch (_e) {
+    norm = null;
+  }
+  if (!norm || !norm.valid) return [spec];
+  let copy = null;
+  try {
+    copy = { ...spec };
+  } catch (_e) {
+    return [spec];
+  }
+  if (copy === null || typeof copy !== 'object') return [spec];
+  delete copy.outline;
+  delete copy.outlines;
+  delete copy.outlineWidth;
+  delete copy.outlineColor;
+  delete copy.outlineOffset;
+  delete copy.outlineStyle;
+  delete copy.boxShadow;
+  delete copy.boxShadows;
+  delete copy.shadow;
+  delete copy.textShadow;
+  delete copy.textShadows;
+  delete copy.textStroke;
+  delete copy.strokeWidth;
+  delete copy.strokeColor;
+  delete copy.sdfRadiusPx;
+  delete copy.gradient;
+  delete copy.stops;
+  delete copy.repeating;
+  if (copy.fields && typeof copy.fields === 'object') {
+    let fieldsCopy = null;
+    try {
+      fieldsCopy = { ...copy.fields };
+    } catch (_e) {
+      return [spec];
+    }
+    if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
+    delete fieldsCopy.outline;
+    delete fieldsCopy.outlines;
+    delete fieldsCopy.outlineWidth;
+    delete fieldsCopy.outlineColor;
+    delete fieldsCopy.outlineOffset;
+    delete fieldsCopy.outlineStyle;
+    delete fieldsCopy.boxShadow;
+    delete fieldsCopy.boxShadows;
+    delete fieldsCopy.shadow;
+    delete fieldsCopy.textShadow;
+    delete fieldsCopy.textShadows;
+    delete fieldsCopy.textStroke;
+    delete fieldsCopy.strokeWidth;
+    delete fieldsCopy.strokeColor;
+    delete fieldsCopy.sdfRadiusPx;
+    delete fieldsCopy.gradient;
+    delete fieldsCopy.stops;
+    delete fieldsCopy.repeating;
+    if (fieldsCopy.flags !== undefined) {
+      fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) | INSTANCE_FLAGS.OUTLINE;
+    }
+    if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+      const p = Array.from(fieldsCopy.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) | INSTANCE_FLAGS.OUTLINE;
+      fieldsCopy.aParams = p;
+    }
+    if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [norm.width, norm.offset, 0, 0];
+    if (fieldsCopy.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
+    if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+    if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
+    if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
+    if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
+    if (fieldsCopy.color !== undefined) delete fieldsCopy.color;
+    if (fieldsCopy.role !== undefined) delete fieldsCopy.role;
+    copy.fields = fieldsCopy;
+  }
+  if (copy.role !== undefined) delete copy.role;
+  if (copy.flags !== undefined) {
+    copy.flags = sanitizeInstanceFlags(copy.flags) | INSTANCE_FLAGS.OUTLINE;
+  }
+  if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
+    const p = Array.from(copy.aParams);
+    if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) | INSTANCE_FLAGS.OUTLINE;
+    copy.aParams = p;
+  }
+  copy.kind = RENDER_KIND.BOX;
+  copy.extra = [norm.width, norm.offset, 0, 0];
+  copy.aExtra = [norm.width, norm.offset, 0, 0];
+  copy.color = norm.color.slice();
+  if (copy.aColor !== undefined) copy.aColor = copy.color;
+  if (copy.borderColor !== undefined) copy.borderColor = [0, 0, 0, 0];
+  if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+  if (copy.borderWidth !== undefined) copy.borderWidth = 0;
+  if (copy.border !== undefined) delete copy.border;
+  // Mark the copy as a pure band so createInstanceFields / re-expansion
+  // treats it as role 'outline' and never re-expands (idempotent).
+  copy.role = 'outline';
+  // The fill element is a clone with the outline declaration stripped:
+  // packed directly, the un-stripped fill would itself encode the band
+  // (createInstanceFields reads the same declaration) and paint the band
+  // color over the whole box instead of the fill. Unlike the shadow
+  // expanders (whose fill copies carry no paint-stealing payload), the
+  // outline fill must be stripped to keep its own paint. The clone keeps
+  // every other field (rect/radius/matrix/clip/color) byte-identical.
+  let fill = null;
+  try {
+    fill = stripOutlineDeclaration(spec);
+  } catch (_e) {
+    fill = spec;
+  }
+  return [copy, fill];
 }
 
 // M700 (M684 F6): normalized text-shadow layers for one GLYPH spec.
@@ -1893,8 +2400,10 @@ export function expandBoxShadowSpecs(spec) {
 // M741: combined expansion used by every batch/draw write path — box-shadow
 // copies for BOX-family specs, text-shadow copies for GLYPH specs. M772: a
 // spec carrying both layer lists expands both (box copies, then glyph
-// copies, then the fill), so neither list is silently dropped. The fill
-// spec is the last element, byte-identical to the input.
+// copies, then the fill), so neither list is silently dropped. M852: an
+// outline band copy (from expandOutlineSpecs) paints between the shadow
+// copies and the fill; the fill element in an outlined expansion is the
+// outline-stripped clone (expandOutlineSpecs element), never the raw spec.
 export function expandShadowSpecs(spec) {
   const box = expandBoxShadowSpecs(spec);
   if (box.length > 1) {
@@ -1909,9 +2418,72 @@ export function expandShadowSpecs(spec) {
     if (glyph.length > 1) {
       return [...box.slice(0, -1), ...glyph.slice(0, -1), spec];
     }
+    // M852: box-shadow copies first (beneath the element), then the
+    // outline band (outside the border box), then the stripped fill. The
+    // band copy is expanded from the fill spec itself: shadow copies keep
+    // the `outline` declaration on their spec clone, so expanding a band
+    // from a shadow copy would re-emit one band per shadow layer. Taking
+    // only the band element (and the stripped fill clone) from
+    // expandOutlineSpecs(spec) yields exactly one band above the shadows.
+    const outlined = expandOutlineSpecs(spec);
+    if (outlined.length > 1) {
+      const strippedShadows = box.slice(0, -1).map((copySpec) => stripOutlineDeclaration(copySpec));
+      return [...strippedShadows, outlined[0], outlined[1]];
+    }
     return box;
   }
+  // M852: outline-only (and glyph text-shadow) composition. No recursion:
+  // the fill spec still carries its `outline` declaration, so a recursive
+  // expandShadowSpecs(fill) would re-emit the band forever. Instead the
+  // band and the stripped fill clone come from expandOutlineSpecs(spec)
+  // (length 2), and any box/text shadow copies of the fill spec have
+  // their outline declaration stripped so the combined list holds exactly
+  // one band. Paint order: shadow copies, band, stripped fill.
+  const outlined = expandOutlineSpecs(spec);
+  if (outlined.length > 1) {
+    const boxFill = expandBoxShadowSpecs(spec);
+    if (boxFill.length > 1) {
+      const stripped = boxFill.slice(0, -1).map((copySpec) => stripOutlineDeclaration(copySpec));
+      return [...stripped, outlined[0], outlined[1]];
+    }
+    const glyphFill = expandGlyphTextShadowSpecs(spec);
+    if (glyphFill.length > 1) {
+      const stripped = glyphFill.slice(0, -1).map((copySpec) => stripOutlineDeclaration(copySpec));
+      return [...stripped, outlined[0], outlined[1]];
+    }
+    return outlined;
+  }
   return expandGlyphTextShadowSpecs(spec);
+}
+
+// M852 helper: clone a spec with every outline declaration removed (outer
+// and fields-nested), so a shadow/text copy derived from an outline-
+// carrying fill never re-expands its own band. Identity specs (non-objects
+// / arrays / typed views) pass through. Never throws.
+function stripOutlineDeclaration(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
+  try {
+    const copy = { ...spec };
+    delete copy.outline;
+    delete copy.outlines;
+    delete copy.outlineWidth;
+    delete copy.outlineColor;
+    delete copy.outlineOffset;
+    delete copy.outlineStyle;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.outline;
+      delete fieldsCopy.outlines;
+      delete fieldsCopy.outlineWidth;
+      delete fieldsCopy.outlineColor;
+      delete fieldsCopy.outlineOffset;
+      delete fieldsCopy.outlineStyle;
+      copy.fields = fieldsCopy;
+    }
+    return copy;
+  } catch (_e) {
+    return spec;
+  }
 }
 
 // M700: one GLYPH spec plus its text-shadow layers expands to
@@ -2206,6 +2778,16 @@ export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradien
 // instance index. Specs without box-shadow layers write exactly one
 // instance, byte-identical to writeRenderInstance.
 export function writeInstanceWithBoxShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
+}
+
+// M852: write one spec plus its CSS outline band copy (see
+// expandOutlineSpecs) starting at instanceIndex; returns the next free
+// instance index. Routes through the combined box+text+outline expansion,
+// so specs carrying boxShadow layers emit shadow copies here too. Specs
+// without a paintable outline write exactly one instance, byte-identical
+// to writeRenderInstance.
+export function writeInstanceWithOutline(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
   return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }
 

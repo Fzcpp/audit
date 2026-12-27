@@ -222,7 +222,7 @@ test('M790 engine truncates the nowrap line when the assembly hook declares elli
 // Assembly playout (runtime frame path)
 // ---------------------------------------------------------------------------
 
-test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint gap pinned)', async () => {
+test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint truncated by M850)', async () => {
   const { handle } = buildAssembly({ cssTexts: [ELLIPSIS_CSS] });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -231,10 +231,10 @@ test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint gap 
     const box = handle.runtime.getLayoutBox(textNodeOf(handle));
     assert.ok(box, 'text box exposed after frame');
     assert.equal(box.w, 60, 'runtime text box clamped to the 60px container');
-    // Documented follow-up: glyph paint still uses the full run (7 glyphs at
-    // this fixture advance); truncated-prefix + U+2026 painting belongs to
-    // air-runtime/air-render. Turning this pin red means that follow-up landed.
-    assert.equal(result.drawnGlyphs, 7, 'paint gap: full run still painted');
+    // Paint gap closed by M850: at this fixture advance (8px/glyph, 60px
+    // edge) the truncated paint draws 4 prefix glyphs + the U+2026 quad = 5
+    // glyphs instead of the full 7-glyph run (render-plan truncateRunGlyphs).
+    assert.equal(result.drawnGlyphs, 5, 'ellipsis paint truncated: 4 prefix glyphs + U+2026');
   } finally {
     closeHandle(handle);
   }

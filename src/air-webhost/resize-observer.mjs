@@ -27,9 +27,11 @@
  * Virtual targets report the rect's content size for every box kind (this
  * host has no padding/border model to subtract), scaled by
  * `getDevicePixelRatio` for `devicePixelContentBoxSize` only. There is no
- * `checkSizes` polling loop and no `takeRecords()` queue: entries are
- * delivered immediately on observe/host-resize, as in the native
- * pass-through. The 64-target virtual cap keeps excess targets silently
+ * `checkSizes` polling loop and entries are delivered immediately on
+ * observe/host-resize, as in the native pass-through; `takeRecords()`
+ * therefore drains an attached native observer when present (native-only
+ * target sets) and otherwise returns `[]`, because virtual delivery never
+ * queues (M857). The 64-target virtual cap keeps excess targets silently
  * unreported (they can subscribe after a slot frees — see `observe`).
  */
 
@@ -149,6 +151,16 @@ export function createResizeObserverService(options = {}) {
           try { reportError(err, this); } catch { /* ignore reporter failures */ }
         }
       }
+    }
+
+    takeRecords() {
+      // Entries are delivered immediately on observe/host-resize, so
+      // there is never a pending queue to drain. Try the native
+      // observer when one is attached for a native-only target set.
+      if (this._native && typeof this._native.takeRecords === 'function') {
+        try { return this._native.takeRecords(); } catch { return []; }
+      }
+      return [];
     }
 
     _devicePixelRatio(target) {

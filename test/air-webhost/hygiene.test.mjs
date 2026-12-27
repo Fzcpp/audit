@@ -131,7 +131,8 @@ test('air-webhost sources stay browser-safe: zero node: imports, host globals or
       const allowed = spec.startsWith('./')
         || spec.startsWith('../air-vnode/')
         || spec.startsWith('../air-contracts/')
-        || spec.startsWith('../air-style/');
+        || spec.startsWith('../air-style/')
+        || spec.startsWith('../viewport-env/');
       assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
     }
   }

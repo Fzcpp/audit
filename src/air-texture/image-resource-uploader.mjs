@@ -120,8 +120,63 @@ function structuredError(Ctor, code, message, details) {
   return err;
 }
 
+function describeValue(value) {
+  // Error-message / key formatting must never throw on its own (M861).
+  try {
+    return String(value);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
+function srcKey(src) {
+  if (src === undefined || src === null) return '';
+  try {
+    return String(src);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
+const UNREADABLE_OPTION = Symbol('unreadable-option');
+
+function readOption(options, name) {
+  try {
+    return options[name];
+  } catch (_readError) {
+    return UNREADABLE_OPTION;
+  }
+}
+
+function safeNumber(value) {
+  // Number() coercion invokes valueOf/toString/Symbol.toPrimitive on the
+  // returned option value; a hostile one throws raw. NaN routes to the
+  // documented validation error instead (M861 follow-up).
+  try {
+    return Number(value);
+  } catch (_coerceError) {
+    return NaN;
+  }
+}
+
+function safeLowerString(value) {
+  try {
+    return String(value).toLowerCase();
+  } catch (_coerceError) {
+    return null;
+  }
+}
+
 function positiveIntOrNull(value) {
-  const numeric = Number(value);
+  // Number() coercion can throw on a hostile valueOf/toString (M861);
+  // an uncoercible dimension is simply invalid (null), so the caller
+  // records the structured DIMS error instead of leaking the raw throw.
+  let numeric;
+  try {
+    numeric = Number(value);
+  } catch (_coerceError) {
+    return null;
+  }
   if (!Number.isInteger(numeric) || numeric <= 0) return null;
   return numeric;
 }
@@ -184,47 +239,70 @@ export function createImageResourceUploader(options = {}) {
     throw new TypeError('createImageResourceUploader: options must be an object');
   }
 
-  const startPageRaw = options.startPage !== undefined && options.startPage !== null
-    ? options.startPage
-    : (options.imagePageBase !== undefined && options.imagePageBase !== null
-      ? options.imagePageBase
+  // Guarded option reads (M861): a throwing options getter fails with the
+  // documented validation error instead of leaking the raw getter throw.
+  const startPageOption = readOption(options, 'startPage');
+  const imagePageBaseOption = startPageOption === UNREADABLE_OPTION
+    ? UNREADABLE_OPTION
+    : readOption(options, 'imagePageBase');
+  const startPageRaw = startPageOption !== undefined && startPageOption !== null && startPageOption !== UNREADABLE_OPTION
+    ? startPageOption
+    : (imagePageBaseOption !== undefined && imagePageBaseOption !== null && imagePageBaseOption !== UNREADABLE_OPTION
+      ? imagePageBaseOption
       : DEFAULT_IMAGE_PAGE_BASE);
-  const startPage = Number(startPageRaw);
+  if (startPageOption === UNREADABLE_OPTION || imagePageBaseOption === UNREADABLE_OPTION) {
+    throw new RangeError('createImageResourceUploader: startPage must be a non-negative integer, got <unreadable>');
+  }
+  const startPage = safeNumber(startPageRaw);
   if (!Number.isInteger(startPage) || startPage < 0) {
-    throw new RangeError(`createImageResourceUploader: startPage must be a non-negative integer, got ${String(startPageRaw)}`);
+    throw new RangeError(`createImageResourceUploader: startPage must be a non-negative integer, got ${describeValue(startPageRaw)}`);
   }
 
-  const maxEntriesRaw = options.maxEntries !== undefined && options.maxEntries !== null
-    ? options.maxEntries
+  const maxEntriesOption = readOption(options, 'maxEntries');
+  if (maxEntriesOption === UNREADABLE_OPTION) {
+    throw new RangeError('createImageResourceUploader: maxEntries must be a positive integer, got <unreadable>');
+  }
+  const maxEntriesRaw = maxEntriesOption !== undefined && maxEntriesOption !== null
+    ? maxEntriesOption
     : DEFAULT_MAX_ENTRIES;
-  const maxEntries = Number(maxEntriesRaw);
+  const maxEntries = safeNumber(maxEntriesRaw);
   if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
-    throw new RangeError(`createImageResourceUploader: maxEntries must be a positive integer, got ${String(maxEntriesRaw)}`);
+    throw new RangeError(`createImageResourceUploader: maxEntries must be a positive integer, got ${describeValue(maxEntriesRaw)}`);
   }
 
-  const maxTextureBytes = options.maxTextureBytes === undefined || options.maxTextureBytes === null
+  const maxTextureBytesOption = readOption(options, 'maxTextureBytes');
+  if (maxTextureBytesOption === UNREADABLE_OPTION) {
+    throw new RangeError('createImageResourceUploader: maxTextureBytes must be a non-negative number, got <unreadable>');
+  }
+  const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? undefined
-    : Number(options.maxTextureBytes);
+    : safeNumber(maxTextureBytesOption);
   if (maxTextureBytes !== undefined && (Number.isNaN(maxTextureBytes) || maxTextureBytes < 0)) {
-    throw new RangeError(`createImageResourceUploader: maxTextureBytes must be a non-negative number, got ${String(options.maxTextureBytes)}`);
+    throw new RangeError(`createImageResourceUploader: maxTextureBytes must be a non-negative number, got ${describeValue(maxTextureBytesOption)}`);
   }
 
-  const filter = options.filter === undefined || options.filter === null
+  const filterOption = readOption(options, 'filter');
+  const filter = filterOption === undefined || filterOption === null
     ? 'linear'
-    : String(options.filter).toLowerCase();
+    : safeLowerString(filterOption);
   if (filter !== 'linear' && filter !== 'nearest') {
-    throw new RangeError(`createImageResourceUploader: unsupported filter "${String(options.filter)}" (expected linear or nearest)`);
+    throw new RangeError(`createImageResourceUploader: unsupported filter "${describeValue(filterOption)}" (expected linear or nearest)`);
   }
-  const wrap = options.wrap === undefined || options.wrap === null
+  const wrapOption = readOption(options, 'wrap');
+  const wrap = wrapOption === undefined || wrapOption === null
     ? 'clamp'
-    : String(options.wrap).toLowerCase();
+    : safeLowerString(wrapOption);
   if (wrap !== 'clamp' && wrap !== 'repeat') {
-    throw new RangeError(`createImageResourceUploader: unsupported wrap "${String(options.wrap)}" (expected clamp or repeat)`);
+    throw new RangeError(`createImageResourceUploader: unsupported wrap "${describeValue(wrapOption)}" (expected clamp or repeat)`);
   }
 
-  let textureManager = options.textureManager !== undefined && options.textureManager !== null
-    ? options.textureManager
+  const textureManagerOption = readOption(options, 'textureManager');
+  let textureManager = textureManagerOption !== undefined && textureManagerOption !== null && textureManagerOption !== UNREADABLE_OPTION
+    ? textureManagerOption
     : null;
+  if (textureManagerOption === UNREADABLE_OPTION) {
+    throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
+  }
   if (textureManager !== null) {
     // A throwing createTexture getter must fail with the documented
     // validation error, not leak the raw getter throw (M829, mirroring
@@ -239,7 +317,8 @@ export function createImageResourceUploader(options = {}) {
       throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
     }
   }
-  const gl = options.gl !== undefined && options.gl !== null ? options.gl : null;
+  const glOption = readOption(options, 'gl');
+  const gl = glOption !== undefined && glOption !== null && glOption !== UNREADABLE_OPTION ? glOption : null;
 
   const entries = new Map();
   const pageToSrc = new Map();
@@ -345,7 +424,7 @@ export function createImageResourceUploader(options = {}) {
     return structuredError(
       RangeError,
       'ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE',
-      `createImageResourceUploader: image page ${String(page)} is not a reserved page owned by this uploader (startPage ${startPage})`,
+      `createImageResourceUploader: image page ${describeValue(page)} is not a reserved page owned by this uploader (startPage ${startPage})`,
       { page, startPage },
     );
   }
@@ -415,12 +494,14 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function invalidDimsError(src, decoded) {
-    const width = isObjectLike(decoded) ? decoded.width : undefined;
-    const height = isObjectLike(decoded) ? decoded.height : undefined;
+    // Guarded reads (M861): a throwing width/height getter on an already
+    // invalid decoded entry must not mask the structured DIMS error.
+    const width = isObjectLike(decoded) ? safeRead(() => decoded.width) : undefined;
+    const height = isObjectLike(decoded) ? safeRead(() => decoded.height) : undefined;
     return structuredError(
       RangeError,
       'ERR_AIR_TEXTURE_IMAGE_DIMS',
-      `createImageResourceUploader: decoded image for src "${src}" has invalid dimensions ${String(width)}x${String(height)}`,
+      `createImageResourceUploader: decoded image for src "${describeValue(src)}" has invalid dimensions ${describeValue(width)}x${describeValue(height)}`,
       { src, width, height },
     );
   }
@@ -587,8 +668,11 @@ export function createImageResourceUploader(options = {}) {
       if (fromDoc) return fromDoc;
     }
     if (img._decodedImage) return img._decodedImage;
-    if (doc && typeof doc.getDecodedImageFor === 'function') {
-      const decoded = doc.getDecodedImageFor(img);
+    // Guarded read (M861): a throwing getDecodedImageFor getter must not
+    // escape resolution raw when a doc is attached without this path.
+    const getForFn = doc ? safeRead(() => doc.getDecodedImageFor) : undefined;
+    if (doc && typeof getForFn === 'function') {
+      const decoded = getForFn.call(doc, img);
       if (decoded) return decoded;
     }
     return null;
@@ -694,8 +778,12 @@ export function createImageResourceUploader(options = {}) {
         // still prunes it once the cache entry is gone.
         return { src, decoded, origin: existingForSrc ? 'doc' : 'explicit' };
       }
-      if (typeof doc.getDecodedImageFor === 'function') {
-        const decoded = doc.getDecodedImageFor(img);
+      // Guarded read (M861): a throwing getDecodedImageFor getter now
+      // surfaces inside upload()'s recording try under the known src
+      // instead of escaping unrecorded when no prior probe consumed it.
+      const getForFn = safeRead(() => doc.getDecodedImageFor);
+      if (typeof getForFn === 'function') {
+        const decoded = getForFn.call(doc, img);
         if (decoded) {
           const src = srcOfNode || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
           return { src, decoded, origin: 'doc' };
@@ -714,9 +802,13 @@ export function createImageResourceUploader(options = {}) {
 
   function subscribeToDoc() {
     unsubscribeDirty = null;
-    if (!doc || typeof doc.onDirtyBatch !== 'function') return;
+    // Guarded read (M861): a throwing onDirtyBatch getter must not wedge
+    // construction/attachDoc; the doc simply stays unsubscribed, matching
+    // the existing best-effort subscribe contract.
+    const onDirtyFn = doc ? safeRead(() => doc.onDirtyBatch) : undefined;
+    if (!doc || typeof onDirtyFn !== 'function') return;
     try {
-      const off = doc.onDirtyBatch(() => {
+      const off = onDirtyFn.call(doc, () => {
         if (disposed) return;
         try {
           api.syncFromDoc();
@@ -912,7 +1004,7 @@ export function createImageResourceUploader(options = {}) {
     },
 
     release(src) {
-      const key = src === undefined || src === null ? '' : String(src);
+      const key = srcKey(src);
       const entry = entries.get(key);
       if (!entry) {
         // Error-only srcs (failed upload, no live entry) release their
@@ -1045,13 +1137,13 @@ export function createImageResourceUploader(options = {}) {
     },
 
     get(src) {
-      const key = src === undefined || src === null ? '' : String(src);
+      const key = srcKey(src);
       const entry = entries.get(key);
       return entry ? entry.resource : undefined;
     },
 
     getEntry(src) {
-      const key = src === undefined || src === null ? '' : String(src);
+      const key = srcKey(src);
       const entry = entries.get(key);
       if (!entry) return undefined;
       return {
@@ -1070,7 +1162,7 @@ export function createImageResourceUploader(options = {}) {
       if (typeof srcOrPage === 'number') {
         entry = entryByPage(srcOrPage);
       } else if (srcOrPage !== undefined && srcOrPage !== null) {
-        entry = entries.get(String(srcOrPage)) || null;
+        entry = entries.get(srcKey(srcOrPage)) || null;
       }
       if (!entry) return null;
       // Guard the read as well as the call (M829): a throwing
@@ -1085,12 +1177,12 @@ export function createImageResourceUploader(options = {}) {
     },
 
     getError(src) {
-      const key = src === undefined || src === null ? '' : String(src);
+      const key = srcKey(src);
       return errors.get(key);
     },
 
     has(src) {
-      const key = src === undefined || src === null ? '' : String(src);
+      const key = srcKey(src);
       return entries.has(key);
     },
 

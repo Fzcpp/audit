@@ -117,6 +117,29 @@
  *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
  *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
  *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
+ *   - `textOverflow` (M850): normalized keyword `'clip' | 'ellipsis' | null` from the plain style fields
+ *     `textOverflow` / `text-overflow` (the 80-word StyleRecord has no slot). When the layout box handed
+ *     to `layoutOf` flags `ellipsis` (M740/M790: a nowrap line already truncated by the layout measurer)
+ *     and the effective style does not allow soft wrapping, glyph emission keeps only the longest glyph
+ *     prefix ending at the layout content right edge (`contentW` channel, else the box right edge, also
+ *     bounded by the active clip) and reuses the first dropped glyph's atlas UVs/page for a trailing
+ *     U+2026 quad; if even the ellipsis glyph does not fit, the run paints nothing. Truncated glyph
+ *     items and their `textRuns` mirror carry the truncated text plus `ellipsis: true`. Without a
+ *     flagged layout box the run paints in full (legacy path); multi-run text nodes ellipsize per run.
+ *   - `textDecoration` (M850): normalized record `{ lines, style, color, thickness, offset }` parsed from
+ *     the `text-decoration` shorthand or the `textDecorationLine` / `textDecorationStyle` /
+ *     `textDecorationColor` / `textDecorationThickness` / `textUnderlineOffset` longhands (plain style
+ *     fields, box extras raw fields, glyph/run records; `color: null` = currentColor). `lines` is the
+ *     canonical-order subset of `underline` / `overline` / `line-through` / `blink`; `thickness` /
+ *     `offset` are resolved px (null = auto). The nearest record wins (glyph > run > style > inherited
+ *     from ancestors, mirroring text-stroke). After a run's glyphs, each painted line emits BOX items
+ *     (role `'text-decoration'`, metadata `textDecoration: { line, style, color, thickness, offset }`)
+ *     in layout space converted to screen px: underline below the baseline (ascent = 0.8 of the glyph
+ *     line height, auto offset 0.1em), overline at the top of the em box, line-through at the x-height
+ *     center; auto thickness is max(1px, 5% of font size). `double` paints two bars, `dotted` / `dashed`
+ *     paint segmented bars, `wavy` paints a solid bar (wave tessellation is a renderer refinement),
+ *     and `blink` paints nothing. `plan.textDecorations` mirrors `{ nodeId, itemIndex, line, style,
+ *     rect, color, thickness }` per bar; `createDrawRenderPlan` remaps its indices like `textRuns`.
  *   - `transformOrigin` (M712): the resolver token object `{x, y, z}` (plus pixel/array forms) is validated by
  *     `normalizeTransformOriginRecord` into a cloned token carried on every normalized style; element/pseudo
  *     items expose it verbatim and `renderPlanItemToInstanceFields` resolves it against the item rect into
@@ -889,6 +912,11 @@ function defaultNormalizedStyle() {
     backgroundClip: null,
     textFillColor: null,
     textStroke: null,
+    // M850: text-overflow keyword ('clip' | 'ellipsis' | null) + text-decoration record
+    // ({ lines, style, color, thickness, offset } | null); both arrive via plain style /
+    // box-extras fields (the 80-word StyleRecord has no slot for either).
+    textOverflow: null,
+    textDecoration: null,
     // M712: transform-origin token (resolver `{x, y, z}` or pixel/array form); null = absent, items
     // then pack with the legacy zero origin slots.
     transformOrigin: null,
@@ -926,6 +954,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
     backgroundLayers: null,
     textGradient: null,
     textStroke: null,
+    // M850: extras carry no textOverflow/textDecoration slots in the contract; read raw (like
+    // textGradient) so plain-style/extras producers can still declare them.
+    textOverflow: null,
+    textDecoration: null,
     transformOrigin: null,
   }, extras);
   return {
@@ -979,6 +1011,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
     backgroundClip: boxFields.backgroundClip,
     textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
+    // M850: a StyleRecord has no text-overflow / text-decoration slot; explicit style
+    // fields and box extras still supply both (merged raw, extras-supplied values).
+    textOverflow: boxFields.textOverflow,
+    textDecoration: boxFields.textDecoration,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: [
       Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
@@ -1447,6 +1483,288 @@ export function backdropBlurFromFilterChain(chain) {
     sumSquares += radius * radius;
   }
   return sumSquares > 0 ? Math.sqrt(sumSquares) : 0;
+}
+
+const ELLIPSIS_CHAR = '…';
+const TEXT_DECORATION_LINES = Object.freeze(['underline', 'overline', 'line-through', 'blink']);
+const TEXT_DECORATION_STYLES = Object.freeze(['solid', 'double', 'dotted', 'dashed', 'wavy']);
+// `text-overflow` keyword extraction (M850), mirroring air-layout M740/M790: accepts a bare keyword
+// string (trailing `!important` stripped), a `{ textOverflow | 'text-overflow' | value | text }` box,
+// or a `cssText`/declaration string carrying a `text-overflow:` declaration (last valid wins).
+// Returns `'ellipsis' | 'clip' | null`; never throws on hostile getters.
+export function normalizeTextOverflow(raw) {
+  try {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const bare = trimmed.toLowerCase().replace(/\s*!important\s*$/, '');
+      if (bare === 'ellipsis' || bare === 'clip') return bare;
+      let found = null;
+      for (const decl of trimmed.split(';')) {
+        const idx = decl.indexOf(':');
+        if (idx < 0) continue;
+        if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
+        const val = decl.slice(idx + 1).trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+        if (val === 'ellipsis' || val === 'clip') found = val;
+      }
+      return found;
+    }
+    if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+      const inner = raw.textOverflow !== undefined ? raw.textOverflow
+        : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
+      if (inner !== undefined && inner !== raw) return normalizeTextOverflow(inner);
+      const css = raw.cssText;
+      if (typeof css === 'string') return normalizeTextOverflow(css);
+      const getProp = raw.getPropertyValue;
+      if (typeof getProp === 'function') return normalizeTextOverflow(getProp.call(raw, 'text-overflow'));
+    }
+  } catch (_e) {
+    return null;
+  }
+  return null;
+}
+
+function textOverflowFromStyleFields(source) {
+  if (source === null || source === undefined || typeof source !== 'object') return null;
+  try {
+    const direct = normalizeTextOverflow(
+      source.textOverflow !== undefined ? source.textOverflow : source['text-overflow'],
+    );
+    if (direct) return direct;
+  } catch (_e) { /* fall through */ }
+  try {
+    if (typeof source.cssText === 'string') {
+      const fromCss = normalizeTextOverflow(source.cssText);
+      if (fromCss) return fromCss;
+    }
+  } catch (_e) { /* ignore */ }
+  try {
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      const fromGetter = normalizeTextOverflow(getProp.call(source, 'text-overflow'));
+      if (fromGetter) return fromGetter;
+    }
+  } catch (_e) { /* ignore */ }
+  return null;
+}
+
+function parseDecorationColorToken(token, currentColor) {
+  if (typeof token !== 'string') return undefined;
+  const t = token.trim();
+  if (!t) return undefined;
+  if (t.toLowerCase() === 'currentcolor') {
+    const current = normalizeColor4(currentColor, null);
+    return current ? current.slice() : null;
+  }
+  try {
+    const parsed = parseColor(t, normalizeColor4(currentColor, null)
+      ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
+      : currentColor);
+    if (parsed && typeof parsed === 'object') {
+      const color = normalizeColor4(parsed, null);
+      if (color) return color;
+    }
+  } catch (_e) { /* fall through */ }
+  const direct = normalizeColor4(token, null);
+  return direct || undefined;
+}
+
+function parseDecorationLengthToken(token, fontSize, rootFontSize) {
+  if (typeof token === 'number') return Number.isFinite(token) ? Math.max(0, token) : null;
+  if (typeof token !== 'string') return null;
+  const t = token.trim().toLowerCase();
+  if (!t || t === 'auto') return null;
+  const len = parseLength(t);
+  if (!len) return null;
+  const px = resolveLength(len, {
+    parentFontSize: fontSize,
+    rootFontSize,
+    percentBase: fontSize,
+  });
+  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+}
+
+/**
+ * Pure: normalize a `text-decoration` declaration set into the runtime record
+ * `{ lines, style, color, thickness, offset }` (M850; `color: null` = currentColor,
+ * `thickness` / `offset`: resolved px or null for auto). Reads, in order: a pre-shaped
+ * record (`{ lines, style, ... }` — a non-empty `lines` array wins outright), the
+ * `text-decoration` shorthand (line keywords, a style keyword, a color token, a thickness
+ * token; `none` alone yields no lines), and the `textDecorationLine` / `textDecorationStyle` /
+ * `textDecorationColor` / `textDecorationThickness` / `textUnderlineOffset` longhands
+ * (camelCase or kebab keys, multi-token line lists accepted). `options` supplies
+ * `{ fontSize, rootFontSize, currentColor }` for length/color resolution. Returns null when
+ * no line keyword is present or the input is unusable; never throws on hostile getters.
+ */
+export function normalizeTextDecoration(raw, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const fontSize = typeof opts.fontSize === 'number' && Number.isFinite(opts.fontSize) && opts.fontSize > 0 ? opts.fontSize : 16;
+  const rootFontSize = typeof opts.rootFontSize === 'number' && Number.isFinite(opts.rootFontSize) && opts.rootFontSize > 0 ? opts.rootFontSize : DEFAULT_ROOT_FONT_SIZE;
+  const currentColor = Array.isArray(opts.currentColor) ? opts.currentColor : null;
+  try {
+    if (raw === null || raw === undefined) return null;
+    const linesFound = new Set();
+    let style = 'solid';
+    let styleSeen = false;
+    let color = null;
+    let thickness = null;
+    let offset = null;
+    const addLineToken = (token) => {
+      if (typeof token !== 'string') return;
+      const t = token.trim().toLowerCase();
+      if (TEXT_DECORATION_LINES.includes(t)) linesFound.add(t);
+    };
+    const applyShorthand = (value) => {
+      if (typeof value !== 'string') return;
+      const resetColor = !color;
+      let tokens = [];
+      try {
+        tokens = splitValueTokens(value);
+      } catch (_e) {
+        return;
+      }
+      for (const token of tokens) {
+        const t = token.trim();
+        if (!t) continue;
+        const low = t.toLowerCase();
+        if (low === 'none') continue;
+        if (TEXT_DECORATION_LINES.includes(low)) {
+          linesFound.add(low);
+          continue;
+        }
+        if (TEXT_DECORATION_STYLES.includes(low)) {
+          style = low;
+          styleSeen = true;
+          continue;
+        }
+        if (low === 'auto') continue;
+        const parsedColor = parseDecorationColorToken(t, currentColor);
+        if (parsedColor !== undefined) {
+          color = parsedColor;
+          continue;
+        }
+        const parsedLength = parseDecorationLengthToken(t, fontSize, rootFontSize);
+        if (parsedLength !== null) thickness = parsedLength;
+      }
+      void resetColor;
+    };
+    if (typeof raw === 'string') {
+      applyShorthand(raw);
+    } else if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+      if (Array.isArray(raw.lines) && raw.lines.length > 0) {
+        for (const entry of raw.lines) addLineToken(entry);
+        if (linesFound.size === 0 && raw.line !== undefined) addLineToken(raw.line);
+        if (typeof raw.style === 'string' && TEXT_DECORATION_STYLES.includes(raw.style.trim().toLowerCase())) {
+          style = raw.style.trim().toLowerCase();
+          styleSeen = true;
+        }
+        const presetColor = raw.color !== undefined ? raw.color : raw.textDecorationColor;
+        if (presetColor !== null && presetColor !== undefined) {
+          if (typeof presetColor === 'string') {
+            const parsedColor = parseDecorationColorToken(presetColor, currentColor);
+            if (parsedColor !== undefined) color = parsedColor;
+          } else {
+            const normalizedColor = normalizeColor4(presetColor, null);
+            if (normalizedColor) color = normalizedColor;
+          }
+        }
+        if (typeof raw.thickness === 'number' && Number.isFinite(raw.thickness)) thickness = Math.max(0, raw.thickness);
+        else if (typeof raw.thickness === 'string') thickness = parseDecorationLengthToken(raw.thickness, fontSize, rootFontSize);
+        if (typeof raw.offset === 'number' && Number.isFinite(raw.offset)) offset = Math.max(0, raw.offset);
+        else if (typeof raw.offset === 'string') offset = parseDecorationLengthToken(raw.offset, fontSize, rootFontSize);
+      } else {
+        const shorthand = raw.textDecoration !== undefined ? raw.textDecoration
+          : (raw['text-decoration'] !== undefined ? raw['text-decoration'] : undefined);
+        if (shorthand !== undefined && shorthand !== null) applyShorthand(shorthand);
+        const lineValue = raw.textDecorationLine !== undefined ? raw.textDecorationLine
+          : (raw['text-decoration-line'] !== undefined ? raw['text-decoration-line'] : undefined);
+        if (typeof lineValue === 'string') {
+          for (const token of splitValueTokens(lineValue)) addLineToken(token);
+        } else if (Array.isArray(lineValue)) {
+          for (const entry of lineValue) addLineToken(entry);
+        }
+        const styleValue = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
+          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : undefined);
+        if (typeof styleValue === 'string' && TEXT_DECORATION_STYLES.includes(styleValue.trim().toLowerCase())) {
+          style = styleValue.trim().toLowerCase();
+          styleSeen = true;
+        }
+        const colorValue = raw.textDecorationColor !== undefined ? raw.textDecorationColor
+          : (raw['text-decoration-color'] !== undefined ? raw['text-decoration-color'] : undefined);
+        if (colorValue !== undefined && colorValue !== null) {
+          if (typeof colorValue === 'string') {
+            const parsedColor = parseDecorationColorToken(colorValue, currentColor);
+            if (parsedColor !== undefined) color = parsedColor;
+          } else {
+            const normalizedColor = normalizeColor4(colorValue, null);
+            if (normalizedColor) color = normalizedColor;
+          }
+        }
+        const thicknessValue = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
+          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : undefined);
+        if (thicknessValue !== undefined && thicknessValue !== null) {
+          const parsedLength = parseDecorationLengthToken(thicknessValue, fontSize, rootFontSize);
+          if (parsedLength !== null) thickness = parsedLength;
+        }
+        const offsetValue = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
+          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : undefined);
+        if (offsetValue !== undefined && offsetValue !== null) {
+          const parsedLength = parseDecorationLengthToken(offsetValue, fontSize, rootFontSize);
+          if (parsedLength !== null) offset = parsedLength;
+        }
+      }
+    } else {
+      return null;
+    }
+    if (linesFound.size === 0) return null;
+    void styleSeen;
+    return {
+      lines: TEXT_DECORATION_LINES.filter((line) => linesFound.has(line)),
+      style,
+      color: color ? color.slice() : null,
+      thickness,
+      offset,
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M850: resolve the effective text-decoration record for one style-ish source set.
+// Priority order: a pre-shaped record (`source.textDecoration` object with lines) beats the
+// shorthand/longhand fields on the same source; the shorthand beats longhands when present.
+// `baseColor` supplies currentColor so `currentColor` tokens resolve eagerly when known.
+function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
+  if (!source || typeof source !== 'object') return null;
+  try {
+    const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
+    if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {
+      return normalizeTextDecoration(record, { fontSize, rootFontSize, currentColor: baseColor });
+    }
+    return normalizeTextDecoration(source, { fontSize, rootFontSize, currentColor: baseColor });
+  } catch (_e) {
+    return null;
+  }
+}
+
+function cloneTextDecoration(record) {
+  if (!record || typeof record !== 'object' || !Array.isArray(record.lines)) return null;
+  return {
+    lines: record.lines.slice(),
+    style: typeof record.style === 'string' ? record.style : 'solid',
+    color: Array.isArray(record.color) ? record.color.slice() : null,
+    thickness: typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null,
+    offset: typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null,
+  };
+}
+
+// M850: allow soft wrapping per CSS Text 3 §5.2 (ellipsis only applies to nowrap
+// single-line text). Mirrors air-layout `allowsSoftWrap` on the normalized keyword.
+function allowsSoftWrapKeyword(whiteSpace) {
+  if (typeof whiteSpace !== 'string') return whiteSpace === WHITE_SPACE.NORMAL || whiteSpace === WHITE_SPACE.PRE_WRAP || whiteSpace === WHITE_SPACE.PRE_LINE || whiteSpace === 5;
+  return whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
+    || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
 }
 
 /**
@@ -3054,6 +3372,9 @@ export function normalizeBoxExtras(raw) {
     backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
     textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
+    // M850: the strict BoxExtras contract declares no textOverflow/textDecoration field,
+    // so the normalized record never emits them (like textGradient); mergeBoxExtrasFields
+    // reads both raw from extras instead.
     // M712: keep the structured origin token alive through normalization (it used to be dropped here).
     transformOrigin: normalizeTransformOriginRecord(transformOriginRaw),
   };
@@ -3138,6 +3459,26 @@ function mergeBoxExtrasFields(explicit, extras) {
   // M712: explicit style origin wins over the extras token; absent both means null (legacy zero slots).
   let transformOrigin = explicit.transformOrigin !== undefined ? explicit.transformOrigin : null;
   if (transformOrigin === null && box) transformOrigin = box.transformOrigin;
+  // M850: text-overflow + text-decoration ride the same explicit > extras merge as textGradient:
+  // both are read raw from extras (the normalized extras record omits them — no contract slot),
+  // and the decoration record is cloned so styles never alias provider records.
+  let textOverflow = explicit.textOverflow !== undefined ? explicit.textOverflow : null;
+  if (textOverflow === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    try {
+      textOverflow = textOverflowFromStyleFields(extras);
+    } catch (_textOverflowError) {
+      textOverflow = null;
+    }
+  }
+  let textDecoration = explicit.textDecoration !== undefined ? explicit.textDecoration : null;
+  if (textDecoration === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    try {
+      const fontSizeHint = explicit.fontSizeHint;
+      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, null);
+    } catch (_decorationError) {
+      textDecoration = null;
+    }
+  }
   return {
     objectFit,
     objectPosition,
@@ -3155,6 +3496,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     backgroundClip,
     textFillColor: textFillColor ? textFillColor.slice() : null,
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
+    textOverflow,
+    textDecoration: textDecoration ? cloneTextDecoration(textDecoration) : null,
     transformOrigin: transformOrigin ? { ...transformOrigin } : null,
   };
 }
@@ -3179,6 +3522,15 @@ function explicitBoxFieldsFromStyle(s) {
     backgroundClip: normalizeBackgroundClip(s.backgroundClip !== undefined ? s.backgroundClip : s.background_clip),
     textFillColor: normalizeTextFillColor(s.textFillColor !== undefined ? s.textFillColor : s.text_fill_color),
     textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
+    // M850: explicit text-overflow / text-decoration fields. Lengths resolve against the
+    // style font size here; the currentColor token stays null (resolved at paint time).
+    textOverflow: textOverflowFromStyleFields(s),
+    textDecoration: textDecorationFromFields(
+      s,
+      Math.max(0, finiteOr(s.fontSize, 16)),
+      DEFAULT_ROOT_FONT_SIZE,
+      normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
+    ),
     // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
     transformOrigin: normalizeTransformOriginRecord(
       s.transformOrigin !== undefined ? s.transformOrigin
@@ -3208,6 +3560,8 @@ export function normalizeStyle(raw, sideTables, extras) {
       backgroundClip: null,
       textFillColor: null,
       textStroke: null,
+      textOverflow: null,
+      textDecoration: null,
       transformOrigin: null,
     }, extras);
     return { ...base, ...fields };
@@ -3337,6 +3691,8 @@ export function normalizeStyle(raw, sideTables, extras) {
     backgroundClip: boxFields.backgroundClip,
     textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
+    textOverflow: boxFields.textOverflow,
+    textDecoration: boxFields.textDecoration,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: normalizeSides4(
       s.paddingWidths !== undefined ? s.paddingWidths
@@ -4576,6 +4932,177 @@ function scaledTextShadows(layers, opacity) {
   return out.length > 0 ? out : null;
 }
 
+const TEXT_PAINT_EPS = 0.01;
+
+// M850: full layout-box metrics for one node (rect already normalized by getLayoutRect, plus
+// the content-width channel and the M740 ellipsis flag), read from the raw `layoutOf` result.
+function normalizeLayoutBoxMetrics(raw) {
+  const rect = normalizeRect(raw);
+  if (!rect) return null;
+  let contentW = null;
+  let contentX = null;
+  let ellipsis = false;
+  try {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+      if (raw.contentW !== undefined) {
+        const value = Number(raw.contentW);
+        if (Number.isFinite(value) && value >= 0) contentW = value;
+      }
+      if (raw.contentX !== undefined) {
+        const value = Number(raw.contentX);
+        if (Number.isFinite(value)) contentX = value;
+      }
+      ellipsis = raw.ellipsis === true;
+    }
+  } catch (_e) {
+    contentW = null;
+    contentX = null;
+    ellipsis = false;
+  }
+  return { rect, contentW, contentX, ellipsis };
+}
+
+// M850: cut one normalized run's glyphs at a layout-space right edge (the ellipsized layout
+// line's content right edge), mirroring M740's fit rule: the painted text is the longest
+// prefix whose width PLUS the ellipsis advance fits the edge. The ellipsis advance/Raster
+// proxy is the first overflowing glyph's quad (render-plan owns no glyph rasterizer, so a
+// dedicated U+2026 atlas entry is a runtime/air-font follow-up); the appended U+2026 quad
+// reuses that glyph's UVs/page/color at the prefix end. When even the ellipsis alone does
+// not fit, nothing paints. Untruncated runs pass through by reference.
+function truncateRunGlyphs(run, rightEdge) {
+  if (!run || !Array.isArray(run.glyphs) || run.glyphs.length === 0 || !Number.isFinite(rightEdge)) {
+    return { run, truncated: false };
+  }
+  let overflowIndex = -1;
+  for (let i = 0; i < run.glyphs.length; i++) {
+    const glyph = run.glyphs[i];
+    if (glyph.rect.x + glyph.rect.w > rightEdge + TEXT_PAINT_EPS) {
+      overflowIndex = i;
+      break;
+    }
+  }
+  if (overflowIndex < 0) return { run, truncated: false };
+  const chars = Array.from(typeof run.text === 'string' ? run.text : '');
+  const ellipsisGlyph = run.glyphs[overflowIndex];
+  const ellipsisAdvance = ellipsisGlyph.rect.w;
+  let prefixCount = overflowIndex;
+  const prefixEndOf = (count) => (count === 0
+    ? run.glyphs[0].rect.x
+    : run.glyphs[count - 1].rect.x + run.glyphs[count - 1].rect.w);
+  while (prefixCount > 0 && prefixEndOf(prefixCount) + ellipsisAdvance > rightEdge + TEXT_PAINT_EPS) {
+    prefixCount -= 1;
+  }
+  const prefixEnd = prefixEndOf(prefixCount);
+  const fits = prefixEnd + ellipsisAdvance <= rightEdge + TEXT_PAINT_EPS;
+  if (!fits) {
+    return { run: { ...run, glyphs: [], text: '', glyphCount: 0 }, truncated: true };
+  }
+  const glyphs = [...run.glyphs.slice(0, prefixCount), {
+    rect: {
+      x: prefixEnd,
+      y: ellipsisGlyph.rect.y,
+      w: ellipsisAdvance,
+      h: ellipsisGlyph.rect.h,
+    },
+    uvs: ellipsisGlyph.uvs,
+    textureRef: ellipsisGlyph.textureRef,
+    color: ellipsisGlyph.color,
+    textFillColor: ellipsisGlyph.textFillColor,
+    textStroke: ellipsisGlyph.textStroke,
+    textDecoration: undefined,
+  }];
+  return {
+    run: {
+      ...run,
+      glyphs,
+      text: chars.slice(0, prefixCount).join('') + ELLIPSIS_CHAR,
+      glyphCount: glyphs.length,
+    },
+    truncated: true,
+  };
+}
+
+// M850: decoration geometry for one run. Returns layout-space bars
+// `{ rect: {x,y,w,h}, line, style, thickness }` (blink paints nothing, wavy paints one
+// solid bar — wave tessellation is a renderer refinement). The baseline sits at 80% of the
+// glyph line height (the runtime metrics ascent/descent split); auto thickness is
+// max(1px, 5% of font size) and the auto underline offset is 0.1em below the baseline.
+function textDecorationBars(record, glyphs, fontSize) {
+  const bars = [];
+  if (!record || !Array.isArray(record.lines) || !Array.isArray(glyphs) || glyphs.length === 0) return bars;
+  const sizePx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
+  const thickness = record.thickness !== null && record.thickness !== undefined
+    ? record.thickness
+    : Math.max(1, sizePx * 0.05);
+  if (!(thickness > 0)) return bars;
+  const styleName = TEXT_DECORATION_STYLES.includes(record.style) ? record.style : 'solid';
+  const offset = record.offset !== null && record.offset !== undefined ? record.offset : null;
+  const pushBar = (line, x, y, w) => {
+    if (w > 0) bars.push({ rect: { x, y, w, h: thickness }, line, style: styleName, thickness });
+  };
+  for (const line of record.lines) {
+    if (line === 'blink') continue;
+    const tops = glyphs.map((glyph) => {
+      const lineHeight = glyph.rect.h;
+      const ascent = lineHeight * 0.8;
+      if (line === 'underline') return glyph.rect.y + ascent + (offset !== null ? offset : sizePx * 0.1);
+      if (line === 'overline') return Math.max(glyph.rect.y, glyph.rect.y + Math.max(0, (lineHeight - sizePx) / 2) - (offset !== null ? offset : 0));
+      // line-through sits at the x-height center; underline offset pushes it down (like underline).
+      return Math.max(glyph.rect.y, glyph.rect.y + ascent - sizePx * 0.5 + (offset !== null ? offset : 0));
+    });
+    if (styleName === 'dotted') {
+      glyphs.forEach((glyph, i) => {
+        for (let x = glyph.rect.x; x < glyph.rect.x + glyph.rect.w - 1e-9; x += thickness * 2) {
+          pushBar(line, x, tops[i], Math.min(thickness, glyph.rect.x + glyph.rect.w - x));
+        }
+      });
+      continue;
+    }
+    const segments = [];
+    glyphs.forEach((glyph, i) => {
+      const top = tops[i];
+      const seg = segments.length > 0 ? segments[segments.length - 1] : null;
+      if (seg && Math.abs(seg.y - top) <= TEXT_PAINT_EPS && Math.abs(seg.h - glyph.rect.h) <= TEXT_PAINT_EPS) {
+        seg.x1 = Math.max(seg.x1, glyph.rect.x + glyph.rect.w);
+      } else {
+        segments.push({ x0: glyph.rect.x, x1: glyph.rect.x + glyph.rect.w, y: top, h: glyph.rect.h });
+      }
+    });
+    for (const seg of segments) {
+      const width = seg.x1 - seg.x0;
+      if (!(width > 0)) continue;
+      if (styleName === 'dashed') {
+        const dash = Math.max(thickness * 2, sizePx * 0.35);
+        for (let x = seg.x0; x < seg.x1 - 1e-9; x += dash * 2) {
+          pushBar(line, x, seg.y, Math.min(dash, seg.x1 - x));
+        }
+      } else if (styleName === 'double') {
+        pushBar(line, seg.x0, seg.y, width);
+        pushBar(line, seg.x0, seg.y + thickness * 2, width);
+      } else {
+        pushBar(line, seg.x0, seg.y, width);
+      }
+    }
+  }
+  return bars;
+}
+
+// M850: resolve the decoration record for one paint level. An explicitly carried raw value
+// (glyph/run) wins outright (normalizing to null = declared none, no fallback); otherwise
+// the style's normalized record, otherwise the inherited ancestor record.
+function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootFontSize, fallbackColor, inheritedRecord) {
+  try {
+    if (rawValue !== undefined) {
+      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor });
+    }
+    const fromStyle = cloneTextDecoration(styleRecord);
+    if (fromStyle) return fromStyle;
+  } catch (_e) {
+    return cloneTextDecoration(inheritedRecord);
+  }
+  return cloneTextDecoration(inheritedRecord);
+}
+
 function stylePaddingWidths(style) {
   const widths = style && Array.isArray(style.paddingWidths) ? style.paddingWidths : ZERO4;
   return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(widths[i]), 0)));
@@ -4680,6 +5207,28 @@ function codePointLength(text) {
   return count;
 }
 
+// M850: raw `text-decoration` declaration value carried by a glyph/run record (shorthand
+// string, pre-shaped record, or longhand fields ride along on the record itself).
+// Returns undefined when the record declares nothing (fall through to the style record).
+function textDecorationSourceValue(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  try {
+    if (raw.textDecoration !== undefined && raw.textDecoration !== null) return raw.textDecoration;
+    if (raw['text-decoration'] !== undefined && raw['text-decoration'] !== null) return raw['text-decoration'];
+    if (Array.isArray(raw.lines) && raw.lines.length > 0) return raw;
+    if (raw.textDecorationLine !== undefined || raw['text-decoration-line'] !== undefined
+      || raw.textDecorationStyle !== undefined || raw['text-decoration-style'] !== undefined
+      || raw.textDecorationColor !== undefined || raw['text-decoration-color'] !== undefined
+      || raw.textDecorationThickness !== undefined || raw['text-decoration-thickness'] !== undefined
+      || raw.textUnderlineOffset !== undefined || raw['text-underline-offset'] !== undefined) {
+      return raw;
+    }
+  } catch (_e) {
+    return undefined;
+  }
+  return undefined;
+}
+
 function normalizeGlyph(raw) {
   if (!raw || typeof raw !== 'object') return null;
   let rect = normalizeRect(raw.rect);
@@ -4703,6 +5252,9 @@ function normalizeGlyph(raw) {
     color: normalizeColor4(raw.color, null),
     textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
+    // M850: raw decoration declaration (shorthand/record/longhand fields), resolved at
+    // paint time against the effective font size; undefined = not declared on this glyph.
+    textDecoration: textDecorationSourceValue(raw),
   };
 }
 
@@ -4806,6 +5358,8 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     textureRef: rawPageRef,
     textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
+    // M850: raw decoration declaration at the lines-result level.
+    textDecoration: textDecorationSourceValue(raw),
   }];
 }
 
@@ -4861,6 +5415,8 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       textureRef,
       textFillColor: normalizeTextFillColor(run.textFillColor),
       textStroke: normalizeTextStrokeRecord(run.textStroke),
+      // M850: raw decoration declaration at the run level (resolved at paint time).
+      textDecoration: textDecorationSourceValue(run),
     });
   }
   return runs;
@@ -5304,6 +5860,7 @@ export function buildRenderPlan(input = {}) {
   const items = [];
   const boxes = [];
   const textRuns = [];
+  const textDecorations = [];
   const images = [];
   const backdropBlurs = [];
   const backgroundLayersMirror = [];
@@ -5360,6 +5917,7 @@ export function buildRenderPlan(input = {}) {
   const styleCache = new Map();
   const rawStyleCache = new Map();
   const layoutCache = new Map();
+  const layoutMetricsCache = new Map();
   const boxExtrasCache = new Map();
   const backgroundLayersCache = new Map();
   const pseudoBackgroundLayersCache = new Map();
@@ -5591,6 +6149,80 @@ export function buildRenderPlan(input = {}) {
     return normalizeRect(layoutOf(node));
   }
 
+  // M850: full layout metrics (rect + contentW + M740 ellipsis flag) for ellipsis paint
+  // truncation. `layoutOf(node)` is consulted once per node per plan through layoutCache.
+  function getLayoutMetrics(node) {
+    if (node && typeof node === 'object') {
+      if (layoutMetricsCache.has(node)) return layoutMetricsCache.get(node);
+      let metrics = null;
+      try {
+        metrics = normalizeLayoutBoxMetrics(layoutOf(node));
+      } catch (_layoutError) {
+        metrics = null;
+      }
+      layoutMetricsCache.set(node, metrics);
+      return metrics;
+    }
+    try {
+      return normalizeLayoutBoxMetrics(layoutOf(node));
+    } catch (_layoutError) {
+      return null;
+    }
+  }
+
+  // M850: emit the BOX bars for one run's text decoration after its glyphs. Bars paint in
+  // layout space converted to screen px, clipped to the active clip, colored by the
+  // decoration color (currentColor falls back to the run fill) premultiplied by opacity,
+  // and mirrored into `textDecorations` ({ nodeId, itemIndex, line, style, rect, color,
+  // thickness }, plus `pseudo` for pseudo content).
+  function emitTextDecorationBars(bars, record, fallbackColor, nodeId, opacity, clipScreen, matrix, fontSize, pseudo) {
+    if (!Array.isArray(bars) || bars.length === 0 || !record) return;
+    const baseColor = record.color ? record.color.slice() : fallbackColor.slice();
+    baseColor[3] = clamp01(baseColor[3] * opacity);
+    if (!(baseColor[3] > 0)) return;
+    for (const bar of bars) {
+      const screen = toScreenRect(bar.rect, viewport);
+      if (!rectIntersectsClip(screen, clipScreen)) continue;
+      const index = emitItem({
+        kind: RENDER_KIND.BOX,
+        role: 'text-decoration',
+        nodeId,
+        rect: screen,
+        radius: ZERO4,
+        color: baseColor,
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: matrix || IDENTITY_MATRIX,
+        clipRect: clipScreen,
+        textureRef: null,
+        texOrAtlasPage: 0,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: ZERO4,
+        fontSize,
+        textDecoration: {
+          line: bar.line,
+          style: bar.style,
+          color: baseColor.slice(),
+          thickness: bar.thickness,
+          offset: record.offset !== undefined ? record.offset : null,
+        },
+        ...(pseudo ? { pseudo } : null),
+      });
+      textDecorations.push({
+        nodeId,
+        itemIndex: index,
+        line: bar.line,
+        style: bar.style,
+        rect: screen.slice(),
+        color: baseColor.slice(),
+        thickness: bar.thickness,
+        ...(pseudo ? { pseudo } : null),
+      });
+    }
+  }
+
   function emitItem(fields) {
     const rawTexture = fields.textureRef !== undefined ? fields.textureRef : null;
     const pageSource = fields.texOrAtlasPage !== undefined
@@ -5681,6 +6313,24 @@ export function buildRenderPlan(input = {}) {
     if (fields.gradientFallback !== undefined) item.gradientFallback = fields.gradientFallback;
     if (fields.pseudo !== undefined) item.pseudo = fields.pseudo;
     if (fields.placeholder === true) item.placeholder = true;
+    // M850: carried metadata for text emission — textDecoration metadata is rebuilt
+    // (never aliased); the ellipsis flag is a boolean marker on the truncated glyphs.
+    if (fields.textDecoration !== undefined && fields.textDecoration !== null) {
+      const record = fields.textDecoration;
+      if (Array.isArray(record.lines)) {
+        const cloned = cloneTextDecoration(record);
+        if (cloned && cloned.lines.length > 0) item.textDecoration = cloned;
+      } else if (typeof record.line === 'string' && record.line) {
+        item.textDecoration = {
+          line: record.line,
+          style: typeof record.style === 'string' ? record.style : 'solid',
+          color: Array.isArray(record.color) ? record.color.slice() : null,
+          thickness: finiteOr(Number(record.thickness), 0),
+          offset: record.offset !== undefined ? record.offset : null,
+        };
+      }
+    }
+    if (fields.ellipsis === true) item.ellipsis = true;
     const index = items.length;
     items.push(item);
     return index;
@@ -6842,11 +7492,18 @@ export function buildRenderPlan(input = {}) {
     let totalGlyphs = 0;
     for (const run of runs) totalGlyphs += run.glyphs.length;
     const pseudoFields = { pseudo: meta.pseudo };
+    // M850: pseudo-content decoration (ellipsis truncation does not apply here — pseudo
+    // boxes carry no M740 layout flag; a clipped run still paints only its visible glyphs).
+    const pseudoDecoration = resolveDecorationForPaint(
+      undefined, style.textDecoration, style.fontSize, rootFontSize, style.color, null,
+    );
     if (totalGlyphs > 0) {
-      for (const run of runs) {
+      for (const paintedRun of runs) {
+        const run = paintedRun;
         const runRectScreen = toScreenRect(run.rect, viewport);
         if (!rectIntersectsClip(runRectScreen, clipScreen)) continue;
         const baseColor = run.color ? run.color.slice() : style.color.slice();
+        const paintedGlyphs = [];
         let firstGlyphIndex = -1;
         for (const glyph of run.glyphs) {
           const glyphScreen = toScreenRect(glyph.rect, viewport);
@@ -6892,6 +7549,7 @@ export function buildRenderPlan(input = {}) {
             ...pseudoFields,
             ...(styleExtras || {}),
           });
+          paintedGlyphs.push(glyph);
           if (firstGlyphIndex < 0) firstGlyphIndex = index;
         }
         if (firstGlyphIndex >= 0) {
@@ -6904,6 +7562,11 @@ export function buildRenderPlan(input = {}) {
             nodeId,
             pseudo: meta.pseudo,
           });
+          // M850: decoration bars paint after the run's glyphs (glyph > run > style > inherited).
+          emitTextDecorationBars(
+            textDecorationBars(pseudoDecoration, paintedGlyphs, style.fontSize),
+            pseudoDecoration, baseColor, nodeId, opacity, clipScreen, localMatrix, style.fontSize, meta.pseudo,
+          );
         }
       }
       return;
@@ -7032,11 +7695,38 @@ export function buildRenderPlan(input = {}) {
       ? effectiveStyle.textShadowRef
       : (ctx.inheritedTextShadow || null);
     const textExtras = extrasItemFields(effectiveStyle);
-    for (const run of runs) {
+    // M850: ellipsis paint truncation. Only a layout-flagged box (M740/M790 already truncated
+    // the measured line to the container) with a nowrap effective style paints the truncated
+    // prefix + trailing ellipsis instead of the full provider run; everything else is legacy.
+    const layoutMetrics = getLayoutMetrics(node);
+    const ellipsisEdge = layoutMetrics && layoutMetrics.ellipsis
+      && !allowsSoftWrapKeyword(effectiveStyle.whiteSpace)
+      ? (() => {
+        const rect = layoutMetrics.rect;
+        const contentW = layoutMetrics.contentW;
+        const contentX = layoutMetrics.contentX !== null && layoutMetrics.contentX !== undefined
+          ? layoutMetrics.contentX
+          : rect.x;
+        let edge = contentW !== null ? contentX + contentW : rect.x + rect.w;
+        if (ctx.clipScreen) {
+          const clipRight = ctx.clipScreen[0] + ctx.clipScreen[2] + viewport.scrollX;
+          edge = Math.min(edge, clipRight);
+        }
+        return edge;
+      })()
+      : null;
+    for (const rawRun of runs) {
+      const cut = ellipsisEdge !== null ? truncateRunGlyphs(rawRun, ellipsisEdge) : { run: rawRun, truncated: false };
+      const run = cut.run;
       const runRectScreen = toScreenRect(run.rect, viewport);
       if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
       const baseColor = run.color ? run.color.slice() : effectiveStyle.color.slice();
+      const runDecoration = resolveDecorationForPaint(
+        run.textDecoration, null, effectiveStyle.fontSize, rootFontSize, baseColor, null,
+      );
+      const paintedGlyphs = [];
       let firstGlyphIndex = -1;
+      let firstGlyphDecoration = null;
       for (const glyph of run.glyphs) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
@@ -7083,8 +7773,16 @@ export function buildRenderPlan(input = {}) {
           ...(glyphGradient ? { textGradient: glyphGradient } : null),
           ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
+          ...(cut.truncated ? { ellipsis: true } : null),
         });
-        if (firstGlyphIndex < 0) firstGlyphIndex = index;
+        paintedGlyphs.push(glyph);
+        if (firstGlyphIndex < 0) {
+          firstGlyphIndex = index;
+          // M850: the first painted glyph's own decoration (when declared) wins run-wide.
+          firstGlyphDecoration = resolveDecorationForPaint(
+            glyph.textDecoration, null, effectiveStyle.fontSize, rootFontSize, glyph.color || baseColor, null,
+          );
+        }
       }
       if (firstGlyphIndex >= 0) {
         textRuns.push({
@@ -7093,7 +7791,20 @@ export function buildRenderPlan(input = {}) {
           glyphCount: run.glyphCount,
           source: 'air',
           instanceIndex: firstGlyphIndex,
+          ...(cut.truncated ? { ellipsis: true } : null),
         });
+        // M850: bars paint after the run's glyphs. Precedence: first painted glyph >
+        // run > effective style > inherited ancestor record (mirrors text-stroke).
+        const decorationRecord = firstGlyphDecoration
+          || runDecoration
+          || cloneTextDecoration(effectiveStyle.textDecoration)
+          || cloneTextDecoration(ctx.inheritedTextDecoration || null);
+        if (decorationRecord) {
+          emitTextDecorationBars(
+            textDecorationBars(decorationRecord, paintedGlyphs, effectiveStyle.fontSize),
+            decorationRecord, baseColor, nodeIdOf(node), opacity, ctx.clipScreen, IDENTITY_MATRIX, effectiveStyle.fontSize, null,
+          );
+        }
       }
     }
   }
@@ -7172,6 +7883,8 @@ export function buildRenderPlan(input = {}) {
       inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
         ? style.textShadowRef
         : (ctx.inheritedTextShadow || null),
+      // M850: text-decoration inherits like text-stroke (nearest declared record wins).
+      inheritedTextDecoration: cloneTextDecoration(style.textDecoration) || ctx.inheritedTextDecoration || null,
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
@@ -7198,6 +7911,7 @@ export function buildRenderPlan(input = {}) {
     visible: true,
     inheritedTextStroke: null,
     inheritedTextShadow: null,
+    inheritedTextDecoration: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
@@ -7216,6 +7930,10 @@ export function buildRenderPlan(input = {}) {
     backdropBlurs,
     backgroundLayers: backgroundLayersMirror,
     backgroundClipText: backgroundClipTextMirror,
+    // M850: mirror of every text-decoration bar item ({ nodeId, itemIndex, line, style,
+    // rect, color, thickness }, plus `pseudo` for pseudo content). Empty for plans
+    // without a declared decoration, keeping legacy plans unaffected apart from this [].
+    textDecorations,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -7371,6 +8089,11 @@ export function createDrawRenderPlan(plan) {
   const textRuns = Array.isArray(plan.textRuns)
     ? plan.textRuns.map((run) => (run && Number.isInteger(run.instanceIndex) ? { ...run, instanceIndex: remap(run.instanceIndex) } : run))
     : plan.textRuns;
+  // M850: decoration bar indices remap like textRuns so a draw view never points at a
+  // dropped backdrop-blur slot.
+  const textDecorations = Array.isArray(plan.textDecorations)
+    ? plan.textDecorations.map((entry) => (entry && Number.isInteger(entry.itemIndex) ? { ...entry, itemIndex: remap(entry.itemIndex) } : entry))
+    : plan.textDecorations;
   const images = Array.isArray(plan.images)
     ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
     : plan.images;
@@ -7388,6 +8111,7 @@ export function createDrawRenderPlan(plan) {
     items: drawItems,
     boxes,
     textRuns,
+    textDecorations,
     images,
     backgroundLayers,
     itemCount: drawItems.length,
@@ -7437,6 +8161,8 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   resolveObjectFitGeometry,
   normalizeStyle,
   normalizeBoxExtras,
+  normalizeTextOverflow,
+  normalizeTextDecoration,
   normalizeTextStrokeRecord,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,

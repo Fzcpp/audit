@@ -1408,6 +1408,19 @@ export function createAirGameBoot(input = {}) {
       if ('_samplersProgram' in renderer) renderer._samplersProgram = null;
       if ('_uniformsDirty' in renderer) renderer._uniformsDirty = true;
       if ('_scissorOn' in renderer) renderer._scissorOn = false;
+      // M864 r2 (P2-1): re-baseline the renderer's clip-stat bookmark
+      // (_trackInstanceClips _lastClip/_hasLastClip) exactly as
+      // _resetFrameState does, so the suffix's first instance re-seeds
+      // instead of comparing against the prefix tail across the split
+      // insert. Without this, split frames inflate clipChanges by the
+      // phantom prefix->suffix transition and diverge from the unsplit plan.
+      if ('_hasLastClip' in renderer) renderer._hasLastClip = false;
+      if ('_lastClip' in renderer && Array.isArray(renderer._lastClip)) {
+        renderer._lastClip[0] = 0;
+        renderer._lastClip[1] = 0;
+        renderer._lastClip[2] = -1;
+        renderer._lastClip[3] = 0;
+      }
       return true;
     } catch {
       return false;

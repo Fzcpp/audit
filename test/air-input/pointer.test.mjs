@@ -264,7 +264,8 @@ test('bridge set/releasePointerCapture switches targets, validates input and rev
   const clicks = [];
   h.d.addEventListener('click', (e) => clicks.push(e.target));
   h.bridge.handleInput(ev('pointerup', 114, 20, { pointerId: 8, buttons: 0, timeStamp: 4008 }));
-  assert.equal(clicks.length, 0, 'down btn vs up side with no capture does not synthesize click');
+  // M862：捕获已释放后裸命中跨 btn→side 松开（6px < 阈值 10），click 目标升共同祖先 stage。
+  assert.deepEqual(clicks, [h.stage], 'released capture + cross-sibling release clicks the common ancestor');
 });
 
 test('capture on a disconnected node is auto-released on next pointer event', () => {
@@ -339,7 +340,7 @@ test('click threshold: within threshold clicks, beyond threshold cancels, drag b
   assert.equal(clicks2, 1, 'custom 10px threshold accepts 10px diagonal');
 });
 
-test('click requires same down/up target without capture even within threshold', () => {
+test('click requires same down/up target without capture even within threshold (M862: crosses to common ancestor)', () => {
   const h = makeHarness({ bridge: { clickThresholdPx: 20 } });
   h.d.body.innerHTML = '<div id="a"></div><div id="b"></div>';
   const a = h.d.getElementById('a');
@@ -351,8 +352,11 @@ test('click requires same down/up target without capture even within threshold',
   h.bridge.handleInput(ev('pointerdown', 98, 50, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
   assert.equal(h.bridge.getState().pointers[0].target, a);
   h.bridge.handleInput(ev('pointerup', 102, 50, { pointerId: 1, buttons: 0, timeStamp: 1010 }));
-  assert.equal(clicks.length, 0, 'down on a, up on b');
+  // M862：a/b 同属 body，阈值内跨兄弟松开的 click 目标升为共同祖先 body
+  // （与 Chrome 一致；此前口径为不合成，已被 M862 G1 取代并锁定于 m862-gaps）。
+  assert.deepEqual(clicks, [h.d.body], 'down on a, up on b within threshold clicks the common ancestor');
   assert.equal(h.bridge.getState().lastHit.target, b);
+  clicks.length = 0;
 
   h.bridge.handleInput(ev('pointerdown', 90, 50, { pointerId: 1, buttons: 1, timeStamp: 2000 }));
   h.bridge.handleInput(ev('pointermove', 95, 52, { pointerId: 1, buttons: 1, timeStamp: 2004 }));

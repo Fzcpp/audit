@@ -445,10 +445,17 @@ defineGrammar('listStylePosition', keywordsOnly(['inside', 'outside']));
 defineGrammar('objectFit', keywordsOnly(['fill', 'contain', 'cover', 'none', 'scale-down']));
 defineGrammar('userSelect', keywordsOnly(['auto', 'text', 'none', 'contain', 'all']));
 defineGrammar('resize', keywordsOnly(['none', 'both', 'horizontal', 'vertical', 'block', 'inline']));
+// M856 表格五长手（M823 核对补齐）：table-layout auto|fixed；
+// border-collapse collapse|separate；empty-cells show|hide；
+// caption-side 按 CSS Tables 3 全集（top/bottom/left/right/block-start/
+// block-end/inline/inline-start/inline-end，与 field-mapper vec-layout
+// 的 caption-side 枚举同口径），此前注册表仅 top|bottom 会拒收合法值。
 defineGrammar('tableLayout', keywordsOnly(['auto', 'fixed']));
 defineGrammar('borderCollapse', keywordsOnly(['collapse', 'separate']));
 defineGrammar('emptyCells', keywordsOnly(['show', 'hide']));
-defineGrammar('captionSide', keywordsOnly(['top', 'bottom']));
+defineGrammar('captionSide', keywordsOnly([
+  'top', 'bottom', 'left', 'right', 'block-start', 'block-end', 'inline', 'inline-start', 'inline-end',
+]));
 defineGrammar('writingMode', keywordsOnly(['horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr']));
 defineGrammar('contain', keywordsOnly(
   ['none', 'strict', 'content', 'size', 'inline-size', 'layout', 'style', 'paint'],

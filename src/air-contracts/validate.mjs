@@ -65,6 +65,9 @@ import {
   validateTransformOriginRecord,
   validateTransitionRecord,
   validateTransitionRecords,
+  validateTableStyleRecord,
+  validateBackgroundSizeRecord,
+  validateBackgroundPositionRecord,
 } from './side-records.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_ATTRIB, RENDER_KIND } from './instance-layout.mjs';
 import { PLATFORM_METHODS } from './platform-contract.mjs';
@@ -155,6 +158,9 @@ export function validateSideRecordContracts(overrides) {
     validateObjectPositionRecord,
     validateFilterChainRecord,
     validateFontVariantNumericRecord,
+    validateTableStyleRecord,
+    validateBackgroundSizeRecord,
+    validateBackgroundPositionRecord,
     ...injected,
   };
   const errors = [];
@@ -170,7 +176,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -234,6 +240,10 @@ export function validateSideRecordContracts(overrides) {
     ['validateFilterChainRecord', 'rejects its canonical shape', () => validators.validateFilterChainRecord([{ type: 'blur', value: 2 }, { type: 'drop-shadow', offsetX: 1, offsetY: 2, blur: 3, color: { r: 1, g: 0, b: 0, a: 1 } }], { strict: true })],
     ['validateFontVariantNumericRecord', 'rejects its canonical shape', () => validators.validateFontVariantNumericRecord(['tabular-nums'], { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical object-fit/filter/font-variant shape', () => validators.validateBoxExtrasRecord({ objectFit: 'cover', objectPosition: '50% 50%', filter: [{ type: 'blur', value: 2 }], backdropFilter: [], fontVariantNumeric: ['tabular-nums'] }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical table style and background token shape', () => validators.validateBoxExtrasRecord({ tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top' }, { strict: true })],
+    ['validateTableStyleRecord', 'rejects its canonical shape', () => validators.validateTableStyleRecord({ tableLayout: 'auto', borderCollapse: 'separate', borderSpacing: '0px', captionSide: 'top', emptyCells: 'show' }, { strict: true })],
+    ['validateBackgroundSizeRecord', 'rejects its canonical shape', () => validators.validateBackgroundSizeRecord('100px 50%', { strict: true })],
+    ['validateBackgroundPositionRecord', 'rejects its canonical shape', () => validators.validateBackgroundPositionRecord('right 10px bottom 20px', { strict: true })],
   ];
   for (const [fnName, message, run] of canonicalChecks) {
     let result;

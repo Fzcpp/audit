@@ -37,6 +37,25 @@ function safeErrorCode(err) {
 
 const STALE_LOAD_CODE = 'ERR_AIR_TEXTURE_STALE_LOAD';
 
+function describeValue(value) {
+  // Error-message formatting must never throw on its own (M861).
+  try {
+    return String(value);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
+const UNREADABLE_OPTION = Symbol('unreadable-option');
+
+function readOption(options, name) {
+  try {
+    return options[name];
+  } catch (_readError) {
+    return UNREADABLE_OPTION;
+  }
+}
+
 function buildTextureOptions(entry, decoded) {
   const opts = {};
   let source;
@@ -73,7 +92,7 @@ function buildTextureOptions(entry, decoded) {
     : entry.height;
 
   if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-    throw new RangeError(`image-registry.load: invalid image dimensions ${String(width)}x${String(height)}`);
+    throw new RangeError(`image-registry.load: invalid image dimensions ${describeValue(width)}x${describeValue(height)}`);
   }
 
   opts.width = width;
@@ -104,12 +123,16 @@ function safeCreateTextureRead(manager) {
 }
 
 export function createImageRegistry(options = {}) {
-  if (!isObjectLike(options) || !isObjectLike(options.textureManager)
-    || typeof safeCreateTextureRead(options.textureManager) !== 'function') {
+  // Guarded option reads (M861): a throwing options.textureManager getter
+  // fails with the documented TypeError instead of leaking the raw throw.
+  const managerOption = isObjectLike(options) ? readOption(options, 'textureManager') : undefined;
+  if (!isObjectLike(options) || !isObjectLike(managerOption)
+    || typeof safeCreateTextureRead(managerOption) !== 'function') {
     throw new TypeError('createImageRegistry: options.textureManager with createTexture is required');
   }
-  const decodeImageBytes = options.decodeImageBytes;
-  const textureManager = options.textureManager;
+  const decodeOption = readOption(options, 'decodeImageBytes');
+  const decodeImageBytes = decodeOption === UNREADABLE_OPTION ? undefined : decodeOption;
+  const textureManager = managerOption;
 
   const resources = new Map();
   let generation = 0;
@@ -229,7 +252,7 @@ export function createImageRegistry(options = {}) {
         if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
           releaseTextureBestEffort(texId);
           texId = null;
-          const staleError = new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+          const staleError = new Error(`image-registry.load: resource "${describeValue(resourceId)}" was released or replaced while loading`);
           staleError.code = STALE_LOAD_CODE;
           staleError.stale = true;
           throw staleError;
@@ -272,7 +295,9 @@ export function createImageRegistry(options = {}) {
   function load(resourceId) {
     const entry = resources.get(resourceId);
     if (!entry) {
-      return Promise.reject(new Error(`image-registry.load: unregistered resource "${String(resourceId)}"`));
+      // describeValue (M861): an unregistered resource whose id cannot be
+      // stringified still rejects asynchronously instead of throwing sync.
+      return Promise.reject(new Error(`image-registry.load: unregistered resource "${describeValue(resourceId)}"`));
     }
     if (entry.promise) {
       return entry.promise;

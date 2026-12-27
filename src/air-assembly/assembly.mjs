@@ -177,6 +177,12 @@ import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
 import { adaptBackgroundLayersForPaint, adaptBoxExtrasForPaint } from './background-layers-adapter.mjs';
+import {
+  applyBackgroundGeometryToPlan,
+  backgroundGeometryForNode,
+  conicProceduralParams,
+} from './background-geometry.mjs';
+import { packRenderPlan } from '../air-runtime/render-plan.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import {
   createAssemblySvgResources,
@@ -468,6 +474,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   let imageResources = null;
   let svgResources = null;
   let renderer = null;
+  // M854: per-node background geometry + conic procedural params collected
+  // at the layer providers for the draw-boundary plan application below.
+  let backgroundInfoByKey = new Map();
+  let lastBackgroundMirror = [];
   let runtime = null;
   let compositePipeline = null;
   let runtimeComposite = null;
@@ -825,6 +835,101 @@ export function createAir1RuntimeAssembly(options = {}) {
         { cause: err },
       );
     }
+    // M854: wrap the renderer draw boundary so resolved background geometry
+    // (size/position/repeat/origin/clip) retiles paintable layers and conic
+    // layers carry renderable procedural params in the plan mirror. The
+    // runtime packs instances from `planArg.items` after this hook returns,
+    // so a retiled plan handed here is what actually draws; when nothing
+    // changed the original argument passes through untouched.
+    //
+    // The instance buffer is repacked here from the retiled items: the
+    // packed argument was built from the pre-retile plan, so drawing it
+    // verbatim would replay the old full-box quads. Repacking reuses the
+    // same target buffer when it fits (growing a fresh one otherwise,
+    // mirroring the runtime's backdrop-segment scratch handling).
+    function recordBackgroundMirror(plan) {
+      try {
+        lastBackgroundMirror = plan && Array.isArray(plan.backgroundLayers) ? plan.backgroundLayers : [];
+      } catch {
+        lastBackgroundMirror = [];
+      }
+    }
+    if (renderer && typeof renderer.drawPlan === 'function') {
+      const baseDrawPlan = renderer.drawPlan.bind(renderer);
+      const naturalSizeFromMap = (url) => {
+        const map = options.resourceMap;
+        if (!map || typeof map !== 'object') return null;
+        let entry;
+        try {
+          if (map instanceof Map) entry = map.get(url);
+          else if (Object.prototype.hasOwnProperty.call(map, url)) entry = map[url];
+          else if (map.bySrc && typeof map.bySrc === 'object') entry = map.bySrc[url];
+        } catch {
+          return null;
+        }
+        if (!entry || typeof entry !== 'object') return null;
+        const width = typeof entry.width === 'number' && Number.isFinite(entry.width) && entry.width > 0 ? entry.width : null;
+        const height = typeof entry.height === 'number' && Number.isFinite(entry.height) && entry.height > 0 ? entry.height : null;
+        return width !== null && height !== null ? { width, height } : null;
+      };
+      renderer.drawPlan = (planArg, packedArg, ctxArg) => {
+        let drawPlan = planArg;
+        let drawPacked = packedArg;
+        try {
+          if (backgroundInfoByKey.size > 0) {
+            const ctxSegment = ctxArg && typeof ctxArg === 'object' ? ctxArg.segmentIndex : undefined;
+            const isSegment = ctxSegment !== undefined && ctxSegment !== null;
+            // Backdrop-segment draws replay cumulative packs built by the
+            // runtime before this hook; retile there would desync offsets.
+            // Segment frames keep the legacy full-box paint (iterative
+            // follow-up), non-segment frames retile below.
+            if (!isSegment) {
+              const applied = applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
+                naturalSizeOf: naturalSizeFromMap,
+              });
+              if (applied.changed && packedArg && packedArg.buffer instanceof Float32Array) {
+                // Repack the retiled items into the caller's instance
+                // buffer when it fits (the runtime reads count/instances
+                // from the draw input built from this packed record), and
+                // keep that packed record's counts consistent so the
+                // runtime draw assertion sees the retiled frame (an
+                // empty-tile frame legitimately draws 0 instances).
+                const repacked = packRenderPlan(applied.plan, {
+                  target: packedArg.buffer.length >= applied.plan.itemCount * 40 ? packedArg.buffer : undefined,
+                });
+                drawPlan = applied.plan;
+                drawPacked = repacked;
+                try {
+                  packedArg.buffer = repacked.buffer;
+                  packedArg.instanceCount = repacked.instanceCount;
+                  packedArg.floatLength = repacked.floatLength;
+                  packedArg.byteLength = repacked.byteLength;
+                } catch {
+                  // Best-effort record sync; draw still uses repacked.
+                }
+                drawPlan = {
+                  ...drawPlan,
+                  instances: repacked.buffer,
+                  count: repacked.instanceCount,
+                  instanceCount: repacked.instanceCount,
+                  strideFloats: repacked.strideFloats,
+                  packed: repacked,
+                  meta: drawPlan.items,
+                };
+                recordBackgroundMirror(drawPlan);
+              } else if (applied.changed) {
+                drawPlan = applied.plan;
+                recordBackgroundMirror(drawPlan);
+              }
+            }
+          }
+        } catch {
+          drawPlan = planArg;
+          drawPacked = packedArg;
+        }
+        return baseDrawPlan(drawPlan, drawPacked, ctxArg);
+      };
+    }
 
     let publishDiagnostics;
     if (typeof options.publishDiagnostics === 'function') {
@@ -901,6 +1006,42 @@ export function createAir1RuntimeAssembly(options = {}) {
       releaseFrameGate();
     }
 
+    // M854: collect per-node background geometry + conic procedural params
+    // alongside the layer providers below; the renderer draw-boundary
+    // wrapper (installed above) consumes this map once per frame.
+    function collectBackgroundInfo(node, pseudo, layers) {
+      try {
+        if (!node || typeof node !== 'object' || !Array.isArray(layers) || layers.length === 0) return;
+        const nodeId = node.nodeId;
+        if (!Number.isInteger(nodeId)) return;
+        const key = `${nodeId}|${pseudo || ''}`;
+        let conic = null;
+        for (let i = 0; i < layers.length; i += 1) {
+          const layer = layers[i];
+          if (!layer || typeof layer !== 'object' || layer.type !== 'gradient') continue;
+          const gradient = layer.gradient;
+          if (!gradient || typeof gradient !== 'object') continue;
+          if (gradient.type === 'conic' || gradient.kind === 'conic' || gradient.gradientType === 'conic') {
+            const params = conicProceduralParams(gradient);
+            if (params) {
+              if (conic === null) conic = new Map();
+              conic.set(i, params);
+            }
+          }
+        }
+        const viewport = resolvedViewport && typeof resolvedViewport === 'object'
+          ? resolvedViewport
+          : initialViewport;
+        const geometry = backgroundGeometryForNode(styleResolver, node, pseudo || undefined, {
+          layerCount: layers.length,
+          viewport,
+        });
+        if (!conic && !geometry) return;
+        backgroundInfoByKey.set(key, { geometry, conic, viewport });
+      } catch {
+        // Background info is an additive paint refinement; never fail a frame.
+      }
+    }
     // The runtime receives the resolver directly: full CSS family lists are preserved by
     // air-runtime's own list parsing, getBoxExtras feeds the box-extras bridge with per-frame
     // caching, and the live intern side tables are exposed through getSideTables.
@@ -936,10 +1077,16 @@ export function createAir1RuntimeAssembly(options = {}) {
       // the frozen gradient record/shader only paint linear/radial kinds and would coerce conic
       // to linear. Adapt the layer lists at the runtime boundary so conic layers stay
       // metadata-only in the render plan while linear/radial/url layers pass through unchanged.
-      deps.backgroundLayersOf = (node) => adaptBackgroundLayersForPaint(styleResolver.getBackgroundLayers(node));
-      deps.pseudoBackgroundLayersOf = (node, pseudo) => adaptBackgroundLayersForPaint(
-        styleResolver.getBackgroundLayers(node, pseudo),
-      );
+      deps.backgroundLayersOf = (node) => {
+        const layers = styleResolver.getBackgroundLayers(node);
+        collectBackgroundInfo(node, null, layers);
+        return adaptBackgroundLayersForPaint(layers);
+      };
+      deps.pseudoBackgroundLayersOf = (node, pseudo) => {
+        const layers = styleResolver.getBackgroundLayers(node, pseudo);
+        collectBackgroundInfo(node, pseudo, layers);
+        return adaptBackgroundLayersForPaint(layers);
+      };
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
@@ -1304,6 +1451,11 @@ export function createAir1RuntimeAssembly(options = {}) {
         doc.flushDirtyBatch();
       }
       applyViewportChange(null);
+      try {
+        backgroundInfoByKey = new Map();
+      } catch {
+        // ignore
+      }
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
       }
@@ -1502,6 +1654,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       diagnostics,
       getStats,
       getViewport: viewportNow,
+      getBackgroundMirror: () => lastBackgroundMirror,
       dispose,
     };
     return handle;

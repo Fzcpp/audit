@@ -58,6 +58,16 @@
  *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
  *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
  *                            远处空白 strokeCov=0 被 discard，只画空心描边，不铺灰底。非 GLYPH 忽略本位。
+ *   bit9 (512) OUTLINE       CSS outline 空心带（M852，M836 G9）：仅纯描边实例生效（kind 取 BOX，
+ *                            rect/radius 为元素边框盒，填充色即描边色）。打包约定（batch.mjs
+ *                            createInstanceFields 的 role='outline' 实例）：aExtra =
+ *                            [outlineWidthPx, outlineOffsetPx, 0, 0]（CSS px；offset 可负，
+ *                            向内收），aColor 为描边色（非预乘 RGBA），aRadius 为元素圆角。
+ *                            片元以同一 sdRoundedBox 算外缘（盒 + offset + width）与内缘
+ *                            （盒 + offset）两条 SDF 带的覆盖差，只画环带、不铺内部。
+ *                            顶点着色器按 max(width + offset, 0) + 1 外扩 quad（负 offset
+ *                            不外扩）。阴影分支优先于本位（同置时走阴影，本位须由打包对账
+ *                            清除）；dashed/dotted 等非 solid 样式在打包层不置本位（不绘制）。
  *   bit8 (256) GLYPH_GRADIENT_FILL 渐变透字填充（M820，background-clip:text）：仅 GLYPH 类生效；
  *                            填充色不再取 aColor tint，而是按片元布局坐标在元素框内求渐变。
  *                            打包约定（batch.mjs createInstanceFields）：aColor 复用为
@@ -101,11 +111,15 @@ export const INSTANCE_FLAGS = Object.freeze({
   CLIP_PATH: 128,
   // M820: gradient-through-glyph fill (background-clip:text). Bit 8 keeps the
   // low-8-bit range used by M788 so older masks/tests still describe bits 0..7;
-  // INSTANCE_FLAGS_KNOWN_MASK below widens to 0x1ff.
+  // INSTANCE_FLAGS_KNOWN_MASK below widened to 0x1ff.
   GLYPH_GRADIENT_FILL: 256,
+  // M852 (M836 G9): CSS outline hollow band. Bit 9 widens the known mask to
+  // 0x3ff; pure outline instances pack as BOX kind with aExtra
+  // [outlineWidthPx, outlineOffsetPx, 0, 0] and the outline color in aColor.
+  OUTLINE: 512,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0x1ff;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x3ff;
 
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
@@ -159,6 +173,8 @@ export const GRADIENT_TABLE_LAYOUT = Object.freeze({
 });
 
 export const EXTRA_SLOTS = Object.freeze({
+  outlineWidth: 0,
+  outlineOffset: 1,
   borderWidth: 0,
   shadowBlur: 0,
   shadowSpread: 1,
@@ -218,6 +234,8 @@ export const MAIN_VERTEX_SHADER = [
   '  float expand = 0.0;',
   `  if ((flags & ${INSTANCE_FLAGS.OUTER_SHADOW}) != 0) {`,
   '    expand = max(aExtra.x, 0.0) * 1.5 + abs(aExtra.y) + length(aExtra.zw) + 1.0;',
+  '  } else if ((flags & ' + INSTANCE_FLAGS.OUTLINE + ') != 0) {',
+  '    expand = max(aExtra.x + aExtra.y, 0.0) + 1.0;',
   '  }',
   '  vec2 localPoint = (aQuadPos - 0.5) * (size + vec2(2.0 * expand)) + halfSize;',
   '  vec2 rel = localPoint - origin;',
@@ -289,6 +307,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_GLYPH_STROKE = ${INSTANCE_FLAGS.GLYPH_STROKE};`,
   `const int FLAG_CLIP_PATH = ${INSTANCE_FLAGS.CLIP_PATH};`,
   `const int FLAG_GLYPH_GRADIENT_FILL = ${INSTANCE_FLAGS.GLYPH_GRADIENT_FILL};`,
+  `const int FLAG_OUTLINE = ${INSTANCE_FLAGS.OUTLINE};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -522,6 +541,21 @@ export const MAIN_FRAGMENT_SHADER = [
   '      discard;',
   '    }',
   '    outColor = vec4(vColor.rgb * a, a);',
+  '    return;',
+  '  }',
+  '  if ((flags & FLAG_OUTLINE) != 0) {',
+  '    float ow = max(vExtra.x * uDpr, 0.0);',
+  '    float off = vExtra.y * uDpr;',
+  '    vec2 bOuter = max(vHalfSizePx + vec2(off + ow), vec2(0.0));',
+  '    float covOuterO = clamp(0.5 - sdRoundedBox(vLocalPx, bOuter, max(radiiPx + vec4(off + ow), vec4(0.0))), 0.0, 1.0);',
+  '    vec2 bInner = max(vHalfSizePx + vec2(off), vec2(0.0));',
+  '    float covInnerO = clamp(0.5 - sdRoundedBox(vLocalPx, bInner, max(radiiPx + vec4(off), vec4(0.0))), 0.0, 1.0);',
+  '    float bandCov = clamp(covOuterO - covInnerO, 0.0, 1.0);',
+  '    float oa = vColor.a * bandCov * clipCov;',
+  '    if (oa <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = vec4(vColor.rgb * oa, oa);',
   '    return;',
   '  }',
   '  if (kind == KIND_SOLID || kind == KIND_BOX) {',

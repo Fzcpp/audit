@@ -108,6 +108,20 @@
  *   参考盒的口径）。polygon 点与 circle/ellipse center 的未知附加字段在
  *   strict 模式报错（与 rect 同型封闭）。
  *
+ * - tableStyle / background token（BoxExtras 字段，M858）：air-style resolver
+ *   当前不经 getBoxExtras 交付 table-layout / border-collapse / border-spacing /
+ *   caption-side / empty-cells，也不交付 background-size / background-position
+ *   （expandBackground 只保留 image+color）；这些语义的真实产方是 air-vnode
+ *   CSSStyleDeclaration 的长手存储（style-grammar 的 bgPositionOk /
+ *   backgroundSize 语法与五条 table 关键字语法，值以作者原串存储）。本契约按
+ *   「声明即校验」在 BoxExtras 上加性声明七字段并镜像该语法：四条关键字枚举
+ *   + borderSpacing 一至二个非负长度 token（无百分比、无 auto）；backgroundSize
+ *   逐层 1-2 token（cover/contain 单独成层，auto 或长度/百分比含 calc token）；
+ *   backgroundPosition 逐层 1-4 token（关键字/长度/百分比），并经多层逗号列表
+ *   与 validateTableStyleRecord / validateBackgroundSizeRecord /
+ *   validateBackgroundPositionRecord 单值入口对齐。生产方将来经 extras 交付
+ *   时 strict 校验直接通过；缺席合法，normalizeBoxExtras 当前丢弃七者。
+ *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
  *   本契约不新增 keyframes 字段，animation 只交付引用它的原文字符串。
@@ -148,7 +162,16 @@ export const FONT_VARIANT_NUMERIC_KEYWORDS = Object.freeze([
   'normal', 'lining-nums', 'oldstyle-nums', 'proportional-nums', 'tabular-nums',
   'diagonal-fractions', 'stacked-fractions', 'ordinal', 'slashed-zero',
 ]);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+export const TABLE_LAYOUT_KEYWORDS = Object.freeze(['auto', 'fixed']);
+export const BORDER_COLLAPSE_KEYWORDS = Object.freeze(['separate', 'collapse']);
+export const CAPTION_SIDE_KEYWORDS = Object.freeze(['top', 'bottom']);
+export const EMPTY_CELLS_KEYWORDS = Object.freeze(['show', 'hide']);
+export const BACKGROUND_SIZE_KEYWORDS = Object.freeze(['auto', 'cover', 'contain']);
+export const BACKGROUND_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
+export const TABLE_STYLE_FIELDS = Object.freeze(['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells']);
+export const TABLE_STYLE_DEFAULT = Object.freeze({ tableLayout: 'auto', borderCollapse: 'separate', borderSpacing: '0px', captionSide: 'top', emptyCells: 'show' });
+export const BACKGROUND_TOKEN_FIELDS = Object.freeze(['backgroundSize', 'backgroundPosition']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
@@ -2649,6 +2672,214 @@ function validateFontVariantNumericInner(value, label, errors) {
   }
 }
 
+// M858: table style keywords + border-spacing lengths, and background
+// size/position token lists. The real producer today is the air-vnode
+// CSSStyleDeclaration longhand store (style-grammar.mjs: borderSpacing is
+// 1-2 non-negative length tokens without '%' or 'auto'; tableLayout /
+// borderCollapse / captionSide / emptyCells are single lowercase keywords;
+// backgroundSize is per-layer 1-2 tokens with cover/contain alone on a
+// layer; backgroundPosition / backgroundPositionX/Y are per-layer 1-4
+// keyword/length-percent tokens). air-style expandBackground drops the
+// size/position tokens and the resolver emits none of the seven through
+// getBoxExtras, so these mirrors validate the author-stored strings on
+// the additive BoxExtras slots; absent/null stays the undeclared form.
+// Length tokens mirror the producer parseLength grammar via the existing
+// object-position length check (number + px/%/em/rem/vw/vh or bare 0, no
+// exponent, unit case-insensitive); math tokens keep the producer token
+// verbatim but must pass the local interval math checker (validity only,
+// matching parseObjectPosition).
+const TABLE_KEYWORDS_BY_FIELD = Object.freeze({
+  tableLayout: TABLE_LAYOUT_KEYWORDS,
+  borderCollapse: BORDER_COLLAPSE_KEYWORDS,
+  captionSide: CAPTION_SIDE_KEYWORDS,
+  emptyCells: EMPTY_CELLS_KEYWORDS,
+});
+const MAX_BACKGROUND_TOKEN_LAYERS = 4096;
+const MAX_BACKGROUND_TOKEN_VALUE_LENGTH = 8192;
+
+function splitBackgroundTokenLayers(value) {
+  const layers = [];
+  let depth = 0;
+  let quote = null;
+  let current = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\' && i + 1 < value.length) {
+        current += value[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      layers.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  layers.push(current);
+  return layers;
+}
+
+function isBackgroundLengthPercentToken(token, allowPercent) {
+  if (typeof token !== 'string' || token === '') return false;
+  const low = token.toLowerCase();
+  if (low.startsWith('calc(') || low.startsWith('clamp(') || low.startsWith('min(') || low.startsWith('max(')) {
+    if (!allowPercent && token.includes('%')) return false;
+    return checkMathExpressionLocal(token).valid;
+  }
+  if (!parseObjectPositionLengthToken(token)) return false;
+  if (!allowPercent && token.endsWith('%')) return false;
+  return true;
+}
+
+function isNonNegativeBackgroundToken(token, allowPercent) {
+  if (!isBackgroundLengthPercentToken(token, allowPercent)) return false;
+  const low = token.toLowerCase();
+  if (low.startsWith('calc(') || low.startsWith('clamp(') || low.startsWith('min(') || low.startsWith('max(')) {
+    return !checkMathExpressionLocal(token).provablyNegative;
+  }
+  const match = OBJECT_POSITION_LENGTH_RE.exec(token);
+  return match !== null && Number(match[1]) >= 0;
+}
+
+function validateTableKeywordInner(value, label, errors, keywords) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string' || !keywords.includes(value)) {
+    errors.push(`${label} must be one of ${keywords.join('|')} (resolver-normalized) or null, got ${describeValue(value)}`);
+  }
+}
+
+function validateBorderSpacingInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string') {
+    errors.push(`${label} must be one or two non-negative length tokens or null, got ${describeValue(value)}`);
+    return;
+  }
+  if (value.length > MAX_BACKGROUND_TOKEN_VALUE_LENGTH) {
+    errors.push(`${label} exceeds the supported length ${MAX_BACKGROUND_TOKEN_VALUE_LENGTH}`);
+    return;
+  }
+  const tokens = splitObjectPositionTokens(value.trim());
+  if (tokens.length < 1 || tokens.length > 2 || tokens.some((token) => !isNonNegativeBackgroundToken(token, false))) {
+    errors.push(`${label} must be one or two non-negative length tokens (no percentage, no auto), got ${describeValue(value)}`);
+  }
+}
+
+function validateBackgroundSizeInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string') {
+    errors.push(`${label} must be a background-size token list or null, got ${describeValue(value)}`);
+    return;
+  }
+  if (value.length > MAX_BACKGROUND_TOKEN_VALUE_LENGTH) {
+    errors.push(`${label} exceeds the supported length ${MAX_BACKGROUND_TOKEN_VALUE_LENGTH}`);
+    return;
+  }
+  const layers = splitBackgroundTokenLayers(value);
+  if (layers.length < 1 || layers.length > MAX_BACKGROUND_TOKEN_LAYERS) {
+    errors.push(`${label} must contain 1..${MAX_BACKGROUND_TOKEN_LAYERS} layers, got ${layers.length}`);
+    return;
+  }
+  for (let i = 0; i < layers.length; i += 1) {
+    const layerLabel = `${label}[${i}]`;
+    const tokens = splitObjectPositionTokens(layers[i].trim());
+    if (tokens.length === 1) {
+      const token = tokens[0];
+      const low = token.toLowerCase();
+      if (BACKGROUND_SIZE_KEYWORDS.includes(low)) {
+        if (low !== token) {
+          errors.push(`${layerLabel} keywords must be canonical lowercase (producer stores author strings; canonical records are lowercase), got ${describeValue(token)}`);
+        }
+        continue;
+      }
+      if (!isBackgroundLengthPercentToken(token, true)) {
+        errors.push(`${layerLabel} must be auto|cover|contain or a length/percentage token, got ${describeValue(token)}`);
+      }
+      continue;
+    }
+    if (tokens.length === 2) {
+      const bad = tokens.some((token) => {
+        const low = token.toLowerCase();
+        return (low === 'cover' || low === 'contain')
+          || !(low === 'auto' || isBackgroundLengthPercentToken(token, true));
+      });
+      if (bad) {
+        errors.push(`${layerLabel} must be two auto/length/percentage tokens (cover/contain cannot combine), got ${describeValue(layers[i].trim())}`);
+      }
+      continue;
+    }
+    errors.push(`${layerLabel} must contain one or two size tokens, got ${describeValue(layers[i].trim())}`);
+  }
+}
+
+function validateBackgroundPositionInner(value, label, errors) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'string') {
+    errors.push(`${label} must be a background-position token list or null, got ${describeValue(value)}`);
+    return;
+  }
+  if (value.length > MAX_BACKGROUND_TOKEN_VALUE_LENGTH) {
+    errors.push(`${label} exceeds the supported length ${MAX_BACKGROUND_TOKEN_VALUE_LENGTH}`);
+    return;
+  }
+  const layers = splitBackgroundTokenLayers(value);
+  if (layers.length < 1 || layers.length > MAX_BACKGROUND_TOKEN_LAYERS) {
+    errors.push(`${label} must contain 1..${MAX_BACKGROUND_TOKEN_LAYERS} layers, got ${layers.length}`);
+    return;
+  }
+  for (let i = 0; i < layers.length; i += 1) {
+    const layerLabel = `${label}[${i}]`;
+    const tokens = splitObjectPositionTokens(layers[i].trim());
+    if (tokens.length < 1 || tokens.length > 4) {
+      errors.push(`${layerLabel} must contain one to four position tokens, got ${describeValue(layers[i].trim())}`);
+      continue;
+    }
+    const bad = tokens.some((token) => {
+      const low = token.toLowerCase();
+      return !(BACKGROUND_POSITION_KEYWORDS.includes(low) || isBackgroundLengthPercentToken(token, true));
+    });
+    if (bad) {
+      errors.push(`${layerLabel} tokens must be position keywords or length/percentage tokens, got ${describeValue(layers[i].trim())}`);
+    }
+  }
+}
+
+function validateTableStyleFieldsInner(record, label, errors) {
+  for (const field of TABLE_STYLE_FIELDS) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`${label}.${field} could not be read`);
+      continue;
+    }
+    if (field === 'borderSpacing') {
+      validateBorderSpacingInner(r.value, `${label}.${field}`, errors);
+    } else {
+      validateTableKeywordInner(r.value, `${label}.${field}`, errors, TABLE_KEYWORDS_BY_FIELD[field]);
+    }
+  }
+}
+
+function validateBackgroundTokenFieldsInner(record, label, errors) {
+  const size = safeGet(record, 'backgroundSize');
+  if (!size.ok) errors.push(`${label}.backgroundSize could not be read`);
+  else validateBackgroundSizeInner(size.value, `${label}.backgroundSize`, errors);
+  const position = safeGet(record, 'backgroundPosition');
+  if (!position.ok) errors.push(`${label}.backgroundPosition could not be read`);
+  else validateBackgroundPositionInner(position.value, `${label}.backgroundPosition`, errors);
+}
+
 function validateShallowBoxExtrasFieldsInner(record, strict) {
   const errors = [];
   const objectFit = safeGet(record, 'objectFit');
@@ -2666,6 +2897,8 @@ function validateShallowBoxExtrasFieldsInner(record, strict) {
   const fontVariantNumeric = safeGet(record, 'fontVariantNumeric');
   if (!fontVariantNumeric.ok) errors.push('boxExtras.fontVariantNumeric could not be read');
   else validateFontVariantNumericInner(fontVariantNumeric.value, 'boxExtras.fontVariantNumeric', errors);
+  validateTableStyleFieldsInner(record, 'boxExtras', errors);
+  validateBackgroundTokenFieldsInner(record, 'boxExtras', errors);
   return errors;
 }
 
@@ -2808,5 +3041,73 @@ export function validateShadowLayersRecord(layers, options) {
     return { ok: errors.length === 0, errors };
   } catch {
     return { ok: false, errors: ['shadowLayers: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a table style side record (M858): `{ tableLayout, borderCollapse,
+ * borderSpacing, captionSide, emptyCells }` — lowercase keyword enums plus a
+ * border-spacing of one or two non-negative length tokens (no percentage, no
+ * auto, mirroring air-vnode style-grammar). Every field is optional;
+ * null/undefined means undeclared and passes. Strict mode closes the shape
+ * against TABLE_STYLE_FIELDS. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateTableStyleRecord(record, options) {
+  try {
+    const strict = readStrict(options);
+    const errors = [];
+    if (record === null || record === undefined) return { ok: true, errors };
+    if (!isPlainRecord(record)) {
+      errors.push(`tableStyle must be a plain object, null, or undefined, got ${describeValue(record)}`);
+      return { ok: false, errors };
+    }
+    checkUnknownFields(record, TABLE_STYLE_FIELDS, 'tableStyle', strict, errors);
+    validateTableStyleFieldsInner(record, 'tableStyle', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['tableStyle: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a background-size token list (M858): comma-separated layers, each
+ * one token (`auto` | `cover` | `contain` canonical lowercase, or a
+ * length/percentage token) or two `auto`/length/percentage tokens
+ * (cover/contain never combine). null/undefined means undeclared. Never throws.
+ *
+ * @param {*} value
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateBackgroundSizeRecord(value, options) {
+  try {
+    const errors = [];
+    validateBackgroundSizeInner(value, 'backgroundSize', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['backgroundSize: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a background-position token list (M858): comma-separated layers,
+ * each one to four keyword/length/percentage tokens (including the CSS
+ * 4-value edge+offset form). null/undefined means undeclared. Never throws.
+ *
+ * @param {*} value
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateBackgroundPositionRecord(value, options) {
+  try {
+    const errors = [];
+    validateBackgroundPositionInner(value, 'backgroundPosition', errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['backgroundPosition: hostile input could not be validated'] };
   }
 }

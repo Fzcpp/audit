@@ -157,6 +157,45 @@ function normalizeHover(value) {
   return normalizeChoice(value, ['hover', 'none'], 'hover');
 }
 
+function normalizePointer(value, label = 'pointer') {
+  if (typeof value === 'boolean') return value ? 'coarse' : 'fine';
+  return normalizeChoice(value, ['coarse', 'fine', 'none'], label);
+}
+
+// Parse/CSS-ratio values (`16/9`, `1.5`) into a positive finite ratio plus a
+// `w:h`-reduced pair, for resizing one viewport axis via `aspect-ratio`.
+// Returns null for invalid input so callers can reject the patch atomically.
+function parseAspectRatioInput(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? { ratio: value } : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  if (text.includes('/')) {
+    const parts = text.split('/');
+    if (parts.length !== 2) return null;
+    const a = parts[0].trim();
+    const b = parts[1].trim();
+    if (!NUMBER_RE.test(a) || !NUMBER_RE.test(b)) return null;
+    const num = Number(a);
+    const den = Number(b);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return null;
+    return { ratio: num / den, num, den };
+  }
+  if (!NUMBER_RE.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) && n > 0 ? { ratio: n } : null;
+}
+
+function requireAspectRatio(value, label) {
+  const parsed = parseAspectRatioInput(value);
+  if (!parsed) {
+    throw new RangeError(`${label}: expected positive ratio (number or a/b), got ${String(value)}`);
+  }
+  return parsed;
+}
+
 function normalizeReducedMotion(value) {
   if (typeof value === 'boolean') return value ? 'reduce' : 'no-preference';
   return normalizeChoice(value, ['reduce', 'no-preference'], 'prefers-reduced-motion');
@@ -232,6 +271,10 @@ function normalizeFeatureName(name) {
       return 'prefers-reduced-motion';
     case 'colorgamut':
       return 'color-gamut';
+    case 'aspectratio':
+      return 'aspect-ratio';
+    case 'pointercoarse':
+      return 'pointer-coarse';
     case 'orientation':
       return 'orientation';
     case 'preferscolorscheme':
@@ -275,18 +318,25 @@ function readEnvFeature(env, feature) {
   }
   if (feature === 'pointer') {
     const raw = pickFirst(env, ['pointer']);
-    if (raw !== undefined) return String(raw).toLowerCase();
-    const coarse = pickFirst(env, ['pointerCoarse']);
+    if (raw !== undefined) return typeof raw === 'boolean' ? (raw ? 'coarse' : 'fine') : String(raw).toLowerCase();
+    const coarse = pickFirst(env, ['pointerCoarse', 'pointer-coarse']);
     return coarse === true ? 'coarse' : 'fine';
   }
-  if (feature === 'pointerCoarse') {
-    const coarse = pickFirst(env, ['pointerCoarse']);
+  if (feature === 'pointer-coarse') {
+    const coarse = pickFirst(env, ['pointerCoarse', 'pointer-coarse']);
     if (coarse !== undefined) return coarse === true;
     return readEnvFeature(env, 'pointer') === 'coarse';
   }
   if (feature === 'any-pointer') {
     const raw = pickFirst(env, ['anyPointer', 'any-pointer']);
-    return raw === undefined ? readEnvFeature(env, 'pointer') : String(raw).toLowerCase();
+    return raw === undefined
+      ? readEnvFeature(env, 'pointer')
+      : (typeof raw === 'boolean' ? (raw ? 'coarse' : 'fine') : String(raw).toLowerCase());
+  }
+  if (feature === 'aspect-ratio') {
+    const w = Number(readEnvFeature(env, 'width'));
+    const h = Number(readEnvFeature(env, 'height'));
+    return aspectValue(w, h);
   }
   if (feature === 'prefers-reduced-motion') {
     const raw = pickFirst(env, ['prefersReducedMotion', 'prefers-reduced-motion', 'reducedMotion']);
@@ -325,17 +375,38 @@ class EnvState {
     const merged = { ...nested, ...options };
     delete merged.viewport;
     options = merged;
-    const width = nonNegative(options.width ?? 1024, 'width');
-    const height = nonNegative(options.height ?? 768, 'height');
+    let width = nonNegative(options.width ?? 1024, 'width');
+    let height = nonNegative(options.height ?? 768, 'height');
     const dpr = positive(options.dpr ?? options.devicePixelRatio ?? 1, 'dpr');
     const rootPx = positive(options.rootPx ?? options.rootFontPx ?? 16, 'rootPx');
+    // A constructor `aspectRatio`/`aspect-ratio` key resizes the missing (or
+    // zero) axis to the requested ratio; explicit non-zero width+height win
+    // and an invalid ratio rejects construction rather than being dropped.
+    const aspectRaw = options.aspectRatio !== undefined ? options.aspectRatio : options['aspect-ratio'];
+    if (aspectRaw !== undefined) {
+      const expected = requireAspectRatio(aspectRaw, 'aspect-ratio');
+      if (width === 0 && height === 0) {
+        width = expected.num !== undefined ? expected.num : expected.ratio;
+        height = expected.den !== undefined ? expected.den : 1;
+      } else if (width === 0) {
+        width = height * expected.ratio;
+      } else if (height === 0) {
+        height = width / expected.ratio;
+      } else if (options.width === undefined) {
+        width = height * expected.ratio;
+      } else if (options.height === undefined) {
+        height = width / expected.ratio;
+      }
+    }
 
     this.width = width;
     this.height = height;
     this.dpr = dpr;
     this.rootPx = rootPx;
     this.hover = normalizeHover(options.hover ?? 'hover');
-    this.pointer = normalizeChoice(options.pointer ?? (options.pointerCoarse === true ? 'coarse' : 'fine'), ['coarse', 'fine', 'none'], 'pointer');
+    this.pointer = options.pointer !== undefined
+      ? normalizePointer(options.pointer, 'pointer')
+      : ((options.pointerCoarse ?? options['pointer-coarse']) === true ? 'coarse' : 'fine');
     this.prefersReducedMotion = normalizeReducedMotion(
       options.prefersReducedMotion ?? options['prefers-reduced-motion'] ?? options.reducedMotion ?? 'no-preference',
     );
@@ -374,10 +445,46 @@ class EnvState {
       ? normalizeHover(options.anyHover ?? options['any-hover'])
       : null;
     this._anyPointerOverride = options.anyPointer !== undefined || options['any-pointer'] !== undefined
-      ? normalizeChoice(options.anyPointer ?? options['any-pointer'], ['coarse', 'fine', 'none'], 'any-pointer')
+      ? normalizePointer(options.anyPointer ?? options['any-pointer'], 'any-pointer')
       : null;
     this.anyHover = this._anyHoverOverride || this.hover;
     this.anyPointer = this._anyPointerOverride || this.pointer;
+
+    const isEnvState = this;
+    Object.defineProperties(this, {
+      anyHover: {
+        enumerable: true,
+        configurable: true,
+        get() { return isEnvState._anyHoverOverride || isEnvState.hover; },
+        set(v) { isEnvState._anyHoverOverride = normalizeHover(v); },
+      },
+      anyPointer: {
+        enumerable: true,
+        configurable: true,
+        get() { return isEnvState._anyPointerOverride || isEnvState.pointer; },
+        set(v) { isEnvState._anyPointerOverride = normalizePointer(v, 'any-pointer'); },
+      },
+      'any-hover': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.anyHover; },
+      },
+      'any-pointer': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.anyPointer; },
+      },
+      'aspect-ratio': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.aspectRatio; },
+      },
+      'prefers-color-scheme': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.colorScheme; },
+      },
+    });
 
     Object.defineProperty(this, '__isEnvState', { value: true, enumerable: false });
   }
@@ -402,10 +509,24 @@ class EnvState {
     return this.colorGamut;
   }
 
+  get 'any-hover'() {
+    return this.anyHover;
+  }
+
+  get 'any-pointer'() {
+    return this.anyPointer;
+  }
+
+  get 'aspect-ratio'() {
+    return this.aspectRatio;
+  }
+
+  get 'prefers-color-scheme'() {
+    return this.colorScheme;
+  }
+
   _syncDerived() {
     this.orientation = this._orientationOverride || derivedOrientation(this.width, this.height);
-    this.anyHover = this._anyHoverOverride || this.hover;
-    this.anyPointer = this._anyPointerOverride || this.pointer;
   }
 
   _syncSafeAreaMirrors() {
@@ -484,9 +605,63 @@ class EnvState {
     const nextOrientationOverride = effective.orientation !== undefined
       ? normalizeOrientation(effective.orientation)
       : this._orientationOverride;
-    const nextWidth = nonNegative(nextW, 'width');
-    const nextHeight = nonNegative(nextH, 'height');
+    let nextWidth = nonNegative(nextW, 'width');
+    let nextHeight = nonNegative(nextH, 'height');
     const nextDprValidated = positive(nextDpr, 'dpr');
+
+    // Pointer/hover/aspect keys ride along with geometry in the same atomic
+    // patch (validated before any mutation, like insets below), so
+    // `setViewport({ width, pointer: 'coarse' })` cannot half-apply.
+    // `pointerCoarse` is the boolean alias for `pointer: coarse|fine`.
+    const prevHover = this.hover;
+    const prevPointer = this.pointer;
+    const prevAnyHover = this.anyHover;
+    const prevAnyPointer = this.anyPointer;
+    const hasHover = effective.hover !== undefined;
+    const nextHover = hasHover ? normalizeHover(effective.hover) : prevHover;
+    const pointerCoarseRaw = effective.pointerCoarse !== undefined
+      ? effective.pointerCoarse
+      : effective['pointer-coarse'];
+    const hasPointer = effective.pointer !== undefined || pointerCoarseRaw !== undefined;
+    const nextPointer = hasPointer
+      ? (effective.pointer !== undefined
+        ? normalizePointer(effective.pointer, 'pointer')
+        : (pointerCoarseRaw === true ? 'coarse' : 'fine'))
+      : prevPointer;
+    const nextAnyHoverOverrideRaw = effective.anyHover !== undefined || effective['any-hover'] !== undefined
+      ? normalizeHover(effective.anyHover ?? effective['any-hover'])
+      : this._anyHoverOverride;
+    const nextAnyPointerOverrideRaw = effective.anyPointer !== undefined || effective['any-pointer'] !== undefined
+      ? normalizePointer(effective.anyPointer ?? effective['any-pointer'], 'any-pointer')
+      : this._anyPointerOverride;
+    const aspectRaw = effective.aspectRatio !== undefined ? effective.aspectRatio : effective['aspect-ratio'];
+    if (aspectRaw !== undefined) {
+      const expected = requireAspectRatio(aspectRaw, 'aspect-ratio');
+      const hasW = effective.width !== undefined;
+      const hasH = effective.height !== undefined;
+      if (!hasW && !hasH) {
+        // Aspect-only patch: keep the larger axis, resize the other. With a
+        // zero axis, derive it from the kept axis (same rule as geometry).
+        if (nextWidth > 0 && nextHeight > 0) {
+          if (nextWidth >= nextHeight) nextHeight = nextWidth / expected.ratio;
+          else nextWidth = nextHeight * expected.ratio;
+        } else if (nextWidth > 0) {
+          nextHeight = nextWidth / expected.ratio;
+        } else if (nextHeight > 0) {
+          nextWidth = nextHeight * expected.ratio;
+        } else if (expected.num !== undefined) {
+          nextWidth = expected.num;
+          nextHeight = expected.den;
+        } else {
+          nextWidth = expected.ratio;
+          nextHeight = 1;
+        }
+      } else if (hasW && !hasH) {
+        nextHeight = nextWidth / expected.ratio;
+      } else if (hasH && !hasW) {
+        nextWidth = nextHeight * expected.ratio;
+      }
+    }
 
     // Flat per-edge inset keys (`safeAreaInsetTop` / `safe-area-inset-top`)
     // are accepted alongside the object forms. They merge over the current
@@ -535,6 +710,10 @@ class EnvState {
     this.width = nextWidth;
     this.height = nextHeight;
     this.dpr = nextDprValidated;
+    this.hover = nextHover;
+    this.pointer = nextPointer;
+    this._anyHoverOverride = nextAnyHoverOverrideRaw;
+    this._anyPointerOverride = nextAnyPointerOverrideRaw;
     let insetMask = 0;
     if (nextInsets !== null) {
       const prevInsets = this.safeAreaInsets;
@@ -551,6 +730,8 @@ class EnvState {
     if (this.height !== prevHeight) mask |= ENV_H;
     if (this.dpr !== prevDpr) mask |= ENV_DPR;
     if (this.rootPx !== prevRootPx) mask |= ENV_ROOT_PX;
+    if (this.hover !== prevHover || this.anyHover !== prevAnyHover) mask |= ENV_HOVER;
+    if (this.pointer !== prevPointer || this.anyPointer !== prevAnyPointer) mask |= ENV_POINTER;
     if (this.orientation !== prevOrientation) mask |= ENV_ORIENTATION;
     if (Math.abs(aspectValue(this.width, this.height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
     return mask | insetMask;
@@ -580,32 +761,26 @@ class EnvState {
       return this.setRootPx(value);
     }
     if (canonical === 'hover') {
-      const next = normalizeHover(value);
-      if (next === this.hover) return 0;
-      this.hover = next;
-      this._syncDerived();
-      return ENV_HOVER;
+      return this.setViewport({ hover: value });
     }
     if (canonical === 'any-hover') {
-      const next = normalizeHover(value);
       const prevEffective = this.anyHover;
-      this._anyHoverOverride = next;
-      this._syncDerived();
+      this._anyHoverOverride = value === null ? null : normalizeHover(value);
       return this.anyHover !== prevEffective ? ENV_HOVER : 0;
     }
     if (canonical === 'pointer') {
-      const next = normalizeChoice(value, ['coarse', 'fine', 'none'], 'pointer');
-      if (next === this.pointer) return 0;
-      this.pointer = next;
-      this._syncDerived();
-      return ENV_POINTER;
+      return this.setViewport({ pointer: value });
+    }
+    if (canonical === 'pointer-coarse') {
+      return this.setViewport({ pointerCoarse: value === true });
     }
     if (canonical === 'any-pointer') {
-      const next = normalizeChoice(value, ['coarse', 'fine', 'none'], 'any-pointer');
       const prevEffective = this.anyPointer;
-      this._anyPointerOverride = next;
-      this._syncDerived();
+      this._anyPointerOverride = value === null ? null : normalizePointer(value, 'any-pointer');
       return this.anyPointer !== prevEffective ? ENV_POINTER : 0;
+    }
+    if (canonical === 'aspect-ratio') {
+      return this.setViewport({ aspectRatio: value });
     }
     if (canonical === 'prefers-reduced-motion') {
       const next = normalizeReducedMotion(value);
@@ -680,11 +855,9 @@ class EnvState {
     this.colorGamut = state.colorGamut;
     this.colorScheme = state.colorScheme;
     this.orientation = state.orientation;
-    this.anyHover = state.anyHover;
-    this.anyPointer = state.anyPointer;
     this._orientationOverride = state._orientationOverride;
-    this._anyHoverOverride = state._anyHoverOverride;
-    this._anyPointerOverride = state._anyPointerOverride;
+    this._anyHoverOverride = state._anyHoverOverride !== undefined ? state._anyHoverOverride : null;
+    this._anyPointerOverride = state._anyPointerOverride !== undefined ? state._anyPointerOverride : null;
     this.safeAreaInsets = state.safeAreaInsets ? { ...state.safeAreaInsets } : { top: 0, right: 0, bottom: 0, left: 0 };
     this._syncSafeAreaMirrors();
   }
@@ -703,10 +876,15 @@ class EnvState {
       colorGamut: this.colorGamut,
       'color-gamut': this.colorGamut,
       colorScheme: this.colorScheme,
+      'prefers-color-scheme': this.colorScheme,
       orientation: this.orientation,
       aspectRatio: this.aspectRatio,
+      'aspect-ratio': this.aspectRatio,
+      pointerCoarse: this.pointer === 'coarse',
       anyHover: this.anyHover,
+      'any-hover': this.anyHover,
       anyPointer: this.anyPointer,
+      'any-pointer': this.anyPointer,
       safeAreaInsets: Object.freeze({ ...this.safeAreaInsets }),
       safeAreaInsetTop: this.safeAreaInsets.top,
       safeAreaInsetRight: this.safeAreaInsets.right,

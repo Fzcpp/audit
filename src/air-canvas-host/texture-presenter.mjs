@@ -67,6 +67,14 @@
 //   assembly handle, never used as a texture; built-in draw binds the resolved texture handle
 //   (override with opts.textureHandle or opts.glTexture only). On a boot present hook use
 //   `options.present: (ctx) => ctx.presenter.draw(ctx)`.
+// - Built-in draw selectors (M860): opts.entryId / opts.id / opts.key /
+//   opts.handle / opts.texture / opts.texId (and `{ entry }` / `{ result }`
+//   wrappers) select the entry to bind through the same guarded vocabulary
+//   as the readbacks — an explicit unmatched selector is TEXTURE_NOT_READY,
+//   never the primary texture. opts.textureHandle / opts.glTexture stay
+//   outright raw-handle overrides. The drawFn bridge forwards the outer
+//   draw's resolved entry (opts.handle included) into drawBuiltIn so a
+//   B-entry drawFn cannot silently bind the primary texture.
 // - Backing upload: explicit backing options (opts.canvasEl / opts.element / opts.mainCanvas /
 //   opts.source / opts.backing / host-canvas opts.canvas) delegate to the same runUpload path when
 //   opts.upload !== false, so dirty-version/frameId/markDirty skip semantics are unchanged; the entry
@@ -110,7 +118,7 @@
 //   entry remembers the backing canvas plus every element identity that resolved to it
 //   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
 //   identity. Explicit opts.key still selects its own `key:*` entry.
-// - Readback/dirty/dispose selectors (M719, M753, M776, M795): getTextureHandle/getTextureId,
+// - Readback/dirty/dispose selectors (M719, M753, M776, M795, M860): getTextureHandle/getTextureId,
 //   getTextureInfo(selector), drawReady(selector), markDirty, per-entry dispose,
 //   buildQuadInstance's texture-page selector and the legacy draw({ handle }) path all
 //   resolve the same selector shapes — (a) no argument (or null) -> primary entry (the
@@ -143,6 +151,14 @@
 //   legacy draw({ handle }) resolves a selector-shaped handle (upload result,
 //   { entryId } / { texture } / live handle / texId) to its owning entry's
 //   info instead of passing the wrapper through with the primary's info.
+//   M860: one shared wrapper vocabulary (`canvasEl` / `element` / `canvas` /
+//   `mainCanvas` / `elementOrCanvas` / `canvasElement` / `source` /
+//   `hostCanvas` / `backing` / `entry` / `result`) resolves on every selector
+//   surface — readbacks, markDirty, dispose, quad page, legacy draw handle
+//   and built-in draw — and a handle/texId field carrying a selector value
+//   (an upload result passed as `handle`) resolves through that value's own
+//   guarded precedence. Wrapped values carrying their own naming fields
+//   keep that precedence (a stale wrapped entryId/handle resolves nothing).
 // - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
 //   presenter falls back to the last-known backing canvas it resolved for that element (a
 //   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
@@ -1313,8 +1329,43 @@ export function createCanvasTexturePresenter(options = {}) {
     return value.texture !== undefined && value.texture !== null;
   }
 
-  function resolveEntryFromArg(keyOrEntry) {
+  // M860: selector wrappers naming an entry through a carried field. `{ entry }`
+  // / `{ result }` carry an upload result (or live entry); `{ canvasEl }` and
+  // the other backing fields (`mainCanvas` / `elementOrCanvas` /
+  // `canvasElement` / `source` / `hostCanvas` / `backing`) carry an
+  // element/canvas identity — the same spellings the upload and built-in draw
+  // paths accept as explicit backings. Every surface (readback, markDirty,
+  // dispose, quad page, legacy draw handle, built-in draw) resolves through
+  // this one list so the spellings can never fork by entry point. A wrapper
+  // field whose value is itself a naming hybrid (a non-null id/key/entryId/
+  // handle/texId/texture on the wrapped value) is guarded the same way as a
+  // top-level selector: its explicit naming decides, identity never leaks.
+  const SELECTOR_WRAPPER_FIELDS = [
+    'canvasEl', 'element', 'canvas', 'mainCanvas', 'elementOrCanvas',
+    'canvasElement', 'source', 'hostCanvas', 'backing', 'entry', 'result',
+  ];
+
+  function selectorWrapperGuarded(wrapper) {
+    return hasExplicitIdOrKey(wrapper) || hasExplicitEntryId(wrapper)
+      || hasExplicitHandleOrTexId(wrapper) || hasExplicitTextureHandle(wrapper);
+  }
+
+  function selectorWrapperCandidates(value) {
+    const out = [];
+    for (const field of SELECTOR_WRAPPER_FIELDS) {
+      const inner = value ? value[field] : undefined;
+      if (isObjectLike(inner) && inner !== value && !selectorWrapperGuarded(inner)) out.push(inner);
+    }
+    return out;
+  }
+
+  function resolveEntryFromArg(keyOrEntry, _seen) {
     if (isObjectLike(keyOrEntry)) {
+      // M860: cycle guard for mutually-wrapping selector objects reached
+      // through wrapper fields ({ a: { canvasEl: a } } style hybrids).
+      const seen = _seen || new Set();
+      if (seen.has(keyOrEntry)) return null;
+      seen.add(keyOrEntry);
       if (entries.get(keyOrEntry.key) === keyOrEntry) return keyOrEntry;
       // M753 r2: naming fields are authoritative in precedence order
       // (key > id > entryId > handle/texId): the first present field decides,
@@ -1352,6 +1403,19 @@ export function createCanvasTexturePresenter(options = {}) {
           if ((keyOrEntry.handle != null && liveHandle === keyOrEntry.handle)
             || (keyOrEntry.texId != null && entry.texId === keyOrEntry.texId)) return entry;
         }
+        // M860: the handle/texId field may itself carry a selector value
+        // (an upload result passed as `handle`, a `{ entryId }` wrapper, a
+        // live entry) — legacy draw({ handle: rB }) and the built-in bridge
+        // forward exactly that shape. Resolve it through its own guarded
+        // precedence; a stale wrapped value still resolves nothing and
+        // never degrades to identity matching on the outer object.
+        if (isObjectLike(keyOrEntry.handle) && keyOrEntry.handle !== keyOrEntry) {
+          const wrappedHandle = resolveEntryFromArg(keyOrEntry.handle, seen);
+          if (wrappedHandle) return wrappedHandle;
+        }
+        if (isObjectLike(keyOrEntry.texId) && keyOrEntry.texId !== keyOrEntry) {
+          return resolveEntryFromArg(keyOrEntry.texId, seen);
+        }
         // M753 r2: a named live handle/texId that matches nothing (e.g. a
         // stale handle) must not fall through to identity matching.
         return null;
@@ -1375,24 +1439,38 @@ export function createCanvasTexturePresenter(options = {}) {
       if (entries.get(keyOrEntry.key) === undefined && !hasExplicitIdOrKey(keyOrEntry)) {
         const byIdentity = lookupEntryByElement(keyOrEntry) || lookupEntryByCanvas(keyOrEntry);
         if (byIdentity) return byIdentity;
-        const wrapper = isObjectLike(keyOrEntry.element) ? keyOrEntry.element
-          : isObjectLike(keyOrEntry.canvas) ? keyOrEntry.canvas
-          : isObjectLike(keyOrEntry.canvasEl) ? keyOrEntry.canvasEl
-          : null;
-        if (wrapper && !hasExplicitIdOrKey(wrapper)) {
+        // M860: every backing/entry wrapper field resolves by identity/name
+        // here; guarded wrapped values (own non-null naming fields) defer to
+        // the guarded resolver below so a stale wrapped entryId/handle can
+        // never leak a different entry's identity.
+        for (const wrapper of selectorWrapperCandidates(keyOrEntry)) {
           const byWrapper = lookupEntryByElement(wrapper) || lookupEntryByCanvas(wrapper);
           if (byWrapper) return byWrapper;
+          const byWrappedName = resolveReadbackEntry(wrapper, seen);
+          if (byWrappedName) return byWrappedName;
         }
         const raw = keyOrEntry.__raw;
-        if (isObjectLike(raw) && raw !== keyOrEntry) {
+        if (isObjectLike(raw) && raw !== keyOrEntry && !seen.has(raw)) {
           const byRaw = lookupEntryByCanvas(raw) || lookupEntryByElement(raw);
           if (byRaw) return byRaw;
-          if (isObjectLike(raw.element) || isObjectLike(raw.canvas)) {
-            const rawWrapper = isObjectLike(raw.element) ? raw.element : raw.canvas;
+          for (const rawWrapper of selectorWrapperCandidates(raw)) {
             const byRawWrapper = lookupEntryByElement(rawWrapper) || lookupEntryByCanvas(rawWrapper);
             if (byRawWrapper) return byRawWrapper;
+            const byRawName = resolveReadbackEntry(rawWrapper, seen);
+            if (byRawName) return byRawName;
           }
         }
+      }
+      // M860: a selector whose only naming content sits inside a wrapper field
+      // ({ entry } / { result } carrying an upload result, or a guarded
+      // canvas hybrid) resolves through that wrapped value's own guarded
+      // precedence — including its miss, which must not degrade to the
+      // outer object's identity.
+      for (const field of SELECTOR_WRAPPER_FIELDS) {
+        const inner = keyOrEntry[field];
+        if (!isObjectLike(inner) || inner === keyOrEntry) continue;
+        if (!selectorWrapperGuarded(inner)) continue;
+        return resolveEntryFromArg(inner, seen);
       }
       return null;
     }
@@ -1434,13 +1512,14 @@ export function createCanvasTexturePresenter(options = {}) {
       if (entryMatchesTarget(entry, selector)) matched.push(entry);
     }
     if (matched.length === 0) {
-      const wrappers = [];
-      if (isObjectLike(selector.element) && !hasExplicitIdOrKey(selector.element)) wrappers.push(selector.element);
-      if (isObjectLike(selector.canvas) && !hasExplicitIdOrKey(selector.canvas)) wrappers.push(selector.canvas);
+      // M860: the full backing/entry wrapper vocabulary (canvasEl /
+      // mainCanvas / source / hostCanvas / backing / entry / result / …),
+      // guarded wrapped values excluded — a guarded inner names its own
+      // entry only (handled by the explicit-selector branch above).
+      const wrappers = selectorWrapperCandidates(selector);
       if (isObjectLike(selector.__raw) && selector.__raw !== selector) {
-        if (!hasExplicitIdOrKey(selector.__raw)) wrappers.push(selector.__raw);
-        if (isObjectLike(selector.__raw.element) && !hasExplicitIdOrKey(selector.__raw.element)) wrappers.push(selector.__raw.element);
-        if (isObjectLike(selector.__raw.canvas) && !hasExplicitIdOrKey(selector.__raw.canvas)) wrappers.push(selector.__raw.canvas);
+        if (!selectorWrapperGuarded(selector.__raw)) wrappers.push(selector.__raw);
+        wrappers.push(...selectorWrapperCandidates(selector.__raw));
       }
       for (const entry of entries.values()) {
         if (wrappers.some((w) => entryMatchesTarget(entry, w))) matched.push(entry);
@@ -1458,6 +1537,14 @@ export function createCanvasTexturePresenter(options = {}) {
           || (selector.texture !== undefined && selector.texture !== null && liveHandle === selector.texture)) matched.push(entry);
       }
     }
+    if (matched.length === 0) {
+      // M860: { entry } / { result } wrappers around an upload result resolve
+      // to that result's single entry for markDirty/dispose too (only reached
+      // when no identity matched, so multi-entry identity semantics above
+      // are unchanged).
+      const single = resolveEntryFromArg(selector);
+      if (single) matched.push(single);
+    }
     return matched;
   }
 
@@ -1465,8 +1552,8 @@ export function createCanvasTexturePresenter(options = {}) {
   // resolveEntryFromArg (the guarded vocabulary above); a primitive selector
   // is a live handle or texId only while it strictly equals a live entry's
   // non-null texId or live handle — never a truthiness coincidence.
-  function resolveReadbackEntry(keyOrEntry) {
-    const resolved = resolveEntryFromArg(keyOrEntry);
+  function resolveReadbackEntry(keyOrEntry, _seen) {
+    const resolved = resolveEntryFromArg(keyOrEntry, _seen);
     if (resolved) return resolved;
     // A bare live handle is itself object-like, so it reaches this loop after
     // the guarded resolver misses; a guarded hybrid wrapper never strictly
@@ -1639,33 +1726,22 @@ export function createCanvasTexturePresenter(options = {}) {
   // the primary-entry behavior.
   function resolveQuadEntry(opts) {
     if (opts.texId !== undefined) return null;
+    // M860: the selector-field list is the shared wrapper vocabulary, so a
+    // mainCanvas/source/hostCanvas/backing spelling pages its own entry too.
     const hasSelectorField = opts.entryId !== undefined && opts.entryId !== null && opts.entryId !== ''
       || opts.id !== undefined && opts.id !== null && opts.id !== ''
       || opts.key !== undefined && opts.key !== null
       || opts.handle !== undefined && opts.handle !== null
       || opts.texture !== undefined && opts.texture !== null
-      || isObjectLike(opts.element) || isObjectLike(opts.canvasEl) || isObjectLike(opts.canvas)
-      || isObjectLike(opts.entry) || isObjectLike(opts.result);
+      || SELECTOR_WRAPPER_FIELDS.some((field) => isObjectLike(opts[field]));
     if (!hasSelectorField) return resolvePrimaryEntry();
-    if (isObjectLike(opts.entry)) {
-      const byEntry = resolveReadbackEntry(opts.entry);
-      if (byEntry) return byEntry;
-    }
-    if (isObjectLike(opts.result)) {
-      const byResult = resolveReadbackEntry(opts.result);
-      if (byResult) return byResult;
-    }
     // resolveReadbackEntry on the options object itself honors the guarded
     // precedence ({ entryId } over a live handle/texId field, stale misses
-    // never degrade to a carried identity). Guarded hybrids return null here.
-    // A bare `{ canvasEl }` identity spelling is not in the guarded resolver's
-    // identity fields, so resolve it directly when no naming field decided.
+    // never degrade to a carried identity, { entry }/{ result } wrappers and
+    // every backing field resolve through the shared vocabulary). Guarded
+    // hybrids return null here.
     const resolved = resolveReadbackEntry(opts);
     if (resolved) return resolved;
-    if (isObjectLike(opts.canvasEl) && !hasExplicitIdOrKey(opts)
-      && !hasExplicitEntryId(opts) && !hasExplicitHandleOrTexId(opts) && !hasExplicitTextureHandle(opts)) {
-      return lookupEntryByElement(opts.canvasEl) || lookupEntryByCanvas(opts.canvasEl);
-    }
     return null;
   }
 
@@ -2112,6 +2188,43 @@ export function createCanvasTexturePresenter(options = {}) {
     return true;
   }
 
+  // M860: explicit built-in-draw entry selectors. `texId` is an outright
+  // field here (like opts.textureHandle it names a texture directly), so
+  // resolveQuadEntry's "explicit texId opts wins" carve-out does not apply:
+  // a texId field that matches no live entry is an unmatched selector.
+  // Guarded hybrids ({ entryId } over a live handle field, stale
+  // { texture, canvas } pairs) resolve nothing through resolveReadbackEntry.
+  // Bare naming fields with null/''/undefined count as absent (a quad-style
+  // `{ key: '', entryId }` hybrid reaches its entryId), while a non-null
+  // `key` (even '') decides like the readback vocabulary.
+  function hasBuiltInSelectorFields(opts) {
+    return (opts.entryId !== undefined && opts.entryId !== null && opts.entryId !== '')
+      || (opts.id !== undefined && opts.id !== null && opts.id !== '')
+      || (opts.key !== undefined && opts.key !== null)
+      || (opts.handle !== undefined && opts.handle !== null)
+      || (opts.texture !== undefined && opts.texture !== null)
+      || (opts.texId !== undefined && opts.texId !== null)
+      || isObjectLike(opts.entry) || isObjectLike(opts.result);
+  }
+
+  function resolveBuiltInSelectorEntry(opts) {
+    if (!hasBuiltInSelectorFields(opts)) return null;
+    // A '' key is absent for id/entryId purposes but decisive for `key`
+    // itself — normalize it away only when a later naming field is present,
+    // so { key: '', entryId } reaches entryId while { key: '' } alone stays
+    // an unmatched explicit selector (resolved through the key path below).
+    const hasLaterNaming = (opts.entryId !== undefined && opts.entryId !== null && opts.entryId !== '')
+      || (opts.id !== undefined && opts.id !== null && opts.id !== '')
+      || (opts.handle !== undefined && opts.handle !== null)
+      || (opts.texture !== undefined && opts.texture !== null)
+      || (opts.texId !== undefined && opts.texId !== null)
+      || isObjectLike(opts.entry) || isObjectLike(opts.result);
+    const view = (opts.key === '' && hasLaterNaming)
+      ? { ...opts, key: undefined }
+      : opts;
+    return resolveReadbackEntry(view);
+  }
+
   function runBuiltInDraw(optionsOrCtx = {}) {
     assertNotDisposed('draw');
     const opts = isObjectLike(optionsOrCtx) ? optionsOrCtx : {};
@@ -2125,8 +2238,31 @@ export function createCanvasTexturePresenter(options = {}) {
 
     const explicitTexture = opts.textureHandle || opts.glTexture || null;
     const explicitBackingRequested = hasExplicitBacking(opts);
+    // M860: an explicit entry selector (entryId/id/key/handle/texture/texId,
+    // or an { entry } / { result } wrapper) selects the entry to bind through
+    // the same guarded vocabulary as the readbacks. A present-context
+    // `handle` is the boot assembly handle (not a texture selector) unless
+    // it also carries present-context keys — selector detection therefore
+    // requires the caller not to be a present-context draw. The assembly
+    // handle matches no entry, so an explicit unmatched selector resolves
+    // to null and fails TEXTURE_NOT_READY below instead of borrowing the
+    // primary texture. Selectors and explicit backings together: the
+    // selector wins only when it resolves to the backing's own entry (or
+    // when no backing upload ran); a selector naming a different entry
+    // than an explicit backing is not silently substituted.
+    const isPresentCtxDraw = hasOwn(opts, 'presenter');
+    const selectorEntry = (!explicitTexture && !isPresentCtxDraw)
+      ? resolveBuiltInSelectorEntry(opts)
+      : null;
+    const hasExplicitSelector = !explicitTexture && !isPresentCtxDraw
+      && hasBuiltInSelectorFields(opts);
     let resolvedEntry = null;
     let resolvedHandle = null;
+    if (selectorEntry && !explicitBackingRequested) {
+      resolvedEntry = selectorEntry;
+      const selectorHandle = getHandleForEntry(selectorEntry, true);
+      if (selectorHandle) resolvedHandle = selectorHandle;
+    }
     if (!explicitTexture && opts.upload !== false) {
       const backing = resolveBuiltInBackingForUpload(opts);
       if (backing) {
@@ -2164,17 +2300,22 @@ export function createCanvasTexturePresenter(options = {}) {
       }
     }
 
+    // M860: selector + explicit backing naming different entries — the
+    // backing entry (already uploaded/resolved above) wins; the selector
+    // only standing as its own entry was already bound when no backing ran.
     const info = resolvedEntry
       ? buildTextureInfoForEntry(resolvedEntry)
-      : (explicitBackingRequested ? buildTextureInfoForEntry(null) : getTextureInfo());
+      : (explicitBackingRequested || hasExplicitSelector ? buildTextureInfoForEntry(null) : getTextureInfo());
     const handle = explicitTexture || resolvedHandle || (info.ready ? info.handle : null);
     if (!handle) {
       const err = createCanvasHostError(
         Error,
         CODES.TEXTURE_NOT_READY,
-        explicitBackingRequested && !explicitTexture
-          ? 'createCanvasTexturePresenter.draw: explicit backing texture is not ready; call upload() with a non-empty backing first, or omit upload:false to auto-upload the requested backing — never substitutes another canvas texture'
-          : 'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source to built-in draw to auto-upload, or backend with upload:true)',
+        hasExplicitSelector && !explicitTexture && !explicitBackingRequested
+          ? 'createCanvasTexturePresenter.draw: selected entry texture is not ready; the selector matched no live entry (or its entry is not ready) — never substitutes the primary texture'
+          : explicitBackingRequested && !explicitTexture
+            ? 'createCanvasTexturePresenter.draw: explicit backing texture is not ready; call upload() with a non-empty backing first, or omit upload:false to auto-upload the requested backing — never substitutes another canvas texture'
+            : 'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source to built-in draw to auto-upload, or backend with upload:true)',
         { ready: false },
       );
       recordError(err);
@@ -2350,6 +2491,24 @@ export function createCanvasTexturePresenter(options = {}) {
             const merged = { ...ov };
             for (const key of ['rect', 'uvRect', 'viewport', 'opacity']) {
               if (merged[key] === undefined && opts[key] !== undefined) merged[key] = opts[key];
+            }
+            // M860: forward the outer draw's entry selection so
+            // opts.drawBuiltIn({}) binds the entry this drawFn was invoked
+            // for, not the primary. An inner textureHandle/glTexture (or an
+            // inner explicit selector) still wins; an outer raw-handle
+            // override is forwarded as textureHandle only when this draw
+            // resolved to an entry (a bare foreign handle stays a raw
+            // pass-through for drawFn itself and is not re-interpreted).
+            const innerHasEntrySelection = merged.textureHandle !== undefined || merged.glTexture !== undefined
+              || hasBuiltInSelectorFields(merged);
+            if (!innerHasEntrySelection) {
+              if (opts.handle !== undefined && opts.handle !== null
+                && opts.textureHandle === undefined && opts.glTexture === undefined) {
+                merged.handle = opts.handle;
+              }
+              for (const key of ['entryId', 'id', 'key', 'texture', 'texId', 'entry', 'result']) {
+                if (merged[key] === undefined && opts[key] !== undefined) merged[key] = opts[key];
+              }
             }
             return runBuiltInDraw(merged);
           },

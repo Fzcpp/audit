@@ -103,6 +103,45 @@ function viewportRectOf(item) {
   return [x, y, w, h];
 }
 
+// M864: packed aClipRect slot (offset 32..35); `w < 0` means unclipped
+// (air-runtime NO_CLIP = [0,0,-1,0], air-contracts instance-layout). The
+// real packer always writes the slot, so a *zero-filled* slot ([0,0,0,0])
+// is indistinguishable from "never packed" only for synthetic stub plans
+// whose instances buffer was allocated but not clip-packed — those keep the
+// M840 rect-only sweep. A packed clip counts as a scissor constraint only
+// when its area is non-empty (w>0 and h>0); the [0,0,-1,0] sentinel, a
+// zero-area rect, and unwritten slots never stop the sweep. A non-empty
+// packed clip strictly smaller than the viewport scissors the paint to
+// that sub-rect (_applyBatchScissor), so the item is not a full-viewport
+// paint even when its unclipped rect covers the viewport.
+const CLIP_X_OFFSET = 32;
+
+function packedClipRect(instances, index) {
+  if (!instances || !Number.isInteger(index) || index < 0) return null;
+  const base = index * INSTANCE_STRIDE_FLOATS;
+  if (base + CLIP_X_OFFSET + 3 >= instances.length) return null;
+  const rect = [
+    Number(instances[base + CLIP_X_OFFSET]),
+    Number(instances[base + CLIP_X_OFFSET + 1]),
+    Number(instances[base + CLIP_X_OFFSET + 2]),
+    Number(instances[base + CLIP_X_OFFSET + 3]),
+  ];
+  if (!rect.every(Number.isFinite)) return null;
+  // Only an area-bearing clip constrains the paint; [0,0,-1,0] (unclipped)
+  // and [0,0,0,0] (unwritten) both leave the item unclipped.
+  return rect[2] > 0 && rect[3] > 0 ? rect : null;
+}
+
+function itemClipRect(item, instances, index) {
+  const packed = packedClipRect(instances, index);
+  if (packed) return packed;
+  if (item && Array.isArray(item.clipRect) && item.clipRect.length >= 4) {
+    const rect = [0, 1, 2, 3].map((i) => Number(item.clipRect[i]));
+    if (rect.every(Number.isFinite) && rect[2] > 0 && rect[3] > 0) return rect;
+  }
+  return null;
+}
+
 // Effective paint alpha of a plan item: the packed instance color alpha
 // (aColor.w at INSTANCE_STRIDE offset 16+3) when instances are available,
 // else the item's own opacity / color hint. Returns 1 (opaque) when no
@@ -137,6 +176,11 @@ function isBelowCanvasFullViewportItem(item, instances, index, viewport) {
   const [x, y, w, h] = viewportRectOf(item) || [NaN, NaN, NaN, NaN];
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return false;
   if (x !== viewport[0] || y !== viewport[1] || w < viewport[2] || h < viewport[3]) return false;
+  // M864: a scissored paint only covers its (possibly sub-viewport) clip
+  // rect; sweeping it below the insert would paint that sub-rect under the
+  // game pass and let the stage show through the clipped remainder.
+  const clip = itemClipRect(item, instances, index);
+  if (clip && (clip[0] !== viewport[0] || clip[1] !== viewport[1] || clip[2] < viewport[2] || clip[3] < viewport[3])) return false;
   const alpha = itemAlpha(item, instances, index);
   // Below-canvas paints are opaque (root-propagated body background) or
   // no-ops (zero-alpha gradient layers). A genuinely translucent veil

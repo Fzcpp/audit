@@ -7,16 +7,25 @@ const CHANNELS_BY_FORMAT = Object.freeze({
   rgba8: 4,
 });
 
+function describeValue(value) {
+  // Error-message formatting must never throw on its own (M861).
+  try {
+    return String(value);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
 function requirePositiveInt(value, label) {
   if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`glyph-page: ${label} must be a positive integer, got ${String(value)}`);
+    throw new RangeError(`glyph-page: ${label} must be a positive integer, got ${describeValue(value)}`);
   }
   return value;
 }
 
 function requireNonNegInt(value, label) {
   if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`glyph-page: ${label} must be a non-negative integer, got ${String(value)}`);
+    throw new RangeError(`glyph-page: ${label} must be a non-negative integer, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -34,23 +43,49 @@ function toUint8Bytes(data) {
   throw new TypeError('glyph-page.blit: data must be a Uint8Array, ArrayBuffer or typed array view');
 }
 
+function safeLowerString(value) {
+  // String() conversion invokes valueOf/toString/Symbol.toPrimitive on the
+  // returned option value; a hostile one throws raw. null routes to the
+  // documented unsupported-format error instead (M861 follow-up).
+  try {
+    return String(value).toLowerCase();
+  } catch (_coerceError) {
+    return null;
+  }
+}
+
+const UNREADABLE_OPTION = Symbol('unreadable-option');
+
+function readOption(options, name) {
+  try {
+    return options[name];
+  } catch (_readError) {
+    return UNREADABLE_OPTION;
+  }
+}
+
 export function createGlyphPageAllocator(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('createGlyphPageAllocator: options must be an object');
   }
-  const width = requirePositiveInt(options.width, 'width');
-  const height = requirePositiveInt(options.height, 'height');
-  const rawFormat = options.format === undefined || options.format === null
+  // Guarded reads (M861): a throwing options getter fails with the
+  // documented validation error instead of leaking the raw getter throw.
+  const width = requirePositiveInt(readOption(options, 'width'), 'width');
+  const height = requirePositiveInt(readOption(options, 'height'), 'height');
+  const formatOption = readOption(options, 'format');
+  const rawFormat = formatOption === undefined || formatOption === null
     ? 'r8'
-    : String(options.format).toLowerCase();
+    : safeLowerString(formatOption);
   if (!Object.prototype.hasOwnProperty.call(CHANNELS_BY_FORMAT, rawFormat)) {
-    throw new RangeError(`createGlyphPageAllocator: unsupported format "${String(options.format)}" (expected r8 or rgba)`);
+    throw new RangeError(`createGlyphPageAllocator: unsupported format "${describeValue(formatOption)}" (expected r8 or rgba)`);
   }
   const format = rawFormat === 'r8' ? 'r8' : 'rgba';
   const channels = CHANNELS_BY_FORMAT[rawFormat];
 
-  const padding = options.padding === undefined ? 1 : requireNonNegInt(options.padding, 'padding');
-  const gap = options.gap === undefined ? padding : requireNonNegInt(options.gap, 'gap');
+  const paddingOption = readOption(options, 'padding');
+  const padding = paddingOption === undefined ? 1 : requireNonNegInt(paddingOption, 'padding');
+  const gapOption = readOption(options, 'gap');
+  const gap = gapOption === undefined ? padding : requireNonNegInt(gapOption, 'gap');
 
   const pixels = new Uint8Array(width * height * channels);
   const maxX = width - padding;

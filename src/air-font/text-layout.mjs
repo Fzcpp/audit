@@ -36,6 +36,20 @@
  *   以及 U+00A0 NBSP、U+1361、U+10100、U+10101、U+1039F、U+1091F（作为 char item 保留、不裁行尾）；
  *   pre / pre-wrap 原样保留的制表符与 U+3000 等定宽空格不是词分隔符，不叠加 wordSpacing。
  *   fontKerning: 'none'（或布尔 false）关闭 kerning，与 includeKerning:false / kerning:false 等价；默认开启。
+ * ch / tabular 度量助手（M855，供样式层解析 `ch` 长度与 `font-variant-numeric: tabular-nums`）：
+ *   chUnitAdvancePx(providerOrMetrics, face?) 返回当前 face 的 `0` 字形 advance(px)（CSS `1ch`），
+ *   provider 形态走与 layoutText 相同的 face 归一与参数形态探测（face 上的 fontVariantNumeric 等
+ *   字段原样透传给 provider）；{ chWidth } 度量袋 / 裸数值形态直接取值；不可用或非法一律返回 0
+ *   （不抛错，调用方据 0 走自身回退，如内核 chWidth=0 时按 auto 处理）。
+ *   tabularNumericAdvancePx(provider, face?) 以 tabular-nums 度量 `0`..`9` 并返回其共同（最大）
+ *   advance；face 已声明 proportional-nums 时 tabular 不生效，回退为 chUnitAdvancePx 的结果。
+ *   isTabularNumeric / parseFontVariantNumericKeywords / fontNumericFeatureTag /
+ *   fontVariantNumericFeatureSettings 只做关键词层归一（OpenType 别名 tnum/lnum/... 与冲突对
+ *   口径和 air-style 的 parseFontVariantNumeric 一致，重复关键词去重）；tabular 的实际字形效果
+ *   取决于 provider 是否按 face 的 fontVariantNumeric 整形——Rust FontShaper 当前只返回 hmtx
+ *   原始 advance（GSUB/fvar 整形需上游协同，见 makeMetricReader 内 M678 注），此时助手如实报告
+ *   provider 给出的数字。chLengthToPx(value, chUnitPx) 把 `Nch`/`Npx`/数值解析为 px
+ *   （chUnitPx<=0 或未知单位返回 null）。
  *   软折行断点绝不落在扩展字素簇内部（含组合记号、ZWJ 序列、Hangul LV+T/LVT+T/L+L、Indic 连字簇、RI 对），
  *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
  *   LB11 WJ（U+2060/U+FEFF）两侧不断；LB12/12a NBSP（GL）两侧不断（含 NBSP→CJK）；
@@ -652,6 +666,349 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
     if (!isSpaceLikeItem(right)) return true;
   }
   return false;
+}
+
+// M855 helpers (see the module-header contract notes). Kept in this module so
+// provider-facing code measured through makeMetricReader's face normalization
+// and arity probing cannot drift from layoutText's own measurement path.
+
+export const FONT_VARIANT_NUMERIC_KEYWORDS = Object.freeze([
+  'normal', 'ordinal', 'slashed-zero', 'lining-nums', 'oldstyle-nums',
+  'proportional-nums', 'tabular-nums', 'diagonal-fractions', 'stacked-fractions',
+]);
+
+const FONT_VARIANT_NUMERIC_CONFLICTS = Object.freeze([
+  Object.freeze(['lining-nums', 'oldstyle-nums']),
+  Object.freeze(['proportional-nums', 'tabular-nums']),
+  Object.freeze(['diagonal-fractions', 'stacked-fractions']),
+]);
+
+const FONT_VARIANT_NUMERIC_ALIASES = Object.freeze({
+  tnum: 'tabular-nums',
+  lnum: 'lining-nums',
+  onum: 'oldstyle-nums',
+  pnum: 'proportional-nums',
+  zero: 'slashed-zero',
+  ordn: 'ordinal',
+  frac: 'diagonal-fractions',
+  afrc: 'stacked-fractions',
+});
+
+const FONT_NUMERIC_FEATURE_TAGS = Object.freeze({
+  normal: null,
+  ordinal: 'ordn',
+  'slashed-zero': 'zero',
+  'lining-nums': 'lnum',
+  'oldstyle-nums': 'onum',
+  'proportional-nums': 'pnum',
+  'tabular-nums': 'tnum',
+  'diagonal-fractions': 'frac',
+  'stacked-fractions': 'afrc',
+});
+
+function normalizeFontVariantNumericWord(token) {
+  const lower = token.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(FONT_VARIANT_NUMERIC_ALIASES, lower)
+    ? FONT_VARIANT_NUMERIC_ALIASES[lower]
+    : lower;
+}
+
+/**
+ * Parse a `font-variant-numeric` value (CSS string, resolver token array, or an
+ * OpenType feature tag such as 'tnum') into a normalized lowercase keyword
+ * array. Duplicate keywords are de-duplicated (unlike the air-style resolver,
+ * which rejects them); conflicting pairs and unknown keywords yield null.
+ * `normal` is only valid on its own. Non-string array items, commas, and
+ * empty input yield null.
+ */
+export function parseFontVariantNumericKeywords(value) {
+  let rawTokens = null;
+  if (typeof value === 'string') {
+    if (value.indexOf(',') >= 0) return null;
+    rawTokens = value.trim().split(/\s+/).filter(Boolean);
+  } else {
+    const items = safeArrayItems(value);
+    if (items === null) return null;
+    rawTokens = [];
+    for (const item of items) {
+      if (typeof item !== 'string' || item.indexOf(',') >= 0) return null;
+      for (const token of item.trim().split(/\s+/).filter(Boolean)) rawTokens.push(token);
+    }
+  }
+  if (rawTokens.length === 0) return null;
+  const tokens = [];
+  for (const rawToken of rawTokens) {
+    const token = normalizeFontVariantNumericWord(rawToken);
+    if (token !== 'normal' && !FONT_VARIANT_NUMERIC_KEYWORDS.includes(token)) return null;
+    if (!tokens.includes(token)) tokens.push(token);
+  }
+  if (tokens.includes('normal')) return tokens.length === 1 ? ['normal'] : null;
+  for (const [a, b] of FONT_VARIANT_NUMERIC_CONFLICTS) {
+    if (tokens.includes(a) && tokens.includes(b)) return null;
+  }
+  return tokens;
+}
+
+/** True when the value declares `tabular-nums` (or the `tnum` alias). */
+export function isTabularNumeric(value) {
+  const tokens = parseFontVariantNumericKeywords(value);
+  return tokens !== null && tokens.includes('tabular-nums');
+}
+
+/** OpenType feature tag ('tnum', 'lnum', ...) for a keyword, or null. */
+export function fontNumericFeatureTag(keyword) {
+  if (typeof keyword !== 'string') return null;
+  const token = normalizeFontVariantNumericWord(keyword);
+  return Object.prototype.hasOwnProperty.call(FONT_NUMERIC_FEATURE_TAGS, token)
+    ? FONT_NUMERIC_FEATURE_TAGS[token]
+    : null;
+}
+
+/**
+ * Map a font-variant-numeric declaration to OpenType feature settings entries
+ * (`[{ tag: 'tnum', value: 1 }, ...]`), for passing to a provider that applies
+ * them. Returns null for invalid input and [] for `normal`.
+ */
+export function fontVariantNumericFeatureSettings(value) {
+  const tokens = parseFontVariantNumericKeywords(value);
+  if (tokens === null) return null;
+  const out = [];
+  for (const token of tokens) {
+    const tag = fontNumericFeatureTag(token);
+    if (tag !== null) out.push({ tag, value: 1 });
+  }
+  return out;
+}
+
+function finiteNonNegativeNumber(value) {
+  const n = safeFiniteNumber(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+// Number(value) throws for Symbols and valueOf-hostile objects; degrade to
+// NaN (callers treat non-finite as unusable) instead of propagating.
+function safeFiniteNumber(value) {
+  try {
+    return Number(value);
+  } catch (_e) {
+    return Number.NaN;
+  }
+}
+
+// Array items via index reads (safeGet): a throwing index getter or a
+// revoked proxy degrades to null instead of propagating out of the parser.
+function safeArrayItems(value) {
+  try {
+    if (!Array.isArray(value)) return null;
+    const len = value.length;
+    if (!Number.isInteger(len) || len < 0 || len > 4096) return null;
+    const out = [];
+    for (let i = 0; i < len; i += 1) out.push(safeGet(value, i));
+    return out;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// String(token) throws for null-prototype objects; degrade to '' so the
+// tabular fallback still forwards the remaining declared keywords.
+function safeTokenString(token) {
+  try {
+    return String(token);
+  } catch (_e) {
+    return '';
+  }
+}
+
+// Shallow face copy that never invokes a throwing getter's exception:
+// enumerable getters that throw are skipped (value reads as undefined,
+// which makeMetricReader treats as absent), unlike `{ ...face }`.
+function safeCopyFace(faceSpec, overrides) {
+  const out = {};
+  let keys = [];
+  try {
+    keys = Object.keys(faceSpec);
+  } catch (_e) {
+    keys = [];
+  }
+  for (const key of keys) {
+    const value = safeGet(faceSpec, key);
+    if (value !== undefined) out[key] = value;
+  }
+  if (overrides) {
+    for (const key of Object.keys(overrides)) out[key] = overrides[key];
+  }
+  return out;
+}
+
+// Hostile-input safe read (side-records M804 safeGet convention): a throwing
+// getter on an untrusted bag/face must degrade to the documented fallback
+// instead of propagating out of the never-throws helpers below.
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+function chWidthOfMetricsBag(bag) {
+  if (!bag || typeof bag !== 'object') return null;
+  for (const key of ['chWidth', 'chWidthPx', 'ch']) {
+    const value = safeGet(bag, key);
+    if (value !== undefined) return finiteNonNegativeNumber(value);
+  }
+  return null;
+}
+
+function isProviderLike(obj) {
+  return obj !== null && typeof obj === 'object'
+    && (typeof safeGet(obj, 'getAdvance') === 'function'
+      || typeof safeGet(obj, 'getMetrics') === 'function');
+}
+
+// Face size in px, mirroring layoutText's own chain
+// (`font.sizePx ?? font.fontSize`, text-layout.mjs layoutText entry): callers
+// from the style layer pass `fontSize`, so ignoring it silently measured at
+// the 16px default. String forms ('20px') go through parsePxNumber.
+function faceSizePx(faceSpec) {
+  const sizePxRaw = safeGet(faceSpec, 'sizePx');
+  const fontSizePxRaw = safeGet(faceSpec, 'fontSizePx');
+  const fontSizeRaw = safeGet(faceSpec, 'fontSize');
+  const raw = sizePxRaw !== undefined ? sizePxRaw
+    : (fontSizePxRaw !== undefined ? fontSizePxRaw
+      : (fontSizeRaw !== undefined ? fontSizeRaw : 16));
+  const sizePx = parsePxNumber(raw, 16, 16, false);
+  return Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16;
+}
+
+function advanceOfReader(reader, cp) {
+  try {
+    return finiteNonNegativeNumber(reader.getAdvance(cp));
+  } catch (_e) {
+    return 0;
+  }
+}
+
+/**
+ * CSS `1ch` in px for a face: the advance of the `0` glyph
+ * (U+0030 DIGIT ZERO), per CSS Values 4 §6.14.
+ *
+ * Forms:
+ * - provider `{ getAdvance(face, cp), getMetrics? }` (see guide in the file
+ *   header): measured through makeMetricReader with the given face spec
+ *   (default `{ sizePx: 16 }`), so fontVariantNumeric and fallback fields on
+ *   the face reach the provider exactly as in layoutText;
+ * - metrics bag `{ chWidth|chWidthPx|ch }` (e.g. a font-baker .fbm1 record):
+ *   returned as-is (finite non-negative, otherwise 0);
+ * - bare number: returned as-is under the same rule.
+ * Anything else, a provider without getAdvance/getMetrics, or a throwing
+ * provider measurement yields 0 — this helper never throws, so callers can
+ * fall back (the layout kernel treats chWidth 0 in `Nch` as auto).
+ */
+export function chUnitAdvancePx(providerOrMetrics, face) {
+  if (typeof providerOrMetrics === 'number') return finiteNonNegativeNumber(providerOrMetrics);
+  if (!providerOrMetrics || typeof providerOrMetrics !== 'object') return 0;
+  const bagWidth = chWidthOfMetricsBag(providerOrMetrics);
+  if (bagWidth !== null && !isProviderLike(providerOrMetrics)) {
+    return bagWidth;
+  }
+  const faceSpec = face && typeof face === 'object' ? face : {};
+  const sizePx = faceSizePx(faceSpec);
+  try {
+    const reader = makeMetricReader(providerOrMetrics, safeCopyFace(faceSpec, { sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 }));
+    return advanceOfReader(reader, 0x30);
+  } catch (_e) {
+    return 0;
+  }
+}
+
+/**
+ * The common digit advance under `font-variant-numeric: tabular-nums`: the
+ * maximum advance over `0`..`9` measured with tabular numeric applied to the
+ * face. When the face declares `proportional-nums`, tabular does not apply
+ * (an invalid combination per CSS Fonts 4) and the result is plain
+ * chUnitAdvancePx. Returns 0 when no usable provider/metrics is given.
+ */
+export function tabularNumericAdvancePx(providerOrMetrics, face) {
+  if (!providerOrMetrics || (typeof providerOrMetrics !== 'object' && typeof providerOrMetrics !== 'number')) return 0;
+  // Bare number: plain ch advance, the face is never read (a hostile face
+  // must not be touched on a path chUnitAdvancePx would short-circuit).
+  if (typeof providerOrMetrics === 'number') return finiteNonNegativeNumber(providerOrMetrics);
+  const faceSpec = face && typeof face === 'object' ? face : {};
+  const declared = safeGet(faceSpec, 'fontVariantNumeric');
+  const normalized = parseFontVariantNumericKeywords(declared);
+  const tabularFace = safeCopyFace(faceSpec);
+  if (normalized !== null) {
+    // Normalized path: declared keywords (string form, 'pnum'/'tnum' aliases,
+    // combined strings, case variants) become the canonical lowercase array
+    // before anything reaches the provider. A lone 'normal' (the resolver
+    // default shape) is dropped — 'normal' is only valid alone, so
+    // ['normal', 'tabular-nums'] would be an invalid combination.
+    if (normalized.includes('proportional-nums')) {
+      // proportional-nums wins: tabular does not apply (CSS Fonts 4 invalid
+      // combination); measure the plain zero advance on the normalized face.
+      tabularFace.fontVariantNumeric = normalized;
+      return chUnitAdvancePx(providerOrMetrics, tabularFace);
+    }
+    tabularFace.fontVariantNumeric = (normalized.length === 1 && normalized[0] === 'normal')
+      ? ['tabular-nums']
+      : (normalized.includes('tabular-nums') ? normalized : [...normalized, 'tabular-nums']);
+  } else if (declared !== undefined && declared !== null) {
+    // Unparseable declaration (unknown keyword, conflict pair, non-string
+    // items, ...): degrade without silently discarding declared keywords —
+    // append 'tabular-nums' to the raw array so the provider still sees the
+    // caller's declaration, or fall back to the plain ch advance for
+    // non-array shapes.
+    const rawItems = safeArrayItems(declared);
+    if (rawItems !== null) {
+      tabularFace.fontVariantNumeric = [...rawItems.map(safeTokenString), 'tabular-nums'];
+    } else {
+      return chUnitAdvancePx(providerOrMetrics, faceSpec);
+    }
+  } else {
+    tabularFace.fontVariantNumeric = ['tabular-nums'];
+  }
+  if (typeof providerOrMetrics !== 'object' || typeof safeGet(providerOrMetrics, 'getAdvance') !== 'function') {
+    return chUnitAdvancePx(providerOrMetrics, tabularFace);
+  }
+  const sizePx = faceSizePx(tabularFace);
+  try {
+    const reader = makeMetricReader(providerOrMetrics, safeCopyFace(tabularFace, { sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 }));
+    let max = 0;
+    for (let d = 0; d <= 9; d += 1) {
+      const adv = advanceOfReader(reader, 0x30 + d);
+      if (adv > max) max = adv;
+    }
+    return max;
+  } catch (_e) {
+    return 0;
+  }
+}
+
+/**
+ * Resolve a `Nch` (or `Npx` / bare number) length to px given the ch unit in
+ * px. Returns null for an unusable ch unit (<= 0), an unknown unit, or an
+ * invalid value — unlike chUnitAdvancePx this never invents a 0 fallback.
+ */
+export function chLengthToPx(value, chUnitPx) {
+  const unitPx = safeFiniteNumber(chUnitPx);
+  if (!Number.isFinite(unitPx)) return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value * unitPx : null;
+  }
+  if (typeof value !== 'string') return null;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-z]*)$/i.exec(value.trim());
+  if (!m) return null;
+  const amount = Number(m[1]);
+  if (!Number.isFinite(amount)) return null;
+  const unit = m[2].toLowerCase();
+  if (unit === 'ch') {
+    if (unitPx <= 0) return null;
+    return amount * unitPx;
+  }
+  if (unit === 'px' || unit === '') return amount;
+  return null;
 }
 
 function makeMetricReader(metricsProvider, fontSpec) {

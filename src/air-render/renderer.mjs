@@ -40,6 +40,10 @@
  * - 具体 clip-path（M788）：plan/spec 携带 resolvedClipPath 时经 clip 数据纹理
  *   （uClipTable/uClipScroll，TEXTURE_UNIT_CLIP）按槽绘制，clippedInstances
  *   计入 lastFrame；无 clip 的帧绘制路径不变。
+ * - CSS outline 空心带（M852）：plan item 携带 `outline` 对象（或扁平
+ *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
+ *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
+ *   按 aExtra [width, offset, ...] 打包。无 outline 的帧绘制路径不变。
  */
 
 import {
@@ -66,6 +70,7 @@ import {
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
   expandBoxShadowSpecs,
+  expandOutlineSpecs,
   expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
@@ -319,6 +324,7 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasGlyphGradient(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
+  if (planItemHasOutline(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
@@ -356,6 +362,33 @@ function planItemHasBoxShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
     return expandBoxShadowSpecs(item).length > 1;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M852: a plan item carrying a paintable CSS outline (an `outline`
+// object/string/tuple or flat outlineWidths, or a pure `role: 'outline'`
+// band item with width/offset in extra/aExtra) must go through the repack
+// path so `_repackLegacyPlanItems` expands it into an OUTLINE band instance
+// + fill instead of silently dropping the declaration. The expansion
+// guardrail (style/width/color validity) lives in expandOutlineSpecs, so
+// a non-painting outline (none/hidden/non-solid/zero-width/transparent)
+// keeps returning false and never forces a needless repack. A pure
+// role:'outline' item itself never expands; it repacks only when its
+// packed slots lack the OUTLINE bit (checked here via the flag word).
+function planItemHasOutline(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    if (expandOutlineSpecs(item).length > 1) return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+    if (role !== 'outline') return false;
+    const flags = Math.round(finiteNumber(item.flags, 0));
+    if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
+    if ((flagsInner & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    return true;
   } catch (_e) {
     return false;
   }
