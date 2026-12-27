@@ -72,6 +72,28 @@
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
  *   display:none 整棵子树不产生 LayoutBox（不在 nodes Map 中）。
+ * - vertical-align（M658 旁路通道，80 字 StyleRecord 无该槽位）：`layoutTree(root, { getVerticalAlign(node) })`
+ *   返回字符串（`baseline` / `top` / `middle` / `bottom` / `text-top` / `text-bottom`）或 style
+ *   记录/节点 style 上的字符串字段（`verticalAlign` / `vertical-align`、cssText 或字符串 style 声明）时，仅影响
+ *   块流行内运行（`layoutInlineRun`）中行内级元素（含 inline-block / inline-flex / inline-grid 降级盒）与
+ *   文本项的行框对齐；flex/grid 项与出流盒忽略。空字符串/纯空白不遮蔽后续渠道（记录字段 -> style 字段 ->
+ *   pseudo/node 字段 -> hook），全部为空或非字符串时视为未声明、偏移恒为 0（保持 M605 守卫）；
+ *   `!important` 后缀统一剥除。显式声明 `baseline` 时行内项 margin-box 底边与行基线对齐，
+ *   行基线取行内最高文本底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴当前行游标顶边
+ *   （单行时即行顶；多行文本后的接续行对齐当前行游标），`bottom` 贴行底，`middle` 按 margin-box 中心与
+ *   行中心对齐，`text-top` 贴该项所属行的文本顶边（多行文本折行前的项取首行、折行后的项取末行），
+ *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
+ *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
+ *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
+ * - 表格显示类型（M658）：`air-contracts` 的 `DISPLAY` 枚举无 table / table-row / table-cell 等值，
+ *   布局读取快照时将超出已知枚举（0..8，含 CONTENTS）的 `display` 值归一为 `BLOCK`（包含块流级），
+ *   保证未知值（如 resolver 侧表未来扩展的 table-* 字符串经数值化错误落入记录）走确定性块流而非
+ *   落入行内降级路径产生非预期浅层盒；`CONTENTS`（8）保持既有行为（按行内级参与块流 token，
+ *   非块级、不生成独立盒语义不变）。float / clear 同理无 StyleRecord 槽位：引擎当前忽略
+ *   `float` / `clear` 字符串字段，浮动盒按正常流摆放（见 audit/out/m658-air-layout/report.md）。
+ * - 行内基线对齐在嵌套 inline 容器内部递归生效（内层 `layoutInlineRun` 独立结算），外层行仅按
+ *   子项 margin-box 高度参与父行对齐，不做基线穿透聚合（CSS2 §9.4.2 的基线继承需宿主度量提供文本基线
+ *   偏移，当前 `measureTextRun` 无 baseline 字段，故以行框底边近似）。
  * - grid（`options.getGridStyle(node)` 返回原始 CSS 声明对象，camelCase 与 kebab-case 键均可；
  *   注意与 air-style `StyleResolver#getGridStyle` 的结构化侧表 schema 不同，接线需适配器）：
  *   容器键：gridTemplateColumns / gridTemplateRows / gridTemplate 简写（`rows / columns`）/
@@ -181,7 +203,8 @@ export const LAYOUT_SPEC = Object.freeze({
   boxSizingHonored: true,
   marginCollapse: false,
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
-  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback']),
+  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level']),
+  verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
   flexBasisVia: 'options.getFlexBasis',
   gridStyleVia: 'options.getGridStyle',
@@ -416,7 +439,7 @@ function unwrapPseudoStyleValue(value) {
 }
 
 function readPseudoDescriptorFields(descriptor) {
-  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, hasContent: false };
+  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, verticalAlign: undefined, hasContent: false };
   if (!descriptor || typeof descriptor !== 'object') return out;
   try {
     if (descriptor.skip === true || descriptor.enabled === false) out.skipped = true;
@@ -428,6 +451,8 @@ function readPseudoDescriptorFields(descriptor) {
       out.hasContent = true;
     }
     if (descriptor.marginAuto !== undefined) out.marginAuto = descriptor.marginAuto;
+    if (descriptor.verticalAlign !== undefined) out.verticalAlign = descriptor.verticalAlign;
+    else if (descriptor['vertical-align'] !== undefined) out.verticalAlign = descriptor['vertical-align'];
   } catch (_descriptorError) {
     // Malformed descriptor accessors are treated as absent.
   }
@@ -435,7 +460,7 @@ function readPseudoDescriptorFields(descriptor) {
 }
 
 function readPseudoSpec(env, origin, pseudo) {
-  const state = { style: null, contentRaw: undefined, marginAuto: undefined, skipped: false };
+  const state = { style: null, contentRaw: undefined, marginAuto: undefined, verticalAlign: undefined, skipped: false };
   // getPseudoBox 返回非 null/undefined 即为该伪元素的权威结果：裸 StyleRecord、
   // 带 style 的描述对象，或仅含 skip/enabled/content 的抑制/内容描述对象都不再
   // 回退 getPseudoStyle；仅当其返回 null/undefined（或非对象垃圾值）时才回退。
@@ -455,6 +480,7 @@ function readPseudoSpec(env, origin, pseudo) {
         if (fields.skipped) state.skipped = true;
         if (fields.hasContent) state.contentRaw = fields.contentRaw;
         if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
+        if (fields.verticalAlign !== undefined) state.verticalAlign = fields.verticalAlign;
         let unwrapped = null;
         try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
         if (unwrapped) state.style = unwrapped.style;
@@ -472,6 +498,7 @@ function readPseudoSpec(env, origin, pseudo) {
       if (fields.skipped) state.skipped = true;
       if (fields.hasContent && state.contentRaw === undefined) state.contentRaw = fields.contentRaw;
       if (fields.marginAuto !== undefined && state.marginAuto === undefined) state.marginAuto = fields.marginAuto;
+      if (fields.verticalAlign !== undefined && state.verticalAlign === undefined) state.verticalAlign = fields.verticalAlign;
     }
   }
   if (state.skipped || state.style == null) return null;
@@ -486,7 +513,7 @@ function readPseudoSpec(env, origin, pseudo) {
   let snap;
   try { snap = getSnapshot(env, state.style); } catch (_snapshotError) { return null; }
   if (snap.display === DISPLAY.NONE) return null;
-  return { style: state.style, text: content.text, marginAuto: state.marginAuto };
+  return { style: state.style, text: content.text, marginAuto: state.marginAuto, verticalAlign: state.verticalAlign };
 }
 
 function createPseudoNode(origin, pseudo, spec) {
@@ -517,6 +544,7 @@ function createPseudoNode(origin, pseudo, spec) {
   };
   if (textNode) textNode[PSEUDO_PARENT] = pseudoNode;
   if (spec.marginAuto !== undefined) pseudoNode.pseudoMarginAuto = spec.marginAuto;
+  if (spec.verticalAlign !== undefined) pseudoNode.pseudoVerticalAlign = spec.verticalAlign;
   return pseudoNode;
 }
 
@@ -804,8 +832,13 @@ function readLen(rec, unitKey) {
 function readStyleSnapshot(rec) {
   const f = (key) => readStyleF32(rec, STYLE_U32[key]);
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
+  // M658: DISPLAY 枚举外的值（例如未来 table-* 扩展误落入记录）归一为 BLOCK，
+  // 走确定性块流；已知值（含 CONTENTS=8）原样保留，CONTENTS 既有行内级行为不变。
+  const rawDisplay = u('DISPLAY');
+  const display = typeof rawDisplay === 'number' && Number.isInteger(rawDisplay)
+    && rawDisplay >= DISPLAY.NONE && rawDisplay <= DISPLAY.CONTENTS ? rawDisplay : DISPLAY.BLOCK;
   return {
-    display: u('DISPLAY'),
+    display,
     position: u('POSITION'),
     boxSizing: u('BOX_SIZING'),
     left: readLen(rec, 'LEFT_U'),
@@ -1562,8 +1595,9 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
 // 记录平移 & 推测布局
 // ---------------------------------------------------------------------------
 
-function shiftRecords(env, startIdx, dx, dy) {
-  for (let i = startIdx; i < env.records.length; i++) {
+function shiftRecords(env, startIdx, dx, dy, endIdx) {
+  const stop = endIdx === undefined ? env.records.length : Math.min(endIdx, env.records.length);
+  for (let i = startIdx; i < stop; i++) {
     const r = env.records[i];
     r.x += dx;
     r.y += dy;
@@ -1653,12 +1687,142 @@ function computeInlineItemBorderW(env, item, cbW) {
   return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
+const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
+
+function cleanVerticalAlignString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
+function normalizeVerticalAlignValue(raw) {
+  // Undeclared (null) is distinct from a declared 'baseline': undeclared keeps
+  // the pre-M658 zero offset; only a declared non-empty string applies alignment, with
+  // unknown strings falling back to declared baseline (see header note).
+  const s = cleanVerticalAlignString(raw).toLowerCase();
+  if (!s) return null;
+  return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
+}
+
+function verticalAlignOf(env, node, record) {
+  if (node && typeof node === 'object' && env.verticalAlignCache && env.verticalAlignCache.has(node)) {
+    return env.verticalAlignCache.get(node);
+  }
+  let value = null;
+  const hasText = (v) => cleanVerticalAlignString(v).length > 0;
+  const fromDeclarations = (text) => {
+    const decls = text.split(';');
+    let found = null;
+    for (let i = 0; i < decls.length; i++) {
+      const idx = decls[i].indexOf(':');
+      if (idx < 0) continue;
+      if (decls[i].slice(0, idx).trim().toLowerCase() === 'vertical-align') {
+        const val = decls[i].slice(idx + 1).trim();
+        if (hasText(val)) found = val;
+      }
+    }
+    return found;
+  };
+  const consider = (src) => {
+    if (value != null || src == null) return;
+    try {
+      if (typeof src === 'string') {
+        const fromStr = fromDeclarations(src);
+        if (fromStr != null) value = fromStr;
+        return;
+      }
+      if (typeof src !== 'object') return;
+      const direct = hasText(src.verticalAlign) ? src.verticalAlign : src['vertical-align'];
+      if (hasText(direct)) { value = direct; return; }
+      const css = src.cssText;
+      if (typeof css === 'string') {
+        const fromCss = fromDeclarations(css);
+        if (fromCss != null) { value = fromCss; return; }
+      }
+      const getProp = src.getPropertyValue;
+      if (typeof getProp === 'function') {
+        try {
+          const v = getProp.call(src, 'vertical-align');
+          if (hasText(v)) value = v;
+        } catch (_getError) { /* ignore */ }
+      }
+    } catch (_fieldError) { /* ignore malformed style fields */ }
+  };
+  consider(record);
+  if (node && typeof node === 'object') {
+    consider(node.style);
+  }
+  if (value == null && node && typeof node === 'object' && hasText(node.pseudoVerticalAlign)) {
+    value = node.pseudoVerticalAlign;
+  }
+  if (value == null && node && typeof node === 'object' && hasText(node.verticalAlign)) {
+    value = node.verticalAlign;
+  }
+  if (value == null && typeof env.getVerticalAlign === 'function') {
+    try { value = env.getVerticalAlign(node); } catch (_hookError) { value = null; }
+  }
+  const out = normalizeVerticalAlignValue(value);
+  if (node && typeof node === 'object' && env.verticalAlignCache) env.verticalAlignCache.set(node, out);
+  return out;
+}
+
 function layoutInlineRun(env, items, ctx) {
+  // M658: vertical-align 在段落级、行级结算（CSS2 §9.4.2）。行内项按
+  // margin 宽测量后逐行分组：先以行顶为基准排布各行并记录每项的外框
+  // [marginTopOffset, borderBottom)，再按声明的 vertical-align 相对行框
+  // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；显式声明
+  // baseline 时按 dy = 基线 - 外框底边对齐，未声明（null）时偏移恒为 0，
+  // 旧顶齐结果逐字保持。文本换行（多行行框）按既有下推逻辑参与行分组；
+  // 跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但自身不按单盒平移（M679/R1），
+  // 单行文本项 vertical-align 仅在多项同行时生效，元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
+  const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   let cursorX = 0;
   let lineBottom = ctx.top;
   let itemBaseY = ctx.top;
   let inLine = false;
-  const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
+  let lineStartIdx = env.records.length;
+  let lineHasItem = false;
+  let lineItems = [];
+  const finishLine = () => {
+    if (!lineItems.length) return;
+    const textBottoms = [];
+    // M679 R1: top/text-top references are per-item rows, not one run-wide
+    // value. A wrapping text spans several rows: items placed BEFORE it sit
+    // on its first row (reference = its first-line top), items placed AFTER
+    // it sit on its tail row (reference = its last-line top). Key text tops
+    // by row top: first row -> firstTop, tail row -> last-line top.
+    const textTopByRow = new Map();
+    for (let i = 0; i < lineItems.length; i++) {
+      const li = lineItems[i];
+      if (li.kind !== 'text') continue;
+      textBottoms.push(li.marginBottom);
+      const prevFirst = textTopByRow.get(li.lineTop);
+      if (prevFirst === undefined || li.firstTop < prevFirst) textTopByRow.set(li.lineTop, li.firstTop);
+      if (li.multiLine) {
+        const prevTail = textTopByRow.get(li.top);
+        if (prevTail === undefined || li.top < prevTail) textTopByRow.set(li.top, li.top);
+      }
+    }
+    const baseline = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
+    const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
+    const rowTop = lineItems[0].lineTop;
+    const rowBottom = lineBottom;
+    for (let i = 0; i < lineItems.length; i++) {
+      const li = lineItems[i];
+      if (li.kind === 'text' && li.multiLine) continue;
+      let dy = 0;
+      if (li.verticalAlign === 'baseline') dy = baseline - li.marginBottom;
+      else if (li.verticalAlign === 'top') dy = li.lineTop - li.top;
+      else if (li.verticalAlign === 'bottom') dy = rowBottom - li.marginBottom;
+      else if (li.verticalAlign === 'middle') dy = (rowTop + rowBottom) / 2 - (li.top + li.marginBottom) / 2;
+      else if (li.verticalAlign === 'text-top') {
+        const ownTextTop = textTopByRow.get(li.lineTop);
+        dy = (ownTextTop === undefined ? li.lineTop : ownTextTop) - li.top;
+      }
+      else if (li.verticalAlign === 'text-bottom') dy = textBottom - li.marginBottom;
+      if (dy !== 0) shiftRecords(env, li.startIdx, 0, dy, li.endIdx);
+    }
+    lineItems = [];
+    lineHasItem = false;
+  };
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     let ml = 0;
@@ -1693,6 +1857,7 @@ function layoutInlineRun(env, items, ctx) {
       wrapW = outerW;
     }
     if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS) {
+      finishLine();
       itemBaseY = lineBottom;
       cursorX = 0;
       inLine = false;
@@ -1700,6 +1865,8 @@ function layoutInlineRun(env, items, ctx) {
     const startCursorX = cursorX;
     const x = ctx.left + startCursorX + ml;
     const y = itemBaseY + mt;
+    const startIdx = env.records.length;
+    if (!lineHasItem) { lineStartIdx = startIdx; lineHasItem = true; }
     if (item.kind === 'text') {
       let wrappedShiftY = 0;
       if (measured.lines.length > 1 && inLine) {
@@ -1722,6 +1889,17 @@ function layoutInlineRun(env, items, ctx) {
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
       if (textBottom > lineBottom) lineBottom = textBottom;
+      lineItems.push({
+        kind: 'text',
+        startIdx,
+        endIdx: env.records.length,
+        top: measured.lines.length > 1 && placedLast ? placedLast.y : y,
+        firstTop: box.lines.length ? box.lines[0].y : y,
+        marginBottom: textBottom,
+        lineTop: itemBaseY,
+        multiLine: measured.lines.length > 1,
+        verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
+      });
       if (lastLine) {
         cursorX = box.lines.length && measured.lines.length > 1
           ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
@@ -1743,10 +1921,20 @@ function layoutInlineRun(env, items, ctx) {
       });
       const itemBottom = y + box.h + mb;
       if (itemBottom > lineBottom) lineBottom = itemBottom;
+      lineItems.push({
+        kind: 'element',
+        startIdx,
+        endIdx: env.records.length,
+        top: y,
+        marginBottom: itemBottom,
+        lineTop: itemBaseY,
+        verticalAlign: verticalAlignOf(env, item.node, env.getStyle(item.node)),
+      });
       cursorX = startCursorX + outerW;
     }
     inLine = true;
   }
+  finishLine();
   return inLine ? lineBottom : ctx.top;
 }
 
@@ -3952,6 +4140,7 @@ function performLayout(env, rootNode, options) {
   env.measureCache = new Map();
   env.spaceCache = new Map();
   env.marginAutoCache = new Map();
+  env.verticalAlignCache = new Map();
   env.prefWCache = new Map();
   env.minWCache = new Map();
   env.minContentTextCache = new Map();
@@ -4017,6 +4206,7 @@ export function createJsLayout(options = {}) {
     defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
     defaultGetGridStyle: typeof opts.getGridStyle === 'function' ? opts.getGridStyle : null,
     defaultGetMarginAuto: typeof opts.getMarginAuto === 'function' ? opts.getMarginAuto : null,
+    defaultGetVerticalAlign: typeof opts.getVerticalAlign === 'function' ? opts.getVerticalAlign : null,
     defaultGetPseudoStyle: typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null,
     defaultGetPseudoBox: typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null,
     defaultGetPseudoContent: typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null,
@@ -4029,6 +4219,7 @@ export function createJsLayout(options = {}) {
     env.getFlexBasis = typeof callOpts.getFlexBasis === 'function' ? callOpts.getFlexBasis : baseEnv.defaultGetFlexBasis;
     env.getGridStyle = typeof callOpts.getGridStyle === 'function' ? callOpts.getGridStyle : baseEnv.defaultGetGridStyle;
     env.getMarginAuto = typeof callOpts.getMarginAuto === 'function' ? callOpts.getMarginAuto : baseEnv.defaultGetMarginAuto;
+    env.getVerticalAlign = typeof callOpts.getVerticalAlign === 'function' ? callOpts.getVerticalAlign : baseEnv.defaultGetVerticalAlign;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;

@@ -111,6 +111,28 @@
  *     eases each keyframe segment's local fraction. Missing clock or
  *     keyframes, unknown names, malformed records, and fill-none outside the active phase all
  *     fall through to the static style, so no-animation plans stay byte-identical.
+ *   - Play-state / per-keyframe timing / easing range (M655): a record whose `playState` is
+ *     `paused` freezes at the clock origin (elapsed 0; delay/fill still apply upstream), the
+ *     honest stateless model for an animation paused since creation — resuming needs runtime
+ *     state. A keyframe block's own `animation-timing-function` eases the segment starting at
+ *     that block (CSS Animations), falling back to the animation-level function. Eased
+ *     fractions are not clamped to [0, 1], so cubic-bezier overshoot/undershoot and
+ *     `steps(jump-*)` starts reach transform/colors (opacity and color channels still clamp).
+ *   - Multi-animation / coverage extensions (M670): `sampleAnimatedStyle` and the plan sampler
+ *     also accept structured `animations` records (`style.animations` / `style.animationStyle.animations`,
+ *     fed by `animationStyleOf(node, pseudo)` in the plan or `deps.animationStyleOf` /
+ *     `deps.getAnimationStyle` / `styleResolver.getAnimationStyle` in runtime) and an explicit
+ *     style `animationPlayState` / `'animation-play-state'` override (string or comma list, cycling).
+ *     Animated paint properties extend to `background` shorthand color, `border-color` (1-4 shorthand,
+ *     side longhands and `border`/`border-<side>` shorthands), `border-width` (`borderWidth` scalar
+ *     plus `borderWidths` 4-tuple, paint-only without layout re-run), discrete `border-style`, and
+ *     `box-shadow` (layer list returned as `shadowRef` object array, premultiplied color, transparent
+ *     zero-length padding with matching `inset`, discrete flip on `inset` mismatch). Multiple records
+ *     compose in order with later in-effect records winning per property and missing 0%/100% endpoints
+ *     synthesizing from lower in-effect records before static style. Discrete fallbacks use eased
+ *     progress (`steps()`-aware). Optional `animationPauseEntryOf` supplies per-node/pseudo elapsed
+ *     arrays for runtime mid-flight pause/resume continuity; plans that sampled animations carry
+ *     non-enumerable `AIR_PLAN_ANIMATION_META` (invisible to `deepEqual`/`Object.keys`/JSON).
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -340,9 +362,15 @@ import {
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 import {
   evaluateTimingFunction,
+  expandShorthand,
   parseAnimationShorthand,
   parseColor,
+  parseLength,
+  parseShadowList,
+  resolveLength,
   sampleAnimationProgress,
+  splitTopLevel,
+  splitValueTokens,
 } from '../air-style/values.mjs';
 import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
 
@@ -355,6 +383,10 @@ const NO_CLIP = Object.freeze([0, 0, -1, 0]);
 const MAX_DEPTH = 512;
 
 export const AIR_RUNTIME_GLYPHS_UNAVAILABLE = 'AIR_RUNTIME_GLYPHS_UNAVAILABLE';
+
+// Non-enumerable plan metadata describing sampled animation activity for the runtime's
+// per-frame animation drive (keeps Object.keys / assert.deepEqual / JSON plans byte-identical).
+export const AIR_PLAN_ANIMATION_META = Symbol('airRuntimeAnimationMeta');
 
 export function createGlyphsUnavailableError(detail) {
   const error = new Error(`${AIR_RUNTIME_GLYPHS_UNAVAILABLE}: ${detail}`);
@@ -1340,8 +1372,11 @@ function animatedPropertyValue(keyframeDecls, prop) {
 
 // CSS keyframe property endpoint synthesis: collect the (offset, value) stops for one
 // property from the frames, sorted by offset with duplicate offsets keeping the last
-// declaration (CSS cascade inside @keyframes). Missing 0/1 endpoints fall back to the
-// element's static value supplied by the caller.
+// declaration (CSS cascade inside @keyframes). Per Web Animations "property-specific
+// keyframes" (and CSS Animations 3), keyframes without a value for `prop` are removed
+// before interpolation; each remaining stop carries its block's `animation-timing-function`
+// (M655; last declaration per offset wins). Missing 0/1 endpoints synthesize from the
+// underlying value supplied by the caller.
 function keyframeStopsFor(frames, prop) {
   const byOffset = new Map();
   for (const frame of frames) {
@@ -1350,12 +1385,273 @@ function keyframeStopsFor(frames, prop) {
     if (!Number.isFinite(offset) || offset < 0 || offset > 1) continue;
     const value = animatedPropertyValue(frame.declarations, prop);
     if (value === undefined) continue;
-    byOffset.set(offset, value);
+    const timing = animatedPropertyValue(frame.declarations, 'animation-timing-function');
+    byOffset.set(offset, {
+      offset,
+      value,
+      timingFunction: typeof timing === 'string' && timing.trim() ? timing : null,
+    });
   }
   if (byOffset.size === 0) return null;
-  return [...byOffset.entries()]
-    .map(([offset, value]) => ({ offset, value }))
-    .sort((a, b) => a.offset - b.offset);
+  return [...byOffset.values()].sort((a, b) => a.offset - b.offset);
+}
+
+const BORDER_SIDES4 = ['top', 'right', 'bottom', 'left'];
+const BORDER_WIDTH_KEYWORDS_PX = Object.freeze({ thin: 1, medium: 3, thick: 5 });
+
+function expandFourTokens(raw) {
+  if (typeof raw !== 'string') return null;
+  const flat = splitValueTokens(raw.trim());
+  if (flat.length < 1 || flat.length > 4 || flat.includes('/')) return null;
+  let t;
+  let r;
+  let b;
+  let l;
+  if (flat.length === 1) [t, r, b, l] = [flat[0], flat[0], flat[0], flat[0]];
+  else if (flat.length === 2) [t, r, b, l] = [flat[0], flat[1], flat[0], flat[1]];
+  else if (flat.length === 3) [t, r, b, l] = [flat[0], flat[1], flat[2], flat[1]];
+  else [t, r, b, l] = flat;
+  return [t, r, b, l];
+}
+
+// Extract one side's border color/width for a keyframe block, expanding `border-color` (1-4
+// values, local because air-style TRBL_SHORTHANDS omits border-color) and `border` /
+// `border-<side>` shorthands via air-style `expandShorthand`. Explicit longhand keys on the
+// same block win over shorthand expansion.
+function keyframeBorderSideValue(decls, side, kind) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const sideProp = `border-${side}-${kind}`;
+  const direct = animatedPropertyValue(decls, sideProp);
+  if (direct !== undefined) return direct;
+  const shorthand = animatedPropertyValue(decls, kind === 'color' ? 'border-color' : 'border-width');
+  if (shorthand !== undefined) {
+    const expanded = expandFourTokens(shorthand);
+    if (!expanded) return undefined;
+    return expanded[BORDER_SIDES4.indexOf(side)];
+  }
+  const sideShorthand = animatedPropertyValue(decls, `border-${side}`);
+  const allShorthand = animatedPropertyValue(decls, 'border');
+  const chosen = sideShorthand !== undefined ? sideShorthand : allShorthand;
+  if (typeof chosen === 'string') {
+    const props = expandShorthand(sideShorthand !== undefined ? `border-${side}` : 'border', chosen);
+    if (props && props[sideProp] !== undefined) return props[sideProp];
+  }
+  return undefined;
+}
+
+function stopsForExtractor(frames, extract) {
+  const byOffset = new Map();
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) continue;
+    const value = extract(frame.declarations);
+    if (value === undefined) continue;
+    const timing = animatedPropertyValue(frame.declarations, 'animation-timing-function');
+    byOffset.set(offset, {
+      offset,
+      value,
+      timingFunction: typeof timing === 'string' && timing.trim() ? timing : null,
+    });
+  }
+  if (byOffset.size === 0) return null;
+  return [...byOffset.values()].sort((a, b) => a.offset - b.offset);
+}
+
+// Single-color border model (StyleRecord / paintBoxSurface carry one borderColor):
+// prefer `border-color` first token, else `border-top-color` (resolver firstDefined order).
+function extractBorderColorDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'border-color');
+  if (direct !== undefined) {
+    const expanded = expandFourTokens(direct);
+    return expanded ? expanded[0] : undefined;
+  }
+  const topColor = keyframeBorderSideValue(decls, 'top', 'color');
+  if (topColor !== undefined) return topColor;
+  for (const side of ['right', 'bottom', 'left']) {
+    const v = keyframeBorderSideValue(decls, side, 'color');
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function parseAnimatedLengthPx(raw, lengthCtx) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? Math.max(0, raw) : null;
+  if (typeof raw !== 'string') return null;
+  const t = raw.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(BORDER_WIDTH_KEYWORDS_PX, t)) return BORDER_WIDTH_KEYWORDS_PX[t];
+  const len = parseLength(t);
+  if (!len) return null;
+  const px = resolveLength(len, lengthCtx || {});
+  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+}
+
+function extractBorderWidthDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'border-width');
+  if (direct !== undefined) {
+    const expanded = expandFourTokens(direct);
+    return expanded ? expanded[0] : undefined;
+  }
+  const topWidth = keyframeBorderSideValue(decls, 'top', 'width');
+  if (topWidth !== undefined) return topWidth;
+  for (const side of ['right', 'bottom', 'left']) {
+    const v = keyframeBorderSideValue(decls, side, 'width');
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function extractBorderStyleDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'border-style');
+  if (direct !== undefined) {
+    const expanded = expandFourTokens(direct);
+    return expanded ? expanded[0] : undefined;
+  }
+  const sideVal = keyframeBorderSideStyle(decls);
+  return sideVal === undefined ? undefined : sideVal;
+}
+
+function keyframeBorderSideStyle(decls) {
+  const directTop = animatedPropertyValue(decls, 'border-top-style');
+  if (directTop !== undefined) return directTop;
+  const sideShorthand = animatedPropertyValue(decls, 'border-top');
+  const allShorthand = animatedPropertyValue(decls, 'border');
+  const chosen = sideShorthand !== undefined ? sideShorthand : allShorthand;
+  if (typeof chosen === 'string') {
+    const props = expandShorthand(sideShorthand !== undefined ? 'border-top' : 'border', chosen);
+    if (props && props['border-top-style'] !== undefined) return props['border-top-style'];
+  }
+  return undefined;
+}
+
+function parseAnimatedBorderStyle(raw) {
+  if (typeof raw !== 'string') return null;
+  const low = raw.trim().toLowerCase();
+  if (low === 'none' || low === 'hidden') return BORDER_STYLE.NONE;
+  if (low === 'solid') return BORDER_STYLE.SOLID;
+  if (low === 'dashed') return BORDER_STYLE.DASHED;
+  if (low === 'dotted') return BORDER_STYLE.DOTTED;
+  return null;
+}
+
+function extractBackgroundColorDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'background-color');
+  if (direct !== undefined) return direct;
+  const bg = animatedPropertyValue(decls, 'background');
+  if (typeof bg === 'string') {
+    const expanded = expandShorthand('background', bg);
+    if (expanded && expanded['background-color'] !== undefined) return expanded['background-color'];
+  }
+  return undefined;
+}
+
+function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string' && (Array.isArray(raw) || ArrayBuffer.isView(raw) || typeof raw === 'object') && !Array.isArray(raw)) {
+    const norm = normalizeShadows(raw).map((layer) => ({
+      x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
+    }));
+    return norm;
+  }
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const layer of raw) {
+      if (!layer || typeof layer !== 'object') return null;
+      const color = normalizeColor4(layer.color, [0, 0, 0, 0.5]);
+      out.push({
+        x: finiteOr(layer.x !== undefined ? layer.x : layer.offsetX, 0),
+        y: finiteOr(layer.y !== undefined ? layer.y : layer.offsetY, 0),
+        blur: Math.max(0, finiteOr(layer.blur, 0)),
+        spread: finiteOr(layer.spread, 0),
+        color: color.slice(),
+        inset: layer.inset === true,
+      });
+    }
+    return out;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  let parsed = null;
+  try {
+    parsed = parseShadowList(text, { currentColor, lengthCtx });
+  } catch (_shadowError) {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  return parsed.map((layer) => ({
+    x: finiteOr(layer.offsetX, 0),
+    y: finiteOr(layer.offsetY, 0),
+    blur: Math.max(0, finiteOr(layer.blur, 0)),
+    spread: finiteOr(layer.spread, 0),
+    color: [clamp01(layer.color.r), clamp01(layer.color.g), clamp01(layer.color.b), clamp01(layer.color.a)],
+    inset: layer.inset === true,
+  }));
+}
+
+function mixAnimatedShadowLists(l0, l1, f, discreteFlip) {
+  const a = Array.isArray(l0) ? l0 : [];
+  const b = Array.isArray(l1) ? l1 : [];
+  if (discreteFlip) {
+    const chosen = f < 0.5 ? a : b;
+    return chosen.map((layer) => ({ ...layer, color: layer.color.slice() }));
+  }
+  const n = Math.max(a.length, b.length);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const sa = a[i];
+    const sb = b[i];
+    const pa = sa || { x: 0, y: 0, blur: 0, spread: 0, color: [0, 0, 0, 0], inset: sb ? sb.inset : false };
+    const pb = sb || { x: 0, y: 0, blur: 0, spread: 0, color: [0, 0, 0, 0], inset: sa ? sa.inset : false };
+    if (pa.inset !== pb.inset) return null;
+    out.push({
+      x: pa.x + (pb.x - pa.x) * f,
+      y: pa.y + (pb.y - pa.y) * f,
+      blur: Math.max(0, pa.blur + (pb.blur - pa.blur) * f),
+      spread: pa.spread + (pb.spread - pa.spread) * f,
+      color: mixAnimatedColors(pa.color, pb.color, f),
+      inset: pa.inset,
+    });
+  }
+  return out;
+}
+
+function interpolateAnimatedShadows(stops, progress, parseLayers, easeLocal, easeSegment) {
+  const mixPair = (rawA, rawB, f, forceDiscrete) => {
+    if (f === 0) return parseLayers(rawA);
+    if (f === 1) return parseLayers(rawB);
+    const a = parseLayers(rawA);
+    const b = parseLayers(rawB);
+    if (a === null || b === null || forceDiscrete) {
+      return mixAnimatedShadowLists(a, b, f, true);
+    }
+    const mixed = mixAnimatedShadowLists(a, b, f, false);
+    return mixed !== null ? mixed : mixAnimatedShadowLists(a, b, f, true);
+  };
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress >= last.offset) return parseLayers(last.value);
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseLayers(first.value);
+    const easedSeg = easeSegment ? easeSegment(first, 0) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : easeLocal(0);
+    return mixPair(first.value, stops[1].value, eased, false);
+  }
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const easedSeg = easeSegment ? easeSegment(prev, local) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : easeLocal(local);
+    return mixPair(prev.value, next.value, eased, false);
+  }
+  return parseLayers(last.value);
 }
 
 function parseAnimatedOpacity(raw) {
@@ -1408,11 +1704,28 @@ function mixAnimatedColors(c0, c1, f) {
   return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
 }
 
-function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal) {
+function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal, easeSegment) {
   const first = stops[0];
   const last = stops[stops.length - 1];
-  if (progress <= first.offset) return parseValue(first.value);
   if (progress >= last.offset) return parseValue(last.value);
+  // M655: at/below the first stop, still run the segment easing at local 0 so
+  // `steps(jump-start/jump-both)` yields its first jump instead of the authored
+  // value; linear/ease-like functions return 0 there and mix back to it. The
+  // last stop above keeps the authored value (every timing function is 1 at 1).
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseValue(first.value);
+    const segmentEased = easeSegment ? easeSegment(first, 0) : null;
+    const eased = segmentEased !== null && segmentEased !== undefined
+      ? segmentEased
+      : (easeLocal ? easeLocal(0) : null);
+    if (eased === null || eased === undefined || eased === 0) return parseValue(first.value);
+    const a = parseValue(first.value);
+    const b = parseValue(stops[1].value);
+    if (a === null || a === undefined || b === null || b === undefined) {
+      return discreteValue(eased < 0.5 ? first.value : stops[1].value);
+    }
+    return mixValues(a, b, eased);
+  }
   for (let i = 1; i < stops.length; i++) {
     const prev = stops[i - 1];
     const next = stops[i];
@@ -1421,73 +1734,197 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
     const local = span > 0 ? (progress - prev.offset) / span : 0;
     const a = parseValue(prev.value);
     const b = parseValue(next.value);
+    const easedSeg = easeSegment ? easeSegment(prev, local) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : (easeLocal ? easeLocal(local) : local);
     if (a === null || a === undefined || b === null || b === undefined) {
-      return discreteValue(local < 0.5 ? prev.value : next.value);
+      return discreteValue(eased < 0.5 ? prev.value : next.value);
     }
     // CSS Animations applies the timing function to the segment-local fraction
     // between the two surrounding keyframes, so authored keyframes are hit exactly
     // at their offsets under any timing function (including the default ease).
-    return mixValues(a, b, easeLocal ? easeLocal(local) : local);
+    return mixValues(a, b, eased);
   }
   return parseValue(last.value);
 }
 
+// Discrete CSS interpolation (used for border-style): flip at eased 0.5 so `steps()`
+// jump positions and bezier curves decide the switch point, matching CSS discrete interpolation.
+function interpolateDiscreteStops(stops, progress, parseValue, easeLocal, easeSegment) {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress >= last.offset) return parseValue(last.value);
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseValue(first.value);
+    const easedSeg = easeSegment ? easeSegment(first, 0) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : (easeLocal ? easeLocal(0) : 0);
+    return parseValue(eased < 0.5 ? first.value : stops[1].value);
+  }
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const easedSeg = easeSegment ? easeSegment(prev, local) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : (easeLocal ? easeLocal(local) : local);
+    return parseValue(eased < 0.5 ? prev.value : next.value);
+  }
+  return parseValue(last.value);
+}
+
+function splitAnimationCommaList(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const parts = splitTopLevel(text, ',').map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => !p)) return null;
+  return parts;
+}
+
+// Structured records from resolver `getAnimationStyle().animations` (`style.animations` or
+// `style.animationStyle.animations`). Returns null when absent so callers use the shorthand string.
+function structuredAnimationRecords(style) {
+  if (!style || typeof style !== 'object') return null;
+  let raw = style.animations !== undefined ? style.animations : undefined;
+  if (raw === undefined && style.animationStyle && typeof style.animationStyle === 'object') {
+    raw = style.animationStyle.animations;
+  }
+  if (raw === undefined || raw === null) return null;
+  const list = Array.isArray(raw) ? raw : [raw];
+  if (list.length === 0 || !list.every((r) => r && typeof r === 'object' && !Array.isArray(r))) return null;
+  return list.map((r) => ({ ...r }));
+}
+
+function normalizePlayStateToken(value) {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  return low === 'running' || low === 'paused' ? low : null;
+}
+
+// Resolve animation records for `style`:
+// 1. Structured records (`style.animations` / `style.animationStyle.animations`) win when present
+//    (preserves keyword-colliding names like `paused` that the shorthand string cannot carry).
+// 2. Explicit `style.animationPlayState` / `style['animation-play-state']` (string or comma list,
+//    cycling modulo record count per CSS list rules) overrides per-record playState.
+function resolveAnimationRecordsForStyle(style) {
+  if (!style || typeof style !== 'object') return null;
+  let records = structuredAnimationRecords(style);
+  if (!records) {
+    if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
+    let parsed = null;
+    try {
+      parsed = parseAnimationShorthand(style.animation);
+    } catch (_parseError) {
+      return null;
+    }
+    if (parsed === null) return null;
+    records = Array.isArray(parsed) ? parsed : [parsed];
+  }
+  const psRaw = style.animationPlayState !== undefined ? style.animationPlayState
+    : (style['animation-play-state'] !== undefined ? style['animation-play-state'] : undefined);
+  if (psRaw !== undefined && psRaw !== null) {
+    const list = Array.isArray(psRaw) ? psRaw.map((s) => String(s)) : splitAnimationCommaList(String(psRaw));
+    if (!list || list.length === 0) return null;
+    const states = list.map(normalizePlayStateToken);
+    if (states.some((s) => s === null)) return null;
+    records = records.map((r, i) => ({ ...r, playState: states[i % states.length] }));
+  }
+  return records;
+}
+
+function sampleRecordAtElapsed(spec, elapsedMs) {
+  let sampled = null;
+  try {
+    sampled = sampleAnimationProgress(spec, elapsedMs);
+  } catch (_sampleError) {
+    sampled = null;
+  }
+  if (!sampled || !Number.isFinite(sampled.progress)) return null;
+  const easeWith = (timingFunction, local) => {
+    try {
+      const evaluated = evaluateTimingFunction(timingFunction, local);
+      return Number.isFinite(evaluated) ? evaluated : null;
+    } catch (_timingError) {
+      return null;
+    }
+  };
+  const easeLocal = (local) => {
+    const evaluated = easeWith(spec.timingFunction, local);
+    return evaluated === null ? local : evaluated;
+  };
+  const easeSegment = (stop, local) => {
+    if (!stop || typeof stop.timingFunction !== 'string' || !stop.timingFunction.trim()) return null;
+    return easeWith(stop.timingFunction, local);
+  };
+  return { progress: Math.min(1, Math.max(0, sampled.progress)), easeLocal, easeSegment };
+}
+
 /**
- * Pure: sample the structured `animation` shorthand of a normalized style at a virtual
- * clock time and return the paint-relevant animated overrides
- * (`{ opacity?, transform?, color?, bgColor?, borderColor? }`), or null when no animation
- * applies (no/invalid shorthand, unknown keyframes, malformed record, or a fill-mode
- * that yields no value at `timeMs`). `keyframesOf` accepts a provider function
- * `(name) => frames | null`, a Map, an array of `{ name, frames }` blocks, or a
- * name-keyed object (lookups are case-insensitive; frames are
- * `[{ offset, declarations }]` with kebab-case string values, as produced by
- * `parseKeyframes`). Delay/iteration/direction/fill are honored via the air-style
- * sampler; the animation-level timing function eases the segment-local fraction
- * between the two surrounding keyframes (CSS Animations per-segment easing, so
- * intermediate keyframes are hit exactly at their offsets).
- * Animated `opacity`/`color`/`background-color`/`border-color` interpolate
- * numerically (colors premultiplied); `transform` interpolates component-wise
- * between parsed matrices, with mismatched/unparseable endpoints flipping
- * discretely at the segment midpoint (CSS interpolation fallback). Missing
- * keyframe endpoints synthesize from the static style values. Multiple comma
- * animations compose with later records winning per property.
+ * Pure: sample the animation shorthand (or structured `style.animations` records from
+ * `getAnimationStyle`) of a normalized style at a virtual clock time and return the
+ * paint-relevant animated overrides (`{ opacity?, transform?, color?, bgColor?, borderColor?,
+ * borderWidths?, borderWidth?, borderStyle?, shadowRef? }`), or null when no animation applies
+ * (no/invalid shorthand, unknown keyframes, malformed record, or a fill-mode that yields no
+ * value at `timeMs`).
  *
- * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: * }} input
- * @returns {{ opacity?: number, transform?: number[], color?: number[], bgColor?: number[], borderColor?: number[] } | null}
+ * `keyframesOf` (alias `getKeyframes`) accepts a provider function `(name) => frames | null`,
+ * a Map, an array of `{ name, frames }` blocks, or a name-keyed object (case-insensitive;
+ * frames are `[{ offset, declarations }]` with kebab-case string values). Delay/iteration/
+ * direction/fill use the air-style sampler; each segment's local fraction is eased by the
+ * starting keyframe's `animation-timing-function` when valid, else the animation-level
+ * timing function (CSS Animations per-segment easing, so intermediate keyframes are hit
+ * exactly at their offsets). `playState: 'paused'` freezes at the clock origin (elapsed 0;
+ * delay/fill still apply), exact for animations paused since creation; an explicit style
+ * `animationPlayState` / `'animation-play-state'` (string or comma list, cycling) overrides
+ * record play states.
+ *
+ * Animated properties covered (paint-only; no layout re-run):
+ *   - `opacity`, `transform` (matrix interpolation, discrete fallback on mismatch), `color`;
+ *   - `background-color` and `background` shorthand color (premultiplied interpolation);
+ *   - `border-color` (1-4 shorthand + side longhands in single-color border model), `border`/
+ *     `border-<side>` color, `border-width`/`border` width (lengths + thin=1/medium=3/thick=5
+ *     keywords; returns `borderWidth` scalar + `borderWidths` 4-tuple), and discrete
+ *     `border-style` (`none|hidden|solid|dashed|dotted`);
+ *   - `box-shadow` lists via air-style `parseShadowList` (premultiplied color, numeric lengths,
+ *     transparent zero-length padding with matching `inset`, discrete flip on `inset` mismatch
+ *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow).
+ * Multiple comma-separated animations compose in order with later in-effect records winning
+ * per property; when an in-effect record omits a 0% or 100% endpoint for a property, that
+ * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
+ * at the current instant. Missing clock or keyframes returns null so plans stay byte-identical.
+ *
+ * @param {{ style: object, keyframesOf?: *, getKeyframes?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: *, recordElapsedMs?: Array<number|null> }} input
+ * @returns {object|null}
  */
 export function sampleAnimatedStyle(input = {}) {
   const style = input && typeof input.style === 'object' ? input.style : null;
-  if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return null;
+  if (!style) return null;
   const timeMs = Number(input.timeMs);
   if (!Number.isFinite(timeMs)) return null;
-  const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
-  const lookup = keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
+  const lookup = input.__skipLookupWrap && typeof input.keyframesOf === 'function'
+    ? (name) => {
+      try {
+        const frames = input.keyframesOf(name);
+        return Array.isArray(frames) && frames.length > 0 ? frames : null;
+      } catch (_lookupError) {
+        return null;
+      }
+    }
+    : keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
   if (!lookup) return null;
-  let parsed = null;
-  try {
-    parsed = parseAnimationShorthand(style.animation);
-  } catch (_parseError) {
-    return null;
-  }
-  if (parsed === null) return null;
-  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const records = resolveAnimationRecordsForStyle(style);
+  if (!records) return null;
+  const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
   const elapsedMs = timeMs - startMs;
-  const transformCtx = {
-    viewport: input.viewport && typeof input.viewport === 'object'
-      ? input.viewport
-      : { width: 0, height: 0 },
-    parentFontSize: Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0
-      ? Number(style.fontSize)
-      : 16,
-    rootFontSize: Number.isFinite(Number(input.rootFontSize)) ? Number(input.rootFontSize) : DEFAULT_ROOT_FONT_SIZE,
-  };
+  const viewport = input.viewport && typeof input.viewport === 'object'
+    ? { width: Number(input.viewport.width) || 0, height: Number(input.viewport.height) || 0 }
+    : { width: 0, height: 0 };
+  const rootFontSize = Number.isFinite(Number(input.rootFontSize)) ? Number(input.rootFontSize) : DEFAULT_ROOT_FONT_SIZE;
+  const fontSize = Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0 ? Number(style.fontSize) : 16;
+  const transformCtx = { viewport, parentFontSize: fontSize, rootFontSize };
+  const lengthCtx = { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width || fontSize };
   const currentColor = Array.isArray(style.color)
     ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
     : null;
-  // Static transform for missing-endpoint synthesis: an explicit `staticTransform`
-  // input wins, then the inline matrix, then a side-table `transformRef` — normalized
-  // styles carry the ref with `transform: null`, so the raw ref must resolve rather
-  // than defaulting to identity.
+
   let resolvedStaticTransform = null;
   try {
     resolvedStaticTransform = normalizeMatrix(input.staticTransform);
@@ -1504,96 +1941,133 @@ export function sampleAnimatedStyle(input = {}) {
       resolvedStaticTransform = null;
     }
   }
-  let out = null;
-  for (const spec of records) {
-    if (!spec || typeof spec !== 'object') continue;
-    const name = typeof spec.name === 'string' && spec.name.trim() ? spec.name.trim() : null;
-    if (!name) continue;
-    const frames = lookup(name);
-    if (!frames) continue;
-    let sampled = null;
-    try {
-      sampled = sampleAnimationProgress(spec, elapsedMs);
-    } catch (_sampleError) {
-      sampled = null;
+
+  let staticShadowLayers = null;
+  const getStaticShadowLayers = () => {
+    if (staticShadowLayers === null) {
+      const raw = resolveSideRef(input.sideTables, 'shadow', style.shadowRef);
+      staticShadowLayers = raw ? normalizeShadows(raw).map((layer) => ({
+        x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
+      })) : [];
     }
-    if (!sampled || !Number.isFinite(sampled.progress)) continue;
-    const easeLocal = (local) => {
-      try {
-        const evaluated = evaluateTimingFunction(spec.timingFunction, local);
-        return Number.isFinite(evaluated) ? Math.min(1, Math.max(0, evaluated)) : local;
-      } catch (_timingError) {
-        // Keep the segment fraction when the timing spec cannot be evaluated.
-        return local;
-      }
+    return staticShadowLayers;
+  };
+
+  const baseBorderWidth = Number.isFinite(Number(style.borderWidth))
+    ? Number(style.borderWidth)
+    : (Array.isArray(style.borderWidths) ? Math.max(0, ...style.borderWidths.map((v) => Number(v) || 0)) : 0);
+  const synthStatic = {
+    opacity: Number.isFinite(Number(style.opacity)) ? Number(style.opacity) : 1,
+    transform: resolvedStaticTransform || 'none',
+    color: style.color !== undefined && style.color !== null ? style.color : [0, 0, 0, 1],
+    bgColor: style.bgColor !== undefined && style.bgColor !== null ? style.bgColor : [0, 0, 0, 0],
+    borderColor: style.borderColor !== undefined && style.borderColor !== null ? style.borderColor : [0, 0, 0, 1],
+    borderWidth: baseBorderWidth,
+    borderStyle: style.borderStyle !== undefined && style.borderStyle !== null
+      ? style.borderStyle
+      : (baseBorderWidth > 0 ? BORDER_STYLE.SOLID : BORDER_STYLE.NONE),
+    shadow: getStaticShadowLayers(),
+  };
+
+  const stopsMemo = input.__stopsMemo instanceof Map ? input.__stopsMemo : new Map();
+  const stopsForKind = (kind, frames) => {
+    if (kind === 'bgColor') return stopsForExtractor(frames, extractBackgroundColorDecl);
+    if (kind === 'borderColor') return stopsForExtractor(frames, extractBorderColorDecl);
+    if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
+    if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
+    const directProp = kind === 'shadow' ? 'box-shadow' : kind;
+    return keyframeStopsFor(frames, directProp);
+  };
+
+  const evalProperty = (kind) => {
+    const parseFns = {
+      opacity: parseAnimatedOpacity,
+      transform: (raw) => parseAnimatedTransform(raw, transformCtx),
+      color: (raw) => parseAnimatedColor(raw, currentColor),
+      bgColor: (raw) => parseAnimatedColor(raw, currentColor),
+      borderColor: (raw) => parseAnimatedColor(raw, currentColor),
+      borderWidth: (raw) => parseAnimatedLengthPx(raw, lengthCtx),
+      borderStyle: parseAnimatedBorderStyle,
+      shadow: (raw) => parseAnimatedShadowLayers(raw, currentColor, lengthCtx),
     };
-    const applySegments = (prop, synthValue, parseValue, mixValues) => {
-      const stops = keyframeStopsFor(frames, prop);
-      if (!stops) return null;
+    const parseValue = parseFns[kind];
+    let under = null;
+    for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+      const spec = records[recordIndex];
+      if (!spec || typeof spec !== 'object') continue;
+      const name = typeof spec.name === 'string' && spec.name.trim() ? spec.name.trim() : null;
+      if (!name) continue;
+      const frames = lookup(name);
+      if (!frames) continue;
+      const isPaused = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused';
+      const overrideElapsed = Array.isArray(input.recordElapsedMs) && Number.isFinite(input.recordElapsedMs[recordIndex]);
+      const recordElapsedMs = overrideElapsed
+        ? input.recordElapsedMs[recordIndex]
+        : (isPaused
+          ? (input.__pauseElapsedOverride && Number.isFinite(Number(spec.__pauseElapsedMs)) ? Number(spec.__pauseElapsedMs) : 0)
+          : elapsedMs);
+      const sampler = sampleRecordAtElapsed(spec, recordElapsedMs);
+      if (!sampler) continue;
+      let stopsByKind = stopsMemo.get(frames);
+      if (!stopsByKind) {
+        stopsByKind = new Map();
+        stopsMemo.set(frames, stopsByKind);
+      }
+      let stops = stopsByKind.get(kind);
+      if (stops === undefined) {
+        stops = stopsForKind(kind, frames);
+        stopsByKind.set(kind, stops);
+      }
+      if (!stops) continue;
+      const synthVal = under !== null ? under : synthStatic[kind];
       const full = stops.slice();
-      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue });
-      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue });
-      return interpolateAnimatedStops(
-        full,
-        Math.min(1, Math.max(0, sampled.progress)),
-        parseValue,
-        mixValues,
-        parseValue,
-        easeLocal,
-      );
-    };
-    const opacityStops = keyframeStopsFor(frames, 'opacity');
-    if (opacityStops) {
-      const value = applySegments(
-        'opacity',
-        Number.isFinite(Number(style.opacity)) ? Number(style.opacity) : 1,
-        parseAnimatedOpacity,
-        (a, b, f) => clamp01(a + (b - a) * f),
-      );
-      if (value !== null && value !== undefined) {
-        if (!out) out = {};
-        out.opacity = value;
+      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthVal, timingFunction: null });
+      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthVal, timingFunction: null });
+      let value = null;
+      if (kind === 'shadow') {
+        value = interpolateAnimatedShadows(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+      } else if (kind === 'borderStyle') {
+        value = interpolateDiscreteStops(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+      } else {
+        const mixer = kind === 'color' || kind === 'bgColor' || kind === 'borderColor'
+          ? mixAnimatedColors
+          : (kind === 'transform'
+            ? (a, b, f) => [
+              a[0] + (b[0] - a[0]) * f,
+              a[1] + (b[1] - a[1]) * f,
+              a[2] + (b[2] - a[2]) * f,
+              a[3] + (b[3] - a[3]) * f,
+              a[4] + (b[4] - a[4]) * f,
+              a[5] + (b[5] - a[5]) * f,
+            ]
+            : (a, b, f) => a + (b - a) * f);
+        value = interpolateAnimatedStops(full, sampler.progress, parseValue, mixer, parseValue, sampler.easeLocal, sampler.easeSegment);
       }
+      if (value !== null && value !== undefined) under = value;
     }
-    const transformStops = keyframeStopsFor(frames, 'transform');
-    if (transformStops) {
-      const value = applySegments(
-        'transform',
-        resolvedStaticTransform || 'none',
-        (raw) => parseAnimatedTransform(raw, transformCtx),
-        (a, b, f) => [
-          a[0] + (b[0] - a[0]) * f,
-          a[1] + (b[1] - a[1]) * f,
-          a[2] + (b[2] - a[2]) * f,
-          a[3] + (b[3] - a[3]) * f,
-          a[4] + (b[4] - a[4]) * f,
-          a[5] + (b[5] - a[5]) * f,
-        ],
-      );
-      if (value !== null && value !== undefined) {
-        if (!out) out = {};
-        out.transform = value.slice();
-      }
-    }
-    const colorProps = [
-      ['color', 'color', style.color],
-      ['background-color', 'bgColor', style.bgColor],
-      ['border-color', 'borderColor', style.borderColor],
-    ];
-    for (const [prop, field, synth] of colorProps) {
-      if (!keyframeStopsFor(frames, prop)) continue;
-      const value = applySegments(
-        prop,
-        synth !== undefined && synth !== null ? synth : [0, 0, 0, 0],
-        (raw) => parseAnimatedColor(raw, currentColor),
-        mixAnimatedColors,
-      );
-      if (value !== null && value !== undefined) {
-        if (!out) out = {};
-        out[field] = value.slice();
-      }
-    }
+    return under;
+  };
+
+  let out = null;
+  const put = (key, value, clone) => {
+    if (value === null || value === undefined) return;
+    if (!out) out = {};
+    out[key] = clone && Array.isArray(value) ? value.slice() : value;
+  };
+  const opacityVal = evalProperty('opacity');
+  put('opacity', opacityVal !== null && opacityVal !== undefined ? clamp01(opacityVal) : opacityVal, false);
+  put('transform', evalProperty('transform'), true);
+  put('color', evalProperty('color'), true);
+  put('bgColor', evalProperty('bgColor'), true);
+  put('borderColor', evalProperty('borderColor'), true);
+  const borderWidthVal = evalProperty('borderWidth');
+  if (borderWidthVal !== null && borderWidthVal !== undefined) {
+    if (!out) out = {};
+    out.borderWidth = Math.max(0, borderWidthVal);
+    out.borderWidths = [out.borderWidth, out.borderWidth, out.borderWidth, out.borderWidth];
   }
+  put('borderStyle', evalProperty('borderStyle'), false);
+  put('shadowRef', evalProperty('shadow'), false);
   return out;
 }
 
@@ -1835,6 +2309,12 @@ export function normalizeStyle(raw, sideTables, extras) {
     whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
+    ...((s.animationPlayState !== undefined || s['animation-play-state'] !== undefined)
+      ? { animationPlayState: s.animationPlayState !== undefined ? s.animationPlayState : s['animation-play-state'] }
+      : {}),
+    ...((s.animations !== undefined || (s.animationStyle && s.animationStyle.animations !== undefined))
+      ? { animations: s.animations !== undefined ? s.animations : s.animationStyle.animations }
+      : {}),
   };
 }
 
@@ -3541,13 +4021,47 @@ export function buildRenderPlan(input = {}) {
   const rawPseudoBackgroundLayersOf = typeof input.pseudoBackgroundLayersOf === 'function'
     ? input.pseudoBackgroundLayersOf
     : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
-  const animationKeyframesLookup = keyframesLookupOf(
+  const rawKeyframesLookup = keyframesLookupOf(
     input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes,
   );
+  const perPlanFramesMemo = new Map();
+  const animationKeyframesLookup = rawKeyframesLookup === null ? null : (name) => {
+    const key = String(name);
+    if (perPlanFramesMemo.has(key)) return perPlanFramesMemo.get(key);
+    const value = rawKeyframesLookup(key);
+    perPlanFramesMemo.set(key, value);
+    return value;
+  };
+  const animationStopsMemo = new Map();
   const animationTimeMsRaw = input.animationTimeMs !== undefined ? input.animationTimeMs : input.timeMs;
   const animationTimeMs = Number.isFinite(Number(animationTimeMsRaw)) ? Number(animationTimeMsRaw) : null;
   const animationSamplingActive = animationKeyframesLookup !== null && animationTimeMs !== null;
   const animationStartMs = Number.isFinite(Number(input.animationStartMs)) ? Number(input.animationStartMs) : 0;
+  const rawAnimationStyleOf = typeof input.animationStyleOf === 'function' ? input.animationStyleOf : null;
+  let animationSampleCount = 0;
+  let animationRunningSampleCount = 0;
+  const animationMetaTrack = input.__trackAnimationMeta !== false;
+  function hasRunningRecord(style, elapsedMs, overrideElapsed) {
+    const records = resolveAnimationRecordsForStyle(style) || [];
+    for (let i = 0; i < records.length; i += 1) {
+      const spec = records[i];
+      if (!spec || typeof spec !== 'object') continue;
+      const name = typeof spec.name === 'string' ? spec.name.trim() : '';
+      if (!name) continue;
+      const frames = animationKeyframesLookup(name);
+      if (!frames) continue;
+      const paused = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused';
+      if (paused) continue;
+      const isOverridden = Array.isArray(overrideElapsed) && Number.isFinite(overrideElapsed[i]);
+      const sampleTime = isOverridden ? overrideElapsed[i] : elapsedMs;
+      const durMs = Number(spec.duration) * 1000;
+      const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
+      const delayMs = Number(spec.delay || 0) * 1000;
+      const localMs = sampleTime - delayMs;
+      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6))) return true;
+    }
+    return false;
+  }
   const pseudoByNode = new Map();
   const pseudoByNodeId = new Map();
   let pseudoResolver = null;
@@ -3662,27 +4176,64 @@ export function buildRenderPlan(input = {}) {
     return getStyleOptional(node) || defaultNormalizedStyle();
   }
 
-  // M639: per-frame animation sampling. Returns a shallow style copy carrying the
-  // sampled paint overrides (opacity/transform/colors), or the base style
-  // unchanged when sampling is inactive (no clock/keyframes input) or no
-  // animation applies — keeping no-animation plans byte-identical.
-  function sampledStyleFor(style) {
-    if (!animationSamplingActive || !style || typeof style.animation !== 'string' || !style.animation.trim()) {
-      return style;
+  // M639/M655/M670: per-frame animation sampling. Returns a shallow style copy carrying the
+  // sampled paint overrides (opacity/transform/colors/border widths/border style/shadowRef),
+  // or the base style unchanged when sampling is inactive (no clock/keyframes input) or no
+  // animation applies — keeping no-animation plans byte-identical. Optional `animationStyleOf`
+  // supplies structured `getAnimationStyle` records (`{ animations }`); `animationPauseEntryOf`
+  // returns `{ pausedElapsedMs: number[] }` per node/pseudo for runtime mid-flight pause tracking.
+  function sampledStyleFor(style, originNode, pseudo) {
+    if (!animationSamplingActive || !style) return style;
+    let structured = null;
+    if (typeof rawAnimationStyleOf === 'function') {
+      try {
+        structured = rawAnimationStyleOf(originNode, pseudo);
+      } catch (_animStyleError) {
+        structured = null;
+      }
+    }
+    const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
+    if (!hasShorthand && !structured) return style;
+    let effectiveStyle = style;
+    if (structured) {
+      const records = structured.animations !== undefined ? structured.animations : structured;
+      if (records && (Array.isArray(records) || typeof records === 'object')) {
+        effectiveStyle = { ...style, animations: records };
+      }
+    }
+    let overrideRecordElapsedMs = null;
+    if (typeof input.animationPauseEntryOf === 'function') {
+      let pauseEntry = null;
+      try {
+        pauseEntry = input.animationPauseEntryOf(originNode, pseudo, effectiveStyle);
+      } catch (_pauseError) {
+        pauseEntry = null;
+      }
+      if (pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)) {
+        overrideRecordElapsedMs = pauseEntry.recordElapsedMs;
+      }
     }
     let animated = null;
     try {
       animated = sampleAnimatedStyle({
-        style,
+        style: effectiveStyle,
+        recordElapsedMs: overrideRecordElapsedMs,
         keyframesOf: animationKeyframesLookup,
         timeMs: animationTimeMs,
         startMs: animationStartMs,
         viewport: { width: viewport.width, height: viewport.height },
         rootFontSize,
         sideTables,
+        __skipLookupWrap: true,
+        __pauseElapsedOverride: true,
+        __stopsMemo: animationStopsMemo,
       });
     } catch (_sampleError) {
       animated = null;
+    }
+    if (animationMetaTrack) {
+      animationSampleCount += 1;
+      if (hasRunningRecord(effectiveStyle, animationTimeMs - animationStartMs, overrideRecordElapsedMs)) animationRunningSampleCount += 1;
     }
     if (!animated) return style;
     const out = { ...style };
@@ -3694,6 +4245,10 @@ export function buildRenderPlan(input = {}) {
     if (animated.color !== undefined) out.color = animated.color.slice();
     if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
     if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
+    if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
+    if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
+    if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
+    if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
     return out;
   }
 
@@ -4939,7 +5494,7 @@ export function buildRenderPlan(input = {}) {
   }
 
   function visitPseudo(entry, ctx) {
-    const style = sampledStyleFor(pseudoStyleFor(entry));
+    const style = sampledStyleFor(pseudoStyleFor(entry), entry.originNode, entry.pseudo);
     if (style.display === DISPLAY.NONE) return;
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     if (!visible) return;
@@ -5051,7 +5606,7 @@ export function buildRenderPlan(input = {}) {
       return;
     }
     const rawStyle = getRawStyle(node);
-    const style = sampledStyleFor(getStyle(node));
+    const style = sampledStyleFor(getStyle(node), node, undefined);
     if (style.display === DISPLAY.NONE) return;
     const rect = getLayoutRect(node);
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
@@ -5119,7 +5674,7 @@ export function buildRenderPlan(input = {}) {
   for (const item of items) pageSet.add(item.texOrAtlasPage);
   const texturePages = [...pageSet].sort((a, b) => a - b);
 
-  return {
+  const plan = {
     items,
     boxes,
     textRuns,
@@ -5131,6 +5686,17 @@ export function buildRenderPlan(input = {}) {
     gradTable: gradientTable.build(),
     viewport,
   };
+  if (animationSamplingActive && animationSampleCount > 0) {
+    Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {
+      value: Object.freeze({
+        count: animationSampleCount,
+        runningCount: animationRunningSampleCount,
+        timeMs: animationTimeMs,
+      }),
+      enumerable: false,
+    });
+  }
+  return plan;
 }
 
 /**

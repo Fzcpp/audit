@@ -729,19 +729,30 @@ export function createCanvasTexturePresenter(options = {}) {
     }
 
     if (backend) {
+      // A disposed backend rejects every entry point with DISPOSED; degrade
+      // through the chain so a previously minted host canvas still resolves
+      // (M694). Only DISPOSED falls through; other failures propagate.
+      const callBackend = (fn) => {
+        try {
+          return fn();
+        } catch (err) {
+          if (err && err.code === CODES.DISPOSED) return null;
+          throw err;
+        }
+      };
       if (typeof backend.getOrCreateHostCanvas === 'function') {
-        const c = backend.getOrCreateHostCanvas(element);
+        const c = callBackend(() => backend.getOrCreateHostCanvas(element));
         if (c) return { canvas: c, backend };
       }
       if (typeof backend.getHostCanvas === 'function') {
-        const c = backend.getHostCanvas(element);
+        const c = callBackend(() => backend.getHostCanvas(element));
         if (c) return { canvas: c, backend };
       }
       if (typeof backend.getContext === 'function') {
-        const ctx = backend.getContext(element, '2d');
+        const ctx = callBackend(() => backend.getContext(element, '2d'));
         if (ctx && ctx.canvas) return { canvas: unwrapSource(ctx.canvas), backend };
         if (typeof backend.getHostCanvas === 'function') {
-          const c = backend.getHostCanvas(element);
+          const c = callBackend(() => backend.getHostCanvas(element));
           if (c) return { canvas: c, backend };
         }
       }
@@ -791,8 +802,17 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function syncBackendSize(element, backend) {
+    // A disposed backend rejects syncElement with DISPOSED synchronously; wrap
+    // so the presenter degrades to the backend's last-known-version path
+    // (getDirtyVersion also rejects after dispose, so resolveDirtyVersion
+    // falls back to canvas version signals / always-upload) instead of
+    // crashing the upload (M694). Only DISPOSED is swallowed.
     if (backend && typeof backend.syncElement === 'function' && element) {
-      backend.syncElement(element);
+      try {
+        backend.syncElement(element);
+      } catch (err) {
+        if (!err || err.code !== CODES.DISPOSED) throw err;
+      }
     }
   }
 
@@ -804,7 +824,14 @@ export function createCanvasTexturePresenter(options = {}) {
       return { mode: 'dirty-flag', token: resolved.dirtyFlag === true };
     }
     if (resolved.backend && typeof resolved.backend.getDirtyVersion === 'function' && element) {
-      const v = resolved.backend.getDirtyVersion(element);
+      // A disposed backend rejects getDirtyVersion with DISPOSED; fall through
+      // to canvas version signals / always-upload (M694).
+      let v = null;
+      try {
+        v = resolved.backend.getDirtyVersion(element);
+      } catch (err) {
+        if (!err || err.code !== CODES.DISPOSED) throw err;
+      }
       if (typeof v === 'number') return { mode: 'version', token: v };
     }
     if (canvas) {

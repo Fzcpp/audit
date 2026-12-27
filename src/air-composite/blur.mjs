@@ -204,8 +204,19 @@ export function normalizeRadii(radius, width, height) {
     return [r, r, r, r];
   }
   if (Array.isArray(radius) || ArrayBuffer.isView(radius)) {
-    if (radius.length === 4) return [norm(radius[0]), norm(radius[1]), norm(radius[2]), norm(radius[3])];
+    if (radius.length >= 4) return [norm(radius[0]), norm(radius[1]), norm(radius[2]), norm(radius[3])];
     if (radius.length === 1) return [norm(radius[0]), norm(radius[0]), norm(radius[0]), norm(radius[0])];
+    if (radius.length === 2) {
+      const a = norm(radius[0]);
+      const b = norm(radius[1]);
+      return [a, b, a, b];
+    }
+    if (radius.length === 3) {
+      const a = norm(radius[0]);
+      const b = norm(radius[1]);
+      const c = norm(radius[2]);
+      return [a, b, c, b];
+    }
   }
   if (radius && typeof radius === 'object') {
     return [
@@ -221,9 +232,13 @@ export function normalizeRadii(radius, width, height) {
 export function normalizeTintColor(tintColor) {
   if (tintColor === undefined || tintColor === null) return [0, 0, 0, 0];
   if (Array.isArray(tintColor) || ArrayBuffer.isView(tintColor)) {
-    const r = Number(tintColor[0] || 0);
-    const g = Number(tintColor[1] || 0);
-    const b = Number(tintColor[2] || 0);
+    const num = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+    const r = num(tintColor[0]);
+    const g = num(tintColor[1]);
+    const b = num(tintColor[2]);
     const a = tintColor.length > 3 ? Number(tintColor[3]) : 1;
     const scale = Math.max(r, g, b) > 1.0001 ? 1 / 255 : 1;
     return [
@@ -234,7 +249,7 @@ export function normalizeTintColor(tintColor) {
     ];
   }
   if (typeof tintColor === 'string') {
-    const hex = /^#([0-9a-f]{3,8})$/i.exec(tintColor.trim());
+    const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(tintColor.trim());
     if (hex) {
       let h = hex[1];
       if (h.length === 3 || h.length === 4) h = h.split('').map((c) => c + c).join('');
@@ -244,13 +259,14 @@ export function normalizeTintColor(tintColor) {
       const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
       return [r, g, b, a];
     }
+    throw new TypeError(`normalizeTintColor: unsupported color string '${tintColor}'`);
   }
-  if (typeof tintColor === 'object') {
+  if (typeof tintColor === 'object' && !ArrayBuffer.isView(tintColor)) {
     return normalizeTintColor([
-      tintColor.r,
-      tintColor.g,
-      tintColor.b,
-      tintColor.a !== undefined ? tintColor.a : 1,
+      tintColor.r !== undefined ? tintColor.r : tintColor.red,
+      tintColor.g !== undefined ? tintColor.g : tintColor.green,
+      tintColor.b !== undefined ? tintColor.b : tintColor.blue,
+      tintColor.a !== undefined ? tintColor.a : tintColor.alpha !== undefined ? tintColor.alpha : 1,
     ]);
   }
   throw new TypeError('normalizeTintColor: unsupported tintColor format');
@@ -987,6 +1003,15 @@ export function runBackdropPass(options = {}) {
       ? vpRaw[3]
       : undefined;
 
+  let opacity = 1;
+  if (options.opacity !== undefined) {
+    opacity = Number(options.opacity);
+    if (!Number.isFinite(opacity)) {
+      throw new RangeError(`runBackdropPass: opacity must be finite, got ${String(options.opacity)}`);
+    }
+    opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
+  }
+  const tint = normalizeTintColor(tintColor);
   const plan = backdropFilterPassPlan({
     rect: region,
     radius,
@@ -1016,7 +1041,7 @@ export function runBackdropPass(options = {}) {
     released: 0,
     peakInUse: 0,
     earlyRelease,
-    tintColor: normalizeTintColor(tintColor),
+    tintColor: tint,
     plan,
   };
 
@@ -1057,7 +1082,6 @@ export function runBackdropPass(options = {}) {
   };
 
   try {
-    const tint = result.tintColor;
     const programs = options.programs || createCompositePrograms(gl);
     if (!programs) throw new Error('runBackdropPass: composite programs are unavailable');
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
@@ -1305,8 +1329,8 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_rect', plan.clampedRect);
     setUniform4f(gl, programs, 'composite', 'u_window', plan.windowRect);
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
-    setUniform4f(gl, programs, 'composite', 'u_tintColor', tint);
-    setUniform1f(gl, programs, 'composite', 'u_opacity', options.opacity !== undefined ? Number(options.opacity) : 1);
+    setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
+    setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
     drawQuad(gl, state);
     result.passCount += 1;
     result.passes.push({

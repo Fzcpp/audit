@@ -177,6 +177,10 @@ export function createTextureManager(options = {}) {
   let totalBindChanges = 0;
   let suppressedBindsFrame = 0;
   let suppressedBindsTotal = 0;
+  let texturesCreatedTotal = 0;
+  let texturesReleasedTotal = 0;
+  let budgetRejectionsTotal = 0;
+  let peakTextureBytes = 0;
 
   // Bind caches are keyed by texture unit; a missing key means the GL binding for
   // that unit is unknown (external code may have bound anything), so the next bind
@@ -341,6 +345,7 @@ export function createTextureManager(options = {}) {
     if (typeof gl.deleteTexture === 'function') {
       gl.deleteTexture(rec.handle);
     }
+    texturesReleasedTotal += 1;
     totalTextureBytes -= rec.byteLength;
     for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
       if (Object.is(boundHandle, rec.handle)) {
@@ -412,6 +417,7 @@ export function createTextureManager(options = {}) {
 
       const byteLength = width * height * enums.bytesPerPixel;
       if (totalTextureBytes + byteLength > maxTextureBytes) {
+        budgetRejectionsTotal += 1;
         throw new RangeError(
           `createTexture: texture budget exceeded (${totalTextureBytes} + ${byteLength} > ${maxTextureBytes} bytes)`,
         );
@@ -506,6 +512,8 @@ export function createTextureManager(options = {}) {
         primaryBoundTexId = texId;
       }
       totalTextureBytes += byteLength;
+      texturesCreatedTotal += 1;
+      if (totalTextureBytes > peakTextureBytes) peakTextureBytes = totalTextureBytes;
       return texId;
     },
 
@@ -647,6 +655,25 @@ export function createTextureManager(options = {}) {
         bindChanges: totalBindChanges,
         suppressedBinds: suppressedBindsTotal,
         suppressedBindsFrame,
+        created: texturesCreatedTotal,
+        released: texturesReleasedTotal,
+        budgetRejections: budgetRejectionsTotal,
+        peakTextureBytes,
+      };
+    },
+
+    // Live budget/headroom view; separate from getStats() and getCumulativeStats()
+    // whose key sets are pinned by existing contract tests.
+    getBudgetStats() {
+      return {
+        textures: byId.size,
+        totalTextureBytes,
+        maxTextureBytes,
+        remainingTextureBytes: Number.isFinite(maxTextureBytes)
+          ? Math.max(0, maxTextureBytes - totalTextureBytes)
+          : Infinity,
+        peakTextureBytes,
+        budgetRejections: budgetRejectionsTotal,
       };
     },
 

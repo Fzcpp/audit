@@ -136,7 +136,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -144,7 +144,7 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getVerticalAlign?, getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
  *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, source: 'js'|'wasm', stats }`
  *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
@@ -160,8 +160,10 @@ export function createWasmLayoutAdapter(options = {}) {
  * `{ style, content?, marginAuto? }` 描述对象）；`getPseudoBox` 为同一契约别名（优先于 getPseudoStyle）；
  * `getPseudoContent(originNode, pseudo)` 返回 CSS content / 原始文本 / `{ content | text }`。伪元素盒
  * 以源元素首（::before）/尾（::after）子项参与布局并写入 `pseudos`；未提供伪元素回调时 `pseudos` 为空
- * Map 且节点布局与旧行为一致。`measureTextRun`、`getMarginAuto`、`getPseudoStyle`、`getPseudoBox`、
+ * Map 且节点布局与旧行为一致。`measureTextRun`、`getMarginAuto`、`getVerticalAlign`、`getPseudoStyle`、`getPseudoBox`、
  * `getPseudoContent` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
+ * `getVerticalAlign(node)` 返回 `baseline|top|middle|bottom|text-top|text-bottom`
+ * 字符串（M658 旁路通道，未声明/空串偏移为 0，显式 `baseline` 对齐行基线），也可由 style 字符串字段给出（见 js-layout.mjs）。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -172,6 +174,7 @@ export function createLayoutEngine(options = {}) {
     getRootFontSize: opts.getRootFontSize,
     rootFontSize: opts.rootFontSize,
     getMarginAuto: opts.getMarginAuto,
+    getVerticalAlign: opts.getVerticalAlign,
     getPseudoStyle: opts.getPseudoStyle,
     getPseudoBox: opts.getPseudoBox,
     getPseudoContent: opts.getPseudoContent,

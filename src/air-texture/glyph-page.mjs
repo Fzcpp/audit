@@ -59,6 +59,11 @@ export function createGlyphPageAllocator(options = {}) {
   let penX = padding;
   let penY = padding;
   let rowHeight = 0;
+  let allocatedCount = 0;
+  let allocatedPixels = 0;
+  let failedAllocs = 0;
+  let blitCount = 0;
+  let blitBytes = 0;
 
   function alloc(size = {}) {
     if (!size || typeof size !== 'object') {
@@ -78,12 +83,15 @@ export function createGlyphPageAllocator(options = {}) {
     }
 
     if (nextX + w > maxX || nextY + h > maxY) {
+      failedAllocs += 1;
       return null;
     }
 
     penX = nextX + w + gap;
     penY = nextY;
     rowHeight = nextRowHeight;
+    allocatedCount += 1;
+    allocatedPixels += w * h;
     return { x: nextX, y: nextY };
   }
 
@@ -127,6 +135,8 @@ export function createGlyphPageAllocator(options = {}) {
       const dstStart = ((y + row) * width + x) * channels;
       pixels.set(src.subarray(srcStart, srcStart + rowBytes), dstStart);
     }
+    blitCount += 1;
+    blitBytes += w * h * channels;
     return { x, y, width: w, height: h };
   }
 
@@ -139,9 +149,39 @@ export function createGlyphPageAllocator(options = {}) {
     penX = padding;
     penY = padding;
     rowHeight = 0;
+    allocatedCount = 0;
+    allocatedPixels = 0;
+    failedAllocs = 0;
+    blitCount = 0;
+    blitBytes = 0;
   }
 
-  const api = { alloc, blit, getPixels, clear };
+  // Occupancy snapshot for callers deciding when to retire a page. Allocated
+  // pixels exclude padding/gap and shelf waste, so occupancy under-reports
+  // true shelf usage; pen position and failedAllocs show the waste pressure.
+  function getStats() {
+    const totalPixels = width * height;
+    return {
+      width,
+      height,
+      format,
+      channels,
+      padding,
+      gap,
+      allocated: allocatedCount,
+      allocatedPixels,
+      totalPixels,
+      occupancy: totalPixels > 0 ? allocatedPixels / totalPixels : 0,
+      failedAllocs,
+      blits: blitCount,
+      blitBytes,
+      penX,
+      penY,
+      rowHeight,
+    };
+  }
+
+  const api = { alloc, blit, getPixels, clear, reset: clear, getStats };
   Object.defineProperties(api, {
     width: { value: width, enumerable: false },
     height: { value: height, enumerable: false },

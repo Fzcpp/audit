@@ -131,9 +131,6 @@ function registerWrappedOwner(context, owner) {
         const name = String(prop);
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
         bound.set(prop, (...args) => {
-          if (paint) {
-            for (const owner of owners) owner.onMutate();
-          }
           if (SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
             // Each owner resolver fully unwraps (VElement/__raw/canvasRef
             // chains) or returns the source unchanged when it does not know
@@ -150,7 +147,13 @@ function registerWrappedOwner(context, owner) {
             }
             args[0] = resolved;
           }
-          return Reflect.apply(target[prop], target, args);
+          const result = Reflect.apply(target[prop], target, args);
+          // Bump dirty only after the host call succeeds: a throwing paint or a
+          // throwing source resolver must not advance the version (M694).
+          if (paint) {
+            for (const owner of owners) owner.onMutate();
+          }
+          return result;
         });
       }
       return bound.get(prop);
@@ -903,8 +906,9 @@ export function createCanvasBackend(options = {}) {
       } else {
         return null;
       }
+      const encoded = quality === undefined ? encodeCanvas.toDataURL(mime) : encodeCanvas.toDataURL(mime, quality);
       toDataURLFallbackEncodes += 1;
-      return quality === undefined ? encodeCanvas.toDataURL(mime) : encodeCanvas.toDataURL(mime, quality);
+      return encoded;
     } catch {
       return null;
     }

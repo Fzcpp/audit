@@ -183,11 +183,15 @@ export function createFboPool(options = {}) {
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
     const renderbufferTarget = enumOf(gl, 'RENDERBUFFER');
 
-    const framebuffer = gl.createFramebuffer();
-    const texture = gl.createTexture();
+    let framebuffer = null;
+    let texture = null;
     let renderbuffer = null;
 
     try {
+      framebuffer = gl.createFramebuffer();
+      if (!framebuffer) throw new Error('createFboPool: gl.createFramebuffer returned null');
+      texture = gl.createTexture();
+      if (!texture) throw new Error('createFboPool: gl.createTexture returned null');
       callIf(gl, 'bindTexture', textureTarget, texture);
       trackedTexture = texture;
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MIN_FILTER'), enumOf(gl, 'LINEAR'));
@@ -209,20 +213,24 @@ export function createFboPool(options = {}) {
       }
 
       if (withDepthStencil) {
-        renderbuffer = callIf(gl, 'createRenderbuffer') || null;
-        if (renderbuffer && typeof gl.renderbufferStorage === 'function') {
-          callIf(gl, 'bindRenderbuffer', renderbufferTarget, renderbuffer);
-          trackedRenderbuffer = renderbuffer;
-          gl.renderbufferStorage(renderbufferTarget, enumOf(gl, 'DEPTH24_STENCIL8'), bw, bh);
-          callIf(
-            gl,
-            'framebufferRenderbuffer',
-            drawTarget,
-            enumOf(gl, 'DEPTH_STENCIL_ATTACHMENT'),
-            renderbufferTarget,
-            renderbuffer,
-          );
+        if (
+          typeof gl.createRenderbuffer !== 'function'
+          || typeof gl.renderbufferStorage !== 'function'
+          || typeof gl.framebufferRenderbuffer !== 'function'
+        ) {
+          throw new Error('createFboPool: needDepth requires createRenderbuffer, renderbufferStorage and framebufferRenderbuffer');
         }
+        renderbuffer = gl.createRenderbuffer();
+        if (!renderbuffer) throw new Error('createFboPool: gl.createRenderbuffer returned null');
+        callIf(gl, 'bindRenderbuffer', renderbufferTarget, renderbuffer);
+        trackedRenderbuffer = renderbuffer;
+        gl.renderbufferStorage(renderbufferTarget, enumOf(gl, 'DEPTH24_STENCIL8'), bw, bh);
+        gl.framebufferRenderbuffer(
+          drawTarget,
+          enumOf(gl, 'DEPTH_STENCIL_ATTACHMENT'),
+          renderbufferTarget,
+          renderbuffer,
+        );
       }
 
       if (typeof gl.checkFramebufferStatus === 'function') {
@@ -432,6 +440,7 @@ export function createFboPool(options = {}) {
   }
 
   function clearIdle() {
+    assertNotDisposed('clearIdle');
     for (const list of Array.from(buckets.values())) {
       for (const slot of list.slice()) {
         if (!slot.inUse) destroySlot(slot);

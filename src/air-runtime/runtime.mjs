@@ -43,8 +43,19 @@
  *     `@keyframes` frames provider (function/Map/array/object; see `sampleAnimatedStyle`) sampled
  *     per frame in `buildRenderPlan` against the virtual clock (`animationTimeMs` = frame
  *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin).
- *     Animated opacity/transform/colors apply to elements and pseudo-elements; absent providers
- *     or clock leave plans byte-identical to the static-style path.
+ *     Animated opacity/transform/colors/border-color/border-width/border-style/box-shadow and
+ *     background-color apply to elements and pseudo-elements; absent providers or clock leave
+ *     plans byte-identical to the static-style path. When `styleResolver.getAnimationStyle`
+ *     exists (or `deps.animationStyleOf` / `deps.getAnimationStyle` is given), structured
+ *     `animations` records feed sampling too (preserving keyword-colliding names like `paused`);
+ *     `deps.animationAutoPlay` (default `true` when a keyframes provider is configured) drives
+ *     render-only frames for time-dependent animations without caller dirty marks and tracks
+ *     mid-flight pause/resume continuity (`running -> paused` freezes at the current position,
+ *     resuming continues from it). Set `deps.animationAutoPlay: false` to disable the runtime
+ *     pause tracker and self-scheduling (pure plans keep origin-freeze). Dynamic `setKeyframes`
+ *     updates on running animations are picked up on the next frame; for paused/static-only
+ *     animations call `runtime.invalidateKeyframes()` (or `markRenderOnlyDirty()`) to force a
+ *     render-only rebuild that picks up the new frames without re-running style or layout.
  *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
  *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
  *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
@@ -99,8 +110,10 @@
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
+  AIR_PLAN_ANIMATION_META,
   buildRenderPlan,
   createDrawRenderPlan,
   createGradientTableBuilder,
@@ -373,6 +386,146 @@ export function createAirRuntime(deps) {
     keyframesProvider = (name) => styleResolver.getKeyframes(name);
   }
   if (keyframesProvider === undefined) keyframesProvider = null;
+
+  // M670: structured animation records channel (`getAnimationStyle(node, pseudo)`).
+  // Explicit `deps.animationStyleOf` / `deps.getAnimationStyle` wins over the resolver method;
+  // absent both leaves sampling on `style.animation` shorthand strings (byte-identical fallback).
+  let animationStyleProvider = null;
+  if (typeof deps.animationStyleOf === 'function') animationStyleProvider = deps.animationStyleOf;
+  else if (typeof deps.getAnimationStyle === 'function') animationStyleProvider = deps.getAnimationStyle;
+  else if (styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getAnimationStyle === 'function') {
+    animationStyleProvider = (node, pseudo) => styleResolver.getAnimationStyle(node, pseudo);
+  }
+  const trackAnimations = deps.animationAutoPlay !== false && keyframesProvider !== null && keyframesProvider !== undefined;
+
+  function makeAnimationState() {
+    return {
+      active: false,
+      lastTimeMs: null,
+      lastBuiltWallMs: null,
+      forceNextRebuild: false,
+      // originNode -> Map<pseudoKey('' for element, '::before' etc. for pseudo), Array<{ wasPaused, frozenElapsed }>>
+      pauseByNode: new Map(),
+    };
+  }
+  let animState = makeAnimationState();
+
+  function readKeyframesForStyle(node, pseudo) {
+    if (!animationStyleProvider) return null;
+    try {
+      const raw = animationStyleProvider(node, pseudo);
+      return raw && typeof raw === 'object' ? raw : null;
+    } catch (_animStyleError) {
+      return null;
+    }
+  }
+
+  function resolveRecordsForAnimState(style, structured) {
+    let base = null;
+    if (structured) {
+      const r = structured.animations !== undefined ? structured.animations : structured;
+      if (Array.isArray(r)) base = r.slice();
+      else if (r && typeof r === 'object') base = [r];
+    }
+    if (!base) {
+      if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return [];
+      try {
+        const parsed = parseAnimationShorthand(style.animation);
+        if (parsed === null) return [];
+        base = Array.isArray(parsed) ? parsed : [parsed];
+      } catch (_parseError) {
+        return [];
+      }
+    }
+    const psRaw = style && style.animationPlayState !== undefined ? style.animationPlayState : (style ? style['animation-play-state'] : undefined);
+    if (psRaw !== undefined && psRaw !== null) {
+      const list = typeof psRaw === 'string'
+        ? psRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : (Array.isArray(psRaw) ? psRaw.map((s) => String(s).trim().toLowerCase()) : []);
+      if (list.length > 0 && list.every((s) => s === 'running' || s === 'paused')) {
+        base = base.map((r, i) => ({ ...r, playState: list[i % list.length] }));
+      }
+    }
+    return base;
+  }
+
+  function isAnimationTimeDependentAt(spec, elapsedMs) {
+    const durMs = Number(spec.duration) * 1000;
+    const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
+    const delayMs = Number(spec.delay || 0) * 1000;
+    const localMs = elapsedMs - delayMs;
+    if (!Number.isFinite(durMs) || durMs < 0) return false;
+    if (!(iterations > 0) && iterations !== Infinity) return false;
+    if (localMs < 0) return true;
+    if (durMs === 0) return false;
+    return !Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6;
+  }
+
+  // Called by `buildRenderPlan` once per element/pseudo visit on each animation-driven build.
+  // Tracks `running -> paused` freeze instants and `paused -> running` resume continuity.
+  // Returns `{ recordElapsedMs: (number|null)[] }` for the sampler and records whether any
+  // time-dependent record still advances after this instant (stored in frameTracking.runningCount).
+  function advancePauseStateFor(originNode, pseudo, effectiveStyle) {
+    const pseudoKey = pseudo ? String(pseudo) : '';
+    let perOrigin = animState.pauseByNode.get(originNode);
+    if (!perOrigin) {
+      if (animState.pauseByNode.size >= 4096) {
+        const oldest = animState.pauseByNode.keys().next();
+        if (!oldest.done) animState.pauseByNode.delete(oldest.value);
+      }
+      perOrigin = new Map();
+      animState.pauseByNode.set(originNode, perOrigin);
+    }
+    const structured = readKeyframesForStyle(originNode, pseudo);
+    const records = resolveRecordsForAnimState(effectiveStyle, structured);
+    const elapsedNowMs = frameTracking.elapsedMs;
+    if (records.length === 0) {
+      perOrigin.delete(pseudoKey);
+      if (perOrigin.size === 0) animState.pauseByNode.delete(originNode);
+      return null;
+    }
+    let prevRecords = perOrigin.get(pseudoKey);
+    if (!Array.isArray(prevRecords) || prevRecords.length !== records.length) {
+      prevRecords = records.map((spec) => ({
+        wasPaused: typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused',
+        frozenElapsed: 0,
+        resumeOffsetMs: 0,
+      }));
+    }
+    const recordElapsedMs = [];
+    const nextRecords = [];
+    for (let i = 0; i < records.length; i++) {
+      const spec = records[i];
+      const prev = prevRecords[i];
+      const isPaused = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused';
+      const name = typeof spec.name === 'string' ? spec.name.trim() : '';
+      let hasFrames = false;
+      if (name) {
+        try {
+          const frames = keyframesProvider(name);
+          hasFrames = Array.isArray(frames) && frames.length > 0;
+        } catch (_kpError) {
+          hasFrames = false;
+        }
+      }
+      if (!isPaused) {
+        const resumeOffsetMs = prev.wasPaused ? prev.frozenElapsed - elapsedNowMs : prev.resumeOffsetMs;
+        const effectiveElapsed = elapsedNowMs + resumeOffsetMs;
+        if (hasFrames && isAnimationTimeDependentAt(spec, effectiveElapsed)) frameTracking.runningCount += 1;
+        recordElapsedMs.push(resumeOffsetMs !== 0 ? effectiveElapsed : null);
+        nextRecords.push({ wasPaused: false, frozenElapsed: 0, resumeOffsetMs });
+      } else {
+        const frozenAt = prev.wasPaused ? prev.frozenElapsed : (Number.isFinite(elapsedNowMs) ? elapsedNowMs + prev.resumeOffsetMs : prev.resumeOffsetMs);
+        recordElapsedMs.push(frozenAt);
+        nextRecords.push({ wasPaused: true, frozenElapsed: frozenAt, resumeOffsetMs: prev.resumeOffsetMs });
+      }
+    }
+    perOrigin.set(pseudoKey, nextRecords);
+    return { recordElapsedMs };
+  }
+
+  const frameTracking = { elapsedMs: 0, runningCount: 0 };
+
   let frameBoxExtrasCache = null;
   let frameBackgroundLayersCache = null;
   let framePseudoBackgroundLayersCache = null;
@@ -1197,6 +1350,7 @@ export function createAirRuntime(deps) {
     handleDirty,
     markRenderOnlyDirty,
     invalidateRenderOnly: markRenderOnlyDirty,
+    invalidateKeyframes,
     renderFrame,
     getLayoutBox,
     layoutBoxes,
@@ -1352,11 +1506,34 @@ export function createAirRuntime(deps) {
     return { accepted: true, renderOnly: true, scheduled: Boolean(scheduled) };
   }
 
+  function resolveFrameTimestampMs(timestamp) {
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) return timestamp;
+    const nowValue = readNow();
+    return nowValue !== null && Number.isFinite(nowValue) ? nowValue : null;
+  }
+
+  function invalidateKeyframes() {
+    if (!mounted || !root) return { accepted: false, scheduled: false };
+    animState.forceNextRebuild = true;
+    renderOnlyDirty = true;
+    const scheduled = scheduler.markDirty('keyframes');
+    return { accepted: true, scheduled: Boolean(scheduled) };
+  }
+
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
     if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
-      return { rendered: false, reason: 'clean' };
+      // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
+      // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
+      // so `@keyframes` edits and running animations advance without caller dirty marks.
+      // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
+      // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
+      if (trackAnimations && (animState.forceNextRebuild || animState.active)) {
+        renderOnlyDirty = true;
+      } else {
+        return { rendered: false, reason: 'clean' };
+      }
     }
     if (typeof scheduler.takePending === 'function') scheduler.takePending();
     const frameStart = readNow();
@@ -1452,6 +1629,11 @@ export function createAirRuntime(deps) {
       const layoutMs = layoutNeeded ? elapsed(layoutT0) : null;
 
       phase = 'build';
+      const planTimeMs = resolveFrameTimestampMs(timestamp);
+      const animOriginMs = Number.isFinite(Number(deps.animationStartMs)) ? Number(deps.animationStartMs) : 0;
+      frameTracking.elapsedMs = planTimeMs !== null ? planTimeMs - animOriginMs : 0;
+      frameTracking.runningCount = 0;
+      animState.forceNextRebuild = false;
       const buildT0 = readNow();
       const plan = buildRenderPlan({
         root,
@@ -1468,10 +1650,12 @@ export function createAirRuntime(deps) {
         pseudoElements: deps.pseudoElements,
         pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
         keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
-        animationTimeMs: typeof timestamp === 'number' && Number.isFinite(timestamp)
-          ? timestamp
-          : (readNow() === null ? undefined : readNow()),
+        animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
         animationStartMs: deps.animationStartMs,
+        animationStyleOf: animationStyleProvider || undefined,
+        animationPauseEntryOf: trackAnimations
+          ? (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle)
+          : undefined,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
@@ -1593,6 +1777,16 @@ export function createAirRuntime(deps) {
       if (renderOnlyFrame) renderOnlyFrames += 1;
       lastPlan = plan;
       lastPacked = drawPacked;
+      const animMeta = plan && plan[AIR_PLAN_ANIMATION_META];
+      if (trackAnimations) {
+        animState.active = animMeta ? (animMeta.runningCount > 0 || frameTracking.runningCount > 0) : false;
+        animState.lastTimeMs = animMeta ? animMeta.timeMs : planTimeMs;
+        // Keep future frames advancing without external dirty marks: mark scheduler dirty and
+        // request a follow-up frame via the scheduler (respecting coalescing and host rAF injection).
+        if (animState.active) {
+          scheduler.markDirty('animation');
+        }
+      }
       fullResolve = false;
       styleDirty = false;
       layoutDirty = false;
@@ -1683,6 +1877,7 @@ export function createAirRuntime(deps) {
       unsubscribeDirty = null;
     }
     scheduler.stop();
+    animState = makeAnimationState();
     return true;
   }
 

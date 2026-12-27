@@ -74,33 +74,37 @@ function safeGetParameter(gl, pname) {
 
 export const IDENTITY_MATRIX_2D = Object.freeze([1, 0, 0, 1, 0, 0]);
 
+function finiteMatrixElement(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
+  return n;
+}
+
 export function normalizeMatrix2D(matrix) {
   if (matrix === undefined || matrix === null) return Array.from(IDENTITY_MATRIX_2D);
   if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
     if (matrix.length === 6) {
-      return Array.from(matrix, (v) => {
-        const n = Number(v);
-        if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
-        return n;
-      });
+      return Array.from(matrix, finiteMatrixElement);
     }
     if (matrix.length === 16) {
       return [
-        Number(matrix[0]), Number(matrix[1]), Number(matrix[4]), Number(matrix[5]),
-        Number(matrix[12]), Number(matrix[13]),
+        finiteMatrixElement(matrix[0]), finiteMatrixElement(matrix[1]),
+        finiteMatrixElement(matrix[4]), finiteMatrixElement(matrix[5]),
+        finiteMatrixElement(matrix[12]), finiteMatrixElement(matrix[13]),
       ];
     }
     if (matrix.length === 9) {
-      return [Number(matrix[0]), Number(matrix[1]), Number(matrix[3]), Number(matrix[4]), Number(matrix[6]), Number(matrix[7])];
+      return [0, 1, 3, 4, 6, 7].map((i) => finiteMatrixElement(matrix[i]));
     }
   }
   if (matrix && typeof matrix === 'object') {
     if (Array.isArray(matrix.values) || ArrayBuffer.isView(matrix.values)) return normalizeMatrix2D(matrix.values);
     if (matrix.a !== undefined) {
       return [
-        Number(matrix.a), Number(matrix.b), Number(matrix.c),
-        Number(matrix.d), Number(matrix.tx !== undefined ? matrix.tx : matrix.e),
-        Number(matrix.ty !== undefined ? matrix.ty : matrix.f),
+        finiteMatrixElement(matrix.a), finiteMatrixElement(matrix.b), finiteMatrixElement(matrix.c),
+        finiteMatrixElement(matrix.d),
+        finiteMatrixElement(matrix.tx !== undefined ? matrix.tx : matrix.e),
+        finiteMatrixElement(matrix.ty !== undefined ? matrix.ty : matrix.f),
       ];
     }
   }
@@ -159,10 +163,12 @@ const UNSUPPORTED_CSS_BLEND_MODES = new Set([
  * non-separable blend modes (multiply, screen, overlay, ...); those are reported as
  * `supported: false` with `mode: 'unsupported'` instead of silently degrading to premult-over.
  * Supported modes: premult-over (default), straight-alpha, plus-lighter, none.
+ * A caller blend hook (`hasProgrammableHook`) only satisfies a mode from
+ * `UNSUPPORTED_CSS_BLEND_MODES`; unrecognized mode names stay unsupported.
  */
 export function classifyLayerBlendMode(blendMode, options = {}) {
   const hasHook = Boolean(options && options.hasProgrammableHook);
-  if (blendMode === undefined || blendMode === null) {
+  if (blendMode === undefined || blendMode === null || (typeof blendMode === 'string' && blendMode.trim() === '')) {
     return { mode: 'premult-over', requested: 'premult-over', cssBlendMode: 'normal', supported: true, reason: null };
   }
   if (typeof blendMode === 'number') {
@@ -208,8 +214,8 @@ export function classifyLayerBlendMode(blendMode, options = {}) {
     mode: 'unsupported',
     requested: key,
     cssBlendMode: key,
-    supported: hasHook,
-    reason: hasHook ? null : `unknown blend mode '${key}'`,
+    supported: false,
+    reason: `unknown blend mode '${key}'`,
   };
 }
 
@@ -275,6 +281,9 @@ export function normalizeBlendHook(gl, blend) {
     const es = blend.equationSeparate;
     if (!Array.isArray(es) && !ArrayBuffer.isView(es)) throw new TypeError('blend hook: equationSeparate must be [rgb, alpha]');
     if (es.length !== 2) throw new RangeError(`blend hook: equationSeparate must have exactly 2 entries, got ${es.length}`);
+    if (es[0] === undefined || es[0] === null || es[1] === undefined || es[1] === null) {
+      throw new TypeError('blend hook: equationSeparate entries must be non-null numbers or symbolic equation names');
+    }
     equation = resolveBlendEquation(gl, es[0]);
     equationAlpha = resolveBlendEquation(gl, es[1]);
   } else if (equationRaw !== undefined && equationRaw !== null) {
@@ -317,6 +326,27 @@ function compositeBlendFactors(gl, mode) {
     case 'premult-over':
     default:
       return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+  }
+}
+
+// Upload blend state, preferring the Separate entry points and falling back to the
+// non-separate WebGL1-era forms when a (mock/partial) context lacks them, so a requested
+// hook/mode is never silently dropped in favour of stale caller blend state. When the RGB
+// and alpha channels differ the non-separate fallback cannot express the request: apply the
+// RGB channel and leave alpha untouched rather than failing the draw.
+function applyBlendFuncSeparate(gl, factors) {
+  if (typeof gl.blendFuncSeparate === 'function') {
+    gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
+  } else if (typeof gl.blendFunc === 'function') {
+    gl.blendFunc(factors[0], factors[1]);
+  }
+}
+
+function applyBlendEquationSeparate(gl, equationRgb, equationAlpha) {
+  if (typeof gl.blendEquationSeparate === 'function') {
+    gl.blendEquationSeparate(equationRgb, equationAlpha);
+  } else if (typeof gl.blendEquation === 'function') {
+    gl.blendEquation(equationRgb);
   }
 }
 
@@ -454,6 +484,7 @@ export function createLayerCompositor(options = {}) {
   let skippedDraws = 0;
   let acquireCount = 0;
   let releaseCount = 0;
+  let disposed = false;
   const blendModesUsed = new Set();
 
   let resolvedDefaultProgram = null;
@@ -589,7 +620,7 @@ export function createLayerCompositor(options = {}) {
     ];
   }
 
-  function drawCompositeQuad(entry) {
+  function buildCompositeParams(entry) {
     const rect = entry.rect;
     const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
     // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
@@ -640,7 +671,20 @@ export function createLayerCompositor(options = {}) {
       targetFramebuffer: entry.parentFramebuffer,
       targetViewport: drawViewport.slice(),
     };
+    return params;
+  }
+
+  function drawCompositeQuad(entry) {
+    const params = buildCompositeParams(entry);
     entry.compositeParams = params;
+
+    if (entry.opacity <= 0) {
+      params.skipped = true;
+      skippedDraws += 1;
+      return params;
+    }
+
+    const { drawViewport, uvRect, quadMatrix, layerSize } = params;
 
     if (renderer && typeof renderer.compositeLayer === 'function') {
       renderer.compositeLayer(params);
@@ -650,11 +694,6 @@ export function createLayerCompositor(options = {}) {
     if (renderer && typeof renderer.compositeGroup === 'function') {
       renderer.compositeGroup(params);
       compositeDraws += 1;
-      return params;
-    }
-
-    if (entry.opacity <= 0) {
-      skippedDraws += 1;
       return params;
     }
 
@@ -670,18 +709,16 @@ export function createLayerCompositor(options = {}) {
     } else {
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
     }
-    if (typeof gl.blendFuncSeparate === 'function') {
+    {
       const factors = entry.blendHook
         ? entry.blendHook.factors
         : compositeBlendFactors(gl, entry.blendMode);
-      gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
+      applyBlendFuncSeparate(gl, factors);
     }
-    if (typeof gl.blendEquationSeparate === 'function') {
-      if (entry.blendHook && entry.blendHook.equation !== null) {
-        gl.blendEquationSeparate(entry.blendHook.equation, entry.blendHook.equationAlpha);
-      } else {
-        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
-      }
+    if (entry.blendHook && entry.blendHook.equation !== null) {
+      applyBlendEquationSeparate(gl, entry.blendHook.equation, entry.blendHook.equationAlpha);
+    } else {
+      applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
     }
 
     const program = resolveProgram();
@@ -729,6 +766,7 @@ export function createLayerCompositor(options = {}) {
   }
 
   function beginGroup(groupOptions = {}) {
+    if (disposed) throw new Error('createLayerCompositor: compositor has been disposed');
     const opts = typeof groupOptions === 'number' ? { opacity: groupOptions } : groupOptions || {};
     let opacity = opts.opacity === undefined || opts.opacity === null ? 1 : Number(opts.opacity);
     if (!Number.isFinite(opacity)) {
@@ -764,6 +802,23 @@ export function createLayerCompositor(options = {}) {
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
 
+    const rawClearColor = opts.clearColor === undefined || opts.clearColor === null
+      ? [0, 0, 0, 0]
+      : opts.clearColor;
+    if (!Array.isArray(rawClearColor) && !ArrayBuffer.isView(rawClearColor)) {
+      throw new TypeError('beginGroup: clearColor must be an [r, g, b, a] array');
+    }
+    if (rawClearColor.length !== 4) {
+      throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
+    }
+    const clearColor = [0, 1, 2, 3].map((i) => {
+      const n = Number(rawClearColor[i]);
+      if (!Number.isFinite(n)) {
+        throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
+      }
+      return n;
+    });
+
     // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
     // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
     const coordOffX = rect.x === 0 ? 0 : -rect.x;
@@ -778,7 +833,7 @@ export function createLayerCompositor(options = {}) {
       fboHandle = fboPool.acquire({
         width: rect.width,
         height: rect.height,
-        needDepth: opts.needDepth !== undefined ? Boolean(opts.needDepth) : true,
+        needDepth: opts.needDepth !== undefined && opts.needDepth !== null ? Boolean(opts.needDepth) : true,
       });
       acquireCount += 1;
 
@@ -838,7 +893,6 @@ export function createLayerCompositor(options = {}) {
       if (opts.clear !== false) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-        const clearColor = opts.clearColor || [0, 0, 0, 0];
         if (typeof gl.clearColor === 'function') {
           gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
         }
@@ -851,13 +905,8 @@ export function createLayerCompositor(options = {}) {
       }
 
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      if (typeof gl.blendFuncSeparate === 'function') {
-        const factors = interiorBlendFactors(gl, premultiplied);
-        gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
-      }
-      if (typeof gl.blendEquationSeparate === 'function') {
-        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
-      }
+      applyBlendFuncSeparate(gl, interiorBlendFactors(gl, premultiplied));
+      applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
 
       blendModesUsed.add(blendInfo.cssBlendMode);
       stack.push(entry);
@@ -909,29 +958,7 @@ export function createLayerCompositor(options = {}) {
 
     let failure = null;
     try {
-      if (top.opacity > 0) {
-        drawCompositeQuad(top);
-      } else {
-        top.compositeParams = {
-          groupId: top.groupId,
-          texture: top.fboHandle.texture,
-          opacity: 0,
-          alpha: 0,
-          matrix: top.matrix.slice(),
-          blendMode: top.blendMode,
-          cssBlendMode: top.cssBlendMode,
-          premultiplied: top.premultiplied,
-          filter: top.filter || null,
-          radii: top.radii || [0, 0, 0, 0],
-          clipPath: top.clipPath || null,
-          stencil: top.stencil || null,
-          blendHook: top.blendHook || null,
-          skipped: true,
-          targetFramebuffer: top.parentFramebuffer,
-          targetViewport: top.parentViewport.slice(),
-        };
-        skippedDraws += 1;
-      }
+      drawCompositeQuad(top);
       if (renderer && typeof renderer.onEndGroup === 'function') {
         renderer.onEndGroup(top);
       }
@@ -986,6 +1013,16 @@ export function createLayerCompositor(options = {}) {
     return results;
   }
 
+  // Idempotent teardown: unwinds any still-open groups (releasing their FBOs and restoring
+  // the root saved GL state) and rejects later beginGroup calls. The caller-owned fboPool
+  // is never disposed here. endGroup/unwind stay callable after disposal (no-ops on an
+  // empty stack) so cleanup code can run in any order.
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    unwind('dispose');
+  }
+
   function getStackDepth() {
     return stack.length;
   }
@@ -1017,6 +1054,7 @@ export function createLayerCompositor(options = {}) {
       releaseCount,
       leaked: acquireCount - releaseCount,
       blendModes: Array.from(blendModesUsed),
+      disposed,
       poolInUse: poolStats ? poolStats.inUse : null,
       poolAllocated: poolStats ? poolStats.allocated : null,
     };
@@ -1026,11 +1064,15 @@ export function createLayerCompositor(options = {}) {
     beginGroup,
     endGroup,
     unwind,
+    dispose,
     getStackDepth,
     getStackSnapshot,
     getStats,
     get stats() {
       return getStats();
+    },
+    get disposed() {
+      return disposed;
     },
     get openGroups() {
       return stack.slice();

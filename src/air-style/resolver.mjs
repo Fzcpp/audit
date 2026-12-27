@@ -631,7 +631,10 @@ function normalizePropertyName(prop) {
   let p = String(prop).trim();
   if (!p) return '';
   if (p.startsWith('--')) return p;
-  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  // Camel split only at real word boundaries (lower/digit -> upper, acronym -> word);
+  // a dash per capital would mangle all-caps names like OPACITY into p-a-c-i-t-y.
+  // Lowercase afterwards: CSS property names are ASCII case-insensitive.
+  p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
   p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
   return p;
 }
@@ -2482,7 +2485,9 @@ function normalizeKeyframeBlock(block) {
     const declarations = {};
     for (const [prop, value] of Object.entries(frame.declarations)) {
       if (typeof value !== 'string' && typeof value !== 'number') return null;
-      declarations[String(prop).toLowerCase()] = String(value);
+      const name = normalizePropertyName(prop);
+      if (!name) return null;
+      declarations[name] = String(value);
     }
     if (Object.keys(declarations).length === 0) return null;
     frames.push({ offset, declarations });
@@ -2530,8 +2535,10 @@ export class StyleResolver {
    * Replace the `@keyframes` registry. Accepts structured blocks
    * (`[{ name, frames: [{ offset, declarations }] }]`, as produced by
    * `parseKeyframes`) or one or more `@keyframes` CSS blocks as a string.
-   * Invalid entries are skipped; later blocks with the same name replace
-   * earlier ones. Empty input clears the registry.
+   * Declaration keys are normalized like rule property names (camelCase ->
+   * kebab-case, vendor prefix stripped, M656); entries whose keys normalize
+   * to empty are skipped. Invalid entries are skipped; later blocks with the
+   * same name replace earlier ones. Empty input clears the registry.
    * @param {Array<{name:string, frames:Array<{offset:number, declarations:object}>}>|string|null|undefined} blocks
    */
   setKeyframes(blocks) {

@@ -7,15 +7,27 @@
  * width/height declarations are dropped when an option or an authored
  * attribute already determines that dimension (inline CSS would otherwise
  * override the baked standalone size); they survive only when neither
- * exists. Presentation
+ * exists. A fill/stroke paint-server reference whose url(...) is non-local
+ * (stripped by the URL sanitizer) degrades to its authored `<fallback>` color
+ * or `none` (`fill="url(ext) #f80"` -> `fill="#f80"`) in the same carrier
+ * (presentation attribute, inline style with its `!important` flag, a
+ * fill/stroke declaration in a `<style>` rule, or resolveStyle value, keeping
+ * `!important` where authored); local fragment/data-image url() values and
+ * bare external url() values without a fallback are unchanged, and a
+ * `<style>` element with any remaining unsafe url() is still dropped.
+ * Presentation
  * attributes and sanitized inline style declarations are kept, and
  * `currentColor` paint values are baked to the element's effective color so
  * the string renders the same outside the host tree. An optional
  * `resolveStyle` source may supply computed presentation values per element:
  *
  *   - function(node) returning null, a plain object
- *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth})
- *     or a StyleRecord;
+ *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth,
+ *     stopColor, floodColor, stopOpacity, floodOpacity, fontSize, fontFamily,
+ *     fontWeight, fontStyle, letterSpacing, wordSpacing, textAnchor} —
+ *     the M690 text/paint-shade set, kebab-case keys also accepted)
+ *     or a StyleRecord (StyleRecords carry no font/shade fields, so those
+ *     entries only arrive via plain objects, Maps or resolver cascades);
  *   - a Map / WeakMap from node to such a value;
  *   - a resolver object exposing resolveNode(node) (e.g. air-style
  *     StyleResolver). StyleRecord values contribute computed `color` and
@@ -26,7 +38,13 @@
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
- * presentation attributes instead, so the baked value always wins. For real
+ * presentation attributes instead, so the baked value always wins. The same
+ * bake now covers the M690 set (stop-opacity/flood-opacity as clamped
+ * opacity numbers, and font-size/font-family/font-weight/font-style/
+ * letter-spacing/word-spacing/text-anchor as sanitized presentation values)
+ * from plain-object/Map values and real StyleResolver cascades; authored
+ * text/gradient attributes and percent lengths (root style width/height
+ * aside) pass through unchanged. For real
  * StyleResolver instances, winning `initial`/`unset`/`inherit` (or unresolved
  * var()) declarations that reset SVG presentation properties are baked to the
  * property's CSS initial value, and explicit `!important` rules override stale
@@ -123,6 +141,21 @@ const URL_ATTRS = new Set([
 const PRESENTATION_PROPS = Object.freeze([
   'fill', 'stroke', 'color', 'opacity',
   'fill-opacity', 'stroke-opacity', 'stroke-width',
+  'stop-color', 'flood-color', 'lighting-color',
+]);
+// M690: resolved text/paint-shade properties also baked as attributes so
+// <text>/<stop>/<feFlood> standalone output keeps the computed value when the
+// host stylesheet is gone. stop-opacity/flood-opacity follow the opacity
+// numeric path; the font/text set is sanitized as a presentation value and
+// emitted verbatim (font-size percent lengths stay percent: the standalone
+// root carries explicit width/height, so the markup rasterizer resolves them).
+const OPACITY_PROPS = new Set([
+  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+]);
+const RESOLVED_EXTRA_PROPS = Object.freeze([
+  'stop-opacity', 'flood-opacity',
+  'font-size', 'font-family', 'font-weight', 'font-style',
+  'letter-spacing', 'word-spacing', 'text-anchor',
 ]);
 
 const CSS_PRESENTATION_ATTRS = new Set([
@@ -1082,11 +1115,232 @@ function sanitizeCssDeclarationValue(raw) {
   return s;
 }
 
+const PAINT_FALLBACK_FN_NAMES = new Set([
+  'rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'lab', 'lch', 'oklab', 'oklch',
+  'color', 'color-mix', 'var',
+]);
+
+const PAINT_FALLBACK_WIDE_KEYWORDS = new Set([
+  'initial', 'inherit', 'unset', 'revert', 'revert-layer',
+]);
+
+function isPaintServerProp(propLower) {
+  return propLower === 'fill' || propLower === 'stroke';
+}
+
+function isValidPaintFallbackToken(token) {
+  const t = String(token ?? '').trim();
+  if (!t || /[\\;{}]/.test(t) || /["']/.test(t) || t.includes('/*') || t.includes('*/')) {
+    return false;
+  }
+  if (PAINT_FALLBACK_WIDE_KEYWORDS.has(t.toLowerCase())) return false;
+  if (!analyzeCssTokens(t, { allowDataImage: false, rejectStrayQuotes: true }).ok) return false;
+  const low = t.toLowerCase();
+  if (low === 'none' || low === 'currentcolor') return true;
+  if (/^#[0-9a-fA-F]{3,4}$/.test(t) || /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(t)) return true;
+  if (/^[A-Za-z][A-Za-z0-9-]*$/.test(t)) return true;
+  const m = /^([A-Za-z][A-Za-z0-9-]*)\(/.exec(t);
+  if (!m || !PAINT_FALLBACK_FN_NAMES.has(m[1].toLowerCase())) return false;
+  const open = m[1].length;
+  return findMatchingParen(t, open) === t.length - 1;
+}
+
+function recoverPaintServerFallback(raw) {
+  if (raw === null || raw === undefined) return null;
+  const decoded = decodeCssForScan(String(raw));
+  if (!decoded || /[;{}]/.test(maskCssUrlTokens(decoded, scanCssUrls(decoded).urls))) return null;
+  if (/expression\s*\(/i.test(decoded)
+    || /(?:javascript|vbscript|livescript)\s*:/i.test(decoded)
+    || /@import\b/i.test(decoded)) {
+    return null;
+  }
+  const scan = scanCssUrls(decoded);
+  if (scan.malformed || scan.urls.length !== 1) return null;
+  const u = scan.urls[0];
+  if (decoded.slice(0, u.start).trim() !== '') return null;
+  if (isSafeFragmentUrl(u.target) || isSafeDataImageUrl(u.target)) return null;
+  const fallback = decoded.slice(u.end).trim();
+  if (!isValidPaintFallbackToken(fallback)) return null;
+  return fallback;
+}
+
+function sanitizePaintServerValue(raw, sanitizeBase) {
+  const direct = sanitizeBase(raw);
+  if (direct !== null || !raw) return direct;
+  const recovered = recoverPaintServerFallback(raw);
+  if (recovered === null) return null;
+  return sanitizeBase(recovered);
+}
+
+function rewriteStylePaintFallbacks(text) {
+  const s = String(text ?? '');
+  const len = s.length;
+  if (len === 0 || (!s.includes('(') && !s.includes('\\'))) return s;
+  const edits = [];
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let atDeclStart = false;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === q) break;
+      }
+      i += 1;
+      atDeclStart = false;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      parenDepth = 0;
+      atDeclStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      atDeclStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ';' && parenDepth === 0) {
+      atDeclStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (atDeclStart && braceDepth > 0 && parenDepth === 0) {
+      atDeclStart = false;
+      const nameStart = i;
+      while (i < len && /[A-Za-z-]/.test(s[i])) i += 1;
+      const propLower = s.slice(nameStart, i).toLowerCase();
+      let colonPos = i;
+      while (colonPos < len && /\s/.test(s[colonPos])) colonPos += 1;
+      if (isPaintServerProp(propLower) && s[colonPos] === ':') {
+        const valStart = colonPos + 1;
+        let j = valStart;
+        let depth = 0;
+        let valueEnd = -1;
+        while (j < len) {
+          const cj = s[j];
+          if (cj === '/' && s[j + 1] === '*') {
+            const end = s.indexOf('*/', j + 2);
+            j = end < 0 ? len : end + 2;
+            continue;
+          }
+          if (cj === '"' || cj === "'") {
+            const q = cj;
+            j += 1;
+            while (j < len) {
+              const c = s[j];
+              if (c === '\\' && j + 1 < len) {
+                j += 2;
+                continue;
+              }
+              j += 1;
+              if (c === q) break;
+            }
+            j += 1;
+            continue;
+          }
+          if (cj === '(') {
+            depth += 1;
+            j += 1;
+            continue;
+          }
+          if (cj === ')') {
+            if (depth === 0) {
+              valueEnd = j;
+              break;
+            }
+            depth -= 1;
+            j += 1;
+            continue;
+          }
+          if (depth === 0 && (cj === ';' || cj === '}')) {
+            valueEnd = j;
+            break;
+          }
+          j += 1;
+        }
+        if (valueEnd < 0) valueEnd = len;
+        let rawVal = s.slice(valStart, valueEnd);
+        let impSuffix = '';
+        const impMatch = /\s*!\s*important\s*$/i.exec(rawVal);
+        if (impMatch) {
+          impSuffix = ' !important';
+          rawVal = rawVal.slice(0, impMatch.index);
+        }
+        const fallback = recoverPaintServerFallback(rawVal);
+        if (fallback !== null && sanitizeCssPaintValue(fallback) !== null) {
+          const before = valStart > 0 ? s[valStart - 1] : '';
+          const after = valueEnd < len ? s[valueEnd] : '';
+          const lead = /\s/.test(before) ? '' : ' ';
+          const tail = !after || after === ';' || /\s/.test(after) ? '' : ' ';
+          edits.push({
+            start: valStart,
+            end: valueEnd,
+            text: `${lead}${fallback}${impSuffix}${tail}`,
+          });
+        }
+        i = valueEnd;
+        atDeclStart = s[valueEnd] === ';';
+        continue;
+      }
+      i = nameStart + 1;
+      continue;
+    }
+    atDeclStart = false;
+    i += 1;
+  }
+
+  if (edits.length === 0) return s;
+  let out = '';
+  let last = 0;
+  for (const e of edits) {
+    out += s.slice(last, e.start) + e.text;
+    last = e.end;
+  }
+  out += s.slice(last);
+  return out;
+}
+
 function isSafeAttrValue(nameLower, rawValue) {
   const value = xmlSafeText(rawValue == null ? '' : rawValue);
   if (nameLower === 'xml:base') return false;
   if (URL_ATTRS.has(nameLower)) return isSafeUrlAttrValue(value);
   if (CSS_PRESENTATION_ATTRS.has(nameLower)) {
+    if (isPaintServerProp(nameLower)) {
+      return sanitizePaintServerValue(value, sanitizeCssPaintValue) !== null;
+    }
     return sanitizeCssPaintValue(value) !== null;
   }
   const probe = normalizeUrlProbe(value);
@@ -1127,7 +1381,11 @@ function buildAttrMap(node, ctx) {
         continue;
       }
     }
-    const value = xmlSafeText(rawValue == null ? '' : rawValue);
+    let value = xmlSafeText(rawValue == null ? '' : rawValue);
+    if (isPaintServerProp(lower) && sanitizeCssPaintValue(value) === null) {
+      const recovered = recoverPaintServerFallback(value);
+      if (recovered !== null) value = recovered;
+    }
     if (!isSafeAttrValue(lower, value)) continue;
     if (map.has(lower)) continue;
     if (lower === 'xlink:href') ctx.usesXlink = true;
@@ -1253,7 +1511,9 @@ function sanitizeStyleDecls(decls) {
     const prop = d.prop.toLowerCase();
     if (!CSS_PROP_NAME_RE.test(prop)) continue;
     if (prop === 'behavior' || prop === '-moz-binding' || prop === 'binding') continue;
-    const value = sanitizeCssDeclarationValue(d.value);
+    const value = isPaintServerProp(prop)
+      ? sanitizePaintServerValue(d.value, sanitizeCssDeclarationValue)
+      : sanitizeCssDeclarationValue(d.value);
     if (value === null) continue;
     out.push({ prop: d.prop, value, important: d.important === true });
   }
@@ -1333,7 +1593,7 @@ function normalizeResolved(raw) {
   const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const out = {};
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     let v = source[prop];
     if (v === null || v === undefined) v = source[kebabToCamel(prop)];
     if (v === null || v === undefined) continue;
@@ -1505,7 +1765,7 @@ function readResolverResets(resolver, node, entry) {
 function readResolverCascaded(entry) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const out = {};
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     if (prop === 'color' || prop === 'opacity') continue;
     if (!entry.effective.has(prop)) continue;
     const v = entry.effective.get(prop);
@@ -1611,7 +1871,7 @@ export function resolvedStyleSignature(node, resolveStyle) {
   }
   if (!resolved) return '';
   const parts = [];
-  for (const prop of PRESENTATION_PROPS) {
+  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
     const value = resolved[prop];
     if (value === null || value === undefined) continue;
     parts.push(`${prop}=${typeof value === 'string' ? value : String(value)}`);
@@ -1642,7 +1902,7 @@ function serializeStyleElement(node, ctx, tag) {
   for (const child of childrenOf(node)) {
     if (child && child.nodeType === 3) rawText += textDataOf(child);
   }
-  const text = xmlSafeText(rawText);
+  const text = rewriteStylePaintFallbacks(xmlSafeText(rawText));
   const decoded = decodeCssForScan(text);
   if (/@import\b/i.test(decoded)
     || /expression\s*\(/i.test(decoded)
@@ -1772,7 +2032,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
   if (resolved) {
-    for (const prop of PRESENTATION_PROPS) {
+    for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
       let v = resolved[prop];
       if (resets
         && Object.prototype.hasOwnProperty.call(resets, prop)
@@ -1780,7 +2040,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         v = resets[prop];
       }
       if (v === null || v === undefined) continue;
-      if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+      if (OPACITY_PROPS.has(prop)) {
         const n = parseOpacityValue(v);
         if (n === null) continue;
         if (prop === 'opacity'
@@ -1791,7 +2051,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         }
         v = fmtNum(n);
       } else {
-        const safe = sanitizeCssPaintValue(v);
+        const safe = isPaintServerProp(prop)
+          ? sanitizePaintServerValue(v, sanitizeCssPaintValue)
+          : sanitizeCssPaintValue(v);
         if (safe === null) continue;
         if (prop !== 'color' && inlineSuppliesPaintValue(inlineDecls, prop, safe)) {
           const attrEntry = attrs.get(prop);

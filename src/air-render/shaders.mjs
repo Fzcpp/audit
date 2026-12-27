@@ -46,14 +46,16 @@
  *   bit4 (16) UV_FLIP_Y      纹理 UV 垂直翻转。
  *   bit5 (32) GLYPH_RGBA     GLYPH 使用 RGBA 纹理；未设置时 GLYPH 默认按 R8 取 .r 作为覆盖度
  *                            （M514 air-font R8 图集约定）。TEXTURE_QUAD 仍走普通 RGBA 采样。
- *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613）：仅 GLYPH 类生效；
+ *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613；M668 轮廓带修正）：仅 GLYPH 类生效；
  *                            aExtra = [strokeWidthPx, sdfRadiusPx, 0, 0]（CSS px），
  *                            aBorderColor 为描边色（非预乘 RGBA），aColor 仍为填充 tint。
- *                            片元：fillCov 取 texel 原始覆盖度（与无描边路径逐像素一致，
- *                            平面 R8 覆盖图内层 a=1 时 fillCov=1 不透光）；strokeCov 为在
- *                            覆盖度基础上向外膨胀 strokeWidth（sdfRadius 软边）后的覆盖，
- *                            并下限取 fillCov；输出 = stroke 色 * strokeCov 与填充色 *
- *                            fillCov 的预乘合成（描边在下、填充在上）。非 GLYPH 忽略本位。
+ *                            图集单元是覆盖度图而非 SDF：片元以 tapR 半径 8 邻域采样覆盖度
+ *                            并取反余弦还原局部有符号距离估计 dist，strokeCov 取等值轮廓两侧
+ *                            总宽 strokeW 的带状覆盖（sdfRadius 软边），不随 texel.a 单调常亮；
+ *                            fillCov 取 texel 原始覆盖度（与无描边路径逐像素一致，平面 R8 覆盖图
+ *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
+ *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
+ *                            远处空白 strokeCov=0 被 discard，只画空心描边，不铺灰底。非 GLYPH 忽略本位。
  * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
  * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
  * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
@@ -400,16 +402,31 @@ export const MAIN_FRAGMENT_SHADER = [
   '    }',
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
   '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_STROKE) != 0) {',
-  '      // -webkit-text-stroke (M613): aExtra=[strokeWidthPx, sdfRadiusPx,0,0],',
-  '      // aBorderColor=stroke color, aColor=fill tint. Fill coverage is the raw',
-  '      // texel coverage so hard-edged R8 cells stay fully opaque inside the ink',
-  '      // (legacy parity); stroke coverage inflates it outward by strokeWidth',
-  '      // with an sdfRadius soft edge, floored at fillCov, drawn under fill.',
+  '      // -webkit-text-stroke (M668): cells store coverage, not SDF. Estimate',
+  '      // signed distance from an 8-tap coverage ring, then band to width strokeW',
+  '      // so transparent fill draws hollow outlines with no interior/box tint.',
   '      float strokeW = max(vExtra.x * uDpr, 0.0);',
   '      float sdfRadius = max(vExtra.y * uDpr, 0.0001);',
+  '      float halfW = strokeW * 0.5;',
+  '      float soft = clamp(sdfRadius, 0.5, max(halfW * 2.0, 0.5));',
+  '      float tapR = max(halfW + soft * 0.5, 1.0);',
+  '      vec2 uvSpan = vUVRect.zw - vUVRect.xy;',
+  '      vec2 uvDir = vec2(uvSpan.x, (flags & FLAG_UV_FLIP_Y) != 0 ? -uvSpan.y : uvSpan.y);',
+  '      vec2 pxToUv = uvDir / max(vSizePx.xy, vec2(1.0));',
+  '      vec4 covCh = coverageFromR ? vec4(1.0, 0.0, 0.0, 0.0) : vec4(0.0, 0.0, 0.0, 1.0);',
+  '      float ringSum = 0.0;',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2( tapR, 0.0) * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2(-tapR, 0.0) * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2(0.0,  tapR) * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2(0.0, -tapR) * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2( tapR,  tapR) * 0.70710678 * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2(-tapR,  tapR) * 0.70710678 * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2( tapR, -tapR) * 0.70710678 * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      ringSum += clamp(dot(textureLod(uTexture, uv + vec2(-tapR, -tapR) * 0.70710678 * pxToUv, 0.0), covCh), 0.0, 1.0);',
+  '      float avgCov = clamp(ringSum * 0.125, 0.0, 1.0);',
+  '      float dist = tapR * cos(avgCov * 3.14159265);',
   '      float fillCov = clamp(texel.a, 0.0, 1.0);',
-  '      float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);',
-  '      float strokeCov = max(fillCov, inflatedCov);',
+  '      float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);',
   '      vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
   '      vec4 fillPremul = toPremul(vColor) * fillCov;',
   '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter;',

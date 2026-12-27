@@ -32,6 +32,15 @@
  * values: cells are sorted by (gameId, width, height, dpr), keys are sorted
  * by `stableStringify`, and totals are order-independent aggregates.
  *
+ * Opt-in `--parity` (M666, M681 docs): folds each cell's AIR sample-runner
+ * report (`sampleReport`/`sampleExitCode` from compare) through the sample gate
+ * and sets cell `pass` = visual AND sample gate. Writes `parity-report.json`,
+ * `.md`, `.html` at `<outDir>` and embeds `summary.parity`. Without `--parity`
+ * every summary field, artifact and verdict is unchanged. `--parity-*` path
+ * overrides require `--parity` (exit 2 otherwise). Because sample-gate runner
+ * checks need an AIR runner report, `--parity` fails closed under `--no-air` or
+ * offline `--pairs`/`--pairs-file`. Sample gate evaluates unmasked pixels.
+ *
  * In-process API: `runVisualDiffMatrix(options, deps)` injects `deps.runCompareFn`
  * (default `runVisualDiffCompare`) so tests never launch Chrome.
  */
@@ -187,23 +196,36 @@ export function normalizeViewportList(raw) {
 }
 
 function compareCells(a, b) {
-  if (a.gameId !== b.gameId) return a.gameId < b.gameId ? -1 : 1;
-  if (a.viewport.width !== b.viewport.width) return a.viewport.width - b.viewport.width;
-  if (a.viewport.height !== b.viewport.height) return a.viewport.height - b.viewport.height;
-  if (a.viewport.dpr !== b.viewport.dpr) return a.viewport.dpr - b.viewport.dpr;
-  const labelA = a.label || '';
-  const labelB = b.label || '';
+  const gameA = a && typeof a.gameId === 'string' ? a.gameId : '';
+  const gameB = b && typeof b.gameId === 'string' ? b.gameId : '';
+  if (gameA !== gameB) return gameA < gameB ? -1 : 1;
+  const vpA = a && isObjectLike(a.viewport) ? a.viewport : {};
+  const vpB = b && isObjectLike(b.viewport) ? b.viewport : {};
+  const numOrMax = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.MAX_SAFE_INTEGER);
+  if (numOrMax(vpA.width) !== numOrMax(vpB.width)) return numOrMax(vpA.width) - numOrMax(vpB.width);
+  if (numOrMax(vpA.height) !== numOrMax(vpB.height)) return numOrMax(vpA.height) - numOrMax(vpB.height);
+  if (numOrMax(vpA.dpr) !== numOrMax(vpB.dpr)) return numOrMax(vpA.dpr) - numOrMax(vpB.dpr);
+  const labelA = a && typeof a.label === 'string' ? a.label : '';
+  const labelB = b && typeof b.label === 'string' ? b.label : '';
   return labelA < labelB ? -1 : labelA > labelB ? 1 : 0;
 }
 
 /**
  * Sort cell-like rows deterministically by (gameId, width, height, dpr,
  * label). Missing viewports sort last within their game. The input array
- * is copied, never mutated; ties broken only by label so equal cells keep
- * no input-order dependence beyond identity.
+ * is copied, never mutated. Rows tying on all five keys break ties by their
+ * canonical `stableStringify` (computed once per row, O(n) stringifies), so
+ * permuting equal-key inputs never changes the sorted output order.
  */
 export function sortMatrixCells(cells = []) {
   const list = Array.isArray(cells) ? [...cells] : [];
+  const tieKeys = new Map();
+  for (const item of list) {
+    if (tieKeys.has(item)) continue;
+    let key = '';
+    try { key = stableStringify(item); } catch { key = ''; }
+    tieKeys.set(item, key);
+  }
   list.sort((a, b) => {
     const gameA = a && typeof a.gameId === 'string' ? a.gameId : '';
     const gameB = b && typeof b.gameId === 'string' ? b.gameId : '';
@@ -221,7 +243,10 @@ export function sortMatrixCells(cells = []) {
     if (dA !== dB) return dA - dB;
     const labelA = a && typeof a.label === 'string' ? a.label : '';
     const labelB = b && typeof b.label === 'string' ? b.label : '';
-    return labelA < labelB ? -1 : labelA > labelB ? 1 : 0;
+    if (labelA !== labelB) return labelA < labelB ? -1 : 1;
+    const tieA = tieKeys.get(a) || '';
+    const tieB = tieKeys.get(b) || '';
+    return tieA < tieB ? -1 : tieA > tieB ? 1 : 0;
   });
   return list;
 }
@@ -281,6 +306,9 @@ export function resolveMatrixOutputPaths(options = {}, plan = null) {
     reportPath: path.resolve(opts.matrixReportPath || path.join(outDir, 'matrix-report.json')),
     htmlPath: path.resolve(opts.matrixHtmlPath || path.join(outDir, 'matrix-report.html')),
     markdownPath: path.resolve(opts.matrixMarkdownPath || path.join(outDir, 'matrix-report.md')),
+    parityReportPath: path.resolve(opts.matrixParityReportPath || path.join(outDir, 'parity-report.json')),
+    parityMarkdownPath: path.resolve(opts.matrixParityMarkdownPath || path.join(outDir, 'parity-report.md')),
+    parityHtmlPath: path.resolve(opts.matrixParityHtmlPath || path.join(outDir, 'parity-report.html')),
     cells: cellPaths,
   };
 }
@@ -298,9 +326,21 @@ function canonicalGuardKey(targetPath) {
 export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
   const opts = isObjectLike(options) ? options : {};
   const paths = matrixPaths || resolveMatrixOutputPaths(opts);
+  if (opts.parity !== true) {
+    for (const key of ['matrixParityReportPath', 'matrixParityMarkdownPath', 'matrixParityHtmlPath']) {
+      if (opts[key] !== undefined && opts[key] !== null) {
+        throw new UsageConfigError(`--parity-report/--parity-markdown/--parity-html require --parity (${key} given without --parity)`);
+      }
+    }
+  }
   assertVisualDiffPathAllowed(paths.reportPath, guardOptionsFor(opts));
   assertVisualDiffPathAllowed(paths.htmlPath, guardOptionsFor(opts));
   if (paths.markdownPath) assertVisualDiffPathAllowed(paths.markdownPath, guardOptionsFor(opts));
+  if (opts.parity === true) {
+    assertVisualDiffPathAllowed(paths.parityReportPath, guardOptionsFor(opts));
+    assertVisualDiffPathAllowed(paths.parityMarkdownPath, guardOptionsFor(opts));
+    assertVisualDiffPathAllowed(paths.parityHtmlPath, guardOptionsFor(opts));
+  }
 
   const seen = new Map();
   const claim = (name, target) => {
@@ -314,6 +354,11 @@ export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
   claim('matrix-report', paths.reportPath);
   claim('matrix-html', paths.htmlPath);
   if (paths.markdownPath) claim('matrix-markdown', paths.markdownPath);
+  if (opts.parity === true) {
+    claim('parity-report', paths.parityReportPath);
+    claim('parity-markdown', paths.parityMarkdownPath);
+    claim('parity-html', paths.parityHtmlPath);
+  }
   for (const { cell, paths: cellPaths } of paths.cells) {
     const prefix = `${cell.gameId}/${cell.label}`;
     claim(`${prefix}/report`, cellPaths.reportPath);
@@ -435,7 +480,9 @@ export function buildMatrixSummary(cells = []) {
       reasons: report && Array.isArray(report.reasons) ? [...report.reasons] : (cell.error ? [String(cell.error)] : []),
     };
   });
-  rows.sort(compareCells);
+  const sortedRows = sortMatrixCells(rows);
+  rows.length = 0;
+  rows.push(...sortedRows);
   const aggregatedTopRegions = aggregateTopRegions(
     list.map((cell) => ({
       gameId: cell.gameId,
@@ -578,20 +625,22 @@ export function buildMatrixMarkdownReport(summary) {
 /** Deterministic self-contained HTML summary for a matrix summary object. */
 export function buildMatrixHtmlReport(summary) {
   const s = isObjectLike(summary) ? summary : buildMatrixSummary([]);
-  const rows = (s.cells || []).map((c) => [
+  const sortedCells = sortMatrixCells(Array.isArray(s.cells) ? s.cells : []);
+  const rows = sortedCells.map((c) => [
     c.gameId,
     c.label,
     c.status,
     c.pass ? 'yes' : 'no',
-    c.identical === null ? 'n/a' : (c.identical ? 'yes' : 'no'),
-    c.diffPixels === null ? 'n/a' : String(c.diffPixels),
-    c.diffRatio === null ? 'n/a' : Number(c.diffRatio).toFixed(6),
-    c.inkMass === null ? 'n/a' : Number(c.inkMass).toFixed(6),
+    c.identical === null || c.identical === undefined ? 'n/a' : (c.identical ? 'yes' : 'no'),
+    formatMatrixNumber(c.diffPixels),
+    formatMatrixRatio(c.diffRatio),
+    formatMatrixRatio(c.inkMass),
+    formatMatrixNumber(c.hotspotTiles),
   ]);
   const bodyRows = rows.length > 0
     ? rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')
-    : '<tr><td colspan="8">no cells</td></tr>';
-  const reasons = (s.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join('');
+    : '<tr><td colspan="9">no cells</td></tr>';
+  const reasons = (Array.isArray(s.reasons) ? s.reasons : []).map((r) => `<li>${escapeHtml(r)}</li>`).join('');
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -605,8 +654,8 @@ export function buildMatrixHtmlReport(summary) {
     '</head>',
     '<body>',
     '<h1>AIR visual diff matrix</h1>',
-    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · identical ${escapeHtml(String(s.identicalCells))} · totalDiffPixels ${escapeHtml(String(s.totalDiffPixels))} · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
-    `<table><tr><th>game</th><th>viewport</th><th>status</th><th>pass</th><th>identical</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th></tr>${bodyRows}</table>`,
+    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · identical ${escapeHtml(String(s.identicalCells))} · totalDiffPixels ${escapeHtml(String(s.totalDiffPixels))} · totalHotspotTiles ${escapeHtml(String(s.totalHotspotTiles))} · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
+    `<table><tr><th>game</th><th>viewport</th><th>status</th><th>pass</th><th>identical</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th><th>hotspotTiles</th></tr>${bodyRows}</table>`,
     reasons ? `<h2>Reasons</h2><ul>${reasons}</ul>` : '',
     '</body>',
     '</html>',
@@ -727,18 +776,59 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
     }
   }
 
+  // Opt-in parity fold (M666): AND the per-cell sample-gate verdicts
+  // (from the additive compare `sampleReport`/`sampleExitCode` fields)
+  // into the matrix verdict. Loaded dynamically so parity.mjs can import
+  // this module's builders without a static cycle. Without --parity the
+  // summary, artifacts, and exit code are exactly as before.
+  let parity = null;
+  if (opts.parity === true) {
+    const parityMod = await import('./parity.mjs');
+    parity = parityMod.buildParityFromMatrixResult({
+      cells: cellResults.map((result, i) => ({
+        gameId: plan[i].gameId, label: plan[i].label, viewport: plan[i].viewport, result,
+      })),
+    }, { thresholds: opts.thresholds, tolerance: opts.tolerance, tileSize: opts.tileSize, topRegions: opts.topRegions, maskRegions: opts.maskRegions });
+    const parityByKey = new Map(parity.cells.map((r) => [`${r.gameId}|${r.label || ''}`, r]));
+    for (let i = 0; i < cellReports.length; i += 1) {
+      const entry = cellReports[i];
+      const row = parityByKey.get(`${entry.gameId}|${entry.label || ''}`);
+      if (row && !row.pass && isObjectLike(entry.report)) {
+        cellReports[i] = {
+          ...entry,
+          status: 'fail',
+          report: {
+            ...entry.report,
+            pass: false,
+            ok: false,
+            reasons: [...(Array.isArray(entry.report.reasons) ? entry.report.reasons : []), ...row.reasons],
+          },
+        };
+      }
+    }
+    var parityMarkdown = parityMod.buildParityMarkdownReport(parity);
+    var parityHtml = parityMod.buildParityHtmlReport(parity);
+  }
+
   const summary = buildMatrixSummary(cellReports);
+  if (parity) summary.parity = parity;
   const html = buildMatrixHtmlReport(summary);
   const markdown = buildMatrixMarkdownReport(summary);
   fs.mkdirSync(matrixPaths.outDir, { recursive: true });
   fs.writeFileSync(matrixPaths.reportPath, stableStringify(summary) + '\n');
   fs.writeFileSync(matrixPaths.htmlPath, html);
   if (matrixPaths.markdownPath) fs.writeFileSync(matrixPaths.markdownPath, markdown);
+  if (parity) {
+    fs.writeFileSync(matrixPaths.parityReportPath, stableStringify(parity) + '\n');
+    fs.writeFileSync(matrixPaths.parityMarkdownPath, parityMarkdown);
+    fs.writeFileSync(matrixPaths.parityHtmlPath, parityHtml);
+  }
 
   return {
     summary,
     html,
     markdown,
+    parity,
     exitCode: summary.pass ? 0 : 1,
     outPaths: matrixPaths,
     cells: cellResults.map((result, i) => ({
@@ -759,6 +849,8 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
 export function parseMatrixArgs(argv = process.argv.slice(2)) {
   const options = { maskRegions: [] };
   const positional = [];
+  let sawViewports = false;
+  let sawViewportAlias = false;
   for (let i = 0; i < argv.length; i += 1) {
     const rawArg = String(argv[i]);
     const eqIndex = rawArg.indexOf('=');
@@ -771,12 +863,33 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
     };
-    const consumeNumber = () => Number(consume());
+    const consumeNumber = () => {
+      const raw = consume();
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error(`${arg} must be a finite number, got ${JSON.stringify(raw)}`);
+      return n;
+    };
+    const consumeThresholdNumber = (label) => {
+      const raw = consume();
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
+      return n;
+    };
     switch (arg) {
-      case '--game': options.gameId = consume(); break;
-      case '--games': options.games = consume(); break;
-      case '--viewports': options.viewports = consume(); break;
-      case '--viewport': options.viewports = consume(); break;
+      case '--game':
+        if (options.games !== undefined) throw new Error('--game and --games are mutually exclusive; pass only one');
+        options.gameId = consume(); break;
+      case '--games':
+        if (options.gameId !== undefined) throw new Error('--game and --games are mutually exclusive; pass only one');
+        options.games = consume(); break;
+      case '--viewports':
+        if (sawViewportAlias) throw new Error('--viewports and --viewport are mutually exclusive; pass only one');
+        sawViewports = true;
+        options.viewports = consume(); break;
+      case '--viewport':
+        if (sawViewports) throw new Error('--viewports and --viewport are mutually exclusive; pass only one');
+        sawViewportAlias = true;
+        options.viewports = consume(); break;
       case '--game-dir': options.gameDir = consume(); break;
       case '--games-root': options.gamesRoot = consume(); break;
       case '--url': options.url = consume(); break;
@@ -785,12 +898,24 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
       case '--report': options.matrixReportPath = consume(); break;
       case '--html': options.matrixHtmlPath = consume(); break;
       case '--markdown': options.matrixMarkdownPath = consume(); break;
-      case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeNumber(); break;
-      case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeNumber(); break;
-      case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeNumber(); break;
-      case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeNumber(); break;
-      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeNumber(); break;
-      case '--tolerance': options.tolerance = consumeNumber(); break;
+      case '--parity': options.parity = true; break;
+      case '--parity-report': options.matrixParityReportPath = consume(); break;
+      case '--parity-markdown': options.matrixParityMarkdownPath = consume(); break;
+      case '--parity-html': options.matrixParityHtmlPath = consume(); break;
+      case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeThresholdNumber('threshold maxDiffPixels'); break;
+      case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeThresholdNumber('threshold maxDiffRatio'); break;
+      case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeThresholdNumber('threshold maxChannelDiff'); break;
+      case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeThresholdNumber('threshold maxInkMass'); break;
+      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeThresholdNumber('threshold maxHotspotTiles'); break;
+      case '--tolerance': {
+        const rawTolerance = consume();
+        const toleranceValue = Number(rawTolerance);
+        if (!Number.isFinite(toleranceValue) || toleranceValue < 0 || toleranceValue > 255) {
+          throw new Error(`threshold tolerance must be a finite number in [0, 255], got ${JSON.stringify(rawTolerance)}`);
+        }
+        options.tolerance = toleranceValue;
+        break;
+      }
       case '--tile-size': options.tileSize = consumeNumber(); break;
       case '--top-regions': options.topRegions = consumeNumber(); break;
       case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
@@ -815,6 +940,9 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
         break;
     }
   }
+  if (positional.length > 1) {
+    throw new Error(`expected at most one positional <out-dir>, got ${positional.length}`);
+  }
   if (positional.length > 0) options.positional = positional;
   if (options.maskRegions.length === 0) delete options.maskRegions;
   // The first positional is an alias for --out-dir (mirrors compare.mjs).
@@ -831,22 +959,26 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
 export function formatMatrixHelp() {
   return [
     'Usage: node tools/air-visual-diff/matrix.mjs [options]',
-    '  --games <id,id,...>      Game ids (default: brick-breaker)',
-    '  --game <id>              Single game id (alias for a one-game matrix)',
-    '  --viewports <WxH@dpr,..> Viewports, e.g. 1000x900@1,800x600@1 (default: 1000x900@1)',
-    '  --viewport <spec>        Alias for --viewports',
+    '  --games <id,id,...>      Game ids (default: brick-breaker; mutually exclusive with --game)',
+    '  --game <id>              Single game id (alias for a one-game matrix; mutually exclusive with --games)',
+    '  --viewports <WxH@dpr,..> Viewports, e.g. 1000x900@1,800x600@1 (default: 1000x900@1; mutually exclusive with --viewport)',
+    '  --viewport <spec>        Alias for --viewports (mutually exclusive with --viewports)',
     '  --pairs <json>           Offline pairs JSON keyed by "<gameId>|<WxH@dpr>": {"brick-breaker|1000x900@1":{"original":png,"air":png}}',
     '  --pairs-file <file>      Offline pairs JSON file (same shape as --pairs)',
     '  --out-dir <dir>          Matrix output directory inside an out/ directory (default: out/air-visual-diff-matrix; reports/ and non-out paths refused)',
     '  --report <file>          Matrix report JSON path (default: <out-dir>/matrix-report.json)',
     '  --html <file>            Matrix HTML summary path (default: <out-dir>/matrix-report.html)',
     '  --markdown <file>        Matrix Markdown summary path (default: <out-dir>/matrix-report.md)',
+    '  --parity                 Also gate every cell with the sample gate (visual AND sample must pass; writes parity-report.json/.md/.html). Requires AIR sample-runner reports per cell: fails closed with --no-air or offline --pairs/--pairs-file. Sample gate evaluates unmasked pixels (masks are not applied to the sample leg).',
+    '  --parity-report <file>   Parity report JSON path (requires --parity; default: <out-dir>/parity-report.json)',
+    '  --parity-markdown <file> Parity Markdown path (requires --parity; default: <out-dir>/parity-report.md)',
+    '  --parity-html <file>     Parity HTML path (requires --parity; default: <out-dir>/parity-report.html)',
     '  --max-diff-pixels <n>    Threshold: max differing pixels per cell (default: 0 when thresholds given)',
     '  --max-diff-ratio <n>     Threshold: max diff ratio per cell (default: 0 when thresholds given)',
     '  --max-channel-diff <n>   Threshold: max channel delta per cell (default: 0 when thresholds given)',
     '  --max-ink-mass <n>       Threshold: max ink mass per cell (default: 0 when thresholds given)',
     '  --max-hotspot-tiles <n>  Threshold: max hotspot tiles per cell (default: 0 when thresholds given)',
-    '  <out-dir>                Positional alias for --out-dir (first positional only; refused when --out-dir is also given)',
+    '  <out-dir>                Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
     '  --game-dir <dir>         Explicit game site directory root for --games resolution',
     '  --games-root <dir>       Games root for --games resolution',
     '  --url <url>              Explicit original page URL (forwarded to every cell\'s original capture; AIR still uses --games)',
@@ -905,6 +1037,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         worstCell: result.summary.worstCell,
         totalHotspotTiles: result.summary.totalHotspotTiles,
         reasons: result.summary.reasons,
+        ...(result.parity ? { parityPass: result.parity.pass, parityCells: result.parity.cellCount, parityFailedCells: result.parity.failedCells, parityReportPath: result.outPaths.parityReportPath } : {}),
         reportPath: result.outPaths.reportPath,
         htmlPath: result.outPaths.htmlPath,
         markdownPath: result.outPaths.markdownPath,

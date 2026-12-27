@@ -36,6 +36,12 @@
  *   同 spec 若已置阴影位（M643 R2），描边贡献整体跳过——阴影与描边共用
  *   `aExtra`/`aBorderColor` 槽位且 shader 阴影分支优先，置位会毁掉阴影编码；
  *   真正的阴影+描边组合需两条实例（follow-up F1）。
+ * - 描边位打包时对账（M660）：调用方直接置 `GLYPH_STROKE`（flags/aParams）而无
+ *   有效描边 spec 时，打包后按「是否真的编码了描边」裁决——合法预打包（GLYPH +
+ *   aExtra[0]>0 + aBorderColor.a>0 且无阴影位）原样保留；其余（零 payload、非
+ *   GLYPH、与阴影位同置、spec 已被本函数拒绝的 alpha<=0/无效色）清位但不改槽位
+ *   内容。未带该位的 spec 行为逐字不变。aParams 已预打包的数组路径（writeRenderInstance
+ *   数组入参 / RenderBatcher.batch 的 Float32Array 输入）不经本函数，按原样拷贝。
  * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
  *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
  */
@@ -918,6 +924,22 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
         aExtra = [Math.min(strokeW, MAX_TEXT_STROKE_WIDTH_PX), sdfRadius, 0, 0];
         aBorderColor = strokeColor;
       }
+    }
+  }
+
+  // M660 pack-time reconciliation for a caller-supplied GLYPH_STROKE bit
+  // (raw flags / aParams). The stroke block above only ever *sets* the bit;
+  // a raw bit with no valid stroke payload (zero aExtra, transparent border,
+  // non-GLYPH kind, a shadow bit sharing the slots, or a spec this function
+  // just rejected) would enter the shader stroke branch with garbage slots.
+  // Keep the bit only for a complete, shadow-free GLYPH packing; otherwise
+  // clear the bit and leave every slot byte-identical.
+  if ((flags & INSTANCE_FLAGS.GLYPH_STROKE) !== 0) {
+    const hasShadowBit = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+    const packedWidth = aExtra ? finiteOr(aExtra[0], 0) : 0;
+    const packedAlpha = aBorderColor ? finiteOr(aBorderColor[3], 0) : 0;
+    if (kind !== RENDER_KIND.GLYPH || hasShadowBit || !(packedWidth > 0) || !(packedAlpha > 0)) {
+      flags &= ~INSTANCE_FLAGS.GLYPH_STROKE;
     }
   }
 

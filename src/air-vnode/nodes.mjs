@@ -7,7 +7,27 @@
  * - id 索引由 document 维护，节点侧只在 setAttribute('id') / id setter 时
  *   通知 document 更新索引（见 _notifyIdChange）；
  * - className/classList、dataset、style 全部以 `_attrs` 为单一事实源：
- *   style 声明变更会回写 `_attrs['style']`（不反向重解析、不循环），
+ *   style 声明变更会回写 `_attrs['style']`（不反向重解析、不循环）；
+ *   style 对象展开 box/overflow shorthand（margin/padding/inset/border 系/overflow，
+ *   M664，见 style.mjs 头注），cssText 只含长手条目；
+ * - value/checked 仅表单控件面（M664）：属性是 defaultValue/defaultChecked，
+ *   属性 setter 置 _valueDirty/_checkedDirty 且不回写属性，setAttribute 仅在
+ *   未脏时同步属性值到属性读；textarea 的 defaultValue 与未脏 value 即 textContent
+ *   （defaultValue setter 写 textContent，未脏 setAttribute('value') 同步 textContent）；非表单元素
+ *   value/checked 为 undefined；title/type/name 走 installGenericReflection；
+ * - input 值净化 + 约束校验子集 + form 面（M689）：input.value 读侧按类型净化
+ *   （number/range 浮点、color #rrggbb 小写、date 家族日历校验，见
+ *   sanitizeInputValue）；valueAsNumber/valueAsDate/min/max/step 仅 input；
+ *   willValidate/validity/validationMessage/checkValidity/reportValidity/
+ *   setCustomValidity 仅 input/textarea/select/button（八位 flag 子集）；
+ *   form 的 noValidate/checkValidity/reportValidity/reset/submit/
+ *   requestSubmit 见 installFormSurface；listed 控件 .form 所有者见 formOwnerOf；
+ * - data/meter/progress/output/select/option 面（M673）：data.value 字符串属性
+ *   反射（无 _value 态）；meter/progress 数值反射含量规/进度钳制读（ReflectSetter
+ *   写属性、getter 钳制，position=-1 未定）；output.value/defaultValue 由文本
+ *   内容与覆盖串派生、type 恒 'output'；select/option 走选中性+脏模型
+ *   （_selected/_selectedDirty，属性 selected 是默认选中态；细则见各 install
+ *   函数头注与 audit/out/m673-air-vnode/report.md）。
  *   `attributes` 暴露 Map<string,string> 视图（读取直通 `_attrs`，写入转发到
  *   setAttribute/removeAttribute，与 vnode-contract 一致）；
  * - HTML/SVG 命名空间在元素创建/解析时固定（`createElementNS`、SVG 解析上下文、
@@ -484,6 +504,999 @@ function installImageSurface(el) {
  * - 未注入或 backend 未实现对应方法时回退：getContext 返回 null，toDataURL 返回 'data:,'
  *   （空画布数据 URL）；backend 返回 undefined 时按同样默认兜底，其余返回值原样透传。
  */
+
+/**
+ * 通用属性反射（M664）：title 反射到所有元素（属性缺失为 ''）；type 仅 input
+ * （属性小写、缺失/非法关键字回退 'text'，setter 不校验写回原串属性）；
+ * name 仅 input/textarea/button/select（属性缺失为 ''）。tabIndex 等其余
+ * 反射未建模（需可聚焦规则），保持 undefined。
+ */
+const INPUT_TYPE_KEYWORDS = new Set([
+  'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
+  'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox',
+  'radio', 'file', 'submit', 'image', 'reset', 'button',
+]);
+/** input 有效 type（M689）：属性小写后命中关键字表才返回，否则 'text'（与 type getter 同口径）。 */
+function inputEffectiveType(el) {
+  const raw = el._attrs.get('type');
+  const v = raw === undefined ? 'text' : String(raw).toLowerCase();
+  return INPUT_TYPE_KEYWORDS.has(v) ? v : 'text';
+}
+/**
+ * input 值净化（M689，HTML「value sanitization algorithm」子集）：
+ * number/range 只留合法浮点串（HTML float 语法，含指数；非法 -> ''）；
+ * color 只留小写 7 字符 #rrggbb（否则 '#000000'）；date/month/week/time/
+ * datetime-local 只留格式合法且日历有效的串（否则 ''，闰年按格里历三除四百）；
+ * 其余类型原样（text 等不裁前后空白——规范仅在 value parsing 生效时裁，vnode 不建模）。
+ * 仅作用于 input.value 读写路径；defaultValue（内容属性）不净化。
+ */
+function sanitizeInputValue(el, raw) {
+  const s = raw == null ? '' : String(raw);
+  const type = inputEffectiveType(el);
+  if (type === 'number' || type === 'range') return parseHtmlFloat(s) === null ? '' : s;
+  if (type === 'color') return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : '#000000';
+  if (type === 'date') return isValidDateString(s) ? s : '';
+  if (type === 'month') return /^\d{4,}-(0[1-9]|1[0-2])$/.test(s) ? s : '';
+  if (type === 'week') {
+    const m = /^(\d{4,})-W(0[1-9]|[1-4]\d|5[0-2])$/.exec(s);
+    return m ? s : '';
+  }
+  if (type === 'time') return isValidTimeString(s) ? s : '';
+  if (type === 'datetime-local') {
+    const t = s.indexOf('T');
+    if (t < 0) return '';
+    return isValidDateString(s.slice(0, t)) && isValidTimeString(s.slice(t + 1)) ? s : '';
+  }
+  return s;
+}
+function isValidDateString(s) {
+  const m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1) return false;
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  return d <= dim;
+}
+function isValidTimeString(s) {
+  const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s);
+  if (!m) return false;
+  return Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 59);
+}
+/** range 默认步进基准的浮点属性解析复用 readFloatAttr；min/max/step 属性反射在 installInputSurface。 */
+function installGenericReflection(el) {
+  Object.defineProperty(el, 'title', {
+    configurable: true,
+    enumerable: false,
+    get() { const v = this._attrs.get('title'); return v === undefined ? '' : v; },
+    set(v) { this.setAttribute('title', v == null ? '' : String(v)); },
+  });
+  // `<data>` value（M673）：字符串属性反射，缺失为 ''，setter 写回属性。
+  if (el._tagLower === 'data') {
+    Object.defineProperty(el, 'value', {
+      configurable: true,
+      enumerable: false,
+      get() { const v = this._attrs.get('value'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('value', v == null ? '' : String(v)); },
+    });
+  }
+  if (el._tagLower === 'input') {
+    Object.defineProperty(el, 'type', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        const raw = this._attrs.get('type');
+        const v = raw === undefined ? 'text' : String(raw).toLowerCase();
+        return INPUT_TYPE_KEYWORDS.has(v) ? v : 'text';
+      },
+      set(v) { this.setAttribute('type', v == null ? '' : String(v)); },
+    });
+  }
+  if (el._tagLower === 'input' || el._tagLower === 'textarea'
+    || el._tagLower === 'button' || el._tagLower === 'select') {
+    Object.defineProperty(el, 'name', {
+      configurable: true,
+      enumerable: false,
+      get() { const v = this._attrs.get('name'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('name', v == null ? '' : String(v)); },
+    });
+  }
+}
+
+/**
+ * HTML 数值反射（M673）：内容属性按 HTML「valid floating-point number」解析
+ * （跳过 ASCII 空白后须整串匹配，含指数；非法/缺失回退）。IDL setter 按
+ * WebIDL double 转换：Number(v)，NaN/Inf 抛 TypeError 不写属性；有限值
+ * String(v) 写属性（ReflectSetter）。progress.max 例外：ReflectPositive
+ * （>0 才写、<=0 忽略不动，默认读 1）。
+ */
+const HTML_FLOAT_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+function parseHtmlFloat(raw) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  if (!HTML_FLOAT_RE.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+function toWebIDLDouble(el, prop, value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new TypeError(`${prop} must be a finite number on <${el._tagLower}>`);
+  return n;
+}
+function readFloatAttr(el, name, fallback) {
+  const n = parseHtmlFloat(el._attrs.get(name));
+  return n === null ? fallback : n;
+}
+function writeFloatAttr(el, name, value) {
+  el.setAttribute(name, String(toWebIDLDouble(el, name, value)));
+}
+/** meter/progress 数值面（M673）：progress 只装 value/max/position；meter 装全套量规。
+ *  meter 读数钳制：min<=max（_meterClamp）；value 钳 [min,max]；low/high 钳 [min,max]
+ *  且配方 low<=high 不后钳时高侧最小 high' = min(high,max)；optimum 钳 [min,max]。
+ *  progress：value 缺失读 0（indeterminate），present 时钳 [0,max]；position
+ *  缺失 -1，否则 value/max。 */
+/** meter max 读数（M673）：属性存在且合法时返回解析值；缺失/非法时回退
+ *  max(1, min)（HTML 标准：无 max 取 min，两者皆无取 1）。 */
+function readMeterMax(el) {
+  const n = parseHtmlFloat(el._attrs.get('max'));
+  if (n !== null) return n;
+  return Math.max(1, readFloatAttr(el, 'min', 0));
+}
+function meterClampRange(el) {
+  const min = readFloatAttr(el, 'min', 0);
+  let max = readMeterMax(el);
+  if (max < min) max = min;
+  return { min, max };
+}
+function installProgressSurface(el) {
+  Object.defineProperties(el, {
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        const max = readFloatAttr(this, 'max', 1);
+        if (this._attrs.get('value') === undefined) return 0;
+        const v = readFloatAttr(this, 'value', 0);
+        return Math.max(0, Math.min(max, v));
+      },
+      set(v) { writeFloatAttr(this, 'value', v); },
+    },
+    max: {
+      configurable: true, enumerable: false,
+      get() {
+        const n = parseHtmlFloat(this._attrs.get('max'));
+        return (n !== null && n > 0) ? n : 1;
+      },
+      set(v) {
+        const n = toWebIDLDouble(this, 'max', v);
+        if (n > 0) this.setAttribute('max', String(n));
+      },
+    },
+    position: {
+      configurable: true, enumerable: false,
+      get() {
+        if (this._attrs.get('value') === undefined) return -1;
+        const max = this.max;
+        const v = Math.max(0, Math.min(max, readFloatAttr(this, 'value', 0)));
+        return v / max;
+      },
+      set() {},
+    },
+  });
+}
+function installMeterSurface(el) {
+  Object.defineProperties(el, {
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        const { min, max } = meterClampRange(this);
+        return Math.max(min, Math.min(max, readFloatAttr(this, 'value', 0)));
+      },
+      set(v) { writeFloatAttr(this, 'value', v); },
+    },
+    min: {
+      configurable: true, enumerable: false,
+      get() { return readFloatAttr(this, 'min', 0); },
+      set(v) { writeFloatAttr(this, 'min', v); },
+    },
+    max: {
+      configurable: true, enumerable: false,
+      get() { return readMeterMax(this); },
+      set(v) { writeFloatAttr(this, 'max', v); },
+    },
+    low: {
+      configurable: true, enumerable: false,
+      get() {
+        const { min, max } = meterClampRange(this);
+        return Math.max(min, Math.min(max, readFloatAttr(this, 'low', min)));
+      },
+      set(v) { writeFloatAttr(this, 'low', v); },
+    },
+    high: {
+      configurable: true, enumerable: false,
+      get() {
+        const { min, max } = meterClampRange(this);
+        const high2 = Math.max(min, Math.min(max, readFloatAttr(this, 'high', max)));
+        const low2 = Math.max(min, Math.min(max, readFloatAttr(this, 'low', min)));
+        return Math.max(low2, high2);
+      },
+      set(v) { writeFloatAttr(this, 'high', v); },
+    },
+    optimum: {
+      configurable: true, enumerable: false,
+      get() {
+        const { min, max } = meterClampRange(this);
+        return Math.max(min, Math.min(max, readFloatAttr(this, 'optimum', (min + max) / 2)));
+      },
+      set(v) { writeFloatAttr(this, 'optimum', v); },
+    },
+  });
+}
+/** output 面（M673）：value = _outputDefaultOverride ?? textContent；value setter
+ *  先把当前 defaultValue 捕获到 override 再替换子文本为单个文本节点；
+ *  defaultValue setter：override 为 null 时替换文本，否则写 override；
+ *  type 恒 'output'；value 属性不参与。子文本变更不改写 override。 */
+function installOutputSurface(el) {
+  el._outputDefaultOverride = null;
+  Object.defineProperties(el, {
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        return this._outputDefaultOverride !== null ? this._outputDefaultOverride : this.textContent;
+      },
+      set(v) {
+        this._outputDefaultOverride = this.defaultValue;
+        this.textContent = v == null ? '' : String(v);
+      },
+    },
+    defaultValue: {
+      configurable: true, enumerable: false,
+      get() {
+        return this._outputDefaultOverride !== null ? this._outputDefaultOverride : this.textContent;
+      },
+      set(v) {
+        const s = v == null ? '' : String(v);
+        if (this._outputDefaultOverride !== null) this._outputDefaultOverride = s;
+        else this.textContent = s;
+      },
+    },
+    type: {
+      configurable: true, enumerable: false,
+      get() { return 'output'; },
+      set() {},
+    },
+  });
+}
+/** HTMLOptionElement 文本（M673）：收集后代以 text 计的前缀（跳过 script 元素
+ *  与 SVG script、跳过注释），按 HTML 规则剔除首尾 ASCII 空白并将内部连续
+ *  ASCII 空白压缩为单个空格。label 属性覆盖仅在 label IDL getter。 */
+function optionTextContent(el) {
+  let out = '';
+  // 需递归：任意后代文本节点（元素子树内文本也计）。
+  const walkAll = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType === 3 || c.nodeType === 4) out += c.data ?? '';
+      else if (c.nodeType === 1) {
+        const low = c._tagLower;
+        if (low === 'script' || low === 'selectedcontent') continue;
+        if (low === 'svg' || c._svgNamespace === true) {
+          // SVG script 子树不计；其余 SVG 元素内文本仍计（近似 text content）。
+          walkAll(c);
+          continue;
+        }
+        walkAll(c);
+      } else if (c.nodeType === 11) walkAll(c);
+    }
+  };
+  walkAll(el);
+  return out.replace(/^[\t\n\f\r ]+/, '').replace(/[\t\n\f\r ]+$/, '').replace(/[\t\n\f\r ]+/g, ' ');
+}
+/** option 的 ancestor select（行走 parentNode 链，跨光阴：遇 select 即止）。 */
+function ancestorSelectOf(el) {
+  let cur = el.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tagLower === 'select') return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+/** select 的 option 列表（M673）：树序遍历，跳过 select/datalist/hr/
+ *  selectedcontent 子树与双层 optgroup 内的 option（单层 optgroup 内含）。 */
+function selectOptionList(selectEl) {
+  const out = [];
+  const walk = (node, inOptgroup) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c, inOptgroup); continue; }
+      const low = c._tagLower;
+      if (low === 'select' || low === 'datalist' || low === 'hr' || low === 'selectedcontent') continue;
+      if (low === 'optgroup') {
+        if (!inOptgroup) walk(c, true);
+        continue;
+      }
+      if (low === 'option') out.push(c);
+      else walk(c, inOptgroup);
+    }
+  };
+  walk(selectEl, false);
+  return out;
+}
+/** option 是否因 disabled 属性或祖先 disabled optgroup 而不可选（M673）。 */
+function optionEffectivelyDisabled(opt) {
+  if (opt._attrs.has('disabled')) return true;
+  let cur = opt.parentNode;
+  while (cur && !(cur.nodeType === 1 && cur._tagLower === 'select')) {
+    if (cur.nodeType === 1 && cur._tagLower === 'optgroup' && cur._attrs.has('disabled')) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+/** select 显示尺寸为 1（无 multiple 且 size 缺失/非法/<=1）（M673）。 */
+function selectDisplaySizeOne(selectEl) {
+  if (selectEl._attrs.has('multiple')) return false;
+  const size = readSelectSize(selectEl);
+  return size <= 1;
+}
+function readSelectSize(selectEl) {
+  const raw = selectEl._attrs.get('size');
+  if (raw === undefined) return 0;
+  const n = parseHtmlFloatLikeInt(raw);
+  return n === null ? 0 : n;
+}
+function parseHtmlFloatLikeInt(raw) {
+  const s = String(raw).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  if (!/^[+-]?\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+/**
+ * 选中性设定算法（M673，HTML 标准 selectedness setting）：
+ * multiple 时直接返回；否则多选只留树序最后一个；无选中且显示尺寸 1 时
+ * 选中第一个非禁用 option。不改脏位（调用方负责按场景标记脏）。
+ */
+function runSelectSelectednessSetting(selectEl) {
+  if (!selectEl || selectEl.nodeType !== 1 || selectEl._tagLower !== 'select') return;
+  if (selectEl._attrs.has('multiple')) return;
+  const opts = selectOptionList(selectEl);
+  let lastSelected = null;
+  let selectedCount = 0;
+  for (const o of opts) {
+    if (o._selected) { lastSelected = o; selectedCount++; }
+  }
+  if (selectedCount > 1) {
+    for (const o of opts) o._selected = (o === lastSelected);
+    return;
+  }
+  if (selectedCount === 1) return;
+  if (!selectDisplaySizeOne(selectEl)) return;
+  for (const o of opts) {
+    if (!optionEffectivelyDisabled(o)) { o._selected = true; return; }
+  }
+}
+/** option.selected=true 且有 ancestor select 非 multiple 时，取消其它全部选中（M673）。 */
+function deselectOtherOptions(selectEl, keep) {
+  for (const o of selectOptionList(selectEl)) {
+    if (o !== keep) o._selected = false;
+  }
+}
+/** option 基面（M673）：value（属性缺失回退文本）、text（HTML 文本）、
+ *  label（属性缺失回退文本）、defaultSelected（selected 属性）、selected
+ *  （选中性 + setter 脏位）、index（option 列表位置）、type 恒 'option'。 */
+function installOptionSurface(el) {
+  el._selected = false;
+  el._selectedDirty = false;
+  Object.defineProperties(el, {
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        const v = this._attrs.get('value');
+        return v === undefined ? optionTextContent(this) : v;
+      },
+      set(v) { this.setAttribute('value', v == null ? '' : String(v)); },
+    },
+    text: {
+      configurable: true, enumerable: false,
+      get() { return optionTextContent(this); },
+      set(v) { this.textContent = v == null ? '' : String(v); },
+    },
+    label: {
+      configurable: true, enumerable: false,
+      get() {
+        const v = this._attrs.get('label');
+        return v === undefined ? optionTextContent(this) : v;
+      },
+      set(v) { this.setAttribute('label', v == null ? '' : String(v)); },
+    },
+    defaultSelected: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('selected'); },
+      set(v) {
+        if (Boolean(v)) this.setAttribute('selected', '');
+        else this.removeAttribute('selected');
+      },
+    },
+    selected: {
+      configurable: true, enumerable: false,
+      get() { return this._selected === true; },
+      set(v) {
+        const want = Boolean(v);
+        if (this._tagLower === 'option') {
+          this._selected = want;
+          this._selectedDirty = true;
+          this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
+          const sel = ancestorSelectOf(this);
+          if (sel && !sel._attrs.has('multiple')) {
+            if (want) deselectOtherOptions(sel, this);
+            else runSelectSelectednessSetting(sel);
+          }
+        } else {
+          this._selected = want;
+          this._selectedDirty = true;
+        }
+      },
+    },
+    index: {
+      configurable: true, enumerable: false,
+      get() {
+        const sel = ancestorSelectOf(this);
+        if (!sel) return 0;
+        const at = selectOptionList(sel).indexOf(this);
+        return at < 0 ? 0 : at;
+      },
+      set() {},
+    },
+    type: {
+      configurable: true, enumerable: false,
+      get() { return 'option'; },
+      set() {},
+    },
+  });
+}
+/** 实时 option 列表包装（M673）：options/selectedOptions 每次调用返回新 NodeList
+ *  （与 querySelectorAll 快照语义一致；item/namedItem 由 makeNodeList 提供）。 */
+function makeLiveOptionList(selectEl, selectedOnly) {
+  const opts = selectOptionList(selectEl);
+  const items = selectedOnly ? opts.filter((o) => o._selected) : opts;
+  return makeNodeList(items);
+}
+/** select 基面（M673）：value 由首个选中 option 派生（无则 ''）；value setter
+ *  取消全部选中并选中首个值匹配者（脏位）；selectedIndex 同理（-1 清空）；
+ *  options/selectedOptions NodeList；length 镜像 options 数；multiple 布尔
+ *  属性；size 正整数属性（setter 非正忽略）；type 由 multiple 派生；
+ *  item(i)/namedItem(name) 风格走 NodeList 与自身方法（同 options）。 */
+function installSelectSurface(el) {
+  Object.defineProperties(el, {
+    add: {
+      configurable: true, enumerable: false, writable: true,
+      value: function add(element, before) {
+        const opt = element;
+        if (!opt || opt.nodeType !== 1 || (opt._tagLower !== 'option' && opt._tagLower !== 'optgroup')) {
+          throw new TypeError('select.add requires an option or optgroup element');
+        }
+        // before 为 option/optgroup 元素时插其前；缺省/null 追加末尾。
+        // 规范 add 的 before 是 element 参数；这里只认 option/optgroup 节点，其余忽略当追加。
+        let ref = null;
+        if (before && before.nodeType === 1 && (before._tagLower === 'option' || before._tagLower === 'optgroup')) ref = before;
+        if (ref) this.insertBefore(opt, ref);
+        else this.appendChild(opt);
+      },
+    },
+    remove: {
+      configurable: true, enumerable: false, writable: true,
+      value: function remove(index) {
+        // 无参时走 ChildNode.remove() 从父节点摘除 select 本身（与其它元素一致）；
+        // 带数值参时按 HTMLSelectElement.remove(index) 摘除第 index 个 option。
+        if (arguments.length === 0) {
+          if (this.parentNode) this.parentNode._detachChild(this);
+          return undefined;
+        }
+        const opts = selectOptionList(this);
+        const i = Math.trunc(Number(index));
+        if (!Number.isFinite(i) || i < 0 || i >= opts.length) return undefined;
+        const victim = opts[i];
+        if (victim && victim.parentNode) victim.parentNode._detachChild(victim);
+        return undefined;
+      },
+    },
+    options: {
+      configurable: true, enumerable: false,
+      get() { return makeLiveOptionList(this, false); },
+      set() {},
+    },
+    selectedOptions: {
+      configurable: true, enumerable: false,
+      get() { return makeLiveOptionList(this, true); },
+      set() {},
+    },
+    length: {
+      configurable: true, enumerable: false,
+      get() { return selectOptionList(this).length; },
+      set(v) {
+        // select.length setter（M673）：数值 > 现有长度时追加空 option；
+        // 小于时持续移除末尾 option（规范 select.length setter）。
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0) return;
+        const want = Math.trunc(n);
+        let opts = selectOptionList(this);
+        if (want > opts.length) {
+          for (let i = opts.length; i < want; i++) {
+            const opt = this.ownerDocument && typeof this.ownerDocument.createElement === 'function'
+              ? this.ownerDocument.createElement('option')
+              : new VElement('option');
+            try { this.appendChild(opt); } catch { break; }
+          }
+        } else if (want < opts.length) {
+          opts = selectOptionList(this);
+          for (let i = opts.length - 1; i >= want; i--) {
+            const victim = opts[i];
+            if (victim && victim.parentNode) victim.parentNode._detachChild(victim);
+          }
+          runSelectSelectednessSetting(this);
+        }
+      },
+    },
+    selectedIndex: {
+      configurable: true, enumerable: false,
+      get() {
+        const opts = selectOptionList(this);
+        for (let i = 0; i < opts.length; i++) if (opts[i]._selected) return i;
+        return -1;
+      },
+      set(v) {
+        const opts = selectOptionList(this);
+        for (const o of opts) o._selected = false;
+        // WebIDL long：先截断；-1 或越界留空（selectedIndex=-1）。
+        const idx = Math.trunc(Number(v));
+        if (!Number.isFinite(idx)) return;
+        if (idx >= 0 && idx < opts.length) {
+          opts[idx]._selected = true;
+          opts[idx]._selectedDirty = true;
+          this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
+        }
+      },
+    },
+    value: {
+      configurable: true, enumerable: false,
+      get() {
+        const opts = selectOptionList(this);
+        for (const o of opts) {
+          if (o._selected) {
+            const v = o._attrs.get('value');
+            return v === undefined ? optionTextContent(o) : v;
+          }
+        }
+        return '';
+      },
+      set(v) {
+        const want = v == null ? '' : String(v);
+        const opts = selectOptionList(this);
+        for (const o of opts) o._selected = false;
+        for (const o of opts) {
+          const ov = o._attrs.get('value');
+          const oval = ov === undefined ? optionTextContent(o) : ov;
+          if (oval === want) {
+            o._selected = true;
+            o._selectedDirty = true;
+            break;
+          }
+        }
+        this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
+      },
+    },
+    multiple: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('multiple'); },
+      set(v) {
+        if (Boolean(v)) this.setAttribute('multiple', '');
+        else {
+          const had = this._attrs.has('multiple');
+          this.removeAttribute('multiple');
+          if (had) {
+            // true->false：保留首个选中、取消其余，随后跑设定算法（M673）。
+            const opts = selectOptionList(this);
+            let seen = false;
+            for (const o of opts) {
+              if (o._selected) {
+                if (seen) o._selected = false;
+                seen = true;
+              }
+            }
+            runSelectSelectednessSetting(this);
+          }
+        }
+      },
+    },
+    size: {
+      configurable: true, enumerable: false,
+      get() { return readSelectSize(this); },
+      set(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return;
+        const t = Math.trunc(n);
+        if (t <= 0) return;
+        this.setAttribute('size', String(t));
+      },
+    },
+    type: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('multiple') ? 'select-multiple' : 'select-one'; },
+      set() {},
+    },
+    item: {
+      configurable: true, enumerable: false, writable: true,
+      value: function item(index) {
+        const opts = selectOptionList(this);
+        const i = Number(index);
+        if (!Number.isInteger(i) || i < 0 || i >= opts.length) return null;
+        return opts[i];
+      },
+    },
+    namedItem: {
+      configurable: true, enumerable: false, writable: true,
+      value: function namedItem(name) {
+        const n = String(name);
+        for (const o of selectOptionList(this)) {
+          if (o._attrs.get('id') === n || (o._attrs.get('name') ?? null) === n) return o;
+        }
+        return null;
+      },
+    },
+  });
+}
+
+/**
+ * input 扩展面（M689）：valueAsNumber/valueAsDate/min/max/step 属性反射 +
+ * form 所有者 + 约束校验最小面。这些 IDL 仅 input 定义；select/textarea 的
+ * checkValidity/validity 在 installValidationSurface；form 级在 installFormSurface。
+ * valueAsNumber（M689）：number/range/time 取 Number(value)（空串 NaN），
+ * date/month/week/datetime-local 按 UTC 午夜毫秒（time 按当日毫秒偏移，近似）；
+ * valueAsDate：date 家族取 Date(UTC 午夜)，其余 null。setter：有限数净化后写入
+ * _value（number/range）；Date 写入 ISO 日期串（date/time/datetime-local 路径），
+ * 非法值静默忽略（与浏览器 valueAsDate setter 的容忍度对齐的子集）。
+ * min/max/step：number/range/date 家族才有意义，统一按字符串属性反射
+ * （缺失 ''），step 缺失时 number/range 读 '1' 其余 ''。range 的 valueAsNumber
+ * 与 value getter 的钳制无关，仅解析已净化的 value 串。
+ */
+function parseDateValueMs(el, s) {
+  const type = inputEffectiveType(el);
+  if (type === 'date' && isValidDateString(s)) {
+    const [y, mo, d] = s.split('-').map(Number);
+    return Date.UTC(y, mo - 1, d);
+  }
+  if (type === 'month' && /^\d{4,}-\d{2}$/.test(s)) {
+    const [y, mo] = s.split('-').map(Number);
+    return Date.UTC(y, mo - 1, 1);
+  }
+  if (type === 'datetime-local') {
+    const t = s.indexOf('T');
+    if (t >= 0 && isValidDateString(s.slice(0, t)) && isValidTimeString(s.slice(t + 1))) {
+      const [y, mo, d] = s.slice(0, t).split('-').map(Number);
+      const tp = s.slice(t + 1).split(':');
+      return Date.UTC(y, mo - 1, d, Number(tp[0]), Number(tp[1]), Number(tp[2] || 0));
+    }
+  }
+  if (type === 'time' && isValidTimeString(s)) {
+    const tp = s.split(':');
+    return ((Number(tp[0]) * 60 + Number(tp[1])) * 60 + Number(tp[2] || 0)) * 1000;
+  }
+  return NaN;
+}
+function installInputSurface(el) {
+  Object.defineProperties(el, {
+    valueAsNumber: {
+      configurable: true, enumerable: false,
+      get() {
+        const type = inputEffectiveType(this);
+        const v = this.value;
+        if (type === 'number' || type === 'range') return v === '' ? NaN : Number(v);
+        if (type === 'time') return parseDateValueMs(this, v);
+        if (type === 'date' || type === 'month' || type === 'week' || type === 'datetime-local') {
+          return parseDateValueMs(this, v);
+        }
+        return NaN;
+      },
+      set(v) {
+        const type = inputEffectiveType(this);
+        if (type !== 'number' && type !== 'range') return;
+        const n = Number(v);
+        if (!Number.isFinite(n)) { this.value = ''; return; }
+        this.value = String(n);
+      },
+    },
+    valueAsDate: {
+      configurable: true, enumerable: false,
+      get() {
+        const type = inputEffectiveType(this);
+        if (type !== 'date' && type !== 'month' && type !== 'week' && type !== 'datetime-local') return null;
+        const ms = parseDateValueMs(this, this.value);
+        if (!Number.isFinite(ms)) return null;
+        // vnode 宿主无 Date 构造依赖问题：Date 为 JS 内建，与 DOM 全局无关。
+        return new Date(ms);
+      },
+      set(v) {
+        const type = inputEffectiveType(this);
+        if (type !== 'date' && type !== 'time' && type !== 'datetime-local') return;
+        if (!(v instanceof Date) || !Number.isFinite(v.getTime())) return;
+        const p2 = (n) => String(n).padStart(2, '0');
+        const datePart = `${String(v.getUTCFullYear()).padStart(4, '0')}-${p2(v.getUTCMonth() + 1)}-${p2(v.getUTCDate())}`;
+        const timePart = `${p2(v.getUTCHours())}:${p2(v.getUTCMinutes())}:${p2(v.getUTCSeconds())}`;
+        if (type === 'date') this.value = datePart;
+        else if (type === 'time') this.value = timePart;
+        else this.value = `${datePart}T${timePart}`;
+      },
+    },
+    min: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('min'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('min', v == null ? '' : String(v)); },
+    },
+    max: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('max'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('max', v == null ? '' : String(v)); },
+    },
+    step: {
+      configurable: true, enumerable: false,
+      get() {
+        const v = this._attrs.get('step');
+        if (v !== undefined) return v;
+        const t = inputEffectiveType(this);
+        return (t === 'number' || t === 'range') ? '1' : '';
+      },
+      set(v) {
+        if (v == null || String(v) === '') this.removeAttribute('step');
+        else this.setAttribute('step', String(v));
+      },
+    },
+  });
+}
+/** form 所有者（M689）：form= 内容属性按 id 精确匹配同树首个 <form>（空串/未命中 -> null，
+ *  不回退祖先）；无 form 属性时最近祖先 <form>；仅 listed 控件（M649 表）有此面，
+ *  其余元素 form 为 undefined。只读（setter 忽略）。 */
+function formOwnerOf(el) {
+  if (!el || el.nodeType !== 1 || !FORM_LISTED_TAGS.has(el._tagLower)) return undefined;
+  const formAttr = el._attrs.get('form');
+  if (formAttr !== undefined) {
+    if (formAttr === '') return null;
+    let root = el;
+    let guard = 0;
+    while (root && root.parentNode && guard++ < 100000) root = root.parentNode;
+    let found = null;
+    const walk = (node) => {
+      if (found) return;
+      for (const c of node.childNodes || []) {
+        if (found) return;
+        if (c.nodeType === 1) {
+          if (c._tagLower === 'form' && c._attrs.get('id') === formAttr) { found = c; return; }
+          walk(c);
+        } else if (c.nodeType === 11) walk(c);
+      }
+    };
+    if (root) walk(root);
+    return found;
+  }
+  let cur = el.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tagLower === 'form') return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+/**
+ * 约束校验最小面（M689）：willValidate/validity/validationMessage/
+ * checkValidity/reportValidity/setCustomValidity。
+ * 仅 input/textarea/select/button 定义；其余元素这些面为 undefined。
+ * willValidate：在候选范围内（非 disabled、非 readonly（input/textarea）、
+ * 类型非 hidden/submit/reset/button/image（input））为 true。
+ * validity 只建模 valueMissing/typeMismatch/tooShort/tooLong/patternMismatch/
+ * rangeUnderflow/rangeOverflow/stepMismatch/badInput/customError 八位 flag
+ * （其余位恒 false）；valid = 全 false。validationMessage：customError 时为
+ * 自定义串，valueMissing -> 'value missing'，typeMismatch(email/url) ->
+ * 'type mismatch'，其余违例 -> ''（本地化文案不在 vnode 层）。setter 的
+ * setCustomValidity 只存串（'' 清除），不改 value。checkValidity 恒发
+ * 不可取消 invalid 事件（bubbles=false, cancelable=false，spec）并返回 valid；
+ * reportValidity 同 checkValidity（vnode 无 UI 报告通道）后亦返回 valid。
+ * select 的 valueMissing：required && 无选中 option（或选中 option value 为 ''）。
+ * 超出子集：rangeUnderflow 的 min 解析取浮点属性；其余类型/date 的范围比较不建模。
+ */
+const VALIDITY_FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+function isValidationCandidate(el) {
+  const tag = el._tagLower;
+  if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'button') return false;
+  if (el._attrs.has('disabled')) return false;
+  if ((tag === 'input' || tag === 'textarea') && el._attrs.has('readonly')) return false;
+  if (tag === 'input') {
+    const t = inputEffectiveType(el);
+    if (t === 'hidden' || t === 'submit' || t === 'reset' || t === 'button' || t === 'image') return false;
+  }
+  if (tag === 'button') {
+    const t = (el._attrs.get('type') || 'submit').toLowerCase();
+    if (t !== 'submit') return false;
+  }
+  return true;
+}
+function computeValidity(el) {
+  const out = {
+    valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false,
+    rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false,
+  };
+  const tag = el._tagLower;
+  const custom = el._customValidity || '';
+  if (custom !== '') out.customError = true;
+  if (!isValidationCandidate(el)) { out.valid = !out.customError; return out; }
+  const required = el._attrs.has('required');
+  if (tag === 'select') {
+    const opts = selectOptionList(el);
+    const selected = opts.find((o) => o._selected);
+    const val = selected ? (selected._attrs.get('value') ?? optionTextContent(selected)) : '';
+    if (required && (selected === undefined || val === '')) out.valueMissing = true;
+  } else if (tag === 'input' || tag === 'textarea') {
+    const v = el.value === undefined ? '' : el.value;
+    const type = tag === 'input' ? inputEffectiveType(el) : 'textarea';
+    if (required && v === '') out.valueMissing = true;
+    if (v !== '') {
+      if (type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) out.typeMismatch = true;
+      if (type === 'url' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\S+$/.test(v)) out.typeMismatch = true;
+      const minl = parseHtmlFloatLikeInt(el._attrs.get('minlength') ?? '');
+      const maxl = parseHtmlFloatLikeInt(el._attrs.get('maxlength') ?? '');
+      if (minl !== null && minl > 0 && v.length < minl) out.tooShort = true;
+      if (maxl !== null && maxl >= 0 && v.length > maxl) out.tooLong = true;
+      const pat = el._attrs.get('pattern');
+      if (pat) {
+        try { if (!(new RegExp(`^(?:${pat})$`)).test(v)) out.patternMismatch = true; } catch { /* 非法 pattern 按规范忽略 */ }
+      }
+      if (type === 'number' || type === 'range') {
+        const num = Number(v);
+        const minN = parseHtmlFloat(el._attrs.get('min'));
+        const maxN = parseHtmlFloat(el._attrs.get('max'));
+        if (minN !== null && num < minN) out.rangeUnderflow = true;
+        if (maxN !== null && num > maxN) out.rangeOverflow = true;
+        const stepRaw = el._attrs.get('step');
+        const stepN = stepRaw !== undefined && stepRaw !== 'any' ? parseHtmlFloat(stepRaw) : null;
+        if (stepN !== null && stepN > 0) {
+          const base = minN !== null ? minN : 0;
+          const q = (num - base) / stepN;
+          if (Math.abs(q - Math.round(q)) > 1e-9) out.stepMismatch = true;
+        }
+      }
+    }
+  }
+  out.valid = VALIDITY_FLAGS.every((f) => !out[f]);
+  return out;
+}
+function installValidationSurface(el) {
+  Object.defineProperties(el, {
+    willValidate: {
+      configurable: true, enumerable: false,
+      get() { return isValidationCandidate(this); },
+      set() {},
+    },
+    validity: {
+      configurable: true, enumerable: false,
+      get() { return computeValidity(this); },
+      set() {},
+    },
+    validationMessage: {
+      configurable: true, enumerable: false,
+      get() {
+        const v = computeValidity(this);
+        if (v.customError) return this._customValidity || '';
+        if (v.valueMissing) return 'value missing';
+        if (v.typeMismatch) return 'type mismatch';
+        return '';
+      },
+      set() {},
+    },
+    checkValidity: {
+      configurable: true, enumerable: false, writable: true,
+      value: function checkValidity() {
+        const v = computeValidity(this);
+        if (!v.valid) this.dispatchEvent(new VEvent('invalid', { bubbles: false, cancelable: false }));
+        return v.valid;
+      },
+    },
+    reportValidity: {
+      configurable: true, enumerable: false, writable: true,
+      value: function reportValidity() {
+        const v = computeValidity(this);
+        if (!v.valid) this.dispatchEvent(new VEvent('invalid', { bubbles: false, cancelable: false }));
+        return v.valid;
+      },
+    },
+    setCustomValidity: {
+      configurable: true, enumerable: false, writable: true,
+      value: function setCustomValidity(msg) {
+        this._customValidity = msg == null ? '' : String(msg);
+      },
+    },
+  });
+}
+/**
+ * form 面（M689）：noValidate 属性反射、checkValidity/reportValidity（任一 listed
+ * 后代控件无效即 false；无效控件各发 invalid 后返回 false——顺序按 form.elements
+ * 树序）、reset（先发 reset 事件 bubbles=true cancelable=true，被
+ * preventDefault 则中止不恢复；未被取消才恢复各控件
+ * defaultValue/checked/selectedness 并清脏/自定义校验；返回 !defaultPrevented
+ * 仅供测试观测——spec reset() 不返回值）、submit/requestSubmit 按规范区分：
+ * submit() 不发事件、跳过校验直接提交且返回 undefined；requestSubmit()
+ * 先校验（novalidate 跳过），通过后才发 submit(bubbles,cancelable)。
+ */
+function installFormSurface(el) {
+  Object.defineProperties(el, {
+    noValidate: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('novalidate'); },
+      set(v) { if (Boolean(v)) this.setAttribute('novalidate', ''); else this.removeAttribute('novalidate'); },
+    },
+    checkValidity: {
+      configurable: true, enumerable: false, writable: true,
+      value: function checkValidity() {
+        let ok = true;
+        for (const c of formElementsOf(this)) {
+          if (c.checkValidity && !c.checkValidity()) ok = false;
+        }
+        return ok;
+      },
+    },
+    reportValidity: {
+      configurable: true, enumerable: false, writable: true,
+      value: function reportValidity() {
+        let ok = true;
+        for (const c of formElementsOf(this)) {
+          if (c.reportValidity && !c.reportValidity()) ok = false;
+        }
+        return ok;
+      },
+    },
+    reset: {
+      configurable: true, enumerable: false, writable: true,
+      value: function reset() {
+        // 规范顺序：先发起 reset 事件，preventDefault 可否决恢复。
+        const ev = new VEvent('reset', { bubbles: true, cancelable: true });
+        this.dispatchEvent(ev);
+        if (ev.defaultPrevented) return false;
+        for (const c of formElementsOf(this)) {
+          const tag = c._tagLower;
+          if (tag === 'input' || tag === 'button') {
+            c._valueDirty = false; c._value = undefined;
+            if (tag === 'input') { c._checkedDirty = false; c._checked = false; }
+            c._customValidity = '';
+          } else if (tag === 'textarea') {
+            c._valueDirty = false; c._value = undefined; c._customValidity = '';
+          } else if (tag === 'select') {
+            c._customValidity = '';
+            for (const o of selectOptionList(c)) { o._selectedDirty = false; o._selected = o._attrs.has('selected'); }
+            runSelectSelectednessSetting(c);
+          } else if (tag === 'output') {
+            c._outputDefaultOverride = null;
+          }
+        }
+        for (const c of formElementsOf(this)) c._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
+        this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
+        return true;
+      },
+    },
+    submit: {
+      configurable: true, enumerable: false, writable: true,
+      value: function submit() {
+        // 规范 submit() 不发 submit 事件、不校验，直接进入提交（vnode 无网络，
+        // 仅占位返回 undefined）；发事件是 requestSubmit() 的职责。
+        return undefined;
+      },
+    },
+    requestSubmit: {
+      configurable: true, enumerable: false, writable: true,
+      value: function requestSubmit() {
+        if (!this.noValidate && !this.checkValidity()) {
+          // spec：存在无效控件时聚焦首个无效控件；vnode 只发 invalid（已在 checkValidity 内）。
+          return false;
+        }
+        const ev = new VEvent('submit', { bubbles: true, cancelable: true });
+        this.dispatchEvent(ev);
+        return !ev.defaultPrevented;
+      },
+    },
+  });
+}
+
 function installCanvasSurface(el) {
   Object.defineProperties(el, {
     width: {
@@ -653,7 +1666,13 @@ export class VNode {
       copy._svgNamespace = this._svgNamespace;
       copy._svgFixed = this._svgFixed;
       copy._value = this._value;
+      copy._valueDirty = this._valueDirty;
       copy._checked = this._checked;
+      copy._checkedDirty = this._checkedDirty;
+      copy._selected = this._selected;
+      copy._selectedDirty = this._selectedDirty;
+      copy._outputDefaultOverride = this._outputDefaultOverride ?? null;
+    copy._customValidity = this._customValidity || '';
       copy._hidden = this._hidden;
       copy._disabled = this._disabled;
       copy._scrollTop = this._scrollTop;
@@ -692,10 +1711,14 @@ export class VNode {
   _detachChild(child) {
     unlinkChild(this, child);
     child._notifyRemovedFromTree();
+    const sel = (this.nodeType === 1 && this._tagLower === 'select') ? this : ancestorSelectOf(this);
+    if (sel) runSelectSelectednessSetting(sel);
     this._enqueueDirty(DIRTY.CHILD_LIST | DIRTY.REMOVE);
   }
   _afterChildInsert(child) {
     child._notifyInsertedIntoTree();
+    const sel = (this.nodeType === 1 && this._tagLower === 'select') ? this : ancestorSelectOf(this);
+    if (sel) runSelectSelectednessSetting(sel);
     this._enqueueDirty(DIRTY.CHILD_LIST);
   }
   appendChild(node) {
@@ -983,40 +2006,57 @@ export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
   }));
 }
 
-/** dataset 代理：驼峰键 <-> data-kebab 属性双向映射。 */
+/**
+ * dataset 代理：驼峰键 <-> data-kebab 属性双向映射。
+ * 有效 dataset 名须为合法 camelCase（非空、不以 `-`/数字开头、不含 `-`）；
+ * `data-` 空后缀属性永不暴露；无效键读取 undefined、写入/删除无操作。
+ * 无同名 data-* 属性时 Object.prototype 成员名回退原型（toString 等）。
+ */
+function isValidDatasetKey(prop) {
+  return typeof prop === 'string' && prop.length > 0 && !prop.includes('-') && !/^[0-9]/.test(prop);
+}
+function datasetBackedAttr(el, prop) {
+  return isValidDatasetKey(prop) ? 'data-' + datasetKeyToAttrKey(prop) : null;
+}
 function createDataset(el) {
   return new Proxy({}, {
     get(_t, prop) {
       if (typeof prop !== 'string') return undefined;
-      const attr = 'data-' + datasetKeyToAttrKey(prop);
-      const v = el.getAttribute(attr);
-      return v === null ? undefined : v;
+      const attr = datasetBackedAttr(el, prop);
+      if (attr !== null) {
+        const v = el.getAttribute(attr);
+        if (v !== null) return v;
+      }
+      if (prop in Object.prototype) return Object.prototype[prop];
+      return undefined;
     },
     set(_t, prop, value) {
       if (typeof prop !== 'string') return true;
-      el.setAttribute('data-' + datasetKeyToAttrKey(prop), String(value));
+      const attr = datasetBackedAttr(el, prop);
+      if (attr !== null) el.setAttribute(attr, String(value));
       return true;
     },
     deleteProperty(_t, prop) {
       if (typeof prop !== 'string') return true;
-      el.removeAttribute('data-' + datasetKeyToAttrKey(prop));
+      const attr = datasetBackedAttr(el, prop);
+      if (attr !== null) el.removeAttribute(attr);
       return true;
     },
     has(_t, prop) {
-      if (typeof prop !== 'string') return false;
-      return el.hasAttribute('data-' + datasetKeyToAttrKey(prop));
+      const attr = typeof prop === 'string' ? datasetBackedAttr(el, prop) : null;
+      return attr !== null && el.hasAttribute(attr);
     },
     ownKeys() {
       const keys = [];
       for (const name of el._attrs.keys()) {
-        if (name.startsWith('data-')) keys.push(attrKeyToDatasetKey(name));
+        if (name.startsWith('data-') && name.length > 5) keys.push(attrKeyToDatasetKey(name));
       }
       return keys;
     },
     getOwnPropertyDescriptor(_t, prop) {
       if (typeof prop !== 'string') return undefined;
-      const attr = 'data-' + datasetKeyToAttrKey(prop);
-      if (!el.hasAttribute(attr)) return undefined;
+      const attr = datasetBackedAttr(el, prop);
+      if (attr === null || !el.hasAttribute(attr)) return undefined;
       return { value: el.getAttribute(attr), writable: true, enumerable: true, configurable: true };
     },
   });
@@ -1093,7 +2133,13 @@ export class VElement extends VNode {
     this._svgNamespace = isSvg;
     this._svgFixed = fixed;
     this._value = undefined;
+    this._valueDirty = false;
     this._checked = false;
+    this._checkedDirty = false;
+    this._selected = false;
+    this._selectedDirty = false;
+    this._outputDefaultOverride = null;
+    this._customValidity = '';
     this._hidden = false;
     this._disabled = false;
     this._scrollTop = 0;
@@ -1108,11 +2154,12 @@ export class VElement extends VNode {
     this.classList = new Proxy({
       get length() { return self._cls.length; },
       item(i) {
-        const n = Number(i);
-        if (!Number.isInteger(n) || n < 0 || n >= self._cls.length) return null;
+        // WebIDL unsigned long：先截断再界限检查（item(1.9) -> 第 2 项）。
+        const n = Math.trunc(Number(i));
+        if (!Number.isFinite(n) || n < 0 || n >= self._cls.length) return null;
         return self._cls[n];
       },
-      contains(t) { return self._cls.includes(String(t)); },
+      contains(t) { return self._cls.includes(validateClassToken(t)); },
       add(...tokens) {
         let changed = false;
         for (const t of tokens) {
@@ -1182,8 +2229,17 @@ export class VElement extends VNode {
         return Reflect.get(target, prop, target);
       },
     });
+    installGenericReflection(this);
     if (lower === 'img') installImageSurface(this);
     else if (lower === 'canvas') installCanvasSurface(this);
+    else if (lower === 'progress') installProgressSurface(this);
+    else if (lower === 'meter') installMeterSurface(this);
+    else if (lower === 'output') installOutputSurface(this);
+    else if (lower === 'option') installOptionSurface(this);
+    else if (lower === 'select') installSelectSurface(this);
+    if (lower === 'input') installInputSurface(this);
+    if (lower === 'input' || lower === 'textarea' || lower === 'select' || lower === 'button') installValidationSurface(this);
+    if (lower === 'form') installFormSurface(this);
   }
   /**
    * 命名空间在元素创建/解析时固定；挂载时由 adoptSubtreeNamespace 为尚未固定者定型。
@@ -1258,8 +2314,24 @@ export class VElement extends VNode {
         this._styleAttrSyncing = false;
       }
     }
-    if (key === 'value') this._value = val;
-    if (key === 'checked') this._checked = true;
+    if (key === 'value' && (this._tagLower === 'input' || this._tagLower === 'textarea'
+      || this._tagLower === 'button' || this._tagLower === 'option')
+      && !this._valueDirty) {
+      if (this._tagLower === 'textarea') this.textContent = val;
+      else this._value = val;
+    }
+    if (key === 'checked' && this._tagLower === 'input' && !this._checkedDirty) this._checked = true;
+    if (key === 'selected' && this._tagLower === 'option' && !this._selectedDirty) {
+      this._selected = true;
+      const sel = ancestorSelectOf(this);
+      if (sel) runSelectSelectednessSetting(sel);
+    }
+    if (key === 'multiple' && this._tagLower === 'select') {
+      runSelectSelectednessSetting(this);
+    }
+    if (key === 'size' && this._tagLower === 'select') {
+      runSelectSelectednessSetting(this);
+    }
     if (key === 'disabled') this._disabled = true;
     if (key === 'hidden') this._hidden = true;
     if (key === 'id') this._notifyIdChange(oldId, val || null);
@@ -1283,10 +2355,32 @@ export class VElement extends VNode {
       this._styleAttrSyncing = true;
       try { this._styleDecl._replaceEntries([]); } finally { this._styleAttrSyncing = false; }
     }
-    if (key === 'checked') this._checked = false;
+    if (key === 'checked' && this._tagLower === 'input' && !this._checkedDirty) this._checked = false;
     if (key === 'disabled') this._disabled = false;
     if (key === 'hidden') this._hidden = false;
-    if (key === 'value') this._value = undefined;
+    if (key === 'selected' && this._tagLower === 'option' && !this._selectedDirty) {
+      this._selected = false;
+      const sel = ancestorSelectOf(this);
+      if (sel) runSelectSelectednessSetting(sel);
+    }
+    if (key === 'multiple' && this._tagLower === 'select' && had) {
+      // true->false 经属性路径：同样保留首个选中后跑设定算法（与 IDL setter 一致）。
+      const opts = selectOptionList(this);
+      let seen = false;
+      for (const o of opts) {
+        if (o._selected) {
+          if (seen) o._selected = false;
+          seen = true;
+        }
+      }
+      runSelectSelectednessSetting(this);
+    }
+    if (key === 'size' && this._tagLower === 'select') {
+      runSelectSelectednessSetting(this);
+    }
+    if (key === 'value' && (this._tagLower === 'input' || this._tagLower === 'textarea'
+      || this._tagLower === 'button' || this._tagLower === 'option')
+      && !this._valueDirty) this._value = this._tagLower === 'textarea' ? this.textContent : undefined;
     if (key === 'id') this._notifyIdChange(oldId, null);
     if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     return had;
@@ -1393,6 +2487,9 @@ export class VElement extends VNode {
       this.removeAttribute(localName == null ? '' : String(localName));
     }
   }
+  // `form` 所有者（M689）：listed 控件的只读 form 属性；其余元素为 undefined。
+  get form() { return formOwnerOf(this); }
+  set form(_v) {}
   // `form.elements` (M649): listed controls owned by this <form> (undefined
   // on other elements by design); `form.length` mirrors its count.
   get elements() {
@@ -1423,7 +2520,9 @@ export class VElement extends VNode {
     if (!this._attributesView) this._attributesView = createAttributesView(this);
     return this._attributesView;
   }
-  // 属性反射（hidden/disabled/value/checked）
+  // 属性反射（hidden/disabled 所有元素；value/checked/defaultValue/defaultChecked
+  // 仅表单控件，M664：属性是默认值，属性 setter 置脏且不再回写属性；
+  // 非表单元素读 value/checked 为 undefined，与浏览器一致）
   get hidden() { return this._hidden; }
   set hidden(v) {
     const b = Boolean(v);
@@ -1441,21 +2540,61 @@ export class VElement extends VNode {
     this._enqueueDirty(DIRTY.ATTR);
   }
   get value() {
-    if (this._value !== undefined) return this._value;
-    const a = this._attrs.get('value');
-    return a !== undefined ? a : '';
+    if (this._tagLower === 'textarea') {
+      if (this._valueDirty) return this._value === undefined ? '' : this._value;
+      return this.textContent;
+    }
+    if (this._tagLower === 'input' || this._tagLower === 'button' || this._tagLower === 'option') {
+      if (this._valueDirty && this._value !== undefined) return sanitizeInputValue(this, this._value);
+      const a = this._attrs.get('value');
+      if (a !== undefined) return this._tagLower === 'input' ? sanitizeInputValue(this, a) : a;
+      if (this._value !== undefined) return this._tagLower === 'input' ? sanitizeInputValue(this, this._value) : this._value;
+      return this._tagLower === 'input' ? sanitizeInputValue(this, '') : '';
+    }
+    return undefined;
   }
   set value(v) {
+    if (this._tagLower !== 'input' && this._tagLower !== 'textarea'
+      && this._tagLower !== 'button' && this._tagLower !== 'option') return;
     this._value = v == null ? '' : String(v);
-    if (this._attrs.has('value') || this._value !== '') this._attrs.set('value', this._value);
+    this._valueDirty = true;
     this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
   }
-  get checked() { return this._checked; }
+  get defaultValue() {
+    if (this._tagLower === 'textarea') return this.textContent;
+    if (this._tagLower === 'input' || this._tagLower === 'button') {
+      const a = this._attrs.get('value');
+      return a !== undefined ? a : '';
+    }
+    return undefined;
+  }
+  set defaultValue(v) {
+    if (this._tagLower === 'textarea') {
+      this.textContent = v == null ? '' : String(v);
+      return;
+    }
+    if (this._tagLower === 'input' || this._tagLower === 'button') {
+      this.setAttribute('value', v == null ? '' : String(v));
+    }
+  }
+  get checked() {
+    if (this._tagLower === 'input') return this._checkedDirty ? this._checked : this._attrs.has('checked');
+    return undefined;
+  }
   set checked(v) {
+    if (this._tagLower !== 'input') return;
     this._checked = Boolean(v);
-    if (this._checked) this._attrs.set('checked', '');
-    else this._attrs.delete('checked');
+    this._checkedDirty = true;
     this._enqueueDirty(DIRTY.ATTR);
+  }
+  get defaultChecked() {
+    if (this._tagLower === 'input') return this._attrs.has('checked');
+    return undefined;
+  }
+  set defaultChecked(v) {
+    if (this._tagLower !== 'input') return;
+    if (Boolean(v)) this.setAttribute('checked', '');
+    else this.removeAttribute('checked');
   }
   // 内容序列化
   get innerHTML() {
@@ -1672,7 +2811,13 @@ export class VElement extends VNode {
     copy._svgNamespace = this._svgNamespace;
     copy._svgFixed = this._svgFixed;
     copy._value = this._value;
+    copy._valueDirty = this._valueDirty;
     copy._checked = this._checked;
+    copy._checkedDirty = this._checkedDirty;
+    copy._selected = this._selected;
+    copy._selectedDirty = this._selectedDirty;
+    copy._outputDefaultOverride = this._outputDefaultOverride ?? null;
+    copy._customValidity = this._customValidity || '';
     copy._hidden = this._hidden;
     copy._disabled = this._disabled;
     copy._scrollTop = this._scrollTop;
