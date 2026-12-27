@@ -279,18 +279,23 @@ function restoreGLState(gl, saved) {
     else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
-  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
-    callIf(
-      gl,
-      'blendFuncSeparate',
-      b[0],
-      b[1],
-      b[2] === undefined || b[2] === null ? b[0] : b[2],
-      b[3] === undefined || b[3] === null ? b[1] : b[3],
-    );
+  const rgbSrc = b[0];
+  const rgbDst = b[1];
+  if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
+    const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
+    const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
+    if (typeof gl.blendFuncSeparate === 'function') {
+      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(rgbSrc, rgbDst);
+    }
   }
-  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
-    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  if (b[4] !== undefined && b[4] !== null) {
+    if (typeof gl.blendEquationSeparate === 'function') {
+      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(b[4]);
+    }
   }
   callIf(gl, 'activeTexture', texture0);
   callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
@@ -848,8 +853,22 @@ export function computeBackdropBlurRegion(item, options = {}) {
   const scale = normalizeBlurScale(opts.scale !== undefined ? opts.scale : (opts.dpr !== undefined ? opts.dpr : 1), 'scale', 1);
   const blurScale = normalizeBlurScale(opts.blurScale, 'blurScale', scale);
   const vpInput = opts.viewport;
-  const vw = opts.viewportWidth !== undefined ? Number(opts.viewportWidth) : 0;
-  const vh = opts.viewportHeight !== undefined ? Number(opts.viewportHeight) : 0;
+  const parseViewportDimension = (raw, label) => {
+    if (raw === undefined || raw === null) return 0;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+        `computeBackdropBlurRegion: ${label} must be a non-negative finite number, got ${String(raw)}`,
+        { value: raw },
+        undefined,
+        RangeError,
+      );
+    }
+    return n;
+  };
+  const vw = parseViewportDimension(opts.viewportWidth, 'viewportWidth');
+  const vh = parseViewportDimension(opts.viewportHeight, 'viewportHeight');
   let viewport = null;
   let vpW = vw;
   let vpH = vh;
@@ -1299,10 +1318,15 @@ export function createBackdropBlurPass(options = {}) {
         if (sourceTexture !== undefined && sourceTexture !== null) {
           passOpts.sourceTexture = sourceTexture;
         }
+        for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight']) {
+          const value = callOpts[key] !== undefined
+            ? callOpts[key]
+            : (input && typeof input === 'object' && input[key] !== undefined ? input[key] : undefined);
+          if (value !== undefined) passOpts[key] = value;
+        }
         if (targetFramebuffer !== undefined) {
           passOpts.targetFramebuffer = targetFramebuffer;
-          const tv = callOpts.targetViewport || (Array.isArray(vpInfo.viewport) ? vpInfo.viewport : undefined);
-          if (tv) passOpts.targetViewport = Array.from(tv).slice(0, 4);
+          if (vpInfo.viewport) passOpts.targetViewport = vpInfo.viewport.slice();
         }
         if (callOpts.targetOriginX !== undefined) passOpts.targetOriginX = Number(callOpts.targetOriginX);
         if (callOpts.targetOriginY !== undefined) passOpts.targetOriginY = Number(callOpts.targetOriginY);
@@ -1312,6 +1336,21 @@ export function createBackdropBlurPass(options = {}) {
         try {
           stats.blurCalls += 1;
           blurResult = invokeBlur(executor, passOpts);
+          if (blurResult && (typeof blurResult === 'object' || typeof blurResult === 'function') && typeof blurResult.then === 'function') {
+            // Observe a rejecting thenable before failing closed so it never escapes unhandled.
+            try {
+              Promise.resolve(blurResult).catch(() => {});
+            } catch {
+              // best-effort: observing the thenable must never mask the async failure
+            }
+            throw createBackdropBlurPassError(
+              BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
+              `createBackdropBlurPass: blur executor returned a thenable for item ${itemIndex}; blur executors must be synchronous`,
+              { itemIndex, order },
+              undefined,
+              Error,
+            );
+          }
           if (blurResult === false) {
             throw createBackdropBlurPassError(
               BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
@@ -1376,6 +1415,9 @@ export function createBackdropBlurPass(options = {}) {
       mergedOpts.sourceTexture = ctx.sourceTexture;
     }
     if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
+    for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight']) {
+      if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
+    }
     return apply(plan, mergedOpts);
   }
 

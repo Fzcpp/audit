@@ -187,10 +187,10 @@ export function normalizeRect(rect, label = 'rect') {
     return [Number(rect[0]), Number(rect[1]), Number(rect[2]), Number(rect[3])];
   }
   if (rect && typeof rect === 'object') {
-    const x = rect.x !== undefined ? Number(rect.x) : Number(rect.left || 0);
-    const y = rect.y !== undefined ? Number(rect.y) : Number(rect.top || 0);
-    const w = rect.width !== undefined ? Number(rect.width) : Number(rect.w);
-    const h = rect.height !== undefined ? Number(rect.height) : Number(rect.h);
+    const x = Number(rect.x !== undefined ? rect.x : (rect.left !== undefined ? rect.left : 0));
+    const y = Number(rect.y !== undefined ? rect.y : (rect.top !== undefined ? rect.top : 0));
+    const w = Number(rect.width !== undefined ? Number(rect.width) : Number(rect.w));
+    const h = Number(rect.height !== undefined ? Number(rect.height) : Number(rect.h));
     return [x, y, w, h];
   }
   throw new TypeError(`${label}: expected { x, y, width, height } or [x, y, width, height]`);
@@ -276,6 +276,16 @@ function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+// Direct-plan helpers (backdropFilterPassPlan / runBackdropPass) use the same accepted
+// algorithm names as createBackdropBlurPass, but fail closed instead of silently defaulting.
+function resolvePlanAlgorithm(value) {
+  if (value === undefined || value === null || value === '') return 'kawase';
+  const name = String(value).trim().toLowerCase();
+  if (name === 'gaussian') return 'gaussian';
+  if (name === 'kawase' || name === 'dual-kawase' || name === 'dualkawase') return 'kawase';
+  throw new RangeError(`algorithm must be 'kawase' or 'gaussian', got ${String(value)}`);
+}
+
 /**
  * JS reference for BACKDROP_COMPOSITE_FRAGMENT's premultiplied over composite.
  * `bg` is premultiplied RGBA sampled from the screen/offscreen target; `tintColor` is
@@ -336,11 +346,11 @@ export function backdropFilterPassPlan({
   if (!Number.isFinite(vw) || !Number.isFinite(vh) || vw <= 0 || vh <= 0) {
     throw new RangeError(`backdropFilterPassPlan: viewportWidth/viewportHeight must be > 0, got ${String(vw)}x${String(vh)}`);
   }
-  const b = blurPx === undefined || blurPx === null ? 0 : Number(blurPx);
+  const b = Number(blurPx === undefined || blurPx === null ? 0 : blurPx);
   if (!Number.isFinite(b) || b < 0) {
     throw new RangeError(`backdropFilterPassPlan: blurPx must be >= 0, got ${String(blurPx)}`);
   }
-  const algo = algorithm === 'gaussian' ? 'gaussian' : 'kawase';
+  const algo = resolvePlanAlgorithm(algorithm);
 
   const clampedRect = [
     Math.max(0, Math.min(vw, rx)),
@@ -931,11 +941,23 @@ function restoreGLState(gl, saved) {
     else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
-  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
-    callIf(gl, 'blendFuncSeparate', b[0], b[1], b[2] === undefined || b[2] === null ? b[0] : b[2], b[3] === undefined || b[3] === null ? b[1] : b[3]);
+  const rgbSrc = b[0];
+  const rgbDst = b[1];
+  if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
+    const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
+    const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
+    if (typeof gl.blendFuncSeparate === 'function') {
+      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(rgbSrc, rgbDst);
+    }
   }
-  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
-    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  if (b[4] !== undefined && b[4] !== null) {
+    if (typeof gl.blendEquationSeparate === 'function') {
+      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(b[4]);
+    }
   }
   callIf(gl, 'activeTexture', texture0);
   callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
@@ -989,7 +1011,7 @@ export function runBackdropPass(options = {}) {
   } = options;
   if (!gl || typeof gl !== 'object') throw new TypeError('runBackdropPass: gl is required');
   const fboPool = options.fboPool || null;
-  const algorithm = options.algorithm === 'gaussian' ? 'gaussian' : 'kawase';
+  const algorithm = resolvePlanAlgorithm(options.algorithm);
 
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewportWidth = options.viewportWidth !== undefined
@@ -1313,6 +1335,11 @@ export function runBackdropPass(options = {}) {
     callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
     disablePassCaps();
     callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+    if (typeof gl.blendEquationSeparate === 'function') {
+      gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(enumOf(gl, 'FUNC_ADD'));
+    }
     if (typeof gl.blendFuncSeparate === 'function') {
       gl.blendFuncSeparate(
         enumOf(gl, 'ONE'),
@@ -1320,6 +1347,8 @@ export function runBackdropPass(options = {}) {
         enumOf(gl, 'ONE'),
         enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
       );
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
     }
     callIf(gl, 'useProgram', programs.composite);
     bindInput(0, working.texture);

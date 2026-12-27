@@ -4,10 +4,15 @@
  * onChange 回调写入节点（节点侧同步回属性表与脏位）。同值写入不触发 onChange。
  * 纯 JS，无 DOM 依赖。
  *
- * 长手值语法仍不校验（M689 复核保留容错契约）：单值长手（如 marginTop）接受
- * 任意字符串（含多 token、负值、未知关键字），与 M664「仅 shorthand 校验 token
- * 数」的分工一致；完整长手语法（length-vs-keyword 注册表）需属性注册决策，
- * 留独立任务（见 audit/out/m689-air-vnode/report.md C1）。shorthand（M664）：
+ * 长手值语法（M697，落实 M689 C1）：已登记长手按 style-grammar.mjs 的
+ * per-property 语法注册表校验（长度/百分比单位与负值策略、颜色、整数/数字、
+ * 关键字集合、transform 函数表、圆角 1-2 token 等）；非法值整条声明忽略、
+ * 保留既有条目（CSSOM setProperty 语义）。CSS-wide 关键字恒接受；含
+ * var()/env()/calc()/clamp()/min()/max()/attr()/fit-content() 调用的值
+ * pass-through 接受；未登记属性、`--custom` 与未纳入注册表的复杂属性保持
+ * 原样存储语义（permissive）。shorthand 展开时先做整条声明的动态/CSS-wide
+ * pass-through（与长手同口径，含 var() 的 shorthand 不逐 token 校验），
+ * 静态 shorthand 则逐长手校验、任一 token 非法整条忽略。shorthand（M664）：
  * margin/padding/inset/border-width/border-style/border-color/
  * border-radius（box 四值）与 overflow（双轴）写入时按顶层空白切分展开为长手
  * 条目（优先级随展开条目），属性序落在首个被替换长手的条目位；token 数非法
@@ -32,6 +37,7 @@
  * 不改 ownKeys（仍只含已存条目的长手名）。
  */
 import { toCamelStyleProp, toKebabStyleProp } from './helpers.mjs';
+import { isValidLonghandValue, isDynamicDeclarationValue } from './style-grammar.mjs';
 
 function normalizePriority(p) {
   return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
@@ -310,10 +316,18 @@ export class VStyleDeclaration {
     }
     return collapseLonghandValues(values);
   }
-  /** 展开后的 [longhand,value,priority] 列表；非法 shorthand 返回 null。 */
+  /** 展开并校验后的 [longhand,value,priority] 列表；非法 shorthand（token 数或
+   *  任一早展长手值不合法）返回 null，调用方忽略整条声明。 */
   _expandForWrite(camelName, value, priority) {
     const expanded = expandShorthandValue(camelName, value);
     if (!expanded) return null;
+    // 整条声明的动态/CSS-wide pass-through（与长手口径一致）：含 var()/calc()
+    // 等动态调用的 shorthand 不逐 token 校验，计算期再校验（M697 round-2）。
+    if (!isDynamicDeclarationValue(value)) {
+      for (const [name, v] of expanded) {
+        if (!isValidLonghandValue(name, v)) return null;
+      }
+    }
     const prio = normalizePriority(priority);
     return expanded.map(([name, v]) => [name, v, prio]);
   }
@@ -329,6 +343,7 @@ export class VStyleDeclaration {
           if (at >= 0) next[at] = e; else next.push(e);
         }
       } else {
+        if (!isValidLonghandValue(name, v)) continue;
         const at = next.findIndex((x) => x[0] === name);
         if (at >= 0) next[at] = [name, v, p]; else next.push([name, v, p]);
       }
@@ -370,12 +385,15 @@ export class VStyleDeclaration {
     if (value === '') {
       if (idx < 0) return;
       this._entries.splice(idx, 1);
-    } else if (idx >= 0) {
-      const cur = this._entries[idx];
-      if (cur[1] === value && (cur[2] || '') === prio) return;
-      this._entries[idx] = [camelName, value, prio];
     } else {
-      this._entries.push([camelName, value, prio]);
+      if (!isValidLonghandValue(camelName, value)) return;
+      if (idx >= 0) {
+        const cur = this._entries[idx];
+        if (cur[1] === value && (cur[2] || '') === prio) return;
+        this._entries[idx] = [camelName, value, prio];
+      } else {
+        this._entries.push([camelName, value, prio]);
+      }
     }
     if (this._onChange) this._onChange();
   }
@@ -396,6 +414,7 @@ export class VStyleDeclaration {
           if (at >= 0) next[at] = x; else next.push(x);
         }
       } else {
+        if (!isValidLonghandValue(name, v)) continue;
         const at = next.findIndex((y) => y[0] === name);
         if (at >= 0) next[at] = [name, v, p]; else next.push([name, v, p]);
       }

@@ -13,10 +13,12 @@
  * 存句柄索引，无引用时为 AUX_NONE (0xFFFFFFFF)。
  * transform 2D 矩阵约定为 6 元组 `[a, b, c, d, tx, ty]`，对应 CSS `matrix(a, b, c, d, e, f)`（tx=e, ty=f）。
  *
- * 记录层没有 transform-origin / text-stroke / animation / grid 槽：这四类语义以
- * 旁路侧表 shape 契约随记录同行（见 ./side-records.mjs）。不往记录加槽的原因是
+ * 记录层没有 transform-origin / text-stroke / animation / grid / table-* 算法槽：这些
+ * 语义以旁路侧表 shape 契约随记录同行（见 ./side-records.mjs）。不往记录加槽的原因是
  * 80 字 ABI 已冻结且既存 80-word 记录必须继续被接受；加槽迁移需另立任务同步
  * 全部锁死断言、二进制布局与 Rust 侧，本任务只做加性旁路契约。
+ * DISPLAY（word 0）在 M709 追加 table-* 显示类型枚举值（9..18，见下）；80 字步长与
+ * 既存 0..8 编号不变，air-layout 在 layoutTable 专项前把 table-* 统一降级为 BLOCK 流。
  */
 
 export const STYLE_STRIDE_U32 = 80;
@@ -24,9 +26,20 @@ export const STYLE_RECORD_BYTES = STYLE_STRIDE_U32 * 4;
 export const AUX_NONE = 0xffffffff;
 export const TRANSFORM_MATRIX_LEN = 6;
 
+/**
+ * DISPLAY 枚举：0..8 为既存值（M709 前），9..18 为 M709 追加的 CSS Table 显示类型，
+ * 顺序沿用 CSS Display Module Level 3（table, inline-table, table-row-group,
+ * table-header-group, table-footer-group, table-row, table-cell,
+ * table-column-group, table-column, table-caption）。所有值存于 STYLE_U32.DISPLAY（word 0）
+ * 的 u32 槽，不改变 80 字步长；air-layout 当前把 table-* 统一降级为块流，
+ * 完整表格算法由后续 layoutTable 专项落地。
+ */
 export const DISPLAY = Object.freeze({
   NONE: 0, BLOCK: 1, INLINE: 2, INLINE_BLOCK: 3, FLEX: 4, INLINE_FLEX: 5,
   GRID: 6, INLINE_GRID: 7, CONTENTS: 8,
+  TABLE: 9, INLINE_TABLE: 10, TABLE_ROW_GROUP: 11, TABLE_HEADER_GROUP: 12,
+  TABLE_FOOTER_GROUP: 13, TABLE_ROW: 14, TABLE_CELL: 15,
+  TABLE_COLUMN_GROUP: 16, TABLE_COLUMN: 17, TABLE_CAPTION: 18,
 });
 export const POSITION = Object.freeze({
   STATIC: 0, RELATIVE: 1, ABSOLUTE: 2, FIXED: 3, STICKY: 4,

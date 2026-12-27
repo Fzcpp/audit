@@ -42,8 +42,9 @@
  *   and the call returns a promise for the target namespace)
  * - source phase imports (TC39 source-phase-imports): `import source x from "m"`
  *   (only this binding form; `import source from "m"` remains a default import
- *   whose local name is `source`, and import attributes are not accepted on
- *   source imports) and dynamic `import.source(specifier)` (single non-spread
+ *   whose local name is `source`, and any attribute clause — including an
+ *   empty `with {}` or legacy `assert {}` — is rejected on source imports) and
+ *   dynamic `import.source(specifier)` (single non-spread
  *   argument, no trailing comma, options argument, `new` or `?.(` — malformed
  *   calls fail with MODULE_SYNTAX_ERROR at transform time). Both are rewritten
  *   to per-module helpers reading `slot.sourceImports` / calling
@@ -57,7 +58,11 @@
  *   pathname ends in `.json` imply the same type. The host loader parses
  *   those targets as JSON instead of JS (see scripts.mjs); any other
  *   attribute key or value remains a MODULE_SYNTAX_ERROR, as does a second
- *   `with`/`assert` clause after a consumed attribute clause.
+ *   `with`/`assert` clause after a consumed attribute clause. Dependencies
+ *   are deduplicated per URL and resolved attribute type (JavaScript or
+ *   JSON), so importing the same URL once as JavaScript and once as JSON
+ *   keeps both dependency edges and the host loader can reject the
+ *   conflicting request instead of silently reusing one record.
  *
  * Anonymous `export default function` / `export default class` declarations are
  * emitted as named declarations (`function __airDefault(...) {}`,
@@ -124,8 +129,9 @@
  * and `export *` ambiguity is approximated by counting distinct source URLs
  * (two star sources that resolve the same origin binding are treated as
  * ambiguous); import maps are unsupported, and the only
- * honored import attribute is `type: "json"`. An empty attribute clause
- * (`with {}`) is accepted and records no attribute type.
+ * honored import attribute is `type: "json"`. On ordinary imports an empty
+ * attribute clause (`with {}`) is accepted and records no attribute type;
+ * static source imports reject every attribute clause.
  *
  * Top-level await is supported: a top-level `await` expression (or `for await`
  * loop, including one inside a computed class key) outside any function,
@@ -1624,7 +1630,8 @@ export function transformModuleSource(source, options) {
   }
 
   function addDependency(specifier, url, attributeType, phase) {
-    const key = phase === 'source' ? `${url}\nsource` : url;
+    const typeKey = phase === 'source' ? 'source' : (attributeType || 'javascript');
+    const key = `${url}\n${typeKey}`;
     if (!dependencyUrls.has(key)) {
       dependencyUrls.add(key);
       const dep = { specifier, url };
@@ -1808,10 +1815,7 @@ export function transformModuleSource(source, options) {
       throw syntaxError('unsupported import declaration form', next);
     }
     const attrs = parseImportAttributes(k);
-    if (phase === 'source' && attrs.attributeType !== null) {
-      throw syntaxError('import attributes are not supported on static source imports', tokens[k]);
-    }
-    if (phase === 'source' && tokens[k] && isIdentToken(tokens[k], 'assert') && isPunctToken(tokens[k + 1], '{') && !tokens[k].lineBreakBefore) {
+    if (phase === 'source' && attrs.hasClause) {
       throw syntaxError('import attributes are not supported on static source imports', tokens[k]);
     }
     if (phase === 'source' && tokens[k] && isPunctToken(tokens[k], ',')) {

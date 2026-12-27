@@ -147,6 +147,7 @@ const BACKDROP_FORWARD_KEYS = Object.freeze([
   'viewport', 'fboPool', 'blur', 'algorithm', 'levels', 'dpr', 'scale', 'blurScale',
   'pixelScale', 'tintColor', 'targetFramebuffer', 'sourceTexture', 'clipRect', 'clip',
   'targetViewport', 'targetOriginX', 'targetOriginY', 'earlyRelease',
+  'sourceBounds', 'sourceWidth', 'sourceHeight',
 ]);
 
 export function createCompositePipelineError(code, message, details = undefined, cause = undefined, Ctor = Error) {
@@ -261,18 +262,23 @@ function restoreGLState(gl, saved) {
     else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
-  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
-    callIf(
-      gl,
-      'blendFuncSeparate',
-      b[0],
-      b[1],
-      b[2] === undefined || b[2] === null ? b[0] : b[2],
-      b[3] === undefined || b[3] === null ? b[1] : b[3],
-    );
+  const rgbSrc = b[0];
+  const rgbDst = b[1];
+  if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
+    const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
+    const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
+    if (typeof gl.blendFuncSeparate === 'function') {
+      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(rgbSrc, rgbDst);
+    }
   }
-  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
-    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  if (b[4] !== undefined && b[4] !== null) {
+    if (typeof gl.blendEquationSeparate === 'function') {
+      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(b[4]);
+    }
   }
   callIf(gl, 'activeTexture', texture0);
   callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
@@ -320,7 +326,7 @@ function normalizeLayerEntry(entry, index) {
     }
     name = entry.name;
   }
-  const phaseRaw = entry.phase !== undefined ? entry.phase : 'after-blur';
+  const phaseRaw = entry.phase !== undefined && entry.phase !== null ? entry.phase : 'after-blur';
   if (!LAYER_PHASES.includes(phaseRaw)) {
     throw invalidLayer(
       `createCompositePipeline: layers[${index}] ("${name}") phase must be one of ${LAYER_PHASES.join(', ')}, got ${String(phaseRaw)}`,
@@ -667,6 +673,9 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.targetFramebuffer !== undefined) backdropCtx.targetFramebuffer = rawCtx.targetFramebuffer;
     if (rawCtx.sourceTexture !== undefined) backdropCtx.sourceTexture = rawCtx.sourceTexture;
     if (rawCtx.clipRect !== undefined) backdropCtx.clipRect = rawCtx.clipRect;
+    if (rawCtx.sourceBounds !== undefined) backdropCtx.sourceBounds = rawCtx.sourceBounds;
+    if (rawCtx.sourceWidth !== undefined) backdropCtx.sourceWidth = rawCtx.sourceWidth;
+    if (rawCtx.sourceHeight !== undefined) backdropCtx.sourceHeight = rawCtx.sourceHeight;
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];

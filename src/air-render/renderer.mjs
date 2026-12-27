@@ -58,6 +58,8 @@ import {
   GradientTableBuilder,
   groupInstances,
   writeRenderInstance,
+  writeInstanceWithTextShadow,
+  expandGlyphTextShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
   unwrapTextureHandle,
@@ -294,7 +296,24 @@ function planItemRequiresCanonicalization(item) {
     && item.gradient.stopBase === undefined) {
     return true;
   }
+  // M700 R2 (rev2 P2-2): a GLYPH plan item carrying text-shadow layers must
+  // go through the repack path so `_repackLegacyPlanItems` expands it into
+  // shadow copies + fill instead of silently dropping the layers.
+  if (planItemHasTextShadow(item)) return true;
   return false;
+}
+
+// True when expanding this item would yield more than one instance. The
+// expansion guardrails (box-shadow carriers, transparent fills, missing
+// rects) live in expandGlyphTextShadowSpecs, so a non-expanding item keeps
+// returning false here and never forces a needless repack.
+function planItemHasTextShadow(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    return expandGlyphTextShadowSpecs(item).length > 1;
+  } catch (_e) {
+    return false;
+  }
 }
 
 export class WebGL2InstancedRenderer {
@@ -1039,18 +1058,27 @@ export class WebGL2InstancedRenderer {
 
   _repackLegacyPlanItems(items, planGradTable) {
     const count = items.length;
-    const needed = count * INSTANCE_STRIDE_FLOATS;
+    // M700 R2 (rev2 P2-2): GLYPH items with text-shadow expand to copies +
+    // fill; size the buffer for the expanded count and write through the
+    // expanding writer so plan-level textShadow reaches the screen.
+    let expandedCount = count;
+    for (let i = 0; i < count; i += 1) {
+      expandedCount += Math.max(0, expandGlyphTextShadowSpecs(items[i]).length - 1);
+    }
+    const needed = expandedCount * INSTANCE_STRIDE_FLOATS;
     if (!this._repackBuffer || this._repackBuffer.length < needed) {
       this._repackBuffer = new Float32Array(nextPowerOfTwo(Math.max(needed, 64 * INSTANCE_STRIDE_FLOATS)));
     }
     const builder = this._repackBuilder;
     builder.reset();
+    let writeIndex = 0;
     for (let i = 0; i < count; i += 1) {
-      writeRenderInstance(this._repackBuffer, i, items[i], builder);
+      writeIndex = writeInstanceWithTextShadow(this._repackBuffer, writeIndex, items[i], builder);
     }
     return {
       data: this._repackBuffer,
       gradTable: builder.stopCount > 0 ? builder.build() : planGradTable,
+      instanceCount: writeIndex,
     };
   }
 
@@ -1161,6 +1189,7 @@ export class WebGL2InstancedRenderer {
     let effectivePlanGradTable = planGradTable;
     let sourceInstances = instances;
     let legacyRepacked = false;
+    let drawCount = count;
     if (planItems !== null && planItems.length === count) {
       let needsRepack = false;
       for (let i = 0; i < planItems.length; i += 1) {
@@ -1173,6 +1202,7 @@ export class WebGL2InstancedRenderer {
         const repacked = this._repackLegacyPlanItems(planItems, effectivePlanGradTable);
         sourceInstances = repacked.data;
         if (repacked.gradTable !== undefined) effectivePlanGradTable = repacked.gradTable;
+        if (repacked.instanceCount !== undefined) drawCount = repacked.instanceCount;
         legacyRepacked = true;
       }
     }
@@ -1194,7 +1224,7 @@ export class WebGL2InstancedRenderer {
         this._fallbackGradBuilder.reset();
         groupOptions.gradientTableBuilder = this._fallbackGradBuilder;
       }
-      groupResult = groupInstances(sourceInstances, count, groupOptions);
+      groupResult = groupInstances(sourceInstances, drawCount, groupOptions);
       batches = groupResult.batches;
       if (!ArrayBuffer.isView(sourceInstances)) {
         dataForUpload = groupResult.instances;
@@ -1213,9 +1243,9 @@ export class WebGL2InstancedRenderer {
       throw new TypeError('drawPlan: instances Float32Array is required when count > 0');
     }
 
-    this._ensureInstanceBufferCapacity(count);
+    this._ensureInstanceBufferCapacity(drawCount);
     const timingStart = this._now ? this._now() : null;
-    this._uploadInstances(uploadData, count);
+    this._uploadInstances(uploadData, drawCount);
     if (this._now) this._stats.uploadMs += Math.max(0, this._now() - timingStart);
     const drawStart = this._now ? this._now() : null;
 
@@ -1232,8 +1262,8 @@ export class WebGL2InstancedRenderer {
             : (b.byteOffset !== undefined ? Math.round(b.byteOffset / INSTANCE_STRIDE_BYTES) : (b.offset || 0))));
       const n = b.count !== undefined ? b.count : (b.instanceCount || 0);
       if (n <= 0) continue;
-      if (!Number.isInteger(first) || first < 0 || first + n > count) {
-        throw new RangeError(`drawPlan: batch ${biIndex} range [${first}, ${first + n}) out of bounds for count ${count}`);
+      if (!Number.isInteger(first) || first < 0 || first + n > drawCount) {
+        throw new RangeError(`drawPlan: batch ${biIndex} range [${first}, ${first + n}) out of bounds for count ${drawCount}`);
       }
 
       const scan = this._scanBatchInstances(uploadData, first, n);

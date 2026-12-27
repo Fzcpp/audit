@@ -49,7 +49,7 @@ test('parseColor handles named colors, transparent and currentColor', () => {
   assert.deepEqual(parseColor('currentColor', 'blue'), { r: 0, g: 0, b: 1, a: 1 });
   assert.equal(parseColor('currentColor'), null);
   assert.equal(parseColor('not-a-color'), null);
-  assert.equal(parseColor('hsl(0, 100%, 50%)'), null);
+  assert.equal(parseColor('hsl(0, 100%, 50%)')?.r, 1);
 });
 
 test('parseLength returns {value, unit} and classifies math expressions', () => {

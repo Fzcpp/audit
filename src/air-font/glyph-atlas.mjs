@@ -319,6 +319,11 @@ export function createGlyphAtlas(options = {}) {
   const pages = [];
   const glyphs = new Map();
   const aliases = new Map();
+  // codePoint → Set<key> 与 key 首次入表序号：裸 cp 回查按 glyphs 的插入序取首个匹配记录，
+  // 避免每次回查/淘汰全表线性扫描（M630 K4）；键重录且 cp 改变时同步维护，序号保留其 Map 原序位。
+  const cpIndex = new Map();
+  const keyOrder = new Map();
+  let keyOrderSeq = 0;
   const placements = [];
   let clock = 0;
   let lastError = null;
@@ -369,20 +374,44 @@ export function createGlyphAtlas(options = {}) {
     };
   }
 
+  function isIndexableCodePoint(cp) {
+    return typeof cp === 'number' && Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff;
+  }
+
+  function addToCodePointIndex(key, cp) {
+    if (!isIndexableCodePoint(cp)) return;
+    let keys = cpIndex.get(cp);
+    if (!keys) {
+      keys = new Set();
+      cpIndex.set(cp, keys);
+    }
+    keys.add(key);
+  }
+
+  function removeFromCodePointIndex(key, cp) {
+    if (!isIndexableCodePoint(cp)) return;
+    const keys = cpIndex.get(cp);
+    if (!keys) return;
+    keys.delete(key);
+    if (keys.size === 0) cpIndex.delete(cp);
+  }
+
   function recordGlyph(entry, page, x, y, isPreset) {
     const key = entry.key;
     const width = toNonNegInt(entry.width, 0);
     const height = toNonNegInt(entry.height, 0);
     const loc = formatLocation(page, x, y, width, height);
+    const inferredCp = entry.codePoint !== undefined
+      ? entry.codePoint
+      : lookupCodePoint(key);
     const prev = glyphs.get(key);
     if (prev) {
       const prevIdx = placements.indexOf(prev._placement);
       if (prevIdx >= 0) placements.splice(prevIdx, 1);
+      if (prev.codePoint !== inferredCp) removeFromCodePointIndex(key, prev.codePoint);
     }
+    if (!keyOrder.has(key)) keyOrder.set(key, ++keyOrderSeq);
     clock += 1;
-    const inferredCp = entry.codePoint !== undefined
-      ? entry.codePoint
-      : lookupCodePoint(key);
     const rawBearingX = Number(entry.bearingX) || 0;
     const anchorX = entry.anchorX !== undefined
       ? (Number(entry.anchorX) || 0)
@@ -444,6 +473,7 @@ export function createGlyphAtlas(options = {}) {
     };
     Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
     glyphs.set(key, record);
+    addToCodePointIndex(key, inferredCp);
     placements.push(placement);
     // 替换已有 key 时 prev 已摘除旧 placement：跨页替换先扣减旧页计数，新 key 才增加当前页计数，
     // 避免 page.glyphCount 与 getStats().glyphCount 漂移（同页重录或同批重复 key 不重复计数）。
@@ -555,11 +585,7 @@ export function createGlyphAtlas(options = {}) {
     if (overflowPolicy === 'evict-lru') {
       // 找最旧的一个非 preset 页清空并重建 shelf（保证该页所有旧 key 一起失效，绝不留下悬空 UV）；
       // 上面已确认该字形放得进空白页，因此清空后的 victim 一定能放下，不会出现「淘汰成功但插入失败」。
-      let victim = null;
-      for (const p of pages) {
-        if (p.preset) continue;
-        if (!victim || pageOldestUse(p) < pageOldestUse(victim)) victim = p;
-      }
+      const victim = pickEvictionVictim();
       if (victim) {
         clearDynamicPage(victim);
         const spot = tryPlaceOnPage(victim, width, height);
@@ -569,27 +595,42 @@ export function createGlyphAtlas(options = {}) {
     return null;
   }
 
-  function pageOldestUse(page) {
-    let min = Infinity;
+  // 单趟扫 glyphs 求每页最小 lastUsed，再按 pages 序选最旧非 preset 页（平局取页序在前者）；
+  // 旧实现对每个候选页各扫全表，淘汰一次 O(pages×glyphs)，现为 O(glyphs+pages)。
+  function pickEvictionVictim() {
+    const oldestByPage = new Map();
     for (const rec of glyphs.values()) {
-      if (rec.pageIndex === page.pageIndex && rec.lastUsed < min) min = rec.lastUsed;
+      const cur = oldestByPage.get(rec.pageIndex);
+      if (cur === undefined || rec.lastUsed < cur) oldestByPage.set(rec.pageIndex, rec.lastUsed);
     }
-    return min;
+    let victim = null;
+    let victimOldest = Infinity;
+    for (const p of pages) {
+      if (p.preset) continue;
+      const use = oldestByPage.has(p.pageIndex) ? oldestByPage.get(p.pageIndex) : Infinity;
+      if (!victim || use < victimOldest) {
+        victim = p;
+        victimOldest = use;
+      }
+    }
+    return victim;
   }
 
   function clearDynamicPage(page) {
-    const staleKeys = [];
+    const staleKeys = new Set();
     for (const [k, rec] of glyphs.entries()) {
-      if (rec.pageIndex === page.pageIndex) staleKeys.push(k);
+      if (rec.pageIndex === page.pageIndex) staleKeys.add(k);
     }
     for (const k of staleKeys) {
       const rec = glyphs.get(k);
+      removeFromCodePointIndex(k, rec.codePoint);
+      keyOrder.delete(k);
       glyphs.delete(k);
       const idx = placements.indexOf(rec._placement);
       if (idx >= 0) placements.splice(idx, 1);
     }
     for (const [alias, target] of aliases.entries()) {
-      if (staleKeys.includes(target)) aliases.delete(alias);
+      if (staleKeys.has(target)) aliases.delete(alias);
     }
     page.glyphCount = 0;
     page.shelf = createBlankShelfState(padding);
@@ -660,10 +701,18 @@ export function createGlyphAtlas(options = {}) {
     if (rec) return rec;
     const cp = lookupCodePoint(key);
     if (cp === null) return null;
-    for (const candidate of glyphs.values()) {
-      if (candidate.codePoint === cp) return candidate;
+    const indexedKeys = cpIndex.get(cp);
+    if (!indexedKeys || indexedKeys.size === 0) return null;
+    let firstKey = null;
+    let firstOrder = Infinity;
+    for (const candidateKey of indexedKeys) {
+      const order = keyOrder.get(candidateKey);
+      if (order !== undefined && order < firstOrder) {
+        firstOrder = order;
+        firstKey = candidateKey;
+      }
     }
-    return null;
+    return firstKey === null ? null : (glyphs.get(firstKey) || null);
   }
 
   function getGlyph(key) {
@@ -770,6 +819,9 @@ export function createGlyphAtlas(options = {}) {
     pages.length = 0;
     glyphs.clear();
     aliases.clear();
+    cpIndex.clear();
+    keyOrder.clear();
+    keyOrderSeq = 0;
     placements.length = 0;
     lastError = null;
   }

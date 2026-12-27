@@ -133,6 +133,31 @@
  *     progress (`steps()`-aware). Optional `animationPauseEntryOf` supplies per-node/pseudo elapsed
  *     arrays for runtime mid-flight pause/resume continuity; plans that sampled animations carry
  *     non-enumerable `AIR_PLAN_ANIMATION_META` (invisible to `deepEqual`/`Object.keys`/JSON).
+ *   - Transition sampling (M699): when `buildRenderPlan` receives a `transitionRegistry`
+ *     (`createTransitionRegistry()`) plus a virtual clock (`transitionTimeMs` / `timeMs`, origin
+ *     `transitionStartMs` default 0), each element/pseudo visit diffs the previous computed
+ *     `styleOf` record adopted by the registry (baseline pass: no transitions started, first
+ *     sight paints computed values verbatim) against the current normalized style and starts
+ *     interpolation tracks for changed properties matched by the after-change style's
+ *     `transition` spec (`parseTransitionShorthand` over `style.transition`, or structured
+ *     `style.transitions` / `style.transitionStyle.transitions` records from
+ *     `transitionStyleOf(node, pseudo)` / `getTransitionStyle`). Covered paint properties mirror
+ *     the animation sampler (`opacity`, `transform`, `color`, `background-color`, `border-color`,
+ *     `border-width`, discrete `border-style`, `border-radius`, discrete `visibility`,
+ *     `box-shadow` layers) with the same premultiplied/discrete/visibility rules (`border-radius`
+ *     interpolates the full four-corner tuple; `border-width` keeps the scalar/uniform model).
+ *     Normalized transition endpoints are already-resolved color arrays; raw `currentColor`
+ *     tokens inside animated keyframes resolve via two-pass eval against the animated `color`
+ *     (see `sampleAnimatedStyle`). Each track keeps old/new computed values, start time,
+ *     duration/easing/delay; interrupting a running track retargets from its exact interpolated
+ *     value at the interruption instant (CSS Transitions reversal adjustment is deliberately not
+ *     modelled). Running tracks apply above the animation sampler (transitions composite after
+ *     animations) and settled tracks are dropped without overrides, so settled plans stay
+ *     byte-identical to the static path. Plans sampled with an active registry + clock carry
+ *     non-enumerable `AIR_PLAN_TRANSITION_META` (visit/start/retarget/settle counters and
+ *     `runningCount` for runtime frame drive); the registry also offers `pruneUnvisited(seen)` /
+ *     `clear()` lifecycle hooks. Absent registry or clock leaves plans byte-identical and the
+ *     registry untouched (plans without a clock never start tracks).
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -367,6 +392,7 @@ import {
   parseColor,
   parseLength,
   parseShadowList,
+  parseTransitionShorthand,
   resolveLength,
   sampleAnimationProgress,
   splitTopLevel,
@@ -388,6 +414,10 @@ export const AIR_RUNTIME_GLYPHS_UNAVAILABLE = 'AIR_RUNTIME_GLYPHS_UNAVAILABLE';
 // per-frame animation drive (keeps Object.keys / assert.deepEqual / JSON plans byte-identical).
 export const AIR_PLAN_ANIMATION_META = Symbol('airRuntimeAnimationMeta');
 
+// Non-enumerable plan metadata describing running transition tracks (mirrors the animation meta
+// channel above; keeps plans byte-identical to deepEqual / Object.keys / JSON).
+export const AIR_PLAN_TRANSITION_META = Symbol('airRuntimeTransitionMeta');
+
 export function createGlyphsUnavailableError(detail) {
   const error = new Error(`${AIR_RUNTIME_GLYPHS_UNAVAILABLE}: ${detail}`);
   error.code = AIR_RUNTIME_GLYPHS_UNAVAILABLE;
@@ -403,6 +433,81 @@ export const INSTANCE_FLAGS = Object.freeze({
   UV_FLIP_Y: 16,
   GLYPH_STROKE: 64,
 });
+
+// M700 (M684 F6): normalize one static `text-shadow` layer list into the
+// runtime form `[{ x, y, blur, color: [r,g,b,a] }]` (spread/inset dropped:
+// neither exists for text-shadow). Accepts resolver shapes
+// (`{ offsetX, offsetY, blur, color: {r,g,b,a} }`), runtime shapes
+// (`{ x, y, blur, color: [r,g,b,a] }`), flat tuples
+// `[x, y, blur, spread, color]`, and grouped side-table entries
+// (`{ textShadow: [...] }`). Colors read through normalizeColor4 (string
+// colors rejected, like normalizeTextStrokeRecord). Returns [] for
+// absent/malformed input; layers with non-finite geometry or a fully
+// transparent/unparseable color are dropped. Never throws.
+export function normalizeTextShadowLayers(raw) {
+  if (raw === null || raw === undefined) return [];
+  const toLayer = (layer) => {
+    try {
+      if (!layer || typeof layer !== 'object') return null;
+      let x;
+      let y;
+      let blur;
+      let colorRaw;
+      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+        x = Number(layer[0]);
+        y = Number(layer[1]);
+        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+        colorRaw = layer[4];
+      } else {
+        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
+        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
+        const blurRaw = layer.blur !== undefined ? layer.blur
+          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+        blur = Math.max(0, finiteOr(blurRaw, 0));
+        colorRaw = layer.color;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
+      let color = null;
+      if (colorRaw !== undefined && colorRaw !== null) {
+        try { color = normalizeColor4(colorRaw, null); } catch (_e) { color = null; }
+      }
+      if (!color) color = [0, 0, 0, 1];
+      if (!(color[3] > 0)) return null;
+      return { x, y, blur, color };
+    } catch (_e) {
+      return null;
+    }
+  };
+  try {
+    if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
+  } catch (_e) {
+    return [];
+  }
+  let list;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    const first = raw.length > 0 ? raw[0] : undefined;
+    if (first !== undefined && first !== null && typeof first === 'object'
+      && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
+      list = raw;
+    } else if (typeof first === 'number') {
+      list = [raw];
+    } else if (Array.isArray(first) || ArrayBuffer.isView(first)) {
+      list = raw;
+    } else {
+      return [];
+    }
+  } else if (raw && typeof raw === 'object') {
+    list = [raw];
+  } else {
+    return [];
+  }
+  const out = [];
+  for (const layer of list) {
+    const normalized = toLayer(layer);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
 
 const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
 const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
@@ -720,6 +825,10 @@ function defaultNormalizedStyle() {
     transform: null,
     transformRef: null,
     shadowRef: null,
+    // M700: static text-shadow layers (empty = none). The packed style
+    // record has no text-shadow slot, so record normalization fills this
+    // from explicit style/extras fields when present.
+    textShadowRef: [],
     gradRef: null,
     backgroundLayers: null,
     bgImageResId: null,
@@ -1503,6 +1612,65 @@ function extractBorderWidthDecl(decls) {
   return undefined;
 }
 
+// M684: animated border-radius uses the same single-value TRBL model as border-width
+// (top token representative, expanded to a uniform 4-tuple); elliptical `/` forms and
+// percentage tokens fail closed (undefined) because the sampler has no box-relative base.
+function extractBorderRadiusDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'border-radius');
+  if (direct === undefined) return undefined;
+  if (typeof direct !== 'string') return undefined;
+  const expanded = expandFourTokens(direct);
+  return expanded ? expanded[0] : undefined;
+}
+
+function parseAnimatedVisibility(raw) {
+  if (typeof raw === 'number') {
+    return raw === VISIBILITY.VISIBLE || raw === VISIBILITY.HIDDEN || raw === VISIBILITY.COLLAPSE ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const low = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(VISIBILITY_BY_NAME, low) ? VISIBILITY_BY_NAME[low] : null;
+}
+
+// CSS Transitions/Animations visibility interpolation: if either endpoint is `visible`,
+// the segment stays visible throughout (flips only at the exact endpoints, which the
+// sampler's first/last-stop paths already return as authored); otherwise discrete at eased 0.5.
+// M684 r1: at eased 0 the visible-throughout rule must yield the authored first-stop
+// value (hidden->visible at t=0 is HIDDEN, matching the discrete sampler convention);
+// only strictly inside the segment (local > 0) does the visible endpoint win.
+function interpolateAnimatedVisibility(stops, progress, easeLocal, easeSegment) {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress >= last.offset) return parseAnimatedVisibility(last.value);
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseAnimatedVisibility(first.value);
+    const segmentEased = easeSegment ? easeSegment(first, 0) : null;
+    const eased = segmentEased !== null && segmentEased !== undefined ? segmentEased : (easeLocal ? easeLocal(0) : 0);
+    const a = parseAnimatedVisibility(first.value);
+    const b = parseAnimatedVisibility(stops[1].value);
+    if (a === null || b === null) return eased < 0.5 ? a : b;
+    if (eased === 0) return a;
+    if (a === VISIBILITY.VISIBLE || b === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return eased < 0.5 ? a : b;
+  }
+  for (let i = 1; i < stops.length; i += 1) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const easedSeg = easeSegment ? easeSegment(prev, local) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : (easeLocal ? easeLocal(local) : local);
+    const a = parseAnimatedVisibility(prev.value);
+    const b = parseAnimatedVisibility(next.value);
+    if (a === null || b === null) return eased < 0.5 ? a : b;
+    if (a === VISIBILITY.VISIBLE || b === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return eased < 0.5 ? a : b;
+  }
+  return parseAnimatedVisibility(last.value);
+}
+
 function extractBorderStyleDecl(decls) {
   if (!decls || typeof decls !== 'object') return undefined;
   const direct = animatedPropertyValue(decls, 'border-style');
@@ -1549,6 +1717,22 @@ function extractBackgroundColorDecl(decls) {
   return undefined;
 }
 
+// True when a box-shadow value carries a percentage in a length position (a bare
+// `10%` token or a `calc()/clamp()/min()/max()` length containing `%`). Percentages
+// inside color functions never reach here as length tokens: splitValueTokens keeps
+// the whole function as one token and parseColor owns those percents.
+function shadowHasPercentageLength(text) {
+  for (const layerText of splitTopLevel(text, ',')) {
+    for (const tok of splitValueTokens(layerText.trim())) {
+      const len = parseLength(tok);
+      if (!len) continue;
+      if (len.unit === '%') return true;
+      if (len.unit === 'calc' && len.expression && len.expression.includes('%')) return true;
+    }
+  }
+  return false;
+}
+
 function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string' && (Array.isArray(raw) || ArrayBuffer.isView(raw) || typeof raw === 'object') && !Array.isArray(raw)) {
@@ -1583,6 +1767,13 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
     return null;
   }
   if (!Array.isArray(parsed)) return null;
+  // M684: CSS forbids <percentage> lengths in box-shadow; air-style resolves them against
+  // context bases, which would silently mis-size the layer — reject the value instead so
+  // interpolation falls back discretely/static like any malformed endpoint. M684 r1:
+  // percentages inside color functions (rgb(100%,0%,0%), hsl, alpha) are legal and must
+  // still interpolate, so only reject %-length tokens and %-bearing calc() expressions:
+  // tokens that parse as lengths (`10%`, `calc(10% + 2px)`), never color functions.
+  if (shadowHasPercentageLength(text)) return null;
   return parsed.map((layer) => ({
     x: finiteOr(layer.offsetX, 0),
     y: finiteOr(layer.offsetY, 0),
@@ -1885,7 +2076,22 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *     `border-style` (`none|hidden|solid|dashed|dotted`);
  *   - `box-shadow` lists via air-style `parseShadowList` (premultiplied color, numeric lengths,
  *     transparent zero-length padding with matching `inset`, discrete flip on `inset` mismatch
- *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow).
+ *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow);
+ *   - M684: `border-radius` lengths (uniform 4-tuple from the top-token representative;
+ *     percentage/elliptical forms fail closed) returned as `radius`, and discrete
+ *     `visibility` (CSS rule: visible throughout any segment with a visible endpoint)
+ *     returned as the `VISIBILITY` enum. Percentage lengths inside `box-shadow` values are
+ *     invalid per CSS and reject the value (discrete/static fallback);
+ *   - M700: `text-shadow` lists via the same parser (spread/inset rejected:
+ *     neither exists for text-shadow; percentage lengths reject as invalid,
+ *     matching box-shadow) returned as a `textShadowRef` layer array
+ *     (`{ x, y, blur, color }[]`, empty array = no shadow). Consumed by glyph
+ *     paint in buildRenderPlan and unanimated by default.
+ * M699 (F10): raw `currentColor` tokens in color-carrying declarations resolve against the
+ * element's animated `color` at the same instant (two-pass eval: `color` is sampled first, then
+ * `background-color`/`border-color`/`box-shadow` re-parse with that animated color). An animated
+ * `color` endpoint of `currentColor` itself resolves against the static style color (the cyclic
+ * reference is broken by construction).
  * Multiple comma-separated animations compose in order with later in-effect records winning
  * per property; when an in-effect record omits a 0% or 100% endpoint for a property, that
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
@@ -1921,9 +2127,22 @@ export function sampleAnimatedStyle(input = {}) {
   const fontSize = Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0 ? Number(style.fontSize) : 16;
   const transformCtx = { viewport, parentFontSize: fontSize, rootFontSize };
   const lengthCtx = { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width || fontSize };
-  const currentColor = Array.isArray(style.color)
+  // M699 (M684 F10): `currentColor` color tokens inside animated declarations resolve against the
+  // element's animated `color` at the same instant, not the static style color. Evaluation is
+  // two-pass — the `color` property samples first, then the color-carrying properties re-parse
+  // their endpoints with the animated color as currentColor (see `rawEndpointColorFor`): an
+  // animated `color` keyframe of `currentColor` itself keeps the static color (CSS forbids the
+  // cyclic reference), so the second pass is cycle-safe by construction.
+  const staticCurrentColor = Array.isArray(style.color)
     ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
     : null;
+  let currentColor = staticCurrentColor;
+  const rawEndpointColorFor = (kind) => {
+    if (kind === 'color') return staticCurrentColor;
+    return Array.isArray(currentColor)
+      ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
+      : currentColor;
+  };
 
   let resolvedStaticTransform = null;
   try {
@@ -1966,7 +2185,32 @@ export function sampleAnimatedStyle(input = {}) {
     borderStyle: style.borderStyle !== undefined && style.borderStyle !== null
       ? style.borderStyle
       : (baseBorderWidth > 0 ? BORDER_STYLE.SOLID : BORDER_STYLE.NONE),
+    // M684: uniform radius value (top corner) + static visibility for endpoint synthesis.
+    radius: normalizeRadius(style.radius !== undefined ? style.radius : style.borderRadius)[0],
+    visibility: style.visibility !== undefined && style.visibility !== null
+      ? style.visibility
+      : VISIBILITY.VISIBLE,
     shadow: getStaticShadowLayers(),
+    // M700: static text-shadow layers for endpoint synthesis. A grouped
+    // side-table entry ({ textShadow: [...] }).textShadow wins over a flat
+    // style.textShadow / style.textShadows field; missing halves mean [].
+    textShadow: (() => {
+      let raw = null;
+      try {
+        const grouped = resolveSideRef(input.sideTables, 'shadow', style.shadowRef);
+        if (grouped && Array.isArray(grouped.textShadow)) raw = grouped.textShadow;
+      } catch (_e) {
+        raw = null;
+      }
+      if (raw === null) {
+        raw = style.textShadow !== undefined ? style.textShadow : style.textShadows;
+      }
+      try {
+        return normalizeTextShadowLayers(raw);
+      } catch (_e) {
+        return [];
+      }
+    })(),
   };
 
   const stopsMemo = input.__stopsMemo instanceof Map ? input.__stopsMemo : new Map();
@@ -1975,7 +2219,8 @@ export function sampleAnimatedStyle(input = {}) {
     if (kind === 'borderColor') return stopsForExtractor(frames, extractBorderColorDecl);
     if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
     if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
-    const directProp = kind === 'shadow' ? 'box-shadow' : kind;
+    if (kind === 'radius') return stopsForExtractor(frames, extractBorderRadiusDecl);
+    const directProp = kind === 'shadow' ? 'box-shadow' : (kind === 'textShadow' ? 'text-shadow' : kind);
     return keyframeStopsFor(frames, directProp);
   };
 
@@ -1983,12 +2228,38 @@ export function sampleAnimatedStyle(input = {}) {
     const parseFns = {
       opacity: parseAnimatedOpacity,
       transform: (raw) => parseAnimatedTransform(raw, transformCtx),
-      color: (raw) => parseAnimatedColor(raw, currentColor),
-      bgColor: (raw) => parseAnimatedColor(raw, currentColor),
-      borderColor: (raw) => parseAnimatedColor(raw, currentColor),
+      // M699 (F10): `color` itself never resolves `currentColor` against the animated value
+      // (cycle); the other color-carrying kinds read the pass-1 animated color via
+      // `rawEndpointColorFor` once `color` has been sampled below.
+      color: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('color')),
+      bgColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('bgColor')),
+      borderColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('borderColor')),
       borderWidth: (raw) => parseAnimatedLengthPx(raw, lengthCtx),
       borderStyle: parseAnimatedBorderStyle,
-      shadow: (raw) => parseAnimatedShadowLayers(raw, currentColor, lengthCtx),
+      // M684: percentage radii are box-relative in CSS but the sampler has no box base;
+      // fail closed (null -> property absent) instead of resolving against an unrelated base.
+      radius: (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx)),
+      visibility: parseAnimatedVisibility,
+      shadow: (raw) => parseAnimatedShadowLayers(raw, rawEndpointColorFor('shadow'), lengthCtx),
+      // M700: text-shadow reuses the box-shadow parser, but CSS text-shadow
+      // has no spread and no inset: a string layer carrying either rejects
+      // the whole value. Layers are stripped to { x, y, blur, color } here;
+      // object/array endpoints are normalized via normalizeTextShadowLayers
+      // (spread/inset simply dropped, like the static path). Like shadow,
+      // `currentColor` resolves against the same-instant animated color.
+      textShadow: (raw) => {
+        if (typeof raw === 'string') {
+          const layers = parseAnimatedShadowLayers(raw, rawEndpointColorFor('textShadow'), lengthCtx);
+          if (layers === null) return null;
+          for (const layer of layers) {
+            if (layer.inset === true || layer.spread !== 0) return null;
+          }
+          return layers.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+        }
+        return normalizeTextShadowLayers(raw).map((layer) => ({
+          x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice(),
+        }));
+      },
     };
     const parseValue = parseFns[kind];
     let under = null;
@@ -2024,10 +2295,17 @@ export function sampleAnimatedStyle(input = {}) {
       if (full[0].offset > 0) full.unshift({ offset: 0, value: synthVal, timingFunction: null });
       if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthVal, timingFunction: null });
       let value = null;
-      if (kind === 'shadow') {
+      if (kind === 'shadow' || kind === 'textShadow') {
         value = interpolateAnimatedShadows(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+        // M700: mixing/discrete clones carry box-shadow spread/inset keys;
+        // text-shadow results expose only { x, y, blur, color }.
+        if (kind === 'textShadow' && Array.isArray(value)) {
+          value = value.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+        }
       } else if (kind === 'borderStyle') {
         value = interpolateDiscreteStops(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+      } else if (kind === 'visibility') {
+        value = interpolateAnimatedVisibility(full, sampler.progress, sampler.easeLocal, sampler.easeSegment);
       } else {
         const mixer = kind === 'color' || kind === 'bgColor' || kind === 'borderColor'
           ? mixAnimatedColors
@@ -2057,7 +2335,13 @@ export function sampleAnimatedStyle(input = {}) {
   const opacityVal = evalProperty('opacity');
   put('opacity', opacityVal !== null && opacityVal !== undefined ? clamp01(opacityVal) : opacityVal, false);
   put('transform', evalProperty('transform'), true);
-  put('color', evalProperty('color'), true);
+  // M699 (F10): two-pass eval — `color` first, then re-resolve color-carrying properties
+  // against that animated color. An absent/non-animating `color` keeps the static color.
+  const colorVal = evalProperty('color');
+  put('color', colorVal, true);
+  if (Array.isArray(colorVal)) {
+    currentColor = { r: colorVal[0], g: colorVal[1], b: colorVal[2], a: colorVal[3] };
+  }
   put('bgColor', evalProperty('bgColor'), true);
   put('borderColor', evalProperty('borderColor'), true);
   const borderWidthVal = evalProperty('borderWidth');
@@ -2067,8 +2351,503 @@ export function sampleAnimatedStyle(input = {}) {
     out.borderWidths = [out.borderWidth, out.borderWidth, out.borderWidth, out.borderWidth];
   }
   put('borderStyle', evalProperty('borderStyle'), false);
+  const radiusVal = evalProperty('radius');
+  if (radiusVal !== null && radiusVal !== undefined) {
+    if (!out) out = {};
+    const r = Math.max(0, radiusVal);
+    out.radius = [r, r, r, r];
+  }
+  put('visibility', evalProperty('visibility'), false);
   put('shadowRef', evalProperty('shadow'), false);
+  put('textShadowRef', evalProperty('textShadow'), false);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// M699: CSS transition sampling registry (stateful across plans)
+// ---------------------------------------------------------------------------
+
+const TRANSITION_KINDS = Object.freeze([
+  'opacity', 'transform', 'color', 'bgColor', 'borderColor', 'borderWidth', 'borderStyle', 'radius', 'visibility', 'shadow',
+]);
+
+// CSS property names matched per sampled paint kind (mirrors the animation sampler's coverage).
+// Side longhands alias the shared single-color/scalar border model; custom properties never match.
+const TRANSITION_PROPERTY_ALIASES = Object.freeze({
+  opacity: Object.freeze(['opacity']),
+  transform: Object.freeze(['transform']),
+  color: Object.freeze(['color']),
+  bgColor: Object.freeze(['background-color', 'background']),
+  borderColor: Object.freeze([
+    'border-color', 'border', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  borderWidth: Object.freeze([
+    'border-width', 'border', 'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  borderStyle: Object.freeze([
+    'border-style', 'border', 'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  radius: Object.freeze(['border-radius']),
+  visibility: Object.freeze(['visibility']),
+  shadow: Object.freeze(['box-shadow']),
+});
+
+function cloneTransitionShadowLayers(layers) {
+  if (!Array.isArray(layers)) return [];
+  return layers.map((layer) => ({
+    x: layer.x,
+    y: layer.y,
+    blur: layer.blur,
+    spread: layer.spread,
+    color: Array.isArray(layer.color) ? layer.color.slice() : [0, 0, 0, 0],
+    inset: layer.inset === true,
+  }));
+}
+
+function cloneTransitionValue(kind, value) {
+  if (kind === 'shadow') return cloneTransitionShadowLayers(value);
+  if (kind === 'transform' || kind === 'color' || kind === 'bgColor' || kind === 'borderColor' || kind === 'radius') {
+    return Array.isArray(value) ? value.slice() : value;
+  }
+  return value;
+}
+
+function transitionNumberArraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function transitionShadowLayersEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y) return false;
+    if (x.x !== y.x || x.y !== y.y || x.blur !== y.blur || x.spread !== y.spread
+      || (x.inset === true) !== (y.inset === true)
+      || !transitionNumberArraysEqual(x.color, y.color)) return false;
+  }
+  return true;
+}
+
+function transitionValueEqual(kind, a, b) {
+  if (kind === 'shadow') return transitionShadowLayersEqual(a, b);
+  if (kind === 'transform' || kind === 'color' || kind === 'bgColor' || kind === 'borderColor' || kind === 'radius') {
+    return transitionNumberArraysEqual(a, b);
+  }
+  return a === b;
+}
+
+// Capture the paint-relevant computed values of a normalized style. Every endpoint is a fresh
+// value so registry snapshots never alias caller style objects.
+function captureTransitionComputed(style, sideTables) {
+  if (!style || typeof style !== 'object') return null;
+  const opacityRaw = Number(style.opacity);
+  const opacity = Number.isFinite(opacityRaw) ? clamp01(opacityRaw) : 1;
+  let matrix = null;
+  try {
+    if (style.transform !== undefined && style.transform !== null) matrix = normalizeMatrix(style.transform);
+    if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
+      matrix = normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef));
+    }
+  } catch (_transitionTransformError) {
+    matrix = null;
+  }
+  let borderWidth = Number(style.borderWidth);
+  if (!Number.isFinite(borderWidth)) {
+    const widths = normalizeSides4(style.borderWidths, ZERO4);
+    borderWidth = Math.max(widths[0], widths[1], widths[2], widths[3]);
+  }
+  borderWidth = Math.max(0, borderWidth);
+  let borderStyle = BORDER_STYLE.NONE;
+  if (typeof style.borderStyle === 'number' && Number.isFinite(style.borderStyle)) {
+    borderStyle = style.borderStyle;
+  } else if (typeof style.borderStyle === 'string') {
+    const low = style.borderStyle.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(BORDER_STYLE_BY_NAME, low)) borderStyle = BORDER_STYLE_BY_NAME[low];
+  } else if (borderWidth > 0) {
+    borderStyle = BORDER_STYLE.SOLID;
+  }
+  let visibility = VISIBILITY.VISIBLE;
+  if (typeof style.visibility === 'number' && Number.isFinite(style.visibility)) {
+    visibility = style.visibility;
+  } else if (typeof style.visibility === 'string') {
+    const low = style.visibility.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VISIBILITY_BY_NAME, low)) visibility = VISIBILITY_BY_NAME[low];
+  }
+  let shadowRaw = null;
+  try {
+    shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
+  } catch (_transitionShadowError) {
+    shadowRaw = null;
+  }
+  const shadow = shadowRaw
+    ? cloneTransitionShadowLayers(normalizeShadows(shadowRaw).map((layer) => ({
+      x: finiteOr(layer.x, 0),
+      y: finiteOr(layer.y, 0),
+      blur: Math.max(0, finiteOr(layer.blur, 0)),
+      spread: finiteOr(layer.spread, 0),
+      color: normalizeColor4(layer.color, [0, 0, 0, 0.5]),
+      inset: layer.inset === true,
+    })))
+    : [];
+  const color = normalizeColor4(style.color, DEFAULT_COLOR) || DEFAULT_COLOR.slice();
+  const bgColor = normalizeColor4(style.bgColor, [0, 0, 0, 0]) || [0, 0, 0, 0];
+  const borderColor = normalizeColor4(style.borderColor, [0, 0, 0, 1]) || [0, 0, 0, 1];
+  return {
+    opacity,
+    transform: matrix ? matrix.slice() : IDENTITY_MATRIX.slice(),
+    color: color.slice(),
+    bgColor: bgColor.slice(),
+    borderColor: borderColor.slice(),
+    borderWidth,
+    borderStyle,
+    radius: normalizeRadius(style.radius !== undefined ? style.radius : style.borderRadius),
+    visibility,
+    shadow,
+  };
+}
+
+// Premultiplied color mixing, matrix/radius/number mixing, discrete border-style and the CSS
+// visibility rule (any visible endpoint stays visible for 0 < progress < 1). Shadow layers
+// share the animation sampler's transparent zero-length padding + inset-mismatch discrete flip.
+function mixTransitionValue(kind, from, to, fraction) {
+  const f = Number.isFinite(fraction) ? fraction : 0;
+  if (kind === 'opacity') return clamp01(from + (to - from) * f);
+  if (kind === 'borderWidth') return Math.max(0, from + (to - from) * f);
+  if (kind === 'color' || kind === 'bgColor' || kind === 'borderColor') return mixAnimatedColors(from, to, f);
+  if (kind === 'transform') {
+    if (!Array.isArray(from) || !Array.isArray(to)) {
+      return f < 0.5 ? cloneTransitionValue(kind, from) : cloneTransitionValue(kind, to);
+    }
+    const out = new Array(6);
+    for (let i = 0; i < 6; i += 1) out[i] = from[i] + (to[i] - from[i]) * f;
+    return out;
+  }
+  if (kind === 'radius') {
+    const a = Array.isArray(from) && from.length >= 4 ? from : ZERO4;
+    const b = Array.isArray(to) && to.length >= 4 ? to : ZERO4;
+    return [0, 1, 2, 3].map((i) => Math.max(0, a[i] + (b[i] - a[i]) * f));
+  }
+  if (kind === 'borderStyle') return f < 0.5 ? from : to;
+  if (kind === 'visibility') {
+    if (from === VISIBILITY.VISIBLE || to === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return f < 0.5 ? from : to;
+  }
+  if (kind === 'shadow') {
+    const a = Array.isArray(from) ? from : [];
+    const b = Array.isArray(to) ? to : [];
+    const mixed = mixAnimatedShadowLists(a, b, f, false);
+    return mixed !== null ? mixed : mixAnimatedShadowLists(a, b, f, true);
+  }
+  return f < 0.5 ? from : to;
+}
+
+// Match the after-change style's transition records for one paint kind. Later matching
+// records win (CSS list order); `none` and non-matching properties are skipped. Malformed
+// durations/negative durations collapse to 0 (no transition -> caller cancels any track).
+function findTransitionSpec(records, kind) {
+  if (!Array.isArray(records) || records.length === 0) return null;
+  const aliases = TRANSITION_PROPERTY_ALIASES[kind];
+  if (!aliases) return null;
+  let match = null;
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (!record || typeof record !== 'object') continue;
+    const rawProperty = record.property === undefined || record.property === null ? 'all' : record.property;
+    if (typeof rawProperty !== 'string') continue;
+    const property = rawProperty.trim().toLowerCase();
+    if (!property || property === 'none') continue;
+    if (property !== 'all' && !aliases.includes(property)) continue;
+    match = record;
+  }
+  if (!match) return null;
+  const durationSec = Number(match.duration === undefined ? 0 : match.duration);
+  const delaySec = Number(match.delay === undefined ? 0 : match.delay);
+  const durationMs = Number.isFinite(durationSec) && durationSec > 0 ? durationSec * 1000 : 0;
+  const delayMs = Number.isFinite(delaySec) ? delaySec * 1000 : 0;
+  const timingFunction = typeof match.timingFunction === 'string' && match.timingFunction.trim()
+    ? match.timingFunction.trim()
+    : 'ease';
+  return { durationMs, delayMs, timingFunction };
+}
+
+function sampleTransitionTrack(kind, track, nowMs) {
+  const elapsed = nowMs - track.startTimeMs - track.delayMs;
+  if (!(elapsed > 0)) return { value: cloneTransitionValue(kind, track.from), settled: false };
+  if (elapsed >= track.durationMs) return { value: cloneTransitionValue(kind, track.to), settled: true };
+  const progress = track.durationMs > 0 ? elapsed / track.durationMs : 1;
+  let eased = null;
+  try {
+    eased = evaluateTimingFunction(track.timingFunction, progress);
+  } catch (_transitionTimingError) {
+    eased = null;
+  }
+  if (!Number.isFinite(eased)) eased = progress;
+  if (kind === 'visibility') {
+    // CSS visibility interpolation: exact eased 0 keeps the authored start; strictly inside
+    // the segment any visible endpoint wins, else discrete flip at eased 0.5.
+    if (eased === 0) return { value: track.from, settled: false };
+    if (track.from === VISIBILITY.VISIBLE || track.to === VISIBILITY.VISIBLE) {
+      return { value: VISIBILITY.VISIBLE, settled: false };
+    }
+    return { value: eased < 0.5 ? track.from : track.to, settled: false };
+  }
+  if (kind === 'borderStyle') return { value: eased < 0.5 ? track.from : track.to, settled: false };
+  return { value: mixTransitionValue(kind, track.from, track.to, eased), settled: false };
+}
+
+function normalizeTransitionRecordList(raw) {
+  if (raw === null || raw === undefined) return null;
+  let list;
+  if (Array.isArray(raw)) list = raw;
+  else if (typeof raw === 'object') list = [raw];
+  else return null;
+  if (list.length === 0) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    out.push({ ...item });
+  }
+  return out;
+}
+
+function resolveTransitionRecordsForStyle(style, structured) {
+  let rawStructured = null;
+  if (structured !== null && structured !== undefined) {
+    if (Array.isArray(structured)) rawStructured = structured;
+    else if (typeof structured === 'object') {
+      if (structured.transitions !== undefined) rawStructured = structured.transitions;
+      else if ('property' in structured || 'duration' in structured || 'delay' in structured || 'timingFunction' in structured) rawStructured = structured;
+    }
+  }
+  if (rawStructured === null && style && typeof style === 'object') {
+    if (style.transitions !== undefined) rawStructured = style.transitions;
+    else if (style.transitionStyle && typeof style.transitionStyle === 'object' && style.transitionStyle.transitions !== undefined) {
+      rawStructured = style.transitionStyle.transitions;
+    }
+  }
+  if (rawStructured !== null && rawStructured !== undefined) {
+    const list = normalizeTransitionRecordList(rawStructured);
+    if (list !== null) return list;
+  }
+  if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
+  let parsed = null;
+  try {
+    parsed = parseTransitionShorthand(style.transition);
+  } catch (_transitionParseError) {
+    parsed = null;
+  }
+  if (parsed === null) return null;
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  return list.filter((record) => record && typeof record === 'object').map((record) => ({ ...record }));
+}
+
+function applyTransitionStyleOverrides(baseStyle, overrides) {
+  if (!overrides || typeof overrides !== 'object') return baseStyle;
+  if (Object.keys(overrides).length === 0) return baseStyle;
+  const out = { ...baseStyle };
+  if (overrides.opacity !== undefined) out.opacity = overrides.opacity;
+  if (overrides.transform !== undefined) {
+    out.transform = overrides.transform.slice();
+    out.transformRef = null;
+  }
+  if (overrides.color !== undefined) out.color = overrides.color.slice();
+  if (overrides.bgColor !== undefined) out.bgColor = overrides.bgColor.slice();
+  if (overrides.borderColor !== undefined) out.borderColor = overrides.borderColor.slice();
+  if (overrides.borderWidth !== undefined) {
+    out.borderWidth = overrides.borderWidth;
+    out.borderWidths = [overrides.borderWidth, overrides.borderWidth, overrides.borderWidth, overrides.borderWidth];
+  }
+  if (overrides.borderStyle !== undefined) out.borderStyle = overrides.borderStyle;
+  if (overrides.radius !== undefined) out.radius = overrides.radius.slice();
+  if (overrides.visibility !== undefined) {
+    out.visibility = overrides.visibility;
+    out.visibilityExplicit = true;
+  }
+  if (overrides.shadow !== undefined) {
+    out.shadowRef = overrides.shadow.map((layer) => ({ ...layer, color: layer.color.slice() }));
+  }
+  return out;
+}
+
+/**
+ * Create a stateful CSS transition registry for `buildRenderPlan({ transitionRegistry, transitionTimeMs })`.
+ * Per element/pseudo entry (keyed by node object identity + pseudo string) it keeps the last
+ * observed computed values and active interpolation tracks (`from`, `to`, `startTimeMs`,
+ * `durationMs`, `delayMs`, `timingFunction`). `advance({ node, pseudo, computed, transitionRecords,
+ * timeMs, startMs })` is called once per visit by the plan builder: the first visit adopts the
+ * baseline snapshot and paints computed values verbatim; later visits diff computed values,
+ * start tracks matched by the after-change style's transitions (`parseTransitionShorthand` or
+ * structured records), retarget interrupted tracks from their exact interpolated value at the
+ * interruption instant, sample running tracks, and drop settled ones so settled plans stay
+ * byte-identical to the static path. Call `pruneUnvisited(seen)` with the nodes visited in a
+ * plan (Set/Map/array/iterable), or `clear()` to reset, to bound memory across DOM changes.
+ */
+export function createTransitionRegistry() {
+  const entries = new Map();
+
+  function advance(input = {}) {
+    const empty = {
+      overrides: null, runningCount: 0, trackCount: 0, startedCount: 0, retargetedCount: 0, settledCount: 0,
+    };
+    const node = input && typeof input === 'object' ? input.node : null;
+    const computed = input && input.computed && typeof input.computed === 'object' ? input.computed : null;
+    const timeMs = Number(input ? input.timeMs : NaN);
+    if (!node || typeof node !== 'object' || !computed || !Number.isFinite(timeMs)) return empty;
+    const origin = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
+    const nowMs = timeMs - origin;
+    const pseudoKey = typeof input.pseudo === 'string' && input.pseudo.length > 0 ? input.pseudo : '';
+    const records = Array.isArray(input.transitionRecords) ? input.transitionRecords : null;
+    let byPseudo = entries.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      entries.set(node, byPseudo);
+    }
+    const entry = byPseudo.get(pseudoKey);
+    if (!entry) {
+      const snapshot = {};
+      for (const kind of TRANSITION_KINDS) snapshot[kind] = cloneTransitionValue(kind, computed[kind]);
+      byPseudo.set(pseudoKey, { computed: snapshot, tracks: new Map() });
+      return empty;
+    }
+    const stats = {
+      overrides: null, runningCount: 0, trackCount: 0, startedCount: 0, retargetedCount: 0, settledCount: 0,
+    };
+    // Settle tracks whose duration already elapsed; keep active track values at `nowMs` so an
+    // interruption can retarget from the exact interpolated value.
+    let activeValues = null;
+    if (entry.tracks.size > 0) {
+      activeValues = new Map();
+      for (const [kind, track] of entry.tracks) {
+        const sampled = sampleTransitionTrack(kind, track, nowMs);
+        if (sampled.settled) {
+          entry.tracks.delete(kind);
+          stats.settledCount += 1;
+          continue;
+        }
+        activeValues.set(kind, sampled.value);
+      }
+    }
+    const previous = entry.computed;
+    for (const kind of TRANSITION_KINDS) {
+      const before = previous[kind];
+      const after = computed[kind];
+      if (transitionValueEqual(kind, before, after)) continue;
+      const spec = findTransitionSpec(records, kind);
+      const activeTrack = entry.tracks.get(kind);
+      if (spec && spec.durationMs > 0) {
+        let from;
+        if (activeTrack) {
+          from = cloneTransitionValue(kind, activeValues && activeValues.has(kind)
+            ? activeValues.get(kind)
+            : sampleTransitionTrack(kind, activeTrack, nowMs).value);
+          stats.retargetedCount += 1;
+        } else {
+          from = cloneTransitionValue(kind, before);
+          stats.startedCount += 1;
+        }
+        entry.tracks.set(kind, {
+          property: kind,
+          from,
+          to: cloneTransitionValue(kind, after),
+          startTimeMs: nowMs,
+          durationMs: spec.durationMs,
+          delayMs: spec.delayMs,
+          timingFunction: spec.timingFunction,
+        });
+      } else {
+        if (activeTrack) stats.settledCount += 1;
+        entry.tracks.delete(kind);
+      }
+      previous[kind] = cloneTransitionValue(kind, after);
+    }
+    let overrides = null;
+    for (const [kind, track] of entry.tracks) {
+      const sampled = sampleTransitionTrack(kind, track, nowMs);
+      if (sampled.settled) {
+        entry.tracks.delete(kind);
+        stats.settledCount += 1;
+        continue;
+      }
+      if (!overrides) overrides = {};
+      overrides[kind] = sampled.value;
+    }
+    stats.trackCount = entry.tracks.size;
+    stats.runningCount = entry.tracks.size > 0 ? 1 : 0;
+    stats.overrides = overrides;
+    return stats;
+  }
+
+  function inspect(node, pseudo) {
+    if (!node || typeof node !== 'object') return null;
+    const byPseudo = entries.get(node);
+    if (!byPseudo) return null;
+    const pseudoKey = typeof pseudo === 'string' && pseudo.length > 0 ? pseudo : '';
+    const entry = byPseudo.get(pseudoKey);
+    if (!entry) return null;
+    const computed = {};
+    for (const kind of TRANSITION_KINDS) computed[kind] = cloneTransitionValue(kind, entry.computed[kind]);
+    const tracks = [];
+    for (const kind of TRANSITION_KINDS) {
+      const track = entry.tracks.get(kind);
+      if (!track) continue;
+      tracks.push({
+        property: kind,
+        from: cloneTransitionValue(kind, track.from),
+        to: cloneTransitionValue(kind, track.to),
+        startTimeMs: track.startTimeMs,
+        durationMs: track.durationMs,
+        delayMs: track.delayMs,
+        timingFunction: track.timingFunction,
+      });
+    }
+    return { computed, tracks };
+  }
+
+  function pruneUnvisited(seen) {
+    let seenSet = null;
+    if (seen instanceof Set) seenSet = seen;
+    else if (seen instanceof Map) seenSet = new Set(seen.keys());
+    else if (Array.isArray(seen)) seenSet = new Set(seen);
+    else if (seen && typeof seen[Symbol.iterator] === 'function') {
+      try {
+        seenSet = new Set(seen);
+      } catch (_seenError) {
+        return 0;
+      }
+    }
+    if (!seenSet) return 0;
+    let removed = 0;
+    for (const [node, byPseudo] of entries) {
+      if (seenSet.has(node)) continue;
+      removed += byPseudo.size;
+      entries.delete(node);
+    }
+    return removed;
+  }
+
+  function clear() {
+    entries.clear();
+  }
+
+  return {
+    advance,
+    inspect,
+    pruneUnvisited,
+    clear,
+    get size() {
+      let count = 0;
+      for (const byPseudo of entries.values()) count += byPseudo.size;
+      return count;
+    },
+  };
 }
 
 /**
@@ -2278,7 +3057,31 @@ export function normalizeStyle(raw, sideTables, extras) {
     transform,
     transformRef,
     shadowRef,
-    gradRef,
+    // M700: static text-shadow layers — explicit style fields win, then a
+    // grouped shadow side-table entry; absent/empty both mean [].
+    textShadowRef: (() => {
+      let fields = [];
+      try {
+        fields = normalizeTextShadowLayers(
+          s.textShadowRef !== undefined ? s.textShadowRef
+            : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
+        );
+      } catch (_e) {
+        fields = [];
+      }
+      if (fields.length === 0) {
+        try {
+          const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
+          if (grouped && Array.isArray(grouped.textShadow)) {
+            fields = normalizeTextShadowLayers(grouped.textShadow);
+          }
+        } catch (_e) {
+          // keep explicit fields ([]) — hostile side tables degrade to none
+        }
+      }
+      return fields;
+    })(),
+    gradRef: gradRef,
     backgroundLayers: boxFields.backgroundLayers,
     bgImageResId,
     objectFit: boxFields.objectFit,
@@ -2314,6 +3117,9 @@ export function normalizeStyle(raw, sideTables, extras) {
       : {}),
     ...((s.animations !== undefined || (s.animationStyle && s.animationStyle.animations !== undefined))
       ? { animations: s.animations !== undefined ? s.animations : s.animationStyle.animations }
+      : {}),
+    ...((s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined))
+      ? { transitions: s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions }
       : {}),
   };
 }
@@ -3447,6 +4253,21 @@ function scaledStroke(stroke, opacity) {
   return { width: stroke.width, color };
 }
 
+// M700: clone normalized text-shadow layers with each alpha premultiplied by
+// the accumulated opacity (mirrors scaledStroke); null when no visible layer
+// survives. Input goes through normalizeTextShadowLayers so resolver and
+// runtime shapes both work.
+function scaledTextShadows(layers, opacity) {
+  const normalized = normalizeTextShadowLayers(layers);
+  const out = [];
+  for (const layer of normalized) {
+    const alpha = clamp01(layer.color[3] * opacity);
+    if (!(alpha > 0)) continue;
+    out.push({ x: layer.x, y: layer.y, blur: layer.blur, color: [layer.color[0], layer.color[1], layer.color[2], alpha] });
+  }
+  return out.length > 0 ? out : null;
+}
+
 function stylePaddingWidths(style) {
   const widths = style && Array.isArray(style.paddingWidths) ? style.paddingWidths : ZERO4;
   return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(widths[i]), 0)));
@@ -4041,6 +4862,27 @@ export function buildRenderPlan(input = {}) {
   let animationSampleCount = 0;
   let animationRunningSampleCount = 0;
   const animationMetaTrack = input.__trackAnimationMeta !== false;
+  // M699: stateful transition sampling channel. Requires both a registry and a finite
+  // virtual clock; absent either leaves plans byte-identical and the registry untouched.
+  const rawTransitionStyleOf = typeof input.transitionStyleOf === 'function'
+    ? input.transitionStyleOf
+    : (typeof input.getTransitionStyle === 'function' ? input.getTransitionStyle : null);
+  const transitionRegistry = input.transitionRegistry && typeof input.transitionRegistry === 'object'
+    && typeof input.transitionRegistry.advance === 'function'
+    ? input.transitionRegistry
+    : null;
+  const transitionClockRaw = input.transitionTimeMs !== undefined ? input.transitionTimeMs : input.timeMs;
+  const transitionTimeMs = transitionRegistry !== null && Number.isFinite(Number(transitionClockRaw))
+    ? Number(transitionClockRaw)
+    : null;
+  const transitionSamplingActive = transitionRegistry !== null && transitionTimeMs !== null;
+  const transitionStartMs = Number.isFinite(Number(input.transitionStartMs)) ? Number(input.transitionStartMs) : 0;
+  let transitionSampleCount = 0;
+  let transitionRunningSampleCount = 0;
+  let transitionTrackCount = 0;
+  let transitionStartedCount = 0;
+  let transitionRetargetedCount = 0;
+  let transitionSettledCount = 0;
   function hasRunningRecord(style, elapsedMs, overrideElapsed) {
     const records = resolveAnimationRecordsForStyle(style) || [];
     for (let i = 0; i < records.length; i += 1) {
@@ -4058,7 +4900,10 @@ export function buildRenderPlan(input = {}) {
       const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
       const delayMs = Number(spec.delay || 0) * 1000;
       const localMs = sampleTime - delayMs;
-      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6))) return true;
+      // M684 (F1): a zero-duration infinite animation never enters the sampler's active
+      // phase, but it is still time-dependent for frame driving (its forwards-fill value
+      // must be re-evaluated on explicit frames instead of sticking at `clean` forever).
+      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6)) || (Number.isFinite(durMs) && durMs === 0 && !Number.isFinite(iterations))) return true;
     }
     return false;
   }
@@ -4183,73 +5028,125 @@ export function buildRenderPlan(input = {}) {
   // supplies structured `getAnimationStyle` records (`{ animations }`); `animationPauseEntryOf`
   // returns `{ pausedElapsedMs: number[] }` per node/pseudo for runtime mid-flight pause tracking.
   function sampledStyleFor(style, originNode, pseudo) {
-    if (!animationSamplingActive || !style) return style;
-    let structured = null;
-    if (typeof rawAnimationStyleOf === 'function') {
-      try {
-        structured = rawAnimationStyleOf(originNode, pseudo);
-      } catch (_animStyleError) {
-        structured = null;
+    let animatedStyle = style;
+    if (animationSamplingActive && style) {
+      let structured = null;
+      if (typeof rawAnimationStyleOf === 'function') {
+        try {
+          structured = rawAnimationStyleOf(originNode, pseudo);
+        } catch (_animStyleError) {
+          structured = null;
+        }
+      }
+      const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
+      if (hasShorthand || structured) {
+        let effectiveStyle = style;
+        if (structured) {
+          const records = structured.animations !== undefined ? structured.animations : structured;
+          if (records && (Array.isArray(records) || typeof records === 'object')) {
+            effectiveStyle = { ...style, animations: records };
+          }
+        }
+        let overrideRecordElapsedMs = null;
+        if (typeof input.animationPauseEntryOf === 'function') {
+          let pauseEntry = null;
+          try {
+            pauseEntry = input.animationPauseEntryOf(originNode, pseudo, effectiveStyle);
+          } catch (_pauseError) {
+            pauseEntry = null;
+          }
+          if (pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)) {
+            overrideRecordElapsedMs = pauseEntry.recordElapsedMs;
+          }
+        }
+        let animated = null;
+        try {
+          animated = sampleAnimatedStyle({
+            style: effectiveStyle,
+            recordElapsedMs: overrideRecordElapsedMs,
+            keyframesOf: animationKeyframesLookup,
+            timeMs: animationTimeMs,
+            startMs: animationStartMs,
+            viewport: { width: viewport.width, height: viewport.height },
+            rootFontSize,
+            sideTables,
+            __skipLookupWrap: true,
+            __pauseElapsedOverride: true,
+            __stopsMemo: animationStopsMemo,
+          });
+        } catch (_sampleError) {
+          animated = null;
+        }
+        if (animationMetaTrack) {
+          animationSampleCount += 1;
+          if (hasRunningRecord(effectiveStyle, animationTimeMs - animationStartMs, overrideRecordElapsedMs)) animationRunningSampleCount += 1;
+        }
+        if (animated) {
+          const out = { ...style };
+          if (animated.opacity !== undefined) out.opacity = animated.opacity;
+          if (animated.transform !== undefined) {
+            out.transform = animated.transform.slice();
+            out.transformRef = null;
+          }
+          if (animated.color !== undefined) out.color = animated.color.slice();
+          if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
+          if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
+          if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
+          if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
+          if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
+          if (animated.radius !== undefined) out.radius = animated.radius.slice();
+          if (animated.visibility !== undefined) {
+            out.visibility = animated.visibility;
+            out.visibilityExplicit = true;
+          }
+          if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
+          if (animated.textShadowRef !== undefined) {
+            out.textShadowRef = animated.textShadowRef.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+          }
+          animatedStyle = out;
+        }
       }
     }
-    const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
-    if (!hasShorthand && !structured) return style;
-    let effectiveStyle = style;
-    if (structured) {
-      const records = structured.animations !== undefined ? structured.animations : structured;
-      if (records && (Array.isArray(records) || typeof records === 'object')) {
-        effectiveStyle = { ...style, animations: records };
-      }
-    }
-    let overrideRecordElapsedMs = null;
-    if (typeof input.animationPauseEntryOf === 'function') {
-      let pauseEntry = null;
-      try {
-        pauseEntry = input.animationPauseEntryOf(originNode, pseudo, effectiveStyle);
-      } catch (_pauseError) {
-        pauseEntry = null;
-      }
-      if (pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)) {
-        overrideRecordElapsedMs = pauseEntry.recordElapsedMs;
-      }
-    }
-    let animated = null;
+    if (!transitionSamplingActive || !style) return animatedStyle;
+    let computed = null;
     try {
-      animated = sampleAnimatedStyle({
-        style: effectiveStyle,
-        recordElapsedMs: overrideRecordElapsedMs,
-        keyframesOf: animationKeyframesLookup,
-        timeMs: animationTimeMs,
-        startMs: animationStartMs,
-        viewport: { width: viewport.width, height: viewport.height },
-        rootFontSize,
-        sideTables,
-        __skipLookupWrap: true,
-        __pauseElapsedOverride: true,
-        __stopsMemo: animationStopsMemo,
+      computed = captureTransitionComputed(style, sideTables);
+    } catch (_transitionCaptureError) {
+      computed = null;
+    }
+    if (!computed) return animatedStyle;
+    let transitionStructured = null;
+    if (typeof rawTransitionStyleOf === 'function') {
+      try {
+        transitionStructured = rawTransitionStyleOf(originNode, pseudo);
+      } catch (_transitionStyleError) {
+        transitionStructured = null;
+      }
+    }
+    const transitionRecords = resolveTransitionRecordsForStyle(style, transitionStructured);
+    let result = null;
+    try {
+      result = transitionRegistry.advance({
+        node: originNode,
+        pseudo,
+        computed,
+        transitionRecords,
+        timeMs: transitionTimeMs,
+        startMs: transitionStartMs,
       });
-    } catch (_sampleError) {
-      animated = null;
+    } catch (_transitionAdvanceError) {
+      result = null;
     }
-    if (animationMetaTrack) {
-      animationSampleCount += 1;
-      if (hasRunningRecord(effectiveStyle, animationTimeMs - animationStartMs, overrideRecordElapsedMs)) animationRunningSampleCount += 1;
+    transitionSampleCount += 1;
+    if (result) {
+      if (Number(result.runningCount) > 0) transitionRunningSampleCount += 1;
+      transitionTrackCount += Number(result.trackCount) || 0;
+      transitionStartedCount += Number(result.startedCount) || 0;
+      transitionRetargetedCount += Number(result.retargetedCount) || 0;
+      transitionSettledCount += Number(result.settledCount) || 0;
     }
-    if (!animated) return style;
-    const out = { ...style };
-    if (animated.opacity !== undefined) out.opacity = animated.opacity;
-    if (animated.transform !== undefined) {
-      out.transform = animated.transform.slice();
-      out.transformRef = null;
-    }
-    if (animated.color !== undefined) out.color = animated.color.slice();
-    if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
-    if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
-    if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
-    if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
-    if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
-    if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
-    return out;
+    if (!result || !result.overrides) return animatedStyle;
+    return applyTransitionStyleOverrides(animatedStyle, result.overrides);
   }
 
   function getLayoutRect(node) {
@@ -4313,6 +5210,10 @@ export function buildRenderPlan(input = {}) {
     }
     if (fields.textStroke !== undefined && fields.textStroke !== null) {
       item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
+    }
+    if (fields.textShadow !== undefined && fields.textShadow !== null) {
+      const layers = normalizeTextShadowLayers(fields.textShadow);
+      if (layers.length > 0) item.textShadow = layers;
     }
     if (fields.layerIndex !== undefined) item.layerIndex = fields.layerIndex;
     if (fields.layerCount !== undefined) item.layerCount = fields.layerCount;
@@ -5546,6 +6447,11 @@ export function buildRenderPlan(input = {}) {
     // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
     // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
     const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
+    // M700: text-shadow inherits like text-stroke — the node's own layers win,
+    // else the nearest ancestor's (carried by the walk context).
+    const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
+      ? effectiveStyle.textShadowRef
+      : (ctx.inheritedTextShadow || null);
     const textExtras = extrasItemFields(effectiveStyle);
     for (const run of runs) {
       const runRectScreen = toScreenRect(run.rect, viewport);
@@ -5560,6 +6466,11 @@ export function buildRenderPlan(input = {}) {
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
         const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || inheritedStroke, opacity);
+        const glyphTextShadow = scaledTextShadows(
+          glyph.textShadow !== undefined ? glyph.textShadow
+            : (run.textShadow !== undefined ? run.textShadow : inheritedTextShadow),
+          opacity,
+        );
         const index = emitItem({
           kind: RENDER_KIND.GLYPH,
           role: 'glyph',
@@ -5582,6 +6493,7 @@ export function buildRenderPlan(input = {}) {
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
           ...(glyphStroke ? { textStroke: glyphStroke } : null),
+          ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
@@ -5641,6 +6553,10 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
+      // M700: text-shadow inherits like text-stroke (nearest non-empty wins).
+      inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
+        ? style.textShadowRef
+        : (ctx.inheritedTextShadow || null),
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
@@ -5664,6 +6580,7 @@ export function buildRenderPlan(input = {}) {
     opacity: 1,
     visible: true,
     inheritedTextStroke: null,
+    inheritedTextShadow: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
@@ -5692,6 +6609,21 @@ export function buildRenderPlan(input = {}) {
         count: animationSampleCount,
         runningCount: animationRunningSampleCount,
         timeMs: animationTimeMs,
+      }),
+      enumerable: false,
+    });
+  }
+  if (transitionSamplingActive && transitionSampleCount > 0) {
+    Object.defineProperty(plan, AIR_PLAN_TRANSITION_META, {
+      value: Object.freeze({
+        count: transitionSampleCount,
+        runningCount: transitionRunningSampleCount,
+        trackCount: transitionTrackCount,
+        startedCount: transitionStartedCount,
+        retargetedCount: transitionRetargetedCount,
+        settledCount: transitionSettledCount,
+        timeMs: transitionTimeMs,
+        originMs: transitionStartMs,
       }),
       enumerable: false,
     });
@@ -5860,6 +6792,7 @@ export function packRenderPlan(plan, options = {}) {
 
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
+  createTransitionRegistry,
   createGradientTableBuilder,
   createDrawRenderPlan,
   preparePseudoElements,

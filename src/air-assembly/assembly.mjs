@@ -159,6 +159,7 @@ import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './cs
 import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
+import { adaptBackgroundLayersForPaint } from './background-layers-adapter.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
 
@@ -764,6 +765,16 @@ export function createAir1RuntimeAssembly(options = {}) {
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
       deps.pseudoBoxExtrasOf = (node, pseudo) => styleResolver.getBoxExtras(node, pseudo);
+    }
+    if (typeof styleResolver.getBackgroundLayers === 'function') {
+      // M709 (M685 G6 follow-up): the resolver exposes conic gradient layers as metadata, but
+      // the frozen gradient record/shader only paint linear/radial kinds and would coerce conic
+      // to linear. Adapt the layer lists at the runtime boundary so conic layers stay
+      // metadata-only in the render plan while linear/radial/url layers pass through unchanged.
+      deps.backgroundLayersOf = (node) => adaptBackgroundLayersForPaint(styleResolver.getBackgroundLayers(node));
+      deps.pseudoBackgroundLayersOf = (node, pseudo) => adaptBackgroundLayersForPaint(
+        styleResolver.getBackgroundLayers(node, pseudo),
+      );
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;

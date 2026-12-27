@@ -24,34 +24,45 @@
  *   - function(node) returning null, a plain object
  *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth,
  *     stopColor, floodColor, stopOpacity, floodOpacity, fontSize, fontFamily,
- *     fontWeight, fontStyle, letterSpacing, wordSpacing, textAnchor} —
- *     the M690 text/paint-shade set, kebab-case keys also accepted)
- *     or a StyleRecord (StyleRecords carry no font/shade fields, so those
- *     entries only arrive via plain objects, Maps or resolver cascades);
+ *     fontWeight, fontStyle, letterSpacing, wordSpacing, textAnchor — the M690
+ *     text/paint-shade set — plus strokeDasharray, strokeDashoffset,
+ *     strokeLinecap, strokeLinejoin, strokeMiterlimit, fillRule, clipRule and
+ *     visibility, the M703 stroke-detail/rule/visibility set; kebab-case keys
+ *     also accepted)
+ *     or a StyleRecord (StyleRecords carry no font/shade/stroke-detail fields,
+ *     so those entries only arrive via plain objects, Maps or resolver
+ *     cascades);
  *   - a Map / WeakMap from node to such a value;
  *   - a resolver object exposing resolveNode(node) (e.g. air-style
  *     StyleResolver). StyleRecord values contribute computed `color` and
  *     `opacity`; for real StyleResolver instances the cascaded `effective`
  *     presentation declarations (fill/stroke/fill-opacity/stroke-opacity/
- *     stroke-width) are also read from the resolver cache after resolveNode()
- *     so stylesheet class rules reach the standalone output.
+ *     stroke-width plus the M690/M703 extra set) are also read from the
+ *     resolver cache after resolveNode() so stylesheet class rules reach the
+ *     standalone output.
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
  * presentation attributes instead, so the baked value always wins. The same
  * bake now covers the M690 set (stop-opacity/flood-opacity as clamped
  * opacity numbers, and font-size/font-family/font-weight/font-style/
- * letter-spacing/word-spacing/text-anchor as sanitized presentation values)
- * from plain-object/Map values and real StyleResolver cascades; authored
+ * letter-spacing/word-spacing/text-anchor as sanitized presentation values —
+ * font-family keeps balanced quoted family names such as `"Segoe UI"`) and
+ * the M703 set (stroke-dasharray/stroke-dashoffset/stroke-linecap/
+ * stroke-linejoin/stroke-miterlimit/fill-rule/clip-rule/visibility) from
+ * plain-object/Map values and real StyleResolver cascades; authored
  * text/gradient attributes and percent lengths (root style width/height
- * aside) pass through unchanged. For real
- * StyleResolver instances, winning `initial`/`unset`/`inherit` (or unresolved
- * var()) declarations that reset SVG presentation properties are baked to the
- * property's CSS initial value, and explicit `!important` rules override stale
- * inline/attribute opacity. A bare StyleRecord carries no cascade provenance,
- * so its default opacity of 1 does not overwrite an authored opacity; pass the
- * resolver object (or a plain object with an explicit opacity entry) when an
- * explicit `opacity: 1` must override authored opacity.
+ * aside) pass through unchanged. For real StyleResolver instances, winning
+ * `initial`/`unset`/`inherit` (or unresolved var()) declarations that reset
+ * SVG presentation properties — the paint/opacity set plus every M690/M703
+ * resolved extra prop — are baked to the CSS initial value (`inherit` and
+ * `unset` on inherited properties copy the ancestor value; `unset` on the
+ * non-inherited opacity family resets to 1), and explicit `!important` rules
+ * override stale inline/attribute opacity. A bare StyleRecord carries no
+ * cascade provenance, so its default opacity of 1 does not overwrite an
+ * authored opacity; pass the resolver object (or a plain object with an
+ * explicit opacity entry) when an explicit `opacity: 1` must override
+ * authored opacity.
  *
  * Sanitization is fail-closed: invalid tag/attribute names are dropped;
  * script, SMIL animation, foreignObject and embedding elements are dropped
@@ -149,6 +160,9 @@ const PRESENTATION_PROPS = Object.freeze([
 // numeric path; the font/text set is sanitized as a presentation value and
 // emitted verbatim (font-size percent lengths stay percent: the standalone
 // root carries explicit width/height, so the markup rasterizer resolves them).
+// M703: the bake also covers the resolved stroke-detail and fill/clip-rule
+// set plus `visibility`, and `font-family` accepts balanced quoted family
+// names (e.g. `"Segoe UI", Arial, sans-serif`) the paint sanitizer rejects.
 const OPACITY_PROPS = new Set([
   'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
 ]);
@@ -156,7 +170,38 @@ const RESOLVED_EXTRA_PROPS = Object.freeze([
   'stop-opacity', 'flood-opacity',
   'font-size', 'font-family', 'font-weight', 'font-style',
   'letter-spacing', 'word-spacing', 'text-anchor',
+  // M703: stroke-detail / fill-rule presentation props already carried by
+  // CSS_PRESENTATION_ATTRS for authored values; resolved values follow the
+  // same bake path. `visibility` is a presentation attribute in SVG2 and
+  // gates whole subtrees (icon show/hide layers) in standalone output.
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap',
+  'stroke-linejoin', 'stroke-miterlimit', 'fill-rule', 'clip-rule',
+  'visibility',
 ]);
+
+// CSS initial values for the props M703 added to RESET_CAPABLE_PROPS: a
+// winning `initial`/`unset`/`revert`/unresolved-var() declaration resets them
+// (and `inherit`/`unset` on the inherited ones copy the ancestor value) so a
+// stylesheet reset cannot leave a stale authored presentation value standing.
+const RESET_EXTRA_INITIAL_VALUES = Object.freeze({
+  'stop-opacity': '1',
+  'flood-opacity': '1',
+  'font-size': 'medium',
+  'font-family': 'serif',
+  'font-weight': '400',
+  'font-style': 'normal',
+  'letter-spacing': 'normal',
+  'word-spacing': 'normal',
+  'text-anchor': 'start',
+  'stroke-dasharray': 'none',
+  'stroke-dashoffset': '0',
+  'stroke-linecap': 'butt',
+  'stroke-linejoin': 'miter',
+  'stroke-miterlimit': '4',
+  'fill-rule': 'nonzero',
+  'clip-rule': 'nonzero',
+  visibility: 'visible',
+});
 
 const CSS_PRESENTATION_ATTRS = new Set([
   'fill', 'stroke', 'color', 'opacity', 'stop-color', 'flood-color',
@@ -175,6 +220,13 @@ const RESOLVED_RESETS = Symbol('airSvgResolvedResets');
 const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({ width: 0, height: 0 });
 const RESET_CAPABLE_PROPS = Object.freeze([
   'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+  ...RESOLVED_EXTRA_PROPS,
+]);
+// `unset` is `inherit` for inherited properties and `initial` for the
+// non-inherited opacity family; the stroke-detail, rule, visibility and font
+// properties are all inherited per SVG/CSS.
+const RESET_NON_INHERITED_PROPS = new Set([
+  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
 ]);
 const CSS_INITIAL_VALUES = Object.freeze({
   fill: '#000000',
@@ -183,6 +235,7 @@ const CSS_INITIAL_VALUES = Object.freeze({
   'fill-opacity': '1',
   'stroke-opacity': '1',
   'stroke-width': '1px',
+  ...RESET_EXTRA_INITIAL_VALUES,
 });
 
 function hasUnpairedSurrogate(s) {
@@ -1172,6 +1225,28 @@ function sanitizePaintServerValue(raw, sanitizeBase) {
   return sanitizeBase(recovered);
 }
 
+function sanitizeFontFamilyValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  let s;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    s = String(raw);
+  } else if (typeof raw === 'string') {
+    if (hasXmlInvalidChar(raw)) return null;
+    s = raw.trim();
+  } else {
+    return null;
+  }
+  if (!s) return null;
+  return sanitizeCssDeclarationValue(s);
+}
+
+function sanitizeResolvedPresentationValue(prop, raw) {
+  if (isPaintServerProp(prop)) return sanitizePaintServerValue(raw, sanitizeCssPaintValue);
+  if (prop === 'font-family') return sanitizeFontFamilyValue(raw);
+  return sanitizeCssPaintValue(raw);
+}
+
 function rewriteStylePaintFallbacks(text) {
   const s = String(text ?? '');
   const len = s.length;
@@ -1689,6 +1764,15 @@ function collectResolverCandidates(resolver, node) {
   return candidates;
 }
 
+function formatInheritedResetValue(prop, raw) {
+  if (raw === null || raw === undefined || !String(raw).trim()) return null;
+  if (OPACITY_PROPS.has(prop)) {
+    const n = parseOpacityValue(raw);
+    return n === null ? null : fmtNum(n);
+  }
+  return sanitizeResolvedPresentationValue(prop, raw);
+}
+
 function resolveInheritedResetValue(resolver, node, prop) {
   const seen = new Set();
   let cur = node && node.parentNode ? node.parentNode : null;
@@ -1697,34 +1781,21 @@ function resolveInheritedResetValue(resolver, node, prop) {
     if (cur.nodeType === 1) {
       const entry = readResolverEntry(resolver, cur);
       if (entry && entry.effective instanceof Map && entry.effective.has(prop)) {
-        const raw = entry.effective.get(prop);
-        if (raw !== null && raw !== undefined && String(raw).trim()) {
-          const safe = sanitizeCssPaintValue(raw);
-          if (safe !== null) return safe;
-        }
+        const v = formatInheritedResetValue(prop, entry.effective.get(prop));
+        if (v !== null) return v;
       }
       const inlineWinner = winningInlineDecl(sanitizeStyleDecls(collectInlineDecls(cur)), prop);
       if (inlineWinner) {
-        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
-          const n = parseOpacityValue(inlineWinner.value);
-          if (n !== null) return fmtNum(n);
-        } else {
-          const safe = sanitizeCssPaintValue(inlineWinner.value);
-          if (safe !== null) return safe;
-        }
+        const v = formatInheritedResetValue(prop, inlineWinner.value);
+        if (v !== null) return v;
       }
       const attrValue = nodeAttrValue(cur, prop);
-      if (attrValue !== null && attrValue.trim()) {
-        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
-          const n = parseOpacityValue(attrValue);
-          if (n !== null) return fmtNum(n);
-        } else {
-          const safe = sanitizeCssPaintValue(attrValue);
-          if (safe !== null) return safe;
-        }
+      if (attrValue !== null) {
+        const v = formatInheritedResetValue(prop, attrValue);
+        if (v !== null) return v;
       }
     }
-    if (prop === 'opacity') break;
+    if (RESET_NON_INHERITED_PROPS.has(prop)) break;
     cur = cur.parentNode;
   }
   return CSS_INITIAL_VALUES[prop];
@@ -1753,9 +1824,10 @@ function readResolverResets(resolver, node, entry) {
   const resets = {};
   for (const [prop, winner] of winners) {
     const raw = String(winner.value ?? '').trim().toLowerCase();
-    if (raw === 'inherit') {
+    const wideReset = raw === 'unset' || raw === 'revert' || raw === 'revert-layer';
+    if (raw === 'inherit' || (wideReset && !RESET_NON_INHERITED_PROPS.has(prop))) {
       resets[prop] = resolveInheritedResetValue(resolver, node, prop);
-    } else if (raw === 'initial' || raw === 'unset' || raw.startsWith('var(')) {
+    } else if (raw === 'initial' || wideReset || raw.startsWith('var(')) {
       resets[prop] = CSS_INITIAL_VALUES[prop];
     }
   }
@@ -2051,9 +2123,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         }
         v = fmtNum(n);
       } else {
-        const safe = isPaintServerProp(prop)
-          ? sanitizePaintServerValue(v, sanitizeCssPaintValue)
-          : sanitizeCssPaintValue(v);
+        const safe = sanitizeResolvedPresentationValue(prop, v);
         if (safe === null) continue;
         if (prop !== 'color' && inlineSuppliesPaintValue(inlineDecls, prop, safe)) {
           const attrEntry = attrs.get(prop);

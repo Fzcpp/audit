@@ -186,7 +186,8 @@ export function filterMatrixFor(name, value) {
  * for diagnostics and must not be used as a stepwise-equivalent render path.
  */
 export function buildFilterState(filter, options = {}) {
-  const parsed = typeof filter === 'string' ? parseCssFilter(filter, options) : normalizeParsedFilter(filter);
+  const opts = options && typeof options === 'object' ? options : {};
+  const parsed = typeof filter === 'string' ? parseCssFilter(filter, opts) : normalizeParsedFilter(filter);
   const rawFunctions = Array.isArray(parsed.functions) ? parsed.functions : [];
   const matrixFunctions = rawFunctions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name));
   const truncated = matrixFunctions.length > FILTER_MAX_OPS;
@@ -194,7 +195,7 @@ export function buildFilterState(filter, options = {}) {
   const steps = [];
   // opacity() never consumes a matrix step and is folded even past the 8-matrix-step truncation
   // (baseline folds every opacity() before checking steps.length >= FILTER_MAX_OPS).
-  let filterAlpha = options.opacity !== undefined ? clamp01(Number(options.opacity) || 0) : 1;
+  let filterAlpha = opts.opacity !== undefined ? clamp01(Number(opts.opacity) || 0) : 1;
   for (const fn of rawFunctions) {
     if (fn.name !== 'opacity') continue;
     filterAlpha *= filterMatrixFor('opacity', fn.value).alpha;
@@ -219,7 +220,7 @@ export function buildFilterState(filter, options = {}) {
   const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.slice() : [];
   if (truncated && !unsupported.includes(chainLabel)) {
     if (!warnings.includes(chainLabel)) warnings.push(chainLabel);
-    if (options.enforceMaxOps !== false) {
+    if (opts.enforceMaxOps !== false) {
       unsupported.push(chainLabel);
       supported = false;
     }
@@ -345,19 +346,27 @@ function descriptorFromMatrix(matrixSource, metaSource, name, value) {
 export function buildFilterMatrix(input, value) {
   if (input && typeof input === 'object' && value === undefined) {
     if (Array.isArray(input.steps)) {
-      const steps = input.steps.map((step) => {
+      const steps = input.steps.map((step, index) => {
         if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
           throw new TypeError('buildFilterMatrix: each step needs a 9-element matrix');
         }
+        const matrix = step.matrix.map((entry, entryIndex) => {
+          const n = Number(entry);
+          if (!Number.isFinite(n)) {
+            throw new RangeError(`buildFilterMatrix: steps[${index}].matrix[${entryIndex}] must be finite`);
+          }
+          return n;
+        });
         return {
           name: step.name || 'step',
           value: step.value,
-          matrix: step.matrix.slice(),
-          offset: Array.isArray(step.offset) ? step.offset.slice() : [0, 0, 0],
+          matrix,
+          offset: normalizeFilterOffset(step),
           alpha: 1,
         };
       });
       const alpha = input.alpha !== undefined ? Number(input.alpha) : 1;
+      if (!Number.isFinite(alpha)) throw new RangeError('buildFilterMatrix: alpha must be finite');
       const composed = composeFilterMatrices(steps);
       return {
         kind: 'filter-steps',
@@ -747,6 +756,7 @@ function parseAngleDegrees(value, label) {
   const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(token);
   if (!m) throw new RangeError(`${label}: invalid angle '${token}'`);
   const num = Number(m[1]);
+  if (!Number.isFinite(num)) throw new RangeError(`${label}: non-finite angle`);
   const unit = (m[2] || 'deg').toLowerCase();
   if (unit === 'rad') return (num * 180) / Math.PI;
   if (unit === 'grad') return (num * 360) / 400;

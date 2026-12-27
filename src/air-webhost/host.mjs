@@ -577,6 +577,7 @@ export function createAirWebHost(options = {}) {
     doc,
     window: win,
     getHref: () => loc.href,
+    isDisposed: () => disposed,
     dispatchWindowEvent: (event) => windowEvents.dispatchEvent(event),
     dispatchWindowBubbled: (event) => windowEvents.dispatchBubbled(event),
     dispatchDocumentEvent: (event) => dispatchDocumentWithWindow(event),

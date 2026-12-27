@@ -677,6 +677,30 @@ export function createTextureManager(options = {}) {
       };
     },
 
+    // Additive per-format footprint and refcount histogram of live textures;
+    // separate from getStats()/getCumulativeStats()/getBudgetStats() whose key
+    // sets are pinned by existing contract tests.
+    getFormatStats() {
+      const formats = {};
+      for (const name of Object.keys(FORMAT_SPECS)) {
+        formats[name] = { textures: 0, bytes: 0 };
+      }
+      const refCounts = {};
+      for (const rec of byId.values()) {
+        const bucket = formats[rec.format];
+        bucket.textures += 1;
+        bucket.bytes += rec.byteLength;
+        const key = String(rec.refCount);
+        refCounts[key] = (refCounts[key] || 0) + 1;
+      }
+      return {
+        textures: byId.size,
+        totalTextureBytes,
+        formats,
+        refCounts,
+      };
+    },
+
     destroyAll() {
       for (const rec of Array.from(byId.values())) {
         destroyRecord(rec);

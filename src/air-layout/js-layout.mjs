@@ -85,12 +85,14 @@
  *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
  *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
  *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
- * - 表格显示类型（M658）：`air-contracts` 的 `DISPLAY` 枚举无 table / table-row / table-cell 等值，
- *   布局读取快照时将超出已知枚举（0..8，含 CONTENTS）的 `display` 值归一为 `BLOCK`（包含块流级），
- *   保证未知值（如 resolver 侧表未来扩展的 table-* 字符串经数值化错误落入记录）走确定性块流而非
- *   落入行内降级路径产生非预期浅层盒；`CONTENTS`（8）保持既有行为（按行内级参与块流 token，
- *   非块级、不生成独立盒语义不变）。float / clear 同理无 StyleRecord 槽位：引擎当前忽略
- *   `float` / `clear` 字符串字段，浮动盒按正常流摆放（见 audit/out/m658-air-layout/report.md）。
+ * - 表格显示类型（M709）：`air-contracts` 的 `DISPLAY` 枚举已追加 table / inline-table /
+ *   table-row-group / table-header-group / table-footer-group / table-row / table-cell /
+ *   table-column-group / table-column / table-caption（9..18）。布局读取快照时经
+ *   `normalizeDisplayValue` 把全部 table-* 值显式映射为 `BLOCK`（包含块流级降级；行分组、
+ *   列分配、span 与 caption 布局由后续 layoutTable 专项实现）；枚举外/非整数/NaN 值同样
+ *   归一为 `BLOCK`，既存 `CONTENTS`（8）保持既有行内级行为不变。float / clear 仍无
+ *   StyleRecord 槽位：引擎当前忽略 `float` / `clear` 字符串字段，浮动盒按正常流摆放
+ *   （见 audit/out/m658-air-layout/report.md）。
  * - 行内基线对齐在嵌套 inline 容器内部递归生效（内层 `layoutInlineRun` 独立结算），外层行仅按
  *   子项 margin-box 高度参与父行对齐，不做基线穿透聚合（CSS2 §9.4.2 的基线继承需宿主度量提供文本基线
  *   偏移，当前 `measureTextRun` 无 baseline 字段，故以行框底边近似）。
@@ -203,7 +205,8 @@ export const LAYOUT_SPEC = Object.freeze({
   boxSizingHonored: true,
   marginCollapse: false,
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
-  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level']),
+  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-as-BLOCK (M709 documented degradation until layoutTable)']),
+  tableDisplayDegradation: 'M709: every table-* DISPLAY value maps to BLOCK block flow until the layoutTable mission',
   verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
   flexBasisVia: 'options.getFlexBasis',
@@ -242,6 +245,16 @@ function isBlockLevelDisplay(d) {
 
 function isFlexDisplay(d) {
   return d === DISPLAY.FLEX || d === DISPLAY.INLINE_FLEX;
+}
+
+// M709: DISPLAY 枚举外的值（含未知/非整数）归一为 BLOCK；table-*（9..18）在
+// layoutTable 专项前显式降级为 BLOCK 块流；既存 0..8（含 CONTENTS）原样保留。
+function normalizeDisplayValue(rawDisplay) {
+  if (typeof rawDisplay === 'number' && Number.isInteger(rawDisplay)) {
+    if (rawDisplay >= DISPLAY.NONE && rawDisplay <= DISPLAY.CONTENTS) return rawDisplay;
+    if (rawDisplay >= DISPLAY.TABLE && rawDisplay <= DISPLAY.TABLE_CAPTION) return DISPLAY.BLOCK;
+  }
+  return DISPLAY.BLOCK;
 }
 
 function intersectRect(a, b) {
@@ -832,11 +845,7 @@ function readLen(rec, unitKey) {
 function readStyleSnapshot(rec) {
   const f = (key) => readStyleF32(rec, STYLE_U32[key]);
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
-  // M658: DISPLAY 枚举外的值（例如未来 table-* 扩展误落入记录）归一为 BLOCK，
-  // 走确定性块流；已知值（含 CONTENTS=8）原样保留，CONTENTS 既有行内级行为不变。
-  const rawDisplay = u('DISPLAY');
-  const display = typeof rawDisplay === 'number' && Number.isInteger(rawDisplay)
-    && rawDisplay >= DISPLAY.NONE && rawDisplay <= DISPLAY.CONTENTS ? rawDisplay : DISPLAY.BLOCK;
+  const display = normalizeDisplayValue(u('DISPLAY'));
   return {
     display,
     position: u('POSITION'),

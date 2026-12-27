@@ -12,7 +12,9 @@
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
  *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and keeps
  *     the image incomplete. `getStats()` exposes call counters plus the in-flight `pending`
- *     count used by boot frame gating.
+ *     count used by boot frame gating; `getPendingEntries()` lists each in-flight load
+ *     (`{ id, src, url, startedAt }`) for per-source age diagnostics (M701 R4), where
+ *     `startedAt` is read from the injected `now` clock (defaults to 0 when absent).
  *
  * `createSvgImageDecoder({ env, platform })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
@@ -257,6 +259,7 @@ export function createDocumentImageLoader(options = {}) {
   const getBaseUrl = typeof opts.getBaseUrl === 'function' ? opts.getBaseUrl : null;
   const fixedBaseUrl = typeof opts.baseUrl === 'string' ? opts.baseUrl : '';
   const fetchBytesFn = typeof opts.fetchBytes === 'function' ? opts.fetchBytes : null;
+  const nowFn = typeof opts.now === 'function' ? opts.now : null;
   const stats = {
     loadCalls: 0,
     decoded: 0,
@@ -266,7 +269,19 @@ export function createDocumentImageLoader(options = {}) {
     dataUrlCalls: 0,
   };
   let pending = 0;
+  let pendingSeq = 0;
+  const pendingEntries = new Map();
   let disposed = false;
+
+  function pendingNowMs() {
+    if (!nowFn) return 0;
+    try {
+      const value = nowFn();
+      return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
 
   function currentBaseUrl() {
     if (getBaseUrl) {
@@ -314,6 +329,9 @@ export function createDocumentImageLoader(options = {}) {
     const rawSrc = typeof src === 'string' ? src : String(src === undefined || src === null ? '' : src);
     const trimmed = rawSrc.trim();
     const resolvedUrl = resolveDocumentImageUrl(trimmed, currentBaseUrl());
+    const entryId = pendingSeq;
+    pendingSeq += 1;
+    pendingEntries.set(entryId, { id: entryId, src: rawSrc, url: resolvedUrl, startedAt: pendingNowMs() });
 
     const work = (async () => {
       if (disposed) throw new Error('document image loader is disposed');
@@ -346,11 +364,13 @@ export function createDocumentImageLoader(options = {}) {
     return work.then(
       (decoded) => {
         pending -= 1;
+        pendingEntries.delete(entryId);
         stats.decoded += 1;
         return decoded;
       },
       (err) => {
         pending -= 1;
+        pendingEntries.delete(entryId);
         stats.failed += 1;
         throw err;
       },
@@ -360,6 +380,11 @@ export function createDocumentImageLoader(options = {}) {
   return {
     load,
     getPending: () => pending,
+    getPendingEntries: () => {
+      const out = [];
+      for (const entry of pendingEntries.values()) out.push({ ...entry });
+      return out;
+    },
     getStats: () => ({ ...stats, pending }),
     dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };

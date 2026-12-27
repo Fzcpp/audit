@@ -57,6 +57,7 @@ import {
   writeStyleDefaults,
   writeStyleF32,
   writeStyleI32,
+  writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import {
   INSTANCE_ATTRIBS,
@@ -397,6 +398,39 @@ test('all style enum objects are frozen with unique contiguous values starting a
   assert.equal(UNIT.AUTO, 2);
   assert.equal(UNIT.PX, 0);
   assert.equal(POINTER_EVENTS.AUTO, 0);
+});
+
+test('M709 DISPLAY appends table-* values 9..18 after CONTENTS without changing the 80-word stride', () => {
+  const tableOrder = [
+    ['TABLE', 9, 'table'],
+    ['INLINE_TABLE', 10, 'inline-table'],
+    ['TABLE_ROW_GROUP', 11, 'table-row-group'],
+    ['TABLE_HEADER_GROUP', 12, 'table-header-group'],
+    ['TABLE_FOOTER_GROUP', 13, 'table-footer-group'],
+    ['TABLE_ROW', 14, 'table-row'],
+    ['TABLE_CELL', 15, 'table-cell'],
+    ['TABLE_COLUMN_GROUP', 16, 'table-column-group'],
+    ['TABLE_COLUMN', 17, 'table-column'],
+    ['TABLE_CAPTION', 18, 'table-caption'],
+  ];
+  for (const [name, value, cssKeyword] of tableOrder) {
+    assert.equal(DISPLAY[name], value, `${name} value`);
+    assert.equal(DISPLAY[cssKeyword.toUpperCase().replace(/-/g, '_')], value, `${cssKeyword} enum alias`);
+  }
+  assert.equal(DISPLAY.CONTENTS, 8, 'pre-M709 enum values stay pinned');
+  assert.equal(Object.keys(DISPLAY).length, 19, 'DISPLAY has 0..18 contiguous values only');
+  assert.deepEqual(
+    Object.values(DISPLAY).sort((a, b) => a - b),
+    Array.from({ length: 19 }, (_, i) => i),
+  );
+  assert.equal(STYLE_STRIDE_U32, 80);
+  assert.equal(STYLE_U32.DISPLAY, 0);
+  assert.equal(Object.keys(STYLE_U32).length, 80);
+  const rec = createStyleRecord();
+  assert.equal(rec.buffer.byteLength, 320);
+  writeStyleU32(rec, STYLE_U32.DISPLAY, DISPLAY.TABLE_CELL);
+  assert.equal(readStyleU32(rec, STYLE_U32.DISPLAY), DISPLAY.TABLE_CELL);
+  assert.equal(rec.u32.length, 80);
 });
 
 test('UNIT/_U/_V pairing, margin/padding/border px float slots 23..34 and kind metadata are consistent', () => {
