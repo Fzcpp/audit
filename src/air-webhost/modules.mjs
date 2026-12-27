@@ -111,8 +111,21 @@
  * re-exports are rejected at link time only against statically known exports,
  * and `export *` ambiguity is approximated by counting distinct source URLs
  * (two star sources that resolve the same origin binding are treated as
- * ambiguous); top-level await and import maps are unsupported, and the only
- * honored import attribute is `type: "json"`.
+ * ambiguous); import maps are unsupported, and the only
+ * honored import attribute is `type: "json"`. An empty attribute clause
+ * (`with {}`) is accepted and records no attribute type.
+ *
+ * Top-level await is supported: a top-level `await` expression (or `for await`
+ * loop, including one inside a computed class key) outside any function,
+ * method, static-block or class-field scope makes the emitted wrapper an
+ * async function (`await` inside nested async/async-generator functions,
+ * getters, methods, `await using` or as an ordinary identifier does not).
+ * Detection is a single forward pass over the token stream maintaining the
+ * enclosing-scope stack, so cost is linear in the number of tokens. The host
+ * awaits the evaluator result, so dependents, later entry scripts and
+ * lifecycle only proceed after it settles; a rejection surfaces like any
+ * other evaluation throw. `await` in class field initializers stays a
+ * syntax error at the evaluator, matching native.
  * Dynamic imports are serialized per run in call order and share the static
  * module cache (a failed target is cached and re-rejects for later callers);
  * they are not listed in the static `dependencies` metadata, matching ESM.
@@ -975,8 +988,15 @@ function tokenizeModuleSource(source) {
           if (memberFrame.memberState === 'start') computedKey = true;
           else if (memberFrame.memberState === 'nameSeen'
             && (isMemberModifier(prev) || isPunctToken(prev, '*'))) computedKey = true;
+          else if (memberFrame.memberState === 'afterMember') computedKey = true;
+          else if (memberFrame.memberState === 'value' && token.lineBreakBefore
+            && !(prev && prev.type === 'punct' && CONTINUATION_PRECEDER_PUNCT.has(prev.value))
+            && !(prev && prev.type === 'ident' && CONTINUATION_PRECEDER_KEYWORDS.has(prev.value))) {
+            computedKey = true;
+          }
         }
         if (computedKey && memberFrame) memberFrame.memberState = 'computedKey';
+        token.computedKeyClass = computedKey && !!memberFrame && memberFrame.scopeKind === 'class';
         delimStack.push({ type: 'bracket', computedKey });
       } else if (punct === ']') {
         const bracketFrame = closeDelim('bracket');
@@ -1154,6 +1174,54 @@ function scanModuleSyntax(tokens) {
   return { hasImportMeta, hasDynamicImport, hasStaticImport, hasExport, dynamicImports, importMetaRanges };
 }
 
+function hasTopLevelAwait(tokens) {
+  const ordered = tokens.slice().sort((a, b) => a.start - b.start);
+  const stack = [];
+  function topBlocked() {
+    return stack.length > 0 ? stack[stack.length - 1].blocked : false;
+  }
+  function popTo(kind) {
+    for (let j = stack.length - 1; j >= 0; j -= 1) {
+      if (stack[j].kind === kind) {
+        stack.length = j;
+        return;
+      }
+    }
+  }
+  for (let i = 0; i < ordered.length; i += 1) {
+    const tok = ordered[i];
+    if (tok.type === 'ident' && tok.value === 'await' && !isAfterDot(ordered, i)) {
+      if (isIdentToken(ordered[i + 1], 'using')) continue;
+      if (!topBlocked()) return true;
+      continue;
+    }
+    if (tok.type !== 'punct') continue;
+    if (tok.value === '{') {
+      const outerBlocked = topBlocked();
+      const scopeKind = tok.scopeKind;
+      const blocked = scopeKind === 'function' || scopeKind === 'static' || scopeKind === 'class'
+        ? true
+        : outerBlocked;
+      stack.push({ kind: 'brace', blocked, outerBlocked });
+    } else if (tok.value === '}') {
+      popTo('brace');
+    } else if (tok.value === '[') {
+      const top = stack.length > 0 ? stack[stack.length - 1] : null;
+      const blocked = tok.computedKeyClass && top && top.kind === 'brace'
+        ? top.outerBlocked
+        : topBlocked();
+      stack.push({ kind: 'bracket', blocked });
+    } else if (tok.value === ']') {
+      popTo('bracket');
+    } else if (tok.value === '(') {
+      stack.push({ kind: 'paren', blocked: topBlocked() });
+    } else if (tok.value === ')') {
+      popTo('paren');
+    }
+  }
+  return false;
+}
+
 /**
  * Detect static import/export declarations, import.meta and dynamic import
  * syntax in module code (comments, strings, template literals and regex
@@ -1206,6 +1274,7 @@ function passthroughResult(source, moduleUrl) {
     exportSpecs: [],
     exportNames: [],
     staticExportNames: [],
+    usesTopLevelAwait: false,
   };
 }
 
@@ -1213,8 +1282,10 @@ function passthroughResult(source, moduleUrl) {
  * Transform an ES module source string into an evaluable classic-script
  * wrapper. Returns `{ code, passthrough, url, imports, dependencies,
  * localExports, namedReexports, namespaceReexports, starReexports,
- * exportSpecs, exportNames }`; passthrough is true when the source has no
- * module syntax and `code` is the original text unchanged.
+ * exportSpecs, exportNames, usesTopLevelAwait }`; passthrough is true when
+ * the source has no module syntax (nor top-level await) and `code` is the
+ * original text unchanged. A module with only top-level await is wrapped
+ * (as an async function) instead of passed through.
  *
  * @param {string} source
  * @param {{ url?: string, resolveSpecifier?: (specifier: string, importerUrl: string) => string, allowDynamicImport?: boolean }} [options]
@@ -1237,7 +1308,8 @@ export function transformModuleSource(source, options) {
     );
   }
   const scan = scanModuleSyntax(tokens);
-  if (!scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
+  const topLevelAwait = hasTopLevelAwait(tokens);
+  if (!topLevelAwait && !scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);
   }
   if (scan.dynamicImports.length > 0 && !allowDynamicImport) {
@@ -1484,7 +1556,6 @@ export function transformModuleSource(source, options) {
       }
       attributeType = 'json';
     }
-    if (first) throw syntaxError('expected import attribute name', tokens[q - 1] || attrTok);
     return { attributeType, next: q };
   }
 
@@ -2106,7 +2177,7 @@ export function transformModuleSource(source, options) {
   out += rawSource.slice(cursor);
 
   const prologue = [];
-  prologue.push(`(function (${winVar}) {`);
+  prologue.push(topLevelAwait ? `(async function (${winVar}) {` : `(function (${winVar}) {`);
   prologue.push('"use strict";');
   prologue.push(`var ${runtimeVar} = ${winVar} && ${winVar}[${JSON.stringify(MODULE_RUNTIME_KEY)}];`);
   prologue.push(`var ${moduleVar} = ${runtimeVar} && ${runtimeVar}.active;`);
@@ -2196,5 +2267,6 @@ export function transformModuleSource(source, options) {
     exportSpecs: exportSpecs.map((spec) => Object.assign({}, spec)),
     exportNames,
     staticExportNames: exportNames,
+    usesTopLevelAwait: topLevelAwait,
   };
 }

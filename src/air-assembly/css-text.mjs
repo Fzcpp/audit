@@ -7,11 +7,14 @@
  *
  * Supported: comments, qualified rules, declaration lists, `!important`, `@media <query>` blocks
  * (combined with any enclosing media query by distributing comma-separated query groups into the
- * cross-product of AND-combined groups). `@keyframes` blocks (top-level and inside `@media`) are
+ * cross-product of AND-combined groups). `@supports <condition>` blocks are recursed like
+ * `@media` but leave the enclosing media query unchanged; the condition is NOT evaluated (the
+ * engine has no supports evaluator), so nested rules and `@keyframes` are captured as if the
+ * condition held. `@keyframes` blocks (top-level, inside `@media` or `@supports`) are
  * captured into the additive `keyframes` result field (`{name, frames}` records from
  * `air-style/values.mjs` `parseKeyframes` semantics) instead of producing rules; malformed
  * `@keyframes` blocks are skipped and counted in stats like other at-rules. Other at-rules
- * (`@font-face`, `@supports`, `@layer`, `@import`, ...) are skipped and counted in stats.
+ * (`@font-face`, `@layer`, `@import`, ...) are skipped and counted in stats.
  * Invalid complex selectors are dropped individually (browser-like recovery); a rule whose
  * selector list has no valid complex selector left is skipped entirely.
  */
@@ -368,7 +371,21 @@ function parseBlock(text, parentMedia, state) {
         parseBlock(block, combined, state);
         continue;
       }
-      if (name === 'keyframes' || name === '-webkit-keyframes' || name === '-moz-keyframes' || name === '-ms-keyframes') {
+      if (name === 'supports') {
+        if (!query) {
+          state.skippedRules += 1;
+          state.parseErrors.push('@supports without condition skipped');
+          continue;
+        }
+        if (blockEnd < 0) {
+          state.skippedRules += 1;
+          state.parseErrors.push('@supports block missing closing brace');
+          continue;
+        }
+        parseBlock(block, parentMedia, state);
+        continue;
+      }
+      if (name === 'keyframes' || name === '-webkit-keyframes' || name === '-moz-keyframes' || name === '-ms-keyframes' || name === '-o-keyframes') {
         if (blockEnd < 0) {
           state.skippedRules += 1;
           state.parseErrors.push('@keyframes block missing closing brace');

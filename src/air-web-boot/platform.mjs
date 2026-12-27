@@ -4,9 +4,14 @@
  * - `createFrameQueue()`: pending frame callback map used as the requestFrame/cancelFrame sink
  *   for the virtual webhost platform. Boot drains it once per tick before upload + assembly
  *   render, so game requestAnimationFrame callbacks and webhost timer pumps run first.
- * - `createBootPlatform(hostOrAccessor, queue)`: delegates the 13-method AirHostPlatform contract
+ * - `createBootClock({ now, virtual, startTime })` (M640): boot-level virtual clock.
+ *   One monotonic tick instant shared by rAF drains, webhost timers, assembly
+ *   frames and presents. Live mode passes the source through; virtual mode pins
+ *   the instant so harnesses can scrub with `setTime`.
+ * - `createBootPlatform(hostOrAccessor, queue, clock?)`: delegates the 13-method AirHostPlatform contract
  *   to the injected host (or a `() => host` accessor so a recreated owned host is picked up
- *   live) while routing requestFrame/cancelFrame into the boot queue.
+ *   live) while routing requestFrame/cancelFrame into the boot queue and `now()` into the
+ *   boot clock when one is supplied.
  * - `normalizeViewportInput`, `resolveInitialViewport`, `readPlatformViewport`: viewport parsing.
  * - `createFrameLoop(host, deps, onTick)`: raw host rAF loop used by boot.start(); the host's
  *   own requestFrame is used for the loop so draining the boot queue never recurses into it.
@@ -104,6 +109,167 @@ export function resolveInitialViewport(viewportOption, host) {
  * Queue of pending requestFrame callbacks (in registration order). `drain` snapshots and clears
  * before invoking so callbacks that re-register run on the next tick rather than recursively.
  */
+/**
+ * Boot-level virtual clock (M640). One monotonic instant shared by every
+ * consumer of a tick: game rAF arguments, webhost timers, the assembly
+ * frame timestamp and the present step. Modes:
+ *  - `live` (default): `now()` always reads the injected source (deps/host/
+ *    env chain owned by boot), so existing callers observe identical values;
+ *    `tick(ts)` still records the instant and clamps it against the last
+ *    tick instant once a tick has happened - before the first tick `now()`
+ *    is a pure pass-through and the seed does not floor the first explicit
+ *    tick. `setTime` is virtual-only: in live mode it fails closed instead
+ *    of half-pinning reads while arming the tick floor (M640 r1).
+ *  - `virtual` (`options.virtualTime`): `now()` returns the pinned tick
+ *    instant without consulting the source, so screenshot/present harnesses
+ *    can scrub deterministically. `setTime(ts)` rewinds deliberately.
+ * `tick(ts?)` with any finite `ts` (including negative values, matching the
+ * pre-M640 `render(ts)` pass-through) uses it verbatim as the candidate;
+ * otherwise the source value is used when readable, else the last instant.
+ * Backwards movement from an established tick instant is clamped to that
+ * instant (counted in `clampedTicks`); `setTime` is the only API that may
+ * move backwards. `dispose()` is idempotent: afterwards `tick`/`setTime`
+ * throw and `now()` keeps returning the instant captured at dispose in
+ * both modes, so post-dispose diagnostics stay readable and stable.
+ */
+export function createBootClock(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const source = typeof opts.now === 'function' ? opts.now : null;
+  const virtual = opts.virtual === true;
+  const seed = typeof opts.startTime === 'number' && Number.isFinite(opts.startTime) && opts.startTime >= 0
+    ? opts.startTime
+    : null;
+  let current = seed;
+  let hasTicked = false;
+  let disposed = false;
+  let frozenAtDispose = null;
+  let ticks = 0;
+  let clampedTicks = 0;
+  let scrubs = 0;
+
+  function readSource() {
+    if (!source) return null;
+    try {
+      const v = source();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function now() {
+    // Post-dispose reads are frozen at the dispose instant in both modes
+    // (M640 r1): live mode must stop consulting the source here or
+    // diagnostics silently drift after teardown.
+    if (disposed) return frozenAtDispose === null ? 0 : frozenAtDispose;
+    if (virtual) return current === null ? (readSource() ?? 0) : current;
+    // Live mode stays a pure pass-through (pre-M640 semantics): every read
+    // consults the source chain, and the tick floor below only clamps
+    // explicit tick timestamps against the previous tick instant - never
+    // against mid-init source readings pooled from layout/resize passes.
+    const v = readSource();
+    if (v !== null) return v;
+    return current === null ? 0 : current;
+  }
+
+  function assertAlive(op) {
+    if (disposed) throw new Error(`air-web-boot: boot clock is disposed (${op})`);
+  }
+
+  function tick(timestamp) {
+    assertAlive('tick');
+    let candidate = null;
+    // Any finite caller timestamp is honored verbatim, including negatives:
+    // pre-M640 `render(ts)` passed `typeof number && Number.isFinite(ts)`
+    // straight through, and the clock preserves that contract instead of
+    // silently substituting the source for negative inputs (M640 r1).
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+      candidate = timestamp;
+    } else if (virtual) {
+      // Pinned mode: a tick without an explicit instant keeps the current
+      // virtual time (seeded from the source only before the first tick).
+      candidate = current === null ? readSource() : current;
+    } else {
+      candidate = readSource();
+    }
+    const previous = current;
+    if (candidate === null) candidate = previous === null ? 0 : previous;
+    // The monotonic floor compares tick instants only (never a bare seed):
+    // a source reading taken before any tick (init-time layout/resize
+    // passes consult the source freely) must not poison a later
+    // caller-supplied timestamp. In live mode an explicit timestamp below
+    // the seed therefore still wins when no tick has happened yet.
+    if (previous !== null && hasTicked && candidate < previous) {
+      clampedTicks += 1;
+      candidate = previous;
+    }
+    current = candidate;
+    hasTicked = true;
+    ticks += 1;
+    return {
+      timestamp: current,
+      advanced: previous === null || current > previous,
+      deltaMs: previous === null ? 0 : current - previous,
+    };
+  }
+
+  function setTime(timestamp) {
+    assertAlive('setTime');
+    // Virtual-only scrub (M640 r1): arming the floor in live mode while
+    // reads stay pass-through made `now()` ignore the scrub yet poison the
+    // next explicit tick. Fail closed so callers opt into virtualTime to
+    // pin reads instead of observing a half-scrubbed clock.
+    if (!virtual) {
+      throw new Error('air-web-boot: setVirtualTime requires a virtual boot clock (options.virtualTime); live now() is a pass-through and cannot be scrubbed');
+    }
+    if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) {
+      throw new RangeError(`air-web-boot: setVirtualTime requires a finite non-negative timestamp, got ${String(timestamp)}`);
+    }
+    const previous = current;
+    current = timestamp;
+    hasTicked = true;
+    scrubs += 1;
+    return {
+      timestamp: current,
+      advanced: previous === null || current > previous,
+      deltaMs: previous === null ? 0 : current - previous,
+    };
+  }
+
+  function dispose() {
+    if (disposed) return { disposed: true, alreadyDisposed: true };
+    // Capture the last instant before freezing: the ticked value when one
+    // exists, else a single final read (source-backed in live mode, pinned
+    // value when virtual), else the seed/0 fallback.
+    frozenAtDispose = current !== null
+      ? current
+      : (readSource() ?? (seed === null ? 0 : seed));
+    disposed = true;
+    return { disposed: true, alreadyDisposed: false };
+  }
+
+  return {
+    now,
+    tick,
+    setTime,
+    dispose,
+    isDisposed: () => disposed,
+    isVirtual: () => virtual,
+    getStats() {
+      return {
+        virtual,
+        disposed,
+        timestamp: now(),
+        lastTickTimestamp: current,
+        hasTicked,
+        ticks,
+        clampedTicks,
+        scrubs,
+      };
+    },
+  };
+}
+
 export function createFrameQueue() {
   let nextId = 1;
   const pending = new Map();
@@ -112,9 +278,11 @@ export function createFrameQueue() {
   let drained = 0;
   let invoked = 0;
   let callbackErrors = 0;
+  let disposed = false;
 
   function add(cb) {
     if (typeof cb !== 'function') throw new TypeError('requestFrame requires a callback function');
+    if (disposed) throw new Error('air-web-boot: frame queue is disposed');
     const id = nextId;
     nextId += 1;
     pending.set(id, cb);
@@ -131,6 +299,7 @@ export function createFrameQueue() {
   }
 
   function drain(timestamp) {
+    if (disposed) return { drained: 0, invoked: 0, errors: 0 };
     if (pending.size === 0) return { drained: 0, invoked: 0, errors: 0 };
     const entries = Array.from(pending.entries());
     pending.clear();
@@ -154,14 +323,23 @@ export function createFrameQueue() {
     pending.clear();
   }
 
+  function dispose() {
+    if (disposed) return { disposed: true, alreadyDisposed: true };
+    disposed = true;
+    pending.clear();
+    return { disposed: true, alreadyDisposed: false };
+  }
+
   return {
     add,
     cancel,
     drain,
     clear,
+    dispose,
+    isDisposed: () => disposed,
     size: () => pending.size,
     getStats() {
-      return { added, cancelled, drained, invoked, callbackErrors, pending: pending.size };
+      return { added, cancelled, drained, invoked, callbackErrors, pending: pending.size, disposed };
     },
   };
 }
@@ -172,11 +350,11 @@ export function createFrameQueue() {
  * callbacks are queued into the supplied frame queue so the boot render pass controls
  * their ordering.
  */
-export function createBootPlatform(hostOrAccessor, queue) {
+export function createBootPlatform(hostOrAccessor, queue, clock = null) {
   const getHost = typeof hostOrAccessor === 'function' ? hostOrAccessor : () => hostOrAccessor;
   const platform = {};
   for (const name of PLATFORM_METHOD_NAMES) {
-    if (name === 'requestFrame' || name === 'cancelFrame') continue;
+    if (name === 'requestFrame' || name === 'cancelFrame' || name === 'now') continue;
     const probe = getHost();
     if (probe && typeof probe[name] === 'function') {
       platform[name] = (...args) => {
@@ -185,6 +363,25 @@ export function createBootPlatform(hostOrAccessor, queue) {
           throw new Error(`air-web-boot: host platform missing ${name}()`);
         }
         return activeHost[name](...args);
+      };
+    }
+  }
+  // M640: `now()` delegates to the boot clock when one is supplied so webhost
+  // timers, assembly phase timing and the frame tick share one instant.
+  // The clock itself falls back to the host value before its first tick, so
+  // live-mode values are unchanged; without a clock the host is consulted
+  // directly (previous behaviour, including the missing-method error).
+  if (clock && typeof clock.now === 'function') {
+    platform.now = () => clock.now();
+  } else {
+    const hostProbeNow = getHost();
+    if (hostProbeNow && typeof hostProbeNow.now === 'function') {
+      platform.now = () => {
+        const activeHost = getHost();
+        if (!activeHost || typeof activeHost.now !== 'function') {
+          throw new Error('air-web-boot: host platform missing now()');
+        }
+        return activeHost.now();
       };
     }
   }

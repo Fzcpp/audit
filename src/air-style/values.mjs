@@ -3031,7 +3031,7 @@ export function parseKeyframes(text) {
   while (pos < src.length) {
     while (pos < src.length && /[\s;]/.test(src[pos])) pos += 1;
     if (pos >= src.length) break;
-    const head = /^@(?:-(?:webkit|moz|ms)-)?keyframes\s+([^\s{]+)\s*\{/i.exec(src.slice(pos));
+    const head = /^@(?:-(?:webkit|moz|ms|o)-)?keyframes\s+([^\s{]+)\s*\{/i.exec(src.slice(pos));
     if (!head) return null;
     const name = head[1];
     if (!name || name === '{' || name === '}') return null;
@@ -3689,7 +3689,11 @@ function directedProgress(localProgress, iterationIndex, direction) {
  * applied); otherwise null. A zero-duration animation never enters the
  * active phase. Malformed records (missing name-independent fields are
  * defaulted; negative duration, non-positive iterationCount other than
- * `'infinite'`, unknown direction/fillMode) yield null.
+ * `'infinite'`, unknown direction/fillMode) yield null. Boundary
+ * comparisons snap float dust: an elapsed time within 1e-6 ms of the delay
+ * or total boundary counts as exactly on it, so `2.007s` sampled at
+ * `2007ms` (where `2.007 * 1000` is `2007.0000000000002` in float) reports
+ * the final phase instead of a stale `active`/`before`.
  *
  * @param {object} spec
  * @param {number} elapsedMs
@@ -3717,21 +3721,30 @@ export function sampleAnimationProgress(spec, elapsedMs) {
   }
   const localMs = elapsedMs - delay * 1000;
   const durationMs = duration * 1000;
+  const totalMs = infinite ? Infinity : durationMs * iterations;
+  if (localMs < 0 && localMs > -1e-6) {
+    // Float dust at the delay boundary (e.g. delay 2.007s at 2007ms, where
+    // 2.007 * 1000 is 2007.0000000000002): treat as exactly on the boundary.
+    return sampleAtLocal(0, durationMs, totalMs, iterations, direction, fillMode);
+  }
   if (localMs < 0) {
     if (fillMode === 'backwards' || fillMode === 'both') {
       return { phase: 'before', progress: directedProgress(0, 0, direction), iteration: 0 };
     }
     return null;
   }
-  if (durationMs <= 0) {
+  return sampleAtLocal(localMs, durationMs, totalMs, iterations, direction, fillMode, infinite);
+}
+
+function sampleAtLocal(localMs, durationMs, totalMs, iterations, direction, fillMode, infinite = false) {
+  if (!(durationMs > 0)) {
     if (fillMode === 'forwards' || fillMode === 'both') {
       const lastIteration = infinite ? 0 : Math.ceil(iterations) - 1;
       return { phase: 'after', progress: directedProgress(1, Math.max(0, lastIteration), direction), iteration: Math.max(0, lastIteration) };
     }
     return null;
   }
-  const totalMs = infinite ? Infinity : durationMs * iterations;
-  if (localMs >= totalMs) {
+  if (localMs >= totalMs || (Number.isFinite(totalMs) && totalMs - localMs >= 0 && totalMs - localMs < 1e-6)) {
     if (fillMode === 'forwards' || fillMode === 'both') {
       const lastIteration = Math.ceil(iterations) - 1;
       const frac = iterations - Math.floor(iterations);
@@ -3740,7 +3753,23 @@ export function sampleAnimationProgress(spec, elapsedMs) {
     }
     return null;
   }
-  const iteration = Math.floor(localMs / durationMs);
-  const localProgress = (localMs - iteration * durationMs) / durationMs;
+  let iteration = Math.floor(localMs / durationMs);
+  let localProgress = (localMs - iteration * durationMs) / durationMs;
+  if (localProgress > 1 - 1e-9 && localProgress <= 1 && Number.isFinite(totalMs) && iteration === Math.ceil(iterations) - 1) {
+    // Within float dust of the end of the final iteration: report `after`
+    // so exact-boundary samples do not linger one ulp short of done.
+    // Intermediate iteration boundaries fall through to the rollover below.
+    if (fillMode === 'forwards' || fillMode === 'both') {
+      const lastIteration = Math.ceil(iterations) - 1;
+      const frac = iterations - Math.floor(iterations);
+      const endLocal = frac === 0 ? 1 : frac;
+      return { phase: 'after', progress: directedProgress(endLocal, lastIteration, direction), iteration: lastIteration };
+    }
+    return null;
+  }
+  if (localProgress > 1 - 1e-9 && localProgress <= 1) {
+    iteration += 1;
+    localProgress = 0;
+  } else if (localProgress < 1e-9 && localProgress >= 0) localProgress = 0;
   return { phase: 'active', progress: directedProgress(localProgress, iteration, direction), iteration };
 }

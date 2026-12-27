@@ -5,6 +5,28 @@
  * returns a boot handle with async `init()` / `start()`, synchronous idempotent `dispose()`,
  * and frame orchestration `render(timestamp)` / `frame(timestamp)`.
  *
+ * Virtual clock / animation tick (M640): one boot-level clock (`platform.mjs`
+ * `createBootClock`) owns the tick instant shared by game rAF drains, webhost
+ * timers (`performance.now()`), the assembly frame timestamp, the canvas2d
+ * present step and the input bridge. Default mode is live: `now()` passes the
+ * injected source chain through (`options.clock` -> `options.now` -> `deps.now`
+ * -> host -> env performance) exactly as before, while `tick()` additionally
+ * records the instant and clamps rewinding candidates. Any finite caller
+ * `render(ts)` (including negative values, matching the pre-M640
+ * pass-through) is honored verbatim as the tick candidate. `options.virtualTime`
+ * (number seed or `true`) pins the clock so screenshot/present harnesses can
+ * scrub deterministically: `boot.setVirtualTime(ts)` is the only
+ * backwards-moving API (in live mode it fails closed instead of
+ * half-scrubbing pass-through reads) and `boot.now()` / `boot.getVirtualTime()`
+ * read the pinned instant. In virtual dom-ui mode any changed tick instant
+ * (forward advance or deliberate rewind scrub) marks the root STYLE dirty
+ * before the assembly frame so time-based styling re-resolves at the new
+ * instant instead of hitting the runtime clean shortcut; identical-instant
+ * idle frames and live mode are unchanged. Diagnostics expose `clock`
+ * stats; `dispose()` disposes the clock and the frame queue (post-dispose
+ * registrations fail closed, `boot.now()` keeps reporting the instant
+ * frozen at dispose in both modes).
+ *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
  *   2. Fetch the game HTML from `baseUrl` (or use `options.html`) and build the live
@@ -262,6 +284,7 @@ import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { collectRootNodeIds, planPresentSplit, sliceDrawPlanView } from './present-split.mjs';
 import {
+  createBootClock,
   createFrameQueue,
   createBootPlatform,
   createFrameLoop,
@@ -379,6 +402,8 @@ function validateFactoryInput(input) {
   validateFn('evaluator', options.evaluator);
   validateFn('evaluator', deps.evaluate);
   validateFn('present', options.present);
+  validateFn('now', options.now);
+  validateFn('now', deps.now);
   validateFn('drawGameTexture', options.drawGameTexture);
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
@@ -386,6 +411,23 @@ function validateFactoryInput(input) {
   if (options.hostOptions !== undefined && options.hostOptions !== null
     && (!isObjectLike(options.hostOptions) || Array.isArray(options.hostOptions))) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.hostOptions must be an object');
+  }
+  // M640 boot virtual clock: `options.virtualTime` pins the clock (number seed
+  // or `true`; `false`/undefined keeps live mode), `options.clock` may supply
+  // a { now } object whose readings seed the clock source chain.
+  const virtualTime = options.virtualTime !== undefined && options.virtualTime !== null ? options.virtualTime : undefined;
+  if (virtualTime !== undefined && virtualTime !== false && virtualTime !== true
+    && (typeof virtualTime !== 'number' || !Number.isFinite(virtualTime) || virtualTime < 0)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.virtualTime must be a boolean or a finite non-negative number');
+  }
+  if (options.clock !== undefined && options.clock !== null) {
+    const clockOpt = options.clock;
+    const clockOk = typeof clockOpt === 'function'
+      || (isObjectLike(clockOpt) && !Array.isArray(clockOpt)
+        && (clockOpt.now === undefined || typeof clockOpt.now === 'function'));
+    if (!clockOk) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.clock must be a function or an object with an optional now() function');
+    }
   }
   if (options.getLayoutOf !== undefined && options.getLayoutOf !== null) {
     if (typeof options.getLayoutOf !== 'function' && typeof options.getLayoutOf !== 'object') {
@@ -547,6 +589,8 @@ function validateFactoryInput(input) {
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
     audioSpec,
+    virtualTime: virtualTime === undefined ? null : virtualTime,
+    clockOption: options.clock !== undefined && options.clock !== null ? options.clock : null,
   };
 }
 
@@ -572,6 +616,8 @@ export function createAirGameBoot(input = {}) {
   let layoutFeedback = null;
   let docSync = null;
   let bootPlatform = null;
+  let bootClock = null;
+  let lastVirtualStyleTick = null;
   let gameFrameQueue = null;
   let loop = null;
   let resizeUnsubscribe = null;
@@ -728,7 +774,39 @@ export function createAirGameBoot(input = {}) {
     return record;
   }
 
-  function nowMs() {
+  // M640: one boot-level virtual clock. The source chain below is evaluated
+  // only through the clock: in live mode (default) `now()` is a pass-through
+  // (identical values to the previous direct chain, including the 0 fallback
+  // and tolerance of throwing/NaN sources); `tick()` additionally records
+  // the instant and clamps rewinding candidates. With
+  // `options.virtualTime` the clock is pinned so `now()` returns the tick
+  // instant and screenshot/present harnesses can scrub deterministically
+  // via `boot.setVirtualTime(ts)` (the only backwards-moving API).
+  function readClockSource() {
+    const clockOption = cfg.clockOption;
+    if (typeof clockOption === 'function') {
+      try {
+        const v = clockOption();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    } else if (clockOption && typeof clockOption.now === 'function') {
+      try {
+        const v = clockOption.now();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    }
+    if (typeof options.now === 'function') {
+      try {
+        const v = options.now();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    }
     if (typeof deps.now === 'function') {
       try {
         const v = deps.now();
@@ -753,7 +831,31 @@ export function createAirGameBoot(input = {}) {
         // fall through
       }
     }
-    return 0;
+    return null;
+  }
+
+  function ensureBootClock() {
+    if (bootClock) return bootClock;
+    const virtual = cfg.virtualTime === true
+      || (typeof cfg.virtualTime === 'number' && Number.isFinite(cfg.virtualTime));
+    bootClock = createBootClock({
+      now: () => readClockSource(),
+      virtual,
+      startTime: typeof cfg.virtualTime === 'number' ? cfg.virtualTime : undefined,
+    });
+    return bootClock;
+  }
+
+  function nowMs() {
+    return ensureBootClock().now();
+  }
+
+  // Advance the boot clock for one frame tick and return the tick instant.
+  // Any finite caller timestamp (including negative values, pre-M640
+  // pass-through semantics) is the tick candidate; otherwise the source
+  // chain is consulted (live mode) or the pinned instant is kept (virtual).
+  function tickClock(timestamp) {
+    return ensureBootClock().tick(timestamp).timestamp;
   }
 
   function checkDisposed(stage) {
@@ -2433,6 +2535,9 @@ export function createAirGameBoot(input = {}) {
     if (typeof handle.renderFrame !== 'function') return;
     presentSuspended += 1;
     try {
+      // Internal layout passes read (never tick) the clock: only explicit
+      // frame ticks advance the monotonic floor, so a host-resize layout at
+      // source time ~1000 cannot poison a later caller-supplied render(16).
       const result = handle.renderFrame(nowMs());
       if (result && result.rendered === true && docSync && typeof docSync.markStylesResolved === 'function') {
         docSync.markStylesResolved();
@@ -2591,7 +2696,7 @@ export function createAirGameBoot(input = {}) {
     if (state !== 'ready') {
       throw airWebBootError(CODES.NOT_INITIALIZED, `air-web-boot: render() requires a successful init() first (state=${state})`);
     }
-    const ts = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : nowMs();
+    const ts = tickClock(timestamp);
     renderCalls += 1;
     const frameIndex = renderCalls;
     const drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
@@ -2627,6 +2732,22 @@ export function createAirGameBoot(input = {}) {
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
+      if (resolvedMode === 'dom-ui' && bootClock && bootClock.isVirtual()
+        && typeof handle.styleResolver === 'object' && handle.styleResolver !== null) {
+        // M640 G3 (virtual mode only): a pinned-clock dom-ui frame whose
+        // instant changed since the previous presented tick must re-resolve
+        // style at the new time so time-based styling can advance (or be
+        // rewound for a screenshot scrub) instead of short-circuiting to
+        // the runtime `clean` result. Live mode keeps the clean shortcut:
+        // the host clock advances on every query there, so unconditional
+        // marking would force full style work on every idle frame. The mark
+        // runs on any instant change - forward or rewind (M640 r1); an
+        // identical-instant idle frame stays clean.
+        if (lastVirtualStyleTick === null || ts !== lastVirtualStyleTick) {
+          markRootDirty();
+        }
+        lastVirtualStyleTick = ts;
+      }
       if (resolvedMode === 'canvas2d' && (uploaded || gameRan)) {
         // A newly uploaded game canvas frame (or any game rAF tick in canvas2d mode) must be
         // presented even when the DOM UI is unchanged; the runtime render-only request
@@ -2844,7 +2965,22 @@ export function createAirGameBoot(input = {}) {
     if (bootPlatform) bootPlatform = null;
     if (gameFrameQueue) {
       const q = gameFrameQueue;
-      attempt('frameQueue', () => q.clear());
+      // M640: dispose (not just clear) so post-dispose rAF registrations fail
+      // closed instead of queueing forever on the retained queue object.
+      attempt('frameQueue', () => {
+        if (typeof q.dispose === 'function') q.dispose();
+        else if (typeof q.clear === 'function') q.clear();
+      });
+    }
+    if (bootClock || disposed) {
+      // Keep the disposed clock reachable: `boot.now()` and diagnostics must
+      // keep reporting the final instant instead of minting a fresh clock.
+      // Mint-and-dispose when the boot is disposed before the clock was ever
+      // used (no init, no prior now/tick) so post-dispose reads stay frozen
+      // instead of resurrecting an undisposed live clock (M640 r2). Gated on
+      // `disposed` so init-failure cleanup on a live boot does not freeze it.
+      const clock = ensureBootClock();
+      attempt('bootClock', () => { if (typeof clock.dispose === 'function') clock.dispose(); });
     }
     if (ownsHost && host && !hostDisposed) {
       hostDisposed = true;
@@ -2965,7 +3101,8 @@ export function createAirGameBoot(input = {}) {
 
     // 6. Boot platform wrapper + frame queue
     gameFrameQueue = createFrameQueue();
-    bootPlatform = createBootPlatform(() => host, gameFrameQueue);
+    ensureBootClock();
+    bootPlatform = createBootPlatform(() => host, gameFrameQueue, bootClock);
     boot.frameQueue = gameFrameQueue;
 
     // 7. Virtual webhost
@@ -2978,6 +3115,14 @@ export function createAirGameBoot(input = {}) {
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
     };
+    // M640: pin the webhost clock to the boot clock so game timers,
+    // `performance.now()` and the frame tick share one instant. A caller
+    // `options.clock` function/object is honoured by the webhost directly.
+    if (options.clock !== undefined && options.clock !== null) {
+      webhostOptions.clock = options.clock;
+    } else {
+      webhostOptions.clock = { now: () => bootClock.now() };
+    }
     if (evaluator) {
       webhostOptions.evaluator = function bootScriptEvaluator(code, win, meta) {
         return evaluator.apply(this, arguments);
@@ -3238,7 +3383,11 @@ export function createAirGameBoot(input = {}) {
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
-    if (typeof options.now === 'function') assemblyOptions.now = options.now;
+    // M640: runtime phase timing reads the boot clock so one tick instant is
+    // shared with rAF drains, webhost timers and the present step. An explicit
+    // caller `options.now` already feeds the clock source chain, so forwarding
+    // the clock preserves its values while adding monotonic tick semantics.
+    assemblyOptions.now = () => bootClock.now();
     // M566: boot owns the live resourceMap passed to the assembly (seeded from caller entries,
     // caller entries win); decoded document images and inline SVG registry entries are merged
     // into the runtime-visible map after assembly creation / on every media refresh.
@@ -3433,7 +3582,7 @@ export function createAirGameBoot(input = {}) {
       if (disposed) return;
       stats.loopTicks += 1;
       if (loop) stats.loopTicks = loop.getStats().ticks;
-      render(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : nowMs());
+      render(timestamp);
     }, (err) => {
       if (isAirWebBootError(err) && err.code === CODES.DISPOSED) return;
       pushError({ phase: 'loop', message: errorMessage(err) });
@@ -3447,6 +3596,25 @@ export function createAirGameBoot(input = {}) {
     started = true;
     boot.started = true;
     return boot;
+  }
+
+  // M640 public clock surface: `now()` reads the boot virtual clock (never
+  // throws, readable after dispose for diagnostics), `setVirtualTime(ts)`
+  // scrubs the pinned instant for screenshot/present harnesses (the only
+  // backwards-moving API; invalid instants fail closed).
+  function bootNow() {
+    return ensureBootClock().now();
+  }
+
+  function setVirtualTime(timestamp) {
+    if (disposed) {
+      throw airWebBootError(CODES.DISPOSED, 'air-web-boot: setVirtualTime() called after dispose');
+    }
+    try {
+      return ensureBootClock().setTime(timestamp);
+    } catch (err) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `air-web-boot: setVirtualTime() ${errorMessage(err)}`, { cause: err });
+    }
   }
 
   function stop() {
@@ -3566,6 +3734,7 @@ export function createAirGameBoot(input = {}) {
         loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,
       },
       frameQueue: activeQueue ? safeCall(() => activeQueue.getStats(), null) : null,
+      clock: bootClock ? safeCall(() => bootClock.getStats(), null) : null,
       layout: activeLayout ? safeCall(() => activeLayout.getStats(), layoutStatsSnapshot) : layoutStatsSnapshot,
       canvas: activeBackend ? safeCall(() => activeBackend.getStats(), null) : (boot.canvasBackend ? safeCall(() => boot.canvasBackend.getStats(), null) : null),
       presenter: activePresenter && typeof activePresenter.getStats === 'function'
@@ -3625,6 +3794,9 @@ export function createAirGameBoot(input = {}) {
   boot.getSharedWebGLContext = () => getSharedGL();
   boot.getViewport = () => readLiveViewport();
   boot.getErrors = () => boot.errors.slice();
+  boot.now = bootNow;
+  boot.setVirtualTime = setVirtualTime;
+  boot.getVirtualTime = bootNow;
 
   return boot;
 }

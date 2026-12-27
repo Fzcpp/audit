@@ -8,8 +8,15 @@
  *   loadScript, fetchBytes, or an injected fetch; UTF-8 bytes decoded in pure JS,
  *   Response-like results supported with non-ok failures rejected, relative URLs
  *   resolved against the document <base href> / virtual location).
- * - Module scripts (type="module") defer until after every classic script and then
- *   run in document order. Static import/export syntax is supported by rewriting the
+ * - Module scripts (type="module") defer until after every non-deferred classic
+ *   script, then run in document order among the deferred queue. External classic
+ *   scripts with a `defer` attribute join the same deferred queue in document
+ *   order (inline `defer` is a no-op in HTML). `async` is parsed and takes
+ *   precedence over `defer` when both are present, per HTML: such a script runs
+ *   in the non-deferred queue in document order (not completion order — the
+ *   serial run loop still fetches in document order; completion-order async is
+ *   an open follow-up). Static import/export
+ *   syntax is supported by rewriting the
  *   module source into a strict wrapper evaluated by the injected evaluator (see
  *   modules.mjs):
  *     - relative (./, ../), root (/), protocol-relative (//) and absolute URL
@@ -48,18 +55,31 @@
  *       { allowDynamicImport: false } to runScripts restores the legacy
  *       transform-time MODULE_DYNAMIC_IMPORT_UNSUPPORTED failure; malformed
  *       import/export syntax fails with MODULE_SYNTAX_ERROR before the
- *       evaluator runs; top-level await, import maps and attributes other than
+ *       evaluator runs; import maps and attributes other than
  *       `type: "json"` and truly live imported named bindings are not supported
  *       (best-effort snapshots refreshed after graph evaluation; cyclic
- *       top-level reads of an unfinished exporter observe undefined). JSON
+ *       top-level reads of an unfinished exporter observe undefined). Top-level
+ *       await is supported via an async wrapper (see modules.mjs): evaluation
+ *       is awaited in dependency order, and an async wrapper's synchronous
+ *       prefix captures its runtime slot before the first suspension. A
+ *       dynamic import second argument is validated like native
+ *       (`{ with | assert: { type } }`; `with` wins, non-object options and
+ *       non-string or unsupported `type` values reject with a TypeError
+ *       carrying code MODULE_SYNTAX_ERROR, before the specifier is resolved
+ *       so malformed options win over resolution errors) and a `json` type loads the target
+ *       as a JSON module regardless of pathname; `.json` pathname inference
+ *       applies only when no explicit type is given. JSON clones preserve
+ *       `__proto__` as an own data property. JSON
  *       modules (`type: "json"` or a `.json` pathname) are parsed by the loader
  *       and exposed as a frozen sealed namespace whose `default` is a frozen
  *       deep clone of the parsed value, with one named export per top-level
  *       key (frozen deep clones, identity-stable across reads).
  *   Module entries record `moduleUrl`, `exports` (namespace keys), `imports` (per
  *   declaration specifier/url/bindings) and `dependencies` (post-order URLs).
- *   Module scripts without any module syntax still pass their raw text to the
- *   evaluator, preserving the classic sync path.
+ *   Module scripts without any module syntax (nor top-level await) still pass
+ *   their raw text to the evaluator, preserving the classic sync path; a
+ *   passthrough module whose awaited evaluator result is thenable is awaited
+ *   before the entry completes.
  * - After scripts finish, DOMContentLoaded dispatches on the document (window
  *   capture runs before document listeners, window bubble after them), then load
  *   dispatches on the window (and window.onload).
@@ -195,6 +215,14 @@ function classifyScript(el) {
   if (type === 'module') return { kind: 'module', reason: null };
   if (JS_MIME_TYPES.has(type)) return { kind: 'classic', reason: null };
   return { kind: 'unsupported', reason: `unsupported script type "${type}"` };
+}
+
+function hasBooleanAttribute(el, name) {
+  if (!el) return false;
+  if (typeof el.hasAttribute === 'function') {
+    try { return el.hasAttribute(name) === true; } catch { return false; }
+  }
+  return attrOf(el, name) !== null;
 }
 
 /**
@@ -421,10 +449,13 @@ export function createScriptRunner(context) {
         error: null,
       };
       if (classified.kind === 'unsupported') skipped += 1;
-      return { el, index, kind: classified.kind, external, rawSrc: external ? rawSrc : null, entry };
+      const deferred = classified.kind === 'module'
+        || (classified.kind === 'classic' && external
+          && hasBooleanAttribute(el, 'defer') && !hasBooleanAttribute(el, 'async'));
+      return { el, index, kind: classified.kind, external, rawSrc: external ? rawSrc : null, entry, deferred };
     });
-    const queue = plans.filter((plan) => plan.kind === 'classic')
-      .concat(plans.filter((plan) => plan.kind === 'module'));
+    const queue = plans.filter((plan) => plan.kind !== 'unsupported' && !plan.deferred)
+      .concat(plans.filter((plan) => plan.kind !== 'unsupported' && plan.deferred));
 
     if (doc && typeof doc === 'object') doc.readyState = 'loading';
 
@@ -888,11 +919,65 @@ export function createScriptRunner(context) {
       return dep.failure;
     }
 
+    function dynamicImportTypeError(message, importer, rawSpecifier, cause) {
+      const err = new TypeError(message);
+      err.code = MODULE_ERROR_CODES.SYNTAX;
+      err.specifier = rawSpecifier;
+      err.importerUrl = importer;
+      err.moduleUrl = importer;
+      if (cause !== undefined) err.cause = cause;
+      try {
+        Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
+      } catch {
+        err.__airModuleError = true;
+      }
+      return err;
+    }
+
+    function dynamicImportAttributeType(options, importer, rawSpecifier) {
+      if (options === undefined) return null;
+      if (!options || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw dynamicImportTypeError('The second argument to import() must be an object', importer, rawSpecifier);
+      }
+      let attrs;
+      try {
+        attrs = options.with;
+        if (attrs === undefined) attrs = options.assert;
+      } catch (err) {
+        throw dynamicImportTypeError(err && err.message !== undefined ? String(err.message) : String(err), importer, rawSpecifier, err);
+      }
+      if (attrs === undefined) return null;
+      if (!attrs || typeof attrs !== 'object') {
+        throw dynamicImportTypeError("The 'with' option must be an object", importer, rawSpecifier);
+      }
+      let typeValue;
+      try {
+        typeValue = attrs.type;
+      } catch (err) {
+        throw dynamicImportTypeError(err && err.message !== undefined ? String(err.message) : String(err), importer, rawSpecifier, err);
+      }
+      if (typeValue === undefined) return null;
+      if (typeof typeValue !== 'string') {
+        throw dynamicImportTypeError('Import attribute value must be a string', importer, rawSpecifier);
+      }
+      if (typeValue !== 'json') {
+        throw dynamicImportTypeError(`Module "${rawSpecifier}" is not of type "${typeValue}"`, importer, rawSpecifier);
+      }
+      return 'json';
+    }
+
     function cloneJsonValue(value) {
       if (Array.isArray(value)) return value.map(cloneJsonValue);
       if (value && typeof value === 'object') {
         const out = {};
-        for (const key of Object.keys(value)) out[key] = cloneJsonValue(value[key]);
+        for (const key of Object.keys(value)) {
+          Object.defineProperty(out, key, {
+            value: cloneJsonValue(value[key]),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
         return out;
       }
       return value;
@@ -1046,22 +1131,23 @@ export function createScriptRunner(context) {
     }
 
     let dynamicQueue = Promise.resolve();
-    function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext) {
-      const run = () => loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext);
+    function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options) {
+      const run = () => loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options);
       const result = dynamicQueue.then(run, run);
       dynamicQueue = result.catch(() => undefined);
       return result;
     }
 
-    async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext) {
-      return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext);
+    async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext, options) {
+      return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options);
     }
 
-    async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext) {
+    async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options) {
       const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      const attributeType = dynamicImportAttributeType(options, importer, rawSpecifier);
       let targetUrl;
       try {
         targetUrl = resolveModuleSpecifier(rawSpecifier, importer);
@@ -1073,8 +1159,9 @@ export function createScriptRunner(context) {
           { specifier: rawSpecifier, importerUrl: importer, moduleUrl: importer, cause: err },
         );
       }
+      const inferredJson = targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json');
       const dep = getOrCreateDependencyRecord(targetUrl);
-      if (targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json')) markJsonDependency(dep, 'json');
+      if (attributeType === 'json' || inferredJson) markJsonDependency(dep, 'json');
       const edge = { specifier: rawSpecifier, url: targetUrl };
       if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
@@ -1185,7 +1272,7 @@ export function createScriptRunner(context) {
               imports: importsMap,
               rawExports: null,
               refreshImports: null,
-              dynamicImport: (specifier, importerUrl) => loadDynamicModule(specifier, importerUrl, record, evalContext),
+              dynamicImport: (specifier, importerUrl, options) => loadDynamicModule(specifier, importerUrl, record, evalContext, options),
               resolveMeta: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
             };
             moduleRuntime.active = slot;
@@ -1193,10 +1280,10 @@ export function createScriptRunner(context) {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
               if (isThenable(result)) await result;
             } catch (err) {
-              moduleRuntime.active = null;
+              if (moduleRuntime.active === slot) moduleRuntime.active = null;
               recordEvaluationError(record, err);
             }
-            moduleRuntime.active = null;
+            if (moduleRuntime.active === slot) moduleRuntime.active = null;
             record.rawExports = slot.rawExports && typeof slot.rawExports === 'object'
               ? nullPrototypeFrom(slot.rawExports)
               : null;
@@ -1424,7 +1511,7 @@ export function createScriptRunner(context) {
         src: plan.external ? url : null,
         rawSrc: plan.rawSrc,
         url,
-        deferred: plan.kind === 'module',
+        deferred: plan.deferred === true,
       };
 
       function markExecuted() {
