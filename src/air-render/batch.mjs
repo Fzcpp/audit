@@ -83,6 +83,11 @@ import {
   INSTANCE_FLAGS_KNOWN_MASK,
   GRADIENT_TABLE_LAYOUT,
   TEXTURE_UNIT_GRAD,
+  TEXTURE_UNIT_CLIP,
+  MAX_CLIP_POLYGON_POINTS,
+  CLIP_SHAPE_KIND,
+  CLIP_FILL_RULE,
+  CLIP_TABLE_WIDTH,
 } from './shaders.mjs';
 
 function attribOffset(name) {
@@ -1341,6 +1346,35 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
   }
 
+  // M788: a valid resolved shape (or a prepacked clip slot) sets
+  // CLIP_PATH; the packer assigns the concrete auxHandle slot. A bare
+  // bit with no valid shape and no slot would make the shader sample
+  // garbage table rows, so it is cleared (slots untouched otherwise).
+  // A prepacked non-negative auxHandle with no shape keeps the bit
+  // (caller-owned table, documented follow-up for raw arrays).
+  let clipShapeRaw = null;
+  let clipSlotRaw = undefined;
+  try {
+    const clipShapeValue = pick('resolvedClipPath');
+    clipShapeRaw = clipShapeValue !== undefined && clipShapeValue !== null ? clipShapeValue : null;
+  } catch (_e) {
+    clipShapeRaw = null;
+  }
+  try {
+    clipSlotRaw = pick('clipSlot') !== undefined ? pick('clipSlot')
+      : (pick('clipHandle') !== undefined ? pick('clipHandle') : undefined);
+  } catch (_e) {
+    clipSlotRaw = undefined;
+  }
+  const hasValidClipShape = clipShapeRaw !== null && normalizeResolvedClipShape(clipShapeRaw) !== null;
+  const hasClipSlot = typeof clipSlotRaw === 'number' && Number.isFinite(clipSlotRaw) && Math.round(clipSlotRaw) >= 0;
+  if (hasValidClipShape || hasClipSlot) {
+    flags |= INSTANCE_FLAGS.CLIP_PATH;
+  } else if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
+    const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pick('auxHandle'), -1));
+    if (clipShapeRaw !== null || !(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
+  }
+
   const texPage = Math.max(0, Math.round(finiteOr(
     pick('texOrAtlasPage') !== undefined ? pick('texOrAtlasPage')
       : (pick('texturePage') !== undefined ? pick('texturePage') : pick('page')),
@@ -1895,7 +1929,65 @@ export function expandGlyphTextShadowSpecs(spec) {
   return copies;
 }
 
-export function writeRenderInstance(target, instanceIndex, spec, gradientTableBuilder) {
+// M788 pack-time clip interning: when a spec carries a resolved
+// `resolvedClipPath` shape (own shape, or inherited from an ancestor via
+// `clipSlot`), intern it through `clipTableBuilder` and fix the packed
+// instance in place — auxHandle := slot, CLIP_PATH flag set. A shape that
+// fails normalization (unsupported / non-finite / over the polygon bound)
+// clears the flag and resets auxHandle to -1, so paint falls back to the
+// rectangular clip only, never to partial geometry. Prepacked instances
+// (array / Float32Array specs) pass through byte-identically: their
+// auxHandle/flags are the caller's responsibility (documented follow-up).
+const OFF_AUX = attribOffset('aParams') + 2;
+const OFF_FLAGS = attribOffset('aParams') + 3;
+
+function applyClipSlotToInstance(target, instanceIndex, rawShape, preSlot, clipTableBuilder) {
+  if (!clipTableBuilder) return;
+  const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
+  let slot = -1;
+  if (rawShape !== null && rawShape !== undefined) {
+    slot = clipTableBuilder.addShape(rawShape);
+  } else if (typeof preSlot === 'number' && preSlot >= 0) {
+    slot = preSlot;
+  }
+  if (slot >= 0) {
+    target[base + OFF_AUX] = slot;
+    target[base + OFF_FLAGS] = Math.round(target[base + OFF_FLAGS]) | INSTANCE_FLAGS.CLIP_PATH;
+  } else if (rawShape !== null && rawShape !== undefined) {
+    // Present-but-invalid shape: fail closed to rect-only (clip dropped).
+    target[base + OFF_FLAGS] = Math.round(target[base + OFF_FLAGS]) & ~INSTANCE_FLAGS.CLIP_PATH;
+    target[base + OFF_AUX] = -1;
+  }
+  // No clip input at all: leave auxHandle/flags byte-identical (gradTables
+  // indexing and prepacked callers rely on auxHandle being untouched).
+}
+
+// Extract the raw clip shape / prepacked slot from a spec without going
+// through createInstanceFields' pick (outer spec first, then `fields`).
+function readSpecClipRaw(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) {
+    return { shape: null, slot: null };
+  }
+  try {
+    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    const pickRaw = (key) => {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const shape = pickRaw('resolvedClipPath');
+    let slot = pickRaw('clipSlot');
+    if (slot === undefined) slot = pickRaw('clipHandle');
+    return {
+      shape: shape !== undefined && shape !== null ? shape : null,
+      slot: typeof slot === 'number' && Number.isFinite(slot) ? Math.round(slot) : null,
+    };
+  } catch (_e) {
+    return { shape: null, slot: null };
+  }
+}
+
+export function writeRenderInstance(target, instanceIndex, spec, gradientTableBuilder, clipTableBuilder) {
   const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
   if (Array.isArray(spec) || ArrayBuffer.isView(spec)) {
     for (let i = 0; i < INSTANCE_STRIDE_FLOATS; i += 1) target[base + i] = Number(spec[i]) || 0;
@@ -1903,6 +1995,10 @@ export function writeRenderInstance(target, instanceIndex, spec, gradientTableBu
   }
   const fields = createInstanceFields(spec || {}, gradientTableBuilder);
   writeInstance(target, instanceIndex, fields);
+  if (clipTableBuilder) {
+    const raw = readSpecClipRaw(spec);
+    applyClipSlotToInstance(target, instanceIndex, raw.shape, raw.slot, clipTableBuilder);
+  }
   return target;
 }
 
@@ -1914,11 +2010,11 @@ export function writeRenderInstance(target, instanceIndex, spec, gradientTableBu
 // can keep per-instance meta aligned with the expanded layout.
 // M741: the writer now routes through the combined box+text expansion, so
 // BOX specs carrying `boxShadow` layers emit shadow copies here too.
-export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten) {
+export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
   const expanded = expandShadowSpecs(spec);
   let index = instanceIndex;
   for (const item of expanded) {
-    writeRenderInstance(target, index, item, gradientTableBuilder);
+    writeRenderInstance(target, index, item, gradientTableBuilder, clipTableBuilder);
     if (typeof onSpecWritten === 'function') onSpecWritten(item, index);
     index += 1;
   }
@@ -1929,8 +2025,8 @@ export function writeInstanceWithTextShadow(target, instanceIndex, spec, gradien
 // expandBoxShadowSpecs) starting at instanceIndex; returns the next free
 // instance index. Specs without box-shadow layers write exactly one
 // instance, byte-identical to writeRenderInstance.
-export function writeInstanceWithBoxShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten) {
-  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten);
+export function writeInstanceWithBoxShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }
 
 function lookupTable(table, key) {
@@ -1955,6 +2051,9 @@ function sameScissor(a, b) {
   return true;
 }
 
+const OFF_AUX_HANDLE = attribOffset('aParams') + 2;
+const OFF_FLAGS_FIELD = attribOffset('aParams') + 3;
+
 function resetBatchObject(target) {
   target.firstInstance = 0;
   target.instanceOffset = 0;
@@ -1971,6 +2070,8 @@ function resetBatchObject(target) {
   target.gradTable = undefined;
   target.scissor = null;
   target.hasGradient = false;
+  target.hasClipPath = false;
+  target._clipKey = null;
   target._mixKind = false;
   target._mixTexPage = false;
   return target;
@@ -2050,6 +2151,10 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
 
     const scissor = m && m.scissor !== undefined ? m.scissor : (options.scissor !== undefined ? options.scissor : null);
     const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD;
+    // M788: clip slots are per-instance shader state (flat varying), so
+    // instances with different slots merge freely; the batch flag only
+    // tells the renderer to bind the clip data texture for this batch.
+    const hasClip = (Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.CLIP_PATH) !== 0;
 
     // Merge compatibility: same program, same texture handle/page key, same gradTable, same scissor.
     // textureKey already encodes texPage whenever no shared handle is proven, so pages never cross-merge.
@@ -2064,6 +2169,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
       if (open.kind !== kind) open._mixKind = true;
       if (open.texturePage !== texPage) open._mixTexPage = true;
       open.hasGradient = open.hasGradient || isGradient;
+      open.hasClipPath = open.hasClipPath || hasClip;
       continue;
     }
 
@@ -2090,6 +2196,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     batchObj._gradKey = gradKey;
     batchObj.scissor = scissor;
     batchObj.hasGradient = isGradient;
+    batchObj.hasClipPath = hasClip;
     outBatches.push(batchObj);
     open = batchObj;
   }
@@ -2120,6 +2227,9 @@ export function groupInstances(instances, count, options = {}) {
   let gradBuilder = localOptions.gradientTableBuilder instanceof GradientTableBuilder
     ? localOptions.gradientTableBuilder
     : (localOptions.gradientTable instanceof GradientTableBuilder ? localOptions.gradientTable : null);
+  let clipBuilder = localOptions.clipTableBuilder instanceof ClipShapeTableBuilder
+    ? localOptions.clipTableBuilder
+    : null;
   if (isTyped) {
     data = instances instanceof Float32Array
       ? instances
@@ -2135,6 +2245,7 @@ export function groupInstances(instances, count, options = {}) {
     }
     data = new Float32Array(expandedCount * INSTANCE_STRIDE_FLOATS);
     if (!gradBuilder) gradBuilder = new GradientTableBuilder();
+    if (!clipBuilder) clipBuilder = new ClipShapeTableBuilder();
     if (!meta) {
       meta = new Array(expandedCount);
       localOptions = { ...localOptions, meta };
@@ -2144,7 +2255,7 @@ export function groupInstances(instances, count, options = {}) {
       const written = [];
       writeIndex = writeInstanceWithTextShadow(data, writeIndex, instances[i], gradBuilder, (item, index) => {
         written[index] = item;
-      });
+      }, clipBuilder);
       for (let k = 0; k < written.length; k += 1) {
         if (written[k] !== undefined && meta[k] === undefined && written[k] && typeof written[k] === 'object') {
           meta[k] = written[k];
@@ -2159,6 +2270,9 @@ export function groupInstances(instances, count, options = {}) {
   const gradTable = localOptions.gradTable !== undefined
     ? localOptions.gradTable
     : (gradBuilder ? gradBuilder.build() : null);
+  const clipTable = localOptions.clipTable !== undefined
+    ? localOptions.clipTable
+    : (clipBuilder ? clipBuilder.build() : undefined);
   const result = localOptions.result && typeof localOptions.result === 'object' ? localOptions.result : {};
   result.batches = batches;
   result.drawCalls = batches.length;
@@ -2166,6 +2280,7 @@ export function groupInstances(instances, count, options = {}) {
   result.count = n;
   result.instances = data;
   result.gradTable = gradTable;
+  result.clipTable = clipTable;
   return result;
 }
 
@@ -2212,6 +2327,491 @@ export function normalizeGradientTableInput(table) {
     };
   }
   return { texture: resolved, isData: false, source: resolved };
+}
+
+// M788: concrete clip-path shapes (air-assembly resolvedClipPath records:
+// polygon/inset/circle/ellipse in absolute layout px) interned into a
+// per-row data texture the fragment shader samples via texelFetch. Layout
+// is documented with CLIP_TABLE_LAYOUT in shaders.mjs; the CPU coverage
+// reference below mirrors the GLSL clipShapeCoverage exactly (same
+// winding / even-odd polygon test and implicit forms for the rest), so
+// tests can pin paint behavior without a GPU.
+
+function clipFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function clipPointXY(point) {
+  if (!point || typeof point !== 'object') return null;
+  const x = clipFinite(point.x !== undefined ? point.x : point.left);
+  const y = clipFinite(point.y !== undefined ? point.y : point.top);
+  return x === null || y === null ? null : [x, y];
+}
+
+// Unsigned distance from p to segment a->b (zero-length edges degrade to
+// the endpoint distance, never NaN). Mirrors the GLSL segmentDistance in
+// shaders.mjs clipShapeCoverage.
+function clipSegmentDistance(ax, ay, bx, by, px, py) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+// Signed distance for one polygon at one test point, mirroring
+// air-composite blur.mjs maskSignedDistance (and the GLSL above): even-odd
+// ray casting to +x, nonzero winding number otherwise; magnitude is the
+// minimum distance to any edge.
+function clipPolygonSignedDistance(points, fillRule, px, py) {
+  let inside = false;
+  let winding = 0;
+  let minDist = Infinity;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+    const xi = points[i][0];
+    const yi = points[i][1];
+    const xj = points[j][0];
+    const yj = points[j][1];
+    const edgeDist = clipSegmentDistance(xj, yj, xi, yi, px, py);
+    if (edgeDist < minDist) minDist = edgeDist;
+    if (fillRule === 'evenodd') {
+      if ((yj > py) !== (yi > py) && px < ((xi - xj) * (py - yj)) / (yi - yj) + xj) inside = !inside;
+    } else {
+      const cross = (px - xj) * (yi - yj) - (py - yj) * (xi - xj);
+      if (yj <= py) {
+        if (yi > py && cross > 0) winding += 1;
+      } else if (yi <= py && cross < 0) {
+        winding -= 1;
+      }
+    }
+  }
+  const isInside = fillRule === 'evenodd' ? inside : winding !== 0;
+  return isInside ? -minDist : minDist;
+}
+
+// M788 R2 (rev-m788-r1 P2-2): valid-but-degenerate CSS shapes paint
+// NOTHING, so they normalize to an always-empty shape instead of null
+// (null paints the full box — the opposite of fail-closed). A negative-
+// size inset (offsets exceeding the box) and a zero-radius circle/ellipse
+// are all the empty shape; clamp01 normalization would otherwise emit a
+// half-coverage dot at the center for r=0. Encoded as a zero-radius
+// circle at a far corner — coverage 0 everywhere a painted instance can
+// reach, and the GLSL circle branch shares the CPU semantics exactly.
+const EMPTY_CLIP_CENTER = [-1e9, -1e9];
+function emptyClipShape() {
+  return { type: 'circle', center: EMPTY_CLIP_CENTER.slice(), radius: 0 };
+}
+
+// Normalize one resolved clip shape into the CPU reference form shared by
+// the table builder and clipShapeCoveragePx. Returns null for absent /
+// unsupported / non-finite / over-bound geometry (fail closed: callers
+// paint unclipped rather than from partial geometry). Valid degenerate
+// shapes (negative-size inset, zero radius) normalize to the empty shape
+// above instead of null (P2-2).
+export function normalizeResolvedClipShape(shape) {
+  if (!shape || typeof shape !== 'object' || Array.isArray(shape) || ArrayBuffer.isView(shape)) return null;
+  try {
+    if (shape.type === 'polygon') {
+      const rawPoints = shape.points;
+      if (!Array.isArray(rawPoints) && !ArrayBuffer.isView(rawPoints)) return null;
+      if (rawPoints.length < 3 || rawPoints.length > MAX_CLIP_POLYGON_POINTS) return null;
+      if (shape.fillRule !== undefined && shape.fillRule !== null
+        && shape.fillRule !== 'evenodd' && shape.fillRule !== 'nonzero') return null;
+      const points = [];
+      for (let i = 0; i < rawPoints.length; i += 1) {
+        let pt = null;
+        const raw = rawPoints[i];
+        if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+          if (raw.length >= 2) pt = [clipFinite(raw[0]), clipFinite(raw[1])];
+        } else {
+          pt = clipPointXY(raw);
+        }
+        if (!pt || pt[0] === null || pt[1] === null) return null;
+        points.push(pt);
+      }
+      return { type: 'polygon', fillRule: shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero', points };
+    }
+    if (shape.type === 'inset') {
+      const rect = shape.rect;
+      if (!rect || typeof rect !== 'object') return null;
+      const rx = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[0] : (rect.x !== undefined ? rect.x : rect.left));
+      const ry = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[1] : (rect.y !== undefined ? rect.y : rect.top));
+      const rw = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[2] : (rect.width !== undefined ? rect.width : rect.w));
+      const rh = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[3] : (rect.height !== undefined ? rect.height : rect.h));
+      if (rx === null || ry === null || rw === null || rh === null) return null;
+      // P2-2: offsets exceeding the box are valid CSS for the empty shape;
+      // normalize to always-empty (coverage 0) instead of dropping to the
+      // full-box rect-only paint.
+      if (rw < 0 || rh < 0) return emptyClipShape();
+      let horizontal = [0, 0, 0, 0];
+      let vertical = [0, 0, 0, 0];
+      const round = shape.round;
+      if (round !== undefined && round !== null) {
+        if (typeof round !== 'object') return null;
+        const readQuad = (values, fallback) => {
+          if (values === undefined || values === null) return fallback;
+          if (!Array.isArray(values) && !ArrayBuffer.isView(values)) return null;
+          if (values.length !== 4) return null;
+          const out = [];
+          for (let i = 0; i < 4; i += 1) {
+            const v = clipFinite(values[i]);
+            if (v === null) return null;
+            out.push(Math.max(0, v));
+          }
+          return out;
+        };
+        const horizRaw = round.horizontal !== undefined ? round.horizontal
+          : (round.radii !== undefined ? round.radii : round.radius);
+        const vertRaw = round.vertical !== undefined ? round.vertical : round.verticalRadii;
+        const horiz = readQuad(horizRaw, null);
+        const vert = readQuad(vertRaw, null);
+        if (horizRaw !== undefined && horizRaw !== null && horiz === null) return null;
+        if (vertRaw !== undefined && vertRaw !== null && vert === null) return null;
+        if (horiz === null && vert === null) return null;
+        horizontal = horiz || vert.slice();
+        vertical = vert || horiz.slice();
+      }
+      // Corner-overlap clamp mirrors the resolver (CSS Backgrounds): scale
+      // all radii down uniformly when adjacent sums exceed an edge.
+      const marg = [horizontal.slice(), vertical.slice()];
+      let scale = 1;
+      const edgeChecks = [
+        [marg[0][0] + marg[0][1], rw],
+        [marg[0][3] + marg[0][2], rw],
+        [marg[1][0] + marg[1][3], rh],
+        [marg[1][1] + marg[1][2], rh],
+      ];
+      for (const [sum, edge] of edgeChecks) {
+        if (sum > edge && sum > 0) scale = Math.min(scale, edge / sum);
+      }
+      if (scale < 1) {
+        horizontal = horizontal.map((v) => v * scale);
+        vertical = vertical.map((v) => v * scale);
+      }
+      return { type: 'inset', rect: [rx, ry, rw, rh], round: { horizontal, vertical } };
+    }
+    if (shape.type === 'circle') {
+      const center = clipPointXY(shape.center)
+        || (Array.isArray(shape.center) || ArrayBuffer.isView(shape.center)
+          ? [clipFinite(shape.center[0]), clipFinite(shape.center[1])]
+          : null);
+      const radius = clipFinite(shape.radius);
+      if (!center || center[0] === null || center[1] === null || radius === null || radius < 0) return null;
+      // P2-2: a zero-radius circle is the empty shape (a point paints no
+      // area); the AA ramp would otherwise leave a half-coverage dot.
+      if (radius === 0) return emptyClipShape();
+      return { type: 'circle', center, radius };
+    }
+    if (shape.type === 'ellipse') {
+      const center = clipPointXY(shape.center)
+        || (Array.isArray(shape.center) || ArrayBuffer.isView(shape.center)
+          ? [clipFinite(shape.center[0]), clipFinite(shape.center[1])]
+          : null);
+      const radiusX = clipFinite(shape.radiusX);
+      const radiusY = clipFinite(shape.radiusY);
+      if (!center || center[0] === null || center[1] === null
+        || radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
+      // P2-2: either axis at zero is the empty shape.
+      if (radiusX === 0 || radiusY === 0) return emptyClipShape();
+      return { type: 'ellipse', center, radiusX, radiusY };
+    }
+    return null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// CPU reference coverage for one normalized clip shape at a layout-frame
+// point (CSS px, y down). Mirrors the GLSL clipShapeCoverage: inside -> 1,
+// outside -> 0, 1px-density AA band (signed distance in CSS px, scaled by
+// uDpr in the shader).
+export function clipShapeCoveragePx(shape, x, y) {
+  const normalized = normalizeResolvedClipShape(shape);
+  if (normalized === null) return 1;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return 0;
+  if (normalized.type === 'polygon') {
+    return clamp01(0.5 - clipPolygonSignedDistance(normalized.points, normalized.fillRule, px, py));
+  }
+  if (normalized.type === 'circle') {
+    // P2-2: the empty shape (zero radius) covers nothing anywhere — the
+    // AA ramp alone would leave a half-coverage dot at the center.
+    if (normalized.radius <= 0) return 0;
+    return clamp01(0.5 - (Math.hypot(px - normalized.center[0], py - normalized.center[1]) - normalized.radius));
+  }
+  if (normalized.type === 'ellipse') {
+    const rx = normalized.radiusX;
+    const ry = normalized.radiusY;
+    if (rx <= 0 || ry <= 0) return 0;
+    const d = (Math.hypot((px - normalized.center[0]) / rx, (py - normalized.center[1]) / ry) - 1) * Math.min(rx, ry);
+    return clamp01(0.5 - d);
+  }
+  const [rx0, ry0, w, h] = normalized.rect;
+  const rh = normalized.round.horizontal;
+  const rv = normalized.round.vertical;
+  const lx = px - rx0;
+  const ly = py - ry0;
+  if (lx < 0 || ly < 0 || lx > w || ly > h) {
+    const dx = Math.max(-lx, 0, lx - w);
+    const dy = Math.max(-ly, 0, ly - h);
+    return clamp01(0.5 - Math.hypot(dx, dy));
+  }
+  let crx = rh[0];
+  let cry = rv[0];
+  if (lx > w - crx && ly < cry) { crx = rh[1]; cry = rv[1]; }
+  else if (lx > w - crx && ly >= h - cry) { crx = rh[2]; cry = rv[2]; }
+  else if (lx <= crx && ly >= h - cry) { crx = rh[3]; cry = rv[3]; }
+  if (crx > 0 && cry > 0) {
+    const inCornerX = lx <= crx || lx >= w - crx;
+    const inCornerY = ly <= cry || ly >= h - cry;
+    if (inCornerX && inCornerY) {
+      const cxp = lx <= crx ? crx : w - crx;
+      const cyp = ly <= cry ? cry : h - cry;
+      const q = Math.hypot((lx - cxp) / crx, (ly - cyp) / cry);
+      if (q > 1) return clamp01(0.5 - (q - 1) * Math.min(crx, cry));
+      const inDist = Math.min(crx - Math.abs(lx - cxp), cry - Math.abs(ly - cyp), (1 - q) * Math.min(crx, cry));
+      return clamp01(0.5 + inDist);
+    }
+  }
+  const insideDist = Math.min(lx, ly, w - lx, h - ly);
+  return clamp01(0.5 + insideDist);
+}
+
+export class ClipShapeTableBuilder {
+  constructor(options = {}) {
+    const initialRows = Math.max(1, Math.round(finiteOr(options.initialRows, 16)));
+    this._data = new Float32Array(nextPowerOfTwo(initialRows) * CLIP_TABLE_WIDTH * 4);
+    this._map = new Map();
+    this._shapeCount = 0;
+    this.version = 1;
+    this._descriptor = {
+      data: this._data,
+      width: CLIP_TABLE_WIDTH,
+      height: 0,
+      usedRows: 0,
+      shapeCount: 0,
+      version: this.version,
+      maxPolygonPoints: MAX_CLIP_POLYGON_POINTS,
+    };
+  }
+
+  get shapeCount() {
+    return this._shapeCount;
+  }
+
+  get capacityRows() {
+    return this._data.length / (CLIP_TABLE_WIDTH * 4);
+  }
+
+  get data() {
+    return this._data;
+  }
+
+  reset() {
+    this._map.clear();
+    this._shapeCount = 0;
+    this.version += 1;
+    this._sync();
+    return this;
+  }
+
+  _sync() {
+    const d = this._descriptor;
+    d.data = this._data;
+    d.width = CLIP_TABLE_WIDTH;
+    d.height = Math.max(1, this._shapeCount);
+    d.usedRows = this._shapeCount;
+    d.shapeCount = this._shapeCount;
+    d.version = this.version;
+  }
+
+  _shapeKey(normalized) {
+    if (normalized.type === 'polygon') {
+      return `p|${normalized.fillRule}|${normalized.points.map((pt) => `${pt[0]},${pt[1]}`).join(';')}`;
+    }
+    if (normalized.type === 'inset') {
+      return `i|${normalized.rect.join(',')}|${normalized.round.horizontal.join(',')}|${normalized.round.vertical.join(',')}`;
+    }
+    if (normalized.type === 'circle') {
+      return `c|${normalized.center[0]},${normalized.center[1]}|${normalized.radius}`;
+    }
+    return `e|${normalized.center[0]},${normalized.center[1]}|${normalized.radiusX},${normalized.radiusY}`;
+  }
+
+  // Intern one resolved shape; returns its row slot, or -1 when the shape
+  // is absent / unsupported / over the polygon bound (fail closed).
+  addShape(shape) {
+    const normalized = normalizeResolvedClipShape(shape);
+    if (normalized === null) return -1;
+    const key = this._shapeKey(normalized);
+    const cached = this._map.get(key);
+    if (cached !== undefined) return cached;
+    if (this._shapeCount >= this.capacityRows) {
+      const nextCap = this.capacityRows * 2;
+      const nextData = new Float32Array(nextCap * CLIP_TABLE_WIDTH * 4);
+      nextData.set(this._data);
+      this._data = nextData;
+    }
+    const slot = this._shapeCount;
+    const rowBase = slot * CLIP_TABLE_WIDTH * 4;
+    const data = this._data;
+    data.fill(0, rowBase, rowBase + CLIP_TABLE_WIDTH * 4);
+    if (normalized.type === 'polygon') {
+      const points = normalized.points;
+      data[rowBase] = CLIP_SHAPE_KIND.POLYGON;
+      data[rowBase + 1] = normalized.fillRule === 'evenodd' ? CLIP_FILL_RULE.EVENODD : CLIP_FILL_RULE.NONZERO;
+      data[rowBase + 2] = points.length;
+      data[rowBase + 3] = 0;
+      // Vertices only; the paired texel stays zeroed (reserved). The
+      // shader recomputes signed distance + winding per fragment,
+      // mirroring clipPolygonSignedDistance above.
+      for (let i = 0; i < points.length; i += 1) {
+        const base = rowBase + (1 + i * 2) * 4;
+        data[base] = points[i][0];
+        data[base + 1] = points[i][1];
+        data[base + 2] = 0;
+        data[base + 3] = 0;
+        const distBase = base + 4;
+        data[distBase] = 0;
+        data[distBase + 1] = 0;
+        data[distBase + 2] = 0;
+        data[distBase + 3] = 0;
+      }
+    } else if (normalized.type === 'inset') {
+      data[rowBase] = CLIP_SHAPE_KIND.INSET;
+      data[rowBase + 3] = 0;
+      const r = normalized.rect;
+      data[rowBase + 4] = r[0];
+      data[rowBase + 5] = r[1];
+      data[rowBase + 6] = r[2];
+      data[rowBase + 7] = r[3];
+      for (let i = 0; i < 4; i += 1) data[rowBase + 8 + i] = normalized.round.horizontal[i];
+      for (let i = 0; i < 4; i += 1) data[rowBase + 12 + i] = normalized.round.vertical[i];
+    } else if (normalized.type === 'circle') {
+      data[rowBase] = CLIP_SHAPE_KIND.CIRCLE;
+      data[rowBase + 4] = normalized.center[0];
+      data[rowBase + 5] = normalized.center[1];
+      data[rowBase + 6] = normalized.radius;
+      data[rowBase + 7] = 0;
+    } else {
+      data[rowBase] = CLIP_SHAPE_KIND.ELLIPSE;
+      data[rowBase + 4] = normalized.center[0];
+      data[rowBase + 5] = normalized.center[1];
+      data[rowBase + 6] = normalized.radiusX;
+      data[rowBase + 7] = normalized.radiusY;
+    }
+    this._shapeCount += 1;
+    this._map.set(key, slot);
+    this.version += 1;
+    this._sync();
+    return slot;
+  }
+
+  build() {
+    this._sync();
+    return this._descriptor;
+  }
+}
+
+export function normalizeClipTableInput(table) {
+  if (table == null) return null;
+  let resolved = table;
+  if (typeof resolved.build === 'function' && !ArrayBuffer.isView(resolved) && !resolved.data) {
+    resolved = resolved.build();
+  }
+  if (ArrayBuffer.isView(resolved)) {
+    const floats = resolved instanceof Float32Array
+      ? resolved
+      : new Float32Array(resolved.buffer, resolved.byteOffset, resolved.length);
+    if (floats.length === 0 || floats.length % 4 !== 0) {
+      throw new RangeError('clipTable Float32Array length must be a positive multiple of 4');
+    }
+    return {
+      data: floats,
+      width: CLIP_TABLE_WIDTH,
+      height: Math.max(1, Math.floor(floats.length / (CLIP_TABLE_WIDTH * 4))),
+      version: undefined,
+      source: table,
+      isData: true,
+    };
+  }
+  if (typeof resolved === 'object' && resolved.data && ArrayBuffer.isView(resolved.data)) {
+    const data = resolved.data instanceof Float32Array
+      ? resolved.data
+      : new Float32Array(resolved.data.buffer, resolved.data.byteOffset, resolved.data.length);
+    const width = Math.round(finiteOr(resolved.width, CLIP_TABLE_WIDTH));
+    const height = Math.max(1, Math.round(finiteOr(resolved.height, 1)));
+    if (width < 1 || data.length < width * height * 4) {
+      throw new RangeError(`clipTable invalid dimensions ${width}x${height} for data length ${data.length}`);
+    }
+    return {
+      data,
+      width,
+      height,
+      version: typeof resolved.version === 'number' ? resolved.version : undefined,
+      source: resolved,
+      isData: true,
+    };
+  }
+  return { texture: resolved, isData: false, source: resolved };
+}
+
+export function ensureClipTableGLTexture(gl, table, state) {
+  const norm = normalizeClipTableInput(table);
+  if (!norm) return { texture: null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
+  if (!norm.isData) {
+    return { texture: norm.texture || null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
+  }
+
+  const allocW = nextPowerOfTwo(Math.max(2, norm.width));
+  const allocH = nextPowerOfTwo(Math.max(1, norm.height));
+  let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
+
+  if (needNewTexture) {
+    if (state.texture && typeof gl.deleteTexture === 'function') {
+      gl.deleteTexture(state.texture);
+    }
+    state.texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    state.allocatedWidth = allocW;
+    state.allocatedHeight = allocH;
+  } else {
+    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+  }
+
+  const needUpload = needNewTexture
+    || norm.version === undefined
+    || state.uploadedVersion !== norm.version
+    || state.uploadedData !== norm.data
+    || state.uploadedWidth !== norm.width
+    || state.uploadedHeight !== norm.height;
+
+  let uploadBytes = 0;
+  if (needUpload) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
+    uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
+    state.uploadedVersion = norm.version;
+    state.uploadedData = norm.data;
+    state.uploadedWidth = norm.width;
+    state.uploadedHeight = norm.height;
+  }
+
+  return {
+    texture: state.texture,
+    uploaded: needUpload,
+    uploadBytes,
+    width: norm.width,
+    height: norm.height,
+  };
 }
 
 export function ensureGradientTableGLTexture(gl, table, state) {
@@ -2285,7 +2885,10 @@ export class RenderBatcher {
     this._instanceCount = 0;
     this.gradientTable = new GradientTableBuilder(options.gradientTable || {});
     this.gradTableBuilder = this.gradientTable;
+    this.clipTable = new ClipShapeTableBuilder(options.clipTable || {});
+    this.clipTableBuilder = this.clipTable;
     this._gradTexStates = new WeakMap();
+    this._clipTexStates = new WeakMap();
   }
 
   get instances() {
@@ -2343,6 +2946,7 @@ export class RenderBatcher {
     this._meta.length = 0;
     this._batches.length = 0;
     this.gradientTable.reset();
+    this.clipTable.reset();
     return this;
   }
 
@@ -2365,7 +2969,7 @@ export class RenderBatcher {
     this._instanceCount = writeInstanceWithTextShadow(this._data, start, item, this.gradientTable, (written, index) => {
       this._meta.push(meta !== undefined ? meta : (isPlainObjectItem(written) ? written : undefined));
       fillIndex = index;
-    });
+    }, this.clipTable);
     return fillIndex;
   }
 
@@ -2438,6 +3042,9 @@ export class RenderBatcher {
     const gradTable = options.gradTable !== undefined
       ? options.gradTable
       : this.gradientTable.build();
+    const clipTable = options.clipTable !== undefined
+      ? options.clipTable
+      : this.clipTable.build();
     return {
       instances: this._data,
       count: this._instanceCount,
@@ -2446,6 +3053,7 @@ export class RenderBatcher {
       batchesInfo: this._batches,
       drawCalls: this._batches.length,
       gradTable,
+      clipTable,
       capacityInstances: this._capacityInstances,
       instanceBufferBytes: this._data.byteLength,
     };
@@ -2461,6 +3069,19 @@ export class RenderBatcher {
       this._gradTexStates.set(gl, state);
     }
     const result = ensureGradientTableGLTexture(gl, table !== undefined ? table : this.gradientTable.build(), state);
+    return result.texture;
+  }
+
+  uploadClipTable(gl, table) {
+    if (!gl || typeof gl.createTexture !== 'function') {
+      throw new TypeError('RenderBatcher.uploadClipTable: a WebGL2 context or mock gl is required');
+    }
+    let state = this._clipTexStates.get(gl);
+    if (!state) {
+      state = {};
+      this._clipTexStates.set(gl, state);
+    }
+    const result = ensureClipTableGLTexture(gl, table !== undefined ? table : this.clipTable.build(), state);
     return result.texture;
   }
 }

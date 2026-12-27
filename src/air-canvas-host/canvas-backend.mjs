@@ -53,6 +53,12 @@
 // - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
 //   backing setter returns the last known version; syncElement/getContext keep
 //   the structured SIZE_SYNC_FAILED throw.
+// - Record lookups (M795): markDirty / release / syncElement / getDirtyVersion /
+//   getHostCanvas resolve the same aliases the upload/readback paths already
+//   accepted — the record's element, its minted host canvas, a `{ __raw }`
+//   wrapper of either, or a `{ canvas }` / `{ element }` wrapper naming one.
+//   syncElement through a host-canvas alias syncs from the record's element
+//   attributes exactly like syncElement(element).
 // - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
 //   context, the wrapper fans dirty callbacks out to every live owner (M635)
 //   and resolves drawImage/createPattern/putImageData sources through each
@@ -771,7 +777,7 @@ export function createCanvasBackend(options = {}) {
     }
 
     const mime = type === undefined || type === null || type === '' ? 'image/png' : String(type);
-    const rec = records.get(canvasEl);
+    const rec = lookupRecord(canvasEl);
 
     if (rec && rec.webgl2Context && !rec.context2d) {
       const glHostCanvas = (rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas))
@@ -812,8 +818,11 @@ export function createCanvasBackend(options = {}) {
       }
     }
 
-    const width = readDimension(canvasEl, 'width');
-    const height = readDimension(canvasEl, 'height');
+    // M795: when the input was an alias (host canvas / wrapper), size from
+    // the record's element attributes exactly like the element spelling.
+    const sizeSource = rec ? rec.element : canvasEl;
+    const width = readDimension(sizeSource, 'width');
+    const height = readDimension(sizeSource, 'height');
     const targetRec = rec || getOrCreateRecord(canvasEl, 'toDataURL');
     const hostCanvas = ensureHostCanvas(targetRec, width, height, 'toDataURL');
 
@@ -914,11 +923,40 @@ export function createCanvasBackend(options = {}) {
     }
   }
 
+  // M795: resolve a record from any accepted alias — the element itself, its
+  // minted host canvas, a `{ __raw }` wrapper of either, or a
+  // `{ canvas }` / `{ element }` wrapper naming one. Direct element/host
+  // hits win; wrappers are tried in __raw, canvas, element order.
+  function lookupRecord(input) {
+    if (!isObjectLike(input)) return null;
+    const direct = records.get(input);
+    if (direct) return direct;
+    const raw = input.__raw;
+    if (isObjectLike(raw) && raw !== input) {
+      const byRaw = records.get(raw);
+      if (byRaw) return byRaw;
+    }
+    for (const field of ['canvas', 'element']) {
+      const inner = input[field];
+      if (!isObjectLike(inner) || inner === input) continue;
+      const byInner = records.get(inner);
+      if (byInner) return byInner;
+      const innerRaw = inner.__raw;
+      if (isObjectLike(innerRaw) && innerRaw !== inner) {
+        const byInnerRaw = records.get(innerRaw);
+        if (byInnerRaw) return byInnerRaw;
+      }
+    }
+    return null;
+  }
+
   function getHostCanvas(canvasElOrInput) {
     assertUsable('getHostCanvas');
     if (!isObjectLike(canvasElOrInput)) return null;
-    const rec = records.get(canvasElOrInput);
+    const rec = lookupRecord(canvasElOrInput);
     if (rec) {
+      // A record that was never minted (getDirtyVersion-only lookups create
+      // one) has no host canvas yet; callers keep the legacy null here.
       return rec.hostCanvas || null;
     }
     if (isHostCanvasLike(canvasElOrInput) && (canvasElOrInput.__airHostCanvas || !isVirtualElementLike(canvasElOrInput))) {
@@ -944,7 +982,7 @@ export function createCanvasBackend(options = {}) {
   function getRawContext2D(canvasEl) {
     assertUsable('getRawContext2D');
     if (!isObjectLike(canvasEl)) return null;
-    const rec = records.get(canvasEl);
+    const rec = lookupRecord(canvasEl);
     if (rec && rec.rawContext2d) return rec.rawContext2d;
     return null;
   }
@@ -952,7 +990,7 @@ export function createCanvasBackend(options = {}) {
   function getDirtyVersion(canvasElOrInput) {
     assertUsable('getDirtyVersion');
     if (!isObjectLike(canvasElOrInput)) return null;
-    const rec = records.get(canvasElOrInput);
+    const rec = lookupRecord(canvasElOrInput);
     if (rec) {
       // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
       // never resize their possibly-shared GL canvas from a read-only version query.
@@ -996,7 +1034,7 @@ export function createCanvasBackend(options = {}) {
   function markDirty(canvasEl) {
     assertUsable('markDirty');
     if (!isObjectLike(canvasEl)) return false;
-    const rec = records.get(canvasEl);
+    const rec = lookupRecord(canvasEl);
     if (!rec) return false;
     markRecordDirty(rec);
     return true;
@@ -1007,16 +1045,19 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasEl)) {
       throw createCanvasHostError(TypeError, CODES.INVALID_ELEMENT, 'createCanvasBackend.syncElement: canvas element must be an object');
     }
-    const rec = records.get(canvasEl);
+    const rec = lookupRecord(canvasEl);
     if (!rec || !rec.hostCanvas) return false;
-    syncHostCanvasSize(rec, readDimension(canvasEl, 'width'), readDimension(canvasEl, 'height'), 'syncElement');
+    // M795: sync from the record's element attributes, so a host-canvas (or
+    // wrapper) alias syncs exactly like syncElement(element) instead of
+    // reading width/height off the backing itself (a no-op).
+    syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'syncElement');
     return true;
   }
 
   function release(canvasEl) {
     assertUsable('release');
     if (!isObjectLike(canvasEl)) return false;
-    const rec = records.get(canvasEl);
+    const rec = lookupRecord(canvasEl);
     if (!rec) return false;
     // Unregister from any shared wrapper so the released record stops
     // receiving dirty bumps and stops resolving sources for other backends

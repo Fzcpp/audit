@@ -597,6 +597,279 @@ export function splitWhitespaceTopLevel(input) {
   return splitTopLevelWords(input);
 }
 
+// --- calc()/clamp()/min()/max() evaluation (M802) ---
+// Mirrors air-style evaluateCalc semantics (src/air-style/values.mjs):
+// lengths carry a kind through + - * /, bare numbers stay unitless, and a
+// wrong-kind mix (length + number, % + px in a pure-percentage context,
+// division by a length) fails with null so callers apply their own
+// throwing contract. Duplicated here because field-mapper is a standalone
+// pure module (its only cross-module imports are ir/slots and the batch
+// param table); the air-style evaluator takes an air-shaped ctx while
+// field-mapper contexts carry fontSizePx/rootPx/percentBasePx/viewport*Px.
+// `kind: 'len'` treats both px and % terms as lengths (percentBasePx
+// converts % to px); `kind: 'percent'` requires every dimensioned term to
+// be a percentage (unitless factors allowed) and reports the value in
+// percent units (percentBasePx ignored for the dimension check but still
+// used as the % scale, mirroring air-style's percentBase: 100 evaluation).
+// Base handling deliberately diverges from air-style defaults (M802
+// round 2, rev-m802-r1 p2-1/p2-2/p2-3): air-style invents 16px fonts,
+// a 0 viewport and % falls back to vw, which is safe there because its
+// callers gate on a lengthCtx and it returns null on failure.
+// Field-mapper's bare-token contract instead throws when a required base
+// is absent (`1em` needs ctx.fontSizePx, `5%` needs ctx.percentBasePx),
+// so evaluateCalc keeps absent bases as null and fails (null) when any
+// term needs an unsupplied base — including `%` without a percent base
+// (no vw fallback). px-only expressions need no base and always evaluate.
+// Nesting deeper than CALC_MAX_DEPTH also fails with null instead of
+// overflowing the stack (p2-5; air-style has no cap and RangeErrors).
+const CALC_MAX_DEPTH = 128;
+
+function mathContextFrom(ctx) {
+  const c = ctx && typeof ctx === 'object' ? ctx : {};
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    parentFontSize: num(c.parentFontSize) ?? num(c.fontSizePx),
+    rootFontSize: num(c.rootFontSize) ?? num(c.rootPx),
+    vw: num(c.viewportWidthPx) ?? num(c.viewportWidth) ?? num(c.viewport?.width),
+    vh: num(c.viewportHeightPx) ?? num(c.viewportHeight) ?? num(c.viewport?.height),
+    percentBase: num(c.percentBasePx) ?? num(c.percentBase),
+  };
+}
+
+const CALC_TERM_UNIT_RE = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|px|em|rem|vw|vh)(?![a-z%])/gi;
+
+// First calc() term whose base was not supplied in ctx, as
+// { unit, ctxName } (field-mapper ctx spelling), or null when every
+// dimensioned term has its base. px terms need no base.
+export function missingCalcBase(text, ctx) {
+  if (typeof text !== 'string' || !text) return null;
+  const bases = mathContextFrom(ctx);
+  const needed = {
+    '%': [bases.percentBase, 'percentBasePx'],
+    em: [bases.parentFontSize, 'fontSizePx'],
+    rem: [bases.rootFontSize, 'rootPx'],
+    vw: [bases.vw, 'viewportWidthPx'],
+    vh: [bases.vh, 'viewportHeightPx'],
+  };
+  CALC_TERM_UNIT_RE.lastIndex = 0;
+  let m;
+  while ((m = CALC_TERM_UNIT_RE.exec(text)) !== null) {
+    const unit = m[1].toLowerCase();
+    if (unit === 'px') continue;
+    const [base, ctxName] = needed[unit];
+    if (base === null) return { unit, ctxName };
+  }
+  return null;
+}
+
+export function evaluateCalc(text, ctx = {}) {
+  if (typeof text !== 'string') return null;
+  const source = text.trim();
+  if (!source) return null;
+  // Per-term base gate (M802 round 2): fail rather than invent a base.
+  if (missingCalcBase(source, ctx)) return null;
+  const bases = mathContextFrom(ctx);
+  const percentBase = bases.percentBase;
+  let pos = 0;
+  let depth = 0;
+  const n = source.length;
+  const isDigit = (ch) => ch >= '0' && ch <= '9';
+  const isAlpha = (ch) => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  const skipWs = () => { while (pos < n && /\s/.test(source[pos])) pos += 1; };
+  const parseNumber = () => {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigit(source[pos])) { pos += 1; sawDigit = true; }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigit(source[pos])) { pos += 1; sawDigit = true; }
+    }
+    if (!sawDigit) { pos = start; return null; }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigit(source[pos])) {
+        while (pos < n && isDigit(source[pos])) pos += 1;
+      } else pos = expStart;
+    }
+    const value = Number(source.slice(start, pos));
+    return Number.isFinite(value) ? value : null;
+  };
+  const parseNumberWithUnit = (sign) => {
+    if (pos >= n) return null;
+    const num = parseNumber();
+    if (num === null) return null;
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') { unit = '%'; pos += 1; }
+    else {
+      const uStart = pos;
+      while (pos < n && isAlpha(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return { kind: 'num', value: signed };
+      case 'px': return { kind: 'len', value: signed };
+      case 'em': return { kind: 'len', value: signed * bases.parentFontSize };
+      case 'rem': return { kind: 'len', value: signed * bases.rootFontSize };
+      case 'vw': return { kind: 'len', value: (signed * bases.vw) / 100 };
+      case 'vh': return { kind: 'len', value: (signed * bases.vh) / 100 };
+      case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
+      default: return null;
+    }
+  };
+  const parseFunction = () => {
+    depth += 1;
+    if (depth > CALC_MAX_DEPTH) return null;
+    const nameStart = pos;
+    while (pos < n && (isAlpha(source[pos]) || isDigit(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return null;
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return null;
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return null;
+    const args = [];
+    while (true) {
+      const arg = parseSum();
+      if (!arg) return null;
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') { pos += 1; skipWs(); continue; }
+      if (source[pos] === ')') { pos += 1; break; }
+      return null;
+    }
+    depth -= 1;
+    if (name === 'calc') return args.length === 1 ? args[0] : null;
+    if (name === 'clamp') {
+      if (args.length !== 3) return null;
+      const kind = args[0].kind;
+      if (args[1].kind !== kind || args[2].kind !== kind) return null;
+      const value = Math.max(args[0].value, Math.min(args[1].value, args[2].value));
+      return Number.isFinite(value) ? { kind, value } : null;
+    }
+    const kind = args[0].kind;
+    for (let i = 1; i < args.length; i += 1) if (args[i].kind !== kind) return null;
+    let value = args[0].value;
+    for (let i = 1; i < args.length; i += 1) value = name === 'min' ? Math.min(value, args[i].value) : Math.max(value, args[i].value);
+    return Number.isFinite(value) ? { kind, value } : null;
+  };
+  const parseValue = () => {
+    skipWs();
+    if (pos >= n) return null;
+    const ch = source[pos];
+    if (ch === '(') {
+      depth += 1;
+      if (depth > CALC_MAX_DEPTH) return null;
+      pos += 1;
+      const inner = parseSum();
+      if (!inner) return null;
+      skipWs();
+      if (source[pos] !== ')') return null;
+      pos += 1;
+      depth -= 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') { pos += 1; return parseNumberWithUnit(ch === '-' ? -1 : 1); }
+    if (isDigit(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlpha(ch) || ch === '_' || ch === '-') return parseFunction();
+    return null;
+  };
+  const applyProduct = (left, right, op) => {
+    let kind;
+    let value;
+    if (op === '*') {
+      if (left.kind === 'len' && right.kind === 'len') return null;
+      kind = left.kind === 'len' || right.kind === 'len' ? 'len' : 'num';
+      value = left.value * right.value;
+    } else {
+      if (right.kind !== 'num' || right.value === 0) return null;
+      kind = left.kind;
+      value = left.value / right.value;
+    }
+    return Number.isFinite(value) ? { kind, value } : null;
+  };
+  const parseProduct = () => {
+    let left = parseValue();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue();
+      if (!right) return null;
+      left = applyProduct(left, right, ch);
+      if (!left) return null;
+    }
+    return left;
+  };
+  const parseSum = () => {
+    let left = parseProduct();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos += 1;
+      const right = parseProduct();
+      if (!right) return null;
+      if (left.kind !== right.kind) return null;
+      const value = ch === '+' ? left.value + right.value : left.value - right.value;
+      if (!Number.isFinite(value)) return null;
+      left = { kind: left.kind, value };
+    }
+    return left;
+  };
+  const result = parseSum();
+  if (!result) return null;
+  skipWs();
+  if (pos !== n || !Number.isFinite(result.value)) return null;
+  return { value: result.value, unit: result.kind === 'len' ? 'px' : 'number' };
+}
+
+const MATH_FN_RE = /^(?:calc|clamp|min|max)\(/i;
+const NUM_TOKEN_RE = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-z%]*)/gi;
+
+function hasOnlyPercentageMathTerms(text) {
+  NUM_TOKEN_RE.lastIndex = 0;
+  let sawPercent = false;
+  let m;
+  while ((m = NUM_TOKEN_RE.exec(text)) !== null) {
+    const unit = m[1].toLowerCase();
+    if (unit === '%') sawPercent = true;
+    else if (unit !== '') return false;
+  }
+  return sawPercent;
+}
+
+// Evaluate a color-mix() percentage token: a bare `N%` literal, or a
+// calc()/clamp()/min()/max() expression whose dimensioned terms are all
+// percentages (mirrors air-style parseColorMixPercentToken). Returns the
+// percentage value (not a fraction) or null when the token is not a
+// percentage. A caller-supplied ctx.resolveCalc may resolve the token
+// first; its result must still be a bare percentage literal.
+function parseColorMixPercentToken(token, context) {
+  if (typeof token !== 'string') return null;
+  let tok = token.trim();
+  if (context && typeof context.resolveCalc === 'function' && MATH_FN_RE.test(tok)) {
+    const resolved = context.resolveCalc(tok);
+    if (typeof resolved === 'string') tok = resolved.trim();
+  }
+  const pct = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%$/i.exec(tok);
+  if (pct) {
+    const value = Number(pct[1]);
+    return Number.isFinite(value) ? value : null;
+  }
+  if (MATH_FN_RE.test(tok) && hasOnlyPercentageMathTerms(tok)) {
+    const res = evaluateCalc(tok, { parentFontSize: 16, rootFontSize: 16, viewport: { width: 0, height: 0 }, percentBase: 100 });
+    if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) return null;
+    return res.value;
+  }
+  return null;
+}
+
 function isRgbArrayLike(value) {
   return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length === 4;
 }
@@ -634,9 +907,10 @@ function parseColorMix(args, context, label, depth = 0) {
     let colorToken = null;
     let percent = null;
     for (const tok of tokens) {
-      if (tok.endsWith('%') && NUM_RE.test(tok.slice(0, -1))) {
+      const pct = parseColorMixPercentToken(tok, context);
+      if (pct !== null) {
         if (percent !== null) throw new RangeError(`${label}: color-mix() side has two percentages in ${JSON.stringify(side)}`);
-        percent = Number(tok.slice(0, -1));
+        percent = pct;
         continue;
       }
       if (colorToken !== null) throw new RangeError(`${label}: color-mix() side has two colors in ${JSON.stringify(side)}`);
@@ -852,6 +1126,24 @@ export function parseLengthPx(raw, ctx, opts = {}) {
       if (typeof context.resolveCalc === 'function') {
         const resolved = context.resolveCalc(text);
         return parseLengthPx(resolved, context, opts);
+      }
+      // Opt-in evaluation (M802 round 2): px-only expressions evaluate
+      // without any base; a term needing an unsupplied base (%, em, rem,
+      // vw, vh) keeps the historical throwing contract, mirroring the
+      // bare-token errors below. Any-base gating that zero-filled the
+      // remaining bases is gone (rev-m802-r1 p2-1/p2-3).
+      const mergedCtx = { ...context, ...opts };
+      const missing = missingCalcBase(text, mergedCtx);
+      if (!missing) {
+        const res = evaluateCalc(text, mergedCtx);
+        if (res && res.unit === 'px' && Number.isFinite(res.value)) {
+          if (opts.allowNegative === false && res.value < 0) {
+            throw new RangeError(`${label}: negative length '${text}' is not allowed here`);
+          }
+          return res.value === 0 ? 0 : res.value;
+        }
+      } else if (missing.unit === '%' || missing.unit === 'em' || missing.unit === 'rem' || missing.unit === 'vw' || missing.unit === 'vh') {
+        throw new Error(`${label}: ${missing.unit} length in '${text}' requires ctx.${missing.ctxName}`);
       }
       throw new Error(`${label}: unresolved ${text.split('(')[0]}() expression requires pre-resolved computed px (no eval): ${text}`);
     }

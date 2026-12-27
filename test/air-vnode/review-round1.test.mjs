@@ -427,10 +427,12 @@ test('P2-1 unsupported-but-valid selectors return null/[]; syntax errors throw S
   const d = createVirtualDocument();
   d.body.innerHTML = '<div class="x"><span>t</span></div>';
   assert.equal(d.querySelector('div:unknown-pseudo'), null);
-  assert.equal(d.querySelector('div:is(.x)'), null);
-  assert.equal(d.querySelector('div:where(.x)'), null);
-  assert.equal(d.querySelector('div:has(span)'), null);
-  assert.equal(d.querySelectorAll('div:has(span)').length, 0);
+  // M798: :is/:where/:has/:not(list) expand now (m798-gap-fixes.test.mjs);
+  // the unsupported surface keeps returning null for unknown pseudos/pseudo-elements.
+  assert.equal(d.querySelector('div:is(.x)').textContent.startsWith('t'), true);
+  assert.equal(d.querySelector('div:where(.x)').textContent.startsWith('t'), true);
+  assert.equal(d.querySelector('div:has(span)').textContent.startsWith('t'), true);
+  assert.equal(d.querySelectorAll('div:has(span)').length, 1);
   assert.equal(d.querySelector('div::before'), null);
   assert.equal(d.querySelectorAll('div::after').length, 0);
   assert.equal(d.querySelector('div:not(.x, .y)'), null);

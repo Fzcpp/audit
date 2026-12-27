@@ -96,6 +96,13 @@ function normalizeEnvInput(envOrOptions) {
   return createEnvState(envOrOptions || {});
 }
 
+const SAFE_AREA_VALUE_PATTERNS = Object.freeze({
+  top: /safe[-_]?area[-_]?inset[-_]?top/i,
+  right: /safe[-_]?area[-_]?inset[-_]?right/i,
+  bottom: /safe[-_]?area[-_]?inset[-_]?bottom/i,
+  left: /safe[-_]?area[-_]?inset[-_]?left/i,
+});
+
 function safeAreaMaskFromValues(values) {
   let mask = 0;
   if (!values || typeof values !== 'object') return mask;
@@ -105,11 +112,16 @@ function safeAreaMaskFromValues(values) {
       mask |= SAFE_AREA_MASK;
       continue;
     }
-    const text = String(value);
+    // Match kebab (`safe-area-inset-top`), camelCase (`safeAreaInsetTop`)
+    // and snake/upper (`SAFE_AREA_INSET_TOP`) spellings: the resolver
+    // accepts all three via `safeAreaEdgeForEnvName`, so the dependency
+    // scanner must too, or camelCase templates silently never invalidate.
+    // Keys are scanned as well as values (`envValues` maps may key by env
+    // name with a numeric value).
+    const haystack = `${String(key)}\n${String(value)}`;
     for (const edge of ['top', 'right', 'bottom', 'left']) {
-      if (text.includes(`safe-area-inset-${edge}`)) mask |= SAFE_AREA_EDGE_BITS[edge];
+      if (SAFE_AREA_VALUE_PATTERNS[edge].test(haystack)) mask |= SAFE_AREA_EDGE_BITS[edge];
     }
-    void key;
   }
   return mask;
 }

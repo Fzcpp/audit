@@ -12,13 +12,17 @@
  *
  * Evidence surface: `window.__airSample` is the live sample record
  * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl, runtimeErrors,
- * runtimeErrorCount, webhostErrorCount, qualityPin }` carrying two methods
+ * runtimeErrorCount, webhostErrorCount, qualityPin, audioRequested, bootOptions }` carrying two methods
  * (`refreshDiagnostics()` re-reads boot diagnostics, runtime error sources and DOM probe,
  * `dispose()` disposes the boot and removes the real-window error listeners); the JSON
  * fields are refreshed as the boot settles and `JSON.stringify(window.__airSample)`
  * serializes only the data fields. `qualityPin` (M738) records the deterministic-capture
  * pin the runner requested (`{ renderScale, autoQuality }`, `null` per unset axis) so the
  * report can state whether the capture ran pinned or at the game's live settings.
+ * `audioRequested` (M812) records whether the WebAudio shim was requested for this boot
+ * (`true` by the runner default, `false` only on explicit opt-out), and `bootOptions`
+ * (M812) records the runner-forwarded boot flags (`{ holdClockWhileMediaGated }`, and
+ * `audio` when explicitly set by the caller) so the Node report can attribute a capture.
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -1162,6 +1166,17 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  outside the ladder are refused — treated as unset)
  *   pinAutoQuality  `false` disables the game's adaptive auto-quality tier
  *                  ladder before game scripts run (M738); `true` leaves it on
+ *   audio          WebAudio shim request (M812 follow-up to M736-B3): `true`
+ *                  (default when unset) installs the air-audio shim on the
+ *                  virtual window before game scripts run; `false` opts out.
+ *                  An options object forwards to the shim (with `enabled:false`
+ *                  / `install:false` opting out); an explicit `bootOptions.audio`
+ *                  or `bootOptions.installAudio` wins over this key. Recorded
+ *                  on the sample as `audioRequested`.
+ *   holdClockWhileMediaGated  `true` forwards the M763 opt-in held clock into
+ *                  `createAirGameBoot` (default `false`); an explicit
+ *                  `bootOptions.holdClockWhileMediaGated` wins. Recorded on
+ *                  the sample as `bootOptions.holdClockWhileMediaGated`.
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -1195,6 +1210,10 @@ export async function bootSampleInPage(options = {}) {
     runtimeErrorCount: 0,
     webhostErrorCount: 0,
     qualityPin: { renderScale: null, autoQuality: null },
+    // M812: runner-resolved audio request (filled when boot options are built
+    // below; stays null only for a sample that never reaches boot construction).
+    audioRequested: null,
+    bootOptions: { holdClockWhileMediaGated: false },
   };
 
   function recordRuntimeError(source, phase, message) {
@@ -1458,6 +1477,33 @@ export async function bootSampleInPage(options = {}) {
       evaluator,
       mode,
       scriptErrors,
+    };
+    // M812 (M736-B3): the sample runner installs the WebAudio shim by default
+    // (`audio: true`) unless the caller explicitly opts out. Precedence mirrors
+    // the boot's own surface: an explicit `bootOptions.audio` /
+    // `bootOptions.installAudio` (already spread above) wins, then the
+    // top-level `options.audio` request, then the default. Never clobbers a
+    // caller-provided shim-options object.
+    const callerAudio = bootOptions.audio !== undefined && bootOptions.audio !== null
+      ? bootOptions.audio
+      : (bootOptions.installAudio !== undefined && bootOptions.installAudio !== null ? bootOptions.installAudio : undefined);
+    const audioRequest = callerAudio !== undefined
+      ? callerAudio
+      : (options.audio !== undefined && options.audio !== null ? options.audio : true);
+    if (callerAudio === undefined) bootOptions.audio = audioRequest;
+    sample.audioRequested = audioRequest !== false
+      && !(isObjectLike(audioRequest) && !Array.isArray(audioRequest) && typeof audioRequest !== 'function'
+        && (audioRequest.enabled === false || audioRequest.install === false));
+    // M812 (M763 follow-up): forward the opt-in held clock. An explicit
+    // `bootOptions.holdClockWhileMediaGated` (already spread) wins over the
+    // top-level request and is forwarded verbatim (non-boolean junk fails
+    // closed at boot factory time); unset forwards the top-level request.
+    if (bootOptions.holdClockWhileMediaGated === undefined || bootOptions.holdClockWhileMediaGated === null) {
+      bootOptions.holdClockWhileMediaGated = options.holdClockWhileMediaGated === true;
+    }
+    sample.bootOptions = {
+      holdClockWhileMediaGated: bootOptions.holdClockWhileMediaGated === true,
+      ...(callerAudio !== undefined ? { audio: callerAudio } : (options.audio !== undefined && options.audio !== null ? { audio: options.audio } : {})),
     };
     if (options.preserveDrawingBuffer === true) {
       const callerAttrs = isObjectLike(bootOptions.contextAttributes) && !Array.isArray(bootOptions.contextAttributes)

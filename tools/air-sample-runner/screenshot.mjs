@@ -29,12 +29,17 @@
  * consecutive animation frames — and record the stage backing size it observed
  * (`stageBacking`) alongside the PNG bytes. The settle poll is best-effort: a
  * failing/absent expression is recorded in `errors` and capture proceeds, as
- * before. The default settle waits for two identical consecutive stage
- * backing reads (width/height) over at most ~30 frames; the stage canvas is
+ * before. The default settle waits for a streak of identical consecutive stage
+ * backing reads (width/height/canvasId, `DEFAULT_STAGE_SETTLE_STABLE_READS`
+ * by default, M808) over at most `DEFAULT_STAGE_SETTLE_MAX_POLLS` frames; two
+ * equal reads could still sit inside one auto-quality evaluation window
+ * before the next tier step resizes the backing (M715: tier adaptations are
+ * driven by multi-frame averages and media-gate holds, not per-frame), so the
+ * streak — not a single equal pair — is the capture gate. The stage canvas is
  * `#stage` (a game-owned renderer canvas on the real page) when present and
  * sized, else `#air-canvas`, else the largest visible canvas. Callers pin the
  * game's quality settings via the runner page (`?pin-render-scale` /
- * `?pin-auto-quality=0`) so the usual case settles on the first pair of reads.
+ * `?pin-auto-quality=0`) so the usual case settles after one clean streak.
  */
 
 export const DEFAULT_SCREENSHOT_WAIT_EXPRESSION =
@@ -50,22 +55,46 @@ export const DEFAULT_SCREEN_CANVAS_ID = 'air-canvas';
 // (renderScale × auto-quality tier) is still moving.
 export const DEFAULT_STAGE_CANVAS_IDS = ['stage', 'air-canvas'];
 
+// M808 stable-tier wait: frames the stage backing must read identically (same
+// width/height AND canvasId) before capture may proceed, and the poll budget
+// after which the settle reports unstable. M738 settled on a single equal
+// pair (2 reads); an auto-quality tier step lands only after its frame-time
+// average crosses a threshold (M715), so two equal reads can precede a resize
+// by several frames and the capture still lands at the pre-step tier. The
+// streak is the gate; both stay overridable per call via
+// `buildStageSettleExpression` / `captureSampleScreenshot` options.
+export const DEFAULT_STAGE_SETTLE_STABLE_READS = 5;
+export const DEFAULT_STAGE_SETTLE_MAX_POLLS = 60;
+
 /**
- * In-page settle expression (M738): resolves with a JSON string
- * `{ ok, stable, polls, stageBacking }` once the stage canvas backing size is
- * identical across two consecutive animation frames (or after the poll budget
- * is exhausted, with `stable: false`). The stage canvas is `#stage` (a
- * game-owned renderer canvas on the real page) when present and sized, else
- * `#air-canvas`, else the largest visible canvas — the AIR host canvas alone
- * would settle instantly at boot size while the game's own backing
- * (renderScale × auto-quality tier) is still moving. `stageBacking` is the
- * last *read* `{ width, height, canvasId }` (width/height null when no canvas
- * exists; null backing never reports stable), so the caller can record the
- * size the screenshot was taken at.
+ * Build the in-page settle expression (M738, streak gate M808) for a chosen
+ * stable-read streak and poll budget. Resolves with a JSON string
+ * `{ ok, stable, polls, stageBacking }` once the stage backing read is
+ * identical (width/height/canvasId) for `stableReads` consecutive animation
+ * frames (or after the poll budget is exhausted, with `stable: false`). The
+ * stage canvas is `#stage` (a game-owned renderer canvas on the real page)
+ * when present and sized, else `#air-canvas`, else the largest visible
+ * canvas — the AIR host canvas alone would settle instantly at boot size
+ * while the game's own backing (renderScale × auto-quality tier) is still
+ * moving. `stageBacking` is the last *read* `{ width, height, canvasId }`
+ * (width/height null when no canvas exists; null backing never reports
+ * stable and resets the streak), so the caller can record the size the
+ * screenshot was taken at.
  */
-export const DEFAULT_STAGE_SETTLE_EXPRESSION = [
+export function buildStageSettleExpression(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawStreak = Number(opts.stableReads);
+  const stableReads = Number.isInteger(rawStreak) && rawStreak >= 1
+    ? rawStreak
+    : DEFAULT_STAGE_SETTLE_STABLE_READS;
+  const rawBudget = Number(opts.maxPolls);
+  const maxPolls = Number.isInteger(rawBudget) && rawBudget >= stableReads
+    ? rawBudget
+    : DEFAULT_STAGE_SETTLE_MAX_POLLS;
+  return [
   'new Promise((resolve) => {',
   '  let polls = 0;',
+  '  let streak = 0;',
   '  let prev = null;',
   '  let last = { width: null, height: null, canvasId: null };',
   '  function pickCanvas() {',
@@ -94,11 +123,20 @@ export const DEFAULT_STAGE_SETTLE_EXPRESSION = [
   '  function tick() {',
   '    polls += 1;',
   '    last = readBacking();',
-  '    // Null backing never counts as stable (M738 round 2): two consecutive',
-  '    // no-canvas reads must not resolve as a settled capture.',
-  '    const stable = prev !== null && last.width !== null && last.height !== null',
-  '      && last.width === prev.width && last.height === prev.height;',
-  '    if (stable || polls >= 30) {',
+  '    // Null backing never counts as stable (M738 round 2) and resets the',
+  '    // streak (M808): identical no-canvas reads must not accumulate.',
+  '    // A tier step changes width/height and can also swap which canvas is',
+  '    // picked, so the streak requires width, height AND canvasId to agree.',
+  '    const sized = last.width !== null && last.height !== null;',
+  '    if (sized && prev !== null && last.width === prev.width && last.height === prev.height && last.canvasId === prev.canvasId) {',
+  '      streak += 1;',
+  '    } else if (sized) {',
+  '      streak = 1;',
+  '    } else {',
+  '      streak = 0;',
+  '    }',
+  `    const stable = sized && streak >= ${stableReads};`,
+  `    if (stable || polls >= ${maxPolls}) {`,
   '      resolve(JSON.stringify({ ok: true, stable, polls, stageBacking: last }));',
   '      return;',
   '    }',
@@ -107,7 +145,10 @@ export const DEFAULT_STAGE_SETTLE_EXPRESSION = [
   '  }',
   '  requestAnimationFrame(tick);',
   '})',
-].join('\n');
+  ].join('\n');
+}
+
+export const DEFAULT_STAGE_SETTLE_EXPRESSION = buildStageSettleExpression();
 
 /** Parse a settle-expression result value into `{ stable, polls, stageBacking }` or null. */
 export function parseStageSettleResult(value) {
@@ -195,7 +236,11 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *   waitExpression     custom rAF wait expression
  *   settleExpression   in-page gate-settle expression run before the first capture and
  *                      recorded (M738); pass `false` to skip, a string to override,
- *                      default `DEFAULT_STAGE_SETTLE_EXPRESSION`
+ *                      default built from `settleStableReads` / `settleMaxPolls`
+ *   settleStableReads  consecutive identical backing reads required to settle
+ *                      (M808; default `DEFAULT_STAGE_SETTLE_STABLE_READS`)
+ *   settleMaxPolls     settle poll budget before reporting unstable
+ *                      (M808; default `DEFAULT_STAGE_SETTLE_MAX_POLLS`)
  *
  * Resolves `{ bytes, via, attempts, errors, stageBacking, settle }` where
  * `stageBacking` is the settle poll's last read backing size
@@ -221,7 +266,10 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     ? null
     : (typeof opts.settleExpression === 'string' && opts.settleExpression.length > 0
       ? opts.settleExpression
-      : DEFAULT_STAGE_SETTLE_EXPRESSION);
+      : buildStageSettleExpression({
+        stableReads: opts.settleStableReads,
+        maxPolls: opts.settleMaxPolls,
+      }));
   const errors = [];
   let attempts = 0;
   let stageBacking = { width: null, height: null, canvasId: null };

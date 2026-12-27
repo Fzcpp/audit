@@ -19,6 +19,9 @@ import {
   splitTopLevelWords,
   parseColor,
   toFiniteNumber,
+  resolveCssVars,
+  evaluateCalc,
+  missingCalcBase,
 } from './values.mjs';
 
 export {
@@ -111,18 +114,103 @@ function extractLeadingColorToken(part, label) {
   return { colorToken: text.slice(0, ws), rest: text.slice(ws).trim() };
 }
 
+const STOP_NUM_SRC = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+const STOP_PERCENT_RE = new RegExp(`^(${STOP_NUM_SRC})%$`, 'i');
+const STOP_PX_RE = new RegExp(`^(${STOP_NUM_SRC})px$`, 'i');
+const STOP_LENGTH_RE = new RegExp(`^(${STOP_NUM_SRC})([a-z%]*)$`, 'i');
+const MATH_FN_RE = /^(?:calc|clamp|min|max)\(/i;
+
 function parseStopPositionToken(token, label) {
   const t = token.trim();
-  if (t === '0') return { posKind: 'percent', posPercent: 0, posPxValue: null };
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/i.test(t)) {
-    const value = toFiniteNumber(t.slice(0, -1), `${label} stop position`) / 100;
-    return { posKind: 'percent', posPercent: value, posPxValue: null };
+  if (t === '0') return { posKind: 'percent', posPercent: 0, posPxValue: null, posRaw: token };
+  const pct = STOP_PERCENT_RE.exec(t);
+  if (pct) {
+    const value = toFiniteNumber(pct[1], `${label} stop position`) / 100;
+    return { posKind: 'percent', posPercent: value, posPxValue: null, posRaw: token };
   }
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)px$/i.test(t)) {
-    const value = toFiniteNumber(t.slice(0, -2), `${label} stop position`);
-    return { posKind: 'px', posPercent: null, posPxValue: value };
+  const px = STOP_PX_RE.exec(t);
+  if (px) {
+    const value = toFiniteNumber(px[1], `${label} stop position`);
+    return { posKind: 'px', posPercent: null, posPxValue: value, posRaw: token };
+  }
+  // Deferred positions (M802): var()/calc()/clamp()/min()/max() tokens and
+  // non-px lengths (em/rem/vw/vh) cannot be resolved at parse time without
+  // a box/font/viewport context, and packLinearGradientRow parses before
+  // the box is known. They are kept symbolic ({ posKind: 'calc' }) and
+  // resolved in buildGradientSpecFromParsed against the gradient-line
+  // length. Bare non-math lengths other than %/px keep the historical
+  // rejection at parse time.
+  if (/var\(/i.test(t) || MATH_FN_RE.test(t)) {
+    return { posKind: 'calc', posPercent: null, posPxValue: null, posRaw: token };
   }
   throw new RangeError(`${label}: unsupported stop position '${token}' (expected % or px)`);
+}
+
+// Resolve one deferred ('calc') stop position to pixels along the gradient
+// line. `len` is the gradient-line length: percentages (including bare
+// `N%`/`Npx` results of var()/calc() resolution) resolve against it, while
+// em/rem/vw/vh terms use the caller's ctx bases. A term whose base was not
+// supplied throws, aligned with the var()-bare path below and with
+// parseLengthPx (M802 round 2, rev-m802-r1 p2-2); evaluateCalc no longer
+// invents 16px fonts or a 0 viewport. A calc() that yields a bare number
+// (e.g. calc(30)) is not a valid stop position and throws.
+function resolveCalcStopPx(entry, len, ctx, label) {
+  let tok = String(entry.posRaw || '').trim();
+  const context = ctx || {};
+  const hasVar = /var\(/i.test(tok);
+  if (hasVar || typeof context.resolveCalc === 'function') {
+    if (hasVar) tok = resolveCssVars(tok, context, label).trim();
+    if (typeof context.resolveCalc === 'function' && MATH_FN_RE.test(tok)) {
+      const resolved = context.resolveCalc(tok);
+      if (typeof resolved === 'string') tok = resolved.trim();
+      else if (typeof resolved === 'number' && Number.isFinite(resolved)) return resolved;
+    }
+  }
+  if (tok === '0') return 0;
+  const pct = STOP_PERCENT_RE.exec(tok);
+  if (pct) return (toFiniteNumber(pct[1], `${label} stop position`) / 100) * len;
+  const pxm = STOP_PX_RE.exec(tok);
+  if (pxm) return toFiniteNumber(pxm[1], `${label} stop position`);
+  if (MATH_FN_RE.test(tok)) {
+    const calcCtx = { ...context, percentBase: len, percentBasePx: len };
+    const missing = missingCalcBase(tok, calcCtx);
+    if (missing) {
+      throw new RangeError(`${label}: stop position '${entry.posRaw}' ${missing.unit} term requires ctx.${missing.ctxName}`);
+    }
+    const res = evaluateCalc(tok, calcCtx);
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+    throw new RangeError(`${label}: unsupported calc stop position '${entry.posRaw}' (expected a length or percentage along the gradient line)`);
+  }
+  const lenMatch = STOP_LENGTH_RE.exec(tok);
+  if (lenMatch) {
+    const num = toFiniteNumber(lenMatch[1], `${label} stop position`);
+    const unit = lenMatch[2].toLowerCase();
+    if (unit === 'em') {
+      const fs = typeof context.fontSizePx === 'number' && Number.isFinite(context.fontSizePx)
+        ? context.fontSizePx
+        : (typeof context.parentFontSize === 'number' && Number.isFinite(context.parentFontSize) ? context.parentFontSize : null);
+      if (fs === null) throw new RangeError(`${label}: stop position '${entry.posRaw}' requires ctx.fontSizePx`);
+      return num * fs;
+    }
+    if (unit === 'rem') {
+      const rs = typeof context.rootPx === 'number' && Number.isFinite(context.rootPx)
+        ? context.rootPx
+        : (typeof context.rootFontSize === 'number' && Number.isFinite(context.rootFontSize) ? context.rootFontSize : null);
+      if (rs === null) throw new RangeError(`${label}: stop position '${entry.posRaw}' requires ctx.rootPx`);
+      return num * rs;
+    }
+    if (unit === 'vw' || unit === 'vh') {
+      const vp = context.viewport && typeof context.viewport === 'object' ? context.viewport : {};
+      const base = unit === 'vw'
+        ? (context.viewportWidthPx ?? context.viewportWidth ?? vp.width)
+        : (context.viewportHeightPx ?? context.viewportHeight ?? vp.height);
+      if (typeof base !== 'number' || !Number.isFinite(base)) {
+        throw new RangeError(`${label}: stop position '${entry.posRaw}' requires a viewport base in ctx`);
+      }
+      return (num / 100) * base;
+    }
+  }
+  throw new RangeError(`${label}: unsupported stop position '${entry.posRaw}' (expected % or px)`);
 }
 
 function resolveNormalizedPositions(entries, lenForPx = 1) {
@@ -247,7 +335,7 @@ export function parseLinearGradient(css, ctx) {
     }
     const positions = positionTokens.length
       ? positionTokens.map((tok) => parseStopPositionToken(tok, `${label}.stops[${stopIndex}]`))
-      : [{ posKind: 'none', posPercent: null, posPxValue: null }];
+      : [{ posKind: 'none', posPercent: null, posPxValue: null, posRaw: null }];
     for (const pos of positions) {
       entries.push({ color, colorRaw: colorToken, needsCurrentColor, ...pos });
     }
@@ -258,7 +346,7 @@ export function parseLinearGradient(css, ctx) {
     throw new RangeError(`${label}: expanded stop count ${entries.length} exceeds maxStops ${maxStops}`);
   }
 
-  const hasPx = entries.some((e) => e.posKind === 'px');
+  const hasPx = entries.some((e) => e.posKind === 'px' || e.posKind === 'calc');
   const normPositions = hasPx ? null : resolveNormalizedPositions(entries, 1);
   const stops = entries.map((entry, idx) => {
     const pos = normPositions ? normPositions[idx] : (entry.posKind === 'percent' ? entry.posPercent : (entry.posKind === 'px' && entry.posPxValue === 0 ? 0 : null));
@@ -271,6 +359,7 @@ export function parseLinearGradient(css, ctx) {
       posPercent: entry.posPercent,
       posPx: entry.posPxValue,
       posKind: entry.posKind,
+      posRaw: entry.posRaw !== undefined ? entry.posRaw : null,
     });
   });
 
@@ -317,7 +406,8 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     resolver = undefined;
   } else if (resolver && typeof resolver === 'object' && typeof resolver !== 'function') {
     const looksLikeCtx = resolver.box !== undefined || resolver.boxW !== undefined || resolver.width !== undefined
-      || resolver.currentColor !== undefined || resolver.currentColorRaw !== undefined || resolver.resolveColor !== undefined;
+      || resolver.currentColor !== undefined || resolver.currentColorRaw !== undefined || resolver.resolveColor !== undefined
+      || resolver.vars !== undefined || resolver.resolveVar !== undefined || resolver.resolveCalc !== undefined;
     if (looksLikeCtx) {
       opts = { ...resolver, ...opts };
     }
@@ -358,15 +448,19 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     currentColor,
     vars: ctx.vars,
     resolveVar: ctx.resolveVar,
+    resolveCalc: ctx.resolveCalc,
   };
 
   const entries = parsed._entries || parsed.stops.map((s) => ({
     color: s.color,
     colorRaw: s.colorRaw,
     needsCurrentColor: s.needsCurrentColor,
-    posKind: s.posPercent !== null ? 'percent' : (s.posPx !== null ? 'px' : 'none'),
+    posKind: s.posKind !== undefined && s.posKind !== null
+      ? s.posKind
+      : (s.posPercent !== null ? 'percent' : (s.posPx !== null ? 'px' : 'none')),
     posPercent: s.posPercent,
     posPxValue: s.posPx,
+    posRaw: s.posRaw !== undefined ? s.posRaw : null,
   }));
 
   const resolvedColors = entries.map((entry, index) => {
@@ -394,9 +488,18 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     return parseColor(token, { ...colorCtx, label: `gradient stop[${index}]` });
   });
 
-  const hasPx = entries.some((e) => e.posKind === 'px');
-  const normPositions = hasPx ? resolveNormalizedPositions(entries, len) : resolveNormalizedPositions(entries, 1);
-  const pixelPositions = resolvePixelPositions(entries, normPositions, len);
+  // Deferred calc/var positions resolve here, where the gradient-line
+  // length (and therefore the % base) is known. Resolved entries become
+  // plain px stops; interpolation and clamping then follow the existing
+  // pixel-position path exactly.
+  const resolvedEntries = entries.map((entry, index) => {
+    if (entry.posKind !== 'calc') return entry;
+    const px = resolveCalcStopPx(entry, len, { ...ctx, ...colorCtx }, `gradient stop[${index}]`);
+    return { ...entry, posKind: 'px', posPercent: null, posPxValue: px };
+  });
+  const hasPx = resolvedEntries.some((e) => e.posKind === 'px');
+  const normPositions = hasPx ? resolveNormalizedPositions(resolvedEntries, len) : resolveNormalizedPositions(resolvedEntries, 1);
+  const pixelPositions = resolvePixelPositions(resolvedEntries, normPositions, len);
 
   const maxStops = opts.maxStops !== undefined ? opts.maxStops : MAX_GRADIENT_STOPS;
   if (resolvedColors.length < 2 || resolvedColors.length > maxStops || maxStops > MAX_GRADIENT_STOPS) {
@@ -422,9 +525,25 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
   };
 }
 
+function gradientParseCtx(prevColorResolver, options) {
+  // packLinearGradientRow / linearGradientSpec historically parsed with no
+  // ctx, so var() color stops threw before the spec-build ctx (vars,
+  // currentColor, resolveVar) could apply. Thread that ctx into the parse
+  // step; a resolver object that does not look like a ctx contributes its
+  // vars/resolveVar when present.
+  const opts = options && typeof options === 'object' ? options : {};
+  const optCtx = opts.ctx && typeof opts.ctx === 'object' ? opts.ctx : {};
+  const resolverObj = prevColorResolver && typeof prevColorResolver === 'object' && !Array.isArray(prevColorResolver) && !ArrayBuffer.isView(prevColorResolver)
+    ? prevColorResolver
+    : null;
+  const merged = { ...(resolverObj || {}), ...opts, ...optCtx };
+  if (opts.ctx && typeof opts.ctx === 'object') merged.ctx = opts.ctx;
+  return merged;
+}
+
 export function packLinearGradientRow(cssGradient, prevColorResolver, options) {
   const parsed = typeof cssGradient === 'string'
-    ? parseLinearGradient(cssGradient)
+    ? parseLinearGradient(cssGradient, gradientParseCtx(prevColorResolver, options))
     : (cssGradient && Array.isArray(cssGradient.stops) ? cssGradient : null);
   if (!parsed) {
     throw new TypeError('packLinearGradientRow: expected a linear-gradient(...) CSS string or parsed gradient object');
@@ -434,7 +553,9 @@ export function packLinearGradientRow(cssGradient, prevColorResolver, options) {
 }
 
 export function linearGradientSpec(cssGradient, prevColorResolver, options) {
-  const parsed = typeof cssGradient === 'string' ? parseLinearGradient(cssGradient) : cssGradient;
+  const parsed = typeof cssGradient === 'string'
+    ? parseLinearGradient(cssGradient, gradientParseCtx(prevColorResolver, options))
+    : cssGradient;
   return buildGradientSpecFromParsed(parsed, prevColorResolver, options);
 }
 

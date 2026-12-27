@@ -10,10 +10,12 @@
  *
  * 选择器支持范围：tag、`#id`、`.class`、`[attr]`（含 ~= |= ^= $= *=）、`*`、
  * 后代/子(`>`)/相邻(`+`)/一般兄弟(`~`)组合、逗号列表、
- * `:not(simple)`、`:first-child`、`:last-child`、`:only-child`、
- * `:nth-child(an+b|odd|even)`、`:nth-last-child(...)`、
+ * `:not(<列表>)`/`:is(...)`/`:where(...)`/`:has(<rel>)`（M798）、
+ * `:first-child`、`:last-child`、`:only-child`、
+ * `:nth-child(an+b|odd|even|An+B of S)`、`:nth-last-child(...)`、
  * `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:visited`/`:target`、
- * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional` 等状态伪类。
+ * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional`/`:valid`/`:invalid`/
+ * `:in-range`/`:out-of-range`/`:indeterminate`/`:default`/`:placeholder-shown` 等状态伪类。
  * 语法错误抛 SelectorSyntaxError（TypeError 子类）；合法但未实现的伪类不抛错，
  * 查询返回 null/[]。
  */

@@ -1,4 +1,7 @@
 // M701 air-web-boot followups after M683 (pure Node, stub assembly):
+// - M810: webgl2-3d drains at the drawPlan split point
+//   (renderFrame -> beginFrame -> game -> drawPlan -> endFrame); the R4
+//   fail-open tick still runs its held callback exactly once.
 // - R4: media-gate timeout policy. The gate holds queued game rAF frames while
 //   document images / inline SVG decodes are pending (M669); a never-settling source
 //   must not starve frames forever. A whole-gate time budget (`options.mediaGateTimeoutMs`,
@@ -164,7 +167,7 @@ test('m701 R4: media gate holds inside its boot-clock budget, then fails open (l
     assert.equal(failOpen.rendered, true);
     assert.equal(failOpen.mediaGateTimedOut, true);
     assert.equal(failOpen.drainedCallbacks, 1);
-    assert.deepEqual(events, ['tick1@5016', 'assembly:renderFrame', 'assembly:beginFrame', 'assembly:drawPlan', 'assembly:endFrame']);
+    assert.deepEqual(events, ['assembly:renderFrame', 'assembly:beginFrame', 'tick1@5016', 'assembly:drawPlan', 'assembly:endFrame'], 'fail-open tick drains its held callback exactly once, at the drawPlan split point (M810)');
     diag = boot.getDiagnostics().imageResources;
     assert.equal(diag.state, 'pending');
     assert.equal(diag.gate.timedOut, true);

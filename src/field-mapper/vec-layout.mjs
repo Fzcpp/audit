@@ -17,6 +17,7 @@ import {
   parseQuadTokens,
   normalizeCssPropertyName,
   resolveCssVars,
+  evaluateCalc,
 } from './values.mjs';
 
 export const VEC_STRIDE_BYTES = 208;
@@ -985,6 +986,18 @@ addDesc(makeDescriptor({
           // units other than px/unitless reject inside parseLengthPx.
           lengths.push(parseLengthPx(tok, ctx, { label: `${label} layer[${layerIndex}]` }));
           continue;
+        }
+        if (/^(?:calc|clamp|min|max)\(/i.test(tok)) {
+          // Math length tokens (M802): evaluate against the ctx bases.
+          // evaluateCalc fails (null) on a bare-number result (calc(30))
+          // and on any term whose base was not supplied; both reject here
+          // with a math-length error rather than misrouting to parseColor.
+          const res = evaluateCalc(tok, ctx || {});
+          if (res && res.unit === 'px' && Number.isFinite(res.value)) {
+            lengths.push(res.value === 0 ? 0 : res.value);
+            continue;
+          }
+          throw new RangeError(`${label}: layer ${layerIndex} has unsupported math length '${tok}' in '${layerText}'`);
         }
         if (color !== null) {
           throw new RangeError(`${label}: layer ${layerIndex} has two colors in '${layerText}'`);

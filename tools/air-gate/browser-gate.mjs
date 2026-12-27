@@ -1479,10 +1479,22 @@ export function exitCodeForReport(report) {
   if (!report || typeof report !== 'object' || Array.isArray(report)) return 1;
   if (report.schema !== BROWSER_GATE_SCHEMA) return 1;
   if (report.ok !== true) return 1;
+  if (report.pass !== undefined && report.pass !== true) return 1;
   if (!Array.isArray(report.gates) || report.gates.length === 0) return 1;
   const seen = new Set();
   for (const gate of report.gates) {
     if (!gate || typeof gate !== 'object' || typeof gate.id !== 'string' || gate.pass !== true) return 1;
+    if (!Array.isArray(gate.reasons)) return 1;
+    // Real skipped gates pass with an explanatory reason (`makeGate` dedupe
+    // keeps it); a gate marked evaluated (or carrying no status) must carry
+    // an empty reason list to be green. Forged greens that flip `pass`
+    // while leaving reasons/status behind are refused.
+    if (gate.status === 'skipped') {
+      if (gate.reasons.length === 0) return 1;
+    } else if (gate.reasons.length > 0) {
+      return 1;
+    }
+    if (gate.status !== undefined && gate.status !== 'evaluated' && gate.status !== 'skipped') return 1;
     if (seen.has(gate.id)) return 1;
     seen.add(gate.id);
     if (!BROWSER_GATE_IDS.includes(gate.id)) return 1;

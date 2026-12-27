@@ -55,7 +55,11 @@ import {
   validateBoxExtrasRecord,
   validateClipBoxRecord,
   validateClipPathRecord,
+  validateFilterChainRecord,
+  validateFontVariantNumericRecord,
   validateGridStyleRecord,
+  validateObjectFitRecord,
+  validateObjectPositionRecord,
   validateResolvedClipPathRecord,
   validateTextStrokeRecord,
   validateTransformOriginRecord,
@@ -147,6 +151,10 @@ export function validateSideRecordContracts(overrides) {
     validateClipPathRecord,
     validateResolvedClipPathRecord,
     validateClipBoxRecord,
+    validateObjectFitRecord,
+    validateObjectPositionRecord,
+    validateFilterChainRecord,
+    validateFontVariantNumericRecord,
     ...injected,
   };
   const errors = [];
@@ -162,7 +170,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -219,6 +227,11 @@ export function validateSideRecordContracts(overrides) {
     ['validateAnimationRecords', 'rejects its canonical list shape', () => validators.validateAnimationRecords([{ name: 'fade', duration: 1 }, { name: 'spin', duration: 2 }], { strict: true })],
     ['validateTransitionRecords', 'rejects its canonical list shape', () => validators.validateTransitionRecords([{ property: 'opacity', duration: 0.2 }], { strict: true })],
     ['validateAnimationStyleRecord', 'rejects its canonical envelope shape', () => validators.validateAnimationStyleRecord({ animations: [{ name: 'fade', duration: 1 }], transitions: TRANSITION_DEFAULT }, { strict: true })],
+    ['validateObjectFitRecord', 'rejects its canonical shape', () => validators.validateObjectFitRecord('cover', { strict: true })],
+    ['validateObjectPositionRecord', 'rejects its canonical shape', () => validators.validateObjectPositionRecord('left top', { strict: true })],
+    ['validateFilterChainRecord', 'rejects its canonical shape', () => validators.validateFilterChainRecord([{ type: 'blur', value: 2 }, { type: 'drop-shadow', offsetX: 1, offsetY: 2, blur: 3, color: { r: 1, g: 0, b: 0, a: 1 } }], { strict: true })],
+    ['validateFontVariantNumericRecord', 'rejects its canonical shape', () => validators.validateFontVariantNumericRecord(['tabular-nums'], { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical object-fit/filter/font-variant shape', () => validators.validateBoxExtrasRecord({ objectFit: 'cover', objectPosition: '50% 50%', filter: [{ type: 'blur', value: 2 }], backdropFilter: [], fontVariantNumeric: ['tabular-nums'] }, { strict: true })],
   ];
   for (const [fnName, message, run] of canonicalChecks) {
     let result;

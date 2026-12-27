@@ -10,8 +10,12 @@
  *
  * Cascade priority (low -> high): HTML UA defaults -> author order ->
  * specificity -> inline style -> !important. UA defaults are tagName-keyed
- * rules (`UA_DEFAULT_RULES`) and rank below every author declaration (even `*`);
- * `new StyleResolver({ uaDefaults: false })` disables them. They cover inline
+ * rules (`UA_DEFAULT_RULES`) plus the attribute-keyed UA `[hidden]` rule
+ * (`UA_HIDDEN_RULE`, `display: none`, M811) and rank below every author
+ * declaration (even `*`), so an author `display` rule or inline style
+ * correctly overrides `[hidden]` while the attribute alone hides the
+ * element; `new StyleResolver({ uaDefaults: false })` disables them
+ * (including the `[hidden]` rule). They cover inline
  * vs block display (span/a/b/strong/em/i/kbd/small/code/label/sub/sup/mark and
  * HTML5 blocks; button/input/select/textarea inline-block), M709 table display
  * defaults (table/caption/colgroup/col/thead/tbody/tfoot/tr/td,th -> table-*
@@ -25,6 +29,14 @@
  * FONT_STYLE StyleRecord slot (stride is frozen at 80 words); the computed
  * font-style ('normal' | 'italic' | 'oblique') is exposed additively as
  * `getBoxExtras().fontStyle` (`oblique <angle>` normalizes to 'oblique').
+ *
+ * Media queries: `matchesMedia` supports width/height features plus
+ * `prefers-reduced-motion` (`reduce` / `no-preference` / bare feature),
+ * read from `viewport.prefersReducedMotion` (also accepting the
+ * `prefers-reduced-motion` / `reducedMotion` spellings and booleans; an
+ * EnvState-shaped viewport duck-types) and defaulting to `no-preference`;
+ * the resolver cache key includes the motion state so flipping it
+ * re-resolves media-gated rules (M811).
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -237,8 +249,10 @@ import {
   writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
+import { getSafeAreaInsets, resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
 import {
   compareSpecificity,
+  getAttribute,
   isElementNode,
   matchPseudoElementSelector,
   matchSelector,
@@ -522,6 +536,17 @@ export const UA_DEFAULT_RULES = Object.freeze([
   freezeUaRule('hr', { margin: '0.5em 0' }),
 ]);
 
+/**
+ * UA `[hidden]` rule (M811): mirrors the HTML UA stylesheet's
+ * `[hidden] { display: none; }` (HTML Standard). Tag-keyed UA defaults
+ * cannot express an attribute condition, so this rule is collected
+ * separately, keeps UA origin (below every author declaration, so author
+ * `display` / inline styles override it) and specificity `[0, 1, 0]`.
+ * `StyleResolver({ uaDefaults: false })` disables it together with
+ * `UA_DEFAULT_RULES`.
+ */
+export const UA_HIDDEN_RULE = freezeUaRule('[hidden]', { display: 'none' });
+
 const FONT_SIZE_KEYWORDS = Object.freeze({
   'xx-small': 9,
   'x-small': 10,
@@ -538,20 +563,65 @@ const BORDER_WIDTH_KEYWORDS = Object.freeze({ thin: 1, medium: 3, thick: 5 });
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 const TRANSFORM_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+/**
+ * Normalize the `prefers-reduced-motion` state carried by a viewport-like
+ * value (M811): accepts `prefersReducedMotion` / `prefers-reduced-motion` /
+ * `reducedMotion` (EnvState getter and plain objects), booleans and the
+ * `reduce` / `no-preference` keywords. Anything else defaults to
+ * `no-preference`, mirroring `viewport-env/env-state.mjs` readEnvFeature.
+ * @param {*} viewport
+ * @returns {'reduce'|'no-preference'}
+ */
+function normalizeReducedMotionValue(raw) {
+  if (raw === undefined || raw === null) return 'no-preference';
+  if (typeof raw === 'boolean') return raw ? 'reduce' : 'no-preference';
+  const v = String(raw).trim().toLowerCase();
+  return v === 'reduce' ? 'reduce' : 'no-preference';
+}
+
+function normalizeReducedMotion(viewport) {
+  if (!viewport || typeof viewport !== 'object') return 'no-preference';
+  let raw;
+  try {
+    raw = viewport.prefersReducedMotion ?? viewport['prefers-reduced-motion'] ?? viewport.reducedMotion;
+  } catch {
+    return 'no-preference';
+  }
+  return normalizeReducedMotionValue(raw);
+}
+
 function normalizeViewport(viewport) {
   const v = viewport && typeof viewport === 'object' ? viewport : {};
   const width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0;
   const height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0;
-  return { width, height };
+  const safeAreaInsets = viewport && typeof viewport === 'object'
+    ? getSafeAreaInsets(viewport)
+    : Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+  return { width, height, safeAreaInsets, prefersReducedMotion: normalizeReducedMotion(v) };
+}
+
+const SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i;
+
+function resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  if (typeof raw !== 'string' || !SAFE_AREA_ENV_CALL_RE.test(raw)) return null;
+  return resolveSafeAreaLengthPx(raw, viewport, {
+    evaluateMath: evaluateCalc,
+    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase },
+  });
 }
 
 /**
- * Evaluate a media query string (or `{minWidth,maxWidth,minHeight,maxHeight}`)
- * against a viewport. Comma-separated groups are OR; features inside a group
- * are AND. Unknown features fail closed (false).
+ * Evaluate a media query string (or
+ * `{minWidth,maxWidth,minHeight,maxHeight,prefersReducedMotion}`) against
+ * a viewport. Comma-separated groups are OR; features inside a group are
+ * AND. Unknown features fail closed (false). The viewport may carry
+ * `prefersReducedMotion` (`reduce` | `no-preference`, or boolean), which
+ * drives `(prefers-reduced-motion: reduce)`, `(prefers-reduced-motion:
+ * no-preference)` and the bare `(prefers-reduced-motion)` feature;
+ * the default is `no-preference` (M811).
  *
  * @param {string|object|Array|null|undefined} media
- * @param {{width:number,height:number}} viewport
+ * @param {{width:number,height:number,prefersReducedMotion?:string|boolean}} viewport
  * @returns {boolean}
  */
 export function matchesMedia(media, viewport) {
@@ -565,6 +635,8 @@ export function matchesMedia(media, viewport) {
     if (media.maxHeight !== undefined && !(vp.height <= Number(media.maxHeight))) return false;
     if (media.width !== undefined && vp.width !== Number(media.width)) return false;
     if (media.height !== undefined && vp.height !== Number(media.height)) return false;
+    if (media.prefersReducedMotion !== undefined
+      && normalizeReducedMotionValue(media.prefersReducedMotion) !== vp.prefersReducedMotion) return false;
     return true;
   }
   if (typeof media !== 'string') return false;
@@ -582,6 +654,15 @@ function matchMediaGroup(group, vp) {
     const p = part.trim().toLowerCase();
     if (!p) return false;
     if (p === 'all' || p === 'screen' || p === 'only screen') continue;
+    if (/^\(\s*prefers-reduced-motion\s*\)$/.test(p)) {
+      if (vp.prefersReducedMotion !== 'reduce') return false;
+      continue;
+    }
+    const motionValued = /^\(\s*prefers-reduced-motion\s*:\s*(reduce|no-preference)\s*\)$/.exec(p);
+    if (motionValued) {
+      if (vp.prefersReducedMotion !== motionValued[1]) return false;
+      continue;
+    }
     const m = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/.exec(p);
     if (!m) return false;
     const value = parseFloat(m[2]);
@@ -818,9 +899,27 @@ const UA_DECLS_BY_TAG = (() => {
   return byTag;
 })();
 
+const UA_HIDDEN_DECLS = Object.freeze(normalizeDeclarations(UA_HIDDEN_RULE.declarations).map((d) => Object.freeze({
+  prop: d.prop,
+  value: d.value,
+  important: d.important,
+  inline: false,
+  ua: true,
+  specificity: [0, 1, 0],
+  order: -999999,
+  index: 0,
+})));
+
 function collectUaDeclarations(node, out) {
   const tag = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
   if (!tag) return;
+  // M811: UA `[hidden] { display: none; }` — attribute-keyed, UA origin
+  // (below every author declaration) and attribute specificity, so author
+  // `display` rules and inline styles override it (display: inherit reads
+  // the parent computed display, initial reads the default block).
+  if (getAttribute(node, 'hidden') !== null || node.hidden === true) {
+    for (let i = 0; i < UA_HIDDEN_DECLS.length; i += 1) out.push(UA_HIDDEN_DECLS[i]);
+  }
   const list = UA_DECLS_BY_TAG.get(tag);
   if (!list) return;
   for (let i = 0; i < list.length; i += 1) out.push(list[i]);
@@ -923,6 +1022,10 @@ function buildLonghandMap(sortedWinners, lookup) {
 }
 
 function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  const base = percentBase === undefined ? viewport.width : percentBase;
+  if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
+    return resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, base);
+  }
   const len = parseLength(raw);
   if (!len) return null;
   if (len.unit === 'auto' || len.unit === 'none') return null;
@@ -930,7 +1033,7 @@ function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase
     parentFontSize,
     rootFontSize,
     viewport,
-    percentBase: percentBase === undefined ? viewport.width : percentBase,
+    percentBase: base,
   });
 }
 
@@ -1862,7 +1965,7 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint) {
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null) {
   // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
   // the box-extras record relevant even without a `transform-origin` longhand, so
   // the record can carry the CSS-default origin token explicitly. Downstream
@@ -1898,6 +2001,15 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   if (clipRaw !== undefined && clipRaw.trim().toLowerCase() !== 'none') {
     const parsed = parseClipPath(clipRaw);
     if (parsed !== null) clipPath = parsed;
+    else if (parentEntry && parentEntry.boxExtras && parentEntry.boxExtras.clipPath !== null && parentEntry.boxExtras.clipPath !== undefined) {
+      // M789: `clip-path: inherit` is already copied into `effective` by the
+      // generic inherit handling, so a non-none raw value here means the
+      // copied parent declaration failed to re-parse (e.g. it was itself
+      // inherited `none` or a symbolic calc() shape); fall back to the
+      // parent's structured clip. A parent with no clip (clipPath null)
+      // yields null (CSS initial), which is the resolved value.
+      clipPath = parentEntry.boxExtras.clipPath;
+    }
   }
   const filterOpts = {
     currentColor: color,
@@ -2376,9 +2488,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const prop of Object.keys(UNIT_SLOTS)) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
+    const slot = UNIT_SLOTS[prop];
+    if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
+      const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
+      const px = resolveEnvLengthPx(raw, parentFontSize, remBase, viewport, percentBase);
+      if (px === null || !Number.isFinite(px)) continue;
+      writeStyleU32(rec, slot, UNIT.PX);
+      writeStyleF32(rec, slot + 1, px);
+      continue;
+    }
     const len = parseLength(raw);
     if (!len) continue;
-    const slot = UNIT_SLOTS[prop];
     if (len.unit === 'none') {
       if (prop !== 'max-width' && prop !== 'max-height') continue;
       writeStyleU32(rec, slot, UNIT.NONE);
@@ -2552,7 +2672,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry);
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -2562,8 +2682,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
   // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
-  // descendants and pseudo-elements: when the parent's resolved value changes
-  // (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
+  // descendants and pseudo-elements, `cp` covers explicit `clip-path: inherit`
+  // (M789): when the parent's resolved value changes (DIRTY.STYLE-only update),
+  // its fingerprint changes and children re-resolve.
   const inheritedFingerprint = JSON.stringify({
     fs: fontSize,
     rfs: rootFontSizeForChildren,
@@ -2576,6 +2697,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     tp: textPaint,
     ma: marginAuto,
     ct: contentRaw,
+    cp: boxExtras ? boxExtras.clipPath : null,
   });
 
   return {
@@ -3028,7 +3150,8 @@ export class StyleResolver {
   _prepareContext(options) {
     const viewport = normalizeViewport(options && options.viewport);
     const pseudoStates = options && options.pseudoStates !== undefined ? options.pseudoStates : null;
-    const contextKey = `${viewport.width}x${viewport.height}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
+    const sa = viewport.safeAreaInsets;
+    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
     return { viewport, pseudoStates, contextKey };
   }
 

@@ -158,16 +158,17 @@ test('M592-G2 negative oscillator and buffer-source times reject, zero passes', 
   shim.dispose();
 });
 
-// M592-G3: BufferSource.start rejects a buffer that is not buffer-like
+// M592-G3: BufferSource rejects a buffer that is not buffer-like
 // (no finite duration / no getChannelData) instead of silently starting.
-test('M592-G3 buffer source start rejects non-buffer shapes', () => {
+// M805: the rejection moved from start() to the buffer assignment itself
+// (same INVALID_STATE code), matching native assignment semantics.
+test('M592-G3 buffer source rejects non-buffer shapes at assignment', () => {
   const { shim } = makeShim();
   const ctx = new shim.AudioContext();
   const badShapes = [{ duration: 1 }, { getChannelData: () => new Float32Array(1) }, 'nope', 42];
   for (const shape of badShapes) {
     const src = ctx.createBufferSource();
-    src.buffer = shape;
-    assert.throws(() => src.start(0), hasCode(CODES.INVALID_STATE));
+    assert.throws(() => { src.buffer = shape; src.start(0); }, hasCode(CODES.INVALID_STATE));
   }
   const good = ctx.createBufferSource();
   good.buffer = ctx.createBuffer(1, 10, 48000);

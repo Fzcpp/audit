@@ -1,15 +1,20 @@
 /**
  * 选择器查询引擎：tag、#id、.class、[attr 及 = / ~= / |= / ^= / $= / *= 运算]、
- * `*` 与后代/`>`/`+`/`~` 组合、逗号列表、`:not(simple)`、`:first-child`、`:last-child`、
+ * `*` 与后代/`>`/`+`/`~` 组合、逗号列表、`:not(<列表>)`、`:first-child`、`:last-child`、
  * `:only-child`、`:nth-child(an+b|odd|even)`、`:nth-last-child(...)`、
  * `:first-of-type`/`:last-of-type`/`:only-of-type`、`:nth-of-type(...)`/`:nth-last-of-type(...)`、
  * `:empty`（无子元素与非空白文本）、`:root`（文档根元素）、`:scope`（作用域元素本身）、
  * `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:visited`/`:target`、
- * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional` 等状态伪类。
+ * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional`/`:invalid`/`:valid`/
+ * `:in-range`/`:out-of-range`/`:indeterminate`/`:default`/`:placeholder-shown` 等状态伪类。
+ * 关系伪类（M798）：`:is(...)`/`:where(...)`/`:matches(...)` 选择器列表、
+ * `:has(<rel>)` 相对选择器（前导 `>`/`+`/`~` 或后代）、`:not(<列表>)` 与
+ * `:nth-*(An+B of <selector>)` 子句均展开匹配；`:has` 的兄弟/子代锚定按相对
+ * 选择器规范以自身为锚点求值。
  *
  * 语法错误抛 SelectorSyntaxError（TypeError 子类，带 code='ERR_SELECTOR_SYNTAX'）；
- * 合法但未实现的选择器（如 :is/:has/:nth-child(An+B of S)/:not(复杂选择器)）不抛错，
- * 匹配结果按「不匹配」处理（querySelector 返回 null，querySelectorAll 返回空列表）。
+ * 合法但未实现的伪类（如 :dir(...)、未知伪类）不抛错，匹配结果按「不匹配」
+ * 处理（querySelector 返回 null，querySelectorAll 返回空列表）。
  * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
  * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
  * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
@@ -204,43 +209,42 @@ export function parseNth(arg, selector) {
   const b = m[2] ? Number(m[2]) : 0;
   return { a, b };
 }
-/** 判断 :nth-child() 参数是否带 CSS4 `of <selector>` 子句（含顶层 `of` 词元）。 */
-function hasNthOfClause(text) {
+/** 拆分 :nth-child() 的 `An+B of <selector>` 子句（M798）：返回
+ *  { nthText, ofText } 或 null（无顶层 `of` 词元时）。多个顶层 `of` 视为
+ *  语法错误（由调用方 parseNth 兜底抛错时先在此拦截）。 */
+function splitNthOfClause(text) {
+  const s = String(text == null ? '' : text);
   let depth = 0;
   let quote = null;
   let token = '';
-  const unit = (t) => t.toLowerCase() === 'of';
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
+  let tokenStart = 0;
+  const hits = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
     if (c === '\\') {
-      const end = skipEscapeEnd(text, i);
-      token += text.slice(i, end);
+      const end = skipEscapeEnd(s, i);
+      if (token === '') tokenStart = i;
+      token += s.slice(i, end);
       i = end - 1;
       continue;
     }
     if (quote) { token += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; token += c; continue; }
-    if (c === '(' || c === '[') { depth++; token += c; continue; }
+    if (c === '"' || c === "'") { if (token === '') tokenStart = i; quote = c; token += c; continue; }
+    if (c === '(' || c === '[') { if (token === '') tokenStart = i; depth++; token += c; continue; }
     if (c === ')' || c === ']') { depth--; token += c; continue; }
-    if (depth === 0 && /\s/.test(c)) { if (unit(token)) return true; token = ''; continue; }
+    if (depth === 0 && /\s/.test(c)) {
+      if (token.toLowerCase() === 'of') hits.push({ start: tokenStart, end: i });
+      token = '';
+      continue;
+    }
+    if (token === '') tokenStart = i;
     token += c;
   }
-  return unit(token);
-}
-/** 判断参数是否含顶层组合符/空白（即复杂选择器，而非单个 compound）。 */
-function hasTopLevelCombinator(text) {
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '\\') { i = skipEscapeEnd(text, i) - 1; continue; }
-    if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === '(' || c === '[') { depth++; continue; }
-    if (c === ')' || c === ']') { depth--; continue; }
-    if (depth === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) return true;
-  }
-  return false;
+  if (token.toLowerCase() === 'of') hits.push({ start: tokenStart, end: s.length });
+  if (hits.length === 0) return null;
+  if (hits.length > 1) throw new SelectorSyntaxError(`invalid :nth-child() argument "${text}"`, text);
+  const [hit] = hits;
+  return { nthText: s.slice(0, hit.start).trim(), ofText: s.slice(hit.end).trim() };
 }
 function matchNth(index1Based, a, b) {
   if (a === 0) return index1Based === b;
@@ -253,7 +257,7 @@ const STATE_PSEUDOS = new Set([
   'hover', 'active', 'focus', 'focus-visible', 'focus-within', 'visited', 'target',
   'checked', 'disabled', 'enabled', 'required', 'optional', 'indeterminate',
   'default', 'read-only', 'read-write', 'placeholder-shown', 'autofill',
-  'user-invalid', 'user-valid',
+  'user-invalid', 'user-valid', 'valid', 'invalid', 'in-range', 'out-of-range',
 ]);
 const STRUCTURAL_PSEUDOS = new Set([
   'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
@@ -329,20 +333,27 @@ export function parseCompound(text, selector) {
         arg = rest.slice(consumed + 1, close).trim();
         consumed = close + 1;
       }
-      if (name === 'not') {
-        if (arg == null || arg === '') throw new SelectorSyntaxError(':not() requires a simple selector argument', selector);
-        if (splitTopLevel(arg, ',').length > 1) {
-          // :not(a, b) 选择器列表语法合法但本实现不展开，按未实现处理。
-          compound.unsupported = true;
-        } else if (hasTopLevelCombinator(arg)) {
-          // CSS4 允许 :not(div > span) 这类复杂选择器参数：先校验语法，再按未实现处理。
-          parseComplexSelector(arg, selector);
-          compound.unsupported = true;
-        } else {
-          const inner = parseCompound(arg, selector);
-          if (inner.unsupported) compound.unsupported = true;
-          compound.pseudos.push({ name, arg: inner });
-        }
+      if (name === 'not' || name === 'is' || name === 'where' || name === 'matches') {
+        // M798：:not/:is/:where 接受选择器列表（含复杂选择器），逐成员解析为
+        // complex groups 供匹配期求值；空参数/空成员为语法错误。
+        if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires a selector argument`, selector);
+        const memberTexts = splitTopLevel(arg, ',').map((t) => t.trim());
+        if (memberTexts.some((t) => t === '')) throw new SelectorSyntaxError(`:${name}() has an empty selector in its list`, selector);
+        const groups = memberTexts.map((t) => parseComplexSelector(t, selector));
+        compound.pseudos.push({ name, groups });
+      } else if (name === 'has') {
+        // M798：:has(<relative-selector-list>)。每成员以前导组合符锚定（缺省后代）。
+        if (arg == null || arg === '') throw new SelectorSyntaxError(':has() requires a selector argument', selector);
+        const memberTexts = splitTopLevel(arg, ',').map((t) => t.trim());
+        if (memberTexts.some((t) => t === '')) throw new SelectorSyntaxError(':has() has an empty selector in its list', selector);
+        const rels = memberTexts.map((t) => {
+          let comb = ' ';
+          let body = t;
+          const lead = /^([>+~])\s*/.exec(body);
+          if (lead) { comb = lead[1]; body = body.slice(lead[0].length); if (!body) throw new SelectorSyntaxError(':has() relative selector must not end with a combinator', selector); }
+          return { combinator: comb, parts: parseComplexSelector(body, selector) };
+        });
+        compound.pseudos.push({ name, rels });
       } else if (name === 'first-child' || name === 'last-child' || name === 'only-child'
         || name === 'first-of-type' || name === 'last-of-type' || name === 'only-of-type'
         || name === 'empty' || name === 'root' || name === 'scope') {
@@ -350,9 +361,15 @@ export function parseCompound(text, selector) {
         compound.pseudos.push({ name });
       } else if (name === 'nth-child' || name === 'nth-last-child' || name === 'nth-of-type' || name === 'nth-last-of-type') {
         if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires an argument`, selector);
-        if (hasNthOfClause(arg)) {
-          // CSS4 `:nth-child(An+B of <selector>)`：语法合法但本实现不展开，按未实现处理。
-          compound.unsupported = true;
+        // M798：`An+B of <selector>` 子句——拆出 An+B 与 of 后选择器列表，
+        // 匹配期在兄弟序列中先按 of 选择器过滤再按 An+B 计位。
+        const ofGroup = splitNthOfClause(arg);
+        if (ofGroup) {
+          const nth = parseNth(ofGroup.nthText, selector);
+          const ofTexts = splitTopLevel(ofGroup.ofText, ',').map((t) => t.trim());
+          if (ofTexts.some((t) => t === '')) throw new SelectorSyntaxError(`:${name}() of clause has an empty selector`, selector);
+          const ofGroups = ofTexts.map((t) => parseComplexSelector(t, selector));
+          compound.pseudos.push({ name, a: nth.a, b: nth.b, ofGroups });
         } else {
           const nth = parseNth(arg, selector);
           compound.pseudos.push({ name, a: nth.a, b: nth.b });
@@ -361,7 +378,7 @@ export function parseCompound(text, selector) {
         if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
         compound.pseudos.push({ name });
       } else {
-        // 合法但未实现的伪类（如 :is/:where/:has/:dir）：不抛错，按不匹配处理。
+        // 合法但未实现的伪类（如 :dir(...)、未知伪类）：不抛错，按不匹配处理。
         compound.unsupported = true;
       }
       i += consumed; continue;
@@ -533,34 +550,40 @@ function isContentEditableTrue(el) {
   }
   return false;
 }
+/** nth-of-type/nth-child 的 of 过滤序（M798）：ofGroups 存在时仅保留命中
+ *  of 选择器的兄弟；el 本身未命中 of 时直接不匹配（规范：of S 中元素才计位）。 */
+function filteredSiblings(el, sibs, p, scopeRoot) {
+  if (!p.ofGroups) return sibs;
+  return sibs.filter((s) => matchesAnyGroup(s, p.ofGroups, scopeRoot));
+}
+function nthOfMatches(el, sibs, p, scopeRoot, fromEnd) {
+  if (p.ofGroups && !matchesAnyGroup(el, p.ofGroups, scopeRoot)) return false;
+  const list = filteredSiblings(el, sibs, p, scopeRoot);
+  const idx = list.indexOf(el);
+  if (idx < 0) return false;
+  return matchNth(fromEnd ? list.length - idx : idx + 1, p.a, p.b);
+}
 function matchesPseudo(el, p, scopeRoot) {
-  if (p.name === 'not') return !matchesCompound(el, p.arg, scopeRoot);
+  if (p.name === 'not') {
+    if (p.groups) return !matchesAnyGroup(el, p.groups, scopeRoot);
+    return !matchesCompound(el, p.arg, scopeRoot);
+  }
+  if (p.name === 'is' || p.name === 'where' || p.name === 'matches') {
+    return matchesAnyGroup(el, p.groups, scopeRoot);
+  }
+  if (p.name === 'has') {
+    return p.rels.some((rel) => matchesHasRelative(el, rel, scopeRoot));
+  }
   if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
   if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
   if (p.name === 'only-child') { const sibs = elementSiblings(el); return sibs.length === 1 && sibs[0] === el; }
-  if (p.name === 'nth-child') {
-    const sibs = elementSiblings(el);
-    const idx = sibs.indexOf(el);
-    return idx >= 0 && matchNth(idx + 1, p.a, p.b);
-  }
-  if (p.name === 'nth-last-child') {
-    const sibs = elementSiblings(el);
-    const idx = sibs.indexOf(el);
-    return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
-  }
+  if (p.name === 'nth-child') return nthOfMatches(el, elementSiblings(el), p, scopeRoot, false);
+  if (p.name === 'nth-last-child') return nthOfMatches(el, elementSiblings(el), p, scopeRoot, true);
   if (p.name === 'first-of-type') { const sibs = sameTypeSiblings(el); return sibs[0] === el; }
   if (p.name === 'last-of-type') { const sibs = sameTypeSiblings(el); return sibs[sibs.length - 1] === el; }
   if (p.name === 'only-of-type') { const sibs = sameTypeSiblings(el); return sibs.length === 1 && sibs[0] === el; }
-  if (p.name === 'nth-of-type') {
-    const sibs = sameTypeSiblings(el);
-    const idx = sibs.indexOf(el);
-    return idx >= 0 && matchNth(idx + 1, p.a, p.b);
-  }
-  if (p.name === 'nth-last-of-type') {
-    const sibs = sameTypeSiblings(el);
-    const idx = sibs.indexOf(el);
-    return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
-  }
+  if (p.name === 'nth-of-type') return nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, false);
+  if (p.name === 'nth-last-of-type') return nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, true);
   if (p.name === 'empty') {
     for (const c of el.childNodes || []) {
       if (c.nodeType === 1) return false;
@@ -637,7 +660,217 @@ function matchesPseudo(el, p, scopeRoot) {
     if (active === el) return true;
     return typeof el.contains === 'function' && el.contains(active);
   }
+  // :valid/:invalid（M798）：与 nodes.mjs willValidate 同候选族（input/textarea/
+  // select/button 且非 barred）；validity.valid 派生。非候选恒双不命中。
+  // :in-range/:out-of-range：仅 number/range 且有 min/max/step 数值约束时，
+  // 数值落入 [min,max]（含端点、step 不计）为 in-range；无可比约束双不命中。
+  // :indeterminate/:default/:placeholder-shown 同口径派生；_pseudo 注入优先强制。
+  if (p.name === 'valid' || p.name === 'invalid') {
+    if (hasPseudo(el, p.name)) return true;
+    if (!el || typeof el.willValidate !== 'boolean' || !el.validity) return false;
+    if (!el.willValidate) return false;
+    return p.name === 'valid' ? el.validity.valid === true : el.validity.valid !== true;
+  }
+  if (p.name === 'in-range' || p.name === 'out-of-range') {
+    if (hasPseudo(el, p.name)) return true;
+    if (!el || el._tagLower !== 'input') return false;
+    const it = inputTypeOf(el);
+    if (it !== 'number' && it !== 'range') return false;
+    if (el.value === '' || el.value === undefined || el.value === null) return false;
+    const num = Number(el.value);
+    if (!Number.isFinite(num)) return false;
+    const minRaw = readAttr(el, 'min');
+    const maxRaw = readAttr(el, 'max');
+    const minN = minRaw != null && String(minRaw).trim() !== '' ? Number(minRaw) : NaN;
+    const maxN = maxRaw != null && String(maxRaw).trim() !== '' ? Number(maxRaw) : NaN;
+    const hasMin = Number.isFinite(minN);
+    const hasMax = Number.isFinite(maxN);
+    if (!hasMin && !hasMax) return false;
+    const under = hasMin && num < minN;
+    const over = hasMax && num > maxN;
+    return p.name === 'in-range' ? !(under || over) : (under || over);
+  }
+  if (p.name === 'indeterminate') {
+    if (hasPseudo(el, 'indeterminate')) return true;
+    if (!el || el._tagLower !== 'input') return false;
+    const it = inputTypeOf(el);
+    if (it !== 'checkbox' && it !== 'radio') return false;
+    return el.indeterminate === true;
+  }
+  if (p.name === 'default') {
+    if (hasPseudo(el, 'default')) return true;
+    return isDefaultElement(el);
+  }
+  if (p.name === 'placeholder-shown') {
+    if (hasPseudo(el, 'placeholder-shown')) return true;
+    if (!el || (el._tagLower !== 'input' && el._tagLower !== 'textarea')) return false;
+    if (!hasAttr(el, 'placeholder')) return false;
+    const v = el.value;
+    return v === '' || v === undefined || v === null;
+  }
   return hasPseudo(el, p.name);
+}
+/** :default（M798，Selectors L4 §12.2）：checked radio/checkbox-input（checked
+ *  内容属性）、带 selected 内容属性的 option、form 的默认按钮（首个 type=submit
+ *  的 input/button listed 控件）。input 选中态以 checked IDL 为准（与 :checked
+ *  同口径），option 以 selected 属性为准（defaultSelected）。 */
+function isDefaultElement(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el._tagLower;
+  if (tag === 'input') {
+    const it = inputTypeOf(el);
+    if ((it === 'checkbox' || it === 'radio') && hasAttr(el, 'checked')) return true;
+    if (it === 'submit') return isDefaultButton(el);
+    return false;
+  }
+  if (tag === 'option') return hasAttr(el, 'selected');
+  if (tag === 'button') return isDefaultButton(el);
+  return false;
+}
+function isDefaultButton(el) {
+  // 表单内首个 submit 型控件为默认按钮；无 form 所有者时仅当自身即表单首个
+  // submit 控件（游离树序首个）。与 formOwnerOf 无直接导入依赖：沿树找 form。
+  let form = el.parentNode;
+  let root = el;
+  while (root.parentNode) root = root.parentNode;
+  while (form && !(form.nodeType === 1 && form._tagLower === 'form')) form = form.parentNode;
+  let firstSubmit = null;
+  const visit = (node) => {
+    if (firstSubmit) return;
+    if (node.nodeType === 1 && node !== el) {
+      const t = node._tagLower;
+      const isSubmit = (t === 'input' && inputTypeOf(node) === 'submit')
+        || (t === 'button' && (String((node._attrs && node._attrs.get('type')) || 'submit').toLowerCase() === 'submit'));
+      if (isSubmit) {
+        // 跳过嵌套 form 内的控件（最近祖先 form 非本 form 时不计）。
+        let anc = node.parentNode;
+        let nearestForm = null;
+        while (anc) { if (anc.nodeType === 1 && anc._tagLower === 'form') { nearestForm = anc; break; } anc = anc.parentNode; }
+        if (form ? nearestForm === form : nearestForm === null) { firstSubmit = node; return; }
+      }
+    }
+    for (const c of node.childNodes || []) {
+      if (firstSubmit) return;
+      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+    }
+  };
+  visit(root);
+  if (firstSubmit) return compareTreeOrderSafe(el, firstSubmit) < 0;
+  // 无其它 submit 控件时，自身即首个（若为 submit 型）。
+  const selfT = el._tagLower;
+  if (selfT === 'input') return inputTypeOf(el) === 'submit';
+  if (selfT === 'button') return String((el._attrs && el._attrs.get('type')) || 'submit').toLowerCase() === 'submit';
+  return false;
+}
+function compareTreeOrderSafe(a, b) {
+  const pa = []; let cur = a;
+  while (cur) { pa.push(cur); cur = cur.parentNode; }
+  const pb = []; cur = b;
+  while (cur) { pb.push(cur); cur = cur.parentNode; }
+  pa.reverse(); pb.reverse();
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] !== pb[i]) {
+      const parent = pa[i - 1];
+      const sibs = parent && parent.childNodes ? parent.childNodes : [];
+      return sibs.indexOf(pa[i]) - sibs.indexOf(pb[i]);
+    }
+  }
+  return pa.length - pb.length;
+}
+/** :has 相对选择器求值（M798）：锚点 el 的后代/子代/后续兄弟中存在命中
+ *  parts 末端 compound 且整链可回溯到锚点的元素。parts 为 parseComplexSelector
+ *  结果（首项 combinator 恒 null）；rel.combinator 为前导组合符。 */
+function matchesHasRelative(anchor, rel, scopeRoot) {
+  const parts = rel.parts;
+  let candidates;
+  if (rel.combinator === '>') {
+    // 全部后代为候选（末端元素可深于一层）；首段经 idx===0 的父锚定校验保证
+    // 首段确为 anchor 的直接子元素（M798 r1 修正：仅直子候选会漏掉
+    // `:has(> p > span)` 这类多级链）。
+    candidates = collectDescendants(anchor);
+  } else if (rel.combinator === '+' || rel.combinator === '~') {
+    candidates = [];
+    let sib = nextElementSiblingOf(anchor);
+    if (rel.combinator === '+') {
+      if (sib) candidates.push(sib);
+    } else {
+      while (sib) { candidates.push(sib); sib = nextElementSiblingOf(sib); }
+    }
+    // 兄弟候选的后代亦须纳入（相对链可向后代深入）。
+    const expanded = [];
+    for (const c of candidates) { expanded.push(c); expanded.push(...collectDescendants(c)); }
+    candidates = expanded;
+  } else {
+    candidates = collectDescendants(anchor);
+  }
+  return candidates.some((cand) => matchesHasChainFromAnchor(cand, parts, parts.length - 1, anchor, rel.combinator, scopeRoot));
+}
+function collectDescendants(root) {
+  const out = [];
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType === 1) out.push(c);
+      if (c.nodeType === 1 || c.nodeType === 11) walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+function nextElementSiblingOf(el) {
+  if (!el.parentNode) return null;
+  const sibs = el.parentNode.childNodes;
+  for (let i = sibs.indexOf(el) + 1; i < sibs.length; i++) if (sibs[i].nodeType === 1) return sibs[i];
+  return null;
+}
+function matchesHasChainFromAnchor(el, parts, idx, anchor, leadCombinator, scopeRoot) {
+  if (!matchesCompound(el, parts[idx].compound, anchor)) return false;
+  if (idx === 0) {
+    // 首段须经前导组合符直接锚定到 anchor。
+    if (leadCombinator === '>') return el.parentNode === anchor;
+    if (leadCombinator === '+') return prevElementSiblingOfHas(el) === anchor;
+    if (leadCombinator === '~') {
+      let sib = prevElementSiblingOfHas(el);
+      while (sib) { if (sib === anchor) return true; sib = prevElementSiblingOfHas(sib); }
+      return false;
+    }
+    // 后代：el 须为 anchor 后代（候选已限定在子树内，含直接子）。
+    let cur = el.parentNode;
+    while (cur) { if (cur === anchor) return true; cur = cur.parentNode; }
+    return false;
+  }
+  const comb = parts[idx].combinator;
+  if (comb === '>') {
+    const par = el.parentNode;
+    return isElement(par) && matchesHasChainFromAnchor(par, parts, idx - 1, anchor, leadCombinator, scopeRoot);
+  }
+  if (comb === ' ') {
+    let par = el.parentNode;
+    while (par) {
+      if (matchesHasChainFromAnchor(par, parts, idx - 1, anchor, leadCombinator, scopeRoot)) return true;
+      par = par.parentNode;
+    }
+    return false;
+  }
+  if (comb === '+') {
+    const sib = prevElementSiblingOfHas(el);
+    return sib ? matchesHasChainFromAnchor(sib, parts, idx - 1, anchor, leadCombinator, scopeRoot) : false;
+  }
+  if (comb === '~') {
+    let sib = prevElementSiblingOfHas(el);
+    while (sib) {
+      if (matchesHasChainFromAnchor(sib, parts, idx - 1, anchor, leadCombinator, scopeRoot)) return true;
+      sib = prevElementSiblingOfHas(sib);
+    }
+    return false;
+  }
+  return false;
+}
+function prevElementSiblingOfHas(el) {
+  if (!el.parentNode) return null;
+  const kids = el.parentNode.childNodes;
+  for (let i = kids.indexOf(el) - 1; i >= 0; i--) if (kids[i].nodeType === 1) return kids[i];
+  return null;
 }
 function matchesAttr(el, a) {
   const v = readAttr(el, a.name);

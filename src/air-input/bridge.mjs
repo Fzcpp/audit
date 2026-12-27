@@ -79,7 +79,15 @@
  *   目标为准）、且 `pointerdown` 与 `pointerup` 都未被 `preventDefault()`，则在 `pointerup`（以及兼容
  *   `mouseup`）之后向 click 目标派发 `click`（bubbles/cancelable，`detail` 连续计数）。
  * - 显式鼠标通道的 `mousedown→mouseup` 使用同一规则合成 click；`detail` 在同一目标、`clickIntervalMs`
- *   （默认 500ms）内且与上次点击落点距离 ≤ 阈值时递增，否则重置为 1。
+ *   （默认 500ms）内且与上次点击落点距离 ≤ 链半径时递增，否则重置为 1（M799：链半径取
+ *   `max(5px, clickThresholdPx)`，与 UI Events 双击近似 5px 对齐；阈值调大时仍胜出）。
+ * - `dblclick`（M799）：同目标第二次连续主按键点击（`detail` 达 2）在 `click(2)` 之后向同一
+ *   目标补发 `dblclick`（`detail` 2、bubbles/cancelable、button 0），第三击起不重复；click 被
+ *   `preventDefault()` 不抑制 dblclick 派发（合成独立）。触摸链同样适用。
+ * - `auxclick`（M799）：button 1/2（中/右键）按压未移动、未被阻止、down/up 同目标（或捕获）
+ *   时在 `pointerup`/`mouseup` 之后向目标派发 `auxclick`（`detail` 1、bubbles/cancelable、对应
+ *   button），不合成 `click`、无 checkbox/summary 默认动作，并作废主按键双击链。此前中/右键
+ *   松开静默（含 `stats` 无计数）即本条补齐。
  *
  * ## 伪类与焦点
  * - hover：鼠标/笔的 `pointermove`/`pointerdown`/`mousemove`/`mousedown` 同步 `:hover` 到目标祖先链
@@ -324,7 +332,7 @@ export function createAirInputBridge(options = {}) {
     mousedown: 0, mousemove: 0, mouseup: 0,
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
     wheel: 0, contextmenu: 0, keydown: 0, keyup: 0,
-    clicks: 0, keyboardClicks: 0, compatMouse: 0, suppressedDuplicates: 0,
+    clicks: 0, keyboardClicks: 0, dblclicks: 0, auxclicks: 0, compatMouse: 0, suppressedDuplicates: 0,
     hitTests: 0, hits: 0, misses: 0,
     focusChanges: 0, blurChanges: 0, tabMoves: 0,
     captureSets: 0, captureReleases: 0, implicitCaptures: 0,
@@ -370,6 +378,10 @@ export function createAirInputBridge(options = {}) {
   let labelActivationDepth = 0;
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
+  // M799：连续点击计数（dblclick/auxclick 合成）。detail 链沿用 nextClickDetail，
+  // 双击/辅助点击在 click 之后按规范次序补发（detail 2 / 任意键），并带
+  // 上次可点击按压的 button 与落点。
+  let lastClickButton = null;
   // M722：外部程序化 focus()/blur() 的追踪态（收口 bridge.mjs 旧「已知边界」）。
   // lastExternalFocusOwner：桥外最后观察到的真实焦点归属者（元素或 body/null），
   // 用于在捕获阶段为外部 focus/blur 补 relatedTarget 并在派发后合成冒泡对偶。
@@ -755,6 +767,17 @@ export function createAirInputBridge(options = {}) {
         }
       }
     }
+    // M799：Space 按压期间当前焦点元素（按钮类）同样进入 :active（浏览器在
+    // Space keyup 激活前保持按下态）。焦点易主/失焦后归属门不再放行，
+    // reconcileFocusPseudo 末尾的链重算即时回收（不依赖后续 keyup）。
+    if (spacePressPending && spacePressPending === activeElementNode()) {
+      for (const node of elementChainOf(spacePressPending)) {
+        if (!nextSet.has(node)) {
+          nextSet.add(node);
+          nextArr.push(node);
+        }
+      }
+    }
     applyPseudoDiff(activeSet, nextSet, 'active');
     activeSet = nextSet;
     activeChain = nextArr;
@@ -1012,6 +1035,9 @@ export function createAirInputBridge(options = {}) {
         bridgeWithinNodes.add(node);
       }
     }
+    // M799 round2：焦点对账同时重算 :active 链——外部 focus()/blur() 易主后
+    // Space 按压链归属门失效，须即时回收而非等到 keyup（指针链不受影响）。
+    recomputeActiveChain();
     syncFocusObserver();
   }
 
@@ -1995,6 +2021,15 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- click 合成 ----
+  // M799：双击链落点距离与移动阈值无关（UI Events 规范近似 5px；这里取
+  // max(5, clickThresholdPx)——阈值仅在宿主把阈值调大到 >5 时继续胜出，默认
+  // 4px 时链距离为规范的 5px）。此前复用 clickThresholdPx 使 4–5px 内的合法
+  // 第二击错误地重置 detail 且不发 dblclick。
+  const CLICK_CHAIN_MAX_PX = 5;
+  function clickChainRadius() {
+    return Math.max(CLICK_CHAIN_MAX_PX, clickThresholdPx);
+  }
+
   function nextClickDetail(target, x, y, timeStamp) {
     const prev = state.lastClick;
     let detail = 1;
@@ -2003,7 +2038,7 @@ export function createAirInputBridge(options = {}) {
       && prev.target === target
       && timeStamp - prev.timeStamp >= 0
       && timeStamp - prev.timeStamp <= clickIntervalMs
-      && distanceBetween(prev.x, prev.y, x, y) <= clickThresholdPx
+      && distanceBetween(prev.x, prev.y, x, y) <= clickChainRadius()
     ) {
       detail = prev.detail + 1;
     }
@@ -2013,7 +2048,36 @@ export function createAirInputBridge(options = {}) {
 
   function synthesizeClick(plan) {
     const { target, x, y, pointerId, pointerType, timeStamp, norm } = plan;
+    const button = plan.button !== undefined ? plan.button : 0;
+    if (button === 1 || button === 2) {
+      // M799：中/右键不合成 click；松开且未移动时补发 auxclick（UI Events：
+      // auxclick button 1/2, detail 1, bubbles/cancelable）。同时作废主按键
+      // 双击链（换键后 detail 不得跨键递增），且不走 checkbox/summary 默认动作
+      // （auxclick 无激活行为）。
+      lastClickButton = button;
+      state.lastClick = null;
+      const aux = buildEvent('auxclick', {
+        bubbles: true,
+        cancelable: true,
+        x,
+        y,
+        button,
+        buttons: 0,
+        detail: 1,
+        pointerId,
+        pointerType,
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+        timeStamp,
+      });
+      dispatchEventSafe(target, aux);
+      stats.auxclicks = (stats.auxclicks || 0) + 1;
+      return !aux.defaultPrevented;
+    }
     const detail = nextClickDetail(target, x, y, timeStamp);
+    lastClickButton = button;
     const ev = buildEvent('click', {
       bubbles: true,
       cancelable: true,
@@ -2030,7 +2094,33 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp,
     });
-    return dispatchClickWithDefaultAction(target, ev, norm, 'pointer', 0, false);
+    const ok = dispatchClickWithDefaultAction(target, ev, norm, 'pointer', 0, false);
+    // M799：dblclick（UI Events）：第二次连续主按键点击（detail 2）之后在
+    // 同一目标补发 dblclick（detail 2, bubbles/cancelable, button 0）；浏览器
+    // 次序 click(1) → click(2) → dblclick，第三击起不重复。click 被阻止时
+    // 仍由默认动作回滚决定——dblclick 独立派发、不受 click 阻止影响
+    // （规范中 dblclick 合成不以 click 未取消为条件）。
+    if (detail === 2) {
+      const dbl = buildEvent('dblclick', {
+        bubbles: true,
+        cancelable: true,
+        x,
+        y,
+        button: 0,
+        buttons: 0,
+        detail: 2,
+        pointerId,
+        pointerType,
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+        timeStamp,
+      });
+      dispatchEventSafe(target, dbl);
+      stats.dblclicks = (stats.dblclicks || 0) + 1;
+    }
+    return ok;
   }
 
   // ---- 指针通道 ----
@@ -2238,15 +2328,17 @@ export function createAirInputBridge(options = {}) {
       let clickTarget = null;
       if (captureTarget) clickTarget = captureTarget;
       else if (press.downTarget === target) clickTarget = target;
+      // M799：button 0 → click（+ dblclick 链）；button 1/2 → auxclick。
+      // 两者同门控（未移动/未阻止/同目标或捕获），btn 3/4 不合成。
       if (
-        press.button === 0
+        (press.button === 0 || press.button === 1 || press.button === 2)
         && !movedTooFar
         && clickTarget
         && !press.defaultPrevented
         && !ev.defaultPrevented
       ) {
         clickPlan = {
-          target: clickTarget, x, y, pointerId, pointerType, timeStamp: norm.timeStamp, norm,
+          target: clickTarget, x, y, pointerId, pointerType, timeStamp: norm.timeStamp, norm, button: press.button,
         };
       }
     }
@@ -2465,14 +2557,14 @@ export function createAirInputBridge(options = {}) {
     if (press) {
       const movedTooFar = press.moved || distanceBetween(press.downX, press.downY, x, y) > clickThresholdPx;
       if (
-        press.button === 0
+        (press.button === 0 || press.button === 1 || press.button === 2)
         && !movedTooFar
         && press.downTarget === target
         && !press.defaultPrevented
         && !ev.defaultPrevented
       ) {
         clickPlan = {
-          target, x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, norm,
+          target, x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, norm, button: press.button,
         };
       }
     }
@@ -2807,13 +2899,19 @@ export function createAirInputBridge(options = {}) {
     if (phase === 'keydown' && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
       spacePressPending = activeFocusable && !ev.defaultPrevented
         && isActivatableForKey(active, true) ? active : null;
+      // M799：Space 按下后焦点元素进入 :active（与指针按压链同一通道）；
+      // keyup 落定（激活或作废）在下方分支统一回收。
+      recomputeActiveChain();
     }
     if (phase === 'keydown' && !ev.defaultPrevented) {
       if (norm.key === 'Tab') {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
+        // M799 round2：Tab 移焦后立即重算 :active（Space 按压链随焦点易主回收）。
+        recomputeActiveChain();
       } else if (isRadioArrowKey(norm.key) && activeFocusable
         && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
         moveRadioSelectionByArrow(active, norm.key);
+        recomputeActiveChain();
       } else if (isActivationKey(norm.key, norm.code) && !isSpaceActivationKey(norm.key, norm.code)
         && !norm.repeat) {
         // Enter（非 Space 家族）：keydown 激活链接/按钮/summary（M687/M698 提升保留）。
@@ -2825,12 +2923,16 @@ export function createAirInputBridge(options = {}) {
       && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
       const toClick = spacePressPending;
       spacePressPending = null;
+      // M799：抬起回收键盘 :active（在合成 click 之前落定，与指针链一致；
+      // 漂移后焦点已易主时 pending 元素也不再入链——recompute 的归属门）。
+      recomputeActiveChain();
       if (toClick && activeFocusable && active === toClick
         && isActivatableForKey(toClick, true)) {
         dispatchKeyboardClick(toClick, norm);
       }
     } else if (phase === 'keyup') {
       spacePressPending = null;
+      recomputeActiveChain();
     }
     stats[phase] += 1;
     recordLastEvent(phase, { timeStamp: norm.timeStamp, key: norm.key, code: norm.code });
@@ -2850,6 +2952,9 @@ export function createAirInputBridge(options = {}) {
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
+    // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），
+    // 随下方 recomputeActiveChain 回收键盘 :active 链。
+    spacePressPending = null;
     state.lastHit = null;
     applyEffectiveHover();
     if (boundaryChain.length) {

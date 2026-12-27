@@ -1068,3 +1068,262 @@ test('dispose clears tracked media queries and restores document hooks', () => {
   assert.equal(mql.matches, true);
   assert.deepEqual(changes, []);
 });
+
+test('M787: window exposes a virtual-element-safe ResizeObserver (fruit-ninja boot shape)', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  assert.equal(typeof win.ResizeObserver, 'function');
+  assert.equal(win.ResizeObserver.name, 'ResizeObserver');
+  assert.equal(host.ResizeObserver, win.ResizeObserver);
+
+  const calls = [];
+  let afterObserve = false;
+  const ro = new win.ResizeObserver((entries, observer) => {
+    calls.push({ entries, observer });
+  });
+  assert.doesNotThrow(() => ro.observe(app), 'observe(virtual app) must not abort boot');
+  afterObserve = true;
+  assert.equal(afterObserve, true, 'execution continues past observe()');
+  assert.equal(calls.length, 0, 'initial entry is asynchronous');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].observer, ro);
+  assert.equal(calls[0].entries.length, 1);
+  assert.equal(calls[0].entries[0].target, app);
+  assert.equal(calls[0].entries[0].contentRect.width, 0, 'unlaid-out virtual element reports 0x0');
+  assert.deepEqual(calls[0].entries[0].contentBoxSize, [{ inlineSize: 0, blockSize: 0 }]);
+  assert.deepEqual(calls[0].entries[0].borderBoxSize, [{ inlineSize: 0, blockSize: 0 }]);
+
+  // Duplicate observe is a no-op (single initial entry).
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+
+  // Spec misuse still throws; unknown targets are safe no-ops.
+  assert.throws(() => new win.ResizeObserver('not a function'), TypeError);
+  assert.throws(() => ro.observe(null), TypeError);
+  assert.throws(() => ro.observe(42), TypeError);
+  assert.doesNotThrow(() => ro.unobserve(null));
+  assert.doesNotThrow(() => ro.unobserve({ nodeType: 1 }));
+
+  // unobserve/disconnect stop reports.
+  ro.unobserve(app);
+  host.resize({ width: 801, height: 600, dpr: 1 });
+  assert.equal(calls.length, 1, 'unobserved target never reports again');
+  ro.disconnect();
+  assert.doesNotThrow(() => ro.disconnect());
+  host.dispose();
+});
+
+test('M787: virtual ResizeObserver reports size changes on host resize and stays silent when unchanged', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let width = 800;
+  let height = 600;
+  app.getBoundingClientRect = () => ({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height,
+  });
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries) => {
+    calls.push(entries.map((e) => [e.contentRect.width, e.contentRect.height]));
+  });
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[800, 600]]]);
+
+  host.resize({ width: 800, height: 600, dpr: 1 });
+  assert.deepEqual(calls, [[[800, 600]]], 'no-change host resize stays silent');
+
+  width = 1024;
+  height = 768;
+  host.resize({ width: 1024, height: 768, dpr: 1 });
+  assert.deepEqual(calls, [[[800, 600]], [[1024, 768]]], 'size change reported once');
+
+  host.resize({ width: 1024, height: 768, dpr: 1 });
+  host.resize({ width: 900, height: 700, dpr: 1 });
+  assert.deepEqual(calls, [[[800, 600]], [[1024, 768]]], 'stable size stays silent');
+  ro.disconnect();
+  host.dispose();
+});
+
+test('M787: native elements still work through an injected native ResizeObserver', async () => {
+  const nativeTargets = new Set();
+  const instances = [];
+  class BrandCheckingResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = new Set();
+      this.unobserved = [];
+      this.disconnectCalls = 0;
+      instances.push(this);
+    }
+    observe(target, options) {
+      if (!nativeTargets.has(target)) {
+        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+      }
+      this.observedTarget = target;
+      this.observedOptions = options;
+      this.observed.add(target);
+    }
+    unobserve(target) {
+      this.unobserved.push(target);
+      this.observed.delete(target);
+    }
+    disconnect() {
+      this.disconnectCalls += 1;
+      this.observed.clear();
+    }
+    deliver(entries) { this.callback(entries, this); }
+  }
+
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const realEl = {
+    nodeType: 1,
+    ownerDocument: { nodeType: 9 },
+    getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 320, bottom: 240, width: 320, height: 240 }; },
+  };
+  nativeTargets.add(realEl);
+
+  const host = createAirWebHost({
+    doc,
+    viewport: DEFAULT_VIEWPORT,
+    env: { ResizeObserver: BrandCheckingResizeObserver },
+  });
+  const win = host.window;
+  assert.notEqual(win.ResizeObserver, BrandCheckingResizeObserver, 'window receives the wrapper');
+  assert.equal(win.ResizeObserver.name, 'ResizeObserver');
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries, observer) => calls.push({ entries, observer }));
+  ro.observe(realEl, { box: 'content-box' });
+  assert.equal(instances.length, 1, 'one native observer created lazily');
+  assert.equal(instances[0].observedTarget, realEl);
+  assert.deepEqual(instances[0].observedOptions, { box: 'content-box' });
+
+  const nativeEntries = [{ target: realEl, contentRect: { width: 320, height: 240 } }];
+  instances[0].deliver(nativeEntries);
+  assert.equal(calls.length, 1, 'native entries reach the game callback');
+  assert.equal(calls[0].entries, nativeEntries, 'entries pass through by identity');
+  assert.equal(calls[0].observer, ro, 'observer argument is the wrapper');
+
+  // A native-rejected foreign target falls back to a virtual subscription.
+  const foreign = {
+    nodeType: 1,
+    ownerDocument: { nodeType: 9 },
+    _width: 640,
+    _height: 480,
+    getBoundingClientRect() {
+      return { x: 0, y: 0, top: 0, left: 0, right: this._width, bottom: this._height, width: this._width, height: this._height };
+    },
+  };
+  const foreignCalls = [];
+  const ro2 = new win.ResizeObserver((entries) => foreignCalls.push(entries));
+  assert.doesNotThrow(() => ro2.observe(foreign));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(foreignCalls.length, 1, 'virtual initial entry delivered after rejection');
+  assert.equal(foreignCalls[0][0].contentRect.width, 640);
+
+  ro.unobserve(realEl);
+  assert.deepEqual(instances[0].unobserved, [realEl]);
+  assert.equal(instances[0].disconnectCalls, 1, 'last native unobserve disconnects native');
+  ro.disconnect();
+  ro2.disconnect();
+  host.dispose();
+});
+
+test('M787: dispose disconnects ResizeObservers and suppresses pending reports', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let count = 0;
+  const ro = new win.ResizeObserver(() => { count += 1; });
+  ro.observe(app);
+  host.dispose();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(count, 0, 'pending initial entry is suppressed after dispose');
+  assert.doesNotThrow(() => ro.observe(app), 'observe after dispose is a safe no-op');
+  assert.doesNotThrow(() => ro.unobserve(app));
+  assert.doesNotThrow(() => ro.disconnect());
+});
+
+test('M787: disconnect then re-observe resumes virtual size-change reporting', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let width = 100;
+  let height = 100;
+  app.getBoundingClientRect = () => ({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height,
+  });
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries) => {
+    calls.push(entries.map((e) => [e.contentRect.width, e.contentRect.height]));
+  });
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[100, 100]]]);
+
+  ro.disconnect();
+  width = 150;
+  height = 150;
+  host.resize({ width: 150, height: 150, dpr: 1 });
+  assert.deepEqual(calls, [[[100, 100]]], 'disconnected observer stays silent');
+
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[100, 100]], [[150, 150]]], 're-observe delivers a fresh initial entry');
+
+  width = 200;
+  height = 200;
+  host.resize({ width: 200, height: 200, dpr: 1 });
+  assert.deepEqual(
+    calls,
+    [[[100, 100]], [[150, 150]], [[200, 200]]],
+    'host resize after re-observe reports again (M787 r1 P1)',
+  );
+
+  ro.disconnect();
+  host.dispose();
+});
+
+test('M787: host resize before the initial microtask does not double-report the same size', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let width = 100;
+  let height = 100;
+  app.getBoundingClientRect = () => ({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height,
+  });
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries) => {
+    calls.push(entries.map((e) => [e.contentRect.width, e.contentRect.height]));
+  });
+  ro.observe(app);
+  width = 200;
+  height = 200;
+  host.resize({ width: 200, height: 200, dpr: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[200, 200]]], 'resize-time entry alone, no duplicate pending initial');
+
+  ro.disconnect();
+  host.dispose();
+});

@@ -243,6 +243,14 @@
  *     repeat?, paint, itemIndex?, itemCount?, tileCount?, gradientRepeat?, gradientFallback?, reason?, url? }] }`
  *     in CSS layer order (`paint`: `single` / `tiles` / `scaled` / `fallback` / `image` / `metadata-only`);
  *     `createDrawRenderPlan` remaps each mirror `itemIndex` when backdrop-blur items are excluded.
+ *   - `background-clip: text` gradient fill (M791): under `clip: text` the gradient layer is never emitted
+ *     as a background quad; glyphs instead take the gradient color evaluated at each glyph center against
+ *     the element-box frame (the source stays on `plan.backgroundClipText[i].textGradient` and on each
+ *     affected glyph item as `textGradient`, cloned per item). Precedence per glyph: explicit solid
+ *     `textFillColor` (glyph/run/style) wins, then the gradient sample, then run/glyph/style color. The
+ *     source resolves from the topmost valid gradient layer, else an explicit `textGradient` style/box
+ *     record, else the legacy `GRAD_REF`. A pseudo placeholder (no glyphs) samples the gradient at the
+ *     content-box center. Plans without `clip: text` or without a gradient source are byte-identical.
  *
  * Renderer draw views: `RENDER_KIND.BACKDROP_BLUR` items are composite-pass inputs (`plan.items` /
  * `plan.backdropBlurs`), not textured draws. `createDrawRenderPlan(plan)` returns `plan` unchanged when no
@@ -855,6 +863,7 @@ function defaultNormalizedStyle() {
     textShadowRef: [],
     gradRef: null,
     backgroundLayers: null,
+    textGradient: null,
     bgImageResId: null,
     objectFit: null,
     objectPosition: null,
@@ -915,6 +924,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     animation: null,
     transition: null,
     backgroundLayers: null,
+    textGradient: null,
     textStroke: null,
     transformOrigin: null,
   }, extras);
@@ -943,6 +953,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
     backgroundLayers: boxFields.backgroundLayers,
+    textGradient: boxFields.textGradient,
     bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -3036,6 +3047,10 @@ export function normalizeBoxExtras(raw) {
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    // M791-R2: no `textGradient` key here. The strict contracts validator does not declare a
+    // BoxExtras field by that name, so emitting it (cloned or null) breaks strict validation of
+    // legitimate normalized output (M775). The clipped-text glyph fill still resolves an explicit
+    // record from the raw extras via mergeBoxExtrasFields below; only the normalized record omits it.
     backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
     textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
@@ -3104,6 +3119,16 @@ function mergeBoxExtrasFields(explicit, extras) {
     : (box ? box.transition : null);
   let backgroundLayers = explicit.backgroundLayers !== undefined ? explicit.backgroundLayers : null;
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
+  // M791: the gradient source rides the same explicit > extras merge as backgroundLayers so the clip:text
+  // glyph fill can be resolved at the element visit even when the layer list comes from a provider.
+  // M791-R2: the extras record is read raw (not via normalizeBoxExtras) because the normalized record
+  // no longer carries `textGradient` (undeclared in the strict contracts validator); only plain-object
+  // records are accepted, matching explicitBoxFieldsFromStyle.
+  let textGradientSource = explicit.textGradient !== undefined ? explicit.textGradient : null;
+  if (textGradientSource === null && extras && typeof extras === 'object' && !Array.isArray(extras)
+    && extras.textGradient && typeof extras.textGradient === 'object' && !Array.isArray(extras.textGradient)) {
+    textGradientSource = cloneExtraValue(extras.textGradient);
+  }
   let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
   let backgroundClip = explicit.backgroundClip !== undefined ? explicit.backgroundClip : null;
@@ -3126,6 +3151,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     animation,
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
+    textGradient: textGradientSource !== null && typeof textGradientSource === 'object' ? textGradientSource : null,
     backgroundClip,
     textFillColor: textFillColor ? textFillColor.slice() : null,
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
@@ -3149,6 +3175,7 @@ function explicitBoxFieldsFromStyle(s) {
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
+    textGradient: (s.textGradient && typeof s.textGradient === 'object' && !Array.isArray(s.textGradient)) ? cloneExtraValue(s.textGradient) : null,
     backgroundClip: normalizeBackgroundClip(s.backgroundClip !== undefined ? s.backgroundClip : s.background_clip),
     textFillColor: normalizeTextFillColor(s.textFillColor !== undefined ? s.textFillColor : s.text_fill_color),
     textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
@@ -3284,6 +3311,7 @@ export function normalizeStyle(raw, sideTables, extras) {
     })(),
     gradRef: gradRef,
     backgroundLayers: boxFields.backgroundLayers,
+    textGradient: boxFields.textGradient,
     bgImageResId,
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -3642,6 +3670,44 @@ function mixGradientStorageColors(c0, c1, f) {
   const g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
   const b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
   return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+// M791: gradient fill color for one point of the element-box-relative gradient frame (linear t along the
+// gradient line, radial elliptical t from the center). Mirrors the shader's normalized ramp: the point's
+// color is evaluated on the authored stops (premultiplied mix) so glyphs baked into the atlas keep the
+// element-wide ramp phase instead of a per-glyph one. Repeating ramps wrap with the CSS cycle phase.
+function gradientColorAtFramePosition(gradient, geometry, rect, px, py) {
+  const stops = gradient.stops;
+  if (stops.length === 0) return [0, 0, 0, 0];
+  let t;
+  if (gradient.kind === 'radial') {
+    const geom = geometry || radialGeometryOf(gradient, rect);
+    const rx = Math.max(geom.rx, 0.0001);
+    const ry = Math.max(geom.ry, 0.0001);
+    const cx = rect.x + rect.w / 2 + geom.cx;
+    const cy = rect.y + rect.h / 2 + geom.cy;
+    t = Math.hypot((px - cx) / rx, (py - cy) / ry);
+  } else {
+    const [sin, cos] = axisAlignedSinCos(gradient.angle);
+    const len = Math.abs(rect.w * sin) + Math.abs(rect.h * cos);
+    if (!(len > 0)) return stops[0].color.slice();
+    const cx = rect.x + rect.w / 2;
+    const cy = rect.y + rect.h / 2;
+    t = ((px - cx) * sin + (py - cy) * (-cos)) / len + 0.5;
+  }
+  if (gradient.repeating === true) {
+    const pFirst = stops[0].offset;
+    const pLast = stops[stops.length - 1].offset;
+    const period = pLast - pFirst;
+    if (period > 0) {
+      let phase = (t - pFirst) % period;
+      if (phase < 0) phase += period;
+      t = pFirst + phase;
+    }
+    return gradientColorAt(stops, t);
+  }
+  const clamped = Math.min(1, Math.max(0, t));
+  return gradientColorAt(stops, clamped);
 }
 
 function gradientColorAt(stops, pos) {
@@ -5242,6 +5308,47 @@ export function buildRenderPlan(input = {}) {
   const backdropBlurs = [];
   const backgroundLayersMirror = [];
   const backgroundClipTextMirror = [];
+  // M791: textGradient source for the element currently being visited. paintBoxSurface (element /
+  // pseudo) publishes its clipped-text gradient here so the immediate text-child and pseudo-content
+  // paints below resolve glyph colors against the element-box frame. Saved/restored around nested
+  // visits so children that declare their own clip start from a clean frame.
+  let activeTextGradient = null;
+  const textGradientColorAt = (glyphRect) => {
+    if (!activeTextGradient) return null;
+    const gr = activeTextGradient;
+    const cx = glyphRect.x + glyphRect.w / 2;
+    const cy = glyphRect.y + glyphRect.h / 2;
+    return gradientColorAtFramePosition(gr.gradient, gr.geometry, gr.rect, cx, cy);
+  };
+  // M791: shared clipped-text gradient resolution (topmost gradient layer > explicit textGradient
+  // > legacy GRAD_REF). Used by paintBoxSurface, the culled-box fallbacks, and the mirror below.
+  function textGradientForStyle(style, node, pseudo, rect) {
+    if (!style || style.backgroundClip !== 'text') return null;
+    const ctx = {
+      rect,
+      fontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
+    const layers = Array.isArray(style.backgroundLayers)
+      ? style.backgroundLayers
+      : getBackgroundLayersOptional(node, pseudo);
+    if (Array.isArray(layers)) {
+      for (const layer of layers) {
+        if (layer && layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          const norm = normalizeLayerGradient(layer.gradient, ctx);
+          if (norm) return { gradient: norm.gradient, geometry: norm.geometry || null };
+        }
+      }
+    }
+    if (style.textGradient && typeof style.textGradient === 'object') {
+      const norm = normalizeLayerGradient(style.textGradient, ctx);
+      if (norm) return { gradient: norm.gradient, geometry: norm.geometry || null };
+    }
+    const legacy = normalizeGradient(resolveSideRef(sideTables, 'gradient', style.gradRef));
+    if (legacy) return { gradient: legacy, geometry: null };
+    return null;
+  }
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -5544,6 +5651,16 @@ export function buildRenderPlan(input = {}) {
     }
     if (fields.textFillColor !== undefined && fields.textFillColor !== null) {
       item.textFillColor = fields.textFillColor.slice();
+    }
+    if (fields.textGradient !== undefined && fields.textGradient !== null) {
+      // M791: per-glyph gradient fill (background-clip:text). Deep-cloned so plans never alias the
+      // normalized style's stops; stopBase/stopCount ride along when the source was table-interned.
+      const src = fields.textGradient;
+      const copy = { ...src };
+      if (Array.isArray(src.stops)) {
+        copy.stops = src.stops.map((stop) => ({ offset: stop.offset, color: stop.color.slice() }));
+      }
+      item.textGradient = copy;
     }
     // M712: element transform-origin token (verbatim, cloned). GLYPH quads are sub-rects of the
     // element box, so the element pivot cannot be expressed against their rect; they keep the
@@ -6135,6 +6252,12 @@ export function buildRenderPlan(input = {}) {
   // IMG image quad (elements only) and backdrop-blur item in legacy emission order. `meta` ({ pseudo }) is
   // null for elements so element items / mirrors gain no fields.
   function paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta) {
+    // M791: publish this box's clipped-text gradient frame for the text painted immediately after it
+    // (text children / pseudo content). The caller restores the previous frame after the subtree walk.
+    const resolvedClipGradient = textGradientForStyle(style, node, meta ? meta.pseudo : null, rect);
+    if (resolvedClipGradient) {
+      activeTextGradient = { gradient: resolvedClipGradient.gradient, geometry: resolvedClipGradient.geometry, rect };
+    }
     const nodeId = nodeIdOf(node);
     const pseudoFields = meta ? { pseudo: meta.pseudo } : null;
     const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
@@ -6182,6 +6305,12 @@ export function buildRenderPlan(input = {}) {
       ? style.backgroundLayers
       : getBackgroundLayersOptional(node, meta ? meta.pseudo : null);
     const clipText = style.backgroundClip === 'text';
+    // M791: gradient-through-glyphs fill source for this element visit. The topmost valid gradient
+    // layer wins: the normalized backgroundLayers list, an explicit `textGradient` record, or the
+    // legacy GRAD_REF. The source stays metadata-only for the background box (never emitted as a
+    // gradient quad under clip): text paint re-evaluates it per glyph center. It also leaves the
+    // plan.backgroundClipText mirror below (the description channel stays intact).
+    const textGradient = clipText ? textGradientForStyle(style, node, meta ? meta.pseudo : null, rect) : null;
     let layerPrepared = null;
     if (Array.isArray(layerList) && layerList.length > 0) {
       const layerCtx = {
@@ -6337,6 +6466,7 @@ export function buildRenderPlan(input = {}) {
         backgroundClipTextMirror.push({
           nodeId,
           ...(pseudoFields || {}),
+          ...(textGradient ? { textGradient: { ...textGradient.gradient, stops: textGradient.gradient.stops.map((s) => ({ offset: s.offset, color: s.color.slice() })) } } : {}),
           layers: mirrorLayers.map((m) => ({ ...m })),
         });
       }
@@ -6722,7 +6852,13 @@ export function buildRenderPlan(input = {}) {
           const glyphScreen = toScreenRect(glyph.rect, viewport);
           if (!rectIntersectsClip(glyphScreen, clipScreen)) continue;
           const glyphFill = style.backgroundClip === 'text' ? (glyph.textFillColor || run.textFillColor || style.textFillColor) : null;
-          const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
+          const glyphGradient = (style.backgroundClip === 'text' && !glyphFill && activeTextGradient)
+            ? { ...activeTextGradient.gradient, stops: activeTextGradient.gradient.stops.map((s) => ({ offset: s.offset, color: s.color.slice() })) }
+            : null;
+          const gradColor = (style.backgroundClip === 'text' && !glyphFill && activeTextGradient)
+            ? textGradientColorAt(glyph.rect)
+            : null;
+          const glyphBase = glyphFill ? glyphFill : (gradColor || (glyph.color ? glyph.color : baseColor));
           const color = glyphBase.slice();
           color[3] = clamp01(color[3] * opacity);
           const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
@@ -6752,6 +6888,7 @@ export function buildRenderPlan(input = {}) {
             text: run.text,
             ...(glyphStroke ? { textStroke: glyphStroke } : null),
             ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
+            ...(glyphGradient ? { textGradient: glyphGradient } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
           });
@@ -6776,7 +6913,13 @@ export function buildRenderPlan(input = {}) {
     if (content === '') return;
     const screen = toScreenRect(contentRect, viewport);
     if (!rectIntersectsClip(screen, clipScreen)) return;
-    const fill = (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color).slice();
+    // M791: under clip:text with a gradient source and no solid fill, the placeholder samples the
+    // gradient at the content-box center and carries the source for renderer-side refinement.
+    const placeholderGradient = (style.backgroundClip === 'text' && !style.textFillColor && activeTextGradient)
+      ? { ...activeTextGradient.gradient, stops: activeTextGradient.gradient.stops.map((s) => ({ offset: s.offset, color: s.color.slice() })) }
+      : null;
+    const gradAtContent = placeholderGradient ? textGradientColorAt(contentRect) : null;
+    const fill = (gradAtContent || (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color)).slice();
     fill[3] = clamp01(fill[3] * opacity);
     const index = emitItem({
       kind: RENDER_KIND.BOX,
@@ -6798,6 +6941,7 @@ export function buildRenderPlan(input = {}) {
       letterSpacing: style.letterSpacing,
       text: content,
       placeholder: true,
+      ...(placeholderGradient ? { textGradient: placeholderGradient } : null),
       ...pseudoFields,
       ...(styleExtras || {}),
     });
@@ -6812,6 +6956,7 @@ export function buildRenderPlan(input = {}) {
       borderWidth: 0,
       text: content,
       placeholder: true,
+      ...(placeholderGradient ? { textGradient: { ...placeholderGradient, stops: placeholderGradient.stops.map((s) => ({ offset: s.offset, color: s.color.slice() })) } } : null),
       ...pseudoFields,
     });
   }
@@ -6836,13 +6981,21 @@ export function buildRenderPlan(input = {}) {
       const extraClip = [entry.clipRect.x - viewport.scrollX, entry.clipRect.y - viewport.scrollY, entry.clipRect.w, entry.clipRect.h];
       clipScreen = clipScreen ? intersectScreenClip(clipScreen, extraClip) : extraClip;
     }
+    const savedTextGradient = activeTextGradient;
     const screen = toScreenRect(rect, viewport);
     if (rectIntersectsClip(screen, clipScreen)) {
       paintBoxSurface(originNode, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta);
+    } else if (style.backgroundClip === 'text') {
+      // M791: a culled pseudo box still owns its text paint below; publish its gradient frame so
+      // glyph colors resolve against the pseudo box even without a visible box paint.
+      const resolved = textGradientForStyle(style, originNode, meta.pseudo, rect);
+      if (resolved) activeTextGradient = { gradient: resolved.gradient, geometry: resolved.geometry, rect };
     }
     if (entry.content !== '' || entry.runsRaw !== null) {
       emitPseudoContent(entry, style, rect, clipScreen, localMatrix, opacity, styleExtras, meta, nodeId);
     }
+    // Pseudo gradient frame consumed by emitPseudoContent above; restore the origin frame.
+    activeTextGradient = savedTextGradient;
   }
 
   function visitTextNode(node, ctx) {
@@ -6888,7 +7041,13 @@ export function buildRenderPlan(input = {}) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
         const glyphFill = (glyph.textFillColor || run.textFillColor || (hasOwnTextFill ? effectiveStyle.textFillColor : inheritedTextFill) || null);
-        const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
+        // M791: gradient-through-glyphs — only when the owning element clips its background to text.
+        // A declared solid fill still wins (Chrome paints text-fill-color over the clipped background).
+        const glyphGradient = (!glyphFill && activeTextGradient)
+          ? { ...activeTextGradient.gradient, stops: activeTextGradient.gradient.stops.map((s) => ({ offset: s.offset, color: s.color.slice() })) }
+          : null;
+        const gradColor = (!glyphFill && activeTextGradient) ? textGradientColorAt(glyph.rect) : null;
+        const glyphBase = glyphFill ? glyphFill : (gradColor || (glyph.color ? glyph.color : baseColor));
         const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
@@ -6921,6 +7080,7 @@ export function buildRenderPlan(input = {}) {
           text: run.text,
           ...(glyphStroke ? { textStroke: glyphStroke } : null),
           ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
+          ...(glyphGradient ? { textGradient: glyphGradient } : null),
           ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
         });
@@ -6955,11 +7115,16 @@ export function buildRenderPlan(input = {}) {
     const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
     const styleExtras = extrasItemFields(style);
 
+    const savedTextGradient = activeTextGradient;
     if (visible && rect && rect.w > 0 && rect.h > 0) {
       const screen = toScreenRect(rect, viewport);
       const clipScreen = ctx.clipScreen;
       if (rectIntersectsClip(screen, clipScreen)) {
         paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, null);
+      } else if (style.backgroundClip === 'text') {
+        // M791: culled element box — publish its clipped-text gradient frame for descendant text.
+        const resolved = textGradientForStyle(style, node, null, rect);
+        if (resolved) activeTextGradient = { gradient: resolved.gradient, geometry: resolved.geometry, rect };
       }
     }
 
@@ -6971,6 +7136,7 @@ export function buildRenderPlan(input = {}) {
     if (visible && rect && rect.w > 0 && rect.h > 0 && isSvgNode(node)) {
       const svgKey = resolveSvgResourceKey(node);
       if (typeof svgKey === 'string' && svgKey !== '' && resolveResource(resourceMap, svgKey)) {
+        activeTextGradient = savedTextGradient;
         return;
       }
     }
@@ -6989,7 +7155,10 @@ export function buildRenderPlan(input = {}) {
     }
     const children = childrenOf(node);
     const pseudoBuckets = pseudoInputActive ? pseudoBucketsFor(node) : null;
-    if (children.length === 0 && !pseudoBuckets) return;
+    if (children.length === 0 && !pseudoBuckets) {
+      activeTextGradient = savedTextGradient;
+      return;
+    }
     const childCtx = {
       clip: childClip,
       clipScreen: childClipScreen,
@@ -7010,12 +7179,14 @@ export function buildRenderPlan(input = {}) {
     };
     if (!pseudoBuckets) {
       for (const child of classifyChildren(children, getStyle)) visit(child, childCtx);
+      activeTextGradient = savedTextGradient;
       return;
     }
     for (const entry of orderPaintEntries(children, pseudoBuckets, getStyle)) {
       if (entry.pseudoEntry) visitPseudo(entry.pseudoEntry, childCtx);
       else visit(entry.child, childCtx);
     }
+    activeTextGradient = savedTextGradient;
   }
 
   if (pseudoResolver) collectResolverPseudoEntries(root);

@@ -224,14 +224,34 @@ export function createTextureManager(options = {}) {
     const targetEnum = TEXTURE0 + targetUnit;
     gl.activeTexture(targetEnum);
     lastKnownActiveEnum = targetEnum;
+    let result;
+    let fnError;
+    let fnFailed = false;
     try {
-      return fn();
-    } finally {
-      if (restoreEnum !== null && restoreEnum !== targetEnum) {
+      result = fn();
+    } catch (err) {
+      fnFailed = true;
+      fnError = err;
+    }
+    if (restoreEnum !== null && restoreEnum !== targetEnum) {
+      try {
         gl.activeTexture(restoreEnum);
         lastKnownActiveEnum = restoreEnum;
+      } catch (restoreError) {
+        // The restore switch failed: the active unit is now unknown, so
+        // drop the known-active tracking (the next call re-queries GL)
+        // instead of asserting a unit GL may not be on (M800). A throwing
+        // restore must never mask the operation's own failure; when the
+        // operation succeeded, its result is already recorded in the bind
+        // caches, so the restore failure surfaces only alongside a fn
+        // failure (where the fn error stays caller-visible).
+        lastKnownActiveEnum = null;
+        if (!fnFailed) return result;
+        throw fnError;
       }
     }
+    if (fnFailed) throw fnError;
+    return result;
   }
 
   function isCachedBound(unit, handle) {

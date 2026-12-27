@@ -34,6 +34,14 @@
  *                         before its scripts run (M738: the tier adapts to headless
  *                         frame times, so identical runs capture at different scales).
  *                         `1`/`true` leaves the ladder enabled; default enabled.
+ *   ?hold-clock=1          forward the M763 opt-in held clock
+ *                         (`holdClockWhileMediaGated: true`) into the boot so the
+ *                         game-visible clock freezes while the media gate holds
+ *                         frames (M812). `0`/`false`/`off` (and omit) leave it off.
+ *   ?audio=0               opt out of the runner's default WebAudio shim install
+ *                         (M812, M736-B3 follow-up: default installs the air-audio
+ *                         shim before game scripts run). `1`/`true` (and omit)
+ *                         install the shim.
  *
  * When the sample server runs with `--system-fonts` (opt-in local font parity), the runner
  * config carries `fontsManifestUrl: '/fonts/manifest'` so `browser-boot.mjs` loads the served
@@ -95,6 +103,22 @@ function parsePinAutoQualityDisabled(raw) {
   return v === '0' || v === 'false' || v === 'off' || v === 'no' || v === 'disable' || v === 'disabled';
 }
 
+// M812: opt-in held clock (`?hold-clock=1`) and audio shim opt-out
+// (`?audio=0`). Both are explicit-value opt-ins/opt-outs only: a bare flag
+// such as `?hold-clock` (boolean true from a query parser) does not enable,
+// and `?audio=off` does not disable — only the documented string values act.
+function parseHoldClockEnabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on' || v === 'yes';
+}
+
+function parseAudioDisabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '0' || v === 'false' || v === 'off' || v === 'no' || v === 'disable' || v === 'disabled';
+}
+
 /**
  * Resolve the runner page configuration from the server options + query parameters.
  * `options`: `{ gameId, gameDir, baseUrl, query }` (query values are already decoded strings).
@@ -133,6 +157,10 @@ export function resolveRunnerConfig(options = {}) {
     || rawPreserve === 'off' || rawPreserve === 'no');
   const pinRenderScale = parsePinRenderScale(query['pin-render-scale']);
   const pinAutoQuality = parsePinAutoQualityDisabled(query['pin-auto-quality']) ? false : null;
+  // M812: held clock is opt-in (default off, mirroring the boot's own default);
+  // audio installs by default (M736-B3) and only an explicit opt-out disables.
+  const holdClockWhileMediaGated = parseHoldClockEnabled(query['hold-clock']);
+  const audio = parseAudioDisabled(query.audio) ? false : true;
   return {
     gameId,
     gameBaseUrl,
@@ -146,6 +174,8 @@ export function resolveRunnerConfig(options = {}) {
     preserveDrawingBuffer,
     pinRenderScale,
     pinAutoQuality,
+    holdClockWhileMediaGated,
+    audio,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -168,6 +198,11 @@ export function renderRunnerPage(options = {}) {
     preserveDrawingBuffer: cfg.preserveDrawingBuffer,
     ...(cfg.pinRenderScale !== null ? { pinRenderScale: cfg.pinRenderScale } : {}),
     ...(cfg.pinAutoQuality !== null ? { pinAutoQuality: cfg.pinAutoQuality } : {}),
+    // M812: always carry the resolved hold-clock/audio request so an
+    // off-by-default run still records `holdClockWhileMediaGated: false` and
+    // the audio default is explicit in the page config.
+    holdClockWhileMediaGated: cfg.holdClockWhileMediaGated,
+    audio: cfg.audio,
   });
   const lines = [
     '<!doctype html>',

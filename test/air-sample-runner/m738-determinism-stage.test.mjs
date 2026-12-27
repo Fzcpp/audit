@@ -343,28 +343,31 @@ function fakeCanvas({ id = '', width = 0, height = 0, clientWidth = 0, clientHei
 
 test('m738 r2 settle: no canvas ever appears -> stable=false after the poll budget, never true on null===null', async () => {
   const world = runSettleExpression();
-  const result = await world.drain(40);
+  // M808 budget is 60 polls; drain past it (was 30 under the M738 pair gate).
+  const result = await world.drain(70);
   assert.ok(result, 'settle expression must resolve');
   assert.equal(result.ok, true);
   assert.equal(result.stable, false);
-  assert.equal(result.polls, 30);
+  assert.equal(result.polls, 60);
   assert.deepEqual(result.stageBacking, { width: null, height: null, canvasId: null });
 });
 
-test('m738 r2 settle: canvas appears late -> settles on the real backing once two reads agree', async () => {
+test('m738 r2 settle: canvas appears late -> settles on the real backing once the streak agrees (M808)', async () => {
   const stage = fakeCanvas({ id: 'stage', width: 0, height: 0 });
   const world = runSettleExpression({
     canvasesById: { stage },
     allCanvases: [stage],
   });
   // First tick reads the 0x0 canvas (null backing); then the game sizes it.
+  // Poll 1 is null (streak 0), polls 2..6 are the first sized streak, so the
+  // M808 default of 5 identical sized reads resolves at poll 6 (M738: poll 3).
   world.queue.shift()();
   stage.width = 700;
   stage.height = 525;
   const result = await world.drain(40);
   assert.ok(result, 'settle expression must resolve');
   assert.equal(result.stable, true);
-  assert.equal(result.polls, 3);
+  assert.equal(result.polls, 6);
   assert.deepEqual(result.stageBacking, { width: 700, height: 525, canvasId: 'stage' });
 });
 
@@ -388,9 +391,11 @@ test('m738 r2 settle: a still-resizing stage reports stable=false at budget exha
     canvasesById: { stage, 'air-canvas': airCanvas },
     allCanvases: [airCanvas, stage],
   });
-  // Resize the stage between every pair of reads so no two consecutive reads agree.
+  // Resize the stage between every read so no streak ever forms. Tick the
+  // queue manually past the M808 budget (60 polls): the loop must keep
+  // resizing, otherwise the backing goes stable once mutation stops.
   let ticks = 0;
-  while (world.queue.length > 0 && ticks < 40) {
+  while (world.queue.length > 0 && ticks < 70) {
     const cb = world.queue.shift();
     stage.width = 700 + ticks;
     cb();
@@ -402,7 +407,7 @@ test('m738 r2 settle: a still-resizing stage reports stable=false at budget exha
   const result = await world.drain(5);
   assert.ok(result, 'settle expression must resolve');
   assert.equal(result.stable, false);
-  assert.equal(result.polls, 30);
+  assert.equal(result.polls, 60);
   assert.equal(result.stageBacking.canvasId, 'stage');
 });
 

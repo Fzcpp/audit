@@ -110,7 +110,16 @@
  *     canvas sources (`VElement`) are swapped for their canvas-backend host backing canvas;
  *     `start()`/`render()` drive the assembly overlay with `clear: false` injected into
  *     `renderer.beginFrame` (unless `options.clearOnWebGL2: true`), so the game's 3D frame is
- *     preserved under the DOM UI overlay.
+ *     preserved under the DOM UI overlay. M810 (M792): the single per-tick game-frame drain
+ *     is deferred into the wrapped `drawPlan` split (root prefix -> game pass -> suffix,
+ *     the same root-prefix split as canvas2d), so the opaque html/body background no longer
+ *     covers the 3D `#stage` canvas; the drain stays once-per-tick (a second drawPlan in
+ *     the same tick never re-runs it) and a renderer without `drawPlan` falls back to the
+ *     pre-assembly drain position. The boot composite hook also delegates `snapshot(ctx)`
+ *     (M810, unblocking the M765 pre-draw segmented backdrop path): an explicit caller
+ *     `snapshot()` wins verbatim, otherwise the boot-owned default pipeline snapshots
+ *     segment-scoped backdrop items, and segment-less requests return `null` so the runtime
+ *     falls back to its classic composite-present pair.
  *
  * VirtualDocument vs assembly document: the running game scripts keep mutating the webhost
  * `doc` after init while `createAir1RuntimeAssembly` renders its own VirtualDocument built
@@ -235,6 +244,13 @@
  *     `svg.lastError`/`svgFailedTotal`. `options.svgOptions.maxEntries` forwards a
  *     positive-integer cap to the SVG registry (default registry cap otherwise); cap
  *     overflow surfaced during scan stays in the registry's own errors, never boot's.
+ *     M786: `options.svgOptions.decodeTimeoutMs` (positive finite ms; default
+ *     disabled) bounds each tracked SVG ensure — a host decoder that never
+ *     settles rejects as `svg decode timed out`, counted in
+ *     `svgFailedTotal`/`svg.lastError` and latched out of the gate, so
+ *     `decodeInFlight` cannot pin frames forever behind the whole-gate
+ *     fail-open. Tracked ensures decode the exact pending entry via the
+ *     registry's `ensureEntry(key)` (M786), so scoped twins settle too.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -655,6 +671,26 @@ function validateFactoryInput(input) {
     }
     svgMaxEntries = svgOptions.maxEntries;
   }
+  // M786: per-decode timeout for inline SVG rasterization. A host decoder
+  // that never settles (hanging createImageBitmap / <img> load) previously
+  // held svgEnsurePromises — and with them the media gate — forever; the
+  // 5000ms gate budget only fails the gate open per episode while
+  // decodeInFlight stays stuck. `options.svgOptions.decodeTimeoutMs`
+  // (positive finite ms; null/undefined = disabled, the default) bounds
+  // each tracked ensure: on expiry the ensure rejects with an
+  // `svg decode timed out` Error, counted as a real failure
+  // (svgFailedTotal / lastError) so diagnostics name the cause. The
+  // underlying raster decode is abandoned, not cancelled (the host API
+  // offers no abort); its late settle is ignored by the registry's
+  // stale-entry guard.
+  let svgDecodeTimeoutMs;
+  if (svgOptions && svgOptions.decodeTimeoutMs !== undefined && svgOptions.decodeTimeoutMs !== null) {
+    const timeoutValue = svgOptions.decodeTimeoutMs;
+    if (typeof timeoutValue !== 'number' || !Number.isFinite(timeoutValue) || timeoutValue <= 0) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions.decodeTimeoutMs must be a positive finite number (ms), or null/undefined to disable');
+    }
+    svgDecodeTimeoutMs = timeoutValue;
+  }
   const mediaGateTimeoutRaw = options.mediaGateTimeoutMs;
   let mediaGateTimeoutMs = DEFAULT_MEDIA_GATE_TIMEOUT_MS;
   if (mediaGateTimeoutRaw !== undefined && mediaGateTimeoutRaw !== null) {
@@ -704,6 +740,7 @@ function validateFactoryInput(input) {
     mediaGateTimeoutMs,
     holdClockWhileMediaGated,
     svgMaxEntries,
+    svgDecodeTimeoutMs,
   };
 }
 
@@ -747,6 +784,13 @@ export function createAirGameBoot(input = {}) {
   let audioFinalStats = null;
   let presentError = null;
   let presentSuspended = 0;
+  // M810: per-tick split-drain state. `activeFrameDrain` holds the single
+  // game-frame drain for the tick currently inside `handle.renderFrame`
+  // (webgl2-3d split drain); `gameDrainConsumedInTick` memoizes the early
+  // drain result so the pre-assembly drain can never run the same queued
+  // callbacks twice in one tick.
+  let activeFrameDrain = null;
+  let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null };
   let glSourceUnwrap = null;
   let initialLayoutInfo = null;
@@ -772,6 +816,9 @@ export function createAirGameBoot(input = {}) {
   let svgEnsurePromises = new Map();
   const svgEnsureRejected = new Set();
   const svgEnsureStartedAt = new Map();
+  // M786: per-key decode timers for svgOptions.decodeTimeoutMs, cleared on
+  // settle (dispose clears any survivors) so a timed-out race never leaks.
+  const svgDecodeTimers = new Map();
   let svgRefreshNeeded = false;
   // M701 R4: media-gate budget episode state (boot-clock ms).
   let mediaGatePendingSinceMs = null;
@@ -863,6 +910,7 @@ export function createAirGameBoot(input = {}) {
     presentSkipped: 0,
     presentErrors: 0,
     compositeCalls: 0,
+    compositeSnapshotCalls: 0,
     compositeBackdropRuns: 0,
     loopTicks: 0,
     modeSwitches: 0,
@@ -1643,7 +1691,14 @@ export function createAirGameBoot(input = {}) {
     if (typeof doc.setImageLoader === 'function') doc.setImageLoader(docImageLoader);
     else doc._imageLoader = docImageLoader;
     primeDocumentImages();
-    svgDecoder = createSvgImageDecoder({ env, platform: host });
+    svgDecoder = createSvgImageDecoder({
+      env,
+      platform: host,
+      // M786: forward the per-decode budget to the <img> leg as well, so a
+      // hanging element load fails closed inside the decoder instead of
+      // only at boot's tracked-ensure race.
+      imageElementTimeoutMs: cfg.svgDecodeTimeoutMs,
+    });
     // Lazy live->assembly style bridge: the registry scans live document nodes, while the
     // assembly StyleResolver resolves the paired assembly nodes owned by doc-sync (created
     // after this function runs), so both getters are read on every lookup.
@@ -1779,9 +1834,66 @@ export function createAirGameBoot(input = {}) {
       if (svgEnsurePromises.has(key) || svgEnsureRejected.has(key)) continue;
       let raw;
       try {
-        raw = svgRegistry.ensure(entry.node);
+        // M786: decode the exact pending entry. ensure(node) re-resolves
+        // the node's default variant, so a scoped twin entry stayed
+        // `pending` forever while its key sat in svgEnsurePromises and
+        // held the media gate (the M781 14 -> 28 boxhead stall).
+        // ensureEntry settles its own entry by key. Default entries keep
+        // the legacy ensure(node) path (bare ensure now resolves the
+        // default identity exactly, M786 registry fix) so cap/stale
+        // rejections from ensure() keep flowing through the handler
+        // below; registries without ensureEntry keep ensure(node) too.
+        const isDefaultEntry = typeof svgRegistry.get === 'function'
+          && svgRegistry.get(entry.node) === entry;
+        raw = !isDefaultEntry && typeof svgRegistry.ensureEntry === 'function'
+          ? svgRegistry.ensureEntry(key)
+          : svgRegistry.ensure(entry.node);
       } catch (err) {
         raw = Promise.reject(err);
+      }
+      // M786: bound a never-settling decode. The tracked promise races
+      // the registry decode against the svgOptions.decodeTimeoutMs
+      // budget (real timers; the injected env may supply setTimeout).
+      // On expiry the ensure rejects as a real failure below — the
+      // entry stays registered/`pending` in the registry, but boot
+      // stops gating on it and counts the failure, so frames present.
+      // The abandoned decode's late settle is handled by the registry
+      // (entry.promise catch is already swallowed there).
+      if (typeof cfg.svgDecodeTimeoutMs === 'number') {
+        const decodePromise = Promise.resolve(raw);
+        // Real timers (mirroring images.mjs loadImageElement): the injected
+        // env setTimeout may be a virtual/game clock that never fires while
+        // media is gated, which would defeat the bound exactly when needed.
+        raw = new Promise((resolve, reject) => {
+          let settled = false;
+          let timer = null;
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              svgDecodeTimers.delete(key);
+              try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+              timer = null;
+            }
+            fn(value);
+          };
+          try {
+            timer = globalThis.setTimeout(() => {
+              const err = new Error(
+                `svg decode timed out after ${cfg.svgDecodeTimeoutMs}ms for ${key}`,
+              );
+              err.code = 'SVG_DECODE_TIMEOUT';
+              finish(reject, err);
+            }, cfg.svgDecodeTimeoutMs);
+            svgDecodeTimers.set(key, timer);
+          } catch {
+            timer = null;
+          }
+          decodePromise.then(
+            (value) => finish(resolve, value),
+            (err) => finish(reject, err),
+          );
+        });
       }
       const tracked = Promise.resolve(raw).then(
         () => {
@@ -1806,7 +1918,16 @@ export function createAirGameBoot(input = {}) {
             return;
           }
           lastSvgError = errorMessage(err);
-          if (still && still.status === 'error') svgFailedTotal += 1;
+          // M786: a decode-timeout rejection leaves the registry entry
+          // `pending` (the abandoned decode may still settle late and
+          // flip it ready), so the `still.status === 'error'` test would
+          // miss it. Timeouts always count as failures and latch the key
+          // in svgEnsureRejected so the gate never re-holds on it; a
+          // later refresh re-keys the entry and clears the latch.
+          if (code === 'SVG_DECODE_TIMEOUT') {
+            svgFailedTotal += 1;
+            svgEnsureRejected.add(key);
+          } else if (still && still.status === 'error') svgFailedTotal += 1;
           else svgEnsureRejected.add(key);
           if (!mediaDisposed) ensureSvgResources();
         },
@@ -2114,7 +2235,12 @@ export function createAirGameBoot(input = {}) {
     if (!entry || entry.status !== 'ready' || entry.resource !== resource) return;
     if (entry.textureRef === resource.textureRef && entry.page === resource.page) return;
     try {
-      const pending = svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
+      // M786: stamp through ensureEntry so a scoped twin entry (not the
+      // node's default variant) receives its textureRef/page; registries
+      // without ensureEntry keep the legacy ensure(node) path.
+      const pending = typeof svgRegistry.ensureEntry === 'function'
+        ? svgRegistry.ensureEntry(key, { textureRef: resource.textureRef, page: resource.page })
+        : svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch {
       // Entry bookkeeping is best-effort; the resource already carries textureRef/page.
@@ -2668,10 +2794,13 @@ export function createAirGameBoot(input = {}) {
     boot.clearColor = clearColor;
     const noClear = resolvedMode === 'webgl2-3d' && options.clearOnWebGL2 !== true;
     const needsPresent = resolvedMode === 'canvas2d';
+    // M810: webgl2-3d split drain wraps drawPlan too, so the game pass runs
+    // between the root prefix and the suffix (see below).
+    const needsSplitDrain = resolvedMode === 'webgl2-3d';
     boot.noClearMode = noClear;
     const renderer = handle && handle.renderer;
     if (!renderer || typeof renderer.beginFrame !== 'function') return;
-    if (!clearColor && !noClear && !needsPresent) return;
+    if (!clearColor && !noClear && !needsPresent && !needsSplitDrain) return;
     rendererHookRecord = {
       renderer,
       originalBegin: renderer.beginFrame,
@@ -2691,7 +2820,7 @@ export function createAirGameBoot(input = {}) {
         presentError = err;
         stats.presentErrors += 1;
       } finally {
-        resetRendererFrameCaches(renderer);
+        if (!disposed) resetRendererFrameCaches(renderer);
       }
     }
 
@@ -2706,17 +2835,20 @@ export function createAirGameBoot(input = {}) {
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
 
-    if (!needsPresent) return;
+    if (!needsPresent && !needsSplitDrain) return;
     const originalDrawPlan = rendererHookRecord.originalDrawPlan;
     if (typeof originalDrawPlan !== 'function') {
       // Renderer without drawPlan: fall back to presenting right after the clear.
+      // M810: webgl2-3d has no split point here either; render()'s deferred
+      // drain then runs in its end-of-tick fallback (exactly once), so the
+      // beginFrame wrapper stays a pure clear-color/no-clear merge for it.
       const fallbackWrapped = function beginFrameWithBootPresent(frameOptions) {
         const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
         const merged = { ...frameInput };
         if (noClear) merged.clear = false;
         if (clearColor) merged.color = clearColor;
         const out = original.call(this, merged);
-        if (presentSuspended === 0) {
+        if (presentSuspended === 0 && needsPresent) {
           const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
             ? frameInput.timestamp
             : (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp) ? lastRenderTimestamp : nowMs());
@@ -2734,6 +2866,14 @@ export function createAirGameBoot(input = {}) {
     // beneath the UI overlay (matching the original <canvas> child paint order). A root-only
     // plan (`prefix === total`) still draws its root prefix before present and skips the empty
     // suffix; only a plan without a root prefix presents before the whole plan.
+    // M810 (M792): webgl2-3d uses the same split, but the insert at the split
+    // point is this tick's single game-frame drain instead of a texture
+    // present: the game's shared-context 3D pass paints between the root
+    // prefix and the remaining UI, so the opaque html/body background
+    // (instances 0/1, full-screen) no longer covers the 3D `#stage` canvas.
+    // The drain defers to `activeFrameDrain` (armed by render()'s
+    // determinable path) and resets the renderer's per-frame GL caches
+    // afterwards, exactly like the canvas2d present isolation.
     const drawPlanTimestamp = (planArg, ctxArg) => {
       if (ctxArg && typeof ctxArg === 'object' && typeof ctxArg.timestamp === 'number' && Number.isFinite(ctxArg.timestamp)) {
         return ctxArg.timestamp;
@@ -2749,6 +2889,29 @@ export function createAirGameBoot(input = {}) {
       return nowMs();
     };
 
+    // M810 split-drain insert: run this tick's single game-frame drain at the
+    // split point. Deferred drains (armed by render()) run their callbacks
+    // here; an already-consumed drain is a no-op so a second drawPlan in the
+    // same tick (segmented backdrop draws) can never re-run the game loop.
+    // Cache reset mirrors the canvas2d present isolation because the game
+    // pass binds its own program/VAO/uniforms on the shared context.
+    function drainGameAtSplitPoint(timestamp) {
+      try {
+        if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
+          activeFrameDrain.drain(timestamp);
+        }
+      } catch (err) {
+        presentError = err;
+        stats.presentErrors += 1;
+      } finally {
+        // M810 r2 (P2-1): a callback that disposed the boot already restored
+        // the renderer hooks and disposed the handle synchronously; touching
+        // the renderer's frame-cache reset here would run boot machinery on
+        // the torn-down renderer. Skip it once disposed.
+        if (!disposed) resetRendererFrameCaches(renderer);
+      }
+    }
+
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
@@ -2757,12 +2920,23 @@ export function createAirGameBoot(input = {}) {
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
-        presentWithIsolation(timestamp);
+        if (needsPresent) presentWithIsolation(timestamp);
+        else drainGameAtSplitPoint(timestamp);
+        // M810 r2 (P2-1): the split drain runs arbitrary game rAF callbacks
+        // inside drawPlan — one may dispose the boot mid-frame. dispose()
+        // restores the renderer hooks and tears down the handle, so the
+        // captured originalDrawPlan would now draw the suffix onto the live,
+        // disposed renderer. Bail out with the prefix result instead;
+        // render() re-checks `disposed` after handle.renderFrame returns
+        // before any shared-GL accounting (D3), so the tick aborts cleanly.
+        if (disposed) return prefixResult;
         if (split.prefix >= split.total) return prefixResult;
         const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
         return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
       }
-      presentWithIsolation(timestamp);
+      if (needsPresent) presentWithIsolation(timestamp);
+      else drainGameAtSplitPoint(timestamp);
+      if (disposed) return undefined;
       return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
     };
     renderer.drawPlan = wrappedDrawPlan;
@@ -3456,8 +3630,43 @@ export function createAirGameBoot(input = {}) {
       // the AIR1 overlay redraw in the same tick. Mode detection runs after the
       // drain (pre-M669 order): callbacks that create the first canvas/context
       // switch the pipeline for this same tick.
-      drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+      // M810 (M792): in webgl2-3d the single per-tick drain is deferred into
+      // the wrapped drawPlan split point (root prefix -> game pass ->
+      // suffix) so the opaque html/body background no longer covers the 3D
+      // `#stage` canvas. Mode detection still runs first here (callbacks
+      // that create the first canvas/context switch the pipeline for this
+      // tick); the drain stays once-per-tick via `gameDrainConsumedInTick`
+      // — a second drawPlan (segmented pieces) never re-runs the game loop,
+      // and mode switches to canvas2d/dom-ui drain immediately as before.
+      gameDrainConsumedInTick = resolvedMode === 'webgl2-3d' ? null : { invoked: 0, errors: 0 };
+      if (gameDrainConsumedInTick === null) {
+        drain = { invoked: 0, errors: 0 };
+        const deferredTs = ts;
+        activeFrameDrain = {
+          drain(drainTs) {
+            if (gameDrainConsumedInTick !== null) return gameDrainConsumedInTick;
+            const at = typeof drainTs === 'number' && Number.isFinite(drainTs) ? drainTs : deferredTs;
+            const ran = gameFrameQueue ? gameFrameQueue.drain(at) : { invoked: 0, errors: 0 };
+            gameDrainConsumedInTick = ran;
+            drain = ran;
+            return ran;
+          },
+          get consumed() { return gameDrainConsumedInTick !== null; },
+        };
+      } else {
+        drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+        gameDrainConsumedInTick = drain;
+      }
       if (cfg.mode === 'auto') syncAutoMode();
+      // M810: an auto-mode switch out of webgl2-3d consumes the deferred
+      // drain immediately so the game loop cannot skip a tick when the
+      // split-drain wrapper is replaced by the canvas2d present wrapper; a
+      // switch into webgl2-3d after an immediate drain keeps the consumed
+      // memo (the wrapped drawPlan insert no-ops).
+      if (gameDrainConsumedInTick === null && resolvedMode !== 'webgl2-3d') {
+        drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+        gameDrainConsumedInTick = drain;
+      }
       syncLiveDocument();
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       if (disposed || !handle) {
@@ -3516,6 +3725,25 @@ export function createAirGameBoot(input = {}) {
         const err = presentError;
         presentError = null;
         throw err;
+      }
+      // M810: a deferred split drain that never reached a drawPlan (renderer
+      // without drawPlan, clean-frame shortcut, or a gated/disposed return
+      // above) must still run exactly once this tick — otherwise a
+      // self-re-registering game loop stalls forever while frames present.
+      if (gameDrainConsumedInTick === null && resolvedMode === 'webgl2-3d') {
+        drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+        gameDrainConsumedInTick = drain;
+        // M810 r3 (P2-1 residual): the fallback drain's game callback may
+        // dispose the boot (drawPlan-less renderers rely on this drain point).
+        // Re-check before the rendered/shared-GL accounting below so a
+        // disposed boot never flushes or counts; the D3 aborted result
+        // carries the fallback drain count.
+        if (disposed) {
+          presentError = null;
+          const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+          boot.lastFrame = aborted;
+          return aborted;
+        }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
       if (rendered) {
@@ -3599,6 +3827,10 @@ export function createAirGameBoot(input = {}) {
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
     } finally {
+      // M810: close the split-drain window so a stray drawPlan outside this
+      // tick (resize layout passes, manual renderer calls) can never consume
+      // the next tick's game queue through a stale deferred drain.
+      activeFrameDrain = null;
       try {
         if (pendingResize && !disposed) flushPendingResize();
       } catch (err) {
@@ -3704,6 +3936,11 @@ export function createAirGameBoot(input = {}) {
     svgEnsurePromises = new Map();
     svgEnsureStartedAt.clear();
     svgEnsureRejected.clear();
+    // M786: clear any live decode-timeout timers so dispose never leaks.
+    for (const timer of svgDecodeTimers.values()) {
+      try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+    }
+    svgDecodeTimers.clear();
     svgScanRoot = null;
     svgStyleBridge = null;
     liveDocImageScanNeeded = true;
@@ -4167,6 +4404,23 @@ export function createAirGameBoot(input = {}) {
     // backdrop-only concern into an init failure for GL-less pages).
     let bootCompositePipeline = boot.compositePipeline;
     let compositeDefaultAttempted = false;
+    // Lazily create the boot-owned default pipeline on whichever hook entry
+    // point reaches it first (`composite()` post-draw or `snapshot()`
+    // pre-draw, M810). Peek-only GL read: never initialize a context here.
+    const ensureBootCompositePipeline = () => {
+      if (bootCompositePipeline) return bootCompositePipeline;
+      if (compositeDefaultAttempted) return null;
+      const compositeGl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
+      if (!compositeGl) return null;
+      compositeDefaultAttempted = true;
+      try {
+        bootCompositePipeline = createCompositePipeline({ gl: compositeGl, viewport: { ...viewport } });
+        boot.compositePipeline = bootCompositePipeline;
+      } catch (err) {
+        pushError({ phase: 'composite-default', message: errorMessage(err) });
+      }
+      return bootCompositePipeline;
+    };
     const compositeHook = {
       composite(ctx) {
         stats.compositeCalls += 1;
@@ -4185,18 +4439,7 @@ export function createAirGameBoot(input = {}) {
           if (typeof userComposite.present === 'function') return userComposite.present(ctx);
           return undefined;
         }
-        if (!bootCompositePipeline && !compositeDefaultAttempted) {
-          const compositeGl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
-          if (compositeGl) {
-            compositeDefaultAttempted = true;
-            try {
-              bootCompositePipeline = createCompositePipeline({ gl: compositeGl, viewport: { ...viewport } });
-              boot.compositePipeline = bootCompositePipeline;
-            } catch (err) {
-              pushError({ phase: 'composite-default', message: errorMessage(err) });
-            }
-          }
-        }
+        ensureBootCompositePipeline();
         if (bootCompositePipeline && typeof bootCompositePipeline.composite === 'function') {
           // Only forward when the plan actually carries backdrop items
           // (collectBackdropBlurItems is the pass's own predicate: kind/
@@ -4224,6 +4467,51 @@ export function createAirGameBoot(input = {}) {
           }
         }
         return undefined;
+      },
+      // M810: delegate the pre-draw snapshot to the same owner as
+      // composite() — an explicit caller composite that exposes snapshot()
+      // wins verbatim; otherwise the boot-owned default pipeline (created
+      // lazily here when GL is reachable) snapshots when the segment
+      // carries backdrop items, and segment-less requests return null so
+      // the runtime falls back to its classic composite-present pair.
+      // This unblocks the M765 segmented backdrop path on the web-boot
+      // route: without it the hook's missing snapshot() made
+      // `hasCompositeSnapshot()` false and the runtime never segmented.
+      snapshot(ctx, options) {
+        stats.compositeSnapshotCalls += 1;
+        boot.lastComposite = ctx || null;
+        if (userComposite && typeof userComposite.snapshot === 'function') {
+          return userComposite.snapshot(ctx, options);
+        }
+        ensureBootCompositePipeline();
+        if (!bootCompositePipeline || typeof bootCompositePipeline.snapshot !== 'function') return null;
+        let backdropCount = 0;
+        try {
+          const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
+          backdropCount = collectBackdropBlurItems(planLike).length;
+          const segmentItems = ctx && typeof ctx === 'object' && Array.isArray(ctx.backdropItems)
+            ? ctx.backdropItems.length
+            : 0;
+          const segmentBlurs = ctx && typeof ctx === 'object' && Array.isArray(ctx.backdropBlurs)
+            ? ctx.backdropBlurs.length
+            : 0;
+          // Segment-scoped snapshots forward even when the full plan has no
+          // backdrop items of its own (the segment IS the backdrop set).
+          backdropCount = Math.max(backdropCount, segmentItems, segmentBlurs);
+        } catch {
+          backdropCount = 0;
+        }
+        if (backdropCount === 0) return null;
+        // Fail-soft like composite(): a snapshot failure must not fail the
+        // whole frame over the decorative pass. Returning null hands the
+        // runtime its classic composite-present fallback, which itself
+        // no-ops through this hook when no backdrop work forwards.
+        try {
+          return bootCompositePipeline.snapshot(ctx, options);
+        } catch (err) {
+          pushError({ phase: 'composite-default', message: errorMessage(err) });
+          return null;
+        }
       },
     };
     const assemblyOptions = {
@@ -4606,6 +4894,9 @@ export function createAirGameBoot(input = {}) {
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
+        // M810: pre-draw snapshot() delegations through the boot hook
+        // (segmented backdrop path; 0 when no snapshot was requested).
+        compositeSnapshotCalls: stats.compositeSnapshotCalls,
         // M737: default-pipeline forwards (0 when a user composite owns the
         // pass or no GL was reachable at assembly creation).
         compositeBackdropRuns: stats.compositeBackdropRuns,

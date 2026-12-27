@@ -178,6 +178,9 @@ export function makeStyle(spec = {}) {
     writeStyleU32(rec, STYLE_U32.OVERFLOW_X, value);
     writeStyleU32(rec, STYLE_U32.OVERFLOW_Y, value);
   }
+  // M813: the 80-word record has no aspect-ratio slot; helpers keep the
+  // declaration on the record object itself (read via aspectRatioOf).
+  if (spec.aspectRatio !== undefined) rec.aspectRatio = spec.aspectRatio;
   return rec;
 }
 

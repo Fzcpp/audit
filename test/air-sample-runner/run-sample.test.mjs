@@ -675,6 +675,9 @@ test('run-sample: runSample forwards dpr and script-errors into the runner URL a
       // M738: unpinned by default; recorded explicitly so a pinned run is auditable.
       pinRenderScale: null,
       pinAutoQuality: null,
+      // M812: held clock off by default; audio shim installed by default.
+      holdClockWhileMediaGated: false,
+      audio: true,
     });
   });
 });
