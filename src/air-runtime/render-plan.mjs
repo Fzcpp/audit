@@ -46,7 +46,9 @@
  *     `uvRect` = `[0, 0, 1, 1]`, plus `backdrop` (`{ blur, radius }`) metadata mirroring the same fields.
  *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }` per item.
  *     `packRenderPlan` maps the item like any texture kind (`aParams = [BACKDROP_BLUR, page, -1, flags]`,
- *     `aExtra = [blurPx, 0, 0, 0]`); the shader samples the backdrop texture over its UV rect.
+ *     `aExtra = [blurPx, 0, 0, 0]`) when packed directly; renderer draw input must use `createDrawRenderPlan`
+ *     (runtime does) so `air-render` never draws a `BACKDROP_BLUR` instance. The M548 composite pass consumes
+ *     the full `plan.items` / `plan.backdropBlurs` and samples/refines the backdrop on the framebuffer.
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -56,10 +58,51 @@
  * style object `{ bgColor, color, borderColor, borderWidth(s), radius, opacity, zIndex, display, visibility,
  * overflowX/overflowY, transform/transformRef, shadow/shadowRef, gradient/gradRef, bgImage/bgImageResId, ... }`.
  *
+ * Font-family lists: `parseFontFamilyName` stays the single-name helper (first family). `parseFontFamilyList`
+ * reuses the air-font-stack CSS parser (quoted names, CSS escapes) with a lenient fallback for malformed
+ * input; `parseFontFamilyList` / `resolveFontFamilyList` / `resolveFontFamilyCss` preserve the complete CSS
+ * family chain, and normalized styles carry `fontFamily` (first name), `fontFamilyList` (`string[] | null`)
+ * and `fontFamilyCss` (canonical complete CSS list or null) so runtime layout/font descriptors can forward
+ * multi-family chains.
+ *
  * Side tables: `sideTables = { shadow | shadows, transform | transforms, gradient | gradients }`; each table may be
  * an array, a Map (or `{ get(handle) }`), a plain object keyed by handle, or a resolver function.
  * Handle refs that are already inline objects are used directly. `auxHandle` in packed instances is the numeric
  * handle index, or -1 when none / inline.
+ *
+ * Box extras (`resolver.getBoxExtras(node)` shape: `{ objectFit, objectPosition, clipPath, filter, backdropFilter,
+ * fontVariantNumeric, animation, transition }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
+ * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
+ * `normalizeStyle(raw, sideTables, extras)`:
+ *   - `objectFit` / `objectPosition`: extras supply normalized style fields when the raw style has no valid
+ *     explicit `objectFit` AND the extras record carries a non-default fit declaration (`objectFit !== 'fill'`
+ *     or `objectPosition !== '50% 50%'`). `getBoxExtras` returns a non-null record for any of the eight
+ *     longhands (including inherited `font-variant-numeric`, `clip-path: none`, etc.) with the resolver
+ *     default `objectFit: 'fill'`; that default-only form is never adopted, so unrelated extras leave legacy
+ *     IMG sizing/clipping untouched. Non-default fit values (for example `object-fit: contain`) drive the M544
+ *     object-fit geometry and content-box clipping as before.
+ *   - `backdropFilter`: parsed `blur(...)` entries derive `style.backdropBlur` as the root sum of squares of the
+ *     blur radii (`blur(8px)` = 8, `blur(3px) blur(4px)` = 5; non-blur chains or `[]` derive 0); a positive
+ *     `backdropBlur` emits the M544 BACKDROP_BLUR item and `plan.backdropBlurs` mirror when no explicit raw
+ *     `backdropBlur`/slot overrides an empty filter chain.
+ *   - `clipPath` (structured object or null), `filter` / `backdropFilter` (cloned parsed function chains),
+ *     `fontVariantNumeric` (keyword array or null), `animation` / `transition` (verbatim strings or null) are
+ *     carried on every normalized style. Default-only metadata is dropped: an extras/raw `fontVariantNumeric`
+ *     of exactly `['normal']` normalizes to null. Emitted element items expose the meaningful ones as metadata:
+ *     `clipPath`, `filter`, `backdropFilter`, `fontVariantNumeric`. `clipPath` is the CSS clip-path value,
+ *     distinct from the `clipRect` scissor rectangle. Absent/empty/default-only extras add no item fields.
+ *
+ * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
+ * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
+ * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
+ * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
+ * already-normalized style keeps the complete chain.
+ *
+ * Renderer draw views: `RENDER_KIND.BACKDROP_BLUR` items are composite-pass inputs (`plan.items` /
+ * `plan.backdropBlurs`), not textured draws. `createDrawRenderPlan(plan)` returns `plan` unchanged when no
+ * backdrop-blur item exists and otherwise returns a draw view whose `items`, `boxes`, `textRuns`, `images`,
+ * `itemCount` and `texturePages` exclude them (indices remapped) while keeping the full `backdropBlurs`
+ * mirror; `air-runtime` packs and hands this view to the renderer while composite receives the full plan.
  *
  * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
  * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
@@ -101,6 +144,7 @@ import {
   RENDER_KIND,
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
+import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -452,13 +496,21 @@ function defaultNormalizedStyle() {
     fontWeight: 400,
     fontStyle: 'normal',
     fontFamily: null,
+    fontFamilyList: null,
+    fontFamilyCss: null,
+    clipPath: null,
+    filter: [],
+    backdropFilter: [],
+    fontVariantNumeric: null,
+    animation: null,
+    transition: null,
     whiteSpace: 'normal',
     textAlign: 'left',
     textTransform: 'none',
   };
 }
 
-function normalizeStyleRecord(record, sideTables) {
+function normalizeStyleRecord(record, sideTables, extras) {
   const f = (i) => readStyleF32(record, i);
   const u = (i) => readStyleU32(record, i);
   const i32 = (i) => readStyleI32(record, i);
@@ -469,6 +521,18 @@ function normalizeStyleRecord(record, sideTables) {
     Math.max(0, finiteOr(f(STYLE_U32.BL), 0)),
   ];
   const fontFamilyStrId = refValue(u(STYLE_U32.FONT_FAMILY_STR_ID));
+  const fontFamilyInfo = resolveFontFamilyInfo(sideTables, fontFamilyStrId);
+  const boxFields = mergeBoxExtrasFields({
+    objectFit: null,
+    objectPositionRaw: null,
+    backdropBlur: Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0)),
+    clipPath: null,
+    filter: null,
+    backdropFilter: null,
+    fontVariantNumeric: null,
+    animation: null,
+    transition: null,
+  }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
     color: [clamp01(f(STYLE_U32.COLOR_R)), clamp01(f(STYLE_U32.COLOR_G)), clamp01(f(STYLE_U32.COLOR_B)), clamp01(f(STYLE_U32.COLOR_A))],
@@ -494,10 +558,9 @@ function normalizeStyleRecord(record, sideTables) {
     shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
     bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
-    // Style records carry no object-fit/object-position slots; plain resolved styles only.
-    objectFit: null,
-    objectPosition: null,
-    backdropBlur: Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0)),
+    objectFit: boxFields.objectFit,
+    objectPosition: boxFields.objectPosition,
+    backdropBlur: boxFields.backdropBlur,
     flags: u(STYLE_U32.FLAGS),
     fontSize: Math.max(0, finiteOr(f(STYLE_U32.FONT_SIZE), 16)),
     letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
@@ -505,7 +568,15 @@ function normalizeStyleRecord(record, sideTables) {
     lineHeight: Math.max(0, finiteOr(f(STYLE_U32.LINE_HEIGHT), 0)),
     fontWeight: normalizeFontWeight(f(STYLE_U32.FONT_WEIGHT)),
     fontStyle: 'normal',
-    fontFamily: resolveFontFamilyName(sideTables, fontFamilyStrId),
+    fontFamily: fontFamilyInfo.name,
+    fontFamilyList: fontFamilyInfo.list,
+    fontFamilyCss: fontFamilyInfo.css,
+    clipPath: boxFields.clipPath,
+    filter: boxFields.filter,
+    backdropFilter: boxFields.backdropFilter,
+    fontVariantNumeric: boxFields.fontVariantNumeric,
+    animation: boxFields.animation,
+    transition: boxFields.transition,
     whiteSpace: enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(u(STYLE_U32.TEXT_ALIGN), TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(u(STYLE_U32.TEXT_TRANSFORM), TEXT_TRANSFORM, 'none'),
@@ -515,13 +586,26 @@ function normalizeStyleRecord(record, sideTables) {
 /**
  * Pure: normalize a plain resolved style object or a style contract record into a uniform descriptor.
  */
-// Extracts the first family from a CSS `font-family` value (`"Times New Roman", serif` -> `Times New Roman`).
+/**
+ * Extracts the first family from a CSS `font-family` value (`"Times New Roman", serif` -> `Times New Roman`).
+ * Single-name helper kept compatible; use `parseFontFamilyList` for the complete chain.
+ */
 export function parseFontFamilyName(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!text) return null;
+  const names = parseFontFamilyList(value);
+  return names && names.length > 0 ? names[0] : null;
+}
+
+function parseFontFamilyListLenient(text) {
+  const names = [];
   let out = '';
   let quote = null;
+  let tokenQuoted = false;
+  const push = () => {
+    const name = tokenQuoted ? out.trim() : out.replace(/\s+/g, ' ').trim();
+    if (name.length > 0) names.push(name);
+    out = '';
+    tokenQuoted = false;
+  };
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quote !== null) {
@@ -539,21 +623,59 @@ export function parseFontFamilyName(value) {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      tokenQuoted = true;
       continue;
     }
-    if (ch === ',') break;
+    if (ch === ',') {
+      push();
+      continue;
+    }
     out += ch;
   }
-  const family = out.trim();
-  return family.length > 0 ? family : null;
+  push();
+  return names.length > 0 ? names : null;
 }
 
-// Resolves an M513 `FONT_FAMILY_STR_ID` handle through `sideTables.fontFamilies` (array/Map/get/function/object).
-export function resolveFontFamilyName(sideTables, ref) {
-  if (ref === undefined || ref === null) return null;
-  if (typeof ref === 'string') return parseFontFamilyName(ref);
-  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
-  if (!sideTables || typeof sideTables !== 'object') return null;
+/**
+ * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
+ * escapes inside quotes are preserved) and collapsing unquoted whitespace. Delegates to the air-font-stack
+ * CSS parser (CSS escapes such as `\26` decode) and falls back to the lenient scanner for malformed
+ * values so previously accepted inputs keep parsing. Returns null for non-strings or empty lists.
+ */
+export function parseFontFamilyList(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  try {
+    const parsed = parseCssFontFamilyList(text);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice();
+  } catch (_parseError) {
+    // Fall through to the lenient scanner for malformed CSS values.
+  }
+  return parseFontFamilyListLenient(text);
+}
+
+function formatFontFamilyToken(name) {
+  const value = String(name).trim();
+  if (/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_\u00A0-\uFFFF-]*(?: [A-Za-z0-9_\u00A0-\uFFFF-]+)*$/.test(value)) return value;
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+// Canonical CSS font-family list string from a list of names (or a raw CSS string).
+export function formatFontFamilyList(names) {
+  if (Array.isArray(names)) {
+    const list = names
+      .filter((name) => typeof name === 'string' && name.trim() !== '')
+      .map((name) => formatFontFamilyToken(name));
+    return list.length > 0 ? list.join(', ') : null;
+  }
+  const parsed = parseFontFamilyList(names);
+  if (!parsed || parsed.length === 0) return null;
+  return parsed.map(formatFontFamilyToken).join(', ');
+}
+
+function lookupFontFamilyValue(sideTables, ref) {
+  if (!sideTables || typeof sideTables !== 'object') return undefined;
   for (const key of ['fontFamilies', 'fontFamily', 'families']) {
     const table = sideTables[key];
     if (table === undefined || table === null) continue;
@@ -562,9 +684,64 @@ export function resolveFontFamilyName(sideTables, ref) {
     else if (Array.isArray(table) || ArrayBuffer.isView(table)) value = table[ref];
     else if (typeof table.get === 'function') value = table.get(ref);
     else if (typeof table === 'object') value = table[ref];
-    if (value !== undefined && value !== null) return parseFontFamilyName(value);
+    if (value !== undefined && value !== null) return value;
   }
-  return null;
+  return undefined;
+}
+
+// Resolves an M513 `FONT_FAMILY_STR_ID` handle through `sideTables.fontFamilies` (array/Map/get/function/object).
+export function resolveFontFamilyName(sideTables, ref) {
+  if (ref === undefined || ref === null) return null;
+  if (typeof ref === 'string') return parseFontFamilyName(ref);
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  const value = lookupFontFamilyValue(sideTables, ref);
+  if (value === undefined) return null;
+  return parseFontFamilyName(value);
+}
+
+/**
+ * Resolves an M513 `FONT_FAMILY_STR_ID` handle (or raw CSS string/name array) into the complete family
+ * name list. Null when the handle cannot be resolved or the value has no family names.
+ */
+export function resolveFontFamilyList(sideTables, ref) {
+  if (ref === undefined || ref === null) return null;
+  if (Array.isArray(ref)) return ref.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+  if (typeof ref === 'string') return parseFontFamilyList(ref);
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  const value = lookupFontFamilyValue(sideTables, ref);
+  if (value === undefined) return null;
+  return parseFontFamilyList(typeof value === 'string' ? value : String(value));
+}
+
+/**
+ * Resolves an M513 `FONT_FAMILY_STR_ID` handle (or raw CSS string/name array) into the canonical complete
+ * CSS family list string (e.g. `Arial, sans-serif`). Null when unresolved/empty.
+ */
+export function resolveFontFamilyCss(sideTables, ref) {
+  const names = resolveFontFamilyList(sideTables, ref);
+  return names && names.length > 0 ? formatFontFamilyList(names) : null;
+}
+
+function resolveFontFamilyInfo(sideTables, ref) {
+  const empty = { name: null, list: null, css: null };
+  if (ref === undefined || ref === null) return empty;
+  if (typeof ref === 'string' || Array.isArray(ref)) {
+    const list = resolveFontFamilyList(null, ref);
+    return {
+      name: list && list.length > 0 ? list[0] : (typeof ref === 'string' ? parseFontFamilyName(ref) : null),
+      list,
+      css: list && list.length > 0 ? formatFontFamilyList(list) : null,
+    };
+  }
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return empty;
+  const value = lookupFontFamilyValue(sideTables, ref);
+  if (typeof value !== 'string') return empty;
+  const list = parseFontFamilyList(value);
+  return {
+    name: parseFontFamilyName(value),
+    list,
+    css: list && list.length > 0 ? formatFontFamilyList(list) : null,
+  };
 }
 
 function positiveFinite(value) {
@@ -823,9 +1000,169 @@ export function resolveObjectFitGeometry(input = {}) {
   };
 }
 
-export function normalizeStyle(raw, sideTables) {
-  if (!raw || typeof raw !== 'object') return defaultNormalizedStyle();
-  if (isStyleRecord(raw)) return normalizeStyleRecord(raw, sideTables);
+function cloneExtraValue(value) {
+  if (Array.isArray(value)) return value.map(cloneExtraValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = cloneExtraValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function normalizeFilterChain(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    out.push(cloneExtraValue(entry));
+  }
+  return out;
+}
+
+/**
+ * Pure: derive a backdrop blur radius (px) from a parsed CSS filter/backdrop-filter function chain
+ * (`{ type: 'blur', value }` entries from air-style). Successive Gaussian blurs compose in variance,
+ * so the equivalent single radius is the root sum of squares of the blur radii; non-blur entries are
+ * ignored and an absent/non-blur chain yields 0.
+ */
+export function backdropBlurFromFilterChain(chain) {
+  if (!Array.isArray(chain)) return 0;
+  let sumSquares = 0;
+  for (const fn of chain) {
+    if (!fn || typeof fn !== 'object') continue;
+    const type = fn.type !== undefined ? fn.type : fn.name;
+    if (typeof type !== 'string' || type.trim().toLowerCase() !== 'blur') continue;
+    const raw = fn.value !== undefined ? fn.value : (fn.radius !== undefined ? fn.radius : fn.px);
+    const radius = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    sumSquares += radius * radius;
+  }
+  return sumSquares > 0 ? Math.sqrt(sumSquares) : 0;
+}
+
+/**
+ * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
+ * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition }`).
+ * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
+ */
+export function normalizeBoxExtras(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
+  const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
+  const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
+  return {
+    objectFit: normalizeObjectFit(objectFitRaw),
+    objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
+    clipPath: raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
+    filter: normalizeFilterChain(raw.filter),
+    backdropFilter: normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
+    fontVariantNumeric: Array.isArray(fontVariantNumericRaw)
+      ? fontVariantNumericRaw.filter((keyword) => typeof keyword === 'string')
+      : null,
+    animation: typeof raw.animation === 'string' ? raw.animation : null,
+    transition: typeof raw.transition === 'string' ? raw.transition : null,
+  };
+}
+
+const DEFAULT_OBJECT_FIT = 'fill';
+const DEFAULT_OBJECT_POSITION = '50% 50%';
+
+// `getBoxExtras` returns a record whenever any of the eight box-extras longhands applies and always reports
+// the resolver default `objectFit: 'fill'` / `objectPosition: '50% 50%'`. Adopt extras object-fit geometry
+// only when the record carries a non-default fit declaration so inherited font-variant-numeric, clip-path:
+// none or other unrelated extras never flip an undeclared IMG out of its legacy border-box quad.
+function extrasDeclaresObjectFit(box) {
+  if (!box) return false;
+  if (box.objectFit !== null && box.objectFit !== DEFAULT_OBJECT_FIT) return true;
+  return box.objectPosition !== null && box.objectPosition !== DEFAULT_OBJECT_POSITION;
+}
+
+// Default-only `font-variant-numeric: normal` is the resolver default, not a meaningful declaration.
+function meaningfulFontVariantNumeric(value) {
+  if (!Array.isArray(value)) return null;
+  const keywords = [];
+  for (const keyword of value) {
+    if (typeof keyword !== 'string') continue;
+    const trimmed = keyword.trim();
+    if (trimmed !== '') keywords.push(trimmed);
+  }
+  if (keywords.length === 0) return null;
+  if (keywords.length === 1 && keywords[0] === 'normal') return null;
+  return keywords;
+}
+
+function mergeBoxExtrasFields(explicit, extras) {
+  const box = normalizeBoxExtras(extras);
+  let objectFit = explicit.objectFit !== undefined ? explicit.objectFit : null;
+  if (objectFit === null && box && box.objectFit !== null && extrasDeclaresObjectFit(box)) objectFit = box.objectFit;
+  let positionRaw = explicit.objectPositionRaw;
+  if ((positionRaw === undefined || positionRaw === null) && box && box.objectPosition !== null) positionRaw = box.objectPosition;
+  const objectPosition = objectFit !== null && positionRaw !== undefined && positionRaw !== null
+    ? cloneExtraValue(positionRaw)
+    : null;
+  let backdropBlur = Math.max(0, finiteOr(explicit.backdropBlur, 0));
+  if (box && box.backdropFilter.length > 0) backdropBlur = backdropBlurFromFilterChain(box.backdropFilter);
+  let clipPath = explicit.clipPath !== undefined ? explicit.clipPath : null;
+  if (clipPath === null && box && box.clipPath !== null) clipPath = box.clipPath;
+  let filter = explicit.filter !== undefined ? explicit.filter : null;
+  if (filter === null && box) filter = box.filter;
+  let backdropFilter = explicit.backdropFilter !== undefined ? explicit.backdropFilter : null;
+  if (backdropFilter === null && box) backdropFilter = box.backdropFilter;
+  let fontVariantNumeric = explicit.fontVariantNumeric !== undefined ? explicit.fontVariantNumeric : null;
+  if (fontVariantNumeric === null && box) fontVariantNumeric = box.fontVariantNumeric;
+  const animation = explicit.animation !== undefined && explicit.animation !== null
+    ? explicit.animation
+    : (box ? box.animation : null);
+  const transition = explicit.transition !== undefined && explicit.transition !== null
+    ? explicit.transition
+    : (box ? box.transition : null);
+  return {
+    objectFit,
+    objectPosition,
+    backdropBlur,
+    clipPath,
+    filter: Array.isArray(filter) ? filter : [],
+    backdropFilter: Array.isArray(backdropFilter) ? backdropFilter : [],
+    fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
+    animation,
+    transition,
+  };
+}
+
+function explicitBoxFieldsFromStyle(s) {
+  const objectPositionRaw = s.objectPosition !== undefined ? s.objectPosition : s.object_position;
+  const fontVariantRaw = s.fontVariantNumeric !== undefined ? s.fontVariantNumeric : s.font_variant_numeric;
+  return {
+    objectFit: normalizeObjectFit(s.objectFit !== undefined ? s.objectFit : s.object_fit),
+    objectPositionRaw: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
+    backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
+    clipPath: s.clipPath && typeof s.clipPath === 'object' && !Array.isArray(s.clipPath) ? cloneExtraValue(s.clipPath) : null,
+    filter: Array.isArray(s.filter) ? normalizeFilterChain(s.filter) : null,
+    backdropFilter: Array.isArray(s.backdropFilter) ? normalizeFilterChain(s.backdropFilter) : null,
+    fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
+    animation: typeof s.animation === 'string' ? s.animation : null,
+    transition: typeof s.transition === 'string' ? s.transition : null,
+  };
+}
+
+export function normalizeStyle(raw, sideTables, extras) {
+  if (!raw || typeof raw !== 'object') {
+    const base = defaultNormalizedStyle();
+    if (extras === undefined || extras === null) return base;
+    const fields = mergeBoxExtrasFields({
+      objectFit: null,
+      objectPositionRaw: null,
+      backdropBlur: 0,
+      clipPath: null,
+      filter: null,
+      backdropFilter: null,
+      fontVariantNumeric: null,
+      animation: null,
+      transition: null,
+    }, extras);
+    return { ...base, ...fields };
+  }
+  if (isStyleRecord(raw)) return normalizeStyleRecord(raw, sideTables, extras);
   const s = raw;
   const borderWidths = normalizeSides4(
     s.borderWidths !== undefined ? s.borderWidths : (s.borderWidth !== undefined ? s.borderWidth : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft]),
@@ -851,16 +1188,35 @@ export function normalizeStyle(raw, sideTables) {
   const bgImageResId = s.bgImageResId !== undefined
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
-  const objectFit = normalizeObjectFit(s.objectFit !== undefined ? s.objectFit : s.object_fit);
-  const objectPositionRaw = s.objectPosition !== undefined ? s.objectPosition : s.object_position;
-  const objectPosition = objectFit !== null && objectPositionRaw !== undefined && objectPositionRaw !== null
-    ? objectPositionRaw
-    : null;
+  const boxFields = mergeBoxExtrasFields(explicitBoxFieldsFromStyle(s), extras);
   const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
   const fontFamilyStrId = refValue(s.fontFamilyStrId);
-  const fontFamily = s.fontFamily === undefined || s.fontFamily === null
-    ? null
-    : parseFontFamilyName(s.fontFamily);
+  const sideInfo = fontFamilyStrId !== null ? resolveFontFamilyInfo(sideTables, fontFamilyStrId) : { name: null, list: null, css: null };
+  let plainName = null;
+  let plainList = null;
+  let plainCss = null;
+  // Prefer complete family-list fields over the single-name `fontFamily` compat field: pre-normalized
+  // styles carry `fontFamily` (first name) together with `fontFamilyList` / `fontFamilyCss`, and a second
+  // normalization pass must not truncate the list back to the first family.
+  if (Array.isArray(s.fontFamilyList)) {
+    const names = s.fontFamilyList.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+    if (names.length > 0) plainList = names;
+  }
+  if (plainList === null && typeof s.fontFamilyCss === 'string') {
+    const names = parseFontFamilyList(s.fontFamilyCss);
+    if (names && names.length > 0) plainList = names;
+  }
+  if (typeof s.fontFamily === 'string') {
+    if (plainList === null) {
+      const names = parseFontFamilyList(s.fontFamily);
+      if (names && names.length > 0) plainList = names;
+    }
+    if (plainList === null) plainName = parseFontFamilyName(s.fontFamily);
+  }
+  if (plainList !== null) {
+    plainCss = formatFontFamilyList(plainList);
+    plainName = plainList[0];
+  }
   return {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
     color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
@@ -881,9 +1237,9 @@ export function normalizeStyle(raw, sideTables) {
     shadowRef,
     gradRef,
     bgImageResId,
-    objectFit,
-    objectPosition,
-    backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
+    objectFit: boxFields.objectFit,
+    objectPosition: boxFields.objectPosition,
+    backdropBlur: boxFields.backdropBlur,
     flags: exactInt(s.flags, 0),
     fontSize,
     letterSpacing: finiteOr(s.letterSpacing, 0),
@@ -891,7 +1247,15 @@ export function normalizeStyle(raw, sideTables) {
     lineHeight: parseLineHeightValue(s.lineHeight, fontSize),
     fontWeight: normalizeFontWeight(s.fontWeight),
     fontStyle: typeof s.fontStyle === 'string' && s.fontStyle.length > 0 ? s.fontStyle : 'normal',
-    fontFamily: resolveFontFamilyName(sideTables, fontFamilyStrId) || fontFamily,
+    fontFamily: sideInfo.name || plainName,
+    fontFamilyList: sideInfo.list || plainList,
+    fontFamilyCss: sideInfo.css || plainCss,
+    clipPath: boxFields.clipPath,
+    filter: boxFields.filter,
+    backdropFilter: boxFields.backdropFilter,
+    fontVariantNumeric: boxFields.fontVariantNumeric,
+    animation: boxFields.animation,
+    transition: boxFields.transition,
     whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
@@ -1778,6 +2142,9 @@ export function buildRenderPlan(input = {}) {
   const sideTables = input.sideTables || null;
   const resourceMap = input.resourceMap || null;
   const viewport = normalizeViewport(input.viewport);
+  const rawBoxExtrasOf = typeof input.boxExtrasOf === 'function'
+    ? input.boxExtrasOf
+    : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
 
   const items = [];
   const boxes = [];
@@ -1795,6 +2162,21 @@ export function buildRenderPlan(input = {}) {
   const styleCache = new Map();
   const rawStyleCache = new Map();
   const layoutCache = new Map();
+  const boxExtrasCache = new Map();
+
+  function getBoxExtrasOptional(node) {
+    if (!rawBoxExtrasOf || !node || typeof node !== 'object') return null;
+    if (boxExtrasCache.has(node)) return boxExtrasCache.get(node);
+    let value = null;
+    try {
+      const raw = rawBoxExtrasOf(node);
+      value = raw && typeof raw === 'object' ? raw : null;
+    } catch (_boxExtrasError) {
+      value = null;
+    }
+    boxExtrasCache.set(node, value);
+    return value;
+  }
 
   function getRawStyle(node) {
     if (node && typeof node === 'object') {
@@ -1812,12 +2194,14 @@ export function buildRenderPlan(input = {}) {
     if (node && typeof node === 'object') {
       if (styleCache.has(node)) return styleCache.get(node);
       const raw = getRawStyle(node);
-      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables) : null;
+      const extras = getBoxExtrasOptional(node);
+      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables, extras) : null;
       styleCache.set(node, normalized);
       return normalized;
     }
     const raw = getRawStyle(node);
-    return raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables) : null;
+    const extras = getBoxExtrasOptional(node);
+    return raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables, extras) : null;
   }
 
   function getStyle(node) {
@@ -1873,18 +2257,48 @@ export function buildRenderPlan(input = {}) {
     if (fields.blur !== undefined) item.blur = fields.blur;
     if (fields.backdropBlur !== undefined) item.backdropBlur = fields.backdropBlur;
     if (fields.backdrop !== undefined) item.backdrop = fields.backdrop;
+    if (fields.clipPath !== undefined && fields.clipPath !== null) item.clipPath = cloneExtraValue(fields.clipPath);
+    if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
+      item.filter = normalizeFilterChain(fields.filter);
+    }
+    if (fields.backdropFilter !== undefined && Array.isArray(fields.backdropFilter) && fields.backdropFilter.length > 0) {
+      item.backdropFilter = normalizeFilterChain(fields.backdropFilter);
+    }
+    if (fields.fontVariantNumeric !== undefined && Array.isArray(fields.fontVariantNumeric)) {
+      item.fontVariantNumeric = fields.fontVariantNumeric.slice();
+    }
     const index = items.length;
     items.push(item);
     return index;
+  }
+
+  // Metadata fields derived from parsed box extras; absent/empty/default-only extras contribute nothing so
+  // legacy item shapes stay byte-compatible when no meaningful box extras are present.
+  function extrasItemFields(style) {
+    if (!style || typeof style !== 'object') return null;
+    const clipPath = style.clipPath !== undefined && style.clipPath !== null ? style.clipPath : null;
+    const filter = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
+    const backdropFilter = Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0 ? style.backdropFilter : null;
+    const fontVariantNumeric = meaningfulFontVariantNumeric(style.fontVariantNumeric);
+    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null) return null;
+    const out = {};
+    if (clipPath !== null) out.clipPath = clipPath;
+    if (filter !== null) out.filter = filter;
+    if (backdropFilter !== null) out.backdropFilter = backdropFilter;
+    if (fontVariantNumeric !== null) out.fontVariantNumeric = fontVariantNumeric;
+    return out;
   }
 
   function visitTextNode(node, ctx) {
     const rawOwn = getRawStyle(node);
     const ownStyle = getStyleOptional(node);
     // A style resolver may hand text nodes their ancestor's computed record; that record's opacity and
-    // visibility are already applied by the element walk, so do not apply them a second time.
+    // visibility are already applied by the element walk, so do not apply them a second time. The
+    // parent's normalized style also carries its box extras (e.g. inherited font-variant-numeric).
     const distinctOwn = ownStyle !== null && rawOwn !== ctx.parentRawStyle;
-    const effectiveStyle = ownStyle || ctx.parentStyle || defaultNormalizedStyle();
+    const effectiveStyle = ownStyle
+      ? (rawOwn === ctx.parentRawStyle && ctx.parentStyle ? ctx.parentStyle : ownStyle)
+      : (ctx.parentStyle || defaultNormalizedStyle());
     const visible = distinctOwn
       ? (ownStyle.visibilityExplicit ? ownStyle.visibility === VISIBILITY.VISIBLE : ctx.visible !== false)
       : ctx.visible !== false;
@@ -1895,6 +2309,7 @@ export function buildRenderPlan(input = {}) {
     const raw = provider(node, providerCtx);
     const runs = normalizeTextRuns(node, raw, layoutRect);
     const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
+    const textExtras = extrasItemFields(effectiveStyle);
     for (const run of runs) {
       const runRectScreen = toScreenRect(run.rect, viewport);
       if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
@@ -1928,6 +2343,7 @@ export function buildRenderPlan(input = {}) {
           fontSize: effectiveStyle.fontSize,
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
+          ...(textExtras || {}),
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
       }
@@ -1958,6 +2374,7 @@ export function buildRenderPlan(input = {}) {
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
     const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+    const styleExtras = extrasItemFields(style);
 
     if (visible && rect && rect.w > 0 && rect.h > 0) {
       const screen = toScreenRect(rect, viewport);
@@ -1997,6 +2414,7 @@ export function buildRenderPlan(input = {}) {
             opacity,
             extra: [shadow.blur, shadow.spread, shadow.x, shadow.y],
             shadow,
+            ...(styleExtras || {}),
           });
         }
       }
@@ -2051,6 +2469,7 @@ export function buildRenderPlan(input = {}) {
           uvRect,
           extra,
           gradient,
+          ...(styleExtras || {}),
         });
         backgroundEmitted = true;
       } else if (inClip && imageResource) {
@@ -2076,6 +2495,7 @@ export function buildRenderPlan(input = {}) {
           extra: ZERO4,
           resourceId: bgResourceId,
           src: imageResource.src,
+          ...(styleExtras || {}),
         });
         backgroundEmitted = true;
         images.push({
@@ -2112,6 +2532,7 @@ export function buildRenderPlan(input = {}) {
           flags: 0,
           opacity,
           extra: [borderWidth, 0, 0, 0],
+          ...(styleExtras || {}),
         });
         boxes.push({
           nodeId,
@@ -2142,6 +2563,7 @@ export function buildRenderPlan(input = {}) {
           flags: 0,
           opacity,
           extra: [style.borderWidth, 0, 0, 0],
+          ...(styleExtras || {}),
         });
         boxes.push({
           nodeId,
@@ -2215,6 +2637,7 @@ export function buildRenderPlan(input = {}) {
               objectPosition: style.objectPosition,
               contentRect: toScreenRect(geometry.contentRect, viewport),
             } : {}),
+            ...(styleExtras || {}),
           });
           images.push({
             nodeId,
@@ -2253,6 +2676,7 @@ export function buildRenderPlan(input = {}) {
           blur: blurPx,
           backdropBlur: blurPx,
           backdrop: { blur: blurPx, radius: style.radius.slice() },
+          ...(styleExtras || {}),
         });
         backdropBlurs.push({
           nodeId,
@@ -2371,6 +2795,61 @@ export function renderPlanItemToInstanceFields(item) {
   };
 }
 
+function isBackdropBlurRenderItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  const kind = item.kind;
+  if (kind === RENDER_KIND.BACKDROP_BLUR || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
+  return (kind === undefined || kind === null) && (item.role === 'backdrop-blur' || item.blur !== undefined || item.backdropBlur !== undefined);
+}
+
+/**
+ * Pure: derive the renderer draw view of a RenderPlan. `RENDER_KIND.BACKDROP_BLUR` items are consumed by
+ * the composite pass (`plan.items` / `plan.backdropBlurs`), never drawn as textured quads by `air-render`:
+ * they are removed from the draw items and instance pack, and `boxes` / `textRuns` / `images` indices are
+ * remapped to the remaining draw items. Plans without backdrop-blur items are returned unchanged (same
+ * reference), keeping legacy draw inputs byte-compatible.
+ */
+export function createDrawRenderPlan(plan) {
+  if (!plan || typeof plan !== 'object') return plan;
+  const items = Array.isArray(plan.items) ? plan.items : [];
+  let excludedCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (isBackdropBlurRenderItem(items[i])) excludedCount += 1;
+  }
+  if (excludedCount === 0) return plan;
+  const indexMap = new Int32Array(items.length).fill(-1);
+  const drawItems = [];
+  const pageSet = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (isBackdropBlurRenderItem(item)) continue;
+    indexMap[i] = drawItems.length;
+    drawItems.push(item);
+    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  }
+  const remap = (index) => (Number.isInteger(index) && index >= 0 && index < indexMap.length && indexMap[index] >= 0
+    ? indexMap[index]
+    : index);
+  const boxes = Array.isArray(plan.boxes)
+    ? plan.boxes.map((box) => (box && Number.isInteger(box.itemIndex) ? { ...box, itemIndex: remap(box.itemIndex) } : box))
+    : plan.boxes;
+  const textRuns = Array.isArray(plan.textRuns)
+    ? plan.textRuns.map((run) => (run && Number.isInteger(run.instanceIndex) ? { ...run, instanceIndex: remap(run.instanceIndex) } : run))
+    : plan.textRuns;
+  const images = Array.isArray(plan.images)
+    ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
+    : plan.images;
+  return {
+    ...plan,
+    items: drawItems,
+    boxes,
+    textRuns,
+    images,
+    itemCount: drawItems.length,
+    texturePages: [...pageSet].sort((a, b) => a - b),
+  };
+}
+
 /**
  * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
  * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength }`.
@@ -2403,15 +2882,23 @@ export function packRenderPlan(plan, options = {}) {
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
   createGradientTableBuilder,
+  createDrawRenderPlan,
+  isBackdropBlurRenderItem,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   resolveObjectFitGeometry,
   normalizeStyle,
+  normalizeBoxExtras,
+  backdropBlurFromFilterChain,
   normalizeRect,
   normalizeColor4,
   normalizeViewport,
   parseFontFamilyName,
+  parseFontFamilyList,
+  formatFontFamilyList,
   resolveFontFamilyName,
+  resolveFontFamilyList,
+  resolveFontFamilyCss,
   OBJECT_FIT,
   AIR_RUNTIME_GLYPHS_UNAVAILABLE,
   INSTANCE_FLAGS,

@@ -1854,24 +1854,25 @@ test('runtime resolves M513 StyleRecord font-family via sideTables.fontFamilies 
     err.code = 'FACE_NOT_FOUND';
     return err;
   };
+  const FULL_FAMILY = 'Arial, sans-serif';
   const strictMetrics = {
     getAdvance(face, cp) {
       const family = face && (face.family !== undefined ? face.family : face.fontFamily);
       metricsCalls.push({ kind: 'advance', family, sizePx: face && face.sizePx, cp });
-      if (family !== 'Arial') throw faceNotFound(family);
+      if (family !== FULL_FAMILY) throw faceNotFound(family);
       return (face && Number(face.sizePx) > 0 ? Number(face.sizePx) : 20) * 0.5;
     },
     getMetrics(face) {
       const family = face && (face.family !== undefined ? face.family : face.fontFamily);
       metricsCalls.push({ kind: 'metrics', family, sizePx: face && face.sizePx });
-      if (family !== 'Arial') throw faceNotFound(family);
+      if (family !== FULL_FAMILY) throw faceNotFound(family);
       return { ascentPx: 16, descentPx: 4, lineHeightPx: 24 };
     },
   };
   const unique = [...new Set([...'Hello Arial'].map((ch) => ch.codePointAt(0)))];
   const atlasGlyphs = {};
   unique.forEach((cp, i) => {
-    atlasGlyphs[`Arial|400|normal|20|${cp}`] = {
+    atlasGlyphs[`${FULL_FAMILY}|400|normal|20|${cp}`] = {
       u0: 0.01 * (i + 1), v0: 0.02, u1: 0.01 * (i + 1) + 0.008, v1: 0.05,
       width: 10, height: 16, penOffsetX: 0, baselineY: 14, pageIndex: 0,
     };
@@ -1900,12 +1901,13 @@ test('runtime resolves M513 StyleRecord font-family via sideTables.fontFamilies 
   assert.equal(res.rendered, true, res.error || 'frame failed');
   assert.equal(engine.log.layoutCalls.length, 1);
   const opts = engine.log.layoutCalls[0];
-  assert.equal(opts.font.family, 'Arial', 'font-family handle resolves through sideTables.fontFamilies and strips quotes/first stack family');
+  assert.equal(opts.font.family, FULL_FAMILY, 'font-family handle resolves through sideTables.fontFamilies and preserves the complete CSS list');
+  assert.deepEqual(opts.font.familyList, ['Arial', 'sans-serif'], 'layout descriptor also carries the parsed family names');
   assert.equal(opts.font.sizePx, 20);
   assert.equal(opts.font.weight, 400);
   assert.equal(opts.metricsProvider, strictMetrics);
   assert.ok(metricsCalls.length > 0);
-  assert.equal(metricsCalls.every((c) => c.family === 'Arial'), true, 'metricsProvider receives the resolved family Arial, never "font"');
+  assert.equal(metricsCalls.every((c) => c.family === FULL_FAMILY), true, 'metricsProvider receives the complete resolved family list, never "font"');
   const glyphs = frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
   assert.equal(glyphs.length, 11);
   assert.equal(glyphs.every((g) => g.texOrAtlasPage === 0), true);

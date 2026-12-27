@@ -1,0 +1,139 @@
+/**
+ * Generated runner page for the air sample runner (M553).
+ *
+ * `renderRunnerPage({ gameId, gameDir, baseUrl, query })` returns the minimal HTML document
+ * served at `/runner` by `serve-sample.mjs`. The page itself contains no visible UI: it loads
+ * the browser boot module as an ES module, which imports `/src/air-web-boot/index.mjs`
+ * (`createAirGameBoot`) and boots the sample game (default `games/<id>/site`) into the virtual
+ * document. The only real DOM node the boot creates is the single AIR screen canvas
+ * (`#air-canvas`), which is the zero-DOM evidence baseline the Node runner checks.
+ *
+ * Query parameters (all optional):
+ *   ?game=<id>            sample game id served under `/game/<id>/` (default from the server);
+ *                         any valid id is served from the configured games root
+ *                         (`games/<id>/site`; directory requests resolve index.html, the
+ *                         lowpoly.json entry, or game.html)
+ *   ?v=<cache-bust>       forwarded cache-bust stamp (cosmetic; server serves no-store anyway)
+ *   ?width=&height=&dpr=  runner viewport (default 1000x900 dpr 1)
+ *   ?min-frames=<n>       rendered frames required for `window.__airSample.ready`
+ *   ?timeout-ms=<ms>      boot frame wait budget
+ *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
+ *                         failed-script/boot-error diagnostics)
+ *   ?shaper=<url>         FontShaper wasm URL override
+ *
+ * Pure Node (no browser access): `node:test` unit tests assert the page contract without a
+ * browser. The page script is generated from a template literal; user-controlled values are
+ * escaped before interpolation.
+ */
+
+export const DEFAULT_RUNNER_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
+export const DEFAULT_RUNNER_GAME_ID = 'brick-breaker';
+export const RUNNER_BOOT_MODULE_PATH = '/tools/air-sample-runner/browser-boot.mjs';
+
+const GAME_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function escapeJsString(value) {
+  return JSON.stringify(String(value))
+    .replaceAll('<', '\\u003c')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
+}
+
+function positiveInt(raw, fallback) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function positiveNumber(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Resolve the runner page configuration from the server options + query parameters.
+ * `options`: `{ gameId, gameDir, baseUrl, query }` (query values are already decoded strings).
+ */
+export function resolveRunnerConfig(options = {}) {
+  const query = options.query && typeof options.query === 'object' ? options.query : {};
+  const rawGame = typeof query.game === 'string' && query.game.length > 0 ? query.game : null;
+  const gameId = rawGame || (typeof options.gameId === 'string' && options.gameId.length > 0 ? options.gameId : DEFAULT_RUNNER_GAME_ID);
+  if (!GAME_ID_PATTERN.test(gameId)) {
+    throw new TypeError(`runner game id must match ${GAME_ID_PATTERN}, got ${JSON.stringify(gameId)}`);
+  }
+  const baseOrigin = typeof options.baseUrl === 'string' && options.baseUrl.trim() !== ''
+    ? options.baseUrl.replace(/\/+$/, '')
+    : '';
+  const gameBaseUrl = `${baseOrigin}/game/${gameId}/`;
+  const viewport = {
+    width: positiveInt(query.width, DEFAULT_RUNNER_VIEWPORT.width),
+    height: positiveInt(query.height, DEFAULT_RUNNER_VIEWPORT.height),
+    dpr: positiveNumber(query.dpr, DEFAULT_RUNNER_VIEWPORT.dpr),
+  };
+  const rawScriptErrors = typeof query['script-errors'] === 'string' ? query['script-errors'] : '';
+  const scriptErrors = rawScriptErrors === 'record' || rawScriptErrors === 'throw' ? rawScriptErrors : 'throw';
+  return {
+    gameId,
+    gameBaseUrl,
+    baseOrigin,
+    viewport,
+    minFrames: positiveInt(query['min-frames'], 3),
+    timeoutMs: positiveInt(query['timeout-ms'], 15000),
+    scriptErrors,
+    shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
+    cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
+    gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
+  };
+}
+
+/**
+ * Render the runner page HTML. Deterministic for a given config (tests pin the contract).
+ */
+export function renderRunnerPage(options = {}) {
+  const cfg = resolveRunnerConfig(options);
+  const title = `AIR sample runner · ${cfg.gameId}`;
+  const configJson = JSON.stringify({
+    baseUrl: cfg.gameBaseUrl,
+    viewport: cfg.viewport,
+    minFrames: cfg.minFrames,
+    timeoutMs: cfg.timeoutMs,
+    scriptErrors: cfg.scriptErrors,
+    ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
+  });
+  const lines = [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${escapeHtml(title)}</title>`,
+    '<style>html,body{margin:0;padding:0;background:#05080f;overflow:hidden}</style>',
+    '</head>',
+    '<body>',
+    `<script type="importmap">{"imports":{"/src/air-web-boot/index.mjs":"/src/air-web-boot/index.mjs","/tools/air-sample-runner/browser-boot.mjs":"${RUNNER_BOOT_MODULE_PATH}"}}</script>`,
+    '<script type="module">',
+    'const __airSampleConfig = ' + configJson.replaceAll('<', '\\u003c') + ';',
+    `import { bootSampleInPage } from ${escapeJsString(RUNNER_BOOT_MODULE_PATH)};`,
+    'try {',
+    '  await bootSampleInPage(__airSampleConfig);',
+    '} catch (err) {',
+    '  const sample = globalThis.__airSample || {};',
+    '  if (!sample.error) sample.error = { name: err && err.name ? String(err.name) : "Error", code: err && err.code ? String(err.code) : null, message: err && err.message ? String(err.message) : String(err) };',
+    '  globalThis.__airSample = sample;',
+    '}',
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+export default renderRunnerPage;

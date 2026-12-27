@@ -6,9 +6,11 @@
  * returns AIR1 runtime layout boxes:
  *
  * - The AIR1 runtime computes layout over the assembly's own VirtualDocument each frame.
- *   `attachAssembly(assembly)` wraps `assembly.layoutEngine.layoutTree` (the runtime holds
- *   the same engine object through its prototype chain) and captures the returned
- *   `{ nodes: Map<node, box> }` snapshot into a WeakMap keyed by node.
+ *   When the assembly runtime exposes `getLayoutBox(node)` / `layoutBoxes()` (M547), box
+ *   lookups prefer that runtime query through the doc-sync node pairing (`options.resolveNode`);
+ *   otherwise `attachAssembly` wraps `assembly.layoutEngine.layoutTree` and captures the
+ *   returned `{ nodes: Map<node, box> }` snapshot into a WeakMap keyed by node (the fallback
+ *   when the runtime query is unavailable or throws).
  * - `options.resolveNode(liveNode)` (optionally supplied by boot's document synchronizer)
  *   maps boot document nodes to their live assembly counterparts; when absent, the module
  *   falls back to pairing `bootDoc` -> `assemblyDoc` structurally (`pairDocuments`).
@@ -195,10 +197,13 @@ export function createLayoutFeedback(options = {}) {
   const previousProvider = doc ? doc._layoutProvider : null;
   let attached = false;
   let engineBinding = null;
+  let runtimeBinding = null;
+  let runtimeBoxesCache = null;
   let pairedCount = 0;
-  const stats = { captures: 0, boxes: 0, providerCalls: 0, hits: 0, fallbackHits: 0, rootFallback: 0, misses: 0 };
+  const stats = { captures: 0, boxes: 0, providerCalls: 0, hits: 0, runtimeHits: 0, runtimeQueries: 0, fallbackHits: 0, rootFallback: 0, misses: 0 };
 
   function captureLayoutResult(result) {
+    runtimeBoxesCache = null;
     const nextBoxes = new WeakMap();
     let map = iterableLayoutMap(result);
     let count = 0;
@@ -230,6 +235,7 @@ export function createLayoutFeedback(options = {}) {
 
   function invalidateBoxes() {
     boxes = new WeakMap();
+    runtimeBoxesCache = null;
     return true;
   }
 
@@ -245,6 +251,29 @@ export function createLayoutFeedback(options = {}) {
       };
     }
     return null;
+  }
+
+  function queryRuntimeBox(target) {
+    if (!runtimeBinding || !target || typeof target !== 'object') return { available: false, rect: null };
+    if (runtimeBinding.getLayoutBox) {
+      try {
+        return { available: true, rect: normalizeRectOutput(runtimeBinding.getLayoutBox(target)) };
+      } catch {
+        return { available: false, rect: null };
+      }
+    }
+    if (runtimeBinding.layoutBoxes) {
+      try {
+        if (runtimeBoxesCache === null) runtimeBoxesCache = runtimeBinding.layoutBoxes();
+        const map = runtimeBoxesCache;
+        if (!map || typeof map.get !== 'function') return { available: false, rect: null };
+        return { available: true, rect: normalizeRectOutput(map.get(target)) };
+      } catch {
+        runtimeBoxesCache = null;
+        return { available: false, rect: null };
+      }
+    }
+    return { available: false, rect: null };
   }
 
   function getRect(node) {
@@ -263,6 +292,21 @@ export function createLayoutFeedback(options = {}) {
       target = pairs.get(node);
     }
     const captured = boxes.get(target);
+    if (runtimeBinding) {
+      const queried = queryRuntimeBox(target);
+      if (queried.available) {
+        stats.runtimeQueries += 1;
+        if (queried.rect) {
+          stats.hits += 1;
+          stats.runtimeHits += 1;
+          const rect = copyRect(queried.rect);
+          if (!rect.clipRect && captured && captured.clipRect) {
+            rect.clipRect = { ...captured.clipRect };
+          }
+          return rect;
+        }
+      }
+    }
     if (captured) {
       stats.hits += 1;
       return copyRect(captured);
@@ -294,6 +338,17 @@ export function createLayoutFeedback(options = {}) {
     if (!resolveNode && assembly.doc && doc && assembly.doc !== doc) {
       pairedCount = pairDocuments(doc, assembly.doc, pairs);
     }
+    const runtime = assembly.runtime;
+    if (runtime && typeof runtime === 'object'
+      && (typeof runtime.getLayoutBox === 'function' || typeof runtime.layoutBoxes === 'function')) {
+      runtimeBinding = {
+        getLayoutBox: typeof runtime.getLayoutBox === 'function' ? (node) => runtime.getLayoutBox(node) : null,
+        layoutBoxes: typeof runtime.layoutBoxes === 'function' ? () => runtime.layoutBoxes() : null,
+      };
+    } else {
+      runtimeBinding = null;
+    }
+    runtimeBoxesCache = null;
     const engine = assembly.layoutEngine;
     if (!engineBinding && engine && typeof engine.layoutTree === 'function') {
       const original = engine.layoutTree;
@@ -317,6 +372,8 @@ export function createLayoutFeedback(options = {}) {
   }
 
   function detach() {
+    runtimeBinding = null;
+    runtimeBoxesCache = null;
     if (engineBinding) {
       try {
         if (engineBinding.engine.layoutTree === engineBinding.wrapped) {
@@ -354,7 +411,7 @@ export function createLayoutFeedback(options = {}) {
           // Keep the structural pairing fallback count.
         }
       }
-      return { ...stats, attached, pairedNodes: effectivePaired };
+      return { ...stats, attached, pairedNodes: effectivePaired, runtimeQuery: runtimeBinding !== null };
     },
   };
 }

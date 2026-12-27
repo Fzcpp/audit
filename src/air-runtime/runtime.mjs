@@ -20,19 +20,34 @@
  *     the emitted quads (`u0,v0,u1,v1,pageIndex,color`) feed GLYPH items with real atlas UVs/pages;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
  *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
- *     The first `drawPlan` argument carries the logical plan fields plus the shader draw contract:
- *     `instances` (packed Float32Array), `count` / `instanceCount`, `textures` (page -> texture bindings),
- *     `gradTable` (gradient stop table, or null when the frame has no gradients) — matching the WebGL2
- *     renderer `drawPlan({ instances, count })` shape. `packed` and `{ viewport, timestamp }` remain available
- *     as 2nd/3rd arguments. The `gradTable` builder is reused across frames (stable storage + version only on
- *     stop data change);
+ *     The first `drawPlan` argument carries the renderer draw view (`createDrawRenderPlan`: logical plan
+ *     fields with `RENDER_KIND.BACKDROP_BLUR` items excluded from `items` and the packed instance buffer,
+ *     indices remapped) plus the shader draw contract: `instances` (packed Float32Array), `count` /
+ *     `instanceCount`, `textures` (page -> texture bindings), `gradTable` (gradient stop table, or null
+ *     when the frame has no gradients) — matching the WebGL2 renderer `drawPlan({ instances, count })`
+ *     shape. `packed` and `{ viewport, timestamp }` remain available as 2nd/3rd arguments. The `gradTable`
+ *     builder is reused across frames (stable storage + version only on stop data change);
  *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
  *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
  *     page bindings passed to `drawPlan`;
- *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`;
+ *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`; receives the full logical plan
+ *     (`items` including `RENDER_KIND.BACKDROP_BLUR`, `backdropBlurs`, and the full-plan `packed`) so
+ *     composite passes such as M548's backdrop blur can consume backdrop items that the renderer skips;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
- *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables`, `deps.viewport`,
+ *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
+ *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
+ *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
+ *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
+ *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
+ *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
+ *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
+ *
+ * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
+ * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
+ * order) and carry it as `font.family` (plus `font.familyList` names) so multi-family chains reach
+ * layoutText / metrics providers; single-family values are unchanged.
  *
  * Lightweight render-only invalidation (M547): `runtime.markRenderOnlyDirty(reason?)` (alias
  * `runtime.invalidateRenderOnly(reason?)`) requests a frame that rebuilds the render plan, re-packs, re-uploads
@@ -56,23 +71,26 @@
  * return fresh copies, never throw on a failing `layoutOf`, and stay unchanged across render-only frames.
  *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
- * packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite -> diagnostics.
+ * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
+ * -> diagnostics.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
-import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   buildRenderPlan,
+  createDrawRenderPlan,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
+  formatFontFamilyList,
   normalizeStyle,
   packRenderPlan,
-  parseFontFamilyName,
-  resolveFontFamilyName,
+  parseFontFamilyList,
+  resolveFontFamilyCss,
 } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 
@@ -301,11 +319,29 @@ export function createAirRuntime(deps) {
   }
   let resolvedStyles = null;
   let resolvedSideTables = null;
+  const directBoxExtrasOf = typeof deps.boxExtrasOf === 'function'
+    ? deps.boxExtrasOf
+    : (typeof deps.getBoxExtras === 'function' ? deps.getBoxExtras : null);
+  let boxExtrasProvider = directBoxExtrasOf;
+  if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
+    boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
+  }
+  let frameBoxExtrasCache = null;
+  let frameSideTablesCache = null;
+  let frameSideTablesComputed = false;
+
+  function invalidateFrameSideTables() {
+    frameSideTablesCache = null;
+    frameSideTablesComputed = false;
+  }
 
   function adoptStyleResult(result) {
     if (!result || typeof result !== 'object') return;
     if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
-    if (result.sideTables && typeof result.sideTables === 'object') resolvedSideTables = result.sideTables;
+    if (result.sideTables && typeof result.sideTables === 'object') {
+      resolvedSideTables = result.sideTables;
+      invalidateFrameSideTables();
+    }
   }
 
   function styleOf(node) {
@@ -340,46 +376,119 @@ export function createAirRuntime(deps) {
   }
 
   function currentSideTables() {
-    const base = deps.sideTables;
-    if (!resolvedSideTables) return base;
-    if (!base || typeof base !== 'object') return resolvedSideTables;
-    const merged = { ...base };
-    for (const key of Object.keys(resolvedSideTables)) {
-      if (resolvedSideTables[key] !== undefined && resolvedSideTables[key] !== null) merged[key] = resolvedSideTables[key];
+    if (frameSideTablesComputed) return frameSideTablesCache || undefined;
+    frameSideTablesComputed = true;
+    const sources = [];
+    let base = deps.sideTables;
+    if (typeof base === 'function') {
+      try {
+        base = base();
+      } catch (_sideTablesError) {
+        base = null;
+      }
     }
+    if (base && typeof base === 'object') sources.push(base);
+    if (typeof deps.getSideTables === 'function') {
+      try {
+        const extra = deps.getSideTables();
+        if (extra && typeof extra === 'object') sources.push(extra);
+      } catch (_getSideTablesError) {
+        // Best-effort side-table source; resolver result side tables still apply.
+      }
+    }
+    if (resolvedSideTables && typeof resolvedSideTables === 'object') sources.push(resolvedSideTables);
+    if (sources.length === 0) {
+      frameSideTablesCache = null;
+      return undefined;
+    }
+    if (sources.length === 1) {
+      frameSideTablesCache = sources[0];
+      return frameSideTablesCache;
+    }
+    const merged = { ...sources[0] };
+    for (let i = 1; i < sources.length; i++) {
+      for (const key of Object.keys(sources[i])) {
+        if (sources[i][key] !== undefined && sources[i][key] !== null) merged[key] = sources[i][key];
+      }
+    }
+    frameSideTablesCache = merged;
     return merged;
   }
 
-  // Resolves the font family from computed/normalized style, raw M513 StyleRecord handles
+  function readBoxExtras(node) {
+    if (!boxExtrasProvider || !node || typeof node !== 'object') return null;
+    if (frameBoxExtrasCache && frameBoxExtrasCache.has(node)) return frameBoxExtrasCache.get(node);
+    let value = null;
+    try {
+      const raw = boxExtrasProvider(node);
+      value = raw && typeof raw === 'object' ? raw : null;
+    } catch (_boxExtrasError) {
+      value = null;
+    }
+    if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
+    return value;
+  }
+
+  // Canonical complete CSS font-family list from a raw string / name array, or null when empty.
+  function resolveFontFamilyCandidate(candidate) {
+    if (Array.isArray(candidate)) {
+      const names = candidate.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+      return names.length > 0 ? formatFontFamilyList(names) : null;
+    }
+    if (typeof candidate !== 'string') return null;
+    const names = parseFontFamilyList(candidate);
+    return names && names.length > 0 ? formatFontFamilyList(names) : null;
+  }
+
+  // Resolves the full CSS font-family list from computed/normalized style, raw M513 StyleRecord handles
   // (`fontFamilyStrId` + `sideTables.fontFamilies`), explicit font sources, then fallback 'font'.
   function resolveLayoutFontFamily(style, rawStyle, fontBase) {
     const tables = currentSideTables();
     const candidates = [
-      style && typeof style === 'object' ? style.fontFamily : null,
+      style && typeof style === 'object' ? style.fontFamilyCss : null,
+      style && typeof style === 'object' ? style.fontFamilyList : null,
       style && typeof style === 'object' && style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
-        ? resolveFontFamilyName(tables, style.fontFamilyStrId) : null,
-      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
+        ? resolveFontFamilyCss(tables, style.fontFamilyStrId) : null,
+      style && typeof style === 'object' ? style.fontFamily : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamilyCss : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamilyList : null,
       rawStyle && typeof rawStyle === 'object' && rawStyle.fontFamilyStrId !== undefined && rawStyle.fontFamilyStrId !== null
-        ? resolveFontFamilyName(tables, rawStyle.fontFamilyStrId) : null,
+        ? resolveFontFamilyCss(tables, rawStyle.fontFamilyStrId) : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
       fontBase && (fontBase.family || fontBase.fontFamily),
       fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null,
     ];
     for (const candidate of candidates) {
-      const parsed = parseFontFamilyName(candidate);
-      if (parsed) return parsed;
+      const resolved = resolveFontFamilyCandidate(candidate);
+      if (resolved) return resolved;
     }
     return 'font';
   }
 
   function withResolvedFontFamily(style) {
     if (!style || typeof style !== 'object') return style;
-    const existing = typeof style.fontFamily === 'string' ? parseFontFamilyName(style.fontFamily) : null;
-    if (existing) return style.fontFamily === existing ? style : { ...style, fontFamily: existing };
-    const resolved = style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
-      ? resolveFontFamilyName(currentSideTables(), style.fontFamilyStrId)
-      : null;
+    const tables = currentSideTables();
+    const candidates = [
+      style.fontFamilyCss,
+      style.fontFamilyList,
+      style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+        ? resolveFontFamilyCss(tables, style.fontFamilyStrId)
+        : null,
+      style.fontFamily,
+    ];
+    let resolved = null;
+    for (const candidate of candidates) {
+      resolved = resolveFontFamilyCandidate(candidate);
+      if (resolved) break;
+    }
     if (!resolved) return style;
-    return { ...style, fontFamily: resolved };
+    const names = parseFontFamilyList(resolved);
+    const existingNames = typeof style.fontFamily === 'string' ? parseFontFamilyList(style.fontFamily) : null;
+    if (existingNames && names && formatFontFamilyList(existingNames) === resolved
+      && style.fontFamilyCss === undefined && style.fontFamilyList === undefined) {
+      return style;
+    }
+    return { ...style, fontFamily: resolved, fontFamilyCss: resolved, fontFamilyList: names };
   }
 
   function normalizeLayoutBox(raw) {
@@ -713,9 +822,10 @@ export function createAirRuntime(deps) {
       : (fontBase && typeof fontBase.style === 'string' ? fontBase.style : 'normal');
     const lineHeight = finiteOr(style.lineHeight, 0);
     const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const familyList = parseFontFamilyList(family);
     const options = {
       text: typeof node.textContent === 'string' ? node.textContent : '',
-      font: { ...(fontBase || {}), family, sizePx: fontSize, weight, style: faceStyle },
+      font: { ...(fontBase || {}), family, familyList, sizePx: fontSize, weight, style: faceStyle },
       letterSpacing: finiteOr(style.letterSpacing, 0),
       lineHeightPx: lineHeight > 0 ? lineHeight : fontSize * 1.2,
       whiteSpace: typeof style.whiteSpace === 'string' ? style.whiteSpace : 'normal',
@@ -769,9 +879,21 @@ export function createAirRuntime(deps) {
   }
 
   function resolveRasterizerFn() {
-    if (platform && typeof platform.rasterizeGlyph === 'function') return (codePoint, font) => platform.rasterizeGlyph(codePoint, font);
-    if (typeof deps.rasterizeGlyph === 'function') return (codePoint, font) => deps.rasterizeGlyph(codePoint, font);
-    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, font);
+    // Font engines that expose resolveRasterFont (air-assembly) map the descriptor to the single
+    // family whose metrics/lookup keys were used (multi-face pick, registered face, or the first
+    // family of a CSS chain) before any host rasterizer sees it; plain engines stay untouched.
+    const resolveFont = fontEngine && typeof fontEngine.resolveRasterFont === 'function'
+      ? (font, codePoint) => fontEngine.resolveRasterFont(font, codePoint)
+      : null;
+    if (platform && typeof platform.rasterizeGlyph === 'function') {
+      return (codePoint, font) => platform.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
+    if (typeof deps.rasterizeGlyph === 'function') {
+      return (codePoint, font) => deps.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
+    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') {
+      return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
     return null;
   }
 
@@ -960,6 +1082,7 @@ export function createAirRuntime(deps) {
   let hasRenderedOnce = false;
   let lastPlan = null;
   let lastPacked = null;
+  let drawPackScratch = null;
   let lastViewport = null;
   let dirtyBatches = 0;
   let dirtyEvents = 0;
@@ -1032,19 +1155,20 @@ export function createAirRuntime(deps) {
     return EMPTY_TEXTURE_BINDINGS;
   }
 
-  // First `drawPlan` argument: logical plan fields plus the shader draw contract read by WebGL2 renderers
-  // (`instances`, `count`, `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer
-  // never falls back to the logical `texturePages` index list as a binding table.
-  function buildDrawInput(plan, packed, uploadStats) {
+  // First `drawPlan` argument: renderer draw view (logical plan fields with BACKDROP_BLUR draw items
+  // excluded) plus the shader draw contract read by WebGL2 renderers (`instances`, `count`,
+  // `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer never falls back
+  // to the logical `texturePages` index list as a binding table.
+  function buildDrawInput(drawPlan, packed, uploadStats) {
     return {
-      ...plan,
+      ...drawPlan,
       instances: packed.buffer,
       count: packed.instanceCount,
       instanceCount: packed.instanceCount,
       strideFloats: packed.strideFloats,
       packed,
       textures: resolveTextureBindings(uploadStats),
-      gradTable: plan.gradTable || packed.gradTable || null,
+      gradTable: drawPlan.gradTable || packed.gradTable || null,
     };
   }
 
@@ -1151,6 +1275,8 @@ export function createAirRuntime(deps) {
       dirtyRecords: new Map(dirtyNodes),
     };
     diagnostics.beginFrame();
+    frameBoxExtrasCache = new Map();
+    invalidateFrameSideTables();
     let phase = 'viewport';
     try {
       const viewport = readViewport();
@@ -1238,10 +1364,30 @@ export function createAirRuntime(deps) {
         textRunsProvider: textRunsProvider || undefined,
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
+        boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
-      const packed = packRenderPlan(plan, deps.packOptions || {});
+      // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
+      // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
+      // keep the full plan for the composite hook.
+      const drawPlan = createDrawRenderPlan(plan);
+      const basePackOptions = deps.packOptions || {};
+      const packed = packRenderPlan(plan, basePackOptions);
+      let drawPacked = packed;
+      if (drawPlan !== plan) {
+        // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
+        // draw view into the same buffer would overwrite the full instances starting at index 0.
+        let drawPackOptions = basePackOptions;
+        if (basePackOptions.target instanceof Float32Array) {
+          const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
+          if (!drawPackScratch || drawPackScratch.length < needed) {
+            drawPackScratch = new Float32Array(needed);
+          }
+          drawPackOptions = { ...basePackOptions, target: drawPackScratch };
+        }
+        drawPacked = packRenderPlan(drawPlan, drawPackOptions);
+      }
       const buildMs = elapsed(buildT0);
 
       phase = 'upload';
@@ -1270,20 +1416,20 @@ export function createAirRuntime(deps) {
       let drawStats = null;
       if (renderer) {
         if (typeof renderer.beginFrame === 'function') {
-          renderer.beginFrame({ plan, packed, viewport, timestamp });
+          renderer.beginFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp });
         }
         if (typeof renderer.drawPlan === 'function') {
-          const drawInput = buildDrawInput(plan, packed, uploadStats);
-          drawStats = renderer.drawPlan(drawInput, packed, { viewport, timestamp });
-          assertDrawResult(drawStats, packed);
+          const drawInput = buildDrawInput(drawPlan, drawPacked, uploadStats);
+          drawStats = renderer.drawPlan(drawInput, drawPacked, { viewport, timestamp });
+          assertDrawResult(drawStats, drawPacked);
         }
         if (typeof renderer.endFrame === 'function') {
-          renderer.endFrame({ plan, packed, viewport, timestamp, stats: drawStats || null });
+          renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
         }
       }
       const frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
         ? drawStats.instanceCount
-        : packed.instanceCount;
+        : drawPacked.instanceCount;
       let drawMs = null;
       if (drawStats && typeof drawStats.drawMs === 'number' && Number.isFinite(drawStats.drawMs) && drawStats.drawMs >= 0) {
         drawMs = drawStats.drawMs;
@@ -1339,7 +1485,7 @@ export function createAirRuntime(deps) {
       renderedFrames += 1;
       if (renderOnlyFrame) renderOnlyFrames += 1;
       lastPlan = plan;
-      lastPacked = packed;
+      lastPacked = drawPacked;
       fullResolve = false;
       styleDirty = false;
       layoutDirty = false;

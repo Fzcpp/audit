@@ -20,10 +20,11 @@
  *     (built-in cmap coverage; unknown coverage falls back to the chain head), and `getMetrics`
  *     reports the primary chain face; `resolveRasterFont(font, codePoint)` routes glyph
  *     rasterization to the covering face's family so CJK text can fall back to a separate face;
- *   - when the assembly supplies `options.resolveFontFamilyList(ref)` (StyleResolver font-family
- *     intern table), descriptors carrying `fontFamilyStrId` resolve the full CSS family list
- *     declaration instead of the single name air-runtime forwards, so layoutText/measureText and
- *     rasterization all see the complete requested chain;
+ *   - layout/metrics descriptors preserve the complete CSS family list (`layoutFontSpec` accepts
+ *     `fontFamilyList` / `familyList` / `fontFamilyCss`, the `fontFamilyStrId` hook, or a comma /
+ *     array family list, and emits `family` = canonical list string with `familyList` names;
+ *     `firstFontFamilyName` / `normalizeFontFamily` remain single-name helpers) so layoutText,
+ *     measureText and rasterization all see the complete requested chain;
  *   - limits: no complex shaping (GSUB), no lazy byte loading, and host `platform.loadFont` has
  *     no weight/style parameters (see font-faces.mjs header).
  *
@@ -33,6 +34,7 @@
 import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
+import { parseFontFamilyList } from '../air-font-stack/index.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
 import { createMultiFaceResolver, normalizeFontFaceOptions } from './font-faces.mjs';
@@ -44,16 +46,85 @@ export function toBytes(value) {
   return null;
 }
 
+function parseCssFirstFamilyName(trimmed) {
+  try {
+    const parsed = parseFontFamilyList(trimmed);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed[0];
+  } catch (_parseError) {
+    // Caller falls back to its own lenient handling.
+  }
+  return null;
+}
+
+// Array entries are literal family names (a comma inside an entry is part of the name, e.g. a quoted
+// CSS family produced by render-plan); strip one matching quote pair through the CSS parser when present.
+function literalFamilyName(entry) {
+  if (typeof entry !== 'string') return '';
+  const trimmed = entry.trim();
+  if (trimmed.length === 0) return '';
+  const quote = trimmed[0];
+  if ((quote === '"' || quote === "'") && trimmed.length >= 2 && trimmed[trimmed.length - 1] === quote) {
+    const parsed = parseCssFirstFamilyName(trimmed);
+    if (parsed !== null) return parsed;
+  }
+  return trimmed;
+}
+
 export function firstFontFamilyName(value) {
-  if (Array.isArray(value)) return value.length > 0 ? firstFontFamilyName(value[0]) : '';
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const name = literalFamilyName(entry);
+      if (name) return name;
+    }
+    return '';
+  }
   if (typeof value !== 'string') return '';
-  const first = value.split(',')[0].trim();
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const parsed = parseCssFirstFamilyName(trimmed);
+  if (parsed !== null) return parsed;
+  const first = trimmed.split(',')[0].trim();
   return first.replace(/^['"]|['"]$/g, '').trim();
 }
 
 export function normalizeFontFamily(value, fallback = 'font') {
   const first = firstFontFamilyName(value);
   return first || fallback;
+}
+
+function quoteFamilyForCss(name) {
+  const value = String(name).trim();
+  if (/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_\u00A0-\uFFFF-]*(?: [A-Za-z0-9_\u00A0-\uFFFF-]+)*$/.test(value)) return value;
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+// Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
+// canonical complete CSS list string), or null when no family name is present.
+export function parseFamilyListInput(value) {
+  if (Array.isArray(value)) {
+    const names = [];
+    for (const item of value) {
+      const name = literalFamilyName(item);
+      if (name) names.push(name);
+    }
+    if (names.length === 0) return null;
+    return { names, css: names.map(quoteFamilyForCss).join(', ') };
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = parseFontFamilyList(trimmed);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const names = parsed.slice();
+      return { names, css: names.map(quoteFamilyForCss).join(', ') };
+    }
+  } catch (_parseError) {
+    // Fall through to the lenient first-name helper.
+  }
+  const first = firstFontFamilyName(trimmed);
+  if (!first) return null;
+  return { names: [first], css: quoteFamilyForCss(first) };
 }
 
 function positiveNumber(value, fallback) {
@@ -66,13 +137,22 @@ function nonNegInt(value, fallback) {
   return Number.isInteger(n) && n >= 0 ? n : fallback;
 }
 
-/** Build a canonical font descriptor from a style-like object with defaults filled. */
+/**
+ * Build a canonical font descriptor from a style-like object with defaults filled. `family` stays the
+ * single primary family (compat), while `familyList` / `familyCss` carry the complete CSS list when
+ * the source declares one (full-list fields `fontFamilyList` / `familyList` / `fontFamilyCss` win over
+ * `family` / `fontFamily`).
+ */
 export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
   const s = style && typeof style === 'object' ? style : {};
-  const family = normalizeFontFamily(
-    s.family !== undefined ? s.family : (s.fontFamily !== undefined ? s.fontFamily : s.fontFamilyName),
-    defaultFamily,
-  );
+  let rawFamily;
+  if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) rawFamily = s.fontFamilyList;
+  else if (Array.isArray(s.familyList) && s.familyList.length > 0) rawFamily = s.familyList;
+  else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss.trim() !== '') rawFamily = s.fontFamilyCss;
+  else if (typeof s.familyCss === 'string' && s.familyCss.trim() !== '') rawFamily = s.familyCss;
+  else rawFamily = s.family !== undefined ? s.family : (s.fontFamily !== undefined ? s.fontFamily : s.fontFamilyName);
+  const parsedFamily = parseFamilyListInput(rawFamily);
+  const family = parsedFamily ? parsedFamily.names[0] : defaultFamily;
   const sizePx = positiveNumber(
     s.sizePx !== undefined ? s.sizePx : (s.fontSizePx !== undefined ? s.fontSizePx : (s.fontSize !== undefined ? s.fontSize : defaultSizePx)),
     defaultSizePx,
@@ -84,7 +164,14 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
   const rawStyle = typeof s.style === 'string' && s.style
     ? s.style
     : (typeof s.fontStyle === 'string' && s.fontStyle ? s.fontStyle : 'normal');
-  return { family, weight, style: rawStyle, sizePx };
+  return {
+    family,
+    familyList: parsedFamily ? parsedFamily.names.slice() : null,
+    familyCss: parsedFamily ? parsedFamily.css : null,
+    weight,
+    style: rawStyle,
+    sizePx,
+  };
 }
 
 /**
@@ -287,10 +374,15 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   // Style records produced by air-style carry `fontFamilyStrId` referring to the resolver's
-  // interned CSS font-family declaration (which may list several families). Prefer that raw list
-  // over the single family name air-runtime parsed out of it.
+  // interned CSS font-family declaration (which may list several families). Prefer the complete
+  // list from explicit normalized fields / the interned declaration over a single family name.
   function familyListInputOf(fontLike) {
-    if (multiResolver && resolveFontFamilyList && fontLike && typeof fontLike === 'object') {
+    if (!fontLike || typeof fontLike !== 'object') return undefined;
+    if (Array.isArray(fontLike.fontFamilyList) && fontLike.fontFamilyList.length > 0) return fontLike.fontFamilyList;
+    if (Array.isArray(fontLike.familyList) && fontLike.familyList.length > 0) return fontLike.familyList;
+    if (typeof fontLike.fontFamilyCss === 'string' && fontLike.fontFamilyCss.trim() !== '') return fontLike.fontFamilyCss.trim();
+    if (typeof fontLike.familyCss === 'string' && fontLike.familyCss.trim() !== '') return fontLike.familyCss.trim();
+    if (resolveFontFamilyList) {
       const ref = fontLike.fontFamilyStrId;
       if (ref !== undefined && ref !== null && ref !== 0xffffffff) {
         try {
@@ -357,12 +449,18 @@ export function createAssemblyFontEngine(options = {}) {
   // so an unknown CSS family is rasterized from the same registered face that produced its metrics
   // (rasterizing under an unloaded CSS family name would silently substitute the fallback font).
   // In multi-face mode the code point selects the first chain face covering it (CJK fallback).
+  // Without an opened face (size-based fallback metrics) the host rasterizer still receives a single
+  // first family name rather than a quoted full CSS list, which canvas font strings would treat as one
+  // non-existent family name.
   function resolveRasterFont(font, codePoint) {
     const input = font && typeof font === 'object' ? font : {};
-    if (!faceOpened) return input;
     const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
     const rawFamily = familyListInputOf(input);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
+    if (!faceOpened) {
+      if (!requested || input.family === requested) return input;
+      return { ...input, family: requested };
+    }
     if (multiResolver) {
       const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, spec.style);
       if (chain.length === 0) {
@@ -497,18 +595,22 @@ export function createAssemblyFontEngine(options = {}) {
     if (fontGate) fontGate();
   }
 
-  // Preserve a full CSS family list on the descriptor handed to air-font's metric reader so the
-  // multi-face metrics provider can resolve per-code-point fallback from direct list calls too.
+  // Preserve the complete CSS family list on every descriptor handed to air-font's layout/metric
+  // reader so multi-family chains reach metrics providers and per-code-point fallback from direct
+  // list calls too. `family` carries the canonical list string (single names unchanged); `familyName`
+  // keeps the first family for single-name helpers/fallbacks and `familyList` the ordered names.
   function layoutFontSpec(fontInput) {
     const spec = fontDescriptorFromStyle(fontInput, defaultFamily, defaultSizePx);
-    if (multiResolver && fontInput && typeof fontInput === 'object') {
-      const raw = familyListInputOf(fontInput);
-      if (typeof raw === 'string') {
-        const trimmed = raw.trim();
-        if (trimmed !== '' && (trimmed.includes(',') || firstFontFamilyName(trimmed) !== spec.family)) {
-          return { ...spec, family: trimmed };
-        }
-      }
+    const raw = familyListInputOf(fontInput);
+    const parsed = parseFamilyListInput(raw);
+    if (parsed && parsed.names.length > 0) {
+      return {
+        ...spec,
+        family: parsed.css,
+        familyName: parsed.names[0],
+        familyList: parsed.names.slice(),
+        familyCss: parsed.css,
+      };
     }
     return spec;
   }

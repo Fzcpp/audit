@@ -87,7 +87,11 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
     const imports = [...raw.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
     for (const spec of imports) {
-      const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-contracts/') || spec.startsWith('../../src/air-runtime/');
+      const ok = spec.startsWith('node:')
+        || spec.startsWith('../../src/air-contracts/')
+        || spec.startsWith('../../src/air-runtime/')
+        || spec.startsWith('../../src/air-style/')
+        || spec.startsWith('../../src/air-assembly/');
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
   }

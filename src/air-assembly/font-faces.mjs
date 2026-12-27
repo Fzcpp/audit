@@ -23,10 +23,9 @@
  *     default family (in face declaration order) so per-code-point coverage fallback visits every
  *     configured face without requiring a duplicated `fontFamilies` list.
  *
- * Full CSS family lists: the air-runtime font-family parser keeps only the first family name per
- * parse pass. `encodeFontFamilySideTableValue` re-encodes multi-family values of the
- * `StyleResolver` font-family intern table so the runtime's own resolution path carries the full
- * declaration list into the descriptors built for layoutText/measureText/rasterization; single
+ * Full CSS family lists: air-runtime now preserves complete CSS family lists natively (`fontFamilyList` /
+ * `fontFamilyCss` + `parseFontFamilyList`), so no side-table re-encoding is needed. `encodeFontFamilySideTableValue`
+ * is retained as a pure helper for callers that still keep parity with legacy double-parse behavior; single
  * family names are returned unchanged and the resolver's own side table is never mutated.
  *
  * Limits (honest):
