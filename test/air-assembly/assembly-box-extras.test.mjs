@@ -245,7 +245,7 @@ test('assembly backdrop-filter without blur emits no BACKDROP_BLUR item and keep
   }
 });
 
-test('assembly nodes without box-extras declarations keep legacy item shapes and null getBoxExtras', async () => {
+test('assembly nodes without box-extras declarations keep legacy item shapes and default getBoxExtras', async () => {
   const { handle } = build({
     html: '<div class="plain" style="width:40px;height:20px;background:#ff0000"></div>',
   });
@@ -255,10 +255,37 @@ test('assembly nodes without box-extras declarations keep legacy item shapes and
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
     const item = plans[0].items.find((entry) => entry.kind === RENDER_KIND.BOX);
-    for (const key of ['clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'objectFit', 'objectPosition']) {
+    for (const key of ['clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'objectFit', 'objectPosition', 'animation', 'transition']) {
       assert.equal(Object.prototype.hasOwnProperty.call(item, key), false, `plain node item must not expose ${key}`);
     }
-    assert.equal(handle.styleResolver.getBoxExtras(handle.doc.querySelector('.plain')), null);
+    assert.equal(plans[0].items.some((entry) => entry.kind === RENDER_KIND.BACKDROP_BLUR), false);
+    const extras = handle.styleResolver.getBoxExtras(handle.doc.querySelector('.plain'));
+    assert.deepEqual(extras, {
+      animation: null,
+      backdropFilter: [],
+      backgroundClip: null,
+      clipPath: null,
+      filter: [],
+      fontStyle: 'normal',
+      fontVariantNumeric: ['normal'],
+      objectFit: 'fill',
+      objectPosition: '50% 50%',
+      overflowWrap: 'normal',
+      textFillColor: null,
+      transition: null,
+      whiteSpace: 'normal',
+      wordBreak: 'normal',
+    });
+    assert.equal(extras.whiteSpace, 'normal');
+    assert.equal(extras.wordBreak, 'normal');
+    assert.equal(extras.overflowWrap, 'normal');
+    assert.equal(extras.animation, null);
+    assert.equal(extras.clipPath, null);
+    assert.equal(extras.filter.length, 0);
+    assert.equal(extras.backdropFilter.length, 0);
+    for (const key of ['boxShadow', 'textShadow', 'textStroke', 'transformOrigin']) {
+      assert.equal(Object.prototype.hasOwnProperty.call(extras, key), false, `default extras must not expose ${key}`);
+    }
   } finally {
     closeHandle(handle);
   }

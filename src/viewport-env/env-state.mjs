@@ -1,3 +1,17 @@
+import {
+  ENV_SAFE_AREA_INSET_TOP,
+  ENV_SAFE_AREA_INSET_RIGHT,
+  ENV_SAFE_AREA_INSET_BOTTOM,
+  ENV_SAFE_AREA_INSET_LEFT,
+  SAFE_AREA_EDGES,
+  SAFE_AREA_EDGE_BITS,
+  SAFE_AREA_ENV_NAMES,
+  safeAreaEdgeForEnvName,
+  readSafeAreaInset,
+  normalizeSafeAreaEdge,
+  normalizeSafeAreaInsetsInput,
+} from './safe-area.mjs';
+
 export const ENV_W = 1 << 0;
 export const ENV_H = 1 << 1;
 export const ENV_DPR = 1 << 2;
@@ -12,10 +26,22 @@ export const ENV_COLOR_SCHEME = 1 << 10;
 // Safe-area insets (CSS `env(safe-area-inset-*)`) change independently of the
 // viewport size: rotating a notched device can swap left/right insets without
 // a width/height change. Keep one bit per edge so invalidation stays precise.
-export const ENV_SAFE_AREA_INSET_TOP = 1 << 11;
-export const ENV_SAFE_AREA_INSET_RIGHT = 1 << 12;
-export const ENV_SAFE_AREA_INSET_BOTTOM = 1 << 13;
-export const ENV_SAFE_AREA_INSET_LEFT = 1 << 14;
+// The bits live in `safe-area.mjs` so `env-state` and `dependency-tracker`
+// share one definition; re-exported here for the existing import surface.
+export {
+  ENV_SAFE_AREA_INSET_TOP,
+  ENV_SAFE_AREA_INSET_RIGHT,
+  ENV_SAFE_AREA_INSET_BOTTOM,
+  ENV_SAFE_AREA_INSET_LEFT,
+} from './safe-area.mjs';
+export {
+  SAFE_AREA_EDGES,
+  SAFE_AREA_EDGE_BITS,
+  SAFE_AREA_ENV_NAMES,
+  safeAreaEdgeForEnvName,
+  getSafeAreaInset,
+  getSafeAreaInsets,
+} from './safe-area.mjs';
 
 export const ENV_ALL = (
   ENV_W | ENV_H | ENV_DPR | ENV_ROOT_PX | ENV_HOVER | ENV_POINTER
@@ -86,7 +112,13 @@ const LENGTH_FACTORS = Object.freeze({
   pc: 16,
 });
 
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc)?$/i;
+// Viewport-relative units: legacy vw/vh plus the small/large/dynamic
+// variants (svw/lvw/dvw, svh/lvh/dvh, svmin/svmax, lvmin/lvmax, dvmin/dvmax).
+// There is no separate small/large/dynamic viewport source in EnvState yet,
+// so every variant resolves against the same width/height (documented
+// approximation: `resolveSafeAreaLengthPx` / media-query lengths with these
+// units agree with the legacy units on this dev env).
+const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|vmin|vmax|svw|svh|svmin|svmax|lvw|lvh|lvmin|lvmax|dvw|dvh|dvmin|dvmax|cm|mm|q|in|pt|pc)?$/i;
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
 
 const QUERY_COMPILE_CACHE_LIMIT = 512;
@@ -125,6 +157,45 @@ function normalizeHover(value) {
   return normalizeChoice(value, ['hover', 'none'], 'hover');
 }
 
+function normalizePointer(value, label = 'pointer') {
+  if (typeof value === 'boolean') return value ? 'coarse' : 'fine';
+  return normalizeChoice(value, ['coarse', 'fine', 'none'], label);
+}
+
+// Parse/CSS-ratio values (`16/9`, `1.5`) into a positive finite ratio plus a
+// `w:h`-reduced pair, for resizing one viewport axis via `aspect-ratio`.
+// Returns null for invalid input so callers can reject the patch atomically.
+function parseAspectRatioInput(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? { ratio: value } : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  if (text.includes('/')) {
+    const parts = text.split('/');
+    if (parts.length !== 2) return null;
+    const a = parts[0].trim();
+    const b = parts[1].trim();
+    if (!NUMBER_RE.test(a) || !NUMBER_RE.test(b)) return null;
+    const num = Number(a);
+    const den = Number(b);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return null;
+    return { ratio: num / den, num, den };
+  }
+  if (!NUMBER_RE.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) && n > 0 ? { ratio: n } : null;
+}
+
+function requireAspectRatio(value, label) {
+  const parsed = parseAspectRatioInput(value);
+  if (!parsed) {
+    throw new RangeError(`${label}: expected positive ratio (number or a/b), got ${String(value)}`);
+  }
+  return parsed;
+}
+
 function normalizeReducedMotion(value) {
   if (typeof value === 'boolean') return value ? 'reduce' : 'no-preference';
   return normalizeChoice(value, ['reduce', 'no-preference'], 'prefers-reduced-motion');
@@ -158,57 +229,11 @@ function pickFirst(obj, keys) {
   return undefined;
 }
 
-export const SAFE_AREA_EDGES = Object.freeze(['top', 'right', 'bottom', 'left']);
-
-export const SAFE_AREA_ENV_NAMES = Object.freeze({
-  top: 'safe-area-inset-top',
-  right: 'safe-area-inset-right',
-  bottom: 'safe-area-inset-bottom',
-  left: 'safe-area-inset-left',
-});
-
-export const SAFE_AREA_EDGE_BITS = Object.freeze({
-  top: ENV_SAFE_AREA_INSET_TOP,
-  right: ENV_SAFE_AREA_INSET_RIGHT,
-  bottom: ENV_SAFE_AREA_INSET_BOTTOM,
-  left: ENV_SAFE_AREA_INSET_LEFT,
-});
-
-const SAFE_AREA_ENV_TO_EDGE = Object.freeze({
-  'safe-area-inset-top': 'top',
-  'safe-area-inset-right': 'right',
-  'safe-area-inset-bottom': 'bottom',
-  'safe-area-inset-left': 'left',
-});
-
-export function safeAreaEdgeForEnvName(name) {
-  if (typeof name !== 'string') return null;
-  const kebab = camelToKebab(name.trim()).replace(/_/g, '-').toLowerCase();
-  return hasOwn(SAFE_AREA_ENV_TO_EDGE, kebab) ? SAFE_AREA_ENV_TO_EDGE[kebab] : null;
-}
-
-function readSafeAreaInset(env, edge) {
-  if (!env || typeof env !== 'object') return 0;
-  const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
-  const kebab = `safe-area-inset-${edge}`;
-  let raw;
-  if (hasOwn(env, camel) && env[camel] !== undefined) raw = env[camel];
-  else if (hasOwn(env, kebab) && env[kebab] !== undefined) raw = env[kebab];
-  else if (env.safeAreaInsets && typeof env.safeAreaInsets === 'object'
-    && hasOwn(env.safeAreaInsets, edge) && env.safeAreaInsets[edge] !== undefined) {
-    raw = env.safeAreaInsets[edge];
-  } else if (env.safeArea && typeof env.safeArea === 'object'
-    && hasOwn(env.safeArea, edge) && env.safeArea[edge] !== undefined) {
-    raw = env.safeArea[edge];
-  } else if (env.safeArea && typeof env.safeArea === 'object'
-    && hasOwn(env.safeArea, kebab) && env.safeArea[kebab] !== undefined) {
-    raw = env.safeArea[kebab];
-  } else {
-    return 0;
-  }
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 0;
-}
+const SAFE_AREA_CAMEL_KEY_LIST = Object.freeze(SAFE_AREA_EDGES.map((edge) => Object.freeze({
+  edge,
+  camel: `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`,
+  kebab: `safe-area-inset-${edge}`,
+})));
 
 function camelToKebab(name) {
   return String(name).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
@@ -246,6 +271,10 @@ function normalizeFeatureName(name) {
       return 'prefers-reduced-motion';
     case 'colorgamut':
       return 'color-gamut';
+    case 'aspectratio':
+      return 'aspect-ratio';
+    case 'pointercoarse':
+      return 'pointer-coarse';
     case 'orientation':
       return 'orientation';
     case 'preferscolorscheme':
@@ -262,92 +291,7 @@ export function isKnownEnvFeature(name) {
   return normalizeFeatureName(name) !== null;
 }
 
-function normalizeSafeAreaEdge(value, label) {
-  const edge = safeAreaEdgeForEnvName(typeof value === 'string' ? value : '');
-  if (edge) return edge;
-  const v = String(value).trim().toLowerCase();
-  if (SAFE_AREA_EDGES.includes(v)) return v;
-  throw new RangeError(`${label}: expected one of top|right|bottom|left (or safe-area-inset-*), got ${String(value)}`);
-}
 
-const SAFE_AREA_RECT_MARK = '__isWxSafeAreaRect';
-
-function normalizeSafeAreaInsetsInput(input, windowHint) {
-  const out = { top: 0, right: 0, bottom: 0, left: 0 };
-  if (input === undefined || input === null) return out;
-  if (typeof input !== 'object') {
-    throw new TypeError(`safeAreaInsets: expected an object { top, right, bottom, left }, got ${String(input)}`);
-  }
-  const fromRect = (rect, winW, winH) => {
-    // wx `getSystemInfoSync().safeArea` reports the safe rect's own
-    // left/top/right/bottom edges. The window size is NOT in the rect:
-    // right/bottom insets are only derivable when the window size is known.
-    const left = Number(rect.left);
-    const top = Number(rect.top);
-    const rightEdge = Number(rect.right);
-    const bottomEdge = Number(rect.bottom);
-    if (!Number.isFinite(left) || !Number.isFinite(top)
-      || !Number.isFinite(rightEdge) || !Number.isFinite(bottomEdge)) {
-      throw new TypeError('safeAreaInsets: safeArea rect must carry finite left/top/right/bottom');
-    }
-    return {
-      left: nonNegative(left, 'safeAreaInsets.left'),
-      top: nonNegative(top, 'safeAreaInsets.top'),
-      right: nonNegative(winW - rightEdge, 'safeAreaInsets.right'),
-      bottom: nonNegative(winH - bottomEdge, 'safeAreaInsets.bottom'),
-    };
-  };
-  let source = input;
-  // A wx `safeArea` rect is only recognised when explicitly marked
-  // (`__isWxSafeAreaRect: true`) or nested under a `safeArea` key; a bare
-  // `{top,right,bottom,left}` map is always inset distances. The window size
-  // for far-edge derivation comes from the caller's `windowHint` (the env
-  // state's own width/height) or an explicit windowWidth/windowHeight.
-  const rectCandidate = hasOwn(input, 'safeArea') && input.safeArea && typeof input.safeArea === 'object'
-    ? input.safeArea
-    : input;
-  const isMarkedRect = rectCandidate[SAFE_AREA_RECT_MARK] === true;
-  const isNestedRect = input.safeArea === rectCandidate;
-  if ((isMarkedRect || isNestedRect)
-    && hasOwn(rectCandidate, 'left') && hasOwn(rectCandidate, 'top')
-    && hasOwn(rectCandidate, 'right') && hasOwn(rectCandidate, 'bottom')) {
-    const winW = Number(
-      windowHint?.width ?? input.windowWidth ?? rectCandidate.windowWidth ?? input.width,
-    );
-    const winH = Number(
-      windowHint?.height ?? input.windowHeight ?? rectCandidate.windowHeight ?? input.height,
-    );
-    if (!Number.isFinite(winW) || winW <= 0 || !Number.isFinite(winH) || winH <= 0) {
-      throw new TypeError('safeAreaInsets: wx safeArea rect needs a window size (pass windowWidth/windowHeight on the env or use inset distances)');
-    }
-    const derived = fromRect(rectCandidate, winW, winH);
-    for (const edge of SAFE_AREA_EDGES) out[edge] = derived[edge];
-    return out;
-  }
-  if (hasOwn(input, 'insets')) {
-    if (!input.insets || typeof input.insets !== 'object') {
-      throw new TypeError('safeAreaInsets: expected an object { top, right, bottom, left }');
-    }
-    source = input.insets;
-  } else if (hasOwn(input, 'safeArea') && !SAFE_AREA_EDGES.some((e) => hasOwn(input, e))
-    && !hasOwn(input, 'safe-area-inset-top')) {
-    if (!input.safeArea || typeof input.safeArea !== 'object') {
-      throw new TypeError('safeAreaInsets: expected an object { top, right, bottom, left }');
-    }
-    source = input.safeArea;
-  }
-  for (const edge of SAFE_AREA_EDGES) {
-    const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
-    const kebab = `safe-area-inset-${edge}`;
-    let raw;
-    if (hasOwn(source, edge) && source[edge] !== undefined) raw = source[edge];
-    else if (hasOwn(source, camel) && source[camel] !== undefined) raw = source[camel];
-    else if (hasOwn(source, kebab) && source[kebab] !== undefined) raw = source[kebab];
-    else continue;
-    out[edge] = nonNegative(raw, `safeAreaInsets.${edge}`);
-  }
-  return out;
-}
 
 function readEnvFeature(env, feature) {
   if (feature === 'width') {
@@ -374,18 +318,25 @@ function readEnvFeature(env, feature) {
   }
   if (feature === 'pointer') {
     const raw = pickFirst(env, ['pointer']);
-    if (raw !== undefined) return String(raw).toLowerCase();
-    const coarse = pickFirst(env, ['pointerCoarse']);
+    if (raw !== undefined) return typeof raw === 'boolean' ? (raw ? 'coarse' : 'fine') : String(raw).toLowerCase();
+    const coarse = pickFirst(env, ['pointerCoarse', 'pointer-coarse']);
     return coarse === true ? 'coarse' : 'fine';
   }
-  if (feature === 'pointerCoarse') {
-    const coarse = pickFirst(env, ['pointerCoarse']);
+  if (feature === 'pointer-coarse') {
+    const coarse = pickFirst(env, ['pointerCoarse', 'pointer-coarse']);
     if (coarse !== undefined) return coarse === true;
     return readEnvFeature(env, 'pointer') === 'coarse';
   }
   if (feature === 'any-pointer') {
     const raw = pickFirst(env, ['anyPointer', 'any-pointer']);
-    return raw === undefined ? readEnvFeature(env, 'pointer') : String(raw).toLowerCase();
+    return raw === undefined
+      ? readEnvFeature(env, 'pointer')
+      : (typeof raw === 'boolean' ? (raw ? 'coarse' : 'fine') : String(raw).toLowerCase());
+  }
+  if (feature === 'aspect-ratio') {
+    const w = Number(readEnvFeature(env, 'width'));
+    const h = Number(readEnvFeature(env, 'height'));
+    return aspectValue(w, h);
   }
   if (feature === 'prefers-reduced-motion') {
     const raw = pickFirst(env, ['prefersReducedMotion', 'prefers-reduced-motion', 'reducedMotion']);
@@ -413,31 +364,49 @@ function readEnvFeature(env, feature) {
   return undefined;
 }
 
-export function getSafeAreaInset(env, edgeOrName) {
-  const edge = normalizeSafeAreaEdge(edgeOrName, 'safeAreaInset');
-  return readSafeAreaInset(env, edge);
-}
-
-export function getSafeAreaInsets(env) {
-  const out = {};
-  for (const edge of SAFE_AREA_EDGES) out[edge] = readSafeAreaInset(env, edge);
-  return Object.freeze(out);
-}
-
 class EnvState {
   constructor(options = {}) {
     if (!options || typeof options !== 'object') options = {};
-    const width = nonNegative(options.width ?? 1024, 'width');
-    const height = nonNegative(options.height ?? 768, 'height');
+    // Merge nested `{ viewport: {...} }` under top-level keys, mirroring
+    // `readEnvFeature` (which reads `env.viewport.width/height`). Top-level
+    // wins. This keeps `createEnvState({ viewport: { width: 390 } })` from
+    // silently falling back to the 1024x768 default.
+    const nested = options.viewport && typeof options.viewport === 'object' ? options.viewport : {};
+    const merged = { ...nested, ...options };
+    delete merged.viewport;
+    options = merged;
+    let width = nonNegative(options.width ?? 1024, 'width');
+    let height = nonNegative(options.height ?? 768, 'height');
     const dpr = positive(options.dpr ?? options.devicePixelRatio ?? 1, 'dpr');
     const rootPx = positive(options.rootPx ?? options.rootFontPx ?? 16, 'rootPx');
+    // A constructor `aspectRatio`/`aspect-ratio` key resizes the missing (or
+    // zero) axis to the requested ratio; explicit non-zero width+height win
+    // and an invalid ratio rejects construction rather than being dropped.
+    const aspectRaw = options.aspectRatio !== undefined ? options.aspectRatio : options['aspect-ratio'];
+    if (aspectRaw !== undefined) {
+      const expected = requireAspectRatio(aspectRaw, 'aspect-ratio');
+      if (width === 0 && height === 0) {
+        width = expected.num !== undefined ? expected.num : expected.ratio;
+        height = expected.den !== undefined ? expected.den : 1;
+      } else if (width === 0) {
+        width = height * expected.ratio;
+      } else if (height === 0) {
+        height = width / expected.ratio;
+      } else if (options.width === undefined) {
+        width = height * expected.ratio;
+      } else if (options.height === undefined) {
+        height = width / expected.ratio;
+      }
+    }
 
     this.width = width;
     this.height = height;
     this.dpr = dpr;
     this.rootPx = rootPx;
     this.hover = normalizeHover(options.hover ?? 'hover');
-    this.pointer = normalizeChoice(options.pointer ?? (options.pointerCoarse === true ? 'coarse' : 'fine'), ['coarse', 'fine', 'none'], 'pointer');
+    this.pointer = options.pointer !== undefined
+      ? normalizePointer(options.pointer, 'pointer')
+      : ((options.pointerCoarse ?? options['pointer-coarse']) === true ? 'coarse' : 'fine');
     this.prefersReducedMotion = normalizeReducedMotion(
       options.prefersReducedMotion ?? options['prefers-reduced-motion'] ?? options.reducedMotion ?? 'no-preference',
     );
@@ -476,10 +445,46 @@ class EnvState {
       ? normalizeHover(options.anyHover ?? options['any-hover'])
       : null;
     this._anyPointerOverride = options.anyPointer !== undefined || options['any-pointer'] !== undefined
-      ? normalizeChoice(options.anyPointer ?? options['any-pointer'], ['coarse', 'fine', 'none'], 'any-pointer')
+      ? normalizePointer(options.anyPointer ?? options['any-pointer'], 'any-pointer')
       : null;
     this.anyHover = this._anyHoverOverride || this.hover;
     this.anyPointer = this._anyPointerOverride || this.pointer;
+
+    const isEnvState = this;
+    Object.defineProperties(this, {
+      anyHover: {
+        enumerable: true,
+        configurable: true,
+        get() { return isEnvState._anyHoverOverride || isEnvState.hover; },
+        set(v) { isEnvState._anyHoverOverride = normalizeHover(v); },
+      },
+      anyPointer: {
+        enumerable: true,
+        configurable: true,
+        get() { return isEnvState._anyPointerOverride || isEnvState.pointer; },
+        set(v) { isEnvState._anyPointerOverride = normalizePointer(v, 'any-pointer'); },
+      },
+      'any-hover': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.anyHover; },
+      },
+      'any-pointer': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.anyPointer; },
+      },
+      'aspect-ratio': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.aspectRatio; },
+      },
+      'prefers-color-scheme': {
+        enumerable: false,
+        configurable: true,
+        get() { return isEnvState.colorScheme; },
+      },
+    });
 
     Object.defineProperty(this, '__isEnvState', { value: true, enumerable: false });
   }
@@ -504,10 +509,24 @@ class EnvState {
     return this.colorGamut;
   }
 
+  get 'any-hover'() {
+    return this.anyHover;
+  }
+
+  get 'any-pointer'() {
+    return this.anyPointer;
+  }
+
+  get 'aspect-ratio'() {
+    return this.aspectRatio;
+  }
+
+  get 'prefers-color-scheme'() {
+    return this.colorScheme;
+  }
+
   _syncDerived() {
     this.orientation = this._orientationOverride || derivedOrientation(this.width, this.height);
-    this.anyHover = this._anyHoverOverride || this.hover;
-    this.anyPointer = this._anyPointerOverride || this.pointer;
   }
 
   _syncSafeAreaMirrors() {
@@ -569,20 +588,95 @@ class EnvState {
     const prevOrientation = this.orientation;
     const prevAspect = aspectValue(prevWidth, prevHeight);
 
-    const nextW = patch.width !== undefined ? patch.width : prevWidth;
-    const nextH = patch.height !== undefined ? patch.height : prevHeight;
-    const nextDprRaw = patch.dpr !== undefined ? patch.dpr : patch.devicePixelRatio;
+    // Nested `{ viewport: {...} }` patch form (the registry forwards this
+    // shape): nested keys merge under top-level keys.
+    const nested = patch.viewport && typeof patch.viewport === 'object' ? patch.viewport : {};
+    const effective = { ...nested, ...patch };
+    delete effective.viewport;
+
+    const nextW = effective.width !== undefined ? effective.width : prevWidth;
+    const nextH = effective.height !== undefined ? effective.height : prevHeight;
+    const nextDprRaw = effective.dpr !== undefined ? effective.dpr : effective.devicePixelRatio;
     const nextDpr = nextDprRaw !== undefined ? nextDprRaw : prevDpr;
 
     const prevRootPx = this.rootPx;
-    const nextRootPxRaw = patch.rootPx !== undefined ? patch.rootPx : patch.rootFontPx;
+    const nextRootPxRaw = effective.rootPx !== undefined ? effective.rootPx : effective.rootFontPx;
     const nextRootPx = nextRootPxRaw !== undefined ? positive(nextRootPxRaw, 'rootPx') : prevRootPx;
-    const nextOrientationOverride = patch.orientation !== undefined
-      ? normalizeOrientation(patch.orientation)
+    const nextOrientationOverride = effective.orientation !== undefined
+      ? normalizeOrientation(effective.orientation)
       : this._orientationOverride;
-    const nextWidth = nonNegative(nextW, 'width');
-    const nextHeight = nonNegative(nextH, 'height');
+    let nextWidth = nonNegative(nextW, 'width');
+    let nextHeight = nonNegative(nextH, 'height');
     const nextDprValidated = positive(nextDpr, 'dpr');
+
+    // Pointer/hover/aspect keys ride along with geometry in the same atomic
+    // patch (validated before any mutation, like insets below), so
+    // `setViewport({ width, pointer: 'coarse' })` cannot half-apply.
+    // `pointerCoarse` is the boolean alias for `pointer: coarse|fine`.
+    const prevHover = this.hover;
+    const prevPointer = this.pointer;
+    const prevAnyHover = this.anyHover;
+    const prevAnyPointer = this.anyPointer;
+    const hasHover = effective.hover !== undefined;
+    const nextHover = hasHover ? normalizeHover(effective.hover) : prevHover;
+    const pointerCoarseRaw = effective.pointerCoarse !== undefined
+      ? effective.pointerCoarse
+      : effective['pointer-coarse'];
+    const hasPointer = effective.pointer !== undefined || pointerCoarseRaw !== undefined;
+    const nextPointer = hasPointer
+      ? (effective.pointer !== undefined
+        ? normalizePointer(effective.pointer, 'pointer')
+        : (pointerCoarseRaw === true ? 'coarse' : 'fine'))
+      : prevPointer;
+    const nextAnyHoverOverrideRaw = effective.anyHover !== undefined || effective['any-hover'] !== undefined
+      ? normalizeHover(effective.anyHover ?? effective['any-hover'])
+      : this._anyHoverOverride;
+    const nextAnyPointerOverrideRaw = effective.anyPointer !== undefined || effective['any-pointer'] !== undefined
+      ? normalizePointer(effective.anyPointer ?? effective['any-pointer'], 'any-pointer')
+      : this._anyPointerOverride;
+    const aspectRaw = effective.aspectRatio !== undefined ? effective.aspectRatio : effective['aspect-ratio'];
+    if (aspectRaw !== undefined) {
+      const expected = requireAspectRatio(aspectRaw, 'aspect-ratio');
+      const hasW = effective.width !== undefined;
+      const hasH = effective.height !== undefined;
+      if (!hasW && !hasH) {
+        // Aspect-only patch: keep the larger axis, resize the other. With a
+        // zero axis, derive it from the kept axis (same rule as geometry).
+        if (nextWidth > 0 && nextHeight > 0) {
+          if (nextWidth >= nextHeight) nextHeight = nextWidth / expected.ratio;
+          else nextWidth = nextHeight * expected.ratio;
+        } else if (nextWidth > 0) {
+          nextHeight = nextWidth / expected.ratio;
+        } else if (nextHeight > 0) {
+          nextWidth = nextHeight * expected.ratio;
+        } else if (expected.num !== undefined) {
+          nextWidth = expected.num;
+          nextHeight = expected.den;
+        } else {
+          nextWidth = expected.ratio;
+          nextHeight = 1;
+        }
+      } else if (hasW && !hasH) {
+        nextHeight = nextWidth / expected.ratio;
+      } else if (hasH && !hasW) {
+        nextWidth = nextHeight * expected.ratio;
+      }
+    }
+
+    // Flat per-edge inset keys (`safeAreaInsetTop` / `safe-area-inset-top`)
+    // are accepted alongside the object forms. They merge over the current
+    // insets (per-edge patch), while `safeAreaInsets`/`safeArea` replace.
+    // A flat key with an invalid value rejects the whole patch.
+    const flatInsetPatch = {};
+    let hasFlatInset = false;
+    for (const edge of SAFE_AREA_CAMEL_KEY_LIST) {
+      let raw;
+      if (effective[edge.camel] !== undefined) raw = effective[edge.camel];
+      else if (effective[edge.kebab] !== undefined) raw = effective[edge.kebab];
+      else continue;
+      flatInsetPatch[edge.edge] = nonNegative(raw, `safeAreaInsets.${edge.edge}`);
+      hasFlatInset = true;
+    }
 
     // Validate the inset patch BEFORE mutating any geometry: a rejected
     // inset (negative distance, or a wx rect wider than the patched window)
@@ -593,20 +687,33 @@ class EnvState {
     // that only pass geometry keep the previous insets (rotation handling
     // lives in the caller, never guessed from width/height).
     let nextInsets = null;
-    if (patch.safeAreaInsets !== undefined || patch.safeArea !== undefined || patch['safe-area'] !== undefined) {
+    if (effective.safeAreaInsets !== undefined || effective.safeArea !== undefined || effective['safe-area'] !== undefined) {
       nextInsets = normalizeSafeAreaInsetsInput(
-        patch.safeAreaInsets !== undefined
-          ? patch.safeAreaInsets
-          : { safeArea: patch.safeArea ?? patch['safe-area'] },
+        effective.safeAreaInsets !== undefined
+          ? effective.safeAreaInsets
+          : { safeArea: effective.safeArea ?? effective['safe-area'] },
         { width: nextWidth, height: nextHeight },
       );
     }
+    if (hasFlatInset) {
+      // Flat keys merge per-edge over the replacement (or current) insets.
+      const base = nextInsets ? { ...nextInsets } : { ...this.safeAreaInsets };
+      for (const edge of SAFE_AREA_EDGES) {
+        if (hasOwn(flatInsetPatch, edge)) base[edge] = flatInsetPatch[edge];
+      }
+      nextInsets = base;
+    }
+    patch = effective;
 
     this.rootPx = nextRootPx;
     this._orientationOverride = nextOrientationOverride;
     this.width = nextWidth;
     this.height = nextHeight;
     this.dpr = nextDprValidated;
+    this.hover = nextHover;
+    this.pointer = nextPointer;
+    this._anyHoverOverride = nextAnyHoverOverrideRaw;
+    this._anyPointerOverride = nextAnyPointerOverrideRaw;
     let insetMask = 0;
     if (nextInsets !== null) {
       const prevInsets = this.safeAreaInsets;
@@ -623,6 +730,8 @@ class EnvState {
     if (this.height !== prevHeight) mask |= ENV_H;
     if (this.dpr !== prevDpr) mask |= ENV_DPR;
     if (this.rootPx !== prevRootPx) mask |= ENV_ROOT_PX;
+    if (this.hover !== prevHover || this.anyHover !== prevAnyHover) mask |= ENV_HOVER;
+    if (this.pointer !== prevPointer || this.anyPointer !== prevAnyPointer) mask |= ENV_POINTER;
     if (this.orientation !== prevOrientation) mask |= ENV_ORIENTATION;
     if (Math.abs(aspectValue(this.width, this.height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
     return mask | insetMask;
@@ -652,32 +761,26 @@ class EnvState {
       return this.setRootPx(value);
     }
     if (canonical === 'hover') {
-      const next = normalizeHover(value);
-      if (next === this.hover) return 0;
-      this.hover = next;
-      this._syncDerived();
-      return ENV_HOVER;
+      return this.setViewport({ hover: value });
     }
     if (canonical === 'any-hover') {
-      const next = normalizeHover(value);
       const prevEffective = this.anyHover;
-      this._anyHoverOverride = next;
-      this._syncDerived();
+      this._anyHoverOverride = value === null ? null : normalizeHover(value);
       return this.anyHover !== prevEffective ? ENV_HOVER : 0;
     }
     if (canonical === 'pointer') {
-      const next = normalizeChoice(value, ['coarse', 'fine', 'none'], 'pointer');
-      if (next === this.pointer) return 0;
-      this.pointer = next;
-      this._syncDerived();
-      return ENV_POINTER;
+      return this.setViewport({ pointer: value });
+    }
+    if (canonical === 'pointer-coarse') {
+      return this.setViewport({ pointerCoarse: value === true });
     }
     if (canonical === 'any-pointer') {
-      const next = normalizeChoice(value, ['coarse', 'fine', 'none'], 'any-pointer');
       const prevEffective = this.anyPointer;
-      this._anyPointerOverride = next;
-      this._syncDerived();
+      this._anyPointerOverride = value === null ? null : normalizePointer(value, 'any-pointer');
       return this.anyPointer !== prevEffective ? ENV_POINTER : 0;
+    }
+    if (canonical === 'aspect-ratio') {
+      return this.setViewport({ aspectRatio: value });
     }
     if (canonical === 'prefers-reduced-motion') {
       const next = normalizeReducedMotion(value);
@@ -752,11 +855,9 @@ class EnvState {
     this.colorGamut = state.colorGamut;
     this.colorScheme = state.colorScheme;
     this.orientation = state.orientation;
-    this.anyHover = state.anyHover;
-    this.anyPointer = state.anyPointer;
     this._orientationOverride = state._orientationOverride;
-    this._anyHoverOverride = state._anyHoverOverride;
-    this._anyPointerOverride = state._anyPointerOverride;
+    this._anyHoverOverride = state._anyHoverOverride !== undefined ? state._anyHoverOverride : null;
+    this._anyPointerOverride = state._anyPointerOverride !== undefined ? state._anyPointerOverride : null;
     this.safeAreaInsets = state.safeAreaInsets ? { ...state.safeAreaInsets } : { top: 0, right: 0, bottom: 0, left: 0 };
     this._syncSafeAreaMirrors();
   }
@@ -775,10 +876,15 @@ class EnvState {
       colorGamut: this.colorGamut,
       'color-gamut': this.colorGamut,
       colorScheme: this.colorScheme,
+      'prefers-color-scheme': this.colorScheme,
       orientation: this.orientation,
       aspectRatio: this.aspectRatio,
+      'aspect-ratio': this.aspectRatio,
+      pointerCoarse: this.pointer === 'coarse',
       anyHover: this.anyHover,
+      'any-hover': this.anyHover,
       anyPointer: this.anyPointer,
+      'any-pointer': this.anyPointer,
       safeAreaInsets: Object.freeze({ ...this.safeAreaInsets }),
       safeAreaInsetTop: this.safeAreaInsets.top,
       safeAreaInsetRight: this.safeAreaInsets.right,
@@ -881,10 +987,18 @@ function parseLengthLiteral(raw) {
 function resolveLengthPx(parsed, env) {
   const { value, unit } = parsed;
   if (unit === 'em' || unit === 'rem') return value * readEnvFeature(env, 'rootPx');
-  if (unit === 'vw') return (value * readEnvFeature(env, 'width')) / 100;
-  if (unit === 'vh') return (value * readEnvFeature(env, 'height')) / 100;
-  if (unit === 'vmin') return (value * Math.min(readEnvFeature(env, 'width'), readEnvFeature(env, 'height'))) / 100;
-  if (unit === 'vmax') return (value * Math.max(readEnvFeature(env, 'width'), readEnvFeature(env, 'height'))) / 100;
+  if (unit === 'vw' || unit === 'svw' || unit === 'lvw' || unit === 'dvw') {
+    return (value * readEnvFeature(env, 'width')) / 100;
+  }
+  if (unit === 'vh' || unit === 'svh' || unit === 'lvh' || unit === 'dvh') {
+    return (value * readEnvFeature(env, 'height')) / 100;
+  }
+  if (unit === 'vmin' || unit === 'svmin' || unit === 'lvmin' || unit === 'dvmin') {
+    return (value * Math.min(readEnvFeature(env, 'width'), readEnvFeature(env, 'height'))) / 100;
+  }
+  if (unit === 'vmax' || unit === 'svmax' || unit === 'lvmax' || unit === 'dvmax') {
+    return (value * Math.max(readEnvFeature(env, 'width'), readEnvFeature(env, 'height'))) / 100;
+  }
   const factor = LENGTH_FACTORS[unit];
   return factor === undefined ? NaN : value * factor;
 }
@@ -892,9 +1006,12 @@ function resolveLengthPx(parsed, env) {
 function lengthMask(parsed) {
   if (!parsed) return 0;
   if (parsed.unit === 'em' || parsed.unit === 'rem') return ENV_ROOT_PX;
-  if (parsed.unit === 'vw') return ENV_W;
-  if (parsed.unit === 'vmin' || parsed.unit === 'vmax') return ENV_W | ENV_H;
-  if (parsed.unit === 'vh') return ENV_H;
+  if (parsed.unit === 'vw' || parsed.unit === 'svw' || parsed.unit === 'lvw' || parsed.unit === 'dvw') return ENV_W;
+  if (parsed.unit === 'vh' || parsed.unit === 'svh' || parsed.unit === 'lvh' || parsed.unit === 'dvh') return ENV_H;
+  if (parsed.unit === 'vmin' || parsed.unit === 'vmax'
+    || parsed.unit === 'svmin' || parsed.unit === 'svmax'
+    || parsed.unit === 'lvmin' || parsed.unit === 'lvmax'
+    || parsed.unit === 'dvmin' || parsed.unit === 'dvmax') return ENV_W | ENV_H;
   return 0;
 }
 
@@ -1299,7 +1416,17 @@ export function resolveSafeAreaEnv(input, env) {
   } else {
     return null;
   }
-  const comma = body.indexOf(',');
+  // First top-level comma only: fallbacks may contain nested functions
+  // with their own commas, e.g. `env(keyboard-inset-height, env(safe-area-inset-top))`
+  // or `env(var, max(10px, 20px))`.
+  let comma = -1;
+  let parenDepth = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+    else if (ch === ',' && parenDepth === 0) { comma = i; break; }
+  }
   const nameText = (comma >= 0 ? body.slice(0, comma) : body).trim();
   const fallbackText = providedFallback !== null
     ? providedFallback
@@ -1349,8 +1476,19 @@ export function resolveSafeAreaLengthPx(text, env, options = {}) {
     parentFontSize: opts.parentFontSize ?? (opts.lengthCtx && opts.lengthCtx.parentFontSize) ?? readEnvFeature(env, 'rootPx'),
     percentBase: opts.percentBase ?? (opts.lengthCtx && opts.lengthCtx.percentBase),
   };
-  const substituted = substituteSafeAreaEnvTerms(text, env);
+  let substituted = substituteSafeAreaEnvTerms(text, env);
   if (substituted === null) return null;
+  // Nested fallbacks (`env(unknown, env(safe-area-inset-top))`) substitute
+  // one level to `env(safe-area-inset-top)`; keep substituting until no
+  // resolvable `env()` term remains (bounded to avoid pathological loops).
+  for (let round = 0; round < 8; round += 1) {
+    if (!/env\(/i.test(substituted)) break;
+    const next = substituteSafeAreaEnvTerms(substituted, env);
+    if (next === null) return null;
+    if (next === substituted) break;
+    substituted = next;
+  }
+  if (/env\(/i.test(substituted)) return null;
   if (substituted === text.trim()) {
     return resolvePlainLengthPx(text, ctx);
   }
@@ -1429,7 +1567,7 @@ function resolvePlainLengthPx(text, ctx) {
   if (/^calc\(|^clamp\(|^min\(|^max\(/i.test(trimmed)) {
     return evaluateLengthMathPx(trimmed, ctx);
   }
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|%)?$/i.exec(trimmed);
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|%|vmin|vmax|svw|svh|svmin|svmax|lvw|lvh|lvmin|lvmax|dvw|dvh|dvmin|dvmax|in|cm|mm|q|pt|pc)?$/i.exec(trimmed);
   if (!m) return null;
   const value = Number(m[1]);
   if (!Number.isFinite(value)) return null;
@@ -1439,13 +1577,20 @@ function resolvePlainLengthPx(text, ctx) {
   if (unit === 'px') return value;
   if (unit === 'em') return value * ctx.parentFontSize;
   if (unit === 'rem') return value * ctx.rootFontSize;
-  if (unit === 'vw') return (value * Number(readEnvFeature(envLike, 'width'))) / 100;
-  if (unit === 'vh') return (value * Number(readEnvFeature(envLike, 'height'))) / 100;
+  if (unit === 'vw' || unit === 'svw' || unit === 'lvw' || unit === 'dvw') return (value * Number(readEnvFeature(envLike, 'width'))) / 100;
+  if (unit === 'vh' || unit === 'svh' || unit === 'lvh' || unit === 'dvh') return (value * Number(readEnvFeature(envLike, 'height'))) / 100;
+  if (unit === 'vmin' || unit === 'svmin' || unit === 'lvmin' || unit === 'dvmin') {
+    return (value * Math.min(Number(readEnvFeature(envLike, 'width')), Number(readEnvFeature(envLike, 'height')))) / 100;
+  }
+  if (unit === 'vmax' || unit === 'svmax' || unit === 'lvmax' || unit === 'dvmax') {
+    return (value * Math.max(Number(readEnvFeature(envLike, 'width')), Number(readEnvFeature(envLike, 'height')))) / 100;
+  }
   if (unit === '%') {
     const base = ctx.percentBase === undefined ? Number(readEnvFeature(envLike, 'width')) : ctx.percentBase;
     return (value / 100) * base;
   }
-  return null;
+  const factor = LENGTH_FACTORS[unit];
+  return factor === undefined ? null : value * factor;
 }
 
 function evaluateLengthMathPx(text, ctx) {
@@ -1497,8 +1642,14 @@ function evaluateLengthMathPx(text, ctx) {
       case 'px': return { kind: 'len', value: signed };
       case 'em': return { kind: 'len', value: signed * ctx.parentFontSize };
       case 'rem': return { kind: 'len', value: signed * ctx.rootFontSize };
-      case 'vw': return { kind: 'len', value: (signed * vwBase) / 100 };
-      case 'vh': return { kind: 'len', value: (signed * vhBase) / 100 };
+      case 'vw': case 'svw': case 'lvw': case 'dvw': return { kind: 'len', value: (signed * vwBase) / 100 };
+      case 'vh': case 'svh': case 'lvh': case 'dvh': return { kind: 'len', value: (signed * vhBase) / 100 };
+      case 'vmin': case 'svmin': case 'lvmin': case 'dvmin': return { kind: 'len', value: (signed * Math.min(vwBase, vhBase)) / 100 };
+      case 'vmax': case 'svmax': case 'lvmax': case 'dvmax': return { kind: 'len', value: (signed * Math.max(vwBase, vhBase)) / 100 };
+      case 'in': case 'cm': case 'mm': case 'q': case 'pt': case 'pc': {
+        const factor = LENGTH_FACTORS[unit];
+        return factor === undefined ? null : { kind: 'len', value: signed * factor };
+      }
       case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
       default: return null;
     }
@@ -1550,7 +1701,22 @@ function evaluateLengthMathPx(text, ctx) {
       pos += 1;
       return inner;
     }
-    if (ch === '+' || ch === '-') { pos += 1; return parseNumberWithUnit(ch === '-' ? -1 : 1); }
+    if (ch === '+' || ch === '-') {
+      const sign = ch === '-' ? -1 : 1;
+      pos += 1;
+      skipWs();
+      if (pos < n && (isDigit(source[pos]) || source[pos] === '.')) {
+        return parseNumberWithUnit(sign);
+      }
+      // Unary sign before a parenthesized expression or function, e.g.
+      // `-(env(...))` (already substituted) or `-min(10px, 20px)`.
+      if (pos < n && (source[pos] === '(' || isAlpha(source[pos]))) {
+        const inner = parseValue();
+        if (!inner) return null;
+        return { kind: inner.kind, value: sign * inner.value };
+      }
+      return null;
+    }
     if (isDigit(ch) || ch === '.') return parseNumberWithUnit(1);
     if (isAlpha(ch) || ch === '_' || ch === '-') return parseFunction();
     return null;

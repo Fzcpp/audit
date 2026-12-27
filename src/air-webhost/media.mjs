@@ -1,10 +1,52 @@
 /**
- * MatchMedia tracker for the virtual window: each query is evaluated with the
- * air-style matchesMedia implementation against the live viewport; resize()
- * re-evaluates all lists and dispatches `change` (and onchange) when matches
- * flips.
+ * MatchMedia tracker for the virtual window: each query is evaluated against
+ * the live viewport; `update()` re-evaluates all lists and dispatches
+ * `change` (and `onchange`) when matches flips.
+ *
+ * Evaluation delegates to `evaluateMediaQuery` (viewport-env) instead of the
+ * air-style `matchesMedia` subset: the media-feature vocabulary the host must
+ * answer covers far more than width/height — `pointer` / `any-pointer`,
+ * `hover` / `any-hover`, `aspect-ratio` (incl. min/max), `orientation`,
+ * `prefers-reduced-motion`, `prefers-color-scheme`, `resolution`, media
+ * types (`screen` / `print` / `all` / unknown), `not` / `only` modifiers and
+ * non-px lengths (`em` …). The air-style matcher only understood
+ * width/height plus `prefers-reduced-motion`, so every other feature
+ * failed closed (`false` for both polarities — e.g. `(pointer: fine)` and
+ * `(hover: hover)` were both false), which silently broke games that
+ * feature-detect the pointer device at boot (crossy-road reads
+ * `(pointer: coarse)` to pick its shadow resolution) or listen for
+ * reduced-motion changes (fruit-ninja / crossy-road).
+ *
+ * The viewport handed to the evaluator carries more than width/height:
+ * `getViewport()` / `options.viewport` may additionally carry `dpr`,
+ * `pointer`, `pointerCoarse`, `anyPointer`, `hover`, `anyHover`,
+ * `orientation`, `prefersReducedMotion` (or the `prefers-reduced-motion` /
+ * `reducedMotion` spellings), `prefersColorScheme` (or `colorScheme` /
+ * `prefers-color-scheme`), `colorGamut`, `rootPx` and a nested `viewport`
+ * object — all duck-typed by the evaluator, which applies the same
+ * defaults as `viewport-env` (pointer `fine`, hover `hover`,
+ * `prefers-reduced-motion` `no-preference`, `prefers-color-scheme`
+ * `light`, orientation derived from width/height). The host forwards its
+ * live viewport fields verbatim, so pointer/hover/motion/scheme changes
+ * supplied through `host.resize({ ... })` re-evaluate and fire `change`
+ * exactly like size-driven flips.
+ *
+ * The MediaQueryList surface mirrors the DOM contract:
+ *   - `matches` starts at the initial evaluation and only changes via
+ *     `update()`;
+ *   - change listeners run on `update()` flips in registration order,
+ *     before `onchange` (which receives the same event object);
+ *   - `dispatchEvent` returns `!event.defaultPrevented` like a DOM target
+ *     and throws on a missing/empty event type;
+ *   - `addListener` / `removeListener` are the legacy aliases of
+ *     `add/removeEventListener('change', …)`;
+ *   - listener errors are not isolated by the tracker: `dispatchTo`
+ *     routes them to the document error handler (a null handler swallows),
+ *     and a throwing `onchange` is routed to `onHandlerError` when
+ *     supplied, otherwise swallowed — a game bug never kills the host
+ *     resize caller either way.
  */
-import { matchesMedia } from '../air-style/resolver.mjs';
+import { evaluateMediaQuery } from '../viewport-env/env-state.mjs';
 import { VEvent, addListener, removeListener, dispatchTo } from '../air-vnode/events.mjs';
 
 export function createMediaTracker(options = {}) {
@@ -12,6 +54,10 @@ export function createMediaTracker(options = {}) {
   const getViewport = typeof opts.getViewport === 'function' ? opts.getViewport : () => ({ width: 0, height: 0 });
   const onHandlerError = typeof opts.onHandlerError === 'function' ? opts.onHandlerError : null;
   const lists = new Set();
+
+  function evaluate(media) {
+    return Boolean(evaluateMediaQuery(media, getViewport()));
+  }
 
   function createChangeEvent(mql) {
     if (typeof opts.createChangeEvent === 'function') return opts.createChangeEvent(mql);
@@ -25,23 +71,27 @@ export function createMediaTracker(options = {}) {
     const media = String(query == null ? '' : query);
     const mql = {
       media,
-      matches: matchesMedia(media, getViewport()),
+      matches: evaluate(media),
       onchange: null,
     };
     mql.addEventListener = (type, listener, listenerOptions) => addListener(mql, type, listener, listenerOptions);
     mql.removeEventListener = (type, listener, listenerOptions) => removeListener(mql, type, listener, listenerOptions);
     mql.addListener = (listener) => addListener(mql, 'change', listener);
     mql.removeListener = (listener) => removeListener(mql, 'change', listener);
-    mql.dispatchEvent = (event) => dispatchTo(mql, event);
+    mql.dispatchEvent = (event) => {
+      if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
+        throw new TypeError('dispatchEvent requires an event with a non-empty type');
+      }
+      return dispatchTo(mql, event);
+    };
     lists.add(mql);
     return mql;
   }
 
   function update() {
-    const viewport = getViewport();
     const changed = [];
     for (const mql of lists) {
-      const next = matchesMedia(mql.media, viewport);
+      const next = evaluate(mql.media);
       if (next !== mql.matches) {
         mql.matches = next;
         changed.push(mql);

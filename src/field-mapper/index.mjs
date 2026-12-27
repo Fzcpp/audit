@@ -19,6 +19,7 @@ export {
   parseQuadTokens,
   expandQuadTokens,
   CSS_WIDE_KEYWORDS,
+  hasOnlyPercentageMathTerms,
 } from './values.mjs';
 
 export {

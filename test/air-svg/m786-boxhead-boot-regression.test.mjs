@@ -181,7 +181,14 @@ test('m786: mid-flight ancestor var change + refresh keeps one entry per node an
   registry.refresh(doc);
   assert.equal(registry.entries.size, 14, 'refresh re-keys in place, no orphan accumulation');
   bootEnsure();
-  assert.equal(tracked.size, 14, 'still exactly one in-flight ensure per node');
+  // M830: refresh now detects the ancestor var() scope change (the
+  // registry signature fingerprints the boot scope above each svg), so
+  // the mid-flight entries are invalidated and re-registered at v2:
+  // exactly one LIVE pending entry per node, while the invalidated
+  // tracked promises linger until their decodes settle (STALE).
+  const livePending = [...registry.entries.values()].filter((e) => e.status === 'pending');
+  assert.equal(livePending.length, 14, 'exactly one live pending entry per node after refresh');
+  assert.equal(tracked.size, 28, 'invalidated (STALE-bound) + live tracked ensures coexist transiently');
 
   gates.forEach((gate) => gate.resolve());
   await Promise.all([...tracked.values()]);

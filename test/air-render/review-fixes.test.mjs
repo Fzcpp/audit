@@ -630,9 +630,9 @@ test('P1-3 opacity is not double-applied on M520 plan items; flags are sanitized
   });
   assert.equal(createInstanceFields(oldShadow).aColor[3], 0.25);
 
-  assert.equal(sanitizeInstanceFlags(INSTANCE_FLAGS.UV_FLIP_Y | 0x100 | 0x200), INSTANCE_FLAGS.UV_FLIP_Y);
+  assert.equal(sanitizeInstanceFlags(INSTANCE_FLAGS.UV_FLIP_Y | 0x400 | 0x800), INSTANCE_FLAGS.UV_FLIP_Y); // M852: bit9 now known; unknown bits stay >=1024
   assert.equal(sanitizeInstanceFlags(null), 0);
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0xff); // M788: bit7 CLIP_PATH added (M613: bit6 GLYPH_STROKE)
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x3ff); // M852: bit9 OUTLINE added (M820 bit8, M788 bit7, M613 bit6)
   assert.throws(() => sanitizeInstanceFlags({}), TypeError);
   assert.throws(() => createInstanceFields({ fromStyleFlags: true, flags: 1 }), TypeError);
   assert.throws(() => createInstanceFields({ kind: 1, flags: {} }), TypeError);

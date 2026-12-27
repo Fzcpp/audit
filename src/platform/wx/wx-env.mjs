@@ -389,6 +389,12 @@ class ShimCanvas {
   requestPointerLock() {
     throw new WxShimUnsupportedError('canvas.requestPointerLock', 'pointer lock is not part of the minimal shim surface');
   }
+  // M832: transferControlToOffscreen 显式 fail-closed（与 requestPointerLock
+  // 同口径）——垫片没有 offscreen/独立线程渲染面，不 goto 伪造。真实 wx 的
+  // 同名入口在 worker 场景才有意义，静态垫片无对应面。
+  transferControlToOffscreen() {
+    throw new WxShimUnsupportedError('canvas.transferControlToOffscreen', 'offscreen control transfer is not part of the minimal shim surface');
+  }
 }
 
 function validateDimension(v, label) {
@@ -445,6 +451,29 @@ class ShimImage {
     if (typeof this.onerror === 'function') {
       try { this.onerror({ type: 'error', target: this, error: err }); } catch { /* ignore */ }
     }
+  }
+  // M832: Image.decode()——与既有 complete 口径一致：已 complete 则 resolved，
+  // 尚无结果（无 src/解码中）则等首次 onload/onerror 定局；失败 reject。
+  // decode 与 src 的 onload/onerror 并存不互斥（真实浏览器形态）。
+  decode() {
+    if (this.complete) return Promise.resolve(undefined);
+    if (!this._src) return Promise.reject(new Error('shim image decode: no src'));
+    return new Promise((resolve, reject) => {
+      const prevLoad = this.onload;
+      const prevErr = this.onerror;
+      this.onload = (ev) => {
+        this.onload = prevLoad;
+        this.onerror = prevErr;
+        if (typeof prevLoad === 'function') { try { prevLoad(ev); } catch { /* consumer error isolated */ } }
+        resolve(undefined);
+      };
+      this.onerror = (ev) => {
+        this.onload = prevLoad;
+        this.onerror = prevErr;
+        if (typeof prevErr === 'function') { try { prevErr(ev); } catch { /* ignore */ } }
+        reject(ev && ev.error ? ev.error : new Error('shim image decode failed'));
+      };
+    });
   }
 }
 
@@ -563,6 +592,118 @@ class ShimFileSystem {
       invoke(cb, 'complete', okPayload);
       return okPayload;
     };
+    // M832: FS 写侧补齐共享核心——appendFileSync/mkdirSync/rmdirSync/
+    // copyFile(Sync)/rename(Sync)/truncate(Sync)/saveFileSync/getFileInfoSync
+    // 及 async copyFile/rename/truncate。核心抛带 errCode/code 的 Error（消息
+    // 不带 api 前缀）：async 包装走既有 fsError、sync 包装补 `<api>:fail `
+    // 前缀，与既有 readFile/writeFile 双面口径一致；package 只读守卫与既有面
+    // 同口径（packageOnly 无种子字节亦按只读拒绝，不伪造字节）。
+    const coreErr = (msg, code) => Object.assign(new Error(msg), { errCode: code, code });
+    const syncFail = (api, e) => Object.assign(new Error(`${api}:fail ${e.message}`), { errCode: e.errCode || e.code || 'WX_SHIM_ERROR' });
+    // 官方 sync 签名第二参为 boolean recursive（mkdirSync/rmdirSync），
+    // 对象形 {recursive:true} 一并接受（垫片放宽，双面同口径）。
+    const isRecursiveOpt = (v) => v === true || (isPlainObject(v) && v.recursive === true);
+    // 目标位于包子树内（包文件本身、包文件祖先目录、或包文件同目录之下）
+    // 均按只读拒绝——exact membership 之外的落点同样不许写入包树。
+    const isPackageSubtree = (p) => {
+      for (const pk of self._packageFiles) {
+        if (pk === p || pk.startsWith(p + '/') || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
+      }
+      return false;
+    };
+    const appendBytesCore = (p, add) => {
+      if (self._packageFiles.has(p)) throw coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
+      const merged = new Uint8Array(prev.length + add.length);
+      merged.set(prev, 0); merged.set(add, prev.length);
+      self._files.set(p, merged);
+      self._addParentDirs(p);
+    };
+    const lookupWritableFile = (p) => {
+      const hit = self._lookup(p);
+      if (!hit.found) throw coreErr(`no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND');
+      if (hit.packageOnly) throw coreErr(`package file ${p} has no seeded bytes`, 'WX_SHIM_PACKAGE_READONLY');
+      return hit;
+    };
+    const copyEntryCore = (srcP, dstP) => {
+      if (self._packageFiles.has(dstP) || isPackageSubtree(dstP)) throw coreErr(`cannot overwrite package file ${dstP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(srcP)) throw coreErr(`cannot copy directory ${srcP}`, 'WX_SHIM_IS_DIRECTORY');
+      const hit = lookupWritableFile(srcP);
+      if (self._dirs.has(dstP)) throw coreErr(`cannot copy file onto directory ${dstP}`, 'WX_SHIM_IS_DIRECTORY');
+      self._files.set(dstP, toUint8Array(hit.value).slice());
+      self._addParentDirs(dstP);
+    };
+    const renameEntryCore = (oldP, newP) => {
+      if (oldP === newP) {
+        if (self._files.has(oldP) || self._dirs.has(oldP)) return;
+        throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+      }
+      if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M832-r3: 包含包文件的源目录改名同样拒绝——否则种子字节
+      // 随目录迁出只读命名空间后可在新路径被覆盖（与目标侧
+      // isPackageSubtree、removeDirCore 的包子项拒绝镜像）。
+      if ([...self._packageFiles].some((pk) => pk.startsWith(oldP + '/'))) throw coreErr(`cannot rename directory containing package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(newP)) throw coreErr(`cannot overwrite package file ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (isPackageSubtree(newP)) throw coreErr(`cannot rename into package directory ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (newP.startsWith(oldP + '/')) throw coreErr(`cannot rename ${oldP} into its own subtree ${newP}`, 'WX_SHIM_INVALID_ARGUMENT');
+      const srcIsFile = self._files.has(oldP);
+      const srcIsDir = self._dirs.has(oldP);
+      if (!srcIsFile && !srcIsDir) throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+      if (srcIsFile && self._dirs.has(newP)) throw coreErr(`cannot rename file ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
+      if (srcIsDir && self._files.has(newP)) throw coreErr(`cannot rename directory ${oldP} onto file ${newP}`, 'WX_SHIM_NOT_DIRECTORY');
+      if (srcIsFile) {
+        self._files.set(newP, self._files.get(oldP));
+        self._files.delete(oldP);
+        self._addParentDirs(newP);
+        return;
+      }
+      if (self._dirs.has(oldP)) {
+        const prefix = oldP + '/';
+        for (const f of [...self._files.keys()]) {
+          if (f.startsWith(prefix)) { self._files.set(newP + f.slice(oldP.length), self._files.get(f)); self._files.delete(f); }
+        }
+        for (const d of [...self._dirs]) {
+          if (d === oldP || d.startsWith(prefix)) { self._dirs.delete(d); self._dirs.add(newP + d.slice(oldP.length)); }
+        }
+        self._addParentDirs(newP + '/_');
+        return;
+      }
+      throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+    };
+    const truncateEntryCore = (p, offset) => {
+      const off = offset === undefined ? 0 : offset;
+      if (typeof off !== 'number' || !Number.isInteger(off) || off < 0) {
+        throw coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
+      }
+      if (self._packageFiles.has(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      const hit = lookupWritableFile(p);
+      const cur = toUint8Array(hit.value);
+      const next = new Uint8Array(off);
+      next.set(cur.subarray(0, Math.min(off, cur.length)));
+      self._files.set(p, next);
+    };
+    const removeDirCore = (p, recursive) => {
+      if (!self._dirs.has(p)) throw coreErr(`no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND');
+      const prefix = p + '/';
+      const hasPackageChild = [...self._packageFiles].some((pk) => pk.startsWith(prefix));
+      if (hasPackageChild) throw coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
+      const childFiles = [...self._files.keys()].filter((f) => f.startsWith(prefix));
+      const childDirs = [...self._dirs].filter((d) => d !== p && d.startsWith(prefix));
+      if (!recursive && (childFiles.length > 0 || childDirs.length > 0)) throw coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
+      if (recursive) {
+        for (const f of childFiles) self._files.delete(f);
+        for (const d of childDirs) self._dirs.delete(d);
+      }
+      self._dirs.delete(p);
+    };
+    const saveEntryCore = (tempP) => {
+      if (self._packageFiles.has(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
+      const hit = lookupWritableFile(tempP);
+      const saved = `${self._userDataPath}/${basenamePosix(tempP)}`;
+      self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
+      self._addParentDirs(normalizePath(saved));
+      return saved;
+    };
     return {
       readFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
@@ -641,20 +782,25 @@ class ShimFileSystem {
         const cb = callbacks(o, 'rmdir');
         try {
           assertFsPath(o.dirPath, 'rmdir');
-          const p = normalizePath(o.dirPath);
-          if (!self._dirs.has(p)) return done(cb, fsError('rmdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
-          for (const f of self._files.keys()) {
-            if (f.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
-          }
-          for (const d of self._dirs) {
-            if (d !== p && d.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
-          }
-          for (const pk of self._packageFiles) {
-            if (pk.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
-          }
-          self._dirs.delete(p);
+          removeDirCore(normalizePath(o.dirPath), o.recursive === true);
           return done(cb, null, { errMsg: 'rmdir:ok' });
-        } catch (e) { return done(cb, fsError('rmdir', e.message, e.code || 1)); }
+        } catch (e) { return done(cb, fsError('rmdir', e.message, e.errCode || e.code || 1)); }
+      },
+      rmdirSync(dirPath, opts) {
+        assertFsPath(dirPath, 'rmdirSync');
+        const recursive = isRecursiveOpt(opts);
+        try { removeDirCore(normalizePath(dirPath), recursive); } catch (e) { throw syncFail('rmdirSync', e); }
+      },
+      // M832: mkdir 的 sync 双面（同 async 递归口径）。
+      mkdirSync(dirPath, opts) {
+        assertFsPath(dirPath, 'mkdirSync');
+        const p = normalizePath(dirPath);
+        const recursive = isRecursiveOpt(opts);
+        if ((self._dirs.has(p) || self._files.has(p)) && !recursive) {
+          throw syncFail('mkdirSync', coreErr(`directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+        }
+        self._dirs.add(p);
+        self._addParentDirs(p + '/_');
       },
       unlink(opts) {
         const o = isPlainObject(opts) ? opts : {};
@@ -716,8 +862,9 @@ class ShimFileSystem {
       statSync(pathArg) {
         const p = normalizePath(assertFsPath(pathArg, 'statSync'));
         const hit = self._lookup(p);
-        if (hit.found) return { size: hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength, isDirectory: false, isFile: true };
-        if (self._dirs.has(p)) return { size: 0, isDirectory: true, isFile: false };
+        // M832: 与 async stat 同形（mode/时间字段补齐，仍为垫片零值）。
+        if (hit.found) return { size: hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength, mode: 0o100644, isDirectory: false, isFile: true, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 };
+        if (self._dirs.has(p)) return { size: 0, mode: 0o40755, isDirectory: true, isFile: false, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 };
         throw Object.assign(new Error(`statSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
       },
       saveFile(opts) {
@@ -725,32 +872,74 @@ class ShimFileSystem {
         const cb = callbacks(o, 'saveFile');
         try {
           assertFsPath(o.tempFilePath, 'saveFile');
-          const tempNorm = normalizePath(o.tempFilePath);
-          const hit = self._lookup(tempNorm);
-          if (!hit.found) return done(cb, fsError('saveFile', `temp file not found ${tempNorm}`, 'WX_SHIM_FILE_NOT_FOUND'));
-          if (hit.packageOnly || self._packageFiles.has(tempNorm)) {
-            return done(cb, fsError('saveFile', `cannot save package file ${tempNorm}`, 'WX_SHIM_PACKAGE_READONLY'));
-          }
-          const saved = `${self._userDataPath}/${basenamePosix(tempNorm)}`;
-          self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
+          const saved = saveEntryCore(normalizePath(o.tempFilePath));
           return done(cb, null, { savedFilePath: saved, errMsg: 'saveFile:ok' });
-        } catch (e) { return done(cb, fsError('saveFile', e.message, e.code || 1)); }
+        } catch (e) { return done(cb, fsError('saveFile', e.message, e.errCode || e.code || 1)); }
+      },
+      saveFileSync(tempFilePath) {
+        assertFsPath(tempFilePath, 'saveFileSync');
+        try { return saveEntryCore(normalizePath(tempFilePath)); } catch (e) { throw syncFail('saveFileSync', e); }
       },
       appendFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'appendFile');
         try {
           assertFsPath(o.filePath, 'appendFile');
-          const p = normalizePath(o.filePath);
-          if (self._packageFiles.has(p)) return done(cb, fsError('appendFile', `cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-          const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
           const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
-          const merged = new Uint8Array(prev.length + add.length);
-          merged.set(prev, 0); merged.set(add, prev.length);
-          self._files.set(p, merged);
-          self._addParentDirs(p);
+          appendBytesCore(normalizePath(o.filePath), add);
           return done(cb, null, { errMsg: 'appendFile:ok' });
-        } catch (e) { return done(cb, fsError('appendFile', e.message, e.code || 1)); }
+        } catch (e) { return done(cb, fsError('appendFile', e.message, e.errCode || e.code || 1)); }
+      },
+      appendFileSync(filePath, data, encoding) {
+        assertFsPath(filePath, 'appendFileSync');
+        try {
+          const add = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
+          appendBytesCore(normalizePath(filePath), add);
+        } catch (e) { throw syncFail('appendFileSync', e); }
+      },
+      // M832: copyFile/rename 的 async 双面（官方形态 opts.srcPath/destPath）。
+      copyFile(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'copyFile');
+        try {
+          assertFsPath(o.srcPath, 'copyFile');
+          assertFsPath(o.destPath, 'copyFile');
+          copyEntryCore(normalizePath(o.srcPath), normalizePath(o.destPath));
+          return done(cb, null, { errMsg: 'copyFile:ok' });
+        } catch (e) { return done(cb, fsError('copyFile', e.message, e.errCode || e.code || 1)); }
+      },
+      copyFileSync(srcPath, destPath) {
+        assertFsPath(srcPath, 'copyFileSync');
+        assertFsPath(destPath, 'copyFileSync');
+        try { copyEntryCore(normalizePath(srcPath), normalizePath(destPath)); } catch (e) { throw syncFail('copyFileSync', e); }
+      },
+      rename(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'rename');
+        try {
+          assertFsPath(o.oldPath, 'rename');
+          assertFsPath(o.newPath, 'rename');
+          renameEntryCore(normalizePath(o.oldPath), normalizePath(o.newPath));
+          return done(cb, null, { errMsg: 'rename:ok' });
+        } catch (e) { return done(cb, fsError('rename', e.message, e.errCode || e.code || 1)); }
+      },
+      renameSync(oldPath, newPath) {
+        assertFsPath(oldPath, 'renameSync');
+        assertFsPath(newPath, 'renameSync');
+        try { renameEntryCore(normalizePath(oldPath), normalizePath(newPath)); } catch (e) { throw syncFail('renameSync', e); }
+      },
+      truncate(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'truncate');
+        try {
+          assertFsPath(o.filePath, 'truncate');
+          truncateEntryCore(normalizePath(o.filePath), o.length);
+          return done(cb, null, { errMsg: 'truncate:ok' });
+        } catch (e) { return done(cb, fsError('truncate', e.message, e.errCode || e.code || 1)); }
+      },
+      truncateSync(filePath, length) {
+        assertFsPath(filePath, 'truncateSync');
+        try { truncateEntryCore(normalizePath(filePath), length); } catch (e) { throw syncFail('truncateSync', e); }
       },
       getFileInfo(opts) {
         const o = isPlainObject(opts) ? opts : {};
@@ -760,6 +949,14 @@ class ShimFileSystem {
         if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
         const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
         return done(cb, null, { size, digest: '', errMsg: 'getFileInfo:ok' });
+      },
+      getFileInfoSync(filePath) {
+        assertFsPath(filePath, 'getFileInfoSync');
+        const p = normalizePath(filePath);
+        const hit = self._lookup(p);
+        if (!hit.found) throw Object.assign(new Error(`getFileInfoSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
+        const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
+        return { size, digest: '' };
       },
     };
   }

@@ -503,6 +503,10 @@ test('round-2 P2-1 regression: initial value of every registered property is acc
     backfaceVisibility: 'visible', perspective: 'none', transform: 'none',
     // `all` accepts only CSS-wide keywords, `initial` is its valid value.
     all: 'initial',
+    // M827 background longhands (initial column).
+    backgroundImage: 'none', backgroundPosition: '0% 0%', backgroundPositionX: '0%', backgroundPositionY: '0%',
+    backgroundSize: 'auto', backgroundRepeat: 'repeat', backgroundAttachment: 'scroll',
+    backgroundOrigin: 'border-box', backgroundClip: 'border-box',
   };
   assert.deepEqual(
     [...LONGHAND_GRAMMAR_PROPERTIES].sort(),

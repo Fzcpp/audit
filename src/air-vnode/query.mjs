@@ -12,9 +12,12 @@
  * `:nth-*(An+B of <selector>)` 子句均展开匹配；`:has` 的兄弟/子代锚定按相对
  * 选择器规范以自身为锚点求值。
  *
- * 语法错误抛 SelectorSyntaxError（TypeError 子类，带 code='ERR_SELECTOR_SYNTAX'）；
- * 合法但未实现的伪类（如 :dir(...)、未知伪类）不抛错，匹配结果按「不匹配」
- * 处理（querySelector 返回 null，querySelectorAll 返回空列表）。
+ * M827 补齐：`:lang(...)`/`:dir(...)`/`:link`/`:any-link`/`:local-link`
+ *（:lang 按最近 lang 祖先前缀匹配、:dir 按 dir 链、链接族按 href 在场；
+ * :visited 仅 _pseudo 强制）。其余合法未实现的伪类不抛错，按「不匹配」处理
+ *（querySelector 返回 null，querySelectorAll 返回空列表）。
+ *
+ * 语法错误抛 SelectorSyntaxError（TypeError 子类，带 code='ERR_SELECTOR_SYNTAX'）。
  * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
  * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
  * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
@@ -258,6 +261,7 @@ const STATE_PSEUDOS = new Set([
   'checked', 'disabled', 'enabled', 'required', 'optional', 'indeterminate',
   'default', 'read-only', 'read-write', 'placeholder-shown', 'autofill',
   'user-invalid', 'user-valid', 'valid', 'invalid', 'in-range', 'out-of-range',
+  'link', 'any-link', 'local-link',
 ]);
 const STRUCTURAL_PSEUDOS = new Set([
   'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
@@ -354,6 +358,17 @@ export function parseCompound(text, selector) {
           return { combinator: comb, parts: parseComplexSelector(body, selector) };
         });
         compound.pseudos.push({ name, rels });
+      } else if (name === 'lang' || name === 'dir') {
+        // M827：:lang(<ident|string>) / :dir(ltr|rtl)；空参或 :dir 非法关键字为语法错误。
+        if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires an argument`, selector);
+        let langArg = arg;
+        if ((arg.startsWith('"') && arg.endsWith('"')) || (arg.startsWith("'") && arg.endsWith("'"))) {
+          langArg = arg.slice(1, -1);
+        }
+        if (name === 'dir' && !/^(ltr|rtl)$/i.test(langArg.trim())) {
+          throw new SelectorSyntaxError(`:dir() argument must be ltr or rtl in "${text}"`, selector);
+        }
+        compound.pseudos.push({ name, arg: langArg });
       } else if (name === 'first-child' || name === 'last-child' || name === 'only-child'
         || name === 'first-of-type' || name === 'last-of-type' || name === 'only-of-type'
         || name === 'empty' || name === 'root' || name === 'scope') {
@@ -505,7 +520,7 @@ function prevElementSibling(el) {
   }
   return null;
 }
-const DISABLEABLE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset']);
+const DISABLEABLE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset', 'object']);
 function isDisableable(el) {
   const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
   return DISABLEABLE_TAGS.has(tag);
@@ -707,6 +722,64 @@ function matchesPseudo(el, p, scopeRoot) {
     if (!hasAttr(el, 'placeholder')) return false;
     const v = el.value;
     return v === '' || v === undefined || v === null;
+  }
+  // M827：:lang()/:dir()/:link/:any-link/:local-link。:link/:any-link 未访问口径
+  // （含 href 的 a/area/link）；:visited 仍仅 _pseudo 强制（浏览史不建模）。
+  // :lang 按最近 lang 祖先（含自身 xml:lang 优先于 lang）大小写不敏感前缀匹配；
+  // :dir 按 dir 祖先链（auto 首字符强方向简化略）。_pseudo 注入仍优先强制。
+  if (p.name === 'link' || p.name === 'any-link' || p.name === 'local-link') {
+    if (hasPseudo(el, p.name)) return true;
+    if (!el || el.nodeType !== 1 || !hasAttr(el, 'href')) return false;
+    const ht = el._tagLower;
+    if (ht !== 'a' && ht !== 'area' && ht !== 'link') return false;
+    if (p.name === 'local-link') {
+      const href = String(readAttr(el, 'href') ?? '').trim();
+      // 同文档引用近似：空串 / 纯片段 / 相对路径（无 scheme、无 //）。
+      if (href.startsWith('#')) return true;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')) return false;
+      return true;
+    }
+    return true;
+  }
+  if (p.name === 'lang') {
+    if (hasPseudo(el, 'lang')) return true;
+    const want = String(p.arg ?? '').trim().toLowerCase();
+    if (!want) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const own = cur._attrs && (cur._attrs.get('xml:lang') ?? cur._attrs.get('lang'));
+      if (own !== undefined && own !== null && String(own).trim() !== '') {
+        const have = String(own).trim().toLowerCase();
+        return have === want || have.startsWith(`${want}-`);
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  if (p.name === 'dir') {
+    if (hasPseudo(el, 'dir')) return true;
+    const want = String(p.arg ?? '').trim().toLowerCase();
+    if (want !== 'ltr' && want !== 'rtl') return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const own = cur._attrs && cur._attrs.get('dir');
+      if (own !== undefined && own !== null) {
+        const v = String(own).trim().toLowerCase();
+        if (v === 'ltr' || v === 'rtl') return v === want;
+        if (v === 'auto') {
+          // auto：取自身文本首个强方向字符（简化：textContent 首个字母的脚本范围近似）。
+          const txt = String(el.textContent ?? '');
+          for (const ch of txt) {
+            const cp = ch.codePointAt(0);
+            if (cp >= 0x0590 && cp <= 0x08ff) return want === 'rtl';
+            if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) return want === 'ltr';
+          }
+          return false;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return false;
   }
   return hasPseudo(el, p.name);
 }

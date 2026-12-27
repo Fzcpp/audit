@@ -127,6 +127,10 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
       presentedFrames: 2,
       sharedGlFrames: 0,
       sharedGlPresentedFrames: 2,
+      // M840: each presented tick drained exactly one game rAF callback.
+      drainedCallbacks: 2,
+      drainedFrames: 2,
+      emptyDrainFrames: 0,
       presentSkipped: 0,
       presentErrors: 0,
       compositeCalls: 2,

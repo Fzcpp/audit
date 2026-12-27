@@ -401,7 +401,7 @@ test('⑥ bindLayoutScheduler rootPx change routes rootPx dependency without inv
 });
 
 test('src/viewport-env modules are browser-safe (no node: imports, no eval/new Function, LF)', () => {
-  const files = ['env-state.mjs', 'dependency-tracker.mjs', 'index.mjs'];
+  const files = ['env-state.mjs', 'dependency-tracker.mjs', 'index.mjs', 'safe-area.mjs'];
   for (const name of files) {
     const raw = readFileSync(join(here, '..', '..', 'src', 'viewport-env', name), 'utf8');
     const text = raw.replace(/\r\n?/g, '\n');

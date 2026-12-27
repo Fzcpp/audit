@@ -25,10 +25,14 @@
  * (p/headings/ul/ol/pre/blockquote/figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
  * font-family, font-style, line-height, letter-spacing, text-align, white-space,
  * text-transform, visibility, pointer-events, text-shadow,
- * font-variant-numeric, text-stroke-width, text-stroke-color. There is no
- * FONT_STYLE StyleRecord slot (stride is frozen at 80 words); the computed
- * font-style ('normal' | 'italic' | 'oblique') is exposed additively as
- * `getBoxExtras().fontStyle` (`oblique <angle>` normalizes to 'oblique').
+ * font-variant-numeric, text-stroke-width, text-stroke-color, word-break,
+ * overflow-wrap. There is no FONT_STYLE StyleRecord slot (stride is frozen at
+ * 80 words); the computed font-style ('normal' | 'italic' | 'oblique') is
+ * exposed additively as `getBoxExtras().fontStyle` (`oblique <angle>`
+ * normalizes to 'oblique'). `word-break` / `overflow-wrap` likewise have no
+ * StyleRecord slot: the computed keyword strings are exposed as M819
+ * `getBoxExtras().wordBreak` / `.overflowWrap` / `.whiteSpace` side fields
+ * (see below; additive-only, backward-compatible).
  *
  * Media queries: `matchesMedia` supports width/height features plus
  * `prefers-reduced-motion` (`reduce` / `no-preference` / bare feature),
@@ -36,7 +40,25 @@
  * `prefers-reduced-motion` / `reducedMotion` spellings and booleans; an
  * EnvState-shaped viewport duck-types) and defaulting to `no-preference`;
  * the resolver cache key includes the motion state so flipping it
- * re-resolves media-gated rules (M811).
+ * re-resolves media-gated rules (M811). M848 adds `(pointer: ...)`
+ * (coarse/fine/none), `(hover: ...)` (hover/none), `(any-pointer: ...)` /
+ * `(any-hover: ...)` (valued and bare; a bare pointer/hover feature is
+ * true unless the primary value is `none`) and `(aspect-ratio)` /
+ * `(min-aspect-ratio)` / `(max-aspect-ratio)` (ratio `a/b` or decimal,
+ * compared against `width / height` with a small tolerance for equality;
+ * a zero-height viewport fails closed). Discrete state is duck-typed from
+ * the viewport-like value — `pointer` (+ boolean `pointerCoarse`),
+ * `hover` (booleans accepted), `anyPointer` / `anyHover` and kebab
+ * spellings — or, on resolver resolve options, from `env` / `media`
+ * duck-types (precedence: viewport > env > media); missing/invalid state
+ * defaults to `pointer: fine` / `hover: hover` with `any-*` mirroring
+ * the primary values, and fields are read defensively (throwing getters
+ * fall through to the next source). The object media form accepts
+ * `pointer` / `hover` / `anyPointer` / `anyHover` / `aspectRatio` /
+ * `minAspectRatio` / `maxAspectRatio` (camelCase or kebab keys; invalid
+ * values fail closed). Unknown features and invalid values fail closed
+ * (false). The resolver cache key includes the pointer/hover/any
+ * aspect state, so flipping any of them re-resolves media-gated rules.
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -129,9 +151,14 @@
  *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
  *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
+ *         whiteSpace: string,         // computed keyword mirror of the WHITE_SPACE u32 slot (break-spaces preserved verbatim); default 'normal', inherited
+ *         wordBreak: string,          // computed 'normal'|'break-all'|'keep-all'|'break-word'; default 'normal', inherited
+ *         overflowWrap: string,       // computed 'normal'|'break-word'|'anywhere'; default 'normal', inherited
  *         animation: string|null,     // composed `animation` shorthand; verbatim when only the shorthand is set, null when unset / all-default
  *         transition: string|null,    // composed `transition` shorthand; verbatim when only the shorthand is set, null when unset / all-default
  *         transformOrigin?: { x: string, y: string, z: string|null }, // normalized tokens; emitted only when effective
+ *         boxShadow?: ShadowLayer[],  // M819: box-shadow layers; emitted only when non-empty effective
+ *         textShadow?: ShadowLayer[], // M819: text-shadow layers (inherited); emitted only when non-empty effective
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
  *     The `animation` / `transition` fields are the shorthand + longhand
@@ -318,6 +345,8 @@ const INHERITED_PROPS = Object.freeze([
   'text-stroke-width',
   'text-stroke-color',
   'text-fill-color',
+  'word-break',
+  'overflow-wrap',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -467,6 +496,50 @@ const POINTER_EVENTS_MAP = Object.freeze({
   none: POINTER_EVENTS.NONE,
 });
 
+// M819 typography keywords. `white-space`: the frozen WHITE_SPACE u32 enum has
+// no BREAK_SPACES slot, so `break-spaces` keeps the StyleRecord bit at NORMAL
+// while the computed string field preserves it verbatim for layout consumers
+// (air-layout already branches on the `break-spaces` string). `word-break`
+// and `overflow-wrap` have no StyleRecord slot at all (frozen stride 80).
+const WHITE_SPACE_BY_ENUM = Object.freeze({
+  [WHITE_SPACE.NORMAL]: 'normal',
+  [WHITE_SPACE.NOWRAP]: 'nowrap',
+  [WHITE_SPACE.PRE]: 'pre',
+  [WHITE_SPACE.PRE_WRAP]: 'pre-wrap',
+  [WHITE_SPACE.PRE_LINE]: 'pre-line',
+});
+const WHITE_SPACE_KEYWORDS = new Set(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+const WORD_BREAK_KEYWORDS = new Set(['normal', 'break-all', 'keep-all', 'break-word']);
+const OVERFLOW_WRAP_KEYWORDS = new Set(['normal', 'break-word', 'anywhere']);
+
+function normalizeWhiteSpaceKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return WHITE_SPACE_KEYWORDS.has(low) ? low : fallback;
+}
+
+function normalizeWordBreakKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return WORD_BREAK_KEYWORDS.has(low) ? low : fallback;
+}
+
+function normalizeOverflowWrapKeyword(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const low = raw.trim().toLowerCase();
+  return OVERFLOW_WRAP_KEYWORDS.has(low) ? low : fallback;
+}
+
+function cloneShadowLayers(layers) {
+  if (!layers || layers.length === 0) return layers;
+  return layers.map((layer) => {
+    if (!layer || typeof layer !== 'object') return layer;
+    const cloned = { ...layer };
+    if (layer.color && typeof layer.color === 'object') cloned.color = { ...layer.color };
+    return cloned;
+  });
+}
+
 const BORDER_STYLE_MAP = Object.freeze({
   none: BORDER_STYLE.NONE,
   hidden: BORDER_STYLE.NONE,
@@ -579,25 +652,150 @@ function normalizeReducedMotionValue(raw) {
   return v === 'reduce' ? 'reduce' : 'no-preference';
 }
 
-function normalizeReducedMotion(viewport) {
-  if (!viewport || typeof viewport !== 'object') return 'no-preference';
-  let raw;
+const POINTER_KEYWORDS = new Set(['coarse', 'fine', 'none']);
+const HOVER_KEYWORDS = new Set(['hover', 'none']);
+
+// M848: defensive field read for media duck-types. A throwing getter on
+// one source must not crash media evaluation — the read falls through to
+// the next source (viewport > env > media) or the sensible default.
+function readMediaField(source, camelKey, kebabKey) {
+  if (!source || typeof source !== 'object') return undefined;
   try {
-    raw = viewport.prefersReducedMotion ?? viewport['prefers-reduced-motion'] ?? viewport.reducedMotion;
+    if (camelKey !== kebabKey && source[camelKey] !== undefined) return source[camelKey];
+    return source[kebabKey];
   } catch {
-    return 'no-preference';
+    return undefined;
   }
-  return normalizeReducedMotionValue(raw);
 }
 
-function normalizeViewport(viewport) {
+function mediaFieldValue(sources, camelKey, kebabKey) {
+  for (const source of sources) {
+    const v = readMediaField(source, camelKey, kebabKey);
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function normalizePointerValue(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  const v = String(raw).trim().toLowerCase();
+  return POINTER_KEYWORDS.has(v) ? v : null;
+}
+
+function normalizeHoverValue(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'boolean') return raw ? 'hover' : 'none';
+  const v = String(raw).trim().toLowerCase();
+  return HOVER_KEYWORDS.has(v) ? v : null;
+}
+
+// M848 primary pointer/hover capability for a viewport-like source chain
+// (plain `{ width, height }` object, EnvState instance/snapshot, or the
+// resolver `{ env, media }` duck-types). Spellings mirror
+// `viewport-env/env-state.mjs` readEnvFeature; missing/invalid values
+// fail closed to the desktop defaults (`fine` / `hover`).
+function normalizePointerFromSources(sources) {
+  const direct = normalizePointerValue(mediaFieldValue(sources, 'pointer', 'pointer'));
+  if (direct !== null) return direct;
+  const coarse = mediaFieldValue(sources, 'pointerCoarse', 'pointer-coarse');
+  if (coarse === true) return 'coarse';
+  if (coarse === false) return 'fine';
+  return 'fine';
+}
+
+function normalizeHoverFromSources(sources) {
+  const v = normalizeHoverValue(mediaFieldValue(sources, 'hover', 'hover'));
+  return v !== null ? v : 'hover';
+}
+
+function normalizeReducedMotionFromSources(sources) {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    let raw;
+    try {
+      raw = source.prefersReducedMotion;
+      if (raw === undefined) raw = source['prefers-reduced-motion'];
+      if (raw === undefined) raw = source.reducedMotion;
+    } catch {
+      continue;
+    }
+    if (raw !== undefined) return normalizeReducedMotionValue(raw);
+  }
+  return 'no-preference';
+}
+
+/**
+ * Parse an aspect-ratio value: a finite non-negative number, a decimal
+ * string, or an `a/b` ratio string (denominator > 0). Returns null for
+ * anything else (fail-closed at the call site).
+ * @param {*} raw
+ * @returns {number|null}
+ */
+function parseAspectRatioValue(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (!text) return null;
+  if (text.includes('/')) {
+    const parts = text.split('/');
+    if (parts.length !== 2) return null;
+    const numText = parts[0].trim();
+    const denText = parts[1].trim();
+    if (!numText || !denText) return null;
+    const num = Number(numText);
+    const den = Number(denText);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num < 0 || den <= 0) return null;
+    return num / den;
+  }
+  const n = Number(text);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function aspectRatioEquals(actual, target) {
+  if (actual === null || target === null) return false;
+  return Math.abs(actual - target) <= 1e-9 * Math.max(1, Math.abs(target));
+}
+
+function normalizeViewport(viewport, mediaSources) {
   const v = viewport && typeof viewport === 'object' ? viewport : {};
-  const width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0;
-  const height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0;
+  // Nested `viewport.env` / `viewport.media` duck-types join the source
+  // chain below the viewport's own fields but above the resolver-level
+  // `options.env` / `options.media` sources.
+  let nestedEnv;
+  let nestedMedia;
+  try { nestedEnv = v.env; } catch { nestedEnv = undefined; }
+  try { nestedMedia = v.media; } catch { nestedMedia = undefined; }
+  const envSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.env : undefined;
+  const mediaSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.media : undefined;
+  const sources = [v, nestedEnv, nestedMedia, envSource, mediaSource]
+    .filter((s) => s && typeof s === 'object');
+  let width = 0;
+  let height = 0;
+  try { width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0; } catch { width = 0; }
+  try { height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0; } catch { height = 0; }
   const safeAreaInsets = viewport && typeof viewport === 'object'
     ? getSafeAreaInsets(viewport)
     : Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
-  return { width, height, safeAreaInsets, prefersReducedMotion: normalizeReducedMotion(v) };
+  const pointer = normalizePointerFromSources(sources);
+  const hover = normalizeHoverFromSources(sources);
+  const anyPointerRaw = normalizePointerValue(mediaFieldValue(sources, 'anyPointer', 'any-pointer'));
+  const anyHoverRaw = normalizeHoverValue(mediaFieldValue(sources, 'anyHover', 'any-hover'));
+  const aspectRaw = parseAspectRatioValue(mediaFieldValue(sources, 'aspectRatio', 'aspect-ratio'));
+  return {
+    width,
+    height,
+    safeAreaInsets,
+    prefersReducedMotion: normalizeReducedMotionFromSources(sources),
+    pointer,
+    hover,
+    anyPointer: anyPointerRaw !== null ? anyPointerRaw : pointer,
+    anyHover: anyHoverRaw !== null ? anyHoverRaw : hover,
+    // M848: an explicit positive `aspectRatio` source field (EnvState
+    // getter / snapshot duck-type) wins; otherwise derive from
+    // width/height like env-state `aspectValue`. Zero height → null
+    // (aspect features fail closed at the call site).
+    aspectRatio: aspectRaw !== null && aspectRaw > 0 ? aspectRaw : (height > 0 ? width / height : null),
+  };
 }
 
 const SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i;
@@ -611,40 +809,98 @@ function resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, percent
 }
 
 /**
- * Evaluate a media query string (or
- * `{minWidth,maxWidth,minHeight,maxHeight,prefersReducedMotion}`) against
- * a viewport. Comma-separated groups are OR; features inside a group are
- * AND. Unknown features fail closed (false). The viewport may carry
- * `prefersReducedMotion` (`reduce` | `no-preference`, or boolean), which
- * drives `(prefers-reduced-motion: reduce)`, `(prefers-reduced-motion:
- * no-preference)` and the bare `(prefers-reduced-motion)` feature;
- * the default is `no-preference` (M811).
+ * Evaluate a media query string (or object form) against a viewport.
+ * Comma-separated groups are OR; features inside a group are AND.
+ * Unknown features and invalid values fail closed (false). Supported:
+ * width/height features, `prefers-reduced-motion` (`reduce` /
+ * `no-preference` / bare; M811), `(pointer: coarse|fine|none)`,
+ * `(hover: hover|none)`, `(any-pointer: ...)` / `(any-hover: ...)` and
+ * bare `(pointer)` / `(hover)` / `(any-pointer)` / `(any-hover)`
+ * (true unless the value is `none`), and `(aspect-ratio)` /
+ * `(min-aspect-ratio)` / `(max-aspect-ratio)` with ratio or decimal
+ * values (M848). The viewport may be a plain `{ width, height }`
+ * object, an EnvState-shaped duck-type, or carry extra `env` / `media`
+ * fields whose pointer/hover/any/aspect fields feed the evaluation
+ * (precedence: viewport field > `env` > `media`; missing state defaults
+ * to `pointer: fine` / `hover: hover` with `any-*` mirroring them).
+ * Bare `(aspect-ratio)` requires a positive height. The object form
+ * accepts `{ minWidth, maxWidth, minHeight, maxHeight, width, height,
+ * prefersReducedMotion, pointer, hover, anyPointer, anyHover,
+ * aspectRatio, minAspectRatio, maxAspectRatio }` (camelCase or kebab
+ * keys; booleans accepted where env-state accepts them; invalid values
+ * fail closed; `undefined` fields are ignored).
  *
  * @param {string|object|Array|null|undefined} media
- * @param {{width:number,height:number,prefersReducedMotion?:string|boolean}} viewport
+ * @param {{width:number,height:number,prefersReducedMotion?:string|boolean,pointer?:string,hover?:string,anyPointer?:string,anyHover?:string,aspectRatio?:number|string,env?:object,media?:object}} [viewport]
  * @returns {boolean}
  */
 export function matchesMedia(media, viewport) {
   if (media === null || media === undefined || media === '') return true;
   const vp = normalizeViewport(viewport);
   if (Array.isArray(media)) return media.some((m) => matchesMedia(m, vp));
-  if (typeof media === 'object') {
-    if (media.minWidth !== undefined && !(vp.width >= Number(media.minWidth))) return false;
-    if (media.maxWidth !== undefined && !(vp.width <= Number(media.maxWidth))) return false;
-    if (media.minHeight !== undefined && !(vp.height >= Number(media.minHeight))) return false;
-    if (media.maxHeight !== undefined && !(vp.height <= Number(media.maxHeight))) return false;
-    if (media.width !== undefined && vp.width !== Number(media.width)) return false;
-    if (media.height !== undefined && vp.height !== Number(media.height)) return false;
-    if (media.prefersReducedMotion !== undefined
-      && normalizeReducedMotionValue(media.prefersReducedMotion) !== vp.prefersReducedMotion) return false;
-    return true;
-  }
+  if (typeof media === 'object') return matchesMediaObject(media, vp);
   if (typeof media !== 'string') return false;
   for (const group of media.split(',')) {
     if (matchMediaGroup(group, vp)) return true;
   }
   return false;
 }
+
+function matchesMediaObject(media, vp) {
+  const numField = (camel, kebab) => {
+    const v = mediaFieldValue([media], camel, kebab);
+    return v === undefined ? undefined : Number(v);
+  };
+  const minWidth = numField('minWidth', 'min-width');
+  if (minWidth !== undefined && !(vp.width >= minWidth)) return false;
+  const maxWidth = numField('maxWidth', 'max-width');
+  if (maxWidth !== undefined && !(vp.width <= maxWidth)) return false;
+  const minHeight = numField('minHeight', 'min-height');
+  if (minHeight !== undefined && !(vp.height >= minHeight)) return false;
+  const maxHeight = numField('maxHeight', 'max-height');
+  if (maxHeight !== undefined && !(vp.height <= maxHeight)) return false;
+  const width = numField('width', 'width');
+  if (width !== undefined && vp.width !== width) return false;
+  const height = numField('height', 'height');
+  if (height !== undefined && vp.height !== height) return false;
+  const motionWanted = mediaFieldValue([media], 'prefersReducedMotion', 'prefers-reduced-motion');
+  if (motionWanted === undefined) {
+    const reduced = mediaFieldValue([media], 'reducedMotion', 'reduced-motion');
+    if (reduced !== undefined
+      && normalizeReducedMotionValue(reduced) !== vp.prefersReducedMotion) return false;
+  } else if (normalizeReducedMotionValue(motionWanted) !== vp.prefersReducedMotion) return false;
+  const pointer = mediaFieldValue([media], 'pointer', 'pointer');
+  if (pointer !== undefined && normalizePointerValue(pointer) !== vp.pointer) return false;
+  const hover = mediaFieldValue([media], 'hover', 'hover');
+  if (hover !== undefined && normalizeHoverValue(hover) !== vp.hover) return false;
+  const anyPointer = mediaFieldValue([media], 'anyPointer', 'any-pointer');
+  if (anyPointer !== undefined && normalizePointerValue(anyPointer) !== vp.anyPointer) return false;
+  const anyHover = mediaFieldValue([media], 'anyHover', 'any-hover');
+  if (anyHover !== undefined && normalizeHoverValue(anyHover) !== vp.anyHover) return false;
+  const exact = mediaFieldValue([media], 'aspectRatio', 'aspect-ratio');
+  if (exact !== undefined) {
+    const want = parseAspectRatioValue(exact);
+    if (want === null || vp.aspectRatio === null || !aspectRatioEquals(vp.aspectRatio, want)) return false;
+  }
+  const minAspect = mediaFieldValue([media], 'minAspectRatio', 'min-aspect-ratio');
+  if (minAspect !== undefined) {
+    const want = parseAspectRatioValue(minAspect);
+    if (want === null || vp.aspectRatio === null || !(vp.aspectRatio >= want)) return false;
+  }
+  const maxAspect = mediaFieldValue([media], 'maxAspectRatio', 'max-aspect-ratio');
+  if (maxAspect !== undefined) {
+    const want = parseAspectRatioValue(maxAspect);
+    if (want === null || vp.aspectRatio === null || !(vp.aspectRatio <= want)) return false;
+  }
+  return true;
+}
+
+const MEDIA_BARE_RE = /^\(\s*(prefers-reduced-motion|pointer|hover|any-pointer|any-hover)\s*\)$/;
+const MEDIA_PREFERRED_RE = /^\(\s*prefers-reduced-motion\s*:\s*(reduce|no-preference)\s*\)$/;
+const MEDIA_POINTER_RE = /^\(\s*(pointer|any-pointer)\s*:\s*(coarse|fine|none)\s*\)$/;
+const MEDIA_HOVER_RE = /^\(\s*(hover|any-hover)\s*:\s*(hover|none)\s*\)$/;
+const MEDIA_ASPECT_RE = /^\(\s*(min-aspect-ratio|max-aspect-ratio|aspect-ratio)\s*:\s*([0-9]*\.?[0-9]+\s*(?:\/\s*[0-9]*\.?[0-9]+)?)\s*\)$/;
+const MEDIA_DIMENSION_RE = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/;
 
 function matchMediaGroup(group, vp) {
   const trimmed = group.trim();
@@ -654,16 +910,51 @@ function matchMediaGroup(group, vp) {
     const p = part.trim().toLowerCase();
     if (!p) return false;
     if (p === 'all' || p === 'screen' || p === 'only screen') continue;
-    if (/^\(\s*prefers-reduced-motion\s*\)$/.test(p)) {
-      if (vp.prefersReducedMotion !== 'reduce') return false;
+    const bare = MEDIA_BARE_RE.exec(p);
+    if (bare) {
+      const feat = bare[1];
+      if (feat === 'prefers-reduced-motion') {
+        if (vp.prefersReducedMotion !== 'reduce') return false;
+      } else if (feat === 'pointer') {
+        if (vp.pointer === 'none') return false;
+      } else if (feat === 'any-pointer') {
+        if (vp.anyPointer === 'none') return false;
+      } else if (feat === 'hover') {
+        if (vp.hover === 'none') return false;
+      } else if (feat === 'any-hover') {
+        if (vp.anyHover === 'none') return false;
+      }
       continue;
     }
-    const motionValued = /^\(\s*prefers-reduced-motion\s*:\s*(reduce|no-preference)\s*\)$/.exec(p);
+    const motionValued = MEDIA_PREFERRED_RE.exec(p);
     if (motionValued) {
       if (vp.prefersReducedMotion !== motionValued[1]) return false;
       continue;
     }
-    const m = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/.exec(p);
+    const pointerValued = MEDIA_POINTER_RE.exec(p);
+    if (pointerValued) {
+      const actual = pointerValued[1] === 'pointer' ? vp.pointer : vp.anyPointer;
+      if (actual !== pointerValued[2]) return false;
+      continue;
+    }
+    const hoverValued = MEDIA_HOVER_RE.exec(p);
+    if (hoverValued) {
+      const actual = hoverValued[1] === 'hover' ? vp.hover : vp.anyHover;
+      if (actual !== hoverValued[2]) return false;
+      continue;
+    }
+    const aspectValued = MEDIA_ASPECT_RE.exec(p);
+    if (aspectValued) {
+      const target = parseAspectRatioValue(aspectValued[2]);
+      if (target === null || vp.aspectRatio === null) return false;
+      if (aspectValued[1] === 'aspect-ratio') {
+        if (!aspectRatioEquals(vp.aspectRatio, target)) return false;
+      } else if (aspectValued[1] === 'min-aspect-ratio') {
+        if (!(vp.aspectRatio >= target)) return false;
+      } else if (!(vp.aspectRatio <= target)) return false;
+      continue;
+    }
+    const m = MEDIA_DIMENSION_RE.exec(p);
     if (!m) return false;
     const value = parseFloat(m[2]);
     switch (m[1]) {
@@ -744,6 +1035,8 @@ function objectId(obj) {
   return id;
 }
 
+const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+
 function normalizePropertyName(prop) {
   let p = String(prop).trim();
   if (!p) return '';
@@ -753,7 +1046,7 @@ function normalizePropertyName(prop) {
   // Lowercase afterwards: CSS property names are ASCII case-insensitive.
   p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
   p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
-  return p;
+  return PROPERTY_ALIASES[p] || p;
 }
 
 function splitImportant(rawValue, important) {
@@ -1530,7 +1823,24 @@ function internTransform(table, matrix) {
 
 function internShadow(table, group) {
   const key = JSON.stringify(group);
-  return internIn(table, 'shadows', key, group);
+  const handle = table.keys.shadows.get(key);
+  if (handle !== undefined) return handle;
+  // Deep-copy on intern so the cached side-table record never aliases layer
+  // objects held by a resolve entry (which the box-extras/accessor emit path
+  // copies from); consumer mutation of any emitted record stays isolated.
+  const stored = {
+    boxShadow: (group.boxShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+    textShadow: (group.textShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+  };
+  return internIn(table, 'shadows', key, stored);
 }
 
 function internGradient(table, gradient) {
@@ -1585,6 +1895,11 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'backdrop-filter',
   'font-variant-numeric',
   'font-style',
+  'white-space',
+  'word-break',
+  'overflow-wrap',
+  'box-shadow',
+  'text-shadow',
   'animation',
   'transition',
   'transform-origin',
@@ -1724,6 +2039,14 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'text-fill-color') return low === 'currentcolor' || parseColor(text, filterOpts?.currentColor ?? null) !== null;
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
+  if (prop === 'white-space') return WHITE_SPACE_KEYWORDS.has(low);
+  if (prop === 'word-break') return WORD_BREAK_KEYWORDS.has(low);
+  if (prop === 'overflow-wrap') return OVERFLOW_WRAP_KEYWORDS.has(low);
+  if (prop === 'box-shadow' || prop === 'text-shadow') {
+    if (low === 'none') return true;
+    const ctx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : undefined;
+    return parseShadowList(text, { currentColor: filterOpts?.currentColor, lengthCtx: ctx }) !== null;
+  }
   if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
   if (prop === 'animation') return parseAnimationShorthand(text) !== null;
   if (prop === 'transition') return parseTransitionShorthand(text) !== null;
@@ -1965,7 +2288,7 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null) {
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null, layoutExtras = {}) {
   // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
   // the box-extras record relevant even without a `transform-origin` longhand, so
   // the record can carry the CSS-default origin token explicitly. Downstream
@@ -1973,7 +2296,11 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   // the center origin (CSS default 50% 50%) instead of falling back to (0, 0);
   // the old behavior returned null here and every consumer defaulted the skew/
   // rotate origin to the box top-left (~13px left for .title-slash).
-  let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined);
+  let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined)
+    || (layoutExtras && ((layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0)
+      || (layoutExtras.textShadow && layoutExtras.textShadow.length > 0)
+      || (layoutExtras.wordBreak !== undefined && layoutExtras.wordBreak !== null && layoutExtras.wordBreak !== 'normal')
+      || (layoutExtras.overflowWrap !== undefined && layoutExtras.overflowWrap !== null && layoutExtras.overflowWrap !== 'normal')));
   if (!relevant && effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') relevant = true;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
@@ -2052,11 +2379,16 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     backdropFilter,
     fontVariantNumeric,
     fontStyle,
+    whiteSpace: layoutExtras && layoutExtras.whiteSpace !== undefined ? layoutExtras.whiteSpace : 'normal',
+    wordBreak: layoutExtras && layoutExtras.wordBreak !== undefined ? layoutExtras.wordBreak : 'normal',
+    overflowWrap: layoutExtras && layoutExtras.overflowWrap !== undefined ? layoutExtras.overflowWrap : 'normal',
     animation,
     transition,
     backgroundClip,
     textFillColor,
   };
+  if (layoutExtras && layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0) extras.boxShadow = cloneShadowLayers(layoutExtras.boxShadow);
+  if (layoutExtras && layoutExtras.textShadow && layoutExtras.textShadow.length > 0) extras.textShadow = cloneShadowLayers(layoutExtras.textShadow);
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
     if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
@@ -2445,10 +2777,25 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (parsed) boxShadow = parsed;
     }
   }
+  let shadowGroup = null;
+  let shadowRef = null;
   if (textShadow.length > 0 || boxShadow.length > 0) {
-    const handle = internShadow(table, { boxShadow, textShadow });
-    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, handle);
+    shadowGroup = { boxShadow, textShadow };
+    shadowRef = internShadow(table, shadowGroup);
+    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, shadowRef);
   }
+  // M819 computed typography strings. white-space mirrors the u32 slot written
+  // above from enumComputed, except unmapped keywords (break-spaces) survive
+  // verbatim; word-break / overflow-wrap resolve through the effective
+  // inherited string, default 'normal'. The legacy `word-wrap` spelling is
+  // folded onto `overflow-wrap` in normalizePropertyName, so both names
+  // compete in one cascade (priority decides across the alias).
+  const whiteSpace = normalizeWhiteSpaceKeyword(
+    effective.get('white-space'),
+    WHITE_SPACE_BY_ENUM[enumComputed['white-space']] || 'normal',
+  );
+  const wordBreak = normalizeWordBreakKeyword(effective.get('word-break'), 'normal');
+  const overflowWrap = normalizeOverflowWrapKeyword(effective.get('overflow-wrap'), 'normal');
 
   const transformRaw = effective.get('transform');
   if (transformRaw !== undefined) {
@@ -2672,7 +3019,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry, { boxShadow, textShadow, whiteSpace, wordBreak, overflowWrap });
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -2698,6 +3045,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     ma: marginAuto,
     ct: contentRaw,
     cp: boxExtras ? boxExtras.clipPath : null,
+    bs: shadowGroup ? shadowGroup.boxShadow : EMPTY_SHADOWS,
+    ts: textShadow,
+    ws: whiteSpace,
+    wb: wordBreak,
+    ow: overflowWrap,
   });
 
   return {
@@ -2718,6 +3070,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     inheritedEffective,
     inheritedFingerprint,
     textShadow,
+    boxShadow,
+    shadowGroup,
+    shadowRef,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
     enumComputed,
     gridStyle,
     boxExtras,
@@ -2954,7 +3312,7 @@ export class StyleResolver {
    * layout bridge (`resolver.getFlexBasis(node, { viewport })`).
    *
    * @param {object} node
-   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @param {string|{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [pseudoElementOrOptions]
    * @returns {object|string|null}
    */
   getFlexBasis(node, pseudoElementOrOptions) {
@@ -2997,7 +3355,7 @@ export class StyleResolver {
    * resolves/refreshes the element entry on demand.
    *
    * @param {object} node
-   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @param {string|{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [pseudoElementOrOptions]
    * @returns {{top:boolean, right:boolean, bottom:boolean, left:boolean}|null}
    */
   getMarginAuto(node, pseudoElementOrOptions) {
@@ -3083,10 +3441,13 @@ export class StyleResolver {
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
    * `backdrop-filter` function chains, `font-variant-numeric` keywords, the
-   * inherited computed `font-style`,
+   * inherited computed `font-style` / `white-space` / `word-break` /
+   * `overflow-wrap` keywords (M819),
    * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
    * composed `animation` / `transition` shorthands (see `getAnimationStyle`
-   * for the structured cascade result). Returns null when the
+   * for the structured cascade result). `box-shadow` / `text-shadow` layers
+   * ride the same record as `boxShadow` / `textShadow` (M819, emitted only
+   * when non-empty effective). Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or
    * none of those properties is effective on it. Shape and defaults are
    * described in the module header.
@@ -3097,7 +3458,70 @@ export class StyleResolver {
    */
   getBoxExtras(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
-    return entry ? entry.boxExtras : null;
+    if (!entry || !entry.boxExtras) return null;
+    // Copy-on-read for the shadow layer arrays (M819 r2): the cached record
+    // is the single object every caller shares, and its layers must never
+    // alias the interned side table or the entry's own arrays — a consumer
+    // normalizing layers in place would otherwise corrupt shared state
+    // across nodes. All other fields keep their cached-record identity.
+    const extras = entry.boxExtras;
+    if (!extras.boxShadow && !extras.textShadow) return extras;
+    const copy = { ...extras };
+    if (extras.boxShadow) copy.boxShadow = cloneShadowLayers(extras.boxShadow);
+    if (extras.textShadow) copy.textShadow = cloneShadowLayers(extras.textShadow);
+    return copy;
+  }
+
+  /**
+   * Read the resolved shadow layers of a node (or of its resolved
+   * pseudo-element when `pseudoElement` is given) without requiring a
+   * box-extras record (M819): extras-based consumers previously had to know
+   * the StyleRecord `AUX_SHADOW_REF` handle plus the `resolveTree` side
+   * table to reach `box-shadow` / `text-shadow` layers. Returns
+   * `{ boxShadow, textShadow, shadowRef }` where the layer arrays are the
+   * parsed `parseShadowList` layers (empty arrays when that side has no
+   * effective shadow; `textShadow` inherits, `boxShadow` does not), and
+   * `shadowRef` is the interned side-table handle also written to the
+   * element's StyleRecord `AUX_SHADOW_REF` slot (0xffffffff / `AUX_NONE`
+   * when no shadow applies). Returns null only when the node is unresolved,
+   * not an element, was dropped from the cache, or the pseudo-element name
+   * is malformed / not resolved — mirroring `getMarginAuto`'s null contract,
+   * so a resolved node without shadows still yields the empty layers.
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{boxShadow: object[], textShadow: object[], shadowRef: number}|null}
+   */
+  getStyleShadows(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      if (!entry) return null;
+      return {
+        boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+        textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
+        shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
+      };
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    if (!entry) return null;
+    return {
+      boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+      textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
+      shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
+    };
   }
 
   /**
@@ -3117,7 +3541,7 @@ export class StyleResolver {
    *
    * @param {object} node
    * @param {string} pseudoElement e.g. '::before', ':after'
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*}} [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [options]
    * @returns {{kind:'string'|'none'|'normal'|'unsupported', raw:string, text:string, unsupported:string[]}|null}
    */
   getPseudoContent(node, pseudoElement, options) {
@@ -3148,10 +3572,14 @@ export class StyleResolver {
   }
 
   _prepareContext(options) {
-    const viewport = normalizeViewport(options && options.viewport);
-    const pseudoStates = options && options.pseudoStates !== undefined ? options.pseudoStates : null;
+    const opts = options && typeof options === 'object' ? options : {};
+    // M848: `env` / `media` duck-types on the resolve options feed the
+    // pointer/hover/any/aspect media state (viewport fields win).
+    const viewport = normalizeViewport(opts.viewport, { env: opts.env, media: opts.media });
+    const pseudoStates = opts.pseudoStates !== undefined ? opts.pseudoStates : null;
     const sa = viewport.safeAreaInsets;
-    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
+    const aspectKey = viewport.aspectRatio === null ? 'null' : String(viewport.aspectRatio);
+    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
     return { viewport, pseudoStates, contextKey };
   }
 
@@ -3202,7 +3630,9 @@ export class StyleResolver {
    * inherited state and not invalidated) are reused and counted as cache hits.
    *
    * @param {object} root
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
+   * `env` / `media` duck-types carry pointer/hover/any/aspect state
+   * for media evaluation (viewport fields win; M848).
    * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
    */
   resolveTree(root, options = {}) {
@@ -3251,7 +3681,7 @@ export class StyleResolver {
    * on demand so inheritance is always based on computed parent records.
    *
    * @param {object} node
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * @returns {object|null} the node's StyleRecord (`{buffer,f32,u32,i32}`)
    */
   resolveNode(node, options = {}) {
@@ -3286,7 +3716,7 @@ export class StyleResolver {
    *
    * @param {object} node originating element
    * @param {string} pseudoElement e.g. '::before', ':after', '::placeholder'
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * @returns {object|null} StyleRecord (`{buffer,f32,u32,i32}`)
    */
   resolvePseudo(node, pseudoElement, options = {}) {
@@ -3340,7 +3770,7 @@ export class StyleResolver {
    * Useful for wiring air-layout rem resolution via `getRootFontSize`.
    *
    * @param {object} node
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * @returns {number}
    */
   getRootFontSize(node, options = {}) {
@@ -3433,7 +3863,7 @@ export class StyleResolver {
    * Untouched subtrees remain cache hits.
    *
    * @param {Array<object>|object} dirtyNodes
-   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
    */
   resolveDirty(dirtyNodes, options = {}) {

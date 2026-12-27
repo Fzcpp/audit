@@ -99,6 +99,23 @@
  *     when there are no pseudo boxes; the published descriptor batch is cleared on `dispose()`.
  *     A resolver lacking the new APIs leaves the legacy layout/paint path untouched.
  *
+ * Inline SVG (M821):
+ *   - by default the assembly owns the same svg wiring boot uses: an
+ *     `air-svg` registry scans the assembly doc, pending entries decode
+ *     through `platform.decodeImage` (or `options.svg.decodeImage` /
+ *     `options.decodeImage`), upload through the texture pipeline under
+ *     `SVG_PAGE_BASE` pages, and the merged `deps.resourceMap` carries the
+ *     ready entries plus a non-enumerable `svgResourceOf(node)` bridge so
+ *     `buildRenderPlan` emits one `TEXTURE_QUAD` per inline `<svg>`.
+ *     Frames are held while decodes are pending (`'svg-pending'`); failures
+ *     fail closed with `AirAssemblyError(SVG_DECODE_FAILED)` and are exposed
+ *     through `handle.svgResources` / `handle.getStats().svg`.
+ *     `options.svg: false` (or an explicit caller bridge without
+ *     `options.svgResources: true`) keeps the legacy bridge-less plans.
+ *     `options.svg` may be `{ maxEntries, dpr, decodeTimeoutMs, timers, decodeImage }`;
+ *     the wiring activates only when the doc carries a sized inline `<svg>`
+ *     (width/height attributes or a viewBox) unless `svgResources: true`.
+ *
  * Image resources:
  *   - `options.images` descriptors are decoded through `platform.decodeImage` (or an injected
  *     `options.decodeImage` / descriptor hook, with `options.env.decodeImage` as fallback when the
@@ -160,7 +177,18 @@ import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
 import { adaptBackgroundLayersForPaint, adaptBoxExtrasForPaint } from './background-layers-adapter.mjs';
+import {
+  applyBackgroundGeometryToPlan,
+  backgroundGeometryForNode,
+  conicProceduralParams,
+} from './background-geometry.mjs';
+import { packRenderPlan } from '../air-runtime/render-plan.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
+import {
+  createAssemblySvgResources,
+  hasExplicitSvgBridge,
+  normalizeSvgOptions,
+} from './svg-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
@@ -269,6 +297,48 @@ function resolverHasPseudoRules(resolver) {
   return true;
 }
 
+// M821: true when the doc contains at least one inline `<svg>` whose raster
+// size is determinable (width/height attributes or a viewBox). Sized-less
+// svgs keep the legacy box walk (see the svgWiringEffective note).
+function docHasSizedInlineSvg(rootNode) {
+  if (!rootNode || typeof rootNode !== 'object') return false;
+  const stack = [rootNode];
+  let guard = 0;
+  while (stack.length > 0 && guard < 20000) {
+    guard += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (node.nodeType === 1) {
+      const tag = typeof node._tagLower === 'string' && node._tagLower
+        ? node._tagLower.toLowerCase()
+        : String(node.tagName || node.nodeName || '').toLowerCase();
+      if (tag === 'svg' && node._svgNamespace !== false) {
+        const ns = node.namespaceURI;
+        if (!(typeof ns === 'string' && ns && ns !== 'http://www.w3.org/2000/svg')) {
+          const widthAttr = typeof node.getAttribute === 'function' ? node.getAttribute('width') : null;
+          const heightAttr = typeof node.getAttribute === 'function' ? node.getAttribute('height') : null;
+          const viewBox = typeof node.getAttribute === 'function'
+            ? (node.getAttribute('viewBox') ?? node.getAttribute('viewbox'))
+            : null;
+          const sized = (value) => {
+            if (typeof value !== 'string') return false;
+            const parsed = Number.parseFloat(value.trim());
+            return Number.isFinite(parsed) && parsed > 0;
+          };
+          const viewBoxSized = typeof viewBox === 'string'
+            && viewBox.trim().split(/[\s,]+/).filter(Boolean).length === 4;
+          if ((sized(widthAttr) && sized(heightAttr)) || viewBoxSized) return true;
+        }
+      }
+    }
+    const kids = node.childNodes;
+    if (kids && typeof kids.length === 'number') {
+      for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+    }
+  }
+  return false;
+}
+
 function cloneRule(rule) {
   return {
     selector: rule.selector,
@@ -334,6 +404,12 @@ function resolverSideTablesView(resolver) {
  * @param {object} [options.resourceMap] image resource table passed to render plan
  * @param {Array|Map|object|string} [options.images] image descriptors decoded into textures and
  *   merged into the render-plan resource map (see image-resources.mjs)
+ * @param {boolean|object} [options.svg] inline svg wiring (default on for docs with a
+ *   sized inline `<svg>`): `false` disables it, or
+ *   `{ maxEntries?, dpr?, decodeTimeoutMs?, timers?, decodeImage? }` (see svg-resources.mjs);
+ *   explicit `options.svgResourceOf` / `getSvgResource` / `svgRegistry` inputs win
+ * @param {boolean} [options.svgResources] opt the assembly svg wiring in alongside an
+ *   explicit caller bridge (default false when a caller bridge is supplied)
  * @param {function} [options.decodeImage] override for `platform.decodeImage(input)`
  * @param {object} [options.externalTextures] extra page -> GL handle bindings
  * @param {object} [options.layoutOptions] air-layout engine options (passed through; explicit
@@ -374,6 +450,12 @@ export function createAir1RuntimeAssembly(options = {}) {
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
   const imageSpecs = normalizeImageDescriptors(options.images);
+  // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
+  // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
+  // legacy bridge-less plan path byte-identical.
+  const svgOptions = normalizeSvgOptions(options.svg);
+  const svgWiringEnabled = svgOptions !== null
+    && (options.svgResources === true || !hasExplicitSvgBridge(options));
   const viewportPinned = options.viewport !== undefined && options.viewport !== null;
 
   // Validate/resolve viewport once, and route live reads through the same option when provided.
@@ -390,7 +472,12 @@ export function createAir1RuntimeAssembly(options = {}) {
   let fontEngine = null;
   let texturePipeline = null;
   let imageResources = null;
+  let svgResources = null;
   let renderer = null;
+  // M854: per-node background geometry + conic procedural params collected
+  // at the layer providers for the draw-boundary plan application below.
+  let backgroundInfoByKey = new Map();
+  let lastBackgroundMirror = [];
   let runtime = null;
   let compositePipeline = null;
   let runtimeComposite = null;
@@ -408,6 +495,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   let fontError = null;
   let imagesState = 'none';
   let imageError = null;
+  let svgState = 'none';
+  let svgError = null;
   function assertFontReadyForFrame() {
     if (fontState === 'failed') {
       throw fontError || airAssemblyError(AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED, 'host font registration failed');
@@ -427,6 +516,17 @@ export function createAir1RuntimeAssembly(options = {}) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.IMAGE_NOT_READY,
         'createAir1RuntimeAssembly: image resources are still pending',
+      );
+    }
+  }
+  function assertSvgReadyForFrame() {
+    if (svgState === 'failed') {
+      throw svgError || airAssemblyError(AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED, 'inline svg decoding failed');
+    }
+    if (svgState === 'pending') {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_NOT_READY,
+        'createAir1RuntimeAssembly: inline svg resources are still pending',
       );
     }
   }
@@ -537,6 +637,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
       assertFontReadyForFrame();
       assertImagesReadyForFrame();
+      assertSvgReadyForFrame();
       const pseudoEnabled = resolverHasPseudoRules(styleResolver);
       const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
         pseudoEnabled,
@@ -686,7 +787,37 @@ export function createAir1RuntimeAssembly(options = {}) {
       env: options.env && typeof options.env === 'object' ? options.env : null,
     });
     if (imageResources.active) imagesState = 'pending';
-    const effectiveResourceMap = imageResources.active ? imageResources.resourceMap : options.resourceMap;
+    // M821: an `<svg>` with no determinable raster size (no viewBox /
+    // width / height attributes) cannot decode; the registry entry fails
+    // closed at ensure time, which would fail every frame of a host that
+    // only paints the element's CSS box (the pre-M821 legacy walk). Such
+    // svgs keep the legacy walk: only register when at least one inline
+    // svg in the doc carries a determinable size. Explicit
+    // `options.svgResources: true` opts into the strict path regardless.
+    const svgWiringEffective = svgWiringEnabled && (options.svgResources === true || docHasSizedInlineSvg(doc));
+    // M821: inline-svg registry over the assembly doc. Created after the
+    // texture pipeline exists so decoded entries upload eagerly; the merged
+    // map (when active) becomes the runtime resourceMap and carries the
+    // `svgResourceOf` bridge the render plan consumes. Caller resourceMap
+    // entries win over ready svg entries inside the loader merge.
+    const bootSvgMap = svgWiringEffective
+      ? createAssemblySvgResources({
+        doc,
+        styleResolver,
+        texturePipeline,
+        resourceMap: imageResources.active ? imageResources.resourceMap : options.resourceMap,
+        decodeImage: typeof options.decodeImage === 'function'
+          ? options.decodeImage
+          : (typeof effectivePlatform.decodeImage === 'function' ? (input) => effectivePlatform.decodeImage(input) : null),
+        svgOptions,
+        viewport: initialViewport,
+      })
+      : null;
+    svgResources = bootSvgMap && bootSvgMap.active ? bootSvgMap : null;
+    if (svgResources && svgResources.getStats().requested > 0) svgState = 'pending';
+    const effectiveResourceMap = svgResources
+      ? svgResources.resourceMap
+      : (imageResources.active ? imageResources.resourceMap : options.resourceMap);
 
     try {
       renderer = createWebGL2Renderer({
@@ -703,6 +834,101 @@ export function createAir1RuntimeAssembly(options = {}) {
         `createAir1RuntimeAssembly: WebGL2 renderer construction failed: ${errorMessage(err)}`,
         { cause: err },
       );
+    }
+    // M854: wrap the renderer draw boundary so resolved background geometry
+    // (size/position/repeat/origin/clip) retiles paintable layers and conic
+    // layers carry renderable procedural params in the plan mirror. The
+    // runtime packs instances from `planArg.items` after this hook returns,
+    // so a retiled plan handed here is what actually draws; when nothing
+    // changed the original argument passes through untouched.
+    //
+    // The instance buffer is repacked here from the retiled items: the
+    // packed argument was built from the pre-retile plan, so drawing it
+    // verbatim would replay the old full-box quads. Repacking reuses the
+    // same target buffer when it fits (growing a fresh one otherwise,
+    // mirroring the runtime's backdrop-segment scratch handling).
+    function recordBackgroundMirror(plan) {
+      try {
+        lastBackgroundMirror = plan && Array.isArray(plan.backgroundLayers) ? plan.backgroundLayers : [];
+      } catch {
+        lastBackgroundMirror = [];
+      }
+    }
+    if (renderer && typeof renderer.drawPlan === 'function') {
+      const baseDrawPlan = renderer.drawPlan.bind(renderer);
+      const naturalSizeFromMap = (url) => {
+        const map = options.resourceMap;
+        if (!map || typeof map !== 'object') return null;
+        let entry;
+        try {
+          if (map instanceof Map) entry = map.get(url);
+          else if (Object.prototype.hasOwnProperty.call(map, url)) entry = map[url];
+          else if (map.bySrc && typeof map.bySrc === 'object') entry = map.bySrc[url];
+        } catch {
+          return null;
+        }
+        if (!entry || typeof entry !== 'object') return null;
+        const width = typeof entry.width === 'number' && Number.isFinite(entry.width) && entry.width > 0 ? entry.width : null;
+        const height = typeof entry.height === 'number' && Number.isFinite(entry.height) && entry.height > 0 ? entry.height : null;
+        return width !== null && height !== null ? { width, height } : null;
+      };
+      renderer.drawPlan = (planArg, packedArg, ctxArg) => {
+        let drawPlan = planArg;
+        let drawPacked = packedArg;
+        try {
+          if (backgroundInfoByKey.size > 0) {
+            const ctxSegment = ctxArg && typeof ctxArg === 'object' ? ctxArg.segmentIndex : undefined;
+            const isSegment = ctxSegment !== undefined && ctxSegment !== null;
+            // Backdrop-segment draws replay cumulative packs built by the
+            // runtime before this hook; retile there would desync offsets.
+            // Segment frames keep the legacy full-box paint (iterative
+            // follow-up), non-segment frames retile below.
+            if (!isSegment) {
+              const applied = applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
+                naturalSizeOf: naturalSizeFromMap,
+              });
+              if (applied.changed && packedArg && packedArg.buffer instanceof Float32Array) {
+                // Repack the retiled items into the caller's instance
+                // buffer when it fits (the runtime reads count/instances
+                // from the draw input built from this packed record), and
+                // keep that packed record's counts consistent so the
+                // runtime draw assertion sees the retiled frame (an
+                // empty-tile frame legitimately draws 0 instances).
+                const repacked = packRenderPlan(applied.plan, {
+                  target: packedArg.buffer.length >= applied.plan.itemCount * 40 ? packedArg.buffer : undefined,
+                });
+                drawPlan = applied.plan;
+                drawPacked = repacked;
+                try {
+                  packedArg.buffer = repacked.buffer;
+                  packedArg.instanceCount = repacked.instanceCount;
+                  packedArg.floatLength = repacked.floatLength;
+                  packedArg.byteLength = repacked.byteLength;
+                } catch {
+                  // Best-effort record sync; draw still uses repacked.
+                }
+                drawPlan = {
+                  ...drawPlan,
+                  instances: repacked.buffer,
+                  count: repacked.instanceCount,
+                  instanceCount: repacked.instanceCount,
+                  strideFloats: repacked.strideFloats,
+                  packed: repacked,
+                  meta: drawPlan.items,
+                };
+                recordBackgroundMirror(drawPlan);
+              } else if (applied.changed) {
+                drawPlan = applied.plan;
+                recordBackgroundMirror(drawPlan);
+              }
+            }
+          }
+        } catch {
+          drawPlan = planArg;
+          drawPacked = packedArg;
+        }
+        return baseDrawPlan(drawPlan, drawPacked, ctxArg);
+      };
     }
 
     let publishDiagnostics;
@@ -723,7 +949,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       : (handle) => effectivePlatform.cancelFrame(handle);
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
-    const gatingEnabled = fontGatePending || imageGatePending;
+    let svgGatePending = svgState === 'pending';
+    const gatingEnabled = fontGatePending || imageGatePending || svgGatePending;
     let frameGateHeld = gatingEnabled;
     let gateSeq = 1;
     const heldFrames = new Map();
@@ -775,10 +1002,46 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
 
     function maybeReleaseFrameGate() {
-      if (fontGatePending || imageGatePending) return;
+      if (fontGatePending || imageGatePending || svgGatePending) return;
       releaseFrameGate();
     }
 
+    // M854: collect per-node background geometry + conic procedural params
+    // alongside the layer providers below; the renderer draw-boundary
+    // wrapper (installed above) consumes this map once per frame.
+    function collectBackgroundInfo(node, pseudo, layers) {
+      try {
+        if (!node || typeof node !== 'object' || !Array.isArray(layers) || layers.length === 0) return;
+        const nodeId = node.nodeId;
+        if (!Number.isInteger(nodeId)) return;
+        const key = `${nodeId}|${pseudo || ''}`;
+        let conic = null;
+        for (let i = 0; i < layers.length; i += 1) {
+          const layer = layers[i];
+          if (!layer || typeof layer !== 'object' || layer.type !== 'gradient') continue;
+          const gradient = layer.gradient;
+          if (!gradient || typeof gradient !== 'object') continue;
+          if (gradient.type === 'conic' || gradient.kind === 'conic' || gradient.gradientType === 'conic') {
+            const params = conicProceduralParams(gradient);
+            if (params) {
+              if (conic === null) conic = new Map();
+              conic.set(i, params);
+            }
+          }
+        }
+        const viewport = resolvedViewport && typeof resolvedViewport === 'object'
+          ? resolvedViewport
+          : initialViewport;
+        const geometry = backgroundGeometryForNode(styleResolver, node, pseudo || undefined, {
+          layerCount: layers.length,
+          viewport,
+        });
+        if (!conic && !geometry) return;
+        backgroundInfoByKey.set(key, { geometry, conic, viewport });
+      } catch {
+        // Background info is an additive paint refinement; never fail a frame.
+      }
+    }
     // The runtime receives the resolver directly: full CSS family lists are preserved by
     // air-runtime's own list parsing, getBoxExtras feeds the box-extras bridge with per-frame
     // caching, and the live intern side tables are exposed through getSideTables.
@@ -814,10 +1077,16 @@ export function createAir1RuntimeAssembly(options = {}) {
       // the frozen gradient record/shader only paint linear/radial kinds and would coerce conic
       // to linear. Adapt the layer lists at the runtime boundary so conic layers stay
       // metadata-only in the render plan while linear/radial/url layers pass through unchanged.
-      deps.backgroundLayersOf = (node) => adaptBackgroundLayersForPaint(styleResolver.getBackgroundLayers(node));
-      deps.pseudoBackgroundLayersOf = (node, pseudo) => adaptBackgroundLayersForPaint(
-        styleResolver.getBackgroundLayers(node, pseudo),
-      );
+      deps.backgroundLayersOf = (node) => {
+        const layers = styleResolver.getBackgroundLayers(node);
+        collectBackgroundInfo(node, null, layers);
+        return adaptBackgroundLayersForPaint(layers);
+      };
+      deps.pseudoBackgroundLayersOf = (node, pseudo) => {
+        const layers = styleResolver.getBackgroundLayers(node, pseudo);
+        collectBackgroundInfo(node, pseudo, layers);
+        return adaptBackgroundLayersForPaint(layers);
+      };
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
@@ -832,6 +1101,54 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (typeof options.cancelFrame === 'function') deps.cancelFrame = options.cancelFrame;
     }
     if (isPlainObject(options.scheduler)) deps.scheduler = options.scheduler;
+    // M821: explicit caller svg bridges always win over the assembly wiring.
+    // air-runtime forwards only `deps.resourceMap` to `buildRenderPlan`, so the
+    // bridge must ride on the map itself: the plan checks the map's own
+    // `svgResourceOf` member before any registry-shaped input (the same slot
+    // boot stamps). When the assembly wiring is active its merged map already
+    // carries its bridge; caller bridges stamp over it on the effective map.
+    if (!svgResources) {
+      const callerBridge = typeof options.svgResourceOf === 'function'
+        ? options.svgResourceOf
+        : (typeof options.getSvgResource === 'function'
+          ? options.getSvgResource
+          : (options.svgRegistry && typeof options.svgRegistry.get === 'function'
+            ? (node) => options.svgRegistry.get(node)
+            : null));
+      if (callerBridge && effectiveResourceMap
+        && (typeof effectiveResourceMap === 'object' || typeof effectiveResourceMap === 'function')) {
+        try {
+          Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
+            value: callerBridge,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        } catch (_stampError) {
+          // A frozen caller map keeps its own member (or stays bridge-less).
+        }
+      }
+    } else if (typeof options.svgResourceOf === 'function'
+      || typeof options.getSvgResource === 'function'
+      || (options.svgRegistry && typeof options.svgRegistry.get === 'function')) {
+      // Caller opted into assembly resources (`svgResources: true`) AND gave an
+      // explicit bridge: the explicit bridge wins on the merged map.
+      const callerBridge = typeof options.svgResourceOf === 'function'
+        ? options.svgResourceOf
+        : (typeof options.getSvgResource === 'function'
+          ? options.getSvgResource
+          : (node) => options.svgRegistry.get(node));
+      try {
+        Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
+          value: callerBridge,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      } catch (_stampError) {
+        // Best-effort; the assembly bridge stays in place.
+      }
+    }
     // Animation sampling (M656): forward a host-pinned clock origin and/or an
     // explicit keyframes provider to the runtime. The resolver registry fed
     // from CSS text stays the fallback (air-runtime resolves explicit deps
@@ -1010,6 +1327,48 @@ export function createAir1RuntimeAssembly(options = {}) {
         error: null,
       });
 
+    // M821: decode inline svg entries eagerly; frames hold (`svg-pending`)
+    // until every pending entry settles. The frame-entry sync in svgResources
+    // reconciles late-appearing/mutated svgs on later frames.
+    const svgPromise = svgResources && svgState === 'pending'
+      ? svgResources.load().then((result) => {
+        if (disposed || (result && result.disposed)) {
+          return { ok: false, disposed: true, error: null };
+        }
+        const failure = svgResources.failure();
+        if (failure || (result && result.error > 0)) {
+          svgState = 'failed';
+          svgError = failure || airAssemblyError(
+            AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+            'createAir1RuntimeAssembly: inline svg decode failed',
+          );
+          svgGatePending = false;
+          maybeReleaseFrameGate();
+          return { ok: false, error: svgError };
+        }
+        svgState = 'ready';
+        svgGatePending = false;
+        maybeReleaseFrameGate();
+        try {
+          runtime.handleDirty([{ node: root, mask: null }]);
+        } catch (_dirtyError) {
+          // Runtime is already dirty from init.
+        }
+        return { ok: true, error: null };
+      }, (err) => {
+        if (disposed) return { ok: false, disposed: true, error: null };
+        svgState = 'failed';
+        svgError = airAssemblyError(
+          AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+          `createAir1RuntimeAssembly: inline svg decode failed: ${errorMessage(err)}`,
+          { cause: err },
+        );
+        svgGatePending = false;
+        maybeReleaseFrameGate();
+        return { ok: false, error: svgError };
+      })
+      : null;
+
     const imagePromise = imageResources.active
       ? imageResources.load().then((result) => {
         const requested = imageResources.count;
@@ -1057,18 +1416,34 @@ export function createAir1RuntimeAssembly(options = {}) {
       })
       : null;
 
-    const readyPromise = imagePromise
-      ? Promise.all([fontPromise, imagePromise]).then(([fontResult, imageResult]) => {
-        const combined = {
-          ...fontResult,
-          ok: Boolean(fontResult.ok) && Boolean(imageResult.ok),
-          images: imageResult,
-        };
-        if (!fontResult.error && imageResult.error) combined.error = imageResult.error;
-        if (fontResult.disposed || imageResult.disposed) combined.disposed = true;
+    const readyParts = [fontPromise];
+    if (imagePromise) readyParts.push(imagePromise);
+    if (svgPromise) readyParts.push(svgPromise);
+    const readyPromise = readyParts.length === 1
+      ? fontPromise
+      : Promise.all(readyParts).then((results) => {
+        const fontResult = results[0];
+        let cursor = 1;
+        let imageResult = null;
+        let svgResult = null;
+        if (imagePromise) { imageResult = results[cursor]; cursor += 1; }
+        if (svgPromise) { svgResult = results[cursor]; cursor += 1; }
+        const combined = { ...fontResult };
+        const parts = [fontResult];
+        if (imagePromise) {
+          combined.images = imageResult;
+          parts.push(imageResult);
+        }
+        if (svgPromise) {
+          combined.svg = svgResult;
+          parts.push(svgResult);
+        }
+        combined.ok = parts.every((part) => Boolean(part && part.ok));
+        const firstError = parts.find((part) => part && part.error);
+        if (firstError) combined.error = firstError.error;
+        if (parts.some((part) => part && part.disposed)) combined.disposed = true;
         return combined;
-      })
-      : fontPromise;
+      });
 
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
@@ -1076,11 +1451,37 @@ export function createAir1RuntimeAssembly(options = {}) {
         doc.flushDirtyBatch();
       }
       applyViewportChange(null);
+      try {
+        backgroundInfoByKey = new Map();
+      } catch {
+        // ignore
+      }
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
       }
       if (imagesState === 'pending') {
         return { rendered: false, reason: 'images-pending', pending: true };
+      }
+      if (svgResources) {
+        // M821: reconcile newly appeared / mutated inline svgs on frame
+        // entry; hold while their decodes are in flight.
+        const synced = svgResources.sync();
+        const failure = svgState === 'failed' ? svgError : svgResources.failure();
+        if (failure) {
+          svgState = 'failed';
+          svgError = failure;
+          return runtime.renderFrame(timestamp);
+        }
+        if (synced && synced.pending > 0) {
+          if (svgState !== 'failed') svgState = 'pending';
+          return { rendered: false, reason: 'svg-pending', pending: true };
+        }
+        if (svgState === 'pending' && synced && synced.pending === 0) {
+          svgState = 'ready';
+          svgGatePending = false;
+        }
+      } else if (svgState === 'pending') {
+        return { rendered: false, reason: 'svg-pending', pending: true };
       }
       return runtime.renderFrame(timestamp);
     }
@@ -1118,6 +1519,11 @@ export function createAir1RuntimeAssembly(options = {}) {
           state: imagesState,
           ...(imageResources ? imageResources.getStats() : { requested: 0, loaded: 0, pages: [] }),
           error: imageError ? { code: imageError.code, message: imageError.message } : null,
+        },
+        svg: {
+          state: svgState,
+          ...(svgResources ? svgResources.getStats() : { requested: 0, loaded: 0, pending: 0, failed: 0, pages: [] }),
+          error: svgError ? { code: svgError.code, message: svgError.message } : null,
         },
         textures: texturePipeline.getStats(),
         renderer: rendererStats,
@@ -1180,6 +1586,11 @@ export function createAir1RuntimeAssembly(options = {}) {
         // Best-effort teardown.
       }
       try {
+        if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
+      } catch (_svgResourcesError) {
+        // Best-effort teardown.
+      }
+      try {
         if (renderer && typeof renderer.dispose === 'function') renderer.dispose();
       } catch (_rendererError) {
         // Best-effort teardown.
@@ -1209,6 +1620,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       atlas: fontEngine.atlas,
       renderer,
       textureManager: texturePipeline,
+      svgResources,
       composite: runtimeComposite,
       platform: effectivePlatform,
       env: options.env !== undefined ? options.env : null,
@@ -1231,11 +1643,18 @@ export function createAir1RuntimeAssembly(options = {}) {
       get imageError() {
         return imageError;
       },
+      get svgState() {
+        return svgState;
+      },
+      get svgError() {
+        return svgError;
+      },
       renderFrame,
       flushDirty,
       diagnostics,
       getStats,
       getViewport: viewportNow,
+      getBackgroundMirror: () => lastBackgroundMirror,
       dispose,
     };
     return handle;
@@ -1268,6 +1687,11 @@ export function createAir1RuntimeAssembly(options = {}) {
     try {
       if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();
     } catch (_imageResourcesError) {
+      // Best-effort rollback.
+    }
+    try {
+      if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
+    } catch (_svgResourcesError) {
       // Best-effort rollback.
     }
     try {

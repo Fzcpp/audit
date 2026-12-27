@@ -41,21 +41,25 @@ export function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
-function identityMatrix() {
-  return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+// M826-r2: strict numeric coercion for public numeric inputs. Number() alone
+// accepts ''/[]/[x]/true (all finite after coercion), which silently folded
+// garbage opacity/alpha/matrix entries to 0/1 instead of failing closed.
+// Genuine numbers and trimmed strictly-numeric strings are accepted (the
+// pinned numeric-string offset behaviour below stays); everything else is
+// present-garbage and fails the caller's finiteness check as NaN.
+function strictFiniteNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return NaN;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
 }
 
-export function multiplyColorMatrices(a, b) {
-  const out = new Array(9);
-  for (let r = 0; r < 3; r += 1) {
-    for (let c = 0; c < 3; c += 1) {
-      out[r * 3 + c] =
-        a[r * 3] * b[c] +
-        a[r * 3 + 1] * b[3 + c] +
-        a[r * 3 + 2] * b[6 + c];
-    }
-  }
-  return out;
+function identityMatrix() {
+  return [1, 0, 0, 0, 1, 0, 0, 0, 1];
 }
 
 function finiteStepArray(value, length, label) {
@@ -66,10 +70,25 @@ function finiteStepArray(value, length, label) {
     throw new TypeError(`${label} must have ${length} entries`);
   }
   return Array.from(value, (entry, index) => {
-    const n = Number(entry);
+    const n = strictFiniteNumber(entry);
     if (!Number.isFinite(n)) throw new RangeError(`${label}[${index}] must be finite`);
     return n;
   });
+}
+
+export function multiplyColorMatrices(a, b) {
+  const left = finiteStepArray(a, 9, 'multiplyColorMatrices: a');
+  const right = finiteStepArray(b, 9, 'multiplyColorMatrices: b');
+  const out = new Array(9);
+  for (let r = 0; r < 3; r += 1) {
+    for (let c = 0; c < 3; c += 1) {
+      out[r * 3 + c] =
+        left[r * 3] * right[c] +
+        left[r * 3 + 1] * right[3 + c] +
+        left[r * 3 + 2] * right[6 + c];
+    }
+  }
+  return out;
 }
 
 /**
@@ -101,7 +120,7 @@ export function composeFilterMatrices(steps) {
     for (let i = 0; i < 9; i += 1) matrix[i] = nextMatrix[i];
     for (let i = 0; i < 3; i += 1) offset[i] = nextOffset[i];
     if (step.alpha !== undefined && step.alpha !== null) {
-      const stepAlpha = Number(step.alpha);
+      const stepAlpha = strictFiniteNumber(step.alpha);
       if (!Number.isFinite(stepAlpha)) throw new RangeError('composeFilterMatrices: step.alpha must be finite');
       alpha *= stepAlpha;
     }
@@ -219,7 +238,21 @@ export function buildFilterState(filter, options = {}) {
   const steps = [];
   // opacity() never consumes a matrix step and is folded even past the 8-matrix-step truncation
   // (baseline folds every opacity() before checking steps.length >= FILTER_MAX_OPS).
-  let filterAlpha = opts.opacity !== undefined ? clamp01(Number(opts.opacity) || 0) : 1;
+  // M826: a present-but-undefined/null/non-finite/garbage opacity option
+  // previously folded to alpha 0 (Number(x) || 0), silently blanking the
+  // filter. Missing opacity defaults to 1; present non-finite fails closed
+  // like descriptor/step alpha validation elsewhere in this module.
+  let filterAlpha = 1;
+  if (opts.opacity !== undefined && opts.opacity !== null) {
+    // M826-r2: ''/[]/[x]/true coerce to finite numbers via Number(), so gate
+    // on strictFiniteNumber first — those previously folded to alpha 0/1
+    // silently (the exact blank-defect G3 closed for NaN/garbage strings).
+    const opacityValue = strictFiniteNumber(opts.opacity);
+    if (!Number.isFinite(opacityValue)) {
+      throw new RangeError(`buildFilterState: opacity option must be finite, got ${String(opts.opacity)}`);
+    }
+    filterAlpha = clamp01(opacityValue);
+  }
   for (const fn of rawFunctions) {
     if (fn.name !== 'opacity') continue;
     filterAlpha *= filterMatrixFor('opacity', fn.value).alpha;
@@ -309,7 +342,7 @@ function normalizeFilterOffset(source) {
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
     if (raw.length < 3) throw new RangeError('buildFilterMatrix: offset must have 3 elements');
     return raw.slice(0, 3).map((entry, index) => {
-      const n = Number(entry);
+      const n = strictFiniteNumber(entry);
       if (!Number.isFinite(n)) throw new RangeError(`buildFilterMatrix: offset[${index}] must be finite`);
       return n;
     });
@@ -322,12 +355,16 @@ function descriptorFromMatrix(matrixSource, metaSource, name, value) {
     throw new TypeError('buildFilterMatrix: matrix must be a 9-element array');
   }
   const matrix = matrixSource.map((entry, index) => {
-    const n = Number(entry);
+    const n = strictFiniteNumber(entry);
     if (!Number.isFinite(n)) throw new RangeError(`buildFilterMatrix: matrix[${index}] must be finite`);
     return n;
   });
   const offset = normalizeFilterOffset(metaSource);
-  const alpha = metaSource && metaSource.alpha !== undefined ? Number(metaSource.alpha) : 1;
+  // M826-r2 (#3): null descriptor alpha is missing like an absent one (the
+  // step-level rule below), not Number(null) === 0.
+  const alpha = metaSource && metaSource.alpha !== undefined && metaSource.alpha !== null
+    ? strictFiniteNumber(metaSource.alpha)
+    : 1;
   if (!Number.isFinite(alpha)) throw new RangeError('buildFilterMatrix: alpha must be finite');
   const stepName = typeof name === 'string' && name.length > 0 ? name : 'matrix';
   const steps = [{ name: stepName, value, matrix: matrix.slice(), offset: offset.slice(), alpha: 1 }];
@@ -375,7 +412,7 @@ export function buildFilterMatrix(input, value) {
           throw new TypeError('buildFilterMatrix: each step needs a 9-element matrix');
         }
         const matrix = step.matrix.map((entry, entryIndex) => {
-          const n = Number(entry);
+          const n = strictFiniteNumber(entry);
           if (!Number.isFinite(n)) {
             throw new RangeError(`buildFilterMatrix: steps[${index}].matrix[${entryIndex}] must be finite`);
           }
@@ -383,7 +420,7 @@ export function buildFilterMatrix(input, value) {
         });
         let stepAlpha = 1;
         if (step.alpha !== undefined && step.alpha !== null) {
-          stepAlpha = Number(step.alpha);
+          stepAlpha = strictFiniteNumber(step.alpha);
           if (!Number.isFinite(stepAlpha)) {
             throw new RangeError(`buildFilterMatrix: steps[${index}].alpha must be finite`);
           }
@@ -396,7 +433,9 @@ export function buildFilterMatrix(input, value) {
           alpha: stepAlpha,
         };
       });
-      const alpha = input.alpha !== undefined ? Number(input.alpha) : 1;
+      // M826-r2 (#3): null descriptor alpha is missing like an absent one
+      // (the step-level rule above), not Number(null) === 0.
+      const alpha = input.alpha !== undefined && input.alpha !== null ? strictFiniteNumber(input.alpha) : 1;
       if (!Number.isFinite(alpha)) throw new RangeError('buildFilterMatrix: alpha must be finite');
       const composed = composeFilterMatrices(steps);
       return {
@@ -486,7 +525,10 @@ function readMetaOffset(source, explicitOffset) {
 }
 
 function readMetaAlpha(source, explicitAlpha) {
-  if (explicitAlpha !== undefined) return explicitAlpha;
+  // M826-r2: explicit undefined/null both mean "no explicit alpha" (null was
+  // the one remaining path that folded to 0 via Number(null) downstream);
+  // descriptor alpha:null was already missing, and stays missing here.
+  if (explicitAlpha !== undefined && explicitAlpha !== null) return explicitAlpha;
   if (source && source.alpha !== undefined && source.alpha !== null) return source.alpha;
   return 1;
 }
@@ -522,8 +564,10 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   }
   // Fail closed on non-finite input channels instead of propagating NaN into shader-ready output
   // (clamp01 leaves NaN untouched). Finite out-of-range channels still clamp as before.
+  // M826-r2: strictFiniteNumber so ''/true/[] channels fail closed instead of
+  // coercing to 0/1 through Number().
   for (let i = 0; i < Math.min(4, rgb.length); i += 1) {
-    if (!Number.isFinite(Number(rgb[i]))) {
+    if (!Number.isFinite(strictFiniteNumber(rgb[i]))) {
       throw new RangeError(`applyFilterMatrix: rgb[${i}] must be finite, got ${String(rgb[i])}`);
     }
   }
@@ -533,7 +577,7 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
     }
     if (offset.length < 3) throw new TypeError('applyFilterMatrix: offset must be a 3-element array');
     for (let i = 0; i < 3; i += 1) {
-      if (!Number.isFinite(Number(offset[i]))) {
+      if (!Number.isFinite(strictFiniteNumber(offset[i]))) {
         throw new RangeError(`applyFilterMatrix: offset[${i}] must be finite, got ${String(offset[i])}`);
       }
     }
@@ -544,7 +588,7 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   let color;
   let filterAlpha;
   if (Array.isArray(matrixOrState.steps)) {
-    let current = [Number(rgb[0]), Number(rgb[1]), Number(rgb[2])];
+    let current = [strictFiniteNumber(rgb[0]), strictFiniteNumber(rgb[1]), strictFiniteNumber(rgb[2])];
     for (const step of matrixOrState.steps) {
       if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
         throw new TypeError('applyFilterMatrix: each step needs a 9-element matrix');
@@ -554,31 +598,31 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
         ? step.offset
         : (step.offsets !== undefined && step.offsets !== null ? step.offsets : [0, 0, 0]);
       const stepOffset = finiteStepArray(rawStepOffset, 3, 'applyFilterMatrix: step.offset');
-      if (step.alpha !== undefined && step.alpha !== null && !Number.isFinite(Number(step.alpha))) {
+      if (step.alpha !== undefined && step.alpha !== null && !Number.isFinite(strictFiniteNumber(step.alpha))) {
         throw new RangeError('applyFilterMatrix: step.alpha must be finite');
       }
       current = applyMatrixStep(matrix, stepOffset, current);
     }
     color = current;
-    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+    filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState)) {
     if (matrixOrState.length !== 9) throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
     const matrix = finiteStepArray(matrixOrState, 9, 'applyFilterMatrix: matrix');
     const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
     const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
     color = applyMatrixStep(matrix, off, rgb);
-    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+    filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState.matrix) && matrixOrState.matrix.length === 9) {
     const matrix = finiteStepArray(matrixOrState.matrix, 9, 'applyFilterMatrix: matrix');
     const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
     const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
     color = applyMatrixStep(matrix, off, rgb);
-    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+    filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else {
     throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
   }
   if (!Number.isFinite(filterAlpha)) throw new RangeError('applyFilterMatrix: alpha must be finite');
-  const inputAlpha = rgb.length >= 4 ? clamp01(Number(rgb[3])) : 1;
+  const inputAlpha = rgb.length >= 4 ? clamp01(strictFiniteNumber(rgb[3])) : 1;
   const aOut = clamp01(inputAlpha * filterAlpha);
   const out = [color[0] * aOut, color[1] * aOut, color[2] * aOut];
   if (rgb.length >= 4 || aOut !== 1) out.push(aOut);
@@ -827,7 +871,7 @@ function parseAngleDegrees(value, label) {
 }
 
 function finiteNumber(value, label) {
-  const n = Number(value);
+  const n = strictFiniteNumber(value);
   if (!Number.isFinite(n)) throw new RangeError(`${label}: expected finite number, got ${String(value)}`);
   return n;
 }

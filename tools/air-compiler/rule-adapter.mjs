@@ -28,9 +28,10 @@
  *     passed through unchanged.
  *
  * Selector expressiveness gap: the compiler accepts constructs the runtime
- * matcher cannot express (`:is()/:where()/:has()/:lang()/:dir()`,
- * `:nth-*:of`, namespaces, and most simple pseudo-classes). Feeding such a
- * `selectorKey` string to `setRules` makes it throw for the whole batch,
+ * matcher cannot express (`:lang()/:dir()`, namespaces, and the remaining
+ * simple pseudo-classes); `:is()/:where()/:has()` and `:nth-*:of` now parse
+ * (M849). Feeding such a `selectorKey` string to `setRules` makes it throw
+ * for the whole batch,
  * so each selector is validated here with the runtime parser and
  * unsupported rules are skipped and recorded instead of aborting the batch.
  *

@@ -69,15 +69,18 @@
  * - 右键（button 2）的 `pointerdown` / `mousedown`（mouse/pen 指针，未被阻止）之后向同一目标
  *   派发 `contextmenu`（bubbles/cancelable，button 2 / buttons 2）。触摸不产生 contextmenu。
  *   派发顺序：pointerdown → mousedown → contextmenu。外部直接投递的 `contextmenu` 输入事件
- *   也被接受并直派（与 wheel 同口径，不查按压记录）。
+ *   被接受：无合成在途时直派（与 wheel 同口径）；与紧邻合成同目标/2s 窗口/8px 内的
+ *   显式投递视为同一手势重复而吞掉（M828，两序均只派发一次，计 suppressedDuplicates）。
  * - `contextmenu` 与主按压事件的 `handleInput` 返回值互不影响：contextmenu 的
  *   `preventDefault()` 只体现在 contextmenu 自身的派发结果中，不计入主事件统计通道。
  *
  * ## click 合成
  * - 主按键（button 0）在 `pointerup` 时：若按下期间未超过 `clickThresholdPx`（默认 4px，按 doc 坐标的
- *   欧氏距离；移动过程中任一点超过阈值即永久标记 moved）、down/up 目标一致（或指针捕获生效时以捕获
- *   目标为准）、且 `pointerdown` 与 `pointerup` 都未被 `preventDefault()`，则在 `pointerup`（以及兼容
- *   `mouseup`）之后向 click 目标派发 `click`（bubbles/cancelable，`detail` 连续计数）。
+ *   欧氏距离；移动过程中任一点超过阈值即永久标记 moved）、down/up 同目标（或指针捕获以捕获目标为准；
+ *   M862：阈值内跨兄弟落到共同祖先时 click 目标升为共同祖先——与 Chrome「click 目标为最近共同
+ *   祖先」一致；共同祖先须为元素、且非按下目标的祖先链外任意节点）、且 `pointerdown` 与
+ *   `pointerup` 都未被 `preventDefault()`，则在 `pointerup`（以及兼容 `mouseup`）之后向 click 目标
+ *   派发 `click`（bubbles/cancelable，`detail` 连续计数）。
  * - 显式鼠标通道的 `mousedown→mouseup` 使用同一规则合成 click；`detail` 在同一目标、`clickIntervalMs`
  *   （默认 500ms）内且与上次点击落点距离 ≤ 链半径时递增，否则重置为 1（M799：链半径取
  *   `max(5px, clickThresholdPx)`，与 UI Events 双击近似 5px 对齐；阈值调大时仍胜出）。
@@ -96,6 +99,9 @@
  *   触摸按每个活动触摸指针记录当前目标：捕获生效时为捕获目标，否则为最近一次 down/move 的命中目标；
  *   触摸悬停取最近更新且仍有目标的活动触摸，触摸抬起/取消后回退到剩余触摸的目标，无剩余则清空
  *   （鼠标/笔 hover 链独立保留，此时恢复显示）。无命中且无捕获时 hover 清空。
+ *   M862：`wheel` 与显式 `contextmenu` 输入同样在命中目标上惰性安装捕获 API（与 pointer/mouse
+ *   通道同一 `ensureCaptureApiOnPath` + dispose 还原口径），使 `event.target.setPointerCapture`
+ *   在仅 wheel/contextmenu 到达的元素上同样可用。
  *   边界事件（M743）：hover 通道切换时沿新旧链差分派发 `pointerover/out/enter/leave`
  *   与 `mouse*` 边界事件（over/out 冒泡、enter/leave 不冒泡；`relatedTarget` 指向新/旧
  *   目标），仅鼠标/笔通道生效（触摸无悬停边界事件）。派发在 `:hover` 伪类落定之后；
@@ -381,7 +387,17 @@ export function createAirInputBridge(options = {}) {
   // M799：连续点击计数（dblclick/auxclick 合成）。detail 链沿用 nextClickDetail，
   // 双击/辅助点击在 click 之后按规范次序补发（detail 2 / 任意键），并带
   // 上次可点击按压的 button 与落点。
-  let lastClickButton = null;
+  // M862：删除死状态 lastClickButton（仅写不读）。双击链失效已由 state.lastClick
+  // 在 auxclick 合成分支置 null 完成；button 记账不参与 detail 计算，无需保留。
+  // let lastClickButton = null;（已移除）
+  // M828（rev round2 改 bind-to-press）：contextmenu 合成去重按「按压」绑定，
+  // 不按 channel+2s 窗——旧按 channel 一条记录的账本会把 2s 内的独立右击
+  // 手势误吞（S1/S3/S6 回归）。改为账本条目挂在按压对象上：
+  // ctxMenuDelivered（本按压的 contextmenu 已派发过，合成/显式任一序）、
+  // ctxMenuUnmatchedExplicit（按压在表时显式先派发的记录，紧随合成跳过）。
+  // 按压释放/取消（pointerup/mouseup/pointercancel）即随 state.presses 删除
+  // 一并失效，发布后的独立显式 contextmenu 不再被旧记录吞掉。
+  const CTX_MENU_DEDUP_MAX_PX = 8;
   // M722：外部程序化 focus()/blur() 的追踪态（收口 bridge.mjs 旧「已知边界」）。
   // lastExternalFocusOwner：桥外最后观察到的真实焦点归属者（元素或 body/null），
   // 用于在捕获阶段为外部 focus/blur 补 relatedTarget 并在派发后合成冒泡对偶。
@@ -2030,6 +2046,23 @@ export function createAirInputBridge(options = {}) {
     return Math.max(CLICK_CHAIN_MAX_PX, clickThresholdPx);
   }
 
+  // M862：click 共同祖先（Chrome/Pointer Events：down/up 目标不同但同属一按压且
+  // 未超阈值时，click 目标为二者的最近共同祖先元素）。沿 up 目标祖先链（含自身）
+  // 在 down 目标祖先链（含自身）中查首个命中；无共同元素祖先返回 null（不合成）。
+  // 捕获生效路径不走这里（captureTarget 优先，口径不变）。
+  function commonAncestorOf(downTarget, upTarget) {
+    if (!downTarget || !upTarget || downTarget === upTarget) return downTarget || null;
+    const downChain = new Set(elementChainOf(downTarget));
+    let cur = upTarget;
+    let guard = 0;
+    while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+      if (downChain.has(cur)) return cur;
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return null;
+  }
+
   function nextClickDetail(target, x, y, timeStamp) {
     const prev = state.lastClick;
     let detail = 1;
@@ -2054,7 +2087,6 @@ export function createAirInputBridge(options = {}) {
       // auxclick button 1/2, detail 1, bubbles/cancelable）。同时作废主按键
       // 双击链（换键后 detail 不得跨键递增），且不走 checkbox/summary 默认动作
       // （auxclick 无激活行为）。
-      lastClickButton = button;
       state.lastClick = null;
       const aux = buildEvent('auxclick', {
         bubbles: true,
@@ -2077,7 +2109,6 @@ export function createAirInputBridge(options = {}) {
       return !aux.defaultPrevented;
     }
     const detail = nextClickDetail(target, x, y, timeStamp);
-    lastClickButton = button;
     const ev = buildEvent('click', {
       bubbles: true,
       cancelable: true,
@@ -2165,6 +2196,8 @@ export function createAirInputBridge(options = {}) {
       moved: false,
       defaultPrevented: false,
       compatSuppressed: false,
+      ctxMenuDelivered: false,
+      ctxMenuUnmatchedExplicit: null,
     };
     state.presses.set(key, press);
     if (pointerType === 'touch') {
@@ -2200,7 +2233,7 @@ export function createAirInputBridge(options = {}) {
       dispatchCompatMouse('mousedown', target, { x, y, button, buttons, norm, pointerType });
     }
     if (!ev.defaultPrevented && button === 2 && pointerType !== 'touch') {
-      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType });
+      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType, press });
     }
     if (!ev.defaultPrevented && button === 0) {
       focusOrBlurFromTarget(target);
@@ -2328,6 +2361,8 @@ export function createAirInputBridge(options = {}) {
       let clickTarget = null;
       if (captureTarget) clickTarget = captureTarget;
       else if (press.downTarget === target) clickTarget = target;
+      // M862：阈值内跨兄弟松开 → click 目标升共同祖先（Chrome 口径）。
+      else clickTarget = commonAncestorOf(press.downTarget, target);
       // M799：button 0 → click（+ dblclick 链）；button 1/2 → auxclick。
       // 两者同门控（未移动/未阻止/同目标或捕获），btn 3/4 不合成。
       if (
@@ -2455,6 +2490,8 @@ export function createAirInputBridge(options = {}) {
       moved: false,
       defaultPrevented: false,
       compatSuppressed: false,
+      ctxMenuDelivered: false,
+      ctxMenuUnmatchedExplicit: null,
     };
     state.presses.set(key, press);
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
@@ -2478,7 +2515,7 @@ export function createAirInputBridge(options = {}) {
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
     if (!ev.defaultPrevented && button === 2) {
-      dispatchContextMenu(target, { x, y, buttons, norm });
+      dispatchContextMenu(target, { x, y, buttons, norm, press });
     }
     if (!ev.defaultPrevented && button === 0) focusOrBlurFromTarget(target);
     stats.mousedown += 1;
@@ -2556,15 +2593,19 @@ export function createAirInputBridge(options = {}) {
     let clickPlan = null;
     if (press) {
       const movedTooFar = press.moved || distanceBetween(press.downX, press.downY, x, y) > clickThresholdPx;
+      // M862：显式鼠标通道同口径——阈值内跨兄弟松开时 click 目标升共同祖先。
+      const mouseClickTarget = press.downTarget === target
+        ? target
+        : commonAncestorOf(press.downTarget, target);
       if (
         (press.button === 0 || press.button === 1 || press.button === 2)
         && !movedTooFar
-        && press.downTarget === target
+        && mouseClickTarget
         && !press.defaultPrevented
         && !ev.defaultPrevented
       ) {
         clickPlan = {
-          target, x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, norm, button: press.button,
+          target: mouseClickTarget, x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, norm, button: press.button,
         };
       }
     }
@@ -2672,6 +2713,8 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    // M862：与 pointer/mouse 通道同口径，wheel 目标同样获得惰性捕获 API。
+    ensureCaptureApiOnPath(target);
     const init = {
       bubbles: true,
       cancelable: true,
@@ -2697,8 +2740,25 @@ export function createAirInputBridge(options = {}) {
     return !ev.defaultPrevented;
   }
 
+  // M828 rev round2：contextmenu 去重按压绑定（见上方 state 声明处注释）。
+  // 显式先行记录挂在按压对象上（ctxMenuUnmatchedExplicit），紧随的合成据此
+  // 跳过——对称于 synth→explicit，无 dt 窗口语义（按压在表即同一手势）。
+  function unmatchedExplicitMatchesPress(press, target, x, y) {
+    const rec = press && press.ctxMenuUnmatchedExplicit;
+    if (!rec) return false;
+    return rec.target === target
+      && distanceBetween(rec.x, rec.y, x, y) <= CTX_MENU_DEDUP_MAX_PX;
+  }
   function dispatchContextMenu(target, info) {
     const { norm } = info;
+    // M828：同一按压已由宿主显式 contextmenu 派发过时跳过合成（反序去重）。
+    // info.press 为当前按压对象（pointer/mouse down 时已注册）。
+    if (info.press && unmatchedExplicitMatchesPress(info.press, target, info.x, info.y)) {
+      info.press.ctxMenuUnmatchedExplicit = null;
+      info.press.ctxMenuDelivered = true;
+      stats.suppressedDuplicates += 1;
+      return null;
+    }
     const init = {
       bubbles: true,
       cancelable: true,
@@ -2718,6 +2778,8 @@ export function createAirInputBridge(options = {}) {
     const ev = buildEvent('contextmenu', init);
     dispatchEventSafe(target, ev);
     stats.contextmenu += 1;
+    // M828：本按压的 contextmenu 已派发——紧随的显式孪生据此吞掉（按压释放即失效）。
+    if (info.press) info.press.ctxMenuDelivered = true;
     return ev;
   }
 
@@ -2727,6 +2789,28 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    // M862：显式 contextmenu 目标同样获得惰性捕获 API（与 pointer/mouse 通道一致）。
+    ensureCaptureApiOnPath(target);
+    // M828 G1（rev round2 按压绑定）：显式 contextmenu 与合成是同一手势的
+    // 重复投递（宿主转发原生 contextmenu、桥又在 down 合成一次）——按在表
+    // 右键按压判定：按压已派发过本手势的 contextmenu（synth 在前）则吞显式；
+    // 显式先行（按压在表、无合成在途）则直派并记账到按压上，紧随的合成跳过
+    // （dispatchContextMenu 反序分支）。无活动右键按压的独立显式直派不记账
+    // （M618 G5 口径不变；按压释放后记录随 press 删除作废，不再跨手势误吞）。
+    // 目标/坐标须与按压落点同目标、8px 内，异目标/异点显式是新对手势直派。
+    let ownerPress = null;
+    for (const p of state.presses.values()) {
+      if (p.button !== 2) continue;
+      if (p.downTarget !== target) continue;
+      if (distanceBetween(p.downX, p.downY, x, y) > CTX_MENU_DEDUP_MAX_PX) continue;
+      ownerPress = p;
+      break;
+    }
+    if (ownerPress && ownerPress.ctxMenuDelivered) {
+      stats.suppressedDuplicates += 1;
+      recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
+      return true;
+    }
     const buttons = norm.buttons !== null ? norm.buttons : 2;
     const init = {
       bubbles: true,
@@ -2747,6 +2831,11 @@ export function createAirInputBridge(options = {}) {
     const ev = buildEvent('contextmenu', init);
     dispatchEventSafe(target, ev);
     stats.contextmenu += 1;
+    // M828：活动按压内的显式直派记账到按压上——紧随的合成跳过（反序去重）。
+    if (ownerPress) {
+      ownerPress.ctxMenuDelivered = true;
+      ownerPress.ctxMenuUnmatchedExplicit = { target, x, y };
+    }
     recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
     return !ev.defaultPrevented;
   }

@@ -64,6 +64,131 @@ export function rootBackgroundPrefixCount(items, rootIds) {
 }
 
 /**
+ * Count the leading full-viewport paint layers that belong *below* the
+ * present/drain insert, past the root prefix (M840). The legacy prefix
+ * stops at the first non-root node, but the live boxhead plan leads with
+ * [body bg][opaque bg][gradient a=0][gradient a=0][veil a=0.85]
+ * [veil a=0.96][glyph]...: the opaque background propagation and the
+ * zero-alpha gradients paint immediately after the root backgrounds. The
+ * game canvas is body's first child in the real page, so root-propagation
+ * backgrounds paint below it while later siblings (the `#scr-title` veil)
+ * composite over it. Extension therefore sweeps consecutive full-viewport
+ * paint layers whose effective alpha is opaque (>= 1) or a no-op (<= 0) —
+ * those are below-canvas paints — and stops at the first translucent
+ * (0 < alpha < 1) full-viewport layer: the veil. The drain then lands
+ * before the veil, so the veil blends over the stage exactly as in the
+ * browser (darkening the left, transparent on the right where the cast
+ * stands). Items without rect/alpha hints are never swept, so synthetic
+ * stub plans keep the legacy split.
+ */
+export function fullViewportVeilCount(items, rootIds, instances) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const start = rootBackgroundPrefixCount(items, rootIds);
+  if (start <= 0 || start >= items.length) return 0;
+  const viewport = viewportRectOf(items[0]);
+  if (!viewport) return 0;
+  let count = start;
+  while (count < items.length) {
+    if (!isBelowCanvasFullViewportItem(items[count], instances, count, viewport)) break;
+    count += 1;
+  }
+  return count - start;
+}
+
+function viewportRectOf(item) {
+  if (!item || typeof item !== 'object' || !Array.isArray(item.rect) || item.rect.length < 4) return null;
+  const [x, y, w, h] = item.rect;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  if (w <= 0 || h <= 0) return null;
+  return [x, y, w, h];
+}
+
+// M864: packed aClipRect slot (offset 32..35); `w < 0` means unclipped
+// (air-runtime NO_CLIP = [0,0,-1,0], air-contracts instance-layout). The
+// real packer always writes the slot, so a *zero-filled* slot ([0,0,0,0])
+// is indistinguishable from "never packed" only for synthetic stub plans
+// whose instances buffer was allocated but not clip-packed — those keep the
+// M840 rect-only sweep. A packed clip counts as a scissor constraint only
+// when its area is non-empty (w>0 and h>0); the [0,0,-1,0] sentinel, a
+// zero-area rect, and unwritten slots never stop the sweep. A non-empty
+// packed clip strictly smaller than the viewport scissors the paint to
+// that sub-rect (_applyBatchScissor), so the item is not a full-viewport
+// paint even when its unclipped rect covers the viewport.
+const CLIP_X_OFFSET = 32;
+
+function packedClipRect(instances, index) {
+  if (!instances || !Number.isInteger(index) || index < 0) return null;
+  const base = index * INSTANCE_STRIDE_FLOATS;
+  if (base + CLIP_X_OFFSET + 3 >= instances.length) return null;
+  const rect = [
+    Number(instances[base + CLIP_X_OFFSET]),
+    Number(instances[base + CLIP_X_OFFSET + 1]),
+    Number(instances[base + CLIP_X_OFFSET + 2]),
+    Number(instances[base + CLIP_X_OFFSET + 3]),
+  ];
+  if (!rect.every(Number.isFinite)) return null;
+  // Only an area-bearing clip constrains the paint; [0,0,-1,0] (unclipped)
+  // and [0,0,0,0] (unwritten) both leave the item unclipped.
+  return rect[2] > 0 && rect[3] > 0 ? rect : null;
+}
+
+function itemClipRect(item, instances, index) {
+  const packed = packedClipRect(instances, index);
+  if (packed) return packed;
+  if (item && Array.isArray(item.clipRect) && item.clipRect.length >= 4) {
+    const rect = [0, 1, 2, 3].map((i) => Number(item.clipRect[i]));
+    if (rect.every(Number.isFinite) && rect[2] > 0 && rect[3] > 0) return rect;
+  }
+  return null;
+}
+
+// Effective paint alpha of a plan item: the packed instance color alpha
+// (aColor.w at INSTANCE_STRIDE offset 16+3) when instances are available,
+// else the item's own opacity / color hint. Returns 1 (opaque) when no
+// hint exists, so unkitted items are never swept under the insert.
+function itemAlpha(item, instances, index) {
+  if (instances && Number.isInteger(index) && index >= 0) {
+    const base = index * INSTANCE_STRIDE_FLOATS;
+    if (base + 19 < instances.length) {
+      const a = Number(instances[base + 19]);
+      if (Number.isFinite(a)) return a;
+    }
+  }
+  if (typeof item.opacity === 'number' && Number.isFinite(item.opacity)) {
+    const colorA = Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])
+      ? item.color[3] : 1;
+    return item.opacity * colorA;
+  }
+  if (Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])) {
+    return item.color[3];
+  }
+  if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) return item.alpha;
+  return 1;
+}
+
+function isBelowCanvasFullViewportItem(item, instances, index, viewport) {
+  if (!item || typeof item !== 'object') return false;
+  // Only paint layers can sit below the stage; glyph/text/border items never do.
+  if (item.role !== undefined && item.role !== null
+    && item.role !== 'background' && item.role !== 'gradient'
+    && item.role !== 'background-image') return false;
+  if (item.pseudo !== undefined && item.pseudo !== null && item.pseudo !== '::before') return false;
+  const [x, y, w, h] = viewportRectOf(item) || [NaN, NaN, NaN, NaN];
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return false;
+  if (x !== viewport[0] || y !== viewport[1] || w < viewport[2] || h < viewport[3]) return false;
+  // M864: a scissored paint only covers its (possibly sub-viewport) clip
+  // rect; sweeping it below the insert would paint that sub-rect under the
+  // game pass and let the stage show through the clipped remainder.
+  const clip = itemClipRect(item, instances, index);
+  if (clip && (clip[0] !== viewport[0] || clip[1] !== viewport[1] || clip[2] < viewport[2] || clip[3] < viewport[3])) return false;
+  const alpha = itemAlpha(item, instances, index);
+  // Below-canvas paints are opaque (root-propagated body background) or
+  // no-ops (zero-alpha gradient layers). A genuinely translucent veil
+  // (0 < alpha < 1) belongs above the stage and stops the extension.
+  return alpha >= 1 || alpha <= 0;
+}
+
+/**
  * Inspect a renderer drawPlan input and report how it can be split around the present step.
  * Returns `{ prefix, total }` whenever at least one leading item belongs to a root element
  * (`1 <= prefix <= total`), including a root-only plan where `prefix === total` (draw the
@@ -81,7 +206,11 @@ export function planPresentSplit(planArg, rootIds) {
   if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
   const declaredCount = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
   if (declaredCount !== undefined && declaredCount !== total) return null;
-  return { prefix, total };
+  // M840: extend the below-insert prefix over consecutive below-canvas
+  // full-viewport layers (opaque propagation + zero-alpha gradients) so
+  // the drain lands before the translucent veil that composites over it.
+  const veil = fullViewportVeilCount(items, rootIds, instances);
+  return { prefix: prefix + veil, total };
 }
 
 /**

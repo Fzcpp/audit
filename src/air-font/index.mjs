@@ -24,11 +24,19 @@ export {
 export {
   LINE_BREAK_PROHIBIT_START,
   LINE_BREAK_PROHIBIT_END,
+  FONT_VARIANT_NUMERIC_KEYWORDS,
   isCjkCodePoint,
   isProhibitLineStart,
   isProhibitLineEnd,
   applyTextTransform,
   layoutText,
+  chUnitAdvancePx,
+  chLengthToPx,
+  tabularNumericAdvancePx,
+  isTabularNumeric,
+  parseFontVariantNumericKeywords,
+  fontNumericFeatureTag,
+  fontVariantNumericFeatureSettings,
 } from './text-layout.mjs';
 
 export {

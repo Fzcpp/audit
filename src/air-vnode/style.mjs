@@ -27,6 +27,12 @@
  * 各至多一次、缺省补 medium/none/currentcolor，写入展开为 12（或单侧 3）
  * 长手、读取在四侧三元组一致且同优先级时合成最短串（初始 width/style/color
  * 尾部省略，全初始回 `'none'`）。含 var() 的 border 值仍走动态 pass-through。
+ * background 简写（M827）：单层展开为 9 长手（image/position-x/y/size、
+ * repeat/attachment/origin/clip/color），顶层逗号多层中仅末层可带最终色；
+ * position 支持 1-4 token（含粘连 `pos/size` 与三四 token 边距形式），缺省
+ * 补初始值（transparent/0% 0%/auto/repeat/scroll/border-box/none）。读取在
+ * 9 长手齐全同优先级时逐层合成（初始分量省略、全初始层回 `none`）；
+ * cssText 在可合成时以 `background: …` 一条显示，条目仍按长手计。
  *
  * border-radius 斜杠语法（M673）：`H [/ V]`。顶层 `/` 只认一个
  * （括号/引号/转义内的 `/` 不算，如 `var(--x)`、`url(a/b)`）；`1px/2px`
@@ -81,6 +87,57 @@ function parseCssText(text) {
   return out;
 }
 function serializeEntries(entries) {
+  // M827：background 展开后 cssText 仍用简写名合成（与 border/gap 同口径的显示面），
+  // 仅当全部 9 长手在场、同优先级、且可合成时显示 `background: …` 一条，
+  // 否则按长手逐条序列化。条目本身仍是长手（length/item 按长手计）。
+  // 快速门：无 backgroundImage 条目时跳过合成尝试（热路径零额外扫描语义）。
+  if (!entries.some((e) => e[0] === 'backgroundImage')) {
+    return entries.map(([k, v, p]) => `${toKebabStyleProp(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
+  }
+  const out = [];
+  const synth = (() => {
+    const names = ['backgroundImage', 'backgroundPositionX', 'backgroundPositionY', 'backgroundSize', 'backgroundRepeat', 'backgroundAttachment', 'backgroundOrigin', 'backgroundClip', 'backgroundColor'];
+    const hits = names.map((nm) => entries.find((e) => e[0] === nm));
+    if (hits.some((h) => !h)) return null;
+    const prio = hits[0][2] || '';
+    if (!hits.every((h) => (h[2] || '') === prio)) return null;
+    // 复用合成逻辑的最小复刻（避免 _synthesizeShorthand 实例依赖）。
+    const lists = {};
+    for (let i = 0; i < names.length - 1; i++) lists[names[i]] = splitTopLevelCommas(hits[i][1]).map((s) => s.trim());
+    const n = lists.backgroundImage.length;
+    for (const k of Object.keys(lists)) { if (lists[k].length > n) return null; while (lists[k].length < n) lists[k].push(lists[k][0]); }
+    const layers = [];
+    for (let li = 0; li < n; li++) {
+      const img = lists.backgroundImage[li]; const px = lists.backgroundPositionX[li]; const py = lists.backgroundPositionY[li];
+      const sz = lists.backgroundSize[li]; const rep = lists.backgroundRepeat[li]; const att = lists.backgroundAttachment[li];
+      const org = lists.backgroundOrigin[li]; const clp = lists.backgroundClip[li];
+      const parts = [];
+      if (img !== 'none') parts.push(img);
+      if (!(px === '0%' && py === '0%')) {
+        let pos = py === 'center' ? px : `${px} ${py}`;
+        if (sz !== 'auto') pos = `${pos} / ${sz}`;
+        parts.push(pos);
+      } else if (sz !== 'auto') parts.push(`0% 0% / ${sz}`);
+      if (rep !== 'repeat') parts.push(rep);
+      if (att !== 'scroll') parts.push(att);
+      if (!(org === 'border-box' && clp === 'border-box')) parts.push(...(org === clp ? [org] : [org, clp]));
+      if (li === n - 1 && hits[8][1] !== 'transparent') parts.push(hits[8][1]);
+      layers.push(parts.length ? parts.join(' ') : 'none');
+    }
+    return { value: layers.join(', '), priority: prio };
+  })();
+  if (synth) {
+    const names = new Set(['backgroundImage', 'backgroundPositionX', 'backgroundPositionY', 'backgroundSize', 'backgroundRepeat', 'backgroundAttachment', 'backgroundOrigin', 'backgroundClip', 'backgroundColor']);
+    let placed = false;
+    for (const e of entries) {
+      if (names.has(e[0])) {
+        if (!placed) { out.push(`background: ${synth.value}${synth.priority ? ' !important' : ''}`); placed = true; }
+        continue;
+      }
+      out.push(`${toKebabStyleProp(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`);
+    }
+    return out.join('; ');
+  }
   return entries.map(([k, v, p]) => `${toKebabStyleProp(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
 }
 
@@ -118,6 +175,8 @@ const SHORTHAND_LONGHANDS = Object.freeze({
   ...BOX_LONGHANDS,
   overflow: ['overflowX', 'overflowY'],
   gap: ['rowGap', 'columnGap'],
+  // M827：background 单层展开（多层逗号层仅末层可带最终色；全层长手逗号列表值）。
+  background: ['backgroundImage', 'backgroundPositionX', 'backgroundPositionY', 'backgroundSize', 'backgroundRepeat', 'backgroundAttachment', 'backgroundOrigin', 'backgroundClip', 'backgroundColor'],
   border: ['borderTopWidth', 'borderTopStyle', 'borderTopColor', 'borderRightWidth', 'borderRightStyle', 'borderRightColor', 'borderBottomWidth', 'borderBottomStyle', 'borderBottomColor', 'borderLeftWidth', 'borderLeftStyle', 'borderLeftColor'],
   borderTop: ['borderTopWidth', 'borderTopStyle', 'borderTopColor'],
   borderRight: ['borderRightWidth', 'borderRightStyle', 'borderRightColor'],
@@ -246,9 +305,181 @@ function expandBorderValue(camelName, value) {
   void longhands;
   return out;
 }
+const BG_REPEAT_KEYWORDS = new Set(['repeat', 'repeat-x', 'repeat-y', 'no-repeat', 'space', 'round']);
+const BG_ATTACHMENT_KEYWORDS = new Set(['scroll', 'fixed', 'local']);
+const BG_BOX_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
+const BG_POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
+const BG_SIZE_KEYWORDS = new Set(['cover', 'contain']);
+const BG_LENGTH_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[a-z%]+)?$/i;
+function splitTopLevelCommas(text) {
+  const out = [];
+  let depth = 0; let quote = null; let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    if (c === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+function isBgPositionToken(tok) {
+  const low = tok.toLowerCase();
+  return BG_POSITION_KEYWORDS.has(low) || BG_LENGTH_TOKEN_RE.test(tok);
+}
+/** background 单层展开（M827）：顶层逗号分层，末层可带最终色；每层识别
+ *  image(url()/渐变函数/none)、position[ / size]、repeat(1-2 关键字)、
+ *  attachment、origin/clip box（1 个=双用、2 个=origin+clip）、color（仅末层）。
+ *  缺省补初始值（transparent/0% 0%/auto/repeat/scroll/border-box/border-box/none）。
+ *  返回按 SHORTHAND_LONGHANDS.background 序的长手值（逗号列表拼多层），非法 null。 */
+function expandBackgroundValue(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return null;
+  const layers = splitTopLevelCommas(raw).map((s) => s.trim());
+  if (layers.length < 1 || layers.some((l) => l === '')) return null;
+  const layerVals = [];
+  for (let li = 0; li < layers.length; li++) {
+    const isLast = li === layers.length - 1;
+    const tokens = splitTopLevelWhitespace(layers[li]);
+    let image = 'none'; let hasImage = false;
+    let posTokens = []; let size = null; let afterSlash = false;
+    let repeat = []; let attachment = null; let boxes = []; let color = null;
+    for (let ti = 0; ti < tokens.length; ti++) {
+      let tok = tokens[ti];
+      // 独立 `/` token（`pos / size` 空白分隔形态）必须在粘连拆分之前处理（M827 修正）。
+      if (tok === '/') {
+        if (posTokens.length === 0 || size !== null) return null;
+        afterSlash = true; continue;
+      }
+      if (afterSlash) {
+        // size 段：cover/contain 单 token 后立即退出 slash 段（余下 token 按
+        // 普通分量词法）；auto/length 至多再续一个 token，随后退出。
+        const sizeLow = size === null ? '' : size.toLowerCase();
+        if (BG_SIZE_KEYWORDS.has(sizeLow)) return null; // cover/contain 后跟 size 续项非法
+        if (size === null) {
+          if (!BG_SIZE_KEYWORDS.has(tok.toLowerCase()) && !BG_LENGTH_TOKEN_RE.test(tok) && tok.toLowerCase() !== 'auto') return null;
+          size = tok;
+          if (BG_SIZE_KEYWORDS.has(tok.toLowerCase())) afterSlash = false;
+          continue;
+        }
+        if (!BG_SIZE_KEYWORDS.has(tok.toLowerCase()) && !BG_LENGTH_TOKEN_RE.test(tok) && tok.toLowerCase() !== 'auto') {
+          // size 已有一 token 且当前 token 不是 size 续项：退出 slash 段按普通分量重处理本 token。
+          afterSlash = false;
+          // fallthrough 到下方普通分量判定
+        } else {
+          size = `${size} ${tok}`;
+          afterSlash = false;
+          continue;
+        }
+      }
+      // 粘连斜杠 `center/cover` 顶层拆分（括号内斜杠不拆，如 url 路径）。
+      if (!tok.includes('(')) {
+        const si = tok.indexOf('/');
+        if (si >= 0) {
+          const before = tok.slice(0, si); const after = tok.slice(si + 1);
+          if (before === '' || after === '' || after.includes('/')) return null;
+          if (!isBgPositionToken(before)) return null;
+          posTokens.push(before);
+          if (posTokens.length > 4) return null;
+          size = after; afterSlash = true; continue;
+        }
+      }
+      const low = tok.toLowerCase();
+      if (low === 'none' || /^url\(/i.test(tok) || /(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(tok) || /^image-set\(/i.test(tok) || /^cross-fade\(/i.test(tok) || /^element\(/i.test(tok)) {
+        if (hasImage) return null;
+        image = tok; hasImage = true; continue;
+      }
+      if (BG_ATTACHMENT_KEYWORDS.has(low)) {
+        if (attachment !== null) return null;
+        attachment = tok; continue;
+      }
+      if (BG_BOX_KEYWORDS.has(low)) {
+        if (boxes.length >= 2) return null;
+        boxes.push(tok); continue;
+      }
+      if (BG_REPEAT_KEYWORDS.has(low)) {
+        if (repeat.length >= 2) return null;
+        repeat.push(tok); continue;
+      }
+      if (isBgPositionToken(tok)) {
+        if (posTokens.length >= 4) return null;
+        posTokens.push(tok); continue;
+      }
+      if (isBorderColorToken(tok)) {
+        if (!isLast) return null;
+        if (color !== null) return null;
+        color = tok; continue;
+      }
+      return null;
+    }
+    if (afterSlash && size === null) return null;
+    // position 归一化 X/Y（1-4 token；关键字轴向互换）。
+    let px = '0%'; let py = '0%';
+    if (posTokens.length > 0) {
+      const lows = posTokens.map((t) => t.toLowerCase());
+      const isLen = (t) => BG_LENGTH_TOKEN_RE.test(t) && !BG_POSITION_KEYWORDS.has(t.toLowerCase());
+      if (posTokens.length === 1) {
+        if (lows[0] === 'top' || lows[0] === 'bottom') { px = 'center'; py = posTokens[0]; }
+        else { px = posTokens[0]; py = 'center'; if (lows[0] === 'center') py = 'center'; }
+      } else if (posTokens.length === 2) {
+        if (lows[0] === 'top' || lows[0] === 'bottom') { if (lows[1] === 'left' || lows[1] === 'right') { px = posTokens[1]; py = posTokens[0]; } else return null; }
+        else if (lows[1] === 'left' || lows[1] === 'right') return null;
+        else { px = posTokens[0]; py = posTokens[1]; }
+      } else {
+        // 3/4 token 边距形式：X 关键字+offset、Y 关键字+offset（offset 可选）。
+        const axisOf = (t) => { const l = t.toLowerCase(); return l === 'left' || l === 'right' ? 'x' : l === 'top' || l === 'bottom' ? 'y' : l === 'center' ? 'c' : 'l'; };
+        let i = 0; let xTok = null; let yTok = null; let ok = true;
+        while (i < posTokens.length) {
+          const ax = axisOf(posTokens[i]);
+          if (ax === 'x' || ax === 'y') {
+            let v = posTokens[i];
+            if (i + 1 < posTokens.length && isLen(posTokens[i + 1])) { v = `${v} ${posTokens[i + 1]}`; i++; }
+            if (ax === 'x') { if (xTok !== null) { ok = false; break; } xTok = v; }
+            else { if (yTok !== null) { ok = false; break; } yTok = v; }
+          } else if (ax === 'c') {
+            if (xTok === null) xTok = posTokens[i];
+            else if (yTok === null) yTok = posTokens[i];
+            else { ok = false; break; }
+          } else { ok = false; break; }
+          i++;
+        }
+        if (!ok || xTok === null || yTok === null) return null;
+        px = xTok; py = yTok;
+      }
+    }
+    layerVals.push({
+      image, px, py,
+      size: size === null ? 'auto' : size,
+      repeat: repeat.length ? repeat.join(' ') : 'repeat',
+      attachment: attachment === null ? 'scroll' : attachment,
+      origin: boxes.length ? boxes[0] : 'border-box',
+      clip: boxes.length > 1 ? boxes[1] : (boxes.length ? boxes[0] : 'border-box'),
+      color: isLast ? (color === null ? 'transparent' : color) : null,
+    });
+  }
+  const joinKey = (k) => layerVals.map((l) => l[k]).join(', ');
+  return [
+    ['backgroundImage', joinKey('image')],
+    ['backgroundPositionX', joinKey('px')],
+    ['backgroundPositionY', joinKey('py')],
+    ['backgroundSize', joinKey('size')],
+    ['backgroundRepeat', joinKey('repeat')],
+    ['backgroundAttachment', joinKey('attachment')],
+    ['backgroundOrigin', joinKey('origin')],
+    ['backgroundClip', joinKey('clip')],
+    ['backgroundColor', layerVals[layerVals.length - 1].color],
+  ];
+}
 function expandShorthandValue(camelName, value) {
   const longhands = shorthandLonghands(camelName);
   if (!longhands) return null;
+  if (camelName === 'background') {
+    return expandBackgroundValue(value);
+  }
   const raw = String(value == null ? '' : value).trim();
   if (camelName === 'gap') {
     const tokens = splitTopLevelWhitespace(raw);
@@ -397,6 +628,55 @@ export class VStyleDeclaration {
       // 规范序列化：全初始省略后为空串不可达（get 返回 '' 表示不可合成），故全初始返回 'medium none currentcolor' 的最短 'none'。
       if (parts.length === 0) return 'none';
       return parts.join(' ');
+    }
+    if (camelName === 'background') {
+      // M827 synthesis：逐层分解（image, px, py, size, repeat, attach, origin, clip）+ 末层 color。
+      const byKey = {};
+      for (let i = 0; i < longhands.length; i++) byKey[longhands[i]] = values[i];
+      const lists = {};
+      for (const k of longhands) lists[k] = k === 'backgroundColor' ? null : splitTopLevelCommas(byKey[k]).map((s) => s.trim());
+      const n = lists.backgroundImage.length;
+      for (const k of ['backgroundPositionX', 'backgroundPositionY', 'backgroundSize', 'backgroundRepeat', 'backgroundAttachment', 'backgroundOrigin', 'backgroundClip']) {
+        // 层数不一致时广播首值（CSS 规则：短列表重复至末层数）。
+        while (lists[k].length < n) lists[k].push(lists[k][0]);
+        if (lists[k].length > n) return null;
+      }
+      const layerStrs = [];
+      for (let li = 0; li < n; li++) {
+        const isLast = li === n - 1;
+        const img = lists.backgroundImage[li];
+        const px = lists.backgroundPositionX[li]; const py = lists.backgroundPositionY[li];
+        const sz = lists.backgroundSize[li];
+        const rep = lists.backgroundRepeat[li];
+        const att = lists.backgroundAttachment[li];
+        const org = lists.backgroundOrigin[li]; const clp = lists.backgroundClip[li];
+        const parts = [];
+        if (img !== 'none') parts.push(img);
+        const posIsInitial = px === '0%' && py === '0%';
+        if (!posIsInitial) {
+          let pos;
+          if (py === 'center') pos = px;
+          else if (px === 'center') pos = `${px} ${py}`;
+          else pos = `${px} ${py}`;
+          if (sz !== 'auto') pos = `${pos} / ${sz}`;
+          parts.push(pos);
+        } else if (sz !== 'auto') {
+          parts.push('0% 0%');
+          parts[parts.length - 1] = `0% 0% / ${sz}`;
+        }
+        if (rep !== 'repeat') parts.push(rep);
+        if (att !== 'scroll') parts.push(att);
+        if (!(org === 'border-box' && clp === 'border-box')) {
+          if (org === clp) parts.push(org);
+          else parts.push(org, clp);
+        }
+        if (isLast) {
+          const c = byKey.backgroundColor;
+          if (c !== 'transparent') parts.push(c);
+        }
+        layerStrs.push(parts.length ? parts.join(' ') : 'none');
+      }
+      return layerStrs.join(', ');
     }
     if (camelName === 'borderRadius') {
       // 每角长手为 `h` 或 `h v`（历史直写两值原样保留语义）；拆水平/垂直四值。

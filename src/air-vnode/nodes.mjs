@@ -76,6 +76,34 @@
  *   `node.focus()/blur()` 不由桥合成对偶（bridge.mjs 焦点节 + M581 测试锁定），
  *   若 vnode 层再发对偶将与桥路径双发、破坏该契约；外部调用的冒泡对偶留待
  *   桥/vnode 协同任务（见 audit/out/undefined/report.md E3）。
+ *   M842 例外：本体事件之外，`focus()`/`blur()` 在派发前同步本节点的
+ *   `_pseudo` 焦点三态（`focus`/`focus-visible`/`focus-within` 祖先链，状态
+ *   变化时入队 `DIRTY.PSEUDO_CLASS`），程序化聚焦无需等 air-input 桥往返即可
+ *   被 style matching 与 doc-sync `pseudoStatesOf` 读到（如选中行 `.mi:focus`
+ *   高亮）；前任焦点元素的三态在切焦时一并清除。桥的显式覆盖仍优先：其捕获
+ *   观察/`reconcileFocusPseudo` 按模态 latch 可在本体派发期改写
+ *   `focus-visible`，`setPseudoState` 同为同一写入口、不双写。
+ * - 表格面（M856，落实 M823 table study）：HTMLTableCellElement（td/th）
+ *   `colSpan`/`rowSpan` 为 unsigned-long 内容属性反射（缺失/非法/负数回退 1，
+ *   `colspan=0`/`rowspan=0` 保留 0——布局层按 HTML span 规则展开，此层只反射；
+ *   读数按 HTML 表模型上限钳制 colSpan<=1000、rowSpan<=65535，setter 非有限数
+ *   忽略、负数钳 0、超上限钳上限后写回属性串）；`headers`/`scope`/`abbr` 为
+ *   字符串属性反射（缺失 ''）；`cellIndex` 为只读派生（表格网格中跳过
+ *   rowspan 占用列后的逻辑列位，无 <tr> 祖先时 -1）。
+ *   HTMLTableElement 的 `caption`/`tHead`/`tFoot`（归属本表、树序首个匹配
+ *   后代，无则 null；`caption` 可写：null 摘除现存 caption、caption 元素先
+ *   摘旧再插为首子、其余值抛 TypeError）、`rows`/`tBodies`（稳定身份实时
+ *   集合，树序派生；`tBodies` 只含真实 <tbody> 后代——裸 <tr> 的隐含 tbody
+ *   不在此合成元素，见 installTableSurface 注）与 `deleteRow`/`insertRow`/
+ *   `deleteCaption`/`createCaption`/`createTHead`/`createTFoot`/`createTBody`
+ *   见 installTableSurface；HTMLTableRowElement 的 `rowIndex`/
+ *   `sectionRowIndex`/`cells`（td/th 直接子实时集合）/`insertCell`/
+ *   `deleteCell` 见 installTableRowSurface。表布局五属性
+ *   table-layout/border-collapse/border-spacing/caption-side/empty-cells
+ *   无同名元素 IDL（规范口径）：只经元素 `style` 长手面读写，其校验在
+ *   style-grammar.mjs（M856 核对：5 个长手均已登记 grammar 且
+ *   kebab<->camel 互转正确，captionSide 关键字集补齐至 CSS Tables 3 与
+ *   field-mapper 同口径，见 test/air-vnode/m856-table.test.mjs 钉）。
  * - `<script>` 反射（M768）：src/type 字符串属性反射（缺失 ''），async/defer/
  *   noModule 布尔属性反射；脚本正在执行时 document.currentScript 返回该元素
  *   （执行栈与 enter/exit/with 契约见 document.mjs 头注，宿主求值包裹接线见
@@ -597,7 +625,31 @@ function isoYearHas53Weeks(year) {
 function isValidTimeString(s) {
   const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s);
   if (!m) return false;
-  return Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 59);
+  // M827：秒可为 60（闰秒，HTML valid time string 允许 60、且规范解析 60→59；
+  // 浏览器 value 串保留原样——vnode 串口径保留 '60'，parseDateValueMs 计算时折 59）。
+  return Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 60);
+}
+/** ISO 周日期 -> 该周周一（UTC 午夜毫秒）；非法返回 NaN（M827，week valueAsNumber/Date）。
+ *  yearWeek: 'YYYY-Www'（调用方已净化保证周数合法）。算法：1 月 4 日必属该年 W01，
+ *  回退到其所在周周一为 W01 周一，再加 (week-1)*7 天。 */
+function isoWeekMondayMs(year, week) {
+  const jan4 = Date.UTC(year, 0, 4);
+  const dow = new Date(jan4).getUTCDay(); // 0=Sun
+  const offsetToMonday = (dow + 6) % 7; // Mon=0
+  return jan4 - offsetToMonday * 86400000 + (week - 1) * 7 * 86400000;
+}
+/** UTC 毫秒 -> ISO 周串 'YYYY-Www'（该日所属 ISO 周年/周次；M827 week valueAsDate setter）。 */
+function isoWeekStringFromMs(ms) {
+  const d = new Date(ms);
+  const thursday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dow = (thursday.getUTCDay() + 6) % 7; // Mon=0
+  thursday.setUTCDate(thursday.getUTCDate() - dow + 3); // 本周周四（ISO 年归属）
+  const isoYear = thursday.getUTCFullYear();
+  const jan4 = Date.UTC(isoYear, 0, 4);
+  const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7;
+  const w01Monday = jan4 - jan4Dow * 86400000;
+  const week = Math.floor((thursday.getTime() - 3 * 86400000 - w01Monday) / (7 * 86400000)) + 1;
+  return `${String(isoYear).padStart(4, '0')}-W${String(week).padStart(2, '0')}`;
 }
 /** range 默认步进基准的浮点属性解析复用 readFloatAttr；min/max/step 属性反射在 installInputSurface。 */
 function installGenericReflection(el) {
@@ -1480,10 +1532,10 @@ function installSelectSurface(el) {
  * input 扩展面（M689）：valueAsNumber/valueAsDate/min/max/step 属性反射 +
  * form 所有者 + 约束校验最小面。这些 IDL 仅 input 定义；select/textarea 的
  * checkValidity/validity 在 installValidationSurface；form 级在 installFormSurface。
- * valueAsNumber（M689）：number/range/time 取 Number(value)（空串 NaN），
- * date/month/week/datetime-local 按 UTC 午夜毫秒（time 按当日毫秒偏移，近似）；
+ * valueAsNumber（M689，M827 补 week）：number/range/time 取 Number(value)（空串 NaN），
+ * date/month/week/datetime-local 按 UTC 午夜毫秒（week 为该 ISO 周周一，time 按当日毫秒偏移）；
  * valueAsDate：date 家族取 Date(UTC 午夜)，其余 null。setter：有限数净化后写入
- * _value（number/range）；Date 写入 ISO 日期串（date/time/datetime-local 路径），
+ * _value（number/range）；Date 写入 ISO 日期串（date/time/datetime-local/month/week 路径，M827），
  * 非法值静默忽略（与浏览器 valueAsDate setter 的容忍度对齐的子集）。
  * min/max/step：number/range/date 家族才有意义，统一按字符串属性反射
  * （缺失 ''），step 缺失时 number/range 读 '1' 其余 ''。range 的 valueAsNumber
@@ -1499,17 +1551,23 @@ function parseDateValueMs(el, s) {
     const [y, mo] = s.split('-').map(Number);
     return Date.UTC(y, mo - 1, 1);
   }
+  if (type === 'week') {
+    const m = /^(\d{4,})-W(\d{2})$/.exec(s);
+    if (m) return isoWeekMondayMs(Number(m[1]), Number(m[2]));
+  }
   if (type === 'datetime-local') {
     const t = s.indexOf('T');
     if (t >= 0 && isValidDateString(s.slice(0, t)) && isValidTimeString(s.slice(t + 1))) {
       const [y, mo, d] = s.slice(0, t).split('-').map(Number);
       const tp = s.slice(t + 1).split(':');
-      return Date.UTC(y, mo - 1, d, Number(tp[0]), Number(tp[1]), Number(tp[2] || 0));
+      const sec = Math.min(Number(tp[2] || 0), 59); // 闰秒 60 折 59（M827）
+      return Date.UTC(y, mo - 1, d, Number(tp[0]), Number(tp[1]), sec);
     }
   }
   if (type === 'time' && isValidTimeString(s)) {
     const tp = s.split(':');
-    return ((Number(tp[0]) * 60 + Number(tp[1])) * 60 + Number(tp[2] || 0)) * 1000;
+    const sec = Math.min(Number(tp[2] || 0), 59); // 闰秒 60 折 59（M827）
+    return ((Number(tp[0]) * 60 + Number(tp[1])) * 60 + sec) * 1000;
   }
   return NaN;
 }
@@ -1547,13 +1605,16 @@ function installInputSurface(el) {
       },
       set(v) {
         const type = inputEffectiveType(this);
-        if (type !== 'date' && type !== 'time' && type !== 'datetime-local') return;
+        // M827：month/week 纳入 setter（此前静默 no-op），按 UTC 字段格式化。
+        if (type !== 'date' && type !== 'time' && type !== 'datetime-local' && type !== 'month' && type !== 'week') return;
         if (!(v instanceof Date) || !Number.isFinite(v.getTime())) return;
         const p2 = (n) => String(n).padStart(2, '0');
         const datePart = `${String(v.getUTCFullYear()).padStart(4, '0')}-${p2(v.getUTCMonth() + 1)}-${p2(v.getUTCDate())}`;
         const timePart = `${p2(v.getUTCHours())}:${p2(v.getUTCMinutes())}:${p2(v.getUTCSeconds())}`;
         if (type === 'date') this.value = datePart;
         else if (type === 'time') this.value = timePart;
+        else if (type === 'month') this.value = `${String(v.getUTCFullYear()).padStart(4, '0')}-${p2(v.getUTCMonth() + 1)}`;
+        else if (type === 'week') this.value = isoWeekStringFromMs(v.getTime());
         else this.value = `${datePart}T${timePart}`;
       },
     },
@@ -1596,14 +1657,17 @@ function enforceRadioGroupExclusivity(el) {
   if (!el || el._tagLower !== 'input' || inputEffectiveType(el) !== 'radio') return;
   const nameAttr = el._attrs.get('name');
   if (nameAttr === undefined || nameAttr === '') return;
+  // M827：无表单所有者的 radio 同样成组——WHATWG radio button group 按
+  // 「同一棵树（root node）+ 同一表单所有者（含 null）+ 同一 name」定义，
+  // ownerless 组内互斥；游离节点（root 为自身）单独成组不影响其它树。
   const owner = formOwnerOf(el);
-  if (owner === undefined || owner === null) return;
+  const ownerKey = owner === undefined || owner === null ? null : owner;
   const root = rootOfNode(el);
   const visit = (node) => {
     for (const c of node.childNodes || []) {
       if (c.nodeType === 1) {
         if (c !== el && c._tagLower === 'input' && inputEffectiveType(c) === 'radio'
-          && c._attrs.get('name') === nameAttr && formOwnerOf(c) === owner) {
+          && c._attrs.get('name') === nameAttr && (formOwnerOf(c) ?? null) === ownerKey) {
           if (c.checked) { c._checked = false; c._checkedDirty = true; c._enqueueDirty(DIRTY.ATTR); }
         }
         visit(c);
@@ -1972,6 +2036,485 @@ function installFormSurface(el) {
  * 执行期间的 document.currentScript 由宿主经 enter/exit/with 入栈，元素本身
  * 不做任何加载/求值。type 枚举合法性不在 vnode 层校验（宿主分类管线负责）。
  */
+/**
+ * 表格面（M856，落实 M823 table study）：
+ * - installTableCellSurface（td/th，HTMLTableCellElement）：colSpan/rowSpan
+ *   unsigned-long 反射（HTML 表模型上限 colSpan<=1000、rowSpan<=65535，
+ *   colspan=0 保留 0 供布局层展开）；headers/scope/abbr 字符串反射；
+ *   cellIndex 网格派生。仅 HTML 命名空间（<svg><td> 不装面，见 _tagLower
+ *   同标签但 _svgNamespace 分支在每个 install 调用点隔离）。
+ * - installTableSurface（table，HTMLTableElement）：caption/tHead/tFoot
+ *   归属查询、rows/tBodies 稳定身份实时集合、deleteRow/insertRow/
+ *   deleteCaption/createCaption/createTHead/createTFoot/createTBody。
+ *   集合按树序从当前子树派生：rows = 本表名下全部 <tr>，归属行其最近
+ *   table 祖先须为本元素（嵌套表互不串扰）；tBodies 只含真实 <tbody>
+ *   后代。浏览器对裸 <tr> 归入隐含 tbody 并合成元素（解析期
+ *   tbody 插入，M709 UA 默认亦无此步）：vnode 不合成隐含元素，
+ *   `tBodies` 对裸 tr 表返回空集合（rows 仍含该 tr），与真实浏览器
+ *   的隐含 tbody 可见性存在已披露差异；合成隐含 tbody 涉及解析期
+ *   树整形，超出 M856 面（另立任务）。
+ * - installTableRowSurface（tr，HTMLTableRowElement）：rowIndex（全表
+ *   <tr> 树序位）、sectionRowIndex（同一 thead/tbody/tfoot 组内位；
+ *   无组祖先时按隐含组=全表行序）、cells（td/th 直接子实时集合）、
+ *   insertCell/deleteCell（逻辑下标，越界语义同规范化简——见下）。
+ * insertRow(index)/insertCell(index)：index=-1 或 >= 长度时追加末尾，
+ * 小于 0 的其它值钳 0 插首；index 非有限按追加处理（规范 WebIDL long
+ * 溢出行为不建模）。新建元素经 ownerDocument.createElement（无文档
+ * 时退化 new VElement）并按规范默认插入后可选置 textContent——此处
+ * 只建空元素，调用方自填。
+ * deleteRow(index)/deleteCell(index)：index=-1 删末行/末格（规范口径）；
+ * 其余越界抛 RangeError（规范 IndexSizeError 的 vnode 同位映射）。
+ */
+const TABLE_CELL_TAGS = new Set(['td', 'th']);
+const TABLE_SECTION_TAGS = new Set(['thead', 'tbody', 'tfoot']);
+/** 本表名下 <tr> 的行序列表：树序遍历，跳过嵌套 <table> 子树。 */
+function tableRowsOf(tableEl) {
+  const out = [];
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c); continue; }
+      const low = c._tagLower;
+      if (low === 'table') continue;
+      if (low === 'tr') out.push(c);
+      walk(c);
+    }
+  };
+  walk(tableEl);
+  return out;
+}
+/** 最近祖先 <table>（跨段落祖先：遇 table 即止）。 */
+function ancestorTableOf(el) {
+  let cur = el ? el.parentNode : null;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tagLower === 'table') return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+/** 最近祖先行组（thead/tbody/tfoot），未命中返回 null。 */
+function ancestorSectionOf(el) {
+  let cur = el ? el.parentNode : null;
+  while (cur) {
+    if (cur.nodeType === 1 && TABLE_SECTION_TAGS.has(cur._tagLower)) return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+/** 本表名下指定标签的归属元素列表（树序，跳过嵌套表）。 */
+function tableOwnedByTag(tableEl, tag) {
+  const out = [];
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c); continue; }
+      if (c._tagLower === 'table') continue;
+      if (c._tagLower === tag) out.push(c);
+      walk(c);
+    }
+  };
+  walk(tableEl);
+  return out;
+}
+/** tr 的 td/th 直接子列表（树序；不含嵌套表格单元格）。 */
+function rowCellsOf(tr) {
+  return (tr.childNodes || []).filter((c) => c.nodeType === 1 && TABLE_CELL_TAGS.has(c._tagLower));
+}
+/** 单元格网格逻辑列位（cellIndex）：从所属 <tr> 起沿所属表行序向上
+ *  推 rowspan 占用列，跳过被上方跨行单元格占用的列位。与
+ *  HTMLTableCellElement.cellIndex 的表格模型口径一致（colspan 展开
+ *  宽度计入、rowspan 占用 carried）。无 <tr> 祖先返回 -1。 */
+function tableCellIndex(el) {
+  let tr = el ? el.parentNode : null;
+  while (tr && !(tr.nodeType === 1 && tr._tagLower === 'tr')) tr = tr.parentNode;
+  if (!tr) return -1;
+  const cells = rowCellsOf(tr);
+  const at = cells.indexOf(el);
+  if (at < 0) return -1;
+  const table = ancestorTableOf(tr);
+  if (!table) return at;
+  const rows = tableRowsOf(table);
+  const ri = rows.indexOf(tr);
+  if (ri < 0) return at;
+  // carried: 列 -> 剩余覆盖行数（>0 表示该列被上方 rowspan 占用）。
+  const carried = new Map();
+  for (let r = 0; r < ri; r++) {
+    for (const [col, left] of [...carried.entries()]) {
+      if (left <= 1) carried.delete(col); else carried.set(col, left - 1);
+    }
+    let col = 0;
+    for (const cell of rowCellsOf(rows[r])) {
+      while (carried.has(col)) col++;
+      const cs = Math.max(1, cell.colSpan || 1);
+      const rs = cell.rowSpan || 0;
+      if (rs > 1) {
+        for (let k = col; k < col + cs; k++) carried.set(k, rs - 1);
+      } else if (rs === 0) {
+        for (let k = col; k < col + cs; k++) carried.set(k, Infinity);
+      }
+      col += cs;
+    }
+  }
+  let col = 0;
+  for (let i = 0; i < at; i++) {
+    while (carried.has(col)) col++;
+    col += Math.max(1, cells[i].colSpan || 1);
+  }
+  while (carried.has(col)) col++;
+  return col;
+}
+function readSpanAttr(el, attr, cap) {
+  const raw = el._attrs.get(attr);
+  if (raw === undefined) return 1;
+  const s = String(raw).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  if (!/^\+?\d+$/.test(s)) return 1;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return 1;
+  if (n === 0) return 0;
+  return Math.min(n, cap);
+}
+function writeSpanAttr(el, attr, cap, value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return;
+  const t = Math.trunc(n);
+  if (t < 0) { el.setAttribute(attr, '0'); return; }
+  el.setAttribute(attr, String(Math.min(t, cap)));
+}
+function makeElementFor(el, tag) {
+  const doc = el && el.ownerDocument;
+  if (doc && typeof doc.createElement === 'function') return doc.createElement(tag);
+  return new VElement(tag);
+}
+function installTableCellSurface(el) {
+  Object.defineProperties(el, {
+    colSpan: {
+      configurable: true, enumerable: false,
+      get() { return readSpanAttr(this, 'colspan', 1000); },
+      set(v) { writeSpanAttr(this, 'colspan', 1000, v); },
+    },
+    rowSpan: {
+      configurable: true, enumerable: false,
+      get() { return readSpanAttr(this, 'rowspan', 65535); },
+      set(v) { writeSpanAttr(this, 'rowspan', 65535, v); },
+    },
+    cellIndex: {
+      configurable: true, enumerable: false,
+      get() { return tableCellIndex(this); },
+      set() {},
+    },
+    headers: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('headers'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('headers', v == null ? '' : String(v)); },
+    },
+    scope: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('scope'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('scope', v == null ? '' : String(v)); },
+    },
+    abbr: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('abbr'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('abbr', v == null ? '' : String(v)); },
+    },
+  });
+}
+function installTableSurface(el) {
+  const firstOwned = (tag) => {
+    const hit = tableOwnedByTag(el, tag);
+    return hit.length ? hit[0] : null;
+  };
+  Object.defineProperties(el, {
+    caption: {
+      configurable: true, enumerable: false,
+      get() { return firstOwned('caption'); },
+      set(v) {
+        if (v === null || v === undefined) {
+          const cur = firstOwned('caption');
+          if (cur && cur.parentNode) cur.parentNode._detachChild(cur);
+          return;
+        }
+        if (!v || v.nodeType !== 1 || v._tagLower !== 'caption') {
+          throw new TypeError('table.caption must be assigned a <caption> element or null');
+        }
+        const cur = firstOwned('caption');
+        if (cur === v) return;
+        if (cur && cur.parentNode) cur.parentNode._detachChild(cur);
+        if (v.parentNode) v.parentNode._detachChild(v);
+        el.insertBefore(v, el.childNodes[0] || null);
+      },
+    },
+    tHead: {
+      configurable: true, enumerable: false,
+      get() { return firstOwned('thead'); },
+      set() {},
+    },
+    tFoot: {
+      configurable: true, enumerable: false,
+      get() { return firstOwned('tfoot'); },
+      set() {},
+    },
+    rows: {
+      configurable: true, enumerable: false,
+      get() {
+        if (!this._tableRows) this._tableRows = makeLiveNodeList(() => tableRowsOf(this));
+        return this._tableRows;
+      },
+      set() {},
+    },
+    tBodies: {
+      configurable: true, enumerable: false,
+      get() {
+        if (!this._tableTBodies) this._tableTBodies = makeLiveNodeList(() => tableOwnedByTag(this, 'tbody'));
+        return this._tableTBodies;
+      },
+      set() {},
+    },
+    deleteRow: {
+      configurable: true, enumerable: false, writable: true,
+      value: function deleteRow(index) {
+        if (arguments.length === 0) throw new TypeError('HTMLTableElement.deleteRow requires an index argument');
+        const rows = tableRowsOf(this);
+        let i = Math.trunc(Number(index));
+        if (Number.isFinite(i) && i === -1) i = rows.length - 1;
+        if (!Number.isFinite(i) || i < 0 || i >= rows.length) {
+          throw new RangeError(`HTMLTableElement.deleteRow index ${index} out of range`);
+        }
+        const row = rows[i];
+        if (row.parentNode) row.parentNode._detachChild(row);
+        return undefined;
+      },
+    },
+    insertRow: {
+      configurable: true, enumerable: false, writable: true,
+      value: function insertRow(index) {
+        const rows = tableRowsOf(this);
+        let i;
+        if (arguments.length === 0 || index === undefined || index === null) i = rows.length;
+        else {
+          const n = Number(index);
+          i = !Number.isFinite(n) ? rows.length : Math.trunc(n);
+        }
+        const tr = makeElementFor(this, 'tr');
+        if (i < 0) {
+          // 规范：负数（除 -1 追加）钳 0 插首——-1 走追加分支。
+          if (i === -1) { this.appendChild(tr); return tr; }
+          i = 0;
+        }
+        if (i >= rows.length) { this.appendChild(tr); return tr; }
+        const ref = rows[i];
+        if (ref.parentNode) ref.parentNode.insertBefore(tr, ref);
+        else this.appendChild(tr);
+        return tr;
+      },
+    },
+    deleteCaption: {
+      configurable: true, enumerable: false, writable: true,
+      value: function deleteCaption() {
+        const cur = firstOwnedFor(this, 'caption');
+        if (cur && cur.parentNode) cur.parentNode._detachChild(cur);
+        return undefined;
+      },
+    },
+    createCaption: {
+      configurable: true, enumerable: false, writable: true,
+      value: function createCaption() {
+        const cur = firstOwnedFor(this, 'caption');
+        if (cur) return cur;
+        const cap = makeElementFor(this, 'caption');
+        this.insertBefore(cap, this.childNodes[0] || null);
+        return cap;
+      },
+    },
+    createTHead: {
+      configurable: true, enumerable: false, writable: true,
+      value: function createTHead() {
+        const cur = firstOwnedFor(this, 'thead');
+        if (cur) return cur;
+        const head = makeElementFor(this, 'thead');
+        const idx = this.childNodes.findIndex((c) => c.nodeType === 1 && c._tagLower !== 'caption');
+        this.insertBefore(head, idx >= 0 ? this.childNodes[idx] : null);
+        return head;
+      },
+    },
+    createTFoot: {
+      configurable: true, enumerable: false, writable: true,
+      value: function createTFoot() {
+        const cur = firstOwnedFor(this, 'tfoot');
+        if (cur) return cur;
+        const foot = makeElementFor(this, 'tfoot');
+        this.appendChild(foot);
+        return foot;
+      },
+    },
+    createTBody: {
+      configurable: true, enumerable: false, writable: true,
+      value: function createTBody() {
+        const body = makeElementFor(this, 'tbody');
+        const foot = firstOwnedFor(this, 'tfoot');
+        if (foot && foot.parentNode === this) this.insertBefore(body, foot);
+        else this.appendChild(body);
+        return body;
+      },
+    },
+  });
+}
+function firstOwnedFor(tableEl, tag) {
+  const hit = tableOwnedByTag(tableEl, tag);
+  return hit.length ? hit[0] : null;
+}
+/** 稳定身份实时集合（rows/tBodies/cells 共用，与 M697 options 同形态）：
+ *  `table.rows === table.rows`，length/索引/item/namedItem 及常用数组方法
+ *  每次读取都基于当前树重新求值。命名访问按 id/name（浏览器
+ *  HTMLCollection.namedItem）。 */
+function makeLiveNodeList(read) {
+  const target = [];
+  Object.defineProperty(target, 'item', {
+    value: function item(index) {
+      const list = read();
+      const i = Math.trunc(Number(index));
+      if (!Number.isFinite(i) || i < 0 || i >= list.length) return null;
+      return list[i];
+    },
+    enumerable: false, configurable: true, writable: true,
+  });
+  Object.defineProperty(target, 'namedItem', {
+    value: function namedItem(name) {
+      const n = String(name);
+      for (const node of read()) {
+        if (node._attrs.get('id') === n || (node._attrs.get('name') ?? null) === n) return node;
+      }
+      return null;
+    },
+    enumerable: false, configurable: true, writable: true,
+  });
+  for (const name of ['at', 'concat', 'entries', 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'forEach', 'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'map', 'reduce', 'reduceRight', 'slice', 'some', 'toLocaleString', 'toReversed', 'toSorted', 'toSpliced', 'toString', 'values', 'with']) {
+    const fn = Array.prototype[name];
+    if (typeof fn !== 'function') continue;
+    Object.defineProperty(target, name, {
+      value: function liveArrayMethod(...args) { return fn.apply(read(), args); },
+      enumerable: false, configurable: true, writable: true,
+    });
+  }
+  Object.defineProperty(target, Symbol.iterator, {
+    value: function liveIterator() { return read()[Symbol.iterator](); },
+    enumerable: false, configurable: true, writable: true,
+  });
+  const isIndexKey = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  return new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'length') return read().length;
+      if (isIndexKey(prop)) return read()[Number(prop)];
+      return Reflect.get(t, prop, t);
+    },
+    has(t, prop) {
+      if (prop === 'length') return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return Reflect.has(t, prop);
+    },
+    ownKeys() {
+      const list = read();
+      const keys = [];
+      for (let i = 0; i < list.length; i++) keys.push(String(i));
+      keys.push('length');
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (prop === 'length') {
+        return { value: read().length, writable: true, enumerable: false, configurable: false };
+      }
+      if (isIndexKey(prop)) {
+        const list = read();
+        const i = Number(prop);
+        return i < list.length ? { value: list[i], writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set(t, prop, value) {
+      if (isIndexKey(prop)) return true;
+      return Reflect.set(t, prop, value);
+    },
+  });
+}
+function installTableRowSurface(el) {
+  Object.defineProperties(el, {
+    rowIndex: {
+      configurable: true, enumerable: false,
+      get() {
+        const table = ancestorTableOf(this);
+        if (!table) return -1;
+        return tableRowsOf(table).indexOf(this);
+      },
+      set() {},
+    },
+    sectionRowIndex: {
+      configurable: true, enumerable: false,
+      get() {
+        const section = ancestorSectionOf(this);
+        if (section) {
+          let idx = -1; let n = -1;
+          const walk = (node) => {
+            for (const c of node.childNodes || []) {
+              if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c); continue; }
+              if (c._tagLower === 'table' && c !== section) continue;
+              if (c._tagLower === 'tr') { n++; if (c === this) idx = n; }
+              walk(c);
+            }
+          };
+          walk(section);
+          return idx;
+        }
+        const table = ancestorTableOf(this);
+        if (!table) return -1;
+        return tableRowsOf(table).indexOf(this);
+      },
+      set() {},
+    },
+    cells: {
+      configurable: true, enumerable: false,
+      get() {
+        if (!this._rowCells) this._rowCells = makeLiveNodeList(() => rowCellsOf(this));
+        return this._rowCells;
+      },
+      set() {},
+    },
+    insertCell: {
+      configurable: true, enumerable: false, writable: true,
+      value: function insertCell(index) {
+        const cells = rowCellsOf(this);
+        let i;
+        if (arguments.length === 0 || index === undefined || index === null) i = cells.length;
+        else {
+          const n = Number(index);
+          i = !Number.isFinite(n) ? cells.length : Math.trunc(n);
+        }
+        const cell = makeElementFor(this, 'td');
+        if (i < 0) {
+          if (i === -1) { this.appendChild(cell); return cell; }
+          i = 0;
+        }
+        if (i >= cells.length) { this.appendChild(cell); return cell; }
+        const ref = cells[i];
+        this.insertBefore(cell, ref);
+        return cell;
+      },
+    },
+    deleteCell: {
+      configurable: true, enumerable: false, writable: true,
+      value: function deleteCell(index) {
+        if (arguments.length === 0) throw new TypeError('HTMLTableRowElement.deleteCell requires an index argument');
+        const cells = rowCellsOf(this);
+        let i = Math.trunc(Number(index));
+        if (Number.isFinite(i) && i === -1) i = cells.length - 1;
+        if (!Number.isFinite(i) || i < 0 || i >= cells.length) {
+          throw new RangeError(`HTMLTableRowElement.deleteCell index ${index} out of range`);
+        }
+        const cell = cells[i];
+        if (cell.parentNode) cell.parentNode._detachChild(cell);
+        return undefined;
+      },
+    },
+  });
+}
+
 function installScriptSurface(el) {
   Object.defineProperties(el, {
     src: {
@@ -3088,6 +3631,10 @@ export class VElement extends VNode {
         else if (lower === 'output') installOutputSurface(formSelf);
         else if (lower === 'option') installOptionSurface(formSelf);
         else if (lower === 'select') installSelectSurface(formSelf);
+        // M856：表格面仅 HTML 命名空间（SVG <table>/<td> 同标签不装面）。
+        if (!this._svgNamespace && TABLE_CELL_TAGS.has(lower)) installTableCellSurface(formSelf);
+        else if (!this._svgNamespace && lower === 'table') installTableSurface(formSelf);
+        else if (!this._svgNamespace && lower === 'tr') installTableRowSurface(formSelf);
         if (lower === 'input') installInputSurface(formSelf);
         if (lower === 'input' || lower === 'textarea' || lower === 'select' || lower === 'button') installValidationSurface(formSelf);
         if (lower === 'form') installFormSurface(formSelf);
@@ -3127,6 +3674,10 @@ export class VElement extends VNode {
     else if (lower === 'output') installOutputSurface(this);
     else if (lower === 'option') installOptionSurface(this);
     else if (lower === 'select') installSelectSurface(this);
+    // M856：表格面仅 HTML 命名空间（SVG <table>/<td> 同标签不装面）。
+    if (!this._svgNamespace && TABLE_CELL_TAGS.has(lower)) installTableCellSurface(this);
+    else if (!this._svgNamespace && lower === 'table') installTableSurface(this);
+    else if (!this._svgNamespace && lower === 'tr') installTableRowSurface(this);
     if (lower === 'input') installInputSurface(this);
     if (lower === 'input' || lower === 'textarea' || lower === 'select' || lower === 'button') installValidationSurface(this);
     if (lower === 'form') installFormSurface(this);
@@ -3152,6 +3703,20 @@ export class VElement extends VNode {
       if (this._tagLower === 'script') {
         for (const prop of ['src', 'type', 'async', 'defer', 'noModule']) {
           try { delete this[prop]; } catch { /* non-configurable: leave readable */ }
+        }
+      }
+      // M856：HTML 表格元素被 adopt 进 SVG 时同步摘除表格面（同 script 口径）。
+      if (TABLE_CELL_TAGS.has(this._tagLower)) {
+        for (const prop of ['colSpan', 'rowSpan', 'cellIndex', 'headers', 'scope', 'abbr']) {
+          try { delete this[prop]; } catch { /* leave readable */ }
+        }
+      } else if (this._tagLower === 'table') {
+        for (const prop of ['caption', 'tHead', 'tFoot', 'rows', 'tBodies', 'deleteRow', 'insertRow', 'deleteCaption', 'createCaption', 'createTHead', 'createTFoot', 'createTBody']) {
+          try { delete this[prop]; } catch { /* leave readable */ }
+        }
+      } else if (this._tagLower === 'tr') {
+        for (const prop of ['rowIndex', 'sectionRowIndex', 'cells', 'insertCell', 'deleteCell']) {
+          try { delete this[prop]; } catch { /* leave readable */ }
         }
       }
     }
@@ -3721,14 +4286,66 @@ export class VElement extends VNode {
   get scrollTop() { return this._scrollTop; }
   set scrollTop(v) { const n = Number(v); this._scrollTop = Number.isFinite(n) ? n : 0; }
   // 焦点/点击
+  // M842：程序化 focus()/blur() 同步 _pseudo 焦点三态（见文件头注）。祖先链
+  // 与 air-input 的 elementChainOf 同口径（含自身、止于文档根元素）。
+  _focusPseudoChain() {
+    const out = [];
+    let cur = this;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 100000) {
+      out.push(cur);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return out;
+  }
+  _syncFocusPseudo(name, active) {
+    // 仅状态真正变化时写入并入队 PSEUDO_CLASS，避免重复 focus() 的脏抖动；
+    // 与桥 setPseudoState 同一写入口，桥的显式覆盖可直接改写同一集合。
+    if (this._hasPseudo(name) === active) return;
+    this.setPseudoState(name, active);
+  }
   focus() {
     const doc = this.ownerDocument;
+    const prev = doc ? doc.activeElement : null;
+    const chain = this._focusPseudoChain();
+    if (prev && prev !== this && prev.nodeType === 1) {
+      if (typeof prev._syncFocusPseudo === 'function') {
+        prev._syncFocusPseudo('focus', false);
+        prev._syncFocusPseudo('focus-visible', false);
+      }
+      // 前任祖先链上不在新链内的清 focus-within，共享祖先（body/html 等）保留。
+      const nextChain = new Set(chain);
+      let cur = prev;
+      let guard = 0;
+      while (cur && cur.nodeType === 1 && guard < 100000) {
+        if (!nextChain.has(cur) && typeof cur._syncFocusPseudo === 'function') {
+          cur._syncFocusPseudo('focus-within', false);
+        }
+        cur = cur.parentNode;
+        guard += 1;
+      }
+    }
     if (doc) doc.activeElement = this;
+    this._syncFocusPseudo('focus', true);
+    this._syncFocusPseudo('focus-visible', true);
+    for (const node of chain) {
+      if (typeof node._syncFocusPseudo === 'function') node._syncFocusPseudo('focus-within', true);
+    }
     this.dispatchEvent(new VEvent('focus', { bubbles: false }));
   }
   blur() {
     const doc = this.ownerDocument;
-    if (doc && doc.activeElement === this) doc.activeElement = doc.body || null;
+    const wasActive = !!(doc && doc.activeElement === this);
+    const hadFocus = this._hasPseudo('focus');
+    if (wasActive) doc.activeElement = doc.body || null;
+    this._syncFocusPseudo('focus', false);
+    this._syncFocusPseudo('focus-visible', false);
+    if (wasActive || hadFocus) {
+      for (const node of this._focusPseudoChain()) {
+        if (typeof node._syncFocusPseudo === 'function') node._syncFocusPseudo('focus-within', false);
+      }
+    }
     this.dispatchEvent(new VEvent('blur', { bubbles: false }));
   }
   click() {

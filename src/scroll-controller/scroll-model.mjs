@@ -53,6 +53,13 @@ import { setOffset, getOffset, canUseG0, relativeRect } from '../runtime/geometr
 // - Target drift is never assumed absent: hasPendingTargetSync() probes only the target-child
 //   set (_targetKeys, not the full child table) every call, so an external tamper with an
 //   applied child's G0/scheduler offset is detected and repaired by the next sync flush.
+// - Sticky Phase B (M846, plan M822 §5.4): stickyBottom/stickyRight mirror stickyTop/stickyLeft
+//   (bottom/right stick against the scroller padding box, i.e. this model's viewportRect w/h),
+//   and stickyCb{Top,Bottom,Left,Right} clamp the stuck box inside its containing block's
+//   content box (content-local coords, same space as localX/localY). Order per axis: flow ->
+//   top/left stick -> bottom/right stick -> CB clamp; an empty CB range (box larger than CB on
+//   that axis) cancels sticking on that axis and falls back to flow. When no CB bounds are
+//   registered the clamp is skipped, reducing to the Phase-A one-sided max() exactly.
 // - setScroll() results freeze originShift/items on first read (memoized snapshot of the write
 //   moment), so a retained result stays consistent with its originDeltaX/Y across later scrolls.
 
@@ -758,6 +765,49 @@ export class ScrollModel {
       ? undefined
       : (rawStickyLeft !== undefined ? assertFiniteNumber(rawStickyLeft, 'stickyLeft') : undefined);
 
+    const rawStickyBottom = options.stickyBottom !== undefined ? options.stickyBottom : (existing ? existing.stickyBottom : undefined);
+    const stickyBottom = rawStickyBottom === null || rawStickyBottom === false
+      ? undefined
+      : (rawStickyBottom !== undefined ? assertFiniteNumber(rawStickyBottom, 'stickyBottom') : undefined);
+
+    const rawStickyRight = options.stickyRight !== undefined ? options.stickyRight : (existing ? existing.stickyRight : undefined);
+    const stickyRight = rawStickyRight === null || rawStickyRight === false
+      ? undefined
+      : (rawStickyRight !== undefined ? assertFiniteNumber(rawStickyRight, 'stickyRight') : undefined);
+
+    // Phase B CB clamp bounds (content-local content-box edges). Accepts the flat
+    // stickyCbTop/... names or a stickyCb {top,bottom,left,right} / {x,y,w,h} object; a
+    // w/h-shaped box derives the far edges (x + w, y + h). null/false clears a bound.
+    const cbInput = options.stickyCb !== undefined && options.stickyCb !== null
+      && typeof options.stickyCb === 'object'
+      ? options.stickyCb
+      : {};
+    const readCbBound = (flatKey, objKeys, existingKey) => {
+      if (options[flatKey] !== undefined) return options[flatKey];
+      for (const k of objKeys) {
+        if (cbInput[k] !== undefined) return cbInput[k];
+      }
+      return existing ? existing[existingKey] : undefined;
+    };
+    const normCbBound = (raw, label) => (raw === null || raw === false || raw === undefined
+      ? undefined
+      : normZero(assertFiniteNumber(raw, label)));
+    const stickyCbTop = normCbBound(readCbBound('stickyCbTop', ['top', 'y', 'y0'], 'stickyCbTop'), 'stickyCbTop');
+    const stickyCbLeft = normCbBound(readCbBound('stickyCbLeft', ['left', 'x', 'x0'], 'stickyCbLeft'), 'stickyCbLeft');
+    let stickyCbBottom = normCbBound(readCbBound('stickyCbBottom', ['bottom', 'y1'], 'stickyCbBottom'), 'stickyCbBottom');
+    let stickyCbRight = normCbBound(readCbBound('stickyCbRight', ['right', 'x1'], 'stickyCbRight'), 'stickyCbRight');
+    // Validate w/h whenever present, even when the far edge is already given explicitly.
+    const cbRawW = cbInput.w !== undefined ? cbInput.w : cbInput.width;
+    const cbRawH = cbInput.h !== undefined ? cbInput.h : cbInput.height;
+    if (cbRawW !== undefined) assertNonNegative(cbRawW, 'stickyCb.w');
+    if (cbRawH !== undefined) assertNonNegative(cbRawH, 'stickyCb.h');
+    if (stickyCbBottom === undefined && stickyCbTop !== undefined && cbRawH !== undefined) {
+      stickyCbBottom = normZero(stickyCbTop + cbRawH);
+    }
+    if (stickyCbRight === undefined && stickyCbLeft !== undefined && cbRawW !== undefined) {
+      stickyCbRight = normZero(stickyCbLeft + cbRawW);
+    }
+
     const handle = options.handle !== undefined ? options.handle : (existing ? existing.handle : undefined);
     let handlesList = options.handles !== undefined ? options.handles : (existing ? existing.handles : undefined);
     if (handlesList !== undefined && !Array.isArray(handlesList)) {
@@ -813,6 +863,13 @@ export class ScrollModel {
       && localUnchanged
       && existing.followsScroll === followsScroll
       && existing.stickyTop === stickyTop
+      && existing.stickyLeft === stickyLeft
+      && existing.stickyBottom === stickyBottom
+      && existing.stickyRight === stickyRight
+      && existing.stickyCbTop === stickyCbTop
+      && existing.stickyCbBottom === stickyCbBottom
+      && existing.stickyCbLeft === stickyCbLeft
+      && existing.stickyCbRight === stickyCbRight
       && existing.handle === handle;
 
     const record = {
@@ -829,6 +886,12 @@ export class ScrollModel {
       followsScroll,
       stickyTop,
       stickyLeft,
+      stickyBottom,
+      stickyRight,
+      stickyCbTop,
+      stickyCbBottom,
+      stickyCbLeft,
+      stickyCbRight,
       visible: options.visible !== undefined ? Boolean(options.visible) : (existing ? existing.visible : true),
       handle,
       instanceId,
@@ -926,10 +989,31 @@ export class ScrollModel {
 
   _computePositionForRecord(child, scrollLeft, scrollTop) {
     this._nodeVisitCount += 1;
+    const hasStickyX = child.stickyLeft !== undefined || child.stickyRight !== undefined;
+    const hasStickyY = child.stickyTop !== undefined || child.stickyBottom !== undefined;
+    if (hasStickyX || hasStickyY) this._stickyEvalCount += 1;
+
     let viewX;
-    if (child.stickyLeft !== undefined) {
-      this._stickyEvalCount += 1;
-      viewX = Math.max(child.localX - scrollLeft, child.stickyLeft);
+    if (hasStickyX) {
+      const flowX = child.localX - scrollLeft;
+      viewX = flowX;
+      if (child.stickyLeft !== undefined) viewX = Math.max(viewX, child.stickyLeft);
+      if (child.stickyRight !== undefined) {
+        const rightLine = this._viewportRect.w - child.stickyRight - child.width;
+        // Over-constrained band narrower than the box: left wins, right is dropped (T4 pin).
+        // The far-side stick only pulls the box toward the scroller; it never pushes the box
+        // past its flow position away from the far edge (min with flow, not with the left stick).
+        viewX = Math.min(viewX, rightLine);
+        if (child.stickyLeft !== undefined && viewX < child.stickyLeft) viewX = Math.max(flowX, child.stickyLeft);
+      }
+      if (child.stickyCbLeft !== undefined || child.stickyCbRight !== undefined) {
+        const cbMinX = child.stickyCbLeft !== undefined ? child.stickyCbLeft - scrollLeft : -Infinity;
+        const cbMaxX = child.stickyCbRight !== undefined
+          ? child.stickyCbRight - scrollLeft - child.width
+          : Infinity;
+        if (cbMinX > cbMaxX) viewX = flowX;
+        else viewX = Math.min(Math.max(viewX, cbMinX), cbMaxX);
+      }
     } else if (child.followsScroll) {
       viewX = child.localX - scrollLeft;
     } else {
@@ -937,9 +1021,26 @@ export class ScrollModel {
     }
 
     let viewY;
-    if (child.stickyTop !== undefined) {
-      this._stickyEvalCount += 1;
-      viewY = Math.max(child.localY - scrollTop, child.stickyTop);
+    if (hasStickyY) {
+      const flowY = child.localY - scrollTop;
+      viewY = flowY;
+      if (child.stickyTop !== undefined) viewY = Math.max(viewY, child.stickyTop);
+      if (child.stickyBottom !== undefined) {
+        const bottomLine = this._viewportRect.h - child.stickyBottom - child.height;
+        // Over-constrained band narrower than the box: top wins, bottom is dropped (T4 pin).
+        // The far-side stick only pulls the box toward the scroller; it never pushes the box
+        // past its flow position away from the far edge (min with flow, not with the top stick).
+        viewY = Math.min(viewY, bottomLine);
+        if (child.stickyTop !== undefined && viewY < child.stickyTop) viewY = Math.max(flowY, child.stickyTop);
+      }
+      if (child.stickyCbTop !== undefined || child.stickyCbBottom !== undefined) {
+        const cbMinY = child.stickyCbTop !== undefined ? child.stickyCbTop - scrollTop : -Infinity;
+        const cbMaxY = child.stickyCbBottom !== undefined
+          ? child.stickyCbBottom - scrollTop - child.height
+          : Infinity;
+        if (cbMinY > cbMaxY) viewY = flowY;
+        else viewY = Math.min(Math.max(viewY, cbMinY), cbMaxY);
+      }
     } else if (child.followsScroll) {
       viewY = child.localY - scrollTop;
     } else {
@@ -966,7 +1067,9 @@ export class ScrollModel {
   }
 
   _childIsSensitive(child) {
-    return child.followsScroll || child.stickyTop !== undefined || child.stickyLeft !== undefined;
+    return child.followsScroll
+      || child.stickyTop !== undefined || child.stickyBottom !== undefined
+      || child.stickyLeft !== undefined || child.stickyRight !== undefined;
   }
 
   _syncOriginTable() {
@@ -1014,6 +1117,9 @@ export class ScrollModel {
       depth: { value: child.depth, enumerable: false },
       followsScroll: { value: child.followsScroll, enumerable: false },
       stickyTop: { value: child.stickyTop === undefined ? null : child.stickyTop, enumerable: false },
+      stickyLeft: { value: child.stickyLeft === undefined ? null : child.stickyLeft, enumerable: false },
+      stickyBottom: { value: child.stickyBottom === undefined ? null : child.stickyBottom, enumerable: false },
+      stickyRight: { value: child.stickyRight === undefined ? null : child.stickyRight, enumerable: false },
       instanceId: { value: child.instanceId, enumerable: false },
       handle: { value: child.handle, enumerable: false },
     });
@@ -1056,8 +1162,10 @@ export class ScrollModel {
     const axisYChanged = fromScrollTop !== toScrollTop;
     const byKey = new Map();
     const visit = (child) => {
-      const xSensitive = child.followsScroll || child.stickyLeft !== undefined;
-      const ySensitive = child.followsScroll || child.stickyTop !== undefined;
+      const xSensitive = child.followsScroll
+        || child.stickyLeft !== undefined || child.stickyRight !== undefined;
+      const ySensitive = child.followsScroll
+        || child.stickyTop !== undefined || child.stickyBottom !== undefined;
       const originMayChange = (axisXChanged && xSensitive) || (axisYChanged && ySensitive);
       const isDirty = this._dirtyChildKeys.has(child.key);
       const maySync = this._childMayNeedOriginSync(child);

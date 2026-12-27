@@ -5,13 +5,34 @@
  * `new ResizeObserver(...).observe(app)` at top level (fruit-ninja) crashed
  * with "not a constructor" during production boot. This shim:
  *   - native elements forward to an injected (or env-provided) native
- *     ResizeObserver with the caller's callback, entries passing through
- *     untouched, and a native `observe` rejection falls back to virtual;
+ *     ResizeObserver with the caller's callback (entries pass through
+ *     `_deliver`, so callback errors are routed to `onCallbackError` when
+ *     provided), and a native `observe` rejection falls back to a virtual
+ *     subscription;
  *   - virtual (air-vnode) elements subscribe virtually: one asynchronous
  *     initial entry from the element's current rect, then the host-driven
- *     size check (host viewport resize and dispose) reports changes;
+ *     size check (host resize) reports changes synchronously into the
+ *     callback (delivery is immediate, as entries pass through `_deliver`;
+ *     a throwing callback is routed to `onCallbackError` when provided,
+ *     otherwise swallowed — matching `timers.mjs`, where callback throws
+ *     are routed to `onError` when given and dropped otherwise, so a game
+ *     bug never kills the embedding host process);
  *   - `unobserve`/`disconnect` are safe no-ops for unknown targets.
+ * `options.getDevicePixelRatio(target)` sizes `devicePixelContentBoxSize`
+ * (defaults to the native content size when no getter is supplied).
  * The class is created per host so dispose() disconnects every observer.
+ *
+ * Follow-ups (M825): the native observer forwards `observe(target,
+ * options)` verbatim, so an unsupported `box` value fails natively there.
+ * Virtual targets report the rect's content size for every box kind (this
+ * host has no padding/border model to subtract), scaled by
+ * `getDevicePixelRatio` for `devicePixelContentBoxSize` only. There is no
+ * `checkSizes` polling loop and entries are delivered immediately on
+ * observe/host-resize, as in the native pass-through; `takeRecords()`
+ * therefore drains an attached native observer when present (native-only
+ * target sets) and otherwise returns `[]`, because virtual delivery never
+ * queues (M857). The 64-target virtual cap keeps excess targets silently
+ * unreported (they can subscribe after a slot frees — see `observe`).
  */
 
 const MAX_VIRTUAL_TARGETS = 64;
@@ -51,7 +72,7 @@ function rectOf(target) {
   return { width, height, left, top };
 }
 
-function virtualEntry(target, size) {
+function virtualEntry(target, size, devicePixelRatio) {
   const contentRect = {
     x: size.left,
     y: size.top,
@@ -62,13 +83,15 @@ function virtualEntry(target, size) {
     width: size.width,
     height: size.height,
   };
-  const box = [{ inlineSize: size.width, blockSize: size.height }];
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const deviceWidth = Math.round(size.width * dpr);
+  const deviceHeight = Math.round(size.height * dpr);
   return {
     target,
     contentRect,
-    contentBoxSize: box,
+    contentBoxSize: [{ inlineSize: size.width, blockSize: size.height }],
     borderBoxSize: [{ inlineSize: size.width, blockSize: size.height }],
-    devicePixelContentBoxSize: box,
+    devicePixelContentBoxSize: [{ inlineSize: deviceWidth, blockSize: deviceHeight }],
   };
 }
 
@@ -78,6 +101,7 @@ export function createResizeObserverService(options = {}) {
   const scheduleMicrotask = typeof opts.scheduleMicrotask === 'function' ? opts.scheduleMicrotask
     : (fn) => { Promise.resolve().then(() => fn()); };
   const reportError = typeof opts.onCallbackError === 'function' ? opts.onCallbackError : null;
+  const getDevicePixelRatio = typeof opts.getDevicePixelRatio === 'function' ? opts.getDevicePixelRatio : null;
   const isDisposed = typeof opts.isDisposed === 'function' ? opts.isDisposed : () => false;
   const doc = opts.doc && typeof opts.doc === 'object' ? opts.doc : null;
 
@@ -121,9 +145,31 @@ export function createResizeObserverService(options = {}) {
       try {
         this._callback(entries, this);
       } catch (err) {
+        // No reporter: drop, matching `timers.mjs` — rethrowing would crash
+        // the host from the initial-microtask and native pass-through routes.
         if (reportError) {
           try { reportError(err, this); } catch { /* ignore reporter failures */ }
         }
+      }
+    }
+
+    takeRecords() {
+      // Entries are delivered immediately on observe/host-resize, so
+      // there is never a pending queue to drain. Try the native
+      // observer when one is attached for a native-only target set.
+      if (this._native && typeof this._native.takeRecords === 'function') {
+        try { return this._native.takeRecords(); } catch { return []; }
+      }
+      return [];
+    }
+
+    _devicePixelRatio(target) {
+      if (!getDevicePixelRatio) return 1;
+      try {
+        const value = Number(getDevicePixelRatio(target));
+        return Number.isFinite(value) && value > 0 ? value : 1;
+      } catch {
+        return 1;
       }
     }
 
@@ -148,12 +194,13 @@ export function createResizeObserverService(options = {}) {
         last.top = size.top;
         if (!last.pending) return;
         last.pending = false;
-        this._deliver([virtualEntry(target, size)]);
+        this._deliver([virtualEntry(target, size, this._devicePixelRatio(target))]);
       });
     }
 
     _subscribeVirtual(target) {
-      if (this._virtualTargets.has(target) || this._virtualOverflow.has(target)) return;
+      if (this._virtualTargets.has(target)) return;
+      if (this._virtualOverflow.has(target)) this._virtualOverflow.delete(target);
       if (this._virtualTargets.size >= MAX_VIRTUAL_TARGETS) {
         this._virtualOverflow.add(target);
         return;
@@ -170,7 +217,14 @@ export function createResizeObserverService(options = {}) {
       if (isHostDisposed()) return;
       this._disconnected = false;
       active.add(this);
-      if (this._nativeTargets.has(target) || this._virtualTargets.has(target) || this._virtualOverflow.has(target)) {
+      if (this._nativeTargets.has(target) || this._virtualTargets.has(target)) {
+        return;
+      }
+      // Overflow targets stay subscribed-but-silent until a slot frees;
+      // fall through so re-observe retries virtual subscription.
+      if (this._virtualOverflow.has(target)
+        && !(nativeCtor && isNativeElement(target))) {
+        this._subscribeVirtual(target);
         return;
       }
       if (nativeCtor && isNativeElement(target)) {
@@ -224,7 +278,7 @@ export function createResizeObserverService(options = {}) {
           last.left = size.left;
           last.top = size.top;
           last.pending = false;
-          changed.push(virtualEntry(target, size));
+          changed.push(virtualEntry(target, size, this._devicePixelRatio(target)));
         }
       }
       if (changed.length > 0) this._deliver(changed);

@@ -151,7 +151,7 @@ test('M660: complete pre-packed stroke encodings survive reconciliation byte-ide
     textStroke: { width: 2, color: [1, 0, 0, 1] },
   }));
   assert.equal(hasStroke(specWins), true);
-  assert.deepEqual(specWins.aExtra, [2, 1.5, 0, 0]);
+  assert.deepEqual(specWins.aExtra, [2, 1.0, 0, 0]); // M820 narrowed default
 });
 
 test('M660: specs without the raw bit are untouched (legacy parity)', () => {

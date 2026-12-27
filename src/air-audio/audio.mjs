@@ -84,6 +84,30 @@
 // correctly-typed arrays and fail with a structured INVALID_ARGUMENT instead
 // of a raw TypeError; BufferSource.buffer assignments fail closed on
 // non-buffer-like shapes with INVALID_STATE, matching start().
+//
+// Localized follow-ups (M865): WaveShaperNode and ConvolverNode node
+// families (M837 follow-up scopes) with validated curve/buffer accessors;
+// port-arity guards now read numberOfInputs/numberOfOutputs for
+// channel-merger/splitter (spec-valid channel ports are no longer rejected
+// by the channelCount heuristic) and reject destination-sourced connects and
+// output selectors beyond a node's output count; DelayNode exposes a
+// read-only maxDelayTime synced to its delayTime cap; setPeriodicWave flips
+// the oscillator type to 'custom' per spec; AudioBuffer honors the spec
+// `length` init option and PeriodicWave copies are deep-frozen. Natural-end /
+// onended timeline scheduling (M617 gap 5/6) still has no playback timeline.
+//
+// Localized follow-ups (M837): createPanner() is a dedicated PannerNodeShim
+// (M617 gap 7, deferred by M729/M805) with spec-default position/orientation
+// AudioParams, validated panningModel/distanceModel enums and finite
+// refDistance/maxDistance/rolloff/cone fields, plus legacy
+// setPosition/setOrientation setters; the AudioListener gains the legacy
+// setPosition/setOrientation setters over its existing nine params; every
+// node exposes numberOfInputs/numberOfOutputs and gain-destination channel
+// counts (destination.numberOfChannels) for port-arity checks; connect/
+// disconnect additionally reject output/input selectors at or beyond the
+// node's channel count; AnalyserNode float get*Data now fill only the
+// available samples instead of the whole oversized array. Natural-end /
+// onended timeline scheduling (M617 gap 5/6) still has no playback timeline.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -93,8 +117,10 @@ const DEFAULT_SAMPLE_RATE = 48000;
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
-  'dynamics-compressor', 'stereo-panner',
+  'dynamics-compressor', 'stereo-panner', 'panner', 'wave-shaper', 'convolver',
 ]);
+const PANNING_MODELS = new Set(['equalpower', 'HRTF']);
+const DISTANCE_MODELS = new Set(['linear', 'inverse', 'exponential']);
 const BIQUAD_TYPES = new Set([
   'lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass',
 ]);
@@ -197,6 +223,20 @@ export class AudioBufferShim {
     }
     this._numberOfChannels = count;
     this._sampleRate = rate;
+    // Spec `length` (frame count): real AudioBufferOptions carries length and
+    // the buffer is sized to it (M865 probe: `{length: 10}` read back 0).
+    // Explicit channelData wins over `length` below; both provided must agree
+    // (validated after channelData normalization). A non-integer / negative
+    // length fails closed, mirroring createBuffer.
+    let explicitLength = null;
+    if (init && init.length !== undefined) {
+      if (!Number.isInteger(init.length) || init.length < 0) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer length must be a non-negative integer',
+          { length: init.length });
+      }
+      explicitLength = init.length;
+    }
     if (init && init.channelData !== undefined) {
       if (!Array.isArray(init.channelData)
         || init.channelData.some((ch) => !ch || typeof ch.length !== 'number')) {
@@ -205,7 +245,8 @@ export class AudioBufferShim {
       }
       this._channelData = init.channelData;
     } else {
-      this._channelData = Array.from({ length: count }, () => new Float32Array(0));
+      const frames = explicitLength === null ? 0 : explicitLength;
+      this._channelData = Array.from({ length: count }, () => new Float32Array(frames));
     }
     // Channel-data integrity (M805): the channel set must match
     // numberOfChannels exactly, every channel must be a typed array, and all
@@ -230,6 +271,11 @@ export class AudioBufferShim {
         }
       }
       this._channelData = this._channelData.map((channel) => Float32Array.from(channel));
+      if (explicitLength !== null && explicitLength !== frameCount) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer length must equal the channelData frame count',
+          { length: explicitLength, channelDataLength: frameCount });
+      }
     }
     this._length = this._channelData.length > 0 ? this._channelData[0].length : 0;
   }
@@ -461,6 +507,59 @@ function validatePortSelector(value, label) {
   }
 }
 
+// Port-arity guard (M837, refined M865): a provided output/input selector
+// must name an existing port on its side of the edge. For ordinary nodes the
+// port count is the channelCount (M837 heuristic); for channel-merger /
+// channel-splitter the spec port count is numberOfInputs / numberOfOutputs
+// (a 4-input merger's channel 3 is a real port, not "beyond channelCount=2").
+// channelCount=0 ('explicit' mono upmix in the spec) permits only the
+// omitted-selector form, which is the port the M805 perf guard exercises;
+// any explicit index >= 1 still fails, and index 0 on a 0-channel node is
+// accepted as that omitted form. A 0-output node (the destination, per
+// M837 numberOfOutputs=0) rejects every provided output selector, and any
+// connect() sourced from it fails closed (a destination has no outputs).
+function portLimit(node, side) {
+  if (!node) return null;
+  // Merger/splitter port counts are per-side spec surface (M865): a merger's
+  // numbered ports are its inputs (in#3 is reached as the *input* selector of
+  // an incoming connect, sanity-checked by probe), its single output is 0;
+  // a splitter's numbered ports are its outputs, its single input is 0.
+  if (node._kind === 'channel-merger' || node._kind === 'channel-splitter') {
+    const count = side === 'output' ? node.numberOfOutputs : node.numberOfInputs;
+    if (Number.isInteger(count) && count >= 1) return count;
+  }
+  if (side === 'output') {
+    if (node._kind === 'destination') return 0;
+    if (Number.isInteger(node.numberOfOutputs) && node.numberOfOutputs === 0) return 0;
+  }
+  return typeof node.channelCount === 'number' ? node.channelCount : null;
+}
+
+function assertPortWithinChannels(node, selector, label, kind) {
+  if (selector === undefined || !node) return;
+  const side = label.includes('output') ? 'output' : 'input';
+  const limit = portLimit(node, side);
+  if (limit === null) return;
+  const n = Number(selector);
+  // channelCount=0 keeps the M837 omitted-form allowance (selector 0 only),
+  // except on a genuine 0-port side (destination outputs / splitter absent):
+  // there even selector 0 names no port and must fail closed.
+  const zeroPortSide = limit === 0 && node.channelCount !== 0;
+  if (!(limit === 0 && !zeroPortSide && n === 0) && n >= limit) {
+    throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+      label + ' ' + selector + ' is at or beyond the node port count ' + limit,
+      { selector, portCount: limit, channelCount: node.channelCount, kind });
+  }
+}
+
+function assertSourceHasOutputs(node, method) {
+  if (node && node._kind === 'destination') {
+    throw createAirAudioError(TypeError, CODES.INVALID_NODE,
+      method + ' cannot connect from a destination node (it has no outputs)',
+      { kind: node._kind, method });
+  }
+}
+
 function brandNode(node) {
   Object.defineProperty(node, '__airAudio', {
     value: true, enumerable: false, configurable: true,
@@ -533,6 +632,32 @@ export class AudioNodeShim {
     if (o.channelInterpretation !== undefined) {
       this.channelInterpretation = o.channelInterpretation;
     }
+    // Port counts (M837): numberOfInputs/numberOfOutputs are part of the
+    // public WebAudio surface. Merger/splitter already expose their element
+    // counts; every other node here is 1-in/1-out except sources and the
+    // destination. connect/disconnect port-arity checks read these.
+    let inputs = 1;
+    let outputs = 1;
+    if (kind === 'buffer-source' || kind === 'oscillator') inputs = 0;
+    if (kind === 'destination') outputs = 0;
+    if (kind === 'channel-merger') {
+      inputs = Number.isInteger(o.numberOfInputs) && o.numberOfInputs >= 1
+        ? o.numberOfInputs : 1;
+      outputs = 1;
+    }
+    if (kind === 'channel-splitter') {
+      inputs = 1;
+      outputs = Number.isInteger(o.numberOfOutputs) && o.numberOfOutputs >= 1
+        ? o.numberOfOutputs : 1;
+    }
+    Object.defineProperty(this, 'numberOfInputs', {
+      enumerable: true, configurable: true,
+      value: inputs, writable: false,
+    });
+    Object.defineProperty(this, 'numberOfOutputs', {
+      enumerable: true, configurable: true,
+      value: outputs, writable: false,
+    });
     brandNode(this);
   }
 
@@ -543,13 +668,18 @@ export class AudioNodeShim {
     // output/input selectors are accepted for signature compatibility but the
     // silent graph records a single edge per (source, destination) pair.
     // Provided selectors must still be non-negative integers (M805): negative
-    // or NaN selectors were silently ignored before.
+    // or NaN selectors were silently ignored before. Selectors at or beyond
+    // the port count are rejected too (M837, refined M865: merger/splitter
+    // read their port counts, and a destination source fails closed).
+    assertSourceHasOutputs(this, 'connect');
     validatePortSelector(output, 'connect output');
     validatePortSelector(input, 'connect input');
+    assertPortWithinChannels(this, output, 'connect output', this._kind);
     // Real WebAudio also allows connecting a node output into an AudioParam
     // (e.g. an LFO oscillator -> gain.gain). The silent graph records that as
     // a param edge and returns the param, mirroring the node-chain return.
     if (destination instanceof AudioParamShim) {
+      assertPortWithinChannels(this, input, 'connect input', this._kind);
       assertContextOpen(this._context, 'connect', this._kind);
       const owner = destination._owner;
       // Owner is usually a node (context via owner._context); listener params
@@ -575,6 +705,7 @@ export class AudioNodeShim {
     }
     assertContextOpen(this._context, 'connect', this._kind);
     assertContextOpen(destination._context, 'connect', this._kind);
+    assertPortWithinChannels(destination, input, 'connect input', this._kind);
     assertSameContext(this, destination, 'connect');
     if (!this._connections.has(destination)) {
       this._connections.add(destination);
@@ -589,12 +720,14 @@ export class AudioNodeShim {
   disconnect(destination, output, input) {
     validatePortSelector(output, 'disconnect output');
     validatePortSelector(input, 'disconnect input');
+    assertPortWithinChannels(this, output, 'disconnect output', this._kind);
     assertContextOpen(this._context, 'disconnect', this._kind);
     // Edge-kind symmetry: disconnect(param) removes only that param edge,
     // disconnect(node) removes only that node edge, disconnect() removes all
     // edges. A targeted disconnect against an absent edge throws
     // NOT_CONNECTED, mirroring the node-edge convention.
     if (destination instanceof AudioParamShim) {
+      assertPortWithinChannels(this, input, 'disconnect input', this._kind);
       if (!this._paramConnections.has(destination)) {
         throw createAirAudioError(Error, CODES.NOT_CONNECTED,
           'node is not connected to the given destination', { kind: this._kind });
@@ -740,6 +873,11 @@ export class OscillatorNodeShim extends AudioNodeShim {
         'setPeriodicWave requires a PeriodicWave with equal-length non-empty real/imag arrays');
     }
     this._periodicWave = wave;
+    // Spec: arming a periodic wave switches the oscillator to 'custom'
+    // (M865 probe: type stayed 'sine' after setPeriodicWave, so game code
+    // branching on osc.type diverged). The M729 test sets type after the
+    // call; either order now ends at 'custom'.
+    this._type = 'custom';
     return this;
   }
 }
@@ -991,6 +1129,83 @@ export class DelayNodeShim extends AudioNodeShim {
   }
 }
 
+const WAVESHAPER_OVERSAMPLES = new Set(['none', '2x', '4x']);
+const MAX_WAVESHAPER_CURVE_LENGTH = 65536;
+
+// Dedicated WaveShaperNode class (M865, M837 follow-up scope
+// feat/air-audio-waveshaper-convolver): shaping curve is a Float32Array (or
+// null) with spec oversample enum; invalid assignments throw and keep the
+// old value, mirroring the M651/M729 analyser accessor pattern. The curve
+// is copied on assignment so later host mutation cannot alias the node.
+export class WaveShaperNodeShim extends AudioNodeShim {
+  constructor(context, hooks) {
+    super(context, 'wave-shaper', hooks);
+    let curveValue = null;
+    let oversampleValue = 'none';
+    Object.defineProperty(this, 'curve', {
+      enumerable: true, configurable: true,
+      get() { return curveValue; },
+      set(next) {
+        if (next === null || next === undefined) {
+          curveValue = null;
+          return;
+        }
+        if (!(next instanceof Float32Array) || next.length === 0
+          || next.length > MAX_WAVESHAPER_CURVE_LENGTH) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'WaveShaperNode curve must be a non-empty Float32Array of at most '
+              + MAX_WAVESHAPER_CURVE_LENGTH + ' samples or null',
+            { kind: this._kind });
+        }
+        curveValue = Float32Array.from(next);
+      },
+    });
+    Object.defineProperty(this, 'oversample', {
+      enumerable: true, configurable: true,
+      get() { return oversampleValue; },
+      set(next) {
+        const mode = String(next);
+        if (!WAVESHAPER_OVERSAMPLES.has(mode)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'WaveShaperNode oversample must be one of none/2x/4x: ' + mode,
+            { kind: this._kind });
+        }
+        oversampleValue = mode;
+      },
+    });
+  }
+}
+
+// Dedicated ConvolverNode class (M865, M837 follow-up scope): impulse
+// response buffer slot; assignments accept a buffer-like value (the same
+// shape BufferSource.buffer requires, M805) or null, mirroring the
+// BufferSource accessor so a convolver armed with a bogus shape fails at
+// assignment instead of being silently stored.
+export class ConvolverNodeShim extends AudioNodeShim {
+  constructor(context, hooks) {
+    super(context, 'convolver', hooks);
+    let bufferValue = null;
+    Object.defineProperty(this, 'buffer', {
+      enumerable: true, configurable: true,
+      get() { return bufferValue; },
+      set(next) {
+        if (next !== null && next !== undefined && !isBufferLike(next)) {
+          throw createAirAudioError(Error, CODES.INVALID_STATE,
+            'ConvolverNode buffer must be buffer-like (finite non-negative duration, getChannelData) or null',
+            { kind: this._kind });
+        }
+        bufferValue = next === undefined ? null : next;
+      },
+    });
+    // ConvolverNode.normalized is read-only true in the spec (the response
+    // is normalized); a writable field would accept flips silently.
+    Object.defineProperty(this, 'normalized', {
+      enumerable: true, configurable: true,
+      get() { return true; },
+    });
+  }
+}
+
 export class StereoPannerNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'stereo-panner', hooks);
@@ -1005,12 +1220,129 @@ export class DestinationNodeShim extends AudioNodeShim {
     super(context, 'destination', hooks);
     // maxChannelCount is read-only in the spec (M805): a writable plain field
     // accepted maxChannelCount = 99 silently (probe). Getter-only accessor.
+    // numberOfChannels mirrors the destination's playback channel count
+    // (M837): games branch on it to pick mono/stereo assets.
     let maxChannelCountValue = 2;
     Object.defineProperty(this, 'maxChannelCount', {
       enumerable: true, configurable: true,
       get() { return maxChannelCountValue; },
     });
+    Object.defineProperty(this, 'numberOfChannels', {
+      enumerable: true, configurable: true,
+      get() { return maxChannelCountValue; },
+    });
     void maxChannelCountValue;
+  }
+}
+
+// Dedicated PannerNode class (M837, M617 gap 7): position/orientation are
+// AudioParams with spec defaults, panningModel/distanceModel are validated
+// enums, and refDistance/maxDistance/rolloffFactor/cone* are finite validated
+// fields. Legacy setPosition/setOrientation write the params.
+export class PannerNodeShim extends AudioNodeShim {
+  constructor(context, hooks) {
+    super(context, 'panner', hooks);
+    const onParam = hooks && hooks.onParam;
+    const param = (name, intrinsic) => (new AudioParamShim(this, name, intrinsic, { onEvent: onParam }));
+    this.positionX = param('positionX', 0);
+    this.positionY = param('positionY', 0);
+    this.positionZ = param('positionZ', 0);
+    this.orientationX = param('orientationX', 1);
+    this.orientationY = param('orientationY', 0);
+    this.orientationZ = param('orientationZ', 0);
+    let panningModelValue = 'equalpower';
+    let distanceModelValue = 'inverse';
+    let refDistanceValue = 1;
+    let maxDistanceValue = 10000;
+    let rolloffFactorValue = 1;
+    let coneInnerAngleValue = 360;
+    let coneOuterAngleValue = 360;
+    let coneOuterGainValue = 0;
+    const finiteField = (label, initial, assign) => {
+      Object.defineProperty(this, label, {
+        enumerable: true, configurable: true,
+        get() { return assign.get(); },
+        set(next) { assign.set(next); },
+      });
+      void initial;
+    };
+    Object.defineProperty(this, 'panningModel', {
+      enumerable: true, configurable: true,
+      get() { return panningModelValue; },
+      set(next) {
+        const model = String(next);
+        if (!PANNING_MODELS.has(model)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported panningModel: ' + model, { panningModel: next });
+        }
+        panningModelValue = model;
+      },
+    });
+    Object.defineProperty(this, 'distanceModel', {
+      enumerable: true, configurable: true,
+      get() { return distanceModelValue; },
+      set(next) {
+        const model = String(next);
+        if (!DISTANCE_MODELS.has(model)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'unsupported distanceModel: ' + model, { distanceModel: next });
+        }
+        distanceModelValue = model;
+      },
+    });
+    const numericField = (label, getValue, setValue, isValid, rule) => {
+      finiteField(label, undefined, {
+        get: getValue,
+        set(next) {
+          const n = coerceFinite(next);
+          if (n === null || !isValid(n)) {
+            throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+              'PannerNode ' + label + ' must be ' + rule, { [label]: next });
+          }
+          setValue(n);
+        },
+      });
+    };
+    numericField('refDistance', () => refDistanceValue, (n) => { refDistanceValue = n; },
+      (n) => n > 0, 'positive and finite');
+    numericField('maxDistance', () => maxDistanceValue, (n) => { maxDistanceValue = n; },
+      (n) => n > 0, 'positive and finite');
+    numericField('rolloffFactor', () => rolloffFactorValue, (n) => { rolloffFactorValue = n; },
+      (n) => n >= 0, 'finite and non-negative');
+    numericField('coneInnerAngle', () => coneInnerAngleValue, (n) => { coneInnerAngleValue = n; },
+      (n) => n >= 0 && n <= 360, 'finite and in [0, 360]');
+    numericField('coneOuterAngle', () => coneOuterAngleValue, (n) => { coneOuterAngleValue = n; },
+      (n) => n >= 0 && n <= 360, 'finite and in [0, 360]');
+    numericField('coneOuterGain', () => coneOuterGainValue, (n) => { coneOuterGainValue = n; },
+      (n) => n >= 0 && n <= 1, 'finite and in [0, 1]');
+  }
+
+  setPosition(x, y, z) {
+    const px = finiteNumber(x);
+    const py = finiteNumber(y);
+    const pz = finiteNumber(z);
+    if (px === null || py === null || pz === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'PannerNode.setPosition requires finite x/y/z', { kind: this._kind });
+    }
+    this.positionX.value = px;
+    this.positionY.value = py;
+    this.positionZ.value = pz;
+    return this;
+  }
+
+  setOrientation(x, y, z) {
+    const ox = finiteNumber(x);
+    const oy = finiteNumber(y);
+    const oz = finiteNumber(z);
+    if (ox === null || oy === null || oz === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'PannerNode.setOrientation requires finite x/y/z', { kind: this._kind });
+    }
+    this.orientationX.value = ox;
+    this.orientationY.value = oy;
+    this.orientationZ.value = oz;
+    return this;
   }
 }
 
@@ -1178,17 +1510,45 @@ export class AudioContextShim {
   get sampleRate() { return this._sampleRate; }
   get listener() {
     if (!this._listener) {
-      this._listener = {
-        positionX: new AudioParamShim(this, 'positionX', 0, { onEvent: this._hooks.onParam }),
-        positionY: new AudioParamShim(this, 'positionY', 0, { onEvent: this._hooks.onParam }),
-        positionZ: new AudioParamShim(this, 'positionZ', 0, { onEvent: this._hooks.onParam }),
-        forwardX: new AudioParamShim(this, 'forwardX', 0, { onEvent: this._hooks.onParam }),
-        forwardY: new AudioParamShim(this, 'forwardY', 0, { onEvent: this._hooks.onParam }),
-        forwardZ: new AudioParamShim(this, 'forwardZ', -1, { onEvent: this._hooks.onParam }),
-        upX: new AudioParamShim(this, 'upX', 0, { onEvent: this._hooks.onParam }),
-        upY: new AudioParamShim(this, 'upY', 0, { onEvent: this._hooks.onParam }),
-        upZ: new AudioParamShim(this, 'upZ', 1, { onEvent: this._hooks.onParam }),
+      const onParam = this._hooks.onParam;
+      const listener = {
+        positionX: new AudioParamShim(this, 'positionX', 0, { onEvent: onParam }),
+        positionY: new AudioParamShim(this, 'positionY', 0, { onEvent: onParam }),
+        positionZ: new AudioParamShim(this, 'positionZ', 0, { onEvent: onParam }),
+        forwardX: new AudioParamShim(this, 'forwardX', 0, { onEvent: onParam }),
+        forwardY: new AudioParamShim(this, 'forwardY', 0, { onEvent: onParam }),
+        forwardZ: new AudioParamShim(this, 'forwardZ', -1, { onEvent: onParam }),
+        upX: new AudioParamShim(this, 'upX', 0, { onEvent: onParam }),
+        upY: new AudioParamShim(this, 'upY', 0, { onEvent: onParam }),
+        upZ: new AudioParamShim(this, 'upZ', 1, { onEvent: onParam }),
+        // Legacy setters (M837): older WebAudio game code calls
+        // listener.setPosition/setOrientation instead of writing params.
+        setPosition(x, y, z) {
+          const px = finiteNumber(x);
+          const py = finiteNumber(y);
+          const pz = finiteNumber(z);
+          if (px === null || py === null || pz === null) {
+            throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+              'AudioListener.setPosition requires finite x/y/z');
+          }
+          this.positionX.value = px;
+          this.positionY.value = py;
+          this.positionZ.value = pz;
+        },
+        setOrientation(x, y, z) {
+          const ox = finiteNumber(x);
+          const oy = finiteNumber(y);
+          const oz = finiteNumber(z);
+          if (ox === null || oy === null || oz === null) {
+            throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+              'AudioListener.setOrientation requires finite x/y/z');
+          }
+          this.forwardX.value = ox;
+          this.forwardY.value = oy;
+          this.forwardZ.value = oz;
+        },
       };
+      this._listener = listener;
     }
     return this._listener;
   }
@@ -1267,6 +1627,11 @@ export class AudioContextShim {
     return this._track(new StereoPannerNodeShim(this, this._hooks));
   }
 
+  createPanner() {
+    this._assertOpen('createPanner');
+    return this._track(new PannerNodeShim(this, this._hooks));
+  }
+
   createDelay(maxDelayTime) {
     this._assertOpen('createDelay');
     if (maxDelayTime !== undefined) {
@@ -1279,12 +1644,30 @@ export class AudioContextShim {
     }
     const node = new DelayNodeShim(this, this._hooks);
     const cap = maxDelayTime === undefined ? 1 : coerceFinite(maxDelayTime);
+    const effectiveCap = cap !== null && cap > 0 ? cap : 1;
     node.delayTime = new AudioParamShim(node, 'delayTime', 0, {
       minValue: 0,
-      maxValue: cap !== null && cap > 0 ? cap : 1,
+      maxValue: effectiveCap,
       onEvent: this._hooks.onParam,
     });
+    // Spec surface (M865 probe: delay.maxDelayTime read undefined): a
+    // read-only accessor mirroring the delayTime cap this node was built
+    // with. Assignments fail in strict mode instead of silently sticking.
+    Object.defineProperty(node, 'maxDelayTime', {
+      enumerable: true, configurable: true,
+      get() { return effectiveCap; },
+    });
     return this._track(node);
+  }
+
+  createWaveShaper() {
+    this._assertOpen('createWaveShaper');
+    return this._track(new WaveShaperNodeShim(this, this._hooks));
+  }
+
+  createConvolver() {
+    this._assertOpen('createConvolver');
+    return this._track(new ConvolverNodeShim(this, this._hooks));
   }
 
   createChannelMerger(numberOfInputs) {
@@ -1420,10 +1803,16 @@ export class AudioContextShim {
       return true;
     };
     node.getFloatFrequencyData = (arr) => {
-      if (requireAnalyserArray(arr, Float32Array, 'getFloatFrequencyData')) arr.fill(-100);
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatFrequencyData')) {
+        // Fill only the available bins (M837): an oversized array keeps its
+        // tail, matching the byte variants' subarray copy above.
+        arr.subarray(0, node.frequencyBinCount).fill(-100);
+      }
     };
     node.getFloatTimeDomainData = (arr) => {
-      if (requireAnalyserArray(arr, Float32Array, 'getFloatTimeDomainData')) arr.fill(0);
+      if (requireAnalyserArray(arr, Float32Array, 'getFloatTimeDomainData')) {
+        arr.subarray(0, node.fftSize).fill(0);
+      }
     };
     node.getByteFrequencyData = (arr) => {
       if (requireAnalyserArray(arr, Uint8Array, 'getByteFrequencyData')) {
@@ -1586,8 +1975,12 @@ export class AudioContextShim {
         'createPeriodicWave requires equal-length non-empty real and imag arrays');
     }
     void constraints;
+    // Deep-freeze the copies (M865 probe: mutating the returned wave's real
+    // array succeeded, so one consumer could rewrite another oscillator's
+    // wave). Spec PeriodicWave components are read-only Float32Arrays.
     return Object.freeze({
-      real: Array.from(real), imag: Array.from(imag),
+      real: Object.freeze(Array.from(real)),
+      imag: Object.freeze(Array.from(imag)),
     });
   }
 

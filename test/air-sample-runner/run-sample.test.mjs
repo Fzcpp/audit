@@ -678,6 +678,9 @@ test('run-sample: runSample forwards dpr and script-errors into the runner URL a
       // M812: held clock off by default; audio shim installed by default.
       holdClockWhileMediaGated: false,
       audio: true,
+      // M816: embedded presentation by default; live clock (no frozen pin).
+      embedded: true,
+      frozenClockMs: null,
     });
   });
 });

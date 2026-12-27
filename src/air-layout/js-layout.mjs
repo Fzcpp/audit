@@ -83,6 +83,17 @@
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
  *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
+ * - `text-align`（M817/R2，CSS Text 3 §5.1）：块流行内运行（`layoutInlineRun`）按物理行结算
+ *   横向偏移——多行文本按行框逐行平移（非整盒统一偏移），尾行同行兄弟按行分组、`justify`
+ *   拉伸非末行（含单节点多行文本的行框加宽；有折叠空格时空格吸收）；`left`/`start` 与未声明（默认 0）保持既存顶齐行为。文本项本身
+ *   已由宿主在 `measureTextRun` 内按对齐盒定位行框（行框 x 非零）时引擎只透传不二次偏移；
+ *   `ctx.textAlign` 未注入时对齐取行内运行首项样式（经 `items[0].S`），注入后覆盖。
+ *   flex/grid 项与出流盒忽略（与 `vertical-align` 同边界）。回退拆行（`wrapFallbackText`）
+ *   的禁则（kinsoku）扩至拉丁词边界：以禁止句首字符（`FALLBACK_PROHIBIT_START`，含
+ *   U+00B7 `·`）或禁止句尾字符（`FALLBACK_PROHIBIT_END`）开头的拉丁词禁则左依附
+ *   （`attachWordBoundaries`，前随空格一起并入前一词）；以禁止句首字符结尾的词不吸附
+ *   下一词（`hello. world` 仍可在空格处合法断行）。`measureTextMinContent`
+ *   与回退折行共用同一分词结果。
  * - `text-overflow: ellipsis` is declared by the host via
  *   `options.getTextOverflow(node)` / `options.textOverflow` / node `style`
  *   fields (`textOverflow` / `text-overflow`, incl. cssText and
@@ -202,7 +213,7 @@
  *   `{ width, height }`/`{ naturalWidth, naturalHeight }`（正有限数才生效）即视为替换元素；
  *   CSS 2.1 §10.3.2/§10.6.2：两轴都 auto 时取固有尺寸（再过 min/max 与可用宽夹紧），只给一轴时按固有比
  *   缩放另一轴。显式 aspect-ratio 优先于固有比（Rust replaced_h 抑制 apply_aspect_ratio 的同口径：
- *   已按固有比/固有尺寸定高则不再按 aspect-ratio 重算）。无固有尺寸的普通元素行为不变。
+ *   已按固有比/固有尺寸定高则不再按 aspect-ratio 重算）。M841 增补内联 `<svg>`：无自然回读/宿主回调时以 viewBox 尺寸（或成对 width/height 属性，单轴属性经 viewBox 比缩放）为固有尺寸、以 viewBox 比为固有比，`width:<definite>; height:auto` 不再塌为 0 高。无固有尺寸的普通元素行为不变。
  * - 文本节点识别：带数值 `nodeType` 时仅 `nodeType === 3` 是文本节点（元素/文档/片段永不是，即便其 `text` getter 返回字符串）；无数值 `nodeType` 时回退到 `type === 'text' | '#text'` 或「带字符串 `text` 且没有子节点」。
  * - 子节点读取：优先 `childNodes`，其次 `children`。
  * - 伪元素盒（`::before` / `::after`）：`layoutTree(root, { ..., getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
@@ -273,9 +284,10 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
-  replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling)',
+  replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling; M841 inline <svg> viewBox/authored-attr intrinsic size and ratio)',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -1210,6 +1222,21 @@ function preferredRatioFromDecl(decl, intrinsic) {
   return null;
 }
 
+// M841: effective contrast for svg nodes — viewBox aspect first (authored
+// width/height attributes do not change the intrinsic ratio), then the
+// host intrinsic-pair ratio. Non-svg nodes keep preferredRatioFromDecl.
+function intrinsicRatioForNode(env, node, decl, intrinsic) {
+  if (decl && decl.w != null && decl.h != null) return { w: decl.w, h: decl.h };
+  if (node && typeof node === 'object' && node.nodeType === 1 && nodeTagLower(node) === 'svg') {
+    const svgRatio = svgIntrinsicRatioOf(node);
+    if (svgRatio) return svgRatio;
+  }
+  if (intrinsic && intrinsic.width > 0 && intrinsic.height > 0) {
+    return { w: intrinsic.width, h: intrinsic.height };
+  }
+  return null;
+}
+
 function readAspectRatioFromDeclarations(text) {
   if (typeof text !== 'string' || !text) return null;
   const decls = text.split(';');
@@ -1295,12 +1322,106 @@ function positiveFiniteSizeField(source, widthKey, heightKey) {
   return { width: wn, height: hn };
 }
 
+// M841: inline <svg> intrinsic sizing. A viewBox-only <svg> (no width /
+// height attributes — e.g. BH.logo() `viewBox='-0.5 -0.5 34.2 18.7'` with
+// CSS `.logo svg { width: min(19rem, 100%); height: auto }`) has no
+// naturalWidth/Height readback and no host getIntrinsicSize provider, so
+// the replaced path above never fires: width:auto + height:auto collapses
+// to content height (0 for a childless svg) and the raster quad is
+// skipped. Per SVG2 §5.7 / CSS Sizing the viewBox supplies both the
+// intrinsic size (its width/height) and the intrinsic aspect ratio; the
+// authored width/height attributes win as the intrinsic size when both
+// are absolute lengths, and fill a missing axis from the viewBox size
+// otherwise (mirroring air-svg's deriveSize/deriveRasterSize). Fractional
+// viewBox dimensions keep their exact ratio — no rounding here (callers
+// rasterizing round at their own boundary).
+function svgAttrValueOf(node, lowerName) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute(lowerName);
+      if (typeof v === 'string') return v;
+      if (v !== null && v !== undefined) return String(v);
+    } catch (_attrError) { /* fall through to attribute maps */ }
+  }
+  if (node && node._attrs instanceof Map) {
+    for (const [k, v] of node._attrs) {
+      if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+    }
+  }
+  if (node && node.attributes instanceof Map) {
+    for (const [k, v] of node.attributes) {
+      if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+    }
+  }
+  if (node && node.attributes && typeof node.attributes === 'object') {
+    for (const k of Object.keys(node.attributes)) {
+      if (String(k).toLowerCase() === lowerName) {
+        const v = node.attributes[k];
+        return v == null ? '' : String(v);
+      }
+    }
+  }
+  return null;
+}
+
+function svgLengthAttrOf(node, name) {
+  const raw = svgAttrValueOf(node, name);
+  if (typeof raw !== 'string') return null;
+  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(raw.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function svgViewBoxSizeOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  const raw = svgAttrValueOf(node, 'viewbox');
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))
+    || !(parts[2] > 0) || !(parts[3] > 0)) return null;
+  return { width: parts[2], height: parts[3] };
+}
+
+function svgIntrinsicSizeOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  if (nodeTagLower(node) !== 'svg') return null;
+  const vb = svgViewBoxSizeOf(node);
+  const attrW = svgLengthAttrOf(node, 'width');
+  const attrH = svgLengthAttrOf(node, 'height');
+  if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+  if (vb) {
+    // A single authored axis rescales the other axis through the viewBox
+    // aspect (SVG2 §5.7: a definite width/height attribute with a viewBox
+    // derives the complementary intrinsic dimension by the ratio), so
+    // `width='32' viewBox='0 0 100 50'` is intrinsically 32x16, not 32x50.
+    if (attrW !== null) return { width: attrW, height: (attrW * vb.height) / vb.width };
+    if (attrH !== null) return { width: (attrH * vb.width) / vb.height, height: attrH };
+    return { width: vb.width, height: vb.height };
+  }
+  return null;
+}
+
+// SVG intrinsic aspect ratio for the replaced path: viewBox aspect first,
+// then the authored width/height pair. This covers the one-authored-axis
+// shape (no viewBox) where svgIntrinsicSizeOf cannot form a size pair.
+function svgIntrinsicRatioOf(node) {
+  const vb = svgViewBoxSizeOf(node);
+  if (vb) return { w: vb.width, h: vb.height };
+  const attrW = svgLengthAttrOf(node, 'width');
+  const attrH = svgLengthAttrOf(node, 'height');
+  if (attrW !== null && attrH !== null) return { w: attrW, h: attrH };
+  return null;
+}
+
 /**
  * Replaced-element intrinsic size (M813 minimal surface, CSS2 §10.3.2/§10.6.2):
  * node `naturalWidth`/`naturalHeight` host readback first, then
  * `options.getIntrinsicSize(node)` returning `{ width, height }` or
- * `{ naturalWidth, naturalHeight }`. Only both-positive finite pairs count;
- * anything else yields null (the box sizes from CSS/content as before).
+ * `{ naturalWidth, naturalHeight }`, then (M841) the inline `<svg>`
+ * viewBox / authored-attribute intrinsic size. Only both-positive finite
+ * pairs count; anything else yields null (the box sizes from CSS/content
+ * as before).
  */
 function replacedIntrinsicOf(env, node) {
   if (!node || typeof node !== 'object') return null;
@@ -1316,7 +1437,9 @@ function replacedIntrinsicOf(env, node) {
       if (b) return b;
     }
   }
-  return null;
+  // M841: inline <svg> viewBox / authored-attribute intrinsic size (see
+  // svgIntrinsicSizeOf above). Host providers above still win.
+  return svgIntrinsicSizeOf(node);
 }
 
 /**
@@ -1489,7 +1612,7 @@ function measureRunRaw(env, text, style, record, maxWidth) {
   return { width, height, lines: [{ x: 0, y: 0, w: width, h: height }] };
 }
 
-const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%'));
+const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%·'));
 const FALLBACK_PROHIBIT_END = new Set(Array.from('（【「『《‘“([{<'));
 
 function isCjkFallbackChar(cp) {
@@ -1505,18 +1628,56 @@ function isCjkFallbackChar(cp) {
     || (cp >= 0x20000 && cp <= 0x2fa1f);
 }
 
+// M817/R2: kinsoku word-boundary attachment (correct direction only).
+// A prohibit-start char must not START a line, so a word that STARTS with
+// such a char (e.g. the '·' separator token in 'FRUIT NINJA · …' with
+// U+00B7 in FALLBACK_PROHIBIT_START, or '(foo' via FALLBACK_PROHIBIT_END)
+// merges LEFT into the previous word — the following space is not a break
+// opportunity. The reverse (a word ENDING in prohibit-start merging its
+// FOLLOWING word) is never done: 'hello. world' breaks legally at the
+// space ('.' stays at line end); absorbing the next word would remove a
+// legal break and inflate min-content. No-space adjacency (word ending in
+// a prohibit-end char) is already handled by the tokenizer's attachNext
+// merge and the single-char pushUnit attach below.
+function attachWordBoundaries(units) {
+  const merged = [];
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (!u.space && u.text && merged.length) {
+      const first = String.fromCodePoint(u.text.codePointAt(0));
+      if (FALLBACK_PROHIBIT_START.has(first) || FALLBACK_PROHIBIT_END.has(first)) {
+        const prev = merged[merged.length - 1];
+        if (prev.space && merged.length > 1) {
+          const beforeSpace = merged[merged.length - 2];
+          if (!beforeSpace.space) {
+            beforeSpace.text += ' ' + u.text;
+            merged.pop();
+            continue;
+          }
+        }
+        if (!prev.space) {
+          prev.text += u.text;
+          continue;
+        }
+      }
+    }
+    merged.push(u);
+  }
+  return merged;
+}
+
 function fallbackTokenizeLine(line) {
   const units = [];
   let word = '';
   const pushUnit = (text) => {
     if (!text) return;
-    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(text.codePointAt(0))) {
+    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(String.fromCodePoint(text.codePointAt(0)))) {
       const prev = units[units.length - 1];
       prev.text += text;
       return;
     }
     units.push({ text, space: false, attachNext: false });
-    if (FALLBACK_PROHIBIT_END.has(text.codePointAt(text.length - 1))) {
+    if (FALLBACK_PROHIBIT_END.has(String.fromCodePoint(text.codePointAt(text.length - 1)))) {
       units[units.length - 1].attachNext = true;
     }
   };
@@ -1549,13 +1710,13 @@ function fallbackTokenizeLine(line) {
       const prev = merged[merged.length - 1];
       if (prev.attachNext && !u.space) {
         prev.text += u.text;
-        prev.attachNext = FALLBACK_PROHIBIT_END.has(prev.text.codePointAt(prev.text.length - 1));
+        prev.attachNext = FALLBACK_PROHIBIT_END.has(String.fromCodePoint(prev.text.codePointAt(prev.text.length - 1)));
         continue;
       }
     }
     merged.push(u);
   }
-  return merged;
+  return attachWordBoundaries(merged);
 }
 
 function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
@@ -2177,6 +2338,26 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   if (emptyInlineDeclared != null) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
+  // M841: a childless inline <svg> keeps its intrinsic width even at
+  // inline level (a replaced box, unlike a non-replaced inline whose
+  // width is ignored per CSS2 §10.3.1). A definite declared width was
+  // already honored above via the M740 empty-inline path; an auto width
+  // takes the natural width (or the ratio-derived width from a definite
+  // declared height, handled by the M813 branch below).
+  if (intrinsicInline) {
+    const svgNat = svgIntrinsicSizeOf(node);
+    if (svgNat && !hasChildNodes(node)) {
+      const specHInline = resolveLength(S.height, null, S, vp, remBase);
+      if (specHInline == null) {
+        return Math.max(0, svgNat.width + padH);
+      }
+      // A definite declared height derives the width through the svg
+      // ratio (the M813 branch below is skipped for inline nodes, so the
+      // derivation happens here).
+      const contentH = Math.max(0, isBorderBox ? specHInline - (E.padV + E.borV) : specHInline);
+      return Math.max(0, contentH * (svgNat.width / svgNat.height) + padH);
+    }
+  }
   if (intrinsicInline) return Math.max(0, inner + padH);
   // M813: auto width + definite height + preferred ratio -> width derives from
   // height * ratio (content box); replaced intrinsic size contributes its
@@ -2186,7 +2367,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   if (!ignoreWidth) {
     const decl = aspectRatioDeclOf(env, node, record);
     const intrinsic = replacedIntrinsicOf(env, node);
-    const ratio = preferredRatioFromDecl(decl, intrinsic);
+    const ratio = intrinsicRatioForNode(env, node, decl, intrinsic);
     const padV = E.padV + E.borV;
     const specH = resolveLength(S.height, null, S, vp, remBase);
     if (ratio && specH != null) {
@@ -2323,7 +2504,34 @@ function computeInlineItemBorderH(env, item, cbH) {
   if (!S || S.display !== DISPLAY.INLINE) return null;
   if (inlineHasInFlowContent(env, item.node)) return null;
   const specH = resolveLength(S.height, cbH, S, env.viewport, env.rootFontSize);
-  if (specH == null) return null;
+  if (specH == null) {
+    // M841: a childless inline <svg> with no declared height still has an
+    // intrinsic height (viewBox / authored attributes) — the inline run
+    // forces it so the line box grows instead of collapsing to 0. When the
+    // inline run already computed a definite border width for this item
+    // (declared width via the M740 empty-inline path), the height scales
+    // through the svg ratio (CSS2 replaced single-axis rule); otherwise
+    // the natural height applies. The caller passes its computed border
+    // width via `item._inlineBorderW` (set in layoutInlineRun just before
+    // this call); an absent stamp falls back to the natural height.
+    const nat = svgIntrinsicSizeOf(item.node);
+    if (!nat) return null;
+    const E = edgesFor(env, item.node, S);
+    const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
+    const padV = E.padV + E.borV;
+    const padH = E.padH + E.borH;
+    let contentH = nat.height;
+    const stampedW = item && typeof item._inlineBorderW === 'number'
+      && Number.isFinite(item._inlineBorderW) && item._inlineBorderW > 0
+      ? item._inlineBorderW
+      : null;
+    if (stampedW !== null && nat.width > 0) {
+      const contentW = Math.max(0, stampedW - padH);
+      contentH = contentW * (nat.height / nat.width);
+    }
+    const raw = Math.max(0, contentH + padV);
+    return Math.max(0, clampHeightConstraint(S, E, raw, isBorderBox, cbH, env.viewport, env.rootFontSize));
+  }
   const E = edgesFor(env, item.node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padV = E.padV + E.borV;
@@ -2332,6 +2540,7 @@ function computeInlineItemBorderH(env, item, cbH) {
   const raw = Math.max(0, isBorderBox ? specH : specH + padV);
   return Math.max(0, clampHeightConstraint(S, E, raw, isBorderBox, cbH, env.viewport, env.rootFontSize));
 }
+
 
 function computeInlineItemBorderW(env, item, cbW) {
   const S = item.S;
@@ -2456,6 +2665,33 @@ function layoutInlineRun(env, items, ctx) {
   // 跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但自身不按单盒平移（M679/R1），
   // 单行文本项 vertical-align 仅在多项同行时生效，元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
+  // M817: text-align settlement (CSS Text 3 §5.1). ctx.textAlign (injected by
+  // layoutBlock from the container snapshot) wins; otherwise derive from the
+  // first inline item's style. Alignment is applied per physical line when
+  // finishLine closes it (and once at the end of the run for the final line):
+  // center/right/end offset the whole line box; justify distributes extra
+  // space into collapsible-space items on non-last lines. Lines already
+  // host-aligned (a measured line frame with x != 0) are passed through.
+  const resolvedTextAlign = (() => {
+    const raw = ctx.textAlign !== undefined ? ctx.textAlign
+      : (items.length && items[0] && items[0].S ? items[0].S.textAlign : null);
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'center') return TEXT_ALIGN.CENTER;
+      if (s === 'right' || s === 'end') return TEXT_ALIGN.RIGHT;
+      if (s === 'justify') return TEXT_ALIGN.JUSTIFY;
+      return TEXT_ALIGN.LEFT;
+    }
+    if (typeof raw === 'number' && Number.isInteger(raw)) {
+      if (raw === TEXT_ALIGN.CENTER) return TEXT_ALIGN.CENTER;
+      if (raw === TEXT_ALIGN.RIGHT || raw === TEXT_ALIGN.END) return TEXT_ALIGN.RIGHT;
+      if (raw === TEXT_ALIGN.JUSTIFY) return TEXT_ALIGN.JUSTIFY;
+    }
+    return TEXT_ALIGN.LEFT;
+  })();
+  const alignMode = resolvedTextAlign === TEXT_ALIGN.CENTER ? 'center'
+    : resolvedTextAlign === TEXT_ALIGN.RIGHT ? 'right'
+    : resolvedTextAlign === TEXT_ALIGN.JUSTIFY ? 'justify' : 'left';
   let cursorX = 0;
   let lineBottom = ctx.top;
   let itemBaseY = ctx.top;
@@ -2463,7 +2699,7 @@ function layoutInlineRun(env, items, ctx) {
   let lineStartIdx = env.records.length;
   let lineHasItem = false;
   let lineItems = [];
-  const finishLine = () => {
+  const finishLine = (isLastLine) => {
     if (!lineItems.length) return;
     const textBottoms = [];
     // M679 R1: top/text-top references are per-item rows, not one run-wide
@@ -2487,6 +2723,237 @@ function layoutInlineRun(env, items, ctx) {
     const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
     const rowTop = lineItems[0].lineTop;
     const rowBottom = lineBottom;
+    // M817 R2 (P1-1): horizontal line alignment settles per PHYSICAL line,
+    // not per box. Group the settled lineItems into rows by their row top
+    // (lineItems[].lineTop already keys first-row items; a multi-line text
+    // following items sit on its tail row keyed by its last-line top), then
+    // per row compute the used width from that row's line frames / record
+    // extents and offset only that row's contribution:
+    // - a multi-line text contributes one line frame per row, shifted
+    //   individually (box x follows its FIRST row, w follows the widest
+    //   row's right edge — see createTextBox);
+    // - an element item belongs to exactly one row (its lineTop);
+    // - a single-line text belongs to its (only) row.
+    // A row whose text items were already host-aligned by measureTextRun
+    // (lineItems[].rowHostAligned, keyed by row top) is left untouched.
+    // Justify stretches non-last physical lines: collapsed-space items on
+    // the row absorb the free space; a lone multi-line text stretches its
+    // own lines by widening line frames (the box only grows for a widened
+    // first row — later-row right edges stay on their line frames).
+    const hostAlignedLine = lineItems.some((li) => li.hostAligned);
+    if (containerWidth != null && alignMode !== 'left' && lineItems.length && !hostAlignedLine) {
+      const rowKeys = [];
+      const pushRowKey = (y) => {
+        if (Number.isFinite(y) && !rowKeys.some((rk) => Math.abs(rk - y) <= LAYOUT_EPS)) rowKeys.push(y);
+      };
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        pushRowKey(li.lineTop);
+        if (li.kind === 'text' && li.multiLine) {
+          pushRowKey(li.top);
+          const rec = env.records[li.startIdx];
+          if (rec && rec.lines) for (let j = 0; j < rec.lines.length; j++) pushRowKey(rec.lines[j].y);
+        }
+      }
+      rowKeys.sort((a, b) => a - b);
+      const rowIndexForY = (y) => {
+        for (let k = 0; k < rowKeys.length; k++) {
+          if (Math.abs(y - rowKeys[k]) <= LAYOUT_EPS) return k;
+        }
+        return -1;
+      };
+      // Host-aligned rows (measureTextRun already positioned the line
+      // frames with x != 0) settle without engine offset, per row.
+      const hostRows = new Set();
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        if (!li.hostAligned) continue;
+        const rk0 = rowIndexForY(li.lineTop);
+        if (rk0 >= 0) hostRows.add(rk0);
+        if (li.kind === 'text' && li.multiLine) {
+          const rec = env.records[li.startIdx];
+          if (rec && rec.lines) {
+            for (let j = 0; j < rec.lines.length; j++) {
+              const jk = rowIndexForY(rec.lines[j].y);
+              if (jk >= 0) hostRows.add(jk);
+            }
+          }
+        }
+      }
+      const rowOf = (li) => rowIndexForY(li.lineTop);
+      const tailRowOf = (li) => {
+        const rec = env.records[li.startIdx];
+        if (rec && rec.lines && rec.lines.length) return rowIndexForY(rec.lines[rec.lines.length - 1].y);
+        return rowIndexForY(li.top);
+      };
+      const lineRowOf = (li, j) => {
+        const rec = env.records[li.startIdx];
+        if (rec && rec.lines && rec.lines[j]) return rowIndexForY(rec.lines[j].y);
+        return j === 0 ? rowOf(li) : tailRowOf(li);
+      };
+      // Per-row extents from line frames where available, else record boxes.
+      const rowMinX = new Array(rowKeys.length).fill(Infinity);
+      const rowMaxX = new Array(rowKeys.length).fill(-Infinity);
+      const growRow = (rk, a, b) => {
+        if (rk < 0 || !Number.isFinite(a) || !Number.isFinite(b)) return;
+        if (a < rowMinX[rk]) rowMinX[rk] = a;
+        if (b > rowMaxX[rk]) rowMaxX[rk] = b;
+      };
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        const rec = env.records[li.startIdx];
+        if (!rec) continue;
+        const rk = rowOf(li);
+        if (li.kind === 'text' && li.multiLine && rec.lines && rec.lines.length) {
+          for (let j = 0; j < rec.lines.length; j++) {
+            const l = rec.lines[j];
+            growRow(lineRowOf(li, j), l.x, l.x + l.w);
+          }
+        } else {
+          growRow(rk, rec.x, rec.x + rec.w);
+        }
+      }
+      const rowFree = rowKeys.map((_, rk) => {
+        if (hostRows.has(rk)) return 0;
+        if (!(rowMinX[rk] < Infinity) || !(rowMaxX[rk] > -Infinity)) return 0;
+        const free = containerWidth - (rowMaxX[rk] - rowMinX[rk]);
+        return free > LAYOUT_EPS ? free : 0;
+      });
+      const isLastRow = (rk) => rk === rowKeys.length - 1;
+      // A multi-line text box created by createTextBox spans its widest
+      // measured line (x = first-line x). After per-line settlement its
+      // lines may start at different x, so refit the box to cover every
+      // shifted line frame.
+      const refitMultiLineBox = (rec) => {
+        if (!rec.lines || !rec.lines.length) return;
+        let minX = Infinity;
+        let maxRight = -Infinity;
+        for (let j = 0; j < rec.lines.length; j++) {
+          const l = rec.lines[j];
+          if (l.x < minX) minX = l.x;
+          const r = l.x + l.w;
+          if (r > maxRight) maxRight = r;
+        }
+        const dx = minX - rec.x;
+        rec.x = minX;
+        rec.contentX += dx;
+        if (rec.paddingBox) rec.paddingBox[0] += dx;
+        rec.w = Math.max(0, maxRight - minX);
+        rec.contentW = rec.w;
+        if (rec.paddingBox) rec.paddingBox[2] = rec.w;
+        if (typeof rec.scrollRight === 'number') rec.scrollRight = maxRight;
+        if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight = maxRight;
+      };
+      if (alignMode === 'center' || alignMode === 'right') {
+        const rowDx = rowKeys.map((_, rk) => {
+          const free = rowFree[rk];
+          if (!(free > LAYOUT_EPS)) return 0;
+          return alignMode === 'center' ? free / 2 : free;
+        });
+        const boxDx = new Map();
+        for (let i = 0; i < lineItems.length; i++) {
+          const li = lineItems[i];
+          const rec = env.records[li.startIdx];
+          if (!rec) continue;
+          if (li.kind === 'text' && li.multiLine && rec.lines && rec.lines.length) {
+            const firstRk = rowOf(li);
+            const lastRk = tailRowOf(li);
+            for (let j = 0; j < rec.lines.length; j++) {
+              const jk = lineRowOf(li, j);
+              const dx = jk >= 0 ? (rowDx[jk] || 0) : 0;
+              if (dx !== 0) rec.lines[j].x += dx;
+              if (j === 0 && dx !== 0) {
+                rec.x += dx;
+                rec.contentX += dx;
+                if (rec.paddingBox) rec.paddingBox[0] += dx;
+                if (typeof rec.scrollRight === 'number') rec.scrollRight += dx;
+                if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += dx;
+                boxDx.set(li.startIdx, (boxDx.get(li.startIdx) || 0) + dx);
+              }
+            }
+            refitMultiLineBox(rec);
+            void firstRk;
+            void lastRk;
+          } else {
+            const dx = rowDx[rowOf(li)] || 0;
+            if (dx !== 0) {
+              shiftRecords(env, li.startIdx, dx, 0, li.endIdx);
+              boxDx.set(li.startIdx, (boxDx.get(li.startIdx) || 0) + dx);
+            }
+          }
+        }
+        // Children of shifted element records ride along via shiftRecords;
+        // text boxes have no record children.
+        void boxDx;
+      } else if (alignMode === 'justify') {
+        // Stretch every non-last physical row. The run's final row is the
+        // last row of the last finishLine call (isLastLine); earlier
+        // finishLine calls still have a following row inside this group,
+        // and rows before the last row of this group are non-last.
+        for (let rk = 0; rk < rowKeys.length; rk++) {
+          if (isLastLine && isLastRow(rk)) continue;
+          const free = rowFree[rk];
+          if (!(free > LAYOUT_EPS)) continue;
+          // Collapsed-space items on this row absorb the stretch.
+          const spaces = lineItems.filter((li) => li.kind === 'text' && li.collapsedSpace && rowOf(li) === rk);
+          if (spaces.length) {
+            const per = free / spaces.length;
+            let acc = 0;
+            const sorted = lineItems.slice().sort((a, b) => a.startIdx - b.startIdx);
+            for (let i = 0; i < sorted.length; i++) {
+              const li = sorted[i];
+              if (li.collapsedSpace && rowOf(li) === rk) acc += per;
+              if (acc === 0) continue;
+              const rec = env.records[li.startIdx];
+              if (!rec) continue;
+              if (li.kind === 'text' && li.multiLine) {
+                // Multi-line sibling: shift only its line(s) on this row.
+                if (rec.lines && rec.lines.length) {
+                  for (let j = 0; j < rec.lines.length; j++) {
+                    if (lineRowOf(li, j) === rk) rec.lines[j].x += acc;
+                  }
+                }
+                if (rowOf(li) === rk) {
+                  rec.x += acc;
+                  rec.contentX += acc;
+                  if (rec.paddingBox) rec.paddingBox[0] += acc;
+                  if (typeof rec.scrollRight === 'number') rec.scrollRight += acc;
+                  if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += acc;
+                }
+              } else if (rowOf(li) === rk) {
+                shiftRecords(env, li.startIdx, acc, 0, li.endIdx);
+              }
+            }
+            for (let i = 0; i < spaces.length; i++) {
+              const rec = env.records[spaces[i].startIdx];
+              if (rec) {
+                rec.w += per;
+                rec.contentW += per;
+                if (rec.paddingBox) rec.paddingBox[2] += per;
+                if (typeof rec.scrollRight === 'number') rec.scrollRight += per;
+                if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += per;
+                for (const l of rec.lines || []) l.w += per;
+              }
+            }
+            continue;
+          }
+          // No collapsed spaces on this row: a lone multi-line text row
+          // stretches by widening its line frames on this row, then the
+          // box is refit to cover every (possibly widened) line frame.
+          for (let i = 0; i < lineItems.length; i++) {
+            const li = lineItems[i];
+            if (li.kind !== 'text' || !li.multiLine) continue;
+            const rec = env.records[li.startIdx];
+            if (!rec || !rec.lines || !rec.lines.length) continue;
+            for (let j = 0; j < rec.lines.length; j++) {
+              if (lineRowOf(li, j) !== rk) continue;
+              rec.lines[j].w += free;
+            }
+            refitMultiLineBox(rec);
+          }
+        }
+      }
+    }
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
       if (li.kind === 'text' && li.multiLine) continue;
@@ -2591,6 +3058,8 @@ function layoutInlineRun(env, items, ctx) {
         marginBottom: textBottom,
         lineTop: itemBaseY,
         multiLine: measured.lines.length > 1,
+        collapsedSpace: !!item.collapsed,
+        hostAligned: measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
       if (lastLine) {
@@ -2606,6 +3075,9 @@ function layoutInlineRun(env, items, ctx) {
       // M740: lock the empty-inline declared height explicitly so the line
       // box grows to contain it (layoutElement's declared-height path also
       // honours it now that forcedBorderW no longer suppresses height).
+      // M841: stamp the computed border width so the svg intrinsic-height
+      // fallback can scale through the ratio when a width was declared.
+      item._inlineBorderW = borderW;
       const forcedH = computeInlineItemBorderH(env, item, ctx.cbH);
       const box = layoutElement(env, item.node, item.S, {
         mode: 'inline',
@@ -2626,6 +3098,8 @@ function layoutInlineRun(env, items, ctx) {
         top: y,
         marginBottom: itemBottom,
         lineTop: itemBaseY,
+        collapsedSpace: false,
+        hostAligned: false,
         verticalAlign: verticalAlignOf(env, item.node, env.getStyle(item.node)),
       });
       // M771: advance by the placed box width (a min/max-clamped empty
@@ -2635,7 +3109,7 @@ function layoutInlineRun(env, items, ctx) {
     }
     inLine = true;
   }
-  finishLine();
+  finishLine(true);
   return inLine ? lineBottom : ctx.top;
 }
 
@@ -2656,6 +3130,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       cbH: definiteContentH,
       clipOwner: frame.clipOwner,
       clipsOverflow: box.clipsSelf === true,
+      textAlign: S.textAlign,
     });
     inlineItems = [];
     pendingRunBottom = null;
@@ -2707,6 +3182,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
               cbH: definiteContentH,
               clipOwner: frame.clipOwner,
               clipsOverflow: box.clipsSelf === true,
+              textAlign: S.textAlign,
             }));
             pendingRunCount = inlineItems.length;
           }
@@ -2918,7 +3394,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       if (wv == null) {
         const colDecl = aspectRatioDeclOf(env, kid, env.getStyle(kid));
         const colIntrinsic = replacedIntrinsicOf(env, kid);
-        const colRatio = colDecl && colDecl.w != null ? { w: colDecl.w, h: colDecl.h } : preferredRatioFromDecl(colDecl, colIntrinsic);
+        const colRatio = colDecl && colDecl.w != null ? { w: colDecl.w, h: colDecl.h } : intrinsicRatioForNode(env, kid, colDecl, colIntrinsic);
         const colBasisAuto = basisSpec == null;
         const specHCol = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
         if (colRatio && colBasisAuto && specHCol != null) {
@@ -4252,13 +4728,23 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   if (emptyInlineDeclared != null) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
-  if (intrinsicInline) return Math.max(0, inner + padH);
+  // M841: min-content mirrors preferredBorderWCore — a childless inline
+  // <svg> contributes its intrinsic width (a definite declared height
+  // derives width through the ratio in the M813 branch below).
+  if (intrinsicInline) {
+    const svgNat = svgIntrinsicSizeOf(node);
+    if (svgNat && !hasChildNodes(node)
+      && resolveLength(S.height, null, S, vp, remBase) == null) {
+      return Math.max(0, svgNat.width + padH);
+    }
+    return Math.max(0, inner + padH);
+  }
   // M813: min-content mirrors preferredBorderWCore — definite-height ratio
   // derivation, then natural width for an undeclared replaced box.
   {
     const decl = aspectRatioDeclOf(env, node, record);
     const intrinsic = replacedIntrinsicOf(env, node);
-    const ratio = preferredRatioFromDecl(decl, intrinsic);
+    const ratio = intrinsicRatioForNode(env, node, decl, intrinsic);
     const padV = E.padV + E.borV;
     const specH = resolveLength(S.height, null, S, vp, remBase);
     if (ratio && specH != null) {
@@ -4650,10 +5136,47 @@ function layoutElement(env, node, S, input) {
     const arDecl = ignoreBoxProps ? null : aspectRatioDeclOf(env, node, env.getStyle(node));
     const arIntrinsic = ignoreBoxProps ? null : replacedIntrinsicOf(env, node);
     const arRatio = arDecl && arDecl.w != null ? { w: arDecl.w, h: arDecl.h } : null;
-    const effRatio = arRatio || preferredRatioFromDecl(arDecl, arIntrinsic);
+    const effRatio = arRatio || intrinsicRatioForNode(env, node, arDecl, arIntrinsic);
     const widthAuto = !widthDefinite;
     const heightAuto = !heightDefinite && borderH == null;
-    if (!ignoreBoxProps && effRatio && (widthAuto || heightAuto)) {
+    // M841: a childless inline <svg> with an intrinsic size is a plain
+    // replaced box: when BOTH axes are auto it takes its natural size
+    // (capped by the shrink-to-fit available width above) instead of the
+    // block-fill width. Block-level svg roots are the common logo/icon
+    // shape; inline-level svg (mode=inline) is already shrink-sized by the
+    // inline-run placement and must not be resized here.
+    if (!ignoreBoxProps && arIntrinsic && widthAuto && heightAuto && !hasChildNodes(node)
+      && mode !== 'inline'
+      && !(input.forcedBorderW != null || input.forcedBorderH != null)) {
+      // M841 scope: only inline <svg> roots take this pre-ratio natural-size
+      // branch, and only when the natural size came from the svg itself
+      // (a host getIntrinsicSize / naturalWidth pair on a non-svg node
+      // keeps the M813 ratio-derivation order above). When neither axis is
+      // forced by placement, the natural size applies even on the
+      // block-fill path (mode flow-block/root) — a childless replaced box
+      // with no CSS size is its natural size, not the containing width.
+      const svgNat = (node.nodeType === 1 && nodeTagLower(node) === 'svg')
+        ? svgIntrinsicSizeOf(node)
+        : null;
+      if (svgNat) {
+        const natW = Math.max(0, svgNat.width);
+        const natH = Math.max(0, svgNat.height);
+        borderW = Math.max(0, clampWidthConstraint(S, E, natW + padH, isBorderBox, cbW, vp, remBase));
+        borderH = Math.max(0, clampHeightConstraint(S, E, natH + padV, isBorderBox, cbH, vp, remBase));
+        heightDefinite = true;
+      } else if (effRatio && (widthAuto || heightAuto)) {
+        const curContentW = Math.max(0, borderW - padH);
+        const curContentH = borderH != null ? Math.max(0, borderH - padV) : null;
+        if (heightAuto) {
+          const derivedH = curContentW * (effRatio.h / effRatio.w);
+          borderH = Math.max(0, clampHeightConstraint(S, E, derivedH + padV, isBorderBox, cbH, vp, remBase));
+          heightDefinite = true;
+        } else if (widthAuto && curContentH != null) {
+          const derivedW = curContentH * (effRatio.w / effRatio.h);
+          borderW = Math.max(0, clampWidthConstraint(S, E, derivedW + padH, isBorderBox, cbW, vp, remBase));
+        }
+      }
+    } else if (!ignoreBoxProps && effRatio && (widthAuto || heightAuto)) {
       const curContentW = Math.max(0, borderW - padH);
       const curContentH = borderH != null ? Math.max(0, borderH - padV) : null;
       if (heightAuto) {

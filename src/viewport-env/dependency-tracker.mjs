@@ -10,15 +10,18 @@ import {
   ENV_ASPECT,
   ENV_COLOR_GAMUT,
   ENV_COLOR_SCHEME,
+  createEnvState,
+  computeEnvMaskFromMediaQueries,
+  compileMediaQuery,
+} from './env-state.mjs';
+import {
   ENV_SAFE_AREA_INSET_TOP,
   ENV_SAFE_AREA_INSET_RIGHT,
   ENV_SAFE_AREA_INSET_BOTTOM,
   ENV_SAFE_AREA_INSET_LEFT,
   SAFE_AREA_EDGE_BITS,
-  createEnvState,
-  computeEnvMaskFromMediaQueries,
-  compileMediaQuery,
-} from './env-state.mjs';
+  SAFE_AREA_EDGES,
+} from './safe-area.mjs';
 
 const VP_GEOM_MASK = ENV_W | ENV_H | ENV_DPR | ENV_ORIENTATION | ENV_ASPECT;
 const VP_AXIS_MASK = ENV_W | ENV_H;
@@ -44,6 +47,11 @@ const ENV_BIT_LIST = [
 
 const SAFE_AREA_MASK = ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_RIGHT
   | ENV_SAFE_AREA_INSET_BOTTOM | ENV_SAFE_AREA_INSET_LEFT;
+
+const FLAT_INSET_KEYS = Object.freeze([
+  'safeAreaInsetTop', 'safeAreaInsetRight', 'safeAreaInsetBottom', 'safeAreaInsetLeft',
+  'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left',
+]);
 
 function maskBits(mask) {
   const bits = [];
@@ -103,24 +111,79 @@ const SAFE_AREA_VALUE_PATTERNS = Object.freeze({
   left: /safe[-_]?area[-_]?inset[-_]?left/i,
 });
 
-function safeAreaMaskFromValues(values) {
-  let mask = 0;
-  if (!values || typeof values !== 'object') return mask;
-  for (const [key, value] of Object.entries(values)) {
+function scanObjectForSafeArea(obj, mask) {
+  if (!obj || typeof obj !== 'object') return mask;
+  for (const [key, value] of Object.entries(obj)) {
     if (value === undefined || value === null || value === false) continue;
     if (value === true) {
       mask |= SAFE_AREA_MASK;
       continue;
     }
-    // Match kebab (`safe-area-inset-top`), camelCase (`safeAreaInsetTop`)
-    // and snake/upper (`SAFE_AREA_INSET_TOP`) spellings: the resolver
-    // accepts all three via `safeAreaEdgeForEnvName`, so the dependency
-    // scanner must too, or camelCase templates silently never invalidate.
-    // Keys are scanned as well as values (`envValues` maps may key by env
-    // name with a numeric value).
+    if (value && typeof value === 'object') {
+      for (const sub of Object.values(value)) {
+        if (typeof sub === 'string') {
+          for (const edge of SAFE_AREA_EDGES) {
+            if (SAFE_AREA_VALUE_PATTERNS[edge].test(sub)) mask |= SAFE_AREA_EDGE_BITS[edge];
+          }
+        } else if (sub && typeof sub === 'object') {
+          mask = scanObjectForSafeArea(sub, mask);
+        }
+      }
+      continue;
+    }
     const haystack = `${String(key)}\n${String(value)}`;
-    for (const edge of ['top', 'right', 'bottom', 'left']) {
+    for (const edge of SAFE_AREA_EDGES) {
       if (SAFE_AREA_VALUE_PATTERNS[edge].test(haystack)) mask |= SAFE_AREA_EDGE_BITS[edge];
+    }
+  }
+  return mask;
+}
+
+function safeAreaMaskFromValues(values) {
+  let mask = 0;
+  if (!values || typeof values !== 'object') return mask;
+  // Match kebab (`safe-area-inset-top`), camelCase (`safeAreaInsetTop`)
+  // and snake/upper (`SAFE_AREA_INSET_TOP`) spellings: the resolver
+  // accepts all three via `safeAreaEdgeForEnvName`, so the dependency
+  // scanner must too, or camelCase templates silently never invalidate.
+  // Keys are scanned as well as values (`envValues` maps may key by env
+  // name with a numeric value).
+  return scanObjectForSafeArea(values, mask);
+}
+
+const LENGTH_UNIT_PATTERNS = Object.freeze({
+  rootPx: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:rem|em)(?![A-Za-z0-9_-])/i,
+  dpr: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:dppx|dpi|dpcm)(?![A-Za-z0-9_-])/i,
+  width: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:vw|svw|lvw|dvw)(?![A-Za-z0-9_-])/i,
+  height: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:vh|svh|lvh|dvh)(?![A-Za-z0-9_-])/i,
+  minViewport: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:vmin|svmin|lvmin|dvmin)(?![A-Za-z0-9_-])/i,
+  maxViewport: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:vmax|svmax|lvmax|dvmax)(?![A-Za-z0-9_-])/i,
+});
+
+function collectDeclarationStrings(input, out) {
+  if (input === null || input === undefined) return out;
+  if (typeof input === 'string') { out.push(input); return out; }
+  if (typeof input !== 'object') return out;
+  if (Array.isArray(input)) {
+    for (const item of input) collectDeclarationStrings(item, out);
+    return out;
+  }
+  for (const value of Object.values(input)) {
+    if (typeof value === 'string') out.push(value);
+    else if (value && typeof value === 'object') collectDeclarationStrings(value, out);
+  }
+  return out;
+}
+
+function layoutMaskFromDeclarationStrings(strings) {
+  let mask = 0;
+  for (const text of strings) {
+    if (LENGTH_UNIT_PATTERNS.rootPx.test(text)) mask |= ENV_ROOT_PX;
+    if (LENGTH_UNIT_PATTERNS.dpr.test(text)) mask |= ENV_DPR;
+    if (LENGTH_UNIT_PATTERNS.width.test(text)) mask |= ENV_W;
+    if (LENGTH_UNIT_PATTERNS.height.test(text)) mask |= ENV_H;
+    if (LENGTH_UNIT_PATTERNS.minViewport.test(text) || LENGTH_UNIT_PATTERNS.maxViewport.test(text)) {
+      mask |= ENV_W | ENV_H;
     }
   }
   return mask;
@@ -138,6 +201,13 @@ function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compi
   if (envMask & ENV_H) dependencies.push('height');
   if (envMask & ENV_DPR) dependencies.push('dpr');
   if (envMask & ENV_ROOT_PX) dependencies.push('rootPx');
+  if (envMask & ENV_HOVER) dependencies.push('hover');
+  if (envMask & ENV_POINTER) dependencies.push('pointer');
+  if (envMask & ENV_REDUCED_MOTION) dependencies.push('prefers-reduced-motion');
+  if (envMask & ENV_ORIENTATION) dependencies.push('orientation');
+  if (envMask & ENV_ASPECT) dependencies.push('aspect-ratio');
+  if (envMask & ENV_COLOR_GAMUT) dependencies.push('color-gamut');
+  if (envMask & ENV_COLOR_SCHEME) dependencies.push('prefers-color-scheme');
   if (envMask & ENV_SAFE_AREA_INSET_TOP) dependencies.push('safe-area-inset-top');
   if (envMask & ENV_SAFE_AREA_INSET_RIGHT) dependencies.push('safe-area-inset-right');
   if (envMask & ENV_SAFE_AREA_INSET_BOTTOM) dependencies.push('safe-area-inset-bottom');
@@ -289,10 +359,19 @@ export class EnvDependencyRegistry {
         opts.envValues,
         opts.values,
         opts.declarations,
+        opts.style,
+        opts.styles,
       ];
       for (const candidate of candidates) {
         if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
           mask |= safeAreaMaskFromValues(candidate);
+        }
+      }
+      for (const text of [opts.cssText, opts.css]) {
+        if (typeof text === 'string') {
+          for (const edge of SAFE_AREA_EDGES) {
+            if (SAFE_AREA_VALUE_PATTERNS[edge].test(text)) mask |= SAFE_AREA_EDGE_BITS[edge];
+          }
         }
       }
       if (usesSafeArea === true) mask |= SAFE_AREA_MASK;
@@ -303,12 +382,28 @@ export class EnvDependencyRegistry {
       return mask;
     })();
 
+    const declarationLayoutMask = (() => {
+      const strings = [];
+      for (const candidate of [opts.declarations, opts.style, opts.styles, opts.safeAreaValues, opts.envValues, opts.values]) {
+        collectDeclarationStrings(candidate, strings);
+      }
+      for (const text of [opts.cssText, opts.css]) {
+        if (typeof text === 'string') strings.push(text);
+      }
+      return layoutMaskFromDeclarationStrings(strings);
+    })();
+
     const extraMask = (() => {
       let mask = 0;
       if (opts.envMask !== undefined && Number.isFinite(Number(opts.envMask))) mask |= Number(opts.envMask);
       if (opts.usesWidth === true || opts.dependsOnWidth === true) mask |= ENV_W;
       if (opts.usesHeight === true || opts.dependsOnHeight === true) mask |= ENV_H;
       if (opts.usesViewport === true || opts.dependsOnViewport === true) mask |= (ENV_W | ENV_H);
+      if (opts.usesHover === true || opts.dependsOnHover === true) mask |= ENV_HOVER;
+      if (opts.usesPointer === true || opts.dependsOnPointer === true) mask |= ENV_POINTER;
+      if (opts.usesAspectRatio === true || opts.dependsOnAspectRatio === true) mask |= ENV_ASPECT;
+      if (opts.usesOrientation === true || opts.dependsOnOrientation === true) mask |= ENV_ORIENTATION;
+      mask |= declarationLayoutMask;
       return mask;
     })();
 
@@ -335,6 +430,10 @@ export class EnvDependencyRegistry {
     if (extraMask & ENV_H) entry.dependencies = [...new Set([...entry.dependencies, 'height'])];
     if (extraMask & ENV_DPR) entry.dependencies = [...new Set([...entry.dependencies, 'dpr'])];
     if (extraMask & ENV_ROOT_PX) entry.dependencies = [...new Set([...entry.dependencies, 'rootPx'])];
+    if (extraMask & ENV_HOVER) entry.dependencies = [...new Set([...entry.dependencies, 'hover'])];
+    if (extraMask & ENV_POINTER) entry.dependencies = [...new Set([...entry.dependencies, 'pointer'])];
+    if (extraMask & ENV_ASPECT) entry.dependencies = [...new Set([...entry.dependencies, 'aspect-ratio'])];
+    if (extraMask & ENV_ORIENTATION) entry.dependencies = [...new Set([...entry.dependencies, 'orientation'])];
     if (extraMask & ENV_SAFE_AREA_INSET_TOP) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-top'])];
     if (extraMask & ENV_SAFE_AREA_INSET_RIGHT) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-right'])];
     if (extraMask & ENV_SAFE_AREA_INSET_BOTTOM) entry.dependencies = [...new Set([...entry.dependencies, 'safe-area-inset-bottom'])];
@@ -475,7 +574,7 @@ export class EnvDependencyRegistry {
     if (partial.viewport && typeof partial.viewport === 'object') {
       Object.assign(vpPatch, partial.viewport);
     }
-    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area']) {
+    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer', 'aspectRatio', 'aspect-ratio', ...FLAT_INSET_KEYS]) {
       if (partial[key] !== undefined) vpPatch[key] = partial[key];
     }
     // Fold the inset patch into the same setViewport call as the geometry:
@@ -516,6 +615,9 @@ export class EnvDependencyRegistry {
     const handled = new Set([
       'viewport', 'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
       'feature', 'name', 'value', 'features', 'safeArea', 'safeAreaInsets', 'safe-area',
+      'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer',
+      'aspectRatio', 'aspect-ratio',
+      ...FLAT_INSET_KEYS,
     ]);
     for (const [key, value] of Object.entries(partial)) {
       if (handled.has(key) || value === undefined) continue;
@@ -739,11 +841,14 @@ export class EnvDependencyRegistry {
     const scheduler = this.scheduler;
     if (!scheduler) return undefined;
 
+    const insetChanged = (changedEnvBits & SAFE_AREA_MASK) !== 0;
+
     const hasSetViewport = typeof scheduler.setViewport === 'function';
     const schedulerEnvChanged = prevEnv.width !== nextEnv.width
       || prevEnv.height !== nextEnv.height
       || prevEnv.dpr !== nextEnv.dpr
-      || prevEnv.rootPx !== nextEnv.rootPx;
+      || prevEnv.rootPx !== nextEnv.rootPx
+      || insetChanged;
 
     if (hasSetViewport && schedulerEnvChanged) {
       const managed = [];
@@ -790,7 +895,27 @@ export class EnvDependencyRegistry {
         }
       }
 
-      void changedEnvBits;
+      // Safe-area-only changes: the scheduler's setViewport early-returns
+      // `changed:false` because width/height/dpr/rootPx are unchanged, so
+      // no record was dirtied. Safe-area-dependent records must still be
+      // marked dirty explicitly (same dirty semantics as a layout change).
+      if (insetChanged && affectedSet.size > 0) {
+        const markDirty = typeof scheduler.markDirty === 'function'
+          ? (id) => scheduler.markDirty(id, 'layout')
+          : null;
+        for (const info of this.instances.values()) {
+          if (!affectedSet.has(info.templateId)) continue;
+          const entry = this.templates.get(info.templateId);
+          if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
+          if (markDirty) {
+            try { markDirty(info.instanceId); } catch { /* unknown instance: skip */ }
+          } else if (typeof scheduler.invalidateG0 === 'function') {
+            const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : scheduler.records?.get(info.instanceId);
+            if (record) scheduler.invalidateG0(record.instanceId ?? record);
+          }
+        }
+      }
+
       return schedulerResult;
     }
 
@@ -799,7 +924,7 @@ export class EnvDependencyRegistry {
         if (!affectedSet.has(info.templateId)) continue;
         const entry = this.templates.get(info.templateId);
         if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
-        const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : null;
+        const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : scheduler.records?.get(info.instanceId);
         if (record && record.g0) scheduler.invalidateG0(record);
       }
       return { changed: true, mode: 'invalidateG0' };

@@ -23,6 +23,16 @@
  * (`true` by the runner default, `false` only on explicit opt-out), and `bootOptions`
  * (M812) records the runner-forwarded boot flags (`{ holdClockWhileMediaGated }`, and
  * `audio` when explicitly set by the caller) so the Node report can attribute a capture.
+ * `embedded` (M816) records the resolved iframe presentation (`true` by default; `false`
+ * patches the virtual window's parent/top to itself before boot so hub-exit
+ * affordances stay hidden, matching a standalone Chrome original), and
+ * `frozenClockMs` (M816, null unless pinned) records the frozen-clock capture
+ * seed forwarded as the boot's `virtualTime`, and `frozenClockDriver`
+ * (`'installed'` / `'caller'` / null) plus `frozenClockFrames` record whether
+ * the runner's deterministic frame driver synthesized the loop ticks from
+ * that seed (M816 round 2: a seed alone is superseded by the first real host
+ * rAF timestamp, so frozen mode installs `deps.requestFrame` sequencing
+ * `seed + frameIndex * 16` and scrubs the boot clock per tick).
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -82,6 +92,183 @@ function snapPinnableRenderScale(value) {
   if (!Number.isFinite(n)) return null;
   const snapped = PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - n) < 1e-9);
   return snapped === undefined ? null : snapped;
+}
+
+// M816 (M796 gap #4): frozen-clock seed sanitiser, capped at one hour of
+// virtual ms. `true` pins at 0; a finite non-negative number within the cap
+// survives; anything else is null (live clock). Mirrors the runner-page
+// query parser so direct `bootSampleInPage` callers cannot pin past the cap.
+export const FROZEN_CLOCK_MAX_MS = 3600000;
+
+export function sanitizeFrozenClockMs(value) {
+  if (value === true) return 0;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > FROZEN_CLOCK_MAX_MS) return null;
+  return value;
+}
+
+// M816 (M796 gap #4): resolved embedded presentation. Default `true` (the
+// webhost always installs an embedded parent/top proxy). Only an explicit
+// `embedded: false` option or `standalone: true` resolves standalone.
+function resolveEmbeddedPresentation(options) {
+  if (options.embedded === false || options.standalone === true) return false;
+  return true;
+}
+
+// M816 round 2 (M796 gap #5): deterministic frozen-clock frame loop.
+// `boot.start()` drives frames over the raw host rAF (real Chrome rAF in the
+// runner), and the boot clock honors every finite explicit tick verbatim, so
+// a `virtualTime` seed alone is superseded by the first real rAF timestamp
+// and the capture lands at real elapsed time, not at the requested phase.
+// In frozen mode the runner therefore owns frame scheduling: it installs a
+// deterministic `deps.requestFrame` that defers each loop registration to a
+// real host rAF (so the compositor still presents and CDP screenshots keep
+// working) but invokes the tick callback with a synthesized timestamp from
+// the frozen sequence `seed + frameIndex * stepMs`, and scrubs the boot
+// clock via `boot.setVirtualTime` before each tick so `performance.now()` /
+// the game rAF argument / the present instant all read the frozen phase.
+// The sequence advances by exactly one step per *invoked* loop tick and is
+// unbounded (no cap against the seed's hour ceiling — only the seed itself
+// is capped), so long frame waits keep advancing deterministically instead
+// of truncating. `cancelFrame` mirrors host cancellation so `boot.stop()` /
+// `dispose()` drop the pending real rAF instead of leaking a tick.
+// A caller-supplied `deps.requestFrame`/`cancelFrame` pair wins verbatim
+// (the runner installs nothing and the boot keeps caller semantics); a
+// single supplied half is completed with the host-scheduled pass-through
+// so the loop never silently mixes synthesized and host timestamps.
+export const FROZEN_CLOCK_FRAME_STEP_MS = 16;
+
+export function createFrozenFrameDriver(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const seed = sanitizeFrozenClockMs(opts.seed ?? opts.frozenClockMs ?? opts.virtualTime);
+  const stepMs = typeof opts.stepMs === 'number' && Number.isFinite(opts.stepMs) && opts.stepMs > 0
+    ? opts.stepMs
+    : FROZEN_CLOCK_FRAME_STEP_MS;
+  const schedule = typeof opts.schedule === 'function'
+    ? opts.schedule
+    : (typeof opts.requestHostFrame === 'function'
+      ? opts.requestHostFrame
+      : (typeof opts.requestAnimationFrame === 'function' ? opts.requestAnimationFrame : null));
+  const cancelHost = typeof opts.cancelHostFrame === 'function'
+    ? opts.cancelHostFrame
+    : (typeof opts.cancelAnimationFrame === 'function' ? opts.cancelAnimationFrame : null);
+  let frameIndex = 0;
+  let nextId = 1;
+  const pending = new Map();
+  let disposed = false;
+
+  function timestampForIndex(index) {
+    return (seed === null ? 0 : seed) + index * stepMs;
+  }
+
+  function requestFrame(callback) {
+    if (disposed) throw new Error('air-sample-runner: frozen frame driver is disposed');
+    if (typeof callback !== 'function') throw new TypeError('requestFrame requires a callback function');
+    const id = nextId;
+    nextId += 1;
+    let hostId = null;
+    const fire = () => {
+      if (disposed || !pending.has(id)) return;
+      pending.delete(id);
+      const index = frameIndex;
+      frameIndex += 1;
+      callback(timestampForIndex(index));
+    };
+    pending.set(id, { callback, fire, hostId });
+    if (schedule) {
+      try {
+        hostId = schedule(fire);
+      } catch {
+        hostId = null;
+      }
+      const rec = pending.get(id);
+      if (rec) rec.hostId = hostId;
+    } else {
+      // No host scheduler available (pure-Node fakes): still defer to a
+      // macrotask so start()/stop() ordering matches a real rAF. The tick
+      // timestamp stays synthesized from the frozen sequence either way.
+      const timer = setTimeout(fire, 0);
+      const rec = pending.get(id);
+      if (rec) rec.hostId = timer;
+    }
+    return id;
+  }
+
+  function cancelFrame(id) {
+    const rec = pending.get(id);
+    if (!rec) return false;
+    pending.delete(id);
+    if (cancelHost && rec.hostId !== null && rec.hostId !== undefined) {
+      try { cancelHost(rec.hostId); } catch { /* ignore */ }
+    } else if (!schedule && rec.hostId !== null && rec.hostId !== undefined) {
+      try { clearTimeout(rec.hostId); } catch { /* ignore */ }
+    }
+    return true;
+  }
+
+  // Scrub the boot clock to the instant the *next* loop tick will present,
+  // so reads between frames (e.g. the runner's own settle poll) observe the
+  // frozen phase the screenshot is about to capture. Best-effort only:
+  // fake boots without setVirtualTime, disposed boots, and live clocks
+  // (caller supplied virtualTime=false) simply skip the scrub.
+  function syncBootClock(boot) {
+    if (!boot || typeof boot.setVirtualTime !== 'function') return false;
+    try {
+      boot.setVirtualTime(timestampForIndex(frameIndex));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function dispose() {
+    if (disposed) return { disposed: true, alreadyDisposed: true };
+    disposed = true;
+    for (const id of [...pending.keys()]) cancelFrame(id);
+    pending.clear();
+    return { disposed: true, alreadyDisposed: false };
+  }
+
+  return {
+    requestFrame,
+    cancelFrame,
+    syncBootClock,
+    dispose,
+    isDisposed: () => disposed,
+    timestampForIndex,
+    getStats() {
+      return {
+        seed,
+        stepMs,
+        frameIndex,
+        pending: pending.size,
+        disposed,
+        nextTimestamp: timestampForIndex(frameIndex),
+      };
+    },
+  };
+}
+
+/**
+ * Present the virtual game window as standalone (M816, M796 gap #4): patch
+ * `win.parent` / `win.top` to the window itself *before* any game script
+ * runs, so iframe checks (`window.parent !== window`) read top-level exactly
+ * like a standalone Chrome original and hub-exit affordances stay hidden
+ * (boxhead's embedded-only「返回游戏厅」label swap, fruit-ninja's footer exit
+ * button). The embedded parent proxy (and its postMessage sink) is left
+ * untouched — only the window's own parent/top references move, mirroring
+ * the self-references a top-level window carries. Best-effort: a frozen or
+ * throwing window keeps its presentation and boot proceeds (the resolved
+ * flag is still recorded on the sample). Returns true when the patch took.
+ */
+export function applyStandalonePresentationToVirtualWindow(winRef) {
+  if (!isObjectLike(winRef)) return false;
+  try {
+    winRef.parent = winRef;
+  } catch { /* frozen window: keep the embedded presentation */ }
+  try {
+    winRef.top = winRef;
+  } catch { /* frozen window: keep the embedded presentation */ }
+  return winRef.parent === winRef && winRef.top === winRef;
 }
 
 // Stage canvas ids preferred by `readStageBackingSize` (M738 round 2): a
@@ -1177,6 +1364,27 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  `createAirGameBoot` (default `false`); an explicit
  *                  `bootOptions.holdClockWhileMediaGated` wins. Recorded on
  *                  the sample as `bootOptions.holdClockWhileMediaGated`.
+ *   embedded       iframe presentation (default `true`): `false` (or
+ *                  `standalone: true`) patches the virtual window's
+ *                  parent/top to itself before game scripts run so hub-exit
+ *                  affordances stay hidden (M816, M796 gap #4). Recorded on
+ *                  the sample as `embedded`.
+ *   frozenClockMs  frozen-clock capture seed (M816, M796 gap #5): a finite
+ *                  non-negative number (capped at `FROZEN_CLOCK_MAX_MS`)
+ *                  forwarded as the boot's `virtualTime` so the game-visible
+ *                  clock pins for deterministic canvas-phase captures; `true`
+ *                  pins at 0 (also via the `frozenClock: true` shorthand).
+ *                  An explicit `bootOptions.virtualTime` wins. Recorded on
+ *                  the sample as `frozenClockMs` (null when unset/junk).
+ *                  Frozen mode also installs a deterministic frame driver
+ *                  (M816 round 2): `deps.requestFrame` still defers to a real
+ *                  host rAF but synthesizes tick timestamps
+ *                  `seed + frameIndex * 16`, and the boot clock is scrubbed
+ *                  via `setVirtualTime` so the phase holds through the
+ *                  runner's real capture path. A caller-supplied
+ *                  `deps.requestFrame` wins verbatim (recorded as
+ *                  `frozenClockDriver: 'caller'`; installed synthesis is
+ *                  `'installed'`).
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -1213,6 +1421,15 @@ export async function bootSampleInPage(options = {}) {
     // M812: runner-resolved audio request (filled when boot options are built
     // below; stays null only for a sample that never reaches boot construction).
     audioRequested: null,
+    // M816: resolved embedded presentation + frozen-clock seed (filled when
+    // boot options are built below; true/null defaults mirror the runner page).
+    embedded: true,
+    frozenClockMs: null,
+    // M816 round 2: deterministic frozen-clock driver state. `installed`
+    // when the runner synthesized loop timestamps from the seed, `caller`
+    // when a caller-supplied deps.requestFrame won, null when unfrozen.
+    frozenClockDriver: null,
+    frozenClockFrames: 0,
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -1425,8 +1642,25 @@ export async function bootSampleInPage(options = {}) {
   }
 
   sample.refreshDiagnostics = () => refresh().diagnostics;
+  // M816 round 2: the frozen-clock driver is built below next to the boot
+  // options (after `boot` exists); the dispose closure reaches it through
+  // this ref so teardown order stays driver-then-boot.
+  const frozenDriverRef = { current: null };
+  function refreshFrozenClockStats() {
+    const driver = frozenDriverRef.current;
+    if (!driver) return;
+    try {
+      sample.frozenClockFrames = driver.getStats().frameIndex;
+    } catch {
+      // Keep the last recorded count.
+    }
+  }
+
   sample.dispose = () => {
     removePageListeners();
+    // M816 round 2: drop any pending synthesized tick before disposing the
+    // boot so a late host rAF can never render into a disposed boot.
+    try { if (frozenDriverRef.current) frozenDriverRef.current.dispose(); } catch { /* ignore */ }
     try {
       return boot && typeof boot.dispose === 'function' ? boot.dispose() : { disposed: false };
     } catch {
@@ -1463,8 +1697,13 @@ export async function bootSampleInPage(options = {}) {
         ? { renderScale: options.pinRenderScale } : {}),
       ...(typeof options.pinAutoQuality === 'boolean' ? { autoQuality: options.pinAutoQuality } : {}),
     };
+    // M816 (M796 gap #4): standalone presentation is patched onto the virtual
+    // window before the first game script can run its iframe check.
+    const embeddedPresentation = resolveEmbeddedPresentation(options);
+    sample.embedded = embeddedPresentation;
     const evaluator = (code, winRef, meta) => {
       installVirtualErrorHooks(winRef);
+      if (!embeddedPresentation) applyStandalonePresentationToVirtualWindow(winRef);
       // M738: pin deterministically before the first game script reads its settings.
       sample.qualityPin = applyQualityPinToVirtualWindow(winRef, qualityPinRequest);
       if (customEvaluator) return customEvaluator(code, winRef, meta);
@@ -1505,6 +1744,71 @@ export async function bootSampleInPage(options = {}) {
       holdClockWhileMediaGated: bootOptions.holdClockWhileMediaGated === true,
       ...(callerAudio !== undefined ? { audio: callerAudio } : (options.audio !== undefined && options.audio !== null ? { audio: options.audio } : {})),
     };
+    // M816 (M796 gap #5): frozen-clock capture. An explicit
+    // `bootOptions.virtualTime` (already spread) wins verbatim and is recorded
+    // when it sanitises; otherwise the top-level `frozenClockMs` request (or
+    // the `frozenClock: true` boolean shorthand) pins the boot virtual clock
+    // at that seed. Unset/junk leaves the live clock untouched.
+    const callerVirtualTime = bootOptions.virtualTime !== undefined && bootOptions.virtualTime !== null
+      ? bootOptions.virtualTime
+      : undefined;
+    const frozenClockRequest = options.frozenClockMs !== undefined && options.frozenClockMs !== null
+      ? options.frozenClockMs
+      : (options.frozenClock === true ? true : undefined);
+    const frozenClockMs = callerVirtualTime !== undefined
+      ? sanitizeFrozenClockMs(callerVirtualTime === true ? 0 : callerVirtualTime)
+      : sanitizeFrozenClockMs(frozenClockRequest);
+    sample.frozenClockMs = frozenClockMs;
+    if (callerVirtualTime === undefined && frozenClockMs !== null) {
+      bootOptions.virtualTime = frozenClockMs;
+    }
+    // M816 round 2 (M796 gap #5): in frozen mode the runner owns frame
+    // scheduling. A `virtualTime` seed alone does not hold the phase: the
+    // boot frame loop ticks over the raw host rAF and the boot clock honors
+    // every finite explicit timestamp verbatim, so the first real Chrome
+    // rAF timestamp supersedes the seed. Install a deterministic
+    // `deps.requestFrame` that still defers to a real host rAF (compositor
+    // present + CDP screenshot keep working) but invokes the loop callback
+    // with synthesized timestamps `seed + frameIndex * 16`. A caller-
+    // supplied `deps.requestFrame` wins verbatim and is recorded as
+    // `caller`; a supplied half is completed with the host pass-through so
+    // synthesized and host timestamps never mix. Skipped when the caller
+    // pinned `virtualTime: false` (live clock) — frozenClockMs sanitises
+    // that to null above, so only a real seed lands here.
+    let frozenDriver = null;
+    if (frozenClockMs !== null) {
+      const callerDeps = isObjectLike(bootOptions.deps) && !Array.isArray(bootOptions.deps)
+        ? bootOptions.deps
+        : null;
+      const callerRequestFrame = callerDeps && typeof callerDeps.requestFrame === 'function'
+        ? callerDeps.requestFrame
+        : null;
+      const callerCancelFrame = callerDeps && typeof callerDeps.cancelFrame === 'function'
+        ? callerDeps.cancelFrame
+        : null;
+      if (callerRequestFrame) {
+        sample.frozenClockDriver = 'caller';
+      } else {
+        const hostRequestFrame = typeof env.requestAnimationFrame === 'function'
+          ? (cb) => env.requestAnimationFrame(cb)
+          : null;
+        const hostCancelFrame = typeof env.cancelAnimationFrame === 'function'
+          ? (id) => env.cancelAnimationFrame(id)
+          : null;
+        frozenDriver = createFrozenFrameDriver({
+          seed: frozenClockMs,
+          schedule: hostRequestFrame,
+          cancelHostFrame: hostCancelFrame,
+        });
+        frozenDriverRef.current = frozenDriver;
+        bootOptions.deps = {
+          ...(callerDeps || {}),
+          requestFrame: frozenDriver.requestFrame,
+          cancelFrame: callerCancelFrame || frozenDriver.cancelFrame,
+        };
+        sample.frozenClockDriver = 'installed';
+      }
+    }
     if (options.preserveDrawingBuffer === true) {
       const callerAttrs = isObjectLike(bootOptions.contextAttributes) && !Array.isArray(bootOptions.contextAttributes)
         ? bootOptions.contextAttributes
@@ -1540,14 +1844,26 @@ export async function bootSampleInPage(options = {}) {
     boot = createBoot(bootInput);
     win.__airSampleBoot = boot;
     await boot.init();
+    // M816 round 2: in frozen mode the boot clock starts at the seed; scrub
+    // it there explicitly so pre-start reads (init-time game code) and the
+    // first loop tick share the frozen phase instead of the first real
+    // host rAF timestamp. Best-effort: caller-driven loops and live clocks
+    // skip this.
+    if (frozenDriver) frozenDriver.syncBootClock(boot);
     await boot.start();
+    refreshFrozenClockStats();
 
     const requestFrame = typeof env.requestAnimationFrame === 'function'
       ? (cb) => env.requestAnimationFrame(cb)
       : (cb) => setTimeout(cb, 16);
+    // Frozen mode waits on the real host rAF (compositor still advances) but
+    // budgets on real elapsed time from the page clock, never on the frozen
+    // game clock — otherwise a synthesized timeline could spin the raw
+    // loop forever after the wall budget expires (or instant-timeout).
     const deadline = nowMsFrom(globals) + timeoutMs;
     for (;;) {
       refresh();
+      refreshFrozenClockStats();
       const diagnosticFailure = sampleFailureFromDiagnostics(sample.diagnostics, runtimeErrors);
       if (diagnosticFailure) {
         throw sampleError(SAMPLE_ERROR_CODES.SCRIPT_FAILED, `sample boot reported failures: ${diagnosticFailure}`);
@@ -1560,6 +1876,13 @@ export async function bootSampleInPage(options = {}) {
         );
       }
       await new Promise((resolve) => { requestFrame(() => resolve()); });
+      // Keep the pinned game clock on the frozen sequence between frames:
+      // the next synthesized tick timestamp is the instant games presenting
+      // right now (and the screenshot settling on this frame) must read.
+      if (frozenDriver) {
+        frozenDriver.syncBootClock(boot);
+        refreshFrozenClockStats();
+      }
     }
 
     refresh();

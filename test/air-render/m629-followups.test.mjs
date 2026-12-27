@@ -72,7 +72,7 @@ test('M629 stroke huge width: clamped to MAX_TEXT_STROKE_WIDTH_PX, finite in Flo
   const hugeRadius = createInstanceFields(glyphSpec({
     textStroke: { width: 2, color: [1, 0, 0, 1], sdfRadius: 1e9 },
   }));
-  assert.equal(hugeRadius.aExtra[1], MAX_TEXT_STROKE_WIDTH_PX);
+  assert.equal(hugeRadius.aExtra[1], 1.0); // M820: explicit radii clamp to [0.25, 1.0] (AA scale)
   // Ordinary widths are untouched by the clamp.
   const normal = createInstanceFields(glyphSpec({ textStroke: { width: 2.5, color: [1, 0, 0, 1] } }));
   assert.equal(normal.aExtra[0], 2.5);
@@ -88,7 +88,7 @@ test('M629 stroke hostile getters: degrade to no-stroke, never throw', () => {
   const evilRadius = { width: 2, color: [1, 0, 0, 1], get sdfRadius() { throw new Error('boom'); } };
   const f3 = createInstanceFields(glyphSpec({ textStroke: evilRadius }));
   assert.equal(hasStroke(f3), true);
-  assert.equal(f3.aExtra[1], 1.5);
+  assert.equal(f3.aExtra[1], 1.0); // M820: hostile radius degrades to narrowed default
 });
 
 test('M629 gradient repeat: explicit aExtra path keeps GRADIENT_REPEAT', () => {

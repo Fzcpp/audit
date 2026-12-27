@@ -445,10 +445,17 @@ defineGrammar('listStylePosition', keywordsOnly(['inside', 'outside']));
 defineGrammar('objectFit', keywordsOnly(['fill', 'contain', 'cover', 'none', 'scale-down']));
 defineGrammar('userSelect', keywordsOnly(['auto', 'text', 'none', 'contain', 'all']));
 defineGrammar('resize', keywordsOnly(['none', 'both', 'horizontal', 'vertical', 'block', 'inline']));
+// M856 表格五长手（M823 核对补齐）：table-layout auto|fixed；
+// border-collapse collapse|separate；empty-cells show|hide；
+// caption-side 按 CSS Tables 3 全集（top/bottom/left/right/block-start/
+// block-end/inline/inline-start/inline-end，与 field-mapper vec-layout
+// 的 caption-side 枚举同口径），此前注册表仅 top|bottom 会拒收合法值。
 defineGrammar('tableLayout', keywordsOnly(['auto', 'fixed']));
 defineGrammar('borderCollapse', keywordsOnly(['collapse', 'separate']));
 defineGrammar('emptyCells', keywordsOnly(['show', 'hide']));
-defineGrammar('captionSide', keywordsOnly(['top', 'bottom']));
+defineGrammar('captionSide', keywordsOnly([
+  'top', 'bottom', 'left', 'right', 'block-start', 'block-end', 'inline', 'inline-start', 'inline-end',
+]));
 defineGrammar('writingMode', keywordsOnly(['horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr']));
 defineGrammar('contain', keywordsOnly(
   ['none', 'strict', 'content', 'size', 'inline-size', 'layout', 'style', 'paint'],
@@ -472,6 +479,75 @@ defineGrammar('backfaceVisibility', keywordsOnly(['visible', 'hidden']));
 defineGrammar('perspective', oneOfOr(['none'], lengthNonNeg));
 defineGrammar('transform', (v) => isTransformList(v));
 defineGrammar('all', () => false);
+
+// ---- background 长手（M827）：permissive-token 语法（逗号列表逐层校验） ----
+function bgLayerTokens(v) {
+  const out = [];
+  let depth = 0; let quote = null; let cur = '';
+  const s = String(v);
+  for (const c of s) {
+    if (quote) { cur += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    if (c === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out.map((t) => t.trim());
+}
+function bgImageTokenOk(tok) {
+  const low = tok.toLowerCase();
+  if (low === 'none') return true;
+  if (/^-?[a-z][a-z0-9-]*\($/i.test(tok)) return false;
+  if (!tok.includes('(') || !tok.endsWith(')')) return false;
+  return /^(url|linear-gradient|radial-gradient|conic-gradient|repeating-linear-gradient|repeating-radial-gradient|repeating-conic-gradient|image-set|cross-fade|element|paint)\(/i.test(tok);
+}
+defineGrammar('backgroundImage', (v) => {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => l !== '' && bgImageTokenOk(l));
+});
+const BG_POSITION_OK = (tok) => /^(left|right|top|bottom|center)$/i.test(tok) || /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[a-z%]+)?$/i.test(tok);
+function bgPositionOk(v) {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => {
+    const toks = l.split(/\s+/).filter(Boolean);
+    return toks.length >= 1 && toks.length <= 2 && toks.every(BG_POSITION_OK);
+  });
+}
+defineGrammar(['backgroundPositionX', 'backgroundPositionY'], bgPositionOk);
+defineGrammar('backgroundPosition', (v) => {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => {
+    const toks = l.split(/\s+/).filter(Boolean);
+    return toks.length >= 1 && toks.length <= 4 && toks.every(BG_POSITION_OK);
+  });
+});
+defineGrammar('backgroundSize', (v) => {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => {
+    const toks = l.split(/\s+/).filter(Boolean);
+    if (toks.length === 1) return /^(auto|cover|contain)$/i.test(toks[0]) || toks.every(BG_POSITION_OK);
+    if (toks.length === 2) return toks.every((t) => /^auto$/i.test(t) || BG_POSITION_OK(t)) && !( /^(cover|contain)$/i.test(toks[0]) || /^(cover|contain)$/i.test(toks[1]) );
+    return false;
+  });
+});
+defineGrammar('backgroundRepeat', (v) => {
+  const layers = bgLayerTokens(v);
+  const ok = new Set(['repeat', 'repeat-x', 'repeat-y', 'no-repeat', 'space', 'round']);
+  return layers.length >= 1 && layers.every((l) => {
+    const toks = l.split(/\s+/).filter(Boolean);
+    return toks.length >= 1 && toks.length <= 2 && toks.every((t) => ok.has(t.toLowerCase()));
+  });
+});
+defineGrammar('backgroundAttachment', (v) => {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => /^(scroll|fixed|local)$/i.test(l.trim()));
+});
+defineGrammar(['backgroundOrigin', 'backgroundClip'], (v) => {
+  const layers = bgLayerTokens(v);
+  return layers.length >= 1 && layers.every((l) => /^(border-box|padding-box|content-box|text)$/i.test(l.trim()));
+});
 
 export const LONGHAND_GRAMMAR_PROPERTIES = Object.freeze([...GRAMMARS.keys()]);
 

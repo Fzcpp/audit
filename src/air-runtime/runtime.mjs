@@ -2370,7 +2370,14 @@ export function createAirRuntime(deps) {
       phase = 'composite';
       if (composite) {
         if (!drawSegments) {
-          compositePresentFn(compositeCtx);
+          // M866 G1: legacy/post-draw present must fail closed on a composite
+          // failure result, matching the segmented path above. Classic void
+          // hooks (undefined result) and `{ ok: true }` stay successful.
+          const compositeResult = compositePresentFn(compositeCtx);
+          if (compositeResult && typeof compositeResult === 'object' && compositeResult.ok === false) {
+            throw compositeResult.error
+              || new Error(`air-runtime: composite failed${typeof compositeResult.code === 'string' ? ` (${compositeResult.code})` : ''}`);
+          }
         }
       }
 
@@ -2524,6 +2531,16 @@ export function createAirRuntime(deps) {
     }
     scheduler.stop();
     animState = makeAnimationState();
+    // M866 G5: full unmount so the runtime can be re-initialised. Clearing
+    // root/mounted (and per-mount dirty/render-only state) makes a later
+    // init() start clean instead of throwing "already initialized".
+    mounted = false;
+    root = null;
+    fullResolve = false;
+    styleDirty = false;
+    layoutDirty = false;
+    renderOnlyDirty = false;
+    dirtyNodes.clear();
     return true;
   }
 

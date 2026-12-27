@@ -40,6 +40,10 @@
  * - 具体 clip-path（M788）：plan/spec 携带 resolvedClipPath 时经 clip 数据纹理
  *   （uClipTable/uClipScroll，TEXTURE_UNIT_CLIP）按槽绘制，clippedInstances
  *   计入 lastFrame；无 clip 的帧绘制路径不变。
+ * - CSS outline 空心带（M852）：plan item 携带 `outline` 对象（或扁平
+ *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
+ *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
+ *   按 aExtra [width, offset, ...] 打包。无 outline 的帧绘制路径不变。
  */
 
 import {
@@ -66,6 +70,7 @@ import {
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
   expandBoxShadowSpecs,
+  expandOutlineSpecs,
   expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
@@ -316,8 +321,10 @@ function planItemRequiresCanonicalization(item) {
   // (the raw resolver/plan array form, which `packRenderPlan` writes as a
   // plain fill with no shadow slots) needs the same repack so its layers
   // become OUTER/INSET_SHADOW instances instead of vanishing.
+  if (planItemHasGlyphGradient(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
+  if (planItemHasOutline(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
@@ -329,6 +336,19 @@ function planItemRequiresCanonicalization(item) {
 // expansion guardrails (box-shadow carriers, transparent fills, missing
 // rects) live in expandGlyphTextShadowSpecs, so a non-expanding item keeps
 // returning false here and never forces a needless repack.
+// M820: a GLYPH plan item carrying a textGradient source must go through
+// the repack path so createInstanceFields interns its stops and stamps
+// GLYPH_GRADIENT_FILL (mirrors the text-shadow/box-shadow repack triggers).
+function planItemHasGlyphGradient(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const tg = item.textGradient !== undefined ? item.textGradient : (inner ? inner.textGradient : undefined);
+    if (tg === undefined || tg === null) return false;
+    const kind = item.kind !== undefined ? Math.round(finiteNumber(item.kind, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+    return kind === RENDER_KIND.GLYPH;
+  } catch (_e) { return false; }
+}
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
@@ -342,6 +362,33 @@ function planItemHasBoxShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
     return expandBoxShadowSpecs(item).length > 1;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M852: a plan item carrying a paintable CSS outline (an `outline`
+// object/string/tuple or flat outlineWidths, or a pure `role: 'outline'`
+// band item with width/offset in extra/aExtra) must go through the repack
+// path so `_repackLegacyPlanItems` expands it into an OUTLINE band instance
+// + fill instead of silently dropping the declaration. The expansion
+// guardrail (style/width/color validity) lives in expandOutlineSpecs, so
+// a non-painting outline (none/hidden/non-solid/zero-width/transparent)
+// keeps returning false and never forces a needless repack. A pure
+// role:'outline' item itself never expands; it repacks only when its
+// packed slots lack the OUTLINE bit (checked here via the flag word).
+function planItemHasOutline(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    if (expandOutlineSpecs(item).length > 1) return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+    if (role !== 'outline') return false;
+    const flags = Math.round(finiteNumber(item.flags, 0));
+    if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
+    if ((flagsInner & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    return true;
   } catch (_e) {
     return false;
   }
@@ -1261,6 +1308,7 @@ export class WebGL2InstancedRenderer {
         else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
+      if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) out.needGrad = true; // M820
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
         const page = Math.round(instances[base + PARAMS_OFFSET + 1]);

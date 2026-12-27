@@ -98,9 +98,16 @@
  * Pure JS: no host builtin imports, no host globals. Duck-typed nodes
  * ({nodeType, tagName/_tagLower, childNodes, _attrs Map, attributes Map,
  * getAttributeNames/getAttribute, style}) work as well as real VNodes.
+ *
+ * M841 exports svgIntrinsicSizeOf / svgAspectRatioOf (authored
+ * width/height attributes, else the viewBox size/aspect with a single
+ * authored axis rescaled through the viewBox ratio) and svgCssWidthPxOf
+ * (definite CSS width from a StyleRecord / resolver / inline style,
+ * convertible px/rem/em only) so layout and raster sizing can treat a
+ * viewBox-only inline <svg> as a replaced box with a real intrinsic size.
  */
 
-import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { STYLE_U32, UNIT, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import {
@@ -187,6 +194,18 @@ const RESOLVED_KEYWORD_PROPS = Object.freeze([
   'dominant-baseline', 'alignment-baseline', 'baseline-shift',
   'mix-blend-mode', 'display', 'overflow',
 ]);
+// M830: non-paint numeric/length presentation props whose standalone
+// presentation-attribute / emitted-override form cannot carry a `var()`
+// token (browsers drop it), so a resolvable token — defined name or
+// literal fallback — substitutes strictly, like the opacity family
+// (M742-r2). Paint props (`fill`/`stroke`/`stop-color`/… in BAKE_PROPS)
+// keep the P2-2 authored-token contract instead.
+const STRICT_VAR_PROPS = new Set([
+  'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
+  'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
+  'font-size', 'letter-spacing', 'word-spacing',
+]);
+
 // M720: URL-valued reference props. Only local fragment / safe data:image
 // url(...) targets survive the paint sanitizer (external targets fail
 // closed, keeping the authored attribute); unlike fill/stroke there is no
@@ -1344,6 +1363,152 @@ function sanitizeResolvedPresentationValue(prop, raw) {
   return sanitizeCssPaintValue(raw);
 }
 
+// M830: substitute concretely-resolvable `var()` tokens inside
+// `<style>` rule declarations. The pass is deliberately narrow: only
+// tokens that resolve to var-free text (defined name, or a nested-var
+// fallback that itself resolves — the non-strict `resolveVarTokens`
+// contract) are rewritten, and only in declarations for paint/text
+// presentation props plus the opacity/numeric sets. Literal fallbacks
+// (`var(--x, #f00)`) keep their authored token: standalone CSS resolves
+// those itself. This covers scopes that exist only via
+// `options.customProps` (never emitted into the standalone markup),
+// which previously left `<style>` rules dangling `var(--x)` with no
+// definition anywhere in the output. Rewritten values must still pass
+// the paint sanitizer, so a scope value carrying a URL can never smuggle
+// one into a paint declaration; the `<style>` safety gates run after.
+const STYLE_VAR_PROPS = new Set([
+  'fill', 'stroke', 'color', 'stop-color', 'flood-color', 'lighting-color',
+  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+  ...STRICT_VAR_PROPS,
+  'font-family', 'font-weight', 'font-style', 'text-anchor', 'visibility',
+]);
+
+function rewriteStyleVarTokens(text, scope) {
+  const s = String(text ?? '');
+  if (!scope || typeof scope.get !== 'function' || scope.size === 0) return s;
+  if (!/var\(/i.test(s)) return s;
+  // Reuse the paint-fallback declaration walk: it already finds
+  // `prop: value` spans inside rule bodies (strings/comments aware).
+  // Here we only need the span list; collect it with the same scan.
+  const len = s.length;
+  const spans = [];
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let atDeclStart = false;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) { i += 2; continue; }
+        i += 1;
+        if (c === q) break;
+      }
+      i += 1;
+      atDeclStart = false;
+      continue;
+    }
+    if (ch === '{') { braceDepth += 1; parenDepth = 0; atDeclStart = true; i += 1; continue; }
+    if (ch === '}') { braceDepth = Math.max(0, braceDepth - 1); atDeclStart = false; i += 1; continue; }
+    if (ch === ';' && parenDepth === 0) { atDeclStart = true; i += 1; continue; }
+    if (ch === '(') { parenDepth += 1; i += 1; continue; }
+    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); i += 1; continue; }
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (atDeclStart && braceDepth > 0 && parenDepth === 0) {
+      atDeclStart = false;
+      const nameStart = i;
+      while (i < len && /[A-Za-z-]/.test(s[i])) i += 1;
+      const propLower = s.slice(nameStart, i).toLowerCase();
+      let colonPos = i;
+      while (colonPos < len && /\s/.test(s[colonPos])) colonPos += 1;
+      if (STYLE_VAR_PROPS.has(propLower) && s[colonPos] === ':') {
+        const valStart = colonPos + 1;
+        let j = valStart;
+        let depth = 0;
+        let valueEnd = -1;
+        while (j < len) {
+          const cj = s[j];
+          if (cj === '/' && s[j + 1] === '*') {
+            const end = s.indexOf('*/', j + 2);
+            j = end < 0 ? len : end + 2;
+            continue;
+          }
+          if (cj === '"' || cj === "'") {
+            const q = cj;
+            j += 1;
+            while (j < len) {
+              const c = s[j];
+              if (c === '\\' && j + 1 < len) { j += 2; continue; }
+              j += 1;
+              if (c === q) break;
+            }
+            j += 1;
+            continue;
+          }
+          if (cj === '(') { depth += 1; j += 1; continue; }
+          if (cj === ')') {
+            if (depth === 0) { valueEnd = j; break; }
+            depth -= 1;
+            j += 1;
+            continue;
+          }
+          if (depth === 0 && (cj === ';' || cj === '}')) { valueEnd = j; break; }
+          j += 1;
+        }
+        if (valueEnd < 0) valueEnd = len;
+        spans.push({ start: valStart, end: valueEnd, prop: propLower });
+        i = valueEnd;
+        atDeclStart = s[valueEnd] === ';';
+        continue;
+      }
+      i = nameStart + 1;
+      continue;
+    }
+    atDeclStart = false;
+    i += 1;
+  }
+  if (spans.length === 0) return s;
+  let out = '';
+  let last = 0;
+  let changed = false;
+  for (const span of spans) {
+    const rawVal = s.slice(span.start, span.end);
+    if (!/var\(/i.test(rawVal)) continue;
+    let impSuffix = '';
+    let core = rawVal;
+    const impMatch = /\s*!\s*important\s*$/i.exec(rawVal);
+    if (impMatch) {
+      impSuffix = ' !important';
+      core = rawVal.slice(0, impMatch.index);
+    }
+    const sub = resolveVarTokens(core.trim(), scope);
+    if (sub === core.trim() || /var\(/i.test(sub)) continue;
+    const check = span.prop === 'font-family'
+      ? sanitizeFontFamilyValue(sub)
+      : sanitizeCssPaintValue(sub);
+    if (check === null) continue;
+    const before = span.start > 0 ? s[span.start - 1] : '';
+    const after = span.end < len ? s[span.end] : '';
+    const lead = /\s/.test(before) ? '' : ' ';
+    const tail = !after || after === ';' || /\s/.test(after) ? '' : ' ';
+    out += s.slice(last, span.start);
+    out += `${lead}${check}${impSuffix}${tail}`;
+    last = span.end;
+    changed = true;
+  }
+  if (!changed) return s;
+  out += s.slice(last);
+  return out;
+}
+
 function rewriteStylePaintFallbacks(text) {
   const s = String(text ?? '');
   const len = s.length;
@@ -2184,6 +2349,252 @@ function resolveStyleFor(node, resolveStyle) {
  * scope serializeSvgNode builds from `options.customProps`. Returns the
  * scope for chaining.
  */
+function attrValueFor(node, lowerName) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute(lowerName);
+      if (typeof v === 'string') return v;
+      if (v !== null && v !== undefined) return String(v);
+    } catch { /* fall through to attribute maps */ }
+  }
+  const maps = [];
+  if (node && node._attrs instanceof Map) maps.push(node._attrs);
+  if (node && node.attributes instanceof Map) maps.push(node.attributes);
+  for (const map of maps) {
+    for (const [k, v] of map) {
+      if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+    }
+  }
+  if (node && node.attributes && typeof node.attributes === 'object'
+    && !(node.attributes instanceof Map)) {
+    for (const k of Object.keys(node.attributes)) {
+      if (String(k).toLowerCase() === lowerName) {
+        const v = node.attributes[k];
+        return v == null ? '' : String(v);
+      }
+    }
+  }
+  return null;
+}
+
+function parseSvgLengthAttr(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Intrinsic (natural) size of an inline `<svg>` root (M841): the authored
+ * `width`/`height` attributes when both are absolute lengths, otherwise the
+ * `viewBox` width/height when both are positive. A single authored axis
+ * plus a viewBox rescales the other axis through the viewBox aspect
+ * (SVG2 §5.7: a definite width/height attribute with a viewBox derives the
+ * complementary intrinsic dimension by the ratio), so `width='32'
+ * viewBox='0 0 100 50'` is intrinsically 32x16; no usable pair yields null.
+ * A lone aspect (one authored axis, no viewBox) is NOT returned as a size —
+ * that shape still carries aspect information via `svgAspectRatioOf`.
+ * Fractional viewBox dimensions are preserved (no rounding): CSS aspect
+ * derivation uses the exact ratio, and callers that need integer raster
+ * pixels round at their own boundary.
+ */
+export function svgIntrinsicSizeOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  const vbRaw = attrValueFor(node, 'viewbox');
+  let vbW = null;
+  let vbH = null;
+  if (typeof vbRaw === 'string') {
+    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
+      && parts[2] > 0 && parts[3] > 0) {
+      vbW = parts[2];
+      vbH = parts[3];
+    }
+  }
+  const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
+  const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
+  if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+  if (vbW !== null) {
+    if (attrW !== null) return { width: attrW, height: (attrW * vbH) / vbW };
+    if (attrH !== null) return { width: (attrH * vbW) / vbH, height: attrH };
+    return { width: vbW, height: vbH };
+  }
+  return null;
+}
+
+/**
+ * Aspect ratio (width/height) of an inline `<svg>` root (M841): the
+ * viewBox aspect when the viewBox has positive dimensions, otherwise the
+ * authored width/height pair aspect. Unlike `svgIntrinsicSizeOf` this
+ * still yields a ratio for the one-authored-axis shape (no viewBox),
+ * which is exactly the information CSS `height: auto` needs. Null when
+ * neither source determines a positive finite ratio.
+ */
+export function svgAspectRatioOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  const vbRaw = attrValueFor(node, 'viewbox');
+  if (typeof vbRaw === 'string') {
+    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
+      && parts[2] > 0 && parts[3] > 0) {
+      return { width: parts[2], height: parts[3] };
+    }
+  }
+  const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
+  const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
+  if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+  return null;
+}
+
+// M841: the resolved CSS width declaration of an <svg> root, read from the
+// same channels the serializer already consumes (a StyleRecord's WIDTH
+// slot via `resolveStyle`, a plain-object/resolver `effective` map, or an
+// inline style declaration). Only a definite value converts to a CSS pixel
+// length: PX lengths, and REM/EM against the supplied root font size
+// (callers without a root font size only get PX). Percentages, `min(...)`,
+// `var(...)`, `calc(...)`, AUTO/NONE and anything unparsable yield null so
+// the raster size falls back to the intrinsic size — never a throw.
+// `kind` classifies the outcome for callers that want to distinguish
+// "no width declared" from "declared but not convertible here";
+// `value` is the pixel length when `kind === 'px'`.
+function parseCssLengthPx(text, rootFontSize) {
+  const m = /^(\d+\.?\d*|\.\d+)(px|rem|em)?$/i.exec(text);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = (m[2] || 'px').toLowerCase();
+  if (unit === 'px') return n;
+  const base = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0
+    ? rootFontSize
+    : null;
+  return base === null ? null : n * base;
+}
+
+function recordLengthPx(record, unitSlot, rootFontSize) {
+  let unit;
+  let value;
+  try {
+    unit = readStyleU32(record, unitSlot);
+    value = readStyleF32(record, unitSlot + 1);
+  } catch { return null; }
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (unit === UNIT.PX) return n;
+  if ((unit === UNIT.REM || unit === UNIT.EM)
+    && typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0) {
+    return n * rootFontSize;
+  }
+  return null;
+}
+
+function cssWidthFromRaw(raw, rootFontSize) {
+  if (isStyleRecord(raw)) {
+    let unit = null;
+    try { unit = readStyleU32(raw, STYLE_U32.WIDTH_U); } catch { return null; }
+    if (unit === UNIT.AUTO || unit === UNIT.NONE) return null;
+    const px = recordLengthPx(raw, STYLE_U32.WIDTH_U, rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  if (raw && typeof raw === 'object') {
+    const v = raw.width !== undefined ? raw.width : raw['width'];
+    if (typeof v === 'string' && v.trim()) {
+      const px = parseCssLengthPx(v.trim(), rootFontSize);
+      return px !== null
+        ? { kind: 'px', value: px }
+        : { kind: 'unconvertible', value: null };
+    }
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      return { kind: 'px', value: v };
+    }
+  }
+  return null;
+}
+
+export function svgCssWidthPxOf(node, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
+  const rootFontSize = opts.rootFontSize;
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) {
+    return { kind: 'none', value: null };
+  }
+  // 1. StyleRecord / resolver channels (same sources rootEffectiveColor reads).
+  if (resolveStyle !== null && resolveStyle !== undefined) {
+    let raw = null;
+    try {
+      if (typeof resolveStyle === 'function') {
+        raw = resolveStyle(node);
+        const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+        if (fromRaw) return fromRaw;
+      }
+      else if (typeof resolveStyle.resolveNode === 'function') {
+        raw = resolveStyle.resolveNode(node);
+        if (raw === null || raw === undefined) {
+          // The live bridge returns the record from the assembly node; a
+          // resolver without a paired entry may still expose the width
+          // through its cascaded effective map.
+          const entry = readResolverEntry(resolveStyle, node);
+          if (entry && entry.effective instanceof Map && entry.effective.has('width')) {
+            const v = entry.effective.get('width');
+            if (typeof v === 'string' && v.trim()) {
+              const px = parseCssLengthPx(v.trim(), rootFontSize);
+              return px !== null
+                ? { kind: 'px', value: px }
+                : { kind: 'unconvertible', value: null };
+            }
+          }
+        } else if (isStyleRecord(raw)) {
+          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+          if (fromRaw) return fromRaw;
+        } else if (raw && typeof raw === 'object') {
+          const v = raw.width !== undefined ? raw.width : raw['width'];
+          if (typeof v === 'string' && v.trim()) {
+            const px = parseCssLengthPx(v.trim(), rootFontSize);
+            return px !== null
+              ? { kind: 'px', value: px }
+              : { kind: 'unconvertible', value: null };
+          }
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            return { kind: 'px', value: v };
+          }
+        }
+      } else if (typeof resolveStyle.get === 'function') {
+        raw = resolveStyle.get(node);
+        if (isStyleRecord(raw)) {
+          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+          if (fromRaw) return fromRaw;
+        }
+        if (raw && typeof raw === 'object') {
+          const v = raw.width !== undefined ? raw.width : raw['width'];
+          if (typeof v === 'string' && v.trim()) {
+            const px = parseCssLengthPx(v.trim(), rootFontSize);
+            return px !== null
+              ? { kind: 'px', value: px }
+              : { kind: 'unconvertible', value: null };
+          }
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            return { kind: 'px', value: v };
+          }
+        }
+      }
+    } catch { /* fall through to inline style */ }
+  }
+  // 2. Inline style declaration (node.style string/object, then the style
+  // attribute maps — the same precedence collectInlineDecls uses).
+  let decls = [];
+  try { decls = collectInlineDecls(node); } catch { decls = []; }
+  const win = winningInlineDecl(decls, 'width');
+  if (win && typeof win.value === 'string' && win.value.trim()) {
+    const px = parseCssLengthPx(win.value.trim(), rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  return { kind: 'none', value: null };
+}
+
 export function mergeCustomPropsIntoScope(scope, customProps) {
   if (!scope || typeof scope.set !== 'function') return scope;
   if (customProps === null || customProps === undefined) return scope;
@@ -2348,7 +2759,18 @@ function serializeStyleElement(node, ctx, tag) {
   for (const child of childrenOf(node)) {
     if (child && child.nodeType === 3) rawText += textDataOf(child);
   }
-  const text = rewriteStylePaintFallbacks(xmlSafeText(rawText));
+  // M830: substitute concretely-resolvable var() tokens against the
+  // scope in effect at this <style> element (boot scope above the svg
+  // root + ancestors' custom props down to here + this element's own
+  // inline customs — the same scope element serialization would use).
+  // Layering with the paint-fallback rewrite: var substitution runs
+  // first (a substituted paint value is then fallback-checked), and the
+  // external-url fallback recovery still applies to anything left.
+  const styleScope = new Map(ctx.varScope || undefined);
+  for (const d of sanitizeStyleDecls(collectInlineDecls(node))) {
+    if (d.prop.startsWith('--')) styleScope.set(d.prop, d.value);
+  }
+  const text = rewriteStylePaintFallbacks(rewriteStyleVarTokens(xmlSafeText(rawText), styleScope));
   const decoded = decodeCssForScan(text);
   if (/@import\b/i.test(decoded)
     || /expression\s*\(/i.test(decoded)
@@ -2525,7 +2947,10 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
       if (v === null || v === undefined) continue;
       if (OPACITY_PROPS.has(prop)) {
-        const n = parseOpacityValue(resolveVarsIn(v));
+        // M830: strict substitution (literal fallbacks consumed), mirroring
+        // the authored-attribute/inline opacity paths — the non-strict
+        // resolver parse dropped `var(--o, 0.7)` entirely.
+        const n = parseOpacityValue(resolveOpacityVarsIn(v));
         if (n === null) continue;
         if (prop === 'opacity'
           && resolved[RECORD_NORMALIZED]
@@ -2535,7 +2960,13 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         }
         v = fmtNum(n);
       } else {
-        const safe = sanitizeResolvedPresentationValue(prop, resolveVarsIn(v));
+        // M830: numeric/length props substitute strictly (literal
+        // fallbacks consumed) for the same standalone reason as opacity;
+        // paint props keep the non-strict P2-2 authored-token contract.
+        const safe = sanitizeResolvedPresentationValue(
+          prop,
+          STRICT_VAR_PROPS.has(prop) ? resolveOpacityVarsIn(v) : resolveVarsIn(v),
+        );
         if (safe === null) continue;
         if (prop === 'color' && inheritedOnlyColor) continue;
         // M720: an inherited-only cascade value must not clobber an
@@ -2597,6 +3028,20 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
       return null;
     }
+    // M830: inline declarations for numeric/length presentation props
+    // (`stroke-width: var(--w)`, `font-size: var(--fs, 14px)`) get the
+    // opacity-family treatment — strict substitution so a scope that
+    // only exists via `options.customProps`/resolver rawCustom still
+    // bakes concretely; an unresolvable token keeps its authored form
+    // (it sanitizes) instead of dropping the declaration.
+    if (STRICT_VAR_PROPS.has(propLower) && /var\(/i.test(d.value)) {
+      const sub = resolveOpacityVarsIn(d.value);
+      if (sub !== d.value && sanitizeCssDeclarationValue(sub) !== null) {
+        return { prop: d.prop, value: sub.trim(), important: d.important };
+      }
+      if (sanitizeCssDeclarationValue(sub) === null) return null;
+      return { prop: d.prop, value: sub, important: d.important };
+    }
     return d;
   }).filter((d) => d !== null);
 
@@ -2626,6 +3071,24 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (n !== null) {
       entry.value = fmtNum(n);
     } else if (!/var\(/i.test(sub) || sanitizeCssPaintValue(sub) === null) {
+      attrs.delete(propName);
+    } else {
+      entry.value = sub;
+    }
+  }
+  // M830: the same strict substitution for authored numeric/length
+  // presentation attributes (`stroke-width="var(--w)"` and friends).
+  // A substitution that no longer sanitizes drops the attribute (the
+  // opacity loop's fail-closed shape); an unresolvable token keeps its
+  // authored form.
+  for (const propName of STRICT_VAR_PROPS) {
+    const entry = attrs.get(propName);
+    if (!entry || overrides.has(propName)) continue;
+    if (!/var\(/i.test(entry.value)) continue;
+    const sub = resolveOpacityVarsIn(entry.value);
+    if (sub !== entry.value && sanitizeCssPaintValue(sub) !== null) {
+      entry.value = sub.trim();
+    } else if (sanitizeCssPaintValue(sub) === null) {
       attrs.delete(propName);
     } else {
       entry.value = sub;

@@ -758,6 +758,12 @@ export function createCompositePipeline(options = {}) {
     for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
       if (rawCtx[key] !== undefined) backdropCtx[key] = rawCtx[key];
     }
+    // M826: ctx-level blur controls (pipeline hosts pass these on the ctx,
+    // like scroll above). Per-call opts still win via `forward` below; the
+    // ctx values must not override an explicit call-opt value.
+    for (const key of ['tintColor', 'earlyRelease', 'levels', 'algorithm']) {
+      if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
+    }
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];

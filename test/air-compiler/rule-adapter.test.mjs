@@ -130,15 +130,15 @@ test('m621 keeps raw text when normalized color channels are invalid', () => {
 
 test('m621 skips selectors the runtime parser cannot express instead of throwing', () => {
   const { rules, skipped, stats } = adaptCompilerRulesToResolver([
-    compilerRule({ selectorKey: ':is(.a, .b)', order: 0 }),
+    compilerRule({ selectorKey: ':lang(en)', order: 0 }),
     compilerRule({ selectorKey: '.ok', order: 1 }),
     compilerRule({ selectorKey: 'svg|a', order: 2 }),
-    compilerRule({ selectorKey: 'li:nth-child(2n+1 of .item)', order: 3 }),
+    compilerRule({ selectorKey: ':dir(ltr)', order: 3 }),
   ]);
   assert.equal(rules.length, 1);
   assert.equal(rules[0].selector, '.ok');
   assert.equal(skipped.length, 3);
-  assert.deepEqual(skipped.map((s) => s.selectorKey), [':is(.a, .b)', 'svg|a', 'li:nth-child(2n+1 of .item)']);
+  assert.deepEqual(skipped.map((s) => s.selectorKey), [':lang(en)', 'svg|a', ':dir(ltr)']);
   assert.deepEqual(skipped.map((s) => s.order), [0, 2, 3]);
   assert.ok(skipped.every((s) => typeof s.reason === 'string' && s.reason.length > 0));
   assert.equal(stats.skippedRuleCount, 3);
@@ -219,9 +219,9 @@ test('m621 end-to-end: extractRulesFromPage output adapts and resolves', async (
   const extracted = await extractRulesFromPage(evaluateFn);
   const { rules, skipped, stats } = adaptExtractorResult(extracted);
   assert.equal(stats.inputRuleCount, 3);
-  assert.equal(rules.length, 2);
-  assert.equal(skipped.length, 1);
-  assert.equal(skipped[0].selectorKey, ':is(.a, .b)');
+  assert.equal(rules.length, 3);
+  assert.equal(skipped.length, 0);
+  assert.equal(rules[2].selector, ':is(.a, .b)');
   const card = resolveColor(rules, 'card');
   assert.ok(Math.abs(card[0] - 17 / 255) < 1e-6);
   const hsl = resolveColor(rules, 'hsl');

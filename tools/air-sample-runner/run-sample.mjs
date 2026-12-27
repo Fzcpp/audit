@@ -47,7 +47,8 @@
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
  *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
  *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
- *     [--audio|--no-audio] [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
+ *     [--audio|--no-audio] [--standalone|--embedded] [--frozen-clock <ms>|--freeze-clock|--no-frozen-clock]
+ *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -260,6 +261,27 @@ export function parsePinRenderScaleArg(raw) {
   return snapped;
 }
 
+// M816 (M796 gap #5): frozen-clock seed cap, shared with the runner page and
+// browser boot (one hour of virtual ms). `--frozen-clock <ms>` refuses junk
+// as a usage error, never silently snaps to 0.
+export const FROZEN_CLOCK_MAX_MS = 3600000;
+
+export function parseFrozenClockArg(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_MS) {
+    throw new Error(`--frozen-clock must be a finite non-negative number of ms (<= ${FROZEN_CLOCK_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+// M816 (M796 gap #5): sanitiser for a frozen-clock value arriving as a JSON
+// number (report/options/poll layer): finite non-negative within the cap
+// survives verbatim, anything else is null (never fabricated).
+export function sanitizeFrozenClockMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > FROZEN_CLOCK_MAX_MS) return null;
+  return value;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -311,6 +333,21 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       // M812 (M736-B3): the runner installs the WebAudio shim by default;
       // --no-audio is the explicit opt-out.
       case '--no-audio': options.audio = false; break;
+      // M816 (M796 gap #4): --standalone presents the virtual game window as
+      // top-level (hub-exit affordances hidden); --embedded keeps the default
+      // iframe presentation. Bare flags consume nothing.
+      case '--standalone': options.standalone = true; options.embedded = false; break;
+      case '--embedded': options.embedded = true; options.standalone = false; break;
+      // M816 (M796 gaps #4/#5): `--no-embedded` aliases --standalone;
+      // `--no-standalone` aliases --embedded.
+      case '--no-embedded': options.embedded = false; options.standalone = true; break;
+      case '--no-standalone': options.standalone = false; options.embedded = true; break;
+      // M816 (M796 gap #5): frozen-clock capture pin (0..FROZEN_CLOCK_MAX_MS).
+      // `--freeze-clock` is the zero-seed shorthand; `--no-frozen-clock`
+      // explicitly leaves the live clock (never consumes the next argument).
+      case '--frozen-clock': options.frozenClockMs = parseFrozenClockArg(next()); break;
+      case '--freeze-clock': options.frozenClockMs = 0; break;
+      case '--no-frozen-clock': options.frozenClockMs = null; break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
@@ -347,6 +384,11 @@ export function formatSampleHelp() {
     '  --no-hold-clock          Explicitly leave the held clock off (boot default)',
     '  --audio                  Install the WebAudio shim (default: installed; see --no-audio)',
     '  --no-audio               Opt out of the default WebAudio shim install (M812)',
+    '  --standalone             Present the virtual game window as top-level so hub-exit affordances stay hidden (M816; default: embedded)',
+    '  --embedded               Keep the default embedded (iframe) presentation (M816)',
+    '  --frozen-clock <ms>      Pin the boot virtual clock at <ms> for deterministic canvas-phase captures (M816 gap #5; default: live clock)',
+    '  --freeze-clock           Shorthand for --frozen-clock 0 (M816)',
+    '  --no-frozen-clock        Explicitly leave the live clock (M816)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
@@ -443,6 +485,10 @@ export function parseSamplePollValue(rawVal) {
     // M812: resolved audio request + forwarded boot flags from the in-page
     // runner (null when the page never published them — pre-M812 boots).
     audioRequested: typeof parsed.audioRequested === 'boolean' ? parsed.audioRequested : null,
+    // M816: resolved embedded presentation + frozen-clock seed (null when the
+    // page never published them — pre-M816 boots; junk never fabricates).
+    embedded: typeof parsed.embedded === 'boolean' ? parsed.embedded : null,
+    frozenClockMs: sanitizeFrozenClockMs(parsed.frozenClockMs),
     bootOptions: isObjectLike(parsed.bootOptions)
       ? {
         holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1134,6 +1180,21 @@ export function buildSampleReport(captured = {}, options = {}) {
   const effectiveHoldClock = sampleHoldClock !== null
     ? sampleHoldClock
     : opts.holdClockWhileMediaGated === true;
+  // M816 (M796 gaps #4/#5): effective embedded presentation + frozen-clock
+  // seed — page-reported values win over the CLI request (same round-2
+  // doctrine as the audio/hold-clock derivation above). Embedded defaults to
+  // `true` (the runner-page default); the frozen seed stays `null` (live
+  // clock) unless a sanitised value was actually published/requested.
+  const sampleEmbedded = sample && typeof sample.embedded === 'boolean' ? sample.embedded : null;
+  const effectiveEmbedded = sampleEmbedded !== null
+    ? sampleEmbedded
+    : !(opts.embedded === false || opts.standalone === true);
+  const sampleFrozenClockMs = sample && typeof sample.frozenClockMs === 'number'
+    ? sanitizeFrozenClockMs(sample.frozenClockMs)
+    : null;
+  const effectiveFrozenClockMs = sampleFrozenClockMs !== null
+    ? sampleFrozenClockMs
+    : sanitizeFrozenClockMs(opts.frozenClockMs);
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -1159,6 +1220,11 @@ export function buildSampleReport(captured = {}, options = {}) {
       // or `null` when every source was junk (never verbatim junk).
       holdClockWhileMediaGated: effectiveHoldClock,
       audio: effectiveAudio,
+      // M816: effective determinism config (page-reported values win — see
+      // the derivation above). `embedded` is always boolean; `frozenClockMs`
+      // is the sanitised seed or `null` for the live clock.
+      embedded: effectiveEmbedded,
+      frozenClockMs: effectiveFrozenClockMs,
     },
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
@@ -1173,6 +1239,10 @@ export function buildSampleReport(captured = {}, options = {}) {
     // reached boot construction); `bootOptions` is the forwarded-flag record
     // (`{ holdClockWhileMediaGated }`, plus `audio` when explicitly set).
     audioRequested: sampleAudioRequested,
+    // M816: the in-page resolved embedded presentation + frozen-clock seed
+    // (null when the page never published them — pre-M816 boots).
+    embedded: sampleEmbedded,
+    frozenClockMs: sampleFrozenClockMs,
     bootOptions: sampleBootOptions
       ? {
         holdClockWhileMediaGated: typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1565,6 +1635,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null,',
       '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null },',
       '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
+      '    embedded: typeof s.embedded === "boolean" ? s.embedded : null,',
+      '    frozenClockMs: typeof s.frozenClockMs === "number" ? s.frozenClockMs : null,',
       '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
@@ -1654,6 +1726,8 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.webhostErrorCount === 'number') sample.webhostErrorCount = Math.max(late.webhostErrorCount, sample.webhostErrorCount || 0);
         if (isObjectLike(late.qualityPin)) sample.qualityPin = late.qualityPin;
         if (typeof late.audioRequested === 'boolean') sample.audioRequested = late.audioRequested;
+        if (typeof late.embedded === 'boolean') sample.embedded = late.embedded;
+        if (typeof late.frozenClockMs === 'number') sample.frozenClockMs = late.frozenClockMs;
         if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
         partial.sample = sample;
       }
@@ -1761,6 +1835,18 @@ export function buildRunnerUrl(serverUrl, options) {
   }
   if (options.audio === false) {
     params.set('audio', '0');
+  }
+  // M816 (M796 gap #4): standalone presentation on request only
+  // (`--standalone` / `embedded: false`) — the default embedded presentation
+  // stays implicit so the runner page's resolved default applies.
+  if (options.embedded === false || options.standalone === true) {
+    params.set('embedded', '0');
+  }
+  // M816 (M796 gap #5): frozen-clock pin on request only (sanitised numeric
+  // seed; `--no-frozen-clock` leaves the live clock implicit).
+  const frozenClockMs = sanitizeFrozenClockMs(options.frozenClockMs);
+  if (frozenClockMs !== null) {
+    params.set('frozen-clock', String(frozenClockMs));
   }
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }

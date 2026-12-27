@@ -4,10 +4,12 @@
 // { AudioContext, webkitAudioContext, installOn(win), dispose, diagnostics }.
 // The returned AudioContext constructor builds a recorded node graph
 // (gain / oscillator / buffer-source / biquad / compressor / stereo-panner /
-// delay / analyser / channel merger+splitter) whose AudioParam automation is
+// panner / delay / analyser / channel merger+splitter) whose AudioParam automation is
 // captured event-by-event; nothing produces sound unless a real host sink is
 // injected via output.sink. installOn(window) wires AudioContext and
 // webkitAudioContext onto the given window-like object and returns an
+// (M865) createWaveShaper()/createConvolver() factories are available with
+// validated curve/buffer accessors.
 // uninstall handle; dispose() closes every created context and removes any
 // installed globals. diagnostics() snapshots context/node/buffer/decode and
 // graph-edge counts plus recent automation events.
@@ -37,9 +39,12 @@ import {
   DelayNodeShim,
   DestinationNodeShim,
   DynamicsCompressorNodeShim,
+  ConvolverNodeShim,
   GainNodeShim,
   OscillatorNodeShim,
+  PannerNodeShim,
   StereoPannerNodeShim,
+  WaveShaperNodeShim,
 } from './audio.mjs';
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -54,9 +59,12 @@ export {
   DelayNodeShim,
   DestinationNodeShim,
   DynamicsCompressorNodeShim,
+  ConvolverNodeShim,
   GainNodeShim,
   OscillatorNodeShim,
+  PannerNodeShim,
   StereoPannerNodeShim,
+  WaveShaperNodeShim,
 } from './audio.mjs';
 
 const MAX_AUTOMATION_LOG = 512;

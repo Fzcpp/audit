@@ -25,7 +25,11 @@
  * proportionally to the viewBox aspect (or the authored width/height pair
  * aspect when there is no usable viewBox) instead of falling back to the
  * raw other dimension; the scaled dimension is rounded to an integer
- * logical size.
+ * logical size. M841: with no explicit size, a definite CSS width
+ * (options.cssWidthPx, else the node's resolved/inline width) larger
+ * than the derived logical width upscales the raster to that display
+ * width (device size capped at MAX_DIM); explicit width/height always
+ * win over the CSS width.
  *
  * Entries are bounded by `maxEntries` (default 512, `Infinity` for
  * unbounded legacy behavior): before inserting a new entry, settled
@@ -38,7 +42,7 @@
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
 
-import { serializeSvgNode, svgToDataUrl } from './serialize.mjs';
+import { serializeSvgNode, svgToDataUrl, svgCssWidthPxOf } from './serialize.mjs';
 
 const DEFAULT_DPR = 1;
 const DEFAULT_MAX_ENTRIES = 512;
@@ -120,7 +124,7 @@ function parseAttrSize(value) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function deriveRasterSize(node, width, height) {
+function deriveRasterSize(node, width, height, cssWidthPx, dpr) {
   let w = width;
   let h = height;
   const vb = viewBoxSize(node);
@@ -135,6 +139,15 @@ function deriveRasterSize(node, width, height) {
   if ((h === null || h === undefined) && vb && vb.height > 0) h = vb.height;
   const explicitW = width !== null && width !== undefined;
   const explicitH = height !== null && height !== undefined;
+  // M841: exactly one authored axis + a usable viewBox rescales the
+  // missing axis through the viewBox aspect instead of taking the raw
+  // viewBox size for it (`width='32' viewBox='0 0 100 50'` => 32x16).
+  if (!explicitW && !explicitH && vb && vb.width > 0 && vb.height > 0
+    && ((authoredW !== null) !== (authoredH !== null))
+    && w !== null && w !== undefined && h !== null && h !== undefined) {
+    if (authoredW !== null) h = Math.round((w * vb.height) / vb.width);
+    else w = Math.round((h * vb.width) / vb.height);
+  }
   if (explicitW !== explicitH && w !== null && w !== undefined && h !== null && h !== undefined) {
     let ratioW = 0;
     let ratioH = 0;
@@ -155,6 +168,23 @@ function deriveRasterSize(node, width, height) {
       'BAD_DIMENSIONS',
       'createSvgRasterCache.rasterize: could not determine raster size (pass {width, height} or set viewBox/width/height on the node)',
     );
+  }
+  // M841: no explicit size + a definite CSS width larger than the derived
+  // logical width rasterizes at the CSS display size (capped so the
+  // device-pixel size stays within MAX_DIM) instead of upscaling a
+  // viewBox-sized bitmap ~9x. Explicit width/height always win.
+  if (!explicitW && !explicitH
+    && typeof cssWidthPx === 'number' && Number.isFinite(cssWidthPx) && cssWidthPx > 0
+    && w > 0 && h > 0) {
+    const cap = typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0
+      ? MAX_DIM / dpr
+      : MAX_DIM;
+    const targetW = Math.min(cssWidthPx, cap);
+    if (targetW > w) {
+      const targetH = Math.round((targetW * h) / w);
+      w = targetW;
+      if (targetH > 0) h = targetH;
+    }
   }
   return { width: w, height: h };
 }
@@ -293,7 +323,24 @@ export function createSvgRasterCache(options = {}) {
       );
     }
     const dpr = normalizeDpr(opts.dpr);
-    const base = deriveRasterSize(svgNode, opts.width, opts.height);
+    // M841: definite CSS display width for the no-explicit-size upscale
+    // (explicit options.cssWidthPx wins; else the node's resolved/inline
+    // width via svgCssWidthPxOf — unconvertible widths keep intrinsic).
+    let cssWidthPx = null;
+    if (typeof opts.cssWidthPx === 'number' && Number.isFinite(opts.cssWidthPx) && opts.cssWidthPx > 0) {
+      cssWidthPx = opts.cssWidthPx;
+    } else {
+      try {
+        const css = svgCssWidthPxOf(svgNode, {
+          resolveStyle: opts.resolveStyle,
+          rootFontSize: opts.rootFontSize,
+        });
+        if (css && css.kind === 'px' && css.value > 0) cssWidthPx = css.value;
+      } catch {
+        cssWidthPx = null;
+      }
+    }
+    const base = deriveRasterSize(svgNode, opts.width, opts.height, cssWidthPx, dpr);
     const { width, height } = normalizeRasterDims(base.width * dpr, base.height * dpr);
     const color = typeof opts.color === 'string' && opts.color.trim()
       ? opts.color.trim()

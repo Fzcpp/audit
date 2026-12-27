@@ -7,13 +7,15 @@
  * bubble after target), plus pure JS location/history with navigation hooks,
  * memory/injected localStorage + sessionStorage, timers (injected scheduler,
  * platform requestFrame loop, or host timer fallback), matchMedia over the
- * air-style media matcher, performance.now, navigator, viewport fields,
+ * viewport-env media evaluator (pointer/hover/aspect-ratio/orientation/
+ * reduced-motion/color-scheme/resolution aware), performance.now,
+ * navigator, viewport fields,
  * URLSearchParams, a virtual-element-safe ResizeObserver shim (native targets
  * forward to an injected native observer), console proxy and the script runner.
  * No host DOM globals, no dynamic code generation and no node: imports are
  * used in this module.
  */
-import { VEvent } from '../air-vnode/events.mjs';
+import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
 import { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
 import { createLocation } from './location.mjs';
 import { createHistory } from './history.mjs';
@@ -83,7 +85,65 @@ function normalizeViewport(input, fallback) {
   const width = Number.isFinite(widthRaw) && widthRaw >= 0 ? widthRaw : base.width;
   const height = Number.isFinite(heightRaw) && heightRaw >= 0 ? heightRaw : base.height;
   const dpr = Number.isFinite(dprRaw) && dprRaw > 0 ? dprRaw : base.dpr;
-  return { width, height, dpr };
+  // Pointer/hover/motion/scheme fields ride along verbatim (M857) so the
+  // media tracker can evaluate `(pointer: …)`, `(hover: …)`,
+  // `(prefers-reduced-motion: …)` and `(prefers-color-scheme: …)` against
+  // the live viewport. Copying respects key presence so `resize()` can
+  // tell a supplied field from an inherited one; the evaluator defaults
+  // every absent field (fine pointer, hover capable, no-preference, light).
+  const out = { width, height, dpr };
+  const nested = src.viewport && typeof src.viewport === 'object' ? src.viewport : null;
+  for (const key of [
+    'pointer', 'pointerCoarse', 'anyPointer', 'any-pointer',
+    'hover', 'anyHover', 'any-hover',
+    'orientation', 'prefersReducedMotion', 'prefers-reduced-motion',
+    'reducedMotion', 'prefersColorScheme', 'prefers-color-scheme',
+    'colorScheme', 'colorGamut', 'color-gamut', 'rootPx', 'rootFontPx',
+  ]) {
+    if (src[key] !== undefined) out[key] = src[key];
+    else if (nested && nested[key] !== undefined) out[key] = nested[key];
+    else if (base[key] !== undefined) out[key] = base[key];
+  }
+  for (const key of ['safeArea', 'safe-area', 'safeAreaInsets', 'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left']) {
+    if (src[key] !== undefined) out[key] = src[key];
+    else if (nested && nested[key] !== undefined) out[key] = nested[key];
+    else if (base[key] !== undefined) out[key] = base[key];
+  }
+  if (nested) out.viewport = { ...nested };
+  else if (base.viewport !== undefined) out.viewport = base.viewport;
+  return out;
+}
+
+const MEDIA_VIEWPORT_KEYS = Object.freeze([
+  'pointer', 'pointerCoarse', 'anyPointer', 'any-pointer',
+  'hover', 'anyHover', 'any-hover',
+  'orientation', 'prefersReducedMotion', 'prefers-reduced-motion',
+  'reducedMotion', 'prefersColorScheme', 'prefers-color-scheme',
+  'colorScheme', 'colorGamut', 'color-gamut', 'rootPx', 'rootFontPx',
+  'safeArea', 'safe-area', 'safeAreaInsets',
+  'safe-area-inset-top', 'safe-area-inset-right',
+  'safe-area-inset-bottom', 'safe-area-inset-left',
+]);
+
+function viewportFieldsDiffer(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.width !== next.width || prev.height !== next.height || prev.dpr !== next.dpr) return true;
+  for (const key of MEDIA_VIEWPORT_KEYS) {
+    const a = prev[key];
+    const b = next[key];
+    if (Object.is(a, b)) continue;
+    // Objects (safe-area insets) compare by JSON shape; primitives by value
+    // above. Both nullish sides count as equal (absent vs explicit null).
+    if (a == null && b == null) continue;
+    try {
+      if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    } catch { /* fall through to differ */ }
+    return true;
+  }
+  try {
+    if (JSON.stringify(prev.viewport) !== JSON.stringify(next.viewport)) return true;
+  } catch { /* ignore non-serializable nested viewport */ }
+  return false;
 }
 
 function finiteClock(value) {
@@ -188,7 +248,7 @@ export function createAirWebHost(options = {}) {
   }
   let currentViewport = normalizeViewport(options.viewport, platformViewport);
   function getViewportCopy() {
-    return { width: currentViewport.width, height: currentViewport.height, dpr: currentViewport.dpr };
+    return { ...currentViewport };
   }
 
   const EventCtor = typeof options.Event === 'function'
@@ -209,6 +269,7 @@ export function createAirWebHost(options = {}) {
   const resizeObserverService = createResizeObserverService({
     doc,
     nativeCtor: nativeResizeObserverCtor,
+    getDevicePixelRatio: () => currentViewport.dpr,
     isDisposed: () => disposed,
     onCallbackError: (err) => {
       hostConsole.error('ResizeObserver callback threw:', err);
@@ -588,6 +649,52 @@ export function createAirWebHost(options = {}) {
   win.onmessage = null;
   win.onhashchange = null;
 
+  const screenObj = {};
+  Object.defineProperties(screenObj, {
+    width: { enumerable: true, configurable: true, get() { return currentViewport.width; } },
+    height: { enumerable: true, configurable: true, get() { return currentViewport.height; } },
+    availWidth: { enumerable: true, configurable: true, get() { return currentViewport.width; } },
+    availHeight: { enumerable: true, configurable: true, get() { return currentViewport.height; } },
+    availLeft: { enumerable: true, configurable: true, value: 0 },
+    availTop: { enumerable: true, configurable: true, value: 0 },
+    devicePixelRatio: { enumerable: true, configurable: true, get() { return currentViewport.dpr; } },
+    colorDepth: { enumerable: true, configurable: true, value: 24 },
+    pixelDepth: { enumerable: true, configurable: true, value: 24 },
+    orientation: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return {
+          type: currentViewport.width >= currentViewport.height ? 'landscape-primary' : 'portrait-primary',
+          angle: 0,
+        };
+      },
+    },
+  });
+
+  const visualViewportObj = {};
+  visualViewportObj.addEventListener = (type, listener, listenerOptions) => addWindowListener(visualViewportObj, type, listener, listenerOptions);
+  visualViewportObj.removeEventListener = (type, listener, listenerOptions) => removeWindowListener(visualViewportObj, type, listener, listenerOptions);
+  visualViewportObj.dispatchEvent = (event) => {
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
+      throw new TypeError('dispatchEvent requires an event with a non-empty type');
+    }
+    return dispatchWindowTo(visualViewportObj, event);
+  };
+  Object.defineProperties(visualViewportObj, {
+    width: { enumerable: true, configurable: true, get() { return currentViewport.width; } },
+    height: { enumerable: true, configurable: true, get() { return currentViewport.height; } },
+    scale: { enumerable: true, configurable: true, get() { return 1 / currentViewport.dpr; } },
+    offsetLeft: { enumerable: true, configurable: true, value: 0 },
+    offsetTop: { enumerable: true, configurable: true, value: 0 },
+    pageLeft: { enumerable: true, configurable: true, value: 0 },
+    pageTop: { enumerable: true, configurable: true, value: 0 },
+  });
+  visualViewportObj.onresize = null;
+  visualViewportObj.onscroll = null;
+  win.screen = screenObj;
+  win.visualViewport = visualViewportObj;
+
   Object.defineProperty(win, 'innerWidth', {
     enumerable: true,
     configurable: true,
@@ -608,9 +715,7 @@ export function createAirWebHost(options = {}) {
 
   function resize(nextViewport) {
     const next = normalizeViewport(nextViewport, currentViewport);
-    const changed = next.width !== currentViewport.width
-      || next.height !== currentViewport.height
-      || next.dpr !== currentViewport.dpr;
+    const changed = viewportFieldsDiffer(currentViewport, next);
     if (!changed) return getViewportCopy();
     currentViewport = next;
     mediaTracker.update();
@@ -618,6 +723,11 @@ export function createAirWebHost(options = {}) {
     windowEvents.dispatchEvent(event);
     if (typeof win.onresize === 'function') {
       try { win.onresize.call(win, event); } catch (err) { hostConsole.error('window.onresize threw:', err); }
+    }
+    const vvEvent = makeEvent('resize', { bubbles: false, cancelable: false });
+    try { dispatchWindowTo(visualViewportObj, vvEvent); } catch { /* isolated visualViewport failure */ }
+    if (typeof visualViewportObj.onresize === 'function') {
+      try { visualViewportObj.onresize.call(visualViewportObj, vvEvent); } catch (err) { hostConsole.error('visualViewport.onresize threw:', err); }
     }
     try { resizeObserverService.checkSizes(); } catch { /* isolated observer failure */ }
     return getViewportCopy();
@@ -690,6 +800,8 @@ export function createAirWebHost(options = {}) {
     cancelAnimationFrame: timerService.cancelAnimationFrame,
     performance: performanceObj,
     navigator: navigatorObj,
+    screen: screenObj,
+    visualViewport: visualViewportObj,
     console: hostConsole,
     parentWindow,
     postedMessages,
