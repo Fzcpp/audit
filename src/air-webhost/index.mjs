@@ -1,4 +1,10 @@
 export { createAirWebHost } from './host.mjs';
+export {
+  COMPUTED_STYLE_INITIAL_VALUES,
+  COMPUTED_STYLE_PROPERTIES,
+  ComputedStyleSnapshot,
+  createComputedStyleService,
+} from './computed-style.mjs';
 export { defaultBaseHref, parseUrl, resolveUrl, VURLSearchParams } from './url.mjs';
 export { createLocation } from './location.mjs';
 export { createHistory } from './history.mjs';
@@ -7,7 +13,16 @@ export { createMediaTracker } from './media.mjs';
 export { createResizeObserverService } from './resize-observer.mjs';
 export { createPlatformTimerQueue, createTimerService } from './timers.mjs';
 export { createHostConsole } from './console.mjs';
-export { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
+export {
+  VCustomEvent,
+  VErrorEvent,
+  VKeyboardEvent,
+  VMouseEvent,
+  VPointerEvent,
+  VUIEvent,
+  VWheelEvent,
+  bindWindowEventTarget,
+} from './events.mjs';
 export {
   collectScriptElements,
   createScriptRunner,

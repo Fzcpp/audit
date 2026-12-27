@@ -38,7 +38,10 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     /(?<![\w$.])document\s*[.[]/,
     /\bHTMLElement\b/,
     /getComputedStyle/,
-    /elementFromPoint/,
+    // M924：文档面 elementFromPoint/elementsFromPoint 是本层自有 API 定义
+    // （VirtualDocument 方法），不是宿主全局引用。仍禁止裸全局形态的
+    // `document.elementFromPoint` 调用（无 this 前缀自由标识符）。
+    /(?<![\w$.])document\s*\.\s*elementFromPoint/,
     /MutationObserver/,
     /customElements/,
     /(?<![\w$.])requestAnimationFrame\s*\(/,

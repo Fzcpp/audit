@@ -410,7 +410,7 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
  * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
  */
-function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops) {
+function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null) {
   const items = [];
   const str = normalizedText;
   for (let i = 0; i < str.length;) {
@@ -428,7 +428,8 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     } else if (cp === 0x20 || (cp === 0x09 && !preserveSpaces)) {
       // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
       const baseAdvance = reader.getAdvance(0x20);
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false });
+      const spaceFontId = reader.getFontId ? reader.getFontId(0x20) : undefined;
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false, fontId: spaceFontId });
     } else if (isZeroWidthFormatGlyph(cp)) {
       items.push({ kind: 'char', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true });
     } else if (cp === 0x09 && preserveSpaces && tabStops) {
@@ -437,7 +438,13 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     } else {
       const baseAdvance = reader.getAdvance(cp);
       const wordSep = isWordSeparatorExtra(cp);
-      items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false });
+      const advanceFontId = reader.getFontId ? reader.getFontId(cp) : undefined;
+      if (reader.getFontId && advanceFontId === undefined) {
+        throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
+      }
+      const item = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false };
+      if (advanceFontId !== undefined) item.fontId = advanceFontId;
+      items.push(item);
     }
   }
 
@@ -501,18 +508,28 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
 
   // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
   let lastVisibleCp = -1;
+  let prevVisibleItem = null;
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') {
       lastVisibleCp = -1;
+      prevVisibleItem = null;
       continue;
     }
     if (it.hidden || isLetterSpacingIgnoredFormat(it.cp)) continue;
     if (kerning && lastVisibleCp >= 0) {
-      const k = Number(reader.getKern(lastVisibleCp, it.cp));
-      it.kern = Number.isFinite(k) ? k : 0;
+      // M913: kern only within one selected face (a fontId change zeroes it
+      // even when the provider itself returns a cross-face pair value).
+      const sameFace = it.fontId === undefined || prevVisibleItem === null
+        || prevVisibleItem.fontId === undefined
+        || prevVisibleItem.fontId === it.fontId;
+      if (sameFace) {
+        const k = Number(reader.getKern(lastVisibleCp, it.cp));
+        it.kern = Number.isFinite(k) ? k : 0;
+      }
     }
     lastVisibleCp = it.cp;
+    prevVisibleItem = it;
   }
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
@@ -526,6 +543,56 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
   }
   Object.defineProperty(items, 'sameCluster', { value: sameCluster, enumerable: false });
   return items;
+}
+
+/**
+ * Group `text` into fallback runs by grapheme cluster (M913). `resolveFontId`
+ * receives each code point in order and must return a string fontId (or
+ * null for .notdef); consecutive clusters sharing the resolved face merge.
+ * A cluster's face is resolved by its base code point, so combining marks,
+ * variation selectors, ZWJ sequences and surrogate pairs never split.
+ * Throws TypeError for non-string text or a non-function resolver.
+ */
+export function segmentFallbackRuns(text, resolveFontId) {
+  if (typeof text !== 'string') throw new TypeError('segmentFallbackRuns: text must be a string');
+  if (typeof resolveFontId !== 'function') throw new TypeError('segmentFallbackRuns: resolveFontId must be a function');
+  const runs = [];
+  const tracker = createGraphemeTracker();
+  let index = 0;
+  let clusterStart = 0;
+  let clusterCp = null;
+  const flushCluster = (end) => {
+    if (clusterCp === null) return;
+    const clusterText = text.slice(clusterStart, end);
+    const fontId = resolveFontId(clusterCp);
+    const last = runs.length > 0 ? runs[runs.length - 1] : null;
+    if (last && last.fontId === fontId) {
+      last.text += clusterText;
+      last.end = end;
+      for (const ch of clusterText) last.codePoints.push(ch.codePointAt(0));
+      return;
+    }
+    runs.push({
+      text: clusterText,
+      start: clusterStart,
+      end,
+      codePoints: Array.from(clusterText).map((ch) => ch.codePointAt(0)),
+      fontId: fontId === undefined ? null : fontId,
+      runIndex: runs.length,
+    });
+  };
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    const joined = tracker(cp);
+    if (!joined) {
+      flushCluster(index);
+      clusterStart = index;
+      clusterCp = cp;
+    }
+    index += ch.length;
+  }
+  flushCluster(index);
+  return runs;
 }
 
 // CSS Text 3 §4.2 制表位展开（仅 pre / pre-wrap 保留制表符）：按行内 pen 位置把每个 \t 的步进
@@ -1086,16 +1153,57 @@ function makeMetricReader(metricsProvider, fontSpec) {
 
   const advanceTakesFace = probeTakesFace(metricsProvider.getAdvance, 2);
   const advanceCache = new Map();
+  const fontIdCache = new Map();
+  const hasGetFontId = typeof metricsProvider.getFontId === 'function';
+  const hasResolveForCodePoint = typeof metricsProvider.resolveForCodePoint === 'function';
+  const hasGetAdvanceForCodePoint = typeof metricsProvider.getAdvanceForCodePoint === 'function';
   const getAdvance = (cp) => {
     if (advanceCache.has(cp)) return advanceCache.get(cp);
-    const raw = advanceTakesFace
-      ? metricsProvider.getAdvance(face, cp)
-      : metricsProvider.getAdvance(cp);
+    let raw;
+    let resolvedFontId;
+    let haveResolvedFontId = false;
+    if (hasGetAdvanceForCodePoint && advanceTakesFace) {
+      const measured = metricsProvider.getAdvanceForCodePoint(face, cp);
+      raw = measured && typeof measured === 'object' ? measured.advance : measured;
+      if (measured && typeof measured === 'object' && measured.fontId !== undefined) {
+        resolvedFontId = measured.fontId;
+        haveResolvedFontId = true;
+      }
+    } else if (hasResolveForCodePoint && advanceTakesFace) {
+      const resolution = metricsProvider.resolveForCodePoint(face, cp);
+      if (resolution && typeof resolution === 'object' && resolution.fontId !== undefined) {
+        resolvedFontId = resolution.fontId;
+        haveResolvedFontId = true;
+      }
+      raw = advanceTakesFace
+        ? metricsProvider.getAdvance(face, cp)
+        : metricsProvider.getAdvance(cp);
+    } else {
+      raw = advanceTakesFace
+        ? metricsProvider.getAdvance(face, cp)
+        : metricsProvider.getAdvance(cp);
+    }
     const v = raw && typeof raw === 'object' && raw.advance !== undefined ? raw.advance : raw;
     const n = Number(v);
     const result = Number.isFinite(n) ? n : 0;
     advanceCache.set(cp, result);
+    if (haveResolvedFontId) {
+      fontIdCache.set(cp, resolvedFontId === null || resolvedFontId === undefined ? null : String(resolvedFontId));
+    }
     return result;
+  };
+  const getFontId = (cp) => {
+    if (fontIdCache.has(cp)) return fontIdCache.get(cp);
+    // Force the advance measurement first so a getAdvanceForCodePoint /
+    // resolveForCodePoint provider caches its fontId alongside the advance;
+    // that keeps buildItems' fontId read from double-measuring.
+    getAdvance(cp);
+    if (fontIdCache.has(cp)) return fontIdCache.get(cp);
+    if (!hasGetFontId) return undefined;
+    const rawId = metricsProvider.getFontId(face, cp);
+    const value = rawId === null || rawId === undefined ? null : String(rawId);
+    fontIdCache.set(cp, value);
+    return value;
   };
 
   let kernFn = null;
@@ -1154,6 +1262,7 @@ function makeMetricReader(metricsProvider, fontSpec) {
   return {
     face,
     getAdvance,
+    getFontId: hasGetFontId || hasResolveForCodePoint || hasGetAdvanceForCodePoint ? getFontId : undefined,
     getKern: kernFn || (() => 0),
     ascentPx,
     descentPx,
@@ -1215,7 +1324,7 @@ export function layoutText(options = {}) {
     ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
     : 0;
   const tabStops = preserveSpaces && tabSizePx > 0;
-  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops);
+  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx });
   const sameCluster = items.sameCluster || new Uint8Array(0);
   const n = items.length;
 
@@ -1540,6 +1649,7 @@ export function layoutText(options = {}) {
         x: penX,
         lineIndex,
       };
+      if (g.fontId !== undefined) glyph.fontId = g.fontId;
       penX += g.advancePx + extra;
       if (extra > 0) glyph.justifyExtra = extra;
       if (g.hidden) {
@@ -1567,11 +1677,23 @@ export function layoutText(options = {}) {
   let glyphCount = 0;
   for (const l of lines) glyphCount += l.glyphs.length;
 
+  // M913 exposed runs (only for fallback-capable providers): grapheme-safe
+  // grouping by per-code-point fontId over the normalized visual text.
+  // Provider-less glyphs keep the legacy shape (no `runs`, no per-glyph fontId).
+  let fallbackRuns;
+  if (reader.getFontId) {
+    fallbackRuns = segmentFallbackRuns(normalized, (cp) => {
+      const fontId = reader.getFontId(cp);
+      return fontId === undefined ? null : fontId;
+    });
+  }
+
   const rectHeight = lines.length * lineHeightPx;
   return {
     text: rawInputText,
     originalText: rawInputText,
     visualText: visualFullText,
+    ...(fallbackRuns ? { runs: fallbackRuns } : {}),
     lines,
     rect: { width: rectWidth, height: rectHeight },
     width: rectWidth,
@@ -1607,21 +1729,28 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
       const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      glyphs.push({ codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false });
+      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false };
+      if (reader && reader.getFontId) {
+        const hyphFontId = reader.getFontId(0x2d);
+        if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
+      }
+      glyphs.push(glyph);
       textOut += '-';
       pen += advancePx;
       continue;
     }
     const kern = i > start ? it.kern : 0;
     const advancePx = it.baseAdvance + kern + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
-    glyphs.push({
+    const glyph = {
       codePoint: it.cp,
       char: it.char,
       advancePx,
       relX: pen,
       hidden: !!it.hidden,
       justifySpace: it.kind === 'space',
-    });
+    };
+    if (it.fontId !== undefined) glyph.fontId = it.fontId;
+    glyphs.push(glyph);
     textOut += it.char;
     pen += advancePx;
   }

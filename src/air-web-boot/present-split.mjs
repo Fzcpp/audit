@@ -95,6 +95,81 @@ export function fullViewportVeilCount(items, rootIds, instances) {
   return count - start;
 }
 
+/**
+ * Count the leading root-propagated background items that sit BELOW the
+ * present/drain insert (M907 generalization). CSS painting order: the
+ * canvas (viewport) backdrop — the propagated `html`/`body` background —
+ * paints behind EVERYTHING, including a translucent first sibling (a
+ * vignette/veil). Two live shapes lead the plan:
+ *
+ *   [body bg][html bg][veil a=0.08][grad a=0][menu grad a=0.38]... (crossy)
+ *   [body bg][opaque][grad a=0][veil a=0.85]...                     (boxhead)
+ *
+ * The legacy sweep starts after the root-id prefix and stops at the
+ * first translucent full-viewport layer: crossy's `a=0.08` vignette
+ * stops it at 0, so the split prefix covers only the two root paints
+ * and the insert lands BEFORE the vignette — correct. The M905 flat
+ * blue instead came from the no-split fallback (drain, then whole
+ * plan): with no split the opaque propagated background repaints over
+ * the game pass. Two shapes reach that fallback while still leading
+ * with root-propagated paints: (a) the plan's leading items carry the
+ * ASSEMBLY document's root ids while the boot collects ids from a
+ * different document (two `buildDocumentFromHtml` parses allocate
+ * disjoint ids — live crossy: plan `945/947`, boot `2/4`), and (b) the
+ * boot collected no ids at all. This count therefore re-derives the
+ * root paints WITHOUT trusting `nodeId`: consecutive leading
+ * full-viewport opaque/zero-alpha `background`/`gradient`/
+ * `background-image` items join the below-insert prefix, stopping at
+ * the first translucent (0 < alpha < 1) full-viewport layer (the
+ * veil/vignette, which composites OVER the game pass) or any other
+ * item. Role-less items never join (synthetic stubs keep the legacy
+ * split), nor do items whose packed clip scissors them below the
+ * viewport (M864), nor root `::after`/other pseudos (above the game
+ * texture per M683). Known root ids suppress the evidence run in
+ * `planPresentSplit` (see there) so a page with genuinely no root
+ * backgrounds keeps the legacy present-before-plan order.
+ */
+export function rootProppedBackgroundPrefixCount(items, instances, rootIds) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const hasRootIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
+  const viewport = viewportRectOf(items[0]);
+  if (!viewport) return 0;
+  // Discrimination against ordinary full-viewport UI (a `.hud` backdrop
+  // leading a page with NO root backgrounds) rests on item ORDER, not
+  // ids: the propagated backdrop leads the plan (items 0..k are the only
+  // paints), while ordinary UI paints after real content. Without ids or
+  // a leading-non-root queue to anchor on, a lone opaque full-viewport
+  // `background` at index 0 is indistinguishable from a propagated
+  // backdrop by paint evidence alone — callers that know their root ids
+  // (the boot always does) pass them and the evidence run is suppressed
+  // unless the leading paints ARE root items; callers without ids opt
+  // into pure paint-evidence ordering.
+  let count = 0;
+  while (count < items.length) {
+    const item = items[count];
+    // Root ::after / other pseudos paint above the game texture and end
+    // the below-insert run (M683). ::before is the first generated child
+    // and stays below.
+    if (item && typeof item === 'object'
+      && item.pseudo !== undefined && item.pseudo !== null && item.pseudo !== '::before') break;
+    // Evidence path requires an explicit paint role: role-less stub
+    // items (which the M840 helper tolerates via its rect/alpha gates)
+    // never join on paint evidence alone.
+    if (!item || typeof item !== 'object'
+      || (item.role !== 'background' && item.role !== 'gradient' && item.role !== 'background-image')) break;
+    if (!isBelowCanvasFullViewportItem(item, instances, count, viewport)) break;
+    // With known root ids, a NON-root leading paint is ordinary UI
+    // (e.g. the `.hud` backdrop of a page with no root backgrounds):
+    // only root items may open the evidence run. The id-mismatched
+    // crossy shape reaches this helper through the no-ids path in
+    // planPresentSplit (the boot's mismatched set is dropped there —
+    // see planPresentSplit), never with a known-but-foreign set.
+    if (hasRootIds && !rootIds.has(item.nodeId)) break;
+    count += 1;
+  }
+  return count;
+}
+
 function viewportRectOf(item) {
   if (!item || typeof item !== 'object' || !Array.isArray(item.rect) || item.rect.length < 4) return null;
   const [x, y, w, h] = item.rect;
@@ -194,18 +269,75 @@ function isBelowCanvasFullViewportItem(item, instances, index, viewport) {
  * (`1 <= prefix <= total`), including a root-only plan where `prefix === total` (draw the
  * root prefix, present, skip the empty suffix). Returns null when no split applies (no root
  * prefix items, or a draw input that does not carry parallel `items` + packed `instances`).
+ *
+ * M907 generalization: the root-id prefix can be EMPTY while the plan
+ * still leads with root-propagated background paints — the assembly
+ * syncs its own `buildDocumentFromHtml` parse, whose `html`/`body`
+ * nodeIds differ from the boot's document (live crossy: plan roots
+ * `945/947` vs boot `2/4`), so `rootBackgroundPrefixCount` stops at 0
+ * and the boot falls back to drain-then-whole-plan, repainting the
+ * opaque propagated background over the 3D scene. The fallback below
+ * re-derives the below-insert prefix from paint evidence
+ * (`rootProppedBackgroundPrefixCount`: consecutive leading
+ * full-viewport opaque/zero-alpha background layers — the CSS canvas
+ * backdrop) and is honored in two cases: the caller supplied NO root
+ * ids (pure evidence ordering), or the evidence run is followed by a
+ * translucent full-viewport veil (the crossy vignette shape — a
+ * propagated backdrop immediately veiled by a translucent sibling,
+ * which ordinary no-root-background UI does not produce at index 0).
+ * With known ids and neither condition, the legacy null stands
+ * (M558 no-root-backgrounds page). The crossy shape
+ * `[body bg #7ecdf2][html bg][translucent vignette]...` therefore
+ * splits after the propagated backgrounds even with foreign ids, the
+ * vignette stays in the suffix compositing over the game pass, and
+ * the suffix never re-draws the root background. Role-less stub plans
+ * keep the legacy behavior exactly.
  */
 export function planPresentSplit(planArg, rootIds) {
   if (!planArg || typeof planArg !== 'object') return null;
   const items = Array.isArray(planArg.items) ? planArg.items : null;
   if (!items || items.length === 0) return null;
   const total = items.length;
-  const prefix = rootBackgroundPrefixCount(items, rootIds);
-  if (prefix <= 0) return null;
   const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
   if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
   const declaredCount = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
   if (declaredCount !== undefined && declaredCount !== total) return null;
+  const prefix = rootBackgroundPrefixCount(items, rootIds);
+  if (prefix <= 0) {
+    // M907: no id-matched root prefix. Fall back to the paint-evidence
+    // prefix (propagated backdrop) — only role-bearing, full-viewport,
+    // opaque/zero-alpha leading paints join it, so stub plans without
+    // such evidence still return null here. Honor the run when the
+    // caller supplied no ids (pure evidence ordering), or when the run
+    // ends at a translucent full-viewport veil — the crossy
+    // propagated-backdrop-then-vignette shape, which distinguishes a
+    // mistatched-id backdrop from ordinary leading UI on a page with
+    // known ids and no root backgrounds (M558: the lone opaque `.hud`
+    // backdrop is followed by text, not a full-viewport veil, so the
+    // legacy null stands there).
+    const propped = rootProppedBackgroundPrefixCount(items, instances);
+    if (propped <= 0) return null;
+    const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
+    if (!hasKnownIds) return { prefix: propped, total };
+    const next = items[propped];
+    if (!next || typeof next !== 'object') return null;
+    if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') return null;
+    if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') return null;
+    const viewport = viewportRectOf(items[0]);
+    if (!viewport) return null;
+    const nextAlpha = itemAlpha(next, instances, propped);
+    if (nextAlpha <= 0 || nextAlpha >= 1) return null;
+    // The veil must be a full-viewport translucent paint (same rect/
+    // clip gates as the sweep, minus the alpha test): a translucent
+    // panel is ordinary UI, not the backdrop veil — fail closed.
+    const [nx, ny, nw, nh] = viewportRectOf(next) || [NaN, NaN, NaN, NaN];
+    if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nw) || !Number.isFinite(nh)) return null;
+    if (nx !== viewport[0] || ny !== viewport[1] || nw < viewport[2] || nh < viewport[3]) return null;
+    const nextClip = itemClipRect(next, instances, propped);
+    if (nextClip && (nextClip[0] !== viewport[0] || nextClip[1] !== viewport[1]
+      || nextClip[2] < viewport[2] || nextClip[3] < viewport[3])) return null;
+    return { prefix: propped, total };
+  }
   // M840: extend the below-insert prefix over consecutive below-canvas
   // full-viewport layers (opaque propagation + zero-alpha gradients) so
   // the drain lands before the translucent veil that composites over it.

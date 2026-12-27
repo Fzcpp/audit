@@ -12,6 +12,7 @@ export {
   TOUCH_EVENT_TYPES,
   TOUCH_TO_POINTER_MAP,
   BRIDGE_INPUT_TYPES,
+  KEY_EVENT_TYPES,
 } from './bridge.mjs';
 export {
   parseTouchAction,

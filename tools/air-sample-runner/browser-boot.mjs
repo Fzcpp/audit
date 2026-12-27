@@ -1284,6 +1284,79 @@ export function applyQualityPinToVirtualWindow(winRef, pin) {
   return applied;
 }
 
+// M921: storage preset seeding for scripted runner steps. A
+// `{type:'preset', localStorage:{...}, sessionStorage:{...}}` step must land
+// BEFORE any game script runs (games read persisted settings such as
+// `bh_settings_v1` at module init), so the preset travels with the runner
+// page config and is applied inside the evaluator wrapper below — the same
+// pre-script injection point the quality pin uses — rather than through a
+// post-boot eval. Only string/number/boolean values survive (numbers and
+// booleans String()-converted, mirroring Storage semantics); entries are
+// capped so a hostile preset cannot bloat the page config.
+export const STORAGE_PRESET_MAX_ENTRIES = 64;
+export const STORAGE_PRESET_MAX_KEY_CHARS = 256;
+export const STORAGE_PRESET_MAX_VALUE_CHARS = 20000;
+
+export function sanitizeStoragePreset(value) {
+  const out = { localStorage: {}, sessionStorage: {} };
+  if (!isObjectLike(value) || Array.isArray(value)) return out;
+  for (const storeName of ['localStorage', 'sessionStorage']) {
+    let src = null;
+    try { src = value[storeName]; } catch { continue; }
+    if (!isObjectLike(src) || Array.isArray(src)) continue;
+    let count = 0;
+    let keys = [];
+    try { keys = Object.keys(src); } catch { continue; }
+    for (const key of keys) {
+      if (count >= STORAGE_PRESET_MAX_ENTRIES) break;
+      if (typeof key !== 'string' || key.length === 0 || key.length > STORAGE_PRESET_MAX_KEY_CHARS) continue;
+      let v;
+      try { v = src[key]; } catch { continue; }
+      if (typeof v === 'string') {
+        // verbatim
+      } else if (typeof v === 'number' && Number.isFinite(v)) {
+        v = String(v);
+      } else if (typeof v === 'boolean') {
+        v = String(v);
+      } else {
+        continue;
+      }
+      out[storeName][key] = v.length > STORAGE_PRESET_MAX_VALUE_CHARS
+        ? v.slice(0, STORAGE_PRESET_MAX_VALUE_CHARS)
+        : v;
+      count += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Write a storage preset into the virtual window's `localStorage` /
+ * `sessionStorage` before game scripts run (M921). Best-effort per entry:
+ * a missing/throwing store or a throwing `setItem` skips that entry instead
+ * of aborting boot. Returns the applied counts `{ localStorage, sessionStorage }`.
+ */
+export function applyStoragePresetToVirtualWindow(winRef, preset) {
+  const applied = { localStorage: 0, sessionStorage: 0 };
+  if (!isObjectLike(winRef)) return applied;
+  const clean = sanitizeStoragePreset(preset);
+  for (const storeName of ['localStorage', 'sessionStorage']) {
+    const entries = clean[storeName];
+    const keys = Object.keys(entries);
+    if (keys.length === 0) continue;
+    let storage = null;
+    try { storage = winRef[storeName]; } catch { storage = null; }
+    if (!isObjectLike(storage) || typeof storage.setItem !== 'function') continue;
+    for (const key of keys) {
+      try {
+        storage.setItem(key, entries[key]);
+        applied[storeName] += 1;
+      } catch { /* per-entry best effort: a throwing store must not abort boot */ }
+    }
+  }
+  return applied;
+}
+
 /**
  * Inspect boot diagnostics and collected runtime errors for script/initialization/runtime
  * failures that must fail the sample closed. `extraErrors` accepts an array of runtime error
@@ -1418,6 +1491,9 @@ export async function bootSampleInPage(options = {}) {
     runtimeErrorCount: 0,
     webhostErrorCount: 0,
     qualityPin: { renderScale: null, autoQuality: null },
+    // M921: storage preset applied counts (zeros until the evaluator seeds
+    // the preset before the first game script).
+    storagePreset: { localStorage: 0, sessionStorage: 0 },
     // M812: runner-resolved audio request (filled when boot options are built
     // below; stays null only for a sample that never reaches boot construction).
     audioRequested: null,
@@ -1701,9 +1777,19 @@ export async function bootSampleInPage(options = {}) {
     // window before the first game script can run its iframe check.
     const embeddedPresentation = resolveEmbeddedPresentation(options);
     sample.embedded = embeddedPresentation;
+    // M921: sanitised storage preset — applied inside the same pre-script
+    // evaluator wrapper as the quality pin (before the first game script
+    // reads persisted settings), never after boot.
+    const storagePresetRequest = sanitizeStoragePreset(options.storagePreset);
+    const hasStoragePreset = Object.keys(storagePresetRequest.localStorage).length > 0
+      || Object.keys(storagePresetRequest.sessionStorage).length > 0;
     const evaluator = (code, winRef, meta) => {
       installVirtualErrorHooks(winRef);
       if (!embeddedPresentation) applyStandalonePresentationToVirtualWindow(winRef);
+      // M921: seed localStorage/sessionStorage before game scripts run.
+      if (hasStoragePreset) {
+        sample.storagePreset = applyStoragePresetToVirtualWindow(winRef, storagePresetRequest);
+      }
       // M738: pin deterministically before the first game script reads its settings.
       sample.qualityPin = applyQualityPinToVirtualWindow(winRef, qualityPinRequest);
       if (customEvaluator) return customEvaluator(code, winRef, meta);

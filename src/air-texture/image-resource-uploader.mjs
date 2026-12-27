@@ -193,6 +193,48 @@ function binaryBytes(value) {
   return null;
 }
 
+function safeEntryRead(decoded, name) {
+  try {
+    return decoded[name];
+  } catch (_readError) {
+    return undefined;
+  }
+}
+
+// M934: resolve the effective texture filter for a decoded entry from the
+// M912 hint fields (`sampling`, `imageRendering`, `filter`). Nearest wins
+// when any field asks for it ('nearest', 'pixelated', 'crisp-edges'); an
+// explicit 'linear' entry never downgrades... it also never upgrades: the
+// uploader-level default applies when no field asks for nearest. Returns
+// { filter: 'nearest'|'linear'|null, imageRendering } where filter null
+// means "use the uploader default". Guarded reads: a hostile hint getter
+// degrades to the default instead of escaping normalization.
+function resolveEntrySampling(decoded) {
+  const samplingRaw = safeEntryRead(decoded, 'sampling');
+  const renderingRaw = safeEntryRead(decoded, 'imageRendering');
+  const filterRaw = safeEntryRead(decoded, 'filter');
+  const lower = (v) => {
+    try {
+      return typeof v === 'string' ? v.trim().toLowerCase() : null;
+    } catch (_coerceError) {
+      return null;
+    }
+  };
+  const sampling = lower(samplingRaw);
+  const rendering = lower(renderingRaw);
+  const entryFilter = lower(filterRaw);
+  const wantsNearest = sampling === 'nearest' || sampling === 'pixelated' || sampling === 'crisp-edges' || sampling === 'crisp_edges'
+    || rendering === 'pixelated' || rendering === 'crisp-edges' || rendering === 'crisp_edges'
+    || entryFilter === 'nearest';
+  const knownRendering = rendering === 'pixelated' || rendering === 'crisp-edges'
+    ? rendering
+    : (rendering === 'smooth' || rendering === 'auto' ? rendering : null);
+  return {
+    filter: wantsNearest ? 'nearest' : null,
+    imageRendering: knownRendering,
+  };
+}
+
 function normalizeDecoded(src, decoded) {
   if (!isObjectLike(decoded)) return null;
   const width = positiveIntOrNull(
@@ -211,7 +253,17 @@ function normalizeDecoded(src, decoded) {
   // ERR_AIR_TEXTURE_DATA_TYPE instead of the value being dropped to null and
   // the descriptor itself being uploaded as an image source handle.
   const data = rawData !== null ? (binaryBytes(rawData) ?? rawData) : null;
-  return { image, data, rawData, width, height };
+  const entrySampling = resolveEntrySampling(decoded);
+  return {
+    image,
+    data,
+    rawData,
+    width,
+    height,
+    // M934: null = uploader default; 'nearest' = M912 pixelated hint.
+    entryFilter: entrySampling.filter,
+    imageRendering: entrySampling.imageRendering,
+  };
 }
 
 /**
@@ -390,6 +442,11 @@ export function createImageResourceUploader(options = {}) {
       dataRef: normalized.rawData,
       width: normalized.width,
       height: normalized.height,
+      // M934: effective texture filter is part of upload identity — a hint
+      // flip (linear -> pixelated) with identical pixels must re-create the
+      // texture, not dedupe-hit the old LINEAR one.
+      filter: normalized.entryFilter,
+      imageRendering: normalized.imageRendering,
       // A hostile decoded entry may throw on version reads; an unreadable
       // version fingerprints as undefined rather than failing the upload.
       version: isObjectLike(rawEntry) ? safeRead(() => rawEntry.version) : undefined,
@@ -402,7 +459,9 @@ export function createImageResourceUploader(options = {}) {
       && Object.is(a.dataRef, b.dataRef)
       && Object.is(a.version, b.version)
       && a.width === b.width
-      && a.height === b.height;
+      && a.height === b.height
+      && a.filter === b.filter
+      && a.imageRendering === b.imageRendering;
   }
 
   // Lowest-free page allocation from startPage over the live entry pages.
@@ -443,6 +502,13 @@ export function createImageResourceUploader(options = {}) {
 
   function publish(entry) {
     pageToSrc.set(entry.page, entry.src);
+    // M934: additive hint fields on the published snapshot. `sampling` /
+    // `filter` carry the effective texture filter ('nearest' for pixelated
+    // entries, 'linear' otherwise) and `imageRendering` the normalized
+    // keyword ('pixelated'/'crisp-edges' when known, else 'auto'), matching
+    // the M912 descriptor vocabulary air-assembly emits. Frozen snapshots
+    // keep their creation-time values (a re-upload replaces the object).
+    const entryFilter = entry.fingerprint ? entry.fingerprint.filter : null;
     entry.resource = Object.freeze({
       image: entry.image,
       width: entry.width,
@@ -453,6 +519,11 @@ export function createImageResourceUploader(options = {}) {
       textureRef: entry.page,
       page: entry.page,
       resourceId: entry.src,
+      sampling: entryFilter === 'nearest' ? 'nearest' : 'linear',
+      filter: entryFilter === 'nearest' ? 'nearest' : 'linear',
+      imageRendering: entry.fingerprint && entry.fingerprint.imageRendering
+        ? entry.fingerprint.imageRendering
+        : 'auto',
     });
     resourceMap.set(entry.src, entry.resource);
   }
@@ -546,6 +617,9 @@ export function createImageResourceUploader(options = {}) {
       && isPixelData
       && existing.width === normalized.width
       && existing.height === normalized.height
+      // M934: an in-place pixel update cannot change the texture's filter;
+      // a hint flip must go through the recreate path below.
+      && (existing.fingerprint ? existing.fingerprint.filter : null) === (fingerprint.filter)
       && typeof safeManagerRead(manager, 'updateSubTexture') === 'function';
     if (canUpdateInPlace) {
       try {
@@ -586,9 +660,19 @@ export function createImageResourceUploader(options = {}) {
       width: normalized.width,
       height: normalized.height,
       format: 'rgba8',
-      filter,
+      // M934: a per-entry M912 pixelated hint (nearest) wins over the
+      // uploader default for THIS texture only; entries without a hint
+      // keep the uploader-level filter (linear by default, so default
+      // images and every glyph atlas stay LINEAR through their own path).
+      filter: normalized.entryFilter !== null ? normalized.entryFilter : filter,
       wrap,
     };
+    if (normalized.entryFilter === 'nearest') {
+      createOptions.sampling = 'nearest';
+      if (normalized.imageRendering !== null) {
+        createOptions.imageRendering = normalized.imageRendering;
+      }
+    }
     if (isPixelData) createOptions.data = normalized.data;
     else createOptions.source = normalized.image;
 

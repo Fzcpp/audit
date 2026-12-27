@@ -81,6 +81,8 @@ test('texture manager cumulative stats count creates, releases, budget rejects a
     released: 0,
     budgetRejections: 0,
     peakTextureBytes: 0,
+    texParameteriIssued: 0,
+    texParameteriSuppressed: 0,
   });
 
   const a = tm.createTexture({ width: 5, height: 5 });

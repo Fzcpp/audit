@@ -21,9 +21,85 @@
  * - Until a layout snapshot exists (or for script-created nodes outside the serialized
  *   assembly HTML), the provider falls back to an injected `fallback(node)` layout function
  *   and finally to a viewport-sized rect for the root elements (documentElement/body).
+ * - `attachAssembly` also forwards the resolver-backed side-channel layout
+ *   hooks (`getAspectRatio` / `getVerticalAlign` / `getFlexStyle` /
+ *   `getAlignSelf` / `getAlignContent` / `getFlexOrder` / `getTableStyle` /
+ *   `getTableSpan`, M926) into every direct `layoutTree` call it captures:
+ *   boot's initial layout pass drives the raw engine with only
+ *   `getStyleRecord`/`measureTextRun`, so without this forwarding the
+ *   no-slot properties (`aspect-ratio`, `vertical-align`, flex
+ *   align/order, table style/span) would be silently dropped on that path
+ *   even though the assembly wrapper forwards them on frame renders.
+ *   Explicit per-call hooks always win; the resolver hooks are read from
+ *   `assembly.layoutHooks` when present, otherwise rebuilt from
+ *   `assembly.styleResolver` via the layout-options adapter.
  *
  * Pure JS, no host globals, no Node imports.
  */
+
+import { createResolverLayoutHooks } from '../air-assembly/layout-options.mjs';
+
+// M926: side-channel layoutOption hooks that carry computed values with no
+// StyleRecord slot. The assembly wrapper injects these per frame render;
+// boot's direct engine pass (runInitialLayout) supplies only
+// getStyleRecord/measureTextRun, so the capturing wrapper below forwards
+// them here as well. Explicit per-call hooks always win.
+const SIDE_CHANNEL_HOOKS = [
+  'getAspectRatio',
+  'getVerticalAlign',
+  'getFlexStyle',
+  'getAlignSelf',
+  'getAlignContent',
+  'getFlexOrder',
+  'getTableStyle',
+  'getTableSpan',
+];
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function resolveSideChannelHooks(assembly) {
+  if (!assembly || typeof assembly !== 'object') return null;
+  try {
+    const supplied = assembly.layoutHooks;
+    if (isPlainRecord(supplied)) {
+      const present = SIDE_CHANNEL_HOOKS.some((name) => typeof supplied[name] === 'function');
+      if (present) return supplied;
+    }
+  } catch {
+    // Fall through to rebuilding from the resolver below.
+  }
+  try {
+    const resolver = assembly.styleResolver;
+    if (resolver && typeof resolver === 'object') {
+      const hooks = createResolverLayoutHooks(resolver, {});
+      if (SIDE_CHANNEL_HOOKS.some((name) => typeof hooks[name] === 'function')) return hooks;
+    }
+  } catch {
+    // Hook resolution must never break layout capture.
+  }
+  return null;
+}
+
+function withSideChannelHooks(ctx, hooks) {
+  if (!hooks || !isPlainRecord(ctx)) return ctx;
+  let out = null;
+  for (const name of SIDE_CHANNEL_HOOKS) {
+    if (typeof hooks[name] !== 'function') continue;
+    if (typeof ctx[name] === 'function') continue;
+    if (!out) out = { ...ctx };
+    const hook = hooks[name];
+    // Resolver hooks accept (node, viewport); engine hooks take (node).
+    // Bind the call viewport when the context carries one, mirroring
+    // buildLayoutCallContext in layout-options.mjs.
+    const viewport = out.viewport;
+    out[name] = viewport !== undefined
+      ? (node) => hook(node, viewport)
+      : (node) => hook(node);
+  }
+  return out || ctx;
+}
 
 function finite(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -350,10 +426,17 @@ export function createLayoutFeedback(options = {}) {
     }
     runtimeBoxesCache = null;
     const engine = assembly.layoutEngine;
+    const sideChannelHooks = resolveSideChannelHooks(assembly);
     if (!engineBinding && engine && typeof engine.layoutTree === 'function') {
       const original = engine.layoutTree;
       const wrapped = function layoutTreeCapturing(rootNode, ctx) {
-        const result = original.call(engine, rootNode, ctx);
+        let effectiveCtx = ctx;
+        try {
+          effectiveCtx = withSideChannelHooks(ctx, sideChannelHooks);
+        } catch {
+          effectiveCtx = ctx;
+        }
+        const result = original.call(engine, rootNode, effectiveCtx);
         try {
           captureLayoutResult(result);
         } catch {

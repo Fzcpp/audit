@@ -45,16 +45,58 @@
  *     negative offsets enlarge the rect (CSS allows them). `round` is
  *     `null` or `{ horizontal: [px x4], vertical: [px x4] | null }` in CSS
  *     corner order, resolved against width/height respectively.
+ *   - `rect` / `xywh` (parser records from `parseBasicClipPath`) resolve to
+ *     the same canonical `inset` output: `rect(top right bottom left)` values
+ *     are distances from the reference box's top/left edges (`right`/`bottom`
+ *     measure from the left/top edge, then clamp right >= left and
+ *     bottom >= top; `auto` edges mean 0 for top/left and 100% for
+ *     right/bottom), and `xywh(x y w h)` positions an explicit-size rect
+ *     resolved arithmetically from its normalized length records. Both
+ *     accept the same `round <border-radius>` tail as `inset()`.
  *   - `circle` -> `{ type: 'circle', center: { x, y }, radius }` (px;
  *     `radius < 0` after resolution fails closed to `null`).
  *   - `ellipse` -> `{ type: 'ellipse', center: { x, y }, radiusX, radiusY }`.
- *   - any other/missing `type` -> `null`.
+ *   - any other/missing `type` -> `null`. In particular `url(#svgclip)`,
+ *     `path(...)` and `none` never resolve: `url()`/`path()` reference
+ *     external clip geometry this pipeline does not tessellate, and `none`
+ *     is the absence of a clip (the resolver already maps it to a null
+ *     symbolic `clipPath`).
+ *
+ * Reference (geometry) boxes: a shape may carry a `refBox` keyword
+ * (`border-box` default, `padding-box`, `content-box`, `fill-box`,
+ * `stroke-box`). Percentages, keyword radii/corners and inset offsets then
+ * resolve against that box instead of the border box. `padding-box` /
+ * `content-box` need the element's border/padding insets, supplied through
+ * `ctx.referenceInsets` (`{ border: {top,right,bottom,left}, padding: {...} }`
+ * in px) or a non-enumerable `clipReferenceInsets` stamped on the extras
+ * record by the assembly wiring; without insets resolution fails closed to
+ * `null` rather than guessing the border box. `fill-box` / `stroke-box`
+ * need fill geometry this pipeline does not compute, so they also resolve
+ * to `null` (symbolic metadata is preserved; nothing paints from partial
+ * geometry). `ctx.referenceBox` (`{x,y,w,h}`) overrides every keyword.
+ * `clipBox` on attached records is the reference box actually used.
+ *
+ * Polygon vertex counts are capped at `MAX_RESOLVED_CLIP_POINTS` (4096,
+ * matching the side-record contract limit): larger inputs fail closed so a
+ * hostile declaration cannot force unbounded geometry allocation. Every
+ * resolved coordinate must stay finite after the box origin is added;
+ * overflow (e.g. `1e308%`) fails the whole shape closed to `null`.
  *
  * Positions (`circle`/`ellipse` `at ...`): keyword `left|center|right`
  * resolve to 0%/50%/100% of the width, `top|center|bottom` likewise for the
- * height; length/percentage forms resolve on their axis. As in air-style's
+ * height; length/percentage forms resolve on their axis, and the 3/4-value
+ * edge-offset form (`at right 10px bottom 20%`) resolves as
+ * `rightEdge - offset` / `topEdge + offset` per axis. As in air-style's
  * parser normalization a single `top`/`bottom` keyword names the y axis and
  * any other single value names x.
+ *
+ * `parseBasicClipPath(text)` is this layer's declaration parser: it wraps
+ * air-style's `parseClipPath` for the classic shapes and adds `rect()`,
+ * `xywh()` and geometry-box prefixes on top, so assembly wiring can recover
+ * declarations the resolver's `getBoxExtras` drops (it returns null
+ * symbolic records for those forms). Records carry `refBox` as a
+ * non-enumerable property when prefixed, so enumerating consumers (plan
+ * clones, contract validators) see exactly the classic shape records.
  *
  * `attachResolvedClipPath(extras, box, ctx)` is the assembly wiring helper:
  * given a box-extras record it returns a shallow copy carrying
@@ -63,10 +105,38 @@
  * otherwise. The symbolic `clipPath` is always preserved verbatim so existing
  * consumers keep their metadata. Never throws and never mutates the input.
  *
+ * Hit-test / scissor helpers for resolved shapes (pure, never throwing):
+ *   - `clipShapeBounds(shape)` -> exact `{ x, y, w, h }` bounding rect or
+ *     `null` for empty/invalid shapes. This is the correct rectangular
+ *     scissor companion for rect-like shapes; the renderer itself consumes
+ *     the full `resolvedClipPath` shape (polygon tessellation happens
+ *     renderer-side in air-render's clip table), so no shape is degraded
+ *     to its bounds here.
+ *   - `clipShapeContainsPoint(shape, x, y)` -> boolean point-in-shape test
+ *     honoring polygon fill rules (`nonzero` winding / `evenodd` ray cast),
+ *     inset rects with elliptical rounded corners, circles and ellipses.
+ *     Boundary points count as inside; invalid shapes/points return false.
+ *   - `resolveClipPathString(text, box, ctx)` -> parse + resolve in one go.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
-import { resolveLength } from '../air-style/values.mjs';
+import {
+  evaluateCalc,
+  parseClipPath as parseStyleClipPath,
+  parseLength,
+  resolveLength,
+  splitTopLevel,
+  splitValueTokens,
+} from '../air-style/values.mjs';
+
+export const MAX_RESOLVED_CLIP_POINTS = 4096;
+
+export const CLIP_GEOMETRY_BOXES = Object.freeze([
+  'border-box', 'padding-box', 'content-box', 'fill-box', 'stroke-box',
+]);
+
+const GEOMETRY_BOX_SET = new Set(CLIP_GEOMETRY_BOXES);
 
 function safeGet(obj, key) {
   try {
@@ -79,6 +149,25 @@ function safeGet(obj, key) {
 function finiteNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+// Hostile-input discipline for array reads: `Array.isArray` throws on revoked
+// proxies and indexed getters can throw per entry.
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeLength(value) {
+  try {
+    const n = value.length;
+    return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeBox(box) {
@@ -99,6 +188,97 @@ function normalizeBox(box) {
   if (x === null || y === null || w === null || h === null) return null;
   if (!(w > 0) || !(h > 0)) return null;
   return { x, y, w, h };
+}
+
+// Scale-normalized containment (P2 contract): raw `dx*dy` cross/dot products
+// overflow to Infinity/NaN on huge-but-finite hand-built geometry, which made
+// far-outside points report inside. Dividing every coordinate by one global
+// max magnitude (points AND the test point) keeps all products in [-4, 4].
+// The boundary tolerance is RELATIVE: a point whose perpendicular distance
+// is within CONTAIN_RTOL of the segment length counts as on it; the old
+// absolute 1e-9 tolerance would swallow a below-base point at the 1e200
+// scale (its normalized offset 1e-200 is far inside 1e-9). For ordinary
+// magnitudes the tolerance is also floored at 1e-9 * segment length so small
+// shapes keep the old behavior bit-for-bit.
+const CONTAIN_RTOL = 1e-9;
+
+function containmentScale(points, px, py) {
+  let scale = Math.max(Math.abs(px), Math.abs(py));
+  for (const pt of points) {
+    const m = Math.max(Math.abs(pt.x), Math.abs(pt.y));
+    if (m > scale) scale = m;
+  }
+  if (!Number.isFinite(scale)) return null;
+  return scale;
+}
+
+function normalizeContainment(points, px, py) {
+  const scale = containmentScale(points, px, py);
+  if (scale === null) return null;
+  if (scale <= 1e150) return null;
+  return {
+    points: points.map((pt) => ({ x: pt.x / scale, y: pt.y / scale })),
+    px: px / scale,
+    py: py / scale,
+  };
+}
+
+// One inset side from a px insets record; missing/invalid sides count as 0
+// (a partially-known inset record degrades to the border box, never throws).
+function insetSide(insets, side) {
+  if (!insets || typeof insets !== 'object') return 0;
+  const res = safeGet(insets, side);
+  if (!res.ok) return 0;
+  const n = finiteNumber(res.value);
+  return n !== null && n > 0 ? n : 0;
+}
+
+function insetBox(box, insets) {
+  if (!insets || typeof insets !== 'object') return null;
+  const left = insetSide(insets, 'left');
+  const right = insetSide(insets, 'right');
+  const top = insetSide(insets, 'top');
+  const bottom = insetSide(insets, 'bottom');
+  const w = box.w - left - right;
+  const h = box.h - top - bottom;
+  if (!(w > 0) || !(h > 0)) return null;
+  return { x: box.x + left, y: box.y + top, w, h };
+}
+
+// The reference box a shape resolves against: an explicit `ctx.referenceBox`
+// override wins, then the shape's geometry-box keyword, then the border box.
+// `padding-box`/`content-box` derive from `ctx.referenceInsets`; `fill-box`
+// and `stroke-box` have no computable geometry here and fail closed (null)
+// instead of silently falling back to the border box.
+function resolveReferenceBox(clipPath, borderBox, ctx) {
+  if (ctx.referenceBox) {
+    const explicit = normalizeBox(ctx.referenceBox);
+    if (explicit !== null) return explicit;
+  }
+  const refBox = safeGet(clipPath, 'refBox');
+  if (!refBox.ok) return null;
+  const keyword = typeof refBox.value === 'string' ? refBox.value.trim().toLowerCase() : '';
+  if (keyword === '' || keyword === 'border-box') return borderBox;
+  if (keyword !== 'padding-box' && keyword !== 'content-box'
+    && keyword !== 'fill-box' && keyword !== 'stroke-box') {
+    return borderBox;
+  }
+  if (keyword === 'fill-box' || keyword === 'stroke-box') return null;
+  const insets = ctx.referenceInsets && typeof ctx.referenceInsets === 'object'
+    ? ctx.referenceInsets
+    : null;
+  if (insets === null) return null;
+  const border = safeGet(insets, 'border');
+  const padding = safeGet(insets, 'padding');
+  if (!border.ok || !padding.ok) return null;
+  if (keyword === 'padding-box') return insetBox(borderBox, border.value);
+  const combined = {
+    top: insetSide(border.value, 'top') + insetSide(padding.value, 'top'),
+    right: insetSide(border.value, 'right') + insetSide(padding.value, 'right'),
+    bottom: insetSide(border.value, 'bottom') + insetSide(padding.value, 'bottom'),
+    left: insetSide(border.value, 'left') + insetSide(padding.value, 'left'),
+  };
+  return insetBox(borderBox, combined);
 }
 
 // Resolve one structured clip length to px on one axis. `axisBase` is the
@@ -135,6 +315,11 @@ function resolveClipLengthPx(length, axisBase, ctx) {
     },
   );
   if (typeof resolved !== 'number' || !Number.isFinite(resolved)) return null;
+  // Magnitude ceiling: finite-but-astronomical lengths (1e308%) resolve to a
+  // finite double here but overflow once the box origin or a corner distance
+  // is added downstream. Reject beyond a generous page-space bound so every
+  // consumer sees only usable geometry.
+  if (Math.abs(resolved) > 1e15) return null;
   return resolved;
 }
 
@@ -144,6 +329,24 @@ function resolvePositionAxis(value, axis, box, ctx) {
   if (!safeType.ok) return null;
   const base = axis === 'x' ? box.w : box.h;
   const origin = axis === 'x' ? box.x : box.y;
+  if (safeType.value === 'offset') {
+    // 3/4-value position form (`at right 10px bottom 20%`): the offset is
+    // measured inward from the named edge on its own axis.
+    const kwName = safeGet(value, 'keyword');
+    const off = safeGet(value, 'offset');
+    if (!kwName.ok || !off.ok || typeof kwName.value !== 'string') return null;
+    const low = kwName.value.trim().toLowerCase();
+    const offPx = resolveClipLengthPx(off.value, base, ctx);
+    if (offPx === null) return null;
+    if (axis === 'x') {
+      if (low === 'left') return origin + offPx;
+      if (low === 'right') return origin + base - offPx;
+      return null;
+    }
+    if (low === 'top') return origin + offPx;
+    if (low === 'bottom') return origin + base - offPx;
+    return null;
+  }
   if (safeType.value === 'keyword') {
     const keyword = safeGet(value, 'value');
     if (!keyword.ok || typeof keyword.value !== 'string') return null;
@@ -188,11 +391,17 @@ function resolveCenter(position, box, ctx) {
   return { x: resolvedX, y: resolvedY };
 }
 
+function finiteOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function resolveRadiusKeyword(keyword, shape, center, box) {
   const dxLeft = center.x - box.x;
   const dxRight = box.x + box.w - center.x;
   const dyTop = center.y - box.y;
   const dyBottom = box.y + box.h - center.y;
+  // A center outside the reference box has no closest side; the caller
+  // clamps farthest-side/corner results like the style oracle.
   const closestSide = Math.min(dxLeft, dxRight, dyTop, dyBottom);
   const farthestSide = Math.max(dxLeft, dxRight, dyTop, dyBottom);
   const corner = (cx, cy) => Math.hypot(center.x - cx, center.y - cy);
@@ -203,14 +412,13 @@ function resolveRadiusKeyword(keyword, shape, center, box) {
     corner(box.x + box.w, box.y + box.h),
   ];
   if (shape === 'circle') {
-    if (keyword === 'closest-side') return closestSide;
-    if (keyword === 'farthest-side') return farthestSide;
-    if (keyword === 'closest-corner') return Math.min(...corners);
-    if (keyword === 'farthest-corner') return Math.max(...corners);
+    if (keyword === 'closest-side') return closestSide < 0 ? null : finiteOrNull(closestSide);
+    if (keyword === 'farthest-side') return finiteOrNull(Math.max(0, farthestSide));
+    if (keyword === 'closest-corner') return finiteOrNull(Math.min(...corners));
+    if (keyword === 'farthest-corner') return finiteOrNull(Math.max(...corners));
     return null;
   }
   // Ellipse radii resolve per axis.
-  if (keyword === 'closest-side') return null; // handled by caller per axis
   return null;
 }
 
@@ -218,8 +426,11 @@ function resolveEllipseKeywordRadius(keyword, axis, center, box) {
   const distances = axis === 'x'
     ? [center.x - box.x, box.x + box.w - center.x]
     : [center.y - box.y, box.y + box.h - center.y];
-  if (keyword === 'closest-side') return Math.min(...distances);
-  if (keyword === 'farthest-side') return Math.max(...distances);
+  if (keyword === 'closest-side') {
+    const closest = Math.min(...distances);
+    return closest < 0 ? null : finiteOrNull(closest);
+  }
+  if (keyword === 'farthest-side') return finiteOrNull(Math.max(0, Math.max(...distances)));
   if (keyword === 'closest-corner' || keyword === 'farthest-corner') {
     // The ellipse must pass through the chosen corner: with (dx, dy) the
     // center-to-corner components, rx = sqrt(2)*|dx| and ry = sqrt(2)*|dy|
@@ -232,11 +443,39 @@ function resolveEllipseKeywordRadius(keyword, axis, center, box) {
       [box.x, box.y + box.h],
       [box.x + box.w, box.y + box.h],
     ];
+    // Rank corners by squared distance computed on scaled components so
+    // huge boxes (1e200) do not square-overflow to Infinity for every
+    // corner and freeze the choice at the first corner. Ties keep the
+    // extreme corner (strict comparison would keep the first): with a
+    // dominant axis the scaled minor component squares away, so an exact
+    // tie means the corners are equidistant at this scale and the
+    // extreme (largest per-axis component) is the CSS farthest corner.
+    const scale = Math.max(
+      Math.abs(center.x - box.x),
+      Math.abs(box.x + box.w - center.x),
+      Math.abs(center.y - box.y),
+      Math.abs(box.y + box.h - center.y),
+      1,
+    );
+    const rank = (corner) => {
+      const dx = (center.x - corner[0]) / scale;
+      const dy = (center.y - corner[1]) / scale;
+      return dx * dx + dy * dy;
+    };
     let chosen = corners[0];
-    let best = Math.hypot(center.x - chosen[0], center.y - chosen[1]);
+    let best = rank(chosen);
     for (let i = 1; i < corners.length; i += 1) {
-      const distance = Math.hypot(center.x - corners[i][0], center.y - corners[i][1]);
-      if (keyword === 'closest-corner' ? distance < best : distance > best) {
+      const distance = rank(corners[i]);
+      const better = keyword === 'closest-corner' ? distance < best : distance > best;
+      const tied = distance === best;
+      // Lexicographic extremeness on unscaled components: when the dominant
+      // axis swamps the ranking scale, `(1e200, 40)` and `(1e200, 0)` tie on
+      // rank and on their (absorbing) magnitude sum, but the corner with the
+      // larger minor-axis component is still the true farthest corner.
+      const moreExtreme = Math.abs(center.x - corners[i][0]) > Math.abs(center.x - chosen[0])
+        || (Math.abs(center.x - corners[i][0]) === Math.abs(center.x - chosen[0])
+          && Math.abs(center.y - corners[i][1]) > Math.abs(center.y - chosen[1]));
+      if (better || (tied && keyword !== 'closest-corner' && moreExtreme)) {
         best = distance;
         chosen = corners[i];
       }
@@ -244,7 +483,7 @@ function resolveEllipseKeywordRadius(keyword, axis, center, box) {
     const component = axis === 'x'
       ? Math.abs(center.x - chosen[0])
       : Math.abs(center.y - chosen[1]);
-    return component * Math.SQRT2;
+    return finiteOrNull(component * Math.SQRT2);
   }
   return null;
 }
@@ -264,7 +503,12 @@ function resolveRadius(radius, axis, box, ctx, center) {
   let base;
   if (axis === 'x' || axis === 'ellipse-x') base = box.w;
   else if (axis === 'y' || axis === 'ellipse-y') base = box.h;
-  else base = Math.sqrt(box.w * box.w + box.h * box.h) / Math.sqrt(2);
+  else {
+    // CSS diagonal formula without overflow: hypot(w,h)/sqrt(2) stays
+    // finite for boxes whose squared sides would overflow to Infinity.
+    base = Math.hypot(box.w, box.h) / Math.SQRT2;
+    if (!Number.isFinite(base)) return null;
+  }
   const px = resolveClipLengthPx(radius, base, ctx);
   if (px === null) return null;
   // Clamp contract (M775): a calc() radius evaluating negative yields the
@@ -275,14 +519,18 @@ function resolveRadius(radius, axis, box, ctx, center) {
 
 function resolvePolygon(clipPath, box, ctx) {
   const points = safeGet(clipPath, 'points');
-  if (!points.ok || !Array.isArray(points.value) || points.value.length < 3) return null;
+  if (!points.ok || !safeIsArray(points.value)) return null;
+  const count = safeLength(points.value);
+  if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
   const fillRuleRaw = safeGet(clipPath, 'fillRule');
   const fillRule = fillRuleRaw.ok && (fillRuleRaw.value === 'evenodd' || fillRuleRaw.value === 'nonzero')
     ? fillRuleRaw.value
     : 'nonzero';
   const resolved = [];
-  for (let i = 0; i < points.value.length; i += 1) {
-    const point = points.value[i];
+  for (let i = 0; i < count; i += 1) {
+    const pointRes = safeGet(points.value, i);
+    if (!pointRes.ok) return null;
+    const point = pointRes.value;
     if (!point || typeof point !== 'object') return null;
     const xValue = safeGet(point, 'x');
     const yValue = safeGet(point, 'y');
@@ -290,16 +538,21 @@ function resolvePolygon(clipPath, box, ctx) {
     const px = resolveClipLengthPx(xValue.value, box.w, ctx);
     const py = resolveClipLengthPx(yValue.value, box.h, ctx);
     if (px === null || py === null) return null;
-    resolved.push({ x: box.x + px, y: box.y + py });
+    const ax = box.x + px;
+    const ay = box.y + py;
+    if (!Number.isFinite(ax) || !Number.isFinite(ay)) return null;
+    resolved.push({ x: ax, y: ay });
   }
   return { type: 'polygon', fillRule, points: resolved };
 }
 
 function resolveFixedFour(list, axisBase, ctx) {
-  if (!Array.isArray(list) || list.length !== 4) return null;
+  if (!safeIsArray(list) || safeLength(list) !== 4) return null;
   const out = [];
-  for (const entry of list) {
-    const px = resolveClipLengthPx(entry, axisBase, ctx);
+  for (let i = 0; i < 4; i += 1) {
+    const entry = safeGet(list, i);
+    if (!entry.ok) return null;
+    const px = resolveClipLengthPx(entry.value, axisBase, ctx);
     if (px === null) return null;
     // Corner-overlap clamp contract (M775): a calc() round radius that
     // evaluates negative clamps to 0 (the style oracle resolveClipPath
@@ -343,6 +596,23 @@ function resolveInset(clipPath, box, ctx) {
     if (px === null) return null;
     offsets[side] = px;
   }
+  const kindRes = safeGet(clipPath, 'type');
+  if (kindRes.ok && kindRes.value === 'xywh') {
+    // xywh w/h are non-negative by construction; a calc() spelling can still
+    // resolve negative (literal negatives already fail at parse). Mirror the
+    // literal spelling: fail closed instead of emitting a negative-size rect.
+    const expectedW = box.w - offsets.left - offsets.right;
+    const expectedH = box.h - offsets.top - offsets.bottom;
+    if (!(expectedW >= 0) || !(expectedH >= 0)) return null;
+  }
+  if (kindRes.ok && kindRes.value === 'rect') {
+    // rect() right/bottom are distances from the box's left/top edges, so a
+    // right edge before the left edge (or bottom before top) clamps to zero
+    // extent instead of passing negative size downstream (CSS Shapes rect():
+    // right computed value is max(right, left), bottom is max(bottom, top)).
+    if (offsets.right > box.w - offsets.left) offsets.right = box.w - offsets.left;
+    if (offsets.bottom > box.h - offsets.top) offsets.bottom = box.h - offsets.top;
+  }
   const roundRaw = safeGet(clipPath, 'round');
   if (!roundRaw.ok) return null;
   let round = null;
@@ -367,6 +637,8 @@ function resolveInset(clipPath, box, ctx) {
     w: box.w - offsets.left - offsets.right,
     h: box.h - offsets.top - offsets.bottom,
   };
+  if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+    || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
   if (round !== null) {
     const scaled = scaleInsetRoundRadii(round.horizontal, round.vertical, rect);
     round = { horizontal: scaled.horizontal, vertical: scaled.vertical };
@@ -378,24 +650,29 @@ function resolveInset(clipPath, box, ctx) {
   };
 }
 
+function finiteCenter(center) {
+  if (center === null) return null;
+  return Number.isFinite(center.x) && Number.isFinite(center.y) ? center : null;
+}
+
 function resolveCircle(clipPath, box, ctx) {
   const position = safeGet(clipPath, 'position');
   if (!position.ok) return null;
-  const center = resolveCenter(position.value, box, ctx);
+  const center = finiteCenter(resolveCenter(position.value, box, ctx));
   if (center === null) return null;
   const radiusRaw = safeGet(clipPath, 'radius');
   if (!radiusRaw.ok) return null;
   const radius = radiusRaw.value === undefined || radiusRaw.value === null
     ? resolveRadiusKeyword('closest-side', 'circle', center, box)
     : resolveRadius(radiusRaw.value, 'circle', box, ctx, center);
-  if (radius === null || radius < 0) return null;
+  if (radius === null || radius < 0 || !Number.isFinite(radius)) return null;
   return { type: 'circle', center, radius };
 }
 
 function resolveEllipse(clipPath, box, ctx) {
   const position = safeGet(clipPath, 'position');
   if (!position.ok) return null;
-  const center = resolveCenter(position.value, box, ctx);
+  const center = finiteCenter(resolveCenter(position.value, box, ctx));
   if (center === null) return null;
   const fallback = { type: 'keyword', value: 'closest-side' };
   const radiusXRaw = safeGet(clipPath, 'radiusX');
@@ -409,7 +686,8 @@ function resolveEllipse(clipPath, box, ctx) {
     radiusYRaw.value === undefined || radiusYRaw.value === null ? fallback : radiusYRaw.value,
     'ellipse-y', box, ctx, center,
   );
-  if (radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
+  if (radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0
+    || !Number.isFinite(radiusX) || !Number.isFinite(radiusY)) return null;
   return { type: 'ellipse', center, radiusX, radiusY };
 }
 
@@ -429,24 +707,62 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
     const normalizedBox = normalizeBox(box);
     if (normalizedBox === null) return null;
     const context = ctx && typeof ctx === 'object' ? ctx : {};
-    const fontSize = finiteNumber(context.fontSize) ?? 16;
-    const rootFontSize = finiteNumber(context.rootFontSize) ?? 16;
-    const viewportRaw = context.viewport && typeof context.viewport === 'object' ? context.viewport : {};
+    const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
+    const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
+    const viewportRaw = safeGet(context, 'viewport');
+    const viewportObj = viewportRaw.ok && viewportRaw.value && typeof viewportRaw.value === 'object'
+      ? viewportRaw.value
+      : {};
     const viewport = {
-      width: finiteNumber(viewportRaw.width) ?? 0,
-      height: finiteNumber(viewportRaw.height) ?? 0,
+      width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
+      height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
     };
-    const resolvedCtx = { fontSize, rootFontSize, viewport };
+    const refBoxRaw = safeGet(context, 'referenceBox');
+    const insetsRaw = safeGet(context, 'referenceInsets');
+    const resolvedCtx = {
+      fontSize,
+      rootFontSize,
+      viewport,
+      referenceBox: refBoxRaw.ok ? refBoxRaw.value : undefined,
+      referenceInsets: insetsRaw.ok ? insetsRaw.value : undefined,
+      refBoxUsed: null,
+    };
     const type = safeGet(clipPath, 'type');
     if (!type.ok || typeof type.value !== 'string') return null;
-    if (type.value === 'polygon') return resolvePolygon(clipPath, normalizedBox, resolvedCtx);
-    if (type.value === 'inset') return resolveInset(clipPath, normalizedBox, resolvedCtx);
-    if (type.value === 'circle') return resolveCircle(clipPath, normalizedBox, resolvedCtx);
-    if (type.value === 'ellipse') return resolveEllipse(clipPath, normalizedBox, resolvedCtx);
-    return null;
+    const refBox = resolveReferenceBox(clipPath, normalizedBox, resolvedCtx);
+    if (refBox === null) return null;
+    resolvedCtx.refBoxUsed = refBox;
+    let resolved = null;
+    if (type.value === 'polygon') resolved = resolvePolygon(clipPath, refBox, resolvedCtx);
+    else if (type.value === 'inset' || type.value === 'rect' || type.value === 'xywh') {
+      resolved = resolveInset(clipPath, refBox, resolvedCtx);
+    } else if (type.value === 'circle') resolved = resolveCircle(clipPath, refBox, resolvedCtx);
+    else if (type.value === 'ellipse') resolved = resolveEllipse(clipPath, refBox, resolvedCtx);
+    else return null;
+    if (resolved !== null) {
+      resolvedCtx.refBoxUsed = refBox;
+      // Report the used reference box on the caller's ctx copy (probe pattern
+      // in resolveClipPathWithRefBox); best-effort on hostile ctx objects.
+      try { context.refBoxUsed = refBox; } catch { /* probe stays empty */ }
+    }
+    return resolved;
   } catch {
     return null;
   }
+}
+
+// Resolve plus report the reference box actually used (for `clipBox`).
+function resolveClipPathWithRefBox(clipPath, box, ctx) {
+  let probe = {};
+  try {
+    probe = ctx && typeof ctx === 'object' ? { ...ctx } : {};
+  } catch {
+    probe = {};
+  }
+  const resolved = resolveClipPathForBox(clipPath, box, probe);
+  let refBoxUsed = null;
+  try { refBoxUsed = probe.refBoxUsed || null; } catch { refBoxUsed = null; }
+  return { resolved, refBoxUsed };
 }
 
 /**
@@ -467,13 +783,581 @@ export function attachResolvedClipPath(extras, box, ctx = {}) {
   if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return extras;
   const clipPath = safeGet(extras, 'clipPath');
   if (!clipPath.ok || !clipPath.value || typeof clipPath.value !== 'object') return extras;
-  const resolved = resolveClipPathForBox(clipPath.value, box, ctx);
+  const context = ctx && typeof ctx === 'object' ? ctx : {};
+  const effectiveCtx = { ...context };
+  if (effectiveCtx.referenceInsets === undefined) {
+    const stamped = safeGet(extras, 'clipReferenceInsets');
+    if (stamped.ok && stamped.value && typeof stamped.value === 'object') {
+      effectiveCtx.referenceInsets = stamped.value;
+    }
+  }
+  const { resolved, refBoxUsed } = resolveClipPathWithRefBox(clipPath.value, box, effectiveCtx);
   if (resolved === null) return extras;
-  const normalizedBox = normalizeBox(box);
-  if (normalizedBox === null) return extras;
+  const clipBox = refBoxUsed || normalizeBox(box);
+  if (clipBox === null) return extras;
   try {
-    return { ...extras, resolvedClipPath: resolved, clipBox: normalizedBox };
+    return { ...extras, resolvedClipPath: resolved, clipBox };
   } catch {
     return extras;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Declaration parsing (rect/xywh + geometry-box prefixes)
+// ---------------------------------------------------------------------------
+
+function stampRefBox(record, refBox) {
+  if (!record || typeof record !== 'object' || !refBox) return record;
+  try {
+    Object.defineProperty(record, 'refBox', {
+      value: refBox,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    // Frozen records keep the plain shape; resolution then uses border-box.
+  }
+  return record;
+}
+
+function parseClipLengthToken(text, nonNegative) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const len = parseLength(trimmed);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc') {
+    if (nonNegative) {
+      const expected = evaluateCalc(len.expression, {
+        parentFontSize: 16, rootFontSize: 16, viewport: { width: 0, height: 0 }, percentBase: 0,
+      });
+      if (expected === null) return null;
+    }
+    return { type: 'length', value: 0, unit: 'calc', expression: len.expression };
+  }
+  if (!Number.isFinite(len.value)) return null;
+  if (nonNegative && len.value < 0) return null;
+  return { type: 'length', value: len.value, unit: len.unit };
+}
+
+function expandFour(values) {
+  if (values.length === 1) return [values[0], values[0], values[0], values[0]];
+  if (values.length === 2) return [values[0], values[1], values[0], values[1]];
+  if (values.length === 3) return [values[0], values[1], values[2], values[1]];
+  return [values[0], values[1], values[2], values[3]];
+}
+
+function splitRoundTail(tokens) {
+  const lower = tokens.map((t) => t.toLowerCase());
+  const roundIdx = lower.indexOf('round');
+  if (roundIdx === -1) return { head: tokens, round: null, ok: true };
+  if (lower.indexOf('round', roundIdx + 1) !== -1) return { head: tokens, round: null, ok: false };
+  const roundText = tokens.slice(roundIdx + 1).join(' ');
+  if (!roundText) return { head: tokens, round: null, ok: false };
+  const groups = splitTopLevel(roundText, '/').map((g) => g.trim());
+  if (groups.length < 1 || groups.length > 2 || groups.some((g) => !g)) {
+    return { head: tokens, round: null, ok: false };
+  }
+  const expandRadii = (group) => {
+    const toks = splitValueTokens(group);
+    if (toks.length < 1 || toks.length > 4) return null;
+    const vals = toks.map((t) => parseClipLengthToken(t, true));
+    if (vals.some((v) => !v)) return null;
+    return expandFour(vals);
+  };
+  const horizontal = expandRadii(groups[0]);
+  if (!horizontal) return { head: tokens, round: null, ok: false };
+  let vertical = null;
+  if (groups.length === 2) {
+    vertical = expandRadii(groups[1]);
+    if (!vertical) return { head: tokens, round: null, ok: false };
+  }
+  return { head: tokens.slice(0, roundIdx), round: { horizontal, vertical }, ok: true };
+}
+
+// Normalized calc term for a parsed length record, with an explicit unit so
+// synthesized expressions never embed a bare unitless token (`calc(100% -
+// (0) - ...)` is rejected by evaluateCalc). `calc(...)` records unwrap their
+// outer wrapper so they nest inside the synthesized expression.
+function lengthToCalcTerm(length) {
+  if (!length || typeof length !== 'object') return null;
+  if (length.unit === 'calc') {
+    const expr = typeof length.expression === 'string' ? length.expression.trim() : '';
+    if (!expr) return null;
+    const fn = parseFunctionToken(expr);
+    if (fn && fn.name === 'calc') return `(${fn.inner})`;
+    return `(${expr})`;
+  }
+  const value = Number(length.value);
+  if (!Number.isFinite(value) || typeof length.unit !== 'string' || !length.unit) return null;
+  return `(${Object.is(value, -0) ? 0 : value}${length.unit})`;
+}
+
+function edgeLengthCalc(...parts) {
+  const terms = parts.filter((part) => part !== null && part !== undefined);
+  const text = terms.map((part) => lengthToCalcTerm(part));
+  if (text.some((part) => part === null)) return null;
+  return { type: 'length', value: 0, unit: 'calc', expression: `calc(100% - ${text.join(' - ')})` };
+}
+
+// rect() edge token: `auto` means the reference edge itself (0 for top/left,
+// 100% for right/bottom); anything else is a normal length.
+function parseRectEdgeToken(text, isFarEdge) {
+  if (typeof text !== 'string') return null;
+  if (text.trim().toLowerCase() === 'auto') {
+    return isFarEdge
+      ? { type: 'length', value: 100, unit: '%' }
+      : { type: 'length', value: 0, unit: 'px' };
+  }
+  return parseClipLengthToken(text, false);
+}
+
+function parseRectLike(name, inner) {
+  if (typeof inner !== 'string' || !inner.trim()) return null;
+  const slashParts = splitTopLevel(inner, '/').map((p) => p.trim());
+  const hasRoundSlash = slashParts.length === 2;
+  let tokens;
+  let round = null;
+  if (hasRoundSlash) {
+    // `rect(... round a / b)`: the slash separates radius groups, so tokenize
+    // the head (before `round`) and the radius list (after it) separately.
+    const before = slashParts[0];
+    const after = slashParts[1];
+    const beforeTokens = splitValueTokens(before);
+    const lowerBefore = beforeTokens.map((t) => t.toLowerCase());
+    const roundIdx = lowerBefore.indexOf('round');
+    if (roundIdx === -1) return null;
+    tokens = beforeTokens.slice(0, roundIdx);
+    const horiz = splitValueTokens(beforeTokens.slice(roundIdx + 1).join(' '));
+    const vert = splitValueTokens(after);
+    const expandRadii = (toks) => {
+      if (toks.length < 1 || toks.length > 4) return null;
+      const vals = toks.map((t) => parseClipLengthToken(t, true));
+      if (vals.some((v) => !v)) return null;
+      return expandFour(vals);
+    };
+    const horizontal = expandRadii(horiz);
+    const vertical = expandRadii(vert);
+    if (!horizontal || !vertical) return null;
+    round = { horizontal, vertical };
+  } else {
+    if (slashParts.length !== 1) return null;
+    const split = splitRoundTail(splitValueTokens(slashParts[0]));
+    if (!split.ok) return null;
+    tokens = split.head;
+    round = split.round;
+  }
+  if (name === 'rect') {
+    if (tokens.length !== 4) return null;
+    const top = parseRectEdgeToken(tokens[0], false);
+    const rightDist = parseRectEdgeToken(tokens[1], true);
+    const bottomDist = parseRectEdgeToken(tokens[2], true);
+    const left = parseRectEdgeToken(tokens[3], false);
+    if (!top || !rightDist || !bottomDist || !left) return null;
+    // Canonical inset offsets: right/bottom edges are distances from the
+    // reference box's left/top edges, so the inset-side offsets are
+    // `100% - distance` (built from normalized terms — see lengthToCalcTerm).
+    const right = edgeLengthCalc(rightDist, null);
+    const bottom = edgeLengthCalc(bottomDist, null);
+    if (right === null || bottom === null) return null;
+    return { type: 'rect', top, right, bottom, left, round };
+  }
+  // xywh(x y w h): x/y may be negative; w/h must be non-negative literals.
+  if (tokens.length !== 4) return null;
+  const x = parseClipLengthToken(tokens[0], false);
+  const y = parseClipLengthToken(tokens[1], false);
+  const wLen = parseClipLengthToken(tokens[2], true);
+  const hLen = parseClipLengthToken(tokens[3], true);
+  if (!x || !y || !wLen || !hLen) return null;
+  // Canonical inset form: offsets from the reference edges, built from the
+  // normalized records (unitless-zero / calc width tokens stay valid).
+  const right = edgeLengthCalc(x, wLen);
+  const bottom = edgeLengthCalc(y, hLen);
+  if (right === null || bottom === null) return null;
+  return {
+    type: 'xywh', x, y, w: wLen, h: hLen,
+    top: y, left: x, right, bottom,
+    round,
+  };
+}
+
+function parseFunctionToken(text) {
+  const open = text.indexOf('(');
+  if (open <= 0 || text[text.length - 1] !== ')') return null;
+  const name = text.slice(0, open).trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(name)) return null;
+  let depth = 0;
+  let quote = null;
+  for (let i = open; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return null;
+      if (depth === 0 && i !== text.length - 1) return null;
+    }
+  }
+  if (depth !== 0 || quote !== null) return null;
+  return { name: name.toLowerCase(), inner: text.slice(open + 1, -1) };
+}
+
+/**
+ * Parse a `clip-path` declaration into a symbolic record, covering the full
+ * basic-shape surface: classic `polygon()/inset()/circle()/ellipse()` (via
+ * air-style's parser), `rect()`/`xywh()` (canonicalized to inset offsets),
+ * and an optional geometry-box prefix (`border-box`/`padding-box`/
+ * `content-box`/`fill-box`/`stroke-box`, stamped non-enumerably as
+ * `refBox`). Returns `null` for `none`, `url(...)`, `path(...)` and any
+ * malformed declaration. Never throws.
+ *
+ * @param {*} text declaration string
+ * @returns {object|null} symbolic record for `resolveClipPathForBox`
+ */
+export function parseBasicClipPath(text) {
+  try {
+    if (typeof text !== 'string') return null;
+    let rest = text.trim();
+    if (!rest) return null;
+    let refBox = null;
+    const tokens = splitValueTokens(rest);
+    if (tokens.length >= 2 && GEOMETRY_BOX_SET.has(tokens[0].toLowerCase())) {
+      refBox = tokens[0].toLowerCase();
+      rest = tokens.slice(1).join(' ');
+      if (!rest) return null;
+    }
+    const low = rest.trim().toLowerCase();
+    if (low === 'none') return null;
+    const fn = parseFunctionToken(rest.trim());
+    if (!fn) return null;
+    if (fn.name === 'rect' || fn.name === 'xywh') {
+      const record = parseRectLike(fn.name, fn.inner);
+      return record ? stampRefBox(record, refBox) : null;
+    }
+    if (fn.name === 'url' || fn.name === 'path') return null;
+    const classic = parseStyleClipPath(rest);
+    if (classic === null) return null;
+    return stampRefBox(classic, refBox);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse and resolve a `clip-path` declaration string in one call:
+ * `parseBasicClipPath(text)` against `box`. Returns the resolved shape or
+ * `null` (none/url()/malformed/unresolvable). Never throws.
+ *
+ * @param {*} text declaration string
+ * @param {*} box laid-out border box
+ * @param {object} [ctx] `{ fontSize, rootFontSize, viewport, referenceBox, referenceInsets }`
+ * @returns {object|null}
+ */
+export function resolveClipPathString(text, box, ctx = {}) {
+  try {
+    const record = parseBasicClipPath(text);
+    if (record === null) return null;
+    return resolveClipPathForBox(record, box, ctx);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Resolved-shape bounds + containment (pure helpers)
+// ---------------------------------------------------------------------------
+
+function readFinitePoint(point) {
+  if (!point || typeof point !== 'object') return null;
+  const x = safeGet(point, 'x');
+  const y = safeGet(point, 'y');
+  if (!x.ok || !y.ok) return null;
+  const fx = finiteNumber(x.value);
+  const fy = finiteNumber(y.value);
+  return fx === null || fy === null ? null : { x: fx, y: fy };
+}
+
+function readResolvedRect(rect) {
+  if (!rect || typeof rect !== 'object') return null;
+  const read = (keys) => {
+    for (const key of keys) {
+      const res = safeGet(rect, key);
+      if (!res.ok) return null;
+      if (res.value !== undefined && res.value !== null) return finiteNumber(res.value);
+    }
+    return null;
+  };
+  const x = read(['x', 'left']);
+  const y = read(['y', 'top']);
+  const w = read(['w', 'width']);
+  const h = read(['h', 'height']);
+  if (x === null || y === null || w === null || h === null) return null;
+  return { x, y, w, h };
+}
+
+function readRadiusQuad(values) {
+  if (!safeIsArray(values) || safeLength(values) !== 4) return null;
+  const out = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = safeGet(values, i);
+    if (!res.ok) return null;
+    const n = finiteNumber(res.value);
+    if (n === null) return null;
+    out.push(Math.max(0, n));
+  }
+  return out;
+}
+
+function readRoundQuad(round, field) {
+  if (!round || typeof round !== 'object') return null;
+  const res = safeGet(round, field);
+  if (!res.ok) return null;
+  return readRadiusQuad(res.value);
+}
+
+// Exact bounding rect of a resolved clip shape, or null when the shape is
+// empty/invalid. Rect-like shapes (inset) return their rect; polygons the
+// vertex extremes; circles/ellipses the diameter box.
+export function clipShapeBounds(shape) {
+  try {
+    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+    const typeRes = safeGet(shape, 'type');
+    if (!typeRes.ok || typeof typeRes.value !== 'string') return null;
+    if (typeRes.value === 'polygon') {
+      const pointsRes = safeGet(shape, 'points');
+      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
+      const count = safeLength(pointsRes.value);
+      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
+      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+      for (let i = 0; i < count; i += 1) {
+        const entry = safeGet(pointsRes.value, i);
+        if (!entry.ok) return null;
+        const pt = readFinitePoint(entry.value);
+        if (pt === null) return null;
+        if (pt.x < minX) minX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y > maxY) maxY = pt.y;
+      }
+      const w = maxX - minX;
+      const h = maxY - minY;
+      if (!Number.isFinite(w) || !Number.isFinite(h) || !(w > 0) || !(h > 0)) return null;
+      return { x: minX, y: minY, w, h };
+    }
+    if (typeRes.value === 'inset') {
+      const rectRes = safeGet(shape, 'rect');
+      if (!rectRes.ok) return null;
+      const rect = readResolvedRect(rectRes.value);
+      if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return null;
+      if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+        || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
+      return rect;
+    }
+    if (typeRes.value === 'circle') {
+      const centerRes = safeGet(shape, 'center');
+      const radiusRes = safeGet(shape, 'radius');
+      if (!centerRes.ok || !radiusRes.ok) return null;
+      const center = readFinitePoint(centerRes.value);
+      const radius = finiteNumber(radiusRes.value);
+      if (center === null || radius === null || !(radius > 0)) return null;
+      const bounds = { x: center.x - radius, y: center.y - radius, w: radius * 2, h: radius * 2 };
+      if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
+        || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
+      return bounds;
+    }
+    if (typeRes.value === 'ellipse') {
+      const centerRes = safeGet(shape, 'center');
+      const rxRes = safeGet(shape, 'radiusX');
+      const ryRes = safeGet(shape, 'radiusY');
+      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return null;
+      const center = readFinitePoint(centerRes.value);
+      const rx = finiteNumber(rxRes.value);
+      const ry = finiteNumber(ryRes.value);
+      if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return null;
+      const bounds = { x: center.x - rx, y: center.y - ry, w: rx * 2, h: ry * 2 };
+      if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
+        || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
+      return bounds;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function pointOnSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (!Number.isFinite(len2)) return false;
+  if (!(len2 > 0)) return px === ax && py === ay;
+  const cross = (px - ax) * dy - (py - ay) * dx;
+  const dot = (px - ax) * dx + (py - ay) * dy;
+  if (!Number.isFinite(cross) || !Number.isFinite(dot)) return false;
+  if (Math.abs(cross) > CONTAIN_RTOL * len2) return false;
+  return dot >= 0 && dot <= len2;
+}
+
+function polygonContainsRaw(points, fillRule, px, py) {
+  let inside = false;
+  let winding = 0;
+  const n = points.length;
+  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+    const xi = points[i].x;
+    const yi = points[i].y;
+    const xj = points[j].x;
+    const yj = points[j].y;
+    if (pointOnSegment(px, py, xj, yj, xi, yi)) return true;
+    if (fillRule === 'evenodd') {
+      if ((yj > py) !== (yi > py) && px < ((xi - xj) * (py - yj)) / (yi - yj) + xj) inside = !inside;
+    } else {
+      const cross = (px - xj) * (yi - yj) - (py - yj) * (xi - xj);
+      if (!Number.isFinite(cross)) return false;
+      if (yj <= py) {
+        if (yi > py && cross > 0) winding += 1;
+      } else if (yi <= py && cross < 0) {
+        winding -= 1;
+      }
+    }
+  }
+  return fillRule === 'evenodd' ? inside : winding !== 0;
+}
+
+function polygonContains(points, fillRule, px, py) {
+  // A point outside the vertex extremes is outside the polygon — compare on
+  // RAW coordinates first (no products, no division): the below-base point
+  // at the 1e200 scale is simply below minY, however tiny the gap is.
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  for (const pt of points) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  if (px < minX || px > maxX || py < minY || py > maxY) return false;
+  const normalized = normalizeContainment(points, px, py);
+  if (normalized === null) return polygonContainsRaw(points, fillRule, px, py);
+  return polygonContainsRaw(normalized.points, fillRule, normalized.px, normalized.py);
+}
+
+function insetContains(shape, px, py) {
+  const rectRes = safeGet(shape, 'rect');
+  if (!rectRes.ok) return false;
+  const rect = readResolvedRect(rectRes.value);
+  if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return false;
+  if (px < rect.x || px > rect.x + rect.w || py < rect.y || py > rect.y + rect.h) return false;
+  const roundRes = safeGet(shape, 'round');
+  if (!roundRes.ok || roundRes.value === undefined || roundRes.value === null) return true;
+  let horizontal = readRoundQuad(roundRes.value, 'horizontal');
+  let vertical = readRoundQuad(roundRes.value, 'vertical');
+  if (horizontal === null && vertical === null) return true;
+  if (horizontal === null) horizontal = vertical.slice();
+  if (vertical === null) vertical = horizontal.slice();
+  // Corner-overlap scale (mirrors resolution) so containment matches paint.
+  let scale = 1;
+  const checks = [
+    [horizontal[0] + horizontal[1], rect.w],
+    [horizontal[3] + horizontal[2], rect.w],
+    [vertical[0] + vertical[3], rect.h],
+    [vertical[1] + vertical[2], rect.h],
+  ];
+  for (const [sum, edge] of checks) {
+    if (sum > edge && sum > 0) scale = Math.min(scale, edge / sum);
+  }
+  if (scale < 1) {
+    horizontal = horizontal.map((v) => v * scale);
+    vertical = vertical.map((v) => v * scale);
+  }
+  const corners = [
+    { rx: horizontal[0], ry: vertical[0], cx: rect.x + horizontal[0], cy: rect.y + vertical[0], inX: px < rect.x + horizontal[0], inY: py < rect.y + vertical[0] },
+    { rx: horizontal[1], ry: vertical[1], cx: rect.x + rect.w - horizontal[1], cy: rect.y + vertical[1], inX: px > rect.x + rect.w - horizontal[1], inY: py < rect.y + vertical[1] },
+    { rx: horizontal[2], ry: vertical[2], cx: rect.x + rect.w - horizontal[2], cy: rect.y + rect.h - vertical[2], inX: px > rect.x + rect.w - horizontal[2], inY: py > rect.y + rect.h - vertical[2] },
+    { rx: horizontal[3], ry: vertical[3], cx: rect.x + horizontal[3], cy: rect.y + rect.h - vertical[3], inX: px < rect.x + horizontal[3], inY: py > rect.y + rect.h - vertical[3] },
+  ];
+  for (const corner of corners) {
+    if (!corner.inX || !corner.inY) continue;
+    if (!(corner.rx > 0) || !(corner.ry > 0)) continue;
+    const dx = (px - corner.cx) / corner.rx;
+    const dy = (py - corner.cy) / corner.ry;
+    if (dx * dx + dy * dy > 1) return false;
+  }
+  return true;
+}
+
+/**
+ * Point-in-shape test for a resolved clip shape. Boundary points count as
+ * inside. Invalid shapes or non-finite points return `false` (fail closed:
+ * a point is never reported inside geometry that did not resolve). Never
+ * throws.
+ *
+ * @param {*} shape resolved shape from `resolveClipPathForBox`
+ * @param {*} x point x (absolute layout px)
+ * @param {*} y point y (absolute layout px)
+ * @returns {boolean}
+ */
+export function clipShapeContainsPoint(shape, x, y) {
+  try {
+    const px = finiteNumber(x);
+    const py = finiteNumber(y);
+    if (px === null || py === null) return false;
+    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return false;
+    const typeRes = safeGet(shape, 'type');
+    if (!typeRes.ok || typeof typeRes.value !== 'string') return false;
+    if (typeRes.value === 'polygon') {
+      const pointsRes = safeGet(shape, 'points');
+      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return false;
+      const count = safeLength(pointsRes.value);
+      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return false;
+      const points = [];
+      for (let i = 0; i < count; i += 1) {
+        const entry = safeGet(pointsRes.value, i);
+        if (!entry.ok) return false;
+        const pt = readFinitePoint(entry.value);
+        if (pt === null) return false;
+        points.push(pt);
+      }
+      const fillRes = safeGet(shape, 'fillRule');
+      const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
+      return polygonContains(points, fillRule, px, py);
+    }
+    if (typeRes.value === 'inset') return insetContains(shape, px, py);
+    if (typeRes.value === 'circle') {
+      const centerRes = safeGet(shape, 'center');
+      const radiusRes = safeGet(shape, 'radius');
+      if (!centerRes.ok || !radiusRes.ok) return false;
+      const center = readFinitePoint(centerRes.value);
+      const radius = finiteNumber(radiusRes.value);
+      if (center === null || radius === null || !(radius > 0)) return false;
+      // hypot avoids dx*dx overflow (Infinity <= Infinity) for huge
+      // hand-built shapes; a non-finite distance fails closed.
+      const dist = Math.hypot(px - center.x, py - center.y);
+      return Number.isFinite(dist) && dist <= radius;
+    }
+    if (typeRes.value === 'ellipse') {
+      const centerRes = safeGet(shape, 'center');
+      const rxRes = safeGet(shape, 'radiusX');
+      const ryRes = safeGet(shape, 'radiusY');
+      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return false;
+      const center = readFinitePoint(centerRes.value);
+      const rx = finiteNumber(rxRes.value);
+      const ry = finiteNumber(ryRes.value);
+      if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return false;
+      // Scaled comparison: normalize ex/Ey into [-1, 1] without squaring
+      // huge distances; hypot keeps the sum finite-checkable.
+      const ex = (px - center.x) / rx;
+      const ey = (py - center.y) / ry;
+      if (!Number.isFinite(ex) || !Number.isFinite(ey)) return false;
+      const norm = Math.hypot(ex, ey);
+      return Number.isFinite(norm) && norm <= 1;
+    }
+    return false;
+  } catch {
+    return false;
   }
 }

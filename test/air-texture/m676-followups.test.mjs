@@ -311,7 +311,7 @@ test('texture manager getBudgetStats reports headroom without touching pinned ge
   ]);
   assert.deepEqual(Object.keys(tm.getCumulativeStats()).sort(), [
     'bindChanges', 'budgetRejections', 'created', 'peakTextureBytes', 'released',
-    'suppressedBinds', 'suppressedBindsFrame', 'uploadBytes', 'uploads',
+    'suppressedBinds', 'suppressedBindsFrame', 'texParameteriIssued', 'texParameteriSuppressed', 'uploadBytes', 'uploads',
   ]);
 
   const unlimited = createTextureManager({ gl: createMockGL() });

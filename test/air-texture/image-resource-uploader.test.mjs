@@ -99,8 +99,11 @@ test('published resourceMap entry has the full render-plan compatible shape and 
   const resource = uploader.upload('face.png');
 
   assert.deepEqual(Object.keys(resource).sort(), [
-    'height', 'image', 'naturalHeight', 'naturalWidth', 'page', 'resourceId', 'src', 'textureRef', 'width',
+    'filter', 'height', 'image', 'imageRendering', 'naturalHeight', 'naturalWidth', 'page', 'resourceId', 'sampling', 'src', 'textureRef', 'width',
   ]);
+  assert.equal(resource.sampling, 'linear', 'no-hint entry publishes the linear default (M934)');
+  assert.equal(resource.filter, 'linear');
+  assert.equal(resource.imageRendering, 'auto');
   assert.equal(resource.image, image);
   assert.equal(resource.width, 8);
   assert.equal(resource.height, 6);

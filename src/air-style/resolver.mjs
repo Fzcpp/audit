@@ -1944,10 +1944,17 @@ const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bo
 const MARGIN_LONGHAND_SET = new Set(MARGIN_LONGHANDS);
 const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
 
+const COUNTER_PROPS = Object.freeze(['counter-reset', 'counter-set', 'counter-increment']);
+const COUNTER_PROP_SET = new Set(COUNTER_PROPS);
+const COUNTER_STYLES = new Set([
+  'decimal', 'decimal-leading-zero', 'lower-roman', 'upper-roman',
+  'lower-latin', 'upper-latin', 'lower-alpha', 'upper-alpha',
+]);
 const SIDE_TABLE_CASCADE_PROPS = new Set([
   ...MARGIN_LONGHANDS,
   'margin',
   'content',
+  ...COUNTER_PROPS,
   'background-clip',
   ...GRID_TRACK_PROPS,
   ...GRID_LINE_PROPS,
@@ -2029,6 +2036,177 @@ function isValidMarginValue(value, filterOpts) {
   return Number.isFinite(len.value);
 }
 
+function isCounterNameToken(tok) {
+  return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(tok);
+}
+
+function parseCounterList(raw, prop) {
+  if (typeof raw !== 'string') return null;
+  const t = raw.trim();
+  if (!t) return null;
+  const low = t.toLowerCase();
+  if (low === 'none') return [];
+  if (low === 'initial' || low === 'inherit' || low === 'unset' || low === 'revert' || low === 'revert-layer') return null;
+  const defs = prop === 'counter-reset' ? [0, 0] : (prop === 'counter-set' ? [0, 0] : [1, 1]);
+  const toks = t.split(/\s+/).filter(Boolean);
+  const out = [];
+  let i = 0;
+  while (i < toks.length) {
+    const name = toks[i];
+    if (!isCounterNameToken(name)) return null;
+    let value = prop === 'counter-increment' ? 1 : 0;
+    if (i + 1 < toks.length && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(toks[i + 1])) {
+      value = Number(toks[i + 1]);
+      if (!Number.isFinite(value) || !Number.isInteger(value)) return null;
+      i += 2;
+    } else {
+      i += 1;
+    }
+    out.push({ name, value, def: defs });
+  }
+  return out.length > 0 ? out : null;
+}
+
+function splitCounterArgs(inner) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < inner.length) { cur += inner[i + 1]; i += 1; }
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function decodeCounterSeparator(raw) {
+  const t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    const parsed = parseCssContent(t);
+    if (parsed && parsed.kind === 'string') return parsed.text;
+    return null;
+  }
+  return null;
+}
+
+function formatCounterValue(value, style) {
+  const st = String(style || 'decimal').trim().toLowerCase() || 'decimal';
+  let v = Number(value);
+  if (!Number.isFinite(v)) v = 0;
+  v = Math.trunc(v);
+  if (st === 'decimal-leading-zero') {
+    const neg = v < 0;
+    const digits = String(Math.abs(v)).padStart(2, '0');
+    return (neg ? '-' : '') + digits;
+  }
+  if (st === 'lower-roman' || st === 'upper-roman') {
+    if (v < 1 || v > 3999) return String(v);
+    const table = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+    let n = v;
+    let out = '';
+    for (const [num, sym] of table) {
+      while (n >= num) { out += sym; n -= num; }
+    }
+    return st === 'lower-roman' ? out.toLowerCase() : out;
+  }
+  if (st === 'lower-latin' || st === 'upper-latin' || st === 'lower-alpha' || st === 'upper-alpha') {
+    if (v < 1) return String(v);
+    let n = v;
+    let out = '';
+    while (n > 0) {
+      n -= 1;
+      out = String.fromCharCode(97 + (n % 26)) + out;
+      n = Math.floor(n / 26);
+    }
+    return (st.startsWith('upper')) ? out.toUpperCase() : out;
+  }
+  return String(v);
+}
+
+function resolveCounterContentText(raw, countersOf) {
+  const t = String(raw || '').trim();
+  if (!t) return null;
+  let out = '';
+  let i = 0;
+  let saw = false;
+  while (i < t.length) {
+    while (i < t.length && /\s/.test(t[i])) i += 1;
+    if (i >= t.length) break;
+    const ch = t[i];
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      let closed = false;
+      while (j < t.length) {
+        if (t[j] === '\\') { j += 2; continue; }
+        if (t[j] === ch) { closed = true; break; }
+        j += 1;
+      }
+      if (!closed) return null;
+      const parsed = parseCssContent(t.slice(i, j + 1));
+      if (!parsed || parsed.kind !== 'string') return null;
+      out += parsed.text;
+      saw = true;
+      i = j + 1;
+      while (i < t.length && /\s/.test(t[i])) i += 1;
+      continue;
+    }
+    const m = /^(counter|counters)\s*\(/i.exec(t.slice(i));
+    if (!m) return null;
+    const fn = m[1].toLowerCase();
+    const openIdx = i + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    let quote = null;
+    for (let k = openIdx; k < t.length; k += 1) {
+      const c = t[k];
+      if (quote) {
+        if (c === '\\') k += 1;
+        else if (c === quote) quote = null;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') { depth -= 1; if (depth === 0) { close = k; break; } }
+    }
+    if (close < 0) return null;
+    const args = splitCounterArgs(t.slice(openIdx + 1, close)).map((s) => s.trim());
+    const name = args[0];
+    if (!name || !isCounterNameToken(name)) return null;
+    let style = 'decimal';
+    if (fn === 'counter') {
+      if (args.length === 2) {
+        style = args[1].toLowerCase();
+        if (!COUNTER_STYLES.has(style)) return null;
+      } else if (args.length !== 1) return null;
+      const val = countersOf(name, fn);
+      out += formatCounterValue(val, style);
+    } else {
+      if (args.length < 2 || args.length > 3) return null;
+      const sep = decodeCounterSeparator(args[1]);
+      if (sep === null) return null;
+      if (args.length === 3) {
+        style = args[2].toLowerCase();
+        if (!COUNTER_STYLES.has(style)) return null;
+      }
+      out += countersOf(name, fn, sep, style);
+    }
+    saw = true;
+    i = close + 1;
+  }
+  return saw ? out : null;
+}
+
 function isValidSideTableValue(prop, value, filterOpts) {
   if (value === undefined || value === null) return false;
   const text = typeof value === 'string' ? value.trim() : String(value);
@@ -2087,6 +2265,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (ANIMATION_LONGHAND_SET.has(prop)) return parseAnimationLonghands({ [prop]: text }) !== null;
   if (TRANSITION_LONGHAND_SET.has(prop)) return parseTransitionLonghands({ [prop]: text }) !== null;
   if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
+  if (COUNTER_PROP_SET.has(prop)) return parseCounterList(text, prop) !== null;
   if (prop === 'content') return parseCssContent(text) !== null;
   if (prop === 'text-stroke-width') {
     const len = parseLength(text);
@@ -2527,6 +2706,27 @@ function collectPseudoDeclarations(resolver, node, pseudoElement, ctx, out) {
   }
 }
 
+const CALC_INSET_PROPS = new Set(['left', 'right', 'top', 'bottom']);
+
+function decomposeLinearCalc(expression, baseCtx) {
+  if (typeof expression !== 'string') return null;
+  if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(expression)) return null;
+  if (/\b(?:min|max|clamp)\s*\(/i.test(expression)) return null;
+  const evalAt = (percentBase) => {
+    const res = evaluateCalc(expression, { ...baseCtx, percentBase });
+    return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
+  };
+  const v0 = evalAt(0);
+  if (v0 === null) return null;
+  const v100 = evalAt(100);
+  if (v100 === null) return null;
+  const v200 = evalAt(200);
+  if (v200 === null) return null;
+  const pct = v100 - v0;
+  if (Math.abs(v200 - (v0 + 2 * pct)) > 1e-6) return null;
+  return { pct, px: v0 };
+}
+
 function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null) {
   const viewport = ctx.viewport;
   const table = resolver._tables;
@@ -2866,6 +3066,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
 
+  const calcLengths = {};
   for (const prop of Object.keys(UNIT_SLOTS)) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
@@ -2888,6 +3089,25 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     if (len.unit === 'calc') {
       const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
+      if (CALC_INSET_PROPS.has(prop)) {
+        const decomp = decomposeLinearCalc(len.expression, { parentFontSize, rootFontSize: remBase, viewport });
+        if (decomp && decomp.pct !== 0) {
+          const marginProp = `margin-${prop}`;
+          const marginRaw = effective.get(marginProp);
+          const marginIsAuto = typeof marginRaw === 'string' && marginRaw.trim().toLowerCase() === 'auto';
+          if (!marginIsAuto) {
+            // M898: carry the percentage term in the PCT slot (layout resolves
+            // it against the containing block) and fold the constant term into
+            // the corresponding margin slot below, which is algebraically
+            // identical for the absolute/relative positioning equations
+            // (CSS2 §10.3.7 / §9.4.3) whenever the margin is not auto.
+            calcLengths[prop] = { pct: decomp.pct, px: decomp.px, expression: len.expression };
+            writeStyleU32(rec, slot, UNIT.PCT);
+            writeStyleF32(rec, slot + 1, decomp.pct);
+            continue;
+          }
+        }
+      }
       const px = resolveLength(len, { parentFontSize, rootFontSize: remBase, viewport, percentBase });
       if (px === null || !Number.isFinite(px)) continue;
       writeStyleU32(rec, slot, UNIT.PX);
@@ -2928,6 +3148,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     }
     if (px !== null) writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
+  }
+  // M898: fold the constant term of a decomposed percentage calc() inset into
+  // the corresponding margin slot (see the UNIT_SLOTS loop above). Runs after
+  // FLOAT_PX_SLOTS so the decomposition adds to the declared margin instead
+  // of being overwritten by it; auto margins were excluded above.
+  for (const prop of Object.keys(calcLengths)) {
+    const marginSlot = FLOAT_PX_SLOTS[`margin-${prop}`];
+    if (marginSlot === undefined) continue;
+    const current = readStyleF32(rec, marginSlot);
+    const base = Number.isFinite(current) ? current : 0;
+    writeStyleF32(rec, marginSlot, base + calcLengths[prop].px);
   }
 
   const rowGapRaw = effective.get('row-gap');
@@ -3060,6 +3291,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const marginAuto = buildMarginAuto(effective);
   const contentRaw = effective.has('content') ? effective.get('content') : null;
   const contentInfo = contentRaw === null ? null : parseCssContent(contentRaw);
+  const counterReset = effective.has('counter-reset') ? parseCounterList(effective.get('counter-reset'), 'counter-reset') : null;
+  const counterSet = effective.has('counter-set') ? parseCounterList(effective.get('counter-set'), 'counter-set') : null;
+  const counterIncrement = effective.has('counter-increment') ? parseCounterList(effective.get('counter-increment'), 'counter-increment') : null;
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
   const tableStyle = buildTableStyle(effective, declaredSideProps, {
     parentFontSize: fontSize,
@@ -3084,6 +3318,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     tp: textPaint,
     ma: marginAuto,
     ct: contentRaw,
+    cr: counterReset,
+    cs: counterSet,
+    ci: counterIncrement,
+    cl: calcLengths,
     cp: boxExtras ? boxExtras.clipPath : null,
     bs: shadowGroup ? shadowGroup.boxShadow : EMPTY_SHADOWS,
     ts: textShadow,
@@ -3126,6 +3364,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     transitionShorthandRaw: animationStyleResult && !anyTransitionLonghand ? transitionRawText : null,
     marginAuto,
     contentInfo,
+    counterReset,
+    counterSet,
+    counterIncrement,
+    calcLengths: Object.keys(calcLengths).length > 0 ? calcLengths : null,
     flexBasis,
     textStroke,
     textPaint,
@@ -3380,6 +3622,41 @@ export class StyleResolver {
   }
 
   /**
+   * Read the linear decomposition of calc() inset lengths containing a
+   * percentage term (M898): `{ left?: { pct, px, expression }, ... }` where
+   * the computed length is `pct% + px` against the containing block (the
+   * percent coefficient is what the StyleRecord PCT slot carries, so layout
+   * resolves it against the containing block; `px` is the remaining constant
+   * term). Returns null when the node has no such declaration. Mirrors
+   * `getFlexBasis`'s argument handling (pseudo-element string or options).
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{left?:object, right?:object, top?:object, bottom?:object}|null}
+   */
+  getCalcLengths(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      return entry ? (entry.calcLengths || null) : null;
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    return entry ? (entry.calcLengths || null) : null;
+  }
+
+  /**
    * Read the auto-margin marker map of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given): `{ top, right, bottom, left }`
    * booleans flagging the sides whose computed margin is `auto`. Derived from
@@ -3615,13 +3892,110 @@ export class StyleResolver {
     if (!isElementNode(node)) return null;
     const wanted = normalizePseudoElement(pseudoElement);
     if (wanted === null) return null;
+    let info = null;
     if (options === undefined || options === null) {
       const byPseudo = this._pseudoCache.get(node);
       const cached = byPseudo ? byPseudo.get(wanted) : null;
-      return cached && cached.pseudoElement === wanted ? (cached.contentInfo || null) : null;
+      info = cached && cached.pseudoElement === wanted ? (cached.contentInfo || null) : null;
+    } else {
+      const entry = this._resolvePseudoEntry(node, pseudoElement, options);
+      info = entry ? entry.contentInfo : null;
+      if (info && info.kind === 'unsupported' && info.unsupported && info.unsupported.length > 0
+        && info.unsupported.every((n) => n === 'counter' || n === 'counters')) {
+        const text = this._resolveCounterText(node, wanted, info.raw);
+        if (text !== null) {
+          return { kind: 'string', raw: info.raw, text, unsupported: [] };
+        }
+      }
+      return info;
     }
-    const entry = this._resolvePseudoEntry(node, pseudoElement, options);
-    return entry ? entry.contentInfo : null;
+    if (info && info.kind === 'unsupported' && info.unsupported && info.unsupported.length > 0
+      && info.unsupported.every((n) => n === 'counter' || n === 'counters')) {
+      const text = this._resolveCounterText(node, wanted, info.raw);
+      if (text !== null) {
+        return { kind: 'string', raw: info.raw, text, unsupported: [] };
+      }
+    }
+    return info;
+  }
+
+  _resolveCounterText(node, wanted, raw) {
+    const entries = new Map();
+    const ensure = (name) => {
+      if (!entries.has(name)) entries.set(name, []);
+      return entries.get(name);
+    };
+    const applyOps = (entry) => {
+      if (!entry) return;
+      const reset = entry.counterReset;
+      if (reset && reset.length > 0) {
+        for (const op of reset) ensure(op.name).push(op.value);
+      }
+      const set = entry.counterSet;
+      if (set && set.length > 0) {
+        for (const op of set) {
+          const stack = ensure(op.name);
+          if (stack.length === 0) stack.push(op.def[0]);
+          stack[stack.length - 1] = op.value;
+        }
+      }
+      const inc = entry.counterIncrement;
+      if (inc && inc.length > 0) {
+        for (const op of inc) {
+          const stack = ensure(op.name);
+          if (stack.length === 0) stack.push(op.def[0]);
+          stack[stack.length - 1] += op.value;
+        }
+      }
+    };
+    const path = [];
+    let cur = node;
+    const pathSeen = new Set();
+    while (cur && typeof cur === 'object' && !pathSeen.has(cur)) {
+      pathSeen.add(cur);
+      if (isElementNode(cur)) path.push(cur);
+      cur = cur.parentNode;
+    }
+    path.reverse();
+    const visit = (el) => {
+      const entry = this._cache.get(el) || null;
+      if (entry && !entry.dirty) applyOps(entry);
+      if (el !== node) {
+        const byPseudo = this._pseudoCache.get(el);
+        const pe = byPseudo ? byPseudo.get(wanted) : null;
+        if (pe && !pe.dirty) applyOps(pe);
+      }
+    };
+    const walkFrom = (el, walkSeen) => {
+      visit(el);
+      const kids = Array.isArray(el.childNodes) ? el.childNodes : [];
+      for (const kid of kids) {
+        if (kid === node) { visit(kid); return true; }
+        if (isElementNode(kid) && !walkSeen.has(kid)) {
+          walkSeen.add(kid);
+          if (walkFrom(kid, walkSeen)) return true;
+        }
+      }
+      return false;
+    };
+    for (const el of path) {
+      if (el === node) { visit(el); break; }
+      if (walkFrom(el, new Set([el]))) break;
+    }
+    let missingCounter = false;
+    const countersOf = (name, fn, sep, style) => {
+      const stack = entries.get(name);
+      if (!stack || stack.length === 0) {
+        missingCounter = true;
+        return fn === 'counters' ? formatCounterValue(0, style) : 0;
+      }
+      if (fn === 'counters') {
+        return stack.map((v) => formatCounterValue(v, style)).join(sep);
+      }
+      return stack[stack.length - 1];
+    };
+    const text = resolveCounterContentText(raw, countersOf);
+    return missingCounter ? null : text;
   }
 
   /** Clear cached entries (side tables stay valid and deduplicated). */

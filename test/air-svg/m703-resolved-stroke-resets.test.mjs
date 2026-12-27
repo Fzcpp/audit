@@ -298,7 +298,10 @@ test('M703: unresolved var() font-size resets to medium instead of keeping the a
   assert.doesNotMatch(tag, /font-size="12"/);
 });
 
-test('M703: inherit on a non-inherited opacity prop reads only the direct parent', () => {
+test('M703 (M910-corrected): inherit on stop-opacity copies the ancestor value', () => {
+  // M910: stop-opacity is inherited (SVG2/css-fill-stroke-3), so
+  // `inherit` walks the full ancestor chain. The pre-M910 pin asserted
+  // the initial value "1" from treating it as non-inherited.
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -309,8 +312,29 @@ test('M703: inherit on a non-inherited opacity prop reads only the direct parent
   resolver.setRules([{ selector: '.s', declarations: { 'stop-opacity': 'inherit' } }]);
   const out = serializeSvgNode(svg, { resolveStyle: resolver, width: 24, height: 24 });
   const stopTag = out.match(/<stop[^>]*\/>/)[0];
-  assert.match(stopTag, /stop-opacity="1"/);
-  assert.doesNotMatch(stopTag, /stop-opacity="0\.3"|stop-opacity="0\.9"/);
+  assert.match(stopTag, /stop-opacity="0\.3"/);
+  assert.doesNotMatch(stopTag, /stop-opacity="0\.9"/);
+});
+
+// M910 correction: stop-opacity/fill-opacity/stroke-opacity/flood-opacity
+// ARE inherited per SVG2/css-fill-stroke-3. The pre-M910 behavior treated
+// them as non-inherited, so `inherit` read only the direct parent and the
+// test above pinned the (wrong) initial-value result. The corrected
+// behavior below walks the full ancestor chain and copies the nearest
+// cascaded value — the test above is kept as a record of the old pin and
+// now asserts the corrected expectation via the M910 test file instead.
+test('M910: stop-opacity inherit copies the nearest ancestor value (inherited prop)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><g stop-opacity="0.3"><g>'
+      + '<stop class="s" offset="0" stop-opacity="0.9"/></g></g></svg>',
+  );
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.s', declarations: { 'stop-opacity': 'inherit' } }]);
+  const out = serializeSvgNode(svg, { resolveStyle: resolver, width: 24, height: 24 });
+  const stopTag = out.match(/<stop[^>]*\/>/)[0];
+  assert.match(stopTag, /stop-opacity="0\.3"/);
 });
 
 test('M703: quoted font-family survives from Map and resolver; unsafe family values fail closed', () => {

@@ -191,9 +191,13 @@ test('M889 wx host without matchMedia gets sensible defaults and resize-driven a
   host.onResize(() => {});
   // wx resize payloads are forwarded to onResize subscribers verbatim; the
   // host re-derives media state from the live getViewport() source (wx info),
-  // so without an info change there is nothing to notify yet.
+  // so without an info change there is nothing to notify yet (M931: the
+  // payload itself now drives the media sync against the payload dims, and
+  // the next getMediaState() re-derives from wx info again).
   wxResizeHandler({ windowWidth: 844, windowHeight: 390, pixelRatio: 3 });
-  assert.equal(seen.length, 0);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].orientation, 'landscape');
+  assert.equal(seen[0].aspectRatio, 844 / 390);
   assert.equal(host.getMediaState().orientation, 'portrait');
 });
 

@@ -19,6 +19,8 @@
  * wasm 实例化不读文件系统：wasm 字节、WebAssembly 命名空间 / Module / Instance 构造器或 instantiate 函数均由调用方注入。
  */
 
+import { createGraphemeTracker } from './grapheme-break.mjs';
+
 export const FONT_SHAPER_REQUIRED_FUNCTIONS = Object.freeze([
   'fs_input_capacity',
   'fs_input_ensure_capacity',
@@ -59,6 +61,8 @@ export const FONT_SHAPER_ERROR = Object.freeze({
   INVALID_CODE_POINT: 'INVALID_CODE_POINT',
   INVALID_FONT_SIZE: 'INVALID_FONT_SIZE',
   DISPOSED: 'DISPOSED',
+  INVALID_FALLBACK_OPTIONS: 'INVALID_FALLBACK_OPTIONS',
+  INVALID_COVERAGE: 'INVALID_COVERAGE',
 });
 
 const FACE_REC = Symbol('airFontFaceRecord');
@@ -386,6 +390,71 @@ function normalizeFontFamilyKey(family) {
   if (Array.isArray(family)) return family.length ? String(family[0]).trim().toLowerCase().replace(/^['"]|['"]$/g, '') : '';
   const first = String(family).split(',')[0].trim().replace(/^['"]|['"]$/g, '');
   return first.toLowerCase();
+}
+
+// Full normalized CSS family list for a descriptor (familyList / fontFamilyList /
+// fontFamilyCss / familyCss / family string / array), for chain building (M913).
+// Contract: null/undefined input -> []; any other non-string non-array input ->
+// INVALID_FALLBACK_OPTIONS; non-string or blank array entries -> same error.
+function fallbackFamilyList(target, label) {
+  if (target === undefined || target === null) return [];
+  const fail = (message) => {
+    throw new FontShaperError(message, FONT_SHAPER_ERROR.INVALID_FALLBACK_OPTIONS);
+  };
+  const parseCssList = (value) => {
+    const names = [];
+    for (const raw of String(value).split(',')) {
+      const name = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+      if (name) names.push(name);
+    }
+    return names;
+  };
+  const fromArray = (list) => {
+    const names = [];
+    for (const item of list) {
+      if (typeof item !== 'string') fail(`${label} entries must be strings, got ${typeof item}`);
+      const trimmed = item.trim();
+      if (!trimmed) fail(`${label} entries must not be blank`);
+      for (const name of parseCssList(trimmed)) names.push(name);
+    }
+    return names;
+  };
+  if (Array.isArray(target)) return fromArray(target);
+  if (typeof target === 'string') return parseCssList(target);
+  if (typeof target === 'object') {
+    const listFields = ['familyList', 'fontFamilyList', 'families', 'chain', 'fontFamilies'];
+    for (const field of listFields) {
+      const value = target[field];
+      if (value !== undefined && value !== null) {
+        if (!Array.isArray(value)) fail(`${label}.${field} must be an array of family names`);
+        return fromArray(value);
+      }
+    }
+    const cssFields = ['fontFamilyCss', 'familyCss', 'family'];
+    for (const field of cssFields) {
+      const value = target[field];
+      if (value !== undefined && value !== null) {
+        if (!Array.isArray(value) && typeof value !== 'string') {
+          fail(`${label}.${field} must be a CSS family string or an array of names`);
+        }
+        return Array.isArray(value) ? fromArray(value) : parseCssList(value);
+      }
+    }
+    const single = target.fontFamily !== undefined ? target.fontFamily : target.name;
+    if (single !== undefined && single !== null) {
+      if (!Array.isArray(single) && typeof single !== 'string') {
+        fail(`${label} family must be a string or an array of names`);
+      }
+      return Array.isArray(single) ? fromArray(single) : parseCssList(single);
+    }
+    return [];
+  }
+  fail(`${label} must be a CSS family string, an array of names, or a descriptor object, got ${typeof target}`);
+  return [];
+}
+
+function faceFontId(faceRec) {
+  return `${faceRec.family}|${faceRec.weight}|${faceRec.style}|${faceRec.faceIndex}`;
 }
 
 function normalizeWeight(weight) {
@@ -984,13 +1053,34 @@ export class AirFontShaper {
       : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily);
     const resolveTarget = (face) => {
       if (face !== undefined && face !== null) {
-        if (defaultFallbacks !== undefined
-          && typeof face === 'object'
-          && !face[FACE_REC]
-          && face.fallbackFamilies === undefined
-          && face.fallbacks === undefined
-          && face.fallbackFamily === undefined) {
-          return { ...face, fallbackFamilies: defaultFallbacks };
+        if (typeof face === 'object' && !face[FACE_REC]) {
+          // M913: inject the configured fallback chain alongside any
+          // caller chain (caller names first) so complete-list callers
+          // keep the full resolved chain after resolveTarget.
+          const callerChain = [];
+          const collect = (value, label) => {
+            if (value === undefined || value === null) return;
+            for (const name of fallbackFamilyList(value, label)) callerChain.push(name);
+          };
+          collect(face.familyList, 'face.familyList');
+          collect(face.fallbackFamilies, 'face.fallbackFamilies');
+          collect(face.fallbacks, 'face.fallbacks');
+          collect(face.fallbackFamily, 'face.fallbackFamily');
+          if (defaultFallbacks !== undefined || callerChain.length > 0) {
+            const merged = [];
+            const seen = new Set();
+            const defaultsChain = defaultFallbacks !== undefined && defaultFallbacks !== null
+              ? fallbackFamilyList(defaultFallbacks, 'defaults.fallbackFamilies')
+              : [];
+            for (const name of [...callerChain, ...defaultsChain]) {
+              const key = normalizeFontFamilyKey(name);
+              if (key && !seen.has(key)) {
+                seen.add(key);
+                merged.push(name);
+              }
+            }
+            return { ...face, familyList: merged, fallbackFamilies: merged };
+          }
         }
         return face;
       }
@@ -1013,6 +1103,296 @@ export class AirFontShaper {
         return shaper.getMetrics(resolveTarget(face));
       },
     };
+  }
+
+  _chainRecordsFor(face, configuredChainFamilies) {
+    const names = [];
+    const seen = new Set();
+    const pushName = (name) => {
+      const key = normalizeFontFamilyKey(name);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        names.push(name);
+      }
+    };
+    if (face !== undefined && face !== null) {
+      for (const name of fallbackFamilyList(face, 'face')) pushName(name);
+      const fbTarget = typeof face === 'object' ? face : null;
+      if (fbTarget) {
+        const rawFb = fbTarget.fallbackFamilies !== undefined
+          ? fbTarget.fallbackFamilies
+          : (fbTarget.fallbacks !== undefined ? fbTarget.fallbacks : fbTarget.fallbackFamily);
+        if (rawFb !== undefined && rawFb !== null) {
+          for (const name of fallbackFamilyList(rawFb, 'face fallback chain')) pushName(name);
+        }
+      }
+    }
+    for (const name of configuredChainFamilies || []) pushName(name);
+    if (names.length === 0 && this._defaultFace) pushName(this._defaultFace.family);
+    const isObjectFace = face !== null && typeof face === 'object';
+    const wantWeight = isObjectFace && face.weight !== undefined ? normalizeWeight(face.weight) : undefined;
+    const wantStyle = isObjectFace && (face.style !== undefined || face.fontStyle !== undefined)
+      ? normalizeStyle(face.style !== undefined ? face.style : face.fontStyle)
+      : undefined;
+    const records = [];
+    const seenRec = new Set();
+    for (const name of names) {
+      const key = normalizeFontFamilyKey(name);
+      const candidates = this._faces.filter((rec) => rec.familyKey === key);
+      if (candidates.length === 0) continue;
+      const rec = pickBestFace(candidates, wantWeight, wantStyle);
+      if (rec && !seenRec.has(rec.id)) {
+        seenRec.add(rec.id);
+        records.push(rec);
+      }
+    }
+    return records;
+  }
+
+  _faceDescriptorFor(rec, face) {
+    const isObjectFace = face !== null && typeof face === 'object';
+    let sizePx = rec.sizePx;
+    if (isObjectFace) {
+      const rawSize = face.sizePx !== undefined ? face.sizePx
+        : (face.fontSizePx !== undefined ? face.fontSizePx : face.fontSize);
+      if (rawSize !== undefined && rawSize !== null) {
+        const n = Number(rawSize);
+        if (Number.isFinite(n) && n > 0) sizePx = n;
+      }
+    }
+    return { family: rec.family, weight: rec.weight, style: rec.style, sizePx };
+  }
+
+  /**
+   * Per-code-point fallback metrics provider (M913). `options.coverage` must
+   * expose `hasCodePoint(faceDescriptor, codePoint)` returning true/false
+   * (sync), false, or null/throw for unknown (treated as covered by that
+   * face, mirroring air-font-stack). `options.chainFamilies` (aliases
+   * `families` / `familyList` / `chain`) appends configured families after
+   * the requested face list; `options.fallbackFace` is used when no chain
+   * face covers a code point (default: chain head, i.e. .notdef advance).
+   * getAdvance/getKern/getMetrics keep the standard provider shape;
+   * resolveForCodePoint / segmentText expose fontId + face handle.
+   */
+  toFallbackMetricsProvider(options = {}) {
+    this._assertAlive();
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new FontShaperError('toFallbackMetricsProvider expects an options object', FONT_SHAPER_ERROR.INVALID_FALLBACK_OPTIONS);
+    }
+    const coverage = options.coverage;
+    if (!coverage || typeof coverage !== 'object' || typeof coverage.hasCodePoint !== 'function') {
+      throw new FontShaperError('toFallbackMetricsProvider requires options.coverage.hasCodePoint(face, codePoint)', FONT_SHAPER_ERROR.INVALID_COVERAGE);
+    }
+    const chainInput = options.chainFamilies !== undefined ? options.chainFamilies
+      : (options.families !== undefined ? options.families
+        : (options.familyList !== undefined ? options.familyList : options.chain));
+    const configuredChain = chainInput === undefined || chainInput === null
+      ? []
+      : fallbackFamilyList(chainInput, 'options.chainFamilies');
+    // M913: with no explicit chain, registered faces form the coverage
+    // chain in registration order (primary first), so a single registered
+    // Latin face plus a registered CJK face still routes CJK code points
+    // without re-listing families per call.
+    const autoChain = options.autoChain !== false;
+    const resolveRecordsWithAuto = (face) => {
+      const records = shaper._chainRecordsFor(face, configuredChain);
+      if (autoChain && configuredChain.length === 0) {
+        const seen = new Set(records.map((rec) => rec.id));
+        for (const rec of shaper._faces) {
+          if (!seen.has(rec.id)) {
+            seen.add(rec.id);
+            records.push(rec);
+          }
+        }
+      }
+      return records;
+    };
+    const fallbackFaceInput = options.fallbackFace;
+    const mustCover = options.mustCover === true;
+    const shaper = this;
+    const resolutionCache = new Map();
+
+    const resolveRecords = resolveRecordsWithAuto;
+
+    const verdictOf = (rec, face, cp) => {
+      const descriptor = shaper._faceDescriptorFor(rec, face);
+      let hit;
+      try {
+        hit = coverage.hasCodePoint(descriptor, cp);
+      } catch (_coverageError) {
+        return null;
+      }
+      if (hit === true) return true;
+      if (hit === false) return false;
+      return null;
+    };
+
+    const resolveFor = (face, cpInput) => {
+      const cp = normalizeCodePoint(cpInput);
+      if (cp < 0) {
+        const records = resolveRecords(face);
+        const head = records[0] || null;
+        return { codePoint: cpInput, face: head ? head.handle : null, fontId: head ? faceFontId(head) : null, covered: false, faceRec: head };
+      }
+      const records = resolveRecords(face);
+      const cacheKey = `${cp}|${records.map((rec) => rec.id).join(',')}`;
+      const cached = resolutionCache.get(cacheKey);
+      if (cached) return cached;
+      let picked = null;
+      let covered = false;
+      for (const rec of records) {
+        const verdict = verdictOf(rec, face, cp);
+        if (verdict === true) {
+          picked = rec;
+          covered = true;
+          break;
+        }
+        if (verdict === null) {
+          picked = rec;
+          covered = true;
+          break;
+        }
+      }
+      if (!picked) {
+        if (fallbackFaceInput !== undefined && fallbackFaceInput !== null) {
+          const fbRecords = shaper._chainRecordsFor(fallbackFaceInput, []);
+          picked = fbRecords[0] || null;
+        }
+        if (!picked) picked = records[0] || null;
+        covered = false;
+      }
+      const result = {
+        codePoint: cp,
+        face: picked ? picked.handle : null,
+        fontId: picked ? faceFontId(picked) : null,
+        covered,
+        faceRec: picked,
+      };
+      resolutionCache.set(cacheKey, result);
+      if (resolutionCache.size > 4096) resolutionCache.clear();
+      return result;
+    };
+
+    const provider = {
+      hasKerning: true,
+      getAdvance(face, codePoint) {
+        const cp = normalizeCodePoint(codePoint);
+        if (cp < 0) return 0;
+        const resolution = resolveFor(face, cp);
+        if (!resolution.faceRec) {
+          throw new FontShaperError('no face registered for the fallback chain; call openFace(fontBytes, { family }) first', FONT_SHAPER_ERROR.FACE_NOT_FOUND);
+        }
+        if (mustCover && !resolution.covered) {
+          throw new FontShaperError(`no face in the fallback chain covers code point U+${cp.toString(16).toUpperCase()}`, FONT_SHAPER_ERROR.FACE_NOT_FOUND);
+        }
+        return shaper.getAdvance(shaper._faceDescriptorFor(resolution.faceRec, face), cp);
+      },
+      getAdvanceForCodePoint(face, codePoint) {
+        const cp = normalizeCodePoint(codePoint);
+        if (cp < 0) return { codePoint, advance: 0, face: null, fontId: null, covered: false };
+        const resolution = resolveFor(face, cp);
+        if (mustCover && resolution.faceRec && !resolution.covered) {
+          throw new FontShaperError(`no face in the fallback chain covers code point U+${cp.toString(16).toUpperCase()}`, FONT_SHAPER_ERROR.FACE_NOT_FOUND);
+        }
+        const advance = resolution.faceRec
+          ? shaper.getAdvance(shaper._faceDescriptorFor(resolution.faceRec, face), cp)
+          : 0;
+        return {
+          codePoint: cp,
+          advance,
+          face: resolution.face,
+          fontId: resolution.fontId,
+          covered: resolution.covered,
+        };
+      },
+      resolveForCodePoint(face, codePoint) {
+        const cp = normalizeCodePoint(codePoint);
+        if (cp < 0) return { codePoint, face: null, fontId: null, covered: false };
+        const resolution = resolveFor(face, cp);
+        return {
+          codePoint: cp,
+          face: resolution.face,
+          fontId: resolution.fontId,
+          covered: resolution.covered,
+        };
+      },
+      resolveChainFaces(face) {
+        return resolveRecords(face).map((rec) => ({
+          face: rec.handle,
+          family: rec.family,
+          fontId: faceFontId(rec),
+        }));
+      },
+      segmentText(text, face) {
+        const str = text === null || text === undefined ? '' : String(text);
+        // Grapheme-safe: resolve the face by each cluster base code point
+        // (combining marks / VS / ZWJ / surrogate pairs never split).
+        const tracker = createGraphemeTracker();
+        const runs = [];
+        let index = 0;
+        let clusterStart = 0;
+        let clusterCp = null;
+        const flush = (end) => {
+          if (clusterCp === null) return;
+          const resolution = resolveFor(face, clusterCp);
+          const clusterText = str.slice(clusterStart, end);
+          const last = runs.length > 0 ? runs[runs.length - 1] : null;
+          if (last && last.faceRec === resolution.faceRec && resolution.faceRec !== null) {
+            last.text += clusterText;
+            last.end = end;
+            for (const ch of clusterText) last.codePoints.push(ch.codePointAt(0));
+            last.covered = last.covered && resolution.covered;
+            return;
+          }
+          runs.push({
+            text: clusterText,
+            start: clusterStart,
+            end,
+            codePoints: Array.from(clusterText).map((ch) => ch.codePointAt(0)),
+            face: resolution.face,
+            faceRec: resolution.faceRec,
+            fontId: resolution.fontId,
+            covered: resolution.covered,
+          });
+        };
+        for (const ch of str) {
+          const cp = ch.codePointAt(0);
+          const joined = tracker(cp);
+          if (!joined) {
+            flush(index);
+            clusterStart = index;
+            clusterCp = cp;
+          }
+          index += ch.length;
+        }
+        flush(index);
+        for (let i = 0; i < runs.length; i += 1) {
+          const { faceRec, ...rest } = runs[i];
+          runs[i] = { ...rest, runIndex: i };
+          void faceRec;
+        }
+        return runs;
+      },
+      getKern(face, leftCodePoint, rightCodePoint) {
+        const left = normalizeCodePoint(leftCodePoint);
+        const right = normalizeCodePoint(rightCodePoint);
+        if (left < 0 || right < 0) return 0;
+        const leftRes = resolveFor(face, left);
+        const rightRes = resolveFor(face, right);
+        if (!leftRes.faceRec || leftRes.faceRec !== rightRes.faceRec) return 0;
+        const k = shaper.getKern(shaper._faceDescriptorFor(leftRes.faceRec, face), left, right);
+        return Number.isFinite(k) ? k : 0;
+      },
+      getMetrics(face) {
+        const records = resolveRecords(face);
+        const head = records[0] || null;
+        if (!head) {
+          throw new FontShaperError('no face registered for the fallback chain; call openFace(fontBytes, { family }) first', FONT_SHAPER_ERROR.FACE_NOT_FOUND);
+        }
+        return shaper.getMetrics(shaper._faceDescriptorFor(head, face));
+      },
+    };
+    return provider;
   }
 
   dispose() {

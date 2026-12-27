@@ -43,6 +43,12 @@
  *
  * selector 支持范围见 query.mjs（状态伪类、属性运算符、an+b；语法错误抛
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
+ *
+ * 文档元素命中查询（M924）：`elementFromPoint(x, y)` / `elementsFromPoint(x, y)`
+ * 按 CSSOM View 语义工作，坐标为视口 CSS px（与 getBoundingClientRect 同一
+ * 空间）；实现见 hit-test.mjs，几何经各节点 `_layoutRect()` 与文档级
+ * `_layoutProvider` 读取（boot 注入的布局提供者同样生效），未挂布局或点
+ * 越界/非有限时返回 null/[] 且不抛错。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -51,6 +57,12 @@ import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
+
+/** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
+function coerceDouble(value) {
+  try { return Number(value); } catch { return NaN; }
+}
 
 /**
  * 解码结果归一化（与 nodes.mjs 的 normalizeDecodedImage 同口径）：{ image, width, height, src }。
@@ -292,6 +304,31 @@ export class VirtualDocument extends VNode {
         return sc.textContent || '';
       },
     };
+  }
+  _hitPoints(x, y) {
+    const px = coerceDouble(x);
+    const py = coerceDouble(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    let viewport = null;
+    try { viewport = readViewportSize(this); } catch { viewport = null; }
+    if (viewport && (px < 0 || py < 0 || px >= viewport.width || py >= viewport.height)) return null;
+    let hitEl = null;
+    try { hitEl = this.documentElement; } catch { hitEl = null; }
+    if (!hitEl) {
+      try { hitEl = this.body; } catch { hitEl = null; }
+    }
+    if (!hitEl) return null;
+    return collectHitElementsAtPoint(this, px, py);
+  }
+  /** CSSOM View：点处最上层元素；坐标为视口 CSS px，越界/非有限/无法转换返回 null。 */
+  elementFromPoint(x, y) {
+    const hits = this._hitPoints(x, y);
+    return hits && hits.length ? hits[0] : null;
+  }
+  /** CSSOM View：点处元素列表（最上层在前）；越界/非有限/无法转换返回 []。 */
+  elementsFromPoint(x, y) {
+    const hits = this._hitPoints(x, y);
+    return hits || [];
   }
   // ---- id 索引（Map<id, Set<node>>，保留重复 id 的全部节点）----
   _trackIdNode(id, node) {

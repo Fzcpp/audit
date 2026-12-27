@@ -209,6 +209,8 @@ import {
   normalizeSvgOptions,
 } from './svg-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
+import { parseBasicClipPath } from './clip-path.mjs';
+import { readStyleF32, STYLE_U32 } from '../air-contracts/style-contract.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
@@ -221,6 +223,260 @@ function sameViewport(a, b) {
     && a.width === b.width
     && a.height === b.height
     && a.dpr === b.dpr;
+}
+
+// M915: recover clip-path declarations the resolver's getBoxExtras drops.
+// StyleResolver only structures polygon/inset/circle/ellipse against the
+// border box (its cascade validator rejects geometry-box prefixes, `rect()`
+// and `xywh()` before they reach the computed entry); those forms arrive with
+// a null symbolic clipPath (or no extras record at all). The raw declaration
+// text survives on the node's inline style / style attribute, which is where
+// this recovery reads it (pseudo-elements carry their winning declaration on
+// the computed entry instead). The recovered declaration is re-parsed with
+// clip-path.mjs (full basic-shape surface) and the reference insets the
+// padding/content reference boxes need are stamped alongside. Records that
+// already carry a structured clip, nodes with no clip-path declaration, and
+// declaration forms that stay unparseable (`none`, `url()`, `path()`) pass
+// through untouched (same reference). Never throws.
+function clipExtrasSafeGet(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function clipDeclarationFromNodeStyle(node) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    const styleRes = clipExtrasSafeGet(node, 'style');
+    if (!styleRes.ok) return null;
+    const style = styleRes.value;
+    if (!style) return null;
+    if (typeof style === 'string') {
+      const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(style);
+      return m ? m[1].trim() : null;
+    }
+    if (typeof style !== 'object') return null;
+    let value = null;
+    const direct = clipExtrasSafeGet(style, 'clipPath');
+    if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) value = direct.value;
+    else if (direct.ok && direct.value && typeof direct.value === 'object') {
+      const inner = clipExtrasSafeGet(direct.value, 'value');
+      if (inner.ok && typeof inner.value === 'string' && inner.value.trim()) value = inner.value;
+    }
+    if (value === null) {
+      const kebab = clipExtrasSafeGet(style, 'clip-path');
+      if (kebab.ok && typeof kebab.value === 'string' && kebab.value.trim()) value = kebab.value;
+    }
+    if (value === null) {
+      const cssText = clipExtrasSafeGet(style, 'cssText');
+      if (cssText.ok && typeof cssText.value === 'string') {
+        const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText.value);
+        if (m) value = m[1].trim();
+      }
+    }
+    if (value === null && typeof style.getPropertyValue === 'function') {
+      try {
+        const got = style.getPropertyValue('clip-path');
+        if (typeof got === 'string' && got.trim()) value = got;
+      } catch { /* fall through */ }
+    }
+    return value && value.trim() !== '' ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationFromAttribute(node) {
+  try {
+    if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
+    let raw = null;
+    try {
+      raw = node.getAttribute('style');
+    } catch {
+      return null;
+    }
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(raw);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo) {
+  try {
+    if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
+    if (!node || typeof node !== 'object') return null;
+    const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
+    let winner = null;
+    for (const entry of recoveredRules) {
+      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
+      const selector = entry.selector.trim();
+      // Pseudo-element and element selectors live in separate worlds: a rule
+      // only wins for the pseudo it names (or for elements when it names none).
+      const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
+      if (wanted === null && isPseudoRule) continue;
+      if (wanted !== null && !isPseudoRule) continue;
+      if (wanted !== null) {
+        const m = /::?(before|after)\s*$/i.exec(selector);
+        const named = m ? `::${m[1].toLowerCase()}` : null;
+        if (named !== wanted) continue;
+      }
+      let matches = false;
+      try {
+        if (typeof node.matches === 'function') {
+          const probeSelector = wanted !== null
+            ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
+            : selector;
+          matches = !!node.matches(probeSelector);
+        }
+      } catch {
+        matches = false;
+      }
+      if (!matches) continue;
+      if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
+    }
+    return winner;
+  } catch {
+    return null;
+  }
+}
+
+function clipDeclarationForNode(resolver, node, pseudo, recoveredRules) {
+  try {
+    if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return null;
+    if (!pseudo) {
+      const fromStyle = clipDeclarationFromNodeStyle(node);
+      if (fromStyle !== null) return fromStyle;
+      const fromAttr = clipDeclarationFromAttribute(node);
+      if (fromAttr !== null) return fromAttr;
+      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+      if (fromRules !== null) return fromRules;
+    } else {
+      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+      if (fromRules !== null) return fromRules;
+    }
+    // Pseudo-elements (and fake nodes without an inline style surface) keep
+    // their winning declaration on the computed entry's effective map.
+    let entry = null;
+    if (typeof resolver._lookupSideEntry === 'function') {
+      try {
+        entry = pseudo
+          ? resolver._lookupSideEntry(node, pseudo)
+          : resolver._lookupSideEntry(node);
+      } catch {
+        entry = null;
+      }
+    }
+    if (!entry || typeof entry !== 'object') {
+      if (pseudo && typeof resolver.resolvePseudo === 'function') {
+        try { resolver.resolvePseudo(node, pseudo); } catch { /* fall through */ }
+      } else if (!pseudo && typeof resolver.resolveNode === 'function') {
+        try { resolver.resolveNode(node); } catch { /* fall through */ }
+      }
+      entry = null;
+      if (typeof resolver._lookupSideEntry === 'function') {
+        try {
+          entry = pseudo
+            ? resolver._lookupSideEntry(node, pseudo)
+            : resolver._lookupSideEntry(node);
+        } catch {
+          entry = null;
+        }
+      }
+    }
+    if (!entry || typeof entry !== 'object') return null;
+    const effectiveRes = clipExtrasSafeGet(entry, 'effective');
+    if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
+    let raw;
+    try {
+      raw = effectiveRes.value.get('clip-path');
+    } catch {
+      return null;
+    }
+    return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipReferenceInsetsForEntry(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const recordRes = clipExtrasSafeGet(entry, 'record');
+    if (!recordRes.ok || !recordRes.value || typeof recordRes.value !== 'object') return null;
+    const readSlot = (index) => {
+      try {
+        const n = Number(readStyleF32(recordRes.value, index));
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      border: {
+        top: readSlot(STYLE_U32.BT),
+        right: readSlot(STYLE_U32.BR),
+        bottom: readSlot(STYLE_U32.BB),
+        left: readSlot(STYLE_U32.BL),
+      },
+      padding: {
+        top: readSlot(STYLE_U32.PT),
+        right: readSlot(STYLE_U32.PR),
+        bottom: readSlot(STYLE_U32.PB),
+        left: readSlot(STYLE_U32.PL),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, viewport, recoveredRules) {
+  try {
+    if (extras && typeof extras !== 'object') return extras;
+    const existing = extras ? clipExtrasSafeGet(extras, 'clipPath') : { ok: true, value: null };
+    if (existing.ok && existing.value && typeof existing.value === 'object') return extras;
+    const raw = clipDeclarationForNode(resolver, node, pseudo, recoveredRules);
+    if (raw === null) return extras;
+    const parsed = parseBasicClipPath(raw);
+    if (parsed === null) return extras;
+    const base = extras && typeof extras === 'object' ? extras : {
+      objectFit: 'fill',
+      objectPosition: '50% 50%',
+      filter: [],
+      backdropFilter: [],
+      fontVariantNumeric: ['normal'],
+    };
+    const out = { ...base, clipPath: parsed };
+    const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
+    if (refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box')) {
+      let entry = null;
+      if (resolver && typeof resolver._lookupSideEntry === 'function') {
+        try {
+          entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+        } catch {
+          entry = null;
+        }
+      }
+      const insets = clipReferenceInsetsForEntry(entry);
+      if (insets) {
+        try {
+          Object.defineProperty(out, 'clipReferenceInsets', {
+            value: insets,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        } catch { /* resolution then fails closed for that shape */ }
+      }
+    }
+    return out;
+  } catch {
+    return extras;
+  }
 }
 
 function normalizeHtml(value) {
@@ -517,6 +773,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   const initialViewport = resolveViewportOption(platform, options.viewport);
 
   let doc = null;
+  // M915: stylesheet clip-path declarations the resolver cascade rejects
+  // (geometry-box prefixes, rect(), xywh()) kept for extras recovery; the
+  // resolver's own rule list still drives every other property.
+  let recoveredClipRules = [];
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
@@ -637,6 +897,22 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     const cssSources = collectStyleTexts(doc, cssTexts);
     const compiled = compileCssTextsToRules(cssSources);
+    // M915: keep the winning clip-path declaration of every compiled rule for
+    // extras recovery (forms the resolver cascade rejects never reach the
+    // computed entry); recovery re-parses with clip-path.mjs at extras time.
+    recoveredClipRules = [];
+    for (const rule of compiled.rules || []) {
+      try {
+        let winning = null;
+        for (const decl of rule.declarations || []) {
+          if (decl && typeof decl.prop === 'string' && decl.prop.trim().toLowerCase() === 'clip-path'
+            && typeof decl.value === 'string' && decl.value.trim()) {
+            winning = decl.value.trim();
+          }
+        }
+        if (winning !== null) recoveredClipRules.push({ selector: rule.selector, value: winning });
+      } catch { /* skip hostile rule records */ }
+    }
     cssStats = {
       sourceCount: cssSources.length,
       ruleCount: compiled.stats.ruleCount,
@@ -1116,16 +1392,28 @@ export function createAir1RuntimeAssembly(options = {}) {
       // M724: box extras can carry a backgroundLayers list that the render
       // plan consumes ahead of the getBackgroundLayers provider, so run the
       // same conic paint guard over extras records as over layer providers.
-      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(styleResolver.getBoxExtras(node));
+      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
+        styleResolver.getBoxExtras(node),
+        styleResolver,
+        node,
+        undefined,
+        resolvedViewport,
+        recoveredClipRules,
+      ));
     }
     if (
       typeof styleResolver.resolvePseudo === 'function'
       && typeof styleResolver.getPseudoContent === 'function'
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
-      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(
+      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
         styleResolver.getBoxExtras(node, pseudo),
-      );
+        styleResolver,
+        node,
+        pseudo,
+        resolvedViewport,
+        recoveredClipRules,
+      ));
     }
     if (typeof styleResolver.getBackgroundLayers === 'function') {
       // M709 (M685 G6 follow-up): the resolver exposes conic gradient layers as metadata, but

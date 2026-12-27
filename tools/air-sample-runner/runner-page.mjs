@@ -52,6 +52,10 @@
  *                         parent/top to itself before boot so those affordances
  *                         stay hidden, matching the standalone original. Default
  *                         (and omit) keeps the embedded presentation.
+ *   ?preset=<json>         storage preset JSON (M921 scripted steps): `{"localStorage":{...},"sessionStorage":{...}}`
+ *                         seeded into the virtual window before game scripts run (values are
+ *                         strings; numbers/booleans String()-convert). Junk JSON is recorded
+ *                         as an empty preset, never a page error.
  *   ?frozen-clock=<ms>     frozen-clock capture (M816, M796 gap #5): pin the
  *                         boot virtual clock at `<ms>` (non-negative finite,
  *                         forwarded as `virtualTime`) so canvas-phase animations
@@ -180,6 +184,44 @@ function sanitizeFrozenClockMs(value) {
   return value;
 }
 
+// M921: storage preset query (`?preset=<json>`). Junk JSON / non-object
+// shapes sanitise to an empty preset — the preset is runner evidence, and a
+// malformed query must never break the page boot. Mirrors the browser-boot
+// sanitiser caps (64 entries, 256-char keys, 20000-char values).
+function parseStoragePresetQuery(raw) {
+  const empty = { localStorage: {}, sessionStorage: {} };
+  if (typeof raw !== 'string' || raw.trim() === '') return empty;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return empty;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+  for (const storeName of ['localStorage', 'sessionStorage']) {
+    const src = parsed[storeName];
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    let count = 0;
+    for (const key of Object.keys(src)) {
+      if (count >= 64) break;
+      if (key.length === 0 || key.length > 256) continue;
+      let v = src[key];
+      if (typeof v === 'string') {
+        // verbatim
+      } else if (typeof v === 'number' && Number.isFinite(v)) {
+        v = String(v);
+      } else if (typeof v === 'boolean') {
+        v = String(v);
+      } else {
+        continue;
+      }
+      empty[storeName][key] = v.length > 20000 ? v.slice(0, 20000) : v;
+      count += 1;
+    }
+  }
+  return empty;
+}
+
 /**
  * Resolve the runner page configuration from the server options + query parameters.
  * `options`: `{ gameId, gameDir, baseUrl, query }` (query values are already decoded strings).
@@ -233,6 +275,35 @@ export function resolveRunnerConfig(options = {}) {
   // may pass a numeric `options.frozenClockMs` (sanitised, junk -> null).
   const frozenClockMs = parseFrozenClockMs(query['frozen-clock'])
     ?? sanitizeFrozenClockMs(options.frozenClockMs);
+  // M921: storage preset (`?preset=<json>`) wins over the programmatic
+  // `options.storagePreset` request; both sanitise to the same capped shape.
+  const storagePreset = parseStoragePresetQuery(query.preset);
+  const presetStore = storagePreset.localStorage;
+  const presetSession = storagePreset.sessionStorage;
+  if (Object.keys(presetStore).length === 0 && Object.keys(presetSession).length === 0
+    && options.storagePreset && typeof options.storagePreset === 'object') {
+    for (const storeName of ['localStorage', 'sessionStorage']) {
+      const src = options.storagePreset[storeName];
+      if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+      let count = 0;
+      for (const key of Object.keys(src)) {
+        if (count >= 64) break;
+        if (key.length === 0 || key.length > 256) continue;
+        let v = src[key];
+        if (typeof v === 'string') {
+          // verbatim
+        } else if (typeof v === 'number' && Number.isFinite(v)) {
+          v = String(v);
+        } else if (typeof v === 'boolean') {
+          v = String(v);
+        } else {
+          continue;
+        }
+        storagePreset[storeName][key] = v.length > 20000 ? v.slice(0, 20000) : v;
+        count += 1;
+      }
+    }
+  }
   return {
     gameId,
     gameBaseUrl,
@@ -250,6 +321,7 @@ export function resolveRunnerConfig(options = {}) {
     audio,
     embedded,
     frozenClockMs,
+    storagePreset,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -282,6 +354,12 @@ export function renderRunnerPage(options = {}) {
     // carried only when requested (its absence means the live clock).
     embedded: cfg.embedded,
     ...(cfg.frozenClockMs !== null ? { frozenClockMs: cfg.frozenClockMs } : {}),
+    // M921: storage preset carried only when non-empty (absence = no seeding).
+    ...(cfg.storagePreset
+      && (Object.keys(cfg.storagePreset.localStorage).length > 0
+        || Object.keys(cfg.storagePreset.sessionStorage).length > 0)
+      ? { storagePreset: cfg.storagePreset }
+      : {}),
   });
   const lines = [
     '<!doctype html>',

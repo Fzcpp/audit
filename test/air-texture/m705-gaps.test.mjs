@@ -145,7 +145,7 @@ test('texture manager getFormatStats empty shape leaves pinned stats shapes unto
   ]);
   assert.deepEqual(Object.keys(tm.getCumulativeStats()).sort(), [
     'bindChanges', 'budgetRejections', 'created', 'peakTextureBytes', 'released',
-    'suppressedBinds', 'suppressedBindsFrame', 'uploadBytes', 'uploads',
+    'suppressedBinds', 'suppressedBindsFrame', 'texParameteriIssued', 'texParameteriSuppressed', 'uploadBytes', 'uploads',
   ]);
   assert.deepEqual(Object.keys(tm.getBudgetStats()).sort(), [
     'budgetRejections', 'maxTextureBytes', 'peakTextureBytes', 'remainingTextureBytes',

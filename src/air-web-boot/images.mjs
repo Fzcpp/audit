@@ -1207,12 +1207,25 @@ export function resourceTargetSize(target) {
 /**
  * Convert a decoded document image cache entry `{ image, width, height }` into the render-plan
  * resource shape keyed by `src` (raw attribute string). `image` is the decoded host handle.
+ * Third argument (M912): optional presentation hints `{ imageRendering?, sampling?, filter? }`
+ * — `pixelated`/`crisp-edges` stamp the nearest-neighbour sampling hint (`sampling`/`filter`)
+ * the caller threads into the image plan payload; `auto`/`smooth` keep linear. Broken entries
+ * (zero/missing natural size) still return null so no resource is published — the vnode surface
+ * keeps `naturalWidth`/`naturalHeight` at 0 for broken images (never-throws contract), and
+ * `resolveObjectFitConcrete` in `air-assembly/image-resources.mjs` degrades to a finite
+ * zero-size fallback when such a resource would be drawn.
  */
-export function documentImageResource(src, entry) {
+export function documentImageResource(src, entry, presentation) {
   const width = positiveDimension(entry && entry.width);
   const height = positiveDimension(entry && entry.height);
   if (!entry || width === null || height === null) return null;
   const image = entry.image !== undefined && entry.image !== null ? entry.image : entry;
+  const hint = normalizeBootImageRenderingHint(
+    presentation && presentation.imageRendering !== undefined ? presentation.imageRendering : (entry.imageRendering !== undefined && entry.imageRendering !== null ? entry.imageRendering : undefined),
+  );
+  const sampling = presentation && (presentation.sampling === 'nearest' || presentation.sampling === 'linear')
+    ? presentation.sampling
+    : (presentation && presentation.filter === 'nearest' ? 'nearest' : hint.sampling);
   return {
     image,
     width: Math.trunc(width),
@@ -1221,5 +1234,82 @@ export function documentImageResource(src, entry) {
     naturalHeight: Math.trunc(height),
     src,
     resourceId: src,
+    imageRendering: hint.keyword,
+    sampling,
+    filter: sampling,
   };
+}
+
+// M912: image-rendering normalisation for the document-image path. Mirrors
+// `normalizeImageRendering` in air-assembly/image-resources.mjs (which cannot
+// be imported here without a new dependency edge): `pixelated`/`crisp-edges`
+// -> nearest-neighbour, everything else (auto/smooth/unknown/hostile) -> linear.
+// Throws are swallowed to the auto default; never throws.
+export function normalizeBootImageRenderingHint(value) {
+  let raw = '';
+  try {
+    raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  } catch (err) {
+    raw = '';
+  }
+  const keyword = raw === 'pixelated' || raw === 'crisp-edges' || raw === 'crisp_edges' || raw === 'smooth' || raw === 'auto'
+    ? raw.replace(/_/g, '-')
+    : 'auto';
+  return Object.freeze({
+    keyword,
+    sampling: keyword === 'pixelated' || keyword === 'crisp-edges' ? 'nearest' : 'linear',
+  });
+}
+
+/**
+ * M912 never-throws broken-image fallback dims: positive finite natural size
+ * passes through (truncated like `normalizeDecodedImage`); zero, negative,
+ * NaN, Infinity or missing dims yield `{ width: 0, height: 0, broken: true }`
+ * so plan rect math can clamp instead of propagating NaN.
+ */
+export function brokenImageFallbackSize(candidate) {
+  let width = null;
+  let height = null;
+  try {
+    const wRaw = candidate && candidate.width !== undefined && candidate.width !== null
+      ? candidate.width
+      : (candidate ? candidate.naturalWidth : undefined);
+    const hRaw = candidate && candidate.height !== undefined && candidate.height !== null
+      ? candidate.height
+      : (candidate ? candidate.naturalHeight : undefined);
+    width = positiveDimension(wRaw);
+    height = positiveDimension(hRaw);
+  } catch (err) {
+    width = null;
+    height = null;
+  }
+  if (width === null || height === null) return Object.freeze({ width: 0, height: 0, broken: true });
+  return Object.freeze({ width: Math.trunc(width), height: Math.trunc(height), broken: false });
+}
+
+/**
+ * M912 finite-size clamp for plan rects: each component is funnelled through
+ * `Number` + finiteness; NaN/Infinity collapse to `fallback` components
+ * (default all-zero), negative extents clamp to 0. Never throws.
+ */
+export function finiteImageSize(candidate, fallback) {
+  const component = (obj, key) => {
+    try {
+      if (!obj || typeof obj !== 'object') return null;
+      const raw = obj[key];
+      if (raw === null || raw === undefined) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    } catch (err) {
+      return null;
+    }
+  };
+  const width = component(candidate, 'width');
+  const height = component(candidate, 'height');
+  const fallbackW = component(fallback, 'width');
+  const fallbackH = component(fallback, 'height');
+  return Object.freeze({
+    width: Math.max(0, width !== null ? width : (fallbackW !== null ? fallbackW : 0)),
+    height: Math.max(0, height !== null ? height : (fallbackH !== null ? fallbackH : 0)),
+  });
 }

@@ -97,6 +97,15 @@ export function createGlyphPageAllocator(options = {}) {
   let allocatedCount = 0;
   let allocatedPixels = 0;
   let failedAllocs = 0;
+  // M934: bounded failure detail. failedAllocs stays the pinned cumulative
+  // counter; the split below distinguishes oversized bitmaps (never fit
+  // any page of this size, even empty) from a momentarily full page, and
+  // lastFailureReason keeps the most recent cause for frame-path callers
+  // that must never throw. Counters are bounded (no per-failure records).
+  let oversizedAllocs = 0;
+  let fullAllocs = 0;
+  let lastFailureReason = null;
+  let lastFailureSize = null;
   let blitCount = 0;
   let blitBytes = 0;
 
@@ -118,9 +127,30 @@ export function createGlyphPageAllocator(options = {}) {
     }
 
     if (nextX + w > maxX || nextY + h > maxY) {
+      // M934: graceful bounded failure — return null (never throw in the
+      // frame path for ordinary sizes), record the reason counter, and
+      // leave the shelf cursor + pixel buffer exactly as they were so
+      // neighboring packed glyph slots are never corrupted or partially
+      // overwritten. A rect larger than the usable page area is
+      // 'oversized' (can never fit, even on an empty page); anything else
+      // is a 'full' page failure. Invalid sizes (non-positive integers)
+      // still throw above via requirePositiveInt — that is a caller bug,
+      // not an allocation outcome.
       failedAllocs += 1;
+      if (padding + w > maxX || padding + h > maxY) {
+        oversizedAllocs += 1;
+        lastFailureReason = 'oversized';
+      } else {
+        fullAllocs += 1;
+        lastFailureReason = 'full';
+      }
+      lastFailureSize = { width: w, height: h };
       return null;
     }
+    // M934: success clears the sticky last-failure detail (the counters
+    // stay cumulative) so stats readers see the freshest outcome.
+    lastFailureReason = null;
+    lastFailureSize = null;
 
     penX = nextX + w + gap;
     penY = nextY;
@@ -187,6 +217,10 @@ export function createGlyphPageAllocator(options = {}) {
     allocatedCount = 0;
     allocatedPixels = 0;
     failedAllocs = 0;
+    oversizedAllocs = 0;
+    fullAllocs = 0;
+    lastFailureReason = null;
+    lastFailureSize = null;
     blitCount = 0;
     blitBytes = 0;
   }
@@ -208,6 +242,13 @@ export function createGlyphPageAllocator(options = {}) {
       totalPixels,
       occupancy: totalPixels > 0 ? allocatedPixels / totalPixels : 0,
       failedAllocs,
+      // M934 additive failure split + sticky detail (see alloc());
+      // failedAllocs === oversizedAllocs + fullAllocs always holds.
+      oversizedAllocs,
+      fullAllocs,
+      skippedAllocs: failedAllocs,
+      lastFailureReason,
+      lastFailureSize,
       blits: blitCount,
       blitBytes,
       penX,

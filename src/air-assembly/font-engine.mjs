@@ -405,6 +405,26 @@ export function createAssemblyFontEngine(options = {}) {
     return null;
   }
 
+  function fontIdOfFace(face) {
+    if (!face || typeof face !== 'object') return null;
+    const family = face.family !== undefined && face.family !== null ? String(face.family)
+      : (face.fontFamily !== undefined && face.fontFamily !== null ? String(face.fontFamily) : '');
+    const weight = face.weight !== undefined && face.weight !== null ? face.weight : 400;
+    const style = face.style !== undefined && face.style !== null ? String(face.style) : 'normal';
+    const faceIndex = face.faceIndex !== undefined && face.faceIndex !== null ? face.faceIndex : 0;
+    return `${family}|${weight}|${style}|${faceIndex}`;
+  }
+
+  function chosenFaceFor(face, codePoint, chain) {
+    const cp = normalizeFaceCodePoint(codePoint);
+    if (cp === null) return null;
+    const picked = multiResolver.pickCovering(chain, cp);
+    if (picked !== null && picked !== undefined) {
+      return { face: picked, covered: multiResolver.coverageOf(picked, cp) !== false };
+    }
+    return { face: chain[0] ?? null, covered: false };
+  }
+
   // Resolves the chain of registered faces for a font descriptor (requested family list first,
   // configured fallback chain appended). Multi-face mode only.
   function multiChainFor(font) {
@@ -509,6 +529,53 @@ export function createAssemblyFontEngine(options = {}) {
         const chosen = (cp !== null ? multiResolver.pickCovering(chain, cp) : null) || chain[0] || null;
         if (!chosen) return shaper.getAdvance(resolveFaceSpec(face), codePoint);
         return shaper.getAdvance(multiResolver.descriptorOf(chosen, spec.sizePx), codePoint);
+      },
+      getAdvanceForCodePoint(face, codePoint) {
+        const { spec, chain } = multiChainFor(face);
+        const cp = normalizeFaceCodePoint(codePoint);
+        if (cp === null || chain.length === 0) {
+          const advance = shaper.getAdvance(resolveFaceSpec(face), codePoint);
+          const descriptor = resolveFaceSpec(face);
+          return { codePoint, advance, face: descriptor.family, fontId: fontIdOfFace(descriptor), covered: false };
+        }
+        const choice = chosenFaceFor(face, cp, chain);
+        const chosen = choice ? choice.face : null;
+        const covered = choice ? choice.covered : false;
+        const advance = chosen
+          ? shaper.getAdvance(multiResolver.descriptorOf(chosen, spec.sizePx), cp)
+          : shaper.getAdvance(resolveFaceSpec(face), codePoint);
+        const handle = chosen ?? resolveFaceSpec(face);
+        return {
+          codePoint: cp,
+          advance,
+          face: chosen ? chosen.family : handle.family,
+          fontId: fontIdOfFace(chosen ?? handle),
+          covered,
+        };
+      },
+      resolveForCodePoint(face, codePoint) {
+        const { chain } = multiChainFor(face);
+        const cp = normalizeFaceCodePoint(codePoint);
+        if (cp === null || chain.length === 0) {
+          const descriptor = resolveFaceSpec(face);
+          return { codePoint, face: descriptor.family, fontId: fontIdOfFace(descriptor), covered: false };
+        }
+        const choice = chosenFaceFor(face, cp, chain);
+        const chosen = choice ? choice.face : null;
+        const handle = chosen ?? resolveFaceSpec(face);
+        return {
+          codePoint: cp,
+          face: chosen ? chosen.family : handle.family,
+          fontId: fontIdOfFace(chosen ?? handle),
+          covered: choice ? choice.covered : false,
+        };
+      },
+      getFontId(face, codePoint) {
+        const { chain } = multiChainFor(face);
+        const cp = normalizeFaceCodePoint(codePoint);
+        if (cp === null || chain.length === 0) return fontIdOfFace(resolveFaceSpec(face));
+        const choice = chosenFaceFor(face, cp, chain);
+        return fontIdOfFace(choice ? choice.face : resolveFaceSpec(face));
       },
       getKern(face, leftCodePoint, rightCodePoint) {
         if (typeof shaper.getKern !== 'function') return 0;
