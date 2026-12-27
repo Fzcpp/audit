@@ -632,7 +632,7 @@ function normalizePropertyName(prop) {
   if (!p) return '';
   if (p.startsWith('--')) return p;
   p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
-  p = p.replace(/^-(webkit|moz|ms)-/, '').replace(/^(webkit|moz|ms)-/, '');
+  p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
   return p;
 }
 

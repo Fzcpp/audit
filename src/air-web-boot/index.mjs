@@ -15,6 +15,7 @@ export {
   isAirWebBootError,
 } from './errors.mjs';
 export { createAirGameBoot, AIR_WEB_BOOT_MODES } from './boot.mjs';
+export { createBootClock, createFrameQueue, createBootPlatform, createFrameLoop } from './platform.mjs';
 export {
   createDocumentImageLoader,
   createSvgImageDecoder,
