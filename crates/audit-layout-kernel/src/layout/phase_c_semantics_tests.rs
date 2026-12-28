@@ -1474,3 +1474,141 @@ fn absolute_auto_margins_center_both_axes_and_single_axis() {
     // Single auto side absorbs the whole free space; the opposite side stays 0.
     assert_rect(&resp, "b", [0.0, 60.0, 80.0, 40.0], 0.01);
 }
+
+// ---------------------------------------------------------------------------
+// Flex container intrinsic width (max-content / min-content) from child items
+// ---------------------------------------------------------------------------
+
+fn flex_text_child(parent: &str, path: &str, text: &str, advance: f32) -> Node {
+    let advances = vec![advance; text.chars().count()];
+    text_node_with_advances(
+        path,
+        Some(parent),
+        text,
+        json!({"display":"inline-block"}),
+        &advances,
+        16.0,
+        20.0,
+    )
+}
+
+#[test]
+fn flex_intrinsic_width_inline_flex_uses_child_items() {
+    // 最小复现：inline-flex + <i width:7px> + 文本 "ABC DEF"（每字 8px）。
+    // max-content = 7 + 7*8 = 63；文本 56 宽、高 20（不塌成逐字竖排）。
+    let nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("iflex", Some("root"), json!({"display":"inline-flex"})),
+        base_node("i", Some("iflex"), json!({"display":"block","width":"7px","height":"7px"})),
+        flex_text_child("iflex", "t", "ABC DEF", 8.0),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &nodes);
+    assert_rect(&resp, "iflex", [0.0, 0.0, 63.0, 20.0], 0.01);
+    assert_rect(&resp, "i", [0.0, 0.0, 7.0, 7.0], 0.01);
+    assert_rect(&resp, "t", [7.0, 0.0, 56.0, 20.0], 0.01);
+}
+
+#[test]
+fn flex_intrinsic_width_absolute_and_block_flex_still_work() {
+    // position:absolute; display:flex 的 auto 宽同样走 shrink-to-fit。
+    let abs_nodes = vec![
+        base_node("root", None, json!({"position":"relative","width":"300px","height":"100px"})),
+        base_node("abs", Some("root"), json!({"position":"absolute","display":"flex"})),
+        base_node("ai", Some("abs"), json!({"display":"block","width":"7px","height":"7px"})),
+        flex_text_child("abs", "at", "ABC DEF", 8.0),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &abs_nodes);
+    assert_rect(&resp, "abs", [0.0, 0.0, 63.0, 20.0], 0.01);
+    assert_rect(&resp, "ai", [0.0, 0.0, 7.0, 7.0], 0.01);
+    assert_rect(&resp, "at", [7.0, 0.0, 56.0, 20.0], 0.01);
+
+    // 块级 flex 容器保持原有布局：撑满 300，子项按内容宽排布。
+    let block_nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("bflex", Some("root"), json!({"display":"flex"})),
+        base_node("bi", Some("bflex"), json!({"display":"block","width":"7px","height":"7px"})),
+        flex_text_child("bflex", "bt", "ABC DEF", 8.0),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &block_nodes);
+    assert_rect(&resp, "bflex", [0.0, 0.0, 300.0, 20.0], 0.01);
+    assert_rect(&resp, "bi", [0.0, 0.0, 7.0, 7.0], 0.01);
+    assert_rect(&resp, "bt", [7.0, 0.0, 56.0, 20.0], 0.01);
+}
+
+#[test]
+fn flex_intrinsic_width_min_content_narrow_container() {
+    // 窄包含块（30）下 shrink-to-fit = min(max(min-content, available), max-content)。
+    // min-content = 固定宽 7（flex-shrink:0）+ 文本最长不可断词 "ABC" 24 = 31；
+    // 容器宽 31 时文本分两行（h=40），不再塌成 0 宽逐字竖排。
+    let nodes = vec![
+        base_node("root", None, json!({"position":"relative","width":"30px","height":"100px"})),
+        base_node("abs", Some("root"), json!({"position":"absolute","left":"0px","display":"flex"})),
+        base_node("i", Some("abs"), json!({"display":"block","width":"7px","height":"7px","flexShrink":"0"})),
+        flex_text_child("abs", "t", "ABC DEF", 8.0),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &nodes);
+    assert_rect(&resp, "abs", [0.0, 0.0, 31.0, 40.0], 0.01);
+    assert_rect(&resp, "i", [0.0, 0.0, 7.0, 7.0], 0.01);
+    assert_rect(&resp, "t", [7.0, 0.0, 24.0, 40.0], 0.01);
+}
+
+#[test]
+fn flex_intrinsic_width_gap_margin_min_max_clamps() {
+    // 子项外层宽：a = 10 + margin 4/6 = 20；b = width 20 被 min-width 30 抬到 30；
+    // c = width 50 被 max-width 40 压到 40；两道 column-gap 5 => 100。
+    let nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("iflex", Some("root"), json!({"display":"inline-flex","columnGap":"5px"})),
+        base_node("a", Some("iflex"), json!({"display":"block","width":"10px","height":"5px","marginLeft":"4px","marginRight":"6px"})),
+        base_node("b", Some("iflex"), json!({"display":"block","width":"20px","minWidth":"30px","height":"5px"})),
+        base_node("c", Some("iflex"), json!({"display":"block","width":"50px","maxWidth":"40px","height":"5px"})),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &nodes);
+    let iflex = box_at(&resp, "iflex").rect;
+    assert_close(iflex[0], 0.0, 0.01, "iflex x");
+    assert_close(iflex[2], 100.0, 0.01, "iflex width");
+    assert_close(iflex[3], 5.0, 0.01, "iflex height");
+    assert_close(box_at(&resp, "b").rect[2], 30.0, 0.01, "min-width clamp");
+    assert_close(box_at(&resp, "c").rect[2], 40.0, 0.01, "max-width clamp");
+}
+
+#[test]
+fn flex_intrinsic_width_container_min_max_and_column_axis() {
+    // 容器自身 min-width/max-width 由 layout_box 钳制。
+    let min_nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("iflex", Some("root"), json!({"display":"inline-flex","minWidth":"80px"})),
+        base_node("a", Some("iflex"), json!({"display":"block","width":"20px","height":"5px"})),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &min_nodes);
+    let iflex = box_at(&resp, "iflex").rect;
+    assert_close(iflex[0], 0.0, 0.01, "min-clamped iflex x");
+    assert_close(iflex[2], 80.0, 0.01, "container min-width clamp");
+    assert_close(iflex[3], 5.0, 0.01, "min-clamped iflex height");
+
+    let max_nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("iflex", Some("root"), json!({"display":"inline-flex","maxWidth":"15px"})),
+        base_node("a", Some("iflex"), json!({"display":"block","width":"20px","height":"5px"})),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &max_nodes);
+    let iflex = box_at(&resp, "iflex").rect;
+    assert_close(iflex[0], 0.0, 0.01, "max-clamped iflex x");
+    assert_close(iflex[2], 15.0, 0.01, "container max-width clamp");
+    assert_close(iflex[3], 5.0, 0.01, "max-clamped iflex height");
+
+    // 列向 flex 的 max-content 宽取各子项外层宽最大值，不求和：
+    // item1 = 10；item2 = 25 + margin 5/5 = 35 => 35。
+    let col_nodes = vec![
+        base_node("root", None, json!({"width":"300px"})),
+        base_node("cstack", Some("root"), json!({"display":"inline-flex","flexDirection":"column"})),
+        base_node("c1", Some("cstack"), json!({"display":"block","width":"10px","height":"10px"})),
+        base_node("c2", Some("cstack"), json!({"display":"block","width":"25px","height":"10px","marginLeft":"5px","marginRight":"5px"})),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &col_nodes);
+    let cstack = box_at(&resp, "cstack").rect;
+    assert_close(cstack[0], 0.0, 0.01, "column stack x");
+    assert_close(cstack[2], 35.0, 0.01, "column max-content width");
+    assert_close(cstack[3], 20.0, 0.01, "column stack height");
+    assert_close(box_at(&resp, "c1").rect[2], 10.0, 0.01, "column item width");
+}
