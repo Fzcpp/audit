@@ -1,0 +1,120 @@
+// Phase F (R-4b): offline baker keyframes collection, sync site bake, and
+// keyframes sidecar parity against runtime text compilation.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  bakeCssTextsToPrecompiled,
+  bakeCssTextsToPrecompiledTable,
+  bakeGameSiteRules,
+  bakeGameSiteRulesSync,
+  scanHtmlCssSources,
+} from '../../tools/air-compiler/bake-rules.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+
+const KEYFRAMES_CSS = [
+  '@keyframes fade { from { opacity: 0; } to { opacity: 1; } }',
+  '@-webkit-keyframes slide { from { -webkit-transform: translateX(0px); } to { transform: translateX(10px); } }',
+  '@keyframes override { from { opacity: 0; } to { opacity: 0.5; } }',
+  '.a { width: 10px; height: 10px; animation: fade 2s linear; }',
+  '@media (min-width: 600px) {',
+  '  @keyframes pulse { 0% { opacity: 0.25; } 100% { opacity: 0.75; } }',
+  '  .b { width: 20px; }',
+  '}',
+].join('\n');
+
+test('Phase F R-4b: bake result collects @keyframes in source order and matches compileCssTextsToRules keyframes', () => {
+  const baked = bakeCssTextsToPrecompiledTable([KEYFRAMES_CSS]);
+  const compiled = compileCssTextsToRules([KEYFRAMES_CSS]);
+  assert.equal(baked.keyframesCount, baked.keyframes.length);
+  assert.equal(baked.keyframesCount, 4);
+  assert.deepEqual(baked.keyframes, compiled.keyframes, 'sidecar blocks equal runtime compiled keyframes');
+  assert.deepEqual(baked.keyframes.map((b) => b.name), ['fade', 'slide', 'override', 'pulse']);
+  // Diagnostics still count keyframes as not representable in APR1 rules.
+  assert.ok(baked.diagnostics.some((d) => String(d.reason).includes('@keyframes')));
+  assert.equal(baked.skippedCount, baked.diagnostics.length);
+
+  // JSON round-trip preserves the exact frame data and sampling parity.
+  const sidecar = JSON.parse(JSON.stringify(baked.keyframes));
+  assert.deepEqual(sidecar, compiled.keyframes);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes);
+  const style = { opacity: 1, animation: 'fade 2s linear' };
+  for (const timeMs of [0, 250, 500, 1000, 1500]) {
+    const textSampled = sampleAnimatedStyle({ style, keyframesOf: (name) => resolver.getKeyframes(name), timeMs });
+    const sidecarSampled = sampleAnimatedStyle({ style, keyframesOf: sidecar, timeMs });
+    assert.ok(textSampled && sidecarSampled);
+    assert.ok(Math.abs(textSampled.opacity - sidecarSampled.opacity) <= 1e-6, `opacity parity at ${timeMs}`);
+  }
+});
+
+test('Phase F R-4b: keyframes with malformed/empty frames are excluded exactly like StyleResolver.setKeyframes', () => {
+  const css = [
+    '@keyframes emptyFrame { from { opacity: 0; } to { } }',
+    '@keyframes good { from { opacity: 0; } to { opacity: 1; } }',
+    '.a { animation: good 1s linear; }',
+  ].join('\n');
+  const baked = bakeCssTextsToPrecompiledTable([css]);
+  const compiled = compileCssTextsToRules([css]);
+  const resolver = new StyleResolver();
+  resolver.setKeyframes(compiled.keyframes);
+  const resolverAccepted = [];
+  for (const block of compiled.keyframes) {
+    if (resolver.getKeyframes(block.name)) resolverAccepted.push(block);
+  }
+  assert.deepEqual(baked.keyframes, resolverAccepted);
+  assert.deepEqual(baked.keyframes.map((b) => b.name), ['good']);
+
+  // Property aliases normalize exactly like the resolver registry.
+  const aliasCss = '@keyframes wrapAlias { from { word-wrap: normal; } to { word-wrap: break-word; } }';
+  const aliasBaked = bakeCssTextsToPrecompiledTable([aliasCss]);
+  const aliasResolver = new StyleResolver();
+  aliasResolver.setKeyframes(compileCssTextsToRules([aliasCss]).keyframes);
+  assert.deepEqual(aliasBaked.keyframes[0], { name: 'wrapAlias', frames: aliasResolver.getKeyframes('wrapAlias') });
+  assert.deepEqual(Object.keys(aliasBaked.keyframes[0].frames[0].declarations), ['overflow-wrap']);
+});
+
+test('Phase F R-4b: sync site bake equals async bake (bytes, manifest, keyframes) and export scanner is deterministic', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'phasef-bake-'));
+  try {
+    const site = path.join(tmp, 'site');
+    fs.mkdirSync(site, { recursive: true });
+    fs.writeFileSync(path.join(site, 'index.html'), [
+      '<html><head>',
+      '<style>#a { width: 10px; } @keyframes fade { from { opacity: 0; } to { opacity: 1; } }</style>',
+      '<link rel="stylesheet" href="theme.css">',
+      '</head><body><div id="a"></div></body></html>',
+    ].join('\n'));
+    fs.writeFileSync(path.join(site, 'theme.css'), '.c { height: 20px; }\n@keyframes spin { from { opacity: 0; } to { opacity: 1; } }');
+
+    const sync = bakeGameSiteRulesSync({ siteDir: site });
+    const asyncResult = await bakeGameSiteRules({ siteDir: site });
+    assert.deepEqual(sync.bytes, asyncResult.bytes);
+    assert.deepEqual(sync.manifest, asyncResult.manifest);
+    assert.deepEqual(sync.keyframes, asyncResult.keyframes);
+    assert.equal(sync.keyframesCount, 2);
+    assert.equal(sync.manifest.keyframesCount, 2);
+    assert.equal(sync.keyframesCount, sync.keyframes.length);
+    assert.equal(sync.manifest.sourceCssSha256.length, 64);
+    assert.equal(sync.sourceCssSha256, sync.manifest.sourceCssSha256);
+    assert.deepEqual(sync.keyframes.map((b) => b.name), ['fade', 'spin']);
+
+    const scanned = scanHtmlCssSources(fs.readFileSync(path.join(site, 'index.html'), 'utf8'));
+    assert.equal(scanned.length, 2);
+    assert.equal(scanned[0].kind, 'inline');
+    assert.equal(scanned[1].kind, 'external');
+    assert.equal(scanned[1].href, 'theme.css');
+
+    // bakeCssTextsToPrecompiled byte output is unchanged by keyframes collection.
+    const bytes = await bakeCssTextsToPrecompiled(['.x { width: 10px; }']);
+    assert.equal(bytes instanceof Uint8Array, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});

@@ -19,6 +19,8 @@ import { WX_AIR_FONT_PACKAGE_PATH } from '../../src/platform/wx/wx-air-font.mjs'
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
+import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -1444,4 +1446,158 @@ test('options validation and failure paths fail closed with structured errors an
   );
   assert.equal(liveTouchListeners(noFsMock.state), 0);
   assert.equal(noFsMock.state.resizeHandlers.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Phase F: precompiled APR1 rules + @keyframes injection on the wx boot path
+// ---------------------------------------------------------------------------
+test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reaches assembly with cssStats.precompiled=true and zero CSS text compile', async () => {
+  const css = '.box { width: 80px; height: 40px; background: #00ff00; }';
+  const html = `<html><head><style>${css}</style></head><body><div class="box"></div></body></html>`;
+  const baked = bakeCssTextsToPrecompiledTable([css]);
+
+  const run = async (precompiledRules, extra = {}) => {
+    const mock = createMockWx();
+    const boot = await createWxAirBoot({
+      wx: mock.wx,
+      screenCanvas: mock.state.screenCanvas,
+      html,
+      cssTexts: ['.ignored { color: red; }'],
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      precompiledRules,
+      ...extra,
+    });
+    return { mock, boot };
+  };
+
+  for (const [label, value] of [
+    ['Uint8Array', baked.bytes],
+    ['ArrayBuffer', baked.bytes.buffer.slice(baked.bytes.byteOffset, baked.bytes.byteOffset + baked.bytes.byteLength)],
+    ['offset Uint8Array view', (() => {
+      const padded = new Uint8Array(baked.bytes.byteLength + 8);
+      padded.set(baked.bytes, 4);
+      return new Uint8Array(padded.buffer, 4, baked.bytes.byteLength);
+    })()],
+    ['decoded table object', baked.table],
+  ]) {
+    const { boot } = await run(value);
+    try {
+      const cssStats = boot.assembly.getStats().css;
+      assert.equal(cssStats.precompiled, true, `${label}: cssStats.precompiled`);
+      assert.equal(cssStats.sourceCount, 0, `${label}: css text must not be collected/compiled`);
+      assert.equal(cssStats.ruleCount, baked.ruleCount, `${label}: ruleCount from table`);
+      const box = boot.doc.querySelector('.box');
+      const frame = boot.renderFrame(16);
+      assert.equal(frame.rendered, true, label);
+      assert.equal(boot.runtime.getLayoutBox(box).w, 80, label);
+      assert.equal(boot.runtime.getLayoutBox(box).h, 40, label);
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // Invalid values fail closed before any assembly is created.
+  const invalidMock = createMockWx();
+  const base = {
+    wx: invalidMock.wx,
+    screenCanvas: invalidMock.state.screenCanvas,
+    html,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  };
+  for (const [label, value, code] of [
+    ['number', 42, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS],
+    ['object without rules', { version: 1 }, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS],
+    ['empty bytes', new Uint8Array(0), WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID],
+    ['bad magic bytes', new Uint8Array(16).fill(7), WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID],
+    ['truncated APR1 bytes', baked.bytes.subarray(0, 20), WX_AIR_BOOT_ERROR_CODES.ASSEMBLY_FAILED],
+  ]) {
+    await assert.rejects(
+      createWxAirBoot({ ...base, precompiledRules: value }),
+      (err) => err instanceof WxAirBootError && err.code === code,
+      label,
+    );
+  }
+  assert.equal(liveTouchListeners(invalidMock.state), 0, 'no host subscriptions leak on validation failures');
+});
+
+test('Phase F keyframes: options.keyframes alias drives an explicit assembly keyframes provider', async () => {
+  const css = '@keyframes fade { from { opacity: 0; } to { opacity: 1; } } .box { width: 80px; height: 40px; animation: fade 2s linear; }';
+  const html = `<html><head><style>${css}</style></head><body><div class="box"></div></body></html>`;
+  const baked = bakeCssTextsToPrecompiledTable([css]);
+  assert.equal(baked.keyframesCount, 1);
+
+  // Text-compiled arm: resolver registry feeds keyframes.
+  const textMock = createMockWx();
+  const textBoot = await createWxAirBoot({
+    wx: textMock.wx,
+    screenCanvas: textMock.state.screenCanvas,
+    html,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  // Precompiled arm: sidecar blocks injected through the wx `keyframes` alias.
+  const preMock = createMockWx();
+  const preBoot = await createWxAirBoot({
+    wx: preMock.wx,
+    screenCanvas: preMock.state.screenCanvas,
+    html,
+    precompiledRules: baked.bytes,
+    keyframes: JSON.parse(JSON.stringify(baked.keyframes)),
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(textBoot.assembly.getStats().css.precompiled, false);
+    assert.equal(textBoot.assembly.getStats().css.keyframesCount, 1);
+    const preCss = preBoot.assembly.getStats().css;
+    assert.equal(preCss.precompiled, true);
+    assert.equal(preCss.sourceCount, 0);
+    assert.equal(preCss.keyframesCount, 0, 'APR1 path leaves resolver registry empty; provider supplies frames');
+    assert.equal(preBoot.assembly.getStats().animation.keyframesProvider, 'explicit');
+
+    const textResolver = textBoot.assembly.styleResolver;
+    const textProvider = (name) => textResolver.getKeyframes(name);
+    const sidecarProvider = baked.keyframes;
+    const animation = { opacity: 1, animation: 'fade 2s linear' };
+    for (const timeMs of [0, 250, 500, 1000, 1500, 2000]) {
+      const textSampled = sampleAnimatedStyle({ style: animation, keyframesOf: textProvider, timeMs });
+      const sidecarSampled = sampleAnimatedStyle({ style: animation, keyframesOf: sidecarProvider, timeMs });
+      assert.equal(Boolean(sidecarSampled), Boolean(textSampled), `sample presence parity at ${timeMs}`);
+      if (!textSampled) continue;
+      assert.ok(Math.abs(textSampled.opacity - sidecarSampled.opacity) <= 1e-6, `opacity parity at ${timeMs}`);
+      assert.equal(textSampled.animation, sidecarSampled.animation);
+    }
+    // Both arms resolve the animated box with the same layout and render frame.
+    const textBox = textBoot.doc.querySelector('.box');
+    const preBox = preBoot.doc.querySelector('.box');
+    const textFrame = textBoot.renderFrame(500);
+    const preFrame = preBoot.renderFrame(500);
+    assert.equal(textFrame.rendered, true);
+    assert.equal(preFrame.rendered, true);
+    assert.deepEqual(
+      { w: preBoot.runtime.getLayoutBox(preBox).w, h: preBoot.runtime.getLayoutBox(preBox).h },
+      { w: textBoot.runtime.getLayoutBox(textBox).w, h: textBoot.runtime.getLayoutBox(textBox).h },
+    );
+    assert.equal(preBoot.assembly.getStats().animation.keyframesProvider, 'explicit');
+  } finally {
+    textBoot.dispose();
+    preBoot.dispose();
+  }
+
+  // Invalid keyframes alias type fails closed.
+  const badMock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: badMock.wx,
+      screenCanvas: badMock.state.screenCanvas,
+      html,
+      keyframes: 42,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  assert.equal(liveTouchListeners(badMock.state), 0);
 });

@@ -52,6 +52,14 @@ export function isFontAssetPackagePath(relPath) {
   return base.endsWith('.faf1') || base.endsWith('.fontasset');
 }
 
+// Phase F precompiled CSS rule tables (.apr1) ship inside game subpackages
+// only (games/<id>/rules.apr1); placement in the main package is a hard fail
+// when the audit placement check is enabled.
+export function isPrecompiledRulesPackagePath(relPath) {
+  const base = toPosixPath(relPath).toLowerCase();
+  return base.endsWith('.apr1');
+}
+
 export function isLegacyTyporaWasmPath(relPath) {
   const posix = toPosixPath(relPath).replace(/^\/+/, '');
   const base = posix.split('/').pop().toLowerCase();
@@ -128,11 +136,22 @@ export function collectAuditWasmPlacement(files, subpackages) {
       subpackageRoot: f.subpackageRoot ?? null,
     }));
   const fontAssetsInMain = fontAssetFiles.filter((f) => f.ownerType === 'main');
+  const precompiledRulesFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isPrecompiledRulesPackagePath(f.path))
+    .map((f) => ({
+      path: toPosixPath(f.path),
+      bytes: typeof f.bytes === 'number' ? f.bytes : 0,
+      ownerType: f.ownerType || 'main',
+      subpackageRoot: f.subpackageRoot ?? null,
+    }));
+  const precompiledRulesInMain = precompiledRulesFiles.filter((f) => f.ownerType === 'main');
   return {
     auditFiles,
     legacyWasmFiles,
     fontAssetFiles,
     fontAssetsInMain,
+    precompiledRulesFiles,
+    precompiledRulesInMain,
     subpackageRoots: subs.map((s) => s.root),
   };
 }
@@ -1640,6 +1659,31 @@ export function evaluateWxPackageSizes(input, options = {}) {
         ruleSource: 'M1460 FontAsset subpackage-only placement (ARCHITECTURE-NO-COMPROMISE 3.4-3/3.3.3/7.6)',
       });
     }
+    for (const pr of auditPlacement.precompiledRulesInMain) {
+      const message = `precompiled rules '${pr.path}' (${pr.bytes} B) is placed in the main package; APR1 rule tables (.apr1) must ship inside a game subpackage only (games/<id>/rules.apr1, Phase F R-1/R-3)`;
+      auditWasmChecks.push({
+        logicalName: 'precompiled-rules-in-main',
+        packagePath: pr.path,
+        present: true,
+        bytes: pr.bytes,
+        expectedBytes: null,
+        ownerType: pr.ownerType,
+        pass: false,
+        code: 'PRECOMPILED_RULES_IN_MAIN_PACKAGE',
+        message,
+      });
+      failures.push({
+        kind: 'audit-wasm-placement',
+        code: 'PRECOMPILED_RULES_IN_MAIN_PACKAGE',
+        root: null,
+        name: 'main',
+        message,
+        file: pr.path,
+        bytes: pr.bytes,
+        severity: 'fail',
+        ruleSource: 'Phase F precompiled APR1 rules subpackage-only placement (R-3)',
+      });
+    }
   }
 
   const symlinkEntries = Array.isArray(inspection.symlinkEntries) ? inspection.symlinkEntries : [];
@@ -1736,6 +1780,8 @@ export function evaluateWxPackageSizes(input, options = {}) {
       legacyWasmFiles: auditPlacement.legacyWasmFiles,
       fontAssetFiles: auditPlacement.fontAssetFiles,
       fontAssetsInMain: auditPlacement.fontAssetsInMain,
+      precompiledRulesFiles: auditPlacement.precompiledRulesFiles,
+      precompiledRulesInMain: auditPlacement.precompiledRulesInMain,
       minBytes: AUDIT_WASM_MIN_BYTES,
       minBytesByLogical: { ...auditWasmMinBytes },
       canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },

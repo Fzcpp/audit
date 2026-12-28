@@ -5,7 +5,10 @@ import {
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
+  WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
+  WX_ENTRY_DEFAULT_RULES_PATH,
   WX_ENTRY_DEFAULT_TEMPLATE_PATH,
+  WX_ENTRY_KEYFRAMES_FORMAT,
   WxEntryError,
   assertTokenLive,
   createBootToken,
@@ -13,6 +16,7 @@ import {
   isTokenLive,
 } from '../../src/platform/wx/wx-entry.mjs';
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 function makeEntry(extraFiles = {}) {
@@ -143,20 +147,36 @@ test('entry validates constructor options', () => {
 // ---------------------------------------------------------------------------
 const TEMPLATE_HTML = '<html><head><style>#t { width: 80px; height: 20px; }</style></head><body><div id="t">中文 AV</div></body></html>';
 
+function makeBakedRules(cssTexts) {
+  const baked = bakeCssTextsToPrecompiledTable(cssTexts);
+  return {
+    baked,
+    keyframesBytes: new Uint8Array(Buffer.from(JSON.stringify({
+      format: WX_ENTRY_KEYFRAMES_FORMAT,
+      version: 1,
+      sourceCssSha256: baked.sourceCssSha256,
+      keyframes: baked.keyframes,
+    }), 'utf8')),
+  };
+}
+
 function makeBootEnv(extraFiles = {}) {
   const air1 = buildMinimalAir1BytesForTest();
+  const { baked, keyframesBytes } = makeBakedRules(['#t { width: 80px; height: 20px; }']);
   const { wx } = createWxEnv({
     subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
     files: {
       'games/audit-smoke/package.bin': air1,
       [`games/audit-smoke/${WX_ENTRY_DEFAULT_TEMPLATE_PATH}`]: new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
+      [`games/audit-smoke/${WX_ENTRY_DEFAULT_RULES_PATH}`]: baked.bytes,
+      [`games/audit-smoke/${WX_ENTRY_DEFAULT_KEYFRAMES_PATH}`]: keyframesBytes,
       'games/audit-smoke/alt.html': new Uint8Array(Buffer.from('<html><body><p>alt</p></body></html>', 'utf8')),
       'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
       'games/audit-smoke/fonts/sub.ttf': new Uint8Array([0, 1, 0, 0, 77]),
       ...extraFiles,
     },
   });
-  return { wx, air1 };
+  return { wx, air1, baked };
 }
 
 function makeFakeController() {
@@ -203,7 +223,12 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.equal(opts.fontFaces.length, 1);
   assert.equal(opts.fontFaces[0].family, WX_ENTRY_DEFAULT_FONT_FAMILY);
   assert.deepEqual(Array.from(opts.fontFaces[0].bytes), [0, 1, 0, 0, 42]);
-  for (const stripped of ['fontPath', 'templatePath', 'token', 'createAirBoot']) {
+  // Phase F: packaged rules.apr1 bytes + keyframes.json sidecar are injected
+  // and forwarded to createWxAirBoot under precompiledRules / keyframes.
+  assert.ok(opts.precompiledRules instanceof Uint8Array, 'packaged rules.apr1 bytes injected as precompiledRules');
+  assert.equal(String.fromCharCode(...opts.precompiledRules.subarray(0, 4)), 'APR1');
+  assert.deepEqual(opts.keyframes, [], 'empty keyframes sidecar injected as an explicit keyframes provider');
+  for (const stripped of ['fontPath', 'templatePath', 'token', 'createAirBoot', 'precompiledRulesPath', 'keyframesPath', 'rulesPath', 'allowCssTextCompile']) {
     assert.equal(Object.prototype.hasOwnProperty.call(opts, stripped), false, `entry-only option ${stripped} must not leak into createWxAirBoot`);
   }
   assert.equal(entry.currentController, controller);
@@ -299,4 +324,125 @@ test('bootGame token guard: stale token rejects before boot and disposes a contr
   await assert.rejects(pending, (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_BOOT_STOPPED');
   assert.equal(state.disposed, 1, 'controller resolving after stop must be disposed');
   assert.equal(entry.currentController, null);
+});
+
+// ---------------------------------------------------------------------------
+// Phase F precompiled rules default (fail-closed) + keyframes sidecar
+// ---------------------------------------------------------------------------
+test('bootGame Phase F: missing/corrupt rules.apr1 fails closed (never silently text-compiles)', async () => {
+  const air1 = buildMinimalAir1BytesForTest();
+  const files = {
+    'games/audit-smoke/package.bin': air1,
+    'games/audit-smoke/template.html': new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
+    'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
+  };
+  const { wx } = createWxEnv({ subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }], files });
+  const calls = [];
+  const entry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+  });
+  await entry.loadSubpackage('audit-smoke');
+
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_PRECOMPILED_RULES_REQUIRED'
+      && /rules\.apr1/.test(e.message)
+      && /allowCssTextCompile/.test(e.message),
+  );
+  assert.equal(calls.length, 0, 'missing rules must never call createWxAirBoot');
+
+  // Corrupt rules bytes fail closed before the boot factory is invoked.
+  wx.getFileSystemManager = () => ({
+    readFileSync(filePath) {
+      if (filePath === 'games/audit-smoke/rules.apr1') {
+        return new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+      }
+      if (files[filePath]) return files[filePath];
+      throw new Error(`missing file ${filePath}`);
+    },
+  });
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_PRECOMPILED_RULES_INVALID',
+  );
+  assert.equal(calls.length, 0, 'corrupt rules must never call createWxAirBoot');
+
+  // Explicit allowCssTextCompile keeps the legacy text path (dev escape only).
+  await entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf', allowCssTextCompile: true });
+  assert.equal(calls.length, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'precompiledRules'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'keyframes'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'allowCssTextCompile'), false);
+});
+
+test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rules ship', async () => {
+  const { baked } = makeBakedRules(['#t { width: 80px; height: 20px; }']);
+  const baseFiles = {
+    'games/audit-smoke/package.bin': buildMinimalAir1BytesForTest(),
+    'games/audit-smoke/template.html': new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
+    'games/audit-smoke/rules.apr1': baked.bytes,
+    'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
+  };
+  const makeEntry = (extraFiles) => {
+    const { wx } = createWxEnv({
+      subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+      files: { ...baseFiles, ...extraFiles },
+    });
+    return createWxEntry({
+      wx,
+      subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+      createAirBoot: async () => makeFakeController().controller,
+    });
+  };
+  const copyOf = (bytes) => new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+
+  const missing = makeEntry({});
+  await missing.loadSubpackage('audit-smoke');
+  await assert.rejects(
+    missing.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_KEYFRAMES_REQUIRED' && /keyframes\.json/.test(e.message),
+  );
+
+  for (const [label, bytes] of [
+    ['bad-json', new Uint8Array(Buffer.from('{not json', 'utf8'))],
+    ['bad-shape', new Uint8Array(Buffer.from(JSON.stringify({ version: 2, keyframes: [] }), 'utf8'))],
+    ['bad-block', new Uint8Array(Buffer.from(JSON.stringify({
+      version: 1,
+      keyframes: [{ name: 'x', frames: [{ offset: 2, declarations: { opacity: '1' } }] }],
+    }), 'utf8'))],
+  ]) {
+    const entry = makeEntry({ 'games/audit-smoke/keyframes.json': copyOf(bytes) });
+    await entry.loadSubpackage('audit-smoke');
+    await assert.rejects(
+      entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_KEYFRAMES_INVALID',
+      label,
+    );
+  }
+
+  const blocks = [{ name: 'pulse', frames: [{ offset: 0, declarations: { opacity: '0' } }, { offset: 1, declarations: { opacity: '1' } }] }];
+  let received = null;
+  const { wx } = createWxEnv({
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    files: baseFiles,
+  });
+  const probeEntry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { received = options; return makeFakeController().controller; },
+  });
+  await probeEntry.loadSubpackage('audit-smoke');
+  await probeEntry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf', keyframes: blocks });
+  assert.deepEqual(received.keyframes, blocks, 'explicit keyframes provider bypasses the sidecar');
+
+  const explicitBoth = makeEntry({});
+  await explicitBoth.loadSubpackage('audit-smoke');
+  await explicitBoth.bootGame('audit-smoke', {
+    fontPath: 'fonts/ui.ttf',
+    precompiledRules: baked.bytes,
+    keyframesOf: blocks,
+  });
 });

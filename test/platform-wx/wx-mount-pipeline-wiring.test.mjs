@@ -220,16 +220,26 @@ test('M1491 factory boot: resolves engine from global slot lazily, injects wx ho
     assert.equal(calls.boots[1].options.fontFamily, 'CallFamily');
     assert.equal(calls.boots[1].options.fontPath, 'fonts/a.ttf');
 
+    // Phase F: precompiled rules/keyframes paths travel through the layered factory boot options.
+    await started.boot({
+      precompiledRulesPath: 'rules.apr1',
+      keyframesPath: 'keyframes.json',
+      allowCssTextCompile: false,
+    });
+    assert.equal(calls.boots[2].options.precompiledRulesPath, 'rules.apr1');
+    assert.equal(calls.boots[2].options.keyframesPath, 'keyframes.json');
+    assert.equal(calls.boots[2].options.allowCssTextCompile, false);
+
     // Direct createEntry forwards extra entry options (minus wx, which is injected).
     const direct = started.createEntry({ wx: wxHost, fontFamily: 'EntryFamily', fontPath: 'fonts/x.ttf' });
     assert.equal(direct.engine, engine);
-    assert.equal(calls.entries[2].fontFamily, 'EntryFamily');
-    assert.equal(calls.entries[2].fontPath, 'fonts/x.ttf');
-    assert.equal(calls.entries[2].wx, wxHost);
+    assert.equal(calls.entries[3].fontFamily, 'EntryFamily');
+    assert.equal(calls.entries[3].fontPath, 'fonts/x.ttf');
+    assert.equal(calls.entries[3].wx, wxHost);
 
     // Direct loadSubpackage calls entry.loadSubpackage(GAME_ID).
     await started.loadSubpackage();
-    assert.equal(calls.loads.length, 3, 'boot x2 + direct loadSubpackage x1 must load audit-smoke: ' + JSON.stringify(calls.loads));
+    assert.equal(calls.loads.length, 4, 'boot x3 + direct loadSubpackage x1 must load audit-smoke: ' + JSON.stringify(calls.loads));
     assert.equal(calls.loads.every((n) => n === 'audit-smoke'), true);
 
     // Engine injection without global / with GameGlobal slot also resolves.
