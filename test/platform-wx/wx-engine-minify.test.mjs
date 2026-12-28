@@ -302,10 +302,11 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.moduleCount, raw.moduleCount);
   // Phase E closure with Phase B runtime v2 emission (emitter + record-v2 +
   // side-tables-core in graph; validate/codec/schema excluded):
-  // 95 loaded modules, 3 pure-barrel-only modules pruned (92 bundled).
-  assert.equal(mini.loadedModuleCount, 95);
+  // 95 loaded modules, 3 pure-barrel-only modules pruned (92 bundled)
+  // (+1 loaded/bundled: stencil-clip.mjs restored as the single stencil impl).
+  assert.equal(mini.loadedModuleCount, 96);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 92);
+  assert.equal(mini.moduleCount, 93);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
