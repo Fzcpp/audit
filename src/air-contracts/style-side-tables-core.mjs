@@ -44,7 +44,7 @@ function isKnownTableKind(tableKind) {
   return typeof tableKind === 'string' && OWN.call(SIDE_TABLE_INDEX, tableKind);
 }
 export const SIDE_TABLES_V2_MAGIC_WORD = 0x32565341;
-export const SIDE_TABLES_V2_VERSION = 1;
+export const SIDE_TABLES_V2_VERSION = 2;
 export const SIDE_TABLE_NONE_ID = 0;
 export const SIDE_TABLES_V2_MAX_ROWS_PER_TABLE = 1048576;
 export const SIDE_TABLES_V2_MAX_CHILDREN = 4096;
@@ -137,6 +137,14 @@ export const SIDE_V2_UNIT = Object.freeze({
   vw: 5,
   vh: 6,
   autoKeyword: 7,
+  // Phase B completeness (side rows only; layout word tags stay 0..7 to
+  // match the frozen Rust decoder): a percentage-bearing linear calc()
+  // decomposed as pct% of the consumer reference axis + pxTerm px.
+  // Encoded as { unit: linear, value: pctCoefficient, pxTerm }.
+  linear: 8,
+  // `ch` (side rows only): value is the ch count; resolving it needs the
+  // element font metrics at consumption time (no fake px is emitted).
+  ch: 9,
 });
 
 /** Angle unit codes for gradient angles and hue-rotate values. */
@@ -175,6 +183,11 @@ export const SIDE_V2_GRADIENT_SIZE = Object.freeze({
 export const SIDE_V2_SHADOW_TARGET = Object.freeze({
   box: 1,
   text: 2,
+  // Phase B completeness: one-node box+text shadows in a single row
+  // (the `layers` array merges both lists consecutively; each layer keeps
+  // its own `inset` flag and the target-ownership split is boxLayers /
+  // textLayers counts below — see validateShadowsRow).
+  combined: 3,
 });
 
 export const SIDE_V2_CLIP_KIND = Object.freeze({
@@ -270,6 +283,10 @@ export const SIDE_V2_BG_ATTACHMENT = Object.freeze({
 export const SIDE_V2_GRID_AXIS = Object.freeze({
   columns: 1,
   rows: 2,
+  // Phase B completeness: one node carrying both template axes in a
+  // single row (`columnTracks` + `rowTracks`; `tracks` stays the count of
+  // whichever axis `axis` names for legacy rows).
+  both: 3,
 });
 
 export const SIDE_V2_GRID_TRACK_KIND = Object.freeze({
@@ -408,6 +425,10 @@ export const SIDE_V2_CAPTION_SIDE = Object.freeze({
   unset: 0,
   top: 1,
   bottom: 2,
+  // Phase B completeness: CSS Tables caption-side also allows left/right
+  // (horizontal writing modes); the resolver carries them verbatim.
+  left: 3,
+  right: 4,
 });
 
 export const SIDE_V2_EMPTY_CELLS = Object.freeze({
@@ -423,6 +444,40 @@ export const SIDE_V2_OBJECT_FIT = Object.freeze({
   cover: 3,
   none: 4,
   scaleDown: 5,
+});
+
+/**
+ * Axis-position kinds beyond the rev-0 set (0 unset / 1 keyword /
+ * 2 length): kind 3 = keyword edge + offset length (CSS <position>
+ * 3/4-value forms such as `right 10px`, `left 10px bottom 20px`).
+ * The axis object then carries keyword = edge code (SIDE_V2_POSITION_KEYWORD)
+ * plus unit/value = offset length. Offsets may themselves be linear
+ * (unit 8) when they came from a percentage calc().
+ */
+export const SIDE_V2_AXIS_KIND = Object.freeze({
+  unset: 0,
+  keyword: 1,
+  length: 2,
+  edgeOffset: 3,
+});
+
+/** Grid track length units beyond the length-unit table (track `unit` field). */
+export const SIDE_V2_GRID_TRACK_UNIT = Object.freeze({
+  unset: 0,
+  ...SIDE_V2_UNIT,
+});
+
+/**
+ * flex-basis values that cannot live in the frozen layout length slot
+ * (Rust unit tags stop at 7 = autoKeyword): carried by the textExtras
+ * row instead. kind 0 = the record flex-basis word is authoritative.
+ * `ch`/`linear` reuse flexBasisValue/flexBasisPxTerm like length rows.
+ */
+export const SIDE_V2_FLEX_BASIS_KIND = Object.freeze({
+  unset: 0,
+  content: 1,
+  ch: 2,
+  linear: 3,
 });
 
 function cloneRowValue(value, depth) {

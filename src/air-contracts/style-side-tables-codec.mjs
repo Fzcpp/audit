@@ -60,6 +60,7 @@ import {
   SIDE_V2_UNIT,
   SIDE_V2_WHITE_SPACE,
   SIDE_V2_WORD_BREAK,
+  SIDE_V2_FLEX_BASIS_KIND,
 } from './style-side-tables-core.mjs';
 import {
   cloneSideRow,
@@ -130,6 +131,7 @@ function bitsToF32(bits) {
 function pushLength(words, len) {
   words.push(len.unit >>> 0);
   words.push(f32Word(len.value, 'length.value'));
+  words.push(f32Word(len.pxTerm === undefined ? 0 : len.pxTerm, 'length.pxTerm'));
 }
 
 function pushColor(words, color) {
@@ -141,12 +143,14 @@ function pushAxis(words, axis) {
   words.push(axis.keyword >>> 0);
   words.push(axis.unit >>> 0);
   words.push(f32Word(axis.value, 'axis.value'));
+  words.push(f32Word(axis.pxTerm === undefined ? 0 : axis.pxTerm, 'axis.pxTerm'));
 }
 
 function pushTrackNode(words, track) {
   words.push(track.kind >>> 0);
   words.push(track.unit >>> 0);
   words.push(f32Word(track.value, 'track.value'));
+  words.push(f32Word(track.pxTerm === undefined ? 0 : track.pxTerm, 'track.pxTerm'));
   words.push(track.countKind >>> 0);
   words.push(track.count >>> 0);
   for (const field of ['min', 'max', 'fitValue']) {
@@ -235,6 +239,8 @@ function encodeRowWords(tableKind, row) {
     }
     case 'shadows': {
       words.push(row.target >>> 0);
+      words.push((row.boxLayers === undefined ? 0 : row.boxLayers) >>> 0);
+      words.push((row.textLayers === undefined ? 0 : row.textLayers) >>> 0);
       words.push(row.layers.length >>> 0);
       for (const layer of row.layers) {
         words.push(f32Word(layer.offsetX, 'shadowLayer.offsetX'));
@@ -253,6 +259,8 @@ function encodeRowWords(tableKind, row) {
       pushLength(words, row.originZ);
       words.push(f32Word(row.translatePercentX, 'transform.translatePercentX'));
       words.push(f32Word(row.translatePercentY, 'transform.translatePercentY'));
+      words.push(f32Word(row.translatePercentCrossX === undefined ? 0 : row.translatePercentCrossX, 'transform.translatePercentCrossX'));
+      words.push(f32Word(row.translatePercentCrossY === undefined ? 0 : row.translatePercentCrossY, 'transform.translatePercentCrossY'));
       pushLength(words, row.perspective);
       break;
     }
@@ -298,6 +306,12 @@ function encodeRowWords(tableKind, row) {
       words.push(row.axis >>> 0);
       words.push(row.tracks.length >>> 0);
       for (const track of row.tracks) pushTrackNode(words, track);
+      const columnTracks = row.columnTracks === undefined ? [] : row.columnTracks;
+      const rowTracks = row.rowTracks === undefined ? [] : row.rowTracks;
+      words.push(columnTracks.length >>> 0);
+      for (const track of columnTracks) pushTrackNode(words, track);
+      words.push(rowTracks.length >>> 0);
+      for (const track of rowTracks) pushTrackNode(words, track);
       break;
     }
     case 'animations': {
@@ -317,6 +331,9 @@ function encodeRowWords(tableKind, row) {
       words.push(row.whiteSpace >>> 0);
       words.push(row.wordBreak >>> 0);
       words.push(row.overflowWrap >>> 0);
+      words.push((row.flexBasisKind === undefined ? 0 : row.flexBasisKind) >>> 0);
+      words.push(f32Word(row.flexBasisValue === undefined ? 0 : row.flexBasisValue, 'textExtras.flexBasisValue'));
+      words.push(f32Word(row.flexBasisPxTerm === undefined ? 0 : row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm'));
       break;
     }
     case 'tableStyles': {
@@ -516,7 +533,10 @@ function readLength(reader, what, unitTable) {
   const table = unitTable === 'angle' ? SIDE_V2_ANGLE_UNIT : SIDE_V2_UNIT;
   const unit = readEnum(reader, table, `${what}.unit`, true);
   const value = readF32(reader, `${what}.value`);
-  return { value, unit };
+  const pxTerm = readF32(reader, `${what}.pxTerm`);
+  const out = { value, unit };
+  if (pxTerm !== 0 || unit === SIDE_V2_UNIT.linear) out.pxTerm = pxTerm;
+  return out;
 }
 
 function readColor(reader, what) {
@@ -530,26 +550,31 @@ function readColor(reader, what) {
 
 function readAxis(reader, what, keywordTable) {
   const kind = readWord(reader, `${what}.kind`);
-  if (kind > 2) {
+  if (kind > 3) {
     throw new RangeError(`decodeSideTablesV2: unknown axis kind ${kind} while reading ${what}`);
   }
   const keyword = readEnum(reader, keywordTable, `${what}.keyword`, true);
   const unit = readEnum(reader, SIDE_V2_UNIT, `${what}.unit`, true);
   const value = readF32(reader, `${what}.value`);
-  return { kind, keyword, unit, value };
+  const pxTerm = readF32(reader, `${what}.pxTerm`);
+  const out = { kind, keyword, unit, value };
+  if (pxTerm !== 0 || unit === SIDE_V2_UNIT.linear) out.pxTerm = pxTerm;
+  return out;
 }
 
 function readTrackNode(reader, what, depth) {
   if (depth > SIDE_TABLES_V2_MAX_TRACK_DEPTH) {
     throw new RangeError(`decodeSideTablesV2: track nesting exceeds depth ${SIDE_TABLES_V2_MAX_TRACK_DEPTH} at ${what}`);
   }
-  needWords(reader, 5, what);
+  needWords(reader, 6, what);
   const kind = readEnum(reader, SIDE_V2_GRID_TRACK_KIND, `${what}.kind`, false);
   const unit = readEnum(reader, SIDE_V2_UNIT, `${what}.unit`, true);
   const value = readF32(reader, `${what}.value`);
+  const pxTerm = readF32(reader, `${what}.pxTerm`);
   const countKind = readEnum(reader, SIDE_V2_GRID_REPEAT_KIND, `${what}.countKind`, true);
   const count = readWord(reader, `${what}.count`);
   const node = { kind, unit, value, countKind, count, min: null, max: null, fitValue: null, tracks: [], nameIds: [] };
+  if (pxTerm !== 0 || unit === SIDE_V2_UNIT.linear) node.pxTerm = pxTerm;
   for (const field of ['min', 'max', 'fitValue']) {
     const present = readWord(reader, `${what}.${field}Present`);
     if (present === 1) {
@@ -655,6 +680,8 @@ function readRow(reader, tableKind, what) {
     }
     case 'shadows': {
       const target = readEnum(reader, SIDE_V2_SHADOW_TARGET, `${what}.target`, false);
+      const boxLayers = readWord(reader, `${what}.boxLayers`);
+      const textLayers = readWord(reader, `${what}.textLayers`);
       const layerCount = readCount(reader, 4096, `${what}.layers`);
       const layers = [];
       for (let i = 0; i < layerCount; i += 1) {
@@ -668,7 +695,9 @@ function readRow(reader, tableKind, what) {
           inset: readBool(reader, `${layerWhat}.inset`),
         });
       }
-      return { target, layers };
+      return (boxLayers === 0 && textLayers === 0)
+        ? { target, layers }
+        : { target, boxLayers, textLayers, layers };
     }
     case 'transforms': {
       const matrix = [];
@@ -678,8 +707,15 @@ function readRow(reader, tableKind, what) {
       const originZ = readLength(reader, `${what}.originZ`, 'length');
       const translatePercentX = readF32(reader, `${what}.translatePercentX`);
       const translatePercentY = readF32(reader, `${what}.translatePercentY`);
+      const translatePercentCrossX = readF32(reader, `${what}.translatePercentCrossX`);
+      const translatePercentCrossY = readF32(reader, `${what}.translatePercentCrossY`);
       const perspective = readLength(reader, `${what}.perspective`, 'length');
-      return { matrix, originX, originY, originZ, translatePercentX, translatePercentY, perspective };
+      const transformOut = { matrix, originX, originY, originZ, translatePercentX, translatePercentY, perspective };
+      if (translatePercentCrossX !== 0 || translatePercentCrossY !== 0) {
+        transformOut.translatePercentCrossX = translatePercentCrossX;
+        transformOut.translatePercentCrossY = translatePercentCrossY;
+      }
+      return transformOut;
     }
     case 'clipShapes': {
       const kind = readEnum(reader, SIDE_V2_CLIP_KIND, `${what}.kind`, false);
@@ -740,12 +776,18 @@ function readRow(reader, tableKind, what) {
     }
     case 'gridTracks': {
       const axis = readEnum(reader, SIDE_V2_GRID_AXIS, `${what}.axis`, false);
-      const trackCount = readCount(reader, 4096, `${what}.tracks`);
-      const tracks = [];
-      for (let i = 0; i < trackCount; i += 1) {
-        tracks.push(readTrackNode(reader, `${what}.tracks[${i}]`, 1));
-      }
-      return { axis, tracks };
+      const readTrackList = (field) => {
+        const count = readCount(reader, 4096, `${what}.${field}`);
+        const list = [];
+        for (let i = 0; i < count; i += 1) list.push(readTrackNode(reader, `${what}.${field}[${i}]`, 1));
+        return list;
+      };
+      const tracks = readTrackList('tracks');
+      const columnTracks = readTrackList('columnTracks');
+      const rowTracks = readTrackList('rowTracks');
+      return (columnTracks.length === 0 && rowTracks.length === 0)
+        ? { axis, tracks }
+        : { axis, tracks, columnTracks, rowTracks };
     }
     case 'animations': {
       const entryCount = readCount(reader, 4096, `${what}.entries`);
@@ -767,10 +809,19 @@ function readRow(reader, tableKind, what) {
       const whiteSpace = readEnum(reader, SIDE_V2_WHITE_SPACE, `${what}.whiteSpace`, true);
       const wordBreak = readEnum(reader, SIDE_V2_WORD_BREAK, `${what}.wordBreak`, true);
       const overflowWrap = readEnum(reader, SIDE_V2_OVERFLOW_WRAP, `${what}.overflowWrap`, true);
-      return {
+      const flexBasisKind = readEnum(reader, SIDE_V2_FLEX_BASIS_KIND, `${what}.flexBasisKind`, true);
+      const flexBasisValue = readF32(reader, `${what}.flexBasisValue`);
+      const flexBasisPxTerm = readF32(reader, `${what}.flexBasisPxTerm`);
+      const out = {
         hasTextStroke, textStrokeWidth, textStrokeColor, hasTextFillColor, textFillColor,
         fontVariantNumericMask, fontFamilyId, fontStyle, whiteSpace, wordBreak, overflowWrap,
       };
+      if (flexBasisKind !== 0 || flexBasisValue !== 0 || flexBasisPxTerm !== 0) {
+        out.flexBasisKind = flexBasisKind;
+        out.flexBasisValue = flexBasisValue;
+        out.flexBasisPxTerm = flexBasisPxTerm;
+      }
+      return out;
     }
     case 'tableStyles': {
       const tableLayout = readEnum(reader, SIDE_V2_TABLE_LAYOUT, `${what}.tableLayout`, true);

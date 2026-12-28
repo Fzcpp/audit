@@ -56,19 +56,24 @@ import {
   SIDE_V2_UNIT,
   SIDE_V2_WHITE_SPACE,
   SIDE_V2_WORD_BREAK,
+  SIDE_V2_FLEX_BASIS_KIND,
 } from './style-side-tables-core.mjs';
 // ---- Shared sub-shapes (canonical JS forms; all fields always present) ----
 // length:      { value: f32, unit: SIDE_V2_UNIT code }   (unit 0 = unset, value 0)
+//   Phase B completeness: unit 8 (linear) lengths additionally carry
+//   pxTerm (f32 px constant) and read value = pct coefficient; unit 9
+//   (ch) lengths carry value = ch count. All other units carry no pxTerm.
 // angle:       { value: f32, unit: SIDE_V2_ANGLE_UNIT code }
 // color:       [r, g, b, a] f32 channels in 0..1
 // lengthPair:  { x: length, y: length }
-// axisPosition:{ kind: 0 unset | 1 keyword | 2 length, keyword, unit, value }
+// axisPosition:{ kind: 0 unset | 1 keyword | 2 length | 3 edge+offset, keyword, unit, value }
 // radius:      { kind: 0 unset | 1 length | 2 keyword, keyword, unit, value }
 //   keyword-kind axes/radii carry unit 0 and value 0; length-kind carry
-//   keyword 0; unset carries all zeros. Validators enforce this consistency.
+//   keyword 0; unset carries all zeros. Edge+offset axes carry keyword =
+//   edge code plus unit/value = offset length. Validators enforce this.
 
-const LENGTH_FIELDS = Object.freeze(['value', 'unit']);
-const AXIS_FIELDS = Object.freeze(['kind', 'keyword', 'unit', 'value']);
+const LENGTH_FIELDS = Object.freeze(['value', 'unit', 'pxTerm']);
+const AXIS_FIELDS = Object.freeze(['kind', 'keyword', 'unit', 'value', 'pxTerm']);
 const LENGTH_PAIR_FIELDS = Object.freeze(['x', 'y']);
 
 // ---------------------------------------------------------------------------
@@ -253,6 +258,7 @@ function validateLengthValue(value, label, errors, unitTable) {
   checkUnknownFields(value, LENGTH_FIELDS, label, errors);
   const unitRes = readField(value, 'unit', label, errors);
   const valueRes = readField(value, 'value', label, errors);
+  const pxTermRes = safeGet(value, 'pxTerm');
   let unit = null;
   if (unitRes.ok) {
     if (!isEnumCode(unitRes.value, table)) {
@@ -267,6 +273,19 @@ function validateLengthValue(value, label, errors, unitTable) {
     } else if (unit !== null && unit === 0 && valueRes.value !== 0) {
       errors.push(`${label}.value must be 0 when unit is unset (0)`);
     }
+  }
+  // pxTerm is part of the canonical length shape only for unit 8 (linear);
+  // every other unit (and pre-completeness rows without the field, treated
+  // as pxTerm 0 by the codec) must not carry a nonzero constant term.
+  if (pxTermRes.ok && pxTermRes.value !== undefined) {
+    if (!isFiniteNumber(pxTermRes.value)) {
+      errors.push(`${label}.pxTerm must be a finite number, got ${describeValue(pxTermRes.value)}`);
+    } else if (unit !== null && unit !== SIDE_V2_UNIT.linear && pxTermRes.value !== 0) {
+      errors.push(`${label}.pxTerm must be 0 unless unit is linear (8)`);
+    }
+  }
+  if (unit === SIDE_V2_UNIT.linear && (!pxTermRes.ok || pxTermRes.value === undefined)) {
+    errors.push(`${label}.pxTerm must be present for linear lengths`);
   }
 }
 
@@ -307,10 +326,11 @@ function validateAxisValue(value, label, errors) {
   const keywordRes = readField(value, 'keyword', label, errors);
   const unitRes = readField(value, 'unit', label, errors);
   const valueRes = readField(value, 'value', label, errors);
+  const pxTermRes = safeGet(value, 'pxTerm');
   let kind = null;
   if (kindRes.ok) {
-    if (!Number.isInteger(kindRes.value) || kindRes.value < 0 || kindRes.value > 2) {
-      errors.push(`${label}.kind must be 0 (unset), 1 (keyword) or 2 (length), got ${describeValue(kindRes.value)}`);
+    if (!Number.isInteger(kindRes.value) || kindRes.value < 0 || kindRes.value > 3) {
+      errors.push(`${label}.kind must be 0 (unset), 1 (keyword), 2 (length) or 3 (edge+offset), got ${describeValue(kindRes.value)}`);
     } else {
       kind = kindRes.value;
     }
@@ -324,6 +344,13 @@ function validateAxisValue(value, label, errors) {
   if (valueRes.ok && !isFiniteNumber(valueRes.value)) {
     errors.push(`${label}.value must be a finite number, got ${describeValue(valueRes.value)}`);
   }
+  if (pxTermRes.ok && pxTermRes.value !== undefined) {
+    if (!isFiniteNumber(pxTermRes.value)) {
+      errors.push(`${label}.pxTerm must be a finite number, got ${describeValue(pxTermRes.value)}`);
+    } else if (!(unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear) && pxTermRes.value !== 0) {
+      errors.push(`${label}.pxTerm must be 0 unless unit is linear (8)`);
+    }
+  }
   if (kind !== null && keywordRes.ok && unitRes.ok && valueRes.ok) {
     if (kind === 0 && (keywordRes.value !== 0 || unitRes.value !== 0 || valueRes.value !== 0)) {
       errors.push(`${label} unset axis must carry keyword 0, unit 0 and value 0`);
@@ -331,6 +358,8 @@ function validateAxisValue(value, label, errors) {
       errors.push(`${label} keyword axis must carry a keyword code with unit 0 and value 0`);
     } else if (kind === 2 && !(keywordRes.value === 0 && unitRes.value >= 1)) {
       errors.push(`${label} length axis must carry keyword 0 and a length unit code`);
+    } else if (kind === 3 && !(keywordRes.value >= 1 && unitRes.value >= 1)) {
+      errors.push(`${label} edge+offset axis must carry a keyword edge code and a length unit code`);
     }
   }
 }
@@ -351,6 +380,14 @@ function validateRadiusValue(value, label, errors) {
   const keywordRes = readField(value, 'keyword', label, errors);
   const unitRes = readField(value, 'unit', label, errors);
   const valueRes = readField(value, 'value', label, errors);
+  const pxTermRes = safeGet(value, 'pxTerm');
+  if (pxTermRes.ok && pxTermRes.value !== undefined) {
+    if (!isFiniteNumber(pxTermRes.value)) {
+      errors.push(`${label}.pxTerm must be a finite number, got ${describeValue(pxTermRes.value)}`);
+    } else if (!(unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear) && pxTermRes.value !== 0) {
+      errors.push(`${label}.pxTerm must be 0 unless unit is linear (8)`);
+    }
+  }
   if (keywordRes.ok && !isEnumCode(keywordRes.value, SIDE_V2_CLIP_RADIUS_KEYWORD) && keywordRes.value !== 0) {
     errors.push(`${label}.keyword must be 0 or a known radius keyword code, got ${describeValue(keywordRes.value)}`);
   }
@@ -360,7 +397,7 @@ function validateRadiusValue(value, label, errors) {
   if (valueRes.ok) {
     if (!isFiniteNumber(valueRes.value)) {
       errors.push(`${label}.value must be a finite number, got ${describeValue(valueRes.value)}`);
-    } else if (valueRes.value < 0) {
+    } else if (valueRes.value < 0 && !(unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear)) {
       errors.push(`${label}.value must be non-negative for radius lengths`);
     }
   }
@@ -476,6 +513,30 @@ function validateShadowsRow(row, label, errors) {
       validateShadowLayer(entry.value, `${layers.fieldLabel}[${i}]`, errors);
     }
   }
+  // Phase B completeness: combined rows carry boxLayers + textLayers
+  // counts splitting `layers` (box layers first); both must be >= 1 and
+  // sum to layers.length. Single-target rows must not carry the counts.
+  const targetRes = safeGet(row, 'target');
+  const target = targetRes.ok && Number.isInteger(targetRes.value) ? targetRes.value : null;
+  const boxRes = safeGet(row, 'boxLayers');
+  const textRes = safeGet(row, 'textLayers');
+  if (target === SIDE_V2_SHADOW_TARGET.combined) {
+    const countsOk = boxRes.ok && textRes.ok
+      && Number.isInteger(boxRes.value) && boxRes.value >= 1
+      && Number.isInteger(textRes.value) && textRes.value >= 1;
+    if (!countsOk) {
+      errors.push(`${label}.boxLayers/textLayers must be integers >= 1 for combined shadow rows`);
+    } else if (layers && boxRes.value + textRes.value !== layers.length) {
+      errors.push(`${label}.boxLayers + textLayers must equal layers.length for combined shadow rows`);
+    }
+  } else if (target !== null) {
+    if (boxRes.ok && boxRes.value !== undefined && boxRes.value !== 0) {
+      errors.push(`${label}.boxLayers must be 0 unless target is combined`);
+    }
+    if (textRes.ok && textRes.value !== undefined && textRes.value !== 0) {
+      errors.push(`${label}.textLayers must be 0 unless target is combined`);
+    }
+  }
 }
 
 function validateTransformsRow(row, label, errors) {
@@ -504,6 +565,14 @@ function validateTransformsRow(row, label, errors) {
   validateLength(row, 'originZ', label, errors);
   validateFinite(row, 'translatePercentX', label, errors);
   validateFinite(row, 'translatePercentY', label, errors);
+  // Phase B completeness: cross-axis percentage translation coefficients
+  // (pctH components); optional here for pre-v2 rows, codec fills 0.
+  for (const field of ['translatePercentCrossX', 'translatePercentCrossY']) {
+    const res = safeGet(row, field);
+    if (res.ok && res.value !== undefined && !isFiniteNumber(res.value)) {
+      errors.push(`${label}.${field} must be a finite number, got ${describeValue(res.value)}`);
+    }
+  }
   validateLength(row, 'perspective', label, errors);
 }
 
@@ -568,7 +637,8 @@ function validateClipShapesRow(row, label, errors) {
       const len = entry.value;
       if (isPlainRecord(len)) {
         const v = safeGet(len, 'value');
-        if (v.ok && isFiniteNumber(v.value) && v.value < 0) {
+        const u = safeGet(len, 'unit');
+        if (v.ok && isFiniteNumber(v.value) && v.value < 0 && !(u.ok && u.value === SIDE_V2_UNIT.linear)) {
           errors.push(`${fieldLabel}[${i}].value must be non-negative for clip radii`);
         }
       }
@@ -787,7 +857,7 @@ function validateTrackNode(track, label, errors, depth, ancestors) {
   try {
     checkUnknownFields(
       track,
-      ['kind', 'unit', 'value', 'countKind', 'count', 'min', 'max', 'fitValue', 'tracks', 'nameIds'],
+      ['kind', 'unit', 'value', 'pxTerm', 'countKind', 'count', 'min', 'max', 'fitValue', 'tracks', 'nameIds'],
       label,
       errors,
     );
@@ -799,6 +869,19 @@ function validateTrackNode(track, label, errors, depth, ancestors) {
       errors.push(`${label}.unit must be a known length unit code or 0, got ${describeValue(unitRes.value)}`);
     }
     validateFinite(track, 'value', label, errors);
+    {
+      const pxRes = safeGet(track, 'pxTerm');
+      if (pxRes.ok && pxRes.value !== undefined) {
+        if (!isFiniteNumber(pxRes.value)) {
+          errors.push(`${label}.pxTerm must be a finite number, got ${describeValue(pxRes.value)}`);
+        } else if (!(unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear) && pxRes.value !== 0) {
+          errors.push(`${label}.pxTerm must be 0 unless unit is linear (8)`);
+        }
+      }
+      if (unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear && (!pxRes.ok || pxRes.value === undefined)) {
+        errors.push(`${label}.pxTerm must be present for linear length tracks`);
+      }
+    }
     validateU32(track, 'count', label, errors);
 
     const kindRes = safeGet(track, 'kind');
@@ -822,7 +905,8 @@ function validateTrackNode(track, label, errors, depth, ancestors) {
         if (unitRes.ok && unitRes.value === 0) {
           errors.push(`${label}.unit must be a nonzero length unit code for length tracks`);
         }
-        if (valueRes.ok && isFiniteNumber(valueRes.value) && valueRes.value < 0) {
+        if (valueRes.ok && isFiniteNumber(valueRes.value) && valueRes.value < 0
+          && !(unitRes.ok && unitRes.value === SIDE_V2_UNIT.linear)) {
           errors.push(`${label}.value must be non-negative for length tracks`);
         }
       } else if (isFr) {
@@ -979,16 +1063,39 @@ function validateTrackNode(track, label, errors, depth, ancestors) {
 
 function validateGridTracksRow(row, label, errors) {
   validateEnum(row, 'axis', label, errors, SIDE_V2_GRID_AXIS);
-  const tracks = readChildArray(row, 'tracks', label, errors, 1, 4096);
-  if (tracks) {
-    const ancestors = new Set();
-    for (let i = 0; i < tracks.length; i += 1) {
-      const entry = safeGet(tracks.list, i);
-      if (!entry.ok) {
-        errors.push(`${tracks.fieldLabel}[${i}] could not be read`);
-        continue;
+  const axisRes = safeGet(row, 'axis');
+  const axis = axisRes.ok && Number.isInteger(axisRes.value) ? axisRes.value : null;
+  const ancestors = new Set();
+  const validateTrackList = (field) => {
+    const tracks = readChildArray(row, field, label, errors, 1, 4096);
+    if (tracks) {
+      for (let i = 0; i < tracks.length; i += 1) {
+        const entry = safeGet(tracks.list, i);
+        if (!entry.ok) {
+          errors.push(`${tracks.fieldLabel}[${i}] could not be read`);
+          continue;
+        }
+        validateTrackNode(entry.value, `${tracks.fieldLabel}[${i}]`, errors, 1, ancestors);
       }
-      validateTrackNode(entry.value, `${tracks.fieldLabel}[${i}]`, errors, 1, ancestors);
+    }
+    return tracks;
+  };
+  if (axis === SIDE_V2_GRID_AXIS.both) {
+    // Phase B completeness: both-axis rows carry columnTracks + rowTracks;
+    // `tracks` must mirror the columns list length for legacy readers.
+    const cols = validateTrackList('columnTracks');
+    validateTrackList('rowTracks');
+    const tracksRes = safeGet(row, 'tracks');
+    if (cols && tracksRes.ok && safeIsArray(tracksRes.value) && safeArrayLength(tracksRes.value) !== cols.length) {
+      errors.push(`${label}.tracks length must equal columnTracks length for both-axis rows`);
+    }
+  } else {
+    validateTrackList('tracks');
+    for (const field of ['columnTracks', 'rowTracks']) {
+      const res = safeGet(row, field);
+      if (res.ok && res.value !== undefined && !(safeIsArray(res.value) && safeArrayLength(res.value) === 0)) {
+        errors.push(`${label}.${field} must be absent or empty unless axis is both`);
+      }
     }
   }
 }
@@ -1094,9 +1201,9 @@ function validateAnimationEntry(entry, label, errors) {
 
   if (entryKindRes.ok && Number.isInteger(entryKindRes.value)) {
     if (entryKindRes.value === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
-      if (keyframesRes.ok && isU32Code(keyframesRes.value) && keyframesRes.value === 0) {
-        errors.push(`${label}.keyframesRef must be a nonzero interned id for animation entries`);
-      }
+      // Phase B completeness: keyframesRef 0 is legal for unnamed
+      // animations (`animation: 1s linear`, `animation-name: none`) —
+      // the consumer treats 0 as "no keyframes name".
       if (propertyRes.ok && propertyRes.value !== 0) {
         errors.push(`${label}.propertyId must be 0 for animation entries`);
       }
@@ -1113,9 +1220,9 @@ function validateAnimationEntry(entry, label, errors) {
       if (iterationCountRes.ok && iterationCountRes.value !== 0) {
         errors.push(`${label}.iterationCount must be 0 for transition entries`);
       }
-      if (stepsCountRes.ok && stepsCountRes.value !== 0) {
-        errors.push(`${label}.stepsCount must be 0 for transition entries`);
-      }
+      // Phase B completeness: transition steps() easing is legal; the
+      // generic steps branch below (stepsCount >= 1) still applies, and
+      // jump-none still requires stepsCount >= 2.
     }
   }
 
@@ -1204,6 +1311,32 @@ function validateTextExtrasRow(row, label, errors) {
   validateEnum(row, 'whiteSpace', label, errors, SIDE_V2_WHITE_SPACE);
   validateEnum(row, 'wordBreak', label, errors, SIDE_V2_WORD_BREAK);
   validateEnum(row, 'overflowWrap', label, errors, SIDE_V2_OVERFLOW_WRAP);
+  // Phase B completeness: flex-basis values the frozen record word cannot
+  // carry (content / ch / linear calc). Optional for pre-v2 rows.
+  {
+    const kindRes = safeGet(row, 'flexBasisKind');
+    const valueRes = safeGet(row, 'flexBasisValue');
+    const pxRes = safeGet(row, 'flexBasisPxTerm');
+    if (kindRes.ok && kindRes.value !== undefined) {
+      if (!isEnumCode(kindRes.value, SIDE_V2_FLEX_BASIS_KIND)) {
+        errors.push(`${label}.flexBasisKind must be a known flex-basis kind code, got ${describeValue(kindRes.value)}`);
+      } else if (kindRes.value !== SIDE_V2_FLEX_BASIS_KIND.unset) {
+        if (!valueRes.ok || valueRes.value === undefined || !isFiniteNumber(valueRes.value)) {
+          errors.push(`${label}.flexBasisValue must be a finite number for flex-basis kinds`);
+        }
+        if (!pxRes.ok || pxRes.value === undefined || !isFiniteNumber(pxRes.value)) {
+          errors.push(`${label}.flexBasisPxTerm must be a finite number for flex-basis kinds`);
+        } else if (kindRes.value !== SIDE_V2_FLEX_BASIS_KIND.linear && pxRes.value !== 0) {
+          errors.push(`${label}.flexBasisPxTerm must be 0 unless flexBasisKind is linear`);
+        }
+      }
+    } else if (valueRes.ok && valueRes.value !== undefined && !isFiniteNumber(valueRes.value)) {
+      errors.push(`${label}.flexBasisValue must be a finite number, got ${describeValue(valueRes.value)}`);
+    }
+    if (pxRes.ok && pxRes.value !== undefined && !isFiniteNumber(pxRes.value)) {
+      errors.push(`${label}.flexBasisPxTerm must be a finite number, got ${describeValue(pxRes.value)}`);
+    }
+  }
 
   const maskRes = safeGet(row, 'fontVariantNumericMask');
   if (maskRes.ok && isU32Code(maskRes.value)) {
@@ -1261,11 +1394,12 @@ function validateTableStylesRow(row, label, errors) {
         errors.push(`${label}.${field} must be unset when borderSpacingCount is 0`);
       }
       if ((countRes.value === 1 || countRes.value === 2)
-        && isFiniteNumber(valueRes.value) && valueRes.value < 0) {
+        && isFiniteNumber(valueRes.value) && valueRes.value < 0
+        && unitRes.value !== SIDE_V2_UNIT.linear) {
         errors.push(`${label}.${field}.value must be non-negative for border spacing`);
       }
-      if (unitRes.value === SIDE_V2_UNIT.percent) {
-        errors.push(`${label}.${field}.unit must not be percent for border spacing`);
+      if (unitRes.value === SIDE_V2_UNIT.percent || unitRes.value === SIDE_V2_UNIT.linear) {
+        errors.push(`${label}.${field}.unit must not be percent or linear for border spacing`);
       }
     }
     if (countRes.value === 1) {
@@ -1296,15 +1430,15 @@ function validateImagesRow(row, label, errors) {
 
 const ROW_FIELDS_BY_KIND = Object.freeze({
   gradients: Object.freeze(['kind', 'angle', 'center', 'end', 'shape', 'sizeKind', 'sizeX', 'sizeY', 'stops']),
-  shadows: Object.freeze(['target', 'layers']),
-  transforms: Object.freeze(['matrix', 'originX', 'originY', 'originZ', 'translatePercentX', 'translatePercentY', 'perspective']),
+  shadows: Object.freeze(['target', 'boxLayers', 'textLayers', 'layers']),
+  transforms: Object.freeze(['matrix', 'originX', 'originY', 'originZ', 'translatePercentX', 'translatePercentY', 'translatePercentCrossX', 'translatePercentCrossY', 'perspective']),
   clipShapes: Object.freeze(['kind', 'fillRule', 'points', 'insetTop', 'insetRight', 'insetBottom', 'insetLeft', 'roundHorizontal', 'roundVertical', 'radius', 'radiusX', 'radiusY', 'positionX', 'positionY', 'refBoxX', 'refBoxY', 'refBoxW', 'refBoxH']),
   filters: Object.freeze(['steps']),
   backdropFilters: Object.freeze(['steps']),
   backgroundLayers: Object.freeze(['layers']),
-  gridTracks: Object.freeze(['axis', 'tracks']),
+  gridTracks: Object.freeze(['axis', 'tracks', 'columnTracks', 'rowTracks']),
   animations: Object.freeze(['entries']),
-  textExtras: Object.freeze(['hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor', 'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap']),
+  textExtras: Object.freeze(['hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor', 'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm']),
   tableStyles: Object.freeze(['tableLayout', 'borderCollapse', 'borderSpacingX', 'borderSpacingY', 'borderSpacingCount', 'captionSide', 'emptyCells']),
   images: Object.freeze(['resourceId', 'intrinsicWidth', 'intrinsicHeight', 'objectFit', 'objectPositionX', 'objectPositionY']),
 });
