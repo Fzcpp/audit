@@ -7208,6 +7208,25 @@ export function buildRenderPlan(input = {}) {
     return normalizeRect(layoutOf(node));
   }
 
+  // M1242: whether any node in `node`'s subtree carries a layout box. A
+  // `display:none` subtree has NO boxes at all (air-layout drops the whole
+  // subtree), distinguishing it from a box-generating element whose own box
+  // is missing while descendants were laid out (partial fixtures).
+  function subtreeHasLayoutBox(node) {
+    if (!node || typeof node !== 'object') return false;
+    const stack = [node];
+    let guard = 0;
+    while (stack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object') continue;
+      if (getLayoutRect(cur)) return true;
+      const kids = childrenOf(cur);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    return false;
+  }
+
   // M947: layout boxes that resolved a %-bearing pure-translation transform at
   // layout time (M922) have ALREADY had `resolvedTransform`'s (tx, ty) baked into
   // their layout records (and their descendants' records). Returning the resolved
@@ -9005,6 +9024,15 @@ export function buildRenderPlan(input = {}) {
       : ctx.visible !== false;
     if (!visible) return;
     if (!provider) return;
+    // M1242: text under a block-level gap in the layout chain (a box-
+    // generating element with no layout box under a boxed ancestor — the
+    // `display:none` subtree the layout engine excluded) must not paint.
+    // `visit()` prunes such subtrees at the gap element; this gate covers
+    // text reached without that prune. Inline elements (no own block box)
+    // and provider-only fixtures with no layout boxes keep the legacy path.
+    // A text node carrying its own layout box always paints (its box is the
+    // evidence it was laid out).
+    if (ctx.ancestorHasLayout === true && ctx.boxChainIntact === false && !getLayoutRect(node)) return;
     const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
     const providerCtx = { node, style: effectiveStyle, rawStyle: rawOwn, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
     const raw = provider(node, providerCtx);
@@ -9191,6 +9219,30 @@ export function buildRenderPlan(input = {}) {
     const style = sampledStyleFor(getStyle(node), node, undefined);
     if (style.display === DISPLAY.NONE) return;
     const rect = getLayoutRect(node);
+    // M1242: a subtree excluded from layout (no box in the layout map — the
+    // air-layout contract produces no LayoutBox under `display:none`) must
+    // not paint text even when this element's own computed display is not
+    // `none` (display is not inherited, so descendants of a hidden ancestor
+    // still compute `inline`/`block`). The walk context carries whether any
+    // ancestor above this element has a layout box (`ctx.ancestorHasLayout`)
+    // and whether the box-generating chain is still intact
+    // (`ctx.boxChainIntact`): once an ancestor has a box, a box-generating
+    // element (block-level display — inline elements legitimately have no
+    // own box) with no box was excluded from layout; its subtree is pruned
+    // here and the break is latched into the child context for text.
+    // Chains with no box anywhere above the root (provider-only fixtures
+    // with no layout pass) keep the legacy paint path.
+    const hasLaidOutAncestor = ctx.hasLaidOutAncestor === true || !!rect;
+    const isInlineLevel = style.display === DISPLAY.INLINE
+      || style.display === DISPLAY.INLINE_TABLE
+      || style.display === DISPLAY.TABLE_COLUMN
+      || style.display === DISPLAY.TABLE_COLUMN_GROUP;
+    // A null-box box-generating element prunes its subtree only when the
+    // whole subtree is box-free (true `display:none` exclusion); a missing
+    // box with laid-out descendants (partial fixture) keeps painting.
+    const boxChainIntact = ctx.boxChainIntact !== false
+      && (!ctx.ancestorHasLayout || !!rect || isInlineLevel || subtreeHasLayoutBox(node));
+    if (!boxChainIntact && ctx.ancestorHasLayout === true && ctx.boxChainIntact !== false) return;
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
@@ -9273,6 +9325,11 @@ export function buildRenderPlan(input = {}) {
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
+      // M1242: whether this element or an ancestor has a layout box, and
+      // whether any ancestor above this element has one.
+      hasLaidOutAncestor,
+      ancestorHasLayout: ctx.ancestorHasLayout === true || !!rect,
+      boxChainIntact,
       depth: ctx.depth + 1,
     };
     if (!pseudoBuckets) {
@@ -9301,6 +9358,9 @@ export function buildRenderPlan(input = {}) {
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
+    hasLaidOutAncestor: false,
+    ancestorHasLayout: false,
+    boxChainIntact: true,
     depth: 0,
   });
 

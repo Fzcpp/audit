@@ -2048,6 +2048,38 @@ export function createAirRuntime(deps) {
     return isFlexContainerStyle(rawStyle);
   }
 
+  // M1243: settled per-line frames of a text node's own layout box, read back
+  // through `layoutOfFn` (the same raw record `readLayoutBoxOf` normalizes).
+  // `normalizeLayoutBox` keeps only {x,y,w,h,contentW}, so the frame spans are
+  // recovered here for paint-time width choices. Returns null when the raw
+  // box carries no usable line frames (legacy/array boxes, no layout access).
+  function readLayoutLineFramesOf(node) {
+    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
+    let raw;
+    try {
+      raw = layoutOfFn(node);
+    } catch (_layoutError) {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
+    let rawLines = null;
+    try {
+      rawLines = raw.lines;
+    } catch (_linesError) {
+      return null;
+    }
+    if (!Array.isArray(rawLines) || rawLines.length === 0) return null;
+    const frames = [];
+    for (const line of rawLines) {
+      if (!line || typeof line !== 'object') return null;
+      const x = Number(line.x);
+      const w = Number(line.w !== undefined ? line.w : line.width);
+      if (!Number.isFinite(x) || !Number.isFinite(w)) return null;
+      frames.push({ x, w });
+    }
+    return frames;
+  }
+
   const layoutEngine = deps.layoutEngine;
   const gradientTableBuilder = createGradientTableBuilder();
   let layoutTreeFn = null;
@@ -2257,8 +2289,45 @@ export function createAirRuntime(deps) {
     // emit origin stayed at the item x (91), shifting flippy `.eyebrow` text
     // ~+325px right (M967 §4). Plain block text keeps the container width: in
     // flow its layout box is the measured text width, not the line width.
+    //
+    // M1243: that plain-block carve-out is exactly what breaks M993-packed
+    // mixed inline runs. When a run packs beside siblings, js-layout settles
+    // the box (`finishLine` shifts `rect.x` and every settled line frame by
+    // the row free-space offset) around the UNALIGNED line extents: every
+    // line frame starts flush at the box left (`line.x - boxX ≈ 0`, or the
+    // lone-text host-aligned frame starts at the frame extent itself). The
+    // box is then narrower than the containing block and the emit origin is
+    // already the settled glyph position, so paint must size its alignment
+    // against the settled box: the widest settled line extent, never the
+    // container width. Passing the container width re-bakes
+    // `(containerW - lineW)/2` (center) / `containerW - lineW` (right) into
+    // `glyph.x` on top of the settled origin — the double-centering shift
+    // measured by M1239 (eyebrow +260.8, logo badge overlap ~33px).
+    // Lone / host-aligned text keeps the container width: its frame either
+    // fills the container (exact fit, offset 0 either way) or its frames sit
+    // at the container-relative alignment offset (`line.x - boxX` large),
+    // which only the container width reproduces. Flex items (M994) keep
+    // their own box width via the first branch, unchanged.
+    let ownBoxWidth = 0;
+    if (nodeWidth > 0 && containerWidth > nodeWidth && rect) {
+      const boxX = finiteOr(rect.x, finiteOr(rect.left, NaN));
+      if (Number.isFinite(boxX)) {
+        const frames = readLayoutLineFramesOf(node);
+        if (frames && frames.length > 0) {
+          let maxExtent = 0;
+          let settledFlush = true;
+          for (const frame of frames) {
+            const relX = frame.x - boxX;
+            if (!(relX <= 1)) { settledFlush = false; break; }
+            if (frame.w > maxExtent) maxExtent = frame.w;
+          }
+          if (settledFlush && maxExtent > 0) ownBoxWidth = maxExtent;
+        }
+      }
+    }
     const layoutWidth = (nodeWidth > 0 && hasFlexParent(node)) ? nodeWidth
-      : (containerWidth > 0 ? containerWidth : nodeWidth);
+      : (ownBoxWidth > 0 ? ownBoxWidth
+        : (containerWidth > 0 ? containerWidth : nodeWidth));
     if (layoutWidth > 0) {
       options.maxWidth = layoutWidth;
       options.width = layoutWidth;

@@ -19,6 +19,9 @@ struct Scan {
     exp10: i32,
     negative: bool,
     too_long: bool,
+    frac_saturated: bool,
+    exp_saturated: bool,
+    frac_digits: i32,
 }
 
 fn scan_number(text: &str) -> Option<Scan> {
@@ -38,6 +41,7 @@ fn scan_number(text: &str) -> Option<Scan> {
     let mut mantissa = 0u64;
     let mut sig_digits = 0u32;
     let mut frac_digits = 0i32;
+    let mut frac_saturated = false;
     let mut too_long = false;
     let mut saw_digit = false;
     while i < len {
@@ -64,7 +68,15 @@ fn scan_number(text: &str) -> Option<Scan> {
             let c = bytes[i];
             if c.is_ascii_digit() {
                 saw_digit = true;
-                frac_digits += 1;
+                // Saturating count: a multi-GB fractional run must not
+                // overflow i32 in debug builds. `frac_saturated` forces the
+                // std fallback: a capped count can be compensated by a large
+                // positive exponent back into the fast domain with a wrong
+                // exp10 (true 10^-1000002 vs capped 10^-1), breaking
+                // bit-exactness. `frac_digits` is also consulted directly:
+                // a long-but-exact count (up to the 1_000_000 cap) reaches
+                // the same wrong-exp10 window.
+                if frac_digits < 1_000_000 { frac_digits += 1; } else { frac_saturated = true; }
                 let d = (c - b'0') as u64;
                 if sig_digits == 0 && d == 0 {
                     // leading fractional zero
@@ -83,7 +95,17 @@ fn scan_number(text: &str) -> Option<Scan> {
     if !saw_digit {
         return None;
     }
+    // M1229: frac_digits counts every fractional digit, including leading
+    // zeros. A pathological literal like `0.` followed by ~2^31 zeros would
+    // overflow the i32 counter in debug builds (panic). Saturate at a bound
+    // far beyond any real exponent. The saturation flag forces the std
+    // fallback: a capped count alone leaves `exp10 = exp - frac_digits`
+    // very negative (out of fast domain), but a large positive `exp` can
+    // compensate the capped count back into the fast domain with a wrong
+    // exp10, breaking bit-exactness against std.
+    let frac_digits = frac_digits.min(1_000_000);
     let mut exp = 0i32;
+    let mut exp_saturated = false;
     if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
         i += 1;
         let exp_negative = if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
@@ -98,22 +120,36 @@ fn scan_number(text: &str) -> Option<Scan> {
         while i < len && bytes[i].is_ascii_digit() {
             if acc < 100_000 {
                 acc = acc * 10 + (bytes[i] - b'0') as i32;
+            } else {
+                // Exponent digit run beyond the accumulator bound: `acc`
+                // stops growing (saturates below 100_000), so `exp` is
+                // wrong — a large fractional run can compensate the capped
+                // value back into the fast domain with a wrong exp10,
+                // breaking bit-exactness. Force the std fallback.
+                exp_saturated = true;
             }
             i += 1;
         }
         if i == exp_start {
             return None;
         }
+        // acc saturates below 100_000 in the loop, so negation is safe.
         exp = if exp_negative { -acc } else { acc };
     }
     if i != len {
         return None;
     }
+    // exp is bounded by the saturating accumulator (|exp| < 100_000) and
+    // frac_digits by the M1229 cap above, so this subtraction cannot
+    // overflow i32 even in debug builds.
     Some(Scan {
         mantissa,
         exp10: exp - frac_digits,
         negative,
         too_long,
+        frac_saturated,
+        exp_saturated,
+        frac_digits,
     })
 }
 
@@ -146,7 +182,7 @@ pub(crate) fn parse_f64(text: &str) -> Result<f64, ()> {
     if scan.mantissa == 0 {
         return Ok(if scan.negative { -0.0f64 } else { 0.0f64 });
     }
-    if scan.too_long || scan.mantissa > (1u64 << 53) - 1 || scan.exp10 < -22 || scan.exp10 > 22 {
+    if scan.frac_saturated || scan.exp_saturated || scan.frac_digits >= 2000 || scan.too_long || scan.mantissa > (1u64 << 53) - 1 || scan.exp10 < -22 || scan.exp10 > 22 {
         return parse_f64_slow(text);
     }
     let mut scale = 1.0f64;
@@ -171,7 +207,7 @@ pub(crate) fn parse_f32(text: &str) -> Result<f32, ()> {
     if scan.mantissa == 0 {
         return Ok(if scan.negative { -0.0f32 } else { 0.0f32 });
     }
-    if scan.too_long || scan.mantissa > (1u64 << 24) - 1 || scan.exp10 < -10 || scan.exp10 > 10 {
+    if scan.frac_saturated || scan.exp_saturated || scan.frac_digits >= 2000 || scan.too_long || scan.mantissa > (1u64 << 24) - 1 || scan.exp10 < -10 || scan.exp10 > 10 {
         return parse_f32_slow(text);
     }
     let mut scale = 1.0f32;
@@ -255,6 +291,144 @@ mod tests {
                 }
             }
             check(&s);
+        }
+
+        // M1229: exponent accumulator saturates instead of overflowing.
+        // `acc` stops growing at <100_000, so negation/subtraction stay in
+        // i32 range and the values fall back to std (out of fast domain).
+        for s in [
+            "1e99999999999999999999", "1e-99999999999999999999",
+            "1e2147483647", "1e-2147483648", "9.9e999999999",
+            "0e999999999999999999999999999", "0e-99999999999999999999",
+            "123e+0000000000000000000000002", "123e-0000000000000000000000002",
+            "1e100000", "1e-100000", "2.5e9999999999999999999999",
+        ] {
+            check(s);
+        }
+        // M1229: long fractional runs. A zero mantissa short-circuits to
+        // signed zero regardless of exponent; non-zero mantissas with many
+        // fractional digits are out of the fast domain (frac_digits drives
+        // exp10 far negative) and must match std bit-for-bit.
+        {
+            let mut zeros_frac = String::from("0.");
+            zeros_frac.push_str(&"0".repeat(4096));
+            check(&zeros_frac);
+            let mut zeros_frac_exp = String::from("0.");
+            zeros_frac_exp.push_str(&"0".repeat(4096));
+            zeros_frac_exp.push_str("e999999999999");
+            check(&zeros_frac_exp);
+            let mut small_frac = String::from("0.");
+            small_frac.push_str(&"0".repeat(64));
+            small_frac.push('1');
+            check(&small_frac);
+            let mut long_frac = String::from("1.");
+            long_frac.push_str(&"3".repeat(512));
+            check(&long_frac);
+            let mut long_int = "1".repeat(400);
+            long_int.push_str("e-400");
+            check(&long_int);
+        }
+        // M1229 fresh-review P2-1: compensating-exponent literals past the
+        // 1_000_000 frac_digits cap. A large positive exponent can offset the
+        // capped count back into the fast domain with a wrong exp10 (true
+        // 10^-1000002 = 0.0 vs capped 10^-1 = 0.1); the frac_saturated flag
+        // forces std fallback so bit-exactness vs std holds. check() asserts
+        // both widths.
+        {
+            let mut comp = String::from("0.");
+            comp.push_str(&"0".repeat(2_000_000));
+            comp.push_str("1e999999");
+            check(&comp);
+            let mut comp_f64 = String::from("0.");
+            comp_f64.push_str(&"0".repeat(2_000_000));
+            comp_f64.push_str("1e999980");
+            check(&comp_f64);
+            let mut comp_neg = String::from("1.");
+            comp_neg.push_str(&"3".repeat(2_000_000));
+            comp_neg.push_str("e-999999");
+            check(&comp_neg);
+            let mut comp_zero = String::from("0.");
+            comp_zero.push_str(&"0".repeat(2_000_000));
+            comp_zero.push_str("e999999");
+            check(&comp_zero);
+        }
+        // M1229 rework round 3 (rev-rust-m1229-r2-rbj P2-1 residual): the
+        // round-2 frac_saturated flag only covers runs past the 1_000_000
+        // cap. Two sibling vectors still took the fast path with a wrong
+        // exp10: (1) exponent-accumulator saturation (`1e9999999` saturates
+        // to 999999) with a sub-cap fractional run, and (2) an exact-cap
+        // fractional run (frac_digits == 1_000_000, flag unset, exp exact).
+        // Both are ~1e6-digit literals whose true value is 0.0; std returns
+        // 0.0 while the fast path computed 1.0 / 0.1. The fix forces the
+        // std fallback on exponent saturation and on long fractional runs
+        // (frac_digits >= 2000 — std's exact-parse input cap is ~650k
+        // digits, probe-verified, so 2000 stays far below it).
+        {
+            let mut exp_sat = String::from("0.");
+            exp_sat.push_str(&"0".repeat(999_998));
+            exp_sat.push_str("1e9999999");
+            check(&exp_sat);
+            let mut exact_cap = String::from("0.");
+            exact_cap.push_str(&"0".repeat(999_999));
+            exact_cap.push_str("1e999999");
+            check(&exact_cap);
+            // Multi-digit mantissa at the same scale, and a sub-cap
+            // fractional run compensated by an exact large exponent.
+            let mut exact_cap_b = String::from("0.");
+            exact_cap_b.push_str(&"0".repeat(999_997));
+            exact_cap_b.push_str("123e999998");
+            check(&exact_cap_b);
+            let mut sub_cap_comp = String::from("0.");
+            sub_cap_comp.push_str(&"0".repeat(999_998));
+            sub_cap_comp.push_str("1e999999");
+            check(&sub_cap_comp);
+            // Boundary controls just below the long-run fallback: these
+            // stay on the fast path and must still match std bit-exactly
+            // (1999 and 2000 fractional digits, compensated to 0.1).
+            let mut below_run = String::from("0.");
+            below_run.push_str(&"0".repeat(1998));
+            below_run.push_str("1e1998");
+            check(&below_run);
+            let mut at_run = String::from("0.");
+            at_run.push_str(&"0".repeat(1999));
+            at_run.push_str("1e1999");
+            check(&at_run);
+            // Negative-exponent saturation with a sub-cap fractional run:
+            // capped exp10 (-999999) stays out of the fast domain either way.
+            let mut neg_exp_sat = String::from("0.");
+            neg_exp_sat.push_str(&"0".repeat(999_998));
+            neg_exp_sat.push_str("1e-9999999");
+            check(&neg_exp_sat);
+            // Zero mantissa still short-circuits to signed zero.
+            let mut zero_exp_sat = String::from("0.");
+            zero_exp_sat.push_str(&"0".repeat(999_998));
+            zero_exp_sat.push_str("e9999999");
+            check(&zero_exp_sat);
+            // Exponent saturation at the cap scale: `1e9999999` saturates
+            // to 999999 and the fractional run compensates into the fast
+            // domain (exp10 = -1 / 0). With the current thresholds this
+            // window is already covered by the long-run fallback above
+            // (an in-domain capped exp10 requires frac_digits ~ 1e6); the
+            // exp_saturated flag is defense-in-depth so the guard survives
+            // any future widening of the long-run threshold.
+            let mut exp_sat_cap = String::from("0.");
+            exp_sat_cap.push_str(&"0".repeat(999_999));
+            exp_sat_cap.push_str("1e9999999");
+            check(&exp_sat_cap);
+            let mut exp_sat_cap_b = String::from("0.");
+            exp_sat_cap_b.push_str(&"0".repeat(999_990));
+            exp_sat_cap_b.push_str(&format!("1e{}", 999_999 + 8));
+            check(&exp_sat_cap_b);
+        }
+        // M1229: multi-byte UTF-8 / non-ASCII must never panic on byte
+        // slicing. scan_number works on bytes; the sign/word checks use
+        // `get`, so arbitrary valid UTF-8 (and these fixtures) are safe.
+        for s in [
+            "é", "1é", "é1", "+é2", "-é", "1.5é", "１２３", ".５", "1e٣",
+            "\u{200b}1", "1\u{00a0}", "infé", "nané", "π", "-π", "+πe2",
+            "1.5e2é", "…", "1…2", "12ß", "４.５",
+        ] {
+            check(s);
         }
 
         // Dense sweep of the fast-path domain for both widths.
