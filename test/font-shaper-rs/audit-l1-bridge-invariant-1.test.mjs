@@ -16,6 +16,12 @@ const closeTo = (actual, expected, eps = 1e-4, msg = '') => {
   assert.ok(Math.abs(actual - expected) < eps, `${msg || 'closeTo'}: expected ${actual} close to ${expected} (eps ${eps})`);
 };
 
+function detachBuffer(buffer) {
+  structuredClone(buffer, { transfer: [buffer] });
+  assert.throws(() => new DataView(buffer), TypeError);
+  return buffer;
+}
+
 const kernTtf = () => buildCustomTtf({
   unitsPerEm: 1000,
   ascender: 800,
@@ -86,14 +92,13 @@ test('detached font buffers surface a stable bridge error, never a raw engine Ty
   const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontSizePx: 16 });
   try {
     const view = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
-    structuredClone(view.buffer, { transfer: [view.buffer] });
+    detachBuffer(view.buffer);
     assert.throws(
       () => p.registerFont('detached-view', view),
       (err) => err instanceof FontShaperBridgeError && err.code === 'INVALID_FONT_SOURCE',
       'detached Uint8Array must raise FontShaperBridgeError INVALID_FONT_SOURCE',
     );
-    const buffer = new ArrayBuffer(8);
-    structuredClone(buffer, { transfer: [buffer] });
+    const buffer = detachBuffer(new ArrayBuffer(8));
     assert.throws(
       () => p.registerFont('detached-buffer', buffer),
       (err) => err instanceof FontShaperBridgeError && err.code === 'INVALID_FONT_SOURCE',

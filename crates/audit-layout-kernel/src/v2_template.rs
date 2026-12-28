@@ -103,7 +103,10 @@ impl TemplateEntry {
 }
 
 pub(crate) fn accounted_bytes(structure: &[u8], constraint: &[u8], nodes: &[TemplateNode]) -> usize {
-    let line_count: usize = nodes.iter().map(|node| node.lines.len()).sum();
+    // M1218: saturating sum for line_count too — a pathological slice with
+    // huge per-node line vecs could overflow plain `sum` in debug or wrap in
+    // release, under-accounting the TEMPLATE_MAX_BYTES safety valve.
+    let line_count: usize = nodes.iter().fold(0usize, |acc, node| acc.saturating_add(node.lines.len()));
     256usize
         .saturating_add(structure.len())
         .saturating_add(constraint.len())
@@ -172,7 +175,9 @@ impl TemplateCache {
     fn find_index_parts(&self, structure: &[u8], constraint: &[u8], digest: u64) -> Option<usize> {
         let bucket = self.digest_index.get(&digest)?;
         for &index in bucket {
-            let entry = &self.entries[index];
+            // M1218: bounds-checked — a stale/corrupt index (e.g. after a
+            // partial rebuild) must miss, never panic on `entries[index]`.
+            let Some(entry) = self.entries.get(index) else { continue; };
             if entry.structure.len() != structure.len() || entry.constraint.len() != constraint.len() { continue; }
             if entry.structure.as_slice() == structure && entry.constraint.as_slice() == constraint { return Some(index); }
         }
@@ -201,8 +206,10 @@ impl TemplateCache {
         entry.last_used.set(self.clock);
         let existing_index = self.digest_index.get(&entry.digest).and_then(|bucket| {
             bucket.iter().copied().find(|&index| {
-                let item = &self.entries[index];
-                item.structure == entry.structure && item.constraint == entry.constraint
+                // M1218: bounds-checked lookup (see find_index_parts).
+                self.entries.get(index).is_some_and(|item| {
+                    item.structure == entry.structure && item.constraint == entry.constraint
+                })
             })
         });
         if let Some(index) = existing_index {
@@ -577,7 +584,17 @@ fn encode_canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize, ou
 pub(crate) fn collect_preorder<'a, S: LayoutSource<'a>>(source: &S, root: usize) -> Vec<usize> {
     let mut out = Vec::new();
     let mut stack = vec![root];
+    // M1218: a cyclic / shared-child tree (corrupt slot data) would loop
+    // forever pushing duplicates. Cap expanded nodes at a generous bound
+    // above TEMPLATE_MAX_NODES: well-formed subtrees reaching this helper
+    // are already <= TEMPLATE_MAX_NODES (canonicalize_subtree rejects larger),
+    // and callers re-check `indices.len() > TEMPLATE_MAX_NODES`; the cap only
+    // bounds the corrupt-input walk. The order for acyclic trees is unchanged.
+    const MAX_PREORDER_EXPANSIONS: usize = 8192;
+    let mut expansions = 0usize;
     while let Some(index) = stack.pop() {
+        expansions += 1;
+        if expansions > MAX_PREORDER_EXPANSIONS { break; }
         out.push(index);
         let kids = source.children(index);
         for kid in kids.iter().rev() { stack.push(*kid); }
@@ -804,12 +821,20 @@ pub(crate) fn constraint_float_values_usable(
     origin_x: f32,
     origin_y: f32,
 ) -> bool {
+    // M1218: origin must be finite too. Finite - finite can still overflow to
+    // ±Inf (e.g. 3e38 - -3e38); those relatives must be rejected, not
+    // short-circuited by the `bottom_rel <= 0.0` drop test below (a -Inf
+    // bottom_rel would otherwise read as "dropped" and be accepted). A NaN
+    // relative already fails the `<=` test, but checking finiteness of the
+    // relatives directly keeps the predicate total and order-independent.
+    if !origin_x.is_finite() || !origin_y.is_finite() { return false; }
     if !x.is_finite() || !top.is_finite() || !bottom.is_finite() || !width.is_finite() { return false; }
     let x_rel = x - origin_x;
     let top_rel = top - origin_y;
     let bottom_rel = bottom - origin_y;
+    if !bottom_rel.is_finite() { return false; }
     if bottom_rel <= 0.0 { return true; }
-    x_rel.is_finite() && top_rel.is_finite() && bottom_rel.is_finite() && width.is_finite()
+    x_rel.is_finite() && top_rel.is_finite()
 }
 
 /// constraintKey 规范字节（顺序冻结见 B18 Step2c 设计 §1.3）。
@@ -841,6 +866,11 @@ pub(crate) fn build_constraint_key(
         let x_rel = x - origin_x;
         let top_rel = top - origin_y;
         let bottom_rel = bottom - origin_y;
+        // M1218: defense in depth — constraint_float_values_usable already
+        // rejects non-finite relatives, but a non-finite bottom_rel must
+        // never read as `<= 0.0` and silently drop here. key_bits below
+        // also rejects non-finite values for kept entries.
+        if !x_rel.is_finite() || !top_rel.is_finite() || !bottom_rel.is_finite() { return Err(TemplateUnusable); }
         if bottom_rel <= 0.0 { continue; }
         env.push((side, key_bits(x_rel)?, key_bits(top_rel)?, key_bits(bottom_rel)?, key_bits(width)?));
     }
@@ -1081,5 +1111,79 @@ mod tests {
             480.0, 600.0, Some((100.0, None)), 15.0, 16.0, &[], 0.0, 0.0, 0, 0,
         ).unwrap();
         assert_ne!(empty, forced);
+    }
+
+    #[test]
+    fn m1218_constraint_rejects_nonfinite_origin_and_overflowing_relatives() {
+        // Non-finite origin: relatives are NaN/Inf; must be Unusable, not a key.
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 10.0, 0.0, 20.0, 30.0)], f32::NAN, 0.0, 0, 0,
+        ).is_err());
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 10.0, 0.0, 20.0, 30.0)], 0.0, f32::INFINITY, 0, 0,
+        ).is_err());
+        // Finite inputs whose relative subtraction overflows to +Inf
+        // (bottom_rel = 3e38 - (-3e38)): pre-hardening, key_bits(bottom_rel)
+        // rejected only if the entry survived the `<= 0.0` drop test; a
+        // -Inf bottom_rel (bottom=-3e38, origin_y=3e38) would have been
+        // silently dropped. Both directions must now be Unusable.
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 0.0, 0.0, 3.0e38, 30.0)], 0.0, -3.0e38, 0, 0,
+        ).is_err());
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 0.0, 0.0, -3.0e38, 30.0)], 0.0, 3.0e38, 0, 0,
+        ).is_err());
+        // x-relative overflow with a kept (positive finite) bottom.
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 3.0e38, 0.0, 20.0, 30.0)], -3.0e38, 0.0, 0, 0,
+        ).is_err());
+        // constraint_float_values_usable agrees (cache.rs fast-reject path).
+        assert!(!constraint_float_values_usable(10.0, 0.0, 20.0, 30.0, f32::NAN, 0.0));
+        assert!(!constraint_float_values_usable(0.0, 0.0, -3.0e38, 30.0, 0.0, 3.0e38));
+        assert!(constraint_float_values_usable(10.0, 0.0, 20.0, 30.0, 0.0, 0.0));
+        // Valid finite key still builds.
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0,
+            &[(0u8, 10.0, 0.0, 20.0, 30.0)], 0.0, 0.0, 0, 0,
+        ).is_ok());
+    }
+
+    #[test]
+    fn m1218_stale_digest_index_misses_instead_of_panicking() {
+        // Corrupt/stale digest_index containing an out-of-range slot index:
+        // lookup must return None (miss), never panic on entries[index].
+        let mut cache = TemplateCache::new();
+        assert!(cache.insert(dummy_entry(1, vec![7], vec![7])));
+        let key = TemplateKey::new(vec![7], vec![7]);
+        cache.digest_index.entry(key.digest).or_default().push(usize::MAX);
+        cache.digest_index.entry(key.digest).or_default().push(999_999);
+        assert!(cache.lookup(&key).is_some(), "valid entry still found despite stale slots");
+        let missing = TemplateKey::new(vec![8], vec![8]);
+        cache.digest_index.entry(missing.digest).or_default().push(usize::MAX);
+        assert!(cache.lookup(&missing).is_none(), "stale-only bucket misses without panic");
+    }
+
+    #[test]
+    fn m1218_accounted_bytes_saturates_without_wrap() {
+        // A node with an absurd line count must saturate, keeping the byte
+        // budget conservative (never wrap to a small value that bypasses
+        // TEMPLATE_MAX_BYTES).
+        let node = TemplateNode {
+            rect_rel: [0.0; 4], content_rel: [0.0; 4], has_padding: false,
+            padding_rel: [0.0; 4], effective_font: None, has_out: true,
+            lines: (0..1000).map(|i| TemplateLine {
+                start: i, end: i,
+                x_rel: 0.0, width: 0.0, baseline_rel: 0.0,
+            }).collect(),
+        };
+        let accounted = accounted_bytes(&[], &[], std::slice::from_ref(&node));
+        assert_eq!(accounted, 256 + 64 + 1000 * 24);
+        // Empty inputs are exactly the fixed overhead.
+        assert_eq!(accounted_bytes(&[], &[], &[]), 256);
     }
 }

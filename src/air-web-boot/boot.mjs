@@ -1862,8 +1862,15 @@ export function createAirGameBoot(input = {}) {
 
   function getSharedGL(requestAttrs) {
     if (sharedGlState.attempted) {
-      if (sharedGlState.error) throw sharedGlState.error;
-      return sharedGlState.gl;
+      if (sharedGlState.gl) return sharedGlState.gl;
+      // M1220: a cached failure with no live context is NOT final. The
+      // previous latch replayed sharedGlState.error on every later call,
+      // so one transient host failure poisoned WebGL for the whole page
+      // (Three's default-attributes retry still failed, clash M1219).
+      // Fall through and retry acquisition; the last error stays
+      // recorded in sharedGlState.error for diagnostics until a retry
+      // succeeds or replaces it.
+      sharedGlState.error = null;
     }
     sharedGlState.attempted = true;
     try {
@@ -1899,9 +1906,13 @@ export function createAirGameBoot(input = {}) {
         }
       }
       sharedGlState.gl = gl;
+      sharedGlState.error = null;
       return gl;
     } catch (err) {
+      // M1220: keep the error for diagnostics, but clear `attempted` so
+      // the NEXT call retries instead of replaying this stale failure.
       sharedGlState.error = err;
+      sharedGlState.attempted = false;
       throw err;
     }
   }
@@ -3939,9 +3950,42 @@ export function createAirGameBoot(input = {}) {
     return created;
   }
 
+  // M1220: a live WebGL2 binding on a CONNECTED canvas (the main game
+  // canvas) means the game renders in 3D even when that binding is an
+  // isolated context (stats.webgl2Passthroughs stays 0) — presenting it
+  // as canvas2d leaves the stage black while HUD overlays fine
+  // (boxhead M1214). Detached bindings (probeSoftwareRenderer) and
+  // 2d-bound main canvases never promote the page: fruit-ninja /
+  // brick-breaker stay canvas2d. Fail-soft: any backend shape problem
+  // simply means "no promotion".
+  function hasConnectedWebGL2Binding() {
+    try {
+      if (!backend || typeof backend.getStats !== 'function') return false;
+      if (typeof backend.getCanvasElements !== 'function') return false;
+      const stats = backend.getStats();
+      if (!stats || !(stats.webgl2Passthroughs + stats.webgl2IsolatedContexts > 0)) return false;
+      const main = findMainCanvas(doc, options);
+      if (!main || typeof main !== 'object') return false;
+      if (!isNodeConnected(main, doc)) return false;
+      if (typeof main.getContext !== 'function') return false;
+      // Re-requesting webgl2 on the main canvas returns its live binding
+      // (or null when 2d-bound / never requested). A live binding whose
+      // context is not lost is proof the main canvas is WebGL2-primary.
+      const gl = main.getContext('webgl2');
+      if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
+      if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function syncAutoMode() {
     if (cfg.mode !== 'auto' || disposed) return false;
-    const nextDetected = detectCanvasMode(doc, backend);
+    let nextDetected = detectCanvasMode(doc, backend);
+    if (nextDetected !== 'webgl2-3d' && hasConnectedWebGL2Binding()) {
+      nextDetected = 'webgl2-3d';
+    }
     detectedMode = nextDetected;
     boot.detectedMode = nextDetected;
     if (nextDetected === resolvedMode) return false;

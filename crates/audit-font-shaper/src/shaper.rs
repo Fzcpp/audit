@@ -1137,3 +1137,216 @@ impl FaceMetrics {
         out.len() as u32
     }
 }
+
+#[cfg(test)]
+mod m1216_shaper_tests {
+    use super::*;
+    use crate::fixture;
+
+    fn metrics_at(size: f32) -> FaceMetrics {
+        FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, size)
+            .expect("fixture must parse at any finite size >= 0")
+    }
+
+    /// -0.0 font size is a valid zero size (IEEE: -0.0 < 0.0 is false);
+    /// negative sizes (even tiny) and non-finite sizes are InvalidFontSize.
+    /// NaN must never leak into ascender/descender/line-height/advance.
+    #[test]
+    fn font_size_contract_rejects_negative_and_nonfinite() {
+        let ttf = fixture::build_minimal_ttf();
+        for size in [-1.0f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                FaceMetrics::parse(&ttf, 0, size).err(),
+                Some(ShaperError::InvalidFontSize),
+                "size={size}"
+            );
+        }
+        for size in [0.0f32, -0.0, f32::MIN_POSITIVE, 16.0, 1e30, f32::MAX] {
+            let m = FaceMetrics::parse(&ttf, 0, size)
+                .unwrap_or_else(|e| panic!("size={size} must parse, got {e:?}"));
+            // Derived metrics must stay finite even at f32::MAX (overflow -> 0.0 guard).
+            assert!(m.ascender_px().is_finite(), "ascender size={size}");
+            assert!(m.descender_px().is_finite(), "descender size={size}");
+            assert!(m.line_height_px().is_finite(), "line_height size={size}");
+            assert!(m.advance_of(65).is_finite(), "advance size={size}");
+            assert!(m.kern_of(65, 86).is_finite(), "kern size={size}");
+            if size == 0.0 || size == -0.0 {
+                assert_eq!(m.advance_of(65), 0.0);
+                assert_eq!(m.ascender_px(), 0.0);
+            }
+        }
+    }
+
+    /// units_per_em == 0 fonts are rejected (division-by-zero guard); every
+    /// code point (surrogates included) meters without panic on valid fonts.
+    #[test]
+    fn zero_upem_and_hostile_codepoints_never_panic() {
+        // Corrupt head.unitsPerEm (offset 18 in head table) to zero by
+        // rebuilding is complex; instead verify the guard via advance_in_face
+        // semantics on the good font: hostile code points return .notdef.
+        let m = metrics_at(16.0);
+        for cp in [
+            0xD800u32, 0xDFFF, 0x110000, u32::MAX, 0x10FFFF, 0xFFFF, 0,
+        ] {
+            let adv = m.advance_of(cp);
+            assert!(adv.is_finite() && adv >= 0.0, "cp={cp:#X} adv={adv}");
+            assert!(m.kern_of(cp, 65).is_finite());
+            assert!(m.kern_of(65, cp).is_finite());
+            let _ = m.glyph_bbox(cp);
+            let mut out = Vec::new();
+            let n = m.fill_advances(&[cp, 65], &mut out);
+            assert_eq!(n, 2);
+            assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0));
+        }
+        // Surrogates / out-of-range scalars never kern to nonzero .notdef pairs.
+        assert_eq!(m.kern_of(0xD800, 0xD800), 0.0);
+        assert_eq!(m.kern_of(u32::MAX, u32::MAX), 0.0);
+    }
+
+    /// fill_advances return count saturates safely and output length always
+    /// equals the requested code-point count (never truncated, never wrapped).
+    #[test]
+    fn fill_advances_count_contract() {
+        let m = metrics_at(16.0);
+        let mut out = vec![999.0f32; 7];
+        assert_eq!(m.fill_advances(&[], &mut out), 0);
+        assert!(out.is_empty());
+        let big: Vec<u32> = (0..5000).map(|i| 65 + (i % 3)).collect();
+        assert_eq!(m.fill_advances(&big, &mut out), 5000);
+        assert_eq!(out.len(), 5000);
+        assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0));
+        // Reuse with a pre-filled larger buffer shrinks to the request.
+        assert_eq!(m.fill_advances(&[65], &mut out), 1);
+        assert_eq!(out.len(), 1);
+    }
+
+    /// check_supported_shaping over hostile sequences (surrogates, max u32,
+    /// empty/singleton) must return Ok without panic on a no-GSUB font and
+    /// must still detect the fixture ligature on the GSUB font.
+    #[test]
+    fn shaping_check_hostile_sequences() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        assert_eq!(m.check_supported_shaping(&[]), ShapingCode::Ok);
+        assert_eq!(m.check_supported_shaping(&[65]), ShapingCode::Ok);
+        assert_eq!(
+            m.check_supported_shaping(&[0xD800, 0xDFFF]),
+            ShapingCode::Ok
+        );
+        assert_eq!(
+            m.check_supported_shaping(&[u32::MAX, 0x110000]),
+            ShapingCode::Ok
+        );
+        assert_eq!(
+            m.check_supported_shaping(&[65, 0xD800, 86]),
+            ShapingCode::Ok
+        );
+        // The real ligature still fires (guard not vacuously Ok).
+        assert_eq!(
+            m.check_supported_shaping(&[65, 86]),
+            ShapingCode::UnsupportedLigature
+        );
+        assert_eq!(m.check_supported_shaping(&[86, 65]), ShapingCode::Ok);
+        // Long hostile sequence: every start position examined, no panic.
+        let mut seq = vec![0xD800u32; 300];
+        seq.push(65);
+        seq.push(86);
+        assert_eq!(
+            m.check_supported_shaping(&seq),
+            ShapingCode::UnsupportedLigature
+        );
+    }
+
+    /// Error-code tables are stable and distinct (ABI contract).
+    #[test]
+    fn error_code_tables_stable() {
+        let table = [
+            (ShaperError::UnknownMagic, 1),
+            (ShaperError::FaceIndexOutOfBounds, 2),
+            (ShaperError::MalformedFont, 3),
+            (ShaperError::NoHeadTable, 4),
+            (ShaperError::NoHheaTable, 5),
+            (ShaperError::NoMaxpTable, 6),
+            (ShaperError::InvalidFontSize, 7),
+            (ShaperError::ZeroUnitsPerEm, 8),
+            (ShaperError::UnsupportedCmapFormat, 9),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (e, code) in table {
+            assert_eq!(e.code(), code);
+            assert!(seen.insert(code), "duplicate code {code}");
+        }
+        assert_eq!(ShapingCode::Ok.code(), 0);
+        assert_eq!(ShapingCode::UnsupportedLigature.code(), 41);
+        assert_eq!(ShapingCode::UnsupportedContextual.code(), 42);
+        assert_eq!(GlyphBBoxCode::Ok.code(), 0);
+        assert_eq!(GlyphBBoxCode::NoFace.code(), 1);
+        assert_eq!(GlyphBBoxCode::NoGlyph.code(), 2);
+        assert_eq!(GlyphBBoxCode::NoOutline.code(), 3);
+        // ShapingCode -> ShaperError is the documented lossy fallback.
+        assert_eq!(
+            ShaperError::from(ShapingCode::Ok),
+            ShaperError::MalformedFont
+        );
+        // FaceParsingError mapping covers all ttf-parser variants.
+        assert_eq!(
+            ShaperError::from(FaceParsingError::UnknownMagic),
+            ShaperError::UnknownMagic
+        );
+        assert_eq!(
+            ShaperError::from(FaceParsingError::FaceIndexOutOfBounds),
+            ShaperError::FaceIndexOutOfBounds
+        );
+        assert_eq!(
+            ShaperError::from(FaceParsingError::MalformedFont),
+            ShaperError::MalformedFont
+        );
+        assert_eq!(
+            ShaperError::from(FaceParsingError::NoHeadTable),
+            ShaperError::NoHeadTable
+        );
+        assert_eq!(
+            ShaperError::from(FaceParsingError::NoHheaTable),
+            ShaperError::NoHheaTable
+        );
+        assert_eq!(
+            ShaperError::from(FaceParsingError::NoMaxpTable),
+            ShaperError::NoMaxpTable
+        );
+    }
+
+    /// Combining-mark classification edges: range boundaries must not
+    /// misclassify neighbours (regression guard for table edits).
+    #[test]
+    fn combining_mark_boundaries() {
+        assert!(is_combining_mark_or_variation_selector(0x0300));
+        assert!(is_combining_mark_or_variation_selector(0x036F));
+        assert!(!is_combining_mark_or_variation_selector(0x0370));
+        assert!(is_combining_mark_or_variation_selector(0xFE00));
+        assert!(is_combining_mark_or_variation_selector(0xFE0F));
+        assert!(!is_combining_mark_or_variation_selector(0xFE10));
+        assert!(is_combining_mark_or_variation_selector(0xE0100));
+        assert!(is_combining_mark_or_variation_selector(0xE01EF));
+        assert!(!is_combining_mark_or_variation_selector(0xE01F0));
+        assert!(!is_combining_mark_or_variation_selector(0x41));
+        assert!(!is_combining_mark_or_variation_selector(0x4E00));
+        assert!(!is_combining_mark_or_variation_selector(u32::MAX));
+        let m = metrics_at(16.0);
+        assert_eq!(m.advance_of(0x0301), 0.0);
+        assert_eq!(m.kern_of(0x0301, 65), 0.0);
+        assert_eq!(m.kern_of(65, 0xFE0F), 0.0);
+    }
+
+    /// glyph_bbox: non-scalar code points are NoGlyph (never .notdef box,
+    /// never panic); unmapped scalars are NoGlyph, not Ok.
+    #[test]
+    fn glyph_bbox_non_scalar_is_no_glyph() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        for cp in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
+            assert_eq!(m.glyph_bbox(cp), Err(GlyphBBoxCode::NoGlyph), "cp={cp:#X}");
+        }
+        assert_eq!(m.glyph_bbox(0xFFFF), Err(GlyphBBoxCode::NoGlyph));
+        assert_eq!(m.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+    }
+}

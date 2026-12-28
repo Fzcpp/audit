@@ -2277,6 +2277,16 @@ export function createCanvasBackend(options = {}) {
     return false;
   }
 
+  function readElementConnected(element) {
+    try {
+      return element && typeof element === 'object' && 'isConnected' in element
+        ? element.isConnected === true
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function isPrimaryWebGL2Element(element) {
     const designated = resolveDesignatedScreenCanvas();
     if (designated) {
@@ -2284,7 +2294,23 @@ export function createCanvasBackend(options = {}) {
       // The designated host canvas itself (or an alias canonicalized to
       // its record element) still maps to the shared screen GL.
       const byDesignated = records.get(designated);
-      return !!byDesignated && byDesignated.element === element && !!byDesignated.webgl2Context;
+      if (!!byDesignated && byDesignated.element === element && !!byDesignated.webgl2Context) return true;
+      // M1220: the designated canvas is the AIR host's native screen
+      // canvas (#air-canvas); game code never requests a context on it
+      // directly — it requests one on its own virtual stage canvas.
+      // A CONNECTED virtual element with no live WebGL2 binding yet is
+      // that main game canvas and must bind the shared screen GL
+      // (passthrough), otherwise every WebGL2 game resolves isolated
+      // and boot auto-detection stays canvas2d with a black 3D stage
+      // (boxhead M1214). Detached elements (probes) stay isolated, and
+      // once any live binding exists a second connected element is no
+      // longer treated as primary here (first-binding ownership).
+      if (readElementConnected(element) === true) {
+        const own = records.get(element);
+        if (own && own.webgl2Context && !isContextLostGl(own.webgl2Context)) return true;
+        return !hasLiveWebGL2Binding();
+      }
+      return false;
     }
     // No designator: HTML semantics route by connectivity. A detached
     // throwaway canvas (probeSoftwareRenderer's document.createElement)
@@ -2292,14 +2318,7 @@ export function createCanvasBackend(options = {}) {
     // connected stage canvas (attached in the virtual document) does.
     // Elements without an isConnected signal (bare test doubles, wx
     // canvases) fall back to first-live-binding ownership.
-    let connected;
-    try {
-      connected = element && typeof element === 'object' && 'isConnected' in element
-        ? element.isConnected === true
-        : undefined;
-    } catch {
-      connected = undefined;
-    }
+    const connected = readElementConnected(element);
     if (connected === true) return true;
     if (connected === false) return false;
     const own = records.get(element);
@@ -2361,12 +2380,19 @@ export function createCanvasBackend(options = {}) {
       }
     }
     if (rec.webgl2Attempted) {
-      return rec.webgl2Context;
+      // M1220: a null cached context is a FAILED acquisition, not a
+      // binding. Caching it forever poisoned the page: one transient
+      // failure (host not ready, first getContext raced host creation)
+      // made every later webgl2 request — including Three's
+      // default-attributes retry — return null. Only a live context is
+      // final; anything else re-acquires below. (rec.context2d above is
+      // still the one permanent rejection.)
+      if (rec.webgl2Context) return rec.webgl2Context;
+      rec.webgl2Attempted = false;
     }
     rec.webgl2Attempted = true;
     const designated = resolveDesignatedScreenCanvas();
-    const isolated = !isPrimaryWebGL2Element(element)
-      || (designated && element !== designated && !(records.get(designated) && records.get(designated).element === element));
+    const isolated = !isPrimaryWebGL2Element(element);
     if (isolated && typeof isolateWebGL2 !== 'function' && typeof getWebGL2 === 'function') {
       // Detached element with no isolated provider: probe its backing
       // native canvas first. A null there means the host cannot vend an
@@ -2395,6 +2421,7 @@ export function createCanvasBackend(options = {}) {
     }
     if (!isolated && typeof getWebGL2 !== 'function') {
       rec.webgl2Context = null;
+      rec.webgl2Attempted = false;
       return null;
     }
     let gl = null;
@@ -2406,6 +2433,10 @@ export function createCanvasBackend(options = {}) {
         : (getWebGL2(element, attrs) || null);
     } catch (err) {
       rec.webgl2Context = null;
+      // M1220: a throwing getter is transient until proven otherwise —
+      // never latch it as a permanent binding (see the cache check at
+      // the top of this function).
+      rec.webgl2Attempted = false;
       errors += 1;
       if (strictErrors) {
         throw createCanvasHostError(
@@ -2434,6 +2465,9 @@ export function createCanvasBackend(options = {}) {
       rec.directHostCanvas = true;
       if (!records.has(rec.hostCanvas)) records.set(rec.hostCanvas, rec);
       markRecordDirty(rec);
+    } else {
+      // M1220: null / lost-context acquisition must not latch.
+      rec.webgl2Attempted = false;
     }
     return gl;
   }

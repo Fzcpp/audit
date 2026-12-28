@@ -21,6 +21,12 @@ const FONT_BYTES = buildCustomTtf({
   kernUnits: { 'A,V': -80 },
 });
 
+function detachBuffer(buffer) {
+  structuredClone(buffer, { transfer: [buffer] });
+  assert.throws(() => new DataView(buffer), TypeError);
+  return buffer;
+}
+
 function boundAuthority() {
   return createFontMetricsAuthority({
     wasmBytes: WASM_BYTES,
@@ -195,7 +201,7 @@ test('M1207-9: detached byte sources reject with documented codes instead of thr
     const buf = new ArrayBuffer(16);
     const view = new Uint8Array(buf);
     view.set([0, 1, 0, 0, 0, 0, 0, 0]);
-    buf.transfer();
+    detachBuffer(buf);
     return buf;
   };
 

@@ -90,7 +90,6 @@ export function browserBootstrapAir1(options = {}) {
   // bootstrap. The remaining options are forwarded through one rest spread
   // over a wrapper-owned shallow copy, so each caller-visible field is read
   // exactly once and never re-read from the caller's object.
-  let owned;
   let restOptions;
   let ownedEnv;
   let ownedHost;
@@ -99,15 +98,29 @@ export function browserBootstrapAir1(options = {}) {
   let ownedRasterizeGlyph;
   let ownedLoadFont;
   try {
-    ({ env: ownedEnv, host: ownedHost, viewport: ownedViewport, fetchBytes: ownedFetchBytes, rasterizeGlyph: ownedRasterizeGlyph, loadFont: ownedLoadFont, ...restOptions } = options);
-    owned = {
-      env: ownedEnv,
-      host: ownedHost,
-      viewport: ownedViewport,
-      fetchBytes: ownedFetchBytes,
-      rasterizeGlyph: ownedRasterizeGlyph,
-      loadFont: ownedLoadFont,
-    };
+    ownedEnv = options.env;
+    ownedHost = options.host;
+    ownedViewport = options.viewport;
+    ownedFetchBytes = options.fetchBytes;
+    ownedRasterizeGlyph = options.rasterizeGlyph;
+    ownedLoadFont = options.loadFont;
+    restOptions = {};
+    for (const key of Reflect.ownKeys(options)) {
+      if (
+        key === 'env' || key === 'host' || key === 'viewport' ||
+        key === 'fetchBytes' || key === 'rasterizeGlyph' || key === 'loadFont'
+      ) {
+        continue;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(options, key);
+      if (!descriptor || !descriptor.enumerable) continue;
+      Object.defineProperty(restOptions, key, {
+        value: options[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
   } catch (err) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
@@ -115,8 +128,8 @@ export function browserBootstrapAir1(options = {}) {
       { cause: err },
     );
   }
-  const envSupplied = owned.env !== undefined && owned.env !== null;
-  const env = envSupplied ? owned.env : null;
+  const envSupplied = ownedEnv !== undefined && ownedEnv !== null;
+  const env = envSupplied ? ownedEnv : null;
   if (envSupplied && !isUsableEnv(env)) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
@@ -124,8 +137,8 @@ export function browserBootstrapAir1(options = {}) {
       { cause: new TypeError(`options.env must be an object or function, got ${typeof env}`) },
     );
   }
-  const hostSupplied = owned.host !== undefined && owned.host !== null;
-  let host = hostSupplied ? owned.host : null;
+  const hostSupplied = ownedHost !== undefined && ownedHost !== null;
+  let host = hostSupplied ? ownedHost : null;
   let assemblyOptions;
   try {
     if (!hostSupplied) {
@@ -154,29 +167,29 @@ export function browserBootstrapAir1(options = {}) {
         { missing: hostCheck.missing },
       );
     }
-    if (owned.viewport !== undefined) {
+    if (ownedViewport !== undefined) {
       // Validate eagerly so invalid viewport options fail before allocating any resources.
-      resolveViewportOption(host, owned.viewport);
+      resolveViewportOption(host, ownedViewport);
     }
     const overrides = {};
-    if (typeof owned.fetchBytes === 'function') {
-      overrides.fetchBytes = (url) => owned.fetchBytes(url);
+    if (typeof ownedFetchBytes === 'function') {
+      overrides.fetchBytes = (url) => ownedFetchBytes(url);
     }
-    if (typeof owned.rasterizeGlyph === 'function') {
-      overrides.rasterizeGlyph = (codePoint, font) => owned.rasterizeGlyph(codePoint, font);
+    if (typeof ownedRasterizeGlyph === 'function') {
+      overrides.rasterizeGlyph = (codePoint, font) => ownedRasterizeGlyph(codePoint, font);
     }
-    if (typeof owned.loadFont === 'function') {
-      overrides.loadFont = (family, bytes) => owned.loadFont(family, bytes);
+    if (typeof ownedLoadFont === 'function') {
+      overrides.loadFont = (family, bytes) => ownedLoadFont(family, bytes);
     }
     const platform = createPlatformView(host, overrides);
     assemblyOptions = {
       ...restOptions,
       env,
       platform,
-      viewport: owned.viewport,
-      fetchBytes: owned.fetchBytes,
-      rasterizeGlyph: owned.rasterizeGlyph,
-      loadFont: owned.loadFont,
+      viewport: ownedViewport,
+      fetchBytes: ownedFetchBytes,
+      rasterizeGlyph: ownedRasterizeGlyph,
+      loadFont: ownedLoadFont,
     };
   } catch (err) {
     if (err instanceof AirAssemblyError) throw err;

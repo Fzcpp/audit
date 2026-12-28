@@ -1201,6 +1201,10 @@ export class WebGL2InstancedRenderer {
   // where AIR legitimately owns that binding.
   _applyContextState(saved) {
     const gl = this.gl;
+    // M1221: the BLEND cap restore lives in the finally below so a throwing
+    // setter anywhere in this restore cannot skip it and strand AIR's
+    // _applyRenderState BLEND enable on the shared context.
+    try {
     if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
     this._vaoBoundThisFrame = false;
     if (typeof gl.bindBuffer === 'function') {
@@ -1280,11 +1284,40 @@ export class WebGL2InstancedRenderer {
     if (saved.caps && typeof gl.enable === 'function' && typeof gl.disable === 'function') {
       for (let i = 0; i < CONTEXT_CAP_NAMES.length; i += 1) {
         const name = CONTEXT_CAP_NAMES[i];
+        if (name === 'BLEND') continue; // restored by _restoreBlendCap (finally)
         if (saved.caps[name] === undefined) continue;
         const capEnum = resolveContextCapEnum(gl, name);
         if (saved.caps[name]) gl.enable(capEnum);
         else gl.disable(capEnum);
       }
+    }
+    } finally {
+      this._restoreBlendCap(saved, gl);
+    }
+  }
+
+  // M1221: restore the BLEND cap only. _applyRenderState unconditionally
+  // enables BLEND (premultiplied UI blending), so every restore path that
+  // cannot apply a full snapshot — caps unknown (no isEnabled), invalid/absent
+  // snapshot, invalid external mirror — must still undo AIR's own BLEND
+  // enable; a foreign renderer that caches blend state in JS (Three.js
+  // WebGLState) issues no corrective call when its cache already believes
+  // blending is off, so AIR residue would blend its NoBlending draws.
+  // Best-effort: never throws.
+  _restoreBlendCap(saved, glOverride) {
+    const gl = glOverride || this.gl;
+    try {
+      const blendEnum = gl.BLEND !== undefined ? gl.BLEND : GL.BLEND;
+      const known = saved && saved.caps ? saved.caps.BLEND : undefined;
+      if (known === true) {
+        if (typeof gl.enable === 'function') gl.enable(blendEnum);
+      } else if (typeof gl.disable === 'function') {
+        // Known-off or unknown: AIR enabled BLEND, so disabling is the only
+        // residue-free outcome (a foreign cap was recorded when known).
+        gl.disable(blendEnum);
+      }
+    } catch (_err) {
+      // Best-effort isolation, mirroring _restoreAfterDrawPlan.
     }
   }
 
@@ -1322,7 +1355,17 @@ export class WebGL2InstancedRenderer {
   restoreRendererContextState() {
     try {
       const saved = this._savedState;
-      if (!saved || !saved.valid) return false;
+      if (!saved || !saved.valid) {
+        // M1221 (legacy/shared-snapshot-unavailable path): there is nothing
+        // to reapply, but _applyRenderState may already have enabled BLEND
+        // on this shared context — undo AIR's own enable so a foreign
+        // JS-cached NoBlending material cannot blend over AIR residue.
+        // Factors/equations stay as-is (unknown without a snapshot); the
+        // cap is the accumulation-relevant state. Still reports false: no
+        // snapshot was restored.
+        this._restoreBlendCap(saved);
+        return false;
+      }
       this._applyContextState(saved);
       return true;
     } catch (_err) {
@@ -1382,8 +1425,13 @@ export class WebGL2InstancedRenderer {
       if (!saved) return this.restoreRendererContextState();
       if (saved.valid) {
         this._applyContextState(saved);
-      } else if (typeof this.gl.bindVertexArray === 'function') {
-        this.gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
+      } else {
+        if (typeof this.gl.bindVertexArray === 'function') {
+          this.gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
+        }
+        // M1221: an invalid mirror has no caps record — still undo AIR's own
+        // BLEND enable (see _restoreBlendCap).
+        this._restoreBlendCap(saved);
       }
       if (saved.valid || saved.vao !== undefined) {
         this._vaoBoundThisFrame = false;
@@ -1436,6 +1484,10 @@ export class WebGL2InstancedRenderer {
       // but leaving code to draw with AIR's divisor-1 VAO is exactly the
       // M989 fault — unbind to the default VAO instead.
       if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+      // M1221: same residue logic for blend — AIR enabled BLEND in
+      // _applyRenderState and there is no snapshot; undo the enable so the
+      // next drawer cannot accumulate over AIR's premultiplied blend.
+      this._restoreBlendCap(saved, gl);
       return;
     }
     this._applyContextState(saved);
@@ -2078,6 +2130,8 @@ export class WebGL2InstancedRenderer {
         if (typeof this.gl.activeTexture === 'function') {
           this.gl.activeTexture(this.gl.TEXTURE0 !== undefined ? this.gl.TEXTURE0 : GL.TEXTURE0);
         }
+        // M1221: also undo AIR's BLEND enable (see _restoreBlendCap).
+        this._restoreBlendCap(entryState);
       }
     } catch (_err) {
       // Best-effort isolation: a throwing restore must not mask the

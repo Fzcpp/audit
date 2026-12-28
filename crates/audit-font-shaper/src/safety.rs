@@ -54,7 +54,10 @@ fn face_directory_start_checked(
         if face_index >= num_fonts {
             return Err(FaceParsingError::FaceIndexOutOfBounds);
         }
-        let entry_offset = 12usize + (face_index as usize) * 4;
+        let entry_offset = (face_index as usize)
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(12))
+        .ok_or(FaceParsingError::MalformedFont)?;
         let face_offset =
             read_u32(bytes, entry_offset).ok_or(FaceParsingError::MalformedFont)? as usize;
         if (face_offset as u64) < offsets_end || (face_offset as u64) > (bytes.len() as u64) {
@@ -74,7 +77,10 @@ fn face_directory_start_checked(
         }
         0
     };
-    let num_tables = read_u16(bytes, dir_start + 4).ok_or(FaceParsingError::MalformedFont)?;
+    let num_tables_pos = dir_start
+        .checked_add(4)
+        .ok_or(FaceParsingError::MalformedFont)?;
+    let num_tables = read_u16(bytes, num_tables_pos).ok_or(FaceParsingError::MalformedFont)?;
     let records_end = (dir_start as u64) + 12 + u64::from(num_tables) * 16;
     if records_end > bytes.len() as u64 || records_end > MAX_SAFE_OFFSET {
         return Err(FaceParsingError::MalformedFont);
@@ -84,15 +90,16 @@ fn face_directory_start_checked(
 
 fn find_table_record(bytes: &[u8], face_index: u32, tag: &[u8; 4]) -> Option<(usize, usize)> {
     let (dir_start, num_tables) = face_directory_start_checked(bytes, face_index).ok()?;
-    let records_start = dir_start + 12;
+    let records_start = dir_start.checked_add(12)?;
     // Mirror `collect_tables` linear iteration (later duplicate tag wins).
     let mut found = None;
     for i in 0..num_tables {
-        let rec = records_start + i * 16;
-        let rec_tag = bytes.get(rec..rec + 4)?;
+        let rec = records_start.checked_add(i.checked_mul(16)?)?;
+        let rec_end = rec.checked_add(4)?;
+        let rec_tag = bytes.get(rec..rec_end)?;
         if rec_tag == tag {
-            let offset = u64::from(read_u32(bytes, rec + 8)?) as usize;
-            let length = u64::from(read_u32(bytes, rec + 12)?) as usize;
+            let offset = u64::from(read_u32(bytes, rec.checked_add(8)?)?) as usize;
+            let length = u64::from(read_u32(bytes, rec.checked_add(12)?)?) as usize;
             let end = offset.checked_add(length)?;
             if end <= bytes.len() {
                 found = Some((offset, length));
@@ -108,7 +115,7 @@ pub(crate) fn raw_table_bytes<'a>(
     tag: &[u8; 4],
 ) -> Option<&'a [u8]> {
     let (offset, length) = find_table_record(bytes, face_index, tag)?;
-    bytes.get(offset..offset + length)
+    bytes.get(offset..offset.checked_add(length)?)
 }
 
 /// Parse a font face with raw-byte screening of every table `ttf-parser` will
@@ -117,19 +124,30 @@ pub(crate) fn raw_table_bytes<'a>(
 pub(crate) fn parse_face(bytes: &[u8], face_index: u32) -> Result<Face<'_>, ShaperError> {
     let (dir_start, num_tables) =
         face_directory_start_checked(bytes, face_index).map_err(ShaperError::from)?;
-    let records_start = dir_start + 12;
+    let records_start = dir_start
+        .checked_add(12)
+        .ok_or(ShaperError::MalformedFont)?;
 
     let mut tables = RawFaceTables::default();
     for i in 0..num_tables {
-        let rec = records_start + i * 16;
-        let tag = [
-            bytes[rec],
-            bytes[rec + 1],
-            bytes[rec + 2],
-            bytes[rec + 3],
-        ];
-        let offset = u32::from_be_bytes([bytes[rec + 8], bytes[rec + 9], bytes[rec + 10], bytes[rec + 11]]) as usize;
-        let length = u32::from_be_bytes([bytes[rec + 12], bytes[rec + 13], bytes[rec + 14], bytes[rec + 15]]) as usize;
+        let Some(rec) = i
+            .checked_mul(16)
+            .and_then(|n| records_start.checked_add(n))
+        else {
+            continue;
+        };
+        let Some(rec_end) = rec.checked_add(16) else {
+            continue;
+        };
+        let Some(rec_bytes) = bytes.get(rec..rec_end) else {
+            continue;
+        };
+        let tag = [rec_bytes[0], rec_bytes[1], rec_bytes[2], rec_bytes[3]];
+        let offset = u32::from_be_bytes([rec_bytes[8], rec_bytes[9], rec_bytes[10], rec_bytes[11]])
+            as usize;
+        let length =
+            u32::from_be_bytes([rec_bytes[12], rec_bytes[13], rec_bytes[14], rec_bytes[15]])
+                as usize;
         let Some(end) = offset.checked_add(length) else {
             continue;
         };
@@ -185,12 +203,20 @@ fn cmap_table_is_safe(data: &[u8]) -> bool {
         let Some(format) = read_u16(data, off) else {
             continue; // `Subtables::get` returns None -> stops subtable iterator safely.
         };
+        let Some(count_pos) = (match format {
+            10 => off.checked_add(16),
+            12 | 13 => off.checked_add(12),
+            14 => off.checked_add(6),
+            _ => None,
+        }) else {
+            continue;
+        };
         // Only u32-count `read_array32` formats need screening; stream offsets
         // below are relative to the subtable slice `data[off..]`.
         let check = match format {
-            10 => read_u32(data, off + 16).map(|count| (20u64, u64::from(count) * 2)),
-            12 | 13 => read_u32(data, off + 12).map(|count| (16u64, u64::from(count) * 12)),
-            14 => read_u32(data, off + 6).map(|count| (10u64, u64::from(count) * 11)),
+            10 => read_u32(data, count_pos).map(|count| (20u64, u64::from(count) * 2)),
+            12 | 13 => read_u32(data, count_pos).map(|count| (16u64, u64::from(count) * 12)),
+            14 => read_u32(data, count_pos).map(|count| (10u64, u64::from(count) * 11)),
             _ => None,
         };
         if let Some((stream_pos, bytes_needed)) = check {
@@ -229,7 +255,10 @@ fn layout_table_is_safe(data: &[u8]) -> bool {
     if read_u16(data, var_off) != Some(1) {
         return true;
     }
-    let count = read_u32(data, var_off + 4).unwrap_or(u32::MAX);
+    let Some(count_pos) = var_off.checked_add(4) else {
+        return true; // count read fails -> parse None.
+    };
+    let count = read_u32(data, count_pos).unwrap_or(u32::MAX);
     // FeatureVariationRecord::SIZE == 8; stream offset at `read_array32` is 8.
     8u64 + u64::from(count) * 8 <= MAX_SAFE_OFFSET
 }
@@ -262,15 +291,18 @@ fn kern_table_is_safe(data: &[u8]) -> bool {
             break;
         };
         // Stream offset relative to `sub_slice` after header read is `pos + 11`.
-        if pos + 11 + data_len > MAX_SAFE_OFFSET {
+        let Some(after_data) = pos.checked_add(11).and_then(|p| p.checked_add(data_len)) else {
+            return false;
+        };
+        if after_data > MAX_SAFE_OFFSET {
             return false;
         }
-        if pos + 11 + data_len > sub_len {
+        if after_data > sub_len {
             break;
         }
         // `Subtable0/2/3::parse` inside `data` slice: only u16 counts (`read_array16`)
         // or bounded reads on `data` slice whose length is `data_len` (<= MAX_SAFE_OFFSET).
-        pos += 11 + data_len;
+        pos = after_data;
         idx += 1;
     }
     true
@@ -391,7 +423,9 @@ impl CffIndexInfo {
         if start > end || end > self.data_len {
             return None;
         }
-        slice.get(self.data_start + start..self.data_start + end)
+        let start_abs = self.data_start.checked_add(start)?;
+        let end_abs = self.data_start.checked_add(end)?;
+        slice.get(start_abs..end_abs)
     }
 
     fn count_items(&self) -> u32 {
@@ -485,7 +519,9 @@ fn skip_cff_index_checked(slice: &[u8], pos: usize) -> Option<usize> {
         return None;
     }
     let offsets_start = (pos as u64) + 3;
-    let offsets_end = offsets_start + u64::from(count + 1) * (offset_size as u64);
+    let offsets_end = offsets_start
+        + u64::from(count.checked_add(1)?)
+            .checked_mul(offset_size as u64)?;
     if offsets_end > MAX_SAFE_OFFSET {
         return None;
     }
@@ -498,7 +534,7 @@ fn skip_cff_index_checked(slice: &[u8], pos: usize) -> Option<usize> {
         _ => return None,
     };
     let last_offset = last_n.checked_sub(1)?;
-    let end = offsets_end + u64::from(last_offset);
+    let end = offsets_end.checked_add(u64::from(last_offset))?;
     if end > MAX_SAFE_OFFSET {
         return None;
     }
@@ -515,24 +551,28 @@ struct CffTopDict {
 
 
 fn cff_dict_number(data: &[u8], pos: &mut usize) -> Option<f64> {
-    let b = *data.get(*pos)?;
-    *pos += 1;
+    let cur = *pos;
+    let b = *data.get(cur)?;
+    *pos = cur.checked_add(1)?;
     match b {
         28 => {
-            let hi = *data.get(*pos)?;
-            let lo = *data.get(*pos + 1)?;
-            *pos += 2;
+            let p = *pos;
+            let hi = *data.get(p)?;
+            let lo = *data.get(p.checked_add(1)?)?;
+            *pos = p.checked_add(2)?;
             Some(f64::from(i16::from_be_bytes([hi, lo])))
         }
         29 => {
-            let n = read_u32(data, *pos)?;
-            *pos += 4;
+            let p = *pos;
+            let n = read_u32(data, p)?;
+            *pos = p.checked_add(4)?;
             Some(f64::from(n as i32))
         }
         30 => {
             loop {
-                let byte = *data.get(*pos)?;
-                *pos += 1;
+                let p = *pos;
+                let byte = *data.get(p)?;
+                *pos = p.checked_add(1)?;
                 if (byte & 0x0F) == 0x0F || (byte >> 4) == 0x0F {
                     break;
                 }
@@ -541,13 +581,15 @@ fn cff_dict_number(data: &[u8], pos: &mut usize) -> Option<f64> {
         }
         32..=246 => Some(f64::from(i32::from(b) - 139)),
         247..=250 => {
-            let b1 = i32::from(*data.get(*pos)?);
-            *pos += 1;
+            let p = *pos;
+            let b1 = i32::from(*data.get(p)?);
+            *pos = p.checked_add(1)?;
             Some(f64::from((i32::from(b) - 247) * 256 + b1 + 108))
         }
         251..=254 => {
-            let b1 = i32::from(*data.get(*pos)?);
-            *pos += 1;
+            let p = *pos;
+            let b1 = i32::from(*data.get(p)?);
+            *pos = p.checked_add(1)?;
             Some(f64::from(-(i32::from(b) - 251) * 256 - b1 - 108))
         }
         _ => None,
@@ -564,12 +606,15 @@ fn for_each_cff_dict_op<F: FnMut(u16, &[f64])>(data: &[u8], mut f: F) {
     let mut len = 0usize;
     while let Some(&b) = data.get(pos) {
         if b == 12 {
-            let Some(&op2) = data.get(pos + 1) else { break };
-            pos += 2;
+            let Some(next) = pos.checked_add(1) else { break };
+            let Some(&op2) = data.get(next) else { break };
+            let Some(advanced) = pos.checked_add(2) else { break };
+            pos = advanced;
             f(1200 + u16::from(op2), &operands[..len]);
             len = 0;
         } else if is_cff_dict_op(b) {
-            pos += 1;
+            let Some(advanced) = pos.checked_add(1) else { break };
+            pos = advanced;
             f(u16::from(b), &operands[..len]);
             len = 0;
         } else {
@@ -662,7 +707,10 @@ fn cff1_table_is_safe(data: &[u8]) -> bool {
     let header_size = usize::from(data[2]);
     let mut pos = 4usize;
     if header_size > 4 {
-        pos += header_size - 4;
+        let Some(advanced) = pos.checked_add(header_size - 4) else {
+            return false;
+        };
+        pos = advanced;
     }
     if pos > data.len() {
         return false;
@@ -768,7 +816,7 @@ fn parse_cff2_indices(data: &[u8]) -> Option<Cff2Indices<'_>> {
     let top_dict_length = usize::from(read_u16(data, 3)?);
     let mut pos = 5usize;
     if header_size > 5 {
-        pos += header_size - 5;
+        pos = pos.checked_add(header_size - 5)?;
     }
     let td_end = pos.checked_add(top_dict_length)?;
     if td_end > data.len() {
@@ -803,7 +851,8 @@ fn parse_cff2_indices(data: &[u8]) -> Option<Cff2Indices<'_>> {
         }
         // Stream offsets relative to `data` have `s.offset` starting at `vs_off + 2`
         // for `regions_s`; `data` (tail) starts at `vs_off + 2`.
-        if !item_variation_store_is_safe(&data[vs_off + 2..], (vs_off + 2) as u64) {
+        let vs_body_start = vs_off.checked_add(2)?;
+        if !item_variation_store_is_safe(&data[vs_body_start..], vs_body_start as u64) {
             return None;
         }
     }
@@ -838,11 +887,15 @@ fn parse_cff2_indices(data: &[u8]) -> Option<Cff2Indices<'_>> {
                             parse_cff_index_checked(&data[start..], 0, true)?;
                         // `parsed_local` offsets are relative to `&data[start..]` —
                         // rebase them to `data` so `item(data, ...)` works uniformly.
+                        let rebased_offsets_start =
+                            parsed_local.offsets_start.checked_add(start)?;
+                        let rebased_data_start =
+                            parsed_local.data_start.checked_add(start)?;
                         local_subrs = CffIndexInfo {
                             offsets_entries: parsed_local.offsets_entries,
                             offset_size: parsed_local.offset_size,
-                            offsets_start: parsed_local.offsets_start + start,
-                            data_start: parsed_local.data_start + start,
+                            offsets_start: rebased_offsets_start,
+                            data_start: rebased_data_start,
                             data_len: parsed_local.data_len,
                         };
                         break;
@@ -855,8 +908,8 @@ fn parse_cff2_indices(data: &[u8]) -> Option<Cff2Indices<'_>> {
     let char_strings_rebased = CffIndexInfo {
         offsets_entries: char_strings.offsets_entries,
         offset_size: char_strings.offset_size,
-        offsets_start: char_strings.offsets_start + cs_off,
-        data_start: char_strings.data_start + cs_off,
+        offsets_start: char_strings.offsets_start.checked_add(cs_off)?,
+        data_start: char_strings.data_start.checked_add(cs_off)?,
         data_len: char_strings.data_len,
     };
     // `global_subrs` was parsed on `data` at absolute `pos`, so already on `data`.
@@ -895,7 +948,7 @@ fn is_pair_pos_bytes_safe(sub: &[u8]) -> bool {
             let record_len = u64::from(vf1.count_ones()) * 2 + u64::from(vf2.count_ones()) * 2;
             let count = u64::from(c1) * u64::from(c2);
             let matrix_bytes = count.saturating_mul(record_len);
-            16 + matrix_bytes <= MAX_SAFE_OFFSET
+            matrix_bytes.checked_add(16).is_some_and(|total| total <= MAX_SAFE_OFFSET)
         }
         _ => true, // Unknown format -> `PairAdjustment::parse` returns None without side tables.
     }
@@ -947,10 +1000,19 @@ pub(crate) fn filter_safe_gpos_pair_lookups(
         if idx >= count {
             continue;
         }
-        let Some(rel_off) = read_u16(gpos, ll + 2 + usize::from(idx) * 2) else {
+        let Some(entry_pos) = usize::from(idx)
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| ll.checked_add(n))
+        else {
             continue;
         };
-        let lookup_off = ll + usize::from(rel_off);
+        let Some(rel_off) = read_u16(gpos, entry_pos) else {
+            continue;
+        };
+        let Some(lookup_off) = ll.checked_add(usize::from(rel_off)) else {
+            continue;
+        };
         let Some(lookup_slice) = gpos.get(lookup_off..) else {
             continue;
         };
@@ -1163,7 +1225,10 @@ impl<'a> Cff2Verifier<'a> {
                     let Some(&op2) = cs.get(pos) else {
                         return Ok(None); // `s.read::<u8>()` EOF -> `Err` -> halt.
                     };
-                    pos += 1;
+                    let Some(next) = pos.checked_add(1) else {
+                        return Ok(None);
+                    };
+                    pos = next;
                     match op2 {
                         34..=37 => {
                             d = DepthRange { min: 0, max: 0 };
@@ -1172,44 +1237,53 @@ impl<'a> Cff2Verifier<'a> {
                     }
                 }
                 28 => {
-                    if pos + 2 > cs.len() {
+                    let Some(next) = pos.checked_add(2) else {
+                        return Ok(None);
+                    };
+                    if next > cs.len() {
                         return Ok(None); // `s.read::<i16>()` EOF -> `Err` -> halt.
                     }
-                    pos += 2;
+                    pos = next;
                     if d.min >= MAX_CFF2_STACK {
                         return Ok(None); // `stack.push` fails -> halt.
                     }
-                    d.min += 1;
-                    d.max = (d.max + 1).min(MAX_CFF2_STACK);
+                    d.min = d.min.saturating_add(1);
+                    d.max = d.max.saturating_add(1).min(MAX_CFF2_STACK);
                 }
                 255 => {
-                    if pos + 4 > cs.len() {
+                    let Some(next) = pos.checked_add(4) else {
+                        return Ok(None);
+                    };
+                    if next > cs.len() {
                         return Ok(None);
                     }
-                    pos += 4;
+                    pos = next;
                     if d.min >= MAX_CFF2_STACK {
                         return Ok(None);
                     }
-                    d.min += 1;
-                    d.max = (d.max + 1).min(MAX_CFF2_STACK);
+                    d.min = d.min.saturating_add(1);
+                    d.max = d.max.saturating_add(1).min(MAX_CFF2_STACK);
                 }
                 32..=246 => {
                     if d.min >= MAX_CFF2_STACK {
                         return Ok(None);
                     }
-                    d.min += 1;
-                    d.max = (d.max + 1).min(MAX_CFF2_STACK);
+                    d.min = d.min.saturating_add(1);
+                    d.max = d.max.saturating_add(1).min(MAX_CFF2_STACK);
                 }
                 247..=254 => {
-                    if pos + 1 > cs.len() {
+                    let Some(next) = pos.checked_add(1) else {
+                        return Ok(None);
+                    };
+                    if next > cs.len() {
                         return Ok(None);
                     }
-                    pos += 1;
+                    pos = next;
                     if d.min >= MAX_CFF2_STACK {
                         return Ok(None);
                     }
-                    d.min += 1;
-                    d.max = (d.max + 1).min(MAX_CFF2_STACK);
+                    d.min = d.min.saturating_add(1);
+                    d.max = d.max.saturating_add(1).min(MAX_CFF2_STACK);
                 }
             }
         }
@@ -1239,4 +1313,301 @@ pub(crate) fn safe_glyph_bounding_box(
         }
     }
     face.glyph_bounding_box(glyph)
+}
+
+#[cfg(test)]
+mod m1216_safety_tests {
+    use super::*;
+    use crate::fixture;
+
+    /// TTC with `numFonts` so large that `12 + numFonts*4` would wrap u32:
+    /// screening must reject as MalformedFont, never panic or accept.
+    #[test]
+    fn ttc_huge_num_fonts_rejected_without_panic() {
+        let ttf = fixture::build_minimal_ttf();
+        for num_fonts in [0x3FFF_FFFF_u32, 0x4000_0000, 0xFFFF_FFFF] {
+            let mut ttc = Vec::new();
+            ttc.extend_from_slice(b"ttcf");
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&num_fonts.to_be_bytes());
+            ttc.extend_from_slice(&0u32.to_be_bytes());
+            ttc.extend_from_slice(&ttf);
+            let err = parse_face(&ttc, 0).err();
+            assert_eq!(
+                err,
+                Some(ShaperError::MalformedFont),
+                "numFonts={num_fonts:#X}"
+            );
+        }
+    }
+
+    /// Whole-file length > u32::MAX is unreachable with a real allocation in
+    /// tests, so instead assert the >4GiB guard constant ordering: any
+    /// `offsets_end` above MAX_SAFE_OFFSET is rejected even when it fits
+    /// the buffer. Use a TTC whose offsets array fits but claims
+    /// numFonts=1 with face offset beyond the buffer.
+    #[test]
+    fn ttc_face_offset_beyond_buffer_rejected() {
+        let ttf = fixture::build_minimal_ttf();
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        // Offset pointing 0xFFFF_FFF0 past the (16-byte) header end, beyond buffer.
+        ttc.extend_from_slice(&(u32::MAX - 15).to_be_bytes());
+        ttc.extend_from_slice(&ttf);
+        assert_eq!(
+            parse_face(&ttc, 0).err(),
+            Some(ShaperError::MalformedFont)
+        );
+        // Face index equal to numFonts is out of bounds.
+        assert_eq!(
+            parse_face(&ttc, 1).err(),
+            Some(ShaperError::FaceIndexOutOfBounds)
+        );
+    }
+
+    /// Non-TTC face with face_index != 0 is out of bounds; truncated headers
+    /// must error, never panic.
+    #[test]
+    fn bad_magic_and_truncations_never_panic() {
+        for bytes in [&[][..], &[0u8][..], &[0u8; 3][..], &[0xFF; 8][..]] {
+            assert!(parse_face(bytes, 0).is_err());
+            assert!(parse_face(bytes, u32::MAX).is_err());
+        }
+        let ttf = fixture::build_minimal_ttf();
+        assert_eq!(
+            parse_face(&ttf, 1).err(),
+            Some(ShaperError::FaceIndexOutOfBounds)
+        );
+        assert_eq!(
+            parse_face(&ttf, u32::MAX).err(),
+            Some(ShaperError::FaceIndexOutOfBounds)
+        );
+        assert!(parse_face(&ttf, 0).is_ok());
+        // Every truncation must be a clean error (or a parse whose queries
+        // stay safe); at minimum it must not panic.
+        for len in 0..ttf.len() {
+            let _ = parse_face(&ttf[..len], 0);
+        }
+    }
+
+    /// Corrupt a table-record offset/length to wrap `offset + length`:
+    /// the record must be skipped (table absent) or the whole parse must
+    /// fail cleanly — never panic and never hand ttf-parser a wrapped slice.
+    #[test]
+    fn wrapped_table_range_is_not_passed_to_ttf_parser() {
+        let ttf = fixture::build_minimal_ttf();
+        let num_tables = u16::from_be_bytes([ttf[4], ttf[5]]) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            // offset near u32::MAX, length wrapping past it.
+            let mut bad = ttf.clone();
+            bad[rec + 8..rec + 12].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+            bad[rec + 12..rec + 16].copy_from_slice(&0x40u32.to_be_bytes());
+            let tag = &bad[rec..rec + 4];
+            if tag == b"head" || tag == b"hhea" || tag == b"maxp" {
+                // Mandatory tables dropped -> controlled error.
+                assert!(parse_face(&bad, 0).is_err(), "record {i} must error");
+            } else {
+                // Optional tables dropped -> parse may succeed without them.
+                let _ = parse_face(&bad, 0);
+            }
+        }
+    }
+
+    /// cmap format-12 subtable claiming u32::MAX groups must be screened out
+    /// (unsafe) rather than reaching ttf-parser's read_array32 debug_assert.
+    #[test]
+    fn cmap_format12_huge_count_is_unsafe() {
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&12u16.to_be_bytes());
+        sub.extend_from_slice(&0u16.to_be_bytes());
+        sub.extend_from_slice(&u32::MAX.to_be_bytes());
+        sub.extend_from_slice(&0u32.to_be_bytes());
+        sub.extend_from_slice(&u32::MAX.to_be_bytes()); // numGroups
+        sub.extend_from_slice(&[0u8; 48]);
+        // Wrap as a cmap table: version, numTables=1, platform 3, encoding 10, offset 12.
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&sub);
+        assert!(!cmap_table_is_safe(&cmap));
+        // A small-count format-12 subtable is safe.
+        let mut sub2 = Vec::new();
+        sub2.extend_from_slice(&12u16.to_be_bytes());
+        sub2.extend_from_slice(&0u16.to_be_bytes());
+        sub2.extend_from_slice(&28u32.to_be_bytes());
+        sub2.extend_from_slice(&0u32.to_be_bytes());
+        sub2.extend_from_slice(&1u32.to_be_bytes());
+        sub2.extend_from_slice(&65u32.to_be_bytes());
+        sub2.extend_from_slice(&65u32.to_be_bytes());
+        sub2.extend_from_slice(&1u32.to_be_bytes());
+        let mut cmap2 = Vec::new();
+        cmap2.extend_from_slice(&0u16.to_be_bytes());
+        cmap2.extend_from_slice(&1u16.to_be_bytes());
+        cmap2.extend_from_slice(&3u16.to_be_bytes());
+        cmap2.extend_from_slice(&10u16.to_be_bytes());
+        cmap2.extend_from_slice(&12u32.to_be_bytes());
+        cmap2.extend_from_slice(&sub2);
+        assert!(cmap_table_is_safe(&cmap2));
+    }
+
+    /// CFF INDEX with count at/near u32::MAX and offsetSize 4 must be None
+    /// (offsets_len overflows checked arithmetic), never panic.
+    #[test]
+    fn cff_index_huge_count_is_none() {
+        // u16-count INDEX: count=0xFFFF, offsetSize=4 -> offsets need (65535+1)*4 bytes.
+        let mut data = Vec::new();
+        data.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        data.push(4);
+        data.extend_from_slice(&[1u8; 32]);
+        assert!(parse_cff_index_checked(&data, 0, false).is_none());
+        // u32-count INDEX with count = u32::MAX is the ttf-parser default-index
+        // sentinel only when count==u32::MAX exactly with u32 counts; a count of
+        // u32::MAX-1 with offsetSize 4 must be None via checked_mul overflow/unsafe end.
+        let mut data2 = Vec::new();
+        data2.extend_from_slice(&(u32::MAX - 1).to_be_bytes());
+        data2.push(4);
+        data2.extend_from_slice(&[1u8; 32]);
+        assert!(parse_cff_index_checked(&data2, 0, true).is_none());
+        // skip variant likewise.
+        assert!(skip_cff_index_checked(&data, 0).is_none());
+    }
+
+    /// offset_size outside 1..=4 must be rejected by both INDEX paths.
+    #[test]
+    fn cff_index_bad_offset_size_rejected() {
+        for os in [0u8, 5, 255] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&1u16.to_be_bytes());
+            data.push(os);
+            data.extend_from_slice(&[0u8; 16]);
+            assert!(parse_cff_index_checked(&data, 0, false).is_none(), "os={os}");
+            assert!(skip_cff_index_checked(&data, 0).is_none(), "os={os}");
+        }
+    }
+
+    /// ItemVariationStore with wordDeltaCount+regionIndexCount overflowing u16
+    /// (the ttf-parser delta_set_len panic) must be reported unsafe.
+    #[test]
+    fn ivs_u16_stride_overflow_is_unsafe() {
+        // hvar header (version + offsets) then IVS body at offset 12.
+        // IVS: format=1, regionListOffset=12, dataCount=1, dataOffset[0]=16,
+        // regionList (axisCount=0, regionCount=0), data subtable:
+        // itemCount=1, wordDeltaCount=0x8000|0x7FFF, regionIndexCount=0x7FFF.
+        let mut ivs = Vec::new();
+        ivs.extend_from_slice(&1u16.to_be_bytes());
+        ivs.extend_from_slice(&12u32.to_be_bytes());
+        ivs.extend_from_slice(&1u16.to_be_bytes());
+        ivs.extend_from_slice(&16u32.to_be_bytes());
+        ivs.extend_from_slice(&0u16.to_be_bytes());
+        ivs.extend_from_slice(&0u16.to_be_bytes());
+        ivs.extend_from_slice(&1u16.to_be_bytes()); // itemCount
+        ivs.extend_from_slice(&0xFFFFu16.to_be_bytes()); // wdc flag + 0x7FFF
+        ivs.extend_from_slice(&0x7FFFu16.to_be_bytes()); // ric
+        // Region-index array (ric * 2 bytes) must fit for the u16 stride
+        // overflow check to be reached; otherwise the store is skipped safely.
+        ivs.extend_from_slice(&vec![0u8; usize::from(0x7FFFu16) * 2 + 64]);
+        let mut hvar = Vec::new();
+        hvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hvar.extend_from_slice(&12u32.to_be_bytes());
+        hvar.extend_from_slice(&0u32.to_be_bytes());
+        hvar.extend_from_slice(&ivs);
+        assert!(!hvar_table_is_safe(&hvar));
+        // regionListOffset = u32::MAX must also be unsafe (stream_base + offset overflow guard).
+        let mut ivs2 = Vec::new();
+        ivs2.extend_from_slice(&1u16.to_be_bytes());
+        ivs2.extend_from_slice(&u32::MAX.to_be_bytes());
+        ivs2.extend_from_slice(&0u16.to_be_bytes());
+        ivs2.extend_from_slice(&[0u8; 64]);
+        let mut hvar2 = Vec::new();
+        hvar2.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hvar2.extend_from_slice(&12u32.to_be_bytes());
+        hvar2.extend_from_slice(&0u32.to_be_bytes());
+        hvar2.extend_from_slice(&ivs2);
+        assert!(!hvar_table_is_safe(&hvar2));
+    }
+
+    /// Layout (GPOS/GSUB) FeatureVariations with u32::MAX record count is unsafe.
+    #[test]
+    fn layout_feature_variations_huge_count_is_unsafe() {
+        let mut data = vec![0u8; 32];
+        data[0..2].copy_from_slice(&1u16.to_be_bytes()); // major = 1
+        data[2..4].copy_from_slice(&1u16.to_be_bytes()); // minor = 1
+        data[10..14].copy_from_slice(&16u32.to_be_bytes()); // variationsOffset = 16
+        data[16..18].copy_from_slice(&1u16.to_be_bytes()); // FV major = 1
+        data[20..24].copy_from_slice(&u32::MAX.to_be_bytes()); // count
+        assert!(!layout_table_is_safe(&data));
+        // variationsOffset == 0 means absent -> safe.
+        let mut data2 = data.clone();
+        data2[10..14].copy_from_slice(&0u32.to_be_bytes());
+        assert!(layout_table_is_safe(&data2));
+    }
+
+    /// PairPos format 2 with 0xFFFF x 0xFFFF classes must be unsafe.
+    #[test]
+    fn pair_pos_format2_huge_class_matrix_is_unsafe() {
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&2u16.to_be_bytes()); // format
+        sub.extend_from_slice(&18u16.to_be_bytes()); // coverage offset
+        sub.extend_from_slice(&0u8.to_be_bytes()); // valueFormat1 = 0 -> record len 0? use 4 below
+        sub.extend_from_slice(&4u8.to_be_bytes()); // valueFormat2
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // class1Count
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // class2Count
+        assert!(!is_pair_pos_bytes_safe(&sub));
+    }
+
+    /// read helpers and nonneg_int boundary behavior.
+    #[test]
+    fn read_helpers_and_nonneg_int_bounds() {
+        let data = [0x12u8, 0x34, 0x56, 0x78];
+        assert_eq!(read_u16(&data, 0), Some(0x1234));
+        assert_eq!(read_u16(&data, 3), None);
+        assert_eq!(read_u16(&data, usize::MAX), None);
+        assert_eq!(read_u24(&data, 0), Some(0x123456));
+        assert_eq!(read_u32(&data, 0), Some(0x12345678));
+        assert_eq!(read_u32(&data, 1), None);
+        assert_eq!(nonneg_int(0.0), Some(0));
+        assert_eq!(nonneg_int(-0.0), Some(0));
+        assert_eq!(nonneg_int(3.0), Some(3));
+        assert_eq!(nonneg_int(-1.0), None);
+        assert_eq!(nonneg_int(1.5), None);
+        assert_eq!(nonneg_int(f64::NAN), None);
+        assert_eq!(nonneg_int(f64::INFINITY), None);
+        assert_eq!(nonneg_int(f64::NEG_INFINITY), None);
+    }
+
+    /// Every truncation / single-byte corruption of the fixture through
+    /// parse_face must not panic (the wasm panic=abort contract).
+    #[test]
+    fn fixture_mutations_never_panic() {
+        let ttf = fixture::build_minimal_ttf();
+        for len in 0..ttf.len() {
+            let _ = parse_face(&ttf[..len], 0);
+        }
+        for i in 0..ttf.len() {
+            for flip in [0xFFu8, 0x01] {
+                let mut bad = ttf.clone();
+                bad[i] ^= flip;
+                let _ = parse_face(&bad, 0);
+                let _ = parse_face(&bad, 1);
+            }
+        }
+        // Random-ish deterministic byte soup must never panic either.
+        let mut seed: u32 = 0x1234_5678;
+        for _ in 0..200 {
+            let len = ((seed >> 8) % 300) as usize;
+            let mut buf = vec![0u8; len];
+            for b in buf.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (seed >> 24) as u8;
+            }
+            let _ = parse_face(&buf, 0);
+            let _ = parse_face(&buf, 7);
+        }
+    }
 }

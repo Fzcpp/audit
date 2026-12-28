@@ -59,13 +59,16 @@ function throwingGetter(obj, key) {
   return obj;
 }
 
+function detachBuffer(buffer) {
+  structuredClone(buffer, { transfer: [buffer] });
+  assert.throws(() => new DataView(buffer), TypeError);
+  return buffer;
+}
+
 function detachedBufferAndView(byteLength = 8) {
   const buffer = new ArrayBuffer(byteLength);
   const view = new Uint8Array(buffer);
-  const channel = new MessageChannel();
-  channel.port1.postMessage(buffer, [buffer]);
-  channel.port1.close();
-  channel.port2.close();
+  detachBuffer(buffer);
   return { buffer, view };
 }
 

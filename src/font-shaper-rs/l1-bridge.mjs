@@ -22,10 +22,20 @@ const MAX_FACE_META_ENTRIES_PER_ENTRY = 64;
 function bufferIsDetached(buffer) {
   if (!buffer || typeof buffer !== 'object') return false;
   try {
-    if (buffer.detached === true) return true;
-  } catch { return false; }
-  try {
-    return ArrayBuffer.isView(buffer) ? (buffer.buffer.detached === true) : false;
+    const target = ArrayBuffer.isView(buffer) ? buffer.buffer : buffer;
+    const detached = target.detached;
+    if (typeof detached === 'boolean') return detached;
+    // ArrayBuffer.prototype.detached is absent on Node 20: fall back to the
+    // spec probe — DataView throws only for detached ArrayBuffers.
+    if (target instanceof ArrayBuffer) {
+      try {
+        new DataView(target);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
   } catch { return false; }
 }
 

@@ -42,6 +42,12 @@ async function assertRejects(ctor, fn, pattern) {
   return caught;
 }
 
+function detachBuffer(buffer) {
+  structuredClone(buffer, { transfer: [buffer] });
+  assert.throws(() => new DataView(buffer), TypeError);
+  return buffer;
+}
+
 function envWithGlyphCtx(ctx) {
   const env = createFakeEnv();
   env.offscreenCanvasFactory = (width, height) => ({
@@ -291,12 +297,11 @@ test('descriptor validation failures increment failures but not cacheMisses', ()
 test('loadFont rejects detached ArrayBuffer and detached Uint8Array views with TypeError', async () => {
   const rasterizer = createGlyphRasterizer({ env: createFakeEnv() });
 
-  const detachedBuffer = new ArrayBuffer(4);
-  detachedBuffer.transfer();
+  const detachedBuffer = detachBuffer(new ArrayBuffer(4));
   await assertRejects(TypeError, () => rasterizer.loadFont('A', detachedBuffer), /bytes/);
 
   const view = new Uint8Array([1, 2, 3]);
-  view.buffer.transfer();
+  detachBuffer(view.buffer);
   await assertRejects(TypeError, () => rasterizer.loadFont('A', view), /bytes/);
 });
 
@@ -690,7 +695,7 @@ test('imageData data with a detached buffer is rejected', () => {
     fillText() {},
     getImageData(x, y, w, h) {
       const data = new Uint8ClampedArray(w * h * 4);
-      data.buffer.transfer();
+      detachBuffer(data.buffer);
       return { width: w, height: h, data };
     },
   };

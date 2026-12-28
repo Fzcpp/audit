@@ -57,7 +57,19 @@ function isNonEmptyString(value) {
 
 function isDetachedBuffer(buffer) {
   try {
-    return buffer.detached === true;
+    const detached = buffer.detached;
+    if (typeof detached === 'boolean') return detached;
+    // ArrayBuffer.prototype.detached is absent on Node 20: fall back to the
+    // spec probe — DataView throws only for detached ArrayBuffers.
+    if (buffer instanceof ArrayBuffer || buffer instanceof SharedArrayBuffer) {
+      try {
+        new DataView(buffer);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return true;
   }

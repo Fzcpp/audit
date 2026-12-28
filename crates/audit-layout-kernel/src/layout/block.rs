@@ -29,26 +29,47 @@ impl FloatBox {
     }
 }
 
+/// 非负 finite 边界清洗（block 几何）：NaN→0、±∞ 向 0 收（按 CSS 的非有限长度
+/// 失效语义回退到 0 贡献），有限负数按调用方约定保留或由上层 max(0) 处理。
+/// FloatBox 的 x/w/top/bottom 来自已排版盒的 margin box，正常路径恒 finite；
+/// 脏来源只能是上游非有限 CSS 长度（calc(1/0)、`* 1e40`、`100%/0` 等字面量经
+/// numparse 落地为 ±∞/NaN，见 box_model 的同名 helper）。
+#[inline]
+pub(super) fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
 /// 给定行盒纵向区间 [top, bottom]，返回相对包含块内容宽度 cw 的左右内缩。
 /// 与 float 外盒纵向相交才避让：左浮动累加最大右边界，右浮动取最小左边界。
 #[inline(never)]
 pub(super) fn float_line_insets(floats: &[FloatBox], cx: f32, cw: f32, top: f32, bottom: f32) -> (f32, f32) {
-    if floats.is_empty() || bottom <= top {
+    // 非有限几何一律按「无避让」处理：NaN 比较全假会让 left_edge/right_edge 停在
+    // 初值、再经 clamp(NaN) 传播为 NaN 内缩；±∞ 的 cw 则让 clamp 的上限本身变
+    // ±∞。行盒宽度的消费者（inline wrap）对 NaN 会走错折行分支，先在这里收口。
+    if floats.is_empty() || bottom <= top || !cx.is_finite() || !cw.is_finite() {
         return (0.0, 0.0);
     }
+    let width = cw.max(0.0);
     let mut left_edge = cx;
-    let mut right_edge = cx + cw;
+    let mut right_edge = cx + width;
     for item in floats {
         if top < item.bottom - 0.01 && bottom > item.top + 0.01 {
             if item.left {
-                left_edge = left_edge.max(item.x + item.w);
+                left_edge = left_edge.max(finite_or_zero(item.x) + finite_or_zero(item.w).max(0.0));
             } else {
-                right_edge = right_edge.min(item.x);
+                right_edge = right_edge.min(finite_or_zero(item.x));
             }
         }
     }
-    let left = (left_edge - cx).clamp(0.0, cw.max(0.0));
-    let right = ((cx + cw) - right_edge).clamp(0.0, cw.max(0.0));
+    // 浮动外盒可能比包含块还宽甚至与对侧浮动重叠，左右内缩不能各自吃满整宽
+    // 却互不相让——消费者把 (left, right) 叠加成可用行宽时 total > cw 会让
+    // wrap 求解退化：内缩总和并进 cw 是保守且与「两浮动重叠时行盒被挤空」
+    // 一致的语义（合法布局中两浮动不重叠、且和 ≤ cw 时行为逐位不变）。
+    let left = (left_edge - cx).clamp(0.0, width);
+    let mut right = ((cx + width) - right_edge).clamp(0.0, width);
+    if left + right > width {
+        right = (width - left).max(0.0);
+    }
     (left, right)
 }
 
@@ -575,7 +596,9 @@ fn block_fill_clear_child(floats: &[FloatBox], clear: &str, cursor: f32, pending
     let mut bottom = cursor;
     for item in floats {
         if (item.left && clear_left) || (!item.left && clear_right) {
-            bottom = bottom.max(item.bottom);
+            // 非有限 float.bottom（上游溢出）不能把 cursor 拖成 ∞/NaN：
+            // 清洗后按 0 底边参与比较，finite 行为逐位不变。
+            bottom = bottom.max(finite_or_zero(item.bottom));
         }
     }
     if bottom > cursor {
@@ -595,7 +618,7 @@ fn clone_float_boxes(src: &[FloatBox]) -> Vec<FloatBox> {
 
 #[cfg(test)]
 mod float_inline_tests {
-    use super::{float_line_insets, FloatBox};
+    use super::{block_fill_clear_child, finite_or_zero, float_line_insets, FloatBox};
 
     #[test]
     fn float_line_insets_respects_side_margins_and_vertical_overlap() {
@@ -610,5 +633,63 @@ mod float_inline_tests {
         // 无 float 快速返回 0；行盒恰好贴着浮动上沿不算相交。
         assert_eq!(float_line_insets(&[], 16.0, 480.0, 0.0, 32.0), (0.0, 0.0));
         assert_eq!(float_line_insets(&[left], 16.0, 480.0, 0.0, 16.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn float_line_insets_nonfinite_geometry_is_zero_inset_and_no_panic() {
+        let left = FloatBox { left: true, top: 16.0, bottom: 172.0, x: 16.0, w: 156.0 };
+        // 非有限 cx/cw：NaN 的 clamp 本会透传 NaN 内缩，∞ 上限会吃满整宽——
+        // 两者都被收口为无避让，且不 panic（clamp 对 NaN 不 panic，但对
+        // min>max 才 panic；这里 min=0、max=cw.max(0)，∞ 分支曾能返回 (∞, _))。
+        assert_eq!(float_line_insets(&[left], f32::NAN, 480.0, 16.0, 48.0), (0.0, 0.0));
+        assert_eq!(float_line_insets(&[left], f32::INFINITY, 480.0, 16.0, 48.0), (0.0, 0.0));
+        assert_eq!(float_line_insets(&[left], 16.0, f32::NAN, 16.0, 48.0), (0.0, 0.0));
+        assert_eq!(float_line_insets(&[left], 16.0, f32::INFINITY, 16.0, 48.0), (0.0, 0.0));
+        // NaN 行盒区间：bottom <= top 恒假，且区间比较全假——显式守卫保证 (0,0)。
+        assert_eq!(float_line_insets(&[left], 16.0, 480.0, f32::NAN, f32::NAN), (0.0, 0.0));
+        // 浮动外盒非有限：x/w/bottom 各取一例，最终内缩必须是有限值。
+        let bads = [
+            FloatBox { left: true, top: 16.0, bottom: f32::INFINITY, x: 16.0, w: 156.0 },
+            FloatBox { left: true, top: 16.0, bottom: 172.0, x: f32::NAN, w: 156.0 },
+            FloatBox { left: true, top: 16.0, bottom: 172.0, x: 16.0, w: f32::INFINITY },
+            FloatBox { left: false, top: 16.0, bottom: 172.0, x: f32::NEG_INFINITY, w: 10.0 },
+        ];
+        for bad in bads {
+            let (l, r) = float_line_insets(&[bad], 16.0, 480.0, 16.0, 48.0);
+            assert!(l.is_finite() && r.is_finite(), "non-finite float leaked into insets: ({l}, {r})");
+            assert!(l >= 0.0 && r >= 0.0 && l + r <= 480.0, "insets out of range: ({l}, {r})");
+        }
+    }
+
+    #[test]
+    fn float_line_insets_overlapping_floats_do_not_exceed_containing_width() {
+        // 左浮动外盒 300 宽 + 右浮动左界在 180，两侧声明内缩和 492 > cw 480：
+        // 收口后和恰为 cw（左先取 300，右只剩 180），且保持合法路径不变。
+        let left = FloatBox { left: true, top: 0.0, bottom: 100.0, x: 0.0, w: 300.0 };
+        let right = FloatBox { left: false, top: 0.0, bottom: 100.0, x: 180.0, w: 300.0 };
+        let (l, r) = float_line_insets(&[left, right], 0.0, 480.0, 0.0, 32.0);
+        assert_eq!((l, r), (300.0, 180.0));
+        assert!(l + r <= 480.0);
+    }
+
+    #[test]
+    fn finite_or_zero_rejects_nonfinite_and_keeps_finite() {
+        assert_eq!(finite_or_zero(f32::NAN), 0.0);
+        assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
+        assert_eq!(finite_or_zero(f32::NEG_INFINITY), 0.0);
+        assert_eq!(finite_or_zero(-12.5), -12.5);
+        assert_eq!(finite_or_zero(0.0), 0.0);
+    }
+
+    #[test]
+    fn block_fill_clear_child_ignores_nonfinite_float_bottom() {
+        let floats = [
+            FloatBox { left: true, top: 0.0, bottom: f32::INFINITY, x: 0.0, w: 10.0 },
+            FloatBox { left: false, top: 0.0, bottom: f32::NAN, x: 0.0, w: 10.0 },
+            FloatBox { left: true, top: 0.0, bottom: 40.0, x: 0.0, w: 10.0 },
+        ];
+        assert_eq!(block_fill_clear_child(&floats, "left", 10.0, 5.0), (40.0, 0.0), "只有有限左底边参与 clear");
+        assert_eq!(block_fill_clear_child(&floats, "right", 10.0, 5.0), (10.0, 5.0), "右浮底边非有限 → 不推进");
+        assert_eq!(block_fill_clear_child(&floats[..1], "both", 10.0, 5.0), (10.0, 5.0), "纯 ∞ 浮动不把 cursor 拖成 ∞");
     }
 }
