@@ -39,7 +39,18 @@
 //   flushAtlasUploads. Sub-rect uploads are always tightly packed (never a
 //   full-stride subarray), so a host ROW_LENGTH/SKIP_* left on the context
 //   cannot skew later rows; the pin makes that invariant hold even when the
-//   caller pre-configured a full-stride unpack state.
+//   caller pre-configured a full-stride unpack state. M1463: the same
+//   snapshot/pin/restore bracket covers UNPACK_IMAGE_HEIGHT and
+//   UNPACK_COLORSPACE_CONVERSION_WEBGL when the context reports them, and
+//   any ambient PIXEL_UNPACK_BUFFER binding: a PBO left bound by external
+//   code is unbound to null for the entire upload bracket (CPU pixel
+//   uploads must never run with a PBO bound) and the exact previous binding
+//   is restored in the finally — success, false return or throw.
+// - Dirty-area escalation (M1463): the fallback coalesced-rect path also
+//   collapses to one full-page updateSubTexture when the summed coalesced
+//   dirty area exceeds dirtyAreaFullThreshold (default 0.6) of the page
+//   area (the manager queue path applies the same threshold in
+//   texture-manager).
 // - Failure & lifecycle hygiene (M1080): texSubImage2D returning false is a
 //   failure (never marks shadow/bookkeeping clean; unsent rects/full-page dirty
 //   flags stay pending for exact retry). Failed createTexture on replacement
@@ -125,6 +136,11 @@ export function createGlyphAtlasUploader(options = {}) {
   const maxRects = Number.isInteger(maxRectsRaw) && maxRectsRaw >= 1 ? maxRectsRaw : 4;
   const unionAreaRatioRaw = Number(options.unionAreaRatio);
   const unionAreaRatio = Number.isFinite(unionAreaRatioRaw) && unionAreaRatioRaw > 0 ? unionAreaRatioRaw : 1.5;
+  const dirtyAreaFullThresholdRaw = Number(options.dirtyAreaFullThreshold);
+  const dirtyAreaFullThreshold = Number.isFinite(dirtyAreaFullThresholdRaw)
+    && dirtyAreaFullThresholdRaw > 0 && dirtyAreaFullThresholdRaw <= 1
+    ? dirtyAreaFullThresholdRaw
+    : 0.6;
 
   const ownManager = !options.textureManager;
   const manager = options.textureManager || createTextureManager({
@@ -553,6 +569,40 @@ export function createGlyphAtlasUploader(options = {}) {
     const bpp = entry.bytesPerPixel;
     const bytes = pageBytes(pageSrc);
     if (!bytes) return 0;
+    // M1463: dirty area above the full-page threshold becomes one full-page
+    // replacement instead of several large sub-rect uploads.
+    const pageArea = entry.width * entry.height;
+    let dirtyArea = 0;
+    for (const r of coalesced) dirtyArea += r.w * r.h;
+    if (coalesced.length > 0 && pageArea > 0 && dirtyArea > dirtyAreaFullThreshold * pageArea
+      && bytes.length >= entry.byteLength) {
+      let res;
+      try {
+        res = manager.updateSubTexture(entry.texId, {
+          x: 0,
+          y: 0,
+          width: entry.width,
+          height: entry.height,
+          data: bytes,
+          coalesce: false,
+        });
+      } catch (err) {
+        fallbackRectsByPage.set(pageIndex, coalesced.map((r) => ({ ...r })));
+        throw err;
+      }
+      if (res === false) {
+        fallbackRectsByPage.set(pageIndex, coalesced.map((r) => ({ ...r })));
+        const err = new Error('atlas-texture-uploader: updateSubTexture returned false during full-page escalation');
+        err.code = 'ERR_AIR_ATLAS_UPLOAD_FAILED';
+        throw err;
+      }
+      fallbackRectsByPage.delete(pageIndex);
+      entry.shadow = new Uint8Array(bytes.subarray(0, entry.byteLength));
+      totalRectsUploaded += 1;
+      updateBookkeeping(entry, pageSrc);
+      noteStatUploads(1, entry.byteLength);
+      return 1;
+    }
     const rectsToSend = coalesced.map((r) => ({ ...r }));
     fallbackRectsByPage.set(pageIndex, rectsToSend.map((r) => ({ ...r })));
     let count = 0;
@@ -1017,6 +1067,8 @@ export function createGlyphAtlasUploader(options = {}) {
     ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241],
     ['UNPACK_ALIGNMENT', 0x0cf5],
     ['UNPACK_ROW_LENGTH', 0x0cf2],
+    ['UNPACK_IMAGE_HEIGHT', 0x806e],
+    ['UNPACK_COLORSPACE_CONVERSION_WEBGL', 0x9243],
   ]);
 
   // M1331: tight-unpack tuple pinned for every atlas upload interval. All
@@ -1025,6 +1077,8 @@ export function createGlyphAtlasUploader(options = {}) {
   // a host left at e.g. ROW_LENGTH=atlasWidth (full-stride uploads) would
   // otherwise skew every row after the first. Caller values are restored in
   // restoreUploadGLState's finally path, including on failure.
+  // M1463: IMAGE_HEIGHT=0 and COLORSPACE_CONVERSION=Browser default are
+  // pinned/restored too when the context exposes those constants.
   const PINNED_UNPACK_VALUES = new Map([
     [0x0cf4, 0],
     [0x0cf6, 0],
@@ -1033,6 +1087,11 @@ export function createGlyphAtlasUploader(options = {}) {
     [0x9241, false],
     [0x0cf5, 1],
   ]);
+  if (readPropSafe(glRef, 'UNPACK_IMAGE_HEIGHT') !== undefined) PINNED_UNPACK_VALUES.set(0x806e, 0);
+  if (readPropSafe(glRef, 'UNPACK_COLORSPACE_CONVERSION_WEBGL') !== undefined) {
+    const browserDefault = readPropSafe(glRef, 'BROWSER_DEFAULT_WEBGL');
+    PINNED_UNPACK_VALUES.set(0x9243, typeof browserDefault === 'number' ? browserDefault : 0x9244);
+  }
 
   function readBindingOnUnitSafe(gl, getParameter, bindingEnum) {
     if (readPropSafe(gl, 'TEXTURE_BINDING_2D') === undefined || !getParameter) {
@@ -1088,6 +1147,41 @@ export function createGlyphAtlasUploader(options = {}) {
       } catch (_err) { /* unknown active unit */ }
     }
 
+    // M1463: unbind an ambient PIXEL_UNPACK_BUFFER for the upload bracket and
+    // remember its exact previous binding for restoreUploadGLState. CPU
+    // texSubImage2D with an ArrayBufferView must never run with a PBO bound.
+    let pbo = null;
+    const bindBuffer = readPropSafe(gl, 'bindBuffer');
+    const pboEnum = readPropSafe(gl, 'PIXEL_UNPACK_BUFFER');
+    const pboBindingEnum = readPropSafe(gl, 'PIXEL_UNPACK_BUFFER_BINDING');
+    if (typeof bindBuffer === 'function'
+      && typeof pboEnum === 'number' && Number.isFinite(pboEnum)
+      && typeof pboBindingEnum === 'number' && Number.isFinite(pboBindingEnum)) {
+      let savedPbo;
+      let readablePbo = canQuery;
+      if (canQuery) {
+        try {
+          savedPbo = getParameter.call(gl, pboBindingEnum);
+        } catch (_err) {
+          readablePbo = false;
+        }
+      }
+      if (readablePbo && (savedPbo === null || savedPbo === 0)) {
+        pbo = { bindBuffer, pboEnum, unbound: false, handle: null };
+      } else {
+        const handle = readablePbo
+          && (typeof savedPbo === 'object' || typeof savedPbo === 'function' || typeof savedPbo === 'number')
+          ? savedPbo
+          : null;
+        try {
+          bindBuffer.call(gl, pboEnum, null);
+          pbo = { bindBuffer, pboEnum, unbound: true, handle };
+        } catch (_err) {
+          pbo = null;
+        }
+      }
+    }
+
     const activeBinding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
     let unit0Binding = { known: false, handle: null };
     if (savedActiveUnit !== null && canSwitch) {
@@ -1115,6 +1209,7 @@ export function createGlyphAtlasUploader(options = {}) {
       savedActiveUnit,
       activeBinding,
       unit0Binding,
+      pbo,
       pixelStorei: readPropSafe(gl, 'pixelStorei'),
       bindTexture: readPropSafe(gl, 'bindTexture'),
       activeTexture: canSwitch ? activeTexture : null,
@@ -1172,6 +1267,11 @@ export function createGlyphAtlasUploader(options = {}) {
       for (const [pname, value] of state.unpack) {
         try { state.pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
       }
+    }
+
+    // M1463: restore the exact pre-upload PIXEL_UNPACK_BUFFER binding.
+    if (state.pbo && state.pbo.unbound) {
+      try { state.pbo.bindBuffer.call(gl, state.pbo.pboEnum, state.pbo.handle); } catch (_err) { /* best-effort */ }
     }
   }
 

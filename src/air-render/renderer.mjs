@@ -106,6 +106,11 @@ import {
   isTexturedRenderKind,
   nextPowerOfTwo,
 } from './batch.mjs';
+// M1447: instance VBO dirty-range upload + GL bind dedup come from gpu-uploader
+// (mergeByteRanges enforces the 64-byte gap merge / 4-byte alignment contract;
+// createGLStateCache is the shared ARRAY_BUFFER bind cache). Both modules are
+// pure JS / browser-safe.
+import { mergeByteRanges, createGLStateCache } from '../gpu-uploader/index.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
   'createVertexArray',
@@ -258,6 +263,24 @@ const MAX_CLIP_TEXTURES = 8;
 const PARAMS_OFFSET = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
 const CLIP_OFFSET = INSTANCE_ATTRIBS.find((a) => a.name === 'aClipRect').offsetFloats;
 const SHADOW_FLAG_MASK = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
+// M1447: same dirty-range coalescing contract as gpu-uploader's instance VBO
+// uploader (gap <= 64 merges, alignment 4 bytes so bufferSubData receives
+// 4-aligned Float32Array subarray views inside the source view bounds).
+const INSTANCE_UPLOAD_MERGE_GAP_BYTES = 64;
+const INSTANCE_UPLOAD_ALIGN_BYTES = 4;
+
+// Every renderer on one gl shares the same ARRAY_BUFFER bind cache so two
+// renderers can never hold contradictory beliefs about which buffer is bound.
+const SHARED_GL_STATE_CACHES = new WeakMap();
+
+function sharedGlStateCacheFor(gl) {
+  let cache = SHARED_GL_STATE_CACHES.get(gl);
+  if (!cache) {
+    cache = createGLStateCache(gl);
+    SHARED_GL_STATE_CACHES.set(gl, cache);
+  }
+  return cache;
+}
 
 function isObjectLike(v) {
   return v !== null && (typeof v === 'object' || typeof v === 'function');
@@ -381,6 +404,56 @@ function lookupTexture(textures, page) {
   return sanitizeTextureHandle(raw);
 }
 
+// M1478: draw-call reason breakdown. Every emitted gl.drawArraysInstanced is
+// attributed to exactly ONE primary reason why it could not merge with the
+// previously emitted draw in the same frame:
+//   program  - bound program changed since the previous emitted draw
+//   scissor  - effective scissor state (enabled/disabled or rect) changed
+//   texture  - main texture binding (unit 0) changed
+//   grad     - gradient table texture (unit 1) changed
+//   clip     - clip table texture (unit 2) changed
+//   pass     - pass/state boundary: full render state was re-applied
+//              (_applyRenderState after a boot-style cache reset or external
+//              GL restore) or restoreRendererContextState rewound the context
+//   blend    - reserved for per-draw blend/depth/colorMask changes; this
+//              renderer applies one fixed premultiplied blend per pass, so no
+//              per-draw blend state exists and the bucket stays 0
+//   other    - first draw of the frame (no previous draw yet) or a separate
+//              draw whose effective state did not change (e.g. backdrop-split
+//              runs, or page-split runs whose pages alias one texture handle)
+// Priority when several states changed at once:
+// pass > program > scissor > texture > grad > clip > other.
+// `total` is incremented together with `drawCalls`, so the reason counters
+// always sum to `total` === `drawCalls`. `batchCount` counts batch entries
+// that emitted at least one draw (drawCalls - batchCount = extra split runs).
+function makeEmptyDrawReasonStats() {
+  return {
+    program: 0,
+    texture: 0,
+    grad: 0,
+    clip: 0,
+    scissor: 0,
+    pass: 0,
+    blend: 0,
+    other: 0,
+    total: 0,
+    batchCount: 0,
+  };
+}
+
+function resetDrawReasonStats(reasonStats) {
+  reasonStats.program = 0;
+  reasonStats.texture = 0;
+  reasonStats.grad = 0;
+  reasonStats.clip = 0;
+  reasonStats.scissor = 0;
+  reasonStats.pass = 0;
+  reasonStats.blend = 0;
+  reasonStats.other = 0;
+  reasonStats.total = 0;
+  reasonStats.batchCount = 0;
+}
+
 function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
   return {
     frameMs: null,
@@ -390,12 +463,14 @@ function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
     drawMs: timed ? 0 : null,
     instanceCount: 0,
     drawCalls: 0,
+    drawCallsByReason: makeEmptyDrawReasonStats(),
     textureUploads: 0,
     programSwitches: 0,
     textureBinds: 0,
     clipChanges: 0,
     uploadBytes: 0,
     instanceUploadBytes: 0,
+    instanceUploadCalls: 0,
     textureUploadBytes: 0,
     instanceBufferBytes,
     frameIndex,
@@ -415,12 +490,14 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   stats.drawMs = timed ? 0 : null;
   stats.instanceCount = 0;
   stats.drawCalls = 0;
+  resetDrawReasonStats(stats.drawCallsByReason);
   stats.textureUploads = 0;
   stats.programSwitches = 0;
   stats.textureBinds = 0;
   stats.clipChanges = 0;
   stats.uploadBytes = 0;
   stats.instanceUploadBytes = 0;
+  stats.instanceUploadCalls = 0;
   stats.textureUploadBytes = 0;
   stats.instanceBufferBytes = instanceBufferBytes;
   stats.frameIndex = frameIndex;
@@ -961,6 +1038,8 @@ export class WebGL2InstancedRenderer {
   constructor(options = {}) {
     const gl = assertWebGL2(options.gl);
     this.gl = gl;
+    // M1447: shared per-context ARRAY_BUFFER bind cache (gpu-uploader).
+    this._glStateCache = sharedGlStateCacheFor(gl);
     this.dpr = options.dpr !== undefined ? Number(options.dpr) : 1;
     if (!Number.isFinite(this.dpr) || this.dpr <= 0) throw new RangeError('createWebGL2Renderer: dpr must be a positive finite number');
     const defaultW = gl.drawingBufferWidth ? gl.drawingBufferWidth / this.dpr : 800;
@@ -993,6 +1072,13 @@ export class WebGL2InstancedRenderer {
     // (boot brackets its own game drain meanwhile).
     this._drawPlanOpenedFrame = false;
     this._scissorOn = false;
+    // M1478: effective scissor rect (GL bottom-left origin) last applied by
+    // _applyBatchScissor, tracked for draw reason attribution without
+    // getParameter queries.
+    this._scissorX = 0;
+    this._scissorY = 0;
+    this._scissorW = 0;
+    this._scissorH = 0;
 
     this._textures = options.textures !== undefined ? options.textures : options.textureBindings;
     this._textureBindings = options.textureBindings !== undefined ? options.textureBindings : options.textures;
@@ -1052,6 +1138,21 @@ export class WebGL2InstancedRenderer {
     this._lastFrameView = this._lastFrameViews[0];
     this.lastFrame = this._lastFrameView;
 
+    // M1478: draw reason attribution state — effective GL state observed at
+    // the previously emitted drawArraysInstanced in this frame (scalars only,
+    // reused every frame; never returned directly to callers).
+    this._drawReasonHasPrev = false;
+    this._passBoundaryPending = false;
+    this._drawReasonProgram = UNKNOWN;
+    this._drawReasonTexture = UNKNOWN;
+    this._drawReasonGradTexture = UNKNOWN;
+    this._drawReasonClipTexture = UNKNOWN;
+    this._drawReasonScissorOn = false;
+    this._drawReasonScissorX = 0;
+    this._drawReasonScissorY = 0;
+    this._drawReasonScissorW = 0;
+    this._drawReasonScissorH = 0;
+
     this._lastClip = [0, 0, -1, 0];
     this._hasLastClip = false;
     this._gradTableCheckedThisFrame = new Set();
@@ -1059,6 +1160,33 @@ export class WebGL2InstancedRenderer {
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
     this._uploadView = null;
+    // M1447: cached byte/word views of the current upload source (rebuilt only
+    // when the source buffer/offset/length changes) and the CPU mirror of the
+    // bytes currently resident in this.instanceBuffer. _instanceMirrorBytes is
+    // the contiguous-from-0 prefix proven to match the GPU; any bufferData
+    // reallocation resets it to 0 so the next upload covers the whole used span.
+    this._uploadViewsBuffer = null;
+    this._uploadViewsBytesOffset = -1;
+    this._uploadViewsBytesLength = -1;
+    this._uploadByteView = null;
+    this._uploadWordView = null;
+    // M1447 R1 P1: >0 only while _drawPlanImpl runs its batch loop. Internal
+    // _bindInstanceAttribOffsets calls in that unbroken operation dedup through
+    // the bind cache; direct/external calls (depth 0) re-invalidate first.
+    this._drawBindScopeDepth = 0;
+    this._instanceMirror = new Uint8Array(0);
+    this._instanceMirrorU32 = new Uint32Array(0);
+    this._instanceMirrorBytes = 0;
+    this._instanceUploadStats = {
+      uploads: 0,
+      bufferSubDataCalls: 0,
+      bytesUploaded: 0,
+      fullUploads: 0,
+      skippedUnchanged: 0,
+      growthReallocations: 0,
+      lastRangeCount: 0,
+      lastBytesUploaded: 0,
+    };
 
     this._fallbackBatches = [];
     this._fallbackPool = [];
@@ -1153,7 +1281,7 @@ export class WebGL2InstancedRenderer {
     const gl = this.gl;
     gl.bindVertexArray(this.vao);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+    this._bindArrayBuffer(this.quadBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, QUAD_VERTICES, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(QUAD_ATTRIB.location);
     gl.vertexAttribPointer(
@@ -1166,7 +1294,7 @@ export class WebGL2InstancedRenderer {
     );
     gl.vertexAttribDivisor(QUAD_ATTRIB.location, QUAD_ATTRIB.divisor);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    this._bindArrayBuffer(this.instanceBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, this.instanceBufferBytes, gl.DYNAMIC_DRAW);
     for (const attrib of INSTANCE_ATTRIBS) {
       gl.enableVertexAttribArray(attrib.location);
@@ -1182,7 +1310,7 @@ export class WebGL2InstancedRenderer {
     }
 
     gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this._bindArrayBuffer(null);
   }
 
   _resetFrameState(frameIndex) {
@@ -1205,8 +1333,19 @@ export class WebGL2InstancedRenderer {
     this._lastClip[2] = -1;
     this._lastClip[3] = 0;
     this._scissorOn = false;
+    this._scissorX = 0;
+    this._scissorY = 0;
+    this._scissorW = 0;
+    this._scissorH = 0;
+    // M1478: fresh frame stats start with no previous emitted draw; the
+    // first draw of the frame is always attributed to `other`.
+    this._drawReasonHasPrev = false;
+    this._passBoundaryPending = false;
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
+    // M1447: a new frame is an external-state boundary (foreign game code may
+    // have rebound ARRAY_BUFFER), so the bind cache starts unknown.
+    this._invalidateBufferBindingCache();
     if (this._gradTableCheckedThisFrame) this._gradTableCheckedThisFrame.clear();
     if (this._clipTableCheckedThisFrame) this._clipTableCheckedThisFrame.clear();
   }
@@ -1233,6 +1372,7 @@ export class WebGL2InstancedRenderer {
 
   _invalidateContextStateCache() {
     clearContextStaticCaps(this.gl);
+    this._invalidateBufferBindingCache();
   }
 
   _snapshotContextState() {
@@ -1328,6 +1468,9 @@ export class WebGL2InstancedRenderer {
   // where AIR legitimately owns that binding.
   _applyContextState(saved) {
     const gl = this.gl;
+    // M1447: the raw gl.bindBuffer calls below bypass the shared bind cache,
+    // so clear it first; the next AIR bind re-issues a real GL call.
+    this._invalidateBufferBindingCache();
     // M1221: the BLEND cap restore lives in the finally below so a throwing
     // setter anywhere in this restore cannot skip it and strand AIR's
     // _applyRenderState BLEND enable on the shared context.
@@ -1492,6 +1635,9 @@ export class WebGL2InstancedRenderer {
   // restore themselves per call). Never throws into boot's frame loop.
   restoreRendererContextState() {
     try {
+      // M1447: foreign code may have bound any ARRAY_BUFFER since the last AIR
+      // bind; start from an unknown bind cache so the next AIR bind is issued.
+      this._invalidateBufferBindingCache();
       const saved = this._savedState;
       if (!saved || !saved.valid) {
         // M1221 (legacy/shared-snapshot-unavailable path): there is nothing
@@ -1505,6 +1651,9 @@ export class WebGL2InstancedRenderer {
         return false;
       }
       this._applyContextState(saved);
+      // M1478: rewinding the shared context to the pre-AIR snapshot is a pass
+      // boundary; the next emitted AIR draw starts a new pass.
+      this._passBoundaryPending = true;
       return true;
     } catch (_err) {
       return false;
@@ -1559,6 +1708,8 @@ export class WebGL2InstancedRenderer {
 
   restoreExternalGlState() {
     try {
+      // M1447: external state restore bypasses the bind cache.
+      this._invalidateBufferBindingCache();
       const saved = this._externalGlState || this._snapshotExternalGlState(this.gl);
       if (!saved) return this.restoreRendererContextState();
       if (saved.valid) {
@@ -1591,6 +1742,9 @@ export class WebGL2InstancedRenderer {
 
   _restoreContextState() {
     const gl = this.gl;
+    // M1447 R1 P1: restore is an external-state boundary even when the
+    // snapshot is missing/invalid (early-return branch below).
+    this._invalidateBufferBindingCache();
     // M1077 P1-1: prefer the NEWER snapshot. The persistent external mirror
     // is refreshed by boot only while webgl2-3d shared-GL handoff is active;
     // once refreshing stops (canvas2d auto-flip, stand-alone renderer use)
@@ -1655,6 +1809,11 @@ export class WebGL2InstancedRenderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     if (typeof gl.colorMask === 'function') gl.colorMask(true, true, true, true);
     this._stateReadyThisFrame = true;
+    // M1478: re-applying the full render state is a pass boundary (boot's
+    // resetRendererFrameCaches / external GL restore handoff). The next
+    // emitted draw of an already-drawn frame is attributed to `pass`; the
+    // first draw of a fresh frame resolves to `other` first.
+    this._passBoundaryPending = true;
   }
 
   _ensureVaoBound() {
@@ -2027,20 +2186,148 @@ export class WebGL2InstancedRenderer {
     return this;
   }
 
+  // M1447: single-owner buffer allocation. This renderer creates
+  // this.instanceBuffer and is the ONLY allocator for it (_setupVao initial
+  // bufferData, power-of-two growth in _ensureInstanceBufferCapacity).
+  // gpu-uploader supplies the dirty-range merge contract (mergeByteRanges,
+  // 64-byte gap) and the shared per-context state cache that dedups
+  // ARRAY_BUFFER binds; there is no second allocator for this WebGLBuffer.
+  _bindArrayBuffer(buffer) {
+    const gl = this.gl;
+    if (typeof gl.bindBuffer !== 'function') return;
+    const target = gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892;
+    if (this._glStateCache && typeof this._glStateCache.bindBuffer === 'function') {
+      this._glStateCache.bindBuffer(target, buffer);
+    } else {
+      gl.bindBuffer(target, buffer);
+    }
+  }
+
+  _invalidateBufferBindingCache() {
+    if (this._glStateCache && typeof this._glStateCache.invalidate === 'function') {
+      this._glStateCache.invalidate('buffers');
+    }
+  }
+
+  // M1447 R1 P1: public hook for external frame-reset helpers (e.g. a future
+  // boot.mjs resetRendererFrameCaches hookup) to drop the cached ARRAY_BUFFER
+  // binding after foreign GL work. Renderer entry points already invalidate
+  // themselves, so this is belt-and-suspenders; wiring boot.mjs is a follow-up
+  // outside this mission's scope.
+  invalidateBufferBindCache() {
+    this._invalidateBufferBindingCache();
+  }
+
+  _invalidateInstanceUploadMirror() {
+    this._instanceMirrorBytes = 0;
+  }
+
+  _ensureInstanceMirror(byteLength) {
+    if (this._instanceMirror.length >= byteLength) return;
+    const nextLength = nextPowerOfTwo(Math.max(byteLength, 256));
+    const next = new Uint8Array(nextLength);
+    const keep = Math.min(this._instanceMirrorBytes, this._instanceMirror.length);
+    if (keep > 0) next.set(this._instanceMirror.subarray(0, keep), 0);
+    this._instanceMirror = next;
+    this._instanceMirrorU32 = new Uint32Array(next.buffer);
+  }
+
+  _uploadSourceViews(view, byteLimit) {
+    const buffer = view.buffer;
+    const byteOffset = view.byteOffset;
+    if (this._uploadViewsBuffer === buffer
+      && this._uploadViewsBytesOffset === byteOffset
+      && this._uploadViewsBytesLength === byteLimit
+      && this._uploadByteView) {
+      return this._uploadByteView;
+    }
+    const bytes = new Uint8Array(buffer, byteOffset, byteLimit);
+    this._uploadViewsBuffer = buffer;
+    this._uploadViewsBytesOffset = byteOffset;
+    this._uploadViewsBytesLength = byteLimit;
+    this._uploadByteView = bytes;
+    this._uploadWordView = ((byteOffset & 3) === 0 && (byteLimit & 3) === 0)
+      ? new Uint32Array(buffer, byteOffset, byteLimit >>> 2)
+      : null;
+    return bytes;
+  }
+
+  // Automatic dirty tracking: compare the incoming used span against the CPU
+  // mirror of the GPU-resident bytes, emitting instance-aligned dirty byte
+  // ranges (instance granularity keeps every written instance self-contained)
+  // that then pass through gpu-uploader's mergeByteRanges (gap <= 64 merges,
+  // 4-byte alignment).
+  _collectDirtyInstanceRanges(byteView, byteLimit) {
+    const strideBytes = INSTANCE_STRIDE_BYTES;
+    const valid = this._instanceMirrorBytes;
+    const ranges = [];
+    if (valid <= 0) {
+      ranges.push([0, byteLimit]);
+    } else {
+      const words = this._uploadWordView;
+      const mirror = this._instanceMirror;
+      const mirrorWords = this._instanceMirrorU32;
+      const validWords = Math.min(valid, byteLimit) >>> 2;
+      const instanceCount = Math.ceil(byteLimit / strideBytes);
+      for (let inst = 0; inst < instanceCount; inst += 1) {
+        const byteStart = inst * strideBytes;
+        const byteEnd = Math.min(byteStart + strideBytes, byteLimit);
+        let dirty = false;
+        if (words) {
+          const wordStart = byteStart >>> 2;
+          const wordEnd = byteEnd >>> 2;
+          for (let w = wordStart; w < wordEnd; w += 1) {
+            if (w >= validWords || words[w] !== mirrorWords[w]) {
+              dirty = true;
+              break;
+            }
+          }
+        } else {
+          for (let b = byteStart; b < byteEnd; b += 1) {
+            if (b >= valid || byteView[b] !== mirror[b]) {
+              dirty = true;
+              break;
+            }
+          }
+        }
+        if (dirty) ranges.push([byteStart, byteEnd]);
+      }
+    }
+    return mergeByteRanges(ranges, {
+      gapBytes: INSTANCE_UPLOAD_MERGE_GAP_BYTES,
+      alignBytes: INSTANCE_UPLOAD_ALIGN_BYTES,
+      maxByteLength: byteLimit,
+    });
+  }
+
   _ensureInstanceBufferCapacity(count) {
     if (count <= this._gpuCapacityInstances) return;
     let nextCap = this._gpuCapacityInstances;
     while (nextCap < count) nextCap *= 2;
     const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    // M1447 R1 P1: growth may follow foreign GL work (direct/re-entrant call);
+    // always re-assert instanceBuffer before bufferData reallocates the store.
+    this._invalidateBufferBindingCache();
+    this._bindArrayBuffer(this.instanceBuffer);
     this._gpuCapacityInstances = nextCap;
     this.instanceBufferBytes = nextPowerOfTwo(nextCap * INSTANCE_STRIDE_BYTES);
+    // Reallocating the data store discards the previous contents: the CPU
+    // mirror no longer matches the GPU, so the next upload covers the full
+    // used span (never the uninitialized capacity).
+    this._invalidateInstanceUploadMirror();
     gl.bufferData(gl.ARRAY_BUFFER, this.instanceBufferBytes, gl.DYNAMIC_DRAW);
+    this._instanceUploadStats.growthReallocations += 1;
     this._stats.instanceBufferBytes = this.instanceBufferBytes;
   }
 
-  _uploadInstances(instances, count) {
-    if (count <= 0) return;
+  _uploadInstances(instances, count, options) {
+    // M1447 R1 P1: public/re-entrant entry (also called directly by probes and
+    // tools). Foreign code may have rebound ARRAY_BUFFER since the last AIR
+    // bind, so never trust the cache for this upload's first bind (before the
+    // skip returns). Within one drawPlan operation the first bind still warms
+    // the cache for the subsequent post-upload/attrib binds.
+    this._invalidateBufferBindingCache();
+    if (count <= 0) return 0;
     const gl = this.gl;
     const totalFloats = count * INSTANCE_STRIDE_FLOATS;
     let view = instances;
@@ -2056,11 +2343,143 @@ export class WebGL2InstancedRenderer {
         this._uploadView = view;
       }
     }
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
-    const bytes = totalFloats * FLOAT_BYTES;
-    this._stats.instanceUploadBytes += bytes;
-    this._stats.uploadBytes += bytes;
+    if (!ArrayBuffer.isView(view) || typeof view.byteLength !== 'number') {
+      throw new TypeError('_uploadInstances: instances must be an ArrayBuffer view');
+    }
+    // Exact used span (count * stride), never uninitialized capacity, and
+    // never past the source view bounds.
+    const rawByteLimit = Math.min(view.byteLength, totalFloats * FLOAT_BYTES);
+    const byteLimit = rawByteLimit - (rawByteLimit % FLOAT_BYTES);
+    if (byteLimit <= 0) return 0;
+    const sourceIsFloat32 = view instanceof Float32Array;
+    const byteView = this._uploadSourceViews(view, byteLimit);
+    if (this._instanceMirrorBytes > this._instanceMirror.length) this._instanceMirrorBytes = 0;
+
+    const explicitRanges = options && typeof options === 'object'
+      ? firstDefined(options.dirtyRanges, options.dirtyByteRanges, options.dirtyRange)
+      : undefined;
+    let mergedRanges;
+    let autoTracked = false;
+    if (explicitRanges !== undefined && explicitRanges !== null) {
+      // Explicit dirty byte ranges (tuples [start,end], {byteStart,byteEnd},
+      // {byteOffset,byteLength} or {start,end}) use the same gpu-uploader
+      // merge contract and are clamped to the used source span.
+      mergedRanges = mergeByteRanges(explicitRanges, {
+        gapBytes: INSTANCE_UPLOAD_MERGE_GAP_BYTES,
+        alignBytes: INSTANCE_UPLOAD_ALIGN_BYTES,
+        maxByteLength: byteLimit,
+      });
+    } else {
+      autoTracked = true;
+      mergedRanges = this._collectDirtyInstanceRanges(byteView, byteLimit);
+    }
+    if (mergedRanges.length === 0) {
+      this._instanceUploadStats.skippedUnchanged += 1;
+      this._instanceUploadStats.lastRangeCount = 0;
+      this._instanceUploadStats.lastBytesUploaded = 0;
+      return 0;
+    }
+    const mirrorWasInvalid = this._instanceMirrorBytes <= 0;
+    this._ensureInstanceMirror(byteLimit);
+    const target = gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892;
+    // Bind once through the shared state cache (redundant consecutive binds
+    // are skipped; the cache is invalidated at every external-state boundary).
+    this._bindArrayBuffer(this.instanceBuffer);
+    const mirror = this._instanceMirror;
+    const uploadStats = this._instanceUploadStats;
+    let uploadedBytes = 0;
+    let calls = 0;
+    try {
+      for (let i = 0; i < mergedRanges.length; i += 1) {
+        const start = mergedRanges[i][0];
+        const end = mergedRanges[i][1];
+        if (end <= start || start < 0 || end > byteLimit) continue;
+        // Exact subarray view of the source: Float32Array for float sources
+        // (4-aligned by mergeByteRanges), byte view otherwise.
+        const slice = sourceIsFloat32
+          ? view.subarray(start >>> 2, end >>> 2)
+          : byteView.subarray(start, end);
+        gl.bufferSubData(target, start, slice);
+        mirror.set(byteView.subarray(start, end), start);
+        if (start <= this._instanceMirrorBytes && end > this._instanceMirrorBytes) {
+          this._instanceMirrorBytes = end;
+        }
+        const length = end - start;
+        uploadedBytes += length;
+        calls += 1;
+        this._stats.instanceUploadBytes += length;
+        this._stats.uploadBytes += length;
+        this._stats.instanceUploadCalls += 1;
+      }
+    } finally {
+      if (calls > 0) {
+        uploadStats.uploads += 1;
+        uploadStats.bufferSubDataCalls += calls;
+        uploadStats.bytesUploaded += uploadedBytes;
+        if (autoTracked && mirrorWasInvalid && uploadedBytes >= byteLimit) uploadStats.fullUploads += 1;
+      }
+      uploadStats.lastRangeCount = calls;
+      uploadStats.lastBytesUploaded = uploadedBytes;
+    }
+    return uploadedBytes;
+  }
+
+  get instanceUploadStats() {
+    const s = this._instanceUploadStats;
+    return {
+      uploads: s.uploads,
+      bufferSubDataCalls: s.bufferSubDataCalls,
+      bytesUploaded: s.bytesUploaded,
+      fullUploads: s.fullUploads,
+      skippedUnchanged: s.skippedUnchanged,
+      growthReallocations: s.growthReallocations,
+      lastRangeCount: s.lastRangeCount,
+      lastBytesUploaded: s.lastBytesUploaded,
+    };
+  }
+
+  // M1478: account for one emitted gl.drawArraysInstanced call. Reads only
+  // renderer state already in scope (no GL queries, no allocations): compares
+  // the effective state at this draw against the previously emitted draw in
+  // the same frame and increments exactly one reason bucket plus `total`, so
+  // the reason counters always sum to `total` === `drawCalls`.
+  _recordDrawCall() {
+    const s = this._stats;
+    const b = s.drawCallsByReason;
+    s.drawCalls += 1;
+    if (!this._drawReasonHasPrev) {
+      b.other += 1;
+    } else if (this._passBoundaryPending) {
+      b.pass += 1;
+    } else if (this._frameProgram !== this._drawReasonProgram) {
+      b.program += 1;
+    } else if (this._scissorOn !== this._drawReasonScissorOn
+      || (this._scissorOn && (this._scissorX !== this._drawReasonScissorX
+        || this._scissorY !== this._drawReasonScissorY
+        || this._scissorW !== this._drawReasonScissorW
+        || this._scissorH !== this._drawReasonScissorH))) {
+      b.scissor += 1;
+    } else if (this._frameTexture !== this._drawReasonTexture) {
+      b.texture += 1;
+    } else if (this._frameGradTexture !== this._drawReasonGradTexture) {
+      b.grad += 1;
+    } else if (this._frameClipTexture !== this._drawReasonClipTexture) {
+      b.clip += 1;
+    } else {
+      b.other += 1;
+    }
+    b.total += 1;
+    this._passBoundaryPending = false;
+    this._drawReasonHasPrev = true;
+    this._drawReasonProgram = this._frameProgram;
+    this._drawReasonTexture = this._frameTexture;
+    this._drawReasonGradTexture = this._frameGradTexture;
+    this._drawReasonClipTexture = this._frameClipTexture;
+    this._drawReasonScissorOn = this._scissorOn;
+    this._drawReasonScissorX = this._scissorX;
+    this._drawReasonScissorY = this._scissorY;
+    this._drawReasonScissorW = this._scissorW;
+    this._drawReasonScissorH = this._scissorH;
   }
 
   _bindInstanceAttribOffsets(firstInstance) {
@@ -2069,9 +2488,15 @@ export class WebGL2InstancedRenderer {
     // into the bound VAO. Bind instanceBuffer explicitly instead of relying
     // on whichever buffer ambient code left bound — a foreign ARRAY_BUFFER
     // binding here would silently repoint loc 1..10 at the wrong buffer.
-    if (typeof gl.bindBuffer === 'function') {
-      gl.bindBuffer(gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892, this.instanceBuffer);
-    }
+    // M1447: routed through the shared bind cache so upload + draw batches in
+    // one frame issue a single GL bind; the cache is invalidated at every
+    // external-state handoff boundary (frame start, drawPlan restore, external
+    // restore), so the bind is always re-issued when foreign code touched it.
+    // M1447 R1 P1: a direct/external call (outside the _drawPlanImpl batch
+    // scope) follows unknown foreign GL work, so invalidate before binding;
+    // internal batch calls inside one drawPlan operation keep deduping.
+    if (this._drawBindScopeDepth === 0) this._invalidateBufferBindingCache();
+    this._bindArrayBuffer(this.instanceBuffer);
     const baseBytes = firstInstance * INSTANCE_STRIDE_BYTES;
     for (const attrib of INSTANCE_ATTRIBS) {
       gl.vertexAttribPointer(
@@ -2195,6 +2620,12 @@ export class WebGL2InstancedRenderer {
       const h = Math.max(0, Math.round(Number(scissor[3]) * dpr));
       // aClipRect/aPosSize use top-left CSS coordinates; GL scissor origin is bottom-left.
       const yGl = this.pixelHeight - (y + h);
+      // M1478: record the effective scissor rect for draw reason attribution
+      // (pure state tracking; no extra GL calls).
+      this._scissorX = x;
+      this._scissorY = yGl;
+      this._scissorW = w;
+      this._scissorH = h;
       gl.scissor(x, yGl, w, h);
     } else if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
       gl.disable(gl.SCISSOR_TEST);
@@ -2285,6 +2716,9 @@ export class WebGL2InstancedRenderer {
   // trackers are invalidated after a stand-alone restore because the
   // native program/texture-unit state they cache has been rewound.
   _restoreAfterDrawPlan(entryState) {
+    // M1447: both restore branches rebind ARRAY_BUFFER outside the cache
+    // (or leave the context to foreign code), so the cache starts unknown.
+    this._invalidateBufferBindingCache();
     try {
       if (entryState && entryState.valid) {
         this._applyContextState(entryState);
@@ -2312,6 +2746,7 @@ export class WebGL2InstancedRenderer {
     this._uniformsDirty = true;
     this._foreignDirty = true;
     this._scissorOn = false;
+    this._invalidateBufferBindingCache();
   }
 
   drawPlan(planArg, packedArg, ctxArg) {
@@ -2335,6 +2770,12 @@ export class WebGL2InstancedRenderer {
   }
 
   _drawPlanImpl(planArg, packedArg, ctxArg) {
+    // M1447 R1 P1: every drawPlan entry — including the fast path inside an
+    // open explicit beginFrame — can follow foreign GL work (Three.js, custom
+    // present hooks, boot's resetRendererFrameCaches path). Start with an
+    // unknown ARRAY_BUFFER bind cache so the first bind in this drawPlan
+    // always issues gl.bindBuffer(ARRAY_BUFFER, instanceBuffer).
+    this._invalidateBufferBindingCache();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     if (!this._inFrame) {
       this._startFrame();
@@ -2375,6 +2816,7 @@ export class WebGL2InstancedRenderer {
     let planGradTable;
     let planClipTable;
     let planItems = null;
+    let explicitDirtyRanges;
 
     if (ArrayBuffer.isView(plan) || Array.isArray(plan)) {
       instances = plan;
@@ -2394,6 +2836,7 @@ export class WebGL2InstancedRenderer {
       planGradTable = firstNonNil(ctxObj.gradTable, this._frameGradTable);
       planClipTable = firstNonNil(ctxObj.clipTable, this._frameClipTable);
       batchesSource = firstDefined(ctxObj.batchesInfo, ctxObj.batches);
+      explicitDirtyRanges = firstDefined(ctxObj.dirtyRanges, ctxObj.dirtyByteRanges, ctxObj.dirtyRange);
     } else {
       const q = plan && typeof plan === 'object' ? plan : {};
       const pk = packedObj || {};
@@ -2408,6 +2851,11 @@ export class WebGL2InstancedRenderer {
       planItems = Array.isArray(q.items) ? q.items : null;
       meta = q.meta !== undefined ? q.meta : (planItems !== null ? planItems : (pk.meta !== undefined ? pk.meta : ctxObj.meta));
       batchesSource = firstDefined(q.batchesInfo, q.batches, pk.batchesInfo, pk.batches, ctxObj.batchesInfo, ctxObj.batches);
+      explicitDirtyRanges = firstDefined(
+        q.dirtyRanges, q.dirtyByteRanges, q.dirtyRange,
+        ctxObj.dirtyRanges, ctxObj.dirtyByteRanges, ctxObj.dirtyRange,
+        pk.dirtyRanges, pk.dirtyByteRanges, pk.dirtyRange,
+      );
       textures = firstNonNil(
         q.textures,
         ctxObj.textures,
@@ -2522,14 +2970,24 @@ export class WebGL2InstancedRenderer {
 
     this._ensureInstanceBufferCapacity(drawCount);
     const timingStart = this._now ? this._now() : null;
-    this._uploadInstances(uploadData, drawCount);
+    this._uploadInstances(
+      uploadData,
+      drawCount,
+      explicitDirtyRanges !== undefined ? { dirtyRanges: explicitDirtyRanges } : undefined,
+    );
     if (this._now) this._stats.uploadMs += Math.max(0, this._now() - timingStart);
     const drawStart = this._now ? this._now() : null;
 
     const gl = this.gl;
     this._ensureVaoBound();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    this._bindArrayBuffer(this.instanceBuffer);
 
+    // M1447 R1 P1: internal batch binds run inside this unbroken drawPlan
+    // operation (entry already invalidated the cache), so they dedup through
+    // the cache; direct/external _bindInstanceAttribOffsets calls outside
+    // this scope re-invalidate and always bind.
+    this._drawBindScopeDepth += 1;
+    try {
     for (let biIndex = 0; biIndex < batches.length; biIndex += 1) {
       const b = batches[biIndex];
       if (!b) continue;
@@ -2656,11 +3114,13 @@ export class WebGL2InstancedRenderer {
       }
 
       this._applyBatchScissor(b.scissor);
+      let drewBatch = false;
       if (!skipBackdrop && !splitMixedPages) {
         this._trackInstanceClips(uploadData, first, n);
         this._bindInstanceAttribOffsets(first);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-        this._stats.drawCalls += 1;
+        this._recordDrawCall();
+        drewBatch = true;
         this._stats.instanceCount += n;
       } else if (splitMixedPages) {
         // G4 split path: contiguous runs keyed by textured page; non-textured
@@ -2741,7 +3201,8 @@ export class WebGL2InstancedRenderer {
           this._trackInstanceClips(uploadData, first + i, runLen);
           this._bindInstanceAttribOffsets(first + i);
           gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-          this._stats.drawCalls += 1;
+          this._recordDrawCall();
+          drewBatch = true;
           this._stats.instanceCount += runLen;
           i = j;
         }
@@ -2756,12 +3217,17 @@ export class WebGL2InstancedRenderer {
             this._trackInstanceClips(uploadData, first + runStart, runCount);
             this._bindInstanceAttribOffsets(first + runStart);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runCount);
-            this._stats.drawCalls += 1;
+            this._recordDrawCall();
+            drewBatch = true;
             this._stats.instanceCount += runCount;
             runStart = -1;
           }
         }
       }
+      if (drewBatch) this._stats.drawCallsByReason.batchCount += 1;
+    }
+    } finally {
+      this._drawBindScopeDepth -= 1;
     }
 
     if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
@@ -2785,12 +3251,29 @@ export class WebGL2InstancedRenderer {
     v.drawMs = s.drawMs;
     v.instanceCount = s.instanceCount;
     v.drawCalls = s.drawCalls;
+    // M1478: fresh shallow copy per snapshot so a caller mutating the
+    // returned breakdown never corrupts the reused internal counters or the
+    // other double-buffered lastFrame view.
+    const rb = s.drawCallsByReason;
+    v.drawCallsByReason = {
+      program: rb.program,
+      texture: rb.texture,
+      grad: rb.grad,
+      clip: rb.clip,
+      scissor: rb.scissor,
+      pass: rb.pass,
+      blend: rb.blend,
+      other: rb.other,
+      total: rb.total,
+      batchCount: rb.batchCount,
+    };
     v.textureUploads = s.textureUploads;
     v.programSwitches = s.programSwitches;
     v.textureBinds = s.textureBinds;
     v.clipChanges = s.clipChanges;
     v.uploadBytes = s.uploadBytes;
     v.instanceUploadBytes = s.instanceUploadBytes;
+    v.instanceUploadCalls = s.instanceUploadCalls || 0;
     v.textureUploadBytes = s.textureUploadBytes;
     v.instanceBufferBytes = s.instanceBufferBytes;
     v.frameIndex = s.frameIndex;
@@ -2826,6 +3309,7 @@ export class WebGL2InstancedRenderer {
   dispose() {
     if (this._disposed) return;
     const gl = this.gl;
+    this._invalidateBufferBindingCache();
     if (typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(this.vao);
     if (typeof gl.deleteBuffer === 'function') {
       gl.deleteBuffer(this.quadBuffer);

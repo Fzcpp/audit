@@ -326,6 +326,33 @@ function readProviderRectTable(provider, element) {
   return null;
 }
 
+// 几何读重入保护：doc._layoutProvider 可能在同步布局/刷新回调里再次触发节点几何读。
+// 单层读路径原样直通 provider（宿主 provider 自己负责回放上一帧已发布盒，如 layout.mjs
+// 的 flushing/boxes 快照），这里只按文档累计嵌套深度并用 finally 归零，把病态无限递归
+// 收敛为有界 fail-fast Error，且 provider 抛错后不留下卡死的重入锁。
+const MAX_LAYOUT_READ_DEPTH = 32;
+const layoutReadStates = new WeakMap();
+
+function beginLayoutRead(doc) {
+  let state = layoutReadStates.get(doc);
+  if (!state) {
+    state = { depth: 0 };
+    layoutReadStates.set(doc, state);
+  }
+  if (state.depth >= MAX_LAYOUT_READ_DEPTH) {
+    const err = new Error(`layout read reentry depth exceeded (${MAX_LAYOUT_READ_DEPTH})`);
+    err.name = 'LayoutReadReentryError';
+    err.code = 'ERR_LAYOUT_READ_DEPTH_EXCEEDED';
+    throw err;
+  }
+  state.depth += 1;
+  return state;
+}
+
+function endLayoutRead(state) {
+  state.depth -= 1;
+}
+
 function toUnsignedInt(value, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -4311,52 +4338,69 @@ export class VElement extends VNode {
     return list.filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
   }
   // 几何（经由 document._layoutProvider；无 provider 时 getClientRects 回退单个零矩形，
-  // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形）
+  // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形；
+  // provider 调用按文档计重入深度，超 MAX_LAYOUT_READ_DEPTH 抛 LayoutReadReentryError，finally 归零）
   _layoutRect() {
     const doc = this.ownerDocument;
     const provider = doc ? doc._layoutProvider : null;
     if (!provider) return null;
-    if (typeof provider === 'function') {
-      const hit = provider(this);
-      if (Array.isArray(hit)) return hit.length && hit[0] && typeof hit[0] === 'object' ? hit[0] : null;
-      return hit && typeof hit === 'object' ? hit : null;
-    }
-    if (typeof provider === 'object') {
-      const fn = typeof provider.getRect === 'function' ? provider.getRect
-        : typeof provider.query === 'function' ? provider.query
-          : typeof provider.getBoundingClientRect === 'function' ? provider.getBoundingClientRect
-            : null;
-      if (fn) {
-        const hit = fn.call(provider, this);
+    const guard = beginLayoutRead(doc);
+    try {
+      if (typeof provider === 'function') {
+        const hit = provider(this);
+        if (Array.isArray(hit)) return hit.length && hit[0] && typeof hit[0] === 'object' ? hit[0] : null;
         return hit && typeof hit === 'object' ? hit : null;
       }
-      const rects = readProviderRectList(provider, this);
-      if (rects && rects.length) return rects[0];
-      // M901：provider 自带 boxes/rects 表（Map 或普通对象，按 nodeId/元素键）时
-      // 直接查表取真实盒，供宿主在未包 getRect 时也能喂几何（Three camera fit）。
-      const tableHit = readProviderRectTable(provider, this);
-      if (tableHit) return tableHit;
+      if (typeof provider === 'object') {
+        const fn = typeof provider.getRect === 'function' ? provider.getRect
+          : typeof provider.query === 'function' ? provider.query
+            : typeof provider.getBoundingClientRect === 'function' ? provider.getBoundingClientRect
+              : null;
+        if (fn) {
+          const hit = fn.call(provider, this);
+          return hit && typeof hit === 'object' ? hit : null;
+        }
+        const rects = readProviderRectList(provider, this);
+        if (rects && rects.length) return rects[0];
+        // M901：provider 自带 boxes/rects 表（Map 或普通对象，按 nodeId/元素键）时
+        // 直接查表取真实盒，供宿主在未包 getRect 时也能喂几何（Three camera fit）。
+        const tableHit = readProviderRectTable(provider, this);
+        if (tableHit) return tableHit;
+      }
+      return null;
+    } finally {
+      endLayoutRead(guard);
     }
-    return null;
   }
   /** 多矩形来源：provider getClientRects/clientRects/getRects/rects；否则回退单矩形。 */
   _layoutRects() {
     const doc = this.ownerDocument;
     const provider = doc ? doc._layoutProvider : null;
     if (!provider) return null;
-    const raw = readProviderRectList(provider, this);
+    const guard = beginLayoutRead(doc);
+    let raw = null;
+    let fnHit = null;
+    let fnCalled = false;
+    try {
+      raw = readProviderRectList(provider, this);
+      if (raw === null && typeof provider === 'function') {
+        fnHit = provider(this);
+        fnCalled = true;
+      }
+    } finally {
+      endLayoutRead(guard);
+    }
     if (raw !== null) return raw.map((r) => normalizeLayoutRect(r));
-    if (typeof provider === 'function') {
-      const hit = provider(this);
-      if (hit && typeof hit === 'object' && typeof hit.length === 'number') {
+    if (fnCalled) {
+      if (fnHit && typeof fnHit === 'object' && typeof fnHit.length === 'number') {
         const out = [];
-        for (let i = 0; i < hit.length; i++) {
-          const item = hit[i];
+        for (let i = 0; i < fnHit.length; i++) {
+          const item = fnHit[i];
           if (item && typeof item === 'object') out.push(normalizeLayoutRect(item));
         }
         return out;
       }
-      return hit && typeof hit === 'object' ? [normalizeLayoutRect(hit)] : [];
+      return fnHit && typeof fnHit === 'object' ? [normalizeLayoutRect(fnHit)] : [];
     }
     const rect = this._layoutRect();
     return rect ? [normalizeLayoutRect(rect)] : [];

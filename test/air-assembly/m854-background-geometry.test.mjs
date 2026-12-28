@@ -146,9 +146,16 @@ test('M854 resolveBackgroundGeometry degrades invalid entries to defaults withou
   assert.equal(boxGeometry.borderInsets.left, 2);
 });
 
-test('M854 resolveBackgroundGeometry parses edge+offset 2-value positions (M854 fix)', () => {
-  // 'left 10px' is the 3-value form 'left 10px center'; 'top 10px' is
-  // 'center top 10px'. A length first stays a bare (x, y) pair.
+test('M854 resolveBackgroundGeometry parses 2-value positions (M1456 spec correction)', () => {
+  // M1456: CSS Backgrounds 3 §2.6 two-value semantics (canonical
+  // values.mjs parseBackgroundPosition): the first value is the horizontal
+  // position and the second the vertical one; "a combination of keyword and
+  // length or percentage cannot" be reordered. Example from the spec:
+  // `background-position: left 15px` = 0px, 15px. So `left 10px` is
+  // x=left(0), y=10px (NOT the 3-value edge-offset reading `left 10px
+  // center` the pre-M1456 duplicate grammar implemented); `top 10px` has a
+  // vertical keyword first in the two-value alternative (invalid CSS) and
+  // degrades to 0% 0%; `right 10px` is x=right (100-20 = 80), y=10px.
   const box = rect(0, 0, 100, 50);
   const tilesFor = (position, size = '20px 10px') => {
     const geometry = geometryFrom({
@@ -158,9 +165,9 @@ test('M854 resolveBackgroundGeometry parses edge+offset 2-value positions (M854 
     });
     return resolveLayerTileRects(box, geometry.layers[0], geometry, null, { viewport: VIEWPORT });
   };
-  assert.deepEqual(tilesFor('left 10px'), [rect(10, 20, 20, 10)]);
-  assert.deepEqual(tilesFor('top 10px'), [rect(40, 10, 20, 10)]);
-  assert.deepEqual(tilesFor('right 10px'), [rect(70, 20, 20, 10)]);
+  assert.deepEqual(tilesFor('left 10px'), [rect(0, 10, 20, 10)]);
+  assert.deepEqual(tilesFor('top 10px'), [rect(0, 0, 20, 10)]);
+  assert.deepEqual(tilesFor('right 10px'), [rect(80, 10, 20, 10)]);
   assert.deepEqual(tilesFor('10px 5px'), [rect(10, 5, 20, 10)]);
   // Same-axis keyword pairs are invalid and degrade to 0% 0%.
   assert.deepEqual(tilesFor('left right'), [rect(0, 0, 20, 10)]);

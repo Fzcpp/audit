@@ -580,13 +580,36 @@ export const INSTANCE_FLAGS = Object.freeze({
   CLIP_PATH: 128,
 });
 
+// M1461: adapt one canonical air-style `parseShadowList` layer record
+// (`{ offsetX, offsetY, blur, spread, color: { r, g, b, a }, inset }`) to the
+// runtime shadow layer shape (`{ x, y, blur, spread, color: [r, g, b, a],
+// inset }`). Geometry is finitized with blur clamped >= 0 and color channels
+// clamped to 0..1, matching the legacy hand-written mapping.
+function canonicalShadowLayerToRuntimeLayer(layer) {
+  const c = layer && typeof layer.color === 'object' && layer.color !== null ? layer.color : null;
+  return {
+    x: finiteOr(layer ? layer.offsetX : 0, 0),
+    y: finiteOr(layer ? layer.offsetY : 0, 0),
+    blur: Math.max(0, finiteOr(layer ? layer.blur : 0, 0)),
+    spread: finiteOr(layer ? layer.spread : 0, 0),
+    color: [
+      clamp01(c ? Number(c.r) : 0),
+      clamp01(c ? Number(c.g) : 0),
+      clamp01(c ? Number(c.b) : 0),
+      clamp01(c ? Number(c.a) : 0),
+    ],
+    inset: !!(layer && layer.inset === true),
+  };
+}
+
 // CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
 // `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
-// air-style's shadow parser. The static normalizer has no layout context, so
-// only px lengths resolve (relative units reject the declaration), matching
-// the animated endpoint parser. Spread/inset reject the declaration (CSS
-// text-shadow has neither). Layered `{ x, y, blur, color }` output keeps the
-// blur radius intact for glyph items and the renderer repack.
+// air-style's canonical `parseShadowList` owner. The static normalizer has no
+// layout context, so only px lengths resolve (relative units reject the
+// declaration), matching the animated endpoint parser. Spread/inset reject
+// the declaration (CSS text-shadow has neither). Layered `{ x, y, blur,
+// color }` output keeps the blur radius intact for glyph items and the
+// renderer repack.
 function parseTextShadowCssString(raw) {
   const text = String(raw).trim();
   if (!text || text.toLowerCase() === 'none') return [];
@@ -605,12 +628,9 @@ function parseTextShadowCssString(raw) {
     const y = Number(layer.offsetY);
     const blur = Number(layer.blur);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || blur < 0) continue;
-    const c = layer.color;
-    const color = c && typeof c === 'object'
-      ? [clamp01(Number(c.r)), clamp01(Number(c.g)), clamp01(Number(c.b)), clamp01(Number(c.a))]
-      : null;
-    if (!color || !color.every(Number.isFinite) || !(color[3] > 0)) continue;
-    out.push({ x, y, blur, color });
+    const runtime = canonicalShadowLayerToRuntimeLayer(layer);
+    if (!runtime.color.every(Number.isFinite) || !(runtime.color[3] > 0)) continue;
+    out.push({ x: runtime.x, y: runtime.y, blur: runtime.blur, color: runtime.color });
   }
   return out;
 }
@@ -3218,10 +3238,14 @@ function extractBackgroundColorDecl(decls) {
   return undefined;
 }
 
-// True when a box-shadow value carries a percentage in a length position (a bare
-// `10%` token or a `calc()/clamp()/min()/max()` length containing `%`). Percentages
-// inside color functions never reach here as length tokens: splitValueTokens keeps
-// the whole function as one token and parseColor owns those percents.
+// True when a box-shadow / text-shadow value carries a percentage in a length
+// position (a bare `10%` token or a `calc()/clamp()/min()/max()` length
+// containing `%`). Kept (M1461) as a spec guard around air-style
+// `parseShadowList`: its lengthCtx resolution accepts `%` lengths even though
+// CSS Backgrounds 3 / Text Decoration 3 forbid percentages in shadow <length>
+// slots, so the animated parser rejects them here. Uses the canonical
+// values.mjs tokenizer + parseLength; percentages inside color functions stay
+// one token and parseColor owns them.
 function shadowHasPercentageLength(text) {
   for (const layerText of splitTopLevel(text, ',')) {
     for (const tok of splitValueTokens(layerText.trim())) {
@@ -3275,14 +3299,7 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   // still interpolate, so only reject %-length tokens and %-bearing calc() expressions:
   // tokens that parse as lengths (`10%`, `calc(10% + 2px)`), never color functions.
   if (shadowHasPercentageLength(text)) return null;
-  return parsed.map((layer) => ({
-    x: finiteOr(layer.offsetX, 0),
-    y: finiteOr(layer.offsetY, 0),
-    blur: Math.max(0, finiteOr(layer.blur, 0)),
-    spread: finiteOr(layer.spread, 0),
-    color: [clamp01(layer.color.r), clamp01(layer.color.g), clamp01(layer.color.b), clamp01(layer.color.a)],
-    inset: layer.inset === true,
-  }));
+  return parsed.map((layer) => canonicalShadowLayerToRuntimeLayer(layer));
 }
 
 function mixAnimatedShadowLists(l0, l1, f, discreteFlip) {

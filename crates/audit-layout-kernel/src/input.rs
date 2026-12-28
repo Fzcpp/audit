@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+#[path = "paint_order.rs"]
+pub(crate) mod paint_order;
+
 /// M1217: single-table colspan/rowspan cap. Grid/table code allocates
 /// occupancy grids of `row_span x col_span` cells, so an uncapped span
 /// from untrusted JSON (or the binary ABI) would force a multi-GiB

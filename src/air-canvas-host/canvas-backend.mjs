@@ -229,6 +229,7 @@
 //   throws, never paints.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
+import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 
 export const CANVAS_DEFAULT_WIDTH = 300;
 export const CANVAS_DEFAULT_HEIGHT = 150;
@@ -260,49 +261,41 @@ export function shadowHaloExtent(shadowBlur) {
 }
 
 // Parse a CSS color's alpha channel for the enhanced shadowColor tracker.
-// Returns the alpha in [0, 1] for rgba()/rgb() with an alpha argument,
-// #rgb/#rgba/#rrggbb/#rrggbbaa hex, and the named colors this backend
-// treats as fully transparent ('' / 'transparent' / rgba(0,0,0,0) /
-// #00000000, mirroring contextHasShadowOrFilter). Opaque named colors and
-// every other parseable opaque form return 1. Anything unparseable
-// (hostile toString, non-string, malformed) returns NaN so callers apply
-// the spec ignore rule instead of guessing. Alpha is reported exactly as
-// written — never forced to 1 — because the shadow composites source-over
-// with this alpha (a forced 1 would double-brighten light glow colors).
+// Returns the alpha in [0, 1] for every color the canonical parser
+// (air-style/values.mjs parseColor, M1464 single owner) resolves —
+// hex, rgb()/rgba() comma and space/slash, hsl()/hsla(), hwb(),
+// lab()/lch()/oklab()/oklch(), color(srgb ...), color-mix in
+// srgb/srgb-linear, transparent and the canonical named subset —
+// plus the backend's transparent sentinels ('' / 'transparent' /
+// rgba(0,0,0,0) / #00000000, mirroring contextHasShadowOrFilter).
+// Opaque named colors outside the canonical subset and every other
+// plain identifier (currentColor / system keyword) return 1: the host
+// parser owns that verdict. Anything else unparseable (hostile
+// toString, non-string, malformed) returns NaN so callers apply the
+// spec ignore rule instead of guessing. Alpha is reported exactly as
+// written — never forced to 1 — because the shadow composites
+// source-over with this alpha (a forced 1 would double-brighten
+// light glow colors). #rgb/#rgba 4-digit hex alpha keeps the
+// historical nibble/15 reading (canonical hex duplicates nibbles to
+// /255, i.e. 8/15 for #0ff8; both forms agree to <1e-12 there but the
+// tracker historically reported a/15, so that branch stays local).
 export function parseShadowColorAlpha(color) {
   try {
     if (typeof color !== 'string') return NaN;
     const s = color.trim().toLowerCase();
-    if (s === '') return 0;
-    if (s === 'transparent') return 0;
+    if (s === '' || s === 'transparent') return 0;
     if (s.startsWith('#')) {
       const hex = s.slice(1);
-      if (!/^[0-9a-f]+$/.test(hex)) return NaN;
-      if (hex.length === 3 || hex.length === 6) return 1;
-      if (hex.length === 4) return parseInt(hex[3], 16) / 15;
-      if (hex.length === 8) return parseInt(hex.slice(6, 8), 16) / 255;
-      return NaN;
-    }
-    const fn = /^rgba?\(([^)]*)\)$/.exec(s);
-    if (fn) {
-      const parts = fn[1].split(/[\s,/]+/).filter(Boolean);
-      if (parts.length !== 3 && parts.length !== 4) return NaN;
-      for (let i = 0; i < 3; i += 1) {
-        const channel = parts[i].endsWith('%') ? parseFloat(parts[i]) : Number(parts[i]);
-        if (!Number.isFinite(channel)) return NaN;
+      if (hex.length === 4 && /^[0-9a-f]{4}$/.test(hex)) {
+        return parseInt(hex[3], 16) / 15;
       }
-      if (parts.length === 3) return 1;
-      const alphaRaw = parts[3];
-      if (alphaRaw.endsWith('%')) {
-        const pct = parseFloat(alphaRaw);
-        return Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : NaN;
-      }
-      const alpha = Number(alphaRaw);
-      return Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : NaN;
     }
-    // Any other non-empty identifier (named color / currentColor / system
-    // keyword): the host parser owns the verdict. Report opaque (1) only
-    // for a plain identifier token; anything else is unparseable here.
+    const parsed = parseCanonicalColor(color, null);
+    if (parsed) return parsed.a;
+    // Any other non-empty identifier (named color outside the canonical
+    // subset / currentColor / system keyword): the host parser owns the
+    // verdict. Report opaque (1) only for a plain identifier token;
+    // anything else is unparseable here.
     return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
   } catch {
     return NaN;

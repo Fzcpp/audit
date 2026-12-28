@@ -46,10 +46,12 @@
  *   `bounds` is the scroll-subtracted screen rect (M769 P2-1): geometry is
  *   shifted by `-scroll` (from `plan.viewport.scrollX/scrollY` or per-call
  *   `scrollX/scrollY`, CSS px) before scaling, or the mask paints offset by
- *   exactly the scroll amount. A polygon over the 64-point shader bound
- *   (`MAX_MASK_POINTS`) degrades per-item (M769 P2-5): that item is skipped
- *   with reason `mask-polygon-too-large` and the rest still composite —
- *   every other invalid mask still fails the whole pass closed. Dual input
+ *   exactly the scroll amount. Polygon masks up to the 4096-point domain
+ *   ceiling (`MAX_MASK_POINTS`) composite through the texture-backed mask
+ *   table in `blur.mjs` (no 64-point uniform cap, M1476); a polygon over the
+ *   ceiling fails the whole pass closed with a structured
+ *   `MASK_POINTS_EXCEEDED` error — invalid masks never silently skip the
+ *   effect or draw unmasked blur. Dual input
  *   paths (M769 P2-4): `plan.items` and `plan.backdropBlurs` are the same
  *   items; `backdropBlurs` mirrors built by render-plan carry only
  *   `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity, ... }` (no
@@ -141,6 +143,7 @@ export const BACKDROP_BLUR_ERROR_CODES = Object.freeze({
   INVALID_PLAN: 'ERR_AIR_BACKDROP_BLUR_INVALID_PLAN',
   INVALID_BOUNDS: 'ERR_AIR_BACKDROP_BLUR_INVALID_BOUNDS',
   INVALID_ITEM: 'ERR_AIR_BACKDROP_BLUR_INVALID_ITEM',
+  MASK_POINTS_EXCEEDED: 'ERR_AIR_BACKDROP_BLUR_MASK_POINTS_EXCEEDED',
   INVALID_ALGORITHM: 'ERR_AIR_BACKDROP_BLUR_INVALID_ALGORITHM',
   PASS_FAILED: 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED',
   DISPOSED: 'ERR_AIR_BACKDROP_BLUR_DISPOSED',
@@ -538,9 +541,10 @@ function parseRadii(rawRadius, width, height, scale) {
 // numbers; symbolic length records fail closed in normalizeBackdropMask).
 // Returns the blur.mjs normalized shape scaled by `scale`, or null for the
 // legacy rounded-rect radii mask. Failures are structured INVALID_ITEM —
-// except a polygon over the 64-point shader bound, which returns
-// `{ oversize: true, pointCount, mask }` so the caller can skip just this
-// item (M769 P2-5) instead of blanking every backdrop panel.
+// except a polygon over the MAX_MASK_POINTS (4096) domain ceiling, which is a
+// structured MASK_POINTS_EXCEEDED failure (M1476: fail fast, never skip the
+// item and never composite it unmasked). Polygons up to the ceiling use the
+// texture-backed mask table in blur.mjs and composite normally.
 // `itemMaskOffset` carries the scroll shift (CSS px): resolvedClipPath and
 // absolute polygon clipPath are layout coords, so they shift by `-scroll`;
 // an explicit `item.mask` may already be in screen coords — it shifts only
@@ -569,7 +573,13 @@ function parseItemMask(item, scale, label, itemMaskOffset) {
     const points = candidate && typeof candidate === 'object' ? candidate.points : undefined;
     const pointCount = points && typeof points.length === 'number' ? points.length : null;
     if (candidate && candidate.type === 'polygon' && pointCount !== null && pointCount > MAX_MASK_POINTS) {
-      return { oversize: true, pointCount, mask: candidate, reason: 'mask-polygon-too-large', message };
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED,
+        `${label}: polygon clip mask has ${pointCount} points, exceeding the ${MAX_MASK_POINTS} point domain ceiling`,
+        { mask: candidate, pointCount, maxMaskPoints: MAX_MASK_POINTS },
+        err,
+        RangeError,
+      );
     }
     throw createBackdropBlurPassError(
       BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
@@ -1350,12 +1360,9 @@ function computeRegionFromItem(item, context) {
   // any GL work; the normalized shape rides along to the composite-back step.
   // Scroll shift (P2-1): resolved geometry is layout coords; `bounds` is the
   // screen rect, so shift by -scroll before scaling.
-  const parsedMask = parseItemMask(item, scale, label, context.maskOffset || null);
-  const maskOversize = Boolean(parsedMask && parsedMask.oversize);
-  const mask = maskOversize ? null : parsedMask;
-  const maskSkipReason = maskOversize ? 'mask-polygon-too-large' : null;
-  const skipped = skipForRegion || maskOversize;
-  const finalReason = skipForRegion ? reason : maskSkipReason;
+  const mask = parseItemMask(item, scale, label, context.maskOffset || null);
+  const skipped = skipForRegion;
+  const finalReason = reason;
   // resolveBackdropBlurUnits is intentionally algorithm-independent: the
   // CSS->sigma mapping (factor 1) is the same for gaussian and kawase;
   // each executor branch converts blurPx to its own kernel internally.
@@ -1372,8 +1379,8 @@ function computeRegionFromItem(item, context) {
     radii: radii.slice(),
     mask,
     maskType: mask ? mask.type : 'rounded-rect',
-    maskOversize,
-    maskPointCount: maskOversize ? parsedMask.pointCount : (mask && mask.type === 'polygon' ? mask.points.length : null),
+    maskOversize: false,
+    maskPointCount: mask && mask.type === 'polygon' ? mask.points.length : null,
     blurCss,
     blurPx,
     blur: blurPx,

@@ -69,9 +69,22 @@ test('filters: hue-rotate angles are not normalized modulo 360 (animations beyon
 });
 
 test('filters: parseCssFilter records unsupported functions and rejects invalid or nested arguments', () => {
+  // M1454: canonical parseFilterList parses drop-shadow into an executable
+  // structured record; it is no longer reported unsupported.
   const ds = parseCssFilter('drop-shadow(0 5px 6px rgba(0,0,0,0.35))');
-  assert.equal(ds.supported, false);
-  assert.ok(ds.unsupported.includes('drop-shadow'));
+  assert.equal(ds.supported, true);
+  assert.deepEqual(ds.unsupported, []);
+  assert.equal(ds.functions.length, 1);
+  assert.equal(ds.functions[0].name, 'drop-shadow');
+  assert.equal(ds.functions[0].value.type, 'drop-shadow');
+  assert.equal(ds.functions[0].value.offsetX, 0);
+  assert.equal(ds.functions[0].value.offsetY, 5);
+  assert.equal(ds.functions[0].value.blur, 6);
+  approxArray(
+    [ds.functions[0].value.color.r, ds.functions[0].value.color.g, ds.functions[0].value.color.b, ds.functions[0].value.color.a],
+    [0, 0, 0, 0.35],
+    1e-12,
+  );
 
   const u = parseCssFilter('url("filter.svg#blur")');
   assert.equal(u.supported, false);
@@ -87,8 +100,6 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
     'contrast(-1)',
     'saturate(-0.5)',
     'blur(-4px)',
-    'blur(4em)',
-    'blur(calc(2px))',
     'brightness(abc)',
     'grayscale(0.5) garbage',
     'brightness(0.5',
@@ -99,6 +110,13 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
     assert.equal(r.supported, false, `expected unsupported for ${bad}`);
     assert.ok(r.unsupported.length > 0, `unsupported list populated for ${bad}`);
   }
+
+  // Canonical values.mjs length grammar: font-relative and calc() lengths are
+  // valid CSS <length> values and resolve to px (blur(4em) -> 64px at 16px default).
+  assert.equal(parseCssFilter('blur(4em)').supported, true);
+  assert.equal(parseCssFilter('blur(4em)').blurPx, 64);
+  assert.equal(parseCssFilter('blur(calc(2px))').supported, true);
+  assert.equal(parseCssFilter('blur(calc(2px))').blurPx, 2);
 });
 
 test('filters: FILTER_MAX_OPS counts only color matrix steps; opacity() always folds into alpha and never reports chain>8', () => {

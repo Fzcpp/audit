@@ -2276,6 +2276,9 @@ export function createAirRuntime(deps) {
   // `normalizeLayoutBox` keeps only {x,y,w,h,contentW}, so the frame spans are
   // recovered here for paint-time width choices. Returns null when the raw
   // box carries no usable line frames (legacy/array boxes, no layout access).
+  // M1441: frames also expose the settled line y (absolute layout coords) and
+  // the per-line text slice js-layout attaches non-enumerably (`line.text`),
+  // enabling multi-line settled-frame paint.
   function readLayoutLineFramesOf(node) {
     if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
     let raw;
@@ -2298,9 +2301,135 @@ export function createAirRuntime(deps) {
       const x = Number(line.x);
       const w = Number(line.w !== undefined ? line.w : line.width);
       if (!Number.isFinite(x) || !Number.isFinite(w)) return null;
-      frames.push({ x, w });
+      const frame = { x, w };
+      const y = Number(line.y);
+      if (Number.isFinite(y)) frame.y = y;
+      const h = Number(line.h !== undefined ? line.h : line.height);
+      if (Number.isFinite(h) && h > 0) frame.h = h;
+      if (typeof line.text === 'string') frame.text = line.text;
+      frames.push(frame);
     }
     return frames;
+  }
+
+  // M1441: a multi-line text node whose layout already settled >= 2 line
+  // frames with per-line text slices must be painted line by line at those
+  // settled frames. Re-running layoutText on the whole fragment against the
+  // container width (the M1243 single-line fallback) collapses an inline-split
+  // run (e.g. sheep .tagline tail after <b>) back into one over-wide line.
+  function stripWhitespaceForLineMatch(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, '');
+  }
+
+  function readSettledMultiLinePlan(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
+    let raw = null;
+    if (typeof layoutOfFn === 'function') {
+      try {
+        raw = layoutOfFn(node);
+      } catch (_rawError) {
+        raw = null;
+      }
+    }
+    try {
+      if (raw && typeof raw === 'object' && raw.ellipsis === true) return null;
+    } catch (_ellipsisError) {
+      return null;
+    }
+    const frames = readLayoutLineFramesOf(node);
+    if (!frames || frames.length < 2) return null;
+    let combined = '';
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
+      if (!Number.isFinite(frame.y) || typeof frame.text !== 'string') return null;
+      combined += frame.text;
+    }
+    const fullText = nodeTextContent(node);
+    const visibleCombined = stripWhitespaceForLineMatch(combined);
+    if (!visibleCombined || visibleCombined !== stripWhitespaceForLineMatch(fullText)) return null;
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const boxX = rect ? finiteOr(rect.x, finiteOr(raw && raw.x, 0)) : finiteOr(raw && raw.x, 0);
+    const boxY = rect ? finiteOr(rect.y, finiteOr(raw && raw.y, 0)) : finiteOr(raw && raw.y, 0);
+    return { frames, fullText, boxX, boxY };
+  }
+
+  function shiftGlyphForLine(glyph, dx, lineIndex) {
+    if (!glyph || typeof glyph !== 'object') return glyph;
+    const out = { ...glyph, x: finiteOr(glyph.x, 0) + dx, lineIndex };
+    if (glyph.hidden === true) {
+      try {
+        Object.defineProperty(out, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
+      } catch (_hiddenError) { /* ignore */ }
+    }
+    if (glyph.collapsed === true) {
+      try {
+        Object.defineProperty(out, 'collapsed', { value: true, enumerable: false, writable: true, configurable: true });
+      } catch (_collapsedError) { /* ignore */ }
+    }
+    return out;
+  }
+
+  function paintSettledMultiLine(method, thisArg, node, ctx, plan) {
+    let baseOptions;
+    try {
+      baseOptions = layoutOptionsFor(node, ctx);
+    } catch (_optionsError) {
+      return null;
+    }
+    const mergedLines = [];
+    let maxRight = 0;
+    let maxHeight = 0;
+    let totalGlyphs = 0;
+    let lineIndex = 0;
+    for (let i = 0; i < plan.frames.length; i += 1) {
+      const frame = plan.frames[i];
+      const options = { ...baseOptions, text: frame.text, textAlign: 'left' };
+      delete options.maxWidth;
+      delete options.width;
+      let result;
+      try {
+        result = method.call(thisArg, options);
+      } catch (_lineLayoutError) {
+        return null;
+      }
+      if (!result || typeof result !== 'object' || !Array.isArray(result.lines)) return null;
+      if (result.lines.length !== 1) return null;
+      const local = result.lines[0];
+      if (!local || typeof local !== 'object') return null;
+      const rawGlyphs = Array.isArray(local.glyphs) ? local.glyphs : [];
+      const shiftX = frame.x - plan.boxX;
+      const frameY = frame.y - plan.boxY;
+      const localBaseline = finiteOr(local.baselineY, 0);
+      const glyphs = rawGlyphs.map((glyph) => shiftGlyphForLine(glyph, shiftX, lineIndex));
+      const shifted = {
+        ...local,
+        x: shiftX,
+        y: frameY,
+        baselineY: frameY + localBaseline,
+        lineIndex,
+        glyphs,
+      };
+      mergedLines.push(shifted);
+      totalGlyphs += glyphs.length;
+      const localW = finiteOr(local.width !== undefined ? local.width : local.w, finiteOr(frame.w, 0));
+      const right = shiftX + localW;
+      if (right > maxRight) maxRight = right;
+      const localH = finiteOr(local.height, finiteOr(frame.h, 0));
+      if (frameY + localH > maxHeight) maxHeight = frameY + localH;
+      lineIndex += 1;
+    }
+    if (mergedLines.length === 0) return null;
+    const width = Math.max(0, maxRight);
+    const height = Math.max(0, maxHeight);
+    return {
+      text: plan.fullText,
+      visualText: plan.fullText,
+      lines: mergedLines,
+      rect: { width, height },
+      width,
+      height,
+      glyphCount: totalGlyphs,
+    };
   }
 
   const gradientTableBuilder = createGradientTableBuilder();
@@ -2726,6 +2855,16 @@ export function createAirRuntime(deps) {
     return function provideTextRuns(node, ctx) {
       if (!node || typeof node !== 'object') return null;
       if (!looksLikeTextNode(node)) return null;
+      if (optionsFirst) {
+        // M1441: layout already split and settled >= 2 lines with per-line
+        // text slices — paint each settled frame independently instead of
+        // re-wrapping the whole fragment at the container width.
+        const settledPlan = readSettledMultiLinePlan(node, ctx);
+        if (settledPlan) {
+          const settledResult = paintSettledMultiLine(method, thisArg, node, ctx, settledPlan);
+          if (settledResult) return adaptLayoutResult(node, ctx, settledResult);
+        }
+      }
       const callOptionsForm = () => method.call(thisArg, layoutOptionsFor(node, ctx));
       const callLegacyForm = () => method.call(thisArg, node, ctx);
       const attempts = optionsFirst
