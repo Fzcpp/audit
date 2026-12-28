@@ -539,7 +539,6 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
     'src/platform/wx/wx-mount-renderer.mjs',
     'src/platform/wx/wx-engine-boot.mjs',
     'src/platform/wx/wx-engine-mount-timing.mjs',
-    'src/ir-wx/air1-pool-view.mjs',
     'src/ir-loader/format.mjs',
     'src/ir-loader/load-template.mjs',
     'src/ir/container.mjs',

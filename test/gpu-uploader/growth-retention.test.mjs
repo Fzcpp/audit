@@ -248,7 +248,7 @@ test('mergeByteRanges: unordered, overlapping, touching, duplicate and zero-leng
 
 test('mergeByteRanges gap boundary at DEFAULT_MERGE_GAP_BYTES=64 and align/maxByteLength clamping', () => {
   assert.equal(DEFAULT_MERGE_GAP_BYTES, 64);
-  // gap = 80 - 16 = 64 -> merges at <= 64 (matches scene-assembler/dirty-upload mergeByteRanges contract)
+  // gap = 80 - 16 = 64 -> merges at <= 64 (mergeByteRanges gap contract)
   assert.deepEqual(mergeByteRanges([[80, 96], [0, 16]], { gapBytes: DEFAULT_MERGE_GAP_BYTES }), [[0, 96]]);
   // gap = 81 - 16 = 65 -> stays separate
   assert.deepEqual(mergeByteRanges([[0, 16], [81, 96]], { gapBytes: DEFAULT_MERGE_GAP_BYTES }), [[0, 16], [81, 96]]);

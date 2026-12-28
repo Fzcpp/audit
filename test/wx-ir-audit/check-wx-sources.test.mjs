@@ -345,16 +345,14 @@ test('stripCommentsAndStrings pure function masks comments and strings while pre
 test('CLI rejects invalid arguments and missing paths with exit code 2, and supports --help', () => {
   assert.equal(runCliProcess([], AUDIT_DIR).status, 2);
   assert.equal(runCliProcess(['/nonexistent/path/that/does/not/exist-12345'], AUDIT_DIR).status, 2);
-  assert.equal(runCliProcess(['--unknown-flag', 'src/ir-wx'], AUDIT_DIR).status, 2);
+  assert.equal(runCliProcess(['--unknown-flag', 'src/ir'], AUDIT_DIR).status, 2);
   assert.equal(runCliProcess(['--help'], AUDIT_DIR).status, 0);
   assert.throws(() => parseCheckWxSourcesArgs(['--out']), /requires a value/);
 });
 
-test('LF hygiene and zero dynamic-code or native-codec literals in src/ir-wx, tools/wx-ir-audit, and wx test files', () => {
+test('LF hygiene and zero dynamic-code or native-codec literals in tools/wx-ir-audit and wx test files', () => {
   const dirs = [
-    path.join(AUDIT_DIR, 'src', 'ir-wx'),
     path.join(AUDIT_DIR, 'tools', 'wx-ir-audit'),
-    path.join(AUDIT_DIR, 'test', 'ir-wx'),
     path.join(AUDIT_DIR, 'test', 'wx-ir-audit'),
   ];
   const FORBIDDEN = [EVAL_CALL, NEW_FN, TD, TE];

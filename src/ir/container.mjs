@@ -327,8 +327,8 @@ export function openContainer(arrayBuffer, options = {}) {
     // P2-1 layering (SPEC §8.7.3): this generic guard checks the *declared*
     // product only. Sections whose own deeper layer owns an exact expected
     // stride must surface that layer's rejection instead of this generic
-    // message: SEC_STRINGS (0x0002) must have stride 0 (air1-pool-view /
-    // load-template), and the LK2 sections 0x0011..0x0013 must match their
+    // message: SEC_STRINGS (0x0002) must have stride 0 (string-pool /
+    // load-template layer), and the LK2 sections 0x0011..0x0013 must match their
     // bake schemas (lk2-sections). Those shapes therefore fall through by
     // default; every other section type stays fail-closed here. Explicit
     // opt-outs (allowInconsistentStrideCount / validateStrideCount:false)
