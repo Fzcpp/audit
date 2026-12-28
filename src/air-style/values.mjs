@@ -19,6 +19,28 @@ import { UNIT } from '../air-contracts/style-contract.mjs';
 import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
 import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
 
+export {
+  CSS_TRANSFORM_DETERMINANT_EPSILON,
+  CSS_TRANSFORM_IDENTITY,
+  CSS_TRANSFORM_ZERO_EPSILON,
+  applyCssTransformMatrix,
+  applyCssTransformPercent,
+  composeCssTransformMatrix,
+  computeCssTransformMatrix,
+  invertCssTransformMatrix,
+  isIdentityCssTransformMatrix,
+  multiplyCssTransformMatrices,
+  normalizeCssTransformMatrix,
+  parseCssTransformList,
+  parseCssTransformOrigin,
+  readCssStyleTransform,
+  readCssTransformOriginField,
+  readCssTransformPercentCoeffs,
+  resolveCssTransformPercentMatrix,
+  resolveCssTransformRef,
+  transformCssRectAabb,
+} from '../air-contracts/transform-parse.mjs';
+
 export const VAR_MAX_DEPTH = 10;
 const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
 

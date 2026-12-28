@@ -18,6 +18,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
@@ -31,13 +32,17 @@ import {
   createMockGL2,
   readFontShaperWasm,
   buildTestTtf,
+  decodeNewInstances,
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const VP = { width: 300, height: 200 };
 const CPS = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 8230];
+const ELLIPSIS = '…';
+const ELLIPSIS_CODE_POINT = 8230;
 const ELLIPSIS_CSS = '.c{width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:10px}';
 const NO_ELLIPSIS_CSS = '.c{width:60px;overflow:hidden;white-space:nowrap;font-size:10px}';
+const LETTERSPACING_CSS = '.c{width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:10px;letter-spacing:2px}';
 
 function findByTag(node, tag) {
   if (!node || typeof node !== 'object') return null;
@@ -50,9 +55,11 @@ function findByTag(node, tag) {
 }
 
 function buildAssembly(options = {}) {
+  const gl = createMockGL2({});
+  const viewport = options.viewport || VP;
   const platform = createFakePlatform({
-    gl: createMockGL2({}),
-    viewport: { ...VP, dpr: 1 },
+    gl,
+    viewport: { ...viewport, dpr: 1 },
   });
   const handle = createAir1RuntimeAssembly({
     platform,
@@ -61,8 +68,9 @@ function buildAssembly(options = {}) {
     html: options.html || '<div class="c">ABCDEFGHIJ</div>',
     cssTexts: options.cssTexts,
     layoutOptions: options.layoutOptions,
+    viewport,
   });
-  return { platform, handle };
+  return { platform, handle, gl };
 }
 
 function closeHandle(handle) {
@@ -222,8 +230,8 @@ test('M790 engine truncates the nowrap line when the assembly hook declares elli
 // Assembly playout (runtime frame path)
 // ---------------------------------------------------------------------------
 
-test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint truncated by M850)', async () => {
-  const { handle } = buildAssembly({ cssTexts: [ELLIPSIS_CSS] });
+test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint truncated by M850/M1439)', async () => {
+  const { handle, gl } = buildAssembly({ cssTexts: [ELLIPSIS_CSS] });
   try {
     assert.equal((await handle.ready).ok, true);
     const result = handle.renderFrame(10);
@@ -231,10 +239,37 @@ test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint trun
     const box = handle.runtime.getLayoutBox(textNodeOf(handle));
     assert.ok(box, 'text box exposed after frame');
     assert.equal(box.w, 60, 'runtime text box clamped to the 60px container');
-    // Paint gap closed by M850: at this fixture advance (8px/glyph, 60px
-    // edge) the truncated paint draws 4 prefix glyphs + the U+2026 quad = 5
-    // glyphs instead of the full 7-glyph run (render-plan truncateRunGlyphs).
-    assert.equal(result.drawnGlyphs, 5, 'ellipsis paint truncated: 4 prefix glyphs + U+2026');
+    // M1439: the fixture shaper advances 10px/glyph (A->B kern -0.5px), so the
+    // pen fit 49.5 (ABCDE) + 10 (U+2026) = 59.5 <= 60 accepts 5 prefix glyphs
+    // and appends the genuine U+2026 glyph — 6 painted glyphs, matching layout's
+    // ellipsisText "ABCDE…" (previously 4 prefix glyphs + the overflowing G/F
+    // glyph's bitmap proxy).
+    assert.equal(result.drawnGlyphs, 6, 'ellipsis paint truncated: 5 prefix glyphs + real U+2026');
+    const ellipsisInfo = handle.atlas.getGlyph(ELLIPSIS_CODE_POINT);
+    assert.ok(ellipsisInfo, 'U+2026 rasterized into the atlas on demand by the paint probe');
+    const glyphs = decodeNewInstances(gl).filter((inst) => inst.params[0] === RENDER_KIND.GLYPH);
+    assert.equal(glyphs.length, 6, 'five prefix glyph quads + one U+2026 quad');
+    const lastGlyph = glyphs[glyphs.length - 1];
+    const ellipsisUv = [ellipsisInfo.u0, ellipsisInfo.v0, ellipsisInfo.u1, ellipsisInfo.v1];
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(Math.abs(lastGlyph.uv[i] - ellipsisUv[i]) < 1e-5,
+        `last glyph UV[${i}]=${lastGlyph.uv[i]} matches real U+2026 ${ellipsisUv[i]}`);
+    }
+    // The last quad must not reuse the bitmap of any letter dropped by truncation.
+    for (const cp of [70, 71, 72, 73, 74]) {
+      const dropped = handle.atlas.getGlyph(cp);
+      assert.ok(dropped, `dropped letter U+${cp.toString(16)} is in the atlas`);
+      assert.notEqual(lastGlyph.uv[0], dropped.u0, `last glyph does not reuse U+${cp.toString(16)} UV`);
+      assert.ok(Math.abs(lastGlyph.uv[0] - ellipsisUv[0]) < Math.abs(dropped.u0 - ellipsisUv[0]) + 1e-9);
+    }
+    // Appended cell sits at pen end of E (49.5) + cell bearing (-2) = 47.5.
+    assert.ok(Math.abs(lastGlyph.posSize[0] - 47.5) <= 0.5, `ellipsis cell x (${lastGlyph.posSize[0]})`);
+    assert.ok(Math.abs(lastGlyph.posSize[1] - (-3)) <= 0.5, `ellipsis cell y (${lastGlyph.posSize[1]})`);
+    assert.ok(Math.abs(lastGlyph.posSize[2] - 14) <= 0.5, `ellipsis cell w (${lastGlyph.posSize[2]})`);
+    assert.ok(Math.abs(lastGlyph.posSize[3] - 14) <= 0.5, `ellipsis cell h (${lastGlyph.posSize[3]})`);
+    const textRuns = handle.runtime.getDiagnostics().renderedRuns.filter((run) => run.kind === 'text');
+    assert.equal(textRuns.length, 1);
+    assert.equal(textRuns[0].text, `ABCDE${ELLIPSIS}`, 'textRuns mirror carries layout ellipsisText prefix');
   } finally {
     closeHandle(handle);
   }
@@ -294,6 +329,79 @@ test('M790 raw layout flags ellipsis only with the resolver declaration (mutatio
     assert.ok(raw);
     assert.equal(raw.ellipsis, true, 'dropping the assembly hook turns this red');
     assert.equal(raw.w, 60);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// M1439: real U+2026 quad UV/advance on the assembled frame path
+// ---------------------------------------------------------------------------
+
+test('M1439 assembled frame with letter-spacing paints layout prefix "ABCD…" with the real U+2026 quad', async () => {
+  const { handle, gl } = buildAssembly({ cssTexts: [LETTERSPACING_CSS] });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    // 12px pen steps (10px advance + 2px letter-spacing): 4 prefix glyphs (48px) + 12px
+    // ellipsis advance = 60px fits, matching layout's ellipsisText "ABCD…".
+    assert.equal(result.drawnGlyphs, 5, '4 prefix glyphs + real U+2026');
+    const ellipsisInfo = handle.atlas.getGlyph(ELLIPSIS_CODE_POINT);
+    assert.ok(ellipsisInfo, 'U+2026 rasterized into the atlas by the paint probe');
+    const glyphs = decodeNewInstances(gl).filter((inst) => inst.params[0] === RENDER_KIND.GLYPH);
+    assert.equal(glyphs.length, 5);
+    const last = glyphs[glyphs.length - 1];
+    const ellipsisUv = [ellipsisInfo.u0, ellipsisInfo.v0, ellipsisInfo.u1, ellipsisInfo.v1];
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(Math.abs(last.uv[i] - ellipsisUv[i]) < 1e-5, `letter-spaced ellipsis UV[${i}]`);
+    }
+    // Pen position of the ellipsis cell: 47.5 (A 0, B 12, C 23.5, D 35.5, U+2026 47.5) - 2 bearing.
+    assert.ok(Math.abs(last.posSize[0] - 45.5) <= 0.5, `letter-spaced ellipsis cell x (${last.posSize[0]})`);
+    const textRuns = handle.runtime.getDiagnostics().renderedRuns.filter((run) => run.kind === 'text');
+    assert.equal(textRuns.length, 1);
+    assert.equal(textRuns[0].text, `ABCD${ELLIPSIS}`);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M1439 assembled frame: 20 same-font ellipsized nodes share one synthetic U+2026 probe', async () => {
+  const html = Array.from({ length: 20 }, () => '<div class="c">ABCDEFGHIJ</div>').join('');
+  const { handle, gl, platform } = buildAssembly({
+    html,
+    cssTexts: [ELLIPSIS_CSS],
+    viewport: { width: 300, height: 420 },
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    let probeShapes = 0;
+    const originalEmit = handle.fontEngine.emitGlyphQuads;
+    handle.fontEngine.emitGlyphQuads = function wrappedEmitGlyphQuads(options) {
+      const lineGlyphs = options && options.lines && options.lines[0] && options.lines[0].glyphs;
+      if (Array.isArray(lineGlyphs) && lineGlyphs.length === 2
+        && lineGlyphs.every((glyph) => glyph && glyph.codePoint === ELLIPSIS_CODE_POINT)) {
+        probeShapes += 1;
+      }
+      return originalEmit.call(this, options);
+    };
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(result.drawnGlyphs, 120, '20 truncated nodes x (5 prefix + real U+2026)');
+    assert.equal(probeShapes, 1, 'one synthetic "……" shape shared by all 20 same-font nodes');
+    assert.equal(platform.__state.rasterizeCalls.filter((call) => call.codePoint === ELLIPSIS_CODE_POINT).length, 1);
+    const ellipsisInfo = handle.atlas.getGlyph(ELLIPSIS_CODE_POINT);
+    assert.ok(ellipsisInfo);
+    const glyphs = decodeNewInstances(gl).filter((inst) => inst.params[0] === RENDER_KIND.GLYPH);
+    assert.equal(glyphs.length, 120);
+    for (let node = 0; node < 20; node += 1) {
+      const last = glyphs[node * 6 + 5];
+      assert.ok(Math.abs(last.uv[0] - ellipsisInfo.u0) < 1e-5, `node ${node} ellipsis UV`);
+      assert.ok(Math.abs(last.posSize[0] - 47.5) <= 0.5, `node ${node} ellipsis cell x (${last.posSize[0]})`);
+    }
+    const textRuns = handle.runtime.getDiagnostics().renderedRuns.filter((run) => run.kind === 'text');
+    assert.equal(textRuns.length, 20);
+    assert.ok(textRuns.every((run) => run.text === `ABCDE${ELLIPSIS}`));
   } finally {
     closeHandle(handle);
   }
