@@ -419,40 +419,62 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if if crate::layout::WASM_BODY6_FAST { style_value.is_table_container() } else { self.is_table_container(index) } {
             return self.table_natural_width(index, containing_width, font);
         }
-        // flex 容器的 max-content 按 inline 序列算：文本段用**裁掉首尾空白**的宽度
+        // flex 容器的 max-content 按实际 flex 子项算：文本段用**裁掉首尾空白**的宽度
         // （匿名 flex item 就是裁过的，直接拿 text_metrics 会多算一截空白），
         // 行方向是各 item 之和 + gap；列方向取最宽的那一项。
+        // ABI v2 行内树流下子项不在 inline 条目表里（文本是独立子行），inline 序列为空时
+        // 必须回退到 kids（与 flex_layout 的 entries→kids 回退同源），否则 inline-flex /
+        // 绝对定位 flex 的 shrink-to-fit 宽恒为 0，子项被压塌。
         if if crate::layout::WASM_BODY6_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) } {
             let row_flex = if crate::layout::WASM_BODY6_FAST { style_value.keyword("flexDirection", "row") } else { self.keyword(index, "flexDirection", "row") }.starts_with("row");
             let mut single = 0.0f32;
             let mut total = 0.0f32;
             let mut count = 0usize;
-            for entry in self.inline_of(index) {
-                let outer = match entry {
-                    InlineEntry::Text { width, trim_width, .. } => {
-                        let trimmed = trim_width.unwrap_or(*width);
-                        if trimmed <= 0.01 {
-                            continue;
+            let entries = self.inline_of(index);
+            if !entries.is_empty() {
+                for entry in entries {
+                    let outer = match entry {
+                        InlineEntry::Text { width, trim_width, .. } => {
+                            let trimmed = trim_width.unwrap_or(*width);
+                            if trimmed <= 0.01 {
+                                continue;
+                            }
+                            trimmed
                         }
-                        trimmed
-                    }
-                    InlineEntry::Element { path } => {
-                        let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                        let kid_style = self.style_of(kid);
-                        if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
-                            continue;
+                        InlineEntry::Element { path } => {
+                            let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                            let kid_style = self.style_of(kid);
+                            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
+                                continue;
+                            }
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
+                            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                            let intrinsic = self.intrinsic_width(kid, containing_width, kid_font);
+                            self.clamp_intrinsic_width(kid, containing_width, kid_font, intrinsic)
+                                + kid_margin.horizontal()
+                                + self.intrinsic_chrome(kid, containing_width, kid_font)
                         }
-                        let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-                        let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
-                        let intrinsic = self.intrinsic_width(kid, containing_width, kid_font);
-                        self.clamp_intrinsic_width(kid, containing_width, kid_font, intrinsic)
-                            + kid_margin.horizontal()
-                            + self.intrinsic_chrome(kid, containing_width, kid_font)
+                    };
+                    single = single.max(outer);
+                    total += outer;
+                    count += 1;
+                }
+            } else {
+                for kid in self.kids_of(index).iter().copied() {
+                    let kid_style = self.style_of(kid);
+                    if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
+                        continue;
                     }
-                };
-                single = single.max(outer);
-                total += outer;
-                count += 1;
+                    let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
+                    let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                    let intrinsic = self.intrinsic_width(kid, containing_width, kid_font);
+                    let outer = self.clamp_intrinsic_width(kid, containing_width, kid_font, intrinsic)
+                        + kid_margin.horizontal()
+                        + self.intrinsic_chrome(kid, containing_width, kid_font);
+                    single = single.max(outer);
+                    total += outer;
+                    count += 1;
+                }
             }
             if row_flex {
                 let gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
