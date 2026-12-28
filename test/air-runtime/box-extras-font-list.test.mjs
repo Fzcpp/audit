@@ -472,6 +472,8 @@ test('runtime consumes real resolver getBoxExtras automatically with per-frame c
     return originalGet(node, pseudo);
   };
   const frames = [];
+  const order = [];
+  const snapshots = [];
   const runtime = createAirRuntime({
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
@@ -479,8 +481,23 @@ test('runtime consumes real resolver getBoxExtras automatically with per-frame c
     renderer: {
       drawPlan(input) {
         frames.push(input);
-        return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+        order.push(`draw:${input.count}`);
+        return { instanceCount: input.count, drawCalls: input.count > 0 ? 1 : 0, textureUploads: 0 };
       },
+    },
+    composite: {
+      snapshot(ctx) {
+        snapshots.push(ctx);
+        order.push('snapshot');
+        return {
+          ok: true,
+          present() {
+            order.push('present');
+            return { ok: true };
+          },
+        };
+      },
+      composite(ctx) { order.push('composite'); return { ok: true }; },
     },
     viewport: VP,
   });
@@ -490,12 +507,24 @@ test('runtime consumes real resolver getBoxExtras automatically with per-frame c
   assert.equal(calls.get(root), 1);
   assert.equal(calls.get(img), 1);
   assert.equal(calls.get(glass), 1, 'resolver-extras provider is called once per node per frame');
+  assert.equal(frames.length, 2, 'pre-draw segmented frame draws the IMG below segment, then the glass own segment');
+  assert.equal(frames[0].count, 1, 'first segment draws only the IMG below the backdrop');
+  assert.equal(frames[1].count, 2, 'second cumulative segment adds the glass own background');
+  assert.equal(frames[0].items[0].role, 'image');
+  assert.equal(frames[1].items[1].role, 'background');
+  assert.equal(frames[1].items[1].nodeId, 33);
   const imageItem = frames[0].items.find((entry) => entry.role === 'image');
   assert.equal(imageItem.objectFit, 'cover');
   assert.equal(imageItem.objectPosition, 'right bottom');
   assert.deepEqual(imageItem.uvRect, [0.75, 0, 1, 1], 'resolver extras drive M544 IMG cover/position geometry');
   assert.equal(frames[0].backdropBlurs.length, 1);
   assert.ok(Math.abs(frames[0].backdropBlurs[0].blur - Math.sqrt(13)) < 1e-9, 'blur(2px) blur(3px) derives sqrt(13)');
+  assert.deepEqual(order, ['draw:1', 'snapshot', 'present', 'draw:2'], 'snapshot/present run after the below IMG draw and before the glass own background draw');
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].phase, 'pre-draw-snapshot');
+  assert.equal(snapshots[0].backdropHover, 'pre-draw');
+  assert.deepEqual(snapshots[0].backdropItems.map((b) => b.item.nodeId), [33]);
+  assert.deepEqual(snapshots[0].backdropItems.map((b) => b.itemIndex), [1]);
 
   const marked = runtime.markRenderOnlyDirty('extras-cache');
   assert.equal(marked.accepted, true);
@@ -505,6 +534,9 @@ test('runtime consumes real resolver getBoxExtras automatically with per-frame c
   assert.equal(calls.get(root), 2, 'per-frame cache resets each frame');
   assert.equal(calls.get(img), 2);
   assert.equal(calls.get(glass), 2);
+  assert.equal(frames.length, 4, 'render-only rebuild also segments below/own draws');
+  assert.deepEqual(order, ['draw:1', 'snapshot', 'present', 'draw:2', 'draw:1', 'snapshot', 'present', 'draw:2']);
+  assert.equal(snapshots.length, 2, 'pre-draw snapshot runs on every segmented frame');
 });
 
 test('runtime keeps legacy behavior without getBoxExtras and merges function side tables once per frame', () => {

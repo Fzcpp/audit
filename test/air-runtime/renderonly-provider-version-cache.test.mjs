@@ -402,6 +402,7 @@ function createProviderRig(options = {}) {
   if (options.resourceMap !== undefined) deps.resourceMap = options.resourceMap;
   if (options.transitionRegistry !== undefined) deps.transitionRegistry = options.transitionRegistry;
   if (options.getVersion !== undefined) deps.getRenderPlanProviderVersion = options.getVersion;
+  if (options.composite !== undefined) deps.composite = options.composite;
   const runtime = createAirRuntime(deps);
   runtime.init({ root });
   return { runtime, deps, root, node, styles, boxes, plans, log, render: (timestamp = 16) => runtime.renderFrame(timestamp) };
@@ -895,20 +896,51 @@ test('versioned provider bundle reuses while token is unchanged and rebuilds wit
     clipPath: insetClip(2),
     backdropFilter: [{ type: 'blur', value: 4 }],
   };
-  const rig = createProviderRig({
+  const compositeEvents = [];
+  const snapshots = [];
+  const snapshotState = { drawPlanCallsAtSnapshot: -1, blurs: [] };
+  let rig = null;
+  rig = createProviderRig({
     boxExtrasOf: (node) => {
       extrasCalls += 1;
       return node.nodeId === 10 ? extras : null;
     },
     getVersion: () => version,
+    composite: {
+      snapshot(ctx) {
+        snapshotState.drawPlanCallsAtSnapshot = rig ? rig.log.drawPlan : -1;
+        const nodeIds = (ctx.backdropItems || []).map((b) => b.item.nodeId);
+        const blurs = (ctx.backdropBlurs || []).map((b) => b.blur);
+        snapshotState.blurs.push(blurs);
+        snapshots.push(ctx);
+        compositeEvents.push({ t: 'snapshot', nodeIds, blurs });
+        return {
+          ok: true,
+          present(presentCtx) {
+            compositeEvents.push({ t: 'present', nodeIds: (presentCtx.backdropItems || []).map((b) => b.item.nodeId) });
+            return { ok: true };
+          },
+        };
+      },
+      composite(ctx) { compositeEvents.push({ t: 'composite', phase: ctx.phase }); return { ok: true }; },
+    },
   });
   assert.equal(rig.render(16).rendered, true);
+  assert.equal(rig.log.drawPlan, 2, 'pre-draw segmented frame drew below and own-background segments');
+  assert.equal(snapshotState.drawPlanCallsAtSnapshot, 1, 'snapshot ran after the below segment draw and before the node-10 own background draw');
+  assert.deepEqual(compositeEvents.slice(0, 2), [
+    { t: 'snapshot', nodeIds: [10], blurs: [4] },
+    { t: 'present', nodeIds: [10] },
+  ], 'pre-draw snapshot then present carry the backdrop item before own background paint');
   let stats = rig.runtime.getStats();
   assert.equal(stats.planBuilds, 1);
   assert.equal(stats.planReuses, 0);
   const buildCalls = extrasCalls;
   assert.ok(buildCalls > 0);
-  assert.equal(rig.plans.at(-1).backdropBlurs[0].blur, 4);
+  const firstBackdropPlan = rig.plans.find((plan) => Array.isArray(plan.backdropBlurs) && plan.backdropBlurs.length > 0);
+  assert.ok(firstBackdropPlan, 'first frame draw plan carries the backdrop mirror');
+  assert.equal(firstBackdropPlan.backdropBlurs[0].blur, 4);
+  assert.deepEqual(rig.plans.at(-1).backdropBlurs, [], 'trailing own-paint segment carries no backdrop items');
   assert.equal(clippedBackgroundOf(rig.plans.at(-1)).clipPath.type, 'inset');
 
   for (let i = 1; i <= 2; i += 1) {
@@ -933,8 +965,10 @@ test('versioned provider bundle reuses while token is unchanged and rebuilds wit
   assert.equal(stats.planBuilds, 2, 'changed version token rebuilds the plan');
   assert.equal(stats.planReuses, 2);
   assert.ok(extrasCalls > buildCalls, 'provider re-read on the version-bumped rebuild');
-  assert.equal(rig.plans.at(-1).backdropBlurs[0].blur, 9, 'new blur reaches the plan');
+  const bumpedPlansWithBackdrop = rig.plans.filter((plan) => Array.isArray(plan.backdropBlurs) && plan.backdropBlurs.length > 0);
+  assert.equal(bumpedPlansWithBackdrop.at(-1).backdropBlurs[0].blur, 9, 'new blur reaches the plan');
   assert.equal(clippedBackgroundOf(rig.plans.at(-1)).clipPath.type, 'circle', 'new clip reaches the plan');
+  assert.deepEqual(snapshotState.blurs.at(-1), [9], 'pre-draw snapshot for the bumped frame captures the new blur');
 
   const callsAfterBump = extrasCalls;
   for (let i = 1; i <= 2; i += 1) {
@@ -944,6 +978,7 @@ test('versioned provider bundle reuses while token is unchanged and rebuilds wit
     assert.equal(stats.planReuses, 2 + i);
     assert.equal(extrasCalls, callsAfterBump, 'provider stays unread on reused frames');
   }
+  assert.equal(snapshots.length, 6, 'every rendered frame took its pre-draw snapshot');
 });
 
 test('invalid provider version tokens keep the conservative rebuild path', () => {

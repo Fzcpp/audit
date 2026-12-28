@@ -403,6 +403,25 @@ test('pseudo boxes participate in flex origins as first and last flex items', as
 
 test('pseudo box extras flow through resolver getBoxExtras as pseudoBoxExtrasOf', async () => {
   const compositeCtxs = [];
+  const compositeEvents = [];
+  const drawOrder = [];
+  const compositeHook = {
+    snapshot(ctx) {
+      drawOrder.push('snapshot');
+      compositeEvents.push({
+        t: 'snapshot',
+        phase: ctx.phase,
+        nodeIds: (ctx.backdropItems || []).map((b) => b.item.nodeId),
+        filterItems: (ctx.filterItems || []).length,
+      });
+      return { ok: true };
+    },
+    composite(ctx) {
+      drawOrder.push('composite');
+      compositeEvents.push({ t: 'composite', phase: ctx.phase });
+      compositeCtxs.push(ctx);
+    },
+  };
   const { handle } = build({
     html: '<div class="card"></div>',
     cssTexts: [
@@ -411,11 +430,17 @@ test('pseudo box extras flow through resolver getBoxExtras as pseudoBoxExtrasOf'
         + ' clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%); filter: blur(2px) brightness(1.1);'
         + ' backdrop-filter: blur(3px); font-variant-numeric: tabular-nums; }',
     ],
-    composite: { composite(ctx) { compositeCtxs.push(ctx); } },
+    composite: compositeHook,
   });
   try {
     await handle.ready;
     const plans = capturePlans(handle);
+    const renderer = handle.renderer;
+    const capturedDraw = renderer.drawPlan;
+    renderer.drawPlan = function recordDraw(input, packed, ctx) {
+      drawOrder.push(`draw:${input.count}`);
+      return capturedDraw.call(renderer, input, packed, ctx);
+    };
     const card = handle.doc.querySelector('.card');
     const calls = [];
     const resolver = handle.styleResolver;
@@ -434,12 +459,42 @@ test('pseudo box extras flow through resolver getBoxExtras as pseudoBoxExtrasOf'
     assert.deepEqual(before.backdropFilter, [{ type: 'blur', value: 3 }]);
     assert.deepEqual(before.fontVariantNumeric, ['tabular-nums']);
     assert.equal(calls.some(([node, pseudo]) => node === card && pseudo === '::before'), true, 'getBoxExtras consulted with (origin, pseudo)');
-    const blurItem = compositeCtxs[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
+    const fullPlan = compositeCtxs[0].plan;
+    const blurItem = fullPlan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
     assert.ok(blurItem, 'pseudo backdrop-blur item reaches composite plan');
     assert.equal(blurItem.pseudo, '::before');
     assert.equal(blurItem.blur, 3);
     assertRect(blurItem.rect, [0, 0, 40, 20]);
     assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false, 'renderer draw view skips pseudo backdrop items');
+    const backdropIdx = fullPlan.items.indexOf(blurItem);
+    const pseudoBgIdx = fullPlan.items.indexOf(before);
+    assert.ok(backdropIdx >= 0 && pseudoBgIdx > backdropIdx, 'pseudo backdrop item precedes the pseudo background in the plan');
+    const pseudoDrawOffset = fullPlan.items
+      .slice(0, pseudoBgIdx)
+      .filter((item) => item.kind !== RENDER_KIND.BACKDROP_BLUR && item.role !== 'filter' && item.role !== 'group-open' && item.role !== 'group-close')
+      .length;
+    const backdropSnapshots = compositeEvents.filter((e) => e.t === 'snapshot' && e.nodeIds.length > 0);
+    assert.equal(backdropSnapshots.length, 1, 'one backdrop snapshot for the pseudo backdrop item');
+    assert.equal(backdropSnapshots[0].phase, 'pre-draw-snapshot');
+    assert.deepEqual(backdropSnapshots[0].nodeIds, [card.nodeId]);
+    const compositeEventsOnly = compositeEvents.filter((e) => e.t === 'composite');
+    assert.equal(compositeEventsOnly.length, 1);
+    assert.equal(compositeEventsOnly[0].phase, 'pre-draw-snapshot');
+    const filterSnapshots = compositeEvents.filter((e) => e.t === 'snapshot' && e.nodeIds.length === 0);
+    assert.equal(filterSnapshots.length, 1, 'trailing pseudo filter segment carries its filter item through a filter-only snapshot');
+    assert.equal(filterSnapshots[0].filterItems, 1);
+    const snapAt = drawOrder.indexOf('snapshot');
+    const compAt = drawOrder.indexOf('composite');
+    assert.ok(snapAt > 0 && compAt > snapAt, `snapshot then composite ran in the pre-draw segment: ${JSON.stringify(drawOrder)}`);
+    assert.ok(
+      drawOrder.slice(0, snapAt).filter((entry) => entry.startsWith('draw:'))
+        .every((entry) => Number(entry.slice(5)) <= pseudoDrawOffset),
+      'draws before the snapshot stay in the below-pseudo range',
+    );
+    assert.ok(
+      drawOrder.slice(compAt + 1).some((entry) => entry.startsWith('draw:') && Number(entry.slice(5)) > pseudoDrawOffset),
+      'pseudo own background draws after the pre-draw snapshot/composite',
+    );
   } finally {
     closeHandle(handle);
   }

@@ -33,12 +33,17 @@
  *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx), snapshot?(ctx) }`; receives the full
  *     logical plan (`items` including `RENDER_KIND.BACKDROP_BLUR`, `backdropBlurs`, and the full-plan
  *     `packed`) so composite passes such as M548's backdrop blur can consume backdrop items that the
- *     renderer skips. M765 pre-draw snapshot split: when the hook also exposes `snapshot(ctx)`, backdrop
- *     frames draw in segments (`planBackdropDrawSegments`): each backdrop segment draws, then
- *     `snapshot(ctx)` + present run with `{ phase: 'pre-draw-snapshot', backdropHover: 'pre-draw',
- *     backdropItems, backdropBlurs }` before later segments (the backdrop subtree) paint — so the blur
- *     reads only content painted beneath the backdrop element. Hooks without `snapshot` (including
- *     `createCompositePipeline` today) keep the legacy single draw + post composite; M1474: plans with
+ *     renderer skips. M765/M1511 pre-draw snapshot split: a plan carrying `BACKDROP_BLUR` items is drawn
+ *     in segments (`planBackdropDrawSegments`): each backdrop segment draws the items before the
+ *     backdrop in paint order, then `snapshot(ctx)` + present/blur run with `{ phase: 'pre-draw-snapshot',
+ *     backdropHover: 'pre-draw', backdropItems, backdropBlurs }` before later segments (the backdrop
+ *     element's own background/border/shadow/image/text and above items) paint — so the blur reads only
+ *     content painted beneath the backdrop element and never the element itself. Blueprint §4.2 removes
+ *     the classic post-draw composite fallback: a backdrop plan without a working `snapshot(ctx)` (or
+ *     when snapshot/present throws, returns null/false or `{ ok: false }`, or exposes no present path)
+ *     fails the frame with a structured `RenderContractError` (`RENDER_CONTRACT_INVALID`, nodeId /
+ *     itemIndex / cause preserved) instead of drawing self-blurred pixels silently. Non-backdrop plans
+ *     keep the post-draw composite hook (element filters / groups). M1474: plans with
  *     CSS group boundaries (`plan.groups`: `blendMode`/`mixBlendMode` keyword, group `opacity`, `isolated`,
  *     bounds, item range) expose `groups` on every composite/snapshot ctx and are executed through the
  *     hook's optional `applyGroups(ctx)` (alias `compositeGroups(ctx)`); executable groups (non-normal
@@ -200,13 +205,13 @@
  *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
  * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
- * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
- * segments (`planBackdropDrawSegments`) and each backdrop segment's snapshot/present runs at its paint
- * position, before the trailing subtree segment draws.
+ * -> diagnostics. M765/M1511: a backdrop-blur plan draws in segments (`planBackdropDrawSegments`) and each
+ * backdrop segment's snapshot/present runs at its paint position, before the element's own paint and
+ * trailing subtree segments draw; a backdrop plan without a working snapshot path fails closed.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
- * returns `{ rendered: false, error, phase }` instead of throwing.
+ * returns `{ rendered: false, error, phase, code?, nodeId?, itemIndex?, cause?, errors? }` instead of throwing.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_STRIDE_U32, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
@@ -249,6 +254,44 @@ function describeGroupValueSummary(group) {
     : (typeof group.blendMode === 'string' ? group.blendMode : 'normal');
   const opacity = typeof group.opacity === 'number' && Number.isFinite(group.opacity) ? group.opacity : 1;
   return `blend=${mode}, opacity=${opacity}`;
+}
+
+// M1511: fail-closed composite errors for pre-draw backdrop snapshots. The
+// RenderPlan emits BACKDROP_BLUR before an element's own paint; the runtime
+// must snapshot beneath it and present the blur before those own items draw.
+// Any missing/failed snapshot or present path is a contract violation (never a
+// silent post-draw fallback), carrying the failing composite item's nodeId /
+// itemIndex and the underlying cause as a typed RenderContractError.
+function createBackdropCompositeError(entries, reason, cause, codeOverride) {
+  const list = Array.isArray(entries) ? entries : [];
+  const causeMessage = cause && typeof cause.message === 'string' && cause.message.length > 0 ? cause.message : null;
+  const fullReason = causeMessage && !reason.includes(causeMessage) ? `${reason}: ${causeMessage}` : reason;
+  const failures = list.map((entry) => {
+    const item = entry && typeof entry === 'object' && entry.item && typeof entry.item === 'object'
+      ? entry.item
+      : (entry && typeof entry === 'object' ? entry : {});
+    const nodeId = typeof item.nodeId === 'number' || typeof item.nodeId === 'string' ? item.nodeId : null;
+    const index = Number.isInteger(entry && entry.itemIndex) ? entry.itemIndex : null;
+    const blur = typeof item.blur === 'number' && Number.isFinite(item.blur)
+      ? item.blur
+      : (typeof item.backdropBlur === 'number' && Number.isFinite(item.backdropBlur) ? item.backdropBlur : null);
+    return {
+      index,
+      nodeId,
+      field: 'backdrop-filter',
+      reason: fullReason,
+      valueSummary: blur !== null ? `blur=${blur}` : 'backdrop-blur item',
+    };
+  });
+  const error = new RenderContractError(failures, failures.length);
+  const first = failures[0] || null;
+  error.nodeId = first ? first.nodeId : null;
+  error.itemIndex = first ? first.index : null;
+  if (cause !== undefined && cause !== null) error.cause = cause;
+  const causeCode = cause && typeof cause.code === 'string' && cause.code.length > 0 ? cause.code : null;
+  if (typeof codeOverride === 'string' && codeOverride.length > 0) error.code = codeOverride;
+  else if (causeCode) error.code = causeCode;
+  return error;
 }
 
 function stickyNormZero(value) {
@@ -604,8 +647,10 @@ function optionalMs(value) {
 // backdrop element's own descendants/overlay text, which paint after it in
 // plan order. A run of adjacent backdrop items closes one segment together.
 // The trailing segment (content after the last backdrop) carries no backdrop
-// items. Returns null when the plan has no backdrop-blur items (legacy
-// single-draw path). Exported for RC2-level tests.
+// items. Returns null when the plan has no backdrop-blur items (non-backdrop
+// single-draw path); M1511: a non-null result makes the pre-draw snapshot path
+// mandatory — renderFrame fails closed when no snapshot hook is available.
+// Exported for RC2-level tests.
 //
 // M851 r2 (P1-A): element-`filter` composite items (`LAYER_QUAD` role
 // `'filter'`) are excluded from `drawItems` exactly like backdrop items —
@@ -4351,24 +4396,36 @@ export function createAirRuntime(deps) {
         uploadMs = elapsed(uploadT0);
       }
 
-      // M765: pre-draw backdrop snapshot split. When the plan carries
+      // M765/M1511: pre-draw backdrop snapshot split. When the plan carries
       // backdrop-blur items, draw in segments split at each backdrop item so
       // the composite hook runs at the backdrop's paint position — its blur
       // reads the framebuffer containing only content painted before the
-      // backdrop element, never the element's own descendants (which paint
-      // after it). Falls back to the legacy single draw + post composite when
-      // there is no composite hook able to blur (or no renderer/cooperative
-      // composite): with no blur the snapshot ordering is unobservable, and
-      // with no hook there is nothing to present between segments.
+      // backdrop element, never the element's own background/border/image or
+      // descendants (which paint after the backdrop item in plan order).
+      // Blueprint §4.2: the classic post-draw composite fallback is removed.
+      // A backdrop plan without a working pre-draw snapshot/present path fails
+      // closed with a structured RenderContractError — self-blurred pixels are
+      // never drawn silently. Non-backdrop plans keep the single draw plus
+      // post-draw composite (element filters / groups) unchanged.
       // M1474: expose plan group descriptors (`plan.groups`: blendMode /
       // mixBlendMode keyword, group opacity, isolated flag, full-plan item
       // range) on every composite/snapshot ctx when the plan has groups.
       const planGroups = Array.isArray(plan.groups) ? plan.groups : [];
       const compositeCtx = { viewport, plan, packed, timestamp };
       if (planGroups.length > 0) compositeCtx.groups = planGroups;
+      const backdropSegments = planBackdropDrawSegments(plan);
       let drawSegments = null;
-      if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
-        drawSegments = planBackdropDrawSegments(plan);
+      if (backdropSegments) {
+        const backdropEntries = backdropSegments.flatMap((segment) => segment.backdropItems);
+        if (!hasCompositeSnapshot()) {
+          phase = 'composite';
+          throw createBackdropCompositeError(
+            backdropEntries,
+            'the plan carries BACKDROP_BLUR items that require a pre-draw composite snapshot, but deps.composite exposes no snapshot(ctx) hook (classic post-draw composite fallback is removed)',
+            null,
+          );
+        }
+        drawSegments = backdropSegments;
       }
       phase = 'draw';
       const drawT0 = readNow();
@@ -4474,6 +4531,7 @@ export function createAirRuntime(deps) {
         let frameOpened = false;
         try {
           for (const seg of drawSegments) {
+            phase = 'draw';
             const segPlan = wholeDraw ? null : createSegmentDrawPlan(plan, seg, null);
             let segDrawPlan = segPlan;
             let segDrawPacked;
@@ -4509,60 +4567,119 @@ export function createAirRuntime(deps) {
             if (seg.backdropItems.length > 0) {
               // Pre-draw snapshot: capture the framebuffer now (it holds only
               // content painted before this backdrop in plan order). The
-              // pipeline's snapshot.blur now (segment items only, live copy
-              // from the snapshot texture) and releases the snapshot FBO;
-              // non-pipeline hooks receive the classic snapshot+present pair.
+              // pipeline's snapshot.blur applies the blur immediately (segment
+              // items only, live copy from the snapshot texture) and releases
+              // the snapshot FBO; classic hooks receive snapshot(ctx) plus a
+              // present call. The element's own background/border/image/text
+              // (and later segments) draw only AFTER the blur is applied.
+              // M1511 fail-closed: throwing / null / false / { ok:false } /
+              // handler-less outcomes surface a structured RenderContractError
+              // carrying nodeId/itemIndex/cause instead of swallowing into
+              // undefined or continuing with self-blurred pixels.
+              const segmentBackdropEntries = seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item }));
               const snapshotCtx = {
                 ...compositeCtx,
                 phase: 'pre-draw-snapshot',
                 segmentIndex: segIndex,
                 backdropHover: 'pre-draw',
-                backdropItems: seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item })),
-                backdropBlurs: seg.backdropItems.map((b) => b.item),
+                backdropItems: segmentBackdropEntries,
+                backdropBlurs: segmentBackdropEntries.map((b) => b.item),
                 filterItems: segFilterItems,
                 filters: segFilterItems.map((f) => f.item),
               };
+              phase = 'composite';
               let snapResult;
               try {
                 snapResult = compositeSnapshotFn(snapshotCtx);
               } catch (err) {
-                phase = 'composite';
-                throw err;
+                throw createBackdropCompositeError(segmentBackdropEntries, 'pre-draw composite snapshot threw', err);
+              }
+              if (snapResult === null || snapResult === false) {
+                throw createBackdropCompositeError(
+                  segmentBackdropEntries,
+                  `pre-draw composite snapshot returned ${String(snapResult)} instead of a snapshot result`,
+                  null,
+                );
               }
               if (snapResult && typeof snapResult === 'object' && snapResult.ok === false) {
-                phase = 'composite';
-                throw snapResult.error || new Error('air-runtime: composite snapshot failed');
+                throw createBackdropCompositeError(
+                  segmentBackdropEntries,
+                  `pre-draw composite snapshot failed${typeof snapResult.code === 'string' ? ` (${snapResult.code})` : ''}`,
+                  snapResult.error || null,
+                  typeof snapResult.code === 'string' ? snapResult.code : undefined,
+                );
               }
+              const checkBackdropPresentResult = (result, label) => {
+                if (result === null || result === false) {
+                  throw createBackdropCompositeError(segmentBackdropEntries, `${label} returned ${String(result)}`, null);
+                }
+                if (result && typeof result === 'object' && result.ok === false) {
+                  throw createBackdropCompositeError(
+                    segmentBackdropEntries,
+                    `${label} failed${typeof result.code === 'string' ? ` (${result.code})` : ''}`,
+                    result.error || null,
+                    typeof result.code === 'string' ? result.code : undefined,
+                  );
+                }
+                const backdropResult = result && typeof result === 'object' ? result.backdropResult : null;
+                if (backdropResult && typeof backdropResult === 'object' && backdropResult.ok === false) {
+                  throw createBackdropCompositeError(
+                    segmentBackdropEntries,
+                    `${label} backdrop pass failed${typeof backdropResult.code === 'string' ? ` (${backdropResult.code})` : ''}`,
+                    backdropResult.error || null,
+                    typeof backdropResult.code === 'string' ? backdropResult.code : undefined,
+                  );
+                }
+                return result;
+              };
               if (snapResult && typeof snapResult === 'object' && typeof snapResult.present === 'function') {
                 let segResult;
                 try {
                   segResult = snapResult.present(snapshotCtx);
                 } catch (err) {
-                  phase = 'composite';
-                  throw err;
+                  throw createBackdropCompositeError(segmentBackdropEntries, 'composite segment present threw', err);
                 }
-                if (segResult && typeof segResult === 'object' && segResult.ok === false) {
-                  phase = 'composite';
-                  throw segResult.error || new Error('air-runtime: composite segment present failed');
+                checkBackdropPresentResult(segResult, 'composite segment present');
+              } else if (compositePresentFn) {
+                let presentResult;
+                try {
+                  presentResult = compositePresentFn(snapshotCtx);
+                } catch (err) {
+                  throw createBackdropCompositeError(segmentBackdropEntries, 'composite present threw', err);
                 }
-                if (segResult && typeof segResult === 'object' && segResult.backdropResult && segResult.backdropResult.ok === false) {
-                  phase = 'composite';
-                  throw segResult.backdropResult.error || new Error('air-runtime: composite segment present failed');
-                }
+                checkBackdropPresentResult(presentResult, 'composite present');
               } else {
-                compositePresentFn(snapshotCtx);
+                throw createBackdropCompositeError(
+                  segmentBackdropEntries,
+                  'pre-draw composite snapshot returned no present() handler and deps.composite exposes neither composite(ctx) nor present(ctx)',
+                  null,
+                );
               }
             } else if (segFilterItems.length > 0) {
               // Trailing/backdrop-free segment: the snapshot hook still runs
               // at this segment's paint position so filter items are carried
               // in paint order (M851 r2). No backdrop blur is implied.
-              compositeSnapshotFn({
-                ...compositeCtx,
-                phase: 'pre-draw-snapshot',
-                segmentIndex: segIndex,
-                filterItems: segFilterItems,
-                filters: segFilterItems.map((f) => f.item),
-              });
+              phase = 'composite';
+              let filterSnapResult;
+              try {
+                filterSnapResult = compositeSnapshotFn({
+                  ...compositeCtx,
+                  phase: 'pre-draw-snapshot',
+                  segmentIndex: segIndex,
+                  filterItems: segFilterItems,
+                  filters: segFilterItems.map((f) => f.item),
+                });
+              } catch (err) {
+                throw createBackdropCompositeError(segFilterItems, 'pre-draw composite snapshot threw (element filter)', err);
+              }
+              if (filterSnapResult && typeof filterSnapResult === 'object' && filterSnapResult.ok === false) {
+                throw createBackdropCompositeError(
+                  segFilterItems,
+                  `pre-draw composite snapshot failed (element filter)${typeof filterSnapResult.code === 'string' ? ` (${filterSnapResult.code})` : ''}`,
+                  filterSnapResult.error || null,
+                  typeof filterSnapResult.code === 'string' ? filterSnapResult.code : undefined,
+                );
+              }
             }
             segIndex += 1;
           }
@@ -4601,9 +4718,11 @@ export function createAirRuntime(deps) {
       phase = 'composite';
       if (composite) {
         if (!drawSegments && compositePresentFn) {
-          // M866 G1: legacy/post-draw present must fail closed on a composite
-          // failure result, matching the segmented path above. Classic void
-          // hooks (undefined result) and `{ ok: true }` stay successful.
+          // M866 G1/M1511: non-backdrop plans (element filters / groups /
+          // plain frames) keep the post-draw composite present; `{ ok: false }`
+          // fails the frame while classic void hooks and `{ ok: true }` stay
+          // successful. Backdrop plans always ran the segmented pre-draw path
+          // above — they never reach this post-draw fallback.
           const compositeResult = compositePresentFn(compositeCtx);
           if (compositeResult && typeof compositeResult === 'object' && compositeResult.ok === false) {
             throw compositeResult.error
@@ -4747,6 +4866,10 @@ export function createAirRuntime(deps) {
       }
       const failure = { rendered: false, error: message, phase };
       if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
+      if (error && error.nodeId !== undefined && error.nodeId !== null) failure.nodeId = error.nodeId;
+      if (error && Number.isInteger(error.itemIndex)) failure.itemIndex = error.itemIndex;
+      if (error && error.cause !== undefined && error.cause !== null) failure.cause = error.cause;
+      if (error && Array.isArray(error.errors)) failure.errors = error.errors;
       return failure;
     } finally {
       frameActive = false;

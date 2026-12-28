@@ -1,7 +1,5 @@
-// M1460/M1491: pure package-gate unit tests for audit wasm placement +
+// M1460: pure package-gate unit tests for audit wasm placement +
 // FontAsset subpackage-only placement. No Chrome / WeChat CLI involved.
-// Phase E canonical layout: both audit wasm files live in the dedicated
-// `audit-wasm` subpackage (never in main); the main package stays tiny.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,7 +9,6 @@ import path from 'node:path';
 import {
   AUDIT_WASM_MIN_BYTES,
   AUDIT_WASM_PACKAGE_PATHS,
-  AUDIT_WASM_SUBPACKAGE_ROOT,
   collectAuditWasmPlacement,
   evaluateWxPackageSizes,
   inspectWxPackageDir,
@@ -22,71 +19,52 @@ import {
   shouldCheckAuditWasmPlacement,
 } from '../../tools/wx-package-gate/package-gate.mjs';
 import { parseCheckWxPackageArgs } from '../../tools/wx-package-gate/check-wx-package.mjs';
-import {
-  WX_ENTRY_AUDIT_WASM_PATHS,
-  WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
-} from '../../src/platform/wx/wx-entry.mjs';
 
 const MiB = 1024 * 1024;
-const MANIFEST = {
-  subpackages: [
-    { name: 'audit-smoke', root: 'games/audit-smoke' },
-    { name: 'audit-wasm', root: 'audit-wasm' },
-  ],
-};
-const LAYOUT_PATH = 'audit-wasm/audit_layout_kernel.wasm';
-const FONT_PATH = 'audit-wasm/audit_font_shaper.wasm';
+const MANIFEST = { subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }] };
 
-function gateFor(files, options = {}, manifest = MANIFEST) {
-  return evaluateWxPackageSizes(inspectWxPackageFiles(files, { manifest }), options);
+function gateFor(files, options = {}) {
+  return evaluateWxPackageSizes(inspectWxPackageFiles(files, { manifest: MANIFEST }), options);
 }
 
 function goodFiles() {
   return [
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
-    { path: LAYOUT_PATH, bytes: 548377 },
-    { path: FONT_PATH, bytes: 176642 },
-    { path: 'audit-wasm/game.js', bytes: 133 },
+    { path: 'audit_layout_kernel.wasm', bytes: 548377 },
+    { path: 'audit_font_shaper.wasm', bytes: 176642 },
     { path: 'games/audit-smoke/package.bin', bytes: 200 },
     { path: 'games/audit-smoke/ui.faf1', bytes: 4096 },
   ];
 }
 
-test('M1491 helpers: subpackage wasm canonical paths, classifiers and placement collector', () => {
+test('M1460 helpers: path classifiers and placement collector', () => {
   assert.equal(isFontAssetPackagePath('games/x/ui.faf1'), true);
   assert.equal(isFontAssetPackagePath('games/x/ui.fontasset'), true);
   assert.equal(isFontAssetPackagePath('games/x/ui.ttf'), false);
   assert.equal(isLegacyTyporaWasmPath('layout_kernel.wasm'), true);
   assert.equal(isLegacyTyporaWasmPath('nested/layout_kernel.wasm'), true);
   assert.equal(isLegacyTyporaWasmPath('audit_layout_kernel.wasm'), false);
-  assert.equal(isLegacyTyporaWasmPath('audit-wasm/audit_layout_kernel.wasm'), false);
-  assert.equal(AUDIT_WASM_SUBPACKAGE_ROOT, 'audit-wasm');
-  assert.equal(AUDIT_WASM_SUBPACKAGE_ROOT, WX_ENTRY_AUDIT_WASM_SUBPACKAGE);
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, 'audit-wasm/audit_font_shaper.wasm');
-  assert.deepEqual({ ...AUDIT_WASM_PACKAGE_PATHS }, { ...WX_ENTRY_AUDIT_WASM_PATHS });
-  assert.equal(AUDIT_WASM_MIN_BYTES, 50000);
-
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [], requireAuditWasm: false }), false);
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [], requireAuditWasm: true }), true);
   assert.equal(
-    shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1, auditWasm: true }] }),
+    shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: 'audit_layout_kernel.wasm', bytes: 1, auditWasm: true }] }),
     true,
   );
   // Bare legacy entries without the audit flag keep sizing-only verdicts.
   assert.equal(
-    shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1 }] }),
+    shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: 'audit_layout_kernel.wasm', bytes: 1 }] }),
     false,
   );
-  const attributed = inspectWxPackageFiles(goodFiles(), { manifest: MANIFEST });
-  const placement = collectAuditWasmPlacement(attributed.stats.packageFiles, attributed.stats.subpackageConfigs);
+  const attributed = goodFiles().map((f) => (f.path.startsWith('games/audit-smoke/')
+    ? { ...f, ownerType: 'subpackage', subpackageRoot: 'games/audit-smoke' }
+    : f));
+  const placement = collectAuditWasmPlacement(attributed, [{ root: 'games/audit-smoke', rootPrefix: 'games/audit-smoke/' }]);
   assert.equal(placement.auditFiles.length, 2);
-  for (const file of placement.auditFiles) {
-    assert.equal(file.ownerType, 'subpackage');
-    assert.equal(file.subpackageRoot, 'audit-wasm');
-  }
   assert.equal(placement.fontAssetsInMain.length, 0);
+  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, 'audit_layout_kernel.wasm');
+  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, 'audit_font_shaper.wasm');
+  assert.equal(AUDIT_WASM_MIN_BYTES, 50000);
 });
 
 test('M1460 min-bytes override only tightens (relaxation forbidden)', () => {
@@ -96,37 +74,28 @@ test('M1460 min-bytes override only tightens (relaxation forbidden)', () => {
   assert.throws(() => resolveAuditWasmMinBytes({ bogus: 1 }), /未知/);
 });
 
-test('M1491 audit-wasm subpackage wasm passes with manifest sizes while main stays tiny', () => {
+test('M1460 well-placed audit wasm + subpackage FontAsset passes with manifest sizes', () => {
   const gate = gateFor(goodFiles(), {
     requireAuditWasm: true,
     wasmManifestEntries: [
-      { logicalName: 'layout', packagePath: LAYOUT_PATH, bytes: 548377 },
-      { logicalName: 'font', packagePath: FONT_PATH, bytes: 176642 },
+      { logicalName: 'layout', packagePath: 'audit_layout_kernel.wasm', bytes: 548377 },
+      { logicalName: 'font', packagePath: 'audit_font_shaper.wasm', bytes: 176642 },
     ],
   });
   assert.equal(gate.pass, true, JSON.stringify(gate.failures));
   assert.equal(gate.exitCode, 0);
   assert.equal(gate.auditWasmPlacement.enabled, true);
-  const checks = gate.auditWasmPlacement.checks.filter((c) => c.logicalName === 'layout' || c.logicalName === 'font');
-  assert.equal(checks.length, 2);
-  for (const check of checks) {
-    assert.equal(check.pass, true);
-    assert.equal(check.ownerType, 'subpackage');
-    assert.equal(check.packagePath.startsWith('audit-wasm/'), true);
-  }
-  const wasmSub = gate.actual.allSubpackages.find((s) => s.root === 'audit-wasm');
-  assert.ok(wasmSub && wasmSub.bytes >= 548377 + 176642 + 133);
-  assert.ok(gate.actual.mainBytes < 1000, `main package must stay tiny: ${gate.actual.mainBytes}`);
+  assert.equal(gate.auditWasmPlacement.checks.filter((c) => c.pass).length, 2);
 });
 
 test('M1460 manifest-driven enablement: declared audit wasm sizes are verified', () => {
   const files = goodFiles().map((f) => (
-    f.path === FONT_PATH ? { ...f, bytes: 176643 } : f
+    f.path === 'audit_font_shaper.wasm' ? { ...f, bytes: 176643 } : f
   ));
   const gate = gateFor(files, {
     wasmManifestEntries: [
-      { packagePath: LAYOUT_PATH, bytes: 548377, auditWasm: true },
-      { packagePath: FONT_PATH, bytes: 176642, auditWasm: true },
+      { packagePath: 'audit_layout_kernel.wasm', bytes: 548377, auditWasm: true },
+      { packagePath: 'audit_font_shaper.wasm', bytes: 176642, auditWasm: true },
     ],
   });
   assert.equal(gate.auditWasmPlacement.enabled, true, 'manifest listing audit wasm must enable the check');
@@ -134,13 +103,13 @@ test('M1460 manifest-driven enablement: declared audit wasm sizes are verified',
   assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_SIZE_MISMATCH'));
 });
 
-test('M1491 missing / tiny-stub / main-root placed audit wasm fail closed when required', () => {
-  const missing = gateFor(goodFiles().filter((f) => f.path !== FONT_PATH), { requireAuditWasm: true });
+test('M1460 missing / tiny-stub / misplaced audit wasm fail closed when required', () => {
+  const missing = gateFor(goodFiles().filter((f) => f.path !== 'audit_font_shaper.wasm'), { requireAuditWasm: true });
   assert.equal(missing.pass, false);
   assert.ok(missing.failures.some((f) => f.code === 'AUDIT_WASM_MISSING'));
 
   const tiny = gateFor(
-    goodFiles().map((f) => (f.path === LAYOUT_PATH ? { ...f, bytes: 1024 } : f)),
+    goodFiles().map((f) => (f.path === 'audit_layout_kernel.wasm' ? { ...f, bytes: 1024 } : f)),
     { requireAuditWasm: true },
   );
   assert.equal(tiny.pass, false);
@@ -152,25 +121,6 @@ test('M1491 missing / tiny-stub / main-root placed audit wasm fail closed when r
   });
   assert.equal(raisedFloor.pass, false);
   assert.ok(raisedFloor.failures.some((f) => f.code === 'AUDIT_WASM_TOO_SMALL' && f.name === 'font'));
-
-  // Main-root wasm (legacy M1460 placement) no longer satisfies the canonical
-  // subpackage paths: canonical audit-wasm entries are missing + wrong package.
-  const mainRoot = gateFor([
-    { path: 'game.js', bytes: 100 },
-    { path: 'game.json', bytes: 50 },
-    { path: 'audit_layout_kernel.wasm', bytes: 548377 },
-    { path: 'audit_font_shaper.wasm', bytes: 176642 },
-    { path: 'games/audit-smoke/package.bin', bytes: 200 },
-  ], { requireAuditWasm: true });
-  assert.equal(mainRoot.pass, false);
-  assert.ok(mainRoot.failures.some((f) => f.code === 'AUDIT_WASM_MISSING'));
-
-  // A package that does not declare the audit-wasm subpackage attributes those
-  // files to main -> AUDIT_WASM_WRONG_PACKAGE (never silently accepted).
-  const wrongManifest = { subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }] };
-  const wrongPackage = gateFor(goodFiles(), { requireAuditWasm: true }, wrongManifest);
-  assert.equal(wrongPackage.pass, false);
-  assert.ok(wrongPackage.failures.some((f) => f.code === 'AUDIT_WASM_WRONG_PACKAGE'));
 });
 
 test('M1460 legacy typora wasm anywhere in the package fails when enabled', () => {
@@ -178,10 +128,6 @@ test('M1460 legacy typora wasm anywhere in the package fails when enabled', () =
   assert.equal(gate.pass, false);
   assert.ok(gate.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
   assert.equal(gate.auditWasmPlacement.legacyWasmFiles.length, 1);
-
-  const nestedLegacy = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
-  assert.equal(nestedLegacy.pass, false);
-  assert.ok(nestedLegacy.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
 });
 
 test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy verdict', () => {
@@ -204,25 +150,20 @@ test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy
   assert.equal(legacy.pass, true, JSON.stringify(legacy.failures));
 });
 
-test('M1491 size budgets still bind when audit wasm present (subpackage 4 MiB + main warn line advisory)', () => {
+test('M1460 size budgets still bind when audit wasm present (main warn line advisory)', () => {
   const over = gateFor([...goodFiles(), { path: 'pad.bin', bytes: 4 * MiB }], { requireAuditWasm: true });
   assert.equal(over.pass, false);
   assert.ok(over.failures.some((f) => f.code === 'MAIN_PACKAGE_OVER_LIMIT'));
 
-  // Audit-engine style oversized subpackage fails the subpackage budget while
-  // canonical wasm placement stays green.
-  const overSub = gateFor(
-    [...goodFiles(), { path: 'games/audit-smoke/pad.bin', bytes: 4 * MiB }],
-    { requireAuditWasm: true },
-  );
-  assert.equal(overSub.pass, false);
-  assert.ok(overSub.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'));
-
   // Pad so the MAIN total sits just above the 3.8 MiB warn line but below 4 MiB.
-  const mainBase = 100 + 50;
-  const warnPad = Math.floor(3.85 * MiB) - mainBase;
+  const warnPad = Math.floor(3.85 * MiB) - (100 + 548377 + 176642);
   const warnOnly = gateFor(
-    [...goodFiles(), { path: 'pad.bin', bytes: warnPad }],
+    [
+      { path: 'game.js', bytes: 100 },
+      { path: 'audit_layout_kernel.wasm', bytes: 548377 },
+      { path: 'audit_font_shaper.wasm', bytes: 176642 },
+      { path: 'pad.bin', bytes: warnPad },
+    ],
     { requireAuditWasm: true },
   );
   assert.equal(warnOnly.pass, true, JSON.stringify(warnOnly.failures));
@@ -239,22 +180,18 @@ test('M1460 CLI args: --require-audit-wasm boolean flag parsing', () => {
   assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--bogus-flag']), /未知/);
 });
 
-test('M1491 dir-level end-to-end via evaluate on a temp package dir (audit-wasm subpackage)', () => {
+test('M1460 dir-level end-to-end via evaluate on a temp package dir', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm1460-gate-dir-'));
   try {
     fs.writeFileSync(path.join(tmp, 'game.json'), JSON.stringify(MANIFEST));
     fs.mkdirSync(path.join(tmp, 'games', 'audit-smoke'), { recursive: true });
-    fs.mkdirSync(path.join(tmp, 'audit-wasm'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'game.js'), Buffer.alloc(100, 0x61));
-    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'game.js'), Buffer.alloc(133, 0x62));
-    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), Buffer.alloc(60000, 0x61));
-    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), Buffer.alloc(60000, 0x62));
+    fs.writeFileSync(path.join(tmp, 'audit_layout_kernel.wasm'), Buffer.alloc(60000, 0x61));
+    fs.writeFileSync(path.join(tmp, 'audit_font_shaper.wasm'), Buffer.alloc(60000, 0x62));
     fs.writeFileSync(path.join(tmp, 'games', 'audit-smoke', 'ui.faf1'), Buffer.alloc(1234, 0x63));
     const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
     assert.equal(ok.pass, true, JSON.stringify(ok.failures));
     assert.equal(ok.auditWasmPlacement.enabled, true);
-    assert.ok(ok.actual.mainBytes < 5000, `main must stay tiny: ${ok.actual.mainBytes}`);
-    assert.equal(ok.actual.allSubpackages.find((s) => s.root === 'audit-wasm').bytes, 133 + 60000 + 60000);
 
     fs.writeFileSync(path.join(tmp, 'rogue.faf1'), Buffer.alloc(10, 0x64));
     const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });

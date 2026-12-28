@@ -77,7 +77,6 @@ mod compiled_style;
 mod engine;
 mod flex;
 pub(crate) mod font_advance;
-pub(crate) mod font_run_bridge;
 mod grid;
 pub(crate) mod numparse;
 pub(crate) mod rich_output;

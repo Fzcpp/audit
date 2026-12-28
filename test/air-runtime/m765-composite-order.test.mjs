@@ -102,7 +102,7 @@ test('createSegmentDrawPlan slices mirrors to segment-local ordinals (P2-1)', ()
 
 // ---- frame-level ordering (recording fakes) -------------------------------
 
-function makeTree() {
+function makeTree({ backdrop = true } = {}) {
   const bgChild = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const textNode = { nodeId: 4, nodeType: 3, textContent: 'HELLO', childNodes: [] };
   const overlayText = { nodeId: 5, nodeType: 3, textContent: 'OVERLAY', childNodes: [] };
@@ -112,7 +112,7 @@ function makeTree() {
     [root, { bgColor: [0.1, 0.1, 0.1, 1] }],
     [bgChild, { bgColor: [0.2, 0.2, 0.8, 1] }],
     [textNode, { color: [1, 1, 1, 1] }],
-    [overlay, { bgColor: [0, 0, 0, 0.4], backdropBlur: 8 }],
+    [overlay, backdrop ? { bgColor: [0, 0, 0, 0.4], backdropBlur: 8 } : { bgColor: [0, 0, 0, 0.4] }],
     [overlayText, { color: [1, 1, 1, 1] }],
   ]);
   const boxesMap = new Map([
@@ -125,8 +125,8 @@ function makeTree() {
   return { root, styles, boxesMap };
 }
 
-function makeRuntime({ withSnapshot = true, withComposite = true } = {}) {
-  const { root, styles, boxesMap } = makeTree();
+function makeRuntime({ withSnapshot = true, withComposite = true, backdrop = true, presentOnly = false } = {}) {
+  const { root, styles, boxesMap } = makeTree({ backdrop });
   const events = [];
   const styleResolver = {
     styleOf: (n) => styles.get(n) || null,
@@ -158,10 +158,12 @@ function makeRuntime({ withSnapshot = true, withComposite = true } = {}) {
     },
     endFrame(info) { events.push({ t: 'end', seg: info.segmentIndex }); },
   };
-  const composite = withComposite ? {
+  const composite = withComposite ? (presentOnly ? {
+    present(ctx) { events.push({ t: 'composite', phase: ctx.phase, hover: ctx.backdropHover, items: (ctx.backdropItems || []).length }); },
+  } : {
     composite(ctx) { events.push({ t: 'composite', phase: ctx.phase, hover: ctx.backdropHover, items: (ctx.backdropItems || []).length }); },
     ...(withSnapshot ? { snapshot(ctx) { events.push({ t: 'snapshot', phase: ctx.phase, hover: ctx.backdropHover, items: (ctx.backdropItems || []).length, blurs: (ctx.backdropBlurs || []).length }); } } : {}),
-  } : undefined;
+  }) : undefined;
   const runtime = createAirRuntime({
     styleResolver,
     layoutEngine,
@@ -202,20 +204,78 @@ test('pre-draw split: backdrop present runs before the overlay subtree draws', (
   assert.equal(events[snapIdx].blurs, 1);
 });
 
-test('legacy fallback: composite without snapshot keeps single draw + post composite', () => {
+test('backdrop item without snapshot route fails closed without post-draw composite', () => {
   const { runtime, events } = makeRuntime({ withSnapshot: false });
   const res = runtime.renderFrame(0);
-  assert.equal(res.rendered, true, JSON.stringify(res));
-  assert.equal(events.filter((e) => e.t === 'draw').length, 1);
-  assert.equal(events.filter((e) => e.t === 'composite').length, 1);
-  assert.equal(events.find((e) => e.t === 'composite').hover, undefined);
+  assert.equal(res.rendered, false, JSON.stringify(res));
+  assert.equal(res.phase, 'composite');
+  assert.equal(res.code, 'RENDER_CONTRACT_INVALID');
+  assert.equal(res.nodeId, 3);
+  assert.equal(res.itemIndex, 2);
+  assert.ok(Array.isArray(res.errors) && res.errors.length === 1, 'structured RenderContractError entry present');
+  assert.equal(res.errors[0].field, 'backdrop-filter');
+  assert.equal(res.errors[0].nodeId, 3);
+  assert.equal(res.errors[0].index, 2);
+  assert.match(res.error, /BACKDROP_BLUR|backdrop-filter/);
+  assert.match(res.error, /snapshot/);
+  assert.equal(events.filter((e) => e.t === 'draw').length, 0, 'no UI draw happens before the fail-closed gate');
+  assert.equal(events.filter((e) => e.t === 'snapshot').length, 0);
+  assert.equal(events.filter((e) => e.t === 'composite').length, 0, 'post-draw composite fallback never runs');
+  const stats = runtime.getStats();
+  assert.equal(stats.renderedFrames, 0, 'failed frame is never published as rendered');
+  assert.equal(stats.failedFrames, 1);
+  assert.match(stats.lastError, /snapshot/);
+  const diag = runtime.getDiagnostics();
+  assert.equal(diag.errorPhase, 'composite');
+  assert.equal(diag.errorCount, 1);
+  assert.match(diag.error, /snapshot/);
+  assert.equal(diag.frameInFlight, false, 'aborted frame leaves no in-flight diagnostics state');
 });
 
-test('legacy fallback: no composite still renders the backdrop plan', () => {
+test('backdrop item without composite hook fails closed with zero draws', () => {
   const { runtime, events } = makeRuntime({ withComposite: false });
+  const res = runtime.renderFrame(0);
+  assert.equal(res.rendered, false, JSON.stringify(res));
+  assert.equal(res.phase, 'composite');
+  assert.equal(res.code, 'RENDER_CONTRACT_INVALID');
+  assert.equal(res.nodeId, 3);
+  assert.equal(res.itemIndex, 2);
+  assert.match(res.error, /BACKDROP_BLUR|backdrop-filter/);
+  assert.match(res.error, /snapshot/);
+  assert.equal(events.filter((e) => e.t === 'draw').length, 0, 'zero renderer draws on fail-closed backdrop frame');
+  assert.equal(events.filter((e) => e.t === 'composite').length, 0);
+  assert.equal(runtime.getStats().renderedFrames, 0);
+  assert.equal(runtime.getStats().failedFrames, 1);
+});
+
+test('non-backdrop plan with composite-only hook still renders and calls composite once after draw', () => {
+  const { runtime, events } = makeRuntime({ backdrop: false, withSnapshot: false });
+  const res = runtime.renderFrame(0);
+  assert.equal(res.rendered, true, JSON.stringify(res));
+  assert.equal(events.filter((e) => e.t === 'draw').length, 1, 'non-backdrop plan keeps a single unsegmented draw');
+  const composites = events.filter((e) => e.t === 'composite');
+  assert.equal(composites.length, 1, 'composite-only hook still runs once post-draw');
+  assert.equal(composites[0].hover, undefined, 'post-draw composite ctx has no pre-draw hover marker');
+  assert.equal(events.filter((e) => e.t === 'snapshot').length, 0, 'snapshot hook is not required or invoked');
+  assert.ok(
+    events.findIndex((e) => e.t === 'draw') < events.findIndex((e) => e.t === 'composite'),
+    'post-draw composite runs after the single draw',
+  );
+});
+
+test('non-backdrop plan with present-only hook still renders and calls present once after draw', () => {
+  const { runtime, events } = makeRuntime({ backdrop: false, withComposite: true, withSnapshot: false, presentOnly: true });
   const res = runtime.renderFrame(0);
   assert.equal(res.rendered, true, JSON.stringify(res));
   assert.equal(events.filter((e) => e.t === 'draw').length, 1);
+  const presents = events.filter((e) => e.t === 'composite');
+  assert.equal(presents.length, 1, 'present-only hook still runs once post-draw');
+  assert.equal(presents[0].hover, undefined);
+  assert.equal(events.filter((e) => e.t === 'snapshot').length, 0);
+  assert.ok(
+    events.findIndex((e) => e.t === 'draw') < events.findIndex((e) => e.t === 'composite'),
+    'post-draw present runs after the single draw',
+  );
 });
 
 test('draw segments cover exactly the non-backdrop items', () => {

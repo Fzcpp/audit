@@ -293,13 +293,38 @@ test('assembly nodes without box-extras declarations keep legacy item shapes and
 
 test('assembly consults resolver getBoxExtras once per node per frame and refreshes the cache next frame', async () => {
   const compositePlans = [];
+  const compositeEvents = [];
+  const drawOrder = [];
+  const compositeHook = {
+    snapshot(ctx) {
+      drawOrder.push('snapshot');
+      compositeEvents.push({
+        t: 'snapshot',
+        phase: ctx.phase,
+        hover: ctx.backdropHover,
+        nodeIds: (ctx.backdropItems || []).map((b) => b.item.nodeId),
+      });
+      return { ok: true };
+    },
+    composite(ctx) {
+      drawOrder.push('composite');
+      compositeEvents.push({ t: 'composite', phase: ctx.phase, hover: ctx.backdropHover });
+      compositePlans.push(ctx.plan);
+    },
+  };
   const { handle } = build({
     html: '<div class="glass" style="background:#102030;backdrop-filter:blur(4px);width:40px;height:20px"></div><div class="plain" style="width:20px;height:20px;background:#00ff00"></div>',
-    assembly: { composite: { composite(ctx) { compositePlans.push(ctx.plan); } } },
+    assembly: { composite: compositeHook },
   });
   try {
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
+    const renderer = handle.renderer;
+    const capturedDraw = renderer.drawPlan;
+    renderer.drawPlan = function recordDraw(input, packed, ctx) {
+      drawOrder.push(`draw:${input.count}`);
+      return capturedDraw.call(renderer, input, packed, ctx);
+    };
     const resolver = handle.styleResolver;
     const originalGet = resolver.getBoxExtras.bind(resolver);
     const counts = new Map();
@@ -314,17 +339,39 @@ test('assembly consults resolver getBoxExtras once per node per frame and refres
     assert.equal(compositePlans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), true);
     assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false, 'renderer draw view skips backdrop items');
     assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BOX && item.role === 'background'), true);
+    const glass = handle.doc.querySelector('.glass');
+    const fullPlan = compositePlans[0];
+    const backdropIdx = fullPlan.items.findIndex((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
+    const glassBgIdx = fullPlan.items.findIndex((item) => item.nodeId === glass.nodeId && item.kind === RENDER_KIND.BOX && item.role === 'background');
+    assert.ok(backdropIdx >= 0 && glassBgIdx > backdropIdx, 'backdrop item precedes the glass own background in the plan');
+    const drawableBefore = (limit) => fullPlan.items.slice(0, limit).filter((item) => (
+      item.kind !== RENDER_KIND.BACKDROP_BLUR
+      && item.role !== 'filter' && item.role !== 'group-open' && item.role !== 'group-close'
+    )).length;
+    const glassDrawOffset = drawableBefore(glassBgIdx);
+    assert.equal(plans.length, 2, 'segmented pre-draw frame draws the below segment then the glass own segment');
+    assert.equal(plans[0].count, glassDrawOffset, 'first segment draws exactly the items before the glass backdrop');
+    assert.equal(plans[1].count, drawableBefore(fullPlan.items.length), 'final cumulative segment covers every draw item once');
+    assert.deepEqual(compositeEvents.map((e) => [e.t, e.phase]), [['snapshot', 'pre-draw-snapshot'], ['composite', 'pre-draw-snapshot']]);
+    assert.deepEqual(compositeEvents[0].nodeIds, [glass.nodeId]);
+    const snapAt = drawOrder.indexOf('snapshot');
+    const compAt = drawOrder.indexOf('composite');
+    assert.ok(snapAt > 0 && compAt > snapAt, `snapshot then composite ran in the pre-draw segment: ${JSON.stringify(drawOrder)}`);
+    assert.ok(
+      drawOrder.slice(compAt + 1).some((entry) => entry.startsWith('draw:') && Number(entry.slice(5)) > glassDrawOffset),
+      'glass own background draws after the pre-draw snapshot/composite',
+    );
 
     const clean = handle.renderFrame(20);
     assert.equal(clean.rendered, false);
     assert.equal(clean.reason, 'clean');
     assert.equal([...counts.values()].every((count) => count === 1), true, 'clean frame does not rebuild the plan');
 
-    const glass = handle.doc.querySelector('.glass');
     handle.runtime.handleDirty([{ node: glass, mask: DIRTY.STYLE }]);
     const second = handle.renderFrame(30);
     assert.equal(second.rendered, true, second.error || 'second frame failed');
     assert.equal([...counts.values()].every((count) => count === 2), true, 'per-frame cache resets on the next built frame');
+    assert.equal(compositeEvents.filter((e) => e.t === 'snapshot').length, 2, 'snapshot runs again on the rebuilt dirty frame');
   } finally {
     closeHandle(handle);
   }
@@ -454,13 +501,37 @@ test('font-engine full-list helpers preserve single-name compatibility and canon
 
 test('assembly combines resolver side tables (gradient) with box extras in one frame', async () => {
   const compositePlans = [];
+  const compositeEvents = [];
+  const drawOrder = [];
+  const compositeHook = {
+    snapshot(ctx) {
+      drawOrder.push('snapshot');
+      compositeEvents.push({
+        t: 'snapshot',
+        phase: ctx.phase,
+        nodeIds: (ctx.backdropItems || []).map((b) => b.item.nodeId),
+      });
+      return { ok: true };
+    },
+    composite(ctx) {
+      drawOrder.push('composite');
+      compositeEvents.push({ t: 'composite', phase: ctx.phase });
+      compositePlans.push(ctx.plan);
+    },
+  };
   const { gl, handle } = build({
     html: '<div class="panel" style="width:80px;height:60px;background:linear-gradient(90deg, #ff0000, #0000ff);backdrop-filter:blur(2px);object-fit:cover"></div>',
-    assembly: { composite: { composite(ctx) { compositePlans.push(ctx.plan); } } },
+    assembly: { composite: compositeHook },
   });
   try {
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
+    const renderer = handle.renderer;
+    const capturedDraw = renderer.drawPlan;
+    renderer.drawPlan = function recordDraw(input, packed, ctx) {
+      drawOrder.push(`draw:${input.count}`);
+      return capturedDraw.call(renderer, input, packed, ctx);
+    };
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
     const drawPlan = plans[0];
@@ -472,6 +543,26 @@ test('assembly combines resolver side tables (gradient) with box extras in one f
     assert.equal(blurItem.backdropFilter.length, 1);
     const gradientItem = compositePlan.items.find((item) => item.kind === RENDER_KIND.LINEAR_GRAD);
     assert.equal(gradientItem.backdropFilter.length, 1, 'element metadata is mirrored on element paint items');
+    const backdropIdx = compositePlan.items.indexOf(blurItem);
+    const gradientIdx = compositePlan.items.indexOf(gradientItem);
+    assert.ok(gradientIdx > backdropIdx, 'gradient own paint follows the backdrop item in the plan');
+    const gradientDrawOffset = compositePlan.items
+      .slice(0, gradientIdx)
+      .filter((item) => item.kind !== RENDER_KIND.BACKDROP_BLUR && item.role !== 'filter' && item.role !== 'group-open' && item.role !== 'group-close')
+      .length;
+    assert.deepEqual(compositeEvents.map((e) => [e.t, e.phase]), [['snapshot', 'pre-draw-snapshot'], ['composite', 'pre-draw-snapshot']]);
+    const snapAt = drawOrder.indexOf('snapshot');
+    const compAt = drawOrder.indexOf('composite');
+    assert.ok(snapAt > 0 && compAt > snapAt, `snapshot then composite ran in the pre-draw segment: ${JSON.stringify(drawOrder)}`);
+    assert.ok(
+      drawOrder.slice(0, snapAt).filter((entry) => entry.startsWith('draw:'))
+        .every((entry) => Number(entry.slice(5)) <= gradientDrawOffset),
+      'draws before the snapshot stay in the below-panel range',
+    );
+    assert.ok(
+      drawOrder.slice(compAt + 1).some((entry) => entry.startsWith('draw:') && Number(entry.slice(5)) > gradientDrawOffset),
+      'gradient own paint draws after the pre-draw snapshot/composite',
+    );
     assert.equal(decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.LINEAR_GRAD), true);
     assert.equal(decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.BACKDROP_BLUR), false);
   } finally {

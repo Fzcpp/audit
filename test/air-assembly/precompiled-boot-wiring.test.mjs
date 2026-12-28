@@ -1325,13 +1325,21 @@ test('M1469 R1 P2 regression: precompiled path preserves M1002 stylesheet backdr
   const css = ['.screen { backdrop-filter: blur(5px); }'];
   const bytes = await bakeCssTextsToPrecompiled(css);
   const html = '<section class="screen" style="width:60px;height:40px;background:#102030"></section>';
-  const noopComposite = { composite() {} };
+  const noopComposite = {
+    snapshotCalls: 0,
+    snapshot() {
+      this.snapshotCalls += 1;
+      return { ok: true };
+    },
+    composite() {},
+  };
   for (const [label, precompiledRules] of [['baseline', undefined], ['precompiled', bytes]]) {
     const assembly = buildAssembly({ html, cssTexts: css, precompiledRules, viewport: VIEWPORT_WIDE, composite: noopComposite });
     try {
       assert.equal((await assembly.handle.ready).ok, true, label);
       const plans = capturePlans(assembly.handle);
       assert.equal(assembly.handle.renderFrame(10).rendered, true, label);
+      assert.ok(noopComposite.snapshotCalls > 0, `${label}: pre-draw snapshot route ran`);
       const initial = plans[0].items.find((entry) => entry.role === 'background');
       assert.deepEqual(initial.backdropFilter, [{ type: 'blur', value: 5 }], `${label}: happy-path blur`);
 

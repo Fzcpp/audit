@@ -66,7 +66,11 @@
  *     value as `rect`), `blur`/`backdropBlur` = blur px, `radius`/`matrix` = element radius/transform,
  *     `color` = `[1, 1, 1, accumulatedOpacity]`, `opacity` = accumulated opacity, `extra` = `[blurPx, 0, 0, 0]`,
  *     `uvRect` = `[0, 0, 1, 1]`, plus `backdrop` (`{ blur, radius }`) metadata mirroring the same fields.
- *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }` per item.
+ *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }` per item,
+ *     plus the optional M1492 `radiusY` (elliptical corners), M1415/M1511 `resolvedClipPath` / polygon
+ *     `clipPath` / `mask` and non-null `clipRect` needed by the backdrop-blur pass mask/region contract. `itemIndex`
+ *     is always the emitted `BACKDROP_BLUR` item's real full-plan index (mirrors point at the item that
+ *     precedes the element's own paint; every box/image/background-layer mirror index is shifted with it).
  *     `packRenderPlan` maps the item like any texture kind (`aParams = [BACKDROP_BLUR, page, -1, flags]`,
  *     `aExtra = [blurPx, 0, 0, 0]`) when packed directly; renderer draw input must use `createDrawRenderPlan`
  *     (runtime does) so `air-render` never draws a `BACKDROP_BLUR` instance. The M548 composite pass consumes
@@ -9080,14 +9084,27 @@ export function buildRenderPlan(input = {}) {
         opacity,
         ...(pseudoFields || {}),
       };
-      // M1415: carry the concrete resolved clip geometry (own clip-path or
-      // inherited ancestor shape stamped on the item) onto the backdropBlurs
-      // mirror so the backdrop-blur pass masks the blur to the polygon
-      // bounds; symbolic-only clip metadata keeps the legacy mirror shape.
+      // M1415/M1511: carry the clip/mask geometry the backdrop-blur pass
+      // consumes (resolvedClipPath own or inherited ancestor shape, symbolic
+      // polygon clipPath, mask) plus the scissor clipRect onto the
+      // backdropBlurs mirror, so bare-mirror consumers composite the same
+      // rounded/elliptical/clipped region as the full BACKDROP_BLUR item.
       const backdropClipItem = items[backdropIndex];
-      if (backdropClipItem && backdropClipItem.resolvedClipPath) {
-        backdropMirror.resolvedClipPath = cloneExtraValue(backdropClipItem.resolvedClipPath);
+      if (backdropClipItem) {
+        if (backdropClipItem.resolvedClipPath) {
+          backdropMirror.resolvedClipPath = cloneExtraValue(backdropClipItem.resolvedClipPath);
+        }
+        // Only the polygon clipPath form is consumed by the backdrop-blur pass
+        // (parseItemMask); symbolic circle/inset metadata stays on the full item.
+        if (backdropClipItem.clipPath && typeof backdropClipItem.clipPath === 'object'
+          && backdropClipItem.clipPath.type === 'polygon') {
+          backdropMirror.clipPath = cloneExtraValue(backdropClipItem.clipPath);
+        }
+        if (backdropClipItem.mask !== undefined && backdropClipItem.mask !== null) {
+          backdropMirror.mask = cloneExtraValue(backdropClipItem.mask);
+        }
       }
+      if (clipScreen) backdropMirror.clipRect = clipScreen.slice();
       backdropBlurs.push(backdropMirror);
     }
     const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);

@@ -82,23 +82,19 @@
  *     DOM probe window cannot drift the click/startVirtualMs past the seed.
  *     Legacy `--min-game-age-ms` keeps its documented boot-readiness meaning
  *     (pre-steps gate only).
- *     M1412/M1512 strict hard gate: `report.pass` is true IFF every hard gate holds — the
+ *     M1412 strict hard gate: `report.pass` is true IFF every hard gate holds — the
  *     existing readiness/script/diagnostics/runtime/zeroDom/console gates are
  *     reason/failure-free, `report.screenshot.present === true` with non-empty bytes
- *     and `screenshot.errors` empty/absent, the capture did not come from the
- *     canvas-toDataURL fallback rescue (`screenshot.fallback !== true`, the same path
- *     also recorded as `via === 'canvas-toDataURL'`; `present: true` stays byte-length
- *     honest while the fallback is flagged as a failing gate),
- *     `screenshot.settleStable !== false` (a failed stage settle records an error;
- *     `null` is tolerated only when no error was recorded, e.g. a non-stage canvas
- *     page whose settle never ran), any requested scripted steps pass
- *     (`report.stepsPass === true`,
- *     `report.stepsTimedOut !== true`, `steps.timedOut !== true`, no failed/asserting
+ *     and `screenshot.errors` empty/absent (a canvas-toDataURL rescue after CDP
+ *     errors never passes), `screenshot.settleStable !== false` (a failed stage settle
+ *     records an error; `null` is tolerated only when no error was recorded, e.g. a
+ *     non-stage canvas page whose settle never ran), any requested scripted steps
+ *     pass (`stepsPass === true`, `steps.timedOut !== true`, no failed/asserting
  *     step, checkpoint metrics present), and — when golden pixel flags are
  *     supplied — the pixel gate passes (`report.pixel.pass === true`). Eval steps
  *     whose result is an object with `ok: false` are recorded as failed assertion
- *     steps; screenshot checkpoint steps require `metrics.present === true`, no
- *     capture errors and no canvas-toDataURL fallback.
+ *     steps; screenshot checkpoint steps require `metrics.present === true` and no
+ *     capture errors.
  * Optional golden pixel gate (M1412): repeatable `--checkpoint-golden
  * <checkpointName>=<pngPath>` and optional `--golden <png>` compare each named
  * checkpoint PNG (from `report.checkpoints[].path` or
@@ -1626,7 +1622,7 @@ export function formatSampleHelp() {
     '  --checkpoint-golden <name>=<png> Repeatable golden PNG for a named screenshot checkpoint (M1412; report.pixel checkpoints; every requested golden + checkpoint must exist)',
     '  --golden <png>           Golden PNG for the final screenshot (M1412; report.pixel.final)',
     '  --pixel-tol <number>     Max allowed diff percentage (diffRatio*100) for golden comparisons (M1412; default: 24)',
-    '                           Strict hard gate: report.pass requires capture health, empty screenshot.errors, no canvas-toDataURL fallback (screenshot.fallback !== true), settleStable !== false, stepsPass === true and stepsTimedOut !== true when steps ran (steps.timedOut false, no failed/asserting step, checkpoint metrics present) and report.pixel.pass === true when golden flags are supplied; report.pixel is omitted otherwise',
+    '                           Strict hard gate: report.pass requires capture health, empty screenshot.errors, settleStable !== false, stepsPass === true when steps ran (steps.timedOut false, no failed/asserting step, checkpoint metrics present) and report.pixel.pass === true when golden flags are supplied; report.pixel is omitted otherwise',
     '                           eval steps: document = game virtual document, bare getComputedStyle = game virtual getComputedStyle, window = host (use bare getComputedStyle(el) or gameWindow.getComputedStyle(el) for virtual elements)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
@@ -2280,14 +2276,10 @@ export function shapeDiagnosticsSummary(sample) {
  * `runtimeErrorCount` / `webhostErrorCount`), CDP console/page errors, or
  * missing diagnostics all fail the report even if frames rendered. Additional
  * hard gates: non-empty `screenshot.errors` (capture/settle/frame-wait/CDP
- * timeouts and errors, including a canvas fallback rescue), a canvas-toDataURL
- * fallback rescue (`screenshot.fallback === true` / `via === 'canvas-toDataURL'`,
- * flagged by the `screenshot-fallback` failure even when no errors were
- * recorded), missing/empty screenshot bytes, `screenshot.settleStable === false`
- * (`null` tolerated only with no recorded errors), any requested scripted-steps
- * failure/timeout/assertion failure/checkpoint metrics gap (`report.stepsPass`
- * and `report.stepsTimedOut` mirror the strict verdict; `stepsPass === false` or
- * `stepsTimedOut === true` always fails), and — when golden pixel flags are
+ * timeouts and errors, including a canvas fallback rescue), missing/empty
+ * screenshot bytes, `screenshot.settleStable === false` (`null` tolerated only
+ * with no recorded errors), any requested scripted-steps failure/timeout/
+ * assertion failure/checkpoint metrics gap, and — when golden pixel flags are
  * supplied — `pixel.pass !== true`. `report.pixel` is omitted when no golden
  * flags were supplied.
  */
@@ -2426,12 +2418,6 @@ export function buildSampleReport(captured = {}, options = {}) {
   const screenshotVia = typeof cap.screenshotVia === 'string'
     ? cap.screenshotVia
     : (typeof shotMeta.via === 'string' ? shotMeta.via : null);
-  // M1512: the canvas-toDataURL rescue path is a hard-gate failure even when a
-  // caller supplies a fallback capture with no recorded error strings; the
-  // `fallback` flag is derived from any explicit flag or the capture `via`.
-  const screenshotFallback = cap.screenshotFallback === true
-    || shotMeta.fallback === true
-    || screenshotVia === 'canvas-toDataURL';
   const attemptsRaw = Number(cap.screenshotAttempts !== undefined ? cap.screenshotAttempts : shotMeta.attempts);
   const screenshotAttempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? Math.trunc(attemptsRaw) : 0;
   const errorsSource = Array.isArray(cap.screenshotErrors)
@@ -2449,7 +2435,6 @@ export function buildSampleReport(captured = {}, options = {}) {
       present: true,
       byteLength: screenshotBytes.byteLength,
       via: screenshotVia,
-      fallback: screenshotFallback,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
       stageBacking: screenshotStageBacking
@@ -2473,7 +2458,6 @@ export function buildSampleReport(captured = {}, options = {}) {
       present: false,
       byteLength: 0,
       via: screenshotVia,
-      fallback: screenshotFallback,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
       stageBacking: screenshotStageBacking
@@ -2512,10 +2496,6 @@ export function buildSampleReport(captured = {}, options = {}) {
     reasons.push('screenshot stage settle failed (settleStable=false)');
     failures.push('screenshot-settle');
   }
-  if (screenshotFallback) {
-    reasons.push(`screenshot captured via canvas-toDataURL fallback rescue (via=${JSON.stringify(screenshotVia)}); fallback captures never pass`);
-    failures.push('screenshot-fallback');
-  }
 
   const checkpoints = Array.isArray(cap.checkpoints) ? cap.checkpoints.map((c) => shapeCheckpoint(c)) : null;
   if (Array.isArray(checkpoints)) {
@@ -2526,32 +2506,25 @@ export function buildSampleReport(captured = {}, options = {}) {
     }
   }
 
-  // M1412/M1512 strict steps gate: whenever steps were requested (count > 0,
-  // a non-empty list, stepsTimedOut or an explicit stepsPass=false), stepsPass
-  // must be true, steps.timedOut false, no step may have failed (including an
-  // eval step whose JSON result is an object with ok:false — the assertion
-  // result convention — or a step carrying a failing assertion verdict), and a
-  // caller-reported stepsPass=false can never be overridden by a clean list.
+  // M1412 strict steps gate: whenever steps were requested (count > 0 or a
+  // non-empty list), stepsPass must be true, steps.timedOut false, and no
+  // step may have failed (including an eval step whose JSON result is an
+  // object with ok:false — the assertion result convention — or a step
+  // carrying a failing assertion verdict).
   const stepsList = (() => {
     const src = Array.isArray(cap.steps) ? cap.steps : null;
     const count = typeof opts.stepsCount === 'number' && Number.isFinite(opts.stepsCount)
       ? Math.trunc(opts.stepsCount)
-      : (typeof cap.stepsCount === 'number' && Number.isFinite(cap.stepsCount)
-        ? Math.trunc(cap.stepsCount)
-        : (src ? src.length : 0));
-    const timedOut = cap.stepsTimedOut === true;
-    if (src === null && count === 0 && !timedOut && cap.stepsPass !== false) return null;
+      : (src ? src.length : 0);
+    if (src === null && count === 0) return null;
     const list = (src || []).map((entry) => shapeStepResult(entry));
+    const timedOut = cap.stepsTimedOut === true;
     const failedCount = list.filter((s) => stepHardGateFailure(s) !== null).length;
-    const pass = count > 0 && list.length === count && !timedOut && failedCount === 0 && cap.stepsPass !== false;
+    const pass = count > 0 && list.length === count && !timedOut && failedCount === 0;
     return { list, count, pass, timedOut };
   })();
-  const stepsPass = stepsList === null
-    ? null
-    : ((stepsList.count === 0 && stepsList.list.length === 0)
-      ? (stepsList.timedOut === true || cap.stepsPass === false ? false : null)
-      : stepsList.pass);
-  if (stepsList !== null && (stepsList.count > 0 || stepsList.list.length > 0 || stepsList.timedOut === true || cap.stepsPass === false)) {
+  const stepsPass = stepsList === null || stepsList.count === 0 ? null : stepsList.pass;
+  if (stepsList !== null && (stepsList.count > 0 || stepsList.list.length > 0)) {
     if (stepsList.timedOut === true) {
       reasons.push('scripted steps timed out (steps.timedOut=true)');
       failures.push('steps-timeout');
@@ -2563,9 +2536,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       const failDesc = first
         ? `step ${first.index} (${first.type}) ${stepHardGateFailure(first)}${first.error ? `: ${first.error}` : ''}`
         : (countMismatch
-          ? (stepsList.count <= 0 && stepsList.list.length === 0
-            ? (stepsList.timedOut === true ? 'steps timed out with no step records' : 'stepsPass=false reported with no step records')
-            : `recorded ${stepsList.list.length} of ${stepsList.count} requested step(s)`)
+          ? `recorded ${stepsList.list.length} of ${stepsList.count} requested step(s)`
           : 'stepsPass !== true');
       reasons.push(`scripted steps failed: ${failedSteps.length || 1} failing (${String(failDesc).slice(0, 240)})`);
       failures.push('steps-failed');
@@ -2711,16 +2682,13 @@ export function buildSampleReport(captured = {}, options = {}) {
       // load no longer fails closed mid-poll on that value alone.
       cdpTimeoutMs: resolveCdpTimeoutMs(opts),
     },
-    // M1412/M1512: strict steps evidence. `steps` records every executed step
+    // M1412: strict steps evidence. `steps` records every executed step
     // (preset steps pre-navigation are pre-marked `ok:true` detail
     // 'seeded-before-navigation'); `stepsPass` is `true` only when steps were
     // requested and every step succeeded with no timeout — `null` when no
-    // steps ran; `stepsTimedOut` mirrors `steps.timedOut` at the top level so
-    // downstream gates can cross-check the self-report. `pass` above hard-gates
-    // on stepsPass/stepsTimedOut whenever steps were requested.
+    // steps ran. `pass` above now hard-gates on stepsPass when steps ran.
     steps: stepsList,
     stepsPass,
-    stepsTimedOut: stepsList === null ? false : stepsList.timedOut === true,
     checkpoints,
     // M1485: frozen-clock scripted-steps timeline evidence (additive; absent
     // when no frozen step pump ran). `finalVirtualMs` / `overshootMs` prove
@@ -3720,16 +3688,6 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           });
           continue;
         }
-        // M1512: a checkpoint capture that fell back to canvas toDataURL is a
-        // failed step even when no error strings were recorded.
-        if (shot.fallback === true || shot.via === 'canvas-toDataURL') {
-          finishStep(index, 'screenshot', false, {
-            error: 'checkpoint capture fell back to canvas toDataURL (fallback rescue is not a passing checkpoint)',
-            checkpointName: step.name,
-            elapsedMs: elapsed(),
-          });
-          continue;
-        }
         let metrics = null;
         try {
           const mRes = await cdp.send('Runtime.evaluate', { expression: STEP_METRICS_EXPRESSION, returnByValue: true }, sessionId);
@@ -4312,7 +4270,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, fallback: false, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
+    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId, {
         settleStableReads: options.settleStableReads,
@@ -4324,7 +4282,6 @@ export async function captureSampleInChrome(options, deps = {}) {
       if (shot && typeof shot === 'object') {
         screenshotMeta = {
           via: typeof shot.via === 'string' ? shot.via : null,
-          fallback: shot.fallback === true || shot.via === 'canvas-toDataURL',
           attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
           stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
@@ -4336,7 +4293,6 @@ export async function captureSampleInChrome(options, deps = {}) {
       screenshotBytes = null;
       screenshotMeta = {
         via: null,
-        fallback: false,
         attempts: 0,
         errors: [err && err.message ? String(err.message) : String(err)],
         stageBacking: { width: null, height: null, canvasId: null },

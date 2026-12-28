@@ -70,6 +70,14 @@ async function runInstrumentedBoot({ nested, backdropCount = 5, bodyBg = '#070a1
       notifyResizeOnInit: true,
       viewport: VIEWPORT,
       composite: {
+        // M1511: boot's compositeHook.snapshot delegates verbatim to a caller
+        // snapshot(); returning { ok: true } exposes the pre-draw segmented
+        // route (snapshot -> boot composite hook -> present(ctx) below) instead
+        // of falling back to null. Backdrop panels are captured before their
+        // own paint rather than in a post-draw composite after all UI.
+        snapshot() {
+          return { ok: true };
+        },
         present(ctx) {
           latestFullPlan = ctx.plan;
         },

@@ -146,15 +146,15 @@
  */
 
 import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from './style-contract.mjs';
-import { OVERFLOW_WRAP_KEYWORDS, WHITE_SPACE_KEYWORDS, WORD_BREAK_KEYWORDS } from '../air-style/values.mjs';
-
-export { OVERFLOW_WRAP_KEYWORDS, WHITE_SPACE_KEYWORDS, WORD_BREAK_KEYWORDS };
 
 export const TEXT_STROKE_FIELDS = Object.freeze(['width', 'color']);
 export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
+export const WHITE_SPACE_KEYWORDS = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+export const WORD_BREAK_KEYWORDS = Object.freeze(['normal', 'break-all', 'keep-all', 'break-word']);
+export const OVERFLOW_WRAP_KEYWORDS = Object.freeze(['normal', 'break-word', 'anywhere']);
 export const SHADOW_LAYER_FIELDS = Object.freeze(['offsetX', 'offsetY', 'blur', 'spread', 'color', 'inset']);
 export const SHADOW_LAYER_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const OBJECT_FIT_KEYWORDS = Object.freeze(['fill', 'contain', 'cover', 'none', 'scale-down']);

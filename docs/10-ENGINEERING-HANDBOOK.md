@@ -1,55 +1,5 @@
 # 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
 
-## 0. 当前工程操作 SOP（2026-12-29 ADR-027 后唯一现行版）
-
-> 下方早期条目中含 `tower-base-20261224`、`audit/...` 外层前缀、`audit-inner` 内嵌 `.git`、Chief 子树导出镜像脚本等字样均属**历史时点记录**。现行规则以本节、`AGENTS.md` 与 ADR-027 为准。所有下列参数名均已实读源码核对。
-
-### 0.1 仓库与目录纪律
-
-- **开发根目录**：`D:/Projects2027/audit`（`Fzcpp/audit` 独立仓，仓根即 `package.json`/`src/`/`test/` 所在目录）。所有代码与测试改动在这里的分支或它的 worktree 里做。
-- **严禁日常写入的目录**：`D:\Projects2027\lowpoly-game\audit`（外层标准 submodule 工作区，仅 Chief 在发布节点 checkout 与 bump gitlink 用）；`typora/` 及各 `typora-wt-*` 只读目录；`games/*` 源码；`D:\Projects2027\audit-inner`（路径已退役不存在）。
-- **分支与提交**：从最新 `origin/main` 切 `feat/<slug>`/`fix/<slug>`/`docs/<slug>`/`chore/<slug>`；提交用显式 `git add <path1> <path2>`（禁 `git add -A`/`git commit -a` 于混合工作树，禁提交 `target/`、`out/`、`node_modules/`、字体二进制 `.ttf/.otf/.ttc`）；Conventional Commits；合并走 PR 到 `main`（禁直推受保护 `main`）。
-- **防登录弹窗**：所有访问 GitHub 的 git 子进程必须设 `GIT_TERMINAL_PROMPT=0` 并临时注入认证 extraheader（不改 global git config，不把 token 拼进 URL），REST 用 `Authorization: Bearer` + `User-Agent`；严禁打印 token。
-
-### 0.2 PR 前必跑本地预检（与 CI 同口径）
-
-CI 定义见 `.github/workflows/pr-gate.yml`：串行三 job —— `scope-guard` → `directed-tests`（**Node 20** Ubuntu，`--test-concurrency=1`）→ `kernel-gate`（Rust `cargo test --locked` + `wasm32-unknown-unknown` release 构建 + 新构建和 `dist` wasm 导出冒烟）。
-
-1. **生成 PR 文件清单与正文 `## Scope`**：
-   - 先 commit 后取三点 diff：`git diff --name-only origin/main...HEAD > <临时文件>`。
-   - 正文必须有 `## Scope` 小节，每行用反引号写 glob：目录改动声明 `` `src/<dir>/**` ``、`` `test/<dir>/**` ``、`` `crates/<crate>/src/**` ``、`` `crates/<crate>/dist/**` ``，根文件写 `` `AGENTS.md` ``、`` `docs/DECISIONS.md` `` 等精确路径（`tools/pr-gate/scope-check.mjs` 实读源码核对：裸 token 无 `/` 不解析，根文件须用反引号包裹）。**禁把 `out/` 等产物放进 PR**（`scope-check` 的 `POLLUTION_PATTERNS` 无条件拦截 `**/out/**`、`**/target/**` 等，内部 `.gitignore` 已忽略 `out/`）。
-2. **跑 scope-check**：`node tools/pr-gate/scope-check.mjs --files-file <files.txt> --body-file <pr-body.md>` → 必须真实退出码 `0`。
-3. **跑 directed-tests（CI 同脚本）**：`node tools/pr-gate/directed-tests.mjs --files-file <files.txt>`。
-   - Linux（含 CI）单进程参数 `--test-concurrency=1` 直接跑所有映射文件。
-   - **Windows 本地注意 32K `CreateProcess` 命令行上限**：大 PR 映射出约 947 个测试文件（命令行约 6.6 万字符）在 Windows 直接 `spawn` 会超 32,767 字符限制而 `ENAMETOOLONG`（Linux `ARG_MAX` 无此问题）。本地预检可 `import { resolveDirectedTests } from './tools/pr-gate/directed-tests.mjs'`（Windows ESM 动态 import 本地文件路径须写 `pathToFileURL(...).href`，不能直接 `'D:/...'`）取得**同一个 `testFiles` 数组**，切成 ≤190 个文件的小批、批间严格串行 `spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...batch])` 执行，记录真实 `status`（禁 `|| true`）与 TAP 汇总行，全部批次 `status===0` 且 `fail===0` 才算本地通过。
-   - **Node 20 兼容静态自查**：CI 是 Node 20，本机 Node 是 v24。推前 grep 改动 `.mjs` 是否用了 Node 21+/22+ 才有的 API：`Object.groupBy`、`Map.groupBy`、`Promise.withResolvers` 及 `Set.prototype` 的 `intersection/union/difference/symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom`（命中即改回 ES2022 写法）；并避免「只等一个被 `unref()` 的 timer 且其余全为微任务」导致事件循环提前退出漏测（timer 须保持 ref'd 或显式持有句柄，`finally` 清理）。
-4. **跑文档与门禁专项测试**（改文档/工作流时）：`node --test test/smoke.test.mjs test/pr-gate/workflow-paths.test.mjs test/pr-gate/directed-tests.test.mjs`。
-   - `smoke.test.mjs` 硬规则：`README.md` 须含 `c8b2f04`、`PolyForm`、`AUDIT_TYPORA_ROOT`、`AUDIT_GAMES_ROOT`、`git rev-parse --path-format=absolute --git-common-dir`、`npm run m0:template-scan` 与全部 14 篇 `docs/<name>` 子串；`README.md`/`AGENTS.md`/`00`/`01`/`DECISIONS.md` 内不得含绝对路径 markdown 链接（`D:/...` 路径一律写行内代码反引号，不写 `[x](D:/...)`），不得引用 14 篇以外的 `\d{2}-XXX.md` 文件名（`ARCHITECTURE-NO-COMPROMISE.md` 不以数字开头，不受此正则限制，但**禁止**新建 `13-*.md`）；`00` 保留 `inkMassMax`/`0.15`/`97.5`/`115.7`/`49.03`/`preChromeCount=16`；`AGENTS.md` 保留 `## 5A. 腾讯云 Linux 执行机` 及 §5A 锚点且不得出现 `password:`/`password=` 或 `sshpass` 样式文本。
-5. **Rust `kernel-gate` 等价本地预检**（改 `.rs` 必做，纯 Rust 改动未碰 JS 时可单独跑）：
-   - 设 `CARGO_TARGET_DIR` 到仓外临时目录（如 `D:/temp/...`），跑 `cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml` 与 `cargo build --release --offline --locked --target wasm32-unknown-unknown --manifest-path crates/audit-layout-kernel/Cargo.toml`。
-   - 复制重编产物覆盖 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` 并与源码同提交（§2C 硬规）；在干净临时 `CARGO_TARGET_DIR` 重编核 sha256（评审要求）并确认体积 ≤ 预算 584,723 B、导出列表符合 `src/platform/wx/wx-wasm-loader.mjs` `WASM_EXPORT_PROFILES`（当前内核 **26 exports**，若 Phase C 新增 `air_layout_*` 导出必须**同 PR** 更新 `WASM_EXPORT_PROFILES` 与相应导出数测试）。
-   - 本机实测基准（2026-12-29，`main` `d1e0d71`）：`cargo test` **553 passed / 0 failed**；重编与 `dist` wasm 均为 **548,830 B、26 exports、`audit_output_stride()=12`**，通过 CI `kernel-gate` 脚本的 4 项必需导出与 `audit_session_new` 冒烟。
-   - 跑完清理临时 `CARGO_TARGET_DIR`，确认仓内 `git status` 0 脏、零 `target/` 残留。
-
-### 0.3 微信构建与包体检查（当前单栈 AIR1）
-
-- 构建命令（在 `D:/Projects2027/audit` 下执行，**只在纯 Node / 临时目录，不启 Chrome**）：
-  `node tools/wx-build/build-wx.mjs --synthetic --game audit-smoke --appid <appid或测试号> --out <系统临时或 out/ 专用子目录>`
-  - 模式三选一：`--synthetic` / `--ir <file>` / `--templates <dir>`；真实游戏页模板用 `--template-html <file>`（或内联配置）；`--wasm` / `--font` 指定宿主 wasm/字体文件拷入分包；保留目录守卫默认开启，重刷受控产物用 `--force`（明确来源安全时才用）。
-  - 产物布局（M1491 单栈）：主包根 `game.js`（ES5 薄 launcher，加载 `audit-engine` 与 `audit-wasm` 普通分包 → prewarm → 各游戏分包并 `bootGame`）；`audit-engine/game.js` 为 CJS 引擎 bundle（`engine-entry.mjs` 入口，`attachGlobalKey` 挂 `GameGlobal`/`globalThis` 文档槽 `__AUDIT_WX_AIR_ENGINE__`，纯 barrel 模块剪枝 + 循环依赖 late-binding + 默认 `minifyWhitespace`）；`audit-wasm/` 放 `audit_layout_kernel.wasm`、`audit_font_shaper.wasm` 与 stub `game.js`；各游戏分包 `games/<id>/` 含 `template.html`、`package.bin`（如模式携带）与字体。
-- 包体门禁：`node tools/wx-package-gate/check-wx-package.mjs --dir <产物目录> --json`（也支持 `--zip`、`--manifest`、`--require-audit-wasm`）。超限 `exitCode !== 0` fail；阈值分官方硬门（主包 4 MiB、总包 30 MiB、独立分包 4 MiB）与自设普通分包 ≤4 MiB 工程预算（M1491 测试另加 3.85 MiB 舒适目标常量 `ENGINE_SUBPACKAGE_TARGET_BYTES`，非官方规则）。
-- `vm` 禁动态代码测试：`test/platform-wx/wx-entry-air1-cutover.test.mjs` 用 Node `vm` `codeGeneration: { strings: false, wasm: true }` 执行真实 bundle 并跑出 `drawCalls>0`；**严禁**给入口/打包器引入 `eval(`、`new Function` 或 `require('node:...')`（`wx-wasm-loader` 路径 `WASM_URL_RE` 字符串由 `engine-entry` 包装避免静态环）。
-
-### 0.4 浏览器像素对拍与性能采集注意事项（已知坑必读）
-
-- **Chrome 纪律**：全机 Chrome 同一时刻只归一个明确指定任务独占；不并发开第二个采集/浏览器测试，不用 `--ignore-browser-locks`，绝不手改 `.team/chrome.lock`。`.team/slots` 只清含 `released` 的文件或经 `process.kill(pid, 0)` 确认 `ESRCH` 的死 PID `.lock`（保留 `README.md`）。
-- **入口选择**：带 `steps` 的对拍目前**不要直接信 `compare.mjs` CLI**（其 AIR 臂转发丢 `steps`/`advanceMs`/`virtualStepMs`，待修）；稳妥做法是驱动脚本直接调 `captureAirSampleScreenshot(options, { runSampleFn })`（显式给 `options` 传 `steps`、`advanceMs`、`virtualStepMs`、`frozenClockMs`）再调 `tools/air-visual-diff/diff.mjs` 的 `computeVisualDiff`。修复后须先跑纯 Node 测试确认参数确实传进 `runSample`。
-- **必须补的超时与诊断包装**：当前 `captureAirSampleScreenshot`（`capture.mjs:2523-2534`）组 `runnerOpts` 时**不透传 `options.timeoutMs`/`stepsTimeoutMs`/`cdpTimeoutMs`**，且 `runSample` 抛错时丢 `err.partial`。调用方务必用 `deps.runSampleFn = (ro, d) => runSample({ ...ro, timeoutMs: opts.timeoutMs, stepsTimeoutMs: opts.stepsTimeoutMs, cdpTimeoutMs: opts.cdpTimeoutMs }, d)` 包装（catch 里把 `err.partial` 的 `stderrTail`/`sample`/`steps`/`screenshot` 存盘后重抛），并在调用外层加 ref'd `setTimeout` 的 `Promise.race` 硬墙钟看门狗（超时只放弃本轮 Promise，不二次 `await` 卡死 Promise，失约 Promise 预挂 `.catch(()=>{})` 防 unhandled rejection）。
-- **时钟与窗口口径**：M1485 后带 steps 冻结运行默认 `minFrames=1`、`minGameAgeMs=0`、URL 带 `pause-frozen-on-ready=1`（就绪前停宿主循环，截图后 `finally` 恢复），点击精确落在 `frozenClockMs`；不要硬编码旧 `minFrames:3`/`minGameAgeMs` 覆盖 planner 默认值。原版 `<script>`/canvas 里的 rAF/时钟在原始黄金采集与 AIR 采集必须使用完全相同的 `capture-meta.json` steps 与视口。
-- **环境标签铁律**：默认 Chrome 参数强制 `--use-angle=swiftshader`（CPU 软光栅），除非专门换硬件 GPU 参数并在干净窗验证，否则所有数字一律标注 **`windowValid=false, perfClaim=false`**，禁止写成硬件 GPU 性能成绩；性能测量期间本机不得并发跑其他 Agent 测试。
-
----
-
 > 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（`audit` 引擎独立仓双 `.git` 轨、Tower 普通文件跟踪与镜像发布纪律）、**ADR-022（MS1 收口用户拍板：`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓 `public`、许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `lowpoly-game` `LICENSE` 正文一致、`package.json` `private: true` 仅防误发 npm、不发公共 npm 包且不为 `audit` 单独开 Pages；`audit-lab` 经用户明确点名以 `games/audit-lab` 子模块接入根仓 `main`——修订 ADR-001/H7 私有定位与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定，`audit` 引擎本体仍不挂根仓 gitlink）**、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71 已合入主干 merge `142a554`）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。**ADR-023（用户出差前明确拍板：持续自治高并行推进授权，取代方案 A 的「MS1 后全部 Agent 停机等待用户审核、未经拍板不开新方向」暂停条款；六道闸自检工具、硬门不放宽、诚实证据口径、scope 隔离、独立评审、worker 不直接 push 公开仓而由 Chief 统一同步等纪律全部继续有效）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 方案 A 历史演进、ADR-023 当前阶段与六道闸快照说明见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.1–§1.3（M73 merge `7cc4dcb`、M76 merge `16e6763` 在 `142a554` 生成 `reports/ms1/` 快照；试跑命令 `node tools/ms1/run-ms1-audit.mjs --out out/ms1-recheck` 不覆盖入库快照）。上一次（M104）同步核对基点为 `294d0bc6a6ffc07f5fbebcbb375eefc93e844d22`（历史快照）；**本次（M115）同步核对基点为 `tower-base-20261224 = 381131ec8206c040577c29369a701dfcc6105301`**（短 `381131e`，2026-12-25 09:00:06 +0800 用 `git rev-parse` 实查；在途 merge 持续追加，实时以 `git rev-parse tower-base-20261224` 为准）；该核对基点下 `src/` 实测 **30 个目录**（107 个 `.mjs`）、`tools/` **27 个目录**、`reports/` **19 个目录**、`test/` **64 个测试子目录**（新增目录与明细见 `09` §2 与 `11` §14.20）。本手册其余小节若标注特定历史 commit（如 `c134922`、PR #36 时点 gitlink）属原时点留档；看板 `data/report.json` 条数、`probe.mjs` 资产路径解析等现行状态以本节下方 M115 注记为准。
 >
 > **最新（M227）同步核对基点（2026-12-25 13:4x +0800 实测）**：`tower-base-20261224 = 1321dc17ca6e4b86314412712868b63ed54f3bea`（短 `1321dc1`，M225 merge，13:41:27 +0800；`66530ce..1321dc1` 为 27 个 merge commit）。该基点下 `src/` **31 个目录 / 111 个 `.mjs`**（0 处 `node:` 导入）、`tools/` **33 个目录**（较 `66530ce` 新增 `font-authority-verify`）、`reports/` **23 个目录**、`test/` **72 个测试子目录** + `smoke.test.mjs`（新增 `font-authority-verify`、`m1-gate`）、`docs/` **14 篇**；全量 `node --test`（带 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT`）实测 **tests 3443 / pass 3441 / fail 0 / skipped 2 / exit 0**（2 skip 为远端 SSH opt-in；无外部 env 时 pass 3437 / skipped 6）。M208（merge `a7223a7`）已把 `pr-bridge.mjs` 默认 `base` 改为 `main`；M222（merge `c11feb6`）已把 `.github/workflows/pr-gate.yml` 路径过滤补入 `docs/**`；§9.1.3/§9.1.2 已按实测同步。真实 PR #1–#29、合入批次与 M224 回归/M225 修复/M226 复验详见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §7.5 与 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §14.37。

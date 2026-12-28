@@ -142,6 +142,8 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   const boxes = new Map([[root, { x: 0, y: 0, w: 60, h: 40 }]]);
   const frames = [];
   const composites = [];
+  const snapshots = [];
+  const order = [];
   const runtime = createAirRuntime({
     styleResolver: {
       resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
@@ -151,12 +153,19 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
     renderer: {
       drawPlan(input) {
         frames.push(input);
+        order.push(`draw:${input.count}`);
         return { instanceCount: input.count, drawCalls: input.count > 0 ? 1 : 0, textureUploads: 0 };
       },
     },
     composite: {
+      snapshot(ctx) {
+        snapshots.push(ctx);
+        order.push('snapshot');
+        return { ok: true };
+      },
       composite(ctx) {
         composites.push(ctx);
+        order.push('composite');
       },
     },
     viewport: VP,
@@ -164,18 +173,26 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   runtime.init({ root });
   const result = runtime.renderFrame(16);
   assert.equal(result.rendered, true, result.error || 'frame failed');
-  assert.equal(frames.length, 1);
-  assert.equal(frames[0].items.length, 1, 'draw view keeps only the drawable background box');
-  assert.equal(frames[0].items[0].role, 'background');
-  assert.equal(frames[0].count, 1);
-  assert.equal(frames[0].instanceCount, 1);
-  assert.equal(frames[0].instances.length, INSTANCE_STRIDE_FLOATS);
-  assert.equal(frames[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
+  assert.equal(frames.length, 2, 'segmented pre-draw frame draws the empty below segment, then the own-background segment');
+  assert.equal(frames[0].count, 0, 'nothing paints before the backdrop item');
+  const ownDraw = frames[1];
+  assert.equal(ownDraw.items.length, 1, 'draw view keeps only the drawable background box');
+  assert.equal(ownDraw.items[0].role, 'background');
+  assert.equal(ownDraw.count, 1);
+  assert.equal(ownDraw.instanceCount, 1);
+  assert.equal(ownDraw.instances.length, INSTANCE_STRIDE_FLOATS);
+  assert.equal(ownDraw.items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
   assert.equal(result.instanceCount, 1);
   assert.equal(runtime.getDiagnostics().lastFrame.instanceCount, 1);
   assert.equal(runtime.getStats().lastInstanceCount, 1);
+  assert.deepEqual(order, ['draw:0', 'snapshot', 'composite', 'draw:1'], 'snapshot then pre-draw composite run before the own background draws');
 
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].phase, 'pre-draw-snapshot');
+  assert.deepEqual(snapshots[0].backdropItems.map((b) => [b.itemIndex, b.item.nodeId]), [[0, 100]]);
   assert.equal(composites.length, 1);
+  assert.equal(composites[0].phase, 'pre-draw-snapshot');
+  assert.equal(composites[0].backdropHover, 'pre-draw');
   assert.equal(composites[0].plan.items.length, 2);
   const blurItem = composites[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
   assert.ok(blurItem, 'composite receives the BACKDROP_BLUR item');
@@ -198,6 +215,8 @@ test('runtime with packOptions.target keeps composite full packed intact while d
   ]);
   const frames = [];
   const composites = [];
+  const snapshots = [];
+  const order = [];
   const beginFrames = [];
   const target = new Float32Array(40 * INSTANCE_STRIDE_FLOATS);
   const runtime = createAirRuntime({
@@ -216,12 +235,19 @@ test('runtime with packOptions.target keeps composite full packed intact while d
       },
       drawPlan(input, packed) {
         frames.push({ input, packed });
+        order.push(`draw:${input.count}`);
         return { instanceCount: input.count, drawCalls: input.count > 0 ? 1 : 0, textureUploads: 0 };
       },
     },
     composite: {
+      snapshot(ctx) {
+        snapshots.push(ctx);
+        order.push('snapshot');
+        return { ok: true };
+      },
       composite(ctx) {
         composites.push(ctx);
+        order.push('composite');
       },
     },
     packOptions: { target },
@@ -231,8 +257,12 @@ test('runtime with packOptions.target keeps composite full packed intact while d
   const result = runtime.renderFrame(16);
   assert.equal(result.rendered, true, result.error || 'frame failed');
 
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].phase, 'pre-draw-snapshot');
+  assert.deepEqual(snapshots[0].backdropItems.map((b) => [b.itemIndex, b.item.nodeId]), [[0, 102]]);
   assert.equal(composites.length, 1);
   const compositeCtx = composites[0];
+  assert.equal(compositeCtx.phase, 'pre-draw-snapshot');
   assert.deepEqual(compositeCtx.plan.items.map((item) => item.kind), [RENDER_KIND.BACKDROP_BLUR, RENDER_KIND.BOX]);
   assert.equal(compositeCtx.packed.buffer, target, 'full pack keeps the caller-supplied target');
   assert.equal(compositeCtx.packed.instanceCount, 2);
@@ -243,12 +273,18 @@ test('runtime with packOptions.target keeps composite full packed intact while d
     Array.from(packRenderPlan(compositeCtx.plan).buffer),
     'composite packed instances match a fresh full-plan pack byte for byte',
   );
+  assert.equal(beginFrames.length, 2, 'segment-boundary re-begin uses clear:false for the own-paint segment');
   assert.equal(beginFrames[0].packed.buffer === target, false, 'renderer receives an independent draw buffer');
-  assert.equal(frames.length, 1);
-  assert.equal(frames[0].input.items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
-  assert.equal(frames[0].packed.instanceCount, 1);
-  assert.equal(frames[0].packed.buffer[20], RENDER_KIND.BOX);
-  assert.equal(frames[0].input.instances, frames[0].packed.buffer);
+  assert.equal(beginFrames[1].packed.buffer === target, false, 'cumulative renderer buffer stays independent of the caller target');
+  assert.equal(beginFrames[1].clear, false);
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].input.count, 0, 'empty below segment draws before the backdrop snapshot');
+  const lastDraw = frames[1];
+  assert.equal(lastDraw.input.items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
+  assert.equal(lastDraw.packed.instanceCount, 1);
+  assert.equal(lastDraw.packed.buffer[20], RENDER_KIND.BOX);
+  assert.equal(lastDraw.input.instances, lastDraw.packed.buffer);
+  assert.deepEqual(order, ['draw:0', 'snapshot', 'composite', 'draw:1'], 'snapshot then pre-draw composite run before the box own draw');
 });
 
 test('runtime renders a backdrop-only plan with an empty draw batch and still hands the item to composite', () => {
@@ -256,6 +292,8 @@ test('runtime renders a backdrop-only plan with an empty draw batch and still ha
   const boxes = new Map([[root, { x: 10, y: 10, w: 60, h: 40 }]]);
   const frames = [];
   const composites = [];
+  const snapshots = [];
+  const order = [];
   const runtime = createAirRuntime({
     styleResolver: {
       resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
@@ -265,12 +303,19 @@ test('runtime renders a backdrop-only plan with an empty draw batch and still ha
     renderer: {
       drawPlan(input) {
         frames.push(input);
+        order.push(`draw:${input.count}`);
         return { instanceCount: input.count, drawCalls: input.count > 0 ? 1 : 0, textureUploads: 0 };
       },
     },
     composite: {
+      snapshot(ctx) {
+        snapshots.push(ctx);
+        order.push('snapshot');
+        return { ok: true };
+      },
       composite(ctx) {
         composites.push(ctx);
+        order.push('composite');
       },
     },
     viewport: VP,
@@ -283,6 +328,12 @@ test('runtime renders a backdrop-only plan with an empty draw batch and still ha
   assert.equal(frames[0].count, 0);
   assert.equal(frames[0].instances.length, 0);
   assert.equal(result.instanceCount, 0);
+  assert.deepEqual(order, ['draw:0', 'snapshot', 'composite']);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].phase, 'pre-draw-snapshot');
+  assert.deepEqual(snapshots[0].backdropItems.map((b) => [b.itemIndex, b.item.nodeId]), [[0, 101]]);
+  assert.equal(composites.length, 1);
+  assert.equal(composites[0].phase, 'pre-draw-snapshot');
   assert.equal(composites[0].plan.items.length, 1);
   assert.equal(composites[0].plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR);
   assert.equal(composites[0].plan.items[0].blur, 5);

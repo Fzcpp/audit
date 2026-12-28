@@ -813,13 +813,13 @@ test('stats ledger tracks applied/skipped counts and never leaks handles across 
   assert.equal(s.failures, 0);
 });
 
-test('integration with air-runtime createAirRuntime: pass used directly as deps.composite receives composite(ctx) after UI draw', async () => {
+test('integration with air-runtime createAirRuntime: pass snapshot/present adapter runs pre-draw before backdrop element own paint, groups composite in composite phase', async () => {
   const { createAirRuntime } = await import('../../src/air-runtime/runtime.mjs');
   const overlay = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [overlay] };
   const styles = new Map([
     [root, { bgColor: [0.2, 0.3, 0.4, 1] }],
-    [overlay, { backdropBlur: 10, radius: 8, opacity: 0.6 }],
+    [overlay, { backdropBlur: 10, radius: 8, opacity: 0.6, bgColor: [0.1, 0.12, 0.15, 0.5] }],
   ]);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 200, height: 150 }],
@@ -836,6 +836,8 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   const compositeResults = [];
   const groupEvents = [];
   const passOpacityUploads = [];
+  const draws = [];
+  let drawnCount = 0;
   const layerCompositor = indexModule.createLayerCompositor({ gl: env.gl, fboPool: pool });
   const runtime = createAirRuntime({
     root,
@@ -843,21 +845,49 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
     styleResolver,
     layoutEngine,
     renderer: {
-      beginFrame() { sequence.push('begin'); },
-      drawPlan() {
+      beginFrame(info) {
+        const clear = !info || info.clear === undefined ? true : Boolean(info.clear);
+        if (clear) drawnCount = 0;
+        sequence.push(clear ? 'begin' : 'rebegin');
+      },
+      drawPlan(input, packed, ctx) {
+        const total = Number.isInteger(input && input.count) ? input.count : 0;
+        const items = Array.isArray(input && input.items) ? input.items : [];
+        draws.push({
+          segmentIndex: ctx && Number.isInteger(ctx.segmentIndex) ? ctx.segmentIndex : 0,
+          from: drawnCount,
+          to: total,
+          items: items.slice(drawnCount, total).map((item) => ({ kind: item.kind, role: item.role, nodeId: item.nodeId })),
+        });
+        drawnCount = total;
         sequence.push('drawUI');
         return { drawCalls: 2 };
       },
       endFrame() { sequence.push('endUI'); },
     },
     composite: {
+      snapshot(ctx, options) {
+        sequence.push('snapshot');
+        const snap = pass.snapshot(ctx, options);
+        if (!snap || typeof snap.present !== 'function') return snap;
+        const origPresent = snap.present;
+        return {
+          ...snap,
+          present(presentCtx, presentOpts) {
+            sequence.push('present');
+            const result = origPresent(presentCtx, presentOpts);
+            compositeResults.push(result);
+            for (const call of env.callsTo('uniform1f')) {
+              if (call.args[0] && call.args[0].name === 'u_opacity') passOpacityUploads.push(call.args[1]);
+            }
+            return result;
+          },
+        };
+      },
       composite(ctx) {
         sequence.push('composite');
         const result = pass.composite(ctx);
         compositeResults.push(result);
-        for (const call of env.callsTo('uniform1f')) {
-          if (call.args[0] && call.args[0].name === 'u_opacity') passOpacityUploads.push(call.args[1]);
-        }
         return result;
       },
       // M1474: group-aware composite adapter mirroring the runtime handoff.
@@ -885,8 +915,28 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   runtime.init({ root });
   const frame = runtime.renderFrame();
   assert.equal(frame.rendered, true, `renderFrame succeeded: ${frame.error || ''}`);
-  assert.deepEqual(sequence.slice(0, 5), ['begin', 'drawUI', 'endUI', 'composite', 'applyGroups'],
-    'backdrop pass runs after UI draw, then the group composite executes in the composite phase');
+  assert.deepEqual(
+    sequence,
+    ['begin', 'drawUI', 'snapshot', 'present', 'rebegin', 'drawUI', 'endUI', 'applyGroups'],
+    'pre-draw snapshot/present run after below-root draw and before overlay own background; group composite runs in the composite phase',
+  );
+  assert.equal(draws.length, 2);
+  assert.deepEqual(
+    draws[0].items,
+    [{ kind: RENDER_KIND.BOX, role: 'background', nodeId: 1 }],
+    'first segment draws only the root background below the backdrop',
+  );
+  assert.deepEqual(
+    draws[1].items,
+    [{ kind: RENDER_KIND.BOX, role: 'background', nodeId: 2 }],
+    'second segment draws the overlay own background after the blur present',
+  );
+  const firstDrawAt = sequence.indexOf('drawUI');
+  const snapAt = sequence.indexOf('snapshot');
+  const presentAt = sequence.indexOf('present');
+  const ownDrawAt = sequence.indexOf('drawUI', snapAt);
+  assert.ok(firstDrawAt >= 0 && snapAt > firstDrawAt, 'backdrop snapshot runs after the below-UI draw');
+  assert.ok(presentAt > snapAt && ownDrawAt > presentAt, 'backdrop blur present runs before the overlay own background draws');
   assert.equal(compositeResults.length, 1);
   assert.equal(compositeResults[0].ok, true);
   assert.equal(compositeResults[0].appliedCount, 1, 'backdrop blur still executes for the element inside the group');

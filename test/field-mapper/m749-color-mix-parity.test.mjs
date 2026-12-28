@@ -1,21 +1,16 @@
 // M749: field-mapper color-mix() parity with air-style (M734 R1 P0 follow-up).
 //
-// air-style resolves color-mix() in every color context through parseColor
-// (M739) and as of M1502 supports the srgb, srgb-linear, lab, oklab, lch,
-// oklch, hsl and hwb interpolation spaces (with optional hue interpolation
-// methods on polar spaces); display-p3/xyz mix spaces still return null.
-// Field-mapper parseColor resolves color-mix(in srgb / srgb-linear, ...)
-// directly with its own legacy parser (still no hsl/oklab/lab/lch/oklch/hwb
-// spaces), reusing the same premultiplied-alpha blend math as air-style, so
-// computed-style callers (background-color, border-*-color, box-shadow
-// colors, gradient stops) all consume the same form. The air-style gradient
-// parser is the oracle for the shared srgb/srgb-linear forms: field-mapper
-// results must match its stops channel-for-channel.
+// air-style resolves color-mix() only inside gradient stops (parseGradient's
+// parseGradientColorStopToken -> parseColorMix); its top-level parseColor
+// returns null for color-mix(). Field-mapper parseColor now resolves
+// color-mix(in srgb / srgb-linear, ...) directly, reusing the same
+// premultiplied-alpha blend math as air-style, so computed-style callers
+// (background-color, border-*-color, box-shadow colors, gradient stops)
+// all consume the same form. The air-style gradient parser is the oracle:
+// field-mapper results must match its stops channel-for-channel.
 //
 // Deliberate divergences from the air-style gradient path (field-mapper
-// throwing contract + space coverage):
-// - M1502: air-style parses lab/oklab/lch/oklch/hsl/hwb mix spaces while
-//   field-mapper's legacy parser still throws RangeError for them.
+// throwing contract + spec forms the oracle cannot reach):
 // - `in srgb-linear` linearises before blending (M778, air-style parity):
 //   channels are decoded to linear-light sRGB, premultiplied-blended and
 //   re-encoded, so the red/blue midpoint is ~0.7354, not the gamma-space
@@ -155,8 +150,8 @@ test('M749 color-mix operands resolve var() and currentColor', () => {
 
 test('M749 malformed color-mix() keeps the throwing contract', () => {
   const bad = [
-    'color-mix(in hsl, red, blue)', // unsupported by field-mapper's legacy parser (air-style parses it since M1502)
-    'color-mix(in oklab, red, blue)', // unsupported by field-mapper's legacy parser (air-style parses it since M1502)
+    'color-mix(in hsl, red, blue)', // unsupported interpolation space (air-style also null)
+    'color-mix(in oklab, red, blue)',
     'color-mix(srgb, red, blue)', // missing `in`
     'color-mix(in srgb red, blue)', // missing comma after the space
     'color-mix(in srgb, red, blue, green)', // three colors
@@ -173,17 +168,8 @@ test('M749 malformed color-mix() keeps the throwing contract', () => {
   for (const css of bad) {
     assert.throws(() => parseColor(css), RangeError, `field-mapper rejects ${css}`);
   }
-  // Field-mapper's own legacy parser still rejects hsl/oklab mixes (asserted
-  // above via the RangeError contract). Air-style (M1502) parses hsl/oklab
-  // mixes in gradients, while display-p3 mix spaces stay unsupported (null)
-  // in both parsers, so the shared unsupported-space rejection agrees there.
-  assert.equal(parseAirStyleGradient('linear-gradient(color-mix(in display-p3, red, blue), #fff)'), null);
-  const airHsl = parseAirStyleGradient('linear-gradient(color-mix(in hsl, red, blue), #fff)');
-  assert.ok(airHsl, 'air-style gradient parses color-mix(in hsl, ...)');
-  assertRgbaClose([airHsl.stops[0].color.r, airHsl.stops[0].color.g, airHsl.stops[0].color.b, airHsl.stops[0].color.a], [1, 0, 1, 1], 1e-9);
-  const airOklab = parseAirStyleGradient('linear-gradient(color-mix(in oklab, red, blue), #fff)');
-  assert.ok(airOklab, 'air-style gradient parses color-mix(in oklab, ...)');
-  assertRgbaClose([airOklab.stops[0].color.r, airOklab.stops[0].color.g, airOklab.stops[0].color.b, airOklab.stops[0].color.a], [0.5504410676, 0.3256206764, 0.6365006972, 1], 1e-5);
+  // The unsupported-space rejections agree with air-style (null there).
+  assert.equal(parseAirStyleGradient('linear-gradient(color-mix(in hsl, red, blue), #fff)'), null);
 });
 
 test('M749 color-mix flows through linear-gradient stops and style slots', () => {

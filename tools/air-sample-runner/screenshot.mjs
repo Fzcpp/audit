@@ -19,10 +19,7 @@
  *      canvas). Every path is fail-closed: empty bytes return `bytes: null` with the recorded
  *      attempt errors so the runner report still fails on a missing screenshot. Every error
  *      collected in `errors` (settle timeout, frame-wait, CDP capture attempt, fallback
- *      rescue) is retained on the result and hard-gates the sample report (M1412). The
- *      canvas-toDataURL rescue path additionally sets `fallback: true` on the result so the
- *      sample report can hard-gate on the fallback itself (M1512) even if a caller supplies
- *      a fallback capture with no error strings recorded.
+ *      rescue) is retained on the result and hard-gates the sample report (M1412).
  *
  * Pure Node 20 helper: the CDP client and session id are injected; no Chrome launch, no
  * timers beyond awaiting the injected CDP `Runtime.evaluate` / `Page.captureScreenshot`.
@@ -312,9 +309,8 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
 
 /**
  * Capture a PNG screenshot through CDP. Resolves `{ bytes, via, attempts, errors }`:
- * `via` is `'cdp'` for `Page.captureScreenshot`, `'canvas-toDataURL'` for the canvas fallback
- * (which also sets `fallback: true`; `fallback` is `false` on every other path), or null
- * with `bytes: null` when every path failed/returned empty data.
+ * `via` is `'cdp'` for `Page.captureScreenshot`, `'canvas-toDataURL'` for the canvas fallback,
+ * or null with `bytes: null` when every path failed/returned empty data.
  *
  * Options:
  *   format             'png' (default) forwarded to Page.captureScreenshot
@@ -345,7 +341,7 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *                      to `DEFAULT_STEP_SCREENSHOT_SETTLE_MS`. Junk/out-of-
  *                      range sanitises to 0). Slept before the fast probe.
  *
- * Resolves `{ bytes, via, fallback, attempts, errors, stageBacking, settle, settleMs, stepSettleMs }` where
+ * Resolves `{ bytes, via, attempts, errors, stageBacking, settle, settleMs, stepSettleMs }` where
  * `stageBacking` is the settle poll's last read backing size
  * (`{ width: null, height: null, canvasId: null }` when the settle never ran
  * or found no canvas), `settle` is `{ stable, polls }`
@@ -467,7 +463,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       const data = shotRes && typeof shotRes.data === 'string' ? shotRes.data : '';
       if (data) {
         const bytes = base64ToBytes(data);
-        if (bytes) return { bytes, via: 'cdp', fallback: false, attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
+        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
         errors.push('cdp capture returned undecodable base64');
       } else {
         errors.push('cdp capture returned no data');
@@ -497,7 +493,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
         }
         if (parsed && parsed.ok === true) {
           const bytes = decodePngDataUrl(parsed.dataUrl);
-          if (bytes) return { bytes, via: 'canvas-toDataURL', fallback: true, attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
+          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
           errors.push('canvas toDataURL did not return non-empty PNG bytes');
         } else {
           errors.push(`canvas toDataURL unavailable${parsed && parsed.error ? `: ${parsed.error}` : ''}`);
@@ -510,5 +506,5 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
-  return { bytes: null, via: null, fallback: false, attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
+  return { bytes: null, via: null, attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
 }

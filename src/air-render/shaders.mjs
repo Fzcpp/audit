@@ -41,13 +41,7 @@
  *       避免条带厚度等于环宽时内 SDF 塌缩到条带中线），四角互不重叠
  *       从而无 alpha 双混合。匀边走旧单实例快速路径，步长与槽位不变。
  *     OUTER_SHADOW / INSET_SHADOW（由 flags 位触发，kind 通常取 BOX）：
- *       [blur, spread, offsetX, offsetY]（单位均为 CSS px；阴影色取 aColor）。
- *       M1510：sigma = blur * 0.5，覆盖度改为真二维高斯卷积
- *       （roundedBoxGaussianCoverage：水平切片 erfc 闭式积分 + 固定 12 点
- *       Gauss-Legendre 纵积分，纵轴截断 ±4σ；sigma <= 0.05 保留 boxCoverage
- *       锐利路径）。旧 1D SDF 半平面尾只对无限大半平面精确，有限尺寸/圆角/
- *       大模糊会严重过亮；外阴影仍乘 (1 - interior) 裁掉边框盒内，内阴影为
- *       (1 - 空腔覆盖度) * insideCov。
+ *       [blur, spread, offsetX, offsetY]（单位均为 CSS px；阴影色取 aColor）
  *     LINEAR_GRAD：[angleDeg, stopBase, stopCount, borderWidth]
  *       angleDeg 为 CSS 角度（0deg 向上、90deg 向右、180deg 向下）；stopBase/stopCount 为
  *       gradTable 中的 stop 索引与数量；borderWidth 可选描边宽度（CSS px）。
@@ -379,25 +373,6 @@ export const EXTRA_SLOTS = Object.freeze({
   conicStopCountInUV: 1,
 });
 
-// M1510: 12-point Gauss-Legendre nodes/weights on [-1, 1] for the true 2D
-// rounded-box Gaussian convolution (roundedBoxGaussianCoverage). The GLSL
-// fragment shader emits these exact literals into const arrays and the JS
-// mirror below loops over the same arrays, so shader and CPU reference cannot
-// drift apart silently.
-export const SHADOW_GL_NODES = 12;
-export const SHADOW_GL12_X = Object.freeze([
-  0.9815606342467192, 0.9041172563704748, 0.7699026741943047,
-  0.5873179542866175, 0.36783149899818018, 0.12523340851146894,
-  -0.12523340851146894, -0.36783149899818018, -0.5873179542866175,
-  -0.7699026741943047, -0.9041172563704748, -0.9815606342467192,
-]);
-export const SHADOW_GL12_W = Object.freeze([
-  0.04717533638650846, 0.10693932599531818, 0.16007832854334633,
-  0.20316742672306584, 0.23349253653835458, 0.24914704581340288,
-  0.24914704581340288, 0.23349253653835458, 0.20316742672306584,
-  0.16007832854334633, 0.10693932599531818, 0.04717533638650846,
-]);
-
 function glslVecType(size) {
   if (size === 2) return 'vec2';
   if (size === 3) return 'vec3';
@@ -601,80 +576,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '  float y = poly * exp(-ax * ax);',
   '  return x >= 0.0 ? y : 2.0 - y;',
   '}',
-  '// 1D Gaussian tail 1 - CDF(d / sigma); sigma = blur / 2 (supports up to +-3 sigma).',
-  '// M1510: this closed-form half-plane tail is now used as the exact x-slice',
-  '// integral inside roundedBoxGaussianCoverage and as the crisp sigma <= 0.05',
-  '// shadow fallback, not as the final 2D shape coverage.',
+  '// Gaussian tail 1 - CDF(d / sigma); sigma = blur / 2 (supports up to +-3 sigma).',
   'float gaussianTail(float d, float sigma) {',
   '  if (sigma <= 0.05) {',
   '    return clamp(0.5 - d, 0.0, 1.0);',
   '  }',
   '  return 0.5 * erfcApprox(d / (sigma * 1.41421356237));',
-  '}',
-  `const int SHADOW_GL_NODES = ${SHADOW_GL_NODES};`,
-  `const float SHADOW_GL_X[${SHADOW_GL_NODES}] = float[${SHADOW_GL_NODES}](${SHADOW_GL12_X.join(', ')});`,
-  `const float SHADOW_GL_W[${SHADOW_GL_NODES}] = float[${SHADOW_GL_NODES}](${SHADOW_GL12_W.join(', ')});`,
-  '// M1510: horizontal chord [left, right] of a rounded box at height y.',
-  '// halfSize is the spread-adjusted box half extent, radiiX/radiiY the',
-  '// per-corner ellipse radii (TL, TR, BR, BL); matching sdEllipticalRoundedBox,',
-  '// a corner with either radius <= 0 stays square.',
-  'vec2 roundedBoxSliceBounds(float y, vec2 halfSize, vec4 radiiX, vec4 radiiY) {',
-  '  float bx = max(halfSize.x, 0.0);',
-  '  float by = max(halfSize.y, 0.0);',
-  '  float left = -bx;',
-  '  float right = bx;',
-  '  if (radiiX.x > 0.0 && radiiY.x > 0.0 && y < -by + radiiY.x) {',
-  '    float t = (y + by - radiiY.x) / radiiY.x;',
-  '    left = -bx + radiiX.x * (1.0 - sqrt(max(1.0 - t * t, 0.0)));',
-  '  } else if (radiiX.w > 0.0 && radiiY.w > 0.0 && y > by - radiiY.w) {',
-  '    float t = (y - by + radiiY.w) / radiiY.w;',
-  '    left = -bx + radiiX.w * (1.0 - sqrt(max(1.0 - t * t, 0.0)));',
-  '  }',
-  '  if (radiiX.y > 0.0 && radiiY.y > 0.0 && y < -by + radiiY.y) {',
-  '    float t = (y + by - radiiY.y) / radiiY.y;',
-  '    right = bx - radiiX.y * (1.0 - sqrt(max(1.0 - t * t, 0.0)));',
-  '  } else if (radiiX.z > 0.0 && radiiY.z > 0.0 && y > by - radiiY.z) {',
-  '    float t = (y - by + radiiY.z) / radiiY.z;',
-  '    right = bx - radiiX.z * (1.0 - sqrt(max(1.0 - t * t, 0.0)));',
-  '  }',
-  '  return vec2(left, right);',
-  '}',
-  '// M1510: true 2D Gaussian convolution of the rounded-box indicator at local',
-  '// device-pixel p (box center origin, y down), sigma = blurPx * 0.5. The',
-  '// horizontal slice integral is closed form via erfcApprox:',
-  '//   0.5 * (erfc((L - p.x)/(sigma*sqrt2)) - erfc((R - p.x)/(sigma*sqrt2)))',
-  '//   = gaussianTail(L - p.x, sigma) - gaussianTail(R - p.x, sigma).',
-  '// The remaining y integral is truncated to +-4 sigma around p.y (Gaussian',
-  '// tail < 3.2e-5), clamped to the box vertical extent [-by, by], and evaluated',
-  '// by a fixed 12-point Gauss-Legendre rule (const loop bound; each node costs',
-  '// 2 erfcApprox + 1 exp, no erf/erfc builtin, deterministic). Validated against',
-  '// brute-force 2D quadrature: max |coverage error| <= 7e-4 for the 7x7 dot,',
-  '// 200x60 card, 880x367 panel and non-uniform/elliptical corner radii',
-  '// sigma <= 0.05 keeps the crisp 1px-AA boxCoverage path (0-blur shadows).',
-  'float roundedBoxGaussianCoverage(vec2 p, vec2 halfSize, vec4 radiiX, vec4 radiiY, float sigma) {',
-  '  if (sigma <= 0.05) {',
-  '    return boxCoverage(p, halfSize, radiiX, radiiY);',
-  '  }',
-  '  float by = max(halfSize.y, 0.0);',
-  '  float lo = max(-by, p.y - 4.0 * sigma);',
-  '  float hi = min(by, p.y + 4.0 * sigma);',
-  '  if (hi <= lo) {',
-  '    return 0.0;',
-  '  }',
-  '  float mid = 0.5 * (lo + hi);',
-  '  float halfSpan = 0.5 * (hi - lo);',
-  '  float pdfScale = 0.3989422804014327 / sigma;',
-  '  float sum = 0.0;',
-  '  for (int i = 0; i < SHADOW_GL_NODES; i++) {',
-  '    float y = mid + halfSpan * SHADOW_GL_X[i];',
-  '    vec2 span = roundedBoxSliceBounds(y, halfSize, radiiX, radiiY);',
-  '    if (span.y > span.x) {',
-  '      float sliceCov = gaussianTail(span.x - p.x, sigma) - gaussianTail(span.y - p.x, sigma);',
-  '      float dy = p.y - y;',
-  '      sum += SHADOW_GL_W[i] * exp(-0.5 * dy * dy / (sigma * sigma)) * sliceCov;',
-  '    }',
-  '  }',
-  '  return clamp(sum * halfSpan * pdfScale, 0.0, 1.0);',
   '}',
   'vec4 toPremul(vec4 c) {',
   '  return vec4(c.rgb * c.a, c.a);',
@@ -1000,20 +907,11 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float spreadPx = vExtra.y * uDpr;',
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx + vec2(spreadPx), vec2(0.0));',
-  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
-  '    if (interior >= 1.0) {',
-  '      discard;',
-  '    }',
+  '    float d = sdRoundedBox(vLocalPx - offsetPx, b,',
+  '      max(radiiPx + vec4(spreadPx), vec4(0.0)), max(radiiYPx + vec4(spreadPx), vec4(0.0)));',
   '    float sigma = blurPx * 0.5;',
-  '    float shadowMask;',
-  '    if (sigma <= 0.05) {',
-  '      float d = sdRoundedBox(vLocalPx - offsetPx, b,',
-  '        max(radiiPx + vec4(spreadPx), vec4(0.0)), max(radiiYPx + vec4(spreadPx), vec4(0.0)));',
-  '      shadowMask = gaussianTail(d, sigma);',
-  '    } else {',
-  '      shadowMask = roundedBoxGaussianCoverage(vLocalPx - offsetPx, b,',
-  '        max(radiiPx + vec4(spreadPx), vec4(0.0)), max(radiiYPx + vec4(spreadPx), vec4(0.0)), sigma);',
-  '    }',
+  '    float shadowMask = gaussianTail(d, sigma);',
+  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
   '    shadowMask *= (1.0 - interior);',
   '    float a = vColor.a * shadowMask * clipCov;',
   '    if (a <= 0.0) {',
@@ -1027,21 +925,11 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float spreadPx = vExtra.y * uDpr;',
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx - vec2(spreadPx), vec2(0.0));',
+  '    float dHollow = sdRoundedBox(vLocalPx - offsetPx, b,',
+  '      max(radiiPx - vec4(spreadPx), vec4(0.0)), max(radiiYPx - vec4(spreadPx), vec4(0.0)));',
   '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
-  '    if (insideCov <= 0.0) {',
-  '      discard;',
-  '    }',
   '    float sigma = blurPx * 0.5;',
-  '    float shadowMask;',
-  '    if (sigma <= 0.05) {',
-  '      float dHollow = sdRoundedBox(vLocalPx - offsetPx, b,',
-  '        max(radiiPx - vec4(spreadPx), vec4(0.0)), max(radiiYPx - vec4(spreadPx), vec4(0.0)));',
-  '      shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
-  '    } else {',
-  '      float hollowCov = roundedBoxGaussianCoverage(vLocalPx - offsetPx, b,',
-  '        max(radiiPx - vec4(spreadPx), vec4(0.0)), max(radiiYPx - vec4(spreadPx), vec4(0.0)), sigma);',
-  '      shadowMask = (1.0 - hollowCov) * insideCov;',
-  '    }',
+  '    float shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
   '    float a = vColor.a * shadowMask * clipCov;',
   '    if (a <= 0.0) {',
   '      discard;',
@@ -1494,97 +1382,6 @@ export function sdEllipticalRoundedBoxPx(px, py, halfW, halfH, radiiX, radiiY) {
 
 export function boxCoveragePx(px, py, halfW, halfH, radiiX, radiiY) {
   return Math.min(1, Math.max(0, 0.5 - sdEllipticalRoundedBoxPx(px, py, halfW, halfH, radiiX, radiiY)));
-}
-
-// M1510: CPU mirrors of the GLSL erfcApprox / gaussianTail helpers. The
-// Abramowitz & Stegun 7.1.26 coefficients match the shader exactly so CPU
-// references and tests evaluate the same approximation.
-export function erfcApprox(x) {
-  const ax = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * ax);
-  const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-  const y = poly * Math.exp(-ax * ax);
-  return x >= 0 ? y : 2 - y;
-}
-
-export function gaussianTail(d, sigma) {
-  if (sigma <= 0.05) {
-    return Math.min(1, Math.max(0, 0.5 - d));
-  }
-  return 0.5 * erfcApprox(d / (sigma * 1.41421356237));
-}
-
-function readRadii4Px(radii) {
-  const out = [0, 0, 0, 0];
-  if (!(Array.isArray(radii) || ArrayBuffer.isView(radii))) return out;
-  for (let i = 0; i < 4; i += 1) out[i] = Math.max(finiteNumber(radii[i], 0), 0);
-  return out;
-}
-
-// M1510: CPU mirror of roundedBoxSliceBounds — horizontal chord [left, right]
-// at height y for a rounded box centered at the origin with half extent
-// (halfW, halfH) and per-corner ellipse radii (TL, TR, BR, BL). A corner with
-// either radius <= 0 stays square, matching sdEllipticalRoundedBoxPx.
-export function roundedBoxSliceBoundsPx(y, halfW, halfH, radiiX, radiiY) {
-  const yy = finiteNumber(y, 0);
-  const bx = Math.max(finiteNumber(halfW, 0), 0);
-  const bh = Math.max(finiteNumber(halfH, 0), 0);
-  const rx = readRadii4Px(radiiX);
-  const ry = radiiY === undefined ? rx : readRadii4Px(radiiY);
-  let left = -bx;
-  let right = bx;
-  if (rx[0] > 0 && ry[0] > 0 && yy < -bh + ry[0]) {
-    const t = (yy + bh - ry[0]) / ry[0];
-    left = -bx + rx[0] * (1 - Math.sqrt(Math.max(1 - t * t, 0)));
-  } else if (rx[3] > 0 && ry[3] > 0 && yy > bh - ry[3]) {
-    const t = (yy - bh + ry[3]) / ry[3];
-    left = -bx + rx[3] * (1 - Math.sqrt(Math.max(1 - t * t, 0)));
-  }
-  if (rx[1] > 0 && ry[1] > 0 && yy < -bh + ry[1]) {
-    const t = (yy + bh - ry[1]) / ry[1];
-    right = bx - rx[1] * (1 - Math.sqrt(Math.max(1 - t * t, 0)));
-  } else if (rx[2] > 0 && ry[2] > 0 && yy > bh - ry[2]) {
-    const t = (yy - bh + ry[2]) / ry[2];
-    right = bx - rx[2] * (1 - Math.sqrt(Math.max(1 - t * t, 0)));
-  }
-  return [left, right];
-}
-
-// M1510: CPU mirror of roundedBoxGaussianCoverage — true 2D Gaussian
-// convolution of the rounded-box indicator at local device-px (px, py) with
-// sigma = blurPx * 0.5. Each horizontal slice integrates in x via the exact
-// closed-form erfc tail difference, and the y integral is truncated to
-// +-4 sigma around py, clamped to [-halfH, halfH] and evaluated with the
-// shared 12-point Gauss-Legendre constants (SHADOW_GL12_X / SHADOW_GL12_W).
-// sigma <= 0.05 returns boxCoveragePx (crisp 0-blur path).
-export function roundedBoxGaussianCoveragePx(px, py, halfW, halfH, radiiX, radiiY, sigma) {
-  const x = finiteNumber(px, 0);
-  const y = finiteNumber(py, 0);
-  const hw = Math.max(finiteNumber(halfW, 0), 0);
-  const hh = Math.max(finiteNumber(halfH, 0), 0);
-  const rx = readRadii4Px(radiiX);
-  const ry = radiiY === undefined ? rx : readRadii4Px(radiiY);
-  const s = finiteNumber(sigma, 0);
-  if (s <= 0.05) {
-    return boxCoveragePx(x, y, hw, hh, rx, ry);
-  }
-  const lo = Math.max(-hh, y - 4 * s);
-  const hi = Math.min(hh, y + 4 * s);
-  if (hi <= lo) return 0;
-  const mid = 0.5 * (lo + hi);
-  const halfSpan = 0.5 * (hi - lo);
-  const pdfScale = 0.3989422804014327 / s;
-  let sum = 0;
-  for (let i = 0; i < SHADOW_GL_NODES; i += 1) {
-    const yy = mid + halfSpan * SHADOW_GL12_X[i];
-    const [left, right] = roundedBoxSliceBoundsPx(yy, hw, hh, rx, ry);
-    if (right > left) {
-      const sliceCov = gaussianTail(left - x, s) - gaussianTail(right - x, s);
-      const dy = y - yy;
-      sum += SHADOW_GL12_W[i] * Math.exp(-0.5 * dy * dy / (s * s)) * sliceCov;
-    }
-  }
-  return Math.min(1, Math.max(0, sum * halfSpan * pdfScale));
 }
 
 // CPU mirror of shaveRadiiX / shaveRadiiY. `sideWidths` is [top, right,
