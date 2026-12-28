@@ -28,14 +28,6 @@ const OWN_RUST_TEETH_NOTE = 'Synthetic standalone wasm module exporting kernel_s
 
 function buildOwnRustReportResults() {
   const r = structuredClone(JSON.parse(fs.readFileSync(COMMITTED_RESULTS_PATH, 'utf8')));
-  // The committed results were recorded on the local Windows host; this fixture represents
-  // the M243 remote Tencent Cloud own-rust run, so set its provenance fields explicitly.
-  r.windowDeclaration = '腾讯云 Linux（audit-tencent，Ubuntu 24.04）非独占参考窗实测；非正式达标窗。';
-  r.slot = {
-    ...r.slot,
-    lockScope: 'remote audit-with-browser-lock (flock /tmp/audit-remote-browser.lock); local Windows .team/slots and chrome.lock untouched',
-  };
-  r.environment = { ...r.environment, platform: 'linux', remoteLinux: true };
   r.kernelMode = 'own-rust';
   r.ownRust = {
     kernelMode: 'own-rust',

@@ -145,7 +145,7 @@ main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全
 
 Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`tower.review` 记录评审；`tower.merge` 串行合入本地集成分支；`tower.rebase` 消化基线前进。GitHub PR 是对外可见唯一交付界面。
 
-**开发主干单一轨（ADR-027，2026-12-29 起生效，取代原过渡期双轨）**：`Fzcpp/audit` 独立仓就是日常开发与 PR 合入的唯一主干（分支从 `main` 切出，PR 目标为 `main`，必需检查 `scope-guard`、`directed-tests`、`kernel-gate` 全绿后合入）。原「外层 `lowpoly-game` 的 `tower-base-20261224` 以普通文件跟踪 `audit/`、再由 Chief 脚本导出子树镜像开 PR」的双轨已退役（`tower-base` 分支保留作历史留档）；外层总站只在发布节点 bump `audit` submodule gitlink。
+**过渡期双轨（现状）**：在 `pr-bridge.mjs`（M198，第二阶段）交卷并通过评审前，worker 仍不 push/不开 PR，由 Chief 按本规范手工推送短命分支或同步内层公开仓；Tower 本地 `tower-base-20261224` 继续做并行集成缓冲。`pr-bridge` 评审通过后按 `docs/12` 切换为 PR 驱动（dry-run 默认，`--apply` 才真实调用 GitHub API），再同步更新本节状态。
 
 ## 7. 当前实现状态（证据分层）
 
@@ -219,7 +219,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 1. **三点 diff 是唯一口径，分支父提交必须核**（M333）：Tower 分配的分支 tip 的 parent 可能带主检出未提交残留的 snapshot payload（M333 parent 含 7 文件含 M320 测试回退），两点 diff 误报 18 文件而 scope 实际只有 6；残余须用 `git rebase --onto <当前 tower-base> <snapshot-parent> <tip>` 把业务提交摘到干净基线上（或仅 cherry-pick 业务提交）、复核三点 diff 面恰为 scope、tree 不变后再交卷。两点 diff/`tower-base..tip` 不得用来宣称越界或干净。
 2. **detached HEAD 上 rebase 不动分支 ref**（M222）：worktree 内对 detached HEAD 跑 `rebase --onto` 只挪 HEAD、不挪分支名；交卷前必须 `git rev-parse <branch>` 核 tip 已推进，并 `git for-each-ref --contains <新 tip>` 非空。评审以 `reviewed_tip` 全 SHA 为准（`tower.review` 同步绑定）。
 3. **rebase 后旧测试数字作废**（M344/M350/M357）：交卷数字若测于 rebase 前快照（基线文件增减后不再复现），评审按 tip 重跑为准、旧数只能标注「pre-rebase 时点」。凡基线前进过，第 8 节开 PR 前清单要求在新 tip 上重跑定向测试再填数字，不得沿用旧日志。
-4. **【历史归档条款，ADR-027 起退役】merge tree 等价对账是双轨同步的终检**（M366，原适用于外层 `tower-base` → 内层仓子树镜像同步时期）：ADR-027 起开发直接在 `Fzcpp/audit` 分支上进行、PR 直合 `main`，不再发生子树导出镜像，本条仅作历史操作记录保留；现行核对以 PR head commit、CI 三检查绿与 squash 合入后 `main` 内容一致为准。
+4. **merge tree 等价对账是双轨同步的终检**（M366）：Chief 同步到内层仓/`Fzcpp/audit` 后，逐 PR 核「内层 merge commit 的 tree == Tower 分支尖 `:audit` 子树 tree」（如 M366 复算 #118–#132 共 15 组全相同、另 #133/#134 复核等价、#127 head tree 与 merge tree 的差异如实登记）；树不等价不得声称同步完成，先对账再推送（推送 SOP 见 `docs/10` §1.2）。
 
 ### 9.4 wasm 重建与 pin 同步（改 Rust 一个提交四件套）
 

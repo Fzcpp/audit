@@ -45,23 +45,6 @@
  *   records `driverResynced` evidence either way. Until that hook lands,
  *   do not trust frozen-lattice frame stats immediately after an advance.
  *
- * M1485 additions (frozen-clock post-steps parity):
- * - `planFrozenStepsTimeline({ seedMs, advanceMs, steps, virtualStepMs })`
- *   is the pure planner shared by `browser-boot.mjs`, `run-sample.mjs` and
- *   `tools/air-visual-diff/capture.mjs`; it returns the exact virtual
- *   instants the ORIGINAL capture reaches (`preStepsTargetVirtualMs`,
- *   `postStepsTargetVirtualMs`, `expectedTotalVirtualMs`, `perStepPumpsMs`).
- *   Zero-step cells keep preSteps === postSteps === seed + advanceMs; cells
- *   with steps start at the seed, pump each wait/click-settle/screenshot
- *   settle like the original, then pump advanceMs after the steps.
- * - `frozenStepPumpMs` / `frozenVirtualPumpDeltas` expose the per-step pump
- *   and the exact chunk sequence (16ms chunks plus final shorter remainder:
- *   900 -> 56 x 16 + 4) so totals are exact to 0ms.
- * - `resolveAdvancePlan` now carries `exactMsTarget` when `frames` derive
- *   from `ms`; the page pump clamps the final frame target to start + ms so
- *   an advance step's virtual total is exact instead of rounded up to the
- *   next full frame.
- *
  * All helpers here are pure string/number logic so they are unit-testable
  * in Node with mock page clocks — no Chrome needed.
  */
@@ -78,206 +61,6 @@ export const STEP_ADVANCE_MAX_FRAME_MS = 1000;
 // interleave; a per-frame 0ms yield would also cost ~20ms wall per frame
 // on Windows timer granularity (600 frames = ~12s).
 export const STEP_ADVANCE_YIELD_BATCH = 12;
-
-// M1485: frozen-clock steps timeline parity planner constants. These mirror
-// the ORIGINAL capture (`tools/air-visual-diff/capture.mjs`) step pumps:
-//   - wait/click settle: `__advanceVirtual` chunks of `virtualStepMs`
-//     (default 16ms) with the final chunk shortened to the exact remainder
-//     (e.g. wait 900 -> 56 x 16 + 4; total virtual ms exact to 0ms);
-//   - click settle: only pumped when `step.settleMs > 0` (default 0);
-//   - screenshot checkpoints: original pumps the effective settle
-//     (per-step settleMs or --step-screenshot-settle-ms, default 50ms,
-//     clamped <= 200ms) BEFORE capturing;
-//   - post-steps: `advanceMs` pumped in the same 16ms+remainder chunks;
-//   - final `__advanceVirtual(0)` rAF flush at the unchanged final instant.
-// The planner is pure (no node: imports) so browser-boot/run-sample/tests
-// can share it.
-export const STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS = 16;
-export const STEP_TIMELINE_WAIT_MAX_MS = 120000;
-export const STEP_TIMELINE_CLICK_SETTLE_MAX_MS = 30000;
-export const STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS = 200;
-export const STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS = 50;
-export const STEP_TIMELINE_MAX_STEPS = 500;
-// Seed/advance are each capped at one hour (STEP_ADVANCE_MAX_MS_CAP); a
-// combined absolute virtual target can legitimately reach two hours.
-export const STEP_TIMELINE_MAX_VIRTUAL_MS = STEP_ADVANCE_MAX_MS_CAP * 2;
-
-function timelineFiniteNumber(value) {
-  if (value === null || value === undefined || value === '') return null;
-  let n;
-  try {
-    n = typeof value === 'number' ? value : Number(value);
-  } catch {
-    return null;
-  }
-  return Number.isFinite(n) ? n : null;
-}
-
-function timelineStepObject(stepLike) {
-  if (!stepLike || typeof stepLike !== 'object') return null;
-  // Accept both raw steps and `sanitizeSteps` entries `{ ok, step }`.
-  if (stepLike.ok === true && stepLike.step && typeof stepLike.step === 'object') return stepLike.step;
-  if ('step' in stepLike && stepLike.ok !== true) return null;
-  return stepLike;
-}
-
-function timelineStepNumber(step, key) {
-  let raw;
-  try { raw = step[key]; } catch { return null; }
-  return timelineFiniteNumber(raw);
-}
-
-/**
- * M1485: virtual-clock pump contributed by one step in the ORIGINAL capture
- * sequence. Returns an exact non-negative ms count (0 for steps that never
- * advance the original frozen clock):
- *   wait       -> clamped ms (microtask-only)
- *   click      -> settleMs when > 0 (default 0 = no pump)
- *   screenshot -> effective settle (per-step settleMs or the context
- *                 screenshotSettleMs default 50ms, clamped <= 200ms)
- *   advance    -> AIR-only extension: nominal planned pump (exact ms target
- *                 when frames derive from ms, else frames * frameMs)
- *   other      -> 0
- * `options.screenshotSettleMs` overrides the screenshot context settle.
- */
-export function frozenStepPumpMs(stepLike, options = {}) {
-  const step = timelineStepObject(stepLike);
-  if (!step) return 0;
-  let type = '';
-  try { type = typeof step.type === 'string' ? step.type.trim().toLowerCase() : ''; } catch { type = ''; }
-  const opts = options && typeof options === 'object' ? options : {};
-  if (type === 'wait') {
-    const ms = timelineStepNumber(step, 'ms');
-    return ms !== null && ms > 0 ? Math.min(Math.trunc(ms), STEP_TIMELINE_WAIT_MAX_MS) : 0;
-  }
-  if (type === 'click') {
-    const ms = timelineStepNumber(step, 'settleMs');
-    return ms !== null && ms > 0 ? Math.min(Math.trunc(ms), STEP_TIMELINE_CLICK_SETTLE_MAX_MS) : 0;
-  }
-  if (type === 'screenshot') {
-    const rawCtx = timelineFiniteNumber(opts.screenshotSettleMs);
-    const ctxSettle = rawCtx !== null && rawCtx >= 0
-      ? Math.min(Math.trunc(rawCtx), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS)
-      : STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS;
-    const rawPerStep = timelineStepNumber(step, 'settleMs');
-    const effective = rawPerStep !== null
-      ? Math.min(Math.max(Math.trunc(rawPerStep), 0), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS)
-      : ctxSettle;
-    return effective > 0 ? effective : 0;
-  }
-  if (type === 'advance') {
-    // Mirrors the staged plan fields run-sample hands to the advance pump.
-    const planInput = {
-      frames: step.frames,
-      frameMs: step.frameMs,
-      stepMs: step.stepMs,
-      ms: step.ms,
-      simTime: step.simTime,
-      maxFrames: step.maxFrames,
-      until: step.until,
-    };
-    const plan = resolveAdvancePlan(planInput);
-    if (plan.frames <= 0) return 0;
-    if (plan.exactMsTarget !== null && plan.exactMsTarget > 0) return plan.exactMsTarget;
-    return plan.frames * plan.frameMs;
-  }
-  return 0;
-}
-
-/**
- * M1485: split `totalMs` into the exact pump chunk sequence the original
- * frozen clock uses (`--virtual-step-ms`, default 16ms): full chunks plus a
- * final shorter remainder (900 -> [16 x 56, 4]). Returns `[]` for <= 0.
- */
-export function frozenVirtualPumpDeltas(totalMs, stepMs = STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS) {
-  const rawTotal = timelineFiniteNumber(totalMs);
-  const total = rawTotal !== null && rawTotal > 0 ? Math.trunc(rawTotal) : 0;
-  const rawStep = timelineFiniteNumber(stepMs);
-  const step = rawStep !== null && rawStep > 0 ? rawStep : STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS;
-  const deltas = [];
-  let remaining = total;
-  let guard = 0;
-  while (remaining > 1e-9 && guard < 1000000) {
-    const delta = Math.min(step, remaining);
-    deltas.push(delta);
-    remaining -= delta;
-    guard += 1;
-  }
-  return deltas;
-}
-
-/**
- * M1485: deterministic frozen-clock timeline planner matching the ORIGINAL
- * capture sequence exactly.
- *
- * Original sequence (capture.mjs executeOriginalSteps + post-steps advance):
- *   1. page loads at virtual `seedMs` (frozen init script pins vnow = seed);
- *   2. scripted steps run AT `seedMs` — a click before any wait occurs at
- *      exactly `seedMs`; each wait pumps its ms in virtualStepMs chunks with
- *      an exact final remainder; each click settleMs > 0 pumps its ms; each
- *      screenshot step pumps its effective settle before capturing;
- *   3. after steps, `advanceMs` is pumped in the same chunks;
- *   4. a final zero-delta rAF flush runs at the unchanged final instant.
- *
- * Example numbers (seed 1000, advanceMs 2000, virtualStepMs 16):
- *   brick-breaker level-select `[click, wait 900]`:
- *     click at 1000 -> wait pumps 900 (56 x 16 + 4) -> vnow 1900 ->
- *     post advance 2000 (125 x 16) -> final virtual 3900.
- *   random-dice difficulty `[wait 2000, click, wait 1200]`:
- *     wait 2000 -> click at 3000 -> wait 1200 -> vnow 4200 ->
- *     post advance 2000 -> final virtual 6200.
- *   zero-step menu cell `[]`: steps never run; final = seed + advanceMs.
- *
- * Returned targets:
- *   - steps EMPTY: `preStepsTargetVirtualMs` === `postStepsTargetVirtualMs`
- *     === `expectedTotalVirtualMs` = seedMs + advanceMs. AIR pumps to this
- *     instant in boot readiness and has zero post-steps delta (identical to
- *     the pre-M1485 single readiness pump, now exact instead of lattice
- *     rounded).
- *   - steps NON-EMPTY: `preStepsTargetVirtualMs` = seedMs (steps begin at
- *     the seed instant, like the original), `perStepPumpsMs[i]` is step i's
- *     pump, and `postStepsTargetVirtualMs` = `expectedTotalVirtualMs` =
- *     seedMs + sum(perStepPumpsMs) + advanceMs.
- *
- * Never throws on hostile input. `virtualStepMs` is echoed in the chunk
- * sequence only; totals are independent of it.
- */
-export function planFrozenStepsTimeline(input = {}) {
-  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
-  const read = (key) => {
-    try { return src[key]; } catch { return undefined; }
-  };
-  const seedNum = timelineFiniteNumber(read('seedMs') ?? read('frozenClockMs'));
-  const seedMs = seedNum !== null && seedNum >= 0 ? Math.min(seedNum, STEP_ADVANCE_MAX_MS_CAP) : 0;
-  const advanceNum = timelineFiniteNumber(read('advanceMs'));
-  const advanceMs = advanceNum !== null && advanceNum >= 0 ? Math.min(advanceNum, STEP_ADVANCE_MAX_MS_CAP) : 0;
-  const stepNum = timelineFiniteNumber(read('virtualStepMs') ?? read('stepMs'));
-  const virtualStepMs = stepNum !== null && stepNum > 0 ? stepNum : STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS;
-  const screenshotNum = timelineFiniteNumber(read('screenshotSettleMs'));
-  const screenshotSettleMs = screenshotNum !== null && screenshotNum >= 0
-    ? Math.min(Math.trunc(screenshotNum), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS)
-    : STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS;
-  const rawSteps = read('steps');
-  const steps = Array.isArray(rawSteps) ? rawSteps : [];
-  const perStepPumpsMs = [];
-  let pumpsTotal = 0;
-  const limit = Math.min(steps.length, STEP_TIMELINE_MAX_STEPS);
-  for (let i = 0; i < limit; i += 1) {
-    const pump = frozenStepPumpMs(steps[i], { screenshotSettleMs });
-    perStepPumpsMs.push(pump);
-    pumpsTotal += pump;
-  }
-  const expectedTotalVirtualMs = seedMs + pumpsTotal + advanceMs;
-  const hasSteps = perStepPumpsMs.length > 0;
-  const preStepsTargetVirtualMs = hasSteps ? seedMs : expectedTotalVirtualMs;
-  const postStepsTargetVirtualMs = expectedTotalVirtualMs;
-  return {
-    preStepsTargetVirtualMs,
-    postStepsTargetVirtualMs,
-    expectedTotalVirtualMs,
-    perStepPumpsMs,
-  };
-}
 
 /**
  * Sanitise one numeric field for an `advance` step: finite numbers only;
@@ -333,17 +116,10 @@ export function resolveAdvancePlan(raw = {}) {
 
   const framesNum = sanitizeAdvanceNumber(read('frames'));
   let frames;
-  let exactMsTarget = null;
   if (framesNum !== null && framesNum >= 0) {
     frames = Math.trunc(framesNum);
   } else if (ms !== null && ms > 0) {
     frames = Math.ceil(ms / frameMs);
-    // M1485: when frames are derived from `ms`, the LAST simulated frame
-    // targets `startNowMs + ms` exactly instead of overshooting to
-    // `ceil(ms / frameMs) * frameMs` (e.g. ms 900 at frameMs 16 = 57 frames
-    // where the final frame advances only the 4ms remainder; simNowMs lands
-    // on start + 900 with 0ms error, mirroring capture.mjs __advanceVirtual).
-    exactMsTarget = ms;
   } else {
     frames = 0;
   }
@@ -364,7 +140,7 @@ export function resolveAdvancePlan(raw = {}) {
   const untilRaw = read('until');
   const until = typeof untilRaw === 'string' && untilRaw.length > 0 ? untilRaw : null;
 
-  return { frames, frameMs, ms, maxFrames, until, exactMsTarget };
+  return { frames, frameMs, ms, maxFrames, until };
 }
 
 /**
@@ -393,17 +169,13 @@ export function resolveAdvancePlan(raw = {}) {
  *      (CDP/GC/host progress only; never advances game time). Microtask
  *      stretches between yields cannot be interleaved by host rAF tasks.
  *
- * Around the loop the pump pauses the boot frame loop (`boot.stop()`) so host
- * ticks cannot interleave extra drains, and restarts it (`boot.start()`)
- * ONLY when this pump actually stopped a running loop (M1485 P1-2: a boot
- * loop already paused by `executeRunnerSteps` via `__airSamplePauseFrozen`
- * stays stopped; `loopWasStarted` records whether the loop was running before
- * `boot.stop()`). It calls `boot.resyncFrozenDriver(finalNowMs)` when exposed
- * (see the module-level frozen-driver limitation note; `driverResynced`
- * records the outcome). The pump deliberately never calls `boot.render(...)`:
- * a presenting render would drain the pending registration once more and
- * break the exact count — the restarted loop's next tick presents the pumped
- * pose.
+ * Around the loop the pump pauses the boot frame loop (`boot.stop()` /
+ * `boot.start()`) so host ticks cannot interleave extra drains, and calls
+ * `boot.resyncFrozenDriver(finalNowMs)` when exposed (see the module-level
+ * frozen-driver limitation note; `driverResynced` records the outcome).
+ * The pump deliberately never calls `boot.render(...)`: a presenting
+ * render would drain the pending registration once more and break the
+ * exact count — the restarted loop's next tick presents the pumped pose.
  *
  * `until` verdicts are SYNC only (M998 r2): a thenable verdict is an
  * `untilError`, never awaited — awaiting real timers would stop at a
@@ -418,16 +190,15 @@ export function resolveAdvancePlan(raw = {}) {
  *
  * Returns (via CDP `returnByValue`, no JSON.stringify — the IIFE is async):
  * `{ ok, framesRun, simNowMs, startNowMs, frameMs, untilMet, scrubbed,
- *    drainedFrames, loopPaused, loopRestarted, loopWasStarted, driverResynced,
- *    yields, untilError }`. Page exceptions degrade to `ok:false` records,
- * never a throw across the CDP boundary.
+ *    drainedFrames, loopPaused, loopRestarted, driverResynced, yields,
+ *    untilError }`. Page exceptions degrade to `ok:false` records, never
+ * a throw across the CDP boundary.
  */
 export const STEP_ADVANCE_EXPRESSION = [
   '(async () => {',
   '  const plan = window.__airSampleStepAdvance || {};',
   '  const untilSrc = window.__airSampleStepAdvanceUntil || null;',
   '  const frameMs = Number(plan.frameMs) > 0 ? Number(plan.frameMs) : 16.6666667;',
-  '  const exactMs = Number(plan.exactMs) > 0 ? Number(plan.exactMs) : null;',
   '  const budget = Number(plan.budget) >= 0 ? Math.trunc(Number(plan.budget)) : 0;',
   '  const yieldBatch = Number(plan.yieldBatch) >= 1 ? Math.trunc(Number(plan.yieldBatch)) : 12;',
   '  const boot = window.__airSampleBoot || null;',
@@ -466,56 +237,35 @@ export const STEP_ADVANCE_EXPRESSION = [
   '  let drainedFrames = 0;',
   '  let loopPaused = false;',
   '  let loopRestarted = false;',
-  '  let loopWasStarted = false;',
   '  let driverResynced = false;',
   '  let yields = 0;',
   '  // Pause the boot host loop for the whole pump: a host tick firing on a',
   '  // yield would drain the same frame queue and consume the game pending',
   '  // registration, silently breaking the exact frame count (M998 r1 P1-1).',
-  '  // M1485 P1-2: record whether this pump actually stopped a RUNNING loop.',
-  '  // When executeRunnerSteps already paused the loop for frozen steps, boot',
-  '  // is stopped (boot.started === false and boot.stop() returns false); the',
-  '  // pump must then leave it stopped and finish() must NOT call boot.start(),',
-  '  // otherwise a live host rAF registration drifts the frozen clock past the',
-  '  // post-steps target. Minimal/fake boots without a started flag keep the',
-  '  // legacy stop()/start() behaviour.',
+  '  // Best-effort: boots without stop/start keep the batched-yield defence.',
   '  try {',
   '    if (boot && typeof boot.stop === "function") {',
-  '      try {',
-  '        const startedBefore = boot.started === true;',
-  '        let stopResult;',
-  '        try { stopResult = boot.stop(); } catch (e) { stopResult = undefined; }',
-  '        const alreadyStopped = startedBefore === false && stopResult === false;',
-  '        loopWasStarted = !alreadyStopped;',
-  '        loopPaused = loopWasStarted;',
-  '      } catch (e) { loopPaused = false; loopWasStarted = false; }',
+  '      try { boot.stop(); loopPaused = true; } catch (e) { loopPaused = false; }',
   '    }',
   '  } catch (e) { /* hostile boot: batched yields still bound interleave */ }',
   '  function finish(extra) {',
   '    // Restart the paused host loop exactly once, on every exit path, so',
-  '    // the next host tick can present the pumped pose — but ONLY when this',
-  '    // pump was the one that stopped a running loop (M1485 P1-2). Never',
-  '    // render here: a presenting render would drain the pending registration',
-  '    // again.',
+  '    // the next host tick can present the pumped pose. Never render here:',
+  '    // a presenting render would drain the pending registration again.',
   '    let restarted = loopRestarted;',
-  '    if (loopWasStarted && loopPaused && !restarted && boot && typeof boot.start === "function") {',
+  '    if (loopPaused && !restarted && boot && typeof boot.start === "function") {',
   '      try { boot.start(); restarted = true; } catch (e) { restarted = false; }',
   '    }',
   '    let resynced = driverResynced;',
   '    if (!resynced && boot && typeof boot.resyncFrozenDriver === "function") {',
   '      try { boot.resyncFrozenDriver(readNow()); resynced = true; } catch (e) { resynced = false; }',
   '    }',
-  '    const base = { ok: false, framesRun, simNowMs: readNow(), startNowMs, frameMs, untilMet, scrubbed, drainedFrames, loopPaused, loopRestarted: restarted, loopWasStarted, driverResynced: resynced, yields, untilError };',
+  '    const base = { ok: false, framesRun, simNowMs: readNow(), startNowMs, frameMs, untilMet, scrubbed, drainedFrames, loopPaused, loopRestarted: restarted, driverResynced: resynced, yields, untilError };',
   '    return Object.assign(base, extra || {});',
   '  }',
   '  try {',
   '    for (let i = 0; i < budget; i += 1) {',
-  '      // M1485: when the frame budget was derived from `ms`, clamp the last',
-  '      // frame to startNowMs + exactMs so the total virtual advance is exact',
-  '      // (e.g. 900ms at 16ms/frame = 56 x 16 + 4, simNowMs +900 exactly).',
-  '      const target = exactMs !== null',
-  '        ? startNowMs + Math.min((i + 1) * frameMs, exactMs)',
-  '        : startNowMs + (i + 1) * frameMs;',
+  '      const target = startNowMs + (i + 1) * frameMs;',
   '      if (boot && typeof boot.setVirtualTime === "function") {',
   '        try { boot.setVirtualTime(target); scrubbed = true; } catch (e) { scrubbed = false; }',
   '      }',

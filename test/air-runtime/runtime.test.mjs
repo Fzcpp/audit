@@ -785,7 +785,7 @@ test('runtime validates required dependencies and index re-exports the full modu
     assert.equal(typeof airRuntime[name], 'function', `index must export ${name}`);
   }
   const offsets = INSTANCE_ATTRIBS.map((a) => a.offsetFloats);
-  assert.equal(offsets.length, INSTANCE_ATTRIBS.length);
+  assert.equal(offsets.length, 10);
   const buf = new Float32Array(INSTANCE_STRIDE_FLOATS);
   writeInstance(buf, 0, { aPosSize: [1, 2, 3, 4] });
   assert.deepEqual(Array.from(buf.slice(0, 4)), [1, 2, 3, 4]);

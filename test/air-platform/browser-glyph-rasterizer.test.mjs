@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_GLYPH_PADDING,
-  MIN_GLYPH_DESCENT_RATIO,
   buildGlyphFontString,
   createGlyphRasterizer,
 } from '../../src/air-platform/browser-glyph-rasterizer.mjs';
@@ -56,7 +55,7 @@ test('loadFont rejects invalid arguments and missing FontFace / fonts.add', asyn
   assert.equal(loadErrEnv.__record.fontsAdded.length, 0);
 });
 
-test('rasterizeGlyph sets font string, draws at the returned anchor and reserves descent headroom', () => {
+test('rasterizeGlyph sets font string, baseline and draws at padding inside a padded square cell', () => {
   const env = createFakeEnv();
   const rasterizer = createGlyphRasterizer({ env });
   const glyph = rasterizer.rasterizeGlyph(0x41, FONT);
@@ -64,10 +63,9 @@ test('rasterizeGlyph sets font string, draws at the returned anchor and reserves
   const cell = Math.ceil(16);
   const pad = DEFAULT_GLYPH_PADDING;
   assert.equal(glyph.width, cell + pad * 2);
+  assert.equal(glyph.height, cell + pad * 2);
   assert.equal(glyph.bearingX, pad);
-  assert.equal(glyph.baselineY, cell);
-  assert.equal(glyph.height, cell + Math.ceil(16 * MIN_GLYPH_DESCENT_RATIO));
-  assert.ok(glyph.height - glyph.baselineY >= Math.ceil(16 * MIN_GLYPH_DESCENT_RATIO));
+  assert.equal(glyph.baselineY, glyph.height - pad);
   assert.equal(glyph.font, 'italic 700 16px "Noto Sans SC"');
   assert.equal(glyph.key, 'Noto Sans SC|700|italic|16|65');
   assert.equal(glyph.codePoint, 0x41);
@@ -83,7 +81,7 @@ test('rasterizeGlyph sets font string, draws at the returned anchor and reserves
   assert.equal(ctx.textBaseline, 'alphabetic');
   assert.equal(ctx.textAlign, 'left');
   assert.deepEqual(ctx.calls[0], ['clearRect', 0, 0, glyph.width, glyph.height]);
-  assert.deepEqual(ctx.calls[1], ['fillText', 'A', pad, glyph.baselineY]);
+  assert.deepEqual(ctx.calls[1], ['fillText', 'A', pad, glyph.height - pad]);
   assert.deepEqual(ctx.calls[2], ['getImageData', 0, 0, glyph.width, glyph.height]);
 });
 
@@ -93,15 +91,14 @@ test('rasterizeGlyph extracts the alpha channel into Uint8Array', () => {
   const rasterizer = createGlyphRasterizer({ env, padding: 1 });
   const glyph = rasterizer.rasterizeGlyph(0x2603, { family: 'Test', weight: 400, style: 'normal', sizePx: 4 });
   assert.equal(glyph.width, 6);
+  assert.equal(glyph.height, 6);
   assert.equal(glyph.bearingX, 1);
-  assert.equal(glyph.baselineY, 4);
-  assert.equal(glyph.height, 4 + Math.ceil(4 * MIN_GLYPH_DESCENT_RATIO));
-  assert.ok(glyph.height - glyph.baselineY >= Math.ceil(4 * MIN_GLYPH_DESCENT_RATIO));
+  assert.equal(glyph.baselineY, 5);
   assert.equal(glyph.data[0], 255);
   assert.equal(glyph.data[1], 128);
   assert.equal(glyph.data[2], 0);
   assert.equal(glyph.data[3], 3);
-  assert.equal(glyph.data.length, glyph.width * glyph.height);
+  assert.equal(glyph.data.length, 36);
 });
 
 test('rasterizeGlyph caches by family|weight|style|sizePx|codePoint', () => {

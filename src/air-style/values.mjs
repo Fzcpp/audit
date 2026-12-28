@@ -41,10 +41,6 @@ export {
   transformCssRectAabb,
 } from '../air-contracts/transform-parse.mjs';
 
-export const WHITE_SPACE_KEYWORDS = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
-export const WORD_BREAK_KEYWORDS = Object.freeze(['normal', 'break-all', 'keep-all', 'break-word']);
-export const OVERFLOW_WRAP_KEYWORDS = Object.freeze(['normal', 'break-word', 'anywhere']);
-
 export const VAR_MAX_DEPTH = 10;
 const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
 
@@ -359,7 +355,13 @@ function parseHwbColor(text) {
   if (h === null || wRaw === null || bRaw === null || a === null) return null;
   const w = clamp01(wRaw);
   const b = clamp01(bRaw);
-  return rgbFromHwb(h, w, b, a);
+  if (w + b >= 1) {
+    const gray = w / (w + b);
+    return rgba(gray, gray, gray, a);
+  }
+  const pure = hslToRgb(h, 1, 0.5, 1);
+  const f = 1 - w - b;
+  return rgba(pure.r * f + w, pure.g * f + w, pure.b * f + w, a);
 }
 
 function srgbFromLinear(r, g, b, a) {
@@ -393,114 +395,6 @@ function srgbFromLab(l100, aCh, bCh, alpha) {
   const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
   const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
   return srgbFromLinear(r, g, b, alpha);
-}
-
-// CSS Color 4 forward conversions used by color-mix(): each is the inverse
-// of the matching sRGB converter above/below (same matrices, white point and
-// constants) so mixing in a space and converting back agrees with
-// parseColor() of the functional colors.
-// LINEAR_SRGB_TO_XYZ_D65 is the exact inverse of the XYZ -> linear sRGB
-// matrix in srgbFromLab, with the same 0.95047 / 1 / 1.08883 white point.
-const LINEAR_SRGB_TO_XYZ_D65 = [
-  [0.41245643226823603, 0.3575760762800275, 0.18043748029445011],
-  [0.21267284631836203, 0.715152167154881, 0.07217499957321263],
-  [0.019333904103299025, 0.11919202824322098, 0.9503040736774041],
-];
-
-function oklabFromSrgb(r, g, b) {
-  const lr = srgbChannelToLinear(r);
-  const lg = srgbChannelToLinear(g);
-  const lb = srgbChannelToLinear(b);
-  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-  const l_ = Math.cbrt(l);
-  const m_ = Math.cbrt(m);
-  const s_ = Math.cbrt(s);
-  return [
-    0.2104542553 * l_ + 0.793617785 * m_ - 0.0040720468 * s_,
-    1.9779984951 * l_ - 2.428592205 * m_ + 0.4505937099 * s_,
-    0.0259040371 * l_ + 0.7827717662 * m_ - 0.808675766 * s_,
-  ];
-}
-
-function labFromSrgb(r, g, b) {
-  const lr = srgbChannelToLinear(r);
-  const lg = srgbChannelToLinear(g);
-  const lb = srgbChannelToLinear(b);
-  const xr = (LINEAR_SRGB_TO_XYZ_D65[0][0] * lr + LINEAR_SRGB_TO_XYZ_D65[0][1] * lg + LINEAR_SRGB_TO_XYZ_D65[0][2] * lb) / 0.95047;
-  const yr = LINEAR_SRGB_TO_XYZ_D65[1][0] * lr + LINEAR_SRGB_TO_XYZ_D65[1][1] * lg + LINEAR_SRGB_TO_XYZ_D65[1][2] * lb;
-  const zr = (LINEAR_SRGB_TO_XYZ_D65[2][0] * lr + LINEAR_SRGB_TO_XYZ_D65[2][1] * lg + LINEAR_SRGB_TO_XYZ_D65[2][2] * lb) / 1.08883;
-  const eps = 216 / 24389;
-  const kappa = 24389 / 27;
-  const f = (t) => (t > eps ? Math.cbrt(t) : (kappa * t + 16) / 116);
-  const fx = f(xr);
-  const fy = f(yr);
-  const fz = f(zr);
-  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
-}
-
-function normalizeHueDegrees(h) {
-  return ((h % 360) + 360) % 360;
-}
-
-// CSS Color 4 §4.4.1 powerless color components: converting to a polar
-// space treats the hue as missing (NaN) when chroma/saturation is at or
-// below the space's epsilon, zeroes the colorfulness component, and a
-// missing hue takes the other operand's hue during interpolation.
-function polarCoordsFromCartesian(l, a, b, hueEpsilon) {
-  const c = Math.hypot(a, b);
-  if (c <= hueEpsilon) return [l, 0, NaN];
-  return [l, c, normalizeHueDegrees((Math.atan2(b, a) * 180) / Math.PI)];
-}
-
-function oklchFromSrgb(r, g, b) {
-  const [l, a, bCh] = oklabFromSrgb(r, g, b);
-  return polarCoordsFromCartesian(l, a, bCh, 0.000004);
-}
-
-function lchFromSrgb(r, g, b) {
-  const [l, a, bCh] = labFromSrgb(r, g, b);
-  return polarCoordsFromCartesian(l, a, bCh, 0.0015);
-}
-
-function hslFromSrgb(r, g, b) {
-  // CSS Color 4 §4.4.1 / §7.1 sample code: HSL saturation <= 0.001 (1e-5 on
-  // the 0..1 scale) or near-black/near-white lightness makes hue powerless;
-  // hue becomes missing (NaN) and saturation is zeroed.
-  const eps = 1e-5;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  const d = max - min;
-  if (d === 0 || Math.min(l, 1 - l) <= eps) return [NaN, 0, l];
-  const s = (max - l) / Math.min(l, 1 - l);
-  if (s <= eps) return [NaN, 0, l];
-  let h;
-  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
-  else if (max === g) h = (b - r) / d + 2;
-  else h = (r - g) / d + 4;
-  return [normalizeHueDegrees(h * 60), s, l];
-}
-
-function hwbFromSrgb(r, g, b) {
-  // CSS Color 4 §4.4.1 / §8.1 sample code: whiteness + blackness >= 99.999%
-  // (1 - 1e-5 on the 0..1 scale) makes the HWB hue powerless (missing/NaN).
-  const w = Math.min(r, g, b);
-  const bl = 1 - Math.max(r, g, b);
-  if (w + bl >= 1 - 1e-5) return [NaN, w, bl];
-  const [h] = hslFromSrgb(r, g, b);
-  return [h, w, bl];
-}
-
-function rgbFromHwb(h, w, b, a) {
-  if (w + b >= 1) {
-    const gray = w / (w + b);
-    return rgba(gray, gray, gray, a);
-  }
-  const pure = hslToRgb(h, 1, 0.5, 1);
-  const f = 1 - w - b;
-  return rgba(pure.r * f + w, pure.g * f + w, pure.b * f + w, a);
 }
 
 function parseOklabColor(text) {
@@ -568,132 +462,6 @@ function srgbLinearToGamma(clampedLinear) {
   return enc(clampedLinear);
 }
 
-const COLOR_MIX_POLAR_SPACES = new Set(['hsl', 'hwb', 'lch', 'oklch']);
-const COLOR_MIX_HUE_METHODS = new Set(['shorter', 'longer', 'increasing', 'decreasing']);
-
-// CSS Color 4 §12.4 hue interpolation. Hue angles arrive normalized to
-// [0, 360) (or NaN when the color is achromatic / the hue is powerless); a
-// missing hue takes the other color's hue. Border cases follow the spec:
-// |θ2-θ1| == 180 keeps the θ1 -> θ2 direction for `shorter`/`longer`, and
-// `longer` with θ1 == θ2 sweeps the full 360° turn.
-function interpolateHueAngle(hueA, hueB, weightA, weightB, method) {
-  const aMissing = !Number.isFinite(hueA);
-  const bMissing = !Number.isFinite(hueB);
-  if (aMissing && bMissing) return 0;
-  let h1 = normalizeHueDegrees(aMissing ? hueB : hueA);
-  let h2 = normalizeHueDegrees(bMissing ? hueA : hueB);
-  if (method === 'shorter') {
-    if (h2 - h1 > 180) h1 += 360;
-    else if (h2 - h1 < -180) h2 += 360;
-  } else if (method === 'longer') {
-    if (h2 - h1 > 0 && h2 - h1 < 180) h1 += 360;
-    else if (h2 - h1 > -180 && h2 - h1 <= 0) h2 += 360;
-  } else if (method === 'increasing') {
-    if (h2 < h1) h2 += 360;
-  } else if (method === 'decreasing') {
-    if (h1 < h2) h1 += 360;
-  }
-  return normalizeHueDegrees(h1 * weightA + h2 * weightB);
-}
-
-const COLOR_MIX_SPACE_DEFS = Object.freeze({
-  lab: Object.freeze({
-    polar: false,
-    fromSrgb: (c) => labFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => srgbFromLab(coords[0], coords[1], coords[2], alpha),
-  }),
-  oklab: Object.freeze({
-    polar: false,
-    fromSrgb: (c) => oklabFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => srgbFromOklab(coords[0], coords[1], coords[2], alpha),
-  }),
-  lch: Object.freeze({
-    polar: true,
-    hueIndex: 2,
-    fromSrgb: (c) => lchFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => {
-      const chroma = Math.max(0, coords[1]);
-      const rad = (coords[2] * Math.PI) / 180;
-      return srgbFromLab(coords[0], chroma * Math.cos(rad), chroma * Math.sin(rad), alpha);
-    },
-  }),
-  oklch: Object.freeze({
-    polar: true,
-    hueIndex: 2,
-    fromSrgb: (c) => oklchFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => {
-      const chroma = Math.max(0, coords[1]);
-      const rad = (coords[2] * Math.PI) / 180;
-      return srgbFromOklab(coords[0], chroma * Math.cos(rad), chroma * Math.sin(rad), alpha);
-    },
-  }),
-  hsl: Object.freeze({
-    polar: true,
-    hueIndex: 0,
-    fromSrgb: (c) => hslFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => hslToRgb(coords[0], clamp01(coords[1]), clamp01(coords[2]), alpha),
-  }),
-  hwb: Object.freeze({
-    polar: true,
-    hueIndex: 0,
-    fromSrgb: (c) => hwbFromSrgb(c.r, c.g, c.b),
-    toSrgb: (coords, alpha) => rgbFromHwb(coords[0], clamp01(coords[1]), clamp01(coords[2]), alpha),
-  }),
-});
-
-function parseColorMixMethod(methodText) {
-  const tokens = methodText.trim().toLowerCase().split(/\s+/);
-  if (tokens.length === 0 || tokens.some((tok) => !/^[a-z][a-z0-9-]*$/.test(tok))) return null;
-  if (tokens[0] !== 'in') return null;
-  const spaceTokens = tokens.slice(1);
-  if (spaceTokens.length === 1) {
-    const space = spaceTokens[0];
-    if (space === 'srgb') return { interpolation: 'gamma', hueMethod: null };
-    if (space === 'srgb-linear') return { interpolation: 'linear', hueMethod: null };
-    if (space === 'oklab' || space === 'lab') return { interpolation: space, hueMethod: null };
-    if (COLOR_MIX_POLAR_SPACES.has(space)) return { interpolation: space, hueMethod: 'shorter' };
-    return null;
-  }
-  if (spaceTokens.length === 2) {
-    // Legacy gradient-path spellings (pre-M739): `in srgb linear` / `in srgb gamma`.
-    if (spaceTokens[0] !== 'srgb') return null;
-    if (spaceTokens[1] === 'linear') return { interpolation: 'linear', hueMethod: null };
-    if (spaceTokens[1] === 'gamma') return { interpolation: 'gamma', hueMethod: null };
-    return null;
-  }
-  if (spaceTokens.length === 3) {
-    const [space, method, hue] = spaceTokens;
-    if (hue !== 'hue' || !COLOR_MIX_HUE_METHODS.has(method)) return null;
-    // Hue interpolation methods are only valid on polar color spaces.
-    if (!COLOR_MIX_POLAR_SPACES.has(space)) return null;
-    return { interpolation: space, hueMethod: method };
-  }
-  return null;
-}
-
-// CSS Color 4 §4.4 / §12.3 mixing for the non-sRGB interpolation spaces.
-// Weights wa/wb come pre-normalized; alpha multiplies the result when the
-// percentage sum is under 100%, non-hue channels are premultiplied by the
-// operand alpha and unpremultiplied against the mixed alpha, and hue angles
-// interpolate unpremultiplied through the selected hue method.
-function mixColorInSpace(space, hueMethod, colorA, colorB, wa, wb, sum) {
-  const def = COLOR_MIX_SPACE_DEFS[space];
-  if (!def) return null;
-  const premulA = colorA.a * wa + colorB.a * wb;
-  const alphaMult = Math.min(1, sum / 100);
-  const mixedA = premulA * alphaMult;
-  if (!(premulA > 0)) return rgba(0, 0, 0, 0);
-  const ca = def.fromSrgb(colorA);
-  const cb = def.fromSrgb(colorB);
-  const mixed = [0, 0, 0];
-  for (let i = 0; i < 3; i += 1) {
-    if (def.polar && i === def.hueIndex) continue;
-    mixed[i] = (ca[i] * colorA.a * wa + cb[i] * colorB.a * wb) / premulA;
-  }
-  if (def.polar) mixed[def.hueIndex] = interpolateHueAngle(ca[def.hueIndex], cb[def.hueIndex], wa, wb, hueMethod);
-  return def.toSrgb(mixed, mixedA);
-}
-
 function parseColorMix(text, currentColor, depth = 0) {
   if (!(depth <= COLOR_MIX_MAX_DEPTH)) return null;
   const m = /^color-mix\(([\s\S]*)\)$/i.exec(String(text).trim());
@@ -701,11 +469,16 @@ function parseColorMix(text, currentColor, depth = 0) {
   const inner = m[1].trim();
   if (!inner) return null;
   let rest = inner;
-  const inMatch = /^in\b([^,]*),/i.exec(rest);
+  const inMatch = /^in\s+([a-z-]+(?:\s+[a-z-]+)?)\s*,/i.exec(rest);
   if (!inMatch) return null;
-  const method = parseColorMixMethod(`in${inMatch[1]}`);
-  if (!method) return null;
-  const { interpolation, hueMethod } = method;
+  const space = inMatch[1].trim().toLowerCase().replace(/\s+/g, ' ');
+  let interpolation = 'gamma';
+  if (space === 'srgb') interpolation = 'gamma';
+  else if (space === 'srgb-linear') interpolation = 'linear';
+  // Legacy gradient-path spellings (pre-M739): `in srgb linear` / `in srgb gamma`.
+  else if (space === 'srgb linear') interpolation = 'linear';
+  else if (space === 'srgb gamma') interpolation = 'gamma';
+  else return null;
   rest = rest.slice(inMatch[0].length);
   const parts = splitTopLevel(rest, ',').map((p) => p.trim());
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
@@ -747,9 +520,6 @@ function parseColorMix(text, currentColor, depth = 0) {
   if (!(sum > 0) || !Number.isFinite(sum)) return null;
   const wa = pa / sum;
   const wb = pb / sum;
-  if (interpolation !== 'gamma' && interpolation !== 'linear') {
-    return mixColorInSpace(interpolation, hueMethod, a.color, b.color, wa, wb, sum);
-  }
   // CSS Color 5: interpolate premultiplied colors on the renormalized
   // weights, then multiply the resulting alpha by the alpha multiplier
   // (sum/100 when sum < 100, else 1). Channels un-premultiply against the
@@ -876,21 +646,9 @@ function parseColorFunction(text) {
  * Parse a CSS color into normalized `{ r, g, b, a }` floats (0..1 each).
  * Supports #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() both comma and space/slash
  * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(),
- * color(srgb ...), color(srgb-linear ...) and color(display-p3 ...),
- * and color-mix() in every color context (nested mixes included). Supported
- * interpolation spaces are srgb, srgb-linear (plus the legacy `srgb linear` /
- * `srgb gamma` spellings), lab, oklab, lch, oklch, hsl and hwb, with the
- * optional CSS Color 4 hue interpolation method (`shorter hue` [default],
- * `longer hue`, `increasing hue`, `decreasing hue`) accepted only for the
- * polar spaces lch, oklch, hsl and hwb; rectangular spaces reject a hue
- * method and other interpolation spaces (display-p3, xyz, ...) yield null.
- * color-mix() follows CSS Color 4 §4.4: percentages normalize to weights
- * (omitted sides per CSS Color 5), alpha is multiplied by sum/100 when the
- * percentage sum is under 100%, non-hue channels are premultiplied by the
- * operand alpha (hues interpolate unpremultiplied, with a powerless hue
- * taking the other operand's hue) and the mixed coordinates convert back to
- * sRGB through the same converters and [0,1] clamping as the functional
- * colors above.
+ * color(srgb ...), color(srgb-linear ...) and color(display-p3 ...)
+ * and color-mix(in srgb / srgb-linear, ...) in every color context (nested
+ * mixes included; other interpolation spaces yield null),
  * `transparent`, common named colors and `currentColor` (resolved from
  * the optional `currentColor` argument; when absent `currentColor` yields null).
  * Comma and space/slash forms are accepted where CSS defines them; `none`
@@ -3013,10 +2771,8 @@ function parseGradientPositionToken(tok, type) {
  * Conic stops accept angle positions (`90deg`, `0.25turn`) normalized to fractions.
  * `calc()/clamp()/min()/max()` stop positions the evaluator can check keep
  * `position: null` and carry `length: { value: 0, unit: 'calc', expression }`.
- * `color-mix(...)` color stops (every interpolation space `parseColor`
- * supports, including polar spaces with a `shorter`/`longer`/`increasing`/
- * `decreasing` + `hue` method; display-p3/xyz mix spaces still yield null)
- * resolve through `parseColor`. Conic gradients return
+ * `color-mix(in srgb / srgb-linear, ...)` color stops resolve through
+ * `parseColor` (broad color-mix support). Conic gradients return
  * `{ type: 'conic', angle, descriptor, stops }` where `angle` is the `from`
  * angle in degrees (or null) and `descriptor` is the `at ...` position text
  * (or null); the frozen GRAD_REF / shader path has no conic kind, so callers

@@ -18,9 +18,6 @@ import {
   GRADIENT_TABLE_LAYOUT,
   TEXTURE_UNIT_MAIN,
   TEXTURE_UNIT_GRAD,
-  SHADOW_GL_NODES,
-  SHADOW_GL12_X,
-  SHADOW_GL12_W,
 } from '../../src/air-render/shaders.mjs';
 import * as indexExports from '../../src/air-render/index.mjs';
 import {
@@ -63,7 +60,7 @@ test('vertex shader layout(location) matches QUAD_ATTRIB and INSTANCE_ATTRIBS ex
     found.push({ location: Number(m[1]), type: m[2], name: m[3] });
     m = locRe.exec(MAIN_VERTEX_SHADER);
   }
-  assert.equal(found.length, 12);
+  assert.equal(found.length, 11);
   assert.deepEqual(found[0], { location: QUAD_ATTRIB.location, type: 'vec2', name: QUAD_ATTRIB.name });
   assert.equal(QUAD_ATTRIB.location, 0);
   assert.equal(QUAD_ATTRIB.size, 2);
@@ -134,57 +131,6 @@ test('shader SDF, border ring, gradTable texelFetch, shadows and clipRect featur
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vClipRect.z >= 0.0'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('texture(uTexture, uv)'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('texel * vColor'), 'texture multiplied by aColor then premultiplied');
-});
-
-test('M1510 shadow shader uses true 2D chord-slab Gaussian convolution with fixed 12-node loop and crisp fallback', () => {
-  assert.equal(SHADOW_GL_NODES, 12);
-  assert.equal(SHADOW_GL12_X.length, SHADOW_GL_NODES);
-  assert.equal(SHADOW_GL12_W.length, SHADOW_GL_NODES);
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec2 roundedBoxSliceBounds(float y, vec2 halfSize, vec4 radiiX, vec4 radiiY) {'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float roundedBoxGaussianCoverage(vec2 p, vec2 halfSize, vec4 radiiX, vec4 radiiY, float sigma) {'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(`const int SHADOW_GL_NODES = ${SHADOW_GL_NODES};`));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    `const float SHADOW_GL_X[${SHADOW_GL_NODES}] = float[${SHADOW_GL_NODES}](${SHADOW_GL12_X.join(', ')});`,
-  ), 'GLSL Gauss-Legendre x nodes match exported JS mirror constants');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    `const float SHADOW_GL_W[${SHADOW_GL_NODES}] = float[${SHADOW_GL_NODES}](${SHADOW_GL12_W.join(', ')});`,
-  ), 'GLSL Gauss-Legendre weights match exported JS mirror constants');
-  for (const v of SHADOW_GL12_X) {
-    assert.ok(MAIN_FRAGMENT_SHADER.includes(String(v)), `GLSL contains node ${String(v)}`);
-  }
-  for (const v of SHADOW_GL12_W) {
-    assert.ok(MAIN_FRAGMENT_SHADER.includes(String(v)), `GLSL contains weight ${String(v)}`);
-  }
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < SHADOW_GL_NODES; i++) {'), 'fixed const loop bound only');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float lo = max(-by, p.y - 4.0 * sigma);'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float hi = min(by, p.y + 4.0 * sigma);'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'float sliceCov = gaussianTail(span.x - p.x, sigma) - gaussianTail(span.y - p.x, sigma);',
-  ), 'horizontal chord integrated exactly as erfc tail difference');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float pdfScale = 0.3989422804014327 / sigma;'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('radiiX.x > 0.0 && radiiY.x > 0.0'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('radiiX.y > 0.0 && radiiY.y > 0.0'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('radiiX.z > 0.0 && radiiY.z > 0.0'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('radiiX.w > 0.0 && radiiY.w > 0.0'));
-  const crispBranches = MAIN_FRAGMENT_SHADER.split('if (sigma <= 0.05) {').length - 1;
-  assert.ok(crispBranches >= 4, `crisp sigma <= 0.05 path kept in gaussianTail/helper/outer/inset, saw ${crispBranches}`);
-  const coverageCalls = MAIN_FRAGMENT_SHADER.split('roundedBoxGaussianCoverage(vLocalPx - offsetPx, b,').length - 1;
-  assert.equal(coverageCalls, 2, 'outer and inset shadow branches call true 2D coverage');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'max(radiiPx + vec4(spreadPx), vec4(0.0)), max(radiiYPx + vec4(spreadPx), vec4(0.0)), sigma);',
-  ));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'max(radiiPx - vec4(spreadPx), vec4(0.0)), max(radiiYPx - vec4(spreadPx), vec4(0.0)), sigma);',
-  ));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (interior >= 1.0) {'), 'outer shadow early-outs fully covered interior');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (insideCov <= 0.0) {'), 'inset shadow early-outs outside element box');
-  assert.equal(MAIN_FRAGMENT_SHADER.split('float a = vColor.a * shadowMask * clipCov;').length - 1, 2,
-    'clipCov still multiplies both shadow alphas');
-  assert.equal(MAIN_FRAGMENT_SHADER.split('outColor = vec4(vColor.rgb * a, a);').length - 1, 2,
-    'premultiplied output unchanged in outer/inset shadow branches');
-  assert.equal(/\berf\(/.test(MAIN_FRAGMENT_SHADER), false, 'no erf builtin used');
-  assert.ok(MAIN_VERTEX_SHADER.includes('expand = max(aExtra.x, 0.0) * 1.5 + abs(aExtra.y) + length(aExtra.zw) + 1.0;'),
-    'outer shadow quad expansion still 3 sigma + spread + offset + 1 CSS px');
 });
 
 test('uniforms and constants for gradTable 1D layout and texture units are exported', () => {

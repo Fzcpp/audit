@@ -1104,16 +1104,10 @@ function normalizeRadius(value) {
 // 1000px viewport lands as 500px), while plain resolved styles may still carry
 // the raw declaration (`borderRadius: '50%'`, slash-elliptical forms, per-corner
 // longhands). Corner radii are CSS-relative to the element's own border box
-// (horizontal % of width, vertical % of height).
-//
-// M1492: corner radii are ELLIPTICAL — each corner keeps its own (rx, ry).
-// The item carries `radius: [rxTL, rxTR, rxBR, rxBL]` (horizontal radii, the
-// legacy scalar field name so existing circle tests/mirrors stay unchanged)
-// and `radiusY: [ryTL, ryTR, ryBR, ryBL]` (vertical radii, omitted when equal
-// to `radius` so circular plans stay byte-identical). CSS Backgrounds global
-// corner-overlap scaling computes ONE factor f = min(side / adjacent-radius-
-// sum) over the four sides (horizontal sums vs width, vertical sums vs
-// height) and scales all eight radii by that same f — never min(rx, ry).
+// (horizontal % of width, vertical % of height); the item radius contract is
+// four scalar radii (one per corner, circle SDF in the shader), so elliptical
+// pairs collapse to their smaller axis after the CSS Backgrounds corner-overlap
+// scaling (no side's two adjacent radii may exceed the side length).
 function expandRadiusQuad(tokens) {
   if (!Array.isArray(tokens) || tokens.length === 0 || tokens.length > 4) return null;
   if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
@@ -1242,15 +1236,12 @@ function radiusRawFromStyleFields(fields) {
   return null;
 }
 
-function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
+function effectiveScalarRadii(pairs, boxWidth, boxHeight) {
   const w = Math.max(0, finiteOr(boxWidth, 0));
   const h = Math.max(0, finiteOr(boxHeight, 0));
-  if (!(w > 0) || !(h > 0)) return { radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0] };
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
   const [tl, tr, br, bl] = pairs;
   let f = 1;
-  // CSS global overlap factor: horizontal sides sum horizontal radii against
-  // width, vertical sides sum vertical radii against height; one f scales
-  // all eight radii uniformly.
   const sides = [
     [tl[0] + tr[0], w],
     [tr[1] + br[1], h],
@@ -1260,29 +1251,22 @@ function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
   for (const [sum, side] of sides) {
     if (sum > side) f = Math.min(f, side / sum);
   }
-  return {
-    radius: pairs.map(([rx]) => Math.max(0, rx * f)),
-    radiusY: pairs.map(([, ry]) => Math.max(0, ry * f)),
-  };
+  return pairs.map(([rx, ry]) => Math.max(0, Math.min(rx * f, ry * f)));
 }
 
-function sameRadii4(a, b) {
-  return Array.isArray(a) && Array.isArray(b)
-    && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
-}
-
-// M1492: full elliptical corner radii for one painted box (horizontal radius
-// + vertical radiusY). A raw declaration wins (resolved against this box),
-// otherwise the numeric slots get the same global corner-overlap scaling.
-function resolveBoxRadii(style, rect, lengthCtx) {
-  if (!style) return { radius: ZERO4.slice(), radiusY: ZERO4.slice() };
+// Effective scalar corner radii for one painted box: a raw declaration wins
+// (resolved against this box), otherwise the numeric slots are clamped by the
+// same corner-overlap rule so a viewport-resolved 500px slot on a 42px box (or
+// a genuine 100px pill) paints as the 21px pill radius the box allows.
+function resolveBoxRadius(style, rect, lengthCtx) {
+  if (!style) return ZERO4.slice();
   const w = rect ? Math.max(0, finiteOr(rect.w, 0)) : 0;
   const h = rect ? Math.max(0, finiteOr(rect.h, 0)) : 0;
-  if (!(w > 0) || !(h > 0)) return { radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0] };
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
   const rawPairs = parseBorderRadiusRaw(style.radiusRaw, w, h, lengthCtx);
-  if (rawPairs) return effectiveRadiiPair(rawPairs, w, h);
+  if (rawPairs) return effectiveScalarRadii(rawPairs, w, h);
   const base = normalizeRadius(style.radius);
-  return effectiveRadiiPair(base.map((v) => [v, v]), w, h);
+  return effectiveScalarRadii(base.map((v) => [v, v]), w, h);
 }
 
 function matrixRecordCoeffs(raw) {
@@ -1498,7 +1482,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BL), 0)),
     ],
     // M992: a raw border-radius declaration on the style/extras wins at paint
-    // time (resolved against the element box in resolveBoxRadii); the f32
+    // time (resolved against the element box in resolveBoxRadius); the f32
     // slots above only carry already-resolved px (viewport-based for `%`).
     radiusRaw: radiusRawFromStyleFields(extras),
     opacity: clamp01(f(STYLE_U32.OPACITY)),
@@ -8077,12 +8061,6 @@ export function buildRenderPlan(input = {}) {
       opacity: clamp01(finiteOr(fields.opacity, 1)),
       extra: (fields.extra || ZERO4).slice(),
     };
-    // M1492: only elliptical boxes (ry differs from rx) gain radiusY, keeping
-    // circular plans byte-identical to the pre-ellipse item shape.
-    if (fields.radiusY !== undefined && fields.radiusY !== null) {
-      const ry = Array.from(fields.radiusY, (v) => Math.max(0, finiteOr(v, 0)));
-      if (!sameRadii4(item.radius, ry)) item.radiusY = ry;
-    }
     if (fields.text !== undefined) item.text = fields.text;
     if (fields.fontSize !== undefined) item.fontSize = fields.fontSize;
     if (fields.letterSpacing !== undefined) item.letterSpacing = fields.letterSpacing;
@@ -8306,7 +8284,6 @@ export function buildRenderPlan(input = {}) {
       nodeId: opts.nodeId,
       rect: opts.screenRect,
       radius: opts.radius,
-      radiusY: opts.radiusY,
       color: firstColor,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -8331,21 +8308,16 @@ export function buildRenderPlan(input = {}) {
     const lengthUnresolved = entry.norm.lengthUnresolved;
     // M992: gradient layers share the element's box-relative radii (opts may
     // carry the paintBoxSurface resolution; standalone calls resolve here).
-    const resolvedLayerRadii = Array.isArray(opts.radius)
-      ? { radius: opts.radius, radiusY: Array.isArray(opts.radiusY) ? opts.radiusY : opts.radius }
-      : resolveBoxRadii(style, rect, {
-        parentFontSize: finiteOr(style.fontSize, 16),
-        rootFontSize,
-        viewport: { width: viewport.width, height: viewport.height },
-      });
-    const layerRadius = resolvedLayerRadii.radius;
-    const layerRadiusY = resolvedLayerRadii.radiusY;
+    const layerRadius = Array.isArray(opts.radius) ? opts.radius : resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
       nodeId,
       screenRect: screen,
       localRect: rect,
       radius: layerRadius,
-      radiusY: layerRadiusY,
       matrix: localMatrix,
       clipScreen,
       opacity,
@@ -8442,7 +8414,7 @@ export function buildRenderPlan(input = {}) {
     }
     const axis = gradientAxisAlignedKind(gradient.angle);
     if (axis === null) return fallback('angled-repeating');
-    if (layerRadius.some((value) => value > 0) || layerRadiusY.some((value) => value > 0)) return fallback('rounded-corners');
+    if (layerRadius.some((value) => value > 0)) return fallback('rounded-corners');
     const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
     const periodPx = period * axisLength;
     const phasePx = pFirst * axisLength;
@@ -8841,16 +8813,12 @@ export function buildRenderPlan(input = {}) {
     return state;
   }
 
-  function boxRadiiOf(style, rect) {
-    return resolveBoxRadii(style, rect, {
+  function boxRadiusOf(style, rect) {
+    return resolveBoxRadius(style, rect, {
       parentFontSize: finiteOr(style.fontSize, 16),
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
-  }
-
-  function boxRadiusOf(style, rect) {
-    return boxRadiiOf(style, rect).radius;
   }
 
   // M1474: CSS isolation-trigger list for the group-opacity rule (§4.2).
@@ -8909,9 +8877,7 @@ export function buildRenderPlan(input = {}) {
   function openGroupBoundary(nodeId, style, rect, screen, clipScreen, localMatrix, groupOpacity, blend, iso, pseudoFields, styleExtras) {
     const groupId = nextGroupId;
     nextGroupId += 1;
-    const groupRadii = boxRadiiOf(style, rect);
-    const radius = groupRadii.radius;
-    const radiusY = groupRadii.radiusY;
+    const radius = boxRadiusOf(style, rect);
     const { filter: _groupFilterMeta, backdropFilter: _groupBackdropMeta, ...groupStyleExtras } = styleExtras || {};
     const openIndex = emitItem({
       kind: RENDER_KIND.LAYER_QUAD,
@@ -8919,7 +8885,6 @@ export function buildRenderPlan(input = {}) {
       nodeId,
       rect: screen,
       radius,
-      radiusY,
       color: [1, 1, 1, 1],
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -8952,7 +8917,6 @@ export function buildRenderPlan(input = {}) {
       bounds: screen.slice(),
       rect: screen.slice(),
       radius: radius.slice(),
-      ...(sameRadii4(radius, radiusY) ? {} : { radiusY: radiusY.slice() }),
       opacity: groupOpacity,
       blendMode: blend,
       mixBlendMode: blend,
@@ -8966,16 +8930,13 @@ export function buildRenderPlan(input = {}) {
 
   function closeGroupBoundary(descriptor, nodeId, style, rect, screen, clipScreen, localMatrix, groupOpacity, blend, iso, pseudoFields) {
     if (!descriptor || descriptor.closeItemIndex !== null) return;
-    const groupRadii = boxRadiiOf(style, rect);
-    const radius = groupRadii.radius;
-    const radiusY = groupRadii.radiusY;
+    const radius = boxRadiusOf(style, rect);
     const closeIndex = emitItem({
       kind: RENDER_KIND.LAYER_QUAD,
       role: GROUP_ROLE_CLOSE,
       nodeId,
       rect: screen,
       radius,
-      radiusY,
       color: [1, 1, 1, 1],
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -9023,13 +8984,11 @@ export function buildRenderPlan(input = {}) {
     // corner radii (shadow, background color/gradient/image, border,
     // backdrop-blur, filter) so no path sees the raw viewport-resolved f32
     // slots or a stale zero.
-    const boxRadii = resolveBoxRadii(style, rect, {
+    const boxRadius = resolveBoxRadius(style, rect, {
       parentFontSize: finiteOr(style.fontSize, 16),
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
-    const boxRadius = boxRadii.radius;
-    const boxRadiusY = boxRadii.radiusY;
     // CSS backdrop-filter order: the blur snapshot reads only what was painted
     // beneath this element (preceding siblings / ancestors / backdrop content),
     // so the BACKDROP_BLUR item is emitted BEFORE this element's own outer
@@ -9045,7 +9004,6 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
-        radiusY: boxRadiusY,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -9061,11 +9019,7 @@ export function buildRenderPlan(input = {}) {
         bounds: screen,
         blur: blurPx,
         backdropBlur: blurPx,
-        backdrop: {
-          blur: blurPx,
-          radius: boxRadius.slice(),
-          ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
-        },
+        backdrop: { blur: blurPx, radius: boxRadius.slice() },
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
@@ -9075,7 +9029,6 @@ export function buildRenderPlan(input = {}) {
         bounds: screen.slice(),
         rect: screen.slice(),
         radius: boxRadius.slice(),
-        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         blur: blurPx,
         opacity,
         ...(pseudoFields || {}),
@@ -9127,7 +9080,6 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
-        radiusY: boxRadiusY,
         color: shadowColor,
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -9236,7 +9188,6 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
-          radiusY: boxRadiusY,
           color: fill,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9256,7 +9207,6 @@ export function buildRenderPlan(input = {}) {
           role: 'background',
           rect: screen.slice(),
           radius: boxRadius.slice(),
-          ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
           color: fill.slice(),
           borderColor: TRANSPARENT.slice(),
           borderWidth: 0,
@@ -9284,7 +9234,6 @@ export function buildRenderPlan(input = {}) {
             singleAux,
             index: entry.index,
             radius: boxRadius,
-            radiusY: boxRadiusY,
           });
           mirrorLayers[entry.index] = result.mirror;
           continue;
@@ -9299,7 +9248,6 @@ export function buildRenderPlan(input = {}) {
             nodeId,
             rect: screen,
             radius: boxRadius,
-            radiusY: boxRadiusY,
             color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
@@ -9390,7 +9338,6 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
-          radiusY: boxRadiusY,
           color: firstColor,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9416,7 +9363,6 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
-          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9461,7 +9407,6 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
-        radiusY: boxRadiusY,
         color: fill,
         borderColor,
         borderWidth,
@@ -9483,7 +9428,6 @@ export function buildRenderPlan(input = {}) {
         role,
         rect: screen.slice(),
         radius: boxRadius.slice(),
-        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         color: fill.slice(),
         borderColor: borderColor.slice(),
         borderWidth,
@@ -9498,7 +9442,6 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
-        radiusY: boxRadiusY,
         color: TRANSPARENT,
         borderColor,
         borderWidth: style.borderWidth,
@@ -9520,7 +9463,6 @@ export function buildRenderPlan(input = {}) {
         role: 'border',
         rect: screen.slice(),
         radius: boxRadius.slice(),
-        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         color: TRANSPARENT.slice(),
         borderColor: borderColor.slice(),
         borderWidth: style.borderWidth,
@@ -9558,7 +9500,6 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
-          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9627,7 +9568,6 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: imageRectScreen,
           radius: boxRadius,
-          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9684,7 +9624,6 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
-        radiusY: boxRadiusY,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -9709,7 +9648,6 @@ export function buildRenderPlan(input = {}) {
         bounds: screen.slice(),
         rect: screen.slice(),
         radius: boxRadius.slice(),
-        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         blur: filterBlurPx,
         opacity,
         filterAlpha: elementFilterState.filterAlpha !== undefined ? elementFilterState.filterAlpha : elementFilterState.alpha,
@@ -9876,20 +9814,17 @@ export function buildRenderPlan(input = {}) {
     const fill = (gradAtContent || (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color)).slice();
     fill[3] = clamp01(fill[3] * opacity);
     // M992: the placeholder quad shares the pseudo box's resolved radii.
-    const pseudoPlaceholderRadii = resolveBoxRadii(style, rect, {
+    const pseudoPlaceholderRadius = resolveBoxRadius(style, rect, {
       parentFontSize: finiteOr(style.fontSize, 16),
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
-    const pseudoPlaceholderRadius = pseudoPlaceholderRadii.radius;
-    const pseudoPlaceholderRadiusY = pseudoPlaceholderRadii.radiusY;
     const index = emitItem({
       kind: RENDER_KIND.BOX,
       role: 'pseudo-content',
       nodeId,
       rect: screen,
       radius: pseudoPlaceholderRadius,
-      radiusY: pseudoPlaceholderRadiusY,
       color: fill,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -9914,7 +9849,6 @@ export function buildRenderPlan(input = {}) {
       role: 'pseudo-content',
       rect: screen.slice(),
       radius: pseudoPlaceholderRadius.slice(),
-      ...(sameRadii4(pseudoPlaceholderRadius, pseudoPlaceholderRadiusY) ? {} : { radiusY: pseudoPlaceholderRadiusY.slice() }),
       color: fill.slice(),
       borderColor: TRANSPARENT.slice(),
       borderWidth: 0,
@@ -10501,11 +10435,6 @@ export function renderPlanItemToInstanceFields(item) {
   const radius = Array.isArray(item.radius) && item.radius.length >= 4
     ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radius[i]), 0)))
     : [0, 0, 0, 0];
-  // M1492: vertical ellipse radii travel in item.radiusY; absent means circle
-  // (ry mirrors rx), keeping legacy items unchanged.
-  const radiusY = Array.isArray(item.radiusY) && item.radiusY.length >= 4
-    ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radiusY[i]), 0)))
-    : radius.slice();
   const color = normalizeColor4(item.color, DEFAULT_COLOR);
   const borderColor = normalizeColor4(item.borderColor, TRANSPARENT);
   const extra = Array.isArray(item.extra) && item.extra.length >= 4
@@ -10589,7 +10518,6 @@ export function renderPlanItemToInstanceFields(item) {
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
     aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]],
     aRadius: radius,
-    aRadiusY: radiusY,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
     aExtra: packedExtra,
@@ -10981,7 +10909,7 @@ function resolvePackClipInputs(items, ancestry) {
 }
 
 /**
- * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (INSTANCE_STRIDE_FLOATS floats per item) using contract
+ * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
  * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength, gradTable }`
  * plus `clipTable` (a ClipShapeTableBuilder descriptor) when the plan carries resolved clip-path geometry /
  * clip slots / tree clip ancestry. See the module header (Instance packing) for the M1420 clip contract.

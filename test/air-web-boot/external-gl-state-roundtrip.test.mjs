@@ -502,7 +502,7 @@ test('minimal mock GL (no getParameter / throwing optional params) and non-share
   assert.equal(r.captureExternalGlState(), true);
   assert.equal(r.restoreExternalGlState(), true);
   r.beginFrame({ clear: false });
-  r.drawPlan({ instances: new Float32Array(INSTANCE_STRIDE_FLOATS), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+  r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
   r.endFrame();
   assert.notEqual(minimal.state.boundVao, r.vao);
 });
@@ -536,7 +536,7 @@ test('P1-1 stale external mirror never resurrects after boot stops refreshing it
     r.beginFrame({ timestamp: 16, clear: false });
     assert.ok(r._savedState && r._savedState.valid, 'frame entry snapshot captured');
     assert.ok(r._savedState._seq > r._externalGlState._seq, 'frame entry snapshot is NEWER than the stale external mirror');
-    r.drawPlan({ instances: new Float32Array(INSTANCE_STRIDE_FLOATS), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
     r.endFrame();
     assert.deepEqual(gl.state.viewport, [0, 0, 800, 600], 'endFrame restores the fresher frame-entry viewport, never the stale [0,0,640,360] mirror');
     assert.deepEqual(gl.state.blendFunc, [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA], 'endFrame restores the fresher frame-entry blend');
@@ -546,7 +546,7 @@ test('P1-1 stale external mirror never resurrects after boot stops refreshing it
     // Stand-alone drawPlan (implicit frame; per-call entry restore path).
     gl.viewport(0, 0, 400, 300);
     gl.bindVertexArray(gameVao);
-    r.drawPlan({ instances: new Float32Array(INSTANCE_STRIDE_FLOATS), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
     r.endFrame();
     assert.deepEqual(gl.state.viewport, [0, 0, 400, 300], 'stand-alone drawPlan+endFrame also restores the fresher entry viewport');
     assert.equal(gl.state.boundVao, gameVao, 'stand-alone drawPlan+endFrame restores the fresher entry VAO');
@@ -558,7 +558,7 @@ test('P1-1 stale external mirror never resurrects after boot stops refreshing it
     gl.bindVertexArray(gameVao);
     assert.equal(r.captureExternalGlState(), true);
     r.beginFrame({ timestamp: 32, clear: false });
-    r.drawPlan({ instances: new Float32Array(INSTANCE_STRIDE_FLOATS), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
     gl.viewport(0, 0, 1000, 900);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
     gl.bindVertexArray(gameVao);

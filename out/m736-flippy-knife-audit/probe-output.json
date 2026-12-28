@@ -1,0 +1,265 @@
+{
+ "flippyRoot": "D:/Projects2027/lowpoly-game/games/flippy-knife",
+ "files": {
+  "html": 150,
+  "css": 373,
+  "distExists": true,
+  "siteEntry": true,
+  "glbs": [
+   "knife_butcher.glb",
+   "knife_classic.glb",
+   "knife_dagger.glb",
+   "knife_gold.glb",
+   "knife_kukri.glb",
+   "knife_machete.glb",
+   "knife_ninja.glb",
+   "knife_survival.glb"
+  ]
+ },
+ "bundle": {
+  "bytes": 1061151,
+  "importMeta": 0,
+  "topLevelExport": 0,
+  "topLevelImport": 0,
+  "createObjectURL": 1,
+  "audioContext": 2,
+  "webgl2": 1
+ },
+ "glbHasImages": [
+  {
+   "file": "knife_butcher.glb",
+   "bytes": 30120,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_classic.glb",
+   "bytes": 28548,
+   "meshes": 4,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_dagger.glb",
+   "bytes": 29240,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_gold.glb",
+   "bytes": 30276,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_kukri.glb",
+   "bytes": 30060,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_machete.glb",
+   "bytes": 30060,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_ninja.glb",
+   "bytes": 30296,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  },
+  {
+   "file": "knife_survival.glb",
+   "bytes": 30196,
+   "meshes": 5,
+   "images": 0,
+   "textures": 0
+  }
+ ],
+ "css": {
+  "rules": 180,
+  "keyframes": 2,
+  "skippedRules": 0,
+  "skippedSelectors": [],
+  "parseErrors": 0
+ },
+ "screens": {
+  "screen-loading": {
+   "hiddenAttr": false,
+   "resolvedDisplay": "GRID"
+  },
+  "screen-start": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "screen-shop": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "screen-pause": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "screen-over": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "hud": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "mode-bar": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  },
+  "toast": {
+   "hiddenAttr": true,
+   "resolvedDisplay": "NONE"
+  }
+ },
+ "titleFontSize1280": 92,
+ "extras": {
+  "screenStart": {
+   "objectFit": "fill",
+   "objectPosition": "50% 50%",
+   "clipPath": null,
+   "filter": [],
+   "backdropFilter": [
+    {
+     "type": "blur",
+     "value": 5
+    }
+   ],
+   "fontVariantNumeric": [
+    "normal"
+   ],
+   "fontStyle": "normal",
+   "animation": null,
+   "transition": null
+  },
+  "titleOutline": {
+   "objectFit": "fill",
+   "objectPosition": "50% 50%",
+   "clipPath": null,
+   "filter": [],
+   "backdropFilter": [],
+   "fontVariantNumeric": [
+    "normal"
+   ],
+   "fontStyle": "normal",
+   "animation": null,
+   "transition": null,
+   "textStroke": {
+    "width": 2,
+    "color": {
+     "r": 1,
+     "g": 0.796078431372549,
+     "b": 0.38823529411764707,
+     "a": 1
+    }
+   }
+  },
+  "grain": null
+ },
+ "grainGradient": {
+  "type": "linear",
+  "repeating": true,
+  "angle": 45,
+  "stops": [
+   {
+    "color": {
+     "r": 1,
+     "g": 1,
+     "b": 1,
+     "a": 1
+    },
+    "position": 0
+   },
+   {
+    "color": {
+     "r": 1,
+     "g": 1,
+     "b": 1,
+     "a": 1
+    },
+    "position": null,
+    "length": {
+     "value": 1,
+     "unit": "px"
+    }
+   },
+   {
+    "color": {
+     "r": 0,
+     "g": 0,
+     "b": 0,
+     "a": 0
+    },
+    "position": null,
+    "length": {
+     "value": 1,
+     "unit": "px"
+    }
+   },
+   {
+    "color": {
+     "r": 0,
+     "g": 0,
+     "b": 0,
+     "a": 0
+    },
+    "position": null,
+    "length": {
+     "value": 4,
+     "unit": "px"
+    }
+   }
+  ]
+ },
+ "btnGradient": {
+  "type": "linear",
+  "angle": 135,
+  "stops": [
+   {
+    "color": {
+     "r": 1,
+     "g": 0.8470588235294118,
+     "b": 0.5176470588235295,
+     "a": 1
+    },
+    "position": null
+   },
+   {
+    "color": {
+     "r": 0.9019607843137255,
+     "g": 0.6039215686274509,
+     "b": 0.21176470588235294,
+     "a": 1
+    },
+    "position": null
+   }
+  ]
+ },
+ "hiddenWithoutGameCss": {
+  "a": "BLOCK",
+  "b": "BLOCK"
+ },
+ "wiring": {
+  "bootCompositeHookReturnsUndefined": true,
+  "bootPassesCompositeHookAlways": true,
+  "assemblyDefaultPipelineOnlyWhenNoComposite": true,
+  "sampleBootSetsAudio": false,
+  "sampleBootForwardsBootOptions": true,
+  "runnerPreserveDefaultTrue": true,
+  "serveGlbMime": true,
+  "serveFlippyEntryFallback": true,
+  "bootWebgl2Attrs": 1
+ }
+}

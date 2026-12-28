@@ -2,10 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  WX_ENTRY_AUDIT_WASM_PATHS,
-  WX_ENTRY_DEFAULT_FONT_FAMILY,
-  WX_ENTRY_DEFAULT_FONT_WASM_PATH,
-  WX_ENTRY_DEFAULT_TEMPLATE_PATH,
   WxEntryError,
   assertTokenLive,
   createBootToken,
@@ -47,14 +43,9 @@ test('entry loads subpackage then reads AIR1 package with string pool', async ()
   assert.ok(strings, 'string pool reader must be present for SEC_STRINGS');
   assert.ok(strings.size >= 1);
   assert.equal(strings.materializeString(0), 'audit-wx-build-template');
-  // Phase E (M1491): wx-entry decodes the AIR1 header/directory/string pool
-  // itself (zero imports, no legacy pool runtime); directory count matches pool header.
-  assert.ok(strings.sectionInfo, 'read-only AIR1 reader must expose sectionInfo');
+  // 经 ir-wx/air1-pool-view 打开（sectionInfo 仅该路径附加），目录数与池头一致。
+  assert.ok(strings.sectionInfo, 'reader must come via air1-pool-view (sectionInfo present)');
   assert.equal(strings.sectionInfo.elementCount, strings.size);
-  assert.equal(container.sections.length, 2);
-  assert.equal(container.formatVersion, 1);
-  assert.equal(container.sectionCount, 2);
-  assert.equal(container.sections.find((s) => s.sectionType === 0x0002).elementStride, 0);
 });
 
 test('readPackageFile rejects path traversal and unknown subpackages', async () => {
@@ -132,171 +123,4 @@ test('entry validates constructor options', () => {
     () => createWxEntry({ wx: {}, subpackages: [{ name: 'a', root: 'games/a' }, { name: 'a', root: 'games/b' }] }),
     TypeError,
   );
-  assert.throws(
-    () => createWxEntry({ wx: {}, subpackages: [{ name: 'a', root: 'games/a' }], createAirBoot: 'nope' }),
-    TypeError,
-  );
-});
-
-// ---------------------------------------------------------------------------
-// M1491 Phase E AIR1 boot contract (bootGame -> injected createWxAirBoot)
-// ---------------------------------------------------------------------------
-const TEMPLATE_HTML = '<html><head><style>#t { width: 80px; height: 20px; }</style></head><body><div id="t">中文 AV</div></body></html>';
-
-function makeBootEnv(extraFiles = {}) {
-  const air1 = buildMinimalAir1BytesForTest();
-  const { wx } = createWxEnv({
-    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
-    files: {
-      'games/audit-smoke/package.bin': air1,
-      [`games/audit-smoke/${WX_ENTRY_DEFAULT_TEMPLATE_PATH}`]: new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
-      'games/audit-smoke/alt.html': new Uint8Array(Buffer.from('<html><body><p>alt</p></body></html>', 'utf8')),
-      'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
-      'games/audit-smoke/fonts/sub.ttf': new Uint8Array([0, 1, 0, 0, 77]),
-      ...extraFiles,
-    },
-  });
-  return { wx, air1 };
-}
-
-function makeFakeController() {
-  const state = { disposed: 0 };
-  const controller = {
-    fake: true,
-    dispose() {
-      state.disposed += 1;
-      return { disposed: true, alreadyDisposed: state.disposed > 1 };
-    },
-  };
-  return { controller, state };
-}
-
-test('bootGame boots the injected createWxAirBoot with decoded template.html, package font bytes and canonical font wasm path', async () => {
-  const { wx } = makeBootEnv();
-  const { controller, state } = makeFakeController();
-  const calls = [];
-  const entry = createWxEntry({
-    wx,
-    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
-    createAirBoot: async (options) => {
-      calls.push(options);
-      return controller;
-    },
-  });
-  assert.equal(WX_ENTRY_DEFAULT_FONT_FAMILY, 'audit-wx-font');
-  assert.equal(WX_ENTRY_DEFAULT_FONT_WASM_PATH, 'audit-wasm/audit_font_shaper.wasm');
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  await entry.loadSubpackage('audit-smoke');
-  await entry.bootGame('audit-smoke', {
-    fontPath: 'fonts/ui.ttf',
-    cssTexts: ['#t { color: red; }'],
-    connectInput: false,
-  });
-  assert.equal(calls.length, 1);
-  const opts = calls[0];
-  assert.equal(opts.wx, wx);
-  assert.equal(opts.html, TEMPLATE_HTML, 'UTF-8 template.html decoded without TextDecoder');
-  assert.equal(opts.fontFamily, WX_ENTRY_DEFAULT_FONT_FAMILY);
-  assert.equal(opts.fontWasmPackagePath, WX_ENTRY_DEFAULT_FONT_WASM_PATH);
-  assert.deepEqual(opts.cssTexts, ['#t { color: red; }']);
-  assert.equal(opts.connectInput, false);
-  assert.equal(opts.fontFaces.length, 1);
-  assert.equal(opts.fontFaces[0].family, WX_ENTRY_DEFAULT_FONT_FAMILY);
-  assert.deepEqual(Array.from(opts.fontFaces[0].bytes), [0, 1, 0, 0, 42]);
-  for (const stripped of ['fontPath', 'templatePath', 'token', 'createAirBoot']) {
-    assert.equal(Object.prototype.hasOwnProperty.call(opts, stripped), false, `entry-only option ${stripped} must not leak into createWxAirBoot`);
-  }
-  assert.equal(entry.currentController, controller);
-
-  // stop() disposes the active AIR1 controller and clears it.
-  entry.start();
-  await entry.bootGame('audit-smoke', { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] });
-  assert.equal(calls[1].fontFaces[0].family, 'X');
-  entry.stop();
-  assert.ok(state.disposed >= 1);
-  assert.equal(entry.currentController, null);
-});
-
-test('bootGame templatePath is subpackage-root relative; missing template / no boot factory fail closed', async () => {
-  const { wx } = makeBootEnv();
-  const calls = [];
-  const entry = createWxEntry({
-    wx,
-    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
-    createAirBoot: async (options) => {
-      calls.push(options);
-      return makeFakeController().controller;
-    },
-  });
-  // Not loaded yet -> subpackage error before reading anything.
-  await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_SUBPACKAGE_NOT_LOADED',
-  );
-  await entry.loadSubpackage('audit-smoke');
-  await entry.bootGame('audit-smoke', { templatePath: 'alt.html', fontPath: 'games/audit-smoke/fonts/sub.ttf' });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].html, '<html><body><p>alt</p></body></html>');
-  assert.deepEqual(Array.from(calls[0].fontFaces[0].bytes), [0, 1, 0, 0, 77]);
-
-  // Explicit html bypasses the packaged template file.
-  await entry.bootGame('audit-smoke', { html: '<div>inline</div>', fontPath: 'fonts/ui.ttf' });
-  assert.equal(calls[1].html, '<div>inline</div>');
-
-  // Missing template fails closed and never calls createWxAirBoot.
-  await assert.rejects(
-    entry.bootGame('audit-smoke', { templatePath: 'nope.html', fontPath: 'fonts/ui.ttf' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_TEMPLATE_REQUIRED',
-  );
-  assert.equal(calls.length, 2);
-
-  // Unknown subpackage / invalid paths.
-  await assert.rejects(entry.bootGame('other', {}), (e) => e.code === 'WX_ENTRY_SUBPACKAGE_NOT_FOUND');
-  await assert.rejects(entry.bootGame('audit-smoke', null), TypeError);
-  await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: '../escape.ttf' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_INVALID_PATH',
-  );
-
-  // No boot factory injected -> structured WX_ENTRY_AIR_BOOT_UNAVAILABLE.
-  const noBoot = createWxEntry({ wx, subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }] });
-  await noBoot.loadSubpackage('audit-smoke');
-  await assert.rejects(
-    noBoot.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_AIR_BOOT_UNAVAILABLE',
-  );
-  // Explicit per-call override still works.
-  await noBoot.bootGame('audit-smoke', { html: '<div>x</div>', fontMetricsProvider: { getAdvance() {}, getMetrics() {} }, createAirBoot: async () => makeFakeController().controller });
-});
-
-test('bootGame token guard: stale token rejects before boot and disposes a controller that resolves after stop', async () => {
-  const { wx } = makeBootEnv();
-  const { controller, state } = makeFakeController();
-  let resolveBoot = null;
-  const entry = createWxEntry({
-    wx,
-    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
-    createAirBoot: () => new Promise((resolve) => { resolveBoot = resolve; }),
-  });
-  await entry.loadSubpackage('audit-smoke');
-
-  // Already-stopped token -> rejected before createAirBoot.
-  const dead = { stopped: true, generation: 99 };
-  await assert.rejects(
-    entry.bootGame('audit-smoke', { token: dead, fontPath: 'fonts/ui.ttf' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_BOOT_STOPPED',
-  );
-  assert.equal(resolveBoot, null);
-
-  // Token stops while boot is pending -> resolved controller is disposed and rejected.
-  const token = entry.start();
-  const pending = entry.bootGame('audit-smoke', { token, fontPath: 'fonts/ui.ttf' });
-  await new Promise((r) => setTimeout(r, 5));
-  assert.equal(typeof resolveBoot, 'function');
-  entry.stop();
-  assert.equal(token.stopped, true);
-  resolveBoot(controller);
-  await assert.rejects(pending, (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_BOOT_STOPPED');
-  assert.equal(state.disposed, 1, 'controller resolving after stop must be disposed');
-  assert.equal(entry.currentController, null);
 });

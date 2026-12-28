@@ -169,7 +169,7 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   assert.equal(frames[0].items[0].role, 'background');
   assert.equal(frames[0].count, 1);
   assert.equal(frames[0].instanceCount, 1);
-  assert.equal(frames[0].instances.length, INSTANCE_STRIDE_FLOATS);
+  assert.equal(frames[0].instances.length, 40);
   assert.equal(frames[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
   assert.equal(result.instanceCount, 1);
   assert.equal(runtime.getDiagnostics().lastFrame.instanceCount, 1);

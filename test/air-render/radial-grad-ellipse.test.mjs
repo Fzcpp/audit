@@ -93,7 +93,7 @@ test('M981 shader: radial branch converts to the top-left frame before subtracti
   const uv = INSTANCE_ATTRIBS.find((a) => a.name === 'aUVRect');
   assert.equal(extra.offsetFloats, 24);
   assert.equal(uv.offsetFloats, 36);
-  assert.equal(INSTANCE_STRIDE_FLOATS, 44);
+  assert.equal(INSTANCE_STRIDE_FLOATS, 40);
   assert.equal(EXTRA_SLOTS.radialRx, 0);
   assert.equal(EXTRA_SLOTS.radialRy, 1);
   assert.equal(EXTRA_SLOTS.radialCenterX, 2);

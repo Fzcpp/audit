@@ -5405,45 +5405,113 @@ function layoutTable(env, node, S, box, frame, contentX, contentY, contentW, def
 // Flex 布局
 // ---------------------------------------------------------------------------
 
+// M1503 (CSS Flexbox §9.7 Resolving Flexible Lengths): resolve flexible main
+// sizes for one flex line. `item.base` is the hypothetical main size (flex
+// base clamped by min/max); `item.flexBase` is the unclamped flex base size.
+// Grow vs shrink is chosen by the caller from the sum of hypothetical main
+// sizes; the freeze loop below follows §9.7 steps 2-4: free-space and target
+// computation start from the flex base sizes of unfrozen items, targets are
+// clamped to [minMain, maxMain], and min/max violators freeze and
+// redistribute until every item is frozen.
 function resolveFlexMain(items, usedFixed, containerMain, growing) {
   const n = items.length;
   const mainSizes = new Array(n);
-  for (let i = 0; i < n; i++) mainSizes[i] = items[i].base;
   const frozen = new Array(n).fill(false);
-  for (let iter = 0; iter <= n; iter++) {
-    let usedFrozen = 0;
-    let baseUnfrozen = 0;
-    let flexSum = 0;
+  const flexBaseOf = (it) => Math.max(0, finiteOr(it.flexBase, finiteOr(it.base, 0)));
+  const rawFactorOf = (it) => (growing
+    ? (Number.isFinite(it.grow) && it.grow > 0 ? it.grow : 0)
+    : (Number.isFinite(it.shrink) && it.shrink > 0 ? it.shrink : 0));
+  const scaledShrinkOf = (it) => rawFactorOf(it) * flexBaseOf(it);
+  const clampItem = (it, target) => Math.max(it.minMain, Math.min(it.maxMain, target));
+  // §9.7 step 2: freeze inflexible items at their hypothetical main size
+  // (zero flex factor, or wrong-side items whose flex base size is already
+  // beyond the hypothetical size in the chosen direction).
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    const fb = flexBaseOf(it);
+    const hypot = clampItem(it, fb);
+    mainSizes[i] = hypot;
+    if (!(rawFactorOf(it) > 0) || (growing ? fb > hypot : fb < hypot)) frozen[i] = true;
+  }
+  // §9.7 step 3: initial free space (frozen targets + unfrozen flex bases).
+  let initialFree = containerMain - usedFixed;
+  for (let i = 0; i < n; i++) initialFree -= frozen[i] ? mainSizes[i] : flexBaseOf(items[i]);
+  // §9.7 step 4: distribute, clamp, freeze violators, redistribute. A
+  // non-zero violation pass freezes at least one item; n + 2 is a safe bound.
+  const maxIter = n + 2;
+  for (let iter = 0; iter < maxIter; iter++) {
+    let unfrozenCount = 0;
+    let frozenSum = 0;
+    let unfrozenBase = 0;
+    let factorSum = 0;
+    let scaledShrinkSum = 0;
     for (let i = 0; i < n; i++) {
+      const it = items[i];
       if (frozen[i]) {
-        usedFrozen += mainSizes[i];
+        frozenSum += mainSizes[i];
       } else {
-        baseUnfrozen += items[i].base;
-        flexSum += growing ? items[i].grow : items[i].shrink * items[i].base;
+        unfrozenCount += 1;
+        unfrozenBase += flexBaseOf(it);
+        factorSum += rawFactorOf(it);
+        scaledShrinkSum += scaledShrinkOf(it);
       }
     }
-    const remFree = containerMain - usedFixed - usedFrozen - baseUnfrozen;
-    if (flexSum <= 0) {
-      for (let i = 0; i < n; i++) if (!frozen[i]) mainSizes[i] = items[i].base;
-      break;
+    if (unfrozenCount === 0) break;
+    // 4b: remaining free space; an unfrozen factor sum below one caps the
+    // share by scaling the initial free space.
+    let remFree = containerMain - usedFixed - frozenSum - unfrozenBase;
+    if (factorSum < 1) {
+      const cappedFree = initialFree * factorSum;
+      if (Math.abs(cappedFree) < Math.abs(remFree)) remFree = cappedFree;
     }
-    let clampedAny = false;
+    // 4c: distribute proportionally to grow factors or scaled shrink factors
+    // starting from the unclamped flex base size.
     for (let i = 0; i < n; i++) {
       if (frozen[i]) continue;
-      const factor = growing ? items[i].grow : items[i].shrink * items[i].base;
-      const target = factor > 0 ? items[i].base + (remFree * factor) / flexSum : items[i].base;
-      const clamped = Math.max(items[i].minMain, Math.min(items[i].maxMain, target));
-      mainSizes[i] = clamped;
-      if (clamped !== target) {
-        frozen[i] = true;
-        clampedAny = true;
+      const it = items[i];
+      const fb = flexBaseOf(it);
+      if (remFree === 0 || !(factorSum > 0)) {
+        mainSizes[i] = fb;
+      } else if (growing) {
+        mainSizes[i] = fb + (remFree * rawFactorOf(it)) / factorSum;
+      } else {
+        mainSizes[i] = scaledShrinkSum > 0
+          ? fb - (Math.abs(remFree) * scaledShrinkOf(it)) / scaledShrinkSum
+          : fb;
       }
     }
-    if (!clampedAny) break;
+    // 4d: clamp targets; positive adjustment = min violation, negative = max.
+    let totalViolation = 0;
+    const violation = new Array(n).fill(0);
+    for (let i = 0; i < n; i++) {
+      if (frozen[i]) continue;
+      const target = mainSizes[i];
+      const clamped = clampItem(items[i], target);
+      mainSizes[i] = clamped;
+      const diff = clamped - target;
+      if (diff > 0) {
+        violation[i] = 1;
+        totalViolation += diff;
+      } else if (diff < 0) {
+        violation[i] = -1;
+        totalViolation += diff;
+      }
+    }
+    // 4e: zero total violation freezes everything; otherwise freeze only the
+    // violators on the side matching the sign and redistribute next pass.
+    if (Math.abs(totalViolation) <= LAYOUT_EPS) {
+      for (let i = 0; i < n; i++) frozen[i] = true;
+      break;
+    }
+    if (totalViolation > 0) {
+      for (let i = 0; i < n; i++) if (!frozen[i] && violation[i] > 0) frozen[i] = true;
+    } else {
+      for (let i = 0; i < n; i++) if (!frozen[i] && violation[i] < 0) frozen[i] = true;
+    }
   }
   for (let i = 0; i < n; i++) {
     const it = items[i];
-    if (it.kind === 'element' && (it.grow > 0 || it.shrink > 0)) it.finalMain = mainSizes[i];
+    if (it.kind === 'element') it.finalMain = mainSizes[i];
   }
 }
 
@@ -5832,6 +5900,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         S: tS,
         measured: m,
         base: mainSize,
+        flexBase: mainSize,
         minMain: 0,
         maxMain: Infinity,
         grow: 0,
@@ -5872,33 +5941,39 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const grow = Number.isFinite(kS.flexGrow) && kS.flexGrow > 0 ? kS.flexGrow : 0;
     const shrink = Number.isFinite(kS.flexShrink) && kS.flexShrink >= 0 ? kS.flexShrink : 0;
     const mainCb = isRow ? contentW : definiteContentH;
+    const minSlot = isRow ? kS.minW : kS.minH;
     const minVal = resolveClampedConstraint(kS, isRow ? 'minW' : 'minH', isRow ? 'minWMath' : 'minHMath', mainCb, vp, remBase, false);
     const maxVal = resolveClampedConstraint(kS, isRow ? 'maxW' : 'maxH', isRow ? 'maxWMath' : 'maxHMath', mainCb, vp, remBase, false);
     let minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
-    // M1234 (CSS Flexbox §4.5): row items with an automatic (initial/unset)
-    // min-width get their automatic minimum main size below, once the flex
-    // base size (the outward specified-size suggestion) is known. Authored
-    // lengths (including min-width: 0) keep their exact floor here; a
-    // non-visible main-axis overflow zeroes the automatic minimum. Column
-    // min-height:auto is intentionally out of scope.
-    const minIsAutoRow = isRow && minVal == null
-      && (!kS.minW || kS.minW.u === UNIT.AUTO || !Number.isFinite(kS.minW.v));
+    // M1234/M1503 (CSS Flexbox §4.5): main-axis automatic minimum size. It
+    // applies only when the main-axis min-size property is `auto`
+    // (initial/unset); authored lengths (including min-width: 0) keep their
+    // exact floor. A percentage that cannot resolve against an indefinite
+    // main axis (column flex with auto height) resolves to 0 per CSS Sizing
+    // §5.2.1 / CSSWG #2384, so it is not treated as auto here.
+    const minIsAuto = minVal == null
+      && (!minSlot || minSlot.u === UNIT.AUTO || !Number.isFinite(minSlot.v));
     const maxMain = maxVal == null ? Infinity : Math.max(0, isBorderBox ? maxVal : maxVal + padMain);
     let base = null;
+    // M1503 (CSS Flexbox §4.5): the preferred main size (width in a row,
+    // height in a column) is the specified size suggestion for the automatic
+    // minimum when definite and not auto. flex-basis is the separately
+    // resolved flex base size and does not cap the automatic minimum.
+    let prefMain = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp, remBase);
+    {
+      const mathPreferred = isRow
+        ? mathWidthOf(env, kid, mainCb, kS, vp, remBase)
+        : mathHeightOf(env, kid, mainCb, kS, vp, remBase);
+      if (mathPreferred != null) prefMain = mathPreferred;
+      else if (mainCb == null && (isRow ? hasPercentageMathWidth(env, kid, kS) : hasPercentageMathHeight(env, kid, kS))) prefMain = null;
+    }
+    const preferredMainBorder = prefMain == null ? null : Math.max(0, isBorderBox ? prefMain : prefMain + padMain);
     const basisSpec = typeof env.getFlexBasis === 'function' ? normalizeBasisSpec(env.getFlexBasis(kid)) : null;
     if (basisSpec) {
       const bv = resolveLength(basisSpec, mainCb, kS, vp, remBase);
       if (bv != null) base = isBorderBox ? bv : bv + padMain;
     }
-    if (base == null) {
-      let mv = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp, remBase);
-      const mathMain = isRow
-        ? mathWidthOf(env, kid, mainCb, kS, vp, remBase)
-        : mathHeightOf(env, kid, mainCb, kS, vp, remBase);
-      if (mathMain != null) mv = mathMain;
-      else if (mainCb == null && (isRow ? hasPercentageMathWidth(env, kid, kS) : hasPercentageMathHeight(env, kid, kS))) mv = null;
-      if (mv != null) base = isBorderBox ? mv : mv + padMain;
-    }
+    if (base == null && preferredMainBorder != null) base = preferredMainBorder;
     const mainLead = isRow ? (isReverse ? E.marR : E.marL) : (isReverse ? E.marB : E.marT);
     const mainTrail = isRow ? (isReverse ? E.marL : E.marR) : (isReverse ? E.marT : E.marB);
     const mainLeadAuto = isRow ? (isReverse ? E.marAutoR : E.marAutoL) : (isReverse ? E.marAutoB : E.marAutoT);
@@ -5963,6 +6038,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       flexAlignSelf: elemFlexStyle.alignSelf,
       minMain,
       maxMain,
+      flexBase: 0,
       mainLead,
       mainTrail,
       mainLeadAuto,
@@ -5980,6 +6056,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       finalMain: 0,
       finalCross: 0,
     };
+    let baseFromAutoContent = false;
     if (isRow) {
       if (base == null) base = preferredBorderW(env, kid, contentW, false, true);
     } else if (base == null) {
@@ -5993,20 +6070,33 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         clipOwner: null,
       }));
       base = spec.h;
+      baseFromAutoContent = true;
     }
-    if (minIsAutoRow && !isClippingOverflow(kS.overflowX)) {
-      // Automatic minimum size (Flexbox §4.5): the smaller of the
-      // content-based minimum (min-content border-box width, ignoring the
-      // item's own specified width) and the specified-size suggestion
-      // (the resolved flex base size). Min-content comes from the cached
-      // intrinsic helper (same one grid contributions use), so a line of
-      // items pays one intrinsic pass per distinct item.
-      const contentMin = Math.max(0, finiteOr(minContentBorderW(env, kid, contentW, true, true), 0));
-      const specBorder = Math.max(0, finiteOr(base, 0));
-      minMain = Math.min(contentMin, specBorder);
+    if (minIsAuto && !flexMainAxisClipsOverflow(kS, isRow)) {
+      // Automatic minimum size (Flexbox §4.5): the content-based minimum
+      // size is the content size suggestion (min-content size in the main
+      // axis) clamped by a definite max main size, then capped by the
+      // specified size suggestion (definite preferred main size). Row
+      // min-content reuses the cached intrinsic width helper; the column
+      // block-axis analog measures the item at its flex cross width with
+      // height auto. Main-axis overflow hidden/scroll/auto makes the item a
+      // scroll container, whose automatic minimum is zero; overflow: clip is
+      // non-scrollable like visible, so the content-based minimum applies.
+      let contentMin;
+      if (isRow) {
+        contentMin = Math.max(0, finiteOr(minContentBorderW(env, kid, contentW, true, true), 0));
+      } else if (baseFromAutoContent) {
+        contentMin = Math.max(0, finiteOr(base, 0));
+      } else {
+        contentMin = minContentBorderHForFlex(env, kid, kS, widthTarget, contentW, definiteContentH);
+      }
+      if (Number.isFinite(maxMain) && contentMin > maxMain) contentMin = maxMain;
+      if (preferredMainBorder != null && contentMin > preferredMainBorder) contentMin = preferredMainBorder;
+      minMain = Math.max(0, contentMin);
       item.minMain = minMain;
     }
-    item.base = Math.max(minMain, Math.min(maxMain, Math.max(0, finiteOr(base, 0))));
+    item.flexBase = Math.max(0, finiteOr(base, 0));
+    item.base = Math.max(minMain, Math.min(maxMain, item.flexBase));
     prepared.push(item);
   }
   if (!prepared.length) return 0;
@@ -6333,6 +6423,76 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     lineOffset += lineCross + gapCross;
   }
   return isRow ? totalCross : totalMain;
+}
+
+// M1503 (CSS Overflow 3 §3.1 + Flexbox §4.5): true when the item's
+// main-axis overflow makes it a scroll container, in which case its
+// automatic minimum main size is zero. Only hidden/scroll/auto are scroll
+// containers; overflow: clip is non-scrollable (behaves like visible for
+// automatic minimum size). Per CSS Overflow 3 §3.1, visible/clip compute to
+// auto/hidden respectively when the other axis is neither visible nor clip,
+// so a visible or clip main axis paired with a hidden/scroll/auto cross
+// axis is still a scroll container, while a cross visible/clip leaves the
+// main axis non-scrollable.
+function isScrollContainerOverflow(v) {
+  if (v === OVERFLOW.HIDDEN || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === 'hidden' || s === 'scroll' || s === 'auto';
+  }
+  return false;
+}
+
+function flexMainAxisClipsOverflow(S, isRow) {
+  const main = isRow ? S.overflowX : S.overflowY;
+  if (isScrollContainerOverflow(main)) return true;
+  const cross = isRow ? S.overflowY : S.overflowX;
+  return isScrollContainerOverflow(cross);
+}
+
+// M1503 (CSS Flexbox §4.5): block-axis content size suggestion for a column
+// flex item's automatic minimum size. The engine's min-content helper
+// (minContentBorderW) is inline-axis only; the min-content height of a
+// column item laid out at its flex cross width is its natural auto-height
+// content height (text wraps at the item width, block children stack), plus
+// padding/border as a border-box value. Height and the item's own block-axis
+// min/max are cleared on a shallow snapshot copy for this speculative pass
+// only, and `ignoreMathHeight` suppresses the item's own M1166 math-height
+// decomposition (which mathHeightOf reads from the host env channel, not the
+// snapshot) so a definite height/flex-basis cannot leak into the content
+// suggestion; descendant math heights stay active and the definite
+// max-height clamp is applied by the caller. Cached in env.naturalHCache
+// under a distinct prefix so nested speculative passes do not repeat the
+// measurement.
+function minContentBorderHForFlex(env, node, kS, widthTarget, contentW, definiteContentH) {
+  let byNode = env.naturalHCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.naturalHCache.set(node, byNode);
+  }
+  const key = 'flexMinH|' + String(widthTarget) + '|' + String(contentW) + '|' + (definiteContentH == null ? 'n' : String(definiteContentH));
+  if (byNode.has(key)) return byNode.get(key);
+  const autoHeightStyle = {
+    ...kS,
+    height: { u: UNIT.AUTO, v: 0 },
+    minH: { u: UNIT.NONE, v: 0 },
+    maxH: { u: UNIT.NONE, v: 0 },
+    minHMath: null,
+    maxHMath: null,
+  };
+  const spec = speculativeLayout(env, () => layoutElement(env, node, autoHeightStyle, {
+    mode: 'placed',
+    cbX: 0,
+    cbY: 0,
+    cbW: contentW,
+    cbH: definiteContentH,
+    forcedBorderW: widthTarget,
+    ignoreMathHeight: true,
+    clipOwner: null,
+  }));
+  const out = Math.max(0, finiteOr(spec.h, 0));
+  byNode.set(key, out);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -8002,9 +8162,13 @@ function layoutElement(env, node, S, input) {
     // placement (computeInlineItemBorderH), which takes precedence above.
     let specH = resolveLength(S.height, cbH, S, vp, remBase);
     {
-      const mathH = mathHeightOf(env, node, cbH, S, vp, remBase);
+      // M1503: the column flex automatic-minimum content-height pass
+      // suppresses only the item's own math-height decomposition (which
+      // mathHeightOf reads from the host env channel, not the snapshot);
+      // descendants keep their math heights.
+      const mathH = input.ignoreMathHeight === true ? null : mathHeightOf(env, node, cbH, S, vp, remBase);
       if (mathH != null) specH = mathH;
-      else if (cbH == null && hasPercentageMathHeight(env, node, S)) specH = null;
+      else if (input.ignoreMathHeight !== true && cbH == null && hasPercentageMathHeight(env, node, S)) specH = null;
     }
     if (specH != null) {
       borderH = isBorderBox ? specH : specH + padV;

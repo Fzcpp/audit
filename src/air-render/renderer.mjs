@@ -1,7 +1,7 @@
 /**
  * air-render WebGL2-only 实例化渲染核心。
  * - 只使用注入的 WebGL2RenderingContext（或同形 mock gl），能力不满足立即抛 Error("WebGL2 required")。
- * - 单位 quad（loc 0，divisor 0）+ 实例 VBO（loc 1..11，vec4，divisor 1，stride 176B）严格按契约配置。
+ * - 单位 quad（loc 0，divisor 0）+ 实例 VBO（loc 1..10，vec4，divisor 1，stride 160B）严格按契约配置。
  * - 预乘 alpha 混合 ONE / ONE_MINUS_SRC_ALPHA，关闭 DEPTH_TEST/STENCIL_TEST；片元内 aClipRect 裁剪。
  * - WebGL2 没有 baseInstance：每个 batch 绘制前在已绑定 VAO 上把实例属性指针重指向
  *   `first * INSTANCE_STRIDE_BYTES + offsetFloats * 4`，再 drawArraysInstanced(TRIANGLE_STRIP, 0, 4, n)。
@@ -26,7 +26,7 @@
  * - M989 共享 GL 交错隔离：每个 drawPlan 结束（成功或抛错）都把原生 GL 还原到 drawPlan 入口状态
  *   （beginFrame 的 pre-AIR 快照仍归 endFrame）；boot 的跨平面插入若拿到的是不做该还原的外国 renderer，
  *   则由 boot 侧在 game drain 前后经 restoreRendererContextState() 还原缓存的 pre-AIR 快照。
- *   这样 Three.js 的 WebGLBindingStates 缓存不会读到 AIR 实例 VAO（loc 1..11 divisor 1）。
+ *   这样 Three.js 的 WebGLBindingStates 缓存不会读到 AIR 实例 VAO（loc 1..10 divisor 1）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
  * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下（program 解析后
  *   等于 this.program，包括调用方显式传入默认 program 的情形）drawPlan 跳过它们
@@ -2487,7 +2487,7 @@ export class WebGL2InstancedRenderer {
     // M989: vertexAttribPointer captures the ARRAY_BUFFER bound at call time
     // into the bound VAO. Bind instanceBuffer explicitly instead of relying
     // on whichever buffer ambient code left bound — a foreign ARRAY_BUFFER
-    // binding here would silently repoint loc 1..11 at the wrong buffer.
+    // binding here would silently repoint loc 1..10 at the wrong buffer.
     // M1447: routed through the shared bind cache so upload + draw batches in
     // one frame issue a single GL bind; the cache is invalidated at every
     // external-state handoff boundary (frame start, drawPlan restore, external
@@ -2706,7 +2706,7 @@ export class WebGL2InstancedRenderer {
   // beginFrame frame around it — including successive stand-alone calls
   // that share the implicitly opened frame) restores the exact native GL
   // state captured at its entry, on success and on throw alike, so AIR
-  // never leaves its instance VAO (loc 1..11, divisor 1) or render state
+  // never leaves its instance VAO (loc 1..10, divisor 1) or render state
   // bound for the next drawer. Inside an explicit beginFrame/endFrame
   // frame the state legitimately stays applied between drawPlans (the
   // frame is one AIR pass); the handoff to foreign game code inside such
@@ -2890,7 +2890,7 @@ export class WebGL2InstancedRenderer {
 
     if (ArrayBuffer.isView(instances)) {
       if (instances.length < count * INSTANCE_STRIDE_FLOATS) {
-        throw new RangeError(`drawPlan: instances buffer shorter than count * ${INSTANCE_STRIDE_FLOATS}`);
+        throw new RangeError('drawPlan: instances buffer shorter than count * 40');
       }
     } else if (Array.isArray(instances)) {
       if (instances.length < count) throw new RangeError('drawPlan: instances array shorter than count');

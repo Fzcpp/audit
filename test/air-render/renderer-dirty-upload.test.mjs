@@ -17,7 +17,6 @@ import assert from 'node:assert/strict';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { writeRenderInstance } from '../../src/air-render/batch.mjs';
 import {
-  INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_BYTES,
   INSTANCE_STRIDE_FLOATS,
   RENDER_KIND,
@@ -774,7 +773,7 @@ test('M1447 automatic dirty tracking uploads only changed instance ranges with e
     }
     assertFrameUploadStats(frame2, gl.calls.bufferSubData, STRIDE_BYTES, 1);
 
-    // Mutate instances 0 and 4: gap 3*STRIDE_BYTES > 64 → two separate instance ranges.
+    // Mutate instances 0 and 4: gap 3*160 = 480 > 64 → two separate instance ranges.
     setColor(source, 0, [0.9, 0.1, 0.2, 1]);
     setColor(source, 4, [0.1, 0.9, 0.2, 1]);
     const frame3 = renderFrame(gl, r, plan);
@@ -875,19 +874,19 @@ test('M1447 explicit dirty ranges use gpu-uploader 64-byte gap merge, stay insid
     // Ranges clamp to [0, byteLimit): negative start, oversized end, and ranges
     // wholly beyond the source view (dropped). Payloads are view-relative.
     view[0 * STRIDE_FLOATS + 1] = 61.75;
-    view[3 * STRIDE_FLOATS + (STRIDE_FLOATS - 1)] = 7.5; // last float of instance 3
+    view[3 * STRIDE_FLOATS + 39] = 7.5; // last float of instance 3 (byte 636..640)
     const clamped = renderFrame(gl, r, plan([[-100, 12], [520, 999999]]));
     assert.equal(gl.calls.bufferSubData.length, 2);
     assert.deepEqual(
       gl.calls.bufferSubData.map((c) => [c.dstByteOffset, c.byteLength]),
-      [[0, 12], [520, 4 * STRIDE_BYTES - 520]],
+      [[0, 12], [520, 120]],
     );
     for (const call of gl.calls.bufferSubData) applyExpectedUpload(model, call, view);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
     for (let i = 0; i < N; i += 1) {
       assert.deepEqual(instanceBytes(r.instanceBuffer.bytes, i), instanceBytes(view, i), `instance ${i} byte-identical after clamped upload`);
     }
-    assertFrameUploadStats(clamped, gl.calls.bufferSubData, 12 + (4 * STRIDE_BYTES - 520), 2);
+    assertFrameUploadStats(clamped, gl.calls.bufferSubData, 132, 2);
 
     const beyond = renderFrame(gl, r, plan([[1000, 2000]]));
     assert.equal(gl.calls.bufferSubData.length, 0, 'range wholly past the source view is dropped');
@@ -898,13 +897,12 @@ test('M1447 explicit dirty ranges use gpu-uploader 64-byte gap merge, stay insid
     assert.equal(gl.calls.bufferSubData.length, 0, 'malformed/dropped explicit ranges degrade to no upload');
     assert.equal(malformed.instanceUploadBytes, 0);
 
-    // Explicit partial field update (color alpha of instance 1, bytes
-    // STRIDE_BYTES + 76 .. + 80): the mirror must learn the written bytes so a
-    // following auto redraw uploads 0.
+    // Explicit partial field update (color alpha of instance 1, bytes 236..240):
+    // the mirror must learn the written bytes so a following auto redraw uploads 0.
     view[1 * STRIDE_FLOATS + 19] = 0.625;
     const fieldUpdate = renderFrame(gl, r, plan([[1 * STRIDE_BYTES + 76, 1 * STRIDE_BYTES + 80]]));
     assert.equal(gl.calls.bufferSubData.length, 1);
-    assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 1 * STRIDE_BYTES + 76);
+    assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 236);
     assert.equal(gl.calls.bufferSubData[0].byteLength, 4);
     assert.ok(gl.calls.bufferSubData[0].data instanceof Float32Array);
     assert.equal(gl.calls.bufferSubData[0].data.length, 1);
@@ -1061,7 +1059,7 @@ test('M1447 bindBuffer dedup skips redundant binds while ARRAY_BUFFER is instanc
     gl.trackSourceView(source);
     const batches = [0, 1, 2].map((i) => ({ firstInstance: i, count: 1 }));
 
-    // Inside one explicit frame: upload bind + drawPlan bind + 3 batches × 11
+    // Inside one explicit frame: upload bind + drawPlan bind + 3 batches × 10
     // attrib pointers collapse to ONE ARRAY_BUFFER bind.
     r.beginFrame({ clear: false });
     gl.clearLogs();
@@ -1070,7 +1068,7 @@ test('M1447 bindBuffer dedup skips redundant binds while ARRAY_BUFFER is instanc
     assert.equal(gl.calls.bindBuffer[0].target, gl.ARRAY_BUFFER);
     assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
     assert.equal(gl.calls.drawArraysInstanced.length, 3);
-    assert.equal(gl.calls.vertexAttribPointer.length, 3 * INSTANCE_ATTRIBS.length);
+    assert.equal(gl.calls.vertexAttribPointer.length, 30);
     for (const p of gl.calls.vertexAttribPointer) {
       assert.equal(p.boundBufferAtCall, r.instanceBuffer, `vertexAttribPointer loc ${p.location} observed instanceBuffer`);
     }
@@ -1355,7 +1353,7 @@ test('M1447 R1 P1 direct _uploadInstances / _bindInstanceAttribOffsets / growth 
     r._bindInstanceAttribOffsets(2);
     assert.equal(gl.calls.bindBuffer.length, 1);
     assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer, 'direct _bindInstanceAttribOffsets re-binds instanceBuffer');
-    assert.equal(gl.calls.vertexAttribPointer.length, INSTANCE_ATTRIBS.length);
+    assert.equal(gl.calls.vertexAttribPointer.length, 10);
     for (const p of gl.calls.vertexAttribPointer) {
       assert.equal(p.boundBufferAtCall, r.instanceBuffer, `attrib ${p.location} captured instanceBuffer`);
     }

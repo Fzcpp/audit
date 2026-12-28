@@ -323,23 +323,6 @@ test('M270: buildMountirMeasurementBundle carries subSegments per DPR without ch
   assert.equal(legacy.coldMount.frameMs.max, 15, 'legacy bundle gate unchanged');
 });
 
-// Pre-M270 legacy results have no mount sub-segment instrumentation anywhere:
-// cold-mount mountTiming.subSegmentsMs and the HUD infoMountTiming mirror are both absent.
-function stripLegacyMountSubSegments(results) {
-  const legacy = structuredClone(results);
-  for (const dpr of ['1', '2']) {
-    delete legacy.dprEvidence[dpr].coldMount.mountTiming.subSegmentsMs;
-    delete legacy.hudBurst[dpr].infoMountTiming.subSegmentsMs;
-  }
-  return legacy;
-}
-
-function hasKeyDeep(node, key) {
-  if (node === null || typeof node !== 'object') return false;
-  if (Object.prototype.hasOwnProperty.call(node, key)) return true;
-  return Object.values(node).some((value) => hasKeyDeep(value, key));
-}
-
 test('M270-R2: render-report labels residuals/_wrapResult/getImageData honestly and keeps legacy reports byte-stable', async () => {
   const { buildMarkdownReport } = await import('../../tools/mountir/render-report.mjs');
   // buildMarkdownReport requires the full committed report shape; clone it and
@@ -362,39 +345,9 @@ test('M270-R2: render-report labels residuals/_wrapResult/getImageData honestly 
   assert.ok(mdWith.includes('getImageDataMs(烘焙路径不回读像素,恒0)=0ms'), 'render-report labels getImageDataMs always-0');
   assert.ok(!mdWith.includes('getImageData探针'), 'render-report dropped stale probe label');
   // Legacy results (no subSegmentsMs) must render byte-identically to the pre-M270
-  // shape: the M270 row is omitted entirely. The committed JSON now carries refreshed
-  // M270 sub-segments, so strip them explicitly to build the legacy fixture.
-  const legacyResults = stripLegacyMountSubSegments(committed);
-  assert.equal(hasKeyDeep(legacyResults, 'subSegmentsMs'), false, 'legacy fixture has no subSegmentsMs anywhere');
-  const legacyMd = buildMarkdownReport(legacyResults);
+  // shape: the M270 row is omitted entirely.
+  const legacyMd = buildMarkdownReport(structuredClone(committed));
   assert.ok(!legacyMd.includes('M270 mount 子分段'), 'legacy report omits the M270 row');
-
-  // Current committed results DO carry subSegmentsMs: render the M270 row from the
-  // committed per-DPR segments and match the on-disk report byte-for-byte.
-  const sub1 = committed.dprEvidence['1'].coldMount.mountTiming.subSegmentsMs;
-  const sub2 = committed.dprEvidence['2'].coldMount.mountTiming.subSegmentsMs;
-  assert.ok(sub1 && sub2, 'committed results carry per-DPR M270 sub-segments');
-  assert.equal(sub1.bridge, null, 'committed DPR1 sub-segments have no bridge segment');
-  assert.equal(sub2.bridge, null, 'committed DPR2 sub-segments have no bridge segment');
-  assert.equal(sub1.controller.totalMs, 0, 'committed DPR1 controller totalMs');
-  assert.equal(sub2.controller.totalMs, 0, 'committed DPR2 controller totalMs');
-  assert.equal(sub1.glyphAtlas.totalMs, 6.7, 'committed DPR1 glyphAtlas totalMs');
-  assert.equal(sub2.glyphAtlas.totalMs, 6.5, 'committed DPR2 glyphAtlas totalMs');
-  assert.equal(sub1.glyphAtlas.measureTextMs, 4.4, 'committed DPR1 glyphAtlas measureTextMs');
-  assert.equal(sub2.glyphAtlas.measureTextMs, 4.2, 'committed DPR2 glyphAtlas measureTextMs');
-  const currentMd = buildMarkdownReport(structuredClone(committed));
-  const onDiskMd = fs.readFileSync(new URL('../../reports/mountir/MOUNTIR-PROTOTYPE-REPORT.md', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
-  assert.equal(currentMd, onDiskMd, 'committed results render byte-identical to the on-disk report');
-  const subCell = (sub) => {
-    const ctrl = sub.controller;
-    const atlas = sub.glyphAtlas;
-    return `ctrl=${ctrl.totalMs}ms[drawPlan=${ctrl.drawPlanMountMs}ms expand=${ctrl.expandComponentListMs}ms bridge=${ctrl.bridgeLayoutFullMs}ms mirror=${ctrl.mirrorSyncMs}ms pool=${ctrl.poolSyncMs}ms(apply=${ctrl.applyKernelDrawListMs}ms)]; bridge=n/a[toLayout=n/a mountTree=n/a(buildModel=n/a canonical=n/a[records=n/a style=n/a write=n/a audit_step=n/a sessionOther(残差)=n/a] commit(残差:_commitModel+_makeResult+其余未计时部分)=n/a) wrap(_wrapResult:SoA转Map)=n/a clone=n/a]; atlas=${atlas.totalMs}ms[canvas=${atlas.canvasInitMs}ms ctx=${atlas.contextInitMs}ms bake=${atlas.bakeMs}ms(measure=${atlas.measureTextMs}ms fill=${atlas.fillTextMs}ms) getImageDataMs(烘焙路径不回读像素,恒0)=${atlas.getImageDataMs}ms]`;
-  };
-  assert.ok(
-    currentMd.includes(`| M270 mount 子分段 \`mountTiming.subSegmentsMs\`（仅计量，不改 syncMs/门值） | ${subCell(sub1)} | ${subCell(sub2)} |`),
-    'committed report renders the M270 sub-segment row with committed per-DPR values',
-  );
-  assert.notEqual(legacyMd, currentMd, 'M270 row is conditional on committed subSegmentsMs');
 });
 
 test('M270-R2: prototype mode does not run the overhead loop and mounts with zeroed sub-segments', async () => {

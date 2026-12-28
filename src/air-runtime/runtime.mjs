@@ -139,27 +139,6 @@
  * `layoutBoxes()` returns a fresh Map of node -> box (subtree walk, or the adopted layout result Map). Both
  * return fresh copies, never throw on a failing `layoutOf`, and stay unchanged across render-only frames.
  *
- * Dirty-scoped style/layout convergence (M1493): dirty batches keep their per-node records and flow through
- * `resolveTree`/`resolveDirty` (with `expandDirty` fan-out) into `layoutTree` with the dirty-node hint array.
- * `handleDirty` only sets the global layout flag for records whose mask is missing or carries bits outside
- * STYLE|ATTR; style/attribute-only batches are classified after resolution. When every element the resolver
- * recomputed reports an unchanged layout fingerprint (layout-relevant StyleRecord words, resolver
- * side-channel layout inputs, layout-bearing attributes and viewport all unchanged), the frame skips
- * `layoutTree` and text layout and rebuilds only the render plan. Host resolvers without incremental
- * `recomputedNodes` bookkeeping, pseudo-rule stylesheets, structural/text/class dirty masks, missing layout
- * boxes or viewport changes keep the conservative full layout pass. A clean idle frame still resolves zero
- * styles and runs zero layouts; a single leaf text/style edit resolves only the resolver's recomputed subset.
- *
- * Synchronous layout reads (`runtime.ensureLayoutCurrent(timestamp?)`, M1493): flushes the subscribed doc
- * shim's pending dirty batch, resolves dirty styles, runs one layout pass when needed (same paint-only skip
- * rules), clears the runtime dirty flags, invalidates the cached render plan and schedules a render-only
- * rebuild for the next frame, then returns `{ updated, reason, reentrant, layoutRan, styleResolved,
- * resolveVia, layoutSkipped, boxes, error? }` with `boxes` a fresh normalized Map. Reentrant calls from a
- * layout/text-layout callback (or from an active render frame) never recurse: they return the last published
- * boxes with `{ reentrant: true, updated: false }`; nesting past 32 calls throws a typed
- * `LayoutSyncReentryError`. Resolution/layout failures keep the dirty state queued for retry and return
- * `{ updated: false, reason: 'error', error, phase }`. A clean doc returns `{ updated: false, reason: 'clean' }`.
- *
  * Sticky side-band scroll integration (M874): the layout pass emits sticky
  * side-band metadata (M845 `result.sticky`); the two-sided sticky math lives in
  * the scroll layer (M846 `ScrollModel` / `ScrollCoordinator`). The runtime wires
@@ -209,8 +188,7 @@
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_STRIDE_U32, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
-import { DIRTY } from '../air-contracts/vnode-contract.mjs';
+import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
@@ -781,207 +759,6 @@ function mergeDirtyMask(prev, mask) {
   if (prev === undefined) return mask;
   if (prev === null || mask === null) return null;
   return prev | mask;
-}
-
-// M1493: paint-only 80-word StyleRecord fields. A change confined to these words
-// never moves layout boxes, sticky metadata or percent-transform layout shifts, so
-// a style/attribute dirty frame whose recomputed records only differ here can
-// rebuild the render plan without re-running layoutTree. Every other word (display,
-// box metrics, margins/padding/borders, flex/grid, font/text metrics, overflow,
-// visibility, flags, transform refs...) is treated as layout-relevant; unknown or
-// unattached data always falls back to a full layout pass.
-const PAINT_ONLY_STYLE_WORDS = (() => {
-  const names = [
-    'BG_COLOR_R', 'BG_COLOR_G', 'BG_COLOR_B', 'BG_COLOR_A',
-    'COLOR_R', 'COLOR_G', 'COLOR_B', 'COLOR_A',
-    'RADIUS_TL', 'RADIUS_TR', 'RADIUS_BR', 'RADIUS_BL',
-    'POINTER_EVENTS', 'GRAD_REF', 'BG_IMAGE_RES_ID',
-    'BORDER_COLOR_R', 'BORDER_COLOR_G', 'BORDER_COLOR_B', 'BORDER_COLOR_A',
-    'AUX_SHADOW_REF', 'BACKDROP_BLUR',
-  ];
-  const flags = new Array(STYLE_STRIDE_U32).fill(false);
-  for (const name of names) {
-    const index = STYLE_U32[name];
-    if (Number.isInteger(index) && index >= 0 && index < flags.length) flags[index] = true;
-  }
-  return flags;
-})();
-
-const RECORD_LAYOUT_FIELD_KEYS = Object.freeze([
-  'textOverflow', 'text-overflow', 'verticalAlign', 'vertical-align', 'aspectRatio', 'aspect-ratio',
-  'alignSelf', 'align-self', 'alignContent', 'align-content', 'order', 'flexBasis', 'flex-basis',
-  'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing', 'border-spacing',
-  'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
-]);
-
-const LAYOUT_ATTR_NAMES = Object.freeze(['width', 'height', 'viewbox', 'colspan', 'rowspan', 'span', 'hidden', 'src']);
-const LAYOUT_NODE_EXTRA_KEYS = Object.freeze(['naturalWidth', 'naturalHeight', 'colSpan', 'rowSpan', 'span', 'viewBox']);
-
-function canonicalSideValue(value) {
-  if (value === undefined) return 'u';
-  if (value === null) return 'n';
-  const kind = typeof value;
-  if (kind === 'string') return 's' + value;
-  if (kind === 'number') return 'd' + (Number.isNaN(value) ? 'NaN' : String(value));
-  if (kind === 'boolean') return value ? 'b1' : 'b0';
-  if (kind !== 'object') return null;
-  try {
-    return 'j' + JSON.stringify(value);
-  } catch (_sideJsonError) {
-    return null;
-  }
-}
-
-// CSS computed longhands that only paint (or hit-test) and never feed box geometry.
-// Unknown properties return false so they stay part of the layout signature.
-function isPaintOnlySideProperty(prop) {
-  if (typeof prop !== 'string' || prop.length === 0) return false;
-  if (prop.startsWith('--')) return false;
-  if (prop === 'color' || prop === 'opacity' || prop === 'z-index' || prop === 'pointer-events'
-    || prop === 'cursor' || prop === 'caret-color' || prop === 'accent-color'
-    || prop === 'box-shadow' || prop === 'text-shadow' || prop === 'filter' || prop === 'backdrop-filter'
-    || prop === 'clip' || prop === 'clip-path' || prop === 'mix-blend-mode' || prop === 'isolation'
-    || prop === 'object-fit' || prop === 'object-position' || prop === 'image-rendering'
-    || prop === 'resize' || prop === 'touch-action' || prop === 'user-select' || prop === '-webkit-user-select'
-    || prop === '-webkit-text-fill-color' || prop === 'text-fill-color' || prop === 'paint-order'
-    || prop === '-webkit-text-stroke' || prop === 'scrollbar-color' || prop === 'scrollbar-width'
-    || prop === 'color-scheme' || prop === 'print-color-adjust') return true;
-  if (prop.startsWith('background')) return true;
-  if (prop.startsWith('border') && prop.endsWith('color')) return true;
-  if (prop.startsWith('border') && prop.endsWith('radius')) return true;
-  if (prop.startsWith('outline')) return true;
-  if (prop.startsWith('text-decoration') || prop.startsWith('text-emphasis') || prop.startsWith('text-stroke')) return true;
-  if (prop.startsWith('animation') || prop.startsWith('transition')) return true;
-  if (prop.startsWith('mask')) return true;
-  if (prop === 'fill' || prop.startsWith('fill-') || prop === 'stroke' || prop.startsWith('stroke-')) return true;
-  if (prop === 'stop-color' || prop === 'stop-opacity' || prop === 'flood-color' || prop === 'flood-opacity' || prop === 'lighting-color') return true;
-  return false;
-}
-
-function styleRecordLayoutSignature(record) {
-  if (!record || typeof record !== 'object') return null;
-  try {
-    let out = '';
-    for (let index = 0; index < STYLE_STRIDE_U32; index += 1) {
-      if (PAINT_ONLY_STYLE_WORDS[index]) continue;
-      out += (readStyleU32(record, index) >>> 0).toString(36) + '.';
-    }
-    // M1441 min/max-width/height math decompositions attach to the record and drive
-    // layout clamping; M790 text-overflow and M926 side bypass fields may live as
-    // direct style fields on host records.
-    try {
-      const attached = record.__airMathLengths;
-      if (attached !== undefined && attached !== null) {
-        const attachedText = canonicalSideValue(attached);
-        if (attachedText === null) return null;
-        out += '|m:' + attachedText;
-      }
-    } catch (_attachedError) {
-      return null;
-    }
-    for (const key of RECORD_LAYOUT_FIELD_KEYS) {
-      let value;
-      try { value = record[key]; } catch (_fieldError) { return null; }
-      if (value === undefined || value === null) continue;
-      const text = canonicalSideValue(value);
-      if (text === null) return null;
-      out += '|' + key + ':' + text;
-    }
-    return out;
-  } catch (_recordError) {
-    return null;
-  }
-}
-
-function sideLayoutSignature(node, resolver) {
-  let entry;
-  try {
-    entry = resolver._lookupSideEntry(node);
-  } catch (_lookupError) {
-    return null;
-  }
-  if (!entry || typeof entry !== 'object') return null;
-  try {
-    const parts = [];
-    const effective = entry.effective;
-    if (effective && typeof effective.forEach === 'function' && typeof effective.get === 'function') {
-      const keys = [];
-      effective.forEach((_value, key) => { keys.push(String(key)); });
-      keys.sort();
-      for (const key of keys) {
-        if (isPaintOnlySideProperty(key)) continue;
-        const value = effective.get(key);
-        if (value === undefined) continue;
-        const text = canonicalSideValue(value);
-        if (text === null) return null;
-        parts.push(key + '=' + text);
-      }
-    } else if (effective !== undefined && effective !== null) {
-      return null;
-    }
-    const sideFields = [
-      ['fb', entry.flexBasis], ['gs', entry.gridStyle], ['ts', entry.tableStyle],
-      ['ma', entry.marginAuto], ['ci', entry.contentInfo], ['cl', entry.calcLengths],
-      ['cr', entry.counterReset], ['cs', entry.counterSet], ['cni', entry.counterIncrement],
-      ['ws', entry.whiteSpace], ['wb', entry.wordBreak], ['ow', entry.overflowWrap],
-    ];
-    for (const [tag, value] of sideFields) {
-      const text = canonicalSideValue(value);
-      if (text === null) return null;
-      parts.push(tag + '=' + text);
-    }
-    return parts.join(';');
-  } catch (_sideError) {
-    return null;
-  }
-}
-
-function nodeLayoutAttributeSignature(node) {
-  try {
-    const parts = [];
-    if (typeof node.getAttribute === 'function') {
-      for (const name of LAYOUT_ATTR_NAMES) {
-        let value;
-        try { value = node.getAttribute(name); } catch (_attrError) { value = null; }
-        if (value !== null && value !== undefined) parts.push(name + '=' + String(value));
-      }
-    }
-    for (const key of LAYOUT_NODE_EXTRA_KEYS) {
-      let value;
-      try { value = node[key]; } catch (_extraError) { value = undefined; }
-      if (value === undefined || value === null) continue;
-      const text = canonicalSideValue(value);
-      if (text === null) return null;
-      parts.push(key + '=' + text);
-    }
-    return parts.join(',');
-  } catch (_attrSignatureError) {
-    return null;
-  }
-}
-
-// Combined layout-input signature for one element. Returns null when the node
-// cannot be proven paint-only (unresolved side entry, pseudo rules present,
-// malformed record); callers then keep the conservative layout pass.
-function nodeLayoutFingerprint(node, record, resolver) {
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
-  if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
-  try {
-    if (Array.isArray(resolver._pseudoRules) && resolver._pseudoRules.length > 0) return null;
-    const pseudoMap = resolver._pseudoCache && typeof resolver._pseudoCache.get === 'function'
-      ? resolver._pseudoCache.get(node)
-      : null;
-    if (pseudoMap && typeof pseudoMap.size === 'number' && pseudoMap.size > 0) return null;
-  } catch (_pseudoRuleError) {
-    return null;
-  }
-  const recordSig = styleRecordLayoutSignature(record);
-  if (recordSig === null) return null;
-  const sideSig = sideLayoutSignature(node, resolver);
-  if (sideSig === null) return null;
-  const attrSig = nodeLayoutAttributeSignature(node);
-  if (attrSig === null) return null;
-  return recordSig + '|s:' + sideSig + '|a:' + attrSig;
 }
 
 const EMPTY_TEXTURE_BINDINGS = Object.freeze({});
@@ -3318,8 +3095,6 @@ export function createAirRuntime(deps) {
   let root = null;
   let mounted = false;
   let unsubscribeDirty = null;
-  let documentShim = null;
-  let subscribedToDocument = false;
   let fullResolve = false;
   let styleDirty = false;
   let layoutDirty = false;
@@ -3337,16 +3112,6 @@ export function createAirRuntime(deps) {
   let layoutMap = null;
   const layoutOfFromDeps = typeof deps.layoutOf === 'function';
   let layoutOfExternal = layoutOfFromDeps;
-  // M1493: per-element layout-input fingerprints (layout-relevant StyleRecord words,
-  // resolver side-channel layout fields and layout-bearing attributes) recorded from
-  // the last successful style resolution. A dirty frame whose recomputed records keep
-  // identical fingerprints is proven paint-only and skips layoutTree/textLayout.
-  let layoutFingerprints = new WeakMap();
-  let lastLayoutViewport = null;
-  let layoutSyncDepth = 0;
-  let frameActive = false;
-  let inLayoutPass = false;
-  const MAX_LAYOUT_SYNC_DEPTH = 32;
   // M874: adopted sticky side-band (node -> normalized meta) from the latest
   // layout pass, plus the host scroll feed. `stickyScrollOffsets` holds the
   // last `setScrollOffsets` payload (global or per-node); `stickyModelSnapshot`
@@ -3410,7 +3175,6 @@ export function createAirRuntime(deps) {
     renderFrame,
     getLayoutBox,
     layoutBoxes,
-    ensureLayoutCurrent,
     getStats,
     getDiagnostics,
     clearError,
@@ -3497,23 +3261,16 @@ export function createAirRuntime(deps) {
     const start = readNow();
     root = initOptions.root;
     mounted = true;
-    layoutFingerprints = new WeakMap();
-    lastLayoutViewport = null;
-    layoutSyncDepth = 0;
-    frameActive = false;
-    inLayoutPass = false;
-    documentShim = initOptions[HOST_DOC_OPTION_KEY] || initOptions.docShim || initOptions.doc || null;
-    subscribedToDocument = false;
-    if (documentShim) {
-      const subscribe = typeof documentShim.onDirtyBatch === 'function'
-        ? documentShim.onDirtyBatch
-        : (typeof documentShim.subscribeDirty === 'function' ? documentShim.subscribeDirty : null);
+    const docShim = initOptions[HOST_DOC_OPTION_KEY] || initOptions.docShim || initOptions.doc || null;
+    if (docShim) {
+      const subscribe = typeof docShim.onDirtyBatch === 'function'
+        ? docShim.onDirtyBatch
+        : (typeof docShim.subscribeDirty === 'function' ? docShim.subscribeDirty : null);
       if (subscribe) {
-        const off = subscribe.call(documentShim, (batch) => {
+        const off = subscribe.call(docShim, (batch) => {
           runtime.handleDirty(batch);
         });
         if (typeof off === 'function') unsubscribeDirty = off;
-        subscribedToDocument = true;
       }
     }
     fullResolve = true;
@@ -3528,17 +3285,11 @@ export function createAirRuntime(deps) {
     return { mounted: true, mountMs, bootPrewarmMs, getLayoutBox, layoutBoxes };
   }
 
-  // M1493: only style/attribute-only batches can still be proven paint-only once the
-  // resolver reports its recomputed records; text, child-list, subtree, class and bare
-  // (null-mask) records always require layout.
-  const PAINT_ONLY_DIRTY_MASK = DIRTY.STYLE | DIRTY.ATTR;
-
   function handleDirty(batch) {
     if (!mounted) return { accepted: 0, dirtyNodes: 0 };
     const records = Array.isArray(batch) ? batch : (batch ? [batch] : []);
     if (records.length === 0) return { accepted: 0, dirtyNodes: dirtyNodes.size };
     let accepted = 0;
-    let requiresLayout = false;
     for (const record of records) {
       if (!record || typeof record !== 'object') continue;
       let node = record.node !== undefined && record.node !== null ? record.node : null;
@@ -3551,16 +3302,14 @@ export function createAirRuntime(deps) {
       if (node && typeof node === 'object') {
         dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), mask));
         accepted += 1;
-        if (mask === null || mask === 0 || (mask & ~PAINT_ONLY_DIRTY_MASK) !== 0) requiresLayout = true;
       }
     }
     if (accepted === 0) {
       dirtyNodes.set(root, null);
       accepted = records.length;
-      requiresLayout = true;
     }
     styleDirty = true;
-    if (requiresLayout) layoutDirty = true;
+    layoutDirty = true;
     dirtyBatches += 1;
     dirtyEvents += records.length;
     scheduler.markDirty('dirty');
@@ -3634,7 +3383,7 @@ export function createAirRuntime(deps) {
   // widths or centered x. Unchanged text nodes (and unrelated branches) add nothing,
   // so the clean-frame shortcut and paint-only render-only path stay intact.
   function promoteChangedTextNodes(frameTextEntries) {
-    if (!hasRenderedOnce || fullResolve) return false;
+    if (!hasRenderedOnce || fullResolve || styleDirty || layoutDirty) return;
     let changed = false;
     for (let i = 0; i + 1 < frameTextEntries.length; i += 2) {
       const node = frameTextEntries[i];
@@ -3647,7 +3396,6 @@ export function createAirRuntime(deps) {
       styleDirty = true;
       layoutDirty = true;
     }
-    return changed;
   }
 
   function viewportMatchesCached(viewport) {
@@ -3782,376 +3530,6 @@ export function createAirRuntime(deps) {
     return true;
   }
 
-  // M1493: dirty-scoped style/layout convergence helpers shared by renderFrame
-  // and ensureLayoutCurrent.
-  function clearLayoutFingerprints() {
-    layoutFingerprints = new WeakMap();
-  }
-
-  function nodeRecordForFingerprint(node) {
-    if (resolvedStyles && typeof resolvedStyles.get === 'function') {
-      const record = resolvedStyles.get(node);
-      if (record !== undefined && record !== null) return record;
-    }
-    if (node && typeof node === 'object') {
-      if (node.styleRecord !== undefined && node.styleRecord !== null) return node.styleRecord;
-      if (node.record !== undefined && node.record !== null) return node.record;
-    }
-    return null;
-  }
-
-  function refreshLayoutFingerprintsFromStyles(stylesMap) {
-    if (!stylesMap || typeof stylesMap.get !== 'function') return;
-    if (!styleResolver || typeof styleResolver !== 'object' || typeof styleResolver._lookupSideEntry !== 'function') return;
-    try {
-      for (const [node, record] of stylesMap) {
-        if (!node || typeof node !== 'object' || node.nodeType !== 1) continue;
-        const fingerprint = nodeLayoutFingerprint(node, record, styleResolver);
-        if (fingerprint === null) layoutFingerprints.delete(node);
-        else layoutFingerprints.set(node, fingerprint);
-      }
-    } catch (_fingerprintRefreshError) {
-      // Fingerprint bookkeeping is advisory; a failed refresh only keeps layout conservative.
-    }
-  }
-
-  // M1493: compare per-node layout fingerprints for the resolver's recomputed nodes
-  // without mutating the committed table. `trusted` is false when the resolver cannot
-  // prove which nodes changed (host resolvers without side-entry introspection,
-  // missing recomputedNodes, or a count/array mismatch), which keeps layout
-  // conservative. Returned `updates` are committed only after the frame's layout pass
-  // succeeds (or when the change was proven paint-only), so a failed layout pass can
-  // never leave fingerprints ahead of the published boxes.
-  function evaluateDirtyLayoutFingerprints(outcome) {
-    if (!outcome || outcome.via !== 'resolveDirty') return { trusted: false, layoutRequired: true, updates: null };
-    if (!styleResolver || typeof styleResolver !== 'object' || typeof styleResolver._lookupSideEntry !== 'function') {
-      return { trusted: false, layoutRequired: true, updates: null };
-    }
-    const result = outcome.result;
-    if (!result || typeof result !== 'object' || !Array.isArray(result.recomputedNodes)) {
-      return { trusted: false, layoutRequired: true, updates: null };
-    }
-    if (typeof result.recomputedCount !== 'number' || !Number.isFinite(result.recomputedCount)
-      || result.recomputedNodes.length !== result.recomputedCount) {
-      return { trusted: false, layoutRequired: true, updates: null };
-    }
-    let layoutRequired = false;
-    const updates = [];
-    for (const node of result.recomputedNodes) {
-      if (!node || typeof node !== 'object' || node.nodeType !== 1) {
-        layoutRequired = true;
-        continue;
-      }
-      const fingerprint = nodeLayoutFingerprint(node, nodeRecordForFingerprint(node), styleResolver);
-      const previous = layoutFingerprints.get(node);
-      if (fingerprint === null) {
-        updates.push({ node, fingerprint: null });
-        layoutRequired = true;
-      } else if (previous === undefined || previous !== fingerprint) {
-        updates.push({ node, fingerprint });
-        layoutRequired = true;
-      }
-    }
-    return { trusted: true, layoutRequired, updates };
-  }
-
-  function commitLayoutFingerprintUpdates(updates) {
-    if (!Array.isArray(updates)) return;
-    for (const update of updates) {
-      if (!update || !update.node) continue;
-      if (update.fingerprint === null) layoutFingerprints.delete(update.node);
-      else layoutFingerprints.set(update.node, update.fingerprint);
-    }
-  }
-
-  function dirtyRecordsAllowPaintOnlyLayoutSkip(records) {
-    if (!Array.isArray(records) || records.length === 0) return false;
-    for (const record of records) {
-      if (!record || typeof record !== 'object') return false;
-      let node = record;
-      let mask = null;
-      if (record.node !== undefined && record.node !== null) {
-        node = record.node;
-        mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
-      }
-      if (!node || typeof node !== 'object') return false;
-      if (mask === null || mask === 0 || (mask & ~PAINT_ONLY_DIRTY_MASK) !== 0) return false;
-    }
-    return true;
-  }
-
-  function layoutViewportMatches(viewport) {
-    const last = lastLayoutViewport;
-    if (!last) return false;
-    return last.width === viewport.width && last.height === viewport.height && last.dpr === viewport.dpr;
-  }
-
-  function buildExpandedDirtyBatch(viewport, timestamp) {
-    const frameDirtyNodes = [];
-    const frameDirtyRecords = [];
-    for (const [node, mask] of dirtyNodes) {
-      frameDirtyNodes.push(node);
-      frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
-    }
-    // Sibling (`+` / `~`), structural pseudo-class and `:has()` fan-out lives
-    // in the resolver: expand the frame's dirty records once, right before
-    // style resolution, so both tree-driven (`doc.onDirtyBatch` →
-    // `handleDirty`) and direct `runtime.handleDirty([...])` callers update
-    // sibling-dependent rules without manually dirtying the sibling.
-    if (frameDirtyRecords.length > 0 && typeof styleResolver.expandDirty === 'function') {
-      let expanded = null;
-      try {
-        expanded = styleResolver.expandDirty(frameDirtyRecords, { viewport, timestamp });
-      } catch (_expandDirtyError) {
-        expanded = null;
-      }
-      if (Array.isArray(expanded) && expanded.length > 0) {
-        frameDirtyRecords.length = 0;
-        const frameDirtyNodeSet = new Set(frameDirtyNodes);
-        for (let i = 0; i < expanded.length; i += 1) {
-          const record = expanded[i];
-          if (!record || typeof record !== 'object' || !record.node) continue;
-          frameDirtyRecords.push(record);
-          if (!frameDirtyNodeSet.has(record.node)) {
-            frameDirtyNodeSet.add(record.node);
-            frameDirtyNodes.push(record.node);
-          }
-        }
-      }
-    }
-    return { frameDirtyNodes, frameDirtyRecords };
-  }
-
-  function resolveStylePhase(viewport, timestamp, fullResolveFlag, frameDirtyRecords, frameDirtyNodes) {
-    if (fullResolveFlag) {
-      if (typeof styleResolver.resolveTree === 'function') {
-        const result = styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirtyNodes, timestamp });
-        adoptStyleResult(result);
-        return { via: 'resolveTree', result };
-      }
-      if (frameDirtyRecords.length > 0 && typeof styleResolver.resolveDirty === 'function') {
-        const result = styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp });
-        adoptStyleResult(result);
-        return { via: 'resolveDirty', result };
-      }
-      return { via: 'none', result: null };
-    }
-    if (frameDirtyRecords.length > 0) {
-      if (typeof styleResolver.resolveDirty === 'function') {
-        const result = styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp });
-        adoptStyleResult(result);
-        return { via: 'resolveDirty', result };
-      }
-      // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
-      resolvedStyles = null;
-      return { via: 'none', result: null };
-    }
-    return { via: 'none', result: null };
-  }
-
-  // M1493: decide whether a style pass requires layoutTree. A full/incremental
-  // resolveTree always lays out; resolveDirty can prove a paint-only change when
-  // every recomputed element fingerprint is unchanged, the dirty masks carry no
-  // structural/text/class bits, and the layout viewport is unchanged. Returns
-  // `{ layoutNeeded, updates }`; callers commit `updates` only after a successful
-  // layout pass (or immediately when layout was proven unnecessary).
-  function resolveLayoutPlanForStyle(styleOutcome, baselineNeeded, frameDirtyRecords, viewport, styleDirtyFlag) {
-    if (styleOutcome.via === 'resolveTree') {
-      refreshLayoutFingerprintsFromStyles(styleOutcome.result && styleOutcome.result.styles);
-      return { layoutNeeded: true, updates: null };
-    }
-    if (styleOutcome.via === 'resolveDirty') {
-      const impact = evaluateDirtyLayoutFingerprints(styleOutcome);
-      const layoutNeeded = baselineNeeded
-        || !impact.trusted
-        || impact.layoutRequired
-        || !dirtyRecordsAllowPaintOnlyLayoutSkip(frameDirtyRecords)
-        || !layoutViewportMatches(viewport);
-      return { layoutNeeded, updates: impact.trusted ? impact.updates : null };
-    }
-    return { layoutNeeded: baselineNeeded || styleDirtyFlag === true, updates: null };
-  }
-
-  function runLayoutPass(viewport, timestamp, frameDirtyNodes, setPhase) {
-    const layoutOptions = {
-      viewport,
-      styleOf,
-      getStyleRecord: styleOf,
-      dirtyNodes: frameDirtyNodes,
-      measureText: (text, style) => {
-        if (measureTextRaw) {
-          const measured = measureTextRaw(text, style);
-          if (measured && typeof measured === 'object') return measured;
-        }
-        return { width: 0, height: style && Number.isFinite(style.fontSize) ? style.fontSize : 16 };
-      },
-      timestamp,
-    };
-    if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
-    const layoutSideTables = currentSideTables();
-    if (layoutSideTables !== undefined) {
-      layoutOptions.sideTables = layoutSideTables;
-      layoutOptions.getSideTables = () => currentSideTables() || layoutSideTables;
-    }
-    ensureDocumentSideTables(root);
-    let layoutResult;
-    inLayoutPass = true;
-    try {
-      if (typeof setPhase === 'function') setPhase('layout');
-      layoutResult = layoutTreeFn(root, layoutOptions);
-      if (typeof deps.layoutOf !== 'function') {
-        const source = layoutSourceFromResult(layoutResult);
-        if (source) {
-          layoutOfFn = source.layoutOf;
-          layoutMap = source.map;
-          layoutOfExternal = false;
-        } else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') {
-          const layoutEngineForLookup = layoutEngine;
-          layoutOfFn = (node) => layoutEngineForLookup.layoutOf(node);
-          layoutMap = null;
-          layoutOfExternal = true;
-        }
-      }
-      // M745: keep this pass's pseudo boxes for clip resolution in
-      // readPseudoBoxExtras (layoutPseudos-style result or nodes+pseudos).
-      if (layoutResult && typeof layoutResult === 'object') {
-        const adoptedPseudos = layoutResult.pseudos;
-        layoutPseudosMap = adoptedPseudos && typeof adoptedPseudos.get === 'function'
-          ? adoptedPseudos
-          : null;
-      }
-      // M874: adopt this pass's sticky side band (empty side band clears a
-      // previous pass so stale displacements never survive a relayout).
-      adoptStickyMeta(layoutResult);
-      if (layoutResult && typeof layoutResult === 'object' && layoutResult.sticky instanceof Map && layoutResult.sticky.size === 0) {
-        stickyMetaMap = null;
-      }
-      if (typeof setPhase === 'function') setPhase('textLayout');
-      if (typeof deps.textLayout === 'function') {
-        deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
-      } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
-        fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
-      }
-    } finally {
-      inLayoutPass = false;
-    }
-    lastLayoutViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
-    return layoutResult;
-  }
-
-  function flushDocumentDirty() {
-    const doc = documentShim;
-    if (!doc || typeof doc.flushDirtyBatch !== 'function') return false;
-    let pending = true;
-    if (typeof doc.hasPendingDirty === 'function') {
-      try {
-        pending = doc.hasPendingDirty() === true;
-      } catch (_pendingError) {
-        pending = true;
-      }
-    }
-    if (!pending) return false;
-    try {
-      if (subscribedToDocument) {
-        doc.flushDirtyBatch();
-        return true;
-      }
-      const batch = doc.flushDirtyBatch({ notify: false });
-      if (Array.isArray(batch) && batch.length > 0) handleDirty(batch);
-      return true;
-    } catch (_flushError) {
-      return false;
-    }
-  }
-
-  // M1493 / blueprint section 3.1: synchronous style+layout convergence for
-  // geometry reads (`getBoundingClientRect` / `clientWidth` / hit-testing) while
-  // the doc has pending dirty records. Flushes the doc dirty queue, resolves dirty
-  // styles, runs one layout pass when needed, clears the runtime dirty flags and
-  // schedules a render-only plan rebuild for the next frame. Reentrant calls made
-  // from inside a layout/text-layout callback never recurse: they return the last
-  // published boxes immediately; nesting past MAX_LAYOUT_SYNC_DEPTH fails fast.
-  // Resolution/layout errors keep the dirty state intact for retry and are
-  // returned on the result (`updated: false`, `error`, `phase`).
-  function ensureLayoutCurrent(timestampOverride) {
-    if (!mounted || !root) {
-      return {
-        updated: false, reason: 'not-mounted', reentrant: false, layoutRan: false,
-        styleResolved: false, resolveVia: 'none', layoutSkipped: false, boxes: new Map(),
-      };
-    }
-    layoutSyncDepth += 1;
-    try {
-      if (layoutSyncDepth > MAX_LAYOUT_SYNC_DEPTH) {
-        const error = new Error(`air-runtime: ensureLayoutCurrent reentry depth exceeded (${MAX_LAYOUT_SYNC_DEPTH})`);
-        error.name = 'LayoutSyncReentryError';
-        error.code = 'ERR_LAYOUT_SYNC_DEPTH_EXCEEDED';
-        throw error;
-      }
-      if (layoutSyncDepth > 1 || frameActive || inLayoutPass) {
-        return {
-          updated: false, reason: 'reentrant', reentrant: true, layoutRan: false,
-          styleResolved: false, resolveVia: 'none', layoutSkipped: false, boxes: layoutBoxes(),
-        };
-      }
-      flushDocumentDirty();
-      const frameTextEntries = scanTextContents();
-      promoteChangedTextNodes(frameTextEntries);
-      const pending = fullResolve || styleDirty || layoutDirty || dirtyNodes.size > 0;
-      if (!pending) {
-        return {
-          updated: false, reason: 'clean', reentrant: false, layoutRan: false,
-          styleResolved: false, resolveVia: 'none', layoutSkipped: false, boxes: layoutBoxes(),
-        };
-      }
-      const viewport = readViewport();
-      lastViewport = viewport;
-      frameClipViewport = viewport;
-      const timestamp = resolveFrameTimestampMs(timestampOverride);
-      const { frameDirtyNodes, frameDirtyRecords } = buildExpandedDirtyBatch(viewport, timestamp);
-      frameResolveOptions = { viewport, timestamp };
-      let phase = 'style';
-      let styleOutcome = { via: 'none', result: null };
-      let styleResolved = false;
-      let layoutRan = false;
-      let layoutNeeded = false;
-      try {
-        styleOutcome = resolveStylePhase(viewport, timestamp, fullResolve, frameDirtyRecords, frameDirtyNodes);
-        styleResolved = styleOutcome.via !== 'none';
-        phase = 'layout';
-        const baseline = fullResolve || layoutDirty || typeof layoutOfFn !== 'function';
-        const layoutPlan = resolveLayoutPlanForStyle(styleOutcome, baseline, frameDirtyRecords, viewport, styleDirty);
-        layoutNeeded = layoutPlan.layoutNeeded;
-        if (layoutNeeded) {
-          runLayoutPass(viewport, timestamp, frameDirtyNodes, (nextPhase) => { phase = nextPhase; });
-          layoutRan = true;
-        }
-        commitLayoutFingerprintUpdates(layoutPlan.updates);
-      } catch (error) {
-        const message = error && typeof error.message === 'string' ? error.message : String(error);
-        return {
-          updated: false, reason: 'error', error: message, phase, reentrant: false,
-          layoutRan, styleResolved, resolveVia: styleOutcome.via, layoutSkipped: false, boxes: layoutBoxes(),
-        };
-      }
-      fullResolve = false;
-      styleDirty = false;
-      layoutDirty = false;
-      dirtyNodes.clear();
-      commitTextContents(frameTextEntries);
-      clearCachedPlan();
-      renderOnlyDirty = true;
-      renderOnlyGeneration += 1;
-      scheduler.markDirty('layout-sync');
-      return {
-        updated: true, reason: null, reentrant: false, layoutRan, styleResolved,
-        resolveVia: styleOutcome.via, layoutSkipped: !layoutRan, boxes: layoutBoxes(),
-      };
-    } finally {
-      layoutSyncDepth -= 1;
-    }
-  }
-
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
@@ -4161,7 +3539,6 @@ export function createAirRuntime(deps) {
       // cached plan and forces a rebuild that consumes the new bindings.
       providerInputSnapshot = nextProviderInputs;
       bindProviderInputs({ preserveLayoutTree: true });
-      clearLayoutFingerprints();
       clearCachedPlan();
       renderOnlyDirty = true;
     }
@@ -4196,14 +3573,45 @@ export function createAirRuntime(deps) {
     framePseudoBackgroundLayersCache = new Map();
     invalidateFrameSideTables();
     let phase = 'viewport';
-    frameActive = true;
     try {
       const viewport = readViewport();
       lastViewport = viewport;
       frameClipViewport = viewport;
-      const { frameDirtyNodes, frameDirtyRecords } = buildExpandedDirtyBatch(viewport, timestamp);
+      const frameDirtyNodes = [];
+      const frameDirtyRecords = [];
+      for (const [node, mask] of frameState.dirtyRecords) {
+        frameDirtyNodes.push(node);
+        frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
+      }
+      // Sibling (`+` / `~`), structural pseudo-class and `:has()` fan-out lives
+      // in the resolver: expand the frame's dirty records once, right before
+      // style resolution, so both tree-driven (`doc.onDirtyBatch` →
+      // `handleDirty`) and direct `runtime.handleDirty([...])` callers update
+      // sibling-dependent rules without manually dirtying the sibling.
+      if (frameDirtyRecords.length > 0 && typeof styleResolver.expandDirty === 'function') {
+        let expanded = null;
+        try {
+          expanded = styleResolver.expandDirty(frameDirtyRecords, { viewport, timestamp });
+        } catch (_expandDirtyError) {
+          expanded = null;
+        }
+        if (Array.isArray(expanded) && expanded.length > 0) {
+          frameDirtyRecords.length = 0;
+          const frameDirtyNodeSet = new Set(frameDirtyNodes);
+          for (let i = 0; i < expanded.length; i += 1) {
+            const record = expanded[i];
+            if (!record || typeof record !== 'object' || !record.node) continue;
+            frameDirtyRecords.push(record);
+            if (!frameDirtyNodeSet.has(record.node)) {
+              frameDirtyNodeSet.add(record.node);
+              frameDirtyNodes.push(record.node);
+            }
+          }
+        }
+      }
       frameResolveOptions = { viewport, timestamp };
       const layoutT0 = readNow();
+      const layoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';
       const renderOnlyFrame = frameState.renderOnly
         && !frameState.fullResolve
         && !frameState.styleDirty
@@ -4213,21 +3621,82 @@ export function createAirRuntime(deps) {
         && hasRenderedOnce;
 
       phase = 'style';
-      const styleOutcome = resolveStylePhase(viewport, timestamp, frameState.fullResolve, frameDirtyRecords, frameDirtyNodes);
-      const baselineLayoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';
-      const layoutPlan = resolveLayoutPlanForStyle(
-        styleOutcome,
-        baselineLayoutNeeded,
-        frameDirtyRecords,
-        viewport,
-        frameState.styleDirty,
-      );
-      const layoutNeeded = layoutPlan.layoutNeeded;
+      if (frameState.fullResolve) {
+        if (typeof styleResolver.resolveTree === 'function') {
+          adoptStyleResult(styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirtyNodes, timestamp }));
+        } else if (frameDirtyRecords.length > 0 && typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
+        }
+      } else if (frameDirtyRecords.length > 0) {
+        if (typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
+        } else {
+          // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
+          resolvedStyles = null;
+        }
+      }
+
+      phase = 'layout';
+      if (layoutNeeded) {
+        const layoutOptions = {
+          viewport,
+          styleOf,
+          getStyleRecord: styleOf,
+          dirtyNodes: frameDirtyNodes,
+          measureText: (text, style) => {
+            if (measureTextRaw) {
+              const measured = measureTextRaw(text, style);
+              if (measured && typeof measured === 'object') return measured;
+            }
+            return { width: 0, height: style && Number.isFinite(style.fontSize) ? style.fontSize : 16 };
+          },
+          timestamp,
+        };
+        if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+        const layoutSideTables = currentSideTables();
+        if (layoutSideTables !== undefined) {
+          layoutOptions.sideTables = layoutSideTables;
+          layoutOptions.getSideTables = () => currentSideTables() || layoutSideTables;
+        }
+        ensureDocumentSideTables(root);
+        const layoutResult = layoutTreeFn(root, layoutOptions);
+        if (typeof deps.layoutOf !== 'function') {
+          const source = layoutSourceFromResult(layoutResult);
+          if (source) {
+            layoutOfFn = source.layoutOf;
+            layoutMap = source.map;
+            layoutOfExternal = false;
+          } else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') {
+            const layoutEngineForLookup = layoutEngine;
+            layoutOfFn = (node) => layoutEngineForLookup.layoutOf(node);
+            layoutMap = null;
+            layoutOfExternal = true;
+          }
+        }
+        // M745: keep this pass's pseudo boxes for clip resolution in
+        // readPseudoBoxExtras (layoutPseudos-style result or nodes+pseudos).
+        if (layoutResult && typeof layoutResult === 'object') {
+          const adoptedPseudos = layoutResult.pseudos;
+          layoutPseudosMap = adoptedPseudos && typeof adoptedPseudos.get === 'function'
+            ? adoptedPseudos
+            : null;
+        }
+        // M874: adopt this pass's sticky side band (empty side band clears a
+        // previous pass so stale displacements never survive a relayout).
+        adoptStickyMeta(layoutResult);
+        if (layoutResult && typeof layoutResult === 'object' && layoutResult.sticky instanceof Map && layoutResult.sticky.size === 0) {
+          stickyMetaMap = null;
+        }
+      }
 
       if (layoutNeeded) {
-        runLayoutPass(viewport, timestamp, frameDirtyNodes, (nextPhase) => { phase = nextPhase; });
+        phase = 'textLayout';
+        if (typeof deps.textLayout === 'function') {
+          deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+        } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
+          fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+        }
       }
-      commitLayoutFingerprintUpdates(layoutPlan.updates);
 
       const layoutMs = layoutNeeded ? elapsed(layoutT0) : null;
 
@@ -4748,8 +4217,6 @@ export function createAirRuntime(deps) {
       const failure = { rendered: false, error: message, phase };
       if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
       return failure;
-    } finally {
-      frameActive = false;
     }
   }
 
@@ -4810,16 +4277,10 @@ export function createAirRuntime(deps) {
     // init() start clean instead of throwing "already initialized".
     mounted = false;
     root = null;
-    documentShim = null;
-    subscribedToDocument = false;
     fullResolve = false;
     styleDirty = false;
     layoutDirty = false;
     renderOnlyDirty = false;
-    frameActive = false;
-    inLayoutPass = false;
-    layoutFingerprints = new WeakMap();
-    lastLayoutViewport = null;
     clearCachedPlan();
     layoutOfExternal = layoutOfFromDeps;
     dirtyNodes.clear();
