@@ -882,6 +882,73 @@ function parseFiniteNumberValue(value) {
   return null;
 }
 
+// M1389: pooled FBO bucket snapshots pad the texture past the captured
+// content (fbo-pool bucket 32: 1000x900 captures 1000x900 at texel (0, 0)
+// inside a 1024x928 texture, rows 900..927 cleared transparent). Texture
+// consumers need the unpadded capture rect to map page/CSS coordinates
+// onto texels, but composite-pipeline forwards only sourceTexture /
+// sourceWidth / sourceHeight from pass snapshots (see composite-pipeline
+// snapshot present). The metadata is keyed by texture object identity in a
+// WeakMap (no expando mutation of WebGL objects) and shared with
+// filter-exec.mjs through these helpers. Content is bottom-left anchored
+// in the texture: texel x in [0, contentWidth), bottom-up row y in
+// [0, contentHeight).
+const SNAPSHOT_SOURCE_META = new WeakMap();
+
+function isWeakKeyCandidate(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+export function registerSnapshotSourceMeta(texture, meta) {
+  if (!isWeakKeyCandidate(texture) || !meta || typeof meta !== 'object') return null;
+  const record = Object.freeze({
+    contentWidth: Number(meta.contentWidth),
+    contentHeight: Number(meta.contentHeight),
+    textureWidth: Number(meta.textureWidth),
+    textureHeight: Number(meta.textureHeight),
+    framebuffer: meta.framebuffer !== undefined ? meta.framebuffer : null,
+  });
+  if (!(record.contentWidth > 0) || !(record.contentHeight > 0)
+    || !(record.textureWidth > 0) || !(record.textureHeight > 0)
+    || record.contentWidth > record.textureWidth
+    || record.contentHeight > record.textureHeight) {
+    return null;
+  }
+  SNAPSHOT_SOURCE_META.set(texture, record);
+  return record;
+}
+
+export function getSnapshotSourceMeta(texture) {
+  if (!isWeakKeyCandidate(texture)) return null;
+  return SNAPSHOT_SOURCE_META.get(texture) || null;
+}
+
+export function unregisterSnapshotSourceMeta(texture) {
+  if (!isWeakKeyCandidate(texture)) return;
+  SNAPSHOT_SOURCE_META.delete(texture);
+}
+
+// M1389: blur.mjs maps page coordinates into texture UV through
+// viewportWidth/viewportHeight (`u = winX / vw`, `v = 1 - winY / vh`). A
+// padded snapshot's content sits at the texture bottom, so the default
+// executor is fed the texture-sized virtual frame with region/mask y
+// shifted by the bottom padding; see apply() below. Mask geometry in the
+// wrapper is already normalized page-space px (blur.mjs normalized shape).
+function shiftBackdropMaskY(mask, dy) {
+  if (!mask || typeof mask !== 'object') return mask;
+  const out = JSON.parse(JSON.stringify(mask));
+  if (out.type === 'polygon' && Array.isArray(out.points)) {
+    out.points = out.points.map((point) => (Array.isArray(point)
+      ? [point[0], Number(point[1]) + dy]
+      : (point && typeof point === 'object' ? { ...point, y: Number(point.y) + dy } : point)));
+  } else if (out.type === 'inset' && Array.isArray(out.rect)) {
+    out.rect = [out.rect[0], Number(out.rect[1]) + dy, out.rect[2], out.rect[3]];
+  } else if ((out.type === 'circle' || out.type === 'ellipse') && Array.isArray(out.center)) {
+    out.center = [out.center[0], Number(out.center[1]) + dy];
+  }
+  return out;
+}
+
 // M985: finite source-size/bounds sanitising for the sourceTexture path.
 // Returns null (meaning "use the executor default") for missing or
 // hostile values instead of letting NaN reach blur.mjs UV math: a NaN
@@ -1915,6 +1982,28 @@ export function createBackdropBlurPass(options = {}) {
             itemResult.sourceTextureClamped = clampSourceTextureToEdge(gl, sourceTexture) === true;
           }
         }
+        // M1389: a registered snapshot texture carries its unpadded capture
+        // rect (bucket padding is transparent). When the caller did not pin
+        // explicit bounds, the valid sub-rect is the content rect inside the
+        // pooled texture rather than the whole padded texture.
+        const snapshotMeta = sourceTexture !== undefined && sourceTexture !== null
+          ? getSnapshotSourceMeta(sourceTexture)
+          : null;
+        const snapshotMetaMatches = snapshotMeta !== null
+          && (passOpts.sourceWidth === undefined || passOpts.sourceWidth === snapshotMeta.textureWidth)
+          && (passOpts.sourceHeight === undefined || passOpts.sourceHeight === snapshotMeta.textureHeight);
+        if (snapshotMetaMatches && passOpts.sourceBounds === undefined) {
+          const contentRect = [
+            0,
+            0,
+            Math.min(1, snapshotMeta.contentWidth / snapshotMeta.textureWidth),
+            Math.min(1, snapshotMeta.contentHeight / snapshotMeta.textureHeight),
+          ];
+          passOpts.sourceValidRect = contentRect.slice();
+          passOpts.sourceUvRect = contentRect.slice();
+          itemResult.sourceValidRect = contentRect.slice();
+          itemResult.sourceUvRect = contentRect.slice();
+        }
         if (targetFramebuffer !== undefined) {
           passOpts.targetFramebuffer = targetFramebuffer;
           if (vpInfo.viewport) passOpts.targetViewport = vpInfo.viewport.slice();
@@ -1943,6 +2032,39 @@ export function createBackdropBlurPass(options = {}) {
         const itemSaved = snapshotGLState(gl);
         let blurResult;
         try {
+          // M1389: the default blur.mjs executor derives its sourceTexture
+          // UV from viewportWidth/viewportHeight (page y=0 -> v=1) and
+          // ignores sourceWidth/sourceHeight/sourceBounds on that path. For
+          // a padded bucket snapshot the content is bottom-left anchored in
+          // a larger texture, so feed it the texture-sized virtual frame:
+          // region/mask/targetOrigin shifted down by padY = texH - contentH
+          // maps `v = 1 - (pageY + padY) / texH = (contentH - pageY) / texH`
+          // and `u = pageX / texW` (reduces identically when padY=0 and
+          // texW===contentW). Default-framebuffer composites need the GL
+          // viewport height extended by padY so the shader's page coordinate
+          // stays `realPageY + padY`; target-framebuffer composites use the
+          // shifted targetOriginY compensation instead. Wrapper restores
+          // itemSaved right after the executor returns.
+          if (useDefaultExecutor && snapshotMetaMatches
+            && (snapshotMeta.contentWidth !== snapshotMeta.textureWidth
+              || snapshotMeta.contentHeight !== snapshotMeta.textureHeight)) {
+            const texW = snapshotMeta.textureWidth;
+            const texH = snapshotMeta.textureHeight;
+            const padY = texH - snapshotMeta.contentHeight;
+            passOpts.viewportWidth = texW;
+            passOpts.viewportHeight = texH;
+            if (padY > 0) {
+              passOpts.region = [geo.region[0], geo.region[1] + padY, geo.region[2], geo.region[3]];
+              if (passOpts.mask) passOpts.mask = shiftBackdropMaskY(passOpts.mask, padY);
+              const baseOriginY = passOpts.targetOriginY !== undefined ? passOpts.targetOriginY : 0;
+              passOpts.targetOriginY = baseOriginY + padY;
+            }
+            const targetBranch = targetFramebuffer !== undefined ? Boolean(targetFramebuffer) : Boolean(itemSaved.drawFb);
+            if (padY > 0 && !targetBranch && itemSaved.viewport && typeof gl.viewport === 'function') {
+              const vp = itemSaved.viewport;
+              gl.viewport(vp[0], vp[1], vp[2], vp[3] + padY);
+            }
+          }
           if (segmentObserveDepth === 0) stats.blurCalls += 1;
           blurResult = invokeBlur(executor, passOpts);
           if (blurResult && (typeof blurResult === 'object' || typeof blurResult === 'function') && typeof blurResult.then === 'function') {
@@ -2099,7 +2221,10 @@ export function createBackdropBlurPass(options = {}) {
     const saved = snapshotGLState(gl);
     try {
       callIf(gl, 'flush');
-      const handle = pool.acquire({ width: Math.ceil(vpInfo.width), height: Math.ceil(vpInfo.height), needDepth: false });
+      const contentWidth = Math.ceil(vpInfo.width);
+      const contentHeight = Math.ceil(vpInfo.height);
+      const handle = pool.acquire({ width: contentWidth, height: contentHeight, needDepth: false });
+      let contentCaptured = false;
       try {
         callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), handle.framebuffer);
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
@@ -2118,9 +2243,10 @@ export function createBackdropBlurPass(options = {}) {
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);
           gl.copyTexSubImage2D(
             enumOf(gl, 'TEXTURE_2D'), 0, 0, 0,
-            vpInfo.viewport[0], vpInfo.viewport[1], Math.ceil(vpInfo.width), Math.ceil(vpInfo.height),
+            vpInfo.viewport[0], vpInfo.viewport[1], contentWidth, contentHeight,
           );
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), null);
+          contentCaptured = true;
         } else {
           throw createBackdropBlurPassError(
             BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE,
@@ -2134,10 +2260,25 @@ export function createBackdropBlurPass(options = {}) {
         try { pool.release(handle); } catch { /* best-effort */ }
         throw err;
       }
+      // M1389: expose the unpadded capture rect for the copy path (1:1
+      // bottom-left anchored content inside the bucket texture). The
+      // blitFramebuffer fallback stretches the capture over the pooled
+      // handle and keeps the legacy texture-sized mapping.
+      if (contentCaptured) {
+        registerSnapshotSourceMeta(handle.texture, {
+          contentWidth,
+          contentHeight,
+          textureWidth: handle.width,
+          textureHeight: handle.height,
+          framebuffer: handle.framebuffer,
+        });
+      }
       const sourceTexture = handle.texture;
       const sourceWidth = handle.width;
       const sourceHeight = handle.height;
+      const sourceBounds = contentCaptured ? [0, 0, contentWidth, contentHeight] : [0, 0, handle.width, handle.height];
       const releaseSnapshot = () => {
+        unregisterSnapshotSourceMeta(handle.texture);
         try { pool.release(handle); } catch { /* best-effort */ }
       };
       const presentSegment = (presentCtx, presentOpts = {}) => {
@@ -2183,6 +2324,9 @@ export function createBackdropBlurPass(options = {}) {
         sourceTexture,
         sourceWidth,
         sourceHeight,
+        sourceBounds,
+        contentWidth: sourceBounds[2],
+        contentHeight: sourceBounds[3],
         viewport: vpInfo.viewport.slice(),
         snapshotFlushed: true,
         liveCanvas: true,

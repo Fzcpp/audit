@@ -156,9 +156,13 @@ test('M772 expandShadowSpecs: disjoint kinds keep their own list; combined entry
     textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }],
   };
   const glyphOut = expandShadowSpecs(glyphBoth);
-  assert.equal(glyphOut.length, 2, 'GLYPH spec expands its text-shadow list');
-  closeArray(createInstanceFields(glyphOut[0]).aColor, [1, 0, 0, 1], 0, 'glyph copy takes text-shadow layer color');
-  assert.equal(glyphOut[1], glyphBoth, 'fill identity last');
+  assert.equal(glyphOut.length, 25, 'GLYPH spec expands its text-shadow list as 24 Gaussian taps + fill');
+  for (const shadow of glyphOut.slice(0, -1)) {
+    const f = createInstanceFields(shadow);
+    closeArray(f.aColor, [1, 0, 0, 1], 0, 'glyph tap takes text-shadow layer color');
+    closeArray(f.aPosSize.slice(2), [20, 24], 0, 'tap keeps natural quad size (no blur magnification)');
+  }
+  assert.equal(glyphOut[glyphOut.length - 1], glyphBoth, 'fill identity last');
 });
 
 // --- M772: grouped side-table end-to-end (M741 P2-2 coverage) -------------

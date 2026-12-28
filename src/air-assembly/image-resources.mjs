@@ -25,6 +25,27 @@
  * otherwise passed trimmed); the declared `src` and alias keys stay verbatim for render-plan
  * lookups.
  *
+ * CSS-valued sources: a `url(...)` wrapper around the URL is unpacked (quoted contents keep
+ * spaces and parentheses intact, CSS escapes decode, and unquoted contents keep balanced
+ * parentheses such as `icon(1).png` and `data:` payloads), while pure gradient functions
+ * (`linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)` and their
+ * `repeating-` / vendor forms), `none`, and empty/malformed `url()` are not fetchable image
+ * resources: `normalizeImageDescriptors` drops them instead of handing them to the decoder, so
+ * they create no texture or resource entry (a mixed layer list still yields its `url()` layers).
+ * Shorthand/mixed layer text (`url(a.png) no-repeat`, `linear-gradient(...), url(b.png)`)
+ * is not a bare `url()` token (`extractCssUrlTarget` stays bare-token strict), but its first
+ * well-formed `url()` target is fetchable (`firstCssUrlTargetOf` /
+ * `fetchableImageSourceOf` / resolution), so the layer is extracted instead of dropped
+ * whole. A keyed string value that is unusable (gradient/`none`/empty `url()`) falls back
+ * to a usable key at decode time — the key decodes and publishes; it is never silently
+ * skipped. Duplicate resolved URLs share the first decoded texture handle/entry only when
+ * the decode contract also matches (same decode hook identity — distinct per-descriptor
+ * `decodeImage` hooks are separate caller contracts — and same width/height hints, which
+ * feed decoder-dimension fallbacks); every `src`/alias key of a later duplicate still
+ * publishes to that shared entry. `load()` entries/`getStats().loaded` count every
+ * descriptor including duplicates, while `getEntries()`/`getStats().pages` list only the
+ * unique pages actually uploaded.
+ *
  * Page id space: decoded image textures are bound under reserved page ids
  * `IMAGE_PAGE_BASE + index` (65536+), clear of the glyph atlas page ids allocated by air-font
  * (0..). Render-plan items carry this id as `textureRef` / `texOrAtlasPage`, and the assembly
@@ -62,10 +83,277 @@ import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
 export const IMAGE_PAGE_BASE = 0x10000;
 
+const GRADIENT_FUNCTION_RE = /^(?:-webkit-|-moz-|-o-)?(?:repeating-)?(?:linear-gradient|radial-gradient|conic-gradient)\s*\(/i;
+
+/**
+ * True when a trimmed CSS image value names no fetchable raster resource: a
+ * gradient function (`linear-gradient(...)`, `radial-gradient(...)`,
+ * `conic-gradient(...)`, their `repeating-` forms, and vendor-prefixed
+ * spellings) or the `none` keyword. Such values paint procedurally (or not
+ * at all) and must never be handed to an image decoder as URLs — doing so
+ * resolves them as relative paths against the base and leaves the real
+ * background layer black/missing.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+export function isNonFetchableImageValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === 'none') return true;
+  if (!GRADIENT_FUNCTION_RE.test(trimmed)) return false;
+  // Mixed layer text (`linear-gradient(...), url(b.png)`) starts with a
+  // gradient but is not a *pure* gradient value: its `url()` layer remains
+  // fetchable (see `firstCssUrlTargetOf`). A pure gradient has balanced
+  // parentheses closing at end-of-string; anything after the closing paren
+  // (a comma layer separator, shorthand keywords, ...) means mixed text.
+  // Scan from the opening `(` (the regex guarantees one exists); depth then
+  // starts at 1 and the matching close is the first index returning to 0.
+  const open = trimmed.indexOf('(');
+  if (open === -1) return true;
+  let depth = 1;
+  let inString = null;
+  for (let i = open + 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === inString) inString = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") inString = ch;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      // Pure gradient (nothing after the matching close) is non-fetchable;
+      // trailing layer text means mixed/shorthand content, not pure.
+      if (depth === 0) return trimmed.slice(i + 1).trim() === '';
+    }
+  }
+  return true;
+}
+
+function consumeCssEscapeAt(text, i) {
+  // CSS escape at text[i] === '\\': hex escapes (1-6 digits plus one optional
+  // whitespace terminator) decode to that code point; any other escaped char
+  // stands for itself. Returns { text, width } or null when '\\' is last.
+  if (i + 1 >= text.length) return null;
+  const next = text[i + 1];
+  if (/[0-9A-Fa-f]/.test(next)) {
+    let j = i + 1;
+    let hex = '';
+    while (j < text.length && hex.length < 6 && /[0-9A-Fa-f]/.test(text[j])) {
+      hex += text[j];
+      j += 1;
+    }
+    if (j < text.length && /[ \t\n\r\f]/.test(text[j])) j += 1;
+    const code = parseInt(hex, 16);
+    const replacement = code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff);
+    return { text: replacement ? '\ufffd' : String.fromCodePoint(code), width: j - i };
+  }
+  if (next === '\n' || next === '\r' || next === '\f') {
+    return { text: '', width: next === '\r' && text[i + 2] === '\n' ? 3 : 2 };
+  }
+  return { text: next, width: 2 };
+}
+
+/**
+ * Unpack a bare CSS `url(...)` token into its target string, or null when
+ * `value` is not a bare `url()` token. Quoted contents keep their text
+ * verbatim (spaces, parentheses and commas inside the quotes are data, not
+ * delimiters; CSS escapes decode). Unquoted contents keep balanced
+ * parentheses (`icon(1).png`, `data:image/svg+xml,...(x)...`) and CSS
+ * escapes, stopping at the `)` that closes the function. Trailing garbage
+ * after the closing paren (or a missing closing paren/quote) yields null.
+ *
+ * @param {*} value
+ * @returns {string|null}
+ */
+export function extractCssUrlTarget(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text.length < 5 || text.slice(0, 4).toLowerCase() !== 'url(') return null;
+  let i = 4;
+  while (i < text.length && /[ \t\n\r\f]/.test(text[i])) i += 1;
+  let href = '';
+  if (text[i] === '"' || text[i] === "'") {
+    const quote = text[i];
+    i += 1;
+    let closed = false;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === quote) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      if (ch === '\\') {
+        const escape = consumeCssEscapeAt(text, i);
+        if (escape === null) return null;
+        href += escape.text;
+        i += escape.width;
+        continue;
+      }
+      href += ch;
+      i += 1;
+    }
+    if (!closed) return null;
+  } else {
+    let depth = 0;
+    let closed = false;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '(') {
+        depth += 1;
+        href += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (depth === 0) {
+          closed = true;
+          break;
+        }
+        depth -= 1;
+        href += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') {
+        const escape = consumeCssEscapeAt(text, i);
+        if (escape === null) return null;
+        href += escape.text;
+        i += escape.width;
+        continue;
+      }
+      href += ch;
+      i += 1;
+    }
+    if (!closed) return null;
+    href = href.trim();
+  }
+  while (i < text.length && /[ \t\n\r\f]/.test(text[i])) i += 1;
+  if (text[i] === ')') i += 1;
+  else if (href === '' && text.slice(i).trim() === '') return '';
+  else return null;
+  if (text.slice(i).trim() !== '') return null;
+  return href;
+}
+
+/**
+ * The target of the first well-formed `url(...)` token in mixed CSS layer
+ * text (`url(a.png) no-repeat`, `linear-gradient(...), url(b.png) center`),
+ * or null when no non-empty well-formed token exists. `extractCssUrlTarget`
+ * stays bare-token strict; this scanner reuses it on the smallest prefix
+ * ending at each `)`, so quoted, balanced-parenthesis and escaped contents
+ * (`icon(1).png`, `data:` payloads) are tried intact and never truncated at
+ * an inner `)`. A `url(` immediately preceded by an identifier character
+ * (e.g. `myurl(`) is not a token. Plain bare paths/`data:` URLs are not
+ * scanned here — callers route those through the trimmed source directly.
+ * An empty token (`url()`) does not stop the search by itself: a later
+ * well-formed `url(...)` in the same text still counts.
+ *
+ * @param {*} value
+ * @returns {string|null}
+ */
+export function firstCssUrlTargetOf(value) {
+  if (typeof value !== 'string') return null;
+  const tokenRe = /url\(/gi;
+  let match = tokenRe.exec(value);
+  while (match !== null) {
+    const idx = match.index;
+    const before = idx > 0 ? value[idx - 1] : '';
+    if (!/[A-Za-z0-9_-]/.test(before)) {
+      for (let end = value.indexOf(')', idx + 4); end !== -1; end = value.indexOf(')', end + 1)) {
+        // Skip candidates whose prefix would swallow a nested `url(` token
+        // beginning inside this one (e.g. `url(url(b.png))`); the inner
+        // token is tried on its own iteration instead.
+        const inner = value.indexOf('url(', idx + 4);
+        if (inner !== -1 && inner < end) break;
+        const target = extractCssUrlTarget(value.slice(idx, end + 1));
+        if (target !== null && target.trim() !== '') return target;
+        // Empty well-formed target: this token is closed, stop extending —
+        // outer loop continues with the next token.
+        if (target !== null) break;
+      }
+    }
+    match = tokenRe.exec(value);
+  }
+  return null;
+}
+
+/**
+ * True when a trimmed string source carries no fetchable image: empty text,
+ * a gradient/`none` value, or an empty/malformed `url()` wrapper (including
+ * a whitespace-only quoted target). Data URLs and ordinary relative/absolute
+ * paths are fetchable.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+export function isEmptyImageSource(value) {
+  if (typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  if (isNonFetchableImageValue(trimmed)) return true;
+  // Mixed text containing any `url(` is fetchable only through a
+  // well-formed token; otherwise it is a malformed wrapper (dropped).
+  // This also covers multi-layer gradient-only text (`linear-gradient(...),
+  // radial-gradient(...)`), which `isNonFetchableImageValue` deliberately
+  // classifies as mixed (trailing layers) — with no `url(` present such
+  // text is still gradient-only and empty here.
+  if (/url\(/i.test(trimmed)) {
+    const target = extractCssUrlTarget(trimmed);
+    if (target !== null && target.trim() !== '') return false;
+    if (target !== null) {
+      // Bare empty `url()` / `url("   ")`: still check for a later token in
+      // the same text (`url(), url(b.png)` shorthand) before calling empty.
+      return firstCssUrlTargetOf(trimmed) === null;
+    }
+    return firstCssUrlTargetOf(trimmed) === null;
+  }
+  if (/gradient\s*\(/i.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * The fetchable URL carried by a string source: unpacks a bare `url(...)`
+ * wrapper (quotes stripped, escapes decoded, balanced parentheses kept) and
+ * otherwise returns the trimmed source. Mixed/shorthand layer text
+ * (`url(a.png) no-repeat`, `linear-gradient(...), url(b.png)`) yields its
+ * first well-formed `url()` target. Gradient/`none`/empty values (and bare
+ * `url()` wrappers with no fetchable target) have no fetchable URL and
+ * yield null here; a malformed bare `url(...)` wrapper with no well-formed
+ * token inside yields the trimmed text itself so callers can surface it for
+ * diagnostics.
+ *
+ * @param {*} value
+ * @returns {string|null}
+ */
+export function fetchableImageSourceOf(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '' || isNonFetchableImageValue(trimmed)) return null;
+  if (/^url\(/i.test(trimmed)) {
+    const target = extractCssUrlTarget(trimmed);
+    if (target !== null) return target.trim() === '' ? null : target;
+    return firstCssUrlTargetOf(trimmed) ?? trimmed;
+  }
+  if (/url\(/i.test(trimmed)) {
+    const target = firstCssUrlTargetOf(trimmed);
+    if (target !== null) return target;
+    return null;
+  }
+  return trimmed;
+}
+
 /**
  * Resolve a string image source against `baseUrl`. Absolute URLs (any scheme, including
  * `data:`) are returned trimmed as-is; relative sources resolve only when `baseUrl` is an
- * absolute URL, otherwise the trimmed source is used verbatim. Non-strings pass through.
+ * absolute URL, otherwise the trimmed source is used verbatim. A bare `url(...)` wrapper is
+ * unpacked first, so quoted targets with spaces/parentheses and `data:` payloads containing
+ * parentheses resolve intact instead of being truncated at the first inner `)`. Pure
+ * gradient/`none`/empty values have no fetchable URL and pass through trimmed (callers that
+ * build decode work must filter them via `isEmptyImageSource` first). Non-strings pass through.
  *
  * @param {*} src
  * @param {string|null|undefined} baseUrl
@@ -75,13 +363,16 @@ export function resolveImageSource(src, baseUrl) {
   if (typeof src !== 'string') return src;
   const trimmed = src.trim();
   if (trimmed === '') return src;
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return trimmed;
+  const target = fetchableImageSourceOf(trimmed);
+  if (target === null) return trimmed;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return target;
   const base = typeof baseUrl === 'string' ? baseUrl.trim() : '';
-  if (base === '' || parseUrl(base) === null) return trimmed;
+  if (base === '' || parseUrl(base) === null) return target;
   try {
-    return resolveUrl(trimmed, base);
+    const resolved = resolveUrl(target, base);
+    return resolved === null || resolved === undefined ? target : resolved;
   } catch (_resolveError) {
-    return trimmed;
+    return target;
   }
 }
 
@@ -610,8 +901,10 @@ function normalizePositiveSize(value, label) {
 function normalizeImageEntry(raw, index, keySrc = null) {
   const label = keySrc !== null ? `options.images[${JSON.stringify(keySrc)}]` : `options.images[${index}]`;
   if (typeof raw === 'string') {
+    // A bare string entry is a CSS image value first: gradient/`none`/`url()`
+    // wrappers, empty text and malformed values are filtered by the caller
+    // (`skippableImageString`); what remains is a plain source URL.
     const src = raw.trim();
-    if (!src) throw invalid(`${label} must be a non-empty src string`);
     const published = keySrc !== null ? keySrc : src;
     return Object.freeze({
       index,
@@ -658,8 +951,13 @@ function normalizeImageEntry(raw, index, keySrc = null) {
   if (typeof rawSrc !== 'string' || rawSrc.trim() === '') {
     throw invalid(`${label}.src must be a non-empty string`);
   }
-  const src = rawSrc;
+  // Published keys stay verbatim, but a `url(...)` wrapper around the target
+  // is unpacked so the render-plan lookup key is the URL itself. The kept
+  // wrapper stays reachable as an alias.
+  const unpackedSrc = extractCssUrlTarget(rawSrc.trim());
+  const src = unpackedSrc !== null && unpackedSrc.trim() !== '' ? unpackedSrc : rawSrc;
   const aliases = [];
+  if (src !== rawSrc) aliases.push(rawSrc);
   if (Array.isArray(raw.aliases)) {
     for (let i = 0; i < raw.aliases.length; i += 1) {
       const alias = raw.aliases[i];
@@ -703,9 +1001,36 @@ function normalizeImageEntry(raw, index, keySrc = null) {
   });
 }
 
+// A string entry (or a string Map/object value) that names no fetchable
+// resource is dropped instead of rejected: collected CSS values routinely
+// include gradient layers and `none`, and those must never reach the decoder
+// (a gradient resolved as a relative path leaves the real layer black).
+// Malformed `url()` wrappers (unterminated quote/paren, trailing garbage)
+// are dropped the same way — there is no URL to fetch. Object descriptors
+// stay strict (empty src still throws INVALID_OPTIONS) because a caller
+// handing in a descriptor object meant it to be loaded. A keyed entry whose
+// string value is unusable falls back to the key when the key itself is a
+// usable source; the key always stays the published `src`.
+function skippableImageString(raw, keySrc) {
+  if (typeof raw !== 'string') return false;
+  if (isEmptyImageSource(raw)) {
+    return keySrc === null || isEmptyImageSource(keySrc);
+  }
+  return false;
+}
+
+function normalizeImageEntryList(raw, index, keySrc) {
+  if (typeof raw === 'string' && skippableImageString(raw, keySrc)) return null;
+  return normalizeImageEntry(raw, index, keySrc);
+}
+
 /**
  * Normalize `options.images` into a frozen descriptor list. Throws AirAssemblyError(INVALID_OPTIONS)
- * on malformed input; returns [] when no images are configured.
+ * on malformed input; returns [] when no images are configured. String entries carrying no
+ * fetchable resource — gradient functions, `none`, empty text and empty/malformed `url()`
+ * (in arrays, as a single string, or as keyed string values whose key is equally unusable) —
+ * are dropped silently so they create no decode work, texture or resource entry; fetchable
+ * siblings in the same list are kept. Descriptor objects stay strict.
  *
  * @param {*} images
  * @returns {Array<object>}
@@ -713,12 +1038,18 @@ function normalizeImageEntry(raw, index, keySrc = null) {
 export function normalizeImageDescriptors(images) {
   if (images === undefined || images === null) return [];
   const out = [];
+  let nextIndex = 0;
+  const pushEntry = (entry) => {
+    if (entry === null) return;
+    out.push(entry.index === nextIndex ? entry : Object.freeze({ ...entry, index: nextIndex }));
+    nextIndex += 1;
+  };
   if (typeof images === 'string') {
-    out.push(normalizeImageEntry(images, 0, null));
+    pushEntry(normalizeImageEntryList(images, 0, null));
     return out;
   }
   if (Array.isArray(images)) {
-    for (let i = 0; i < images.length; i += 1) out.push(normalizeImageEntry(images[i], i, null));
+    for (let i = 0; i < images.length; i += 1) pushEntry(normalizeImageEntryList(images[i], i, null));
     return out;
   }
   if (images instanceof Map) {
@@ -727,16 +1058,14 @@ export function normalizeImageDescriptors(images) {
       if (typeof key !== 'string' || key.trim() === '') {
         throw invalid(`options.images Map key at position ${i} must be a non-empty src string`);
       }
-      out.push(normalizeImageEntry(value, i, key));
+      pushEntry(normalizeImageEntryList(value, i, key));
       i += 1;
     }
     return out;
   }
   if (isPlainObject(images)) {
     const keys = Object.keys(images);
-    for (let i = 0; i < keys.length; i += 1) {
-      out.push(normalizeImageEntry(images[keys[i]], i, keys[i]));
-    }
+    for (let i = 0; i < keys.length; i += 1) pushEntry(normalizeImageEntryList(images[keys[i]], i, keys[i]));
     return out;
   }
   throw invalid('options.images must be an array, Map, plain object or URL string of image descriptors');
@@ -999,6 +1328,15 @@ export function createImageElementLike(options) {
     pending = pend;
     const runLoader = () => {
       if (gen !== generation) return;
+      // A standalone element-like never hands CSS layer values (gradients,
+      // `none`, empty `url()`) to a permissive injected loader either: such
+      // a src settles broken, exactly like the assembly loader's elements.
+      // Mixed/shorthand text still load via their first `url()` target —
+      // `isEmptyImageSource` accounts for it — and bare paths pass through.
+      if (isEmptyImageSource(srcValue)) {
+        finishError(gen, pend, createImageEncodingError(`image decode failed: no fetchable image source for ${srcValue}`));
+        return;
+      }
       if (!loader) {
         finishError(gen, pend, createImageEncodingError(`no image decoder available for ${srcValue}`));
         return;
@@ -1286,9 +1624,79 @@ export function createImageResourceLoader(options = {}) {
   function decodeInputOf(descriptor) {
     if (descriptor.bytes !== null) return descriptor.bytes;
     if (typeof descriptor.sourceInput === 'string' && descriptor.sourceInput.trim() !== '') {
-      return resolveImageSource(descriptor.sourceInput, baseUrl);
+      const resolved = resolveImageSource(descriptor.sourceInput, baseUrl);
+      if (!isEmptyImageSource(resolved)) return resolved;
+      // Keyed fallback: normalize keeps a usable key as `src` when the string
+      // value is unusable (gradient/`none`/empty `url()`), with the stored
+      // value retained as an alias. Such a descriptor must still decode its
+      // key — never be silently skipped by `descriptorHasFetchableSource`.
+      if (typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src)) {
+        return resolveImageSource(descriptor.src, baseUrl);
+      }
+      return resolved;
     }
     return resolveImageSource(descriptor.src, baseUrl);
+  }
+
+  // A pre-decoded descriptor (`image` + size) never reaches the decoder, so
+  // its declared src may legitimately be any lookup key. String-sourced
+  // descriptors handed straight to `createImageResourceLoader` (bypassing
+  // `normalizeImageDescriptors`) carry the same CSS-value filter: an empty,
+  // gradient or `none` decode input has nothing to fetch.
+  function descriptorHasFetchableSource(descriptor) {
+    if (!descriptor || typeof descriptor !== 'object') return false;
+    if (descriptor.image !== null && descriptor.image !== undefined) return true;
+    if (descriptor.bytes !== null && descriptor.bytes !== undefined) return true;
+    if (typeof descriptor.sourceInput === 'string' && descriptor.sourceInput.trim() !== '') {
+      if (!isEmptyImageSource(descriptor.sourceInput)) return true;
+      // Keyed fallback (see decodeInputOf): an unusable string value over a
+      // usable key decodes the key instead of vanishing silently.
+      return typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src);
+    }
+    return typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src);
+  }
+
+  // Dedup key for sharing one decoded texture across descriptors: the decode
+  // input (bytes by identity, pre-decoded image by identity, otherwise the
+  // resolved URL string) plus the decode contract (hook identity) and the
+  // texture parameters that change sampling / dimension fallbacks. A
+  // distinct per-descriptor `decodeImage` hook — or one descriptor carrying
+  // the hook where another relies on platform decoding — is an explicit
+  // caller contract and never shares; differing width/height hints (used
+  // when a decoder returns no dimensions) likewise load separately. Only
+  // the outcome (one texture, one entry object) is shared.
+  function dedupKeyOf(descriptor) {
+    const parts = [];
+    const keyParts = {};
+    if (descriptor.bytes !== null && descriptor.bytes !== undefined) {
+      parts.push('bytes');
+      keyParts.bytes = descriptor.bytes;
+    } else if (descriptor.image !== null && descriptor.image !== undefined) {
+      parts.push('image');
+      keyParts.image = descriptor.image;
+    } else {
+      parts.push('url', String(decodeInputOf(descriptor)));
+    }
+    const hook = descriptor.decodeImage || decodeOverride || null;
+    parts.push(
+      hook ? 'hook' : 'platform-decode',
+      descriptor.imageRendering || 'auto',
+      descriptor.filter || 'linear',
+      descriptor.sampling || descriptor.filter || 'linear',
+      descriptor.wrap || 'clamp',
+      descriptor.width ?? null,
+      descriptor.height ?? null,
+    );
+    if (hook) keyParts.hook = hook;
+    return { key: parts.join('\u0000'), ...keyParts };
+  }
+
+  function sameDedupKey(a, b) {
+    if (a.key !== b.key) return false;
+    if ((a.bytes !== undefined || b.bytes !== undefined) && a.bytes !== b.bytes) return false;
+    if ((a.image !== undefined || b.image !== undefined) && a.image !== b.image) return false;
+    if ((a.hook !== undefined || b.hook !== undefined) && a.hook !== b.hook) return false;
+    return true;
   }
 
   function normalizeDecoded(decoded, descriptor) {
@@ -1319,6 +1727,9 @@ export function createImageResourceLoader(options = {}) {
   async function decodeDescriptorForElement(src, el) {
     let srcText = '';
     try { srcText = src === null || src === undefined ? '' : String(src); } catch (_srcError) { srcText = ''; }
+    if (isEmptyImageSource(srcText)) {
+      throw createImageEncodingError(`image decode failed: no fetchable image source for ${srcText}`);
+    }
     const pseudo = {
       src: srcText,
       sourceInput: srcText,
@@ -1376,10 +1787,22 @@ export function createImageResourceLoader(options = {}) {
     if (loadStarted) return { ok: false, message: 'image resource load already started' };
     loadStarted = true;
     const created = [];
+    const byDedupKey = [];
+    let nextPage = 0;
     for (let i = 0; i < descriptors.length; i += 1) {
       if (disposed) return { ok: false, disposed: true, entries: created };
       const descriptor = descriptors[i];
-      const page = IMAGE_PAGE_BASE + i;
+      if (!descriptorHasFetchableSource(descriptor)) continue;
+      const dedupKey = dedupKeyOf(descriptor);
+      const shared = byDedupKey.find((candidate) => sameDedupKey(candidate.keyParts, dedupKey));
+      if (shared) {
+        publishResourceEntry(descriptor, shared.entry);
+        created.push({ src: descriptor.src, page: shared.entry.page, width: shared.entry.width, height: shared.entry.height });
+        loadedCount = created.length;
+        continue;
+      }
+      const page = IMAGE_PAGE_BASE + nextPage;
+      nextPage += 1;
       let decoded;
       try {
         decoded = await decodeDescriptor(descriptor);
@@ -1434,6 +1857,7 @@ export function createImageResourceLoader(options = {}) {
         filter: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : descriptor.filter,
       });
       publishResourceEntry(descriptor, entry);
+      byDedupKey.push({ keyParts: dedupKey, entry });
       entries.push({
         src: descriptor.src,
         page,

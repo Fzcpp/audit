@@ -618,6 +618,14 @@ function nextSafeInteger(value, label) {
   return value + 1;
 }
 
+function probeListsEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].probeString !== b[i].probeString || !Object.is(a[i].advance, b[i].advance)) return false;
+  }
+  return true;
+}
+
 export class FontGenerationController {
   constructor(options = {}) {
     if (typeof options === 'number') options = { epoch: options };
@@ -707,7 +715,8 @@ export class FontGenerationController {
     }
     const replacementProbesRaw = safeGet(options, 'referenceProbes');
     const replacementProbes = replacementProbesRaw != null ? normalizeReferenceProbes(replacementProbesRaw) : undefined;
-    const changed = nextHash !== this.fontProfileHash;
+    const changed = nextHash !== this.fontProfileHash
+      || (replacementProbes !== undefined && !probeListsEqual(replacementProbes, this.referenceProbes));
     let nextEpoch = this.epoch;
     let nextRevision = this.revision;
     if (changed) {
@@ -742,9 +751,18 @@ export class FontGenerationController {
 
   bumpMetricsRev(nextMetricsRev) {
     const nextRevision = nextSafeInteger(this.revision, 'revision');
-    const nextMetrics = nextMetricsRev === undefined || nextMetricsRev === null
-      ? nextSafeInteger(this.metricsRev, 'metricsRev')
-      : assertNonNegInt(nextMetricsRev, 'metricsRev');
+    let nextMetrics;
+    if (nextMetricsRev === undefined || nextMetricsRev === null) {
+      nextMetrics = nextSafeInteger(this.metricsRev, 'metricsRev');
+    } else {
+      const requested = assertNonNegInt(nextMetricsRev, 'metricsRev');
+      // A bump must strictly increase both tokens: an explicit request at
+      // or below the current value collides with the value caches already
+      // hold, so advance past the current metricsRev instead of landing
+      // on it (an equal explicit value previously left the cache token
+      // unchanged, and a lower one could resurrect a stale cache key).
+      nextMetrics = requested > this.metricsRev ? requested : nextSafeInteger(this.metricsRev, 'metricsRev');
+    }
     this.metricsRev = nextMetrics;
     this.revision = nextRevision;
     this.prebakedVerified = false;
@@ -812,12 +830,29 @@ export class FontGenerationController {
       measured.push({ probeString, advance });
     }
     const hash = computeReferenceProbesHash(measured);
+    // Sampled probes feed the cache-facing comparison path
+    // (useCachedProbes), so a changed sample must move the same
+    // revision/textMetricsEpoch token advance caches key on; an identical
+    // re-sample changes nothing and must not bump.
+    const changed = !Array.isArray(this.currentProbes) || !probeListsEqual(measured, this.currentProbes);
+    const nextRevision = changed ? nextSafeInteger(this.revision, 'revision') : this.revision;
     this.currentProbes = measured;
+    if (changed) {
+      this.revision = nextRevision;
+      this.prebakedVerified = false;
+    }
     return { probes: measured, referenceProbes: measured, profileHash: hash.profileHash, h1: hash.h1, h2: hash.h2 };
   }
 
   setCurrentProbes(probes) {
-    this.currentProbes = normalizeReferenceProbes(probes);
+    const normalized = normalizeReferenceProbes(probes);
+    const changed = !Array.isArray(this.currentProbes) || !probeListsEqual(normalized, this.currentProbes);
+    const nextRevision = changed ? nextSafeInteger(this.revision, 'revision') : this.revision;
+    this.currentProbes = normalized;
+    if (changed) {
+      this.revision = nextRevision;
+      this.prebakedVerified = false;
+    }
     return this.currentProbes;
   }
 

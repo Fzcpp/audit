@@ -71,22 +71,28 @@
  *   可与文本描边共存（描边仍占 aExtra/aBorderColor）。
  * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
  *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
- * - 文本阴影（M700，M684 F6）：GLYPH spec 携带
+ * - 文本阴影（M700，M684 F6，M1397）：GLYPH spec 携带
  *   `textShadow: [{ x|offsetX, y|offsetY, blur, color }]`（或 flat 元组数组）时，
  *   `RenderBatcher.push` / `groupInstances` 在填充实例之前按 CSS 逆序写出每层
- *   阴影副本（同 UV、rect 位移 (x,y) 并按 blur 向外扩张、color 换层色且 alpha
- *   乘填充 alpha、不带描边）。`writeRenderInstance` 本身仍单实例原样写；
- *   多实例展开走 `writeInstanceWithTextShadow` / `expandGlyphTextShadowSpecs`。
- *   已带 box-shadow 编码（`shadow` 对象或阴影标志位）的 spec 不展开。
- *   M923 补齐模糊晕与透明填充：CSS 字符串层（"0 0 18px rgba(...)"、多层
- *   逗号分隔、"none"、颜色在前/在后）经 `parseTextShadowString` 解析，对象/
- *   元组层的字符串长度（"12px"）同样按 px 读取；blur>4px 的层按
- *   `textShadowBlurSteps` 展开为至多 MAX_TEXT_SHADOW_HALO_STEPS(8) 层高斯
- *   衰减晕（最外层先画，与盒阴影同 sigma=blur/2 口径），blur<=4 与 blur=0
- *   保持单副本旧形状逐字不变；填充透明但带有效描边的 spec 不再被吞掉
- *   阴影（空心标题的发光晕按层 alpha 全额绘制），无描边的全透明填充保持
- *   M700 的原样直通。畸形层（NaN 长度、负 blur、inset、多余 token）逐层
- *   丢弃、永不抛错。
+ *   阴影（color 换层色且 alpha 乘填充 alpha、flags=0 纯字形覆盖路径、不带描边）。
+ *   M1397 真高斯 splat：绝不放大 quad rect 或改 UV —— 每个阴影子实例保持填充
+ *   规格的原始宽高 `[bw, bh]`（1:1 采样，无 UV 拉伸/放大）；blur >= 0.5 时按固定
+ *   24-tap 归一化 2D 高斯核（D4 对称极坐标环，sigma=blur/2 即 CSS blur-radius =
+ *   2*stddev，tap 半径至 2*sigma）平移副本，逐 tap
+ *   alpha_i = 1 - (1 - layerAlpha)^w_i（Σw_i = 1），全重叠处 source-over 合成
+ *   峰值精确等于 layerAlpha（永远不过曝），边缘高斯衰减；blur <= 0（及 <0.5
+ *   极小 blur）为偏移 (x,y) 的单个自然尺寸硬副本。`textShadowBlurSteps` 仅保留
+ *   旧导出兼容，不再参与 rect 放大。带描边字形在文本阴影路径只保留填充规格上的
+ *   单个 GLYPH_STROKE 合并 pass（shader 组合分支把描边带压在填充之下；空心
+ *   透明填充即只画描边带），不再重复发空心描边副本（修复 0.74 描边复合两次变
+ *   0.9324）。`writeRenderInstance` 本身仍单实例原样写；多实例展开走
+ *   `writeInstanceWithTextShadow` / `expandGlyphTextShadowSpecs`。已带 box-shadow
+ *   编码（`shadow` 对象或阴影标志位）的 spec 不展开。M923 补齐 CSS 字符串层
+ *   （"0 0 18px rgba(...)"、多层逗号分隔、"none"、颜色在前/在后）经
+ *   `parseTextShadowString` 解析，对象/元组层字符串长度（"12px"）同样按 px 读取；
+ *   填充透明但带有效描边的 spec 不再被吞掉阴影（空心标题发光按层 alpha/元素
+ *   opacity 全额绘制），无描边的全透明填充保持 M700 原样直通。畸形层（NaN 长度、
+ *   负 blur、inset、多余 token）逐层丢弃、永不抛错。
  * - 盒阴影（M741，M730 fruit-ninja B2）：BOX spec 携带
  *   `boxShadow: [{ x|offsetX, y|offsetY, blur, spread, color, inset }]`
  *   （resolver/plan 层数组，单对象或 `[x,y,blur,spread,color]` 元组亦可）时，
@@ -224,6 +230,32 @@ export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
 export const MAX_TEXT_SHADOW_BLUR_PX = 256;
 export const MAX_TEXT_SHADOW_HALO_STEPS = 8;
 export const MIN_TEXT_SHADOW_HALO_ALPHA = 1 / 64;
+// M1397: bounded 2D Gaussian splat kernel for text-shadow. 24 deterministic
+// taps in three D4-symmetric polar rings (4 inner / 8 middle / 12 outer)
+// scaled by sigma = blur / 2 (CSS blur-radius = 2 * standard deviation), all
+// inside 2 * sigma. Weights are normalized to sum to exactly 1 so the
+// multiplicative composite alpha 1 - Π(1 - a_i) is exactly layerAlpha
+// wherever every tap overlaps: never over-bright, natural 1:1 quad size.
+export const TEXT_SHADOW_SPLAT_TAPS = 24;
+export const TEXT_SHADOW_SPLAT_MIN_BLUR_PX = 0.5;
+const TEXT_SHADOW_SPLAT_KERNEL = (() => {
+  const rings = [
+    { radius: 2.0, count: 12, phaseDeg: 15 },
+    { radius: 1.1, count: 8, phaseDeg: 0 },
+    { radius: 0.5, count: 4, phaseDeg: 45 },
+  ];
+  const raw = [];
+  for (const ring of rings) {
+    for (let k = 0; k < ring.count; k += 1) {
+      const angle = ((ring.phaseDeg + (360 * k) / ring.count) * Math.PI) / 180;
+      const ux = Math.cos(angle) * ring.radius;
+      const uy = Math.sin(angle) * ring.radius;
+      raw.push({ ux, uy, w: Math.exp(-(ux * ux + uy * uy) / 2) });
+    }
+  }
+  const sum = raw.reduce((acc, tap) => acc + tap.w, 0);
+  return Object.freeze(raw.map((tap) => Object.freeze({ ux: tap.ux, uy: tap.uy, w: tap.w / sum })));
+})();
 
 // M852: CSS outline widths clamp to the same Float32-safe bound as text
 // stroke; offsets (which may be negative) clamp to a wider symmetric bound.
@@ -1506,6 +1538,29 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // object axes resolve against the instance rect (left/right/center horizontally,
   // top/bottom/center vertically), matching air-input resolveTransformOrigin.
   // Array origins keep the historical `[ox, oy]` px behavior byte-identically.
+  // M1392: CSS string origins (`'0 50%'`, `'left'`, `'bottom center'`,
+  // `'center 80%'`, ...) and token array origins (`['0%', '50%']`,
+  // `['left', 'center']`) resolved to (0, 0) here, so a left-anchored
+  // `scaleX` bar (`.combo-bar i`, `transform-origin: 0 50%`) pivoted about
+  // the box top-left instead of its left edge, and the CSS-default center
+  // pivot (`50% 50%`, emitted by the resolver whenever a transform is
+  // present) collapsed to the corner too. Strings split into 1-2 position
+  // tokens (a third z token is ignored, mirroring air-input
+  // `resolveTransformOrigin`); a lone top/bottom keyword names the y axis
+  // with x centered, any other lone token names x with y centered; two
+  // tokens whose first is a vertical keyword (or whose second is a
+  // horizontal keyword) swap axes, so `'bottom center'` is (50%, 100%)
+  // and `'top left'` is (0%, 0%). Array elements now resolve through the
+  // same per-axis token reader (numbers verbatim, so numeric `[ox, oy]`
+  // stays byte-identical; an unresolvable element falls back to that
+  // axis's `originX`/`originY` pick, exactly like the object branch).
+  // A partial `{x}` / `{y}` object keeps its given axis resolved and the
+  // missing axis at the CSS-default box center (air-input /
+  // render-plan `normalizeTransformOriginRecord` parity) instead of the
+  // legacy (0, 0) fallback; wholly invalid axes keep the legacy
+  // `originX`/`originY` picks. No-origin specs stay (0, 0): the shader
+  // pivot is then the box top-left, the historical byte identity every
+  // origin-free instance relies on.
   const originTokenPx = (tok, axis) => {
     if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
     if (typeof tok !== 'string') return null;
@@ -1525,16 +1580,75 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if (!Number.isFinite(v)) return null;
     return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
   };
+  const originTokens = (value) => {
+    let xTok;
+    let yTok;
+    try {
+      if (typeof value === 'string') {
+        const tokens = value.trim().split(/[\s,]+/).filter((t) => t !== '');
+        if (tokens.length === 0) return null;
+        if (tokens.length === 1) {
+          const low = tokens[0].toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            xTok = 'center';
+            yTok = tokens[0];
+          } else {
+            xTok = tokens[0];
+            yTok = 'center';
+          }
+        } else {
+          const first = tokens[0].toLowerCase();
+          const second = tokens[1].toLowerCase();
+          const isH = (t) => t === 'left' || t === 'right';
+          const isV = (t) => t === 'top' || t === 'bottom';
+          if ((isV(first) && !isV(second)) || (isH(second) && !isH(first))) {
+            xTok = tokens[1];
+            yTok = tokens[0];
+          } else {
+            xTok = tokens[0];
+            yTok = tokens[1];
+          }
+        }
+      } else if (value && typeof value === 'object' && value.length >= 1) {
+        xTok = value[0];
+        yTok = value.length > 1 ? value[1] : undefined;
+        if (yTok === undefined && typeof xTok === 'string' && xTok.trim() !== '') {
+          const low = xTok.trim().toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            yTok = xTok;
+            xTok = 'center';
+          } else {
+            yTok = 'center';
+          }
+        }
+      }
+    } catch (_e) {
+      return null;
+    }
+    if (xTok === undefined && yTok === undefined) return null;
+    return { xTok, yTok };
+  };
+  const originCenterPx = (axis) => (axis === 'x' ? posSize[2] * 0.5 : posSize[3] * 0.5);
   let ox;
   let oy;
-  if (origin && typeof origin === 'object' && origin.length >= 2) {
-    ox = finiteOr(origin[0], 0);
-    oy = finiteOr(origin[1], 0);
+  const originPair = originTokens(origin);
+  if (originPair) {
+    const oxTok = originTokenPx(originPair.xTok, 'x');
+    const oyTok = originTokenPx(originPair.yTok, 'y');
+    ox = oxTok === null ? finiteOr(pick('originX'), 0) : oxTok;
+    oy = oyTok === null ? finiteOr(pick('originY'), 0) : oyTok;
   } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
+    const hasX = origin.x !== undefined;
+    const hasY = origin.y !== undefined;
     const oxObj = originTokenPx(origin.x, 'x');
     const oyObj = originTokenPx(origin.y, 'y');
-    ox = oxObj === null ? finiteOr(pick('originX'), 0) : oxObj;
-    oy = oyObj === null ? finiteOr(pick('originY'), 0) : oyObj;
+    if (!hasX && !hasY) {
+      ox = finiteOr(pick('originX'), 0);
+      oy = finiteOr(pick('originY'), 0);
+    } else {
+      ox = oxObj === null ? (hasX ? finiteOr(pick('originX'), 0) : originCenterPx('x')) : oxObj;
+      oy = oyObj === null ? (hasY ? finiteOr(pick('originY'), 0) : originCenterPx('y')) : oyObj;
+    }
   } else {
     ox = finiteOr(pick('originX'), 0);
     oy = finiteOr(pick('originY'), 0);
@@ -2822,20 +2936,14 @@ export function parseTextShadowString(raw) {
   return out;
 }
 
-// M923: halo profile for one text-shadow layer: `steps` rings from the
-// sharp core (grow 0) out to grow = blur, outermost first (CSS paints
-// later-listed shadows beneath; within one layer the outermost halo must
-// paint first so inner rings composite over it). Each ring's alpha follows
-// a Gaussian falloff in ring radius (sigma = blur/2, the same convention
-// as the shader's gaussianTail for box shadows), floored so the outermost
-// ring stays faintly visible instead of hard-clipping. Blur 0 (and any
-// blur <= 4px) yields the single legacy sharp copy — a sub-4px blur is
-// indistinguishable from the raster AA edge, and the historical single-copy
-// contract (one instance per layer, rect grown by the blur) is preserved
-// exactly there. Deterministic and bounded: steps is clamped to
-// MAX_TEXT_SHADOW_HALO_STEPS and every returned value is finite.
-// `alphaFactor` is the already-multiplied layer alpha (layer * fill);
-// rings scale it by their gauss factor.
+// M923 legacy halo profile exported for compatibility: `steps` rings from
+// the sharp core (grow 0) out to grow = blur, outermost first. M1397
+// expansion no longer uses this helper for quad geometry (growing rect with
+// fixed UV magnified glyphs); it emits natural-size Gaussian splat taps via
+// textShadowGaussianTaps instead. Kept unchanged for direct helper callers.
+// Blur 0 (and any blur <= 4px) yields the single sharp entry; blur > 4
+// yields at most MAX_TEXT_SHADOW_HALO_STEPS rings plus the core. Deterministic
+// and bounded; `alphaFactor` is the already-multiplied layer alpha.
 export function textShadowBlurSteps(blur, layerAlpha) {
   const b = Number.isFinite(blur) && blur > 0 ? Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX) : 0;
   const a = Number.isFinite(layerAlpha) ? clamp01(layerAlpha) : 1;
@@ -2852,6 +2960,28 @@ export function textShadowBlurSteps(blur, layerAlpha) {
   }
   rings.push({ grow: 0, alphaFactor: a });
   return rings;
+}
+
+// M1397: true Gaussian splat taps for one text-shadow layer. Every tap is a
+// natural-size (1:1, same UV rect) glyph copy shifted by (dx, dy) in CSS px;
+// per-tap alpha follows a_i = 1 - (1 - layerAlpha)^w_i with Σw_i = 1, so
+// full-overlap source-over compositing (1 - Π(1 - a_i)) equals layerAlpha
+// exactly. Blur <= 0 and sub-half-pixel blur collapse to one sharp copy at
+// the layer offset. Deterministic, finite, never throws.
+export function textShadowGaussianTaps(blur, layerAlpha) {
+  const b = Number.isFinite(blur) && blur > 0 ? Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX) : 0;
+  const a = clamp01(Number.isFinite(layerAlpha) ? layerAlpha : 1);
+  if (!(b >= TEXT_SHADOW_SPLAT_MIN_BLUR_PX) || !(a > 0)) {
+    return [{ dx: 0, dy: 0, alphaFactor: a }];
+  }
+  const sigma = b * 0.5;
+  const base = 1 - a;
+  const taps = [];
+  for (const tap of TEXT_SHADOW_SPLAT_KERNEL) {
+    const alphaFactor = clamp01(1 - Math.pow(base, tap.w));
+    taps.push({ dx: tap.ux * sigma, dy: tap.uy * sigma, alphaFactor });
+  }
+  return taps;
 }
 
 // M741 (M730 fruit-ninja B2): normalized box-shadow layers for one BOX spec.
@@ -3686,25 +3816,34 @@ function stripOutlineDeclaration(spec) {
   }
 }
 
-// M700: one GLYPH spec plus its text-shadow layers expands to
-// `1 + layers.length` specs: shadow copies first (CSS paints text-shadow
-// layers in reverse list order, beneath the glyph fill), then the fill spec
-// unchanged. A shadow copy is the fill spec shifted by (x, y) and expanded
-// by blur on every side, keeping the same UV rect so the glyph body samples
-// identically (the expanded ring samples the atlas neighborhood, exactly
-// like the M613 stroke expansion); its color is the shadow layer color with
-// alpha multiplied by the fill alpha, and it carries no stroke (the shader
-// stroke branch would overwrite the tint). Non-GLYPH specs, specs already
-// carrying a box-shadow encoding (shadow object / shadow flags), and specs
-// without layers pass through untouched (identity element).
+// M700/M1397: one GLYPH spec plus its text-shadow layers expands to shadow
+// taps first (CSS paints text-shadow layers in reverse list order, beneath
+// the glyph fill), then the fill spec unchanged (fill identity last). Every
+// shadow tap is the fill spec shifted by (layer.x + dx, layer.y + dy) and
+// NEVER enlarged or UV-stretched: rect [bx+dx, by+dy, bw, bh] and the exact
+// same UV rect keep glyph coverage 1:1 (pageW unchanged). M1397 blur >= 0.5
+// layers expand to the 24-tap normalized Gaussian kernel (sigma = blur/2),
+// with per-tap alphas a_i = 1 - (1 - layerAlpha)^w_i so full-overlap
+// compositing is exactly layerAlpha; blur <= 0 (and sub-0.5px blur) emits a
+// single sharp copy at (layer.x, layer.y). Shadow taps carry color
+// [r, g, b, a_i] (layer rgb, alpha multiplied by the M700/M923 halo factor)
+// on the flags=0 coverage path with no stroke (the stroke branch would
+// overwrite the tint). Stroked specs keep exactly ONE GLYPH_STROKE pass on
+// the fill: the shader's combined stroke+fill branch draws the contour band
+// strictly beneath the fill, and with a transparent hollow fill it paints
+// the band alone (no duplicate hollow stroke copy -> no alpha 0.74 -> 0.9324
+// double composite). Non-GLYPH specs, specs already carrying a box-shadow
+// encoding (shadow object / shadow flags), and specs without paintable
+// layers pass through untouched (identity element).
 // M700 R2 (rev2 P2-1): copies strip *every* stroke form createInstanceFields
 // can re-derive — the `textStroke` box (outer and `fields`-nested), the flat
 // `strokeWidth`/`strokeColor`/`sdfRadiusPx` aliases (outer and nested), the
-// raw GLYPH_STROKE bit in flags/aParams (outer and nested), and the prepacked
-// aExtra/aBorderColor stroke slots (zeroed). Rect/fill-alpha resolution
-// mirrors createInstanceFields' pick order (outer spec, then `fields`),
-// including string colors parsed via parseColor and the non-plan opacity
-// premultiply, so nested/string fills premultiply copies correctly.
+// raw GLYPH_STROKE bit in flags/aParams (outer and nested), the gradient
+// payload/flag bits and the prepacked aExtra/aBorderColor/aRadius slots
+// (zeroed). Rect/fill-alpha resolution mirrors createInstanceFields' pick
+// order (outer spec, then `fields`), including string colors parsed via
+// parseColor and the non-plan opacity premultiply, so nested/string fills
+// premultiply copies correctly.
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
   let inner = null;
@@ -3885,31 +4024,23 @@ export function expandGlyphTextShadowSpecs(spec) {
   // (M700 contract); layer*opacityFactor for hollow stroked fills whose
   // fill alpha is 0 (Chrome does not scale the shadow by fill alpha).
   const haloFactor = fillAlpha > 0 ? fillAlpha : opacityFactor;
-  // M923 stroke-under-fill composition (F1): when the fill spec carries a
-  // paintable text stroke AND text-shadow layers, the stroked spec itself
-  // is emitted between the shadow copies and the fill. The stroke copy
-  // keeps the stroke encoding but paints with a fully transparent fill,
-  // so the shader's combined stroke+fill branch draws only the contour
-  // band (hollow), then the real fill instance paints over it — stroke
-  // strictly beneath fill, glyph counters stay open. Specs without a
-  // stroke keep the legacy [shadow copies..., fill] shape byte-identically
-  // (the stroke copy is inserted only when it paints). Copy construction
-  // mirrors the shadow copies below (spread + fields clone + slot zeroing
-  // where needed) and degrades to the no-stroke-copy shape on any hostile
-  // getter instead of throwing.
-  let strokeCopy = null;
-  if (hasPaintableStroke) {
-    strokeCopy = buildHollowStrokeCopy(spec);
-  }
+  // M923/M1397 single-stroke composition: a stroked glyph keeps its stroke
+  // encoding on the fill spec only — exactly ONE GLYPH_STROKE instance per
+  // glyph. The shader's combined stroke+fill branch already composes the
+  // contour band strictly beneath the fill (fillPremul +
+  // strokePremul * (1 - fillPremul.a)), and with a transparent fill it
+  // paints the hollow outline band alone, so a separate hollow stroke copy
+  // would double-composite the same stroke (fruit title stroke 0.74 ->
+  // 0.9324). Shadow taps carry no stroke payload and paint on the flags=0
+  // glyph coverage path, 1:1 natural size.
   const copies = [];
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    // M923: one CSS layer expands to a bounded stepped-blur halo profile
-    // (outermost ring first) instead of a single hard-edged copy grown by
-    // the full blur radius. Blur <= 4 keeps the legacy single sharp copy.
-    const rings = textShadowBlurSteps(layer.blur, layer.color[3] * haloFactor);
-    for (const ring of rings) {
-    const grow = ring.grow;
+    // M1397: true Gaussian splat — bounded 24-tap normalized kernel on
+    // natural-size 1:1 glyph copies (same rect width/height and UV rect,
+    // never magnified), layers emitted in reverse CSS paint order.
+    const taps = textShadowGaussianTaps(layer.blur, layer.color[3] * haloFactor);
+    for (const tap of taps) {
     // M700 R3: spread invokes every own-enumerable getter, so an accessor
     // spec — even on a key irrelevant to expansion — must degrade this spec
     // to the identity/no-expansion path instead of throwing out of the
@@ -3976,30 +4107,27 @@ export function expandGlyphTextShadowSpecs(spec) {
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
-    copy.rect = [bx + layer.x - grow, by + layer.y - grow, Math.max(0, bw + grow * 2), Math.max(0, bh + grow * 2)];
+    copy.rect = [bx + layer.x + tap.dx, by + layer.y + tap.dy, bw, bh];
     if (hasPosSize) copy.aPosSize = copy.rect;
-    // M923: ring alpha = layer alpha * fill alpha * ring gauss factor
-    // (precomputed as ring.alphaFactor); identical to the legacy single
-    // copy for blur 0 (factor 1).
-    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(ring.alphaFactor)];
+    // M1397: per-tap alpha from the normalized Gaussian weights; wherever
+    // all taps overlap the source-over composite is exactly layer alpha.
+    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(tap.alphaFactor)];
     if (copy.aColor !== undefined) copy.aColor = copy.color;
     copies.push(copy);
     }
   }
-  // M923: stroke-under-fill — the hollow stroke copy paints after every
-  // shadow halo and before the fill.
-  if (strokeCopy) copies.push(strokeCopy);
   copies.push(spec);
   return copies;
 }
 
-// M923 R2 helpers (rev-m923-rc07 P2-2): shared hollow stroke-copy
-// construction for the text-shadow expansion above and the stroke-only
-// expansion below. A hollow copy carries the full stroke encoding with a
-// fully transparent fill and no textShadow/textGradient payloads, so the
-// shader's combined stroke branch paints only the contour band beneath
-// the real fill. Construction failures (hostile getters, spread throws)
-// degrade to null so callers keep their legacy single/copy shapes.
+// M923 R2 helper (rev-m923-rc07 P2-2): hollow stroke-copy construction for
+// the stroke-only expansion below (M1397 text-shadow expansion keeps the
+// single combined stroke pass on the fill and no longer emits this copy).
+// A hollow copy carries the full stroke encoding with a fully transparent
+// fill and no textShadow/textGradient payloads, so the shader's combined
+// stroke branch paints only the contour band beneath the real fill.
+// Construction failures (hostile getters, spread throws) degrade to null so
+// callers keep their legacy single/copy shapes.
 function buildHollowStrokeCopy(spec) {
   try {
     const strokeNorm = normalizeTextStrokeSpec(spec);
@@ -5917,8 +6045,9 @@ export function writeInstanceWithFormControl(target, instanceIndex, spec, gradie
 // stroke-before-fill pair (see expandGlyphStrokeSpecs). Specs without a
 // paintable stroke (or already hollow) write exactly one instance,
 // byte-identical to writeRenderInstance. Routes through the combined
-// expansion, so text-shadow halos still precede the stroke copy and the
-// fill on specs carrying both layers.
+// expansion: specs carrying text-shadow layers emit shadow taps before the
+// single combined stroke+fill tail (M1397), while stroke-only visible-fill
+// specs keep the expandGlyphStrokeSpecs [hollow stroke copy, fill] pair.
 export function writeInstanceWithTextStroke(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
   return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }

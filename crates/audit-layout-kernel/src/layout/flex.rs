@@ -1686,4 +1686,140 @@ mod audit_inv_tests {
         push_anon_unit(&mut units, &mut prev, 0, 6, 7, 'b', f32::INFINITY, false);
         assert!(units.iter().all(|unit| unit.width.is_finite() && unit.end >= unit.start));
     }
+
+    #[test]
+    fn auto_margin_zero_on_negative_free_space() {
+        // CSS Flexbox §9.5: auto margins only absorb positive remaining free space.
+        // 200px container, two non-shrinking 150px items -> deficit -100px;
+        // b's margin-left:auto must resolve to 0, so b stays at x=150 (overflow right)
+        // instead of getting a negative auto margin pulling it left.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "200px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "flexShrink": "0"})),
+            node("b", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "flexShrink": "0", "marginLeft": "auto"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[0] - 0.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((a.rect[2] - 150.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 150.0).abs() < 0.01, "auto margin must be 0 under deficit, b {:?}", b.rect);
+        assert!((b.rect[2] - 150.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] + b.rect[2] - 300.0).abs() < 0.01, "b {:?}", b.rect);
+    }
+
+    #[test]
+    fn auto_margin_zero_after_shrink_consumes_free_space() {
+        // Default flex-shrink:1 shrinks 2×150 items into 200 -> 100 each, leaving
+        // 0 free space; margin-left:auto still resolves to 0 and b sits at x=100.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "200px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "150px", "height": "10px"})),
+            node("b", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "marginLeft": "auto"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let b = by_path(&resp, "b");
+        assert!((b.rect[0] - 100.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[2] - 100.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] + b.rect[2] - 200.0).abs() < 0.01, "b {:?}", b.rect);
+    }
+
+    #[test]
+    fn auto_margin_positive_free_space_splits_evenly() {
+        // 400px container, 2×100px items, both margin-left:auto: 200px free space
+        // splits into 100/100 -> a at x=100, b at x=300, right edge flush at 400.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "400px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "100px", "height": "10px", "marginLeft": "auto"})),
+            node("b", Some("root"), serde_json::json!({"width": "100px", "height": "10px", "marginLeft": "auto"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[0] - 100.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((a.rect[2] - 100.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 300.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[2] - 100.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!(b.rect[0] + b.rect[2] <= 400.0 + 0.01, "right edge must stay inside container: {:?}", b.rect);
+
+        // Opposing auto margins (a margin-right:auto, b margin-left:auto) share the
+        // 200px free space equally: 100px each, leaving a 200px gap between items.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "400px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "100px", "height": "10px", "marginRight": "auto"})),
+            node("b", Some("root"), serde_json::json!({"width": "100px", "height": "10px", "marginLeft": "auto"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[0] - 0.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 300.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] - (a.rect[0] + a.rect[2]) - 200.0).abs() < 0.01, "gap a={:?} b={:?}", a.rect, b.rect);
+        assert!(b.rect[0] + b.rect[2] <= 400.0 + 0.01, "right edge must stay inside container: {:?}", b.rect);
+    }
+
+    #[test]
+    fn flex_shrink_min_width_floor_all_items_clamped() {
+        // CSS Flexbox §9.7: min-width is a hard floor. 200px container with two
+        // 150px items at min-width:120px cannot shrink past 120 each, so both freeze
+        // at 120 (total 240) and overflow the container instead of violating min-width.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "200px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "minWidth": "120px"})),
+            node("b", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "minWidth": "120px"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[0] - 0.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((a.rect[2] - 120.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 120.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[2] - 120.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] + b.rect[2] - 240.0).abs() < 0.01, "b {:?}", b.rect);
+    }
+
+    #[test]
+    fn flex_shrink_freezes_min_width_item_and_refits_sibling() {
+        // 200px container, a=150 min-width:120, b=150 auto min. First pass gives
+        // tentative 100/100; a violates min-width and freezes at 120, then the
+        // remaining -70 deficit lands on b alone: b = 150 - 70 = 80, total 200.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "200px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "150px", "height": "10px", "minWidth": "120px"})),
+            node("b", Some("root"), serde_json::json!({"width": "150px", "height": "10px"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[0] - 0.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((a.rect[2] - 120.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 120.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[2] - 80.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] + b.rect[2] - 200.0).abs() < 0.01, "b {:?}", b.rect);
+    }
+
+    #[test]
+    fn flex_shrink_scales_proportionally_with_equal_factors() {
+        // 300px container, two 200px items -> deficit -100 split by equal
+        // shrink×base weights: each shrinks by 50 to 150, filling the row exactly.
+        let nodes = vec![
+            node("root", None, serde_json::json!({"display": "flex", "flexDirection": "row", "width": "300px", "height": "40px"})),
+            node("a", Some("root"), serde_json::json!({"width": "200px", "height": "10px"})),
+            node("b", Some("root"), serde_json::json!({"width": "200px", "height": "10px"})),
+        ];
+        let resp = run_nodes(&Viewport { width: 400.0, height: 100.0 }, &nodes);
+        assert_all_finite(&resp);
+        let a = by_path(&resp, "a");
+        let b = by_path(&resp, "b");
+        assert!((a.rect[2] - 150.0).abs() < 0.01, "a {:?}", a.rect);
+        assert!((b.rect[0] - 150.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[2] - 150.0).abs() < 0.01, "b {:?}", b.rect);
+        assert!((b.rect[0] + b.rect[2] - 300.0).abs() < 0.01, "b {:?}", b.rect);
+    }
 }

@@ -157,14 +157,14 @@ test('M1015 fill+stroke glyph: hollow stroke copy paints beneath the real fill, 
   assert.deepEqual(seq[1].color, [1, 1, 1, 1], 'second instance is the real fill');
 });
 
-test('M1015 stroke+textShadow composition: shadow copy carries no stroke; stroke instances keep full payload', () => {
+test('M1397/M1015 stroke+textShadow composition: single stroke pass; shadow copy carries no stroke', () => {
   const item = glyphPlanItem({
     textShadow: [{ x: 0, y: 2, blur: 0, color: [0, 0, 0, 0.5] }],
   });
   const { stats, draws } = drawLegacyPlan([item]);
-  assert.equal(stats.instanceCount, 3, 'shadow halo + hollow stroke + fill');
+  assert.equal(stats.instanceCount, 2, 'shadow copy + hollow stroke fill (no duplicate hollow stroke copy)');
   const totalDrawn = draws.reduce((n, d) => n + d.instances, 0);
-  assert.equal(totalDrawn, 3);
+  assert.equal(totalDrawn, 2);
   const seq = [];
   for (const d of draws) {
     for (let i = 0; i < d.instances; i += 1) {
@@ -173,9 +173,15 @@ test('M1015 stroke+textShadow composition: shadow copy carries no stroke; stroke
   }
   assert.equal(Math.round(seq[0].params[3]) & STROKE_BIT, 0, 'shadow copy must not carry GLYPH_STROKE');
   assert.deepEqual(seq[0].color, [0, 0, 0, 0.5], 'shadow copy tinted by layer');
-  assertStrokeInstance(seq[1].d, seq[1].i, 2, AMBER, 'hollow stroke under fill');
-  assert.deepEqual(seq[1].color, [0, 0, 0, 0]);
-  assertStrokeInstance(seq[2].d, seq[2].i, 2, AMBER, 'fill');
+  assert.deepEqual(inst(seq[0].d, 'aPosSize', 0), [10, 22, 40, 30],
+    'shadow copy keeps natural quad size, shifted by (0,2)');
+  assertStrokeInstance(seq[1].d, seq[1].i, 2, AMBER, 'hollow stroke fill');
+  assert.deepEqual(seq[1].color, [0, 0, 0, 0], 'hollow stroke fill stays transparent (band only)');
+  let strokeInstances = 0;
+  for (let i = 0; i < seq.length; i += 1) {
+    if ((Math.round(seq[i].params[3]) & STROKE_BIT) !== 0) strokeInstances += 1;
+  }
+  assert.equal(strokeInstances, 1, 'exactly one GLYPH_STROKE instance per glyph (alpha composites once)');
 });
 
 test('M1015 unpaintable strokes never force a repack (direct path byte-identical)', () => {

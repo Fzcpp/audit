@@ -44,6 +44,9 @@ export function validatePatchWrite(valueTypeCode, byteOffset, value, label = 'st
   const spec = PATCH_VALUE_SPEC[valueTypeCode];
   if (!spec) throw new Error(`${label}: unsupported patch valueType ${String(valueTypeCode)}`);
   assertNonNegInt(byteOffset, `${label} byteOffset`);
+  // The 16B entry records slotByteOffsetInPool as a u32 field; offsets that do
+  // not fit would pass collection and only fail later inside writePatchEntry.
+  assertU32(byteOffset, `${label} byteOffset`);
   if (byteOffset % spec.alignment !== 0) {
     throw new RangeError(`${label}: byteOffset ${byteOffset} is not ${spec.alignment}-byte aligned for ${spec.name}`);
   }

@@ -136,7 +136,14 @@
  *     `break-spaces`, `wordBreak`, `overflowWrap`). The hook is only exposed
  *     when the resolver can answer through one of those channels, and
  *     explicit caller hooks in `layoutOptions` or per-call context always
- *     win. Engine-level consumption of `getTextStyle` inside air-layout's
+ *     win. M1375: `fontSize` is emitted as a finite px number from every
+ *     channel (purpose-built accessor, computed StyleRecord slot, side entry
+ *     `fontSize`, raw effective `font-size`, inherited parent): CSS strings
+ *     (`"20px"`, `"1.25rem"`, `"1.5em"`, `"150%"`) convert to px once,
+ *     explicit `0` survives (never `||`-defaulted to 16), and missing /
+ *     invalid values are omitted so consumers' 16px default applies only
+ *     when font-size is genuinely absent. Engine-level consumption of
+ *     `getTextStyle` inside air-layout's
  *     `createJsLayout` / `createLayoutEngine` is out of scope here (owned by
  *     js-layout) — until that consumer wiring lands, the hook is carried on
  *     the per-call `layoutTree` context for hosts and callers that read it.
@@ -394,7 +401,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const record = resolver.resolveNode(node, { viewport });
         if (record) {
           const resolved = readStyleF32(record, STYLE_U32.FONT_SIZE);
-          if (Number.isFinite(resolved) && resolved > 0) fontSize = resolved;
+          if (Number.isFinite(resolved) && resolved >= 0) fontSize = resolved;
         }
       } catch (_fontSizeError) {
         // Default font size.
@@ -1227,7 +1234,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!record || typeof record !== 'object') return undefined;
     try {
       const value = readStyleF32(record, STYLE_U32.FONT_SIZE);
-      return Number.isFinite(value) && value > 0 ? value : undefined;
+      return Number.isFinite(value) && value >= 0 ? value : undefined;
     } catch (_fontSizeReadError) {
       return undefined;
     }
@@ -1269,6 +1276,44 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return numeric * remBase;
   }
 
+  // M1375: normalize a computed / declared font-size value to a finite px
+  // number. Accepts numeric px values and CSS length strings (`"20px"`,
+  // `"1.25rem"`, `"1.5em"`, `"150%"`, bare numeric `"20"`). `em` / `%`
+  // resolve against the parent font-size (the CSS font-size inheritance
+  // base), `rem` against the root font-size; both fall back to the 16px
+  // initial size only when the base is genuinely absent. Explicit `0`
+  // survives (valid CSS, collapses text) so consumers never `||`-default
+  // it to 16. Negative, NaN/Infinity, CSS-wide keywords and `var()` /
+  // `calc()` expressions yield undefined (field omitted) so consumers
+  // apply their own 16px default only when font-size is truly absent.
+  function fontSizeToPx(raw, parentFontSize, rootFontSize) {
+    if (raw === null || raw === undefined) return undefined;
+    let value;
+    if (typeof raw === 'number') {
+      value = Number.isFinite(raw) ? raw : undefined;
+    } else if (typeof raw === 'string') {
+      const text = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
+      if (text === '' || text === 'normal' || CSS_WIDE_KEYWORDS.has(text)) return undefined;
+      if (text.startsWith('var(') || text.startsWith('calc(')) return undefined;
+      const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|%)?$/.exec(text);
+      if (!match) return undefined;
+      const numeric = Number(match[1]);
+      if (!Number.isFinite(numeric)) return undefined;
+      const unit = match[2] || 'px';
+      if (unit === 'px') {
+        value = numeric;
+      } else {
+        const base = unit === 'rem'
+          ? (rootFontSize !== undefined && Number.isFinite(rootFontSize) && rootFontSize >= 0 ? rootFontSize : 16)
+          : (parentFontSize !== undefined && Number.isFinite(parentFontSize) && parentFontSize >= 0 ? parentFontSize : 16);
+        value = unit === '%' ? (numeric / 100) * base : numeric * base;
+      }
+    } else {
+      return undefined;
+    }
+    return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+  }
+
   // line-height: a CSS unitless value (number or bare numeric string)
   // is a multiplier of the element's own font-size regardless of
   // magnitude (CSS places no 4x ceiling on line-height), folded here to
@@ -1278,7 +1323,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // 1.2 x font-size metric used by the resolver, and 0 stays 0px.
   function lineHeightToPx(raw, fontSize, rootFontSize) {
     if (raw === null || raw === undefined) return undefined;
-    const ownFs = fontSize !== undefined && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : undefined;
+    const ownFs = fontSize !== undefined && Number.isFinite(fontSize) && fontSize >= 0 ? fontSize : undefined;
     if (typeof raw === 'number') {
       if (!Number.isFinite(raw) || raw < 0) return undefined;
       return raw === 0 ? 0 : (ownFs !== undefined ? raw * ownFs : undefined);
@@ -1705,22 +1750,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const accessorRaw = accessor.present && accessor.value && typeof accessor.value === 'object'
         ? accessor.value
         : null;
-      let fontSize = fontSizeOfRecord(record);
-      if (fontSize === undefined && entry) fontSize = finiteOrUndefined(entry.fontSize);
       const rootFontSize = rootFontSizeOf(node, viewport);
-      if (fontSize === undefined && accessorRaw) {
-        fontSize = spacingLengthToPx(
-          rawField(accessorRaw, 'fontSize', 'font-size'),
-          undefined,
-          rootFontSize,
-        );
-        if (fontSize !== undefined && fontSize <= 0) fontSize = undefined;
-      }
-      const out = {};
-      if (accessorRaw) {
-        textStyleFieldsFromRaw(accessorRaw, fontSize, rootFontSize, out);
-      }
-
       // Own cascade declarations (rules / inline / font shorthand) win
       // over slot echoes and are resolved against THIS element's own
       // font-size (or inherited font-size as the CSS percentage base).
@@ -1745,7 +1775,39 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         }
         return pe;
       })();
-      const parentFontSize = parentEntry ? finiteOrUndefined(parentEntry.fontSize) : undefined;
+      const effective = entry && entry.effective && typeof entry.effective.get === 'function'
+        ? entry.effective
+        : (!entry ? sideEffectiveFor(node, viewport) : null);
+      const parentFontSize = parentEntry
+        ? fontSizeToPx(safeTextField(() => parentEntry.fontSize), undefined, rootFontSize)
+        : undefined;
+      // M1375: fontSize is a px number end-to-end. The purpose-built
+      // `getTextStyle` accessor wins per field, then the computed
+      // StyleRecord FONT_SIZE slot, the side entry's computed fontSize
+      // (numeric or CSS string), the raw effective `font-size`
+      // declaration, and finally the inherited parent font-size. CSS
+      // strings (`"20px"`, `"1.25rem"`, `"1.5em"`, `"150%"`) normalize
+      // to px before being emitted or used as the em/% base; explicit
+      // `0` survives (never `||`-defaulted to 16); invalid values are
+      // omitted so consumers' 16px default applies only when font-size
+      // is genuinely absent.
+      let fontSize;
+      if (accessorRaw) {
+        fontSize = fontSizeToPx(rawField(accessorRaw, 'fontSize', 'font-size'), parentFontSize, rootFontSize);
+      }
+      if (fontSize === undefined) fontSize = fontSizeOfRecord(record);
+      if (fontSize === undefined && entry) {
+        fontSize = fontSizeToPx(safeTextField(() => entry.fontSize), parentFontSize, rootFontSize);
+      }
+      if (fontSize === undefined && effective) {
+        fontSize = fontSizeToPx(sideEffectiveGet(effective, 'font-size'), parentFontSize, rootFontSize);
+      }
+      if (fontSize === undefined && parentEntry) fontSize = parentFontSize;
+      const out = {};
+      if (fontSize !== undefined) out.fontSize = fontSize;
+      if (accessorRaw) {
+        textStyleFieldsFromRaw(accessorRaw, fontSize, rootFontSize, out);
+      }
       const lhPctBase = fontSize !== undefined ? fontSize : parentFontSize;
       const lsPctBase = parentFontSize !== undefined ? parentFontSize : fontSize;
 
@@ -1815,12 +1877,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // never emitted into the output object, so a sentinel result
       // degrades to an omitted field exactly like today.
       const UNRESOLVED_SPACING = Symbol('m1057-unresolved-spacing');
+      const ancestorFontSize = (ancestorEntry) => fontSizeToPx(
+        safeTextField(() => ancestorEntry.fontSize),
+        undefined,
+        rootFontSize,
+      );
       const declaredSpacingPx = (prop, ancestorEntry, ownDecls) => {
         const decl = ownDecls.get(prop);
         if (!decl || !decl.value) return undefined;
         const value = decl.value.trim().toLowerCase();
         if (value !== 'inherit' && value !== 'initial' && value !== 'normal') {
-          const fs = finiteOrUndefined(ancestorEntry.fontSize);
+          const fs = ancestorFontSize(ancestorEntry);
           if (value.endsWith('%')) {
             const pct = Number(value.slice(0, -1));
             return Number.isFinite(pct) && fs !== undefined ? (pct / 100) * fs : undefined;
@@ -1879,7 +1946,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           const raw = decl.value.trim().toLowerCase();
           if (raw === 'inherit') return undefined;
           if (raw === 'initial' || raw === 'normal') {
-            const fs = finiteOrUndefined(ancestorEntry.fontSize);
+            const fs = ancestorFontSize(ancestorEntry);
             if (fs === undefined) return UNRESOLVED_SPACING;
             return fs * 1.2;
           }
@@ -1888,7 +1955,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
             if (!Number.isFinite(factor) || factor < 0 || childFs === undefined) return UNRESOLVED_SPACING;
             return factor * childFs;
           }
-          const fs = finiteOrUndefined(ancestorEntry.fontSize);
+          const fs = ancestorFontSize(ancestorEntry);
           if (raw.endsWith('%')) {
             const pct = Number(raw.slice(0, -1));
             if (!Number.isFinite(pct) || pct < 0 || fs === undefined) return UNRESOLVED_SPACING;
@@ -2028,9 +2095,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         && sideEffectiveGet(parentEntry.effective, prop) === sideEffectiveGet(entry && entry.effective, prop)
       );
 
-      const effective = entry && entry.effective && typeof entry.effective.get === 'function'
-        ? entry.effective
-        : (!entry ? sideEffectiveFor(node, viewport) : null);
       if (effective) {
         if (out.wordSpacing === undefined && !own.has('word-spacing')) {
           if (isElement) {

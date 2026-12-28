@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   GradientTableBuilder,
-  MAX_TEXT_SHADOW_HALO_STEPS,
+  TEXT_SHADOW_SPLAT_TAPS,
   RenderBatcher,
   createInstanceFields,
   expandGlyphStrokeSpecs,
@@ -71,24 +71,25 @@ function gradientShadowSpec(extra = {}) {
 
 function assertHaloPacking(spec, countInstances, instances, label) {
   const halos = countInstances - 1;
-  assert.ok(halos >= 2, `${label}: expected multiple halo copies + fill, got ${countInstances}`);
-  assert.ok(halos <= MAX_TEXT_SHADOW_HALO_STEPS + 1, `${label}: halo count bounded (${halos})`);
-  const gradTableBuilder = new GradientTableBuilder();
+  assert.equal(halos, TEXT_SHADOW_SPLAT_TAPS, `${label}: 24 Gaussian splat taps + fill, got ${countInstances}`);
   const expanded = expandShadowSpecs(spec);
   assert.equal(expanded.length, countInstances, `${label}: expanded spec count matches packed count`);
+  const fillBase = halos * INSTANCE_STRIDE_FLOATS;
+  const fillPos = Array.from(instances.subarray(fillBase + OFF_POS, fillBase + OFF_POS + 4));
   for (let i = 0; i < halos; i += 1) {
     const base = i * INSTANCE_STRIDE_FLOATS;
     const flags = Math.round(instances[base + OFF_PARAMS + 3]);
     const aColor = Array.from(instances.subarray(base + OFF_COLOR, base + OFF_COLOR + 4));
     const aRadius = Array.from(instances.subarray(base + OFF_RADIUS, base + OFF_RADIUS + 4));
     const aExtra = Array.from(instances.subarray(base + OFF_EXTRA, base + OFF_EXTRA + 4));
+    const pos = Array.from(instances.subarray(base + OFF_POS, base + OFF_POS + 4));
     assert.equal(flags & GRADIENT_MASK, 0, `${label} halo ${i}: GLYPH_GRADIENT_FILL and GRADIENT_REPEAT cleared`);
     assert.equal(flags & INSTANCE_FLAGS.GLYPH_STROKE, 0, `${label} halo ${i}: no stroke bit`);
     closeArray(aColor, expanded[i].color, 1e-5, `${label} halo ${i}: packed aColor is halo shadow color, not gradient geometry`);
     closeArray(aRadius, [0, 0, 0, 0], 0, `${label} halo ${i}: aRadius not carrying gradient stop base/count`);
     closeArray(aExtra, [0, 0, 0, 0], 0, `${label} halo ${i}: aExtra clean`);
+    closeArray(pos.slice(2), fillPos.slice(2), 0, `${label} halo ${i}: natural quad size equals fill (never magnified)`);
   }
-  const fillBase = halos * INSTANCE_STRIDE_FLOATS;
   const fillFlags = Math.round(instances[fillBase + OFF_PARAMS + 3]);
   assert.notEqual(fillFlags & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, 0,
     `${label}: fill instance still paints with GLYPH_GRADIENT_FILL`);
@@ -121,25 +122,37 @@ test('M923 R3 P2-2: halo copies strip textGradient/textGradientFrame and pack sh
   assertHaloPacking(rep, r3.instanceCount, r3.instances, 'repeating gradient');
 });
 
-test('M923 R3 P2-2: legacy blur<=4 single copy also packs as solid colored shadow, not gradient', () => {
+test('M1397/M923 R3 P2-2: blur=4 expands to 24 natural-size Gaussian taps packed as solid shadow, not gradient', () => {
   const spec = gradientShadowSpec({ textShadow: [{ x: 5, y: -3, blur: 4, color: [0.1, 0.5, 0.9, 0.8] }] });
   const out = expandGlyphTextShadowSpecs(spec);
-  assert.equal(out.length, 2, 'legacy blur=4 emits one sharp copy + fill');
-  assert.equal(out[1], spec, 'fill identity last');
-  assert.ok(!('textGradient' in out[0]) && !('textGradientFrame' in out[0]), 'legacy copy has no gradient fields');
-  const f = createInstanceFields(out[0], new GradientTableBuilder());
-  assert.equal(f.aParams[3] & GRADIENT_MASK, 0, 'legacy copy has no gradient flags');
-  closeArray(f.aColor, [0.1, 0.5, 0.9, 0.8 * 0.9], 1e-9, 'legacy copy aColor is shadow RGBA');
-  closeArray(out[0].rect, [100 + 5 - 4, 50 - 3 - 4, 120 + 8, 60 + 8], 0, 'legacy copy rect grown by blur 4 and shifted by (5,-3)');
-  assert.ok(Math.abs(out[0].rect[0] - (100 + 5 - 4)) < 1e-9);
-  assert.ok(Math.abs(out[0].rect[1] - (50 - 3 - 4)) < 1e-9);
+  assert.equal(out.length, TEXT_SHADOW_SPLAT_TAPS + 1, 'blur=4 emits 24 Gaussian taps + fill (no rect growth)');
+  assert.equal(out[out.length - 1], spec, 'fill identity last');
+  const peak = 0.8 * 0.9; // layer alpha * fill alpha
+  let survivors = 1;
+  for (let i = 0; i < TEXT_SHADOW_SPLAT_TAPS; i += 1) {
+    const tap = out[i];
+    assert.ok(!('textGradient' in tap) && !('textGradientFrame' in tap), `tap ${i}: no gradient fields`);
+    const f = createInstanceFields(tap, new GradientTableBuilder());
+    assert.equal(f.aParams[3] & GRADIENT_MASK, 0, `tap ${i}: no gradient flags`);
+    closeArray(f.aColor.slice(0, 3), [0.1, 0.5, 0.9], 1e-9, `tap ${i}: aColor rgb is shadow rgb`);
+    assert.ok(f.aColor[3] > 0 && f.aColor[3] < peak, `tap ${i}: alpha strictly below peak`);
+    closeArray(f.aPosSize.slice(2), [120, 60], 0, `tap ${i}: natural quad size (blur=4 does not grow rect)`);
+    const dx = f.aPosSize[0] - (100 + 5);
+    const dy = f.aPosSize[1] - (50 - 3);
+    assert.ok(Math.hypot(dx, dy) <= 2 * (4 / 2) + 1e-9, `tap ${i}: inside 2*sigma (sigma=blur/2=2)`);
+    survivors *= (1 - f.aColor[3]);
+  }
+  const firstOffset = Math.hypot(out[0].rect[0] - (100 + 5), out[0].rect[1] - (50 - 3));
+  assert.ok(Math.abs(firstOffset - 4) < 1e-9, 'first emitted tap is the outer ring at 2*sigma=4px');
+  assert.ok(Math.abs((1 - survivors) - peak) < 1e-6, 'full-overlap composite peak = layer alpha * fill alpha');
 
   const grouped = groupInstances([spec], 1);
-  assert.equal(grouped.instanceCount, 2);
+  assert.equal(grouped.instanceCount, out.length);
   const flags0 = Math.round(grouped.instances[OFF_PARAMS + 3]);
   assert.equal(flags0 & GRADIENT_MASK, 0);
-  closeArray(grouped.instances.subarray(OFF_COLOR, OFF_COLOR + 4), [0.1, 0.5, 0.9, 0.8 * 0.9], 1e-5);
-  const flagsFill = Math.round(grouped.instances[INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]);
+  closeArray(grouped.instances.subarray(OFF_COLOR, OFF_COLOR + 4), out[0].color, 1e-5);
+  const fillBase = (out.length - 1) * INSTANCE_STRIDE_FLOATS;
+  const flagsFill = Math.round(grouped.instances[fillBase + OFF_PARAMS + 3]);
   assert.notEqual(flagsFill & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, 0, 'fill keeps gradient');
 });
 
@@ -180,17 +193,19 @@ test('M923 R3 P2-2: nested fields carriers, prepacked flags/aParams, and explici
   }
 });
 
-test('M923 R3 P2-2: all batch/writer paths and renderer repack pack halo copies without gradient flags', () => {
+test('M1397/M923 R3 P2-2: all batch/writer paths and renderer repack pack taps without gradient flags, single stroke', () => {
   const spec = gradientShadowSpec({
     textStroke: { width: 2, color: [0.1, 0.2, 0.3, 1] },
   });
-  // With stroke: [halos..., hollow stroke, fill]; without stroke: [halos..., fill].
+  // M1397: [24 Gaussian taps..., fill] — the fill carries the single
+  // combined gradient+stroke pass (no separate hollow stroke copy).
   const expanded = expandShadowSpecs(spec);
-  const haloCount = expanded.length - 2;
-  assert.ok(haloCount >= 2, 'stroke + shadow expands into multiple halos + stroke copy + fill');
+  const haloCount = expanded.length - 1;
+  assert.equal(haloCount, TEXT_SHADOW_SPLAT_TAPS, 'blur 18 shadow expands into 24 taps + single fill');
 
   const assertBuffer = (label, buf, total, expectedHalos, strokeExpected) => {
     assert.equal(total, expanded.length, `${label}: instance count`);
+    assert.equal(total, expectedHalos + 1, `${label}: taps + fill`);
     for (let i = 0; i < expectedHalos; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const flags = Math.round(buf[base + OFF_PARAMS + 3]);
@@ -198,16 +213,25 @@ test('M923 R3 P2-2: all batch/writer paths and renderer repack pack halo copies 
         `${label} halo ${i}: no gradient or stroke bits`);
       closeArray(Array.from(buf.subarray(base + OFF_COLOR, base + OFF_COLOR + 4)), expanded[i].color, 1e-5,
         `${label} halo ${i}: aColor is halo color`);
+      closeArray(Array.from(buf.subarray(base + OFF_POS + 2, base + OFF_POS + 4)),
+        Array.from(buf.subarray((total - 1) * INSTANCE_STRIDE_FLOATS + OFF_POS + 2,
+          (total - 1) * INSTANCE_STRIDE_FLOATS + OFF_POS + 4)), 0,
+        `${label} halo ${i}: natural quad size equals fill`);
     }
     const fillBase = (total - 1) * INSTANCE_STRIDE_FLOATS;
-    assert.notEqual(Math.round(buf[fillBase + OFF_PARAMS + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, 0,
+    const fillFlags = Math.round(buf[fillBase + OFF_PARAMS + 3]);
+    assert.notEqual(fillFlags & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, 0,
       `${label}: tail fill keeps gradient fill`);
     if (strokeExpected) {
-      const strokeBase = (total - 2) * INSTANCE_STRIDE_FLOATS;
-      assert.notEqual(Math.round(buf[strokeBase + OFF_PARAMS + 3]) & INSTANCE_FLAGS.GLYPH_STROKE, 0,
-        `${label}: stroke copy sits between halos and fill`);
-      assert.equal(Math.round(buf[strokeBase + OFF_PARAMS + 3]) & GRADIENT_MASK, 0,
-        `${label}: hollow stroke copy also strips gradient flags`);
+      assert.notEqual(fillFlags & INSTANCE_FLAGS.GLYPH_STROKE, 0,
+        `${label}: single stroke pass lives on the tail fill`);
+      let strokeInstances = 0;
+      for (let i = 0; i < total; i += 1) {
+        if ((Math.round(buf[i * INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & INSTANCE_FLAGS.GLYPH_STROKE) !== 0) {
+          strokeInstances += 1;
+        }
+      }
+      assert.equal(strokeInstances, 1, `${label}: exactly one GLYPH_STROKE instance (no hollow duplicate)`);
     }
   };
 

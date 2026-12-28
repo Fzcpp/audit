@@ -55,6 +55,12 @@
 
 import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan.mjs';
 import { lookupPseudoBox } from '../air-layout/js-layout.mjs';
+import {
+  DISPLAY,
+  STYLE_U32,
+  readStyleF32,
+  readStyleU32,
+} from '../air-contracts/style-contract.mjs';
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
 
@@ -118,23 +124,41 @@ function pseudoContentOutsideQuotes(s) {
 
 const PSEUDO_RESOLVED_COUNTER = /\bcounters?\s*\(/i;
 const PSEUDO_UNRESOLVED_FUNCTION = /\b(?:attr|url)\s*\(/i;
+const PSEUDO_CONTENT_KEYWORDS = new Set(['none', 'normal']);
+
+// Classify a raw `kind: 'string'` content value by CSS `content` grammar. A string component
+// requires quotes; bare identifiers other than `none`/`normal` are invalid declarations (no
+// generated content), and empty/whitespace raw falls back to the resolver's decoded `text`.
+function classifyPseudoContentRaw(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (trimmed === '') return 'empty';
+  if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return 'keyword';
+  const outside = pseudoContentOutsideQuotes(trimmed);
+  if (PSEUDO_RESOLVED_COUNTER.test(outside)) return 'counter';
+  if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return 'unsupported';
+  if (trimmed[0] === '"' || trimmed[0] === "'") return 'quoted';
+  return 'invalid';
+}
+
+function quotePseudoContentText(text) {
+  return `"${String(text || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ')}"`;
+}
 
 export function adaptPseudoContentForLayout(contentInfo) {
   if (typeof contentInfo === 'string') return contentInfo;
   if (!contentInfo || typeof contentInfo !== 'object') return 'none';
   if (contentInfo.kind === 'string') {
-    if (typeof contentInfo.raw === 'string' && contentInfo.raw !== '') {
-      const outside = pseudoContentOutsideQuotes(contentInfo.raw);
-      if (PSEUDO_RESOLVED_COUNTER.test(outside)) {
-        return `"${String(contentInfo.text || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ')}"`;
-      }
-      if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return '';
-      return contentInfo.raw;
+    if (typeof contentInfo.raw === 'string') {
+      const rawKind = classifyPseudoContentRaw(contentInfo.raw);
+      if (rawKind === 'counter') return quotePseudoContentText(contentInfo.text);
+      if (rawKind === 'unsupported') return '';
+      if (rawKind === 'keyword' || rawKind === 'invalid') return 'none';
+      if (rawKind === 'quoted') return contentInfo.raw;
     }
     if (typeof contentInfo.text === 'string' && contentInfo.text !== '') {
       // Custom resolver without `raw`: quote-escape the decoded text so layout does not mistake a
       // literal `none` for the skip keyword. Control characters survive as text (no raw decoder).
-      return `"${contentInfo.text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ')}"`;
+      return quotePseudoContentText(contentInfo.text);
     }
     return '';
   }
@@ -157,13 +181,11 @@ export function adaptPseudoContentForPaint(contentInfo) {
   if (typeof contentInfo === 'string') return contentInfo;
   if (!contentInfo || typeof contentInfo !== 'object') return '';
   if (contentInfo.kind === 'string') {
-    if (typeof contentInfo.raw === 'string' && contentInfo.raw.trim() !== '') {
-      const outside = pseudoContentOutsideQuotes(contentInfo.raw);
-      if (PSEUDO_RESOLVED_COUNTER.test(outside)) {
-        return typeof contentInfo.text === 'string' ? contentInfo.text : '';
-      }
-      if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return '';
-      return contentInfo.raw;
+    if (typeof contentInfo.raw === 'string') {
+      const rawKind = classifyPseudoContentRaw(contentInfo.raw);
+      if (rawKind === 'counter') return typeof contentInfo.text === 'string' ? contentInfo.text : '';
+      if (rawKind === 'unsupported' || rawKind === 'keyword' || rawKind === 'invalid') return '';
+      if (rawKind === 'quoted') return contentInfo.raw;
     }
     return typeof contentInfo.text === 'string' ? contentInfo.text : '';
   }
@@ -201,6 +223,196 @@ function hasPseudoLayoutMap(layoutPseudos) {
     && typeof layoutPseudos.get === 'function'
     && typeof layoutPseudos.size === 'number'
     && layoutPseudos.size > 0;
+}
+
+const INHERITED_RAW_STYLE_PROPS = [
+  ['font-family', 'fontFamily'],
+  ['line-height', 'lineHeight'],
+  ['letter-spacing', 'letterSpacing'],
+  ['text-align', 'textAlign'],
+  ['text-transform', 'textTransform'],
+  ['white-space', 'whiteSpace'],
+  ['word-break', 'wordBreak'],
+  ['overflow-wrap', 'overflowWrap'],
+  ['visibility', 'visibility'],
+];
+
+function isStyleRecordShape(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+  if (value.f32 && value.u32 && typeof value.f32.length === 'number' && typeof value.u32.length === 'number') {
+    return true;
+  }
+  return value.buffer instanceof ArrayBuffer && Boolean(value.f32 || value.u32);
+}
+
+function cloneStyleRecordWithDisplay(record, display) {
+  try {
+    let buffer = null;
+    let byteOffset = 0;
+    let wordLength = 0;
+    if (record instanceof ArrayBuffer) {
+      buffer = record;
+      wordLength = Math.floor(record.byteLength / 4);
+    } else if (ArrayBuffer.isView(record)) {
+      buffer = record.buffer;
+      byteOffset = record.byteOffset;
+      wordLength = Math.floor(record.byteLength / 4);
+    } else if (record && record.f32 && record.u32) {
+      if (record.buffer instanceof ArrayBuffer && record.u32.buffer === record.buffer) {
+        buffer = record.buffer;
+        byteOffset = record.u32.byteOffset || 0;
+        wordLength = record.u32.length;
+      } else {
+        if (record.u32.length <= STYLE_U32.DISPLAY) return record;
+        const f32 = Array.prototype.slice.call(record.f32);
+        const u32 = Array.prototype.slice.call(record.u32);
+        u32[STYLE_U32.DISPLAY] = display;
+        const i32 = record.i32 ? Array.prototype.slice.call(record.i32) : undefined;
+        return i32 ? { ...record, f32, u32, i32 } : { ...record, f32, u32 };
+      }
+    } else {
+      return record;
+    }
+    if (wordLength <= STYLE_U32.DISPLAY) return record;
+    const copyBuffer = buffer.slice(byteOffset, byteOffset + wordLength * 4);
+    const u32 = new Uint32Array(copyBuffer);
+    u32[STYLE_U32.DISPLAY] = display;
+    if (record instanceof ArrayBuffer) return copyBuffer;
+    if (ArrayBuffer.isView(record)) {
+      try { return new record.constructor(copyBuffer); } catch (_viewCloneError) { return copyBuffer; }
+    }
+    return {
+      ...record,
+      buffer: copyBuffer,
+      f32: new Float32Array(copyBuffer),
+      u32,
+      i32: new Int32Array(copyBuffer),
+    };
+  } catch (_recordCloneError) {
+    return record;
+  }
+}
+
+// True / false when the resolver can prove whether the winning pseudo declarations set `display`;
+// null when the resolver shape is opaque (non-StyleResolver custom resolvers).
+function pseudoDeclaredDisplay(resolver, node, name) {
+  if (!resolver || typeof resolver !== 'object') return null;
+  try {
+    let entry = null;
+    if (typeof resolver._lookupSideEntry === 'function') entry = resolver._lookupSideEntry(node, name);
+    if (!entry && resolver._cache instanceof Map) {
+      const cached = resolver._cache.get(node);
+      if (cached && cached.pseudoElement === name) entry = cached;
+    }
+    if (entry && entry.effective && typeof entry.effective.has === 'function') {
+      return entry.effective.has('display');
+    }
+  } catch (_entryReadError) {
+    // Opaque resolver internals fall through to unknown.
+  }
+  return null;
+}
+
+// Build the inheritable plain-style fields of the originating element so pseudo styles returned as
+// plain objects (custom hooks / custom resolvers) inherit color, typography and text properties
+// instead of falling back to black 16px paint defaults.
+function originInheritedStyle(resolver, node, options) {
+  const base = {};
+  if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return base;
+  let record = null;
+  if (typeof resolver.resolveNode === 'function') {
+    try { record = resolver.resolveNode(node, options); } catch (_originResolveError) { record = null; }
+  }
+  let entry = null;
+  try {
+    if (typeof resolver._lookupSideEntry === 'function') entry = resolver._lookupSideEntry(node);
+    if (!entry && resolver._cache instanceof Map) entry = resolver._cache.get(node) || null;
+  } catch (_originEntryError) {
+    entry = null;
+  }
+  if (record && typeof record === 'object') {
+    try {
+      base.color = [
+        readStyleF32(record, STYLE_U32.COLOR_R),
+        readStyleF32(record, STYLE_U32.COLOR_G),
+        readStyleF32(record, STYLE_U32.COLOR_B),
+        readStyleF32(record, STYLE_U32.COLOR_A),
+      ];
+      base.fontSize = readStyleF32(record, STYLE_U32.FONT_SIZE);
+      base.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
+    } catch (_recordReadError) {
+      // Non-contract record: rely on resolver entry fields below.
+    }
+  }
+  if (entry && typeof entry === 'object') {
+    if (entry.color && typeof entry.color === 'object') {
+      base.color = [entry.color.r, entry.color.g, entry.color.b, entry.color.a];
+    }
+    if (typeof entry.fontSize === 'number') base.fontSize = entry.fontSize;
+    if (typeof entry.fontWeight === 'number') base.fontWeight = entry.fontWeight;
+    if (typeof entry.letterSpacing === 'number') base.letterSpacing = entry.letterSpacing;
+    for (const [prop, field] of INHERITED_RAW_STYLE_PROPS) {
+      let raw;
+      if (entry.effective && typeof entry.effective.get === 'function' && entry.effective.has(prop)) {
+        raw = entry.effective.get(prop);
+      } else if (entry.inheritedEffective && typeof entry.inheritedEffective.get === 'function') {
+        raw = entry.inheritedEffective.get(prop);
+      }
+      if (typeof raw === 'string') base[field] = raw;
+    }
+  }
+  return base;
+}
+
+function inheritPlainPseudoStyle(style, resolver, node, options) {
+  if (!style || typeof style !== 'object' || Array.isArray(style)) return style;
+  const inherited = originInheritedStyle(resolver, node, options);
+  const out = { ...style };
+  for (const key of Object.keys(inherited)) {
+    if (out[key] === undefined) out[key] = inherited[key];
+  }
+  const display = out.display;
+  if (display === undefined || display === null || display === '') {
+    out.display = 'inline';
+  } else if (typeof display === 'string') {
+    const lower = display.trim().toLowerCase();
+    if (lower === 'initial' || lower === 'unset') out.display = 'inline';
+  }
+  return out;
+}
+
+// Pseudo-elements inherit from their originating element and default to `display: inline` (the CSS
+// initial value) unless the author rule explicitly sets `display`. Resolver StyleRecords already
+// carry inheritance; when the pseudo rule omits `display`, patch a private copy to INLINE so the
+// shared cached origin/pseudo record is never mutated. Plain hook styles merge inherited fields and
+// fill the inline default directly.
+function normalizePseudoStyleValue(value, resolver, node, name, options) {
+  if (!value || typeof value !== 'object') return value;
+  if (isStyleRecordShape(value)) {
+    if (pseudoDeclaredDisplay(resolver, node, name) !== false) return value;
+    try {
+      if (readStyleU32(value, STYLE_U32.DISPLAY) === DISPLAY.INLINE) return value;
+      return cloneStyleRecordWithDisplay(value, DISPLAY.INLINE);
+    } catch (_displayReadError) {
+      return value;
+    }
+  }
+  for (const key of ['style', 'styleRecord', 'record']) {
+    let inner;
+    try { inner = value[key]; } catch (_innerReadError) { continue; }
+    if (!inner || typeof inner !== 'object') continue;
+    let normalized;
+    if (isStyleRecordShape(inner)) {
+      normalized = pseudoDeclaredDisplay(resolver, node, name) === false
+        ? cloneStyleRecordWithDisplay(inner, DISPLAY.INLINE)
+        : inner;
+    } else {
+      normalized = inheritPlainPseudoStyle(inner, resolver, node, options);
+    }
+    return { ...value, style: normalized };
+  }
+  return inheritPlainPseudoStyle(value, resolver, node, options);
 }
 
 /**
@@ -280,10 +492,14 @@ export function createPseudoElementsFromLayout(input = {}) {
     if (!lookupPseudoBox(layoutPseudos, node, pseudo)) return null;
     const name = normalizePseudoElementName(pseudo);
     if (name === null) return null;
-    if (pseudoHooks) return resolveHookStyle(node, name);
+    if (pseudoHooks) {
+      return normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options);
+    }
     try {
       const record = resolver.resolvePseudo(node, name, options);
-      return record && typeof record === 'object' ? record : null;
+      return record && typeof record === 'object'
+        ? normalizePseudoStyleValue(record, resolver, node, name, options)
+        : null;
     } catch (_pseudoResolveError) {
       return null;
     }

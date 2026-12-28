@@ -952,7 +952,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
     let explicitSlot;
     if (rawExplicit !== undefined) {
       if (Number.isInteger(rawExplicit) && rawExplicit >= 0) {
-        explicitSlot = rawExplicit;
+        explicitSlot = rawExplicit === 0 ? 0 : rawExplicit;
         reservedSlots.add(explicitSlot);
       } else {
         explicitSlot = rawExplicit;
@@ -1008,6 +1008,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
         cached = undefined;
       }
       if (cached !== undefined && !(Number.isInteger(cached) && cached >= 0)) cached = undefined;
+      if (cached === 0) cached = 0;
     }
     const preferCached = !hadExplicit && inBounds(cached)
       && !claimedPoolSlots.has(cached)
@@ -1097,7 +1098,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
     entries: resolved,
     unmappedCount,
     overflowCount: overflowCountFromSlots,
-    overflowSlots: resolved.filter((e) => e.overflow && Number.isInteger(e.slotIndexInPool)).map((e) => e.slotIndexInPool),
+    overflowSlots: resolved.filter((e) => e.overflow && Number.isInteger(e.slotIndexInPool) && e.slotIndexInPool >= 0).map((e) => e.slotIndexInPool),
     overflowKeys: resolved.filter((e) => e.overflow).map((e) => e.nodeKey),
     slotReassignments,
     slotConflicts,

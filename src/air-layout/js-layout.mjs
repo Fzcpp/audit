@@ -5034,6 +5034,22 @@ function resolveFlexMain(items, usedFixed, containerMain, growing) {
 }
 
 function justifyOffsets(justify, free, n) {
+  if (free < 0) {
+    // CSS Flexbox §8.1 / Box Alignment §8.2 overflow alignment: negative free
+    // space keeps the main-end and center alignments (and the space-around /
+    // space-evenly fallback to center); flex-start / normal / space-between
+    // fall back to main-start.
+    switch (justify) {
+      case JUSTIFY.FLEX_END:
+        return { lead: free, spacing: 0 };
+      case JUSTIFY.CENTER:
+      case JUSTIFY.SPACE_AROUND:
+      case JUSTIFY.SPACE_EVENLY:
+        return { lead: free / 2, spacing: 0 };
+      default:
+        return { lead: 0, spacing: 0 };
+    }
+  }
   if (!(free > 0)) return { lead: 0, spacing: 0 };
   switch (justify) {
     case JUSTIFY.CENTER:

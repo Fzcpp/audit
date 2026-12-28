@@ -12,7 +12,22 @@
  *   outer/inset shadow 模式下为阴影颜色；渐变颜色与 alpha 完全来自 gradTable stops。
  * - aParams (loc 6)：契约固定 [kind, texOrAtlasPage, auxHandle, flags]。
  * - aExtra (loc 7)：按模式复用（见 EXTRA_SLOTS）：
- *     BOX 普通：[borderWidth, 0, 0, 0]。M996 非均匀逐边边框
+ *     BOX 普通：[borderWidth, borderPattern, 0, 0]。borderPattern 取 EXTRA_SLOTS.borderPattern=1，
+ *       与 BORDER_STYLE 枚举同值（0=实边/none，2=dashed，3=dotted；M1391）。只有虚线/点线
+ *       可见边框写非零，实边/无边框保持 [borderWidth, 0, 0, 0] 逐字节不变。render-plan 在
+ *       非 solid 边框 item 上同时写 `borderStyle` 与显式 `aExtra` 四元组：batch.mjs 的 BOX
+ *       通用路径会把 `extra` 重置为 [borderWidth, 0, 0, 0]，而显式 `aExtra` 路径原样保留，
+ *       因此 renderer repack 不丢样式，也无需新增 flag 位（KNOWN_MASK 维持 0x7ff）。片元
+ *       BOX 分支按 vExtra.y（= aExtra[1]）走 borderPerimeterS + borderDashCoverage 周期
+ *       遮罩：dashed 的 dash=gap=2×borderWidth、dotted 的 dash=gap=borderWidth（CSS px，
+ *       周期分别 4w/2w，1–2px 边框周期 4–8px）；周期由 borderW 推导且下限 0.0001，既不
+ *       额外占槽也不除零。实边走原 combineFillAndBorder 路径，数值不变。非均匀虚线/点线
+ *       （M1391 rework，rev r1 P2）：per-side 宽度改挂空闲的 BOX `aUVRect` 槽
+ *       （[top,right,bottom,left] CSS px，均匀虚线写 [0,0,0,0] sentinel），且 plan item
+ *       不再携带 `borderWidths`，batch.mjs 逐边分解因此不触发、走统一 shader 路径：
+ *       BOX 分支按全盒弧长 borderPerimeterS 取遮罩，但某侧宽度为 0 时该侧不画、
+ *       dash 周期用该侧自身宽度。实边非均匀仍走 batch.mjs 条带分解（逐字节不变）。
+ *       M996 非均匀逐边边框
  *       （border-top:1px、其余 0 等）不在 shader 内展开：打包层
  *       （batch.mjs expandPerSideBorderSpecs）在写入前把逐边宽度分解为
  *       去描边填充副本（宽度 0）+ 每条非零边一条纯填充条带 BOX 实例，
@@ -173,6 +188,17 @@ export const INSTANCE_FLAGS = Object.freeze({
 
 export const INSTANCE_FLAGS_KNOWN_MASK = 0x7ff;
 
+// M1391: BOX border pattern codes packed in aExtra[EXTRA_SLOTS.borderPattern]
+// (vExtra.y in MAIN_FRAGMENT_SHADER). Same numeric values as BORDER_STYLE in
+// air-contracts/style-contract.mjs; kept here as a local table so the shader
+// module stays independent of the style contract import direction.
+export const BORDER_PATTERN = Object.freeze({
+  NONE: 0,
+  SOLID: 1,
+  DASHED: 2,
+  DOTTED: 3,
+});
+
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
 // ClipShapeTableBuilder). Matches air-composite blur.mjs MAX_MASK_POINTS.
@@ -228,6 +254,14 @@ export const EXTRA_SLOTS = Object.freeze({
   outlineWidth: 0,
   outlineOffset: 1,
   borderWidth: 0,
+  // M1391: BOX border style code (0 solid/none, 2 dashed, 3 dotted). GLSL
+  // reads vExtra.y = aExtra[1]; render-plan packs the same slot.
+  borderPattern: 1,
+  // M1391 rework: non-uniform dashed/dotted per-side widths do NOT live in
+  // aExtra (no free aExtra slot on BOX) — render-plan packs them into the
+  // idle BOX aUVRect attribute ([top, right, bottom, left] CSS px; uniform
+  // dashed packs the [0, 0, 0, 0] sentinel). GLSL reads vUVRect in the BOX
+  // branch only when borderPattern is dashed/dotted.
   shadowBlur: 0,
   shadowSpread: 1,
   shadowOffsetX: 2,
@@ -377,6 +411,8 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_GLYPH_GRADIENT_FILL = ${INSTANCE_FLAGS.GLYPH_GRADIENT_FILL};`,
   `const int FLAG_OUTLINE = ${INSTANCE_FLAGS.OUTLINE};`,
   `const int FLAG_FORM_CONTROL = ${INSTANCE_FLAGS.FORM_CONTROL};`,
+  `const int BORDER_PATTERN_DASHED = ${BORDER_PATTERN.DASHED};`,
+  `const int BORDER_PATTERN_DOTTED = ${BORDER_PATTERN.DOTTED};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -507,6 +543,104 @@ export const MAIN_FRAGMENT_SHADER = [
   '  vec4 ringPremul = vec4(bCol.rgb * ringA, ringA);',
   '  vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);',
   '  return ringPremul + fillPart;',
+  '}',
+  '// M1391: masked variant of combineFillAndBorder used for dashed/dotted BOX',
+  '// borders. ringMask scales only the border ring coverage; the fill is painted',
+  '// under the border over the full outer coverage (unitPremulFill * covOuter)',
+  '// so dash gaps and zero-width side bands expose the element background,',
+  '// exactly like the solid path de-bordered fill copy under its strips.',
+  '// ringMask >= 1.0 matches combineFillAndBorder away from AA fringes.',
+  'vec4 combineFillAndBorderMasked(vec4 unitPremulFill, float covOuter, float covInner, float ringMask, float borderW, vec4 bCol) {',
+  '  if (borderW <= 0.0 || bCol.a <= 0.0) {',
+  '    return unitPremulFill * covOuter;',
+  '  }',
+  '  float ringCov = clamp(covOuter - covInner, 0.0, 1.0) * clamp(ringMask, 0.0, 1.0);',
+  '  float ringA = bCol.a * ringCov;',
+  '  vec4 ringPremul = vec4(bCol.rgb * ringA, ringA);',
+  '  vec4 fillPart = (unitPremulFill * covOuter) * (1.0 - ringA);',
+  '  return ringPremul + fillPart;',
+  '}',
+  '// M1391: arc length (device px) along a rounded-rect border perimeter, clockwise',
+  '// from the start of the top edge. Continuous across straight sides and corner arcs;',
+  '// all-zero perimeter returns 0 (caller guards dash coverage on borderW > 0).',
+  'float borderPerimeterS(vec2 p, vec2 halfSize, vec4 radii) {',
+  '  vec2 h = max(halfSize, vec2(0.0));',
+  '  float minH = min(h.x, h.y);',
+  '  float rTL = clamp(radii.x, 0.0, minH);',
+  '  float rTR = clamp(radii.y, 0.0, minH);',
+  '  float rBR = clamp(radii.z, 0.0, minH);',
+  '  float rBL = clamp(radii.w, 0.0, minH);',
+  '  float topLen = max(2.0 * h.x - rTL - rTR, 0.0);',
+  '  float rightLen = max(2.0 * h.y - rTR - rBR, 0.0);',
+  '  float bottomLen = max(2.0 * h.x - rBR - rBL, 0.0);',
+  '  float leftLen = max(2.0 * h.y - rBL - rTL, 0.0);',
+  '  float halfPi = 1.57079632679;',
+  '  float sTR = topLen;',
+  '  float sRight = sTR + halfPi * rTR;',
+  '  float sBR = sRight + rightLen;',
+  '  float sBottom = sBR + halfPi * rBR;',
+  '  float sBL = sBottom + bottomLen;',
+  '  float sLeft = sBL + halfPi * rBL;',
+  '  float sTL = sLeft + leftLen;',
+  '  float perim = sTL + halfPi * rTL;',
+  '  if (perim <= 0.0) {',
+  '    return 0.0;',
+  '  }',
+  '  bool posX = p.x >= 0.0;',
+  '  bool posY = p.y >= 0.0;',
+  '  float ax = abs(p.x);',
+  '  float ay = abs(p.y);',
+  '  float rQuad = posY ? (posX ? rBR : rBL) : (posX ? rTR : rTL);',
+  '  float s = 0.0;',
+  '  if (rQuad > 0.0 && ax > h.x - rQuad && ay > h.y - rQuad) {',
+  '    vec2 c = vec2(posX ? h.x - rQuad : -h.x + rQuad, posY ? h.y - rQuad : -h.y + rQuad);',
+  '    float ang = atan(p.y - c.y, p.x - c.x);',
+  '    if (ang < 0.0) ang += 6.28318530718;',
+  '    if (posY) {',
+  '      if (posX) {',
+  '        s = sBR + rBR * ang;',
+  '      } else {',
+  '        s = sBL + rBL * (ang - halfPi);',
+  '      }',
+  '    } else if (!posX) {',
+  '      s = sTL + rTL * (ang - 3.14159265359);',
+  '    } else {',
+  '      if (ang < 3.0 * halfPi) ang += 6.28318530718;',
+  '      s = sTR + rTR * (ang - 3.0 * halfPi);',
+  '    }',
+  '  } else if (!posY) {',
+  '    if (!posX) {',
+  '      s = (h.y + p.y <= h.x + p.x) ? (p.x + h.x - rTL) : (sLeft + (h.y - rBL - p.y));',
+  '    } else {',
+  '      s = (h.y + p.y <= h.x - p.x) ? (p.x + h.x - rTL) : (sRight + (p.y + h.y - rTR));',
+  '    }',
+  '  } else {',
+  '    if (posX) {',
+  '      s = (h.y - p.y <= h.x - p.x) ? (sBottom + (h.x - rBR - p.x)) : (sRight + (p.y + h.y - rTR));',
+  '    } else {',
+  '      s = (h.y - p.y <= h.x + p.x) ? (sBottom + (h.x - rBR - p.x)) : (sLeft + (h.y - rBL - p.y));',
+  '    }',
+  '  }',
+  '  return mod(s, perim);',
+  '}',
+  '// M1391: dashed/dotted border mask from borderPattern (vExtra.y = aExtra[1]).',
+  '// dashed: dash = gap = 2 * borderPx (period 4w); dotted: dash = gap = borderPx',
+  '// (period 2w). period is floored at 0.0001 so mod() never sees zero, and the',
+  '// +0.5 device-px ramp softens both dash ends. Any other pattern returns 1.0.',
+  'float borderDashCoverage(float arcPx, float borderPx, int pattern) {',
+  '  if (pattern != BORDER_PATTERN_DASHED && pattern != BORDER_PATTERN_DOTTED) {',
+  '    return 1.0;',
+  '  }',
+  '  float bw = max(borderPx, 0.0);',
+  '  if (bw <= 0.0) {',
+  '    return 1.0;',
+  '  }',
+  '  float unit = (pattern == BORDER_PATTERN_DOTTED) ? 1.0 : 2.0;',
+  '  float dashLen = unit * bw;',
+  '  float gapLen = unit * bw;',
+  '  float period = max(dashLen + gapLen, 0.0001);',
+  '  float t = mod(arcPx, period);',
+  '  return clamp(min(t, dashLen - t) + 0.5, 0.0, 1.0);',
   '}',
   '// M788: concrete clip-path coverage at a layout-frame point. The shape',
   '// lives in the clip data texture row int(vClipSlot + 0.5) (batch.mjs',
@@ -733,7 +867,35 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
-  '    vec4 outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor) * clipCov;',
+  '    int borderPattern = int(vExtra.y + 0.5);',
+  '    // M1391: dashed/dotted border ring (vExtra.y = aExtra[1] borderPattern).',
+  '    // M1391 rework: non-uniform widths ride vUVRect [top,right,bottom,left] CSS px',
+  '    // ([0,0,0,0] sentinel = uniform). A side paints only when its width > 0, and',
+  '    // the dash period uses that side width on the full-box arc; the covInner ring',
+  '    // (max borderW) keeps side seams hard while outer/inner edges stay AA.',
+  '    vec4 outC;',
+  '    if (borderW > 0.0 && (borderPattern == BORDER_PATTERN_DASHED || borderPattern == BORDER_PATTERN_DOTTED)) {',
+  '      vec4 sideW = vUVRect * uDpr;',
+  '      bool uniformW = sideW.x == sideW.y && sideW.y == sideW.z && sideW.z == sideW.w;',
+  '      float ringMask = 0.0;',
+  '      if (uniformW) {',
+  '        ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
+  '      } else if (vBorderColor.a > 0.0) {',
+  '        vec2 lp = vLocalPx + vHalfSizePx;',
+  '        float arc = borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx);',
+  '        vec4 sd4 = vec4(lp.y, vHalfSizePx.x * 2.0 - lp.x, vHalfSizePx.y * 2.0 - lp.y, lp.x);',
+  '        for (int side = 0; side < 4; side++) {',
+  '          float sw = sideW[side];',
+  '          if (sw <= 0.0 || sd4[side] > sw) continue;',
+  '          float sideMask = borderDashCoverage(arc, sw, borderPattern);',
+  '          if (sideMask > ringMask) ringMask = sideMask;',
+  '        }',
+  '        if (covOuter - covInner <= 0.0) ringMask = 0.0;',
+  '      }',
+  '      outC = combineFillAndBorderMasked(toPremul(vColor), covOuter, covInner, ringMask, borderW, vBorderColor) * clipCov;',
+  '    } else {',
+  '      outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor) * clipCov;',
+  '    }',
   '    if (outC.a <= 0.0) {',
   '      discard;',
   '    }',
@@ -909,6 +1071,106 @@ export function radialGradientT(localRelX, localRelY, centerOffsetX, centerOffse
   const radX = Math.max(finiteNumber(rx, 0), 0.0001);
   const radY = Math.max(finiteNumber(ry, 0), 0.0001);
   return Math.hypot(dx / radX, dy / radY);
+}
+
+// M1391: CPU mirrors of the BOX border-pattern GLSL helpers
+// (borderPerimeterS / borderDashCoverage) and the packed slot contract. All
+// lengths are device px exactly like the shader (vLocalPx, vHalfSizePx and
+// radiiPx = CSS px * uDpr). `borderDashPattern` returns the CSS-px-derived
+// dash/gap/period for one border width (dashed: 2w/2w -> period 4w; dotted:
+// w/w -> period 2w), floored at 0.0001 like the GLSL max().
+export function normalizeBorderPattern(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const code = Math.round(value);
+    if (code === BORDER_PATTERN.DASHED || code === BORDER_PATTERN.DOTTED || code === BORDER_PATTERN.SOLID) return code;
+    return BORDER_PATTERN.NONE;
+  }
+  if (typeof value === 'string') {
+    const key = value.trim().toLowerCase();
+    if (key === 'dashed') return BORDER_PATTERN.DASHED;
+    if (key === 'dotted') return BORDER_PATTERN.DOTTED;
+    if (key === 'solid') return BORDER_PATTERN.SOLID;
+  }
+  return BORDER_PATTERN.NONE;
+}
+
+export function borderDashPattern(borderWidthPx, pattern) {
+  const code = normalizeBorderPattern(pattern);
+  const bw = Math.max(finiteNumber(borderWidthPx, 0), 0);
+  if ((code !== BORDER_PATTERN.DASHED && code !== BORDER_PATTERN.DOTTED) || bw <= 0) {
+    return { pattern: code, dashPx: 0, gapPx: 0, periodPx: 0 };
+  }
+  const unit = code === BORDER_PATTERN.DOTTED ? 1 : 2;
+  const dashPx = unit * bw;
+  const gapPx = unit * bw;
+  return { pattern: code, dashPx, gapPx, periodPx: Math.max(dashPx + gapPx, 0.0001) };
+}
+
+export function borderDashCoverage(arcPx, borderPx, pattern) {
+  const code = normalizeBorderPattern(pattern);
+  if (code !== BORDER_PATTERN.DASHED && code !== BORDER_PATTERN.DOTTED) return 1;
+  const pat = borderDashPattern(borderPx, code);
+  if (!(pat.periodPx > 0)) return 1;
+  const arc = finiteNumber(arcPx, 0);
+  const t = arc - Math.floor(arc / pat.periodPx) * pat.periodPx;
+  return Math.min(1, Math.max(0, Math.min(t, pat.dashPx - t) + 0.5));
+}
+
+export function borderPerimeterS(localX, localY, halfW, halfH, radii) {
+  const lx = finiteNumber(localX, 0);
+  const ly = finiteNumber(localY, 0);
+  const hx = Math.max(finiteNumber(halfW, 0), 0);
+  const hy = Math.max(finiteNumber(halfH, 0), 0);
+  const rawRadii = Array.isArray(radii) && radii.length >= 4 ? radii : [0, 0, 0, 0];
+  const minH = Math.min(hx, hy);
+  const clampR = (v) => Math.min(Math.max(finiteNumber(v, 0), 0), minH);
+  const rTL = clampR(rawRadii[0]);
+  const rTR = clampR(rawRadii[1]);
+  const rBR = clampR(rawRadii[2]);
+  const rBL = clampR(rawRadii[3]);
+  const topLen = Math.max(2 * hx - rTL - rTR, 0);
+  const rightLen = Math.max(2 * hy - rTR - rBR, 0);
+  const bottomLen = Math.max(2 * hx - rBR - rBL, 0);
+  const leftLen = Math.max(2 * hy - rBL - rTL, 0);
+  const halfPi = Math.PI / 2;
+  const sTR = topLen;
+  const sRight = sTR + halfPi * rTR;
+  const sBR = sRight + rightLen;
+  const sBottom = sBR + halfPi * rBR;
+  const sBL = sBottom + bottomLen;
+  const sLeft = sBL + halfPi * rBL;
+  const sTL = sLeft + leftLen;
+  const perim = sTL + halfPi * rTL;
+  if (perim <= 0) return 0;
+  const posX = lx >= 0;
+  const posY = ly >= 0;
+  const ax = Math.abs(lx);
+  const ay = Math.abs(ly);
+  const rQuad = posY ? (posX ? rBR : rBL) : (posX ? rTR : rTL);
+  let s;
+  if (rQuad > 0 && ax > hx - rQuad && ay > hy - rQuad) {
+    const cx = posX ? hx - rQuad : -hx + rQuad;
+    const cy = posY ? hy - rQuad : -hy + rQuad;
+    let ang = Math.atan2(ly - cy, lx - cx);
+    if (ang < 0) ang += 2 * Math.PI;
+    if (posY) {
+      if (posX) s = sBR + rBR * ang;
+      else s = sBL + rBL * (ang - halfPi);
+    } else if (!posX) {
+      s = sTL + rTL * (ang - Math.PI);
+    } else {
+      if (ang < 3 * halfPi) ang += 2 * Math.PI;
+      s = sTR + rTR * (ang - 3 * halfPi);
+    }
+  } else if (!posY) {
+    if (!posX) s = (hy + ly <= hx + lx) ? (lx + hx - rTL) : (sLeft + (hy - rBL - ly));
+    else s = (hy + ly <= hx - lx) ? (lx + hx - rTL) : (sRight + (ly + hy - rTR));
+  } else if (posX) {
+    s = (hy - ly <= hx - lx) ? (sBottom + (hx - rBR - lx)) : (sRight + (ly + hy - rTR));
+  } else {
+    s = (hy - ly <= hx + lx) ? (sBottom + (hx - rBR - lx)) : (sLeft + (hy - rBL - ly));
+  }
+  return s - perim * Math.floor(s / perim);
 }
 
 // M981: CPU mirror of sampleGradientPremul over an in-memory stop list
