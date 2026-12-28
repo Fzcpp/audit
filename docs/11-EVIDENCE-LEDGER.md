@@ -16,6 +16,23 @@
 | 脏域与运行时一致性（M1493） | 独立评审 68 步随机序列（350 节点）全步比对：脏域帧所有盒、plan items（paint/color/matrix）与 text runs 与全新全量重算每步一致；`:hover`/`:focus` 伪类重绘通过 | 纯 Node 随机差分 oracle（非 GPU 像素与帧耗时测量） |
 | 已合入的渲染基础件计数/测试证据 | `air-composite` 626/626（M1499 合入后实测）；`air-webhost` 739/739（M1508 合入后实测，`boxShadow` 等从 `'none'` 修正为真实解析字符串）；`air-web-boot` 559/559 在主干 `tower-base` 抽检通过（M1492 步长 40 残留已在 PR #255 修净） | 纯 Node 套件；其中 `boxShadow` 等为纯 Node webhost 计算样式，非浏览器截图 |
 
+### 0.1b 2026-12-29 第二波（PR #255–#262）证据对照表
+
+> 基点 `Fzcpp/audit` `main` = `d0f6bcd78`（PR #262 合入提交）。每行含 PR/merge sha、测试命令的真实数字、产物字节/sha 与诚实边界；预算常量（bundle 3.85 MiB 目标、wasm 旧预算 584,723 B）一律未改。
+
+| PR / merge sha | 做了什么 | 测试命令与真实数字（分支/合入时实测） | 产物与诚实边界 |
+|---|---|---|---|
+| #255 `d1e0d715` | 拓扑统一 + bundle 依赖收敛（文本关键词三组收敛到 `values.mjs` 单一导出；parity-only 发射器移出核心 `resolver`） | CI `scope-guard`/`directed-tests`/`kernel-gate` 全 `success`；本地 947 文件分 5 批串行：11,679 tests / 11,668 pass / 0 fail / 11 skipped，批退出码全 0 | bundle 3,906,776 B（89 bundled，92 loaded / 3 pruned）；3.85 MiB 目标与硬门不变 |
+| #256 `826e1d86` | ADR-028 + 全量文档（过渡现状 vs 终态目标分界） | 文档 PR，走 CI 三检查 | 无代码产物；`main` 坐标推进至含 ADR-028 文档集 |
+| #257 `946e61ab` | 覆盖层抗 rAF 饥饿修复 + 视觉门同帧快照 | 分支/CI 定向测试全绿（见 PR 记录） | 覆盖层在 rAF 饥饿下同帧快照取证；不升级为性能门结论 |
+| #258 `2f6abe93` | 唯一本地工作区 = 低层 submodule `lowpoly-game/audit`，未合历史归档到 GitHub `archive/*` | 远端 sha 逐一核对一致 | `D:/Projects2027` 顶层 `audit*` 目录已清理；本机唯一工作区纪律生效 |
+| #259 `f15fa5e8` | 浏览器采样测量闭环：capture 超时/步进透传、partial 保留、timings 实测字段 `frameMs`/`layoutMs`/`glUploadMs`/`drawMs`/`planMs`/`backdropMs`/`wallToSettled`，不可测 `null` | 纯 Node 685/685 | 字段存在性为代码实证；`windowValid=true` 正式 A/B 账本仍未产出【未证实待验】 |
+| #260 `0669150a` | Phase B：`resolver` 运行时发射 `StyleRecord v2`（128×u32）+ typed side 表，缓存盖章 `node.styleRecordV2`；`style-side-tables.mjs` 拆 `-core`/`-validate`/`-codec`/`-schema`（facade 60 旧 export） | `air-contracts`+`air-style` 1106/1106；wx bundle+minify 18/18 | bundle 4,018,967 B ≤ 3.85 MiB 目标（4,037,017），95 loaded / 3 pruned / 92 bundled；rev-0 不可表示节点（双 shadow、grid 双轴、flex-basis:content、clip %/edge+offset、无名 animation 等）返回 `styleRecordV2=null`+error、v1 不变；v1 消费者未切换、`STYLE_STRIDE_U32=80` 保留 |
+| #261 `fefa4396` | Phase C Rust ABI v2：`v2_abi.rs` 新增 29 个 `#[no_mangle] air_layout_*`（+旧 26 = 55 exports，0 imports）；`wx-wasm-loader.mjs` profile 同步 55 | `cargo test` 555/0；kernel 107/107；platform-wx 387/387 | wasm 954,531 B；**超旧预算 584,723 B（+369,808 B），主因 `Engine<S: LayoutSource>` 对 v1（AuditSource）与 v2（V2Source）双单态化，属 v1+v2 暂时并存，未改预算数值**；JS 硬切删 v1 后回落 ≤550 KB 为待实测预期【未证实待验】 |
+| #262 `d0f6bcd7` | Phase C Rust 布局语义：M1503（flex auto-min / §9.7 冻结分配 / `overflow: clip`）与 M1505（块 margin 折叠、空块 collapse-through、inline strut 共享基线、`vertical-align` 全值）直接移植进 Rust `layout/`；新增 29 Rust 单测（`phase_c_semantics_tests.rs`，`#[cfg(test)]` 不进 wasm） | `cargo test` 584/0；kernel 107/107；platform-wx loader/boot 26/26 | wasm **964,250 B / 55 exports**，sha256 `85ccae206c1a32e69ade7fb9fd65b21f6845e571c739f966534647ddc82824a0`；`inline-block-siblings` 根盒由旧基线 27.36 有意冻结为 28.2（0.05px 容差未改）；残余：v2 typed style `vertical-align` 仅 8 关键字；`block_fill` 连续多 inline 子盒混排未重构 |
+
+进行中（未合入，不记入上表完成项）：V2LayoutDriver 收尾（sticky/pseudo/clip/FontAsset 接线，worktree `phase-c-rust-v2-driver`）；Phase D 统一 WebGL2 pass 图重写（M1511 语义将被吸收）；Phase C JS 硬切（未开始，JS 仍用 `js-layout.mjs`/`engine.mjs`）。
+
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
 | 目标项 | 现状结论 | 原因与已有事实边界 |
@@ -24,7 +41,7 @@
 | M1 冷挂载 ≤20ms / M2 冷切 `frameMs` ≤20–25ms、`wallToSettled` ≤40–50ms | **未通过** | 旧 `mountIR` 原型非独占窗 `syncMs` 23.7ms（DPR1 中位）与 own-rust 远程无效窗 57.8/62.7ms 均 >20ms 且非当前 AIR1 直驱；当前 AIR1 尚无干净窗正式挂载读数 |
 | 高负载 + SwiftShader 下的单格浏览器采集 | **未通过（卡死/超时实录）** | 2026-12-29 高并发 CPU 满载下：AIR clash battle ~26 min 主进程退出（DevTools 端口拒连，孤儿渲染进程自旋，由 Chief 精确清 PID 恢复 Chrome=0）；加固 driver 后 `brick-breaker level-1` canary attempt 1 撞 480s 硬看门狗超时（看门狗与孤儿清理有效 `chromeAfter=0`），attempt 2 被 agent 2h 超时打断。对比参考：原版 clash battle 黄金采集单格 `durationMs=71,587ms`（同样 `windowValid=false`）。解释：软光栅下 JS 布局/DOM shim/全屏 FBO 每帧总开销大 + 负载争抢；非干净硬件 GPU 正式结论 |
 | 18 格对局像素对拍（含 M1485/M1492 等修复后的新结果） | **未完成（M1496 `paused`）** | 旧 M1457 轮参考结果（2026-12-28，当时未含后续修复，`windowValid=false, perfClaim=false`）：完成配对屏 tol24 如 brick-breaker level-1 **1.0692%**、fruit-ninja gameplay **0.9359%**、flippy-knife gameplay **0.9268%**（相位差嫌疑）、random-dice difficulty **4.0356%**、brick-breaker level-select **2.7846%**，crossy gameplay **30.9582%**（3D 世界桥接差异），clash deck 与 sheep board 走 fallback 对（14.95% / 20.23%，非硬门通过）。新修复后的 18 格重测**未产出** |
-| 未合分支上的布局/合成修复（M1503/M1505/M1511） | **不在 `main`（代码完成，分支自测过，未独立复审）** | M1503 `f4f51018`（`air-layout` 842/842）、M1505 `f956b88a`（`air-layout` 844/844、`air-web-boot` 559/559，打砖块面板高 366.2 vs Chrome 367 来自分支自测）、M1511 `cf32bc5b`（各分支套件全绿）。引用时必须标「分支自测、未合入 `main`」 |
+| 未合分支上的布局/合成修复（M1511）与在途工作 | **不在 `main`（M1503/M1505 语义已由 PR #262 移植进 Rust 主线；M1511 代码完成、分支自测过，未独立复审）** | M1511 `cf32bc5b`（各分支套件全绿，待 Phase D 吸收）；V2LayoutDriver 收尾与 Phase D 统一 pass 图在途、Phase C JS 硬切未开始。引用 M1511 时必须标「分支自测、未合入 `main`」 |
 | 微信模拟器（L3）与真机（L4）运行 `wx-air-boot` | **未验证（【未证实待验】）** | M1491 只到 L1-static + mock-wx `vm` 层；平台坑清单（`WXWebAssembly` 包路径/iOS Promise 宏任务/JSVM 禁 eval/WebGL2 ≥2.24.0 与 iOS 高性能实例限制）见 `docs/07`，终验待用户主导 |
 
 ---

@@ -2,7 +2,7 @@
 
 `audit` 是面向 `lowpoly-game` **9 款 Web 游戏**的新一代**纯 WebGL2、零 DOM 显示依赖**渲染/适配引擎。终态形态为**同一套引擎核心同时运行在微信小游戏分包合集与浏览器**（仅底层宿主接口适配层不同），以**原版 Chrome 运行同一游戏源码的真实结果**作为几何、像素与行为基准（Oracle）。
 
-> **当前阶段一句话（2026-12-29，核对基点 `Fzcpp/audit` `main`）**：`audit` 正处于从「JS DOM shim + JS 布局 + 多模式过渡管线」向「无妥协终态（Rust wasm ABI v2 布局 + `StyleRecord v2` + 单一 WebGL2 pass 图 + 预烘焙资产）」切换的**过渡期中段**。单 `VirtualDocument` 单树与微信 `wx-air-boot` 入口单栈已经切到终态骨架；浏览器和微信运行链的布局目前仍是 JS `src/air-layout/js-layout.mjs`，统一 pass 图、v2 样式消费者切换与 Rust wasm `air_layout_*` 导出硬切尚未完成。
+> **当前阶段一句话（2026-12-29，核对基点 `Fzcpp/audit` `main` `d0f6bcd7`，PR #262）**：`audit` 正处于从「JS DOM shim + JS 布局 + 多模式过渡管线」向「无妥协终态（Rust wasm ABI v2 布局 + `StyleRecord v2` + 单一 WebGL2 pass 图 + 预烘焙资产）」切换的**过渡期中段**。单 `VirtualDocument` 单树与微信 `wx-air-boot` 入口单栈已经切到终态骨架；Phase B `StyleRecord v2` 运行时发射与 Phase C Rust ABI v2 导出（55 exports）、M1503/M1505 Rust 布局语义均已落盘，但浏览器和微信运行链的布局目前仍是 JS `src/air-layout/js-layout.mjs`，统一 pass 图、v2 样式消费者切换与 JS 硬切删旧导出尚未完成。
 
 - 许可证：**PolyForm Noncommercial 1.0.0**（`PolyForm-Noncommercial-1.0.0`；`LICENSE` 正文与主仓 `lowpoly-game` 的 `LICENSE` 一致）。`package.json` `private: true` 仅防误发 npm，GitHub 仓本身为公开开源仓（ADR-022）。
 - 主开发仓（唯一开发主干）：GitHub [`Fzcpp/audit`](https://github.com/Fzcpp/audit)（`main` 分支受保护，日常开发直接在 `Fzcpp/audit` 的短命分支上 PR 合入 `main`，见 **ADR-027**）。
@@ -16,12 +16,12 @@
 | 子系统 | 终态目标（无妥协唯一事实源） | 当前过渡形态现状（`main` 实证） |
 |---|---|---|
 | 文档树 | 唯一 `VirtualDocument` | ✅ 已到终态：树 B 与 `doc-sync.mjs` 已物理删除，单通道 dirty |
-| 样式 | `air-style` 唯一解析器 + `StyleRecord v2`（128×u32）+ 12 类 typed side 表，零字符串下游 | 🟡 过渡期：解析器持续归一到 `values.mjs`；v2 编码/side 表/parity 已存在，但运行链仍读 `STYLE_STRIDE_U32 = 80` 的 v1 槽、`BoxExtras` 与 side getter |
-| 布局 | Rust `audit-layout-kernel` wasm ABI v2 增量持久内核（Web/微信同一份 wasm），零 JS 测宽回调、禁 0.5em 猜宽 | 🟡 最大过渡件：运行链仍用 `js-layout.mjs`（约 8,808 行）与 `engine.mjs`；Rust ABI v2 内部模块（`v2_abi.rs`、`v2_session.rs`、`v2_layout_driver.rs`、`font_advance.rs`、`font_run_bridge.rs`、`pseudo_box.rs` 等）已合入但**未开 `air_layout_*` wasm 导出、未接入运行链**；dist 内核 wasm 当前 26 exports / 548,830 B |
-| 渲染 pass | 唯一 WebGL2 pass 图 + `validateSceneStrict` fail-closed；无三模式机、无离屏隔离桥、无 classic post-draw 回退 | 🟡 椭圆四角 SDF（44 浮点实例 ABI）、二维高斯 box-shadow、精确 FBO、组隔离等已合入；`present-split.mjs`、`canvas-backend.mjs` 隔离桥与三模式机仍在；`stencil-clip.mjs` 尚未接消费者；backdrop pass 序修复（M1511）尚在分支待评审 |
+| 样式 | `air-style` 唯一解析器 + `StyleRecord v2`（128×u32）+ 12 类 typed side 表，零字符串下游 | 🟡 过渡期：解析器持续归一到 `values.mjs`；**运行时发射已落盘（PR #260）**：`resolver` 发射 v2 + typed side 表并缓存到 `node.styleRecordV2`，`style-side-tables` 已拆四模块（facade 保持 60 旧 export）；但运行链仍读 `STYLE_STRIDE_U32 = 80` 的 v1 槽、`BoxExtras` 与 side getter，v1 消费者尚未切换 |
+| 布局 | Rust `audit-layout-kernel` wasm ABI v2 增量持久内核（Web/微信同一份 wasm），零 JS 测宽回调、禁 0.5em 猜宽 | 🟡 最大过渡件：运行链仍用 `js-layout.mjs`（约 8,808 行）与 `engine.mjs`；Rust ABI v2 内部模块（`v2_abi.rs`、`v2_session.rs`、`v2_layout_driver.rs`、`font_advance.rs`、`font_run_bridge.rs`、`pseudo_box.rs` 等）已合入，**`air_layout_*` 导出已落盘（PR #261：29 新 + 旧 26 = 55 exports / 0 imports）、M1503/M1505 布局语义已入 Rust（PR #262）但未接入运行链**；dist 内核 wasm 当前 55 exports / 964,250 B（v1+v2 双单态化暂时超旧预算，JS 硬切删 v1 后预计回落 ≤550 KB 待实测） |
+| 渲染 pass | 唯一 WebGL2 pass 图 + `validateSceneStrict` fail-closed；无三模式机、无离屏隔离桥、无 classic post-draw 回退 | 🟡 椭圆四角 SDF（44 浮点实例 ABI）、二维高斯 box-shadow、精确 FBO、组隔离等已合入；`present-split.mjs`、`canvas-backend.mjs` 隔离桥与三模式机仍在；`stencil-clip.mjs` 尚未接消费者；backdrop pass 序修复（M1511）停在分支，待在途 Phase D 统一 pass 图重写吸收 |
 | 字体 | 离线烘焙 FontAsset 随分包下发，Rust 内选面测宽 + 同源图集光栅 | 🟡 FontAsset 运行解码（`font-asset.mjs`）、Rust 解码与字链测宽桥已合入；全量替换 JS 测宽链并随包默认烘焙未完成 |
 | 预烘焙 | 离线规则表/模板 IR/FontAsset，运行期直载同 schema | 🟡 `precompiledRules`（APR1）支持 opt-in 加载且 fail-closed；默认 boot 仍现场 `compileCssTextsToRules`，APR1 不含 `@keyframes`（需显式 provider） |
-| 微信入口与包形态 | 薄启动主包 + 共享引擎普通分包 + wasm 分包（单实例共享）+ 各游戏数据分包 | ✅ 入口已切 `createWxAirBoot`：主包 ~17.8 KB，引擎 bundle 3,906,776 B（92 loaded / 3 pruned / 89 bundled），`audit-wasm` ~725 KB；`vm` `strings:false` 下 mock-wx 实测 `drawCalls>0`。**未做 L3 模拟器 / L4 真机验证** |
+| 微信入口与包形态 | 薄启动主包 + 共享引擎普通分包 + wasm 分包（单实例共享）+ 各游戏数据分包 | ✅ 入口已切 `createWxAirBoot`：主包 ~17.8 KB，引擎 bundle 4,018,967 B（PR #260 后，95 loaded / 3 pruned / 92 bundled，≤ 3.85 MiB 目标），`audit-wasm` 含双 wasm；`vm` `strings:false` 下 mock-wx 实测 `drawCalls>0`。**未做 L3 模拟器 / L4 真机验证** |
 
 ### 宿主与平台定位（ADR-025 / ADR-026 / ADR-027 / ADR-028）
 
