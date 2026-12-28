@@ -138,18 +138,33 @@ jobs:
               "crates/audit-layout-kernel/target/wasm32-unknown-unknown/release/audit_layout_kernel.wasm",
               "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
             ];
-            const required = ["memory", "audit_output_stride", "audit_status", "audit_session_new"];
+            const required = [
+              "memory",
+              "air_layout_abi_version",
+              "air_layout_session_new",
+              "air_layout_session_free",
+              "air_layout_set_tree",
+              "air_layout_relayout",
+              "air_layout_output_stride",
+              "air_layout_output_count",
+            ];
             for (const p of targets) {
               const bytes = readFileSync(p);
               const names = new Set(WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name));
               for (const name of required) {
                 if (!names.has(name)) throw new Error(p + " missing export " + name);
               }
+              for (const name of names) {
+                if (name.startsWith("audit_")) throw new Error(p + " unexpected legacy export " + name);
+              }
               const { instance } = await WebAssembly.instantiate(bytes, {});
-              const stride = instance.exports.audit_output_stride();
-              if (!(stride > 0)) throw new Error(p + " audit_output_stride()=" + stride + " not positive");
-              const sessionStatus = instance.exports.audit_session_new(990001, 400, 300, 1);
-              if (sessionStatus !== 0) throw new Error(p + " audit_session_new(valid viewport)=" + sessionStatus + " expected 0");
-              console.log("[pr-gate] kernel-gate wasm smoke PASS " + p + " bytes=" + bytes.length + " stride=" + stride);
+              const abi = instance.exports.air_layout_abi_version();
+              if (abi !== 2) throw new Error(p + " air_layout_abi_version()=" + abi + " expected 2");
+              const stride = instance.exports.air_layout_output_stride();
+              if (!(stride > 0)) throw new Error(p + " air_layout_output_stride()=" + stride + " not positive");
+              const handle = instance.exports.air_layout_session_new();
+              if (!(handle > 0)) throw new Error(p + " air_layout_session_new()=" + handle + " expected non-zero handle");
+              instance.exports.air_layout_session_free(handle);
+              console.log("[pr-gate] kernel-gate wasm smoke PASS " + p + " bytes=" + bytes.length + " exports=" + names.size + " abi=" + abi + " stride=" + stride);
             }
           '

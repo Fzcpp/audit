@@ -82,9 +82,12 @@ test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rus
   assert.match(kernelGate, /rustup run stable cargo build --release --target wasm32-unknown-unknown --manifest-path crates\/audit-layout-kernel\/Cargo\.toml --locked/);
   assert.match(kernelGate, /target\/wasm32-unknown-unknown\/release\/audit_layout_kernel\.wasm/);
   assert.match(kernelGate, /crates\/audit-layout-kernel\/dist\/audit_layout_kernel\.wasm/);
-  assert.match(kernelGate, /audit_output_stride/);
-  assert.match(kernelGate, /audit_status/);
-  assert.match(kernelGate, /audit_session_new/);
+  assert.match(kernelGate, /air_layout_output_stride/);
+  assert.match(kernelGate, /air_layout_abi_version/);
+  assert.match(kernelGate, /air_layout_session_new/);
+  assert.match(kernelGate, /air_layout_session_free/);
+  assert.doesNotMatch(kernelGate, /audit_session_new/);
+  assert.doesNotMatch(kernelGate, /audit_output_stride/);
   assert.doesNotMatch(kernelGate, /(sha256|md5)\s*[-=]/i);
 });
 
