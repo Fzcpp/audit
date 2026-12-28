@@ -320,6 +320,12 @@ function staticMemberName(member) {
   return null;
 }
 
+function isFunctionPrototypeMember(node, parent) {
+  if (!node || node.type !== 'Identifier' || node.name !== 'Function') return false;
+  if (!parent || parent.type !== 'MemberExpression' || parent.object !== node) return false;
+  return staticMemberName(parent) === 'prototype';
+}
+
 function staticPropertyKeyName(prop) {
   if (!prop || prop.type !== 'Property') return null;
   if (!prop.computed && prop.key && prop.key.type === 'Identifier') return prop.key.name;
@@ -539,7 +545,7 @@ function walkAst(root, policies, collector) {
         const isNewCallee = parent && parent.type === 'NewExpression' && parent.callee === node;
         if (name === 'eval' && !isCallCallee) {
           collector.push('no-eval', node.loc.start.line, node.loc.start.column + 1, node.start);
-        } else if (name === 'Function' && !isCallCallee && !isNewCallee) {
+        } else if (name === 'Function' && !isCallCallee && !isNewCallee && !isFunctionPrototypeMember(node, parent)) {
           collector.push('no-new-function', node.loc.start.line, node.loc.start.column + 1, node.start);
         } else if (name === TD_NAME) {
           collector.push('no-text-decoder', node.loc.start.line, node.loc.start.column + 1, node.start);
@@ -1018,6 +1024,7 @@ function walkTokens(tokens, policies, collector, source) {
 
       if (name === 'Function') {
         if (afterDot) continue;
+        if (readStaticMemberAfter(tokens, i)?.name === 'prototype') continue;
         const prevIsNew = prev && prev.type.keyword === 'new';
         if (prevIsNew) {
           collector.pushAtOffset('no-new-function', prev.start);

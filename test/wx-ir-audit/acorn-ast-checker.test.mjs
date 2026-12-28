@@ -165,6 +165,18 @@ test('AST rules exclude member properties, object keys, strings, templates, and 
   assertRealCliClean(`const obj = { eval: 1 }; obj.${EVAL_NAME}(1);\nconst CodecRef = obj.${TD};\nconst k = CodecRef;`, 'member properties not reported');
   assertRealCliClean(`const t = \`template ${'${'}1 + 2} ${EVAL_CALL} ${TD}\`; const v = t;`, 'template text vs expr');
 
+  assertRealCliClean([
+    `Function.prototype.toString.call(function sample() {});`,
+    `const srcOf = Function.prototype.toString; srcOf.call(sampleFn);`,
+    `Function['prototype'].toString.call(sampleFn);`,
+    `const proto = Function.prototype;`,
+  ].join('\n'), 'Function.prototype.toString source read is not the Function constructor');
+
+  assertRealCliViolation(`Function.prototype.toString.call(sampleFn); const F = ${NEW_FN}('x');`, [{ rule: 'no-new-function', line: 1 }], 'constructor use after prototype read still caught');
+  assertRealCliViolation(`Function['call'](null, 'x');`, [{ rule: 'no-new-function', line: 1 }], 'computed Function.call apply still caught');
+  assertRealCliViolation(`const FRef = ${FN_NAME};`, [{ rule: 'no-new-function', line: 1 }], 'bare indirect Function reference still caught');
+  assertRealCliViolation(`Function.call(null, 'x');`, [{ rule: 'no-new-function', line: 1 }], 'Function.call apply still caught');
+
   assertRealCliViolation(`const Codec = ${TD}; new Codec();`, [{ rule: 'no-text-decoder', line: 1, col: 15 }], 'indirect native decoder identifier reference caught');
   assertRealCliViolation('import("./x.mjs");', [{ rule: 'no-dynamic-import', line: 1, col: 1 }], 'dynamic import reported');
 });

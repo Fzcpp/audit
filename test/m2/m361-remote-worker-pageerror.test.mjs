@@ -876,6 +876,8 @@ const EXPECTED_STAGING = Object.freeze([
   'tools/m2/formal-gate-schema.mjs',
   'tools/m2/trajectories.mjs',
   'tools/m1/formal-gate-schema.mjs',
+  'tools/m1/boot-prewarm-disclosure.mjs',
+  'tools/mountir/boot-prewarm-manifest.mjs',
   'src/perf-gate/evaluator.mjs',
   'src/perf-gate/window-validator.mjs',
 ]);
