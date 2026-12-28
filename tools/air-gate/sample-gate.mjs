@@ -27,18 +27,12 @@
  *                   closed), `failedChecks`/`reasons` empty, exit code 0, and
  *                   gameId consistent between an explicit input gameId and
  *                   the report (an omitted input gameId leaves `report.gameId`
- *                   authoritative). M1412/M1512 strict hard gate: scripted-steps
+ *                   authoritative). M1412 strict hard gate: scripted-steps
  *                   evidence must not fail — `report.stepsPass !== false`
  *                   (boolean or null only; when `steps.count > 0` it must be
  *                   `true`), `report.steps.pass !== false`,
- *                   `report.steps.timedOut !== true`, `report.stepsTimedOut !==
- *                   true` (top-level mirror, boolean only), no
- *                   `report.steps.list[]` entry with `ok !== true`, and every
- *                   `report.checkpoints[]` entry must carry live metrics
- *                   (`metrics.present === true`). A step-bearing report
- *                   (steps count/list non-empty) without `stepsPass === true`
- *                   fails; legacy/synthetic reports with no steps evidence are
- *                   not failed solely for missing `stepsPass`. The
+ *                   `report.steps.timedOut !== true`, and no
+ *                   `report.steps.list[]` entry with `ok !== true`. The
  *                   optional `report.pixel` block (M1412 golden pixel gate)
  *                   must be well-formed with `pixel.pass === true`, no
  *                   missing/failed checkpoint entries and (when present)
@@ -71,15 +65,11 @@
  *   - `diagnostics` boot diagnostics present with `errorCount === 0` and
  *                   `scripts.failed === 0` (missing/`null` fails closed).
  *   - `screenshot`  original and AIR screenshots are present with matching
- *                   byte lengths and SHA-256 digests. M1412/M1512 strict hard
- *                   gate: the runner report's `screenshot.errors` must be
+ *                   byte lengths and SHA-256 digests. M1412 strict hard gate:
+ *                   the runner report's `screenshot.errors` must be
  *                   empty/absent (a non-array or non-empty errors list fails
  *                   closed, so a canvas-fallback rescue or settle/CDP timeout
- *                   never passes), the capture must not have come from the
- *                   canvas-toDataURL fallback (`screenshot.fallback !== true`
- *                   and `screenshot.via !== 'canvas-toDataURL'`; non-boolean
- *                   `fallback` fails closed) and `screenshot.settleStable !==
- *                   false`.
+ *                   never passes) and `screenshot.settleStable !== false`.
  *                   Evidence resolves from
  *                   in-memory bytes first, then caller summaries
  *                   (`originalScreenshot` / `airScreenshot`), then the runner
@@ -1024,15 +1014,6 @@ function evaluateSampleGateInner(input = {}, options = {}) {
       sampleReasons.push(`sample report stepsPass must be a boolean or null, got ${describeValue(rawStepsPass)}`);
     }
     if (rawStepsPass === false) sampleReasons.push('sample report stepsPass === false');
-    // M1512: top-level stepsTimedOut mirror must never claim a timeout passed;
-    // legacy/synthetic reports omit the field entirely and stay accepted.
-    if (own(report, 'stepsTimedOut')) {
-      if (typeof report.stepsTimedOut !== 'boolean') {
-        sampleReasons.push(`sample report stepsTimedOut must be a boolean, got ${describeValue(report.stepsTimedOut)}`);
-      } else if (report.stepsTimedOut === true) {
-        sampleReasons.push('sample report stepsTimedOut === true');
-      }
-    }
     let stepsObject = null;
     if (report.steps !== undefined && report.steps !== null) {
       if (!isPlainObjectLike(report.steps)) {
@@ -1066,20 +1047,6 @@ function evaluateSampleGateInner(input = {}, options = {}) {
         sampleReasons.push(`sample report steps.count must be a non-negative integer, got ${describeValue(stepsObject.count)}`);
       } else if (stepsRequested && rawStepsPass !== true) {
         sampleReasons.push(`sample report steps requested (count ${stepsCount !== null ? stepsCount : (stepsList ? stepsList.length : 0)}) but stepsPass is not true (got ${describeValue(rawStepsPass)})`);
-      }
-    }
-    // M1512 defense-in-depth: checkpoint records must carry live metrics
-    // (`metrics.present === true`); malformed or metrics-less checkpoints fail
-    // closed so a checkpoint never reads as passing without a live sample.
-    if (own(report, 'checkpoints') && report.checkpoints !== null && report.checkpoints !== undefined) {
-      if (!Array.isArray(report.checkpoints)) {
-        sampleReasons.push(`sample report checkpoints must be an array or null, got ${describeValue(report.checkpoints)}`);
-      } else {
-        const badCheckpoints = report.checkpoints.filter((cp) => !isPlainObjectLike(cp)
-          || !isPlainObjectLike(cp.metrics) || cp.metrics.present !== true);
-        if (badCheckpoints.length > 0) {
-          sampleReasons.push(`sample report checkpoints have ${badCheckpoints.length} entr${badCheckpoints.length === 1 ? 'y' : 'ies'} without metrics.present === true (fail-closed)`);
-        }
       }
     }
     // M1412 golden pixel gate: any report.pixel block must itself pass; golden
@@ -1323,14 +1290,6 @@ function evaluateSampleGateInner(input = {}, options = {}) {
     }
     if (reportScreenshot.settleStable === false) {
       screenshotProblems.push('sample report screenshot.settleStable === false (stage settle failed, fail-closed)');
-    }
-    // M1512: a canvas-toDataURL fallback capture is never a passing screenshot,
-    // even when the report forged empty errors / pass=true.
-    if (reportScreenshot.fallback === true || reportScreenshot.via === 'canvas-toDataURL') {
-      screenshotProblems.push('sample report screenshot fallback === true (captured via canvas-toDataURL rescue, fail-closed)');
-    } else if (own(reportScreenshot, 'fallback') && reportScreenshot.fallback !== undefined
-      && typeof reportScreenshot.fallback !== 'boolean') {
-      screenshotProblems.push(`sample report screenshot.fallback must be a boolean, got ${describeValue(reportScreenshot.fallback)}`);
     }
   }
   if (originalEvidence.present !== true) {

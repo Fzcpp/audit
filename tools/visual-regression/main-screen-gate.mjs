@@ -756,10 +756,6 @@ export async function collectVisibleTextsInPage() {
 
 // Audit 页快照：读 __auditAdapter 各通道原文（不在页面内做判定，合并逻辑在 Node 侧）。
 export async function collectAuditSnapshotInPage() {
-  const before = typeof window !== 'undefined' ? window.__auditAdapter : null;
-  if (before && before.ready === true && typeof before.refresh === 'function') {
-    try { before.refresh(); } catch { /* refresh 异常时仍读当前快照，由硬门如实裁决 */ }
-  }
   const TEXT_NORM = (t) => String(t || '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {
     const style = window.getComputedStyle(el);

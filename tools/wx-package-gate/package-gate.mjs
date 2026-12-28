@@ -30,16 +30,12 @@ export const DEFAULT_WARNING_THRESHOLDS = Object.freeze({
 
 export const DEFAULT_TOP_FILES_LIMIT = 20;
 
-// M1460/M1491: canonical audit wasm package paths. Phase E (wx air cutover)
-// places both wasm files in the dedicated `audit-wasm` subpackage so the main
-// package stays tiny (no multi-MB engine JS / wasm in main); the paths must
-// stay byte-identical to the runtime constants (wx-entry
-// WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS). The gate
-// never imports src/ (tools-only); tests pin both sides to these literals.
-export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
+// M1460: canonical audit wasm package paths must stay byte-identical to the
+// runtime constants (wx-engine-boot BOOT_PREWARM_WASM_PATHS). The gate never
+// imports src/ (tools-only); tests pin both sides to these literals.
 export const AUDIT_WASM_PACKAGE_PATHS = Object.freeze({
-  layout: 'audit-wasm/audit_layout_kernel.wasm',
-  font: 'audit-wasm/audit_font_shaper.wasm',
+  layout: 'audit_layout_kernel.wasm',
+  font: 'audit_font_shaper.wasm',
 });
 
 export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
@@ -1546,15 +1542,11 @@ export function evaluateWxPackageSizes(input, options = {}) {
       if (!found) {
         pass = false;
         code = 'AUDIT_WASM_MISSING';
-        message = `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (runtime loader/boot look there; see wx-entry WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS)`;
-      } else if (found.ownerType === 'main') {
+        message = `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (runtime loader/boot look there; see wx-engine-boot BOOT_PREWARM_WASM_PATHS)`;
+      } else if (found.ownerType !== 'main') {
         pass = false;
         code = 'AUDIT_WASM_WRONG_PACKAGE';
-        message = `audit wasm '${logicalName}' must live in the '${AUDIT_WASM_SUBPACKAGE_ROOT}' subpackage at '${packagePath}', not in the main package (Phase E keeps the main package tiny)`;
-      } else if (found.ownerType === 'subpackage' && found.subpackageRoot !== AUDIT_WASM_SUBPACKAGE_ROOT) {
-        pass = false;
-        code = 'AUDIT_WASM_WRONG_PACKAGE';
-        message = `audit wasm '${logicalName}' at '${packagePath}' is attributed to subpackage '${found.subpackageRoot}' instead of '${AUDIT_WASM_SUBPACKAGE_ROOT}'`;
+        message = `audit wasm '${logicalName}' must live in the main package at '${packagePath}' but was found in ${found.ownerType} '${found.subpackageRoot || found.packagePath}'`;
       } else if (!(found.bytes > auditWasmMinBytes[logicalName])) {
         pass = false;
         code = 'AUDIT_WASM_TOO_SMALL';
@@ -1586,7 +1578,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
           bytes: found ? found.bytes : 0,
           expectedBytes,
           severity: 'fail',
-          ruleSource: 'M1460/M1491 audit wasm subpackage placement (wx-entry WX_ENTRY_AUDIT_WASM_PATHS; docs/07 section 7.6)',
+          ruleSource: 'M1460 audit wasm placement (wx-engine-boot BOOT_PREWARM_WASM_PATHS; docs/07 section 7.6)',
         });
       }
     }
