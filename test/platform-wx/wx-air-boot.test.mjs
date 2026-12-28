@@ -24,6 +24,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
 const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 
 function readWasmBytes() {
   const buf = fs.readFileSync(WASM_PATH);
@@ -550,6 +551,7 @@ function buildTestTtf() {
 }
 
 const WASM = readWasmBytes();
+const LAYOUT_WASM = fs.readFileSync(LAYOUT_WASM_PATH);
 const TTF = buildTestTtf();
 
 // ---------------------------------------------------------------------------
@@ -635,10 +637,13 @@ function createMockWx(options = {}) {
         if (options.failWasm) {
           return Promise.reject(new Error('mock WXWebAssembly instantiate failure'));
         }
-        if (packagePath !== WX_AIR_FONT_PACKAGE_PATH) {
-          return Promise.reject(new Error(`unexpected wasm package path: ${packagePath}`));
+        if (packagePath === WX_AIR_FONT_PACKAGE_PATH) {
+          return WebAssembly.instantiate(state.wasm || WASM, imports || {});
         }
-        return WebAssembly.instantiate(state.wasm || WASM, imports || {});
+        if (packagePath === 'audit_layout_kernel.wasm' || packagePath === 'audit-wasm/audit_layout_kernel.wasm') {
+          return WebAssembly.instantiate(state.layoutWasm || LAYOUT_WASM, imports || {});
+        }
+        return Promise.reject(new Error(`unexpected wasm package path: ${packagePath}`));
       },
     };
   }
@@ -776,6 +781,7 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
   assert.deepEqual(imports, [
     './wx-air-host.mjs',
     './wx-air-font.mjs',
+    './wx-wasm-loader.mjs',
     '../../air-vnode/html-builder.mjs',
     '../../air-assembly/css-text.mjs',
     '../../air-assembly/assembly.mjs',
@@ -815,7 +821,7 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.equal(boot.shaper instanceof AirFontShaper, true);
     assert.equal(boot.assembly.shaper, boot.shaper);
     assert.equal(boot.assembly.fontEngine.metricsProvider, boot.fontMetricsProvider);
-    assert.deepEqual(mock.state.wasmCalls, [WX_AIR_FONT_PACKAGE_PATH]);
+    assert.deepEqual(mock.state.wasmCalls, [WX_AIR_FONT_PACKAGE_PATH, 'audit_layout_kernel.wasm']);
     assert.equal(boot.fontWasm.profile, 'audit-font-shaper');
     assert.equal(boot.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
     assert.equal(boot.fontWasm.mode, 'wx-path');
@@ -1134,6 +1140,7 @@ test('preloaded fontWasmBytes uses the byte instantiate path without wx.WXWebAss
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
     fontWasmBytes: WASM,
+    layoutWasmBytes: LAYOUT_WASM,
   });
   try {
     assert.equal(boot.shaper instanceof AirFontShaper, true);

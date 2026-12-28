@@ -9,6 +9,7 @@
 //
 // Explicit per-call hooks always win; engines without a resolver stay on
 // the legacy byte-identical path.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

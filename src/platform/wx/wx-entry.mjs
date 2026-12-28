@@ -507,6 +507,9 @@ export function createWxEntry(options = {}) {
     airOptions.fontWasmPackagePath = bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null
       ? bootOptions.fontWasmPackagePath
       : WX_ENTRY_DEFAULT_FONT_WASM_PATH;
+    airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null
+      ? bootOptions.layoutWasmPackagePath
+      : WX_ENTRY_AUDIT_WASM_PATHS.layout;
     let controller;
     try {
       controller = await createAirBoot(airOptions);

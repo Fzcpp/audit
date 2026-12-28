@@ -8,6 +8,7 @@
 // match within 1e-6. Operation counts (resolver recomputed nodes, resolveDirty
 // calls, layoutTree invocations, plan builds) are asserted deterministically —
 // never with wall-clock thresholds.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

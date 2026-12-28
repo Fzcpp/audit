@@ -3,6 +3,7 @@
 // directory runs standalone in a clean temporary copy (no node_modules, no other test dirs).
 
 import fs from 'node:fs';
+import { setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 import { fileURLToPath } from 'node:url';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
@@ -11,6 +12,14 @@ const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
 }
+
+const LAYOUT_WASM_URL = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
+
+export function readLayoutWasm() {
+  return new Uint8Array(fs.readFileSync(LAYOUT_WASM_URL));
+}
+
+setDefaultLayoutWasmSource(readLayoutWasm());
 
 export function utf8Bytes(text) {
   return Uint8Array.from(Buffer.from(String(text), 'utf8'));

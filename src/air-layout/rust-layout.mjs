@@ -1,0 +1,4423 @@
+/**
+ * Rust ABI v2 layout engine adapter (Phase C JS runtime hard cut).
+ *
+ * Runtime layout is driven exclusively through the committed
+ * `audit_layout_kernel.wasm` `air_layout_*` ABI v2 exports:
+ *   - `air_layout_session_new` / `air_layout_session_free`
+ *   - `air_layout_input_ensure_capacity` (persistent 4-byte aligned scratch arena)
+ *   - `air_layout_stage_text_run` (UTF-8 text bytes + per-char advances + metrics)
+ *   - `air_layout_set_tree` / `air_layout_set_tree_flat_styles` (9 node SoA columns +
+ *     flat 128-word StyleRecord v2 table)
+ *   - `air_layout_set_pseudo_specs` (before/after synthesized pseudo rows)
+ *   - `air_layout_relayout` / `air_layout_relayout_viewport`
+ *   - `air_layout_output_ptr/count` (136 B rows), `air_layout_lines_ptr/count` (40 B),
+ *     `air_layout_sticky_ptr/count` (64 B), `air_layout_pseudo_ptr/count` (12 B)
+ *
+ * Public surface mirrors the previous `createJsLayout` backend consumed by
+ * `engine.mjs` (`layoutTree`, `getStats`, `resetStats`) plus `dispose` and the
+ * `lookupPseudoBox` helper imported by `air-assembly/pseudo-elements.mjs`.
+ *
+ * ABI input mapping (documented gaps, never silent):
+ *   - Styles: a node's resolver-emitted 128-word StyleRecord v2
+ *     (`node.styleRecordV2` or the `getStyleRecordV2(node, pseudo)` hook) is
+ *     used verbatim. Nodes without a v2 record (raw v1 records in tests/tools,
+ *     or text nodes inheriting a parent v1 record) are converted field by field
+ *     from the 80-word StyleRecord v1 plus the same side-channel hooks the JS
+ *     engine consumed (margin-auto / vertical-align / aspect-ratio / flex-basis /
+ *     align-self / align-content / order). Every node gets its own style_id row.
+ *   - Text: each text node gets a staged text run built from the host
+ *     `measureTextRun({ text, style, record })` hook: total width/height from
+ *     the full run, per-code-point advances from single-char sentinel probes
+ *     scaled to the measured run width, and metrics derived from the measured
+ *     line height (ascent 0.8 / descent 0.2 / normal line height = measured
+ *     height). No 0.5em guess is used when the hook exists.
+ *   - Pseudo elements: `getPseudoStyle` / `getPseudoBox` / `getPseudoContent`
+ *     are evaluated exactly like the previous engine's `readPseudoSpec`; each
+ *     surviving `::before` / `::after` becomes a `set_pseudo_specs` descriptor
+ *     (its own style row and optional text run). Output rows flagged pseudo are
+ *     mapped back into `pseudos: Map<originNode, Map<'::before'|'::after', box>>`.
+ *   - Sticky: the ABI sticky table (static border box, margins, insets, CB rect)
+ *     is mapped back to the M845 side-band meta shape consumed by
+ *     `air-web-boot/layout.mjs` / `air-runtime/runtime.mjs`.
+ *   - Output columns not produced by ABI v2 are reconstructed or omitted:
+ *     `clipRect` is recomputed from the ABI border boxes + overflow/border widths
+ *     (same ancestor clipping semantics as the previous engine), `scrollWidth`
+ *     is approximated from descendant extents for clipping containers.
+ *
+ * Pure JS + WebAssembly only: no Node built-ins, no host DOM globals, no
+ * TextEncoder/TextDecoder, no dynamic code generation, LF endings.
+ */
+
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import { evaluateCalc } from '../air-style/values.mjs';
+import {
+  AUX_NONE,
+  BOX_SIZING,
+  DISPLAY,
+  FLEX_DIRECTION,
+  FLEX_WRAP,
+  OVERFLOW,
+  POSITION,
+  STYLE_U32,
+  TEXT_ALIGN,
+  UNIT,
+  WHITE_SPACE,
+  readStyleF32,
+  readStyleI32,
+  readStyleU32,
+} from '../air-contracts/style-contract.mjs';
+
+export const RUST_LAYOUT_SOURCE = 'wasm';
+export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
+
+const V2_VERSION = 2;
+const HEADER_FULL = 1;
+const HEADER_BYTES = 48;
+const STYLE_WORDS = 128;
+const STYLE_BYTES = 512;
+const OUTPUT_STRIDE = 136;
+const LINE_STRIDE = 40;
+const STICKY_STRIDE = 64;
+const PSEUDO_STRIDE = 12;
+const TEXT_DESC_BYTES = 72;
+const PSEUDO_DESC_BYTES = 32;
+const NONE_TEXT_RUN = 0xffffffff;
+const FONT_ASSET_NONE = 0xffffffff;
+const NONE_EXTERNAL = 0xffffffff;
+const F32_NAN_BITS = 0x7fc00000;
+
+const NODE_HAS_TEXT = 1 << 0;
+const NODE_DISPLAY_NONE = 1 << 1;
+const NODE_FIXED = 1 << 2;
+const NODE_ABSOLUTE = 1 << 3;
+const NODE_STICKY = 1 << 4;
+const NODE_TRANSFORM_CB = 1 << 8;
+const NODE_REPLACED_INTRINSIC = 1 << 9;
+const NODE_HAS_ORDER = 1 << 10;
+
+const OUT_CLIPPED = 1 << 0;
+const OUT_FIXED = 1 << 1;
+const OUT_STICKY = 1 << 2;
+const OUT_PSEUDO = 1 << 3;
+const OUT_ELLIPSIS = 1 << 4;
+const OUT_DISPLAY_NONE = 1 << 5;
+const OUT_TRANSFORM_CB = 1 << 6;
+const OUT_PCT_TRANSFORM = 1 << 7;
+const OUT_HAS_BASELINE = 1 << 8;
+const OUT_FIXED_CLIP_ESCAPED = 1 << 9;
+const OUT_PSEUDO_BEFORE = 1 << 10;
+const OUT_PSEUDO_AFTER = 1 << 11;
+
+const STICKY_FLAG_IS_STICKY = 1 << 0;
+const STICKY_FLAG_SHIFTED_X = 1 << 1;
+const STICKY_FLAG_SHIFTED_Y = 1 << 2;
+const STICKY_AUTO_INSET = -3.4028234663852886e38;
+
+const OUT_OFF_RECT_BORDER = 8;
+const OUT_OFF_RECT_CONTENT = 24;
+const OUT_OFF_RECT_MARGIN = 40;
+const OUT_OFF_CLIP_RECT = 56;
+const OUT_OFF_TRANSFORM_RESOLVED = 72;
+const OUT_OFF_BASELINE_Y = 96;
+const OUT_OFF_LINE_START = 100;
+const OUT_OFF_LINE_COUNT = 104;
+const OUT_OFF_FLAGS_OUT = 116;
+const OUT_OFF_STICKY_INDEX = 120;
+const OUT_OFF_CLIP_RESOLVED = 128;
+const OUT_OFF_EXTERNAL_NODE_ID = 132;
+
+const LINE_OFF_NODE_ROW = 0;
+const LINE_OFF_LINE_INDEX = 4;
+const LINE_OFF_START_CHAR = 8;
+const LINE_OFF_END_CHAR = 12;
+const LINE_OFF_X = 16;
+const LINE_OFF_Y = 20;
+const LINE_OFF_W = 24;
+const LINE_OFF_H = 28;
+const LINE_OFF_BASELINE_Y = 32;
+const LINE_OFF_FLAGS = 36;
+
+const PSEUDO_OFF_NODE_ROW = 0;
+const PSEUDO_OFF_ORIGIN_ROW = 4;
+const PSEUDO_OFF_KIND = 8;
+
+const STICKY_OFF_NODE_INDEX = 0;
+const STICKY_OFF_MARGIN_BOX = 4;
+const STICKY_OFF_CONSTRAINT_CB = 20;
+const STICKY_OFF_INSET_TOP = 36;
+const STICKY_OFF_INSET_RIGHT = 40;
+const STICKY_OFF_INSET_BOTTOM = 44;
+const STICKY_OFF_INSET_LEFT = 48;
+const STICKY_OFF_FLAGS = 52;
+const STICKY_OFF_SUBTREE_END = 56;
+
+const REQUIRED_EXPORTS = Object.freeze([
+  'memory',
+  'air_layout_abi_version',
+  'air_layout_session_new',
+  'air_layout_session_free',
+  'air_layout_input_ensure_capacity',
+  'air_layout_stage_text_run',
+  'air_layout_set_tree',
+  'air_layout_relayout',
+  'air_layout_relayout_viewport',
+  'air_layout_output_ptr',
+  'air_layout_output_count',
+  'air_layout_lines_ptr',
+  'air_layout_lines_count',
+  'air_layout_sticky_ptr',
+  'air_layout_sticky_count',
+  'air_layout_pseudo_ptr',
+  'air_layout_pseudo_count',
+  'air_layout_set_pseudo_specs',
+  'air_layout_set_side_tables',
+]);
+
+const V2W = STYLE_V2_WORD;
+const V2U = STYLE_V2_UNIT;
+
+// ---------------------------------------------------------------------------
+// Wasm exports resolution
+// ---------------------------------------------------------------------------
+
+let defaultWasmExports = null;
+let defaultWasmSource = null;
+let defaultWasmInstantiated = false;
+
+/**
+ * Register a process-wide default layout wasm exports object for hosts that
+ * cannot pass it per-engine (pure Node test helpers). Production hosts pass
+ * `layoutExports` / `layoutWasmBytes` / `layoutWasmModule` explicitly.
+ */
+export function setDefaultLayoutWasmExports(exportsObj) {
+  defaultWasmExports = exportsObj && typeof exportsObj === 'object' ? exportsObj : null;
+  defaultWasmInstantiated = Boolean(defaultWasmExports);
+}
+
+/**
+ * Register process-wide default wasm bytes/module (instantiated lazily once on
+ * first layout pass). Used by Node test helpers only.
+ */
+export function setDefaultLayoutWasmSource(source) {
+  defaultWasmSource = source || null;
+  defaultWasmExports = null;
+  defaultWasmInstantiated = false;
+}
+
+export function clearDefaultLayoutWasmExports() {
+  defaultWasmExports = null;
+  defaultWasmSource = null;
+  defaultWasmInstantiated = false;
+}
+
+function looksLikeExports(obj) {
+  return Boolean(obj && typeof obj === 'object'
+    && typeof obj.air_layout_session_new === 'function'
+    && typeof obj.air_layout_set_tree === 'function'
+    && obj.memory && obj.memory.buffer);
+}
+
+function instantiateSync(bytes, WA) {
+  if (!WA || typeof WA.Module !== 'function' || typeof WA.Instance !== 'function') return null;
+  let mod = bytes;
+  if (!(bytes instanceof WA.Module)) {
+    try { mod = new WA.Module(bytes); } catch (_moduleError) { return null; }
+  }
+  try {
+    const inst = new WA.Instance(mod, {});
+    return inst && inst.exports ? inst.exports : null;
+  } catch (_instanceError) {
+    return null;
+  }
+}
+
+function resolveWasmExports(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const direct = [
+    opts.layoutExports,
+    opts.wasmExports,
+    opts.layoutWasmExports,
+    opts.layoutInstance && opts.layoutInstance.exports,
+    opts.wasmInstance && opts.wasmInstance.exports,
+    opts.layoutWasmInstance && opts.layoutWasmInstance.exports,
+  ];
+  for (let i = 0; i < direct.length; i += 1) {
+    if (looksLikeExports(direct[i])) return direct[i];
+  }
+  const WA = opts.WebAssemblyModule
+    || opts.webAssemblyModule
+    || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
+  const candidates = [
+    opts.layoutWasmModule,
+    opts.wasmModule,
+    opts.layoutWasmBytes,
+    opts.wasmBytes,
+  ];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    if (!cand) continue;
+    if (WA && typeof WA.Module === 'function' && cand instanceof WA.Module) {
+      const ex = instantiateSync(cand, WA);
+      if (looksLikeExports(ex)) return ex;
+      continue;
+    }
+    if (cand instanceof ArrayBuffer || ArrayBuffer.isView(cand) || Array.isArray(cand)) {
+      const ex = instantiateSync(cand, WA);
+      if (looksLikeExports(ex)) return ex;
+    }
+  }
+  if (looksLikeExports(defaultWasmExports)) return defaultWasmExports;
+  if (defaultWasmSource && !defaultWasmInstantiated) {
+    defaultWasmInstantiated = true;
+    const ex = instantiateSync(defaultWasmSource, WA);
+    if (looksLikeExports(ex)) {
+      defaultWasmExports = ex;
+      return ex;
+    }
+  }
+  return null;
+}
+
+function missingExports(exportsObj) {
+  if (!exportsObj || typeof exportsObj !== 'object') return REQUIRED_EXPORTS.slice();
+  return REQUIRED_EXPORTS.filter((name) => exportsObj[name] === undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Small value helpers
+// ---------------------------------------------------------------------------
+
+const f32Buf = new ArrayBuffer(4);
+const f32View = new Float32Array(f32Buf);
+const u32View = new Uint32Array(f32Buf);
+
+function f32Bits(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  f32View[0] = value;
+  return u32View[0] >>> 0;
+}
+
+function bitsF32(bits) {
+  u32View[0] = bits >>> 0;
+  const v = f32View[0];
+  return Number.isFinite(v) ? v : NaN;
+}
+
+function finiteOr(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safeGet(obj, key) {
+  try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }
+}
+
+function isTextLike(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (typeof node.nodeType === 'number') return node.nodeType === 3;
+  if (node.type === 'text' || node.type === '#text') return true;
+  if (typeof node.text === 'string') {
+    const kids = node.childNodes !== undefined ? node.childNodes : node.children;
+    return !(kids && typeof kids.length === 'number' && kids.length > 0);
+  }
+  return false;
+}
+
+function childListOf(node) {
+  if (!node || typeof node !== 'object') return null;
+  const list = node.childNodes !== undefined ? node.childNodes : node.children;
+  return list && typeof list.length === 'number' ? list : null;
+}
+
+function nodeTextOf(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (isTextLike(node)) {
+    if (typeof node.text === 'string') return node.text;
+    if (typeof node.textContent === 'string') return node.textContent;
+    if (typeof node.data === 'string') return node.data;
+    if (typeof node.nodeValue === 'string') return node.nodeValue;
+    return '';
+  }
+  if (typeof node.text === 'string') return node.text;
+  return '';
+}
+
+function isStyleRecordLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+  if (ArrayBuffer.isView(value)) return true;
+  const bufIsAB = value.buffer instanceof ArrayBuffer
+    || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+  if (bufIsAB && (!value.u32 || !value.f32)) return true;
+  return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
+}
+
+function readV1Words(record) {
+  if (!record || typeof record !== 'object') return null;
+  const out = new Uint32Array(80);
+  try {
+    if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
+      if (record.byteLength < 320) return null;
+      out.set(new Uint32Array(record, 0, 80));
+      return out;
+    }
+    if (ArrayBuffer.isView(record)) {
+      if (!(record instanceof Uint32Array) || record.length < 80) {
+        if (record.byteLength < 320) return null;
+        out.set(new Uint32Array(record.buffer, record.byteOffset, 80));
+        return out;
+      }
+      out.set(record.subarray(0, 80));
+      return out;
+    }
+    if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= 80) {
+      out.set(record.u32.subarray ? record.u32.subarray(0, 80) : Array.prototype.slice.call(record.u32, 0, 80));
+      return out;
+    }
+    if (record.buffer instanceof ArrayBuffer && record.buffer.byteLength >= 320) {
+      out.set(new Uint32Array(record.buffer, 0, 80));
+      return out;
+    }
+    for (let i = 0; i < 80; i += 1) out[i] = readStyleU32(record, i) >>> 0;
+    return out;
+  } catch (_readError) {
+    return null;
+  }
+}
+
+function readV2Words(record) {
+  if (!record || typeof record !== 'object') return null;
+  try {
+    let words = null;
+    if (record instanceof Uint32Array && record.length >= STYLE_WORDS) words = record;
+    else if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= STYLE_WORDS) words = record.u32;
+    else if (record instanceof ArrayBuffer && record.byteLength >= STYLE_BYTES) words = new Uint32Array(record, 0, STYLE_WORDS);
+    else if (ArrayBuffer.isView(record) && record.byteLength >= STYLE_BYTES && !(record instanceof Float32Array)) {
+      words = new Uint32Array(record.buffer, record.byteOffset, STYLE_WORDS);
+    }
+    if (!words || words.length < STYLE_WORDS) return null;
+    if ((words[0] >>> 0) !== 0) return null;
+    for (let w = 120; w < 128; w += 1) {
+      if ((words[w] >>> 0) !== 0) return null;
+    }
+    return words;
+  } catch (_v2ReadError) {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 encoding (no host codec globals)
+// ---------------------------------------------------------------------------
+
+function utf8LengthOf(text) {
+  let len = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) len += 1;
+    else if (cp < 0x800) len += 2;
+    else if (cp >= 0xd800 && cp <= 0xdfff) len += 3;
+    else if (cp < 0x10000) len += 3;
+    else len += 4;
+  }
+  return len;
+}
+
+function writeUtf8(bytes, offset, text) {
+  let p = offset;
+  const push = (b) => { bytes[p] = b; p += 1; };
+  for (const ch of text) {
+    let cp = ch.codePointAt(0);
+    if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+    if (cp < 0x80) push(cp);
+    else if (cp < 0x800) {
+      push(0xc0 | (cp >> 6));
+      push(0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      push(0xe0 | (cp >> 12));
+      push(0x80 | ((cp >> 6) & 0x3f));
+      push(0x80 | (cp & 0x3f));
+    } else {
+      push(0xf0 | (cp >> 18));
+      push(0x80 | ((cp >> 12) & 0x3f));
+      push(0x80 | ((cp >> 6) & 0x3f));
+      push(0x80 | (cp & 0x3f));
+    }
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// Enum / length mapping (v1 → v2 typed words)
+// ---------------------------------------------------------------------------
+
+const LEGACY_DISPLAY_TO_V2 = Object.freeze({
+  [DISPLAY.NONE]: 'none',
+  [DISPLAY.BLOCK]: 'block',
+  [DISPLAY.INLINE]: 'inline',
+  [DISPLAY.INLINE_BLOCK]: 'inline-block',
+  [DISPLAY.FLEX]: 'flex',
+  [DISPLAY.INLINE_FLEX]: 'inline-flex',
+  [DISPLAY.GRID]: 'grid',
+  [DISPLAY.INLINE_GRID]: 'inline-grid',
+  [DISPLAY.CONTENTS]: 'contents',
+  [DISPLAY.TABLE]: 'table',
+  [DISPLAY.INLINE_TABLE]: 'inline-table',
+  [DISPLAY.TABLE_ROW_GROUP]: 'block',
+  [DISPLAY.TABLE_HEADER_GROUP]: 'block',
+  [DISPLAY.TABLE_FOOTER_GROUP]: 'block',
+  [DISPLAY.TABLE_ROW]: 'block',
+  [DISPLAY.TABLE_CELL]: 'table-cell',
+  [DISPLAY.TABLE_COLUMN_GROUP]: 'block',
+  [DISPLAY.TABLE_COLUMN]: 'block',
+  [DISPLAY.TABLE_CAPTION]: 'block',
+});
+
+const LEGACY_POSITION_TO_V2 = Object.freeze({
+  [POSITION.STATIC]: 'static',
+  [POSITION.RELATIVE]: 'relative',
+  [POSITION.ABSOLUTE]: 'absolute',
+  [POSITION.FIXED]: 'fixed',
+  [POSITION.STICKY]: 'sticky',
+});
+
+const LEGACY_BOX_SIZING_TO_V2 = Object.freeze({
+  [BOX_SIZING.CONTENT_BOX]: 'content-box',
+  [BOX_SIZING.BORDER_BOX]: 'border-box',
+});
+
+const LEGACY_OVERFLOW_TO_V2 = Object.freeze({
+  [OVERFLOW.VISIBLE]: 'visible',
+  [OVERFLOW.HIDDEN]: 'hidden',
+  [OVERFLOW.SCROLL]: 'scroll',
+  [OVERFLOW.AUTO]: 'auto',
+  [OVERFLOW.CLIP]: 'clip',
+});
+
+const LEGACY_FLEX_DIRECTION_TO_V2 = Object.freeze({
+  [FLEX_DIRECTION.ROW]: 'row',
+  [FLEX_DIRECTION.ROW_REVERSE]: 'row-reverse',
+  [FLEX_DIRECTION.COLUMN]: 'column',
+  [FLEX_DIRECTION.COLUMN_REVERSE]: 'column-reverse',
+});
+
+const LEGACY_FLEX_WRAP_TO_V2 = Object.freeze({
+  [FLEX_WRAP.NOWRAP]: 'nowrap',
+  [FLEX_WRAP.WRAP]: 'wrap',
+  [FLEX_WRAP.WRAP_REVERSE]: 'wrap-reverse',
+});
+
+const LEGACY_ALIGN_ITEMS_TO_V2 = Object.freeze({
+  0: 'stretch', 1: 'flex-start', 2: 'flex-end', 3: 'center', 4: 'baseline', 5: 'start', 6: 'end', 7: 'normal',
+});
+
+const LEGACY_JUSTIFY_TO_V2 = Object.freeze({
+  0: 'flex-start', 1: 'center', 2: 'flex-end', 3: 'space-between', 4: 'space-around', 5: 'space-evenly', 6: 'normal',
+});
+
+const LEGACY_TEXT_ALIGN_TO_V2 = Object.freeze({
+  0: 'left', 1: 'center', 2: 'right', 3: 'justify', 4: 'start', 5: 'end',
+});
+
+const LEGACY_WHITE_SPACE_TO_V2 = Object.freeze({
+  0: 'normal', 1: 'nowrap', 2: 'pre', 3: 'pre-wrap', 4: 'pre-line',
+});
+
+const TEXT_ALIGN_NAMES = Object.freeze(['left', 'center', 'right', 'justify', 'start', 'end']);
+const WHITE_SPACE_NAMES = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line']);
+const TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
+
+function enumCodeOf(table, keyword) {
+  if (typeof keyword !== 'string') return 0;
+  const k = keyword.trim().toLowerCase();
+  if (!k) return 0;
+  const code = table[k];
+  return code === undefined ? 0 : code;
+}
+
+function writeEnumWord(words, word, tableName, keyword) {
+  const table = STYLE_V2_ENUM[tableName];
+  words[word] = enumCodeOf(table, keyword);
+}
+
+function legacyUnitTag(unit) {
+  switch (unit) {
+    case UNIT.PX: return V2U.px;
+    case UNIT.PCT: return V2U.percent;
+    case UNIT.EM: return V2U.em;
+    case UNIT.REM: return V2U.rem;
+    case UNIT.VW: return V2U.vw;
+    case UNIT.VH: return V2U.vh;
+    default: return 0;
+  }
+}
+
+function writeLength(words, unitWord, unitTag, valueWord, value) {
+  if (!unitTag || typeof value !== 'number' || !Number.isFinite(value)) return;
+  words[unitWord] = unitTag;
+  words[valueWord] = f32Bits(value);
+}
+
+function writeAutoKeyword(words, unitWord, valueWord) {
+  words[unitWord] = V2U.autoKeyword;
+  words[valueWord] = f32Bits(0);
+}
+
+function writeScalar(words, kindWord, valueWord, value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  words[kindWord] = STYLE_V2_KIND.scalar.value;
+  words[valueWord] = f32Bits(value);
+}
+
+function parseLengthInput(input) {
+  if (input === undefined || input === null) return null;
+  if (typeof input === 'number') return Number.isFinite(input) ? { tag: V2U.px, value: input } : null;
+  if (typeof input === 'string') {
+    const s = input.trim().toLowerCase();
+    if (!s) return null;
+    if (s === 'auto') return { tag: V2U.autoKeyword, value: 0 };
+    if (s === 'none' || s === 'normal' || s === 'content') return null;
+    const m = /^(-?(?:\d+\.?\d*|\.\d+))(px|%|em|rem|vw|vh)$/.exec(s);
+    if (!m) {
+      const num = Number(s);
+      return Number.isFinite(num) ? { tag: V2U.px, value: num } : null;
+    }
+    const value = Number(m[1]);
+    if (!Number.isFinite(value)) return null;
+    const tag = m[2] === 'px' ? V2U.px
+      : m[2] === '%' ? V2U.percent
+        : m[2] === 'em' ? V2U.em
+          : m[2] === 'rem' ? V2U.rem
+            : m[2] === 'vw' ? V2U.vw : V2U.vh;
+    return { tag, value };
+  }
+  if (input && typeof input === 'object') {
+    if (input.unit !== undefined || input.u !== undefined) {
+      const unitRaw = input.unit !== undefined ? input.unit : input.u;
+      const valueRaw = input.value !== undefined ? input.value : input.v;
+      const value = Number(valueRaw);
+      if (!Number.isFinite(value)) return null;
+      if (typeof unitRaw === 'number') {
+        if (unitRaw === UNIT.AUTO) return { tag: V2U.autoKeyword, value: 0 };
+        if (unitRaw === UNIT.NONE) return null;
+        const tagNum = legacyUnitTag(unitRaw);
+        return tagNum ? { tag: tagNum, value } : null;
+      }
+      if (typeof unitRaw === 'string') {
+        const u = unitRaw.trim().toLowerCase();
+        const tag = u === 'px' ? V2U.px
+          : (u === '%' || u === 'percent' || u === 'pct') ? V2U.percent
+            : u === 'em' ? V2U.em
+              : u === 'rem' ? V2U.rem
+                : u === 'vw' ? V2U.vw
+                  : u === 'vh' ? V2U.vh
+                    : u === 'auto' ? V2U.autoKeyword : 0;
+        return tag ? { tag, value: tag === V2U.autoKeyword ? 0 : value } : null;
+      }
+    }
+    if (typeof input.px === 'number' && Number.isFinite(input.px)) return { tag: V2U.px, value: input.px };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Side-channel hook parsers (margin auto / aspect ratio / vertical align / flex)
+// ---------------------------------------------------------------------------
+
+function marginAutoSidesFromValue(value, depth = 0) {
+  const out = { top: false, right: false, bottom: false, left: false };
+  if (value === undefined || value === null || value === false || depth > 3) return out;
+  if (value === true) {
+    out.top = true; out.right = true; out.bottom = true; out.left = true;
+    return out;
+  }
+  if (typeof value === 'string') {
+    const tokens = value.trim().toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+    if (tokens.length === 0) return out;
+    const expanded = expandCssShorthand(tokens);
+    for (let i = 0; i < 4; i += 1) {
+      const tok = expanded[i];
+      const side = ['top', 'right', 'bottom', 'left'][i];
+      if (tok === 'auto' || tok === side) out[side] = true;
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    const tokens = value.map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : v));
+    const expanded = expandCssShorthand(tokens);
+    for (let i = 0; i < 4; i += 1) {
+      const tok = expanded[i];
+      const side = ['top', 'right', 'bottom', 'left'][i];
+      if (tok === true || tok === 'auto' || tok === side) out[side] = true;
+    }
+    return out;
+  }
+  if (typeof value === 'object') {
+    const sideKeys = {
+      top: ['top', 'mt', 'marginTop', 'margin-top'],
+      right: ['right', 'mr', 'marginRight', 'margin-right'],
+      bottom: ['bottom', 'mb', 'marginBottom', 'margin-bottom'],
+      left: ['left', 'ml', 'marginLeft', 'margin-left'],
+    };
+    let any = false;
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      for (const key of sideKeys[side]) {
+        const v = safeGet(value, key);
+        if (v === undefined) continue;
+        any = true;
+        if (v === true) out[side] = true;
+        else if (typeof v === 'string' && v.trim().toLowerCase() === 'auto') out[side] = true;
+      }
+    }
+    const shorthand = safeGet(value, 'margin') !== undefined ? safeGet(value, 'margin') : safeGet(value, 'margins');
+    if (shorthand !== undefined && shorthand !== value) {
+      const nested = marginAutoSidesFromValue(shorthand, depth + 1);
+      for (const side of ['top', 'right', 'bottom', 'left']) if (nested[side]) out[side] = true;
+      any = true;
+    }
+    if (!any) return out;
+  }
+  return out;
+}
+
+function expandCssShorthand(tokens) {
+  if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
+  if (tokens.length === 2) return [tokens[0], tokens[1], tokens[0], tokens[1]];
+  if (tokens.length === 3) return [tokens[0], tokens[1], tokens[2], tokens[1]];
+  return [tokens[0], tokens[1], tokens[2], tokens[3]];
+}
+
+// ---------------------------------------------------------------------------
+// Style string fields / cssText / getPropertyValue side channels
+// ---------------------------------------------------------------------------
+
+const MARGIN_SIDE_ALIASES = Object.freeze({
+  top: 'top', mt: 'top', margintop: 'top', 'margin-top': 'top',
+  right: 'right', mr: 'right', marginright: 'right', 'margin-right': 'right',
+  bottom: 'bottom', mb: 'bottom', marginbottom: 'bottom', 'margin-bottom': 'bottom',
+  left: 'left', ml: 'left', marginleft: 'left', 'margin-left': 'left',
+  'block-start': 'top', 'block-end': 'bottom', 'inline-start': 'left', 'inline-end': 'right',
+});
+
+function marginSideFromKey(key) {
+  if (typeof key !== 'string') return null;
+  return MARGIN_SIDE_ALIASES[key.trim().toLowerCase()] || null;
+}
+
+function isAutoMarker(v) {
+  if (v === true) return true;
+  if (typeof v === 'string') return v.trim().toLowerCase() === 'auto';
+  if (v && typeof v === 'object') {
+    if (v.auto === true) return true;
+    const raw = v.unit !== undefined ? v.unit : (v.u !== undefined ? v.u : (v.value !== undefined ? v.value : v.v));
+    return typeof raw === 'string' && raw.trim().toLowerCase() === 'auto';
+  }
+  return false;
+}
+
+function applyShorthandAutoTokens(tokens, out, tokenIsAuto) {
+  const vals = tokens.map((t) => tokenIsAuto(t));
+  if (vals.length === 1) {
+    if (vals[0]) { out.top = true; out.right = true; out.bottom = true; out.left = true; }
+  } else if (vals.length === 2) {
+    if (vals[0]) { out.top = true; out.bottom = true; }
+    if (vals[1]) { out.left = true; out.right = true; }
+  } else if (vals.length === 3) {
+    if (vals[0]) out.top = true;
+    if (vals[1]) { out.left = true; out.right = true; }
+    if (vals[2]) out.bottom = true;
+  } else if (vals.length >= 4) {
+    if (vals[0]) out.top = true;
+    if (vals[1]) out.right = true;
+    if (vals[2]) out.bottom = true;
+    if (vals[3]) out.left = true;
+  }
+}
+
+function parseMarginAutoString(raw, out) {
+  if (typeof raw !== 'string') return;
+  let s = raw.trim();
+  if (!s) return;
+  s = s.replace(/!important\s*$/i, '').trim();
+  if (!s) return;
+  const parts = s.split(/[,\s]+/).filter(Boolean);
+  if (!parts.length) return;
+  const sideNames = parts.map((p) => marginSideFromKey(p.replace(/^-/, '')));
+  const hasAutoWord = parts.some((p) => p.toLowerCase() === 'auto');
+  if (!hasAutoWord && sideNames.every((s) => s !== null)) {
+    for (let i = 0; i < sideNames.length; i += 1) out[sideNames[i]] = true;
+    return;
+  }
+  if (parts.length <= 4) {
+    applyShorthandAutoTokens(parts, out, (t) => String(t).trim().toLowerCase() === 'auto');
+  }
+}
+
+function readStyleFieldValue(source, key) {
+  try {
+    const v = source[key];
+    return v === undefined || v === null ? undefined : v;
+  } catch (_fieldError) {
+    return undefined;
+  }
+}
+
+function parseStyleTextMargins(text, out) {
+  if (typeof text !== 'string' || !text) return;
+  const decls = text.split(';');
+  for (let i = 0; i < decls.length; i += 1) {
+    const decl = decls[i];
+    const idx = decl.indexOf(':');
+    if (idx < 0) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const val = decl.slice(idx + 1).trim();
+    if (!val) continue;
+    if (prop === 'margin' || prop === 'margin-all') {
+      parseMarginAutoString(val, out);
+      continue;
+    }
+    const side = marginSideFromKey(prop);
+    if (side && isAutoMarker(val)) out[side] = true;
+  }
+}
+
+function readMarginAutoFromStyleFields(source, out) {
+  if (source == null) return;
+  if (typeof source === 'string') { parseStyleTextMargins(source, out); return; }
+  if (typeof source !== 'object') return;
+  const cssText = readStyleFieldValue(source, 'cssText');
+  if (typeof cssText === 'string') parseStyleTextMargins(cssText, out);
+  const getProp = readStyleFieldValue(source, 'getPropertyValue');
+  if (typeof getProp === 'function') {
+    const props = ['margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left'];
+    for (let i = 0; i < props.length; i += 1) {
+      let val;
+      try { val = getProp.call(source, props[i]); } catch (_getError) { val = undefined; }
+      if (typeof val !== 'string' || !val.trim()) continue;
+      if (props[i] === 'margin') parseMarginAutoString(val, out);
+      else {
+        const side = marginSideFromKey(props[i]);
+        if (side && isAutoMarker(val)) out[side] = true;
+      }
+    }
+  }
+  let keys = [];
+  try { keys = Object.keys(source); } catch (_keysError) { keys = []; }
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === 'margin' || key === 'marginAll') {
+      const v = readStyleFieldValue(source, key);
+      if (typeof v === 'string') parseMarginAutoString(v, out);
+      else if (Array.isArray(v)) applyShorthandAutoTokens(v.slice(0, 4), out, isAutoMarker);
+      continue;
+    }
+    const side = marginSideFromKey(key);
+    if (!side) continue;
+    if (isAutoMarker(readStyleFieldValue(source, key))) out[side] = true;
+  }
+  const marginsObj = readStyleFieldValue(source, 'margins');
+  if (marginsObj && typeof marginsObj === 'object' && marginsObj !== source) {
+    readMarginAutoFromStyleFields(marginsObj, out);
+  }
+}
+
+function mergeMarginAutoSides(out, sides) {
+  if (!sides) return;
+  if (sides.top) out.top = true;
+  if (sides.right) out.right = true;
+  if (sides.bottom) out.bottom = true;
+  if (sides.left) out.left = true;
+}
+
+function cleanVerticalAlignString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
+const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
+
+function normalizeVerticalAlignValue(raw) {
+  const s = cleanVerticalAlignString(raw).toLowerCase();
+  if (!s) return null;
+  return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
+}
+
+function verticalAlignFromDeclarations(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const decls = text.split(';');
+  let found = null;
+  for (let i = 0; i < decls.length; i += 1) {
+    const idx = decls[i].indexOf(':');
+    if (idx < 0) continue;
+    if (decls[i].slice(0, idx).trim().toLowerCase() === 'vertical-align') {
+      const val = decls[i].slice(idx + 1).trim();
+      if (cleanVerticalAlignString(val)) found = val;
+    }
+  }
+  return found;
+}
+
+function readVerticalAlignFromStyleFields(source) {
+  if (source == null) return null;
+  try {
+    if (typeof source === 'string') return verticalAlignFromDeclarations(source);
+    if (typeof source !== 'object') return null;
+    const direct = cleanVerticalAlignString(source.verticalAlign)
+      ? source.verticalAlign
+      : (cleanVerticalAlignString(source['vertical-align']) ? source['vertical-align'] : null);
+    if (direct !== null) return direct;
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      const fromCss = verticalAlignFromDeclarations(css);
+      if (fromCss !== null) return fromCss;
+    }
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      try {
+        const v = getProp.call(source, 'vertical-align');
+        if (cleanVerticalAlignString(v)) return v;
+      } catch (_getError) { /* ignore */ }
+    }
+  } catch (_fieldError) { /* ignore malformed style fields */ }
+  return null;
+}
+
+const ASPECT_RATIO_NUMBER_RE = /^\+?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function parseAspectRatioComponent(text) {
+  const t = String(text).trim();
+  if (!ASPECT_RATIO_NUMBER_RE.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function readAspectRatioFromDeclarations(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const decls = text.split(';');
+  let found = null;
+  for (let i = 0; i < decls.length; i += 1) {
+    const idx = decls[i].indexOf(':');
+    if (idx < 0) continue;
+    if (decls[i].slice(0, idx).trim().toLowerCase() === 'aspect-ratio') {
+      const val = decls[i].slice(idx + 1).trim();
+      if (cleanVerticalAlignString(val)) found = val;
+    }
+  }
+  return found;
+}
+
+function aspectRatioDeclFromStyleFields(source) {
+  if (source == null) return null;
+  try {
+    if (typeof source === 'string') return readAspectRatioFromDeclarations(source);
+    if (typeof source !== 'object') return null;
+    const direct = source.aspectRatio !== undefined ? source.aspectRatio : source['aspect-ratio'];
+    if (direct !== undefined && direct !== null && direct !== '') return direct;
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      const fromCss = readAspectRatioFromDeclarations(css);
+      if (fromCss !== null) return fromCss;
+    }
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      try {
+        const v = getProp.call(source, 'aspect-ratio');
+        if (cleanVerticalAlignString(v)) return v;
+      } catch (_getError) { /* ignore */ }
+    }
+  } catch (_fieldError) { /* ignore malformed style fields */ }
+  return null;
+}
+
+function applyMarginAuto(words, sides) {
+  if (!sides) return;
+  if (sides.top) writeAutoKeyword(words, V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE);
+  if (sides.right) writeAutoKeyword(words, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE);
+  if (sides.bottom) writeAutoKeyword(words, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE);
+  if (sides.left) writeAutoKeyword(words, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE);
+}
+
+function parseAspectRatio(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value === 'object') {
+    const direct = safeGet(value, 'ratio');
+    if (direct !== undefined && direct !== null && direct !== '') return parseAspectRatio(direct);
+    const wRaw = safeGet(value, 'width') !== undefined ? safeGet(value, 'width') : safeGet(value, 'w');
+    const hRaw = safeGet(value, 'height') !== undefined ? safeGet(value, 'height') : safeGet(value, 'h');
+    const w = typeof wRaw === 'number' ? wRaw : parseAspectRatioComponent(wRaw == null ? '' : wRaw);
+    const h = typeof hRaw === 'number' ? hRaw : parseAspectRatioComponent(hRaw == null ? '' : hRaw);
+    if (w != null && h != null && w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h)) return w / h;
+    return null;
+  }
+  if (typeof value !== 'string') return null;
+  let s = value.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+  if (!s || s === 'auto') return null;
+  const parts = s.split('&&').map((p) => p.trim());
+  if (parts.length === 2) {
+    const nonAuto = parts.filter((p) => p !== 'auto');
+    if (nonAuto.length !== 1 || !nonAuto[0]) return null;
+    s = nonAuto[0];
+  } else if (parts.length > 2) {
+    return null;
+  }
+  if (s === 'auto') return null;
+  const slash = s.split('/');
+  if (slash.length > 2) return null;
+  if (slash.length === 1) return parseAspectRatioComponent(slash[0]);
+  const w = parseAspectRatioComponent(slash[0]);
+  const h = parseAspectRatioComponent(slash[1]);
+  if (w == null || h == null || !(h > 0)) return null;
+  return w / h;
+}
+
+function applyAspectRatio(words, value) {
+  const ratio = parseAspectRatio(value);
+  if (ratio === null) return;
+  words[V2W.ASPECT_RATIO_KIND] = STYLE_V2_KIND.aspectRatio.ratio;
+  words[V2W.ASPECT_RATIO_VALUE] = f32Bits(ratio);
+}
+
+function applyVerticalAlign(words, value) {
+  if (typeof value !== 'string') return;
+  let code = enumCodeOf(STYLE_V2_ENUM.verticalAlign, value);
+  if (!code && value.trim() !== '') {
+    // Length/percentage declarations align on the baseline (matches previous engine mapping).
+    code = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'baseline');
+  }
+  if (!code) return;
+  // The previous engine's explicit baseline aligned the inline box bottom to
+  // the line bottom; map that legacy outcome onto the ABI's bottom keyword.
+  const baselineCode = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'baseline');
+  if (code === baselineCode) code = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'bottom');
+  words[V2W.VERTICAL_ALIGN] = code;
+}
+
+function applyAlignmentHook(words, word, value) {
+  if (typeof value !== 'string') return;
+  const code = enumCodeOf(STYLE_V2_ENUM.alignment, value);
+  if (code) words[word] = code;
+}
+
+function applyOrder(words, value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+  const n = Math.trunc(value);
+  if (n < -2147483648 || n > 2147483647) return;
+  words[V2W.ORDER_KIND] = STYLE_V2_KIND.order.integer;
+  words[V2W.ORDER_VALUE] = n >>> 0;
+}
+
+function applyFlexBasis(words, value) {
+  const len = parseLengthInput(value);
+  if (!len) return;
+  if (len.tag === V2U.autoKeyword) writeAutoKeyword(words, V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE);
+  else writeLength(words, V2W.FLEX_BASIS_UNIT, len.tag, V2W.FLEX_BASIS_VALUE, len.value);
+}
+
+// ---------------------------------------------------------------------------
+// StyleRecord v1 (80 words) → typed StyleRecord v2 (128 words)
+// ---------------------------------------------------------------------------
+
+const V1_LENGTH_SLOTS = Object.freeze([
+  ['LEFT', V2W.LEFT_UNIT, V2W.LEFT_VALUE],
+  ['TOP', V2W.TOP_UNIT, V2W.TOP_VALUE],
+  ['RIGHT', V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
+  ['BOTTOM', V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE],
+  ['WIDTH', V2W.WIDTH_UNIT, V2W.WIDTH_VALUE],
+  ['HEIGHT', V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
+  ['MIN_W', V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE],
+  ['MAX_W', V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
+  ['MIN_H', V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE],
+  ['MAX_H', V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
+]);
+
+const V1_BORDER_FLOATS = Object.freeze([
+  [STYLE_U32.BT, V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE],
+  [STYLE_U32.BR, V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+  [STYLE_U32.BB, V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE],
+  [STYLE_U32.BL, V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+  [STYLE_U32.PT, V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE],
+  [STYLE_U32.PR, V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+  [STYLE_U32.PB, V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE],
+  [STYLE_U32.PL, V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+]);
+
+const V1_MARGIN_SLOTS = Object.freeze([
+  [STYLE_U32.MT, V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
+  [STYLE_U32.MR, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+  [STYLE_U32.MB, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
+  [STYLE_U32.ML, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+]);
+
+function buildDefaultWords() {
+  const words = new Uint32Array(STYLE_WORDS);
+  writeEnumWord(words, V2W.DISPLAY, 'display', 'block');
+  writeEnumWord(words, V2W.POSITION, 'position', 'static');
+  writeEnumWord(words, V2W.BOX_SIZING, 'boxSizing', 'content-box');
+  writeEnumWord(words, V2W.OVERFLOW, 'overflow', 'visible');
+  writeEnumWord(words, V2W.OVERFLOW_X, 'overflow', 'visible');
+  writeEnumWord(words, V2W.OVERFLOW_Y, 'overflow', 'visible');
+  writeEnumWord(words, V2W.FLEX_DIRECTION, 'flexDirection', 'row');
+  writeEnumWord(words, V2W.FLEX_WRAP, 'flexWrap', 'nowrap');
+  writeEnumWord(words, V2W.ALIGN_ITEMS, 'alignment', 'stretch');
+  writeEnumWord(words, V2W.JUSTIFY_CONTENT, 'alignment', 'flex-start');
+  writeEnumWord(words, V2W.TEXT_ALIGN, 'textAlign', 'left');
+  writeEnumWord(words, V2W.WHITE_SPACE, 'whiteSpace', 'normal');
+  writeScalar(words, V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, 0);
+  writeScalar(words, V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, 1);
+  writeScalar(words, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
+  words[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
+  words[V2W.LINE_HEIGHT_VALUE] = f32Bits(19.2);
+  return words;
+}
+
+function v1WordsToV2(v1, node, env, record) {
+  const words = new Uint32Array(STYLE_WORDS);
+  if (!v1) return words;
+  const u = (slot) => (v1[slot] >>> 0);
+  const fBits = (slot) => v1[slot] >>> 0;
+  const fVal = (slot) => bitsF32(v1[slot] >>> 0);
+
+  const displayName = LEGACY_DISPLAY_TO_V2[u(STYLE_U32.DISPLAY)];
+  if (displayName) writeEnumWord(words, V2W.DISPLAY, 'display', displayName);
+  const positionName = LEGACY_POSITION_TO_V2[u(STYLE_U32.POSITION)];
+  if (positionName) writeEnumWord(words, V2W.POSITION, 'position', positionName);
+  const boxSizingName = LEGACY_BOX_SIZING_TO_V2[u(STYLE_U32.BOX_SIZING)];
+  if (boxSizingName) writeEnumWord(words, V2W.BOX_SIZING, 'boxSizing', boxSizingName);
+  const ox = LEGACY_OVERFLOW_TO_V2[u(STYLE_U32.OVERFLOW_X)];
+  const oy = LEGACY_OVERFLOW_TO_V2[u(STYLE_U32.OVERFLOW_Y)];
+  if (ox) {
+    writeEnumWord(words, V2W.OVERFLOW_X, 'overflow', ox);
+    if (ox === oy) writeEnumWord(words, V2W.OVERFLOW, 'overflow', ox);
+  }
+  if (oy) writeEnumWord(words, V2W.OVERFLOW_Y, 'overflow', oy);
+
+  const flexDir = LEGACY_FLEX_DIRECTION_TO_V2[u(STYLE_U32.FLEX_DIR)];
+  if (flexDir) writeEnumWord(words, V2W.FLEX_DIRECTION, 'flexDirection', flexDir);
+  const flexWrap = LEGACY_FLEX_WRAP_TO_V2[u(STYLE_U32.FLEX_WRAP)];
+  if (flexWrap) writeEnumWord(words, V2W.FLEX_WRAP, 'flexWrap', flexWrap);
+  const alignItems = LEGACY_ALIGN_ITEMS_TO_V2[u(STYLE_U32.ALIGN_ITEMS)];
+  if (alignItems) writeEnumWord(words, V2W.ALIGN_ITEMS, 'alignment', alignItems);
+  const justify = LEGACY_JUSTIFY_TO_V2[u(STYLE_U32.JUSTIFY)];
+  if (justify) writeEnumWord(words, V2W.JUSTIFY_CONTENT, 'alignment', justify);
+  const textAlign = LEGACY_TEXT_ALIGN_TO_V2[u(STYLE_U32.TEXT_ALIGN)];
+  if (textAlign) writeEnumWord(words, V2W.TEXT_ALIGN, 'textAlign', textAlign);
+  const whiteSpace = LEGACY_WHITE_SPACE_TO_V2[u(STYLE_U32.WHITE_SPACE)];
+  if (whiteSpace) writeEnumWord(words, V2W.WHITE_SPACE, 'whiteSpace', whiteSpace);
+
+  for (const [key, unitWord, valueWord] of V1_LENGTH_SLOTS) {
+    const unit = u(STYLE_U32[`${key}_U`]);
+    const value = fVal(STYLE_U32[`${key}_V`]);
+    const tag = legacyUnitTag(unit);
+    if (!tag) continue;
+    if (tag === V2U.px && key === 'WIDTH' && Number.isNaN(value)) {
+      writeAutoKeyword(words, unitWord, valueWord);
+    } else if (Number.isFinite(value)) {
+      writeLength(words, unitWord, tag, valueWord, key === 'MIN_W' || key === 'MAX_W' || key === 'MIN_H' || key === 'MAX_H'
+        ? Math.max(0, value) : value);
+    }
+  }
+
+  for (const [slot, unitWord, valueWord] of V1_MARGIN_SLOTS) {
+    const value = fVal(slot);
+    if (Number.isNaN(value)) writeAutoKeyword(words, unitWord, valueWord);
+    else if (Number.isFinite(value)) writeLength(words, unitWord, V2U.px, valueWord, value);
+  }
+  for (const [slot, unitWord, valueWord] of V1_BORDER_FLOATS) {
+    const value = fVal(slot);
+    if (Number.isFinite(value) && value >= 0) {
+      writeLength(words, unitWord, V2U.px, valueWord, value);
+    }
+  }
+
+  const gapX = fVal(STYLE_U32.GAP_X);
+  const gapY = fVal(STYLE_U32.GAP_Y);
+  if (Number.isFinite(gapX) && gapX >= 0) writeLength(words, V2W.COLUMN_GAP_UNIT, V2U.px, V2W.COLUMN_GAP_VALUE, gapX);
+  if (Number.isFinite(gapY) && gapY >= 0) writeLength(words, V2W.ROW_GAP_UNIT, V2U.px, V2W.ROW_GAP_VALUE, gapY);
+
+  const grow = fVal(STYLE_U32.FLEX_GROW);
+  const shrink = fVal(STYLE_U32.FLEX_SHRINK);
+  if (Number.isFinite(grow) && grow !== 0) writeScalar(words, V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, Math.max(0, grow));
+  if (Number.isFinite(shrink) && shrink !== 1) writeScalar(words, V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, Math.max(0, shrink));
+
+  const fontSize = fVal(STYLE_U32.FONT_SIZE);
+  if (Number.isFinite(fontSize) && fontSize >= 0) {
+    writeScalar(words, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, fontSize);
+  }
+  const lineHeight = fVal(STYLE_U32.LINE_HEIGHT);
+  if (Number.isFinite(lineHeight) && lineHeight > 0) {
+    words[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
+    words[V2W.LINE_HEIGHT_VALUE] = f32Bits(lineHeight);
+  }
+  const letterSpacing = fVal(STYLE_U32.LETTER_SPACING);
+  if (Number.isFinite(letterSpacing)) words[105] = f32Bits(letterSpacing);
+  const fontWeight = fVal(STYLE_U32.FONT_WEIGHT);
+  if (Number.isFinite(fontWeight)) words[106] = f32Bits(fontWeight);
+
+  const opacity = fVal(STYLE_U32.OPACITY);
+  if (Number.isFinite(opacity) && opacity !== 1) writeScalar(words, V2W.OPACITY_KIND, V2W.OPACITY_VALUE, opacity);
+  const zIndex = readI32FromWords(v1, STYLE_U32.Z_INDEX);
+  if (zIndex !== 0) {
+    words[V2W.Z_INDEX_KIND] = STYLE_V2_KIND.zIndex.integer;
+    words[V2W.Z_INDEX_VALUE] = zIndex >>> 0;
+  }
+  if (node && env) applySideChannelOverrides(words, node, env, null, record || null);
+  return words;
+}
+
+
+function mathDecompForRow(env, node, record) {
+  let table = null;
+  if (env && typeof env.getMathLengthDecomps === 'function') {
+    try { table = env.getMathLengthDecomps(node, null); } catch (_mathHookErr) { table = null; }
+  }
+  if (!table && env && env.mathLengthDecomps) {
+    const src = env.mathLengthDecomps;
+    try {
+      if (typeof src === 'function') table = src(node);
+      else if (typeof src.get === 'function') table = src.get(node);
+      else if (src && typeof src === 'object') table = src[node];
+    } catch (_mathTableErr) { table = null; }
+  }
+  if (!table && record && typeof record === 'object') {
+    try {
+      const attached = record.__airMathLengths;
+      if (attached && typeof attached === 'object') table = attached;
+    } catch (_attachedErr) { table = null; }
+  }
+  return table && typeof table === 'object' ? table : null;
+}
+
+function mathDecompBranchValue(branch, base, snapshot, vp, rootFontSize) {
+  if (!branch || typeof branch !== 'object') return null;
+  const pct = Number.isFinite(branch.pct) ? branch.pct : null;
+  const px = Number.isFinite(branch.px) ? branch.px : 0;
+  if (pct !== null && pct !== 0) {
+    if (base === null || base === undefined || !Number.isFinite(base)) return null;
+    return (base * pct) / 100 + px;
+  }
+  const expression = typeof branch.expression === 'string' ? branch.expression : '';
+  if (expression) {
+    try {
+      const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
+      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+      const res = evaluateCalc(expression, {
+        parentFontSize: fs,
+        rootFontSize: remBase,
+        viewport: vp || undefined,
+        percentBase: base === null || base === undefined ? 0 : base,
+      });
+      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+    } catch (_mathEvalErr) { return null; }
+    return null;
+  }
+  return px;
+}
+
+function resolveMathDecompValue(decomp, base, snapshot, vp, rootFontSize) {
+  if (!decomp || typeof decomp !== 'object') return null;
+  const type = typeof decomp.type === 'string' ? decomp.type.toLowerCase() : '';
+  if (Array.isArray(decomp.branches) && decomp.branches.length > 0) {
+    const values = [];
+    for (let i = 0; i < decomp.branches.length; i += 1) {
+      const v = mathDecompBranchValue(decomp.branches[i], base, snapshot, vp, rootFontSize);
+      if (v === null || !Number.isFinite(v)) return null;
+      values.push(v);
+    }
+    if (type === 'min') return Math.min(...values);
+    if (type === 'max') return Math.max(...values);
+    if (type === 'clamp' && values.length === 3) return Math.min(Math.max(values[1], values[0]), values[2]);
+    return values[0];
+  }
+  const pct = Number.isFinite(decomp.pct) ? decomp.pct : null;
+  const px = Number.isFinite(decomp.px) ? decomp.px : null;
+  const cap = Number.isFinite(decomp.cap) ? decomp.cap : null;
+  const lo = Number.isFinite(decomp.min) ? decomp.min : null;
+  if (pct !== null && pct !== 0) {
+    if (base === null || base === undefined || !Number.isFinite(base)) return null;
+    let out = (base * pct) / 100 + (px || 0);
+    if (type === 'max') {
+      if (cap !== null) out = Math.max(out, cap);
+      return out;
+    }
+    if (type === 'clamp') {
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null) out = Math.min(out, cap);
+    return out;
+  }
+  const expression = typeof decomp.expression === 'string' ? decomp.expression : '';
+  if (expression) {
+    try {
+      const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
+      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+      const res = evaluateCalc(expression, {
+        parentFontSize: fs,
+        rootFontSize: remBase,
+        viewport: vp || undefined,
+        percentBase: base === null || base === undefined ? 0 : base,
+      });
+      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+    } catch (_mathEvalErr2) { return null; }
+    return null;
+  }
+  if (px !== null) {
+    if (type === 'max' && cap !== null) return Math.max(px, cap);
+    if (type === 'clamp') {
+      let out = px;
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null) return Math.min(px, cap);
+    return px;
+  }
+  return null;
+}
+
+function readWordLengthPx(words, unitWord, valueWord, base, allowAuto) {
+  const tag = words[unitWord] >>> 0;
+  if (tag === V2U.px) {
+    const v = bitsF32(words[valueWord] >>> 0);
+    return Number.isFinite(v) ? v : null;
+  }
+  if (tag === V2U.percent) {
+    const v = bitsF32(words[valueWord] >>> 0);
+    if (!Number.isFinite(v) || base === null || base === undefined || !Number.isFinite(base)) return null;
+    return (base * v) / 100;
+  }
+  if (tag === V2U.em) {
+    const v = bitsF32(words[valueWord] >>> 0);
+    return Number.isFinite(v) ? v : null;
+  }
+  if (allowAuto && tag === V2U.autoKeyword) return null;
+  return null;
+}
+
+function readI32FromWords(v1, slot) {
+  return v1[slot] | 0;
+}
+
+function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
+  if (!words) return;
+  const synthetic = pseudoDescriptor ? (pseudoDescriptor.syntheticPseudoNode || null) : null;
+  const marginSides = { top: false, right: false, bottom: false, left: false };
+  let marginAuthoritative = false;
+  if (pseudoDescriptor) {
+    if (pseudoDescriptor.marginAuto !== undefined) {
+      mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(pseudoDescriptor.marginAuto));
+      marginAuthoritative = pseudoDescriptor.marginAuto !== null && pseudoDescriptor.marginAuto !== undefined;
+    } else if (synthetic && typeof env.getMarginAuto === 'function') {
+      let ma;
+      try { ma = env.getMarginAuto(synthetic, null); } catch (_mErr) { ma = null; }
+      mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
+      marginAuthoritative = ma !== null && ma !== undefined;
+    } else {
+      if (record) readMarginAutoFromStyleFields(record, marginSides);
+      if (pseudoDescriptor.style && pseudoDescriptor.style !== record) {
+        readMarginAutoFromStyleFields(pseudoDescriptor.style, marginSides);
+      }
+      if (synthetic && safeGet(synthetic, 'pseudoMarginAuto') !== undefined) {
+        mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(safeGet(synthetic, 'pseudoMarginAuto')));
+      }
+    }
+  } else if (typeof env.getMarginAuto === 'function') {
+    let ma;
+    try { ma = env.getMarginAuto(node, null); } catch (_mErr) { ma = null; }
+    mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
+    marginAuthoritative = true;
+  } else {
+    if (record) readMarginAutoFromStyleFields(record, marginSides);
+    if (node && typeof node === 'object') {
+      const styleRecordField = safeGet(node, 'styleRecord');
+      if (styleRecordField && styleRecordField !== record) readMarginAutoFromStyleFields(styleRecordField, marginSides);
+      const recordField = safeGet(node, 'record');
+      if (recordField && recordField !== record && recordField !== styleRecordField) {
+        readMarginAutoFromStyleFields(recordField, marginSides);
+      }
+      const styleField = safeGet(node, 'style');
+      if (styleField !== undefined && styleField !== null && styleField !== record) {
+        readMarginAutoFromStyleFields(styleField, marginSides);
+      }
+      if (safeGet(node, 'pseudoMarginAuto') !== undefined) {
+        mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(safeGet(node, 'pseudoMarginAuto')));
+      }
+    }
+  }
+  if (marginAuthoritative) {
+    const marginSlots = [
+      ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
+      ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+      ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
+      ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+    ];
+    for (const [side, unitWord, valueWord] of marginSlots) {
+      if (marginSides[side]) {
+        writeAutoKeyword(words, unitWord, valueWord);
+      } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
+        words[unitWord] = V2U.px;
+        words[valueWord] = f32Bits(0);
+      }
+    }
+  } else {
+    applyMarginAuto(words, marginSides);
+  }
+
+  let verticalAlign = null;
+  const considerVa = (src) => {
+    if (verticalAlign !== null || src == null) return;
+    const v = readVerticalAlignFromStyleFields(src);
+    if (v !== null) verticalAlign = v;
+  };
+  if (pseudoDescriptor && pseudoDescriptor.verticalAlign !== undefined) {
+    verticalAlign = pseudoDescriptor.verticalAlign;
+  }
+  if (verticalAlign === null) {
+    considerVa(record);
+    if (pseudoDescriptor && pseudoDescriptor.style) considerVa(pseudoDescriptor.style);
+    if (node && typeof node === 'object') {
+      considerVa(safeGet(node, 'style'));
+      const styleRecordField = safeGet(node, 'styleRecord');
+      if (styleRecordField && styleRecordField !== record) considerVa(styleRecordField);
+      if (verticalAlign === null) {
+        const pv = safeGet(node, 'pseudoVerticalAlign');
+        if (cleanVerticalAlignString(pv)) verticalAlign = pv;
+      }
+      if (verticalAlign === null) {
+        const direct = safeGet(node, 'verticalAlign');
+        if (cleanVerticalAlignString(direct)) verticalAlign = direct;
+      }
+      if (verticalAlign === null) {
+        const dashed = safeGet(node, 'vertical-align');
+        if (cleanVerticalAlignString(dashed)) verticalAlign = dashed;
+      }
+    }
+    if (verticalAlign === null && typeof env.getVerticalAlign === 'function') {
+      const hookNode = pseudoDescriptor ? synthetic : node;
+      try {
+        const hooked = env.getVerticalAlign(hookNode, null);
+        if (cleanVerticalAlignString(hooked)) verticalAlign = hooked;
+      } catch (_vErr) { /* ignore */ }
+    }
+  }
+  if (verticalAlign !== null) {
+    const normalizedVa = normalizeVerticalAlignValue(verticalAlign);
+    if (normalizedVa !== null) applyVerticalAlign(words, normalizedVa);
+  }
+
+  let aspectRatio = null;
+  const considerAr = (src) => {
+    if (aspectRatio !== null || src == null) return;
+    const v = aspectRatioDeclFromStyleFields(src);
+    if (v !== null && v !== undefined && v !== '') aspectRatio = v;
+  };
+  considerAr(record);
+  if (pseudoDescriptor && pseudoDescriptor.style) considerAr(pseudoDescriptor.style);
+  if (node && typeof node === 'object') {
+    considerAr(safeGet(node, 'style'));
+    const styleRecordField = safeGet(node, 'styleRecord');
+    if (styleRecordField && styleRecordField !== record) considerAr(styleRecordField);
+    if (aspectRatio === null) {
+      const pa = safeGet(node, 'pseudoAspectRatio');
+      if (pa !== undefined && pa !== null && pa !== '') aspectRatio = pa;
+    }
+    if (aspectRatio === null) {
+      const direct = safeGet(node, 'aspectRatio');
+      if (direct !== undefined && direct !== null && direct !== '') aspectRatio = direct;
+    }
+  }
+  if (aspectRatio === null && pseudoDescriptor && pseudoDescriptor.aspectRatio !== undefined) {
+    aspectRatio = pseudoDescriptor.aspectRatio;
+  }
+  if (aspectRatio === null && typeof env.getAspectRatio === 'function') {
+    const hookNode = pseudoDescriptor ? synthetic : node;
+    try {
+      const hooked = env.getAspectRatio(hookNode, null);
+      if (hooked !== undefined && hooked !== null && hooked !== '') aspectRatio = hooked;
+    } catch (_aErr) { /* ignore */ }
+  }
+  if (aspectRatio !== null) applyAspectRatio(words, aspectRatio);
+
+  if (typeof env.getFlexBasis === 'function') {
+    let basis;
+    try { basis = env.getFlexBasis(node, null); } catch (_bErr) { basis = undefined; }
+    if (basis !== undefined && basis !== null && words[V2W.FLEX_BASIS_UNIT] === 0) applyFlexBasis(words, basis);
+  }
+
+  let flexStyle = null;
+  if (typeof env.getFlexStyle === 'function') {
+    try { flexStyle = env.getFlexStyle(node, null); } catch (_fErr) { flexStyle = null; }
+  }
+  let alignSelf = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignSelf') : undefined;
+  let alignContent = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignContent') : undefined;
+  let order = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'order') : undefined;
+  if (alignSelf === undefined && typeof env.getAlignSelf === 'function') {
+    try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) { alignSelf = undefined; }
+  }
+  if (alignContent === undefined && typeof env.getAlignContent === 'function') {
+    try { alignContent = env.getAlignContent(node, null); } catch (_cErr) { alignContent = undefined; }
+  }
+  if (order === undefined && typeof env.getFlexOrder === 'function') {
+    try { order = env.getFlexOrder(node, null); } catch (_oErr) { order = undefined; }
+  }
+  if (alignSelf === undefined && node && typeof node === 'object') {
+    alignSelf = safeGet(node, 'alignSelf') !== undefined ? safeGet(node, 'alignSelf') : safeGet(node, 'align-self');
+  }
+  if (alignContent === undefined && node && typeof node === 'object') {
+    alignContent = safeGet(node, 'alignContent') !== undefined ? safeGet(node, 'alignContent') : safeGet(node, 'align-content');
+  }
+  if (order === undefined && node && typeof node === 'object') order = safeGet(node, 'order');
+  if (alignSelf !== undefined) applyAlignmentHook(words, V2W.ALIGN_SELF, alignSelf);
+  if (alignContent !== undefined) applyAlignmentHook(words, V2W.ALIGN_CONTENT, alignContent);
+  if (order !== undefined) applyOrder(words, order);
+}
+
+// ---------------------------------------------------------------------------
+// JS style snapshot for the measureTextRun hook (same field names the previous
+// JS engine snapshot exposed).
+// ---------------------------------------------------------------------------
+
+function styleSnapshotFromV1(v1) {
+  if (!v1) {
+    return {
+      display: DISPLAY.BLOCK,
+      position: POSITION.STATIC,
+      boxSizing: BOX_SIZING.CONTENT_BOX,
+      overflowX: OVERFLOW.VISIBLE,
+      overflowY: OVERFLOW.VISIBLE,
+      flexDir: FLEX_DIRECTION.ROW,
+      flexWrap: FLEX_WRAP.NOWRAP,
+      alignItems: 0,
+      justifyContent: 0,
+      flexGrow: 0,
+      flexShrink: 1,
+      gapX: 0,
+      gapY: 0,
+      fontSize: 16,
+      lineHeight: 19.2,
+      letterSpacing: 0,
+      fontWeight: 400,
+      textAlign: TEXT_ALIGN.LEFT,
+      whiteSpace: WHITE_SPACE.NORMAL,
+      textTransform: 0,
+      visibility: 0,
+      opacity: 1,
+      zIndex: 0,
+      fontFamilyStrId: AUX_NONE,
+      whiteSpaceKeyword: 'normal',
+      textAlignKeyword: 'left',
+      textTransformKeyword: 'none',
+    };
+  }
+  const u = (slot) => v1[slot] >>> 0;
+  const f = (slot) => bitsF32(v1[slot] >>> 0);
+  const wsCode = u(STYLE_U32.WHITE_SPACE);
+  const taCode = u(STYLE_U32.TEXT_ALIGN);
+  const ttCode = u(STYLE_U32.TEXT_TRANSFORM);
+  return {
+    display: u(STYLE_U32.DISPLAY),
+    position: u(STYLE_U32.POSITION),
+    boxSizing: u(STYLE_U32.BOX_SIZING),
+    overflowX: u(STYLE_U32.OVERFLOW_X),
+    overflowY: u(STYLE_U32.OVERFLOW_Y),
+    flexDir: u(STYLE_U32.FLEX_DIR),
+    flexWrap: u(STYLE_U32.FLEX_WRAP),
+    alignItems: u(STYLE_U32.ALIGN_ITEMS),
+    justifyContent: u(STYLE_U32.JUSTIFY),
+    flexGrow: finiteOr(f(STYLE_U32.FLEX_GROW), 0),
+    flexShrink: finiteOr(f(STYLE_U32.FLEX_SHRINK), 1),
+    gapX: finiteOr(f(STYLE_U32.GAP_X), 0),
+    gapY: finiteOr(f(STYLE_U32.GAP_Y), 0),
+    fontSize: finiteOr(f(STYLE_U32.FONT_SIZE), 16),
+    lineHeight: finiteOr(f(STYLE_U32.LINE_HEIGHT), 19.2),
+    letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
+    fontWeight: finiteOr(f(STYLE_U32.FONT_WEIGHT), 400),
+    textAlign: taCode,
+    whiteSpace: wsCode,
+    textTransform: ttCode,
+    visibility: u(STYLE_U32.VISIBILITY),
+    opacity: finiteOr(f(STYLE_U32.OPACITY), 1),
+    zIndex: v1[STYLE_U32.Z_INDEX] | 0,
+    fontFamilyStrId: u(STYLE_U32.FONT_FAMILY_STR_ID),
+    whiteSpaceKeyword: WHITE_SPACE_NAMES[wsCode] || 'normal',
+    textAlignKeyword: TEXT_ALIGN_NAMES[taCode] || 'left',
+    textTransformKeyword: TEXT_TRANSFORM_NAMES[ttCode] || 'none',
+  };
+}
+
+function styleSnapshotFromV2(words) {
+  const w = words;
+  const enumName = (tableName, word) => {
+    const table = STYLE_V2_ENUM[tableName];
+    const code = w[word] >>> 0;
+    if (code === 0) return undefined;
+    for (const key of Object.keys(table)) {
+      if (table[key] === code) return key;
+    }
+    return undefined;
+  };
+  const lenPx = (unitWord, valueWord, fallback) => {
+    const tag = w[unitWord] >>> 0;
+    if (tag !== V2U.px && tag !== V2U.percent && tag !== V2U.em && tag !== V2U.rem && tag !== V2U.vw && tag !== V2U.vh) {
+      return fallback;
+    }
+    const v = bitsF32(w[valueWord] >>> 0);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const scalar = (kindWord, valueWord, fallback) => {
+    if ((w[kindWord] >>> 0) === 0) return fallback;
+    const v = bitsF32(w[valueWord] >>> 0);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const wsKw = enumName('whiteSpace', V2W.WHITE_SPACE) || 'normal';
+  const taKw = enumName('textAlign', V2W.TEXT_ALIGN) || 'left';
+  const ttKw = enumName('textTransform', 107) || 'none';
+  return {
+    display: DISPLAY.BLOCK,
+    position: POSITION.STATIC,
+    boxSizing: BOX_SIZING.CONTENT_BOX,
+    overflowX: OVERFLOW.VISIBLE,
+    overflowY: OVERFLOW.VISIBLE,
+    flexGrow: scalar(V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, 0),
+    flexShrink: scalar(V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, 1),
+    gapX: lenPx(V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE, 0),
+    gapY: lenPx(V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE, 0),
+    fontSize: scalar(V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16),
+    lineHeight: (() => {
+      const kind = w[V2W.LINE_HEIGHT_KIND] >>> 0;
+      const v = bitsF32(w[V2W.LINE_HEIGHT_VALUE] >>> 0);
+      if (kind === STYLE_V2_KIND.lineHeight.px && Number.isFinite(v) && v > 0) return v;
+      if (kind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(v) && v > 0) return v * scalar(V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
+      return 19.2;
+    })(),
+    letterSpacing: bitsF32(w[105] >>> 0) || 0,
+    fontWeight: bitsF32(w[106] >>> 0) || 400,
+    textAlign: 0,
+    whiteSpace: 0,
+    textTransform: 0,
+    visibility: 0,
+    opacity: scalar(V2W.OPACITY_KIND, V2W.OPACITY_VALUE, 1),
+    zIndex: (w[V2W.Z_INDEX_KIND] >>> 0) === STYLE_V2_KIND.zIndex.integer ? (w[V2W.Z_INDEX_VALUE] | 0) : 0,
+    fontFamilyStrId: AUX_NONE,
+    whiteSpaceKeyword: wsKw,
+    textAlignKeyword: taKw,
+    textTransformKeyword: ttKw,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pseudo element spec (before/after) semantics (matches previous engine)
+// ---------------------------------------------------------------------------
+
+const PSEUDO_CONTENT_SKIP = new Set(['none', 'normal']);
+
+function normalizePseudoName(pseudo) {
+  if (typeof pseudo !== 'string') return null;
+  let s = pseudo.trim().toLowerCase();
+  if (s.slice(0, 2) === '::') s = s.slice(2);
+  else if (s[0] === ':') s = s.slice(1);
+  if (s === 'before') return '::before';
+  if (s === 'after') return '::after';
+  return null;
+}
+
+function parsePseudoContentText(value) {
+  const trimmed = value.trim();
+  if (!trimmed) return { skip: false, text: '' };
+  const lower = trimmed.toLowerCase();
+  if (PSEUDO_CONTENT_SKIP.has(lower)) return { skip: true, text: '' };
+  if (trimmed[0] !== '"' && trimmed[0] !== "'") {
+    const fnLower = trimmed.toLowerCase();
+    if (fnLower.startsWith('attr(') || fnLower.startsWith('counter(') || fnLower.startsWith('url(')) {
+      return { skip: false, text: '' };
+    }
+    return { skip: false, text: trimmed };
+  }
+  let out = '';
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      let inner = '';
+      let closed = false;
+      while (j < trimmed.length) {
+        const c = trimmed[j];
+        if (c === '\\') {
+          if (j + 1 < trimmed.length) {
+            inner += c + trimmed[j + 1];
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        if (c === quote) { closed = true; break; }
+        inner += c;
+        j += 1;
+      }
+      if (closed) {
+        out += decodeCssStringEscapes(inner);
+        i = j + 1;
+        continue;
+      }
+      out += decodeCssStringEscapes(inner);
+      i = j;
+      continue;
+    }
+    const ws = trimmed.slice(i).match(/^\s+/);
+    if (ws) { i += ws[0].length; continue; }
+    return { skip: false, text: trimmed };
+  }
+  return { skip: false, text: out };
+}
+
+function decodeCssStringEscapes(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== '\\') { out += ch; continue; }
+    if (i + 1 >= text.length) break;
+    const next = text[i + 1];
+    if (next === '\n' || next === '\f') { i += 1; continue; }
+    if (next === '\r') { i += text[i + 2] === '\n' ? 2 : 1; continue; }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let j = i + 1;
+      let hex = '';
+      while (j < text.length && hex.length < 6 && /[0-9a-fA-F]/.test(text[j])) {
+        hex += text[j];
+        j += 1;
+      }
+      if (j < text.length && /[ \t\n\r\f]/.test(text[j])) j += 1;
+      const cp = parseInt(hex, 16);
+      out += (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? '\uFFFD' : String.fromCodePoint(cp);
+      i = j - 1;
+      continue;
+    }
+    out += next;
+    i += 1;
+  }
+  return out;
+}
+
+function normalizePseudoContentValue(value) {
+  if (value === undefined || value === null || value === false) return { skip: false, text: '' };
+  if (typeof value === 'string') return parsePseudoContentText(value);
+  if (typeof value === 'number') return { skip: false, text: String(value) };
+  if (Array.isArray(value)) {
+    let out = '';
+    for (let i = 0; i < value.length; i += 1) {
+      const part = normalizePseudoContentValue(value[i]);
+      if (part.skip) return part;
+      out += part.text;
+    }
+    return { skip: false, text: out };
+  }
+  if (typeof value === 'object') {
+    if (value.skip === true || value.enabled === false) return { skip: true, text: '' };
+    if (value.content !== undefined) return normalizePseudoContentValue(value.content);
+    if (value.text !== undefined) return normalizePseudoContentValue(value.text);
+    return { skip: false, text: '' };
+  }
+  return { skip: false, text: '' };
+}
+
+function unwrapPseudoStyleValue(value) {
+  if (isStyleRecordLike(value)) return { style: value, descriptor: null };
+  if (!value || typeof value !== 'object') return null;
+  const keys = ['styleRecord', 'style', 'record'];
+  for (let i = 0; i < keys.length; i += 1) {
+    let rec;
+    try { rec = value[keys[i]]; } catch (_e) { rec = undefined; }
+    if (isStyleRecordLike(rec)) return { style: rec, descriptor: value };
+  }
+  return null;
+}
+
+function readPseudoDescriptorFields(descriptor) {
+  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, verticalAlign: undefined, hasContent: false };
+  if (!descriptor || typeof descriptor !== 'object') return out;
+  try {
+    if (descriptor.skip === true || descriptor.enabled === false) out.skipped = true;
+    if (descriptor.content !== undefined) {
+      out.contentRaw = descriptor.content;
+      out.hasContent = true;
+    } else if (descriptor.text !== undefined) {
+      out.contentRaw = descriptor.text;
+      out.hasContent = true;
+    }
+    if (descriptor.marginAuto !== undefined) out.marginAuto = descriptor.marginAuto;
+    if (descriptor.verticalAlign !== undefined) out.verticalAlign = descriptor.verticalAlign;
+    else if (descriptor['vertical-align'] !== undefined) out.verticalAlign = descriptor['vertical-align'];
+  } catch (_descriptorError) {
+    // Malformed descriptor accessors are treated as absent.
+  }
+  return out;
+}
+
+function readPseudoSpecFor(env, origin, pseudo) {
+  const state = { style: null, contentRaw: undefined, marginAuto: undefined, verticalAlign: undefined, skipped: false };
+  let boxAuthoritative = false;
+  if (typeof env.getPseudoBox === 'function') {
+    let value = null;
+    try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) { value = null; }
+    if (value != null) {
+      let recordLike = false;
+      try { recordLike = isStyleRecordLike(value); } catch (_recordCheckError) { recordLike = false; }
+      if (recordLike) {
+        state.style = value;
+        boxAuthoritative = true;
+      } else if (typeof value === 'object') {
+        boxAuthoritative = true;
+        const fields = readPseudoDescriptorFields(value);
+        if (fields.skipped) state.skipped = true;
+        if (fields.hasContent) state.contentRaw = fields.contentRaw;
+        if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
+        if (fields.verticalAlign !== undefined) state.verticalAlign = fields.verticalAlign;
+        let unwrapped = null;
+        try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
+        if (unwrapped) state.style = unwrapped.style;
+      }
+    }
+  }
+  if (!boxAuthoritative && state.style == null && typeof env.getPseudoStyle === 'function') {
+    let value = null;
+    try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) { value = null; }
+    let unwrapped = null;
+    try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
+    if (unwrapped) {
+      state.style = unwrapped.style;
+      const fields = readPseudoDescriptorFields(unwrapped.descriptor);
+      if (fields.skipped) state.skipped = true;
+      if (fields.hasContent && state.contentRaw === undefined) state.contentRaw = fields.contentRaw;
+      if (fields.marginAuto !== undefined && state.marginAuto === undefined) state.marginAuto = fields.marginAuto;
+      if (fields.verticalAlign !== undefined && state.verticalAlign === undefined) state.verticalAlign = fields.verticalAlign;
+    }
+  }
+  if (state.skipped || state.style == null) return null;
+  if (typeof env.getPseudoContent === 'function') {
+    let value;
+    try { value = env.getPseudoContent(origin, pseudo); } catch (_pseudoContentError) { value = undefined; }
+    if (value !== undefined && value !== null) state.contentRaw = value;
+  }
+  let content;
+  try { content = normalizePseudoContentValue(state.contentRaw); } catch (_contentError) { content = { skip: false, text: '' }; }
+  if (content.skip) return null;
+  const v1 = readV1Words(state.style);
+  const v2 = readV2Words(state.style);
+  if (!v1 && !v2) return null;
+  const displayWord = v2 ? v2[V2W.DISPLAY] : (v1 ? legacyDisplayToV2Code(v1[STYLE_U32.DISPLAY]) : 0);
+  if (displayWord === enumCodeOf(STYLE_V2_ENUM.display, 'none')) return null;
+  return {
+    style: state.style,
+    v1,
+    v2,
+    text: content.text,
+    marginAuto: state.marginAuto,
+    verticalAlign: state.verticalAlign,
+  };
+}
+
+function legacyDisplayToV2Code(code) {
+  const name = LEGACY_DISPLAY_TO_V2[code >>> 0];
+  return name ? enumCodeOf(STYLE_V2_ENUM.display, name) : 0;
+}
+
+function hasPseudoHooks(env) {
+  return typeof env.getPseudoStyle === 'function' || typeof env.getPseudoBox === 'function';
+}
+
+// ---------------------------------------------------------------------------
+// Pseudo box lookup helper (shared with air-assembly/pseudo-elements.mjs)
+// ---------------------------------------------------------------------------
+
+export function lookupPseudoBox(pseudos, node, pseudo) {
+  if (!pseudos || typeof pseudos.get !== 'function') return null;
+  const byPseudo = pseudos.get(node);
+  if (!byPseudo || typeof byPseudo.get !== 'function') return null;
+  const name = normalizePseudoName(pseudo);
+  if (!name) return null;
+  const box = byPseudo.get(name);
+  return box === undefined ? null : box;
+}
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+export class RustLayoutError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.name = 'RustLayoutError';
+    this.code = code || 'RUST_LAYOUT_ERROR';
+    if (details && typeof details === 'object') {
+      for (const key of ['stage', 'status', 'call']) {
+        if (details[key] !== undefined) this[key] = details[key];
+      }
+    }
+  }
+}
+
+const ABI_STATUS_NAMES = Object.freeze({
+  0: 'OK',
+  1: 'INVALID_ABI_VERSION',
+  2: 'UNKNOWN_HEADER_FLAGS',
+  3: 'HEADER_FLAG_MODE',
+  4: 'INVALID_VIEWPORT',
+  5: 'INVALID_ROOT_FONT_SIZE',
+  6: 'INVALID_DPR',
+  7: 'INVALID_SCROLL',
+  8: 'HEADER_COUNT_MISMATCH',
+  9: 'STYLE_RECORD_LENGTH',
+  10: 'TREE',
+  11: 'STYLE_DECODE',
+  12: 'SESSION',
+  13: 'STYLE_DELETE_UNSUPPORTED',
+  14: 'TEXT_DECODE',
+  15: 'INVALID_TEXT_ENCODING',
+  16: 'TEXT_RUN_MISSING',
+  17: 'TEXT_RUN_OUT_OF_RANGE',
+  18: 'TEXT_ADVANCE_MISSING',
+  19: 'TEXT_ADVANCE_COUNT',
+  20: 'TEXT_INPUT_INVALID',
+  21: 'TEXT_METRICS_MISSING',
+  22: 'INVALID_FONT_ASSET_ID',
+  23: 'FONT_ASSET_MISSING',
+  24: 'FONT_ASSET_DECODE',
+  25: 'FONT_ADVANCE',
+  26: 'EMPTY_FONT_CHAIN',
+  27: 'DRIVER',
+  28: 'RICH_OUTPUT',
+  29: 'NULL_POINTER',
+  30: 'MISALIGNED_POINTER',
+  31: 'CAPACITY_EXCEEDED',
+  32: 'INVALID_HANDLE',
+  33: 'SESSION_NOT_READY',
+  34: 'STYLE_TABLE_LENGTH',
+  35: 'OUTPUT_SHAPE',
+  36: 'INVALID_RECORD',
+  37: 'PANIC',
+  38: 'PSEUDO',
+  39: 'FONT_RUN',
+  40: 'STICKY',
+});
+
+function abiError(stage, call, status) {
+  const name = ABI_STATUS_NAMES[status] || `UNKNOWN_${status}`;
+  return new RustLayoutError(
+    `rust-layout: ${call} failed at ${stage} with status ${status} (${name})`,
+    `AIR_LAYOUT_${name}`,
+    { stage, call, status },
+  );
+}
+
+function expectOk(status, stage, call) {
+  if ((status >>> 0) !== 0) throw abiError(stage, call, status >>> 0);
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+function intersectClip(a, b) {
+  const first = a || null;
+  const second = b || null;
+  if (!first && !second) return null;
+  if (!first) return [second[0], second[1], second[2], second[3]];
+  if (!second) return [first[0], first[1], first[2], first[3]];
+  const x0 = Math.max(first[0], second[0]);
+  const y0 = Math.max(first[1], second[1]);
+  const x1 = Math.min(first[0] + first[2], second[0] + second[2]);
+  const y1 = Math.min(first[1] + first[3], second[1] + second[3]);
+  return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+}
+
+function rectObj(x, y, w, h) {
+  return { x, y, w, h };
+}
+
+// ---------------------------------------------------------------------------
+// ABI v2 side tables (`air_layout_set_side_tables`): word-stream encoder
+// ---------------------------------------------------------------------------
+
+const SIDE_TABLE_MAGIC = 0x41495253;
+const SIDE_TABLE_VERSION = 1;
+const SIDE_FIELD = Object.freeze({
+  DISPLAY: 1,
+  GRID_TEMPLATE_COLUMNS: 2,
+  GRID_TEMPLATE_ROWS: 3,
+  GRID_AUTO_COLUMNS: 4,
+  GRID_AUTO_ROWS: 5,
+  GRID_AUTO_FLOW: 6,
+  GRID_COLUMN_START: 7,
+  GRID_COLUMN_END: 8,
+  GRID_ROW_START: 9,
+  GRID_ROW_END: 10,
+  GRID_TEMPLATE_AREAS: 11,
+  GRID_AREA: 12,
+  TABLE_LAYOUT: 13,
+  BORDER_COLLAPSE: 14,
+  BORDER_SPACING: 15,
+  CAPTION_SIDE: 16,
+  EMPTY_CELLS: 17,
+});
+const SIDE_LEGACY_DISPLAY_TO_CODE = Object.freeze({
+  9: 9, 10: 10, 11: 15, 12: 16, 13: 17, 14: 14, 15: 21, 16: 20, 17: 19, 18: 18,
+});
+const SIDE_UNIT_CODE = Object.freeze({ px: 1, '%': 2, em: 3, rem: 4, vw: 5, vh: 6 });
+const SIDE_TRACK_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)?$/i;
+const SIDE_TRACK_FR_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)fr$/i;
+
+function sideUtf8Bytes(text) {
+  const bytes = [];
+  for (const ch of String(text)) {
+    let cp = ch.codePointAt(0);
+    if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6));
+      bytes.push(0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12));
+      bytes.push(0x80 | ((cp >> 6) & 0x3f));
+      bytes.push(0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(0xf0 | (cp >> 18));
+      bytes.push(0x80 | ((cp >> 12) & 0x3f));
+      bytes.push(0x80 | ((cp >> 6) & 0x3f));
+      bytes.push(0x80 | (cp & 0x3f));
+    }
+  }
+  return bytes;
+}
+
+function sideByteBlob(text) {
+  const bytes = sideUtf8Bytes(text);
+  if (bytes.length > 65536) return null;
+  return [bytes.length, ...bytes];
+}
+
+function sideIdentNameValid(name) {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  for (const ch of name) {
+    if (/\s/.test(ch) || ch === '[' || ch === ']' || ch === '(' || ch === ')' || ch === ','
+      || ch === '"' || ch === "'" || ch === '\\') return false;
+  }
+  const len = sideUtf8Bytes(name).length;
+  return len > 0 && len <= 1024;
+}
+
+function sideNameBlob(name) {
+  if (!sideIdentNameValid(name)) return null;
+  const bytes = sideUtf8Bytes(name);
+  return [bytes.length, ...bytes];
+}
+
+function sideSplitTopLevel(text, splitter) {
+  const out = [];
+  let cur = '';
+  let paren = 0;
+  let bracket = 0;
+  let quote = '';
+  const src = String(text);
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < src.length) { cur += src[i + 1]; i += 1; }
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(') { paren += 1; cur += ch; continue; }
+    if (ch === ')') { paren = Math.max(0, paren - 1); cur += ch; continue; }
+    if (ch === '[') { bracket += 1; cur += ch; continue; }
+    if (ch === ']') { bracket = Math.max(0, bracket - 1); cur += ch; continue; }
+    const atTop = paren === 0 && bracket === 0;
+    if (atTop && (splitter === 'space' ? /\s/.test(ch) : ch === splitter)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function sideSplitTokens(text) {
+  return sideSplitTopLevel(text, 'space');
+}
+
+function sideSplitCommas(text) {
+  return sideSplitTopLevel(text, ',');
+}
+
+function sideSplitSlashes(text) {
+  return sideSplitTopLevel(text, '/');
+}
+
+function sideStructuredTrackText(track) {
+  if (!track || typeof track !== 'object') return 'auto';
+  const type = String(safeGet(track, 'type') || '');
+  if (type === 'auto' || type === 'min-content' || type === 'max-content') return type;
+  if (type === 'fr') {
+    const v = Number(safeGet(track, 'value'));
+    return Number.isFinite(v) && v >= 0 ? `${v}fr` : 'auto';
+  }
+  if (type === 'length') {
+    const unit = String(safeGet(track, 'unit') || '').toLowerCase();
+    if (!unit || unit === 'calc') return 'auto';
+    const v = Number(safeGet(track, 'value'));
+    return Number.isFinite(v) ? `${v}${unit}` : 'auto';
+  }
+  if (type === 'minmax') {
+    const a = sideStructuredTrackText(safeGet(track, 'min'));
+    const b = sideStructuredTrackText(safeGet(track, 'max'));
+    return a && b ? `minmax(${a}, ${b})` : 'auto';
+  }
+  if (type === 'fit-content') {
+    const inner = sideStructuredTrackText(safeGet(track, 'value'));
+    return inner ? `fit-content(${inner})` : 'auto';
+  }
+  if (type === 'repeat') {
+    const count = safeGet(track, 'count');
+    const tracks = safeGet(track, 'tracks');
+    if (!Array.isArray(tracks) || tracks.length === 0) return 'auto';
+    const body = tracks.map((t) => sideStructuredTrackText(t)).filter(Boolean).join(' ');
+    return body ? `repeat(${count}, ${body})` : 'auto';
+  }
+  if (type === 'line-names') {
+    const names = Array.isArray(safeGet(track, 'names'))
+      ? safeGet(track, 'names').filter((n) => typeof n === 'string' && n.trim() !== '')
+      : [];
+    return names.length > 0 ? `[${names.join(' ')}]` : '';
+  }
+  return 'auto';
+}
+
+function sideTrackValueText(raw) {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? `${raw}px` : '';
+  if (Array.isArray(raw)) {
+    return raw.map((item) => sideTrackValueText(item)).filter((part) => part !== '').join(' ');
+  }
+  if (typeof raw === 'object') return sideStructuredTrackText(raw);
+  return '';
+}
+
+function sideTrackNode(token) {
+  const text = String(token === null || token === undefined ? '' : token).trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower === 'auto') return [1];
+  if (lower === 'min-content') return [4];
+  if (lower === 'max-content') return [5];
+  if (lower === 'none' || lower === 'subgrid' || lower === 'initial') return null;
+  if (text[0] === '[' && text[text.length - 1] === ']') {
+    const names = text.slice(1, -1).trim().split(/\s+/).filter(Boolean);
+    const blobs = [];
+    for (const name of names) {
+      const blob = sideNameBlob(name);
+      if (blob) blobs.push(blob);
+    }
+    if (blobs.length === 0) return null;
+    const out = [9, blobs.length];
+    for (const blob of blobs) out.push(...blob);
+    return out;
+  }
+  if (lower.startsWith('minmax(') && text.endsWith(')')) {
+    const inner = text.slice(7, -1);
+    const parts = sideSplitCommas(inner);
+    if (parts.length < 2) return [1];
+    const a = sideTrackNode(parts[0].trim()) || [1];
+    const b = sideTrackNode(parts.slice(1).join(',').trim()) || [1];
+    return [6, ...a, ...b];
+  }
+  if (lower.startsWith('fit-content(') && text.endsWith(')')) {
+    const inner = text.slice(12, -1);
+    const node = sideTrackNode(inner.trim()) || [1];
+    return [7, ...node];
+  }
+  if (lower.startsWith('repeat(') && text.endsWith(')')) {
+    const inner = text.slice(7, -1);
+    const parts = sideSplitCommas(inner);
+    if (parts.length < 2) return [1];
+    const countText = parts[0].trim().toLowerCase();
+    const restText = parts.slice(1).join(',').trim();
+    const restTokens = sideSplitTokens(restText);
+    const nodes = [];
+    for (const tok of restTokens) {
+      const node = sideTrackNode(tok);
+      if (node) nodes.push(node);
+    }
+    if (nodes.length === 0) return [1];
+    let repeatKind = 0;
+    let count = 0;
+    if (countText === 'auto-fill') { repeatKind = 2; count = 0; }
+    else if (countText === 'auto-fit') { repeatKind = 3; count = 0; }
+    else {
+      const n = Number(countText);
+      if (!Number.isFinite(n) || n < 1) return [1];
+      repeatKind = 1;
+      count = Math.trunc(n) >>> 0;
+    }
+    const out = [8, repeatKind, count >>> 0, nodes.length];
+    for (const node of nodes) out.push(...node);
+    return out;
+  }
+  const lenMatch = SIDE_TRACK_LENGTH_RE.exec(lower);
+  if (lenMatch) {
+    const v = Number(lenMatch[1]);
+    if (!Number.isFinite(v)) return [1];
+    const unitCode = SIDE_UNIT_CODE[(lenMatch[2] || 'px').toLowerCase()] || 1;
+    return [2, unitCode, f32Bits(v)];
+  }
+  const frMatch = SIDE_TRACK_FR_RE.exec(lower);
+  if (frMatch) {
+    const v = Number(frMatch[1]);
+    if (!Number.isFinite(v) || v < 0) return [1];
+    return [3, f32Bits(v)];
+  }
+  if (lower.indexOf('(') >= 0) return [1];
+  return [1];
+}
+
+function sideTrackListPayload(raw) {
+  const text = sideTrackValueText(raw).trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower === 'none' || lower === 'initial' || lower === 'subgrid') return null;
+  const tokens = sideSplitTokens(text);
+  const nodes = [];
+  for (const tok of tokens) {
+    const node = sideTrackNode(tok);
+    if (node) nodes.push(node);
+  }
+  if (nodes.length === 0) return null;
+  const out = [nodes.length];
+  for (const node of nodes) out.push(...node);
+  return out;
+}
+
+function sideGridLinePayload(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    const n = Math.trunc(raw);
+    if (n === 0) return null;
+    return [1, (n | 0) >>> 0];
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().replace(/\s+/g, ' ');
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower === 'auto') return [0];
+  if (/^[+-]?\d+$/.test(lower)) {
+    const n = Number(lower);
+    if (!Number.isFinite(n) || n === 0) return null;
+    return [1, (n | 0) >>> 0];
+  }
+  let span = false;
+  let intVal = null;
+  let name = null;
+  for (const rawTok of text.split(' ')) {
+    const tok = rawTok.toLowerCase();
+    if (tok === 'span') {
+      if (span) return null;
+      span = true;
+      continue;
+    }
+    if (/^[+-]?\d+$/.test(tok)) {
+      if (intVal !== null) return null;
+      const n = Number(tok);
+      if (!Number.isFinite(n) || n === 0) return null;
+      intVal = n;
+      continue;
+    }
+    if (tok === 'auto' || tok === 'initial' || tok === 'inherit' || tok === 'unset' || tok === 'revert') return null;
+    if (name !== null || !sideIdentNameValid(rawTok)) return null;
+    name = rawTok;
+  }
+  if (span) {
+    if (name !== null) {
+      const nth = intVal === null ? 1 : intVal;
+      if (nth < 1) return null;
+      const blob = sideNameBlob(name);
+      if (!blob) return null;
+      return [4, nth >>> 0, ...blob];
+    }
+    if (intVal === null || intVal < 1) return null;
+    return [2, intVal >>> 0];
+  }
+  if (name !== null) {
+    const nth = intVal === null ? 1 : intVal;
+    const blob = sideNameBlob(name);
+    if (!blob) return null;
+    return [3, (nth | 0) >>> 0, ...blob];
+  }
+  if (intVal === null) return null;
+  return [1, (intVal | 0) >>> 0];
+}
+
+function sideGridAutoFlowBits(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0 || raw > 3) return null;
+    return Math.trunc(raw) >>> 0;
+  }
+  if (typeof raw !== 'string') return null;
+  const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  let bits = 0;
+  let saw = false;
+  for (const tok of tokens) {
+    if (tok === 'column') { bits |= 1; saw = true; }
+    else if (tok === 'dense') { bits |= 2; saw = true; }
+    else if (tok === 'row') saw = true;
+  }
+  return saw ? bits : null;
+}
+
+function sidePickGridValue(gs, keys) {
+  for (const key of keys) {
+    const v = safeGet(gs, key);
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
+}
+
+function sideIsLineIdent(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
+  const lower = text.toLowerCase();
+  if (!sideIdentNameValid(text)) return false;
+  if (/^[+-]?\d+$/.test(text)) return false;
+  if (lower === 'auto' || lower === 'span' || lower === 'initial' || lower === 'inherit'
+    || lower === 'unset' || lower === 'revert') return false;
+  return true;
+}
+
+function sideLineShorthand(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = typeof raw === 'number' ? String(raw) : String(raw).trim();
+  if (!text) return null;
+  const parts = sideSplitSlashes(text).map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.length > 2) return null;
+  const start = parts[0];
+  if (parts.length === 2) return { start, end: parts[1] };
+  return { start, end: sideIsLineIdent(start) ? start : 'auto' };
+}
+
+function sideGridAreaShorthand(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = typeof raw === 'number' ? String(raw) : String(raw).trim();
+  if (!text) return null;
+  const parts = sideSplitSlashes(text).map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.length > 4) return null;
+  const rowStart = parts[0];
+  const colStart = parts.length >= 2 ? parts[1] : (sideIsLineIdent(rowStart) ? rowStart : 'auto');
+  const rowEnd = parts.length >= 3 ? parts[2] : (sideIsLineIdent(rowStart) ? rowStart : 'auto');
+  const colEnd = parts.length >= 4 ? parts[3] : (sideIsLineIdent(colStart) ? colStart : 'auto');
+  return { rowStart, colStart, rowEnd, colEnd };
+}
+
+function sideGapWord(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    return { unit: 1, value: raw };
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (!text || text === 'normal') return null;
+  const m = SIDE_TRACK_LENGTH_RE.exec(text);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v) || v < 0) return null;
+  const unit = SIDE_UNIT_CODE[(m[2] || 'px').toLowerCase()] || 1;
+  return { unit, value: v };
+}
+
+function buildGridSideInfo(gs, isGridContainer) {
+  const fields = [];
+  let columnGap = null;
+  let rowGap = null;
+  if (!gs || typeof gs !== 'object' || Array.isArray(gs)) return { fields, columnGap, rowGap };
+  let colsRaw = sidePickGridValue(gs, ['gridTemplateColumns', 'grid-template-columns']);
+  let rowsRaw = sidePickGridValue(gs, ['gridTemplateRows', 'grid-template-rows']);
+  const templateRaw = sidePickGridValue(gs, ['gridTemplate', 'grid-template']);
+  if (typeof templateRaw === 'string' && templateRaw.indexOf('/') >= 0) {
+    const parts = sideSplitSlashes(templateRaw);
+    if (parts.length === 2) {
+      if (rowsRaw === undefined) rowsRaw = parts[0].trim();
+      if (colsRaw === undefined) colsRaw = parts[1].trim();
+    }
+  }
+  const autoColsRaw = sidePickGridValue(gs, ['gridAutoColumns', 'grid-auto-columns']);
+  const autoRowsRaw = sidePickGridValue(gs, ['gridAutoRows', 'grid-auto-rows']);
+  const autoFlowRaw = sidePickGridValue(gs, ['gridAutoFlow', 'grid-auto-flow', 'autoFlow']);
+  let colStartRaw = sidePickGridValue(gs, ['gridColumnStart', 'grid-column-start']);
+  let colEndRaw = sidePickGridValue(gs, ['gridColumnEnd', 'grid-column-end']);
+  let rowStartRaw = sidePickGridValue(gs, ['gridRowStart', 'grid-row-start']);
+  let rowEndRaw = sidePickGridValue(gs, ['gridRowEnd', 'grid-row-end']);
+  const gridColumnRaw = sidePickGridValue(gs, ['gridColumn', 'grid-column']);
+  if (gridColumnRaw !== undefined) {
+    const shorthand = sideLineShorthand(gridColumnRaw);
+    if (shorthand) {
+      if (colStartRaw === undefined) colStartRaw = shorthand.start;
+      if (colEndRaw === undefined) colEndRaw = shorthand.end;
+    }
+  }
+  const gridRowRaw = sidePickGridValue(gs, ['gridRow', 'grid-row']);
+  if (gridRowRaw !== undefined) {
+    const shorthand = sideLineShorthand(gridRowRaw);
+    if (shorthand) {
+      if (rowStartRaw === undefined) rowStartRaw = shorthand.start;
+      if (rowEndRaw === undefined) rowEndRaw = shorthand.end;
+    }
+  }
+  const gridAreaRaw = sidePickGridValue(gs, ['gridArea', 'grid-area']);
+  let areaName = null;
+  if (gridAreaRaw !== undefined) {
+    if (typeof gridAreaRaw === 'string' && gridAreaRaw.indexOf('/') < 0 && sideIsLineIdent(gridAreaRaw)) {
+      areaName = gridAreaRaw.trim();
+    }
+    const expanded = sideGridAreaShorthand(gridAreaRaw);
+    if (expanded) {
+      if (rowStartRaw === undefined) rowStartRaw = expanded.rowStart;
+      if (colStartRaw === undefined) colStartRaw = expanded.colStart;
+      if (rowEndRaw === undefined) rowEndRaw = expanded.rowEnd;
+      if (colEndRaw === undefined) colEndRaw = expanded.colEnd;
+    }
+  }
+  const templateAreasRaw = sidePickGridValue(gs, ['gridTemplateAreas', 'grid-template-areas']);
+  const addField = (id, payload) => {
+    if (payload !== null && payload !== undefined) fields.push([id, payload]);
+  };
+  addField(SIDE_FIELD.GRID_TEMPLATE_COLUMNS, sideTrackListPayload(colsRaw));
+  addField(SIDE_FIELD.GRID_TEMPLATE_ROWS, sideTrackListPayload(rowsRaw));
+  addField(SIDE_FIELD.GRID_AUTO_COLUMNS, sideTrackListPayload(autoColsRaw));
+  addField(SIDE_FIELD.GRID_AUTO_ROWS, sideTrackListPayload(autoRowsRaw));
+  const flowBits = sideGridAutoFlowBits(autoFlowRaw);
+  if (flowBits !== null) addField(SIDE_FIELD.GRID_AUTO_FLOW, [flowBits]);
+  addField(SIDE_FIELD.GRID_COLUMN_START, sideGridLinePayload(colStartRaw));
+  addField(SIDE_FIELD.GRID_COLUMN_END, sideGridLinePayload(colEndRaw));
+  addField(SIDE_FIELD.GRID_ROW_START, sideGridLinePayload(rowStartRaw));
+  addField(SIDE_FIELD.GRID_ROW_END, sideGridLinePayload(rowEndRaw));
+  if (templateAreasRaw !== undefined) {
+    let blob = null;
+    if (typeof templateAreasRaw === 'string') {
+      const trimmed = templateAreasRaw.trim();
+      if (trimmed && trimmed.toLowerCase() !== 'none') blob = sideByteBlob(trimmed);
+    } else if (Array.isArray(templateAreasRaw)) {
+      const rows = templateAreasRaw.filter((s) => typeof s === 'string').map((s) => `"${s}"`).join(' ');
+      if (rows) blob = sideByteBlob(rows);
+    }
+    addField(SIDE_FIELD.GRID_TEMPLATE_AREAS, blob);
+  }
+  if (areaName !== null) addField(SIDE_FIELD.GRID_AREA, sideByteBlob(areaName));
+  if (isGridContainer) {
+    const gapRaw = sidePickGridValue(gs, ['gap', 'gridGap', 'grid-gap']);
+    let colRaw = sidePickGridValue(gs, ['columnGap', 'column-gap', 'gridColumnGap', 'grid-column-gap']);
+    let rowRaw = sidePickGridValue(gs, ['rowGap', 'row-gap', 'gridRowGap', 'grid-row-gap']);
+    if (typeof gapRaw === 'number' && Number.isFinite(gapRaw)) {
+      if (colRaw === undefined) colRaw = gapRaw;
+      if (rowRaw === undefined) rowRaw = gapRaw;
+    } else if (typeof gapRaw === 'string') {
+      const toks = gapRaw.trim().split(/\s+/).filter(Boolean);
+      if (toks.length >= 2) {
+        if (rowRaw === undefined) rowRaw = toks[0];
+        if (colRaw === undefined) colRaw = toks[1];
+      } else if (toks.length === 1) {
+        if (rowRaw === undefined) rowRaw = toks[0];
+        if (colRaw === undefined) colRaw = toks[0];
+      }
+    }
+    columnGap = sideGapWord(colRaw);
+    rowGap = sideGapWord(rowRaw);
+  }
+  return { fields, columnGap, rowGap };
+}
+
+const SIDE_TABLE_KEYWORDS = Object.freeze({
+  tableLayout: Object.freeze(['auto', 'fixed']),
+  borderCollapse: Object.freeze(['separate', 'collapse']),
+  captionSide: Object.freeze(['top', 'bottom']),
+  emptyCells: Object.freeze(['show', 'hide']),
+});
+
+function sideCleanKeyword(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase() : '';
+}
+
+function sideSpacingTokenPx(token, fontSize, rootFontSize, viewport) {
+  const m = /^([+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh)?$/i.exec(String(token).trim());
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v) || v < 0) return null;
+  const unit = (m[2] || 'px').toLowerCase();
+  let px = v;
+  if (unit === 'em') px = v * (Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16);
+  else if (unit === 'rem') px = v * (Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16);
+  else if (unit === 'vw') px = (v * viewport.width) / 100;
+  else if (unit === 'vh') px = (v * viewport.height) / 100;
+  return Number.isFinite(px) && px >= 0 ? px : null;
+}
+
+function sideBorderSpacingPx(raw, fontSize, rootFontSize, viewport) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? { x: raw, y: raw } : null;
+  }
+  if (typeof raw === 'object') {
+    const x = Number(safeGet(raw, 'x'));
+    const yRaw = safeGet(raw, 'y');
+    const y = yRaw === undefined || yRaw === null ? x : Number(yRaw);
+    return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 ? { x, y } : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().replace(/\s*!important\s*$/i, '').trim();
+  if (!text) return null;
+  const tokens = text.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  const vals = [];
+  for (const token of tokens) {
+    const px = sideSpacingTokenPx(token, fontSize, rootFontSize, viewport);
+    if (px === null) return null;
+    vals.push(px);
+  }
+  return vals.length === 2 ? { x: vals[0], y: vals[1] } : { x: vals[0], y: vals[0] };
+}
+
+function collectSideTableStyle(node, record, env, ctx) {
+  const state = { tableLayout: null, borderCollapse: null, borderSpacing: null, captionSide: null, emptyCells: null };
+  const applyOne = (prop, raw) => {
+    if (prop === 'tableLayout' || prop === 'table-layout') {
+      const kw = sideCleanKeyword(raw);
+      if (SIDE_TABLE_KEYWORDS.tableLayout.indexOf(kw) >= 0) state.tableLayout = kw;
+    } else if (prop === 'borderCollapse' || prop === 'border-collapse') {
+      const kw = sideCleanKeyword(raw);
+      if (SIDE_TABLE_KEYWORDS.borderCollapse.indexOf(kw) >= 0) state.borderCollapse = kw;
+    } else if (prop === 'captionSide' || prop === 'caption-side') {
+      const kw = sideCleanKeyword(raw);
+      if (SIDE_TABLE_KEYWORDS.captionSide.indexOf(kw) >= 0) state.captionSide = kw;
+    } else if (prop === 'emptyCells' || prop === 'empty-cells') {
+      const kw = sideCleanKeyword(raw);
+      if (SIDE_TABLE_KEYWORDS.emptyCells.indexOf(kw) >= 0) state.emptyCells = kw;
+    } else if (prop === 'borderSpacing' || prop === 'border-spacing') {
+      const parsed = sideBorderSpacingPx(raw, ctx.fontSize, ctx.rootFontSize, ctx.viewport);
+      if (parsed) state.borderSpacing = parsed;
+    }
+  };
+  const applySource = (src) => {
+    if (src === null || src === undefined || typeof src !== 'object') return;
+    try {
+      const readKey = (camel, kebab) => {
+        const a = safeGet(src, camel);
+        if (a !== undefined && a !== null) return a;
+        return safeGet(src, kebab);
+      };
+      applyOne('tableLayout', readKey('tableLayout', 'table-layout'));
+      applyOne('borderCollapse', readKey('borderCollapse', 'border-collapse'));
+      applyOne('borderSpacing', readKey('borderSpacing', 'border-spacing'));
+      applyOne('captionSide', readKey('captionSide', 'caption-side'));
+      applyOne('emptyCells', readKey('emptyCells', 'empty-cells'));
+      const css = safeGet(src, 'cssText');
+      if (typeof css === 'string' && css) {
+        const decls = css.split(';');
+        for (const decl of decls) {
+          const idx = decl.indexOf(':');
+          if (idx < 0) continue;
+          applyOne(decl.slice(0, idx).trim().toLowerCase(), decl.slice(idx + 1).trim());
+        }
+      }
+      const getProp = safeGet(src, 'getPropertyValue');
+      if (typeof getProp === 'function') {
+        for (const prop of ['table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells']) {
+          let v;
+          try { v = getProp.call(src, prop); } catch (_getErr) { v = undefined; }
+          if (typeof v === 'string' && v.trim()) applyOne(prop, v);
+        }
+      }
+    } catch (_tableSourceErr) { /* ignore malformed style fields */ }
+  };
+  applySource(record);
+  if (node && typeof node === 'object') {
+    applySource(safeGet(node, 'style'));
+    const ts = safeGet(node, 'tableStyle');
+    if (ts && typeof ts === 'object') applySource(ts);
+    applySource(node);
+  }
+  if (env && typeof env.getTableStyle === 'function') {
+    try {
+      const hooked = env.getTableStyle(node);
+      if (hooked && typeof hooked === 'object') {
+        const inner = safeGet(hooked, 'tableStyle');
+        applySource(inner && typeof inner === 'object' ? inner : hooked);
+      }
+    } catch (_tableHookErr) { /* ignore throwing hooks */ }
+  }
+  const fields = [];
+  if (state.tableLayout === 'auto') fields.push([SIDE_FIELD.TABLE_LAYOUT, [1]]);
+  else if (state.tableLayout === 'fixed') fields.push([SIDE_FIELD.TABLE_LAYOUT, [2]]);
+  if (state.borderCollapse === 'separate') fields.push([SIDE_FIELD.BORDER_COLLAPSE, [1]]);
+  else if (state.borderCollapse === 'collapse') fields.push([SIDE_FIELD.BORDER_COLLAPSE, [2]]);
+  if (state.borderSpacing) {
+    const x = state.borderSpacing.x;
+    const y = state.borderSpacing.y;
+    if (Math.abs(x - y) < 1e-9) fields.push([SIDE_FIELD.BORDER_SPACING, [1, 1, f32Bits(x)]]);
+    else fields.push([SIDE_FIELD.BORDER_SPACING, [2, 1, f32Bits(x), 1, f32Bits(y)]]);
+  }
+  if (state.captionSide === 'top') fields.push([SIDE_FIELD.CAPTION_SIDE, [1]]);
+  else if (state.captionSide === 'bottom') fields.push([SIDE_FIELD.CAPTION_SIDE, [2]]);
+  if (state.emptyCells === 'show') fields.push([SIDE_FIELD.EMPTY_CELLS, [1]]);
+  else if (state.emptyCells === 'hide') fields.push([SIDE_FIELD.EMPTY_CELLS, [2]]);
+  return fields;
+}
+
+function encodeSideTableStream(records) {
+  if (!records || records.length === 0) return [];
+  const words = [SIDE_TABLE_MAGIC, SIDE_TABLE_VERSION, records.length >>> 0];
+  for (const [styleId, fields] of records) {
+    words.push(styleId >>> 0, fields.length >>> 0);
+    for (const [fieldId, payload] of fields) {
+      words.push(fieldId >>> 0, payload.length >>> 0);
+      for (const word of payload) words.push(word >>> 0);
+    }
+  }
+  return words;
+}
+
+// ---------------------------------------------------------------------------
+// Engine factory
+// ---------------------------------------------------------------------------
+
+export function createRustLayout(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  let wasm = resolveWasmExports(opts);
+  let sessionHandle = 0;
+  let disposed = false;
+  const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
+
+  function ensureWasm() {
+    if (!wasm) wasm = resolveWasmExports(opts);
+    if (!wasm) {
+      throw new RustLayoutError(
+        'rust-layout: audit_layout_kernel.wasm ABI v2 exports are required (pass layoutExports / layoutWasmBytes / layoutWasmModule)',
+        'AIR_LAYOUT_WASM_REQUIRED',
+        { stage: 'init' },
+      );
+    }
+    const missing = missingExports(wasm);
+    if (missing.length > 0) {
+      throw new RustLayoutError(
+        `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
+        'AIR_LAYOUT_WASM_INCOMPLETE',
+        { stage: 'init' },
+      );
+    }
+    const version = typeof wasm.air_layout_abi_version === 'function' ? wasm.air_layout_abi_version() : 0;
+    if ((version >>> 0) !== V2_VERSION) {
+      throw new RustLayoutError(
+        `rust-layout: unsupported air_layout ABI version ${version} (expected ${V2_VERSION})`,
+        'AIR_LAYOUT_ABI_VERSION',
+        { stage: 'init' },
+      );
+    }
+    return wasm;
+  }
+
+  function ensureSession(api) {
+    if (!sessionHandle) {
+      sessionHandle = api.air_layout_session_new() >>> 0;
+      if (!sessionHandle) throw new RustLayoutError('rust-layout: air_layout_session_new returned 0', 'AIR_LAYOUT_SESSION_NEW_FAILED', { stage: 'session' });
+    }
+    return sessionHandle;
+  }
+
+  function releaseSession() {
+    if (sessionHandle && wasm && typeof wasm.air_layout_session_free === 'function') {
+      try { wasm.air_layout_session_free(sessionHandle); } catch (_freeError) { /* best-effort */ }
+    }
+    sessionHandle = 0;
+  }
+
+  function dispose() {
+    disposed = true;
+    releaseSession();
+  }
+
+  function hook(callOptions, name) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const fromCall = safeGet(co, name);
+    if (typeof fromCall === 'function') return fromCall;
+    const fromEngine = safeGet(opts, name);
+    return typeof fromEngine === 'function' ? fromEngine : null;
+  }
+
+  function buildEnv(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    return {
+      co,
+      getStyleRecord: hook(co, 'getStyleRecord') || hook(co, 'styleOf'),
+      getStyleRecordV2: hook(co, 'getStyleRecordV2'),
+      measureTextRun: hook(co, 'measureTextRun'),
+      getMarginAuto: hook(co, 'getMarginAuto'),
+      getVerticalAlign: hook(co, 'getVerticalAlign'),
+      getAspectRatio: hook(co, 'getAspectRatio'),
+      getFlexBasis: hook(co, 'getFlexBasis'),
+      getGridStyle: hook(co, 'getGridStyle'),
+      getFlexStyle: hook(co, 'getFlexStyle'),
+      getAlignSelf: hook(co, 'getAlignSelf'),
+      getAlignContent: hook(co, 'getAlignContent'),
+      getFlexOrder: hook(co, 'getFlexOrder'),
+      getIntrinsicSize: hook(co, 'getIntrinsicSize'),
+      getTableStyle: hook(co, 'getTableStyle'),
+      getTableSpan: hook(co, 'getTableSpan'),
+      getRootFontSize: hook(co, 'getRootFontSize'),
+      getPseudoStyle: hook(co, 'getPseudoStyle'),
+      getPseudoBox: hook(co, 'getPseudoBox'),
+      getPseudoContent: hook(co, 'getPseudoContent'),
+      getSideTables: hook(co, 'getSideTables'),
+      sideTables: safeGet(co, 'sideTables') !== undefined ? safeGet(co, 'sideTables') : safeGet(opts, 'sideTables'),
+      getTextOverflow: hook(co, 'getTextOverflow'),
+      getMathLengthDecomps: hook(co, 'getMathLengthDecomps'),
+      mathLengthDecomps: safeGet(co, 'mathLengthDecomps') !== undefined
+        ? safeGet(co, 'mathLengthDecomps')
+        : (safeGet(opts, 'mathLengthDecomps') !== undefined ? safeGet(opts, 'mathLengthDecomps') : safeGet(opts, 'getMathLengthDecomps')),
+    };
+  }
+
+  function resolveViewport(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    let vp = safeGet(co, 'viewport');
+    if (!vp || typeof vp !== 'object') vp = safeGet(opts, 'viewport');
+    if (!vp || typeof vp !== 'object') {
+      throw new TypeError('rust-layout: layoutTree requires a viewport { width, height }');
+    }
+    const width = Number(safeGet(vp, 'width'));
+    const height = Number(safeGet(vp, 'height'));
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new TypeError(`rust-layout: invalid viewport (${String(width)}x${String(height)}); width and height must be positive finite numbers`);
+    }
+    const rawScrollX = safeGet(vp, 'scrollX');
+    const rawScrollY = safeGet(vp, 'scrollY');
+    const scrollX = rawScrollX !== undefined && rawScrollX !== null
+      ? Number(rawScrollX)
+      : Number(safeGet(vp, 'scrollLeft'));
+    const scrollY = rawScrollY !== undefined && rawScrollY !== null
+      ? Number(rawScrollY)
+      : Number(safeGet(vp, 'scrollTop'));
+    const rawDpr = safeGet(vp, 'dpr');
+    const dprNum = rawDpr !== undefined && rawDpr !== null ? Number(rawDpr) : 1;
+    const dpr = Number.isFinite(dprNum) && dprNum > 0 ? dprNum : 1;
+    return {
+      width,
+      height,
+      scrollX: Number.isFinite(scrollX) ? scrollX : 0,
+      scrollY: Number.isFinite(scrollY) ? scrollY : 0,
+      dpr,
+    };
+  }
+
+  function rootFontSizeOf(callOptions, rootMeta, env, rootNode) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const direct = safeGet(co, 'rootFontSize');
+    if (direct !== undefined && direct !== null && Number.isFinite(Number(direct)) && Number(direct) > 0) return Number(direct);
+    const engineVal = safeGet(opts, 'rootFontSize');
+    if (engineVal !== undefined && engineVal !== null && Number.isFinite(Number(engineVal)) && Number(engineVal) > 0) return Number(engineVal);
+    if (env && typeof env.getRootFontSize === 'function') {
+      try {
+        const hooked = Number(env.getRootFontSize(rootNode, null));
+        if (Number.isFinite(hooked) && hooked > 0) return hooked;
+      } catch (_rootFontError) { /* fall through */ }
+    }
+    if (rootMeta && rootMeta.snapshot && Number.isFinite(rootMeta.snapshot.fontSize) && rootMeta.snapshot.fontSize > 0) {
+      return rootMeta.snapshot.fontSize;
+    }
+    return 16;
+  }
+
+  // ---- style resolution ---------------------------------------------------
+
+  function defaultRecordOf(node) {
+    const keys = ['styleRecord', 'record', 'style'];
+    for (let i = 0; i < keys.length; i += 1) {
+      const cand = safeGet(node, keys[i]);
+      if (isStyleRecordLike(cand)) return cand;
+    }
+    return null;
+  }
+
+  function wordsEqualV1(a, b) {
+    if (!a || !b) return false;
+    for (let i = 0; i < 80; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function pseudoStyleHasExplicitBox(words) {
+    if (!words) return false;
+    const positivePx = (unitWord, valueWord) => {
+      const tag = words[unitWord] >>> 0;
+      if (tag === 0 || tag === V2U.autoKeyword) return false;
+      const v = bitsF32(words[valueWord] >>> 0);
+      return Number.isFinite(v) && v > 0;
+    };
+    if (positivePx(V2W.WIDTH_UNIT, V2W.WIDTH_VALUE)) return true;
+    if (positivePx(V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE)) return true;
+    for (const [unitWord, valueWord] of [
+      [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE],
+      [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+      [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE],
+      [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+      [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE],
+      [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+      [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE],
+      [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+    ]) {
+      if (positivePx(unitWord, valueWord)) return true;
+    }
+    return false;
+  }
+
+  function originHasNoContent(node) {
+    if (!node || typeof node !== 'object') return true;
+    const kids = node.childNodes !== undefined ? node.childNodes : node.children;
+    if (!kids || typeof kids.length !== 'number') return true;
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = kids[i];
+      if (!kid || typeof kid !== 'object') continue;
+      if (kid.nodeType === 1) return false;
+      const text = typeof kid.text === 'string' ? kid.text
+        : (typeof kid.textContent === 'string' ? kid.textContent : '');
+      if (text.trim() !== '') return false;
+    }
+    return true;
+  }
+
+  function resolveStyleFor(node, env, pseudoName, pseudoSpec) {
+    let record = null;
+    if (!pseudoName) {
+      if (env.getStyleRecord) {
+        try { record = env.getStyleRecord(node); } catch (_getErr) { record = null; }
+      }
+      if (record === undefined || record === null) record = defaultRecordOf(node);
+    } else if (pseudoSpec) {
+      record = pseudoSpec.style || null;
+    }
+    const recordV2 = readV2Words(record);
+    const recordV1 = recordV2 ? null : readV1Words(record);
+    let v1 = recordV1;
+    let v2 = recordV2;
+
+    if (!pseudoName && v2 === null) {
+      let hookedV2 = null;
+      if (env.getStyleRecordV2) {
+        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, null)); } catch (_v2Err) { hookedV2 = null; }
+      }
+      if (hookedV2) v2 = hookedV2;
+      else {
+        const stamped = readV2Words(safeGet(node, 'styleRecordV2'));
+        if (stamped) {
+          const stampedSource = safeGet(node, 'styleRecord');
+          if (!record || !stampedSource || stampedSource === record) v2 = stamped;
+          else {
+            const a = readV1Words(stampedSource);
+            const b = readV1Words(record);
+            if (a && b && wordsEqualV1(a, b)) v2 = stamped;
+          }
+        }
+      }
+    }
+
+    if (!v2 && v1) {
+      v2 = v1WordsToV2(v1, pseudoSpec ? null : node, pseudoSpec ? null : env, pseudoSpec ? null : record);
+      if (pseudoSpec) {
+        const synthetic = pseudoSpec.syntheticPseudoNode || null;
+        if (pseudoSpec.marginAuto !== undefined) {
+          const sides = marginAutoSidesFromValue(pseudoSpec.marginAuto);
+          if (sides.top || sides.right || sides.bottom || sides.left) applyMarginAuto(v2, sides);
+        } else if (synthetic && env.getMarginAuto) {
+          try {
+            const ma = env.getMarginAuto(synthetic, null);
+            const sides = marginAutoSidesFromValue(ma);
+            if (sides.top || sides.right || sides.bottom || sides.left) applyMarginAuto(v2, sides);
+          } catch (_pseudoMarginErr) { /* ignore */ }
+        }
+        if (pseudoSpec.verticalAlign !== undefined) applyVerticalAlign(v2, pseudoSpec.verticalAlign);
+      }
+    } else if (v2) {
+      applySideChannelOverrides(v2, pseudoName ? null : node, env, pseudoSpec || null, record);
+    }
+    if (!v1 && record && !recordV2) v1 = readV1Words(record);
+    const words = v2 || buildDefaultWords();
+    const snapshot = v1 ? styleSnapshotFromV1(v1) : styleSnapshotFromV2(words);
+    if (!v1 && snapshot.fontFamilyStrId === AUX_NONE && record && !recordV2) {
+      const v1Again = readV1Words(record);
+      if (v1Again) {
+        const snap2 = styleSnapshotFromV1(v1Again);
+        return finishStyleMeta(node, env, words, v1Again, snap2, record, pseudoSpec);
+      }
+    }
+    return finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec);
+  }
+
+  function finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec) {
+    const displayCode = words[V2W.DISPLAY] >>> 0;
+    const positionCode = words[V2W.POSITION] >>> 0;
+    const displayNone = displayCode === enumCodeOf(STYLE_V2_ENUM.display, 'none');
+    const fixed = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'fixed');
+    const absolute = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'absolute');
+    const sticky = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'sticky');
+    const overflowX = words[V2W.OVERFLOW_X] >>> 0 || words[V2W.OVERFLOW] >>> 0;
+    const overflowY = words[V2W.OVERFLOW_Y] >>> 0 || words[V2W.OVERFLOW] >>> 0;
+    const overVisible = enumCodeOf(STYLE_V2_ENUM.overflow, 'visible') || 1;
+    const clipsOverflow = (overflowX !== 0 && overflowX !== overVisible) || (overflowY !== 0 && overflowY !== overVisible);
+    const pxOrZero = (unitWord, valueWord) => {
+      if ((words[unitWord] >>> 0) !== V2U.px) return 0;
+      const v = bitsF32(words[valueWord] >>> 0);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    };
+    const borderLeft = pxOrZero(V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE);
+    const borderTop = pxOrZero(V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE);
+    const borderRight = pxOrZero(V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
+    const borderBottom = pxOrZero(V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
+    const transformRef = words[V2W.TRANSFORM_REF] >>> 0;
+    const hasOrder = (words[V2W.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer;
+    const v1TransformRef = v1 ? (v1[STYLE_U32.TRANSFORM_REF] >>> 0) : 0;
+    const transformCb = transformRef !== 0 || (v1TransformRef !== 0 && v1TransformRef !== AUX_NONE);
+    return {
+      node,
+      words,
+      v1,
+      record,
+      snapshot,
+      displayNone,
+      fixed,
+      absolute,
+      sticky,
+      clipsOverflow,
+      overflowVisible: !clipsOverflow,
+      borderLeft,
+      borderTop,
+      borderRight,
+      borderBottom,
+      transformCb,
+      hasOrder,
+      pseudoSpec: pseudoSpec || null,
+    };
+  }
+
+  // ---- text measurement ---------------------------------------------------
+
+  function measureWidthOf(text, style, record, measureFn) {
+    if (!measureFn) {
+      const fs = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+      return Math.max(0, Array.from(text).length * fs * 0.5);
+    }
+    try {
+      const out = measureFn({ text, style, record: record == null ? null : record });
+      if (!out || typeof out !== 'object') return NaN;
+      const raw = out.width !== undefined ? out.width : out.w;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : NaN;
+    } catch (_measureError) {
+      return NaN;
+    }
+  }
+
+  function measureRunSizes(text, style, record, measureFn) {
+    if (!measureFn) {
+      const fs = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+      const lh = style && Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : fs * 1.2;
+      const w = Math.max(0, Array.from(text).length * fs * 0.5);
+      return { width: w, height: lh };
+    }
+    let measured = null;
+    try {
+      measured = measureFn({ text, style, record: record == null ? null : record });
+    } catch (_measureError) {
+      measured = null;
+    }
+    const src = measured && typeof measured === 'object' ? measured : {};
+    const width = Number(src.width !== undefined ? src.width : src.w);
+    const height = Number(src.height !== undefined ? src.height : src.h);
+    return {
+      width: Number.isFinite(width) && width >= 0 ? width : NaN,
+      height: Number.isFinite(height) && height > 0 ? height : NaN,
+    };
+  }
+
+  function styleKeyOf(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return 'default';
+    return `${snapshot.fontSize}|${snapshot.fontWeight}|${snapshot.letterSpacing}|${snapshot.whiteSpaceKeyword}|${snapshot.fontFamilyStrId}`;
+  }
+
+  function charAdvanceOf(ch, style, record, measureFn, cache, styleKey) {
+    const key = `${styleKey}|${ch}`;
+    if (cache.has(key)) return cache.get(key);
+    let adv = NaN;
+    const fontSize = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    if (measureFn) {
+      const base = measureWidthOf('HH', style, record, measureFn);
+      const probe = measureWidthOf(`H${ch}H`, style, record, measureFn);
+      if (Number.isFinite(base) && Number.isFinite(probe)) {
+        const diff = probe - base;
+        if (Number.isFinite(diff) && diff >= 0) adv = diff;
+      }
+      if (!Number.isFinite(adv)) {
+        const single = measureWidthOf(ch, style, record, measureFn);
+        if (Number.isFinite(single) && single >= 0) adv = single;
+      }
+    }
+    if (!Number.isFinite(adv) || adv < 0) adv = fontSize * 0.5;
+    cache.set(key, adv);
+    return adv;
+  }
+
+  function buildTextRunInput(text, style, record, measureFn, charCache, statsRef) {
+    const chars = Array.from(text);
+    const sizes = measureRunSizes(text, style, record, measureFn);
+    const fontSize = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    const fallbackLineHeight = style && Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : fontSize * 1.2;
+    const quantize = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : v);
+    const totalWidth = quantize(Number.isFinite(sizes.width) ? sizes.width : Math.max(0, chars.length * fontSize * 0.5));
+    const height = quantize(Number.isFinite(sizes.height) && sizes.height > 0 ? sizes.height : fallbackLineHeight);
+    const advances = new Float32Array(chars.length);
+    if (chars.length > 0) {
+      if (chars.length === 1) {
+        advances[0] = totalWidth;
+      } else {
+        const styleKey = styleKeyOf(style);
+        let sum = 0;
+        for (let i = 0; i < chars.length; i += 1) {
+          const adv = charAdvanceOf(chars[i], style, record, measureFn, charCache, styleKey);
+          advances[i] = adv;
+          sum += adv;
+        }
+        if (sum > 0 && totalWidth > 0 && Math.abs(sum - totalWidth) > 1e-4) {
+          const scale = totalWidth / sum;
+          for (let i = 0; i < chars.length; i += 1) advances[i] = advances[i] * scale;
+        } else if (sum === 0 && totalWidth > 0) {
+          const each = totalWidth / chars.length;
+          for (let i = 0; i < chars.length; i += 1) advances[i] = each;
+        }
+      }
+    }
+    if (statsRef) statsRef.measuredTextNodes += 1;
+    // Match the engine's CSS half-leading strut model so the text line box
+    // shares the container strut baseline without inflating the line height.
+    const halfLeading = (height - fontSize) / 2;
+    let ascent = halfLeading + fontSize * 0.8;
+    if (!Number.isFinite(ascent) || ascent < 0) ascent = Math.max(0, height * 0.8);
+    let descent = height - ascent;
+    if (!Number.isFinite(descent) || descent < 0) descent = Math.max(0, height - ascent);
+    if (ascent + descent > height + 1e-4) {
+      const total = ascent + descent;
+      ascent = ascent * (height / total);
+      descent = height - ascent;
+    }
+    return {
+      text,
+      advances,
+      fontBytes: utf8LengthOf(text),
+      fontSize,
+      ascent,
+      descent,
+      normalLineHeight: height,
+      lineAscent: ascent,
+      lineBoxHeight: height,
+      xHeight: fontSize * 0.5,
+    };
+  }
+
+  // ---- intrinsic size / table span ---------------------------------------
+
+  function nodeTagLowerOf(node) {
+    if (!node || typeof node !== 'object') return '';
+    const candidates = [node._tagLower, node.tagName, node.tag, node.localName, node.nodeName];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const raw = candidates[i];
+      if (typeof raw === 'string' && raw.trim() !== '') return raw.trim().toLowerCase();
+    }
+    return '';
+  }
+
+  function svgAttrValueOf(node, lowerName) {
+    if (node && typeof node.getAttribute === 'function') {
+      try {
+        const v = node.getAttribute(lowerName);
+        if (typeof v === 'string') return v;
+        if (v !== null && v !== undefined) return String(v);
+      } catch (_attrError) { /* fall through to attribute maps */ }
+    }
+    if (node && node._attrs instanceof Map) {
+      for (const [k, v] of node._attrs) {
+        if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+      }
+    }
+    if (node && node.attributes instanceof Map) {
+      for (const [k, v] of node.attributes) {
+        if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+      }
+    }
+    if (node && node.attributes && typeof node.attributes === 'object') {
+      for (const k of Object.keys(node.attributes)) {
+        if (String(k).toLowerCase() === lowerName) {
+          const v = node.attributes[k];
+          return v == null ? '' : String(v);
+        }
+      }
+    }
+    return null;
+  }
+
+  function svgLengthAttrOf(node, name) {
+    const raw = svgAttrValueOf(node, name);
+    if (typeof raw !== 'string') return null;
+    const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(raw.trim());
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function svgViewBoxSizeOf(node) {
+    const raw = svgAttrValueOf(node, 'viewbox');
+    if (typeof raw !== 'string') return null;
+    const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n)) || !(parts[2] > 0) || !(parts[3] > 0)) return null;
+    return { width: parts[2], height: parts[3] };
+  }
+
+  function svgIntrinsicSizeOf(node) {
+    if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+    if (nodeTagLowerOf(node) !== 'svg') return null;
+    const vb = svgViewBoxSizeOf(node);
+    const attrW = svgLengthAttrOf(node, 'width');
+    const attrH = svgLengthAttrOf(node, 'height');
+    if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+    if (vb) {
+      if (attrW !== null) return { width: attrW, height: (attrW * vb.height) / vb.width };
+      if (attrH !== null) return { width: (attrH * vb.width) / vb.height, height: attrH };
+      return { width: vb.width, height: vb.height };
+    }
+    return null;
+  }
+
+  function intrinsicOf(node, env) {
+    let w = 0;
+    let h = 0;
+    if (env.getIntrinsicSize) {
+      try {
+        const size = env.getIntrinsicSize(node);
+        if (Array.isArray(size)) {
+          w = Number(size[0]);
+          h = Number(size[1]);
+        } else if (size && typeof size === 'object') {
+          w = Number(size.width !== undefined ? size.width : size.w);
+          h = Number(size.height !== undefined ? size.height : size.h);
+        }
+      } catch (_intrinsicError) { w = 0; h = 0; }
+    }
+    if (!(w > 0 && h > 0) && node && typeof node === 'object') {
+      const nw = Number(safeGet(node, 'naturalWidth'));
+      const nh = Number(safeGet(node, 'naturalHeight'));
+      if (Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0) { w = nw; h = nh; }
+    }
+    if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) return { w, h };
+    const svgSize = svgIntrinsicSizeOf(node);
+    if (svgSize) return { w: svgSize.width, h: svgSize.height };
+    return null;
+  }
+
+  function tableSpanOf(node, env) {
+    let colSpan = 1;
+    let rowSpan = 1;
+    let handled = false;
+    if (env.getTableSpan) {
+      try {
+        const res = env.getTableSpan(node);
+        if (Array.isArray(res)) {
+          colSpan = Number(res[0]);
+          rowSpan = Number(res[1]);
+          handled = true;
+        } else if (res && typeof res === 'object') {
+          const c = res.colSpan !== undefined ? res.colSpan : res.colspan;
+          const r = res.rowSpan !== undefined ? res.rowSpan : res.rowspan;
+          if (c !== undefined) { colSpan = Number(c); handled = true; }
+          if (r !== undefined) { rowSpan = Number(r); handled = true; }
+        }
+      } catch (_spanError) { handled = false; }
+    }
+    if (!handled && node && typeof node === 'object') {
+      const c = safeGet(node, 'colSpan') !== undefined ? safeGet(node, 'colSpan') : safeGet(node, 'colspan');
+      const r = safeGet(node, 'rowSpan') !== undefined ? safeGet(node, 'rowSpan') : safeGet(node, 'rowspan');
+      if (c !== undefined && c !== null) colSpan = Number(c);
+      if (r !== undefined && r !== null) rowSpan = Number(r);
+    }
+    if (!Number.isFinite(colSpan) || colSpan < 1) colSpan = 1;
+    if (!Number.isFinite(rowSpan) || rowSpan < 1) rowSpan = 1;
+    return {
+      colSpan: Math.min(65535, Math.max(1, Math.trunc(colSpan))),
+      rowSpan: Math.min(65535, Math.max(1, Math.trunc(rowSpan))),
+    };
+  }
+
+  // ---- main layout pass ---------------------------------------------------
+
+  function layoutTree(rootNode, callOptions = {}) {
+    if (disposed) {
+      throw new RustLayoutError('rust-layout: layout engine has been disposed', 'AIR_LAYOUT_DISPOSED', { stage: 'layout' });
+    }
+    if (!rootNode || typeof rootNode !== 'object') {
+      throw new TypeError('rust-layout: layoutTree rootNode must be an object');
+    }
+    const api = ensureWasm();
+    const vp = resolveViewport(callOptions);
+    const env = buildEnv(callOptions);
+
+    // 1. Collect nodes in DFS preorder (same traversal + guards as the prior engine).
+    const nodes = [];
+    const parentRows = [];
+    const isTextRows = [];
+    const textOfRows = [];
+    const seen = new Set();
+    const stack = [{ node: rootNode, parent: -1 }];
+    let guard = 0;
+    while (stack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const item = stack.pop();
+      const node = item.node;
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
+      const textLike = isTextLike(node);
+      const text = textLike ? nodeTextOf(node) : '';
+      if (textLike && text === '') continue;
+      const row = nodes.length;
+      nodes.push(node);
+      parentRows.push(item.parent);
+      isTextRows.push(textLike);
+      textOfRows.push(text);
+      if (!textLike) {
+        const kids = childListOf(node);
+        if (kids) {
+          for (let i = kids.length - 1; i >= 0; i -= 1) {
+            if (kids[i] && typeof kids[i] === 'object') stack.push({ node: kids[i], parent: row });
+          }
+        }
+      }
+    }
+    let n = nodes.length;
+
+    // 2. Style resolution + per-row metadata.
+    const meta = new Array(n);
+    for (let row = 0; row < n; row += 1) {
+      meta[row] = resolveStyleFor(nodes[row], env, null, null);
+      if (isTextRows[row] && meta[row].words[V2W.DISPLAY] !== enumCodeOf(STYLE_V2_ENUM.display, 'none')) {
+        // Text nodes are anonymous inline text runs: keep only the inherited
+        // text-ish style fields; box-model / positioning properties from the
+        // parent element record never apply to the text node itself.
+        const src = meta[row].words;
+        const textWords = buildDefaultWords();
+        textWords[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'inline-block');
+        for (const w of [
+          V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE,
+          V2W.LINE_HEIGHT_KIND, V2W.LINE_HEIGHT_VALUE,
+          V2W.WHITE_SPACE, V2W.TEXT_ALIGN, V2W.VERTICAL_ALIGN,
+        ]) {
+          textWords[w] = src[w] >>> 0;
+        }
+        textWords[105] = src[105] >>> 0;
+        textWords[106] = src[106] >>> 0;
+        // Shrink-to-fit clamp: wrapping inline-block text runs wrap at the
+        // containing block content width and shrink to the measured run width.
+        // Nowrap/pre runs keep their full measured width (overflowing the
+        // container until text-overflow: ellipsis truncates them).
+        const wsKw = meta[row].snapshot && meta[row].snapshot.whiteSpaceKeyword;
+        if (wsKw !== 'nowrap' && wsKw !== 'pre') {
+          textWords[V2W.MAX_WIDTH_UNIT] = V2U.percent;
+          textWords[V2W.MAX_WIDTH_VALUE] = f32Bits(100);
+        }
+        meta[row].words = textWords;
+      }
+      if ((meta[row].words[V2W.VERTICAL_ALIGN] >>> 0) === 0) {
+        const vaWords = meta[row].words.slice(0, STYLE_WORDS);
+        vaWords[V2W.VERTICAL_ALIGN] = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'top');
+        meta[row].words = vaWords;
+      }
+      meta[row].parentRow = parentRows[row];
+      meta[row].row = row;
+    }
+    // 2a. Collapse whitespace-only text nodes outside preserving white-space
+    // modes (matches the previous engine's collapsed-whitespace policy and
+    // keeps flex/grid from creating anonymous items for indentation text).
+    {
+      const collapsibleWsOnly = /^[ \t\r\n\f]+$/;
+      let removed = 0;
+      for (let row = 0; row < n; row += 1) {
+        if (!isTextRows[row]) continue;
+        const ws = meta[row].snapshot && meta[row].snapshot.whiteSpaceKeyword;
+        const preserving = ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces';
+        if (!preserving && collapsibleWsOnly.test(textOfRows[row])) {
+          removed += 1;
+          meta[row].__dropRow = true;
+        }
+      }
+      if (removed > 0) {
+        const oldToNew = new Int32Array(n).fill(-1);
+        const keepNodes = [];
+        const keepParent = [];
+        const keepIsText = [];
+        const keepText = [];
+        const keepMeta = [];
+        for (let row = 0; row < n; row += 1) {
+          const info = meta[row];
+          if (info && info.__dropRow) continue;
+          oldToNew[row] = keepNodes.length;
+          keepNodes.push(nodes[row]);
+          keepParent.push(parentRows[row]);
+          keepIsText.push(isTextRows[row]);
+          keepText.push(textOfRows[row]);
+          keepMeta.push(info);
+        }
+        for (let row = 0; row < keepNodes.length; row += 1) {
+          const p = keepParent[row];
+          keepParent[row] = p >= 0 ? oldToNew[p] : -1;
+          keepMeta[row].parentRow = keepParent[row];
+          keepMeta[row].row = row;
+        }
+        nodes.length = 0;
+        for (let i = 0; i < keepNodes.length; i += 1) nodes.push(keepNodes[i]);
+        parentRows.length = 0;
+        for (let i = 0; i < keepParent.length; i += 1) parentRows.push(keepParent[i]);
+        isTextRows.length = 0;
+        for (let i = 0; i < keepIsText.length; i += 1) isTextRows.push(keepIsText[i]);
+        textOfRows.length = 0;
+        for (let i = 0; i < keepText.length; i += 1) textOfRows.push(keepText[i]);
+        meta.length = 0;
+        for (let i = 0; i < keepMeta.length; i += 1) meta.push(keepMeta[i]);
+        n = nodes.length;
+      }
+    }
+    const hidden = new Uint8Array(n);
+    for (let row = 0; row < n; row += 1) {
+      const p = parentRows[row];
+      hidden[row] = meta[row].displayNone || (p >= 0 && hidden[p]) ? 1 : 0;
+    }
+    const rootFontSize = rootFontSizeOf(callOptions, meta[0] || null, env, nodes[0]);
+
+    // 2b. Math-length decompositions (calc/min/max/clamp with % terms) folded
+    // against the containing block instead of the resolver's viewport fold.
+    {
+      const vpObj = { width: vp.width, height: vp.height };
+      const decompByRow = new Array(n);
+      let anyMath = false;
+      for (let row = 0; row < n; row += 1) {
+        const table = mathDecompForRow(env, nodes[row], meta[row].record);
+        if (table) {
+          const hasKey = ['width', 'height', 'left', 'right', 'top', 'bottom',
+            'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'min-width', 'max-width', 'min-height', 'max-height']
+            .some((key) => table[key] && typeof table[key] === 'object');
+          if (hasKey) {
+            decompByRow[row] = table;
+            anyMath = true;
+          }
+        }
+      }
+      if (anyMath) {
+        const wordPx = (words, unitWord, valueWord, base, snapForEm) => {
+          const tag = words[unitWord] >>> 0;
+          const v = bitsF32(words[valueWord] >>> 0);
+          if (!Number.isFinite(v)) return null;
+          if (tag === V2U.px) return v;
+          if (tag === V2U.percent) {
+            if (base === null || base === undefined || !Number.isFinite(base)) return null;
+            return (base * v) / 100;
+          }
+          if (tag === V2U.em) {
+            const fs = snapForEm && Number.isFinite(snapForEm.fontSize) && snapForEm.fontSize > 0 ? snapForEm.fontSize : 16;
+            return v * fs;
+          }
+          return null;
+        };
+        const contentW = new Float64Array(n).fill(NaN);
+        const contentH = new Float64Array(n).fill(NaN);
+        for (let row = 0; row < n; row += 1) {
+          const info = meta[row];
+          const words = info.words;
+          const snap = info.snapshot;
+          const p = parentRows[row];
+          const cbW = p >= 0 ? (Number.isFinite(contentW[p]) ? contentW[p] : vp.width) : vp.width;
+          const cbH = p >= 0 ? (Number.isFinite(contentH[p]) ? contentH[p] : vp.height) : vp.height;
+          const table = decompByRow[row] || null;
+
+          const padL = wordPx(words, V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE, cbW, snap) || 0;
+          const padR = wordPx(words, V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE, cbW, snap) || 0;
+          const padT = wordPx(words, V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE, cbW, snap) || 0;
+          const padB = wordPx(words, V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE, cbW, snap) || 0;
+          const borL = wordPx(words, V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE, cbW, snap) || 0;
+          const borR = wordPx(words, V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE, cbW, snap) || 0;
+          const borT = wordPx(words, V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE, cbW, snap) || 0;
+          const borB = wordPx(words, V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE, cbW, snap) || 0;
+          const marL = wordPx(words, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE, cbW, snap) || 0;
+          const marR = wordPx(words, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE, cbW, snap) || 0;
+          const chromeX = padL + padR + borL + borR;
+          const chromeV = padT + padB + borT + borB;
+          const borderBox = (words[V2W.BOX_SIZING] >>> 0) === enumCodeOf(STYLE_V2_ENUM.boxSizing, 'border-box');
+
+          let resolvedWidthCss = null;
+          if (table && table.width) {
+            const v = resolveMathDecompValue(table.width, cbW, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              resolvedWidthCss = v;
+              words[V2W.WIDTH_UNIT] = V2U.px;
+              words[V2W.WIDTH_VALUE] = f32Bits(v);
+            }
+          }
+          let widthPx = resolvedWidthCss;
+          if (widthPx === null) widthPx = wordPx(words, V2W.WIDTH_UNIT, V2W.WIDTH_VALUE, cbW, snap);
+          const maxWTable = table ? (table.maxWidth || table['max-width']) : null;
+          if (maxWTable) {
+            const v = resolveMathDecompValue(maxWTable, cbW, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              words[V2W.MAX_WIDTH_UNIT] = V2U.px;
+              words[V2W.MAX_WIDTH_VALUE] = f32Bits(Math.max(0, v));
+              if (widthPx !== null && widthPx > v) widthPx = v;
+            }
+          }
+          const minWTable = table ? (table.minWidth || table['min-width']) : null;
+          if (minWTable) {
+            const v = resolveMathDecompValue(minWTable, cbW, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              words[V2W.MIN_WIDTH_UNIT] = V2U.px;
+              words[V2W.MIN_WIDTH_VALUE] = f32Bits(Math.max(0, v));
+              if (widthPx !== null && widthPx < v) widthPx = v;
+            }
+          }
+          if (widthPx !== null && Number.isFinite(widthPx)) {
+            const boxW = borderBox ? widthPx : widthPx + chromeX;
+            contentW[row] = Math.max(0, boxW - chromeX);
+          } else {
+            const displayNo = words[V2W.DISPLAY] >>> 0;
+            const isInline = displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline')
+              || displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline-block')
+              || displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex');
+            if (!isInline && !isTextRows[row]) {
+              contentW[row] = Math.max(0, cbW - marL - marR - chromeX);
+            }
+          }
+
+          let resolvedHeightCss = null;
+          if (table && table.height) {
+            const v = resolveMathDecompValue(table.height, cbH, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              resolvedHeightCss = v;
+              words[V2W.HEIGHT_UNIT] = V2U.px;
+              words[V2W.HEIGHT_VALUE] = f32Bits(v);
+            }
+          }
+          let heightPx = resolvedHeightCss;
+          if (heightPx === null) {
+            const tagH = words[V2W.HEIGHT_UNIT] >>> 0;
+            if (tagH === V2U.percent && !(Number.isFinite(cbH))) heightPx = null;
+            else heightPx = wordPx(words, V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE, cbH, snap);
+          }
+          const maxHTable = table ? (table.maxHeight || table['max-height']) : null;
+          if (maxHTable) {
+            const v = resolveMathDecompValue(maxHTable, cbH, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              words[V2W.MAX_HEIGHT_UNIT] = V2U.px;
+              words[V2W.MAX_HEIGHT_VALUE] = f32Bits(Math.max(0, v));
+              if (heightPx !== null && heightPx > v) heightPx = v;
+            }
+          }
+          const minHTable = table ? (table.minHeight || table['min-height']) : null;
+          if (minHTable) {
+            const v = resolveMathDecompValue(minHTable, cbH, snap, vpObj, rootFontSize);
+            if (v !== null && Number.isFinite(v)) {
+              words[V2W.MIN_HEIGHT_UNIT] = V2U.px;
+              words[V2W.MIN_HEIGHT_VALUE] = f32Bits(Math.max(0, v));
+              if (heightPx !== null && heightPx < v) heightPx = v;
+            }
+          }
+          if (heightPx !== null && Number.isFinite(heightPx)) {
+            const boxH = borderBox ? heightPx : heightPx + chromeV;
+            contentH[row] = Math.max(0, boxH - chromeV);
+          }
+
+          if (table) {
+            if (table.left) {
+              const v = resolveMathDecompValue(table.left, cbW, snap, vpObj, rootFontSize);
+              if (v !== null && Number.isFinite(v)) { words[V2W.LEFT_UNIT] = V2U.px; words[V2W.LEFT_VALUE] = f32Bits(v); }
+            }
+            if (table.right) {
+              const v = resolveMathDecompValue(table.right, cbW, snap, vpObj, rootFontSize);
+              if (v !== null && Number.isFinite(v)) { words[V2W.RIGHT_UNIT] = V2U.px; words[V2W.RIGHT_VALUE] = f32Bits(v); }
+            }
+            if (table.top) {
+              const v = resolveMathDecompValue(table.top, cbH, snap, vpObj, rootFontSize);
+              if (v !== null && Number.isFinite(v)) { words[V2W.TOP_UNIT] = V2U.px; words[V2W.TOP_VALUE] = f32Bits(v); }
+            }
+            if (table.bottom) {
+              const v = resolveMathDecompValue(table.bottom, cbH, snap, vpObj, rootFontSize);
+              if (v !== null && Number.isFinite(v)) { words[V2W.BOTTOM_UNIT] = V2U.px; words[V2W.BOTTOM_VALUE] = f32Bits(v); }
+            }
+          }
+        }
+      }
+    }
+
+    // 2c. ABI v2 side tables: raw display overrides, grid tracks/placement and
+    // table formatting properties, keyed by style_id (node row index). The
+    // stream is re-sent every layout pass (empty stream clears stale rows).
+    const sideTableRecords = [];
+    {
+      const gridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'grid');
+      const inlineGridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
+      const tableDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'table');
+      const inlineTableDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'inline-table');
+      const tableCellDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'table-cell');
+      const isGridContainerRow = (row) => {
+        if (row < 0 || row >= n || isTextRows[row]) return false;
+        const code = meta[row].words[V2W.DISPLAY] >>> 0;
+        return code === gridDisplayCode || code === inlineGridDisplayCode;
+      };
+      const tableCtxViewport = { width: vp.width, height: vp.height };
+      for (let row = 0; row < n; row += 1) {
+        if (isTextRows[row] || hidden[row]) continue;
+        const info = meta[row];
+        const node = nodes[row];
+        const fields = [];
+        const rawV1Display = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
+        if (rawV1Display >= DISPLAY.TABLE && rawV1Display <= DISPLAY.TABLE_CAPTION) {
+          const displayCode = SIDE_LEGACY_DISPLAY_TO_CODE[rawV1Display];
+          if (displayCode) fields.push([SIDE_FIELD.DISPLAY, [displayCode]]);
+        }
+        const isContainer = isGridContainerRow(row);
+        const parentRow = parentRows[row];
+        const isGridChild = parentRow >= 0 && isGridContainerRow(parentRow);
+        if ((isContainer || isGridChild) && typeof env.getGridStyle === 'function') {
+          let gs = null;
+          try { gs = env.getGridStyle(node); } catch (_gridHookErr) { gs = null; }
+          if (gs && typeof gs === 'object' && !Array.isArray(gs)) {
+            const gridInfo = buildGridSideInfo(gs, isContainer);
+            for (const f of gridInfo.fields) fields.push(f);
+            if (isContainer) {
+              const words = info.words.slice(0, STYLE_WORDS);
+              let touched = false;
+              if (gridInfo.columnGap) {
+                words[V2W.COLUMN_GAP_UNIT] = gridInfo.columnGap.unit >>> 0;
+                words[V2W.COLUMN_GAP_VALUE] = f32Bits(gridInfo.columnGap.value);
+                touched = true;
+              }
+              if (gridInfo.rowGap) {
+                words[V2W.ROW_GAP_UNIT] = gridInfo.rowGap.unit >>> 0;
+                words[V2W.ROW_GAP_VALUE] = f32Bits(gridInfo.rowGap.value);
+                touched = true;
+              }
+              // Grid content alignment comes from the grid style object; the
+              // legacy record default (flex-start) must not disable the CSS
+              // grid 'normal' auto-track stretch when undeclared.
+              const justifyRaw = sidePickGridValue(gs, ['justifyContent', 'justify-content']);
+              const justifyCode = enumCodeOf(STYLE_V2_ENUM.alignment, sideCleanKeyword(justifyRaw) || 'normal');
+              if (justifyCode) {
+                words[V2W.JUSTIFY_CONTENT] = justifyCode >>> 0;
+                touched = true;
+              }
+              const alignContentRaw = sidePickGridValue(gs, ['alignContent', 'align-content']);
+              const alignContentCode = enumCodeOf(STYLE_V2_ENUM.alignment, sideCleanKeyword(alignContentRaw) || 'normal');
+              if (alignContentCode) {
+                words[V2W.ALIGN_CONTENT] = alignContentCode >>> 0;
+                touched = true;
+              }
+              if (touched) info.words = words;
+            }
+          }
+        }
+        if (isGridChild) {
+          const wTag = info.words[V2W.WIDTH_UNIT] >>> 0;
+          const hTag = info.words[V2W.HEIGHT_UNIT] >>> 0;
+          const widthDefinite = wTag !== 0 && wTag !== V2U.autoKeyword;
+          const heightDefinite = hTag !== 0 && hTag !== V2U.autoKeyword;
+          const autoLeft = (info.words[V2W.MARGIN_LEFT_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoRight = (info.words[V2W.MARGIN_RIGHT_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoTop = (info.words[V2W.MARGIN_TOP_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoBottom = (info.words[V2W.MARGIN_BOTTOM_UNIT] >>> 0) === V2U.autoKeyword;
+          if ((widthDefinite && (autoLeft || autoRight)) || (heightDefinite && (autoTop || autoBottom))) {
+            // The kernel grid placement resolves justify-self/align-self but
+            // does not redistribute free space to auto margins; map grid-item
+            // auto margins onto the equivalent alignment keyword.
+            const words = info.words.slice(0, STYLE_WORDS);
+            if (widthDefinite && (autoLeft || autoRight)) {
+              const kw = autoLeft && autoRight ? 'center' : (autoLeft ? 'end' : 'start');
+              const code = enumCodeOf(STYLE_V2_ENUM.alignment, kw);
+              if (code) words[V2W.JUSTIFY_SELF] = code >>> 0;
+            }
+            if (heightDefinite && (autoTop || autoBottom)) {
+              const kw = autoTop && autoBottom ? 'center' : (autoTop ? 'end' : 'start');
+              const code = enumCodeOf(STYLE_V2_ENUM.alignment, kw);
+              if (code) words[V2W.ALIGN_SELF] = code >>> 0;
+            }
+            info.words = words;
+          }
+        }
+        const v2Display = info.words[V2W.DISPLAY] >>> 0;
+        const isTableish = (rawV1Display >= DISPLAY.TABLE && rawV1Display <= DISPLAY.TABLE_CAPTION)
+          || v2Display === tableDisplayCode
+          || v2Display === inlineTableDisplayCode
+          || v2Display === tableCellDisplayCode;
+        if (isTableish) {
+          const tableFields = collectSideTableStyle(node, info.record, env, {
+            fontSize: info.snapshot && Number.isFinite(info.snapshot.fontSize) ? info.snapshot.fontSize : 16,
+            rootFontSize,
+            viewport: tableCtxViewport,
+          });
+          for (const f of tableFields) fields.push(f);
+        }
+        if (fields.length > 0) sideTableRecords.push([row, fields]);
+      }
+    }
+    const sideTableWords = encodeSideTableStream(sideTableRecords);
+
+    // 3. Text runs (real text nodes first, then pseudo content texts).
+    const runs = [];
+    const rowRunId = new Int32Array(n).fill(-1);
+    const charCache = new Map();
+    let measuredTextNodes = 0;
+    for (let row = 0; row < n; row += 1) {
+      if (!isTextRows[row]) continue;
+      const info = meta[row];
+      const run = buildTextRunInput(
+        textOfRows[row],
+        info.snapshot,
+        info.record,
+        env.measureTextRun,
+        charCache,
+        { measuredTextNodes: 0 },
+      );
+      measuredTextNodes += 1;
+      run.row = row;
+      rowRunId[row] = runs.length;
+      const textWords = meta[row].words.slice(0, STYLE_WORDS);
+      textWords[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
+      textWords[V2W.LINE_HEIGHT_VALUE] = f32Bits(run.normalLineHeight);
+      meta[row].words = textWords;
+      runs.push(run);
+    }
+
+    // 4. Pseudo element specs.
+    const pseudoSpecs = [];
+    if (hasPseudoHooks(env)) {
+      for (let row = 0; row < n; row += 1) {
+        if (isTextRows[row] || hidden[row]) continue;
+        const originNode = nodes[row];
+        for (const pseudoName of ['::before', '::after']) {
+          const spec = readPseudoSpecFor(env, originNode, pseudoName);
+          if (!spec) continue;
+          const synthetic = { nodeType: 1, tag: pseudoName, pseudoOf: originNode, pseudo: pseudoName };
+          let pseudoMarginAuto = spec.marginAuto;
+          if (pseudoMarginAuto === undefined && typeof env.getMarginAuto === 'function') {
+            try { pseudoMarginAuto = env.getMarginAuto(synthetic, null); } catch (_pmErr) { pseudoMarginAuto = undefined; }
+          }
+          const pseudoStyle = resolveStyleFor(originNode, env, pseudoName, {
+            style: spec.style,
+            marginAuto: pseudoMarginAuto,
+            verticalAlign: spec.verticalAlign,
+            syntheticPseudoNode: synthetic,
+          });
+          if (pseudoStyle.displayNone) continue;
+          // Kernel inline tree-flow treats any HAS_TEXT row (including a
+          // synthesized pseudo row) as a bare text run, ignoring its explicit
+          // inline-block box size. When the pseudo carries text plus explicit
+          // box dimensions and the origin has no other content, lift it to a
+          // block box so the text lays out inside the styled pseudo box.
+          if (spec.text !== '' && pseudoStyleHasExplicitBox(pseudoStyle.words)) {
+            const pDisplay = pseudoStyle.words[V2W.DISPLAY] >>> 0;
+            const atomicInline = pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-block')
+              || pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex')
+              || pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
+            if (atomicInline && originHasNoContent(originNode)) {
+              const lifted = pseudoStyle.words.slice(0, STYLE_WORDS);
+              lifted[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'block');
+              pseudoStyle.words = lifted;
+            }
+          }
+          const pseudoEntry = {
+            originRow: row,
+            kind: pseudoName === '::before' ? 1 : 2,
+            pseudoName,
+            words: pseudoStyle.words,
+            snapshot: pseudoStyle.snapshot,
+            record: pseudoStyle.record,
+            displayNone: pseudoStyle.displayNone,
+            text: spec.text,
+            textRunId: NONE_TEXT_RUN,
+          };
+          if (spec.text !== '') {
+            const run = buildTextRunInput(
+              spec.text,
+              pseudoStyle.snapshot,
+              pseudoStyle.record,
+              env.measureTextRun,
+              charCache,
+              { measuredTextNodes: 0 },
+            );
+            measuredTextNodes += 1;
+            pseudoEntry.textRunId = runs.length;
+            runs.push(run);
+          }
+          pseudoSpecs.push(pseudoEntry);
+        }
+      }
+    }
+
+    // 5. Node columns + flat style table.
+    const styleCount = n + pseudoSpecs.length;
+    const flagsCol = new Uint32Array(n);
+    const intrinsicWCol = new Float32Array(n);
+    const intrinsicHCol = new Float32Array(n);
+    const colSpanCol = new Uint16Array(n);
+    const rowSpanCol = new Uint16Array(n);
+    for (let row = 0; row < n; row += 1) {
+      const info = meta[row];
+      let flags = 0;
+      if (rowRunId[row] >= 0) flags |= NODE_HAS_TEXT;
+      if (info.displayNone) flags |= NODE_DISPLAY_NONE;
+      if (info.fixed) flags |= NODE_FIXED;
+      if (info.absolute) flags |= NODE_ABSOLUTE;
+      if (info.sticky) flags |= NODE_STICKY;
+      if (info.transformCb) flags |= NODE_TRANSFORM_CB;
+      if (info.hasOrder) flags |= NODE_HAS_ORDER;
+      if (!isTextRows[row] && !hidden[row]) {
+        const intrinsic = intrinsicOf(nodes[row], env);
+        if (intrinsic) {
+          flags |= NODE_REPLACED_INTRINSIC;
+          intrinsicWCol[row] = intrinsic.w;
+          intrinsicHCol[row] = intrinsic.h;
+        }
+        const span = tableSpanOf(nodes[row], env);
+        colSpanCol[row] = span.colSpan;
+        rowSpanCol[row] = span.rowSpan;
+      } else {
+        colSpanCol[row] = 1;
+        rowSpanCol[row] = 1;
+      }
+      flagsCol[row] = flags >>> 0;
+    }
+
+    // 6. Scratch arena plan.
+    const allocList = [];
+    let cursor = 0;
+    const reserve = (bytes, align) => {
+      const a = align || 4;
+      cursor = (cursor + a - 1) & ~(a - 1);
+      const p = cursor;
+      cursor += bytes;
+      return p;
+    };
+    const headerOff = reserve(HEADER_BYTES, 4);
+    const parentOff = reserve(Math.max(4, n * 4), 4);
+    const styleIdOff = reserve(Math.max(4, n * 4), 4);
+    const flagsOff = reserve(Math.max(4, n * 4), 4);
+    const textRunIdOff = reserve(Math.max(4, n * 4), 4);
+    const intrinsicWOff = reserve(Math.max(4, n * 4), 4);
+    const intrinsicHOff = reserve(Math.max(4, n * 4), 4);
+    const colSpanOff = reserve(Math.max(2, n * 2), 2);
+    const rowSpanOff = reserve(Math.max(2, n * 2), 2);
+    const externalOff = reserve(Math.max(4, n * 4), 4);
+    const dirtyRowsOff = reserve(Math.max(4, n * 4), 4);
+    const styleTableOff = reserve(styleCount * STYLE_BYTES, 4);
+    const pseudoDescOff = pseudoSpecs.length > 0 ? reserve(pseudoSpecs.length * PSEUDO_DESC_BYTES, 4) : 0;
+    const sideWordsOff = sideTableWords.length > 0 ? reserve(sideTableWords.length * 4, 4) : 0;
+    const runDescOffs = new Array(runs.length);
+    const runBytesOffs = new Array(runs.length);
+    const runAdvancesOffs = new Array(runs.length);
+    for (let r = 0; r < runs.length; r += 1) {
+      runDescOffs[r] = reserve(TEXT_DESC_BYTES, 4);
+      runBytesOffs[r] = reserve(Math.max(1, runs[r].fontBytes), 1);
+      runAdvancesOffs[r] = reserve(Math.max(4, runs[r].advances.length * 4), 4);
+    }
+    const totalBytes = cursor;
+    allocList.push(totalBytes);
+    const basePtr = api.air_layout_input_ensure_capacity(totalBytes + 64) >>> 0;
+    if (!basePtr) {
+      throw new RustLayoutError('rust-layout: air_layout_input_ensure_capacity failed', 'AIR_LAYOUT_INPUT_CAPACITY', { stage: 'arena' });
+    }
+    const memory = api.memory.buffer;
+    const dv = new DataView(memory);
+    const rawBytes = new Uint8Array(memory);
+    const abs = (off) => (basePtr + off) >>> 0;
+
+    // 7. Write header.
+    const headerPtr = abs(headerOff);
+    dv.setUint32(headerPtr, V2_VERSION, true);
+    dv.setUint32(headerPtr + 4, HEADER_FULL, true);
+    dv.setFloat32(headerPtr + 8, vp.width, true);
+    dv.setFloat32(headerPtr + 12, vp.height, true);
+    dv.setFloat32(headerPtr + 16, rootFontSize, true);
+    dv.setUint32(headerPtr + 20, n, true);
+    dv.setUint32(headerPtr + 24, styleCount, true);
+    dv.setUint32(headerPtr + 28, runs.length, true);
+    dv.setUint32(headerPtr + 32, FONT_ASSET_NONE, true);
+    dv.setFloat32(headerPtr + 36, vp.scrollX, true);
+    dv.setFloat32(headerPtr + 40, vp.scrollY, true);
+    dv.setFloat32(headerPtr + 44, vp.dpr, true);
+
+    // 8. Write SoA columns.
+    for (let row = 0; row < n; row += 1) {
+      dv.setInt32(abs(parentOff) + row * 4, parentRows[row], true);
+      dv.setUint32(abs(styleIdOff) + row * 4, row, true);
+      dv.setUint32(abs(flagsOff) + row * 4, flagsCol[row] >>> 0, true);
+      const runId = rowRunId[row] >= 0 ? rowRunId[row] : NONE_TEXT_RUN;
+      dv.setUint32(abs(textRunIdOff) + row * 4, runId >>> 0, true);
+      dv.setFloat32(abs(intrinsicWOff) + row * 4, intrinsicWCol[row], true);
+      dv.setFloat32(abs(intrinsicHOff) + row * 4, intrinsicHCol[row], true);
+      dv.setUint16(abs(colSpanOff) + row * 2, colSpanCol[row], true);
+      dv.setUint16(abs(rowSpanOff) + row * 2, rowSpanCol[row], true);
+      dv.setUint32(abs(externalOff) + row * 4, row, true);
+      dv.setUint32(abs(dirtyRowsOff) + row * 4, row, true);
+    }
+
+    // The Rust kernel resolves rem box lengths against a fixed 16px base
+    // (root_font_size only feeds text metrics), so fold rem slots to px against
+    // the authoritative resolved root font size before uploading the table.
+    {
+      const REM_SLOTS = [
+        [V2W.WIDTH_UNIT, V2W.WIDTH_VALUE], [V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
+        [V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE], [V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
+        [V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE], [V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
+        [V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE], [V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+        [V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE], [V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+        [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE], [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+        [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE], [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+        [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE], [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+        [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE], [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+        [V2W.TOP_UNIT, V2W.TOP_VALUE], [V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
+        [V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE], [V2W.LEFT_UNIT, V2W.LEFT_VALUE],
+        [V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE], [V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE],
+        [V2W.GAP_UNIT, V2W.GAP_VALUE], [V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE],
+      ];
+      const foldRem = (words) => {
+        let copy = null;
+        for (let i = 0; i < REM_SLOTS.length; i += 1) {
+          const [unitWord, valueWord] = REM_SLOTS[i];
+          if ((words[unitWord] >>> 0) !== V2U.rem) continue;
+          if (!copy) copy = words.slice(0, STYLE_WORDS);
+          const v = bitsF32(words[valueWord] >>> 0);
+          if (Number.isFinite(v)) {
+            copy[unitWord] = V2U.px;
+            copy[valueWord] = f32Bits(v * rootFontSize);
+          } else {
+            copy[unitWord] = 0;
+            copy[valueWord] = 0;
+          }
+        }
+        return copy || words;
+      };
+      if (n > 0 && !isTextRows[0] && Number.isFinite(rootFontSize) && rootFontSize > 0) {
+        const rootWords = meta[0].words.slice(0, STYLE_WORDS);
+        rootWords[V2W.FONT_SIZE_KIND] = STYLE_V2_KIND.scalar.value;
+        rootWords[V2W.FONT_SIZE_VALUE] = f32Bits(rootFontSize);
+        meta[0].words = rootWords;
+      }
+      const foldViewportUnits = (words) => {
+        let copy = null;
+        for (let i = 0; i < REM_SLOTS.length; i += 1) {
+          const [unitWord, valueWord] = REM_SLOTS[i];
+          const tag = words[unitWord] >>> 0;
+          if (tag !== V2U.vw && tag !== V2U.vh) continue;
+          if (!copy) copy = words.slice(0, STYLE_WORDS);
+          const v = bitsF32(words[valueWord] >>> 0);
+          if (Number.isFinite(v)) {
+            const base = tag === V2U.vw ? vp.width : vp.height;
+            copy[unitWord] = V2U.px;
+            copy[valueWord] = f32Bits((v * base) / 100);
+          } else {
+            copy[unitWord] = 0;
+            copy[valueWord] = 0;
+          }
+        }
+        return copy || words;
+      };
+      for (let row = 0; row < n; row += 1) meta[row].words = foldViewportUnits(foldRem(meta[row].words));
+      for (let i = 0; i < pseudoSpecs.length; i += 1) pseudoSpecs[i].words = foldViewportUnits(foldRem(pseudoSpecs[i].words));
+    }
+
+    // 9. Write flat StyleTable (128 u32 words per row).
+    const writeStyleRow = (styleIndex, words) => {
+      const p = abs(styleTableOff) + styleIndex * STYLE_BYTES;
+      for (let w = 0; w < STYLE_WORDS; w += 1) {
+        dv.setUint32(p + w * 4, words[w] >>> 0, true);
+      }
+    };
+    for (let row = 0; row < n; row += 1) writeStyleRow(row, meta[row].words);
+    for (let i = 0; i < pseudoSpecs.length; i += 1) writeStyleRow(n + i, pseudoSpecs[i].words);
+
+    // 10. Write text run descriptors + payloads.
+    for (let r = 0; r < runs.length; r += 1) {
+      const run = runs[r];
+      const desc = abs(runDescOffs[r]);
+      const bytesPtr = abs(runBytesOffs[r]);
+      const advPtr = abs(runAdvancesOffs[r]);
+      dv.setUint32(desc + 0, r, true);
+      dv.setUint32(desc + 4, 0, true);
+      dv.setUint32(desc + 8, bytesPtr, true);
+      dv.setUint32(desc + 12, run.fontBytes, true);
+      dv.setUint32(desc + 16, FONT_ASSET_NONE, true);
+      dv.setUint32(desc + 20, f32Bits(run.fontSize), true);
+      dv.setUint32(desc + 24, 1, true);
+      dv.setUint32(desc + 28, advPtr, true);
+      dv.setUint32(desc + 32, run.advances.length, true);
+      dv.setUint32(desc + 36, 1, true);
+      dv.setFloat32(desc + 40, run.ascent, true);
+      dv.setFloat32(desc + 44, run.descent, true);
+      dv.setFloat32(desc + 48, run.normalLineHeight, true);
+      dv.setFloat32(desc + 52, run.lineAscent, true);
+      dv.setFloat32(desc + 56, run.lineBoxHeight, true);
+      dv.setUint32(desc + 60, F32_NAN_BITS, true);
+      dv.setFloat32(desc + 64, run.xHeight, true);
+      dv.setUint32(desc + 68, 0, true);
+      writeUtf8(rawBytes, bytesPtr, run.text);
+      for (let i = 0; i < run.advances.length; i += 1) {
+        dv.setFloat32(advPtr + i * 4, run.advances[i], true);
+      }
+    }
+
+    // 10b. Side-table word stream (u32 words).
+    if (sideTableWords.length > 0) {
+      const sideBase = abs(sideWordsOff);
+      for (let i = 0; i < sideTableWords.length; i += 1) {
+        dv.setUint32(sideBase + i * 4, sideTableWords[i] >>> 0, true);
+      }
+    }
+
+    // 11. Pseudo specs descriptors.
+    for (let i = 0; i < pseudoSpecs.length; i += 1) {
+      const spec = pseudoSpecs[i];
+      const p = abs(pseudoDescOff) + i * PSEUDO_DESC_BYTES;
+      dv.setUint32(p + 0, spec.originRow, true);
+      dv.setUint32(p + 4, spec.kind, true);
+      dv.setUint32(p + 8, n + i, true);
+      dv.setUint32(p + 12, spec.textRunId >>> 0, true);
+      dv.setUint32(p + 16, spec.displayNone ? 1 : 0, true);
+      dv.setUint32(p + 20, 0, true);
+      dv.setFloat32(p + 24, 0, true);
+      dv.setFloat32(p + 28, 0, true);
+    }
+
+    // 12. Drive the ABI v2 session.
+    const handle = ensureSession(api);
+    try {
+      const setStatus = api.air_layout_set_tree(
+        handle,
+        headerPtr,
+        abs(parentOff),
+        abs(styleIdOff),
+        abs(flagsOff),
+        abs(textRunIdOff),
+        abs(intrinsicWOff),
+        abs(intrinsicHOff),
+        abs(colSpanOff),
+        abs(rowSpanOff),
+        abs(externalOff),
+        abs(styleTableOff),
+      ) >>> 0;
+      expectOk(setStatus, 'set_tree', 'air_layout_set_tree');
+      const sideStatus = api.air_layout_set_side_tables(
+        handle,
+        sideTableWords.length > 0 ? abs(sideWordsOff) : 0,
+        sideTableWords.length,
+      ) >>> 0;
+      expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
+      for (let r = 0; r < runs.length; r += 1) {
+        const status = api.air_layout_stage_text_run(handle, abs(runDescOffs[r])) >>> 0;
+        expectOk(status, 'stage_text_run', 'air_layout_stage_text_run');
+      }
+      if (pseudoSpecs.length > 0) {
+        const pseudoStatus = api.air_layout_set_pseudo_specs(handle, abs(pseudoDescOff), pseudoSpecs.length) >>> 0;
+        expectOk(pseudoStatus, 'set_pseudo_specs', 'air_layout_set_pseudo_specs');
+      }
+      // Recompute every row: a full relayout per pass keeps incremental and
+      // fresh-engine results bit-identical (no cached subtree drift).
+      const relayoutStatus = api.air_layout_relayout(handle, headerPtr, abs(dirtyRowsOff), n) >>> 0;
+      expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
+    } catch (err) {
+      releaseSession();
+      throw err;
+    }
+
+    // 13. Read output tables.
+    const outMem = api.memory.buffer;
+    const outView = new DataView(outMem);
+    const outCount = api.air_layout_output_count(handle) >>> 0;
+    const outPtr = api.air_layout_output_ptr(handle) >>> 0;
+    const lineCount = api.air_layout_lines_count(handle) >>> 0;
+    const linesPtr = api.air_layout_lines_ptr(handle) >>> 0;
+    const stickyCount = api.air_layout_sticky_count(handle) >>> 0;
+    const stickyPtr = api.air_layout_sticky_ptr(handle) >>> 0;
+    const pseudoCount = api.air_layout_pseudo_count(handle) >>> 0;
+    const pseudoPtr = api.air_layout_pseudo_ptr(handle) >>> 0;
+    const outStride = typeof api.air_layout_output_stride === 'function' ? (api.air_layout_output_stride() >>> 0) : OUTPUT_STRIDE;
+    const lineStride = typeof api.air_layout_lines_stride === 'function' ? (api.air_layout_lines_stride() >>> 0) : LINE_STRIDE;
+
+    const nodesMap = new Map();
+    const pseudosMap = new Map();
+    const stickyMap = new Map();
+    const boxByRow = new Array(n).fill(null);
+    const pseudoEntries = [];
+    const hasPseudoTable = pseudoCount === outCount && pseudoPtr !== 0 && pseudoCount > 0;
+
+    const readLines = (rowStart, rowCount, sourceText) => {
+      const lines = [];
+      const chars = typeof sourceText === 'string' && sourceText.length > 0 ? Array.from(sourceText) : null;
+      if (rowCount > 0 && linesPtr !== 0) {
+        for (let j = 0; j < rowCount; j += 1) {
+          const lineIdx = rowStart + j;
+          if (lineIdx >= lineCount) break;
+          const lb = linesPtr + lineIdx * lineStride;
+          const line = {
+            x: outView.getFloat32(lb + LINE_OFF_X, true),
+            y: outView.getFloat32(lb + LINE_OFF_Y, true),
+            w: outView.getFloat32(lb + LINE_OFF_W, true),
+            h: outView.getFloat32(lb + LINE_OFF_H, true),
+          };
+          if (chars) {
+            const startChar = outView.getUint32(lb + LINE_OFF_START_CHAR, true);
+            const endChar = outView.getUint32(lb + LINE_OFF_END_CHAR, true);
+            if (endChar > startChar && startChar < chars.length) {
+              const slice = chars.slice(startChar, Math.min(endChar, chars.length)).join('');
+              try {
+                Object.defineProperty(line, 'text', {
+                  value: slice, enumerable: false, writable: true, configurable: true,
+                });
+              } catch (_lineSliceErr) { /* ignore */ }
+            }
+          }
+          lines.push(line);
+        }
+      }
+      return lines;
+    };
+
+    const readBoxAt = (rowOffset, sourceText) => {
+      const x = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER, true);
+      const y = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER + 4, true);
+      const w = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER + 8, true);
+      const h = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER + 12, true);
+      const cx = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT, true);
+      const cy = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 4, true);
+      const cw = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 8, true);
+      const ch = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 12, true);
+      const lineStart = outView.getUint32(rowOffset + OUT_OFF_LINE_START, true);
+      const lineCnt = outView.getUint32(rowOffset + OUT_OFF_LINE_COUNT, true);
+      return {
+        x, y, w, h,
+        contentX: cx, contentY: cy, contentW: cw, contentH: ch,
+        lines: readLines(lineStart, lineCnt, sourceText),
+        clipRect: null,
+      };
+    };
+
+    for (let i = 0; i < outCount; i += 1) {
+      const rowOffset = outPtr + i * outStride;
+      const flagsOut = outView.getUint32(rowOffset + OUT_OFF_FLAGS_OUT, true);
+      let kind = 0;
+      let originRow = -1;
+      if (hasPseudoTable) {
+        const pb = pseudoPtr + i * PSEUDO_STRIDE;
+        originRow = outView.getUint32(pb + PSEUDO_OFF_ORIGIN_ROW, true);
+        kind = outView.getUint32(pb + PSEUDO_OFF_KIND, true);
+      } else {
+        const extId = outView.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true);
+        if (extId !== NONE_EXTERNAL && extId < n) originRow = extId;
+      }
+      if (originRow < 0 || originRow >= n) continue;
+      if (hidden[originRow]) continue;
+      if ((flagsOut & OUT_DISPLAY_NONE) !== 0) continue;
+      if (kind === 0) {
+        const sourceText = isTextRows[originRow] ? textOfRows[originRow] : '';
+        const box = readBoxAt(rowOffset, sourceText);
+        boxByRow[originRow] = box;
+        nodesMap.set(nodes[originRow], box);
+      } else if (kind === 1 || kind === 2) {
+        let pseudoText = '';
+        for (let pi = 0; pi < pseudoSpecs.length; pi += 1) {
+          if (pseudoSpecs[pi].originRow === originRow && pseudoSpecs[pi].kind === kind) {
+            pseudoText = pseudoSpecs[pi].text || '';
+            break;
+          }
+        }
+        const box = readBoxAt(rowOffset, pseudoText);
+        pseudoEntries.push({
+          originRow,
+          pseudoName: kind === 1 ? '::before' : '::after',
+          box,
+        });
+      }
+    }
+
+
+    // 13b. Percent-bearing transform records: publish resolvedTransform and shift
+    // pure-translation subtrees (M922 / M947 parity with the previous engine).
+    {
+      let transformTable = null;
+      let tables = null;
+      if (typeof env.getSideTables === 'function') {
+        try { tables = env.getSideTables(); } catch (_sideErr) { tables = null; }
+      } else if (env.sideTables !== undefined && env.sideTables !== null) {
+        tables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
+      }
+      if (tables && typeof tables === 'object') {
+        transformTable = tables.transforms !== undefined ? tables.transforms : tables.transform;
+      }
+      if (transformTable && typeof transformTable === 'object') {
+        const entryAt = (ref) => {
+          try {
+            if (Array.isArray(transformTable) || ArrayBuffer.isView(transformTable)) return transformTable[ref];
+            if (typeof transformTable.get === 'function') return transformTable.get(ref);
+            if (Object.prototype.hasOwnProperty.call(transformTable, ref)) return transformTable[ref];
+          } catch (_entryErr) { return undefined; }
+          return undefined;
+        };
+        const subtreeEnd = new Int32Array(n);
+        for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
+        for (let row = n - 1; row >= 0; row -= 1) {
+          const p = parentRows[row];
+          if (p >= 0 && subtreeEnd[row] > subtreeEnd[p]) subtreeEnd[p] = subtreeEnd[row];
+        }
+        const shiftBox = (box, dx, dy) => {
+          if (!box || (dx === 0 && dy === 0)) return;
+          box.x += dx; box.y += dy;
+          box.contentX += dx; box.contentY += dy;
+          for (let i = 0; i < box.lines.length; i += 1) {
+            box.lines[i].x += dx;
+            box.lines[i].y += dy;
+          }
+        };
+        for (let row = 0; row < n; row += 1) {
+          const box = boxByRow[row];
+          const info = meta[row];
+          if (!box || !info || !info.v1) continue;
+          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
+          if (ref === AUX_NONE) continue;
+          const entry = entryAt(ref);
+          if (!entry || typeof entry !== 'object') continue;
+          let hasPct = false;
+          try {
+            const pw = entry.pctW;
+            const ph = entry.pctH;
+            const live = (v) => Array.isArray(v) && (Number(v[0]) !== 0 || Number(v[1]) !== 0);
+            hasPct = live(pw) || live(ph);
+          } catch (_pctErr) { hasPct = false; }
+          if (!hasPct) continue;
+          const resolved = resolveTransformPercentMatrix(entry, box.w, box.h);
+          if (!resolved) continue;
+          box.resolvedTransform = resolved.slice();
+          const pureTranslation = resolved[0] === 1 && resolved[1] === 0 && resolved[2] === 0 && resolved[3] === 1;
+          if (pureTranslation && (resolved[4] !== 0 || resolved[5] !== 0)) {
+            const dx = resolved[4];
+            const dy = resolved[5];
+            for (let d = row; d < subtreeEnd[row]; d += 1) {
+              if (boxByRow[d]) shiftBox(boxByRow[d], dx, dy);
+            }
+            for (let i = 0; i < pseudoEntries.length; i += 1) {
+              const pe = pseudoEntries[i];
+              if (pe.originRow >= row && pe.originRow < subtreeEnd[row]) shiftBox(pe.box, dx, dy);
+            }
+          }
+        }
+      }
+    }
+
+    // 14. clipRect (previous engine semantics: nearest clipping ancestor padding box chain).
+    const selfClip = new Array(n).fill(null);
+    const paddingBoxByRow = new Array(n).fill(null);
+    const maxRightByRow = new Array(n).fill(-Infinity);
+    for (let row = n - 1; row >= 0; row -= 1) {
+      const box = boxByRow[row];
+      if (!box) continue;
+      let right = box.x + box.w;
+      const childRight = maxRightByRow[row];
+      if (childRight > right) right = childRight;
+      const p = parentRows[row];
+      if (p >= 0 && right > maxRightByRow[p]) maxRightByRow[p] = right;
+    }
+    for (let row = 0; row < n; row += 1) {
+      const box = boxByRow[row];
+      if (!box) continue;
+      const info = meta[row];
+      const p = parentRows[row];
+      const inherited = info.fixed ? null : (p >= 0 ? selfClip[p] : null);
+      box.clipRect = inherited ? [inherited[0], inherited[1], inherited[2], inherited[3]] : null;
+      const pb = [
+        box.x + info.borderLeft,
+        box.y + info.borderTop,
+        Math.max(0, box.w - info.borderLeft - info.borderRight),
+        Math.max(0, box.h - info.borderTop - info.borderBottom),
+      ];
+      paddingBoxByRow[row] = pb;
+      selfClip[row] = info.clipsOverflow ? intersectClip(inherited, pb) : inherited;
+      if (info.clipsOverflow) {
+        const pbW = pb[2];
+        const pbRight = pb[0] + pbW;
+        const childRight = maxRightByRow[row];
+        const overflowRight = Number.isFinite(childRight) ? childRight : pbRight;
+        const scrollW = Math.max(pbW, overflowRight - pb[0] + info.borderRight);
+        if (Number.isFinite(scrollW) && scrollW > 0) box.scrollWidth = scrollW;
+      }
+    }
+    for (let i = 0; i < pseudoEntries.length; i += 1) {
+      const entry = pseudoEntries[i];
+      const info = meta[entry.originRow];
+      const clip = info.fixed ? null : selfClip[entry.originRow];
+      entry.box.clipRect = clip ? [clip[0], clip[1], clip[2], clip[3]] : null;
+      let byPseudo = pseudosMap.get(nodes[entry.originRow]);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        pseudosMap.set(nodes[entry.originRow], byPseudo);
+      }
+      byPseudo.set(entry.pseudoName, entry.box);
+    }
+
+    // 14b. text-overflow: ellipsis (single-line nowrap text in a clipping box).
+    {
+      const normalizeOverflowValue = (value) => {
+        if (value === null || value === undefined) return null;
+        if (typeof value === 'number') return value === 1 ? 'ellipsis' : (value === 0 ? 'clip' : null);
+        if (typeof value === 'string') {
+          const s = value.trim().toLowerCase();
+          if (s === 'ellipsis') return 'ellipsis';
+          if (s === 'clip') return 'clip';
+          return null;
+        }
+        if (typeof value === 'object') {
+          let inner;
+          try {
+            inner = value.textOverflow !== undefined ? value.textOverflow
+              : (value['text-overflow'] !== undefined ? value['text-overflow']
+                : (value.value !== undefined ? value.value : value.text));
+          } catch (_rawReadError) { return null; }
+          return normalizeOverflowValue(inner);
+        }
+        return null;
+      };
+      const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+      const defaultRaw = co.textOverflow !== undefined ? co.textOverflow : opts.textOverflow;
+      const defaultOverflow = normalizeOverflowValue(defaultRaw);
+      for (let row = 0; row < n; row += 1) {
+        if (!isTextRows[row] || hidden[row]) continue;
+        const box = boxByRow[row];
+        if (!box || box.ellipsis) continue;
+        if (!Array.isArray(box.lines) || box.lines.length > 1) continue;
+        const info = meta[row];
+        const wsKw = info.snapshot && info.snapshot.whiteSpaceKeyword;
+        if (wsKw !== 'nowrap' && wsKw !== 'pre') continue;
+        let parentRow = parentRows[row];
+        while (parentRow >= 0 && isTextRows[parentRow]) parentRow = parentRows[parentRow];
+        if (parentRow < 0) continue;
+        const pInfo = meta[parentRow];
+        const pBox = boxByRow[parentRow];
+        if (!pBox || !pInfo || !pInfo.clipsOverflow) continue;
+        let budget = pBox.contentW;
+        if (!(budget >= 0)) budget = Math.max(0, pBox.w - pInfo.borderLeft - pInfo.borderRight);
+        if (!(box.w > budget + 1e-3)) continue;
+        let overflowMode = null;
+        if (typeof env.getTextOverflow === 'function') {
+          let cursor = row;
+          let hops = 0;
+          while (cursor >= 0 && hops < 10000) {
+            let raw;
+            try { raw = env.getTextOverflow(nodes[cursor], null); } catch (_tfErr) { raw = undefined; }
+            const norm = normalizeOverflowValue(raw);
+            if (norm !== null) { overflowMode = norm; break; }
+            cursor = parentRows[cursor];
+            hops += 1;
+          }
+        }
+        if (overflowMode === null) overflowMode = defaultOverflow;
+        if (overflowMode !== 'ellipsis') continue;
+        const measureFn = env.measureTextRun;
+        const style = info.snapshot;
+        const record = info.record;
+        const ellipsisWidth = measureWidthOf('\u2026', style, record, measureFn);
+        if (!Number.isFinite(ellipsisWidth) || ellipsisWidth > budget + 1e-3) continue;
+        const clusters = Array.from(textOfRows[row]);
+        let lo = 0;
+        let hi = clusters.length - 1;
+        let best = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const cand = clusters.slice(0, mid).join('') + '\u2026';
+          const w = measureWidthOf(cand, style, record, measureFn);
+          if (Number.isFinite(w) && w <= budget + 1e-3) {
+            best = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best < 0) continue;
+        const candidate = clusters.slice(0, best).join('') + '\u2026';
+        const lineH = box.lines.length > 0 && box.lines[0].h > 0 ? box.lines[0].h : (box.h > 0 ? box.h : 0);
+        box.w = budget;
+        box.contentW = budget;
+        const clippedLine = { x: box.x, y: box.y, w: budget, h: lineH };
+        try {
+          Object.defineProperty(clippedLine, 'text', {
+            value: candidate, enumerable: false, writable: true, configurable: true,
+          });
+        } catch (_lineTextErr) { /* ignore */ }
+        box.lines = [clippedLine];
+        box.ellipsis = true;
+        box.ellipsisText = candidate;
+      }
+    }
+
+    // 15. sticky side band (M845 meta shape consumed by layout.mjs / runtime.mjs).
+    if (stickyCount > 0 && stickyPtr !== 0) {
+      const pxMargin = (info, unitWord, valueWord) => {
+        if ((info.words[unitWord] >>> 0) !== V2U.px) return 0;
+        const v = bitsF32(info.words[valueWord] >>> 0);
+        return Number.isFinite(v) ? v : 0;
+      };
+      const stickyInset = (off) => {
+        const v = outView.getFloat32(stickyPtr + off, true);
+        if (!Number.isFinite(v) || v === STICKY_AUTO_INSET || v <= -3e38) return null;
+        return v;
+      };
+      for (let i = 0; i < stickyCount; i += 1) {
+        const sb = stickyPtr + i * STICKY_STRIDE;
+        const row = outView.getUint32(sb + STICKY_OFF_NODE_INDEX, true);
+        if (row >= n || !boxByRow[row]) continue;
+        const node = nodes[row];
+        const box = boxByRow[row];
+        const info = meta[row];
+        const mTop = pxMargin(info, V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE);
+        const mRight = pxMargin(info, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE);
+        const mBottom = pxMargin(info, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE);
+        const mLeft = pxMargin(info, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE);
+        const cbX = outView.getFloat32(sb + STICKY_OFF_CONSTRAINT_CB, true);
+        const cbY = outView.getFloat32(sb + STICKY_OFF_CONSTRAINT_CB + 4, true);
+        const cbW = outView.getFloat32(sb + STICKY_OFF_CONSTRAINT_CB + 8, true);
+        const cbH = outView.getFloat32(sb + STICKY_OFF_CONSTRAINT_CB + 12, true);
+        const cbRect = { x: cbX, y: cbY, w: cbW, h: cbH };
+        const subtreeEnd = outView.getUint32(sb + STICKY_OFF_SUBTREE_END, true);
+        const parentRow = parentRows[row];
+        const parentNode = parentRow >= 0 ? nodes[parentRow] : null;
+        const pb = paddingBoxByRow[row] || [box.x, box.y, box.w, box.h];
+        stickyMap.set(node, {
+          node,
+          parentNode,
+          box: { x: box.x, y: box.y, w: box.w, h: box.h },
+          marginBox: {
+            x: box.x - mLeft,
+            y: box.y - mTop,
+            w: box.w + mLeft + mRight,
+            h: box.h + mTop + mBottom,
+          },
+          margins: { top: mTop, right: mRight, bottom: mBottom, left: mLeft },
+          marginsDeclared: { top: mTop, right: mRight, bottom: mBottom, left: mLeft },
+          insets: {
+            top: stickyInset(STICKY_OFF_INSET_TOP),
+            right: stickyInset(STICKY_OFF_INSET_RIGHT),
+            bottom: stickyInset(STICKY_OFF_INSET_BOTTOM),
+            left: stickyInset(STICKY_OFF_INSET_LEFT),
+          },
+          cbContentBox: cbRect,
+          insetCbBox: cbRect,
+          paddingBox: [pb[0], pb[1], pb[2], pb[3]],
+          recordRange: [row, Math.max(row + 1, subtreeEnd)],
+          flags: outView.getUint32(sb + STICKY_OFF_FLAGS, true),
+        });
+      }
+    }
+
+    if (n === 1 && isTextRows[0] && boxByRow[0]) {
+      // A text node as the layout root has no block container to shrink against;
+      // its box is the measured text run itself (x/y at the origin).
+      const b = boxByRow[0];
+      let maxLineW = 0;
+      let maxLineH = 0;
+      for (let i = 0; i < b.lines.length; i += 1) {
+        if (b.lines[i].w > maxLineW) maxLineW = b.lines[i].w;
+        if (b.lines[i].h > maxLineH) maxLineH = b.lines[i].h;
+      }
+      if (maxLineW > 0 && maxLineW < b.w) {
+        b.w = maxLineW;
+        b.contentW = maxLineW;
+      }
+      if (maxLineH > 0 && maxLineH < b.h) {
+        b.h = maxLineH;
+        b.contentH = maxLineH;
+      }
+      b.x = 0;
+      b.y = 0;
+      b.contentX = 0;
+      b.contentY = 0;
+      for (let i = 0; i < b.lines.length; i += 1) {
+        b.lines[i].x -= b.x;
+        b.lines[i].y -= 0;
+      }
+    }
+
+    stats.nodeCount = nodesMap.size;
+    stats.measuredTextNodes = measuredTextNodes;
+    stats.layoutPasses += 1;
+    return {
+      nodes: nodesMap,
+      pseudos: pseudosMap,
+      sticky: stickyMap,
+      source: RUST_LAYOUT_SOURCE,
+      stats: {
+        nodeCount: stats.nodeCount,
+        measuredTextNodes: stats.measuredTextNodes,
+        layoutPasses: stats.layoutPasses,
+      },
+    };
+  }
+
+  function getStats() {
+    return {
+      nodeCount: stats.nodeCount,
+      measuredTextNodes: stats.measuredTextNodes,
+      layoutPasses: stats.layoutPasses,
+    };
+  }
+
+  function resetStats() {
+    stats.nodeCount = 0;
+    stats.measuredTextNodes = 0;
+    stats.layoutPasses = 0;
+  }
+
+  return {
+    name: RUST_LAYOUT_ENGINE_NAME,
+    source: RUST_LAYOUT_SOURCE,
+    layoutTree,
+    getStats,
+    resetStats,
+    dispose,
+    getCapabilities() {
+      return {
+        engine: RUST_LAYOUT_ENGINE_NAME,
+        source: RUST_LAYOUT_SOURCE,
+        wasm: {
+          available: Boolean(wasm || resolveWasmExports(opts)),
+          exports: wasm ? Object.keys(wasm) : [],
+          missingExports: wasm ? missingExports(wasm) : REQUIRED_EXPORTS.slice(),
+        },
+      };
+    },
+  };
+}
+
+export default createRustLayout;

@@ -1,4 +1,8 @@
+import fs from 'node:fs';
+import { setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 import { layoutTree as defaultLayoutTree } from '../../src/air-layout/js-layout.mjs';
+
+setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url))));
 import {
   ALIGN,
   BOX_SIZING,

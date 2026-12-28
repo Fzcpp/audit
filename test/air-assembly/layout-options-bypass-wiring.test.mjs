@@ -17,6 +17,7 @@
 // supplied these hooks, so computed declarations were silently dropped.
 // Resolver-less / accessor-less shapes keep the legacy hook surface
 // (absent hooks, `undefined` answers) and every read fails safe.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

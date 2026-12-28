@@ -514,7 +514,7 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
     'src/platform/wx/wx-air-font.mjs',
     'src/platform/wx/wx-wasm-loader.mjs',
     'src/air-assembly/assembly.mjs',
-    'src/air-layout/js-layout.mjs',
+    'src/air-layout/rust-layout.mjs',
     'src/air-style/resolver.mjs',
     'src/air-render/renderer.mjs',
     'src/air-runtime/runtime.mjs',
@@ -530,6 +530,7 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
   }
   for (const rel of [
     'kernel/session.mjs',
+    'src/air-layout/js-layout.mjs',
     'src/font-shaper-rs/index.mjs',
     'src/font-shaper-rs/l1-bridge.mjs',
     'src/font-shaper-rs/sfnt-info.mjs',

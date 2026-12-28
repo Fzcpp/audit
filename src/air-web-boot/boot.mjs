@@ -770,6 +770,18 @@ function validateFactoryInput(input) {
       throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: shaperWasmBytes must be Uint8Array/ArrayBuffer bytes');
     }
   }
+  const layoutWasmBytes = input.layoutWasmBytes !== undefined ? input.layoutWasmBytes : options.layoutWasmBytes;
+  if (layoutWasmBytes !== undefined && layoutWasmBytes !== null) {
+    const bytesLike = layoutWasmBytes instanceof ArrayBuffer
+      || ArrayBuffer.isView(layoutWasmBytes)
+      || Array.isArray(layoutWasmBytes);
+    if (!bytesLike) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: layoutWasmBytes must be Uint8Array/ArrayBuffer bytes');
+    }
+  }
+  const layoutWasmModule = input.layoutWasmModule !== undefined ? input.layoutWasmModule : options.layoutWasmModule;
+  const layoutWasmInstance = input.layoutWasmInstance !== undefined ? input.layoutWasmInstance : options.layoutWasmInstance;
+  const layoutExports = input.layoutExports !== undefined ? input.layoutExports : options.layoutExports;
 
   for (const key of ['clickThresholdPx', 'clickIntervalMs']) {
     if (options[key] !== undefined && options[key] !== null) {
@@ -849,6 +861,11 @@ function validateFactoryInput(input) {
     fetchBytes: input.fetchBytes || options.fetchBytes || deps.fetchBytes || null,
     fetchText: input.fetchText || options.fetchText || deps.fetchText || null,
     shaperWasmBytes: shaperWasmBytes !== undefined ? shaperWasmBytes : null,
+    layoutWasmBytes: layoutWasmBytes !== undefined ? layoutWasmBytes : null,
+    layoutWasmModule: layoutWasmModule !== undefined ? layoutWasmModule : null,
+    layoutWasmInstance: layoutWasmInstance !== undefined ? layoutWasmInstance : null,
+    layoutExports: layoutExports !== undefined ? layoutExports : null,
+    layoutWasmUrl: typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0 ? options.layoutWasmUrl : null,
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
@@ -867,6 +884,21 @@ function validateFactoryInput(input) {
     safeAreaOption: options.safeArea !== undefined && options.safeArea !== null ? options.safeArea : null,
     safeAreaInsetsOption: options.safeAreaInsets !== undefined && options.safeAreaInsets !== null ? options.safeAreaInsets : null,
   };
+}
+
+const LAYOUT_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+
+function resolveLayoutKernelUrl(baseUrl, override) {
+  const rel = typeof override === 'string' && override.length > 0 ? override : LAYOUT_KERNEL_WASM_REL;
+  if (typeof baseUrl === 'string' && baseUrl.length > 0) {
+    try {
+      if (typeof URL === 'function') return new URL(rel, baseUrl).href;
+    } catch (_layoutUrlError) { /* relative base fallback below */ }
+    const trimmed = baseUrl.split('#')[0].split('?')[0];
+    const slash = trimmed.lastIndexOf('/');
+    return slash >= 0 ? `${trimmed.slice(0, slash + 1)}${rel}` : rel;
+  }
+  return rel;
 }
 
 export function createAirGameBoot(input = {}) {
@@ -6420,6 +6452,33 @@ export function createAirGameBoot(input = {}) {
     if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm) or options.shaper is required for the AIR1 runtime assembly', {});
     }
+    // Layout kernel wasm: explicit bytes/module/instance/exports win; otherwise
+    // fetch audit_layout_kernel.wasm relative to the game base URL (or an
+    // explicit layoutWasmUrl).
+    let resolvedLayoutWasmBytes = cfg.layoutWasmBytes;
+    const layoutOptions = isObjectLike(options.layoutOptions) ? options.layoutOptions : null;
+    const explicitLayoutSource = Boolean(
+      cfg.layoutWasmBytes || cfg.layoutWasmModule || cfg.layoutWasmInstance || cfg.layoutExports
+      || (layoutOptions && (layoutOptions.layoutWasmBytes || layoutOptions.layoutWasmModule
+        || layoutOptions.layoutWasmInstance || layoutOptions.layoutExports || layoutOptions.layoutWasmExports)),
+    );
+    if (usingRealAssembly && !explicitLayoutSource) {
+      const layoutUrl = resolveLayoutKernelUrl(baseUrlResolved, cfg.layoutWasmUrl);
+      try {
+        const fetchedLayout = await loader.fetchBytes(layoutUrl, { maxBytes: 64 * 1024 * 1024 });
+        if (fetchedLayout) resolvedLayoutWasmBytes = fetchedLayout;
+      } catch (err) {
+        if (cfg.layoutWasmUrl) {
+          throw airWebBootError(
+            CODES.LAYOUT_WASM_FETCH_FAILED,
+            `air-web-boot: failed to fetch layout kernel wasm from ${layoutUrl}: ${errorMessage(err)}`,
+            { url: layoutUrl, cause: err },
+          );
+        }
+        resolvedLayoutWasmBytes = null;
+      }
+      checkDisposed('layout-wasm');
+    }
     const userComposite = cfg.composite;
     // M737 (M733/M735/M736 B1): boot previously always injected this stats-only
     // hook, which shadows the assembly default branch
@@ -6771,7 +6830,12 @@ export function createAirGameBoot(input = {}) {
     if (cfg.keyframesOf) assemblyOptions.keyframesOf = cfg.keyframesOf;
     else if (cfg.getKeyframes) assemblyOptions.getKeyframes = cfg.getKeyframes;
     if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
+    if (resolvedLayoutWasmBytes) assemblyOptions.layoutWasmBytes = resolvedLayoutWasmBytes;
+    for (const layoutKey of ['layoutWasmModule', 'layoutWasmInstance', 'layoutExports']) {
+      if (cfg[layoutKey]) assemblyOptions[layoutKey] = cfg[layoutKey];
+    }
     for (const key of [
+      'layoutWasmBytes', 'layoutWasmModule', 'layoutWasmInstance', 'layoutExports',
       'shaper', 'fontBytes', 'fontFaces', 'fontFamilies', 'fontFamily', 'loadFont',
       'rasterizeGlyph', 'rasterizeMissingGlyphs', 'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',

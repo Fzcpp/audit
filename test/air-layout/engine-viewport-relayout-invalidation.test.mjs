@@ -9,6 +9,7 @@
 //
 // Pure Node, self-contained helpers (style records built directly via the
 // air-contracts writers; no shared fixture edits).
+import './wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

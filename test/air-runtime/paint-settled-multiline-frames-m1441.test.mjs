@@ -14,6 +14,7 @@
 // settled line independently at its frame x/y (no whole-fragment re-wrap).
 // Single-line / no-text-frame boxes keep the M1243 path (pinned unchanged in
 // paint-text-offset-double-center-1.test.mjs).
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

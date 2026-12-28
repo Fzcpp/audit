@@ -14,6 +14,7 @@
 // { scrollLeft, scrollTop }); position comes from the style record
 // (STYLE_U32.POSITION enum or a plain { position: 'fixed' } object).
 // Pure Node, self-contained helpers.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

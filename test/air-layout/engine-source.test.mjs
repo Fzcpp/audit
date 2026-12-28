@@ -43,12 +43,12 @@ function snapshotNodes(result) {
   return out;
 }
 
-test('createLayoutEngine without wasmBytes runs JS engine and reports capability', () => {
+test('createLayoutEngine without wasmBytes runs the wasm engine and reports capability', () => {
   const engine = createLayoutEngine();
-  assert.equal(engine.source, 'js');
+  assert.equal(engine.source, 'wasm');
   assert.equal(engine.name, LAYOUT_ENGINE_NAME);
   const caps = engine.getCapabilities();
-  assert.equal(caps.source, 'js');
+  assert.equal(caps.source, 'wasm');
   assert.equal(caps.wasm.provided, false);
   assert.equal(caps.wasm.reason, 'NO_WASM_BYTES');
   assert.equal(caps.wasm.usableForAirStyleTree, false);
@@ -59,7 +59,7 @@ test('createLayoutEngine without wasmBytes runs JS engine and reports capability
     getStyleRecord: (n) => n.record,
     viewport: { width: 100, height: 100 },
   });
-  assert.equal(res.source, 'js');
+  assert.equal(res.source, 'wasm');
   assert.equal(res.nodes.get(a).w, 50);
   assert.equal(engine.getStats().layoutPasses, 1);
 });
@@ -75,7 +75,7 @@ test('probeWasmLayoutSupport with invalid bytes never throws and reports INVALID
   assert.equal(engine.getCapabilities().wasm.reason, 'INVALID_WASM');
   const root = el({ width: 30, height: 10 });
   const res = engine.layoutTree(root, { getStyleRecord: (n) => n.record, viewport: { width: 30, height: 10 } });
-  assert.equal(res.source, 'js');
+  assert.equal(res.source, 'wasm');
   assert.equal(res.nodes.get(root).w, 30);
 });
 
@@ -110,7 +110,7 @@ test('probe detects future AIR layout ABI but does not bridge it in this stage',
   assert.equal(probe.usableForAirStyleTree, false);
   assert.equal(probe.reason, 'AIR_LAYOUT_ABI_DETECTED_NOT_BRIDGED');
   const adapter = createWasmLayoutAdapter({ wasmBytes: new Uint8Array([0, 97, 115, 109]), WebAssemblyModule: WA });
-  assert.equal(adapter.source, 'js');
+  assert.equal(adapter.source, 'wasm');
   assert.equal(adapter.getCapabilities().wasm.airLayoutAbi, true);
 });
 

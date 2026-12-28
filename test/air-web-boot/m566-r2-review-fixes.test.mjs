@@ -14,9 +14,11 @@ import {
   createStubAssemblyFactory,
   readFontShaperWasm,
   utf8Bytes,
+  readLayoutWasm,
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const LAYOUT_WASM = readLayoutWasm();
 const BASE = 'https://games.test/game/index.html';
 
 async function flushAsync(turns = 16) {
@@ -169,6 +171,7 @@ test('m566 r2 P2-1: descriptors resolve against baseUrlResolved while document i
     },
     decodeImage: () => Promise.resolve({ image: { id: 'doc-cdn' }, width: 8, height: 8 }),
     bootOptions: {
+      layoutWasmBytes: LAYOUT_WASM,
       images: [{
         src: 'hero.png',
         decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),
@@ -206,6 +209,7 @@ test('m566 r2 P2-1: descriptors resolve against baseUrlResolved while document i
     fetch: () => Promise.resolve(bytesResponse(new Uint8Array([1, 2, 3]))),
     decodeImage: () => Promise.resolve({ image: { id: 'doc-cdn' }, width: 8, height: 8 }),
     bootOptions: {
+      layoutWasmBytes: LAYOUT_WASM,
       images: [{
         src: 'hero.png',
         decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),
@@ -238,6 +242,7 @@ test('m566 r2 P2-1: descriptor alias keys are pruned when the img src leaves the
     fetch: () => Promise.resolve(bytesResponse(new Uint8Array([1, 2, 3]))),
     decodeImage: () => Promise.resolve({ image: { id: 'other-doc' }, width: 6, height: 6 }),
     bootOptions: {
+      layoutWasmBytes: LAYOUT_WASM,
       images: [{
         src: 'hero.png',
         decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),

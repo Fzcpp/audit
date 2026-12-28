@@ -11,6 +11,7 @@ import {
 } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import {
+  readLayoutWasm,
   createFakeEnv,
   createMockGL2,
   createRecordingEvaluator,
@@ -20,6 +21,7 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const LAYOUT_WASM = readLayoutWasm();
 const BASE = 'https://games.test/game/index.html';
 
 function deferred() {
@@ -785,6 +787,7 @@ test('boot: real AIR1 runtime assembly shares the live resourceMap with decoded 
       return Promise.resolve(bytesResponse(new Uint8Array([137, 80, 78, 71])));
     },
     decodeImage: () => Promise.resolve({ image: { id: 'decoded' }, width: 64, height: 32 }),
+    bootOptions: { layoutWasmBytes: LAYOUT_WASM },
   });
   try {
     await boot.init();

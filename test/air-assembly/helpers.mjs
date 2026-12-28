@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 
 export { createMockGL2, fetchInstancedAttribute };
@@ -64,10 +65,17 @@ export function createBackdropCapableGL2(baseGl = createMockGL2({})) {
 }
 
 const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const LAYOUT_WASM_URL = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
 
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
 }
+
+export function readLayoutWasm() {
+  return new Uint8Array(fs.readFileSync(LAYOUT_WASM_URL));
+}
+
+setDefaultLayoutWasmSource(readLayoutWasm());
 
 // Minimal valid TrueType font builder (same deterministic fixture shape used by air-font tests).
 // By default maps A(65)->glyph1 adv=600, V(86)->glyph2 adv=620, U+4E00->glyph3 adv=1000;
