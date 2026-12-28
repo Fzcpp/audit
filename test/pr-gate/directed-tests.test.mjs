@@ -70,7 +70,7 @@ test('内核映射：kernel/** 映射到 test/kernel（真实会话测试，非 
   assert.deepEqual(result.mapped, ['kernel']);
   assert.equal(result.fallback, false);
   assert.deepEqual(result.unmapped, []);
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'session.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'v2-abi-exports.test.mjs'))));
 });
 
 test('crate 映射：crates/audit-layout-kernel/** 映射到 test/kernel + test/air-layout（Rust 改动不再只跑 smoke）【代码实证】', () => {
@@ -80,7 +80,7 @@ test('crate 映射：crates/audit-layout-kernel/** 映射到 test/kernel + test/
   assert.deepEqual(result.mapped, ['air-layout', 'kernel']);
   assert.equal(result.fallback, false);
   assert.deepEqual(result.unmapped, []);
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'session.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'v2-abi-exports.test.mjs'))));
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-layout', 'flex.test.mjs'))));
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });

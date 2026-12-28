@@ -8,7 +8,7 @@
 //!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
 
 use std::cell::{Cell, RefCell};
-use crate::audit_abi::FxHashMap;
+use crate::fx_hash::FxHashMap;
 use std::rc::Rc;
 
 use crate::input::{FontMetrics, InlineEntry, TextMetrics};

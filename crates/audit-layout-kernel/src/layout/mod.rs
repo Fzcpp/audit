@@ -64,7 +64,7 @@ pub const WASM_BODY11_FAST: bool = true;
 /// row flex 主轴宽 0 视为确定尺寸，子项照常收缩到 min-width/auto_min。
 pub const FLEX_END_OVERFLOW_COLLAPSE_FIX: bool = true;
 
-use crate::audit_abi::FxHashMap;
+use crate::fx_hash::FxHashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
 use crate::style;

@@ -316,10 +316,14 @@ test('wasm exports the air_layout_* ABI v2 surface with zero imports and locked 
   for (const name of AIR_LAYOUT_EXPORTS) {
     assert.ok(exportNames.includes(name), `${name} must be exported`);
   }
-  for (const legacy of ['audit_session_new', 'audit_step', 'audit_output_ptr', 'memory']) {
-    assert.ok(exportNames.includes(legacy), `legacy export ${legacy} must remain`);
+  assert.ok(exportNames.includes('memory'), 'memory must be exported');
+  for (const name of exportNames) {
+    assert.equal(name.startsWith('audit_'), false, `legacy v1 export ${name} must be removed`);
   }
-  assert.equal(exportNames.length, 60, '26 legacy names + 34 air_layout_* names');
+  const airExports = exportNames.filter((name) => name.startsWith('air_layout_')).sort();
+  assert.deepEqual(airExports, [...AIR_LAYOUT_EXPORTS].sort(), 'all 34 ABI v2 air_layout_* exports must be present');
+  assert.equal(airExports.length, 34);
+  assert.equal(exportNames.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
   assert.equal(new Set(exportNames).size, exportNames.length);
 
   const api = await WebAssembly.instantiate(bytes, {});

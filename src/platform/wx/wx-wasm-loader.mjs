@@ -14,7 +14,7 @@
 //   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
 //   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
 //   （不使用流式编译，也不隐式发起远程下载）。
-// - 导出名列表校验（60 exports 布局内核 / 18 exports 字体整形 profile，或调用方
+// - 导出名列表校验（37 exports 布局内核 v2-only / 18 exports 字体整形 profile，或调用方
 //   显式 expectedExports 非空列表）；缺导出、类型不符或结果形状畸形一律抛
 //   WxWasmLoaderError，绝不伪造成功。
 
@@ -50,12 +50,10 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 布局内核（crates/audit-layout-kernel/dist/audit_layout_kernel.wasm）当前 dist 的
-// 完整导出名（60 项：57 个函数 + memory + 2 个内部 global；M522 增加
-// audit_line_output_count/ptr/stride 三个只读行盒导出，ABI v2 增加 34 个
-// air_layout_* 导出：29 个基线 + pseudo/clip/sticky/side_tables 收尾 5 个
-// set_pseudo_specs/set_clip_shapes/set_side_tables/pseudo_ptr/pseudo_count）。完整列表用于观测与对拍；加载器默认要求 REQUIRED_EXPORTS
-// （kernel/session.mjs 必需 16 函数 + memory），保持旧核心必需集合不变，不强制
-// __data_end/__heap_base（docs/07 §4.4 要求 ABI 不导出 Global，iOS 重建去掉后
+// 完整导出名（37 项：34 个 ABI v2 air_layout_* 导出 + memory + 2 个内部 global；
+// Phase E 起只保留 v2 导出命名空间，旧 23 个 audit_* v1 导出已删除）。完整列表
+// 用于观测与对拍；加载器默认要求 REQUIRED_EXPORTS（34 个 air_layout_* + memory），
+// 不强制 __data_end/__heap_base（docs/07 §4.4 要求 ABI 不导出 Global，iOS 重建去掉后
 // 不应阻断加载）。
 export const AUDIT_LAYOUT_KERNEL_EXPORTS = Object.freeze([
   'memory',
@@ -93,52 +91,48 @@ export const AUDIT_LAYOUT_KERNEL_EXPORTS = Object.freeze([
   'air_layout_touched_range_stride',
   'air_layout_touched_ranges_ptr',
   'air_layout_touched_stride',
-  'audit_aux_capacity',
-  'audit_aux_ensure_capacity',
-  'audit_aux_ptr',
-  'audit_box_count',
-  'audit_debug_slot_len',
-  'audit_debug_text_count',
-  'audit_input_capacity',
-  'audit_input_ensure_capacity',
-  'audit_input_ptr',
-  'audit_line_output_count',
-  'audit_line_output_ptr',
-  'audit_line_output_stride',
-  'audit_output_ptr',
-  'audit_output_stride',
-  'audit_session_count',
-  'audit_session_exists',
-  'audit_session_free',
-  'audit_session_new',
-  'audit_status',
-  'audit_step',
-  'audit_style_capacity',
-  'audit_style_ensure_capacity',
-  'audit_style_ptr',
   '__data_end',
   '__heap_base',
 ]);
 
 export const AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS = Object.freeze([
-  'audit_session_new',
-  'audit_session_free',
-  'audit_input_ptr',
-  'audit_input_capacity',
-  'audit_input_ensure_capacity',
-  'audit_style_ptr',
-  'audit_style_capacity',
-  'audit_style_ensure_capacity',
-  'audit_aux_ptr',
-  'audit_aux_capacity',
-  'audit_aux_ensure_capacity',
-  'audit_step',
-  'audit_status',
-  'audit_box_count',
-  'audit_output_ptr',
-  'audit_output_stride',
+  'air_layout_abi_version',
+  'air_layout_apply_delta',
+  'air_layout_clip_count',
+  'air_layout_clip_ptr',
+  'air_layout_input_capacity',
+  'air_layout_input_ensure_capacity',
+  'air_layout_input_ptr',
+  'air_layout_lines_count',
+  'air_layout_lines_ptr',
+  'air_layout_lines_stride',
+  'air_layout_output_count',
+  'air_layout_output_ptr',
+  'air_layout_output_stride',
+  'air_layout_pseudo_count',
+  'air_layout_pseudo_ptr',
+  'air_layout_register_font_asset',
+  'air_layout_relayout',
+  'air_layout_relayout_viewport',
+  'air_layout_session_free',
+  'air_layout_session_new',
+  'air_layout_set_clip_shapes',
+  'air_layout_set_pseudo_specs',
+  'air_layout_set_side_tables',
+  'air_layout_set_tree',
+  'air_layout_set_tree_flat_styles',
+  'air_layout_stage_text_run',
+  'air_layout_sticky_count',
+  'air_layout_sticky_ptr',
+  'air_layout_touched_count',
+  'air_layout_touched_ptr',
+  'air_layout_touched_range_count',
+  'air_layout_touched_range_stride',
+  'air_layout_touched_ranges_ptr',
+  'air_layout_touched_stride',
   'memory',
 ]);
+
 
 // 字体整形（crates/audit-font-shaper/dist/audit_font_shaper.wasm）当前 dist 的
 // 完整导出名（18 项：15 个函数 + memory + 2 个内部 global；M525 增加

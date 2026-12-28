@@ -1,6 +1,6 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 use super::*;
-use crate::audit_abi::FxHashMap;
+use crate::fx_hash::FxHashMap;
 
 
 /// 浮动盒的 margin box（绝对坐标，已经含四边 margin）：行盒需要避让的区域。

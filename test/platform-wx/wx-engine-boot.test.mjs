@@ -11,8 +11,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  BOOT_PREWARM_ABI_VERSION,
   BOOT_PREWARM_BOUNDARY,
   BOOT_PREWARM_EXPECTED_EXPORTS,
+  BOOT_PREWARM_PROBE_BOX_COUNT,
+  BOOT_PREWARM_PROBE_NODE_COUNT,
   BOOT_PREWARM_LOG_PREFIX,
   BOOT_PREWARM_STAGES,
   BOOT_PREWARM_TREE_KEY,
@@ -82,7 +85,7 @@ function makeFakeSession(overrides = {}) {
   const defaultMount = (treeKey, descriptor) => {
     state.mountCalls.push({ treeKey, descriptor });
     state.mounted.add(treeKey);
-    return { status: 0, boxCount: 0, needsFull: false, kind: 'full', boxesSoA: { boxCount: 0 } };
+    return { status: 0, boxCount: 1, needsFull: false, kind: 'full', boxesSoA: { boxCount: 1 } };
   };
   const defaultInfo = (treeKey) => {
     if (!state.mounted.has(treeKey)) return null;
@@ -172,7 +175,7 @@ function isBootError(code, stage) {
     && e.ok === false;
 }
 
-test('M430 constants: export profiles 60/18, boundary flags, error codes and zero-template defaults', () => {
+test('M430 constants: export profiles 37/18, boundary flags, error codes and zero-template defaults', () => {
   assert.equal(WX_ENGINE_BOOT_SCHEMA_VERSION, 'audit-wx-engine-boot/1');
   assert.equal(WX_ENGINE_BOOT_EVIDENCE_LAYER, 'L1-static-host-shim');
   assert.equal(BOOT_PREWARM_LOG_PREFIX, '[audit-wx-engine]');
@@ -185,13 +188,16 @@ test('M430 constants: export profiles 60/18, boundary flags, error codes and zer
   });
   assert.ok(Object.isFrozen(BOOT_PREWARM_WASM_PATHS));
 
-  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, 60);
+  assert.equal(BOOT_PREWARM_ABI_VERSION, 2);
+  assert.equal(BOOT_PREWARM_PROBE_NODE_COUNT, 1);
+  assert.equal(BOOT_PREWARM_PROBE_BOX_COUNT, 1);
+  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, 37);
   assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.font, 18);
   assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount);
   assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.font, WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount);
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 60);
+  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 37);
   assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18);
-  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 17);
+  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 35);
   assert.equal(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length, 15);
 
   assert.ok(Object.isFrozen(BOOT_PREWARM_BOUNDARY));
@@ -256,14 +262,14 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
   assert.ok(result.logLine.includes('moduleLoadMs=10'));
   assert.ok(result.logLine.endsWith('clock=injected'));
 
-  // 双 wasm 顺序与导出 profile 校验（60/18）。
+  // 双 wasm 顺序与导出 profile 校验（37/18）。
   assert.deepEqual(ctx.hostCalls.map(([p]) => p), ['audit_layout_kernel.wasm', 'audit_font_shaper.wasm']);
   assert.deepEqual(ctx.hostCalls.map(([, imp]) => imp), [{}, {}]);
   assert.equal(result.layout.path, 'audit_layout_kernel.wasm');
   assert.equal(result.layout.profile, 'audit-layout-kernel');
-  assert.equal(result.layout.expectedExportCount, 60);
-  assert.equal(result.layout.requiredExportCount, 17);
-  assert.equal(result.layout.exportCount, 60);
+  assert.equal(result.layout.expectedExportCount, 37);
+  assert.equal(result.layout.requiredExportCount, 35);
+  assert.equal(result.layout.exportCount, 37);
   assert.deepEqual([...result.layout.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.equal(result.layout.mode, 'wx-path');
   assert.equal(result.layout.usedByteFallback, false);
@@ -308,9 +314,11 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
   assert.deepEqual({ ...result.prewarm }, {
     treeKey: '__boot_prewarm__',
     viewport: { width: 390, height: 844, dpr: 2 },
+    abiVersion: 2,
     descriptorNodeCount: 0,
+    probeNodeCount: 1,
     status: 0,
-    boxCount: 0,
+    boxCount: 1,
     needsFull: false,
     internedStyleCount: 1,
     disposeResult: true,
@@ -328,10 +336,10 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
   assert.equal(result.metrics.kernelEmptyStepMs, 35);
   assert.equal(result.metrics.moduleLoadMs, 10);
   assert.equal(result.metrics.clock, 'injected');
-  assert.equal(result.metrics.layoutExportCount, 60);
+  assert.equal(result.metrics.layoutExportCount, 37);
   assert.equal(result.metrics.fontExportCount, 18);
   assert.equal(result.metrics.kernelFullSteps, 1);
-  assert.equal(result.metrics.kernelBoxCount, 0);
+  assert.equal(result.metrics.kernelBoxCount, 1);
   assert.equal(result.metrics.kernelSessionFreed, true);
   assert.equal(result.metrics.templateDataTouched, false);
   assert.equal(result.metrics.includedIn20msGate, false);
@@ -554,7 +562,7 @@ test('M430 custom instantiate injection: validates exports and result shapes fai
   assert.equal(instantiateCalls[1][1].profile, 'audit-font-shaper');
   assert.equal(result.layout.mode, 'injected');
   assert.equal(result.layout.path, 'audit_layout_kernel.wasm');
-  assert.equal(result.layout.exportCount, 60);
+  assert.equal(result.layout.exportCount, 37);
   assert.equal(result.font.mode, 'injected');
   assert.equal(result.font.exportCount, 18);
   assert.equal(result.layoutExports, layoutExports);
@@ -575,15 +583,15 @@ test('M430 custom instantiate injection: validates exports and result shapes fai
 
   // 自定义 instantiate 返回缺导出 / 错型导出 → 仍被 validateWasmExports 拦下。
   const missing = makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
-  delete missing.audit_step;
+  delete missing.air_layout_relayout;
   const missingCtx = makeSuccessOptions({ options: { host: undefined, instantiate: async () => ({ exports: missing }) } });
   await assert.rejects(bootAuditEngine(missingCtx.options), (e) => {
     assert.ok(isBootError(WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, BOOT_PREWARM_STAGES.WASM_LAYOUT)(e));
     assert.equal(e.causeCode, WX_WASM_ERROR_CODES.MISSING_EXPORTS);
-    assert.ok(e.cause.missing.includes('audit_step'));
+    assert.ok(e.cause.missing.includes('air_layout_relayout'));
     return true;
   });
-  const wrongType = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS), audit_step: 123 };
+  const wrongType = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS), air_layout_relayout: 123 };
   const wrongCtx = makeSuccessOptions({ options: { host: undefined, instantiate: async () => ({ exports: wrongType }) } });
   await assert.rejects(bootAuditEngine(wrongCtx.options), (e) => {
     assert.ok(isBootError(WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, BOOT_PREWARM_STAGES.WASM_LAYOUT)(e));
@@ -625,16 +633,16 @@ test('M430 custom instantiate injection: validates exports and result shapes fai
 });
 
 test('M430 missing/wrong-type exports fail-closed per stage with failure log and no ok', async () => {
-  // layout 缺 audit_step：宿主只被调用 1 次，font/kernel 阶段不触达。
+  // layout 缺 air_layout_relayout：宿主只被调用 1 次，font/kernel 阶段不触达。
   const badLayout = makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
-  delete badLayout.audit_step;
+  delete badLayout.air_layout_relayout;
   const ctx1 = makeSuccessOptions({ hostOverrides: { layoutExports: badLayout } });
   await assert.rejects(bootAuditEngine(ctx1.options), (e) => {
     assert.ok(isBootError(WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, BOOT_PREWARM_STAGES.WASM_LAYOUT)(e));
     assert.equal(e.name, 'WxEngineBootError');
     assert.equal(e.causeCode, WX_WASM_ERROR_CODES.MISSING_EXPORTS);
     assert.ok(e.cause instanceof Error && e.cause.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS);
-    assert.ok(Array.isArray(e.cause.missing) && e.cause.missing.includes('audit_step'));
+    assert.ok(Array.isArray(e.cause.missing) && e.cause.missing.includes('air_layout_relayout'));
     assert.deepEqual({ ...e.timingsMs }, { moduleLoadMs: 10, wasmLayoutMs: null, wasmFontMs: null, kernelEmptyStepMs: null });
     assert.equal(ctx1.logs.length, 1);
     assert.equal(ctx1.logs[0], e.logLine);
@@ -669,8 +677,8 @@ test('M430 missing/wrong-type exports fail-closed per stage with failure log and
     return true;
   });
 
-  // 错型导出（audit_step 非函数）走 WX_WASM_EXPORTS_INVALID。
-  const wrongLayout = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS), audit_step: 123 };
+  // 错型导出（air_layout_relayout 非函数）走 WX_WASM_EXPORTS_INVALID。
+  const wrongLayout = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS), air_layout_relayout: 123 };
   const ctx3 = makeSuccessOptions({ hostOverrides: { layoutExports: wrongLayout } });
   await assert.rejects(bootAuditEngine(ctx3.options), (e) => {
     assert.ok(isBootError(WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, BOOT_PREWARM_STAGES.WASM_LAYOUT)(e));
@@ -773,15 +781,15 @@ test('M430 kernel empty prewarm failure modes fail-closed, clean up the session 
       },
     },
     {
-      name: 'boxCount nonzero',
+      name: 'boxCount not probe count',
       sessionOverrides: {
         mountTree: (k, d, state) => {
           state.mountCalls.push({ treeKey: k, descriptor: d });
           state.mounted.add(k);
-          return { status: 0, boxCount: 1, needsFull: false };
+          return { status: 0, boxCount: 2, needsFull: false };
         },
       },
-      expectMessage: /boxCount=1 \(expected 0\)/,
+      expectMessage: /boxCount=2 \(expected 1\)/,
       cleanup: (ctx) => assert.equal(ctx.state.disposeAllCalls, 1),
     },
     {
@@ -790,7 +798,7 @@ test('M430 kernel empty prewarm failure modes fail-closed, clean up the session 
         mountTree: (k, d, state) => {
           state.mountCalls.push({ treeKey: k, descriptor: d });
           state.mounted.add(k);
-          return { status: 0, boxCount: 0, needsFull: true };
+          return { status: 0, boxCount: 1, needsFull: true };
         },
       },
       expectMessage: /needsFull=true \(expected false\)/,
@@ -885,7 +893,7 @@ test('M430 kernel empty prewarm failure modes fail-closed, clean up the session 
   const incompleteCtx = makeSuccessOptions({
     options: {
       createKernelSession: () => ({
-        mountTree: () => ({ status: 0, boxCount: 0, needsFull: false }),
+        mountTree: () => ({ status: 0, boxCount: 1, needsFull: false }),
         sessionInfo: () => null,
         dispose: () => true,
       }),
@@ -1104,9 +1112,9 @@ test('M430 real Node prewarm: committed dist wasm pair via loader bytes fallback
   assert.equal(fallbackResult.layout.hostKind, 'webassembly');
   assert.equal(fallbackResult.layout.hostSource, 'WebAssembly');
   assert.match(fallbackResult.layout.fallbackReason, /only support file type/);
-  assert.equal(fallbackResult.layout.exportCount, 60);
-  assert.equal(fallbackResult.layout.expectedExportCount, 60);
-  assert.equal(fallbackResult.layout.requiredExportCount, 17);
+  assert.equal(fallbackResult.layout.exportCount, 37);
+  assert.equal(fallbackResult.layout.expectedExportCount, 37);
+  assert.equal(fallbackResult.layout.requiredExportCount, 35);
   assert.deepEqual([...fallbackResult.layout.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.equal(fallbackResult.font.mode, 'bytes-fallback');
   assert.equal(fallbackResult.font.usedByteFallback, true);
@@ -1117,21 +1125,28 @@ test('M430 real Node prewarm: committed dist wasm pair via loader bytes fallback
   assert.deepEqual([...fallbackResult.font.exportNames].sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
 
   // 真实导出对象与 FontShaper 绑定可用（引擎级复用，不二次实例化）。
-  assert.equal(typeof fallbackResult.layoutExports.audit_session_new, 'function');
-  assert.equal(typeof fallbackResult.layoutExports.audit_session_free, 'function');
-  assert.equal(typeof fallbackResult.layoutExports.audit_step, 'function');
+  assert.equal(typeof fallbackResult.layoutExports.air_layout_abi_version, 'function');
+  assert.equal(typeof fallbackResult.layoutExports.air_layout_session_new, 'function');
+  assert.equal(typeof fallbackResult.layoutExports.air_layout_session_free, 'function');
+  assert.equal(typeof fallbackResult.layoutExports.air_layout_set_tree, 'function');
+  assert.equal(typeof fallbackResult.layoutExports.air_layout_relayout, 'function');
+  for (const legacy of ['audit_session_new', 'audit_session_free', 'audit_step', 'audit_output_ptr']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(fallbackResult.layoutExports, legacy), false, `legacy v1 export ${legacy} must be absent`);
+  }
   assert.ok(fallbackResult.layoutExports.memory.buffer.byteLength > 0);
   assert.ok(fallbackResult.fontShaper instanceof FontShaper);
   assert.equal(typeof fallbackResult.fontShaper.toAdvanceResolver, 'function');
   assert.equal(fallbackResult.fontShaper.exports, fallbackResult.fontExports);
   assert.equal(typeof fallbackResult.fontExports.fs_parse_face, 'function');
 
-  // 真实内核空 descriptor 预热：status 0 / boxCount 0 / internedStyleCount 1 / dispose 释放。
+  // 真实内核 v2 零模板探针预热：1 节点合成探针 / status 0 / boxCount 1 / internedStyleCount 1 / free 释放。
   assert.equal(fallbackResult.prewarm.treeKey, '__boot_prewarm__');
   assert.deepEqual({ ...fallbackResult.prewarm.viewport }, { width: 390, height: 844, dpr: 2 });
+  assert.equal(fallbackResult.prewarm.abiVersion, 2);
   assert.equal(fallbackResult.prewarm.descriptorNodeCount, 0);
+  assert.equal(fallbackResult.prewarm.probeNodeCount, 1);
   assert.equal(fallbackResult.prewarm.status, 0);
-  assert.equal(fallbackResult.prewarm.boxCount, 0);
+  assert.equal(fallbackResult.prewarm.boxCount, 1);
   assert.equal(fallbackResult.prewarm.needsFull, false);
   assert.equal(fallbackResult.prewarm.internedStyleCount, 1);
   assert.equal(fallbackResult.prewarm.disposeResult, true);
@@ -1175,7 +1190,9 @@ test('M430 real Node prewarm: committed dist wasm pair via loader bytes fallback
   assert.equal(primaryResult.font.mode, 'bytes');
   assert.equal(primaryResult.font.usedByteFallback, false);
   assert.equal(primaryResult.prewarm.status, 0);
-  assert.equal(primaryResult.prewarm.boxCount, 0);
+  assert.equal(primaryResult.prewarm.boxCount, 1);
+  assert.equal(primaryResult.prewarm.abiVersion, 2);
+  assert.equal(primaryResult.prewarm.probeNodeCount, 1);
   assert.equal(primaryResult.prewarm.internedStyleCount, 1);
   assert.equal(primaryResult.prewarm.disposeResult, true);
   assert.equal(primaryResult.prewarm.fullCount, 1);
@@ -1196,11 +1213,17 @@ test('M430 source hygiene and platform boundaries: pure LF, zero node: imports, 
   assert.equal(/\binstantiateStreaming\b/.test(raw), false, 'no streaming instantiate');
   assert.equal(/\b(?:window|document)\b/.test(raw), false, 'no browser globals');
   assert.ok(raw.includes("from './wx-wasm-loader.mjs'"), 'must reuse M424 wx-wasm-loader');
-  assert.ok(raw.includes("from '../../../kernel/session.mjs'"), 'must reuse kernel session binding');
+  assert.equal(raw.includes("from '../../../kernel/session.mjs'"), false, 'must not import legacy v1 kernel/session.mjs');
   assert.ok(raw.includes("from '../../font-shaper-rs/index.mjs'"), 'must reuse FontShaper loader');
+  for (const v2Name of ['air_layout_abi_version', 'air_layout_session_new', 'air_layout_set_tree', 'air_layout_relayout', 'air_layout_session_free']) {
+    assert.ok(raw.includes(v2Name), `must use v2 ABI call ${v2Name}`);
+  }
+  for (const legacyName of ['audit_session_new', 'audit_session_free', 'audit_step', 'audit_output_stride', 'audit_line_output_ptr']) {
+    assert.equal(raw.includes(legacyName), false, `must not reference removed v1 export ${legacyName}`);
+  }
   assert.ok(raw.includes('cleanPackageWasmPath'), 'package path guard must be applied');
   assert.ok(raw.includes('instantiateWxWasm'), 'default wasm instantiate must be M424 loader');
-  assert.ok(raw.includes('createAuditKernelSessionSync'), 'default kernel session builder must be sync binding');
+  assert.ok(raw.includes('createV2KernelPrewarmSession'), 'default kernel session builder must use v2 prewarm session');
   assert.ok(raw.includes('loadFontShaper'), 'default font shaper binding must be loadFontShaper');
   assert.ok(raw.includes('export async function bootAuditEngine'));
   assert.ok(raw.includes('export function createWxEngineBoot'));

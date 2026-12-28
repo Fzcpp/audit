@@ -41,9 +41,9 @@ test('ported Rust files carry typora c8b2f04 PolyForm attribution header and cra
 test('audit/kernel/session.mjs is browser-safe (LF, no node: imports, no eval/new Function)', () => {
   const files = [
     path.join(AUDIT_DIR, 'kernel', 'session.mjs'),
-    path.join(TEST_DIR, 'session.test.mjs'),
-    path.join(TEST_DIR, 'baseline-equivalence.test.mjs'),
+    path.join(TEST_DIR, 'm522-line-output.test.mjs'),
     path.join(TEST_DIR, 'crate-hygiene.test.mjs'),
+    path.join(TEST_DIR, 'v2-abi-exports.test.mjs'),
   ];
   for (const file of files) {
     const raw = readFileSync(file, 'utf8');

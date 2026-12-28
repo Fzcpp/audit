@@ -1,405 +1,473 @@
-// M522: per-line LineBox output tests (audit_line_output_ptr/count/stride).
-// Row layout: 8 f32 = [node_id, line_index, start_char, end_char, x, width,
-// baseline_y, flags]; flags bit0 = first line of node, bit1 = last line.
-// Covers: stride 8, count matches rendered lines, start/end char indices,
-// x/width within box, baseline_y monotonic per node, flags semantics, delta
-// updates, failure clearing, empty text, and legacy-export graceful degrade.
+// M522 Phase E v2 migration: per-line RichLineRow output tests
+// (air_layout_lines_ptr/count/stride) against the v2-only wasm export surface.
+// Row layout: 40 B (10 words) = node_row(u32), line_index(u32), start_char(u32),
+// end_char(u32), x/y/w/h/baseline_y(f32), flags(u32 bit0=first, bit1=last).
+// Covers: stride 40, count/ptr empty invariants, legacy audit_* export removal,
+// Latin/CJK wrapping, start/end char indices, box lineStart/lineCount/baseline
+// linkage, empty text, re-set tree updates, atomic failure retaining output and
+// session_free clearing handles.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  AUDIT_LINE_COLUMNS,
-  AUDIT_LINE_FLAGS,
-  AUDIT_LINE_STRIDE,
-  AUDIT_NODE_FLAGS,
-  AUDIT_NODE_STRIDE,
-  AUDIT_OUTPUT_STRIDE,
-  AUDIT_STATUS_OK,
-  AUDIT_STATUS_PROTOCOL_ERROR,
-  AUDIT_STATUS_RESYNC,
-  createAuditKernelSession,
-  createAuditKernelSessionSync,
-} from '../../kernel/session.mjs';
-
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = path.resolve(TEST_DIR, '..', '..', 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 
-function wasmBytes() {
-  return readFileSync(WASM_PATH);
-}
+const V2_ABI_VERSION = 2;
+const HEADER_FULL = 1;
+const FONT_ASSET_NONE = 0xffffffff;
+const NONE_TEXT_RUN = 0xffffffff;
+const NAN32 = 0x7fc00000;
+
+const LINE_STRIDE = 40;
+const OUTPUT_STRIDE = 136;
+const LINE_OFF_NODE_ROW = 0;
+const LINE_OFF_LINE_INDEX = 4;
+const LINE_OFF_START_CHAR = 8;
+const LINE_OFF_END_CHAR = 12;
+const LINE_OFF_X = 16;
+const LINE_OFF_Y = 20;
+const LINE_OFF_W = 24;
+const LINE_OFF_H = 28;
+const LINE_OFF_BASELINE_Y = 32;
+const LINE_OFF_FLAGS = 36;
+const LINE_FLAG_FIRST = 1;
+const LINE_FLAG_LAST = 2;
+
+const OUT_OFF_BASELINE_Y = 96;
+const OUT_OFF_LINE_START = 100;
+const OUT_OFF_LINE_COUNT = 104;
+const OUT_OFF_EXTERNAL_NODE_ID = 132;
+
+const ERR_OK = 0;
+const ERR_INVALID_ABI_VERSION = 1;
 
 const LATIN_TEXT = 'aa bb cc';
 const LATIN_ADVANCES = [10, 10, 8, 10, 10, 8, 10, 10];
 const CJK_TEXT = '中文测试换行';
 const CJK_ADVANCES = [10, 10, 10, 10, 10, 10];
+const METRICS = { ascent: 14, descent: 4, normalLineHeight: 20, lineAscent: 14, lineBoxHeight: 20, xHeight: 7 };
 
-function mountFixture(session, treeKey, spec) {
-  return session.mountTree(treeKey, {
-    viewport: { width: 400, height: 300, dpr: 1 },
-    nodes: [
-      {
-        key: spec.key,
-        tag: 'div',
-        style: {
-          display: 'block',
-          width: `${spec.width}px`,
-          fontSize: '14px',
-          lineHeight: '20px',
-        },
-        text: spec.text,
-        advances: spec.advances,
-      },
-    ],
-  });
+function wasmBytes() {
+  return readFileSync(WASM_PATH);
 }
 
-function rowsOf(linesSoA) {
-  const out = [];
-  for (let i = 0; i < linesSoA.lineCount; i += 1) {
-    out.push({
-      nodeId: linesSoA.nodeIds[i],
-      nodeKey: linesSoA.nodeKeys[i],
-      lineIndex: linesSoA.lineIndex[i],
-      startChar: linesSoA.startChar[i],
-      endChar: linesSoA.endChar[i],
-      x: linesSoA.x[i],
-      width: linesSoA.width[i],
-      baselineY: linesSoA.baselineY[i],
-      flags: linesSoA.flags[i],
-    });
-  }
-  return out;
+async function instantiateKernel() {
+  const { instance } = await WebAssembly.instantiate(wasmBytes(), {});
+  return instance.exports;
 }
 
-test('M522 line output exports, stride 8 and empty-at-start invariants', async () => {
-  assert.equal(AUDIT_LINE_STRIDE, 8);
-  assert.deepEqual({ ...AUDIT_LINE_COLUMNS }, {
-    nodeId: 0,
-    lineIndex: 1,
-    startChar: 2,
-    endChar: 3,
-    x: 4,
-    width: 5,
-    baselineY: 6,
-    flags: 7,
-  });
-  assert.deepEqual({ ...AUDIT_LINE_FLAGS }, { FIRST: 1, LAST: 2 });
+function makeArena(api) {
+  let pos = 0;
+  const view = () => new DataView(api.memory.buffer);
+  return {
+    reserve(bytes) {
+      const base = api.air_layout_input_ensure_capacity(bytes + 64) >>> 0;
+      assert.notEqual(base, 0, 'input scratch pointer must be non-null');
+      assert.equal(base % 4, 0, 'input scratch pointer must be 4-byte aligned');
+      pos = base;
+    },
+    alloc(bytes) {
+      pos = (pos + 3) & ~3;
+      const ptr = pos;
+      pos += bytes;
+      return ptr;
+    },
+    zero(ptr, bytes) {
+      new Uint8Array(api.memory.buffer, ptr, bytes).fill(0);
+    },
+    bytes(ptr, data) {
+      new Uint8Array(api.memory.buffer, ptr, data.length).set(data);
+    },
+    u32(ptr, value) {
+      view().setUint32(ptr, value >>> 0, true);
+    },
+    i32(ptr, value) {
+      view().setInt32(ptr, value | 0, true);
+    },
+    f32(ptr, value) {
+      view().setFloat32(ptr, value, true);
+    },
+    u16(ptr, value) {
+      view().setUint16(ptr, value, true);
+    },
+  };
+}
 
-  const { instance } = await WebAssembly.instantiate(wasmBytes());
-  const api = instance.exports;
-  assert.equal(typeof api.audit_line_output_ptr, 'function');
-  assert.equal(typeof api.audit_line_output_count, 'function');
-  assert.equal(typeof api.audit_line_output_stride, 'function');
-  assert.equal(api.audit_line_output_stride(), 8);
-  assert.equal(api.audit_line_output_count(), 0);
-  assert.ok(api.audit_line_output_ptr() > 0);
-  assert.equal(api.audit_output_stride(), 12, 'box output stride stays 12');
-  const exportNames = WebAssembly.Module.exports(new WebAssembly.Module(wasmBytes())).map((e) => e.name);
-  assert.equal(exportNames.length, 60, '26 legacy exports + 34 ABI v2 air_layout_* exports');
-  for (const name of ['audit_line_output_count', 'audit_line_output_ptr', 'audit_line_output_stride']) {
-    assert.ok(exportNames.includes(name), `${name} must be exported`);
+function writeHeader(arena, ptr, opts) {
+  const {
+    abiVersion = V2_ABI_VERSION,
+    flags = HEADER_FULL,
+    viewportW = 400,
+    viewportH = 300,
+    rootFontSize = 16,
+    nodeCount,
+    styleCount,
+    textRunCount = 0,
+    fontAssetId = FONT_ASSET_NONE,
+    scrollX = 0,
+    scrollY = 0,
+    dpr = 1,
+  } = opts;
+  arena.u32(ptr, abiVersion);
+  arena.u32(ptr + 4, flags);
+  arena.f32(ptr + 8, viewportW);
+  arena.f32(ptr + 12, viewportH);
+  arena.f32(ptr + 16, rootFontSize);
+  arena.u32(ptr + 20, nodeCount);
+  arena.u32(ptr + 24, styleCount);
+  arena.u32(ptr + 28, textRunCount);
+  arena.u32(ptr + 32, fontAssetId);
+  arena.f32(ptr + 36, scrollX);
+  arena.f32(ptr + 40, scrollY);
+  arena.f32(ptr + 44, dpr);
+}
+
+function writeBlockStyle(arena, ptr, width, height) {
+  arena.zero(ptr, 512);
+  arena.u32(ptr + 1 * 4, 2); // display: block
+  arena.u32(ptr + 7 * 4, 1); // width unit: px
+  arena.f32(ptr + 8 * 4, width);
+  arena.u32(ptr + 9 * 4, 1); // height unit: px
+  arena.f32(ptr + 10 * 4, height);
+}
+
+function writeTextDesc(arena, ptr, opts) {
+  const { runId = 0, textPtr, bytesLen, advancesPtr, advancesLen } = opts;
+  arena.zero(ptr, 72);
+  arena.u32(ptr, runId);
+  arena.u32(ptr + 4, 0); // utf8
+  arena.u32(ptr + 8, textPtr);
+  arena.u32(ptr + 12, bytesLen);
+  arena.u32(ptr + 16, FONT_ASSET_NONE);
+  arena.u32(ptr + 20, NAN32); // font_size_px
+  arena.u32(ptr + 24, 1); // apply kerning
+  arena.u32(ptr + 28, advancesPtr);
+  arena.u32(ptr + 32, advancesLen);
+  arena.u32(ptr + 36, 1); // has_metrics
+  arena.f32(ptr + 40, METRICS.ascent);
+  arena.f32(ptr + 44, METRICS.descent);
+  arena.f32(ptr + 48, METRICS.normalLineHeight);
+  arena.f32(ptr + 52, METRICS.lineAscent);
+  arena.f32(ptr + 56, METRICS.lineBoxHeight);
+  arena.u32(ptr + 60, NAN32); // trim_width
+  arena.f32(ptr + 64, METRICS.xHeight);
+}
+
+function allocColumns(arena, nodes) {
+  const n = nodes.length;
+  const parent = arena.alloc(n * 4);
+  const styleId = arena.alloc(n * 4);
+  const flags = arena.alloc(n * 4);
+  const textRunId = arena.alloc(n * 4);
+  const intrinsicW = arena.alloc(n * 4);
+  const intrinsicH = arena.alloc(n * 4);
+  const colSpan = arena.alloc(n * 2);
+  const rowSpan = arena.alloc(n * 2);
+  const externalId = arena.alloc(n * 4);
+  for (let i = 0; i < n; i += 1) {
+    const row = nodes[i];
+    arena.i32(parent + i * 4, row.parent);
+    arena.u32(styleId + i * 4, row.style);
+    arena.u32(flags + i * 4, row.flags || 0);
+    arena.u32(textRunId + i * 4, row.textRunId === undefined ? NONE_TEXT_RUN : row.textRunId);
+    arena.f32(intrinsicW + i * 4, 0);
+    arena.f32(intrinsicH + i * 4, 0);
+    arena.u16(colSpan + i * 2, 1);
+    arena.u16(rowSpan + i * 2, 1);
+    arena.u32(externalId + i * 4, row.external);
   }
-  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(wasmBytes())).length, 0);
+  return { parent, styleId, flags, textRunId, intrinsicW, intrinsicH, colSpan, rowSpan, externalId };
+}
+
+function setTree(api, handle, header, cols, flatStyles) {
+  return api.air_layout_set_tree(
+    handle,
+    header,
+    cols.parent,
+    cols.styleId,
+    cols.flags,
+    cols.textRunId,
+    cols.intrinsicW,
+    cols.intrinsicH,
+    cols.colSpan,
+    cols.rowSpan,
+    cols.externalId,
+    flatStyles,
+  ) >>> 0;
+}
+
+function readLine(dv, linesPtr, index) {
+  const base = linesPtr + index * LINE_STRIDE;
+  return {
+    nodeRow: dv.getUint32(base + LINE_OFF_NODE_ROW, true),
+    lineIndex: dv.getUint32(base + LINE_OFF_LINE_INDEX, true),
+    startChar: dv.getUint32(base + LINE_OFF_START_CHAR, true),
+    endChar: dv.getUint32(base + LINE_OFF_END_CHAR, true),
+    x: dv.getFloat32(base + LINE_OFF_X, true),
+    y: dv.getFloat32(base + LINE_OFF_Y, true),
+    w: dv.getFloat32(base + LINE_OFF_W, true),
+    h: dv.getFloat32(base + LINE_OFF_H, true),
+    baselineY: dv.getFloat32(base + LINE_OFF_BASELINE_Y, true),
+    flags: dv.getUint32(base + LINE_OFF_FLAGS, true),
+  };
+}
+
+function readLines(api, handle) {
+  const count = api.air_layout_lines_count(handle) >>> 0;
+  if (count === 0) return [];
+  const ptr = api.air_layout_lines_ptr(handle) >>> 0;
+  assert.notEqual(ptr, 0, 'non-empty line table must expose a non-null pointer');
+  const dv = new DataView(api.memory.buffer);
+  const rows = [];
+  for (let i = 0; i < count; i += 1) rows.push(readLine(dv, ptr, i));
+  return rows;
+}
+
+function readOutRow(dv, outPtr, index) {
+  const base = outPtr + index * OUTPUT_STRIDE;
+  return {
+    baselineY: dv.getFloat32(base + OUT_OFF_BASELINE_Y, true),
+    lineStart: dv.getUint32(base + OUT_OFF_LINE_START, true),
+    lineCount: dv.getUint32(base + OUT_OFF_LINE_COUNT, true),
+    externalNodeId: dv.getUint32(base + OUT_OFF_EXTERNAL_NODE_ID, true),
+  };
+}
+
+function stageRun(api, arena, handle, runId, text, advances) {
+  const textBytes = Buffer.from(text, 'utf8');
+  const textPtr = arena.alloc(textBytes.length);
+  arena.bytes(textPtr, textBytes);
+  const advancesPtr = arena.alloc(advances.length * 4);
+  for (let i = 0; i < advances.length; i += 1) arena.f32(advancesPtr + i * 4, advances[i]);
+  const desc = arena.alloc(72);
+  writeTextDesc(arena, desc, { runId, textPtr, bytesLen: textBytes.length, advancesPtr, advancesLen: advances.length });
+  const rc = api.air_layout_stage_text_run(handle, desc) >>> 0;
+  assert.equal(rc, ERR_OK, 'stage_text_run must succeed');
+}
+
+test('M522 v2 exports: 34 air_layout_* only (no legacy audit_*), line stride 40 and empty-at-start invariants', async () => {
+  const bytes = wasmBytes();
+  const module = new WebAssembly.Module(bytes);
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'kernel wasm must stay import-free');
+  const exportNames = WebAssembly.Module.exports(module).map((entry) => entry.name);
+  assert.equal(exportNames.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
+  assert.equal(exportNames.filter((name) => name.startsWith('air_layout_')).length, 34);
+  assert.equal(exportNames.filter((name) => name.startsWith('audit_')).length, 0, 'legacy audit_* exports must be gone');
+  assert.ok(exportNames.includes('memory'));
+
+  const api = await instantiateKernel();
+  assert.equal(api.air_layout_lines_stride(), LINE_STRIDE);
+  assert.equal(api.air_layout_lines_count(0), 0);
+  assert.equal(api.air_layout_lines_ptr(0), 0);
+
+  const handle = api.air_layout_session_new() >>> 0;
+  assert.notEqual(handle, 0);
+  assert.equal(api.air_layout_lines_count(handle), 0);
+  assert.equal(api.air_layout_lines_ptr(handle), 0);
+  assert.equal(api.air_layout_output_count(handle), 0);
+  assert.equal(api.air_layout_output_ptr(handle), 0);
+  api.air_layout_session_free(handle);
 });
 
-test('M522 multi-line Latin and CJK rows: start/end chars, x/width within box, monotonic baseline, flags', async () => {
-  const session = await createAuditKernelSession(wasmBytes());
+test('M522 v2 multi-line rows: Latin/CJK start/end chars, widths, baselines, flags and box linkage', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const handle = api.air_layout_session_new() >>> 0;
+  assert.notEqual(handle, 0);
   try {
-    const res = session.mountTree('m522-multi', {
-      viewport: { width: 400, height: 300, dpr: 1 },
-      nodes: [
-        { key: 'latin', tag: 'div', style: { display: 'block', width: '50px', fontSize: '14px', lineHeight: '20px' }, text: LATIN_TEXT, advances: LATIN_ADVANCES },
-        { key: 'cjk', tag: 'div', style: { display: 'block', width: '25px', fontSize: '14px', lineHeight: '20px' }, text: CJK_TEXT, advances: CJK_ADVANCES },
-      ],
-    });
-    assert.equal(res.status, AUDIT_STATUS_OK);
-    const { linesSoA } = res;
-    assert.equal(linesSoA.available, true);
-    assert.equal(linesSoA.stride, 8);
-    assert.equal(linesSoA.raw.length, linesSoA.lineCount * 8);
+    stageRun(api, arena, handle, 0, LATIN_TEXT, LATIN_ADVANCES);
+    stageRun(api, arena, handle, 1, CJK_TEXT, CJK_ADVANCES);
 
-    const rows = rowsOf(linesSoA);
-    assert.equal(linesSoA.lineCount, 5, '2 latin lines + 3 CJK lines');
-    assert.equal(res.boxesSoA.lineCount.reduce((a, b) => a + b, 0), linesSoA.lineCount, 'line rows match box lineCount column');
+    const header = arena.alloc(48);
+    writeHeader(arena, header, { nodeCount: 3, styleCount: 3, textRunCount: 2 });
+    const cols = allocColumns(arena, [
+      { parent: -1, style: 0, external: 1 },
+      { parent: 0, style: 1, flags: 1 /* HAS_TEXT */, textRunId: 0, external: 2 },
+      { parent: 0, style: 2, flags: 1 /* HAS_TEXT */, textRunId: 1, external: 3 },
+    ]);
+    const styles = arena.alloc(3 * 512);
+    writeBlockStyle(arena, styles, 400, 200);
+    writeBlockStyle(arena, styles + 512, 50, 60);
+    writeBlockStyle(arena, styles + 1024, 25, 60);
+
+    assert.equal(setTree(api, handle, header, cols, styles), ERR_OK);
+    assert.equal(api.air_layout_relayout(handle, header, 0, 0) >>> 0, ERR_OK);
+    assert.equal(api.air_layout_output_count(handle) >>> 0, 3);
+    assert.equal(api.air_layout_lines_count(handle) >>> 0, 5);
+
+    const rows = readLines(api, handle);
+    assert.deepEqual(rows.map((r) => [r.nodeRow, r.lineIndex]), [
+      [1, 0],
+      [1, 1],
+      [2, 0],
+      [2, 1],
+      [2, 2],
+    ]);
 
     // Latin "aa bb cc" at 50px -> "aa bb" (chars 0..5, 48px) + "cc" (6..8, 20px).
-    const latin = rows.filter((r) => r.nodeKey === 'latin');
-    assert.equal(latin.length, 2);
-    assert.deepEqual(latin.map((r) => [r.lineIndex, r.startChar, r.endChar, r.width]), [
-      [0, 0, 5, 48],
-      [1, 6, 8, 20],
+    const latin = rows.filter((r) => r.nodeRow === 1);
+    assert.deepEqual(latin.map((r) => [r.startChar, r.endChar, r.w, r.flags]), [
+      [0, 5, 48, LINE_FLAG_FIRST],
+      [6, 8, 20, LINE_FLAG_LAST],
     ]);
-    assert.deepEqual(latin.map((r) => r.flags), [AUDIT_LINE_FLAGS.FIRST, AUDIT_LINE_FLAGS.LAST]);
-    assert.ok(latin[1].baselineY > latin[0].baselineY, 'baseline advances on wrapped line');
-    assert.equal(latin[1].baselineY - latin[0].baselineY, 20);
+    assert.equal(latin[0].h, 20);
+    assert.equal(latin[0].baselineY, 14);
+    assert.equal(latin[1].baselineY, 34, 'wrapped line advances by 20px line height');
+    assert.equal(latin[0].x, 0);
+    assert.equal(latin[0].y, 0);
 
     // CJK 6 chars at 10px advance in 25px box -> 2 chars per line, 3 lines.
-    const cjk = rows.filter((r) => r.nodeKey === 'cjk');
-    assert.equal(cjk.length, 3);
-    assert.deepEqual(cjk.map((r) => [r.lineIndex, r.startChar, r.endChar, r.width]), [
-      [0, 0, 2, 20],
-      [1, 2, 4, 20],
-      [2, 4, 6, 20],
+    const cjk = rows.filter((r) => r.nodeRow === 2);
+    assert.deepEqual(cjk.map((r) => [r.startChar, r.endChar, r.w, r.flags]), [
+      [0, 2, 20, LINE_FLAG_FIRST],
+      [2, 4, 20, 0],
+      [4, 6, 20, LINE_FLAG_LAST],
     ]);
-    assert.deepEqual(cjk.map((r) => r.flags), [
-      AUDIT_LINE_FLAGS.FIRST,
-      0,
-      AUDIT_LINE_FLAGS.LAST,
-    ], 'middle line has no first/last flags');
-    for (let i = 1; i < cjk.length; i += 1) {
-      assert.ok(cjk[i].baselineY > cjk[i - 1].baselineY, 'per-node baseline monotonic');
-    }
+    assert.equal(cjk[0].h, 20);
+    assert.equal(cjk[2].baselineY - cjk[1].baselineY, 20);
 
-    // Row order deterministic: box slot order, then line_index ascending.
-    assert.deepEqual(rows.map((r) => r.nodeKey), ['latin', 'latin', 'cjk', 'cjk', 'cjk']);
-    for (const key of ['latin', 'cjk']) {
-      const boxIdx = res.boxesSoA.nodeKeys.indexOf(key);
-      const box = {
-        x: res.boxesSoA.x[boxIdx],
-        y: res.boxesSoA.y[boxIdx],
-        w: res.boxesSoA.w[boxIdx],
-        h: res.boxesSoA.h[boxIdx],
-        baselineY: res.boxesSoA.baselineY[boxIdx],
-      };
-      const nodeRows = rows.filter((r) => r.nodeKey === key);
-      for (const row of nodeRows) {
-        assert.ok(row.x >= box.x - 0.01, `${key} line x ${row.x} before box x ${box.x}`);
-        assert.ok(row.x + row.width <= box.x + box.w + 0.01, `${key} line overflows box right`);
-        assert.ok(row.baselineY >= box.y && row.baselineY <= box.y + box.h + 0.01, `${key} baseline inside box vertical range`);
-      }
-      assert.equal(nodeRows[0].baselineY, box.baselineY, 'first line baseline matches box baselineY');
-    }
+    // Box rows link to their line spans and expose matching baselines.
+    const outPtr = api.air_layout_output_ptr(handle) >>> 0;
+    const dv = new DataView(api.memory.buffer);
+    const box0 = readOutRow(dv, outPtr, 0);
+    const box1 = readOutRow(dv, outPtr, 1);
+    const box2 = readOutRow(dv, outPtr, 2);
+    assert.equal(box0.externalNodeId, 1);
+    assert.equal(box0.lineCount, 0);
+    assert.equal(box1.externalNodeId, 2);
+    assert.deepEqual([box1.lineStart, box1.lineCount, box1.baselineY], [0, 2, 14]);
+    assert.equal(latin[0].baselineY, box1.baselineY);
+    assert.equal(box2.externalNodeId, 3);
+    assert.deepEqual([box2.lineStart, box2.lineCount, box2.baselineY], [2, 3, 74]);
+    assert.equal(cjk[0].baselineY, box2.baselineY);
 
-    // Kernels ids and nodeKeys line up; raw buffer matches the column view.
-    for (let i = 0; i < rows.length; i += 1) {
-      const base = i * 8;
-      assert.equal(linesSoA.raw[base + 0], rows[i].nodeId);
-      assert.equal(linesSoA.raw[base + 1], rows[i].lineIndex);
-      assert.equal(linesSoA.raw[base + 2], rows[i].startChar);
-      assert.equal(linesSoA.raw[base + 3], rows[i].endChar);
-      assert.equal(linesSoA.raw[base + 4], rows[i].x);
-      assert.equal(linesSoA.raw[base + 5], rows[i].width);
-      assert.equal(linesSoA.raw[base + 6], rows[i].baselineY);
-      assert.equal(linesSoA.raw[base + 7], rows[i].flags);
+    // Empty text node: valid box output with zero line rows.
+    const emptyHandle = api.air_layout_session_new() >>> 0;
+    try {
+      const emptyHeader = arena.alloc(48);
+      writeHeader(arena, emptyHeader, { nodeCount: 1, styleCount: 1 });
+      const emptyCols = allocColumns(arena, [{ parent: -1, style: 0, external: 9 }]);
+      const emptyStyles = arena.alloc(512);
+      writeBlockStyle(arena, emptyStyles, 100, 20);
+      assert.equal(setTree(api, emptyHandle, emptyHeader, emptyCols, emptyStyles), ERR_OK);
+      assert.equal(api.air_layout_relayout(emptyHandle, emptyHeader, 0, 0) >>> 0, ERR_OK);
+      assert.equal(api.air_layout_output_count(emptyHandle) >>> 0, 1);
+      assert.equal(api.air_layout_lines_count(emptyHandle) >>> 0, 0);
+      assert.equal(api.air_layout_lines_ptr(emptyHandle), 0);
+    } finally {
+      api.air_layout_session_free(emptyHandle);
     }
-    assert.equal(session.rawLineOutputView().length, linesSoA.lineCount * 8);
   } finally {
-    session.disposeAll();
+    api.air_layout_session_free(handle);
   }
 });
 
-test('M522 single-line and empty text rows', async () => {
-  const session = await createAuditKernelSession(wasmBytes());
+test('M522 v2 re-set tree updates line rows: re-wrap, text replacement and widen via relayout_viewport', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const handle = api.air_layout_session_new() >>> 0;
+  assert.notEqual(handle, 0);
   try {
-    const single = mountFixture(session, 'm522-single', {
-      key: 'hello',
-      width: 100,
-      text: 'hello',
-      advances: [10, 10, 10, 10, 10],
-    });
-    assert.equal(single.status, AUDIT_STATUS_OK);
-    assert.equal(single.linesSoA.lineCount, 1);
-    const [row] = rowsOf(single.linesSoA);
-    assert.equal(row.lineIndex, 0);
-    assert.equal(row.startChar, 0);
-    assert.equal(row.endChar, 5);
-    assert.equal(row.width, 50);
-    assert.equal(row.flags, AUDIT_LINE_FLAGS.FIRST | AUDIT_LINE_FLAGS.LAST, 'single line is both first and last');
+    stageRun(api, arena, handle, 0, LATIN_TEXT, LATIN_ADVANCES);
+    const header = arena.alloc(48);
+    writeHeader(arena, header, { nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    const cols = allocColumns(arena, [{ parent: -1, style: 0, flags: 1, textRunId: 0, external: 1 }]);
+    const style = arena.alloc(512);
+    writeBlockStyle(arena, style, 100, 20);
+    assert.equal(setTree(api, handle, header, cols, style), ERR_OK);
+    assert.equal(api.air_layout_relayout(handle, header, 0, 0) >>> 0, ERR_OK);
+    let rows = readLines(api, handle);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].startChar, rows[0].endChar, rows[0].w, rows[0].flags], [0, 8, 76, LINE_FLAG_FIRST | LINE_FLAG_LAST]);
 
-    const empty = mountFixture(session, 'm522-empty', {
-      key: 'empty',
-      width: 100,
-      text: '',
-      advances: [],
-    });
-    assert.equal(empty.status, AUDIT_STATUS_OK);
-    assert.equal(empty.boxCount, 1);
-    assert.equal(empty.boxesSoA.lineCount[0], 0);
-    assert.equal(empty.linesSoA.available, true);
-    assert.equal(empty.linesSoA.lineCount, 0);
-    assert.equal(empty.linesSoA.nodeKeys.length, 0);
-    assert.equal(empty.linesSoA.raw.length, 0);
-    assert.equal(session.rawLineOutputView().length, 0);
-  } finally {
-    session.disposeAll();
-  }
-});
-
-test('M522 delta steps update line rows (narrower style re-wrap and text replacement)', async () => {
-  const session = await createAuditKernelSession(wasmBytes());
-  try {
-    const mounted = mountFixture(session, 'm522-delta', {
-      key: 'para',
-      width: 100,
-      text: LATIN_TEXT,
-      advances: LATIN_ADVANCES,
-    });
-    assert.equal(mounted.status, AUDIT_STATUS_OK);
-    assert.equal(mounted.linesSoA.lineCount, 1);
-    assert.deepEqual([rowsOf(mounted.linesSoA)[0].startChar, rowsOf(mounted.linesSoA)[0].endChar], [0, 8]);
-
-    // Delta 1: narrow box to 48px -> wraps into two lines.
-    const narrowed = session.updateDelta('m522-delta', {
-      nodes: [{
-        key: 'para',
-        style: { display: 'block', width: '48px', fontSize: '14px', lineHeight: '20px' },
-        text: LATIN_TEXT,
-        advances: LATIN_ADVANCES,
-      }],
-    });
-    assert.equal(narrowed.status, AUDIT_STATUS_OK);
-    assert.equal(narrowed.kind, 'delta');
-    let rows = rowsOf(narrowed.linesSoA);
-    assert.equal(narrowed.linesSoA.lineCount, 2, 'narrow delta replaces line rows');
-    assert.deepEqual(rows.map((r) => [r.lineIndex, r.startChar, r.endChar, r.width]), [
+    // Narrow to 48px: wraps into two lines.
+    writeBlockStyle(arena, style, 48, 40);
+    const header2 = arena.alloc(48);
+    writeHeader(arena, header2, { nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    const cols2 = allocColumns(arena, [{ parent: -1, style: 0, flags: 1, textRunId: 0, external: 1 }]);
+    assert.equal(setTree(api, handle, header2, cols2, style), ERR_OK);
+    assert.equal(api.air_layout_relayout_viewport(handle, 0, 0, 400, 300, 0, 0, 1) >>> 0, ERR_OK);
+    rows = readLines(api, handle);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map((r) => [r.lineIndex, r.startChar, r.endChar, r.w]), [
       [0, 0, 5, 48],
       [1, 6, 8, 20],
     ]);
-    assert.deepEqual(rows.map((r) => r.flags), [AUDIT_LINE_FLAGS.FIRST, AUDIT_LINE_FLAGS.LAST]);
+    assert.deepEqual(rows.map((r) => r.flags), [LINE_FLAG_FIRST, LINE_FLAG_LAST]);
     assert.ok(rows[1].baselineY > rows[0].baselineY);
 
-    // Delta 2: replace text at the same 48px width -> "abcd efgh" wraps to "abcd"/"efgh".
-    const replaced = session.updateDelta('m522-delta', {
-      nodes: [{
-        key: 'para',
-        style: { display: 'block', width: '48px', fontSize: '14px', lineHeight: '20px' },
-        text: 'abcd efgh',
-        advances: [10, 10, 10, 10, 8, 10, 10, 10, 10],
-      }],
-    });
-    assert.equal(replaced.status, AUDIT_STATUS_OK);
-    rows = rowsOf(replaced.linesSoA);
-    assert.equal(replaced.linesSoA.lineCount, 2);
-    assert.deepEqual(rows.map((r) => [r.lineIndex, r.startChar, r.endChar, r.width]), [
+    // Replace text "abcd efgh" at 48px: wraps into "abcd" / "efgh".
+    stageRun(api, arena, handle, 0, 'abcd efgh', [10, 10, 10, 10, 8, 10, 10, 10, 10]);
+    const header3 = arena.alloc(48);
+    writeHeader(arena, header3, { nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    const cols3 = allocColumns(arena, [{ parent: -1, style: 0, flags: 1, textRunId: 0, external: 1 }]);
+    assert.equal(setTree(api, handle, header3, cols3, style), ERR_OK);
+    assert.equal(api.air_layout_relayout_viewport(handle, 0, 0, 400, 300, 0, 0, 1) >>> 0, ERR_OK);
+    rows = readLines(api, handle);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map((r) => [r.lineIndex, r.startChar, r.endChar, r.w]), [
       [0, 0, 4, 40],
       [1, 5, 9, 40],
     ]);
-    assert.ok(rows[1].baselineY > rows[0].baselineY);
-    assert.equal(replaced.boxesSoA.lineCount[0], 2);
 
-    // Delta 3: widen to 120px -> back to a single line.
-    const widened = session.updateDelta('m522-delta', {
-      nodes: [{
-        key: 'para',
-        style: { display: 'block', width: '120px', fontSize: '14px', lineHeight: '20px' },
-        text: 'abcd efgh',
-        advances: [10, 10, 10, 10, 8, 10, 10, 10, 10],
-      }],
-    });
-    assert.equal(widened.status, AUDIT_STATUS_OK);
-    rows = rowsOf(widened.linesSoA);
-    assert.equal(widened.linesSoA.lineCount, 1);
-    assert.deepEqual([rows[0].startChar, rows[0].endChar, rows[0].flags], [0, 9, AUDIT_LINE_FLAGS.FIRST | AUDIT_LINE_FLAGS.LAST]);
+    // Widen to 120px: back to a single line.
+    writeBlockStyle(arena, style, 120, 20);
+    const header4 = arena.alloc(48);
+    writeHeader(arena, header4, { nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    const cols4 = allocColumns(arena, [{ parent: -1, style: 0, flags: 1, textRunId: 0, external: 1 }]);
+    assert.equal(setTree(api, handle, header4, cols4, style), ERR_OK);
+    assert.equal(api.air_layout_relayout(handle, header4, 0, 0) >>> 0, ERR_OK);
+    rows = readLines(api, handle);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].startChar, rows[0].endChar, rows[0].w, rows[0].flags], [0, 9, 88, LINE_FLAG_FIRST | LINE_FLAG_LAST]);
   } finally {
-    session.disposeAll();
+    api.air_layout_session_free(handle);
   }
 });
 
-test('M522 line rows clear to zero on protocol error / resync and recover on Full', async () => {
-  const session = await createAuditKernelSession(wasmBytes());
+test('M522 v2 failure atomicity and session_free: failed relayout keeps prior rows, free clears handle reads', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(8192);
+  const handle = api.air_layout_session_new() >>> 0;
+  assert.notEqual(handle, 0);
   try {
-    const mounted = mountFixture(session, 'm522-fail', {
-      key: 'para',
-      width: 50,
-      text: LATIN_TEXT,
-      advances: LATIN_ADVANCES,
-    });
-    assert.equal(mounted.status, AUDIT_STATUS_OK);
-    assert.equal(mounted.linesSoA.lineCount, 2);
-    const api = session.exports;
-    const sid = session.sessionInfo('m522-fail').sessionId;
+    stageRun(api, arena, handle, 0, LATIN_TEXT, LATIN_ADVANCES);
+    const header = arena.alloc(48);
+    writeHeader(arena, header, { nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    const cols = allocColumns(arena, [{ parent: -1, style: 0, flags: 1, textRunId: 0, external: 1 }]);
+    const style = arena.alloc(512);
+    writeBlockStyle(arena, style, 50, 60);
+    assert.equal(setTree(api, handle, header, cols, style), ERR_OK);
+    assert.equal(api.air_layout_relayout(handle, header, 0, 0) >>> 0, ERR_OK);
+    const before = readLines(api, handle);
+    assert.equal(before.length, 2);
 
-    // Raw delta with an unknown style id -> PROTOCOL_ERROR, line count cleared.
-    api.audit_style_ensure_capacity(64);
-    new DataView(api.memory.buffer).setUint32(api.audit_style_ptr(), 0, true);
-    api.audit_input_ensure_capacity(AUDIT_NODE_STRIDE);
-    const buf = new Uint8Array(api.memory.buffer, api.audit_input_ptr(), AUDIT_NODE_STRIDE);
-    buf.fill(0);
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    dv.setUint32(0, 1, true);
-    dv.setInt32(4, -2, true);
-    dv.setUint32(8, 999999, true);
-    dv.setUint32(12, AUDIT_NODE_FLAGS.SET_STYLE | AUDIT_NODE_FLAGS.KEEP_PARENT, true);
-    dv.setUint32(40, 1, true);
-    dv.setUint32(44, 1, true);
-    assert.equal(api.audit_step(sid, 1, 1, 400, 300), AUDIT_STATUS_PROTOCOL_ERROR);
-    assert.equal(api.audit_box_count(), 0);
-    assert.equal(api.audit_line_output_count(), 0, 'protocol error clears line count');
-    assert.equal(session.rawLineOutputView().length, 0);
+    // Invalid ABI header: structured error, prior output untouched (atomic failure).
+    const badHeader = arena.alloc(48);
+    writeHeader(arena, badHeader, { abiVersion: 1, nodeCount: 1, styleCount: 1, textRunCount: 1 });
+    assert.equal(api.air_layout_relayout(handle, badHeader, 0, 0) >>> 0, ERR_INVALID_ABI_VERSION);
+    assert.equal(api.air_layout_lines_count(handle) >>> 0, 2);
+    assert.deepEqual(readLines(api, handle), before);
 
-    // Full heals and repopulates line rows.
-    const healed = mountFixture(session, 'm522-fail', {
-      key: 'para',
-      width: 50,
-      text: LATIN_TEXT,
-      advances: LATIN_ADVANCES,
-    });
-    assert.equal(healed.status, AUDIT_STATUS_OK);
-    assert.equal(healed.linesSoA.lineCount, 2);
+    // Valid relayout still works after the rejected call.
+    assert.equal(api.air_layout_relayout(handle, header, 0, 0) >>> 0, ERR_OK);
+    assert.deepEqual(readLines(api, handle), before);
 
-    // Raw RESYNC delta (IS_NEW node with an unknown PARENT_BY_ID parent) clears line rows.
-    const sid2 = session.sessionInfo('m522-fail').sessionId;
-    api.audit_input_ensure_capacity(AUDIT_NODE_STRIDE);
-    const buf2 = new Uint8Array(api.memory.buffer, api.audit_input_ptr(), AUDIT_NODE_STRIDE);
-    buf2.fill(0);
-    const dv2 = new DataView(buf2.buffer, buf2.byteOffset, buf2.byteLength);
-    dv2.setUint32(0, 424242, true);
-    dv2.setInt32(4, -2, true);
-    dv2.setUint32(8, 1, true);
-    dv2.setUint32(12, AUDIT_NODE_FLAGS.IS_NEW | AUDIT_NODE_FLAGS.PARENT_BY_ID, true);
-    dv2.setUint32(40, 1, true);
-    dv2.setUint32(44, 1, true);
-    dv2.setUint32(56, 999999, true);
-    assert.equal(api.audit_step(sid2, 1, 1, 400, 300), AUDIT_STATUS_RESYNC);
-    assert.equal(api.audit_line_output_count(), 0, 'resync clears line count');
-
-    // Invalid viewport early-return path also clears line rows.
-    const recovered = mountFixture(session, 'm522-fail', {
-      key: 'para',
-      width: 50,
-      text: LATIN_TEXT,
-      advances: LATIN_ADVANCES,
-    });
-    assert.equal(recovered.status, AUDIT_STATUS_OK);
-    assert.ok(api.audit_line_output_count() > 0);
-    const sid3 = session.sessionInfo('m522-fail').sessionId;
-    assert.equal(api.audit_step(sid3, 0, 1, 0, 300), AUDIT_STATUS_PROTOCOL_ERROR);
-    assert.equal(api.audit_line_output_count(), 0);
-    assert.equal(session.rawOutputView().length, 0);
+    // Unknown handle reads are empty and null (never trap).
+    assert.equal(api.air_layout_lines_count(handle + 999), 0);
+    assert.equal(api.air_layout_lines_ptr(handle + 999), 0);
+    assert.equal(api.air_layout_output_ptr(handle + 999), 0);
   } finally {
-    session.disposeAll();
+    api.air_layout_session_free(handle);
   }
-});
-
-test('M522 session result degrade gracefully when wasm lacks audit_line_output_* exports', async () => {
-  const instance = await WebAssembly.instantiate(wasmBytes());
-  const real = instance.instance.exports;
-  // Simulate a legacy wasm export set without the 3 M522 line-output exports.
-  const legacy = { ...real };
-  delete legacy.audit_line_output_ptr;
-  delete legacy.audit_line_output_count;
-  delete legacy.audit_line_output_stride;
-  const session = createAuditKernelSessionSync({ exports: legacy });
-  try {
-    const res = mountFixture(session, 'm522-legacy', {
-      key: 'para',
-      width: 50,
-      text: LATIN_TEXT,
-      advances: LATIN_ADVANCES,
-    });
-    assert.equal(res.status, AUDIT_STATUS_OK);
-    assert.equal(res.boxCount, 1);
-    assert.equal(res.linesSoA.available, false);
-    assert.equal(res.linesSoA.lineCount, 0);
-    assert.equal(res.linesSoA.stride, 8);
-    assert.equal(res.linesSoA.nodeKeys.length, 0);
-    assert.equal(session.rawLineOutputView().length, 0);
-    // Existing box output API stays intact.
-    assert.equal(res.boxesSoA.lineCount[0], 2);
-  } finally {
-    session.disposeAll();
-  }
+  assert.equal(api.air_layout_lines_count(handle), 0);
+  assert.equal(api.air_layout_lines_ptr(handle), 0);
+  assert.equal(api.air_layout_output_count(handle), 0);
+  assert.equal(api.air_layout_output_ptr(handle), 0);
 });
