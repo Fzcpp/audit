@@ -11,6 +11,7 @@ import {
   renderStyle,
   renderTextPlan,
   partsAllStatic,
+  parseInlineStyle,
 } from './skeleton.mjs';
 
 const SIMPLE_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
@@ -35,8 +36,92 @@ export function zeroCounters() {
   };
 }
 
+function rawTagName(node) {
+  if (!node) return '';
+  if (typeof node.tag === 'string' && node.tag) return node.tag.toLowerCase();
+  if (typeof node.tagName === 'string' && node.tagName) return node.tagName.toLowerCase();
+  return '';
+}
+
 function isCommentNode(node) {
-  return !!node && (node.type === 'comment' || node.nodeType === 8);
+  if (!node) return false;
+  if (node.type === 'comment' || node.nodeType === 8) return true;
+  return rawTagName(node) === '#comment';
+}
+
+function isTextNode(node) {
+  if (!node || isCommentNode(node)) return false;
+  if (node.type === 'text' || node.nodeType === 3) return true;
+  return rawTagName(node) === '#text';
+}
+
+function isElementNode(node) {
+  if (!node || isCommentNode(node) || isTextNode(node)) return false;
+  return node.type === 'element' || node.nodeType === 1;
+}
+
+function elementTagOf(node) {
+  const tag = rawTagName(node);
+  return tag && tag[0] !== '#' ? tag : '';
+}
+
+// Text value of a text vnode or a DOM-shaped CharacterData node (`data`/`nodeValue`
+// mutations win over a stale `.text` mirror, matching live host reads).
+function textValueOf(node) {
+  if (!node) return '';
+  if (typeof node.data === 'string') return node.data;
+  if (typeof node.nodeValue === 'string') return node.nodeValue;
+  if (node.text !== undefined) return String(node.text);
+  if (typeof node.textContent === 'string') return node.textContent;
+  return '';
+}
+
+function attrsOf(node) {
+  const src = node && node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (!src) return {};
+  if (!Object.prototype.hasOwnProperty.call(src, 'class') && !Object.prototype.hasOwnProperty.call(src, 'style')) return src;
+  const out = {};
+  for (const name of Object.keys(src)) {
+    if (name === 'class' || name === 'style') continue;
+    setOwnProperty(out, name, src[name]);
+  }
+  return out;
+}
+
+function splitClassTokens(text) {
+  const out = [];
+  const seen = new Set();
+  const re = /[^\t\n\f\r ]+/g;
+  let m;
+  while ((m = re.exec(String(text))) !== null) {
+    if (seen.has(m[0])) continue;
+    seen.add(m[0]);
+    out.push(m[0]);
+  }
+  return out;
+}
+
+function classesOf(node) {
+  if (!node) return [];
+  if (Array.isArray(node.classes)) return node.classes;
+  if (typeof node.classes === 'string') return splitClassTokens(node.classes);
+  const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (attrs && typeof attrs.class === 'string') return splitClassTokens(attrs.class);
+  if (typeof node.className === 'string') return splitClassTokens(node.className);
+  return [];
+}
+
+function styleOf(node) {
+  if (!node) return {};
+  if (node.style && typeof node.style === 'object') return node.style;
+  if (typeof node.style === 'string') return parseInlineStyle(node.style);
+  const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (attrs && typeof attrs.style === 'string') return parseInlineStyle(attrs.style);
+  return {};
+}
+
+function childrenOf(node) {
+  return node && Array.isArray(node.children) ? node.children : [];
 }
 
 function makeCommentVNode(id, text, key) {
@@ -53,11 +138,9 @@ function commentTextOf(node) {
 
 function countSubtree(node) {
   if (!node || isCommentNode(node)) return 0;
-  if (node.type === 'text') return 1;
+  if (isTextNode(node)) return 1;
   let total = 1;
-  if (Array.isArray(node.children)) {
-    for (const child of node.children) total += countSubtree(child);
-  }
+  for (const child of childrenOf(node)) total += countSubtree(child);
   return total;
 }
 
@@ -122,7 +205,7 @@ function collectOldIds(root, ctx) {
   if (!root || !Array.isArray(root.children)) return;
   let fallback = 1;
   const visit = (node) => {
-    if (!node || (node.type !== 'element' && node.type !== 'text' && !isCommentNode(node))) return;
+    if (!node || !(isElementNode(node) || isTextNode(node) || isCommentNode(node))) return;
     let id = node.id;
     if (typeof id !== 'string' || id === '' || ctx.usedIds.has(id)) {
       do {
@@ -132,9 +215,7 @@ function collectOldIds(root, ctx) {
     }
     ctx.usedIds.add(id);
     ctx.oldIdMap.set(node, id);
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) visit(child);
-    }
+    for (const child of childrenOf(node)) visit(child);
   };
   for (const child of root.children) visit(child);
 }
@@ -223,9 +304,10 @@ function oldBaseKey(node, index) {
     // same suffixed key instead of falling back to attrs/position.
     if (/^[0-9]+$/.test(node.key.slice(nulIndex + 1))) return node.key.slice(0, nulIndex);
   }
-  if (node && node.type === 'element' && node.attrs) {
-    if (node.attrs['data-key']) return `k:${escapeKeyPart(node.attrs['data-key'])}`;
-    if (node.attrs.id) return `k:${escapeKeyPart(node.attrs.id)}`;
+  if (node && isElementNode(node)) {
+    const attrs = attrsOf(node);
+    if (attrs['data-key']) return `k:${escapeKeyPart(attrs['data-key'])}`;
+    if (attrs.id) return `k:${escapeKeyPart(attrs.id)}`;
   }
   return `pos:${index}`;
 }
@@ -247,17 +329,17 @@ function expandPlanChildren(planChildren, data) {
 
 function compatPair(oldNode, plan) {
   if (!oldNode || !plan) return false;
-  if (plan.type === 'text') return oldNode.type === 'text' && !isCommentNode(oldNode);
+  if (plan.type === 'text') return isTextNode(oldNode);
   if (plan.type === 'comment') return isCommentNode(oldNode);
-  if (plan.type === 'element') return oldNode.type === 'element' && oldNode.tag === plan.tag;
+  if (plan.type === 'element') return isElementNode(oldNode) && elementTagOf(oldNode) === String(plan.tag).toLowerCase();
   return false;
 }
 
 function shallowElementCompatible(oldNode, planElement) {
-  if (!oldNode || oldNode.type !== 'element' || !planElement || planElement.type !== 'element') return false;
-  if (oldNode.tag !== planElement.tag) return false;
+  if (!oldNode || !isElementNode(oldNode) || !planElement || planElement.type !== 'element') return false;
+  if (elementTagOf(oldNode) !== String(planElement.tag).toLowerCase()) return false;
   if (planElement.staticClasses && planElement.staticClasses.length) {
-    const set = new Set(oldNode.classes || []);
+    const set = new Set(classesOf(oldNode));
     for (const cls of planElement.staticClasses) if (!set.has(cls)) return false;
   }
   return true;
@@ -266,10 +348,10 @@ function shallowElementCompatible(oldNode, planElement) {
 function compatFixedNode(oldNode, plan, data) {
   if (!oldNode || !plan) return false;
   if (plan.type === 'text') {
-    if (oldNode.type !== 'text' || isCommentNode(oldNode)) return false;
+    if (!isTextNode(oldNode)) return false;
     if (partsAllStatic(plan.parts)) {
       const expected = renderTextPlan(plan, resolverFor(data));
-      return oldNode.text === expected;
+      return textValueOf(oldNode) === expected;
     }
     return true;
   }
@@ -327,13 +409,13 @@ function alignFixedEntries(fixedList, oldChildren, data) {
 
 function structuralNodeCompatible(oldNode, planNode) {
   if (!oldNode || !planNode) return false;
-  if (planNode.type === 'text') return oldNode.type === 'text' && !isCommentNode(oldNode);
+  if (planNode.type === 'text') return isTextNode(oldNode);
   if (planNode.type === 'comment') {
     return isCommentNode(oldNode) && commentTextOf(oldNode) === String(planNode.text || '');
   }
   if (planNode.type === 'element') {
     if (!shallowElementCompatible(oldNode, planNode)) return false;
-    return structuralChildrenCompatible(oldNode.children || [], planNode.children || []);
+    return structuralChildrenCompatible(childrenOf(oldNode), childrenOf(planNode));
   }
   return false;
 }
@@ -341,11 +423,11 @@ function structuralNodeCompatible(oldNode, planNode) {
 function fixedAnchorMatch(oldNode, planNode) {
   if (!oldNode || !planNode) return false;
   if (planNode.type === 'text') {
-    if (oldNode.type !== 'text' || isCommentNode(oldNode)) return false;
+    if (!isTextNode(oldNode)) return false;
     if (partsAllStatic(planNode.parts)) {
       let expected = '';
       for (const part of planNode.parts) expected += part.value;
-      return oldNode.text === expected;
+      return textValueOf(oldNode) === expected;
     }
     return true;
   }
@@ -566,9 +648,10 @@ function diffNode(ctx, oldNode, plan, data, key) {
     const text = renderTextPlan(plan, resolverFor(data));
     const id = oldIdOf(ctx, oldNode);
     ctx.counters.reusedNodes += 1;
-    if (oldNode.text !== text) {
+    const oldText = textValueOf(oldNode);
+    if (oldText !== text) {
       ctx.ops.push({
-        op: 'updateText', node: oldNode, nodeId: id, oldText: oldNode.text, text,
+        op: 'updateText', node: oldNode, nodeId: id, oldText, text,
       });
       ctx.counters.textUpdates += 1;
     }
@@ -581,10 +664,10 @@ function diffNode(ctx, oldNode, plan, data, key) {
     const attrs = renderAttrMap(plan, resolve);
     const classes = renderClassList(plan.classParts, resolve);
     const style = renderStyle(plan.styleParts, resolve);
-    diffAttrs(ctx, oldNode, id, oldNode.attrs, attrs);
-    diffClasses(ctx, oldNode, id, oldNode.classes, classes);
-    diffStyle(ctx, oldNode, id, oldNode.style, style);
-    const children = diffChildren(ctx, oldNode, id, oldNode.children || [], plan.children || [], data);
+    diffAttrs(ctx, oldNode, id, attrsOf(oldNode), attrs);
+    diffClasses(ctx, oldNode, id, classesOf(oldNode), classes);
+    diffStyle(ctx, oldNode, id, styleOf(oldNode), style);
+    const children = diffChildren(ctx, oldNode, id, childrenOf(oldNode), plan.children || [], data);
     return {
       type: 'element',
       id,
@@ -910,11 +993,11 @@ function normalizeOldRoot(oldTree) {
     return { type: 'root', id: 'root', tag: '#root', children: oldTree };
   }
   if (typeof oldTree === 'object') {
-    if (oldTree.type === 'root' || oldTree.tag === '#root') {
+    if (oldTree.type === 'root' || rawTagName(oldTree) === '#root') {
       if (!Array.isArray(oldTree.children)) throw new TypeError('planReconcile: root oldTree must have a children array');
       return oldTree;
     }
-    if (oldTree.type === 'element' || oldTree.type === 'text' || isCommentNode(oldTree)) {
+    if (isElementNode(oldTree) || isTextNode(oldTree) || isCommentNode(oldTree)) {
       return { type: 'root', id: 'root', tag: '#root', children: [oldTree] };
     }
   }
@@ -939,9 +1022,8 @@ function inspectOldTree(oldRoot) {
     }
     seen.add(node);
     if (depth > MAX_TREE_DEPTH) return { stackExceeded: true, aliased };
-    if (Array.isArray(node.children)) {
-      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push([node.children[i], depth + 1]);
-    }
+    const kids = childrenOf(node);
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push([kids[i], depth + 1]);
   }
   return { stackExceeded: false, aliased };
 }

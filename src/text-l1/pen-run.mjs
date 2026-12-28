@@ -687,7 +687,8 @@ export function penRun(spec = {}) {
   const textRaw = safeField(spec, 'text');
   const text = textRaw == null ? '' : safeString(textRaw, '');
   const fontKeyIdRaw = safeField(spec, 'fontKeyId');
-  const fontKeyId = fontKeyIdRaw !== undefined ? fontKeyIdRaw : 0;
+  const fontKeyAlias = safeField(spec, 'fontKey');
+  const fontKeyId = fontKeyIdRaw !== undefined ? fontKeyIdRaw : (fontKeyAlias !== undefined ? fontKeyAlias : 0);
   const letterSpacing = toFiniteNumber(safeField(spec, 'letterSpacing'), 0);
   const includeLetterSpacingInRef = safeField(spec, 'advancesIncludeLetterSpacing') === true || safeField(spec, 'letterSpacingIncluded') === true;
   const letterSpacingToAdd = includeLetterSpacingInRef ? 0 : letterSpacing;
@@ -1184,7 +1185,13 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const lineHeight = toFiniteNumber(slotLineHeight !== undefined ? slotLineHeight : safeField(d, 'lineHeight'), 0);
   const textStr = text == null ? '' : safeString(text, '');
   const slotFontKeyId = safeField(slot, 'fontKeyId');
-  const fontKeyId = slotFontKeyId !== undefined ? slotFontKeyId : (safeField(d, 'fontKeyId') !== undefined ? safeField(d, 'fontKeyId') : 0);
+  const slotFontKeyAlias = safeField(slot, 'fontKey');
+  const depsFontKeyId = safeField(d, 'fontKeyId');
+  const depsFontKeyAlias = safeField(d, 'fontKey');
+  const fontKeyId = slotFontKeyId !== undefined ? slotFontKeyId
+    : (slotFontKeyAlias !== undefined ? slotFontKeyAlias
+      : (depsFontKeyId !== undefined ? depsFontKeyId
+        : (depsFontKeyAlias !== undefined ? depsFontKeyAlias : 0)));
   const slotDirection = safeField(slot, 'direction');
   const dirRtl = safeToLowerString(slotDirection !== undefined ? slotDirection : (safeField(d, 'direction') || ''), '') === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;

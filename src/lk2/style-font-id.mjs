@@ -733,3 +733,74 @@ export function computeFontMetricsId(style = {}) {
 }
 
 export const computeStyleFontMetricsId = computeFontMetricsId;
+
+// Collision-safe interning for canonical font-signature keys.
+//
+// computeFontMetricsId() is a 32-bit FNV-1a hash: two different canonical keys
+// can hash-collide onto the same numeric id, so the hash alone must never be
+// used as a map key for distinct font descriptors. The interner below keeps
+// the hash only as a bucket selector and resolves entries by full-string key
+// equality (Map semantics), assigning a fresh sequential numeric id per
+// distinct key. lookupKey(id) therefore always returns the exact canonical
+// key that was interned under that id, even when hashes collide. Intern ids
+// live in their own namespace (sequential, starting at 1) and are independent
+// of the wire-stable FNV ids returned by computeFontMetricsId().
+export function createFontMetricsInterner(options = {}) {
+  const hashOption = options != null && typeof options === 'object' ? options.hash : undefined;
+  const hashOf = typeof hashOption === 'function'
+    ? (key) => Number(hashOption(key)) >>> 0
+    : (key) => fnv1a32AsciiString(key);
+  const buckets = new Map();
+  const keysById = [];
+  function internKey(keyInput) {
+    const key = safeStringValue(keyInput);
+    const hash = hashOf(key);
+    let bucket = buckets.get(hash);
+    if (bucket === undefined) {
+      bucket = new Map();
+      buckets.set(hash, bucket);
+    }
+    const existing = bucket.get(key);
+    if (existing !== undefined) return existing;
+    const id = keysById.length + 1;
+    bucket.set(key, id);
+    keysById.push(key);
+    return id;
+  }
+  function internStyle(style) {
+    return internKey(computeFontMetricsKey(style));
+  }
+  function lookupKey(id) {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > keysById.length) return undefined;
+    return keysById[id - 1];
+  }
+  function hasKey(keyInput) {
+    const key = safeStringValue(keyInput);
+    const bucket = buckets.get(hashOf(key));
+    return bucket !== undefined && bucket.has(key);
+  }
+  return {
+    internKey,
+    internStyle,
+    lookupKey,
+    hasKey,
+    get size() { return keysById.length; },
+  };
+}
+
+export const defaultFontMetricsInterner = createFontMetricsInterner();
+
+export function internFontMetricsKey(key) {
+  return defaultFontMetricsInterner.internKey(key);
+}
+
+export function internFontMetricsStyle(style) {
+  return defaultFontMetricsInterner.internStyle(style);
+}
+
+// Exact canonical key interned under `id` in the default interner, or
+// undefined for any id that was never issued (0, negative, fractional,
+// non-numeric, or beyond the issued range).
+export function lookupFontMetricsKey(id) {
+  return defaultFontMetricsInterner.lookupKey(id);
+}

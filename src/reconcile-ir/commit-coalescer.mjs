@@ -74,6 +74,15 @@ function hasBaselineFields(descriptor) {
     || typeof descriptor.newHtml === 'string';
 }
 
+function isWholeStateWrite(descriptor) {
+  if (!isPlainObject(descriptor)) return false;
+  // Only whole-state descriptors may supersede pending writes on the committed
+  // baseline. Partial patches, composed chains, and routing signals (noop,
+  // fallback-l3, ...) must compose in order instead of dropping pending ops.
+  if (descriptor.action !== undefined && descriptor.action !== 'keyed-reconcile') return false;
+  return typeof targetHtmlOf(descriptor) === 'string';
+}
+
 function stepsOf(descriptor) {
   if (isPlainObject(descriptor) && descriptor.action === 'composed' && Array.isArray(descriptor.steps)) {
     return descriptor.steps;
@@ -147,9 +156,12 @@ export function mergeCommitDescriptors(prev, next, context = {}) {
   if (prev === undefined) return next;
   const lastCommittedHtml = isPlainObject(context) ? context.lastCommittedHtml : undefined;
 
-  // Self-contained relative to committed baseline: next alone transforms committed state into target.
+  // Self-contained relative to committed baseline: a whole-state write alone transforms
+  // committed state into its target, superseding pending ops. Partial slot patches relative
+  // to the same committed baseline must merge/compose with prev instead of dropping it.
   const nextBase = baseHtmlOf(next);
-  if (nextBase !== undefined && lastCommittedHtml !== undefined && nextBase === lastCommittedHtml) {
+  if (nextBase !== undefined && lastCommittedHtml !== undefined && nextBase === lastCommittedHtml
+    && isWholeStateWrite(next)) {
     return next;
   }
 

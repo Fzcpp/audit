@@ -498,8 +498,13 @@ export function createCompositePipeline(options = {}) {
     if (options.fboPool !== undefined && options.fboPool !== null) passOptions.fboPool = options.fboPool;
     if (options.blur !== undefined) passOptions.blur = options.blur;
     if (factoryViewport !== undefined) passOptions.viewport = factoryViewport;
-    for (const key of ['algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'tintColor']) {
+    for (const key of ['algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'pixelScale', 'tintColor']) {
       if (options[key] !== undefined) passOptions[key] = options[key];
+    }
+    // M1311: the passes resolve factory pixel mapping from `scale`/`dpr` only
+    // (factory `pixelScale` would silently drop), so bridge it into `scale`.
+    if (passOptions.pixelScale !== undefined && passOptions.scale === undefined) {
+      passOptions.scale = passOptions.pixelScale;
     }
     passOptions.throwOnError = false;
     backdropPass = createBackdropBlurPass(passOptions);
@@ -543,8 +548,12 @@ export function createCompositePipeline(options = {}) {
       if (factoryViewport !== undefined && filterOptions.viewport === undefined) {
         filterOptions.viewport = factoryViewport;
       }
-      for (const key of ['algorithm', 'levels', 'dpr', 'scale', 'blurScale']) {
+      for (const key of ['algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'pixelScale']) {
         if (options[key] !== undefined && filterOptions[key] === undefined) filterOptions[key] = options[key];
+      }
+      // M1311: bridge factory pixelScale into scale (see backdrop pass above).
+      if (filterOptions.pixelScale !== undefined && filterOptions.scale === undefined) {
+        filterOptions.scale = filterOptions.pixelScale;
       }
       filterOptions.throwOnError = false;
       elementFilterPass = createElementFilterPass(filterOptions);
@@ -880,9 +889,20 @@ export function createCompositePipeline(options = {}) {
     for (const key of ['tintColor', 'earlyRelease', 'levels', 'algorithm']) {
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
     }
+    // M1311: ctx-level pixel mapping like ctx.viewport.dpr — without these the
+    // pass resolves dpr/scale against the wrong frame on `composite(ctx, {dpr})`-less hosts.
+    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+      if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
+    }
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
+    }
+    // M1311: the pass composite() merges only whitelisted ctx keys (dpr/scale/
+    // blurScale/pixelScale are not among them), so seed the forward call opts
+    // from the ctx mapping — call opts still win above.
+    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+      if (forward[key] === undefined && rawCtx[key] !== undefined) forward[key] = rawCtx[key];
     }
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
       forward.earlyRelease = factoryEarlyRelease;
@@ -963,9 +983,17 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.targetOriginY !== undefined) filterCtx.targetOriginY = rawCtx.targetOriginY;
     if (rawCtx.scrollX !== undefined && callOpts.scrollX === undefined) filterCtx.scrollX = rawCtx.scrollX;
     if (rawCtx.scrollY !== undefined && callOpts.scrollY === undefined) filterCtx.scrollY = rawCtx.scrollY;
+    // M1311: same ctx-level pixel mapping as the backdrop step (see runBackdrop).
+    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+      if (rawCtx[key] !== undefined && callOpts[key] === undefined) filterCtx[key] = rawCtx[key];
+    }
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of FILTER_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
+    }
+    // M1311: seed ctx pixel mapping into the forward opts (see runBackdrop).
+    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+      if (forward[key] === undefined && rawCtx[key] !== undefined) forward[key] = rawCtx[key];
     }
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
       forward.earlyRelease = factoryEarlyRelease;
@@ -1241,6 +1269,24 @@ export function createCompositePipeline(options = {}) {
       for (const key of ['viewport', 'dpr', 'scale', 'blurScale', 'pixelScale']) {
         if (callOpts[key] !== undefined) snapshotForward[key] = callOpts[key];
       }
+      // M1311: ctx-level pixel mapping must reach the pass snapshot too, else a
+      // 2x host captures a CSS-sized texture and presents it against a 2x region.
+      for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+        if (snapshotForward[key] === undefined && rawCtx[key] !== undefined) snapshotForward[key] = rawCtx[key];
+      }
+      if (snapshotForward.scale === undefined && snapshotForward.pixelScale !== undefined) {
+        snapshotForward.scale = snapshotForward.pixelScale;
+      }
+      if (snapshotForward.viewport === undefined && exec.viewport !== null && exec.viewport !== undefined) {
+        snapshotForward.viewport = exec.viewport;
+      }
+      const snapshotPixelMapping = {
+        dpr: snapshotForward.dpr,
+        scale: snapshotForward.scale,
+        blurScale: snapshotForward.blurScale,
+        pixelScale: snapshotForward.pixelScale,
+        viewport: snapshotForward.viewport,
+      };
       const presentSegment = (presentCtx, presentOpts = {}) => {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
         const pExec = {
@@ -1332,6 +1378,13 @@ export function createCompositePipeline(options = {}) {
             runPhase('before-blur', pExec, pRaw, pPlan, pPacked);
             if (pMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
               const mergedCallOpts = { ...presentCallOpts, backdropItems: pItems };
+              // M1311: present through the same pixel mapping the snapshot
+              // captured with, so region/viewport stay in the snapshot frame.
+              for (const key of Object.keys(snapshotPixelMapping)) {
+                if (mergedCallOpts[key] === undefined && snapshotPixelMapping[key] !== undefined) {
+                  mergedCallOpts[key] = snapshotPixelMapping[key];
+                }
+              }
               if (passSnap && passSnap.sourceTexture !== undefined && passSnap.sourceTexture !== null
                 && mergedCallOpts.sourceTexture === undefined) mergedCallOpts.sourceTexture = passSnap.sourceTexture;
               if (passSnap && passSnap.sourceWidth !== undefined && mergedCallOpts.sourceWidth === undefined) mergedCallOpts.sourceWidth = passSnap.sourceWidth;
@@ -1344,6 +1397,12 @@ export function createCompositePipeline(options = {}) {
             }
             if (pFilterMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
               const filterCallOpts = { ...presentCallOpts, filterItems: pFilterMatched };
+              // M1311: same snapshot-frame mapping as the backdrop present above.
+              for (const key of Object.keys(snapshotPixelMapping)) {
+                if (filterCallOpts[key] === undefined && snapshotPixelMapping[key] !== undefined) {
+                  filterCallOpts[key] = snapshotPixelMapping[key];
+                }
+              }
               if (passSnap && passSnap.sourceTexture !== undefined && passSnap.sourceTexture !== null
                 && filterCallOpts.sourceTexture === undefined) filterCallOpts.sourceTexture = passSnap.sourceTexture;
               if (passSnap && passSnap.sourceWidth !== undefined && filterCallOpts.sourceWidth === undefined) filterCallOpts.sourceWidth = passSnap.sourceWidth;

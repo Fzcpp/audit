@@ -395,9 +395,10 @@ function invokeImageLoader(loader, src, img) {
  * 后写入 _naturalWidth/_naturalHeight、置 _imgComplete=true、把归一化结果存入
  * _decodedImage 与文档级缓存（供 document.getDecodedImage(src) /
  * getDecodedImageFor(img) 供 assembly resourceMap），随后 dispatch 'load' 事件并标脏；
- * loader 抛错/拒绝或结果非法时清在途登记、置 _imgComplete=false 并 dispatch 'error'
- * 事件（事件对象带 `error` 字段），且不保留「已加载」标记——之后同 src 再次赋值会
- * 真正重试。无 loader 且无缓存命中时仅重置未完成态、不触发事件（既有无-loader
+ * loader 抛错/拒绝或结果非法时清在途登记、置 _imgComplete=true（WHATWG HTML img
+ * `complete` getter：请求失败的 broken image 同样 complete===true、naturalWidth===0，
+ * complete===false 仅在加载中或无 src 时）并 dispatch 'error' 事件（事件对象带
+ * `error` 字段），且不保留「已加载」标记——之后同 src 再次赋值会真正重试。无 loader 且无缓存命中时仅重置未完成态、不触发事件（既有无-loader
  * 行为），之后的同 src 赋值同样可重试。src 为空串时清空自然尺寸、已解码图与
  * 已加载/在途标记，complete=true、不触发事件。挂牌防护：每次请求递增 _imgLoadSeq，
  * 过期结果（期间 src 已变）静默丢弃。解析期（innerHTML、buildDocumentFromHtml）
@@ -445,7 +446,13 @@ function requestImageLoad(el) {
     el._naturalWidth = 0;
     el._naturalHeight = 0;
     el._decodedImage = null;
-    el._imgComplete = false;
+    // WHATWG HTML img `complete`: a broken/unavailable image after a fetch
+    // error reports complete === true with naturalWidth === 0 (complete is
+    // false only while loading or when there is no src). Three.js
+    // setTexture2D skips upload while complete === false, so a failed image
+    // must settle complete or it is skipped forever. Retry dedup keys on
+    // _imgLoadedOnce/_decodedImage below, so same-src re-set still retries.
+    el._imgComplete = true;
     el._imgLoadedOnce = false;
     el._imgPendingSrc = null;
     el._enqueueDirty(DIRTY.ATTR);

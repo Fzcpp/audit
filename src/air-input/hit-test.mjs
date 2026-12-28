@@ -572,7 +572,12 @@ function readObjectStyleInfo(style) {
   const visibilityHidden = visibilityState === 'hidden';
 
   let pointerEvents = style.pointerEvents;
-  if (pointerEvents === undefined) pointerEvents = style['pointer-events'];
+  // VStyleDeclaration 对未声明属性返回 ''（非 undefined）：空/null 视为未声明，
+  // 回退 kebab 键（与 overflowAxisClips 的空串回退同口径），否则类样式记录以
+  // kebab `pointer-events: none` 声明时会因 camelCase 空读被误判为可命中。
+  if (pointerEvents === undefined || pointerEvents === null || pointerEvents === '') {
+    pointerEvents = style['pointer-events'];
+  }
   const pointerState = pointerEventsStateOf(pointerEvents);
   const pointerEventsNone = pointerState === 'none';
 

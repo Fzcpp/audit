@@ -344,6 +344,7 @@ import {
   serializeAnimationShorthand,
   serializeTransitionShorthand,
   shorthandLonghands,
+  splitTopLevel,
   splitValueTokens,
 } from './values.mjs';
 import {
@@ -972,6 +973,45 @@ const MEDIA_RESULT_MEMO_LIMIT = 4096;
 const standaloneMediaStringMemo = new Map();
 const standaloneMediaObjMemo = new WeakMap();
 
+// M1282: fingerprint of an object-form media query's own fields. Callers
+// may mutate the media object in place (live viewport reconfiguration);
+// the object memo must key on the current field values, not identity
+// alone, or a mutated query keeps serving the stale result at the same
+// viewport. Fields mirror `matchesMediaObject`; a throwing getter fails
+// closed to a per-call unique value (no memo hit).
+const MEDIA_OBJECT_FIELDS = Object.freeze([
+  ['minWidth', 'min-width'],
+  ['maxWidth', 'max-width'],
+  ['minHeight', 'min-height'],
+  ['maxHeight', 'max-height'],
+  ['width', 'width'],
+  ['height', 'height'],
+  ['prefersReducedMotion', 'prefers-reduced-motion'],
+  ['reducedMotion', 'reduced-motion'],
+  ['pointer', 'pointer'],
+  ['hover', 'hover'],
+  ['anyPointer', 'any-pointer'],
+  ['anyHover', 'any-hover'],
+  ['aspectRatio', 'aspect-ratio'],
+  ['minAspectRatio', 'min-aspect-ratio'],
+  ['maxAspectRatio', 'max-aspect-ratio'],
+]);
+
+function mediaObjectFingerprint(media) {
+  if (!media || typeof media !== 'object' || Array.isArray(media)) return '';
+  try {
+    let fp = '';
+    for (let i = 0; i < MEDIA_OBJECT_FIELDS.length; i++) {
+      const [camel, kebab] = MEDIA_OBJECT_FIELDS[i];
+      const v = mediaFieldValue([media], camel, kebab);
+      fp += `${v === undefined ? '' : typeof v}:${v === undefined ? '' : String(v)}\u0001`;
+    }
+    return fp;
+  } catch {
+    return `throw:${Math.random()}`;
+  }
+}
+
 function matchMediaStringUncached(media, vp) {
   for (const group of media.split(',')) {
     if (matchMediaGroup(group, vp)) return true;
@@ -1002,9 +1042,10 @@ function matchesMediaResolved(media, vp, vpKey, stringMemo, objMemo) {
   if (typeof media === 'object') {
     if (objMemo) {
       const hit = objMemo.get(media);
-      if (hit && hit.vpKey === vpKey) return hit.result;
+      const fp = mediaObjectFingerprint(media);
+      if (hit && hit.vpKey === vpKey && hit.fp === fp) return hit.result;
       const result = matchesMediaObject(media, vp);
-      objMemo.set(media, { vpKey, result });
+      objMemo.set(media, { vpKey, fp, result });
       return result;
     }
     return matchesMediaObject(media, vp);
@@ -1664,6 +1705,28 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
+// True when a % term sits inside a min()/max()/clamp() branch (including
+// nested spreads), where the result is not affine in the percent base.
+function mathHasPercentUnderBranchDecision(expression) {
+  if (typeof expression !== 'string') return false;
+  const stack = [];
+  for (let i = 0; i < expression.length; i += 1) {
+    const ch = expression[i];
+    if (ch === '(') {
+      let start = i - 1;
+      while (start >= 0 && /[A-Za-z0-9_-]/.test(expression[start])) start -= 1;
+      const name = expression.slice(start + 1, i).toLowerCase();
+      const inside = stack.length > 0 && stack[stack.length - 1];
+      stack.push(inside || name === 'min' || name === 'max' || name === 'clamp');
+    } else if (ch === ')') {
+      stack.pop();
+    } else if (ch === '%' && stack.length > 0 && stack[stack.length - 1]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // M922: percentage lengths inside translate functions reference the
 // element's OWN border-box size (CSS Transforms L1 §5.2), which is unknown
 // at style-resolve time. A translate length is therefore split into an
@@ -1681,6 +1744,7 @@ function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewpor
   if (s === '0') return { abs: 0, pct: 0 };
   const len = parseLength(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc' && mathHasPercentUnderBranchDecision(len.expression)) return null;
   const at = (percentBase) => resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
   const v0 = at(0);
   if (v0 === null || !Number.isFinite(v0)) return null;
@@ -2013,7 +2077,7 @@ export function parseTransform(text, ctx = {}) {
     const argsRaw = s.slice(open, i - 1);
     pos = i;
     consumed += 1;
-    const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
+    const args = splitTopLevel(argsRaw, ',').map((a) => a.trim()).filter((a) => a !== '');
     let m;
     if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez' || fn === 'translate3d') {
       if (fn === 'translate') {
@@ -3024,12 +3088,18 @@ function ruleMatchesMediaForCtx(rule, ctx) {
   if (rm === null || rm === undefined || rm === '') return true;
   const vpKey = ctx.vpMediaKey;
   const cache = ctx.ruleMediaMemo;
+  // M1282: object-form media may be mutated in place between resolves;
+  // the per-rule memo keys on the media fingerprint as well as the
+  // viewport so a mutated query re-evaluates at the same viewport.
+  const fp = (rm !== null && typeof rm === 'object' && !Array.isArray(rm))
+    ? mediaObjectFingerprint(rm)
+    : '';
   if (cache) {
     const hit = cache.get(rule);
-    if (hit !== undefined && hit.vpKey === vpKey) return hit.matched;
+    if (hit !== undefined && hit.vpKey === vpKey && hit.fp === fp) return hit.matched;
   }
   const matched = matchesMediaResolved(rm, ctx.viewport, vpKey, null, ctx.mediaObjMemo);
-  if (cache) cache.set(rule, { vpKey, matched });
+  if (cache) cache.set(rule, { vpKey, fp, matched });
   return matched;
 }
 
@@ -3624,7 +3694,23 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const rawCustom = new Map(parentEntry ? parentEntry.rawCustom : []);
   for (const [prop, d] of winners) {
-    if (prop.startsWith('--')) rawCustom.set(prop, d.value);
+    if (!prop.startsWith('--')) continue;
+    // M1282 (CSS Variables 1 §3): custom properties are inherited, and
+    // the CSS-wide keywords resolve against that inheritance.
+    // `initial` yields the guaranteed-invalid value — represented by
+    // deleting the entry so var() takes its fallback (or invalidates
+    // the referencing declaration), exactly like a missing property.
+    // `inherit` and `unset` (a custom property is inherited, so unset
+    // behaves as inherit) keep the parent's inherited entry unchanged.
+    const kw = d.value.trim().toLowerCase();
+    if (kw === 'initial') {
+      rawCustom.delete(prop);
+    } else if (kw === 'inherit' || kw === 'unset') {
+      // Keep the inherited entry (already copied above); at the root
+      // there is none, so the property stays guaranteed-invalid.
+    } else {
+      rawCustom.set(prop, d.value);
+    }
   }
   const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
 
@@ -4724,6 +4810,10 @@ export class StyleResolver {
     this._mediaObjMemo = new WeakMap();
     this._contextMemo = new Map();
     this._preparedMemo = new WeakMap();
+    // M1282: identity set of object-form rule media (mutated in place by
+    // callers) plus the last computed fingerprint folded into contextKey.
+    this._objectMedia = new Set();
+    this._objectMediaFp = '';
     this._negPseudoMemo = new Map();
     this._pseudoEpoch = 0;
     this._lastOpaquePseudoSource = null;
@@ -4852,8 +4942,28 @@ export class StyleResolver {
     this._pseudoCache.clear();
     this._tables = createSideTables();
     this._lastContextKey = null;
+    // M1282: track object-form media identities (strings are immutable;
+    // arrays recurse) so in-place mutation is detected per resolve.
+    this._objectMedia = new Set();
+    const trackMedia = (m) => {
+      if (Array.isArray(m)) {
+        for (const item of m) trackMedia(item);
+      } else if (m !== null && typeof m === 'object') {
+        this._objectMedia.add(m);
+      }
+    };
+    for (const rule of parsed) trackMedia(rule.media);
+    for (const rule of pseudoParsed) trackMedia(rule.media);
+    this._objectMediaFp = this._computeObjectMediaFp();
     this._bumpGeneration();
     return this;
+  }
+
+  _computeObjectMediaFp() {
+    if (!this._objectMedia || this._objectMedia.size === 0) return '';
+    const parts = [];
+    for (const m of this._objectMedia) parts.push(mediaObjectFingerprint(m));
+    return parts.join('\u0002');
   }
 
   /**
@@ -5474,6 +5584,13 @@ export class StyleResolver {
   }
 
   _prepareContext(options) {
+    // M1282: refresh the object-media fingerprint before any memo is
+    // consulted, so an in-place mutation between resolves changes the
+    // context key (and bumps the generation) on this very call.
+    if (this._objectMedia && this._objectMedia.size > 0) {
+      const fpNow = this._computeObjectMediaFp();
+      if (fpNow !== this._objectMediaFp) this._objectMediaFp = fpNow;
+    }
     const opts = options && typeof options === 'object' ? options : {};
     // M848: `env` / `media` duck-types on the resolve options feed the
     // pointer/hover/any/aspect media state (viewport fields win).
@@ -5488,7 +5605,11 @@ export class StyleResolver {
     if (vpEntries) {
       for (let i = 0; i < vpEntries.length; i++) {
         const cand = vpEntries[i];
-        if (cand.envRef === envRef && cand.mediaRef === mediaRef && cand.pseudoStates === pseudoStates) {
+        // M1282: a stored prepared context is only reusable while the
+        // object-media fingerprint it was keyed under is still current;
+        // otherwise fall through and rebuild with the fresh contextKey.
+        if (cand.objMediaFp === (this._objectMediaFp || '')
+          && cand.envRef === envRef && cand.mediaRef === mediaRef && cand.pseudoStates === pseudoStates) {
           const fp = pseudoFingerprint(pseudoStates);
           if (fp === cand.pseudoFp) {
             const vpNow = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
@@ -5509,7 +5630,12 @@ export class StyleResolver {
     const sa = viewport.safeAreaInsets;
     const aspectKey = viewport.aspectRatio === null ? 'null' : String(viewport.aspectRatio);
     const fp = pseudoFingerprint(pseudoStates);
-    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${this._defaultFontSize}|${fp}`;
+    // M1282: object-form rule media may be mutated in place between
+    // resolves at an unchanged viewport. Fold their fingerprint into
+    // the context key so the mutation misses every entry cache (and
+    // bumps the generation) instead of serving stale media-gated rules.
+    const objMediaFp = this._objectMediaFp || '';
+    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${objMediaFp}|${this._defaultFontSize}|${fp}`;
     if (this._lastContextKey !== null && this._lastContextKey !== contextKey) {
       this._bumpGeneration();
     }
@@ -5524,18 +5650,18 @@ export class StyleResolver {
       if (this._contextMemo.size >= 128) this._contextMemo.clear();
       this._contextMemo.set(contextKey, { viewport, vpMediaKey });
     }
-    if (canMemoVp) this._storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, viewport, contextKey, fp, prepared);
+    if (canMemoVp) this._storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, viewport, contextKey, fp, prepared, objMediaFp);
     return prepared;
   }
 
-  _storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, rawViewport, contextKey, pseudoFp, prepared) {
+  _storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, rawViewport, contextKey, pseudoFp, prepared, objMediaFp) {
     let list = this._preparedMemo.get(vpObj);
     if (!list) {
       list = [];
       this._preparedMemo.set(vpObj, list);
     }
     if (list.length >= 8) list.shift();
-    list.push({ envRef, mediaRef, pseudoStates, pseudoFp, rawViewport, contextKey, prepared });
+    list.push({ envRef, mediaRef, pseudoStates, pseudoFp, rawViewport, contextKey, prepared, objMediaFp: objMediaFp || '' });
   }
 
   _resolveEntryWithOptions(node, options) {
@@ -5939,7 +6065,18 @@ export class StyleResolver {
       while (p) {
         if (isElementNode(p)) {
           const pe = this._cache.get(p);
-          const usable = pe && !pe.dirty && pe.contextKey === ctx.contextKey && pe.pseudoKey === nodePseudoKeyFast(ctx.pseudoStates, p, ctx);
+          let usable = pe && !pe.dirty && pe.contextKey === ctx.contextKey && pe.pseudoKey === nodePseudoKeyFast(ctx.pseudoStates, p, ctx);
+          if (usable && pe.inputSnap) {
+            // M1282: a parent the caller did not name in the dirty list
+            // may still have changed in place (inline custom property,
+            // class, attributes) behind the dirty descendant — the same
+            // in-place mutation resolveTree/resolveNode detect via
+            // nodeMatchesInputs on the way down. Without re-validating
+            // the ancestor chain here, the dirty descendant recomputes
+            // against the parent's stale entry and keeps serving the
+            // old inherited custom property / inherited values.
+            usable = nodeMatchesInputs(p, pe.inputSnap);
+          }
           if (!usable) {
             start = p;
             p = p.parentNode;

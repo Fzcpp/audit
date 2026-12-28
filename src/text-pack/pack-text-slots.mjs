@@ -780,15 +780,6 @@ function ensureScratch(state, floats) {
   return state.scratch;
 }
 
-function ensureTargetPool(state, floats) {
-  if (!state.defaultTarget || state.defaultTarget.length < floats) {
-    let next = state.defaultTarget ? state.defaultTarget.length : 8192;
-    while (next < floats) next *= 2;
-    state.defaultTarget = new Float32Array(next);
-  }
-  return state.defaultTarget;
-}
-
 function getTargetState(targetF32) {
   let st = defaultPoolWeakState.get(targetF32);
   if (!st) {
@@ -956,7 +947,16 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
 
   if (!targetF32) {
     const desiredCap = Math.min(totalCodePoints || DEFAULT_MIN_POOL_INSTANCES, Number.isFinite(maxGlyphs) ? maxGlyphs : Math.max(DEFAULT_MIN_POOL_INSTANCES, totalCodePoints));
-    targetF32 = ensureTargetPool(defaultSharedScratch, (startInstanceIndex + Math.max(1, desiredCap)) * TEX_FLOATS);
+    // Each target-less call owns its backing pool: a shared default pool lets a
+    // later call overwrite the earlier result's f32/view and carries stale
+    // prevInstanceCount/tail-clear state across unrelated calls. The head
+    // must cover an explicit localByteOffset (startFloat), not only the
+    // instance-index path, or capacityByView collapses and drops all glyphs.
+    const headFloats = Math.max(
+      startInstanceIndex * TEX_FLOATS,
+      explicitLocalByte !== undefined ? Math.floor(explicitLocalByte / 4) : 0,
+    );
+    targetF32 = new Float32Array(headFloats + Math.max(1, desiredCap) * TEX_FLOATS);
   }
 
   const startFloat = explicitLocalByte !== undefined ? Math.floor(explicitLocalByte / 4) : startInstanceIndex * TEX_FLOATS;
@@ -1208,7 +1208,7 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
 
   const batchKeyOptions = options.batchKeyOptions || {};
   const batchKeyCache = new Map();
-  const batchKeyObjects = ensureBatchKeyArray(stateForTarget, writtenCount);
+  const batchKeyObjects = new Array(writtenCount);
 
   let writeIdx = 0;
   for (let li = 0; li < lineCount && writeIdx < writtenCount; li += 1) {
@@ -1229,12 +1229,9 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
       batchKeyWords[instIdx * 3] = keyObj.word0;
       batchKeyWords[instIdx * 3 + 1] = keyObj.word1;
       batchKeyWords[instIdx * 3 + 2] = keyObj.word2;
-      batchKeyObjects[instIdx].word0 = keyObj.word0;
-      batchKeyObjects[instIdx].word1 = keyObj.word1;
-      batchKeyObjects[instIdx].word2 = keyObj.word2;
+      batchKeyObjects[instIdx] = { word0: keyObj.word0, word1: keyObj.word1, word2: keyObj.word2 };
     }
   }
-  batchKeyObjects.length = writtenCount;
 
   const view = targetF32.subarray(startFloat, startFloat + writtenCount * TEX_FLOATS);
   const needsLayout = overflow || missingAdvance || missingGlyph;
@@ -1305,7 +1302,7 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
     atlasPagesView: atlasPages.slice(0, writtenCount),
     codePointsView: codePoints.slice(0, writtenCount),
     batchKeyWordsView: batchKeyWords.slice(0, writtenCount * 3),
-    batchKeys: batchKeyObjects.slice(),
+    batchKeys: batchKeyObjects,
     dirtyRanges: targetRanges,
     dirtyByteRanges: targetRanges,
     visibleDirtyRanges: visibleDirtyTuples,
@@ -1331,17 +1328,6 @@ function countFlags(flags, count) {
   let n = 0;
   for (let i = 0; i < count; i += 1) if (flags[i]) n += 1;
   return n;
-}
-
-function ensureBatchKeyArray(out, count) {
-  if (!out._batchKeyPool || out._batchKeyPool.length < count) {
-    const size = Math.max(count, 256);
-    const arr = out._batchKeyPool || [];
-    for (let i = arr.length; i < size; i += 1) arr.push({ word0: 0, word1: 0, word2: 0 });
-    out._batchKeyPool = arr;
-  }
-  out._batchKeyPool.length = count;
-  return out._batchKeyPool;
 }
 
 function normalizePrevCountArg(prevCount) {

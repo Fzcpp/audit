@@ -55,7 +55,12 @@ function readRectFields(rect) {
     h += y;
     y = 0;
   }
-  return { x: Math.floor(x), y: Math.floor(y), w: Math.ceil(w), h: Math.ceil(h) };
+  // Integer bounds must come from the span ends (floor left/top,
+  // ceil right/bottom), not from ceil-ing the size: a fractional origin
+  // loses the fractional part of the far edge (e.g. x=1.9,w=10.2 ends at
+  // 12.1 and touches pixel column 12, but floor(x)+ceil(w) = 1+11 = 12
+  // exclusive leaves column 12 dirty-but-never-uploaded).
+  return { x: Math.floor(x), y: Math.floor(y), w: Math.ceil(x + w) - Math.floor(x), h: Math.ceil(y + h) - Math.floor(y) };
 }
 
 export function normalizeDirtyRect(rect, atlasWidth, atlasHeight) {
@@ -98,6 +103,17 @@ function rectsTouchOrOverlap(a, b, gap = 0) {
     && b.x <= a.x + a.w + gap
     && a.y <= b.y + b.h + gap
     && b.y <= a.y + a.h + gap;
+}
+
+// Waste-free adjacency only: rects that overlap, are edge-adjacent over a
+// shared segment, or are contained merge into their bounding box without
+// uploading clean pixels. Corner-only contact fails this check (the
+// bounding box would be mostly clean quadrant pixels) and falls through
+// to the union-area-ratio rule in coalesceDirtyRects.
+function rectsOverlapOrShareEdge(a, b) {
+  const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const overlapY = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return (overlapX > 0 && overlapY >= 0) || (overlapY > 0 && overlapX >= 0);
 }
 
 function edgeDistance(a, b) {
@@ -149,7 +165,7 @@ export function coalesceDirtyRects(rects, options = {}) {
     let i = 0;
     while (i < merged.length) {
       const other = merged[i];
-      if (rectsTouchOrOverlap(current, other, 0) || unionAreaRatioOf(current, other) <= ratio) {
+      if (rectsOverlapOrShareEdge(current, other) || unionAreaRatioOf(current, other) <= ratio) {
         current = unionRect(current, other);
         merged.splice(i, 1);
         i = 0;

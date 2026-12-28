@@ -913,10 +913,24 @@ function matchesHasChainFromAnchor(el, parts, idx, anchor, leadCombinator, scope
       return false;
     }
     // 后代：el 须为 anchor 后代（候选已限定在子树内，含直接子）。
+    // 例外（M1301）：候选为 anchor 自身且该段 compound 经 :scope 引用锚点
+    // （如 `:has(:scope span)` 中的 :scope 段）时锚定成立。注意此例外只在
+    // 递归走到 idx===0 的 :scope 段时触发——`:has(:scope > span)` 的末端
+    // span 是真后代、首段 :scope 经 `>` 步递归到 anchor 后以此命中；
+    // 裸 `div`/`*` 命中 anchor 自身不算后代锚定（如 `:has(div > span)`
+    // 中 div 段要求 anchor 的真子 div、span 为其子）。
+    if (el === anchor && compoundRefersToScope(parts[idx].compound)) return true;
     let cur = el.parentNode;
     while (cur) { if (cur === anchor) return true; cur = cur.parentNode; }
     return false;
   }
+  // M1301: 相对链不得越过 anchor 本身向上延伸——`>`/` ` 步走到 anchor 时，
+  // 再上行的一段只能由 anchor 自身满足（其父方向已由首段锚定校验兜底）；
+  // anchor 之上的元素绝不参与 :has 链求值（否则 `:has(#w span)` 会借
+  // anchor 上方的 #w 命中，与浏览器 :has 相对作用域语义不符）。
+  // 兄弟步（`+`/`~`）不越 anchor：候选限定在 anchor 子树/后续兄弟内，前驱
+  // 兄弟链在本子树内收敛，同样在 anchor 处截断（要求前驱为 anchor 或其
+  // 子树内元素，兄弟链走到 anchor 即止）。
   const comb = parts[idx].combinator;
   if (comb === '>') {
     const par = el.parentNode;
@@ -926,6 +940,7 @@ function matchesHasChainFromAnchor(el, parts, idx, anchor, leadCombinator, scope
     let par = el.parentNode;
     while (par) {
       if (matchesHasChainFromAnchor(par, parts, idx - 1, anchor, leadCombinator, scopeRoot)) return true;
+      if (par === anchor) break;
       par = par.parentNode;
     }
     return false;
@@ -941,6 +956,18 @@ function matchesHasChainFromAnchor(el, parts, idx, anchor, leadCombinator, scope
       sib = prevElementSiblingOfHas(sib);
     }
     return false;
+  }
+  return false;
+}
+/** compound 是否经 :scope 明确引用作用域根（含 :is/:where 内嵌 :scope）：
+ *  :has 首段以此锚定到 anchor 自身时成立；裸 tag/`*`/类名命中 anchor 不算。 */
+function compoundRefersToScope(compound) {
+  if (!compound || compound.unsupported) return false;
+  for (const p of compound.pseudos || []) {
+    if (p.name === 'scope') return true;
+    if ((p.name === 'is' || p.name === 'where' || p.name === 'matches') && p.groups) {
+      if (p.groups.some((g) => g.length === 1 && compoundRefersToScope(g[0].compound))) return true;
+    }
   }
   return false;
 }

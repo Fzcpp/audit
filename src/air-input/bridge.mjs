@@ -13,6 +13,15 @@
  *   （`documentElement`，否则 `body`/doc）为目标派发，便于文档级监听观察。
  * - 视口解析顺序：`options.getViewport()` → `options.viewport`（函数或对象）→ `platform.getViewport()` →
  *   `{ width: 0, height: 0, dpr: 1 }`；每次需要时实时读取。
+ * - 原生 client 坐标纠偏（M1280）：`handleInput` 直收未归一化的浏览器事件（无 `x/y`、仅
+ *   `clientX/clientY`）时，该坐标仍是宿主视口（client）坐标，缺省映射减去宿主画布矩形原点
+ *   （`options.canvasRectOf()`/`options.getCanvasRect()` 返回值，或 `options.hostElement`/
+ *   `options.canvas` 的 `getBoundingClientRect()`，实时读取）并按 `viewport 尺寸 / 矩形 CSS 尺寸`
+ *   除以 CSS 缩放；取数优先级恒为 `x/y`（文档坐标原样）> `clientX/clientY` > `pageX/pageY`
+ *   （文档坐标回退），`pageX/pageY` 永不优先于 `clientX/clientY`（前者含页面滚动）。DPR 不参与
+ *   该映射（`clientX` 已是 CSS px，`getBoundingClientRect` 亦为 CSS px，乘/除 DPR 只会双缩放）。
+ *   已由平台层归一化的 `x/y` 不重复扣偏移；显式配置 `viewportToDocument` 时由其全权映射、
+ *   缺省纠偏不介入。宿主未配置矩形来源时 client 坐标按原样使用（与既有调用方一致）。
  *
  * ## 命中与层叠
  * 见 hit-test.mjs：布局矩形经 `options.getLayoutOf(node)` 或节点 `_layoutRect()`/`getBoundingClientRect()`
@@ -613,6 +622,10 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   sideTables?: object | (() => object),
  *   getSideTables?: () => object,
  *   viewportToDocument?: (x: number, y: number, ctx: { viewport: object, event: any }) => any,
+ *   canvasRectOf?: () => ({ left?: number, top?: number, width?: number, height?: number } | null),
+ *   getCanvasRect?: () => ({ left?: number, top?: number, width?: number, height?: number } | null),
+ *   hostElement?: object,
+ *   canvas?: object,
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
  *   compatMouse?: boolean,
@@ -636,6 +649,15 @@ export function createAirInputBridge(options = {}) {
   const customLayoutOf = typeof opts.getLayoutOf === 'function' ? opts.getLayoutOf : null;
   const customStyleOf = typeof opts.getStyleOf === 'function' ? opts.getStyleOf : null;
   const viewportToDocument = typeof opts.viewportToDocument === 'function' ? opts.viewportToDocument : null;
+  // M1280：宿主画布矩形来源（client 坐标纠偏）。canvasRectOf/getCanvasRect 优先，
+  // 其次 hostElement/canvas 元素自身 getBoundingClientRect()；每次映射实时读取，
+  // 页面滚动/缩放后偏移变化即时生效。未配置任一来源时不做纠偏（既有口径）。
+  const canvasRectOfOption = typeof opts.canvasRectOf === 'function'
+    ? opts.canvasRectOf
+    : (typeof opts.getCanvasRect === 'function' ? opts.getCanvasRect : null);
+  const hostRectElement = (opts.hostElement && typeof opts.hostElement === 'object')
+    ? opts.hostElement
+    : ((opts.canvas && typeof opts.canvas === 'object') ? opts.canvas : null);
   const getSideTablesOption = typeof opts.getSideTables === 'function' ? opts.getSideTables : null;
   const sideTablesOption = opts.sideTables !== undefined ? opts.sideTables : null;
   const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
@@ -841,8 +863,45 @@ export function createAirInputBridge(options = {}) {
     }
   }
 
-  function mapCoordinates(rawX, rawY, rawEvent) {
-    if (!viewportToDocument) return { x: rawX, y: rawY };
+  // M1280：原生 client 坐标 → 文档坐标的缺省纠偏。仅当事件在 readNormalized 中
+  // 落在 clientX/clientY 分支（xFromClient/yFromClient 标记）且宿主配置了画布矩形
+  // 来源时生效：减矩形原点（getBoundingClientRect 的 left/top 为视口 CSS px），
+  // 再按 viewport 逻辑尺寸 / 矩形 CSS 尺寸的比率缩放（宿主 CSS 缩放）。DPR 不参与：
+  // clientX 与矩形尺寸同为 CSS px，乘除 DPR 会双缩放（坐标契约见头注释）。
+  // 无矩形来源/矩形非法/零尺寸时按原 client 数值原样使用，与既有无宿主配置调用方一致。
+  function resolveHostRect() {
+    let raw = null;
+    try {
+      if (canvasRectOfOption) raw = canvasRectOfOption();
+      else if (hostRectElement && typeof hostRectElement.getBoundingClientRect === 'function') {
+        raw = hostRectElement.getBoundingClientRect();
+      }
+    } catch {
+      stats.errors += 1;
+      return null;
+    }
+    return normalizeRect(raw);
+  }
+
+  function mapClientCoordinates(rawX, rawY, norm) {
+    const rect = resolveHostRect();
+    if (!rect) return { x: rawX, y: rawY };
+    const viewport = resolveViewport();
+    const scaleX = rect.width > 0 && viewport.width > 0 ? viewport.width / rect.width : 1;
+    const scaleY = rect.height > 0 && viewport.height > 0 ? viewport.height / rect.height : 1;
+    // 逐轴纠偏：仅 client 来源的那一轴扣矩形原点并缩放；显式 x/y（文档坐标）
+    // 来源的那一轴原样透传，混合形态事件（如 {x, clientY}）不得连带污染另一轴。
+    return {
+      x: norm && norm.xFromClient ? (rawX - rect.x) * scaleX : rawX,
+      y: norm && norm.yFromClient ? (rawY - rect.y) * scaleY : rawY,
+    };
+  }
+
+  function mapCoordinates(rawX, rawY, rawEvent, norm) {
+    if (!viewportToDocument) {
+      if (norm && (norm.xFromClient || norm.yFromClient)) return mapClientCoordinates(rawX, rawY, norm);
+      return { x: rawX, y: rawY };
+    }
     let mapped;
     try {
       mapped = viewportToDocument(rawX, rawY, { viewport: resolveViewport(), event: rawEvent });
@@ -905,7 +964,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function resolveHit(norm) {
-    const coords = mapCoordinates(norm.x, norm.y, norm.raw);
+    const coords = mapCoordinates(norm.x, norm.y, norm.raw, norm);
     if (!coords) {
       stats.hitTests += 1;
       stats.misses += 1;
@@ -2737,12 +2796,24 @@ export function createAirInputBridge(options = {}) {
     if (!rawTypeStr) return null;
     const isWheelInput = rawTypeStr === 'wheel' || rawTypeStr === 'mousewheel';
     const type = rawTypeStr === 'mousewheel' ? 'wheel' : rawTypeStr;
+    // M1280：取数优先级 x/y（文档坐标）> clientX/clientY（视口坐标，映射时纠偏）
+    // > pageX/pageY（文档坐标回退）。pageX/pageY 含页面滚动，永不优先于 clientX/clientY，
+    // 否则滚动页面上的同一次点击会以滚动后坐标命中错误目标。xFromClient/yFromClient
+    // 标记坐标来源，供 resolveHit 的缺省映射区分「已归一化文档坐标」与「原生 client 坐标」。
     let x = finiteOrNull(safeField(raw, 'x'));
-    if (x === null) x = finiteOrNull(safeField(raw, 'clientX'));
-    if (x === null) x = 0;
+    let xFromClient = false;
+    if (x === null) {
+      x = finiteOrNull(safeField(raw, 'clientX'));
+      xFromClient = x !== null;
+    }
+    if (x === null) x = finiteOrNull(safeField(raw, 'pageX')) ?? 0;
     let y = finiteOrNull(safeField(raw, 'y'));
-    if (y === null) y = finiteOrNull(safeField(raw, 'clientY'));
-    if (y === null) y = 0;
+    let yFromClient = false;
+    if (y === null) {
+      y = finiteOrNull(safeField(raw, 'clientY'));
+      yFromClient = y !== null;
+    }
+    if (y === null) y = finiteOrNull(safeField(raw, 'pageY')) ?? 0;
     const button = finiteOrNull(safeField(raw, 'button'));
     const buttons = finiteOrNull(safeField(raw, 'buttons'));
     let pointerIdRaw = finiteOrNull(safeField(raw, 'pointerId'));
@@ -2768,6 +2839,8 @@ export function createAirInputBridge(options = {}) {
       type,
       x,
       y,
+      xFromClient,
+      yFromClient,
       button: button === null ? 0 : button,
       buttonProvided: button !== null,
       buttons,
@@ -3549,10 +3622,18 @@ export function createAirInputBridge(options = {}) {
       }
       if (!item || typeof item !== 'object') continue;
       const id = finiteOrNull(item.identifier);
-      const cx = finiteOrNull(item.clientX) ?? finiteOrNull(item.x);
-      const cy = finiteOrNull(item.clientY) ?? finiteOrNull(item.y);
+      // M1280：触点取数优先级 x/y（文档坐标，已归一化）> clientX/clientY（视口坐标，
+      // 映射时纠偏）> pageX/pageY，与顶层事件同口径。平台层归一化触点同时携带
+      // clientX（原始视口坐标）与 x（已扣原点逻辑坐标）：顶层 x/y 优先使已归一化
+      // 条目不再二次扣偏移；仅 client 分支打 xFromClient 标记走纠偏。
+      const itemX = finiteOrNull(item.x);
+      const rawCx = itemX !== null ? null : finiteOrNull(item.clientX);
+      const cx = itemX ?? rawCx ?? finiteOrNull(item.pageX);
+      const itemY = finiteOrNull(item.y);
+      const rawCy = itemY !== null ? null : finiteOrNull(item.clientY);
+      const cy = itemY ?? rawCy ?? finiteOrNull(item.pageY);
       if (id === null && cx === null && cy === null) continue;
-      out.push({ identifier: id, x: cx, y: cy });
+      out.push({ identifier: id, x: cx, y: cy, xFromClient: rawCx !== null, yFromClient: rawCy !== null });
     }
     return out.length ? out : null;
   }
@@ -3587,6 +3668,8 @@ export function createAirInputBridge(options = {}) {
           type: mappedType,
           x: touch.x !== null ? touch.x : norm.x,
           y: touch.y !== null ? touch.y : norm.y,
+          xFromClient: touch.x !== null ? !!touch.xFromClient : norm.xFromClient,
+          yFromClient: touch.y !== null ? !!touch.yFromClient : norm.yFromClient,
           pointerIdRaw: touch.identifier !== null ? touch.identifier : norm.pointerIdRaw,
           pointerTypeRaw: 'touch',
           button: 0,
@@ -3631,7 +3714,8 @@ export function createAirInputBridge(options = {}) {
       && typeof explicitTarget.dispatchEvent === 'function'
       && (explicitTarget === doc || connectedToDoc(explicitTarget)));
     const hasCoords = safeField(norm.raw, 'x') !== undefined || safeField(norm.raw, 'y') !== undefined
-      || safeField(norm.raw, 'clientX') !== undefined || safeField(norm.raw, 'clientY') !== undefined;
+      || safeField(norm.raw, 'clientX') !== undefined || safeField(norm.raw, 'clientY') !== undefined
+      || safeField(norm.raw, 'pageX') !== undefined || safeField(norm.raw, 'pageY') !== undefined;
     const resolved = (hasExplicitTarget && !hasCoords)
       ? { hit: null, x: norm.x, y: norm.y }
       : resolveHit(norm);

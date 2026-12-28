@@ -26,6 +26,22 @@
  *      `normalizeBackdropMask` in `blur.mjs`; all anti-aliased in
  *      `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
  *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
+ *   Premultiplied-alpha contract (M1263): the snapshot (live canvas copy or the
+ *   pre-draw `snapshot()` texture handed back as `sourceTexture`) holds STRAIGHT
+ *   (unpremultiplied) RGBA. Items with `blur > 0` convert each texel to
+ *   premultiplied RGBA once in the blur chain's copy pass (the
+ *   `u_premultiply = 0` GLSL-default branch in `blur.mjs` COPY_FRAGMENT), so
+ *   the weighted gaussian / dual-kawase sums keep premultiplied rgb and
+ *   alpha scaled together and the composite consumes premultiplied bg
+ *   (`u_premultiplyBg = 1` consume-as-is upload). Items with `blur == 0`
+ *   skip the copy pass and the composite premultiplies each straight texel
+ *   before its bilinear weights (same 4-tap texelFetch fetch, the
+ *   `u_premultiplyBg = 0` GLSL default). Both backdrop branches are the
+ *   GLSL defaults, so a dropped upload can never draw straight RGBA; only
+ *   the non-default uploads are fail-closed (see `setUniform1iRequired` in
+ *   `blur.mjs`).
+ *   Straight `tintColor` is premultiplied by its alpha
+ *   inside the composite; premultiplied RGBA is never multiplied by alpha twice.
  *   Resolved clip geometry is in layout (absolute, unscrolled) coords while
  *   `bounds` is the scroll-subtracted screen rect (M769 P2-1): geometry is
  *   shifted by `-scroll` (from `plan.viewport.scrollX/scrollY` or per-call

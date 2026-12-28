@@ -33,9 +33,11 @@ test('M739 parseColor resolves color-mix(in srgb) broadly with CSS weights', () 
   closeColor(parseColor('color-mix(in srgb, red 30%, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
   closeColor(parseColor('color-mix(in srgb, red, blue 40%)'), { r: 0.6, g: 0, b: 0.4, a: 1 });
   closeColor(parseColor('color-mix(in srgb, red 50%, transparent 50%)'), { r: 1, g: 0, b: 0, a: 0.5 });
-  // sum < 100 scales alpha-mix (CSS Color 5 alpha multiplier); weights
-  // renormalise to 50/50, alpha halves. Channels stay saturated premultiplied.
-  closeColor(parseColor('color-mix(in srgb, red 25%, blue 25%)'), { r: 1, g: 0, b: 1, a: 0.5 });
+  // CSS Color 5 §3.5: percentages summing to !=100% are normalized to sum
+  // 100% (here 25/25 -> 50/50 weights); when sum < 100% the resulting alpha
+  // is multiplied by sum/100. Premultiplied interpolation (§12.3) of the
+  // renormalized weights gives (0.5,0,0.5) at alpha 1, then alpha x0.5.
+  closeColor(parseColor('color-mix(in srgb, red 25%, blue 25%)'), { r: 0.5, g: 0, b: 0.5, a: 0.5 });
   // percentages before the color token
   closeColor(parseColor('color-mix(in srgb, 30% red, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
   // function + hex/named sides and case-insensitivity

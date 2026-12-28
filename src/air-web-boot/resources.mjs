@@ -23,7 +23,15 @@
  *   `Content-Type` header (Wasm source-phase imports) and string `fetchText`
  *   results stay strings. An optional `maxBytes` cap (config `maxBytes` and/or
  *   per-call `meta.maxBytes`, enforced per caller with the stricter limit) is the
- *   only added failure mode.
+ *   only added failure mode. Every loader call is tracked as pending until it
+ *   settles (M1291): `getPending()` reports the in-flight count, `track(promise)`
+ *   registers external loads (e.g. a font/image batch) in the same set, and
+ *   `whenReady({ timeoutMs })` resolves `{ timedOut, pending }` once the tracked
+ *   set drains or — when `timeoutMs` (or config `readyTimeoutMs`) is given and
+ *   expires first — resolves `{ timedOut: true, pending }` instead of hanging
+ *   readiness forever on a never-settling fetch. Tracking handlers never turn a
+ *   tracked rejection into an unhandled rejection; ownership stays with the
+ *   caller awaiting the original promise.
  * - `mapWithConcurrency(items, worker, { concurrency = 6, required = false })`:
  *   bounded parallel worker pool with input-ordered results and per-item failure
  *   isolation (`{ status: 'fulfilled' | 'rejected', ... }`); `required: true`
@@ -33,7 +41,8 @@
  *   injected `fetchBytes` / `fetch` / `env.fetch` / `fetchText`. Faces sharing a
  *   file URL fetch & read bytes once per URL (bounded per-fetcher cache of successes
  *   plus in-flight Promise dedup; failures are never cached so retries work), with
- *   non-shared byte buffers per face. Optional faces fail open into `.skipped` /
+ *   non-shared byte buffers per face and `maxBytes` enforced per caller against
+ *   the shared bytes (M1291). Optional faces fail open into `.skipped` /
  *   `.errors`; `required: true` (per face or batch) fails closed. Non-ok HTTP
  *   statuses (`RESOURCE_FETCH_FAILED`) and `maxBytes` overflow (`RESOURCE_TOO_LARGE`)
  *   are rejected before decoding downstream. Supports additive `usedFamilies` /
@@ -403,11 +412,84 @@ export function createResourceLoader(config) {
     return enforceScriptByteLimit(shared ? copySharedScriptValue(normalized) : normalized, url, meta, shared);
   }
 
+  // Pending-load tracking lives alongside the in-flight dedup map so
+  // `whenReady()` can report readiness without re-tracking raw promises:
+  // every public loader call registers one settle-blind tracking entry
+  // (failures count as settled for readiness and stay owned by the caller),
+  // plus `track()` lets callers register external loads (font/image
+  // batches) in the same set. A shared (deduped) raw fetch is counted once
+  // per caller even though its presence in `inFlight` is single.
+  const pendingLoads = new Set();
+  const readyWaiters = new Set();
+  const defaultReadyTimeoutMs = positiveLimit(safeGet(opts, 'readyTimeoutMs'));
+
+  function settleTracked(tracked) {
+    if (!pendingLoads.delete(tracked)) return;
+    if (pendingLoads.size !== 0) return;
+    for (const waiter of Array.from(readyWaiters)) {
+      readyWaiters.delete(waiter);
+      cancelBoundTimer(waiter.timer);
+      waiter.resolve({ timedOut: false, pending: 0 });
+    }
+  }
+
+  function track(promiseLike) {
+    const tracked = Promise.resolve(promiseLike);
+    pendingLoads.add(tracked);
+    tracked.then(
+      () => settleTracked(tracked),
+      () => settleTracked(tracked),
+    );
+    return promiseLike;
+  }
+
+  function whenReady(options) {
+    const opts = isObjectLike(options) ? options : {};
+    const timeoutMs = safeGet(opts, 'timeoutMs') !== undefined && safeGet(opts, 'timeoutMs') !== null
+      ? positiveLimit(safeGet(opts, 'timeoutMs'))
+      : defaultReadyTimeoutMs;
+    if (pendingLoads.size === 0) return Promise.resolve({ timedOut: false, pending: 0 });
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      readyWaiters.add(waiter);
+      if (timeoutMs !== null) {
+        waiter.timer = scheduleBoundTimer(() => {
+          if (!readyWaiters.delete(waiter)) return;
+          resolve({ timedOut: true, pending: pendingLoads.size });
+        }, timeoutMs);
+      }
+    });
+  }
+
+  function fetchTextTracked(url) {
+    const pending = fetchText(url);
+    track(pending);
+    return pending;
+  }
+
+  function fetchBytesTracked(url, meta) {
+    const pending = fetchBytes(url, meta);
+    track(pending);
+    return pending;
+  }
+
+  function loadScriptBytesTracked(url, meta) {
+    const pending = loadScriptBytes(url, meta);
+    track(pending);
+    return pending;
+  }
+
   return {
     hasAnyLoader,
-    fetchText,
-    fetchBytes,
-    loadScriptBytes,
+    fetchText: fetchTextTracked,
+    fetchBytes: fetchBytesTracked,
+    loadScriptBytes: loadScriptBytesTracked,
+    track,
+    whenReady,
+    getPending: () => pendingLoads.size,
+    // Legacy shape `{ text, bytes, script }` is preserved exactly; the
+    // pending count is exposed via getPending() / whenReady() instead, so
+    // strict deep-equal consumers of getStats() never break (M1291).
     getStats: () => ({ ...calls }),
   };
 }
@@ -917,16 +999,24 @@ function fontUrlFromEntry(entry) {
 
 function resolveFontUrl(rawUrl, baseUrl) {
   if (typeof rawUrl !== 'string') return null;
-  let target = rawUrl.trim();
+  const target = rawUrl.trim();
   if (!target) return null;
   if (target.slice(0, 5).toLowerCase() === 'data:') return target;
-  if (!target.startsWith('/') && !target.startsWith('//') && !URL_SCHEME_RE.test(target) && /[/\\]/.test(target) === false && /\.(ttf|otf|ttc|woff2?)(?:[?#]|$)/i.test(target)) {
-    target = `/fonts/${target}`;
+  const base = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+  // Without a base there is nothing to resolve against: keep relative
+  // references verbatim for the fetcher instead of rebasing them onto the
+  // origin root (M1291: `assets/icon.png` / `../fonts/x.woff2` must not
+  // become wrong absolute paths).
+  if (base === '') return target;
+  let rewritten = target;
+  if (!rewritten.startsWith('/') && !rewritten.startsWith('//') && !URL_SCHEME_RE.test(rewritten) && /[/\\]/.test(rewritten) === false && /\.(ttf|otf|ttc|woff2?)(?:[?#]|$)/i.test(rewritten)) {
+    rewritten = `/fonts/${rewritten}`;
   }
-  if (typeof baseUrl === 'string' && baseUrl.trim() !== '') {
-    try { return resolveUrl(target, baseUrl.trim()); } catch { return target; }
+  try {
+    return resolveUrl(rewritten, base) || target;
+  } catch {
+    return target;
   }
-  return target;
 }
 
 /**
@@ -1152,6 +1242,53 @@ function assertFontWithinLimit(bytes, url, maxBytes) {
   return bytes;
 }
 
+// M1291: readiness budgets use real host timers via `globalThis`, mirroring
+// images.mjs `raceLegTimeout` / boot's decode race — an injected virtual
+// clock could stall while media is gated, defeating the bound exactly when
+// needed. A host without timers simply gets no timeout bound.
+function scheduleBoundTimer(callback, timeoutMs) {
+  try {
+    const timer = globalThis.setTimeout(callback, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  } catch {
+    return null;
+  }
+}
+
+function cancelBoundTimer(timer) {
+  if (timer === null || timer === undefined) return;
+  try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+}
+
+function batchTimeoutMs(opts) {
+  const explicit = safeGet(opts, 'timeoutMs');
+  if (explicit !== undefined && explicit !== null) return positiveLimit(explicit);
+  const alias = safeGet(opts, 'readyTimeoutMs');
+  return alias !== undefined && alias !== null ? positiveLimit(alias) : null;
+}
+
+function raceWithTimeout(promise, timeoutMs, url) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = scheduleBoundTimer(() => {
+      const ageHint = timeoutMs === null ? '' : ` after ${timeoutMs}ms`;
+      resolve({ timedOut: true, error: makeResourceError('RESOURCE_TIMEOUT', `resource load timed out${ageHint} for ${url}`, { url }) });
+    }, timeoutMs);
+  });
+  Promise.resolve(promise).then(
+    () => cancelBoundTimer(timer),
+    () => cancelBoundTimer(timer),
+  );
+  return Promise.race([
+    Promise.resolve(promise).then(
+      (value) => ({ timedOut: false, value }),
+      (error) => ({ timedOut: false, error }),
+    ),
+    timeout,
+  ]);
+}
+
 async function fetchFontBytesShared(url, meta, opts, dedupState) {
   const callerMax = fontEffectiveMaxBytes(meta, opts, DEFAULT_MAX_FONT_BYTES);
   const useCache = safeGet(opts, 'cache') !== false;
@@ -1166,6 +1303,10 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
   const bucket = useCache ? (explicitBucket || cacheBucketFor(fetchKey)) : null;
 
   if (dedupState && dedupState.bytePromises.has(url)) {
+    // Shared in-flight fetch: `maxBytes` is enforced per caller against the
+    // shared bytes (M1291), so a strict first caller must not poison a
+    // looser sibling with its own limit (the raw fetch below is cached
+    // under no limit at all).
     return dedupState.bytePromises.get(url).then((bytes) => assertFontWithinLimit(bytes, url, callerMax));
   }
   if (bucket && bucket.has(url)) {
@@ -1174,6 +1315,9 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
 
   // Defer fetcher invocation by one microtask so the in-flight entry is placed
   // into `bytePromises` synchronously before any sibling worker can check it.
+  // The shared fetch is byte-limit-agnostic: each caller re-checks its own
+  // cap against the result (M1291), so whichever sibling starts the fetch
+  // cannot impose its stricter limit on the rest of the dedup group.
   const pending = Promise.resolve().then(async () => {
     let value;
     if (fetchBytesFn) {
@@ -1188,7 +1332,7 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
     if (typeof value === 'string') {
       throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `font fetch returned text string instead of bytes for ${url}`, { url });
     }
-    const bytes = await responseToBytes(value, url, callerMax);
+    const bytes = await responseToBytes(value, url, null);
     if (bytes.byteLength === 0) {
       throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `empty font payload for ${url}`, { url });
     }
@@ -1206,7 +1350,9 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
     (bytes) => { rememberBytes(bucket, url, bytes); },
     () => { if (bucket && bucket.has(url)) bucket.delete(url); },
   );
-  return pending;
+  // The originating caller applies its own cap against the shared bytes;
+  // siblings arriving through the dedup map above re-check independently.
+  return pending.then((bytes) => assertFontWithinLimit(bytes, url, callerMax));
 }
 
 /**
@@ -1215,6 +1361,17 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
  * records. An array of bare URL strings is NOT accepted as descriptors
  * (each string entry is reported `invalid-entry`); pass `{ family, url }`
  * descriptors or a manifest URL instead.
+ *
+ * A descriptor with neither inline `bytes` nor any URL field (`url`/`src`/
+ * `href`/`file`/`path` per `fontUrlFromEntry`) is reported `missing-source`
+ * (never fetched). Relative descriptor URLs resolve against
+ * `options.baseUrl` via `resolveUrl`; without a base they stay verbatim.
+ * `options.timeoutMs` / `options.readyTimeoutMs` optionally race the whole
+ * batch (M1291) and — once the budget expires — fail open into the usual
+ * `.skipped`/`.errors` shape (reason `fetch-failed`, `RESOURCE_TIMEOUT`)
+ * instead of hanging readiness forever; `required: true` still fails closed
+ * by rejecting with `RESOURCE_TIMEOUT`. An abandoned in-flight fetch may
+ * settle later without unhandled rejection (its bytes are not delivered).
  *
  * Safe defaults without caller plumbing:
  *  - bounded-concurrency parallel fetches (default concurrency 6);
@@ -1370,8 +1527,16 @@ export async function loadFontFaces(source, options = undefined) {
       if (!resolvedUrl) {
         return failOne(makeResourceError('RESOURCE_INVALID_PAYLOAD', `font face "${family}" has neither bytes nor url`), 'missing-source');
       }
+      const timeoutMs = batchTimeoutMs(opts);
       try {
-        bytes = await fetchFontBytesShared(resolvedUrl, entry, opts, dedupState);
+        const fetched = timeoutMs !== null
+          ? await raceWithTimeout(fetchFontBytesShared(resolvedUrl, entry, opts, dedupState), timeoutMs, resolvedUrl)
+          : { timedOut: false, value: await fetchFontBytesShared(resolvedUrl, entry, opts, dedupState) };
+        if (fetched.timedOut) {
+          return failOne(fetched.error, 'fetch-failed');
+        }
+        if (fetched.error) throw fetched.error;
+        bytes = fetched.value;
       } catch (err) {
         return failOne(err, safeGet(err, 'code') === 'RESOURCE_TOO_LARGE' ? 'too-large' : 'fetch-failed');
       }
@@ -1435,6 +1600,13 @@ export const loadFontFaceManifest = loadFontFaces;
  * throws on failure when `options.required === true`,
  * `options.failClosed === true`, a source item is `required: true`, or
  * `options.settle === false`.
+ *
+ * Relative URLs resolve against `options.baseUrl` (M1291); without a base
+ * they stay verbatim. `options.timeoutMs` (alias `readyTimeoutMs`) races
+ * each item and, on expiry, fails that item open (`RESOURCE_TIMEOUT`) into
+ * the usual per-item result instead of hanging readiness forever;
+ * `required` items still throw. An abandoned fetch may settle later without
+ * unhandled rejection (its bytes are not delivered).
  */
 export async function loadImageBatch(sources, options = {}) {
   const opts = isObjectLike(options) ? options : {};
@@ -1452,8 +1624,13 @@ export async function loadImageBatch(sources, options = {}) {
     const url = rawUrl ? resolveFontUrl(rawUrl, baseUrl) : null;
     try {
       if (!url) throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `image source at index ${index} has no URL`);
-      const bytes = await fetchFontBytesShared(url, src, opts, dedupState);
-      results[index] = { url, src, index, ok: true, bytes: new Uint8Array(bytes) };
+      const timeoutMs = batchTimeoutMs(opts);
+      const fetched = timeoutMs !== null
+        ? await raceWithTimeout(fetchFontBytesShared(url, src, opts, dedupState), timeoutMs, url)
+        : { timedOut: false, value: await fetchFontBytesShared(url, src, opts, dedupState) };
+      if (fetched.timedOut) throw fetched.error;
+      if (fetched.error) throw fetched.error;
+      results[index] = { url, src, index, ok: true, bytes: new Uint8Array(fetched.value) };
     } catch (err) {
       const itemRequired = requiredAll || (src && typeof src === 'object' && safeGet(src, 'required') === true);
       if (itemRequired || safeGet(opts, 'settle') === false) throw err;

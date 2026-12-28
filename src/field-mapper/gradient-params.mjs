@@ -1,6 +1,16 @@
-// CSS linear-gradient parsing and parameter-row packing.
-// Encoding is bit-compatible with prototypes/batch/param-table.mjs (rowKind 0x01, 128 f32 per row):
-// stops are stored at slots 13..52 as [r,g,b,a,posPx] with positions in pixels along the gradient line.
+// CSS linear/radial-gradient parsing and parameter-row packing.
+// Encoding is bit-compatible with prototypes/batch/param-table.mjs (128 f32 per row):
+// linear (rowKind 0x01): stops at slots 13..52 as [r,g,b,a,posPx] in pixels along the gradient line.
+// radial (rowKind 0x02, docs/03 §3.4): slots 6..7=center (normalized [0..1] fractions),
+// 8..9=radii (CSS px), 10=originOffsetY slot reused (0), 11=repeat (normalized last-stop
+// fraction for repeating-*, else 0), 12=stopCount, stops at 13.. as [r,g,b,a,pos] where
+// pos is the normalized elliptical distance t (0..1; percent stops exact, px/calc stops
+// pre-divided by rx — exact for circles, approximate on y-extremes for ellipses since a
+// px ray length maps to t direction-dependently; consumers must read pos as t).
+// Consumer status (M1255 R1): the batch prototype shaders still read 0x02 rows as linear
+// (slots 6..7 dir, 8 len, stops in px) and the prototype decodeGradientRow throws on
+// 0x02. decodeGradientRow here (re-export below) dispatches 0x02 to the radial decoder;
+// style-to-slots gates radial emission behind ctx.gradientConsumerSupportsRadial.
 
 import {
   PARAM_ROW_FLOATS,
@@ -10,9 +20,10 @@ import {
   MAX_GRADIENT_STOPS,
   buildGradientSpec,
   encodeGradientRow,
-  decodeGradientRow,
+  decodeGradientRow as decodeLinearGradientRow,
 } from '../../prototypes/batch/param-table.mjs';
 import {
+  NAMED_COLORS,
   normalizeNewlines,
   extractFunctionCall,
   splitTopLevel,
@@ -32,7 +43,6 @@ export {
   MAX_GRADIENT_STOPS,
   buildGradientSpec,
   encodeGradientRow,
-  decodeGradientRow,
 };
 
 const ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|turn|rad|grad)$/i;
@@ -572,6 +582,462 @@ function gradientParseCtx(prevColorResolver, options) {
   return merged;
 }
 
+// ---- Radial gradients (M1255) ----
+
+const RADIAL_SHAPES = new Set(['circle', 'ellipse']);
+const RADIAL_EXTENTS = new Set(['closest-side', 'farthest-side', 'closest-corner', 'farthest-corner']);
+const RADIAL_POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
+const RADIAL_SIZE_PCT_RE = new RegExp(`^(${STOP_NUM_SRC})%$`, 'i');
+const RADIAL_SIZE_PX_RE = new RegExp(`^(${STOP_NUM_SRC})px$`, 'i');
+// Leading tokens that are unambiguously a color stop, never a preamble:
+// mirroring extractLeadingColorToken, a leading color function / hex /
+// currentColor keyword short-circuits the preamble probe (probe-and-throw
+// misclassified `currentColor 0%` as a preamble when no ctx.currentColor
+// was supplied, unlike linear which defers via needsCurrentColor).
+const RADIAL_COLOR_START_RE = /^(?:#|currentcolor\b|transparent\b|rgb[a]?\s*\(|hsl[a]?\s*\(|hwb\s*\(|oklch\s*\(|oklab\s*\(|lab\s*\(|lch\s*\(|color\s*\(|color-mix\s*\(|var\s*\()/i;
+const RADIAL_COLOR_FN_WORDS = new Set(['rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'oklch', 'oklab', 'lab', 'lch', 'color', 'color-mix', 'var']);
+
+function parseRadialSizeToken(token, label) {
+  const t = token.trim();
+  if (t === '0') return { percent: 0, px: 0 };
+  const pct = RADIAL_SIZE_PCT_RE.exec(t);
+  if (pct) return { percent: toFiniteNumber(pct[1], `${label} size`) / 100, px: null };
+  const px = RADIAL_SIZE_PX_RE.exec(t);
+  if (px) return { percent: null, px: toFiniteNumber(px[1], `${label} size`) };
+  if (/var\(/i.test(t) || MATH_FN_RE.test(t)) return { percent: null, px: null, symbolic: t };
+  throw new RangeError(`radial-gradient: unsupported size '${token}' (expected % or px)`);
+}
+
+function parseRadialPositionPhrase(words) {
+  const center = [0.5, 0.5];
+  const localPx = [null, null];
+  let xSet = false;
+  let ySet = false;
+  let pendingAxis = null;
+  const tokens = [];
+  for (const w of words) tokens.push(w);
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const low = tok.toLowerCase();
+    const takeOffset = () => {
+      if (i + 1 >= tokens.length) return null;
+      const nxt = tokens[i + 1];
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px)?$/i.test(nxt) || /var\(|^(?:calc|clamp|min|max)\(/i.test(nxt) || nxt === '0') {
+        i += 1;
+        return nxt;
+      }
+      return null;
+    };
+    if (low === 'center') { i += 1; continue; }
+    if (low === 'left') {
+      const off = takeOffset();
+      if (off !== null && off.endsWith('%')) center[0] = toFiniteNumber(off.slice(0, -1), 'radial at x') / 100;
+      else if (off !== null && /px$/i.test(off)) localPx[0] = toFiniteNumber(off.replace(/px$/i, ''), 'radial at x');
+      else if (off !== null) localPx[0] = toFiniteNumber(off, 'radial at x');
+      else center[0] = 0;
+      xSet = true; i += 1; continue;
+    }
+    if (low === 'right') {
+      const off = takeOffset();
+      if (off !== null && off.endsWith('%')) center[0] = 1 - toFiniteNumber(off.slice(0, -1), 'radial at x') / 100;
+      else if (off !== null && /px$/i.test(off)) localPx[0] = toFiniteNumber(off.replace(/px$/i, ''), 'radial at x') * -1;
+      else if (off !== null) localPx[0] = -toFiniteNumber(off, 'radial at x');
+      else center[0] = 1;
+      xSet = true; i += 1; continue;
+    }
+    if (low === 'top') {
+      const off = takeOffset();
+      if (off !== null && off.endsWith('%')) center[1] = toFiniteNumber(off.slice(0, -1), 'radial at y') / 100;
+      else if (off !== null && /px$/i.test(off)) localPx[1] = toFiniteNumber(off.replace(/px$/i, ''), 'radial at y');
+      else if (off !== null) localPx[1] = toFiniteNumber(off, 'radial at y');
+      else center[1] = 0;
+      ySet = true; i += 1; continue;
+    }
+    if (low === 'bottom') {
+      const off = takeOffset();
+      if (off !== null && off.endsWith('%')) center[1] = 1 - toFiniteNumber(off.slice(0, -1), 'radial at y') / 100;
+      else if (off !== null && /px$/i.test(off)) localPx[1] = toFiniteNumber(off.replace(/px$/i, ''), 'radial at y') * -1;
+      else if (off !== null) localPx[1] = -toFiniteNumber(off, 'radial at y');
+      else center[1] = 1;
+      ySet = true; i += 1; continue;
+    }
+    if (pendingAxis === null) pendingAxis = xSet ? 'y' : 'x';
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(tok)) {
+      const v = toFiniteNumber(tok.slice(0, -1), 'radial at') / 100;
+      if (pendingAxis === 'x' && !xSet) { center[0] = v; xSet = true; pendingAxis = 'y'; }
+      else if (!ySet) { center[1] = v; ySet = true; }
+      else if (!xSet) { center[0] = v; xSet = true; }
+    } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)px$/i.test(tok) || tok === '0') {
+      const v = tok === '0' ? 0 : toFiniteNumber(tok.replace(/px$/i, ''), 'radial at');
+      if (pendingAxis === 'x' && !xSet) { localPx[0] = v; xSet = true; pendingAxis = 'y'; }
+      else if (!ySet) { localPx[1] = v; ySet = true; }
+      else if (!xSet) { localPx[0] = v; xSet = true; }
+    } else {
+      throw new RangeError(`radial-gradient: unsupported position token '${tok}'`);
+    }
+    i += 1;
+  }
+  return { center, centerPx: localPx, xSet, ySet };
+}
+
+export function parseRadialGradient(css, ctx) {
+  if (typeof css !== 'string') throw new TypeError(`parseRadialGradient: expected CSS string, got ${typeof css}`);
+  const label = (ctx && ctx.label) || 'radial-gradient';
+  const fn = extractFunctionCall(normalizeNewlines(css).trim());
+  if (!fn) throw new RangeError(`${label}: expected a complete radial-gradient(...) function, got ${JSON.stringify(css)}`);
+  if (fn.name !== 'radial-gradient' && fn.name !== 'repeating-radial-gradient') {
+    throw new RangeError(`${label}: unsupported gradient function '${fn.name}(...)' (expected radial-gradient)`);
+  }
+  const repeating = fn.name === 'repeating-radial-gradient';
+  const rawParts = splitTopLevel(fn.args, ',');
+  if (rawParts.length < 2 || rawParts.some((p) => p === '')) {
+    throw new RangeError(`${label}: radial-gradient requires at least 2 non-empty color stops`);
+  }
+  let shape = 'ellipse';
+  let extent = 'farthest-corner';
+  let sizeTokens = [];
+  let center = [0.5, 0.5];
+  let centerPx = [null, null];
+  let stopParts = rawParts;
+  const firstWords = splitTopLevelWords(rawParts[0].trim());
+  const firstToken = (extractLeadingColorToken(rawParts[0], `${label}.stops[0]`).colorToken || '').trim();
+  const firstTokenLower = firstToken.toLowerCase();
+  const firstIsColorFn = RADIAL_COLOR_FN_WORDS.has(firstTokenLower.replace(/\(.*$/, '').trim())
+    || /^(?:rgb|rgba|hsl|hsla|hwb|oklch|oklab|lab|lch|color|color-mix|var)\s*\(/i.test(firstToken);
+  const startsWithColor = firstToken.startsWith('#')
+    || firstTokenLower === 'currentcolor'
+    || firstTokenLower === 'transparent'
+    || firstIsColorFn
+    || RADIAL_COLOR_START_RE.test(rawParts[0].trim())
+    || Object.prototype.hasOwnProperty.call(NAMED_COLORS, firstTokenLower);
+  const isPreamble = !startsWithColor && firstWords.some((w) => {
+    const l = w.toLowerCase();
+    return RADIAL_SHAPES.has(l) || RADIAL_EXTENTS.has(l) || l === 'at' || RADIAL_POSITION_KEYWORDS.has(l) || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px)$/i.test(w);
+  }) && (() => {
+    try { parseColor(firstWords[0], { ...(ctx || {}), label: 'probe' }); return false; } catch { return true; }
+  })();
+  if (isPreamble) {
+    const preambleWords = splitTopLevelWords(rawParts[0].trim());
+    const atIdx = preambleWords.findIndex((w) => w.toLowerCase() === 'at');
+    const shapeWords = atIdx >= 0 ? preambleWords.slice(0, atIdx) : preambleWords;
+    const posWords = atIdx >= 0 ? preambleWords.slice(atIdx + 1) : [];
+    for (const w of shapeWords) {
+      const l = w.toLowerCase();
+      if (RADIAL_SHAPES.has(l)) shape = l;
+      else if (RADIAL_EXTENTS.has(l)) extent = l;
+      else sizeTokens.push(w);
+    }
+    if (posWords.length) {
+      const parsed = parseRadialPositionPhrase(posWords);
+      center = parsed.center;
+      centerPx = parsed.centerPx.slice();
+    }
+    stopParts = rawParts.slice(1);
+  }
+  const maxStops = validatedMaxStops(ctx ? ctx.maxStops : undefined, label);
+  if (stopParts.length < 2) throw new RangeError(`${label}: expected at least 2 color stops, got ${stopParts.length}`);
+  if (maxStops !== null && stopParts.length > maxStops) {
+    throw new RangeError(`${label}: stop count ${stopParts.length} exceeds maxStops ${maxStops}`);
+  }
+  const entries = [];
+  stopParts.forEach((part, stopIndex) => {
+    const { colorToken, rest } = extractLeadingColorToken(part, `${label}.stops[${stopIndex}]`);
+    const positionTokens = rest ? splitTopLevelWords(rest) : [];
+    if (positionTokens.length > 2) throw new RangeError(`${label}.stops[${stopIndex}]: at most 2 positions allowed, got ${positionTokens.length}`);
+    const isCurrent = colorToken.trim().toLowerCase() === 'currentcolor';
+    let color = null;
+    let needsCurrentColor = false;
+    if (isCurrent && (!ctx || ctx.currentColor === undefined || ctx.currentColor === null)) needsCurrentColor = true;
+    else color = parseColor(colorToken, { ...ctx, label: `${label}.stops[${stopIndex}].color` });
+    const positions = positionTokens.length ? positionTokens.map((tok) => parseStopPositionToken(tok, `${label}.stops[${stopIndex}]`)) : [{ posKind: 'none', posPercent: null, posPxValue: null, posRaw: null }];
+    for (const pos of positions) entries.push({ color: color ? color.slice() : null, colorRaw: colorToken, needsCurrentColor, ...pos });
+  });
+  if (entries.length < 2) throw new RangeError(`${label}: expected at least 2 expanded stops`);
+  if (maxStops !== null && entries.length > maxStops) throw new RangeError(`${label}: expanded stop count ${entries.length} exceeds maxStops ${maxStops}`);
+  const hasPx = entries.some((e) => e.posKind === 'px' || e.posKind === 'calc');
+  const normPositions = hasPx ? null : resolveNormalizedPositions(entries, 1);
+  const stops = entries.map((entry, idx) => {
+    const pos = normPositions ? normPositions[idx] : (entry.posKind === 'percent' ? entry.posPercent : (entry.posKind === 'px' && entry.posPxValue === 0 ? 0 : null));
+    return Object.freeze({
+      color: entry.color ? Object.freeze(entry.color.slice()) : null,
+      colorRaw: entry.colorRaw,
+      needsCurrentColor: entry.needsCurrentColor,
+      pos,
+      posNorm: pos,
+      posPercent: entry.posPercent,
+      posPx: entry.posPxValue,
+      posKind: entry.posKind,
+      posRaw: entry.posRaw !== undefined ? entry.posRaw : null,
+    });
+  });
+  const radiiPx = [null, null];
+  const radiiPercent = [null, null];
+  for (let i = 0; i < Math.min(2, sizeTokens.length); i += 1) {
+    const s = parseRadialSizeToken(sizeTokens[i], label);
+    if (s.symbolic) { /* deferred to spec: percent/px unresolved */ }
+    radiiPx[i] = s.px;
+    radiiPercent[i] = s.percent;
+  }
+  return Object.freeze({
+    type: fn.name,
+    repeating,
+    shape,
+    extent,
+    center: Object.freeze(center.slice()),
+    centerPx: Object.freeze(centerPx.slice()),
+    radiiPx: Object.freeze(radiiPx),
+    radiiPercent: Object.freeze(radiiPercent),
+    stops: Object.freeze(stops),
+    stopCount: stops.length,
+    _entries: Object.freeze(entries.map((entry) => Object.freeze({ ...entry, color: entry.color ? Object.freeze(entry.color.slice()) : null }))),
+  });
+}
+
+function radialRadiiFor(parsed, box, center) {
+  const [boxW, boxH] = box;
+  const cxAbs = center[0] * boxW;
+  const cyAbs = center[1] * boxH;
+  const dxL = Math.max(0, cxAbs);
+  const dxR = Math.max(0, boxW - cxAbs);
+  const dyT = Math.max(0, cyAbs);
+  const dyB = Math.max(0, boxH - cyAbs);
+  const extent = parsed.extent || 'farthest-corner';
+  const shape = parsed.shape || 'ellipse';
+  let rx;
+  let ry;
+  const rp = parsed.radiiPx || [null, null];
+  const rPct = parsed.radiiPercent || [null, null];
+  const hasExplicit = (rp[0] !== null && rp[0] !== undefined) || (rPct[0] !== null && rPct[0] !== undefined);
+  if (hasExplicit) {
+    rx = rp[0] !== null && rp[0] !== undefined ? rp[0] : (rPct[0] * boxW);
+    ry = rp[1] !== null && rp[1] !== undefined ? rp[1] : (rp[0] !== null && rp[0] !== undefined ? rp[0] : (rPct[1] !== null && rPct[1] !== undefined ? rPct[1] * boxH : (rPct[0] * boxH)));
+    if (shape === 'circle' && (rp[1] === null || rp[1] === undefined) && (rPct[1] === null || rPct[1] === undefined)) ry = rx;
+  } else if (shape === 'circle') {
+    let r;
+    if (extent === 'closest-side') r = Math.min(dxL, dxR, dyT, dyB);
+    else if (extent === 'farthest-side') r = Math.max(dxL, dxR, dyT, dyB);
+    else {
+      const cs = [Math.hypot(dxL, dyT), Math.hypot(dxL, dyB), Math.hypot(dxR, dyT), Math.hypot(dxR, dyB)];
+      r = extent === 'closest-corner' ? Math.min(...cs) : Math.max(...cs);
+    }
+    rx = r; ry = r;
+  } else if (extent === 'closest-side') { rx = Math.min(dxL, dxR); ry = Math.min(dyT, dyB); }
+  else if (extent === 'farthest-side') { rx = Math.max(dxL, dxR); ry = Math.max(dyT, dyB); }
+  else {
+    const baseRx = extent === 'closest-corner' ? Math.min(dxL, dxR) : Math.max(dxL, dxR);
+    const baseRy = extent === 'closest-corner' ? Math.min(dyT, dyB) : Math.max(dyT, dyB);
+    const sRx = baseRx > 0 ? baseRx : 1;
+    const sRy = baseRy > 0 ? baseRy : 1;
+    const scales = [[dxL, dyT], [dxL, dyB], [dxR, dyT], [dxR, dyB]].map((q) => Math.hypot(q[0] / sRx, q[1] / sRy));
+    const k = extent === 'closest-corner' ? Math.min(...scales) : Math.max(...scales);
+    rx = baseRx * k; ry = baseRy * k;
+  }
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) throw new RangeError('radial-gradient: non-finite radii');
+  return [Math.max(rx, 0), Math.max(ry, 0)];
+}
+
+function buildRadialSpecFromParsed(parsed, prevColorResolver, options = {}) {
+  let resolver = prevColorResolver;
+  let opts = options || {};
+  if (Array.isArray(resolver) || ArrayBuffer.isView(resolver)) {
+    opts = typeof opts === 'object' && opts !== null && !Array.isArray(opts) ? { ...opts, box: opts.box || resolver } : { box: resolver };
+    resolver = undefined;
+  } else if (resolver && typeof resolver === 'object' && typeof resolver !== 'function') {
+    const looksLikeCtx = resolver.box !== undefined || resolver.boxW !== undefined || resolver.width !== undefined
+      || resolver.currentColor !== undefined || resolver.currentColorRaw !== undefined || resolver.resolveColor !== undefined
+      || resolver.vars !== undefined || resolver.resolveVar !== undefined || resolver.resolveCalc !== undefined;
+    if (looksLikeCtx) opts = { ...resolver, ...opts };
+  }
+  const ctx = opts.ctx || opts;
+  const { box, explicit } = normalizeBoxInput(opts.box !== undefined ? opts.box : (opts.boxSize !== undefined ? opts.boxSize : opts.boxRect));
+  const center = (parsed.centerPx && parsed.centerPx.some((v) => v !== null && v !== undefined))
+    ? [parsed.centerPx[0] !== null && parsed.centerPx[0] !== undefined ? (parsed.centerPx[0] < 0 ? 1 + parsed.centerPx[0] / box[0] : parsed.centerPx[0] / box[0]) : parsed.center[0],
+       parsed.centerPx[1] !== null && parsed.centerPx[1] !== undefined ? (parsed.centerPx[1] < 0 ? 1 + parsed.centerPx[1] / box[1] : parsed.centerPx[1] / box[1]) : parsed.center[1]]
+    : parsed.center.slice();
+  const radii = radialRadiiFor(parsed, box, center);
+  if (!(radii[0] > 0) && !(radii[1] > 0)) throw new RangeError('radial-gradient: radii must be positive');
+  let colorResolverFn = null;
+  let currentColor = ctx.currentColor !== undefined ? ctx.currentColor : ctx.currentColorRaw;
+  if (typeof resolver === 'function') colorResolverFn = resolver;
+  else if (typeof resolver === 'string' || Array.isArray(resolver) || ArrayBuffer.isView(resolver)) currentColor = resolver;
+  else if (resolver && typeof resolver === 'object') {
+    if (typeof resolver.resolveColor === 'function') colorResolverFn = (token, info) => resolver.resolveColor(token, info);
+    else if (typeof resolver.get === 'function') colorResolverFn = (token) => resolver.get(token);
+    if (currentColor === undefined) currentColor = resolver.currentColor !== undefined ? resolver.currentColor : resolver.currentColorRaw;
+  }
+  if (colorResolverFn === null && typeof ctx.resolveColor === 'function') colorResolverFn = ctx.resolveColor;
+  const colorCtx = { currentColor, vars: ctx.vars, resolveVar: ctx.resolveVar, resolveCalc: ctx.resolveCalc };
+  const rawEntries = parsed._entries || parsed.stops.map((s) => ({
+    color: s.color, colorRaw: s.colorRaw, needsCurrentColor: s.needsCurrentColor,
+    posKind: s.posKind !== undefined && s.posKind !== null ? s.posKind : (s.posPercent !== null ? 'percent' : (s.posPx !== null ? 'px' : 'none')),
+    posPercent: s.posPercent, posPxValue: s.posPx, posRaw: s.posRaw !== undefined ? s.posRaw : null,
+  }));
+  const entries = rawEntries.map((entry) => ({ ...entry, color: entry.color ? entry.color.slice() : null }));
+  const resolvedColors = entries.map((entry, index) => {
+    if (entry.color && !entry.needsCurrentColor) return entry.color;
+    const token = entry.colorRaw;
+    if (colorResolverFn) {
+      let custom;
+      for (let depth = 0; depth < 4; depth += 1) {
+        const out = colorResolverFn(token, { index, stop: Object.freeze({ ...entry, color: entry.color ? Object.freeze(entry.color.slice()) : null }), currentColor, gradient: parsed });
+        if (out === undefined || out === null) break;
+        if (typeof out === 'string' && out.trim().toLowerCase() === 'currentcolor') {
+          if (currentColor !== undefined && currentColor !== null) return parseColor(String(out), { ...colorCtx, label: `gradient stop[${index}]` });
+          custom = out; continue;
+        }
+        if (typeof out === 'string') return parseColor(out, { ...colorCtx, label: `gradient stop[${index}]` });
+        return parseColor(out, { label: `gradient stop[${index}]` });
+      }
+      if (custom !== undefined) throw new Error(`gradient stop[${index}]: color resolver left '${token}' unresolved`);
+    }
+    return parseColor(token, { ...colorCtx, label: `gradient stop[${index}]` });
+  });
+  const rx = radii[0] > 0 ? radii[0] : radii[1];
+  const resolvedEntries = entries.map((entry, index) => {
+    if (entry.posKind !== 'calc') return entry;
+    const px = resolveCalcStopPx(entry, rx, { ...ctx, ...colorCtx }, `gradient stop[${index}]`);
+    return { ...entry, posKind: 'px', posPercent: null, posPxValue: px };
+  });
+  const hasPx = resolvedEntries.some((e) => e.posKind === 'px');
+  const normPositions = hasPx ? resolveNormalizedPositions(resolvedEntries, rx) : resolveNormalizedPositions(resolvedEntries, 1);
+  const requestedMaxStops = validatedMaxStops(opts.maxStops, 'radial-gradient');
+  const maxStops = requestedMaxStops !== null ? requestedMaxStops : MAX_GRADIENT_STOPS;
+  if (resolvedColors.length < 2 || resolvedColors.length > maxStops || maxStops > MAX_GRADIENT_STOPS) {
+    throw new RangeError(`radial-gradient: encoded stop count must be 2..${MAX_GRADIENT_STOPS}, got ${resolvedColors.length}`);
+  }
+  const repeat = parsed.repeating ? Math.max(...normPositions) : 0;
+  if (parsed.repeating && !(repeat > 0)) throw new RangeError('repeating-radial-gradient: repeat span must be positive');
+  return {
+    box: [box[0], box[1]],
+    center,
+    radii,
+    rx: radii[0],
+    ry: radii[1],
+    shape: parsed.shape,
+    extent: parsed.extent,
+    repeat,
+    kind: parsed.repeating ? 1 : 0,
+    repeating: parsed.repeating,
+    stops: resolvedColors.map((color, i) => ({ color: color.slice(), pos: normPositions[i] })),
+  };
+}
+
+export function radialGradientSpec(cssGradient, prevColorResolver, options) {
+  const parsed = typeof cssGradient === 'string'
+    ? parseRadialGradient(cssGradient, gradientParseCtx(prevColorResolver, options))
+    : cssGradient;
+  return buildRadialSpecFromParsed(parsed, prevColorResolver, options);
+}
+
+export function encodeRadialGradientRow(spec) {
+  if (!spec || typeof spec !== 'object') throw new TypeError('encodeRadialGradientRow: expected spec object');
+  const box = spec.box && spec.box.length === 2 ? Array.from(spec.box).map((v, i) => finiteRadial(v, `spec.box[${i}]`)) : null;
+  const center = spec.center && spec.center.length === 2 ? Array.from(spec.center).map((v, i) => finiteRadial(v, `spec.center[${i}]`)) : null;
+  const radii = spec.radii && spec.radii.length === 2 ? Array.from(spec.radii).map((v, i) => finiteRadial(v, `spec.radii[${i}]`)) : null;
+  if (!box || !center || !radii) throw new TypeError('encodeRadialGradientRow: box, center and radii are required');
+  if (!Array.isArray(spec.stops) || spec.stops.length < 2 || spec.stops.length > MAX_GRADIENT_STOPS) {
+    throw new RangeError(`encodeRadialGradientRow: expected 2..${MAX_GRADIENT_STOPS} stops, got ${spec.stops ? spec.stops.length : spec.stops}`);
+  }
+  const repeat = spec.repeat === undefined ? 0 : finiteRadial(spec.repeat, 'spec.repeat');
+  const stopCount = spec.stops.length;
+  const row = new Float32Array(PARAM_ROW_FLOATS);
+  row[GRADIENT_SLOTS.rowKind] = PARAM_ROW_KIND.GRADIENT_RADIAL;
+
+  row[GRADIENT_SLOTS.fieldCount] = stopCount * GRADIENT_SLOTS.stopStride;
+  row[GRADIENT_SLOTS.versionTag] = 1;
+  row[GRADIENT_SLOTS.reserved] = 0;
+  row[GRADIENT_SLOTS.boxW] = box[0];
+  row[GRADIENT_SLOTS.boxH] = box[1];
+  row[6] = center[0];
+  row[7] = center[1];
+  row[8] = radii[0];
+  row[9] = radii[1];
+  row[10] = spec.originOffset && spec.originOffset[1] !== undefined ? finiteRadial(spec.originOffset[1], 'originOffset[1]') : 0;
+  row[GRADIENT_SLOTS.repeat] = repeat;
+  row[GRADIENT_SLOTS.stopCount] = stopCount;
+  for (let i = 0; i < stopCount; i += 1) {
+    const stop = spec.stops[i];
+    if (!stop || !Array.isArray(stop.color) || stop.color.length !== 4) throw new TypeError(`encodeRadialGradientRow: stop[${i}].color must be [r, g, b, a]`);
+    const base = GRADIENT_SLOTS.stopBase + i * GRADIENT_SLOTS.stopStride;
+    for (let c = 0; c < 4; c += 1) row[base + c] = finiteRadial(stop.color[c], `stop[${i}].color[${c}]`);
+    const stopPos = finiteRadial(stop.pos, `stop[${i}].pos`);
+    if (stopPos < 0) throw new RangeError(`stop[${i}].pos must be >= 0, got ${stopPos}`);
+    row[base + 4] = stopPos;
+  }
+  return row;
+}
+
+function finiteRadial(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new RangeError(`${label}: expected finite number, got ${value}`);
+  return value;
+}
+
+export function decodeRadialGradientRow(row) {
+  if (!row || row.length !== PARAM_ROW_FLOATS) throw new RangeError(`decodeRadialGradientRow: expected Float32Array(${PARAM_ROW_FLOATS})`);
+  const rowKind = row[GRADIENT_SLOTS.rowKind];
+  if (rowKind !== PARAM_ROW_KIND.GRADIENT_RADIAL) throw new Error(`decodeRadialGradientRow: unsupported rowKind ${rowKind}`);
+  const rawStopCount = row[GRADIENT_SLOTS.stopCount];
+  if (!Number.isFinite(rawStopCount) || !Number.isInteger(rawStopCount)) throw new Error(`decodeRadialGradientRow: invalid stopCount ${rawStopCount}`);
+  const stopCount = rawStopCount;
+  if (stopCount < 1 || stopCount > MAX_GRADIENT_STOPS) throw new Error(`decodeRadialGradientRow: invalid stopCount ${stopCount}`);
+  const stops = [];
+  for (let i = 0; i < stopCount; i += 1) {
+    const base = GRADIENT_SLOTS.stopBase + i * GRADIENT_SLOTS.stopStride;
+    stops.push({ color: [row[base], row[base + 1], row[base + 2], row[base + 3]], pos: row[base + 4] });
+  }
+  return {
+    rowKind,
+    fieldCount: row[GRADIENT_SLOTS.fieldCount],
+    versionTag: row[GRADIENT_SLOTS.versionTag],
+    reserved: row[GRADIENT_SLOTS.reserved],
+    box: [row[GRADIENT_SLOTS.boxW], row[GRADIENT_SLOTS.boxH]],
+    center: [row[6], row[7]],
+    radii: [row[8], row[9]],
+    repeat: row[GRADIENT_SLOTS.repeat],
+    stopCount,
+    stops,
+  };
+}
+
+// Field-mapper decode dispatch (P2-1): the prototype decodeGradientRow only
+// accepts rowKind 0x01 and throws on radial rows. This wrapper keeps the
+// linear contract byte-identical (delegates to the prototype decoder) and
+// routes 0x02 rows to decodeRadialGradientRow, so consumers re-exported from
+// field-mapper/index.mjs never get a garbled linear projection or a throw for
+// a well-formed radial row. Unknown kinds still throw via the linear path.
+export function decodeGradientRow(row) {
+  if (!row || row.length !== PARAM_ROW_FLOATS) {
+    throw new RangeError(`decodeGradientRow: expected Float32Array(${PARAM_ROW_FLOATS})`);
+  }
+  if (row[GRADIENT_SLOTS.rowKind] === PARAM_ROW_KIND.GRADIENT_RADIAL) {
+    return decodeRadialGradientRow(row);
+  }
+  return decodeLinearGradientRow(row);
+}
+
+export function packGradientRow(cssGradient, prevColorResolver, options) {
+  if (typeof cssGradient === 'string') {
+    const head = cssGradient.trim().toLowerCase();
+    const fnName = /^(?:-?(?:webkit|moz|ms)-)?(repeating-)?(linear|radial)(?:-gradient)?\s*\(/.exec(head);
+    if (fnName && fnName[2] === 'radial') {
+      return encodeRadialGradientRow(radialGradientSpec(cssGradient, prevColorResolver, options));
+    }
+    if (fnName && fnName[2] === 'conic') throw new RangeError('conic-gradient: unsupported gradient function');
+  }
+  return packLinearGradientRow(cssGradient, prevColorResolver, options);
+}
+
+export function parseGradient(css, ctx) {
+  if (typeof css !== 'string') throw new TypeError(`parseGradient: expected CSS string, got ${typeof css}`);
+  const head = css.trim().toLowerCase();
+  if (/^conic-gradient\(/.test(head) || /^repeating-conic-gradient\(/.test(head)) {
+    throw new RangeError('parseGradient: conic-gradient is unsupported in the field-mapper slot compiler');
+  }
+  if (/^(?:radial-gradient|repeating-radial-gradient)\s*\(/.test(head)) return parseRadialGradient(css, ctx);
+  return parseLinearGradient(css, ctx);
+}
+
 export function packLinearGradientRow(cssGradient, prevColorResolver, options) {
   const parsed = typeof cssGradient === 'string'
     ? parseLinearGradient(cssGradient, gradientParseCtx(prevColorResolver, options))
@@ -718,12 +1184,13 @@ export class GradientParamTable {
   }
 
   _rowFromInput(input, prevColorResolver, options) {
-    if (typeof input === 'string') return packLinearGradientRow(input, prevColorResolver, options);
+    if (typeof input === 'string') return packGradientRow(input, prevColorResolver, options);
     if (input && typeof input === 'object' && Array.isArray(input.stops)) {
       if (input.stops.some((s) => typeof s.pos !== 'number')) {
         throw new TypeError('GradientParamTable: gradient spec stops must carry numeric pos (or pass a CSS string)');
       }
-      const row = encodeGradientRow(input);
+      const isRadialSpec = input.center !== undefined || input.radii !== undefined || input.shape !== undefined || input.extent !== undefined;
+      const row = isRadialSpec ? encodeRadialGradientRow(input) : encodeGradientRow(input);
       return normalizeParamRow(row);
     }
     if (input && typeof input === 'object' && input.row) return this._rowFromInput(input.row, prevColorResolver, options);

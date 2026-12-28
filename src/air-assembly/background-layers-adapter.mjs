@@ -382,10 +382,41 @@ export function normalizeBackgroundRepeatEntry(layer) {
   }
 }
 
+// M1361: per-layer geometry carriers that ride a rewrite. A rewritten
+// layer keeps its OWN size/position/repeat/origin/clip (never a sibling's),
+// so the downstream geometry/tile pass pairs metadata with the right
+// gradient/image handle. `backgroundRepeat` is owned by the adapter's
+// normalization and stamped separately by callers.
+const LAYER_GEOMETRY_FIELDS = Object.freeze([
+  'size', 'position', 'origin', 'clip',
+  'backgroundSize', 'backgroundPosition', 'backgroundOrigin', 'backgroundClip',
+  'backgroundGeometry',
+]);
+
+function layerGeometryCarriers(layer) {
+  const carriers = {};
+  for (const field of LAYER_GEOMETRY_FIELDS) {
+    const read = safeGet(layer, field);
+    if (read.ok && read.value !== undefined) carriers[field] = read.value;
+  }
+  return carriers;
+}
+
+// Shallow-spread `layer` copying every safely readable own enumerable
+// carrier; returns null when the spread itself throws (hostile Proxy).
+function spreadLayerSafely(layer) {
+  try {
+    return { ...layer };
+  } catch {
+    return null;
+  }
+}
+
 function unsupportedMarker(layer) {
   const gradient = safeGet(layer, 'gradient');
   const repeat = normalizeBackgroundRepeatEntry(layer);
   return {
+    ...layerGeometryCarriers(layer),
     type: CONIC_PAINT_UNSUPPORTED_TYPE,
     gradient: gradient.ok && gradient.value && typeof gradient.value === 'object' ? gradient.value : null,
     ...(repeat ? { backgroundRepeat: repeat } : {}),
@@ -450,7 +481,13 @@ function paintableConicLayer(layer, vars) {
   })();
   const repeat = normalizeBackgroundRepeatEntry(layer);
   const conicStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color.slice() }));
+  // M1361: spread the authored layer first so its own geometry carriers
+  // (size/position/origin/clip/backgroundGeometry/…) survive the conic
+  // rewrite; the structured conic fields below win on their own keys.
+  const authored = spreadLayerSafely(layer) || {};
   return {
+    ...authored,
+    ...layerGeometryCarriers(layer),
     type: 'gradient',
     gradient: {
       type: 'conic',

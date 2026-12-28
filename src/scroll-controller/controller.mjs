@@ -410,21 +410,36 @@ function buildCandidateChain(start, options = {}) {
   return chain;
 }
 
+function readViewportSize(viewport) {
+  if (!isObjectLike(viewport)) return { w: undefined, h: undefined, lineHeight: undefined };
+  const readFrom = (obj) => ({
+    w: finiteOr(obj.w, undefined) ?? finiteOr(obj.width, undefined) ?? finiteOr(obj.clientWidth, undefined),
+    h: finiteOr(obj.h, undefined) ?? finiteOr(obj.height, undefined) ?? finiteOr(obj.clientHeight, undefined),
+    lineHeight: finiteOr(obj.lineHeight, undefined),
+  });
+  const direct = readFrom(viewport);
+  if ((direct.w !== undefined && direct.h !== undefined) || !isObjectLike(viewport.viewportRect)) {
+    return direct;
+  }
+  const nested = readFrom(viewport.viewportRect);
+  return {
+    w: direct.w !== undefined ? direct.w : nested.w,
+    h: direct.h !== undefined ? direct.h : nested.h,
+    lineHeight: direct.lineHeight !== undefined ? direct.lineHeight : nested.lineHeight,
+  };
+}
+
 function toCssDelta(deltaX, deltaY, deltaMode, viewport) {
   if (!isFiniteNumber(deltaX) || !isFiniteNumber(deltaY)) return null;
   const mode = isFiniteNumber(deltaMode) ? Math.trunc(deltaMode) : 0;
   let scaleX = 1;
   let scaleY = 1;
   if (mode === 1) {
-    scaleX = LINE_HEIGHT_PX;
-    scaleY = LINE_HEIGHT_PX;
+    const { lineHeight } = readViewportSize(viewport);
+    scaleX = lineHeight !== undefined && lineHeight > 0 ? lineHeight : LINE_HEIGHT_PX;
+    scaleY = scaleX;
   } else if (mode === 2) {
-    const vpW = isObjectLike(viewport)
-      ? (finiteOr(viewport.w, undefined) ?? finiteOr(viewport.width, undefined))
-      : undefined;
-    const vpH = isObjectLike(viewport)
-      ? (finiteOr(viewport.h, undefined) ?? finiteOr(viewport.height, undefined))
-      : undefined;
+    const { w: vpW, h: vpH } = readViewportSize(viewport);
     scaleX = vpW !== undefined && vpW > 0 ? vpW : DEFAULT_PAGE_PX;
     scaleY = vpH !== undefined && vpH > 0 ? vpH : DEFAULT_PAGE_PX;
   }
@@ -744,11 +759,12 @@ function executeDeltaDispatch(coord, deltaX, deltaY, options = {}, startTarget =
 export function normalizeWheelDelta(deltaX, deltaY, deltaMode, viewport) {
   if (isObjectLike(deltaX)) {
     const ev = deltaX;
+    const vp = viewport !== undefined ? viewport : deltaY;
     return toCssDelta(
       ev.deltaX !== undefined ? ev.deltaX : 0,
       ev.deltaY !== undefined ? ev.deltaY : 0,
       ev.deltaMode !== undefined ? ev.deltaMode : 0,
-      viewport,
+      vp,
     );
   }
   return toCssDelta(deltaX, deltaY, deltaMode, viewport);
@@ -789,7 +805,7 @@ export function dispatchWheelToChain(startTarget, deltaX, deltaY, options = {}) 
       ev.deltaX !== undefined ? ev.deltaX : 0,
       ev.deltaY !== undefined ? ev.deltaY : 0,
       ev.deltaMode !== undefined ? ev.deltaMode : 0,
-      opts.viewport || (startTarget && startTarget.viewportRect) || undefined,
+      opts.viewport || (startTarget && startTarget.viewportRect) || startTarget || undefined,
     );
     if (!css) return emptyDispatchResult();
     return executeDeltaDispatch(opts.coordinator || null, css.dx, css.dy, { ...opts, event: ev }, startTarget);

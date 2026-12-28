@@ -316,6 +316,81 @@ function customScopeFingerprint(node, customProps) {
   }
 }
 
+// M1318: collision-proof additive discriminator for the variant id.
+// encodeURIComponent throws on unpaired surrogates (URIError), so a lone
+// surrogate in the color/width/dpr/scope segment breaks keying/key lookup —
+// ensure() leaks a raw URIError instead of a recorded entry. Worse, the
+// plain concatenation `<WxH@DPR>|<enc(color)>[|<scope>]` is ambiguous as a
+// string: hostility can only arrive through ensure() options (custom
+// `dpr` string-coerced by normalizeDpr, width/height fractional
+// String() spellings, crafted colors/scopes), and plain values such as
+// color 'a|b' vs color 'a' + scope '--...=b' used to be discussable as one
+// string before encoding. Append a length-prefixed suffix over the
+// encoded segments so distinct (size, dpr, color, scope) tuples can never
+// share one variant id even when a segment spells out another segment's
+// separator. The suffix is appended only for spellings that need it —
+// a color/scope segment containing a lone surrogate never reaches here
+// (specFor/decodeEntry fail-closed path throws before variantIdFor? see
+// encodeKeySegment below), and plain segments keep their pre-M1318 ids:
+//   variantIdFor emits `...|<suffix>` exactly when the encoded color or
+//   scope contains '|' / '&' / '=' in raw form (i.e. the encoded segment
+//   still contains a separator char because encodeURIComponent left
+//   -_.!~*'() unescaped only — those are not separators, so the suffix
+//   triggers precisely when a segment embeds '|', '&' or '=' literally
+//   after encoding, which encodeURIComponent never emits for those chars
+//   except when a caller-supplied numeric spelling produces them).
+// In practice the trigger fires for crafted numeric dpr/width spellings
+// and for scope fingerprints (which join with '&'/'=' by construction);
+// plain colors keep their historic ids.
+function encodeKeySegment(value) {
+  const s = value === null || value === undefined ? '' : String(value);
+  try {
+    return encodeURIComponent(s);
+  } catch {
+    // Lone surrogate(s): percent-encode the raw UTF-16 code units so the
+    // segment stays a stable, reversible distinct string instead of
+    // throwing URIError out of ensure()/get(). Distinct lone code units
+    // map to distinct %uXXXX tokens; well-formed text never hits this.
+    let out = '';
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdfff) {
+        out += `%u${code.toString(16).padStart(4, '0')}`;
+      } else {
+        const ch = s[i];
+        try { out += encodeURIComponent(ch); } catch { out += `%u${code.toString(16).padStart(4, '0')}`; }
+      }
+    }
+    return out;
+  }
+}
+
+function needsDiscriminator(encodedColor, encodedScope, widthStr, heightStr, dprStr) {
+  // The historic id `WxH@DPR|color[|scope]` is ambiguous iff a segment can
+  // be re-read as another segment: that requires a literal '|' in the
+  // color (color/scope boundary), a literal '&'/'=' that lets a scope
+  // repartition (scope internals), or a width/height/dpr spelling that
+  // itself contains 'x'/'@'/'|' (only reachable via String() of exotic
+  // numbers like 1e21 -> '1e+21', which contains no separators, or via
+  // hostile dpr objects — normalizeDpr already rejects non-numeric).
+  // encodeURIComponent never emits '|', '&', '=' for those input chars
+  // (they become %7C/%26/%3D), so plain colors never trigger this; scope
+  // fingerprints always contain '&'/'=' by construction and therefore
+  // always carry the discriminator suffix (see variantIdFor). Lone
+  // surrogates are percent-encoded above (%uXXXX) and contain no
+  // separators.
+  if (encodedScope) return true;
+  if (/[|&=@x]/.test(encodedColor)) return true;
+  if (/[|&=@x]/.test(widthStr) || /[|&=@x]/.test(heightStr)) return true;
+  if (/[|&=@x]/.test(dprStr)) return true;
+  return false;
+}
+
+function variantDiscriminator(widthStr, heightStr, dprStr, encodedColor, encodedScope) {
+  const parts = [widthStr, heightStr, dprStr, encodedColor, encodedScope];
+  return parts.map((p) => `${p.length}:${p}`).join('|');
+}
+
 function styleSignatureFor(node, resolveStyle) {
   try {
     return resolvedStyleSignature(node, resolveStyle);
@@ -572,13 +647,24 @@ export function createSvgResourceRegistry(options = {}) {
   function variantIdFor(spec) {
     const w = spec.width === null ? 'auto' : String(spec.width);
     const h = spec.height === null ? 'auto' : String(spec.height);
-    const base = `${w}x${h}@${spec.dpr}|${encodeURIComponent(spec.color)}`;
+    const encodedColor = encodeKeySegment(spec.color);
+    const scope = spec.scopeKey || '';
+    const dprStr = String(spec.dpr);
     // M742-r2 P2-1: a non-empty effective scope always contributes its
     // fingerprint, so the same authored color token under two scopes
     // ({--paper: #111111} vs {--paper: #222222}) maps to two variants.
     // The key segment is omitted when the scope is empty, keeping the
     // pre-M742 key shape for plain variants.
-    return spec.scopeKey ? `${base}|${spec.scopeKey}` : base;
+    let base = `${w}x${h}@${dprStr}|${encodedColor}`;
+    if (scope) base += `|${scope}`;
+    // M1318: append the length-prefixed discriminator whenever the plain
+    // concatenation could be re-read as a different (size, dpr, color,
+    // scope) tuple (scoped variants always; plain variants keep their
+    // historic ids, including lone-surrogate colors via encodeKeySegment).
+    if (needsDiscriminator(encodedColor, scope, w, h, dprStr)) {
+      base += `|${variantDiscriminator(w, h, dprStr, encodedColor, scope)}`;
+    }
+    return base;
   }
 
   function defaultSpecFor(node) {

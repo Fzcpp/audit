@@ -826,9 +826,25 @@ function childElements(parent) {
   return out;
 }
 
+function parentNodeOf(node) {
+  // Virtual trees come in two shapes: DOM-style `parentNode` and
+  // `parentElement`-only links (no parentNode field). Prefer parentNode;
+  // fall back to parentElement so combinators and positional pseudos do
+  // not silently miss on the second shape.
+  try {
+    if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+    const p = node.parentNode;
+    if (p !== undefined && p !== null) return p;
+    const pe = node.parentElement;
+    return pe === undefined ? null : pe;
+  } catch {
+    return null;
+  }
+}
+
 export function parentElement(node) {
   try {
-    const p = node ? node.parentNode : null;
+    const p = parentNodeOf(node);
     return isElementNode(p) ? p : null;
   } catch {
     return null;
@@ -838,7 +854,56 @@ export function parentElement(node) {
 function normalizeAttrValue(v) {
   if (v === undefined || v === null || v === false) return null;
   if (v === true) return '';
+  if (Array.isArray(v)) return v.map((t) => String(t)).join(' ');
   return String(v);
+}
+
+function attrItemValue(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.value !== undefined) return item.value;
+  if (item.nodeValue !== undefined) return item.nodeValue;
+  if (item.textContent !== undefined) return item.textContent;
+  return null;
+}
+
+function lookupAttrItems(attrs, lowerName) {
+  // Shared scan for array / NamedNodeMap-like attribute containers:
+  // numeric indices, `item(i)`, or plain {name, value} entries.
+  if (!attrs || typeof attrs !== 'object') return undefined;
+  try {
+    if (typeof attrs.item === 'function' && isArrayLike(attrs)) {
+      const len = Math.min(attrs.length, 100000);
+      for (let i = 0; i < len; i++) {
+        const item = attrs.item(i);
+        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+          return normalizeAttrValue(attrItemValue(item));
+        }
+      }
+      return null;
+    }
+    if (Array.isArray(attrs)) {
+      for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
+        const item = attrs[i];
+        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+          return normalizeAttrValue(attrItemValue(item));
+        }
+      }
+      return null;
+    }
+    if (isArrayLike(attrs)) {
+      const len = Math.min(attrs.length, 100000);
+      for (let i = 0; i < len; i++) {
+        const item = attrs[i];
+        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+          return normalizeAttrValue(attrItemValue(item));
+        }
+      }
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return undefined;
 }
 
 function lookupAttributeRaw(node, lowerName) {
@@ -855,17 +920,20 @@ function lookupAttributeRaw(node, lowerName) {
       }
       if (typeof attrs.getNamedItem === 'function') {
         const direct = attrs.getNamedItem(lowerName);
-        if (direct) return normalizeAttrValue(direct.value !== undefined ? direct.value : direct.nodeValue);
+        if (direct) return normalizeAttrValue(attrItemValue(direct));
         if (isArrayLike(attrs)) {
           for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
             const item = attrs[i];
             if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
-              return normalizeAttrValue(item.value !== undefined ? item.value : item.nodeValue);
+              return normalizeAttrValue(attrItemValue(item));
             }
           }
         }
         return null;
       }
+      const scanned = lookupAttrItems(attrs, lowerName);
+      if (scanned !== undefined && scanned !== null) return scanned;
+      if (scanned === null && (Array.isArray(attrs) || isArrayLike(attrs))) return null;
       if (typeof attrs === 'object' && !Array.isArray(attrs)) {
         for (const k of Object.keys(attrs)) {
           if (k.toLowerCase() === lowerName) return normalizeAttrValue(attrs[k]);
@@ -896,12 +964,10 @@ export function getAttribute(node, name) {
     const raw = lookupAttributeRaw(node, lower);
     if (raw !== null) return raw;
     if (lower === 'class') {
-      if (typeof node.className === 'string' && node.className) return node.className;
-      if (node.classList && typeof node.classList.forEach === 'function') {
-        const names = [];
-        node.classList.forEach((c) => names.push(String(c)));
-        if (names.length > 0) return names.join(' ');
-      }
+      const fromClassName = classNameString(node);
+      if (fromClassName) return fromClassName;
+      const fromList = enumerableClassListString(node);
+      if (fromList) return fromList;
       return null;
     }
     if (lower === 'id') {
@@ -914,23 +980,105 @@ export function getAttribute(node, name) {
   return null;
 }
 
-export function getClassName(node) {
-  if (!node || typeof node !== 'object') return '';
+function classNameString(node) {
+  // A non-empty string className is authoritative. SVG-style nodes expose
+  // an object whose `baseVal` string carries the classes; a throwing or
+  // non-string className simply yields no string (never propagates).
   try {
-    if (typeof node.className === 'string' && node.className) return node.className;
+    const cn = node ? node.className : undefined;
+    if (typeof cn === 'string' && cn) return cn;
+    if (cn && typeof cn === 'object' && typeof cn.baseVal === 'string' && cn.baseVal) {
+      return cn.baseVal;
+    }
   } catch {
     return '';
   }
+  return '';
+}
+
+function enumerableClassListString(node) {
+  // Enumerate classList tokens from any iterable / array-like /
+  // forEach / values() / item(i) shape. `contains`-only lists cannot be
+  // enumerated; classSet() falls back to `contains` per-token there.
+  try {
+    const list = node ? node.classList : undefined;
+    if (!list || (typeof list !== 'object' && typeof list !== 'function')) return '';
+    const names = [];
+    if (typeof list.forEach === 'function') {
+      list.forEach((c) => names.push(String(c)));
+    } else if (typeof list.values === 'function') {
+      const it = list.values();
+      if (it && typeof it.next === 'function') {
+        let step = it.next();
+        let guard = 0;
+        while (!step.done && guard < 100000) {
+          names.push(String(step.value));
+          guard += 1;
+          step = it.next();
+        }
+      }
+    } else if (typeof list[Symbol.iterator] === 'function') {
+      for (const c of list) names.push(String(c));
+    } else if (isArrayLike(list)) {
+      const len = Math.min(list.length, 100000);
+      for (let i = 0; i < len; i++) {
+        const v = typeof list.item === 'function' ? list.item(i) : list[i];
+        if (v === null || v === undefined) continue;
+        names.push(String(v));
+      }
+    }
+    return names.length > 0 ? names.join(' ') : '';
+  } catch {
+    return '';
+  }
+}
+
+function classListContains(node, token) {
+  try {
+    const list = node ? node.classList : undefined;
+    if (!list || (typeof list !== 'object' && typeof list !== 'function')) return false;
+    if (typeof list.contains === 'function') return Boolean(list.contains(token));
+    if (Array.isArray(list)) return list.includes(token);
+    if (list instanceof Set) return list.has(token);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function getClassName(node) {
+  if (!node || typeof node !== 'object') return '';
   const raw = lookupAttributeRaw(node, 'class');
-  return raw === null ? '' : raw;
+  if (raw !== null) return raw;
+  const fromClassName = classNameString(node);
+  if (fromClassName) return fromClassName;
+  return enumerableClassListString(node);
 }
 
 function classSet(node) {
   const raw = getClassName(node);
   const set = new Set();
-  if (!raw) return set;
-  for (const part of raw.split(/[\t\n\f\r ]+/)) if (part) set.add(part);
+  if (raw) {
+    for (const part of raw.split(/[\t\n\f\r ]+/)) if (part) set.add(part);
+    return set;
+  }
+  // No enumerable class source (e.g. contains-only classList): membership
+  // is answered lazily by classListContains(), keeping `.cls` correct
+  // without inventing an empty class string.
   return set;
+}
+
+function hasClassToken(node, token) {
+  // A non-empty className string is authoritative; only fall back to the
+  // classList when no string source exists (mirrors getClassName order,
+  // which already consulted the `class` attribute first).
+  if (classNameString(node)) return classSet(node).has(token);
+  const raw = getClassName(node);
+  if (raw) {
+    for (const part of raw.split(/[\t\n\f\r ]+/)) if (part === token) return true;
+    return false;
+  }
+  return classListContains(node, token);
 }
 
 function getId(node) {
@@ -1002,14 +1150,14 @@ export function resolvePseudoStates(pseudoStates, node) {
 }
 
 function elementSiblings(node) {
-  const p = node ? node.parentNode : null;
+  const p = parentNodeOf(node);
   if (!p) return [node];
   const list = childElements(p);
   return list.includes(node) ? list : [node];
 }
 
 function elementIndex(node) {
-  const p = node ? node.parentNode : null;
+  const p = parentNodeOf(node);
   if (!p) return 1;
   const siblings = childElements(p);
   const idx = siblings.indexOf(node);
@@ -1018,7 +1166,7 @@ function elementIndex(node) {
 
 function isRootElement(node) {
   if (!isElementNode(node)) return false;
-  const parent = node.parentNode;
+  const parent = parentNodeOf(node);
   if (!parent) return true;
   if (isElementNode(parent)) return false;
   const kids = childNodeList(parent);
@@ -1030,7 +1178,7 @@ function isRootElement(node) {
 }
 
 function prevElementSibling(node) {
-  const p = node ? node.parentNode : null;
+  const p = parentNodeOf(node);
   const kids = childNodeList(p);
   if (!kids) return null;
   let found = false;
@@ -1053,7 +1201,7 @@ function matchesNth(index, a, b) {
 }
 
 function nextElementSibling(node) {
-  const p = node ? node.parentNode : null;
+  const p = parentNodeOf(node);
   const kids = childNodeList(p);
   if (!kids) return null;
   let found = false;
@@ -1267,7 +1415,7 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
     case 'id':
       return getId(node) === simple.name;
     case 'class':
-      return classSet(node).has(simple.name);
+      return hasClassToken(node, simple.name);
     case 'attr':
       return matchAttribute(simple, node);
     case 'pseudo': {
@@ -1282,13 +1430,13 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
       if (name === 'checked') return getAttribute(node, 'checked') !== null || node.checked === true;
       if (name === 'first-child') return elementIndex(node) === 1;
       if (name === 'last-child') {
-        const p = node ? node.parentNode : null;
+        const p = parentNodeOf(node);
         if (!p) return true;
         const sibs = childElements(p);
         return sibs.length > 0 && sibs[sibs.length - 1] === node;
       }
       if (name === 'only-child') {
-        const p = node ? node.parentNode : null;
+        const p = parentNodeOf(node);
         if (!p) return true;
         const sibs = childElements(p);
         return sibs.length === 1 && sibs[0] === node;

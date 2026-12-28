@@ -292,12 +292,40 @@ export class InstanceStore {
       this._records.push(createEmptyRecord(slotIndex));
     }
     const record = this._records[slotIndex];
-    this._prepareRecord(record, template);
-    this._resetViewsFromDefaults(record, template);
+    // Snapshot template.templateId exactly once, before any host operation
+    // on the template past the registry's contract: a throwing accessor
+    // must not leak past the contract either, and a flip-flop getter must
+    // not let the record, the handle, and the registry disagree about the
+    // id they were bound with.
+    let resolvedTemplateId;
+    try {
+      resolvedTemplateId = template && typeof template === 'object' ? template.templateId : undefined;
+    } catch {
+      this._releaseFailedMount(record);
+      throw new TypeError('mountInstance: template resolution failed');
+    }
+    if (typeof resolvedTemplateId !== 'string' || resolvedTemplateId.length === 0) {
+      this._releaseFailedMount(record);
+      throw new TypeError('mountInstance: template resolution failed');
+    }
+    try {
+      this._prepareRecord(record, template);
+      this._resetViewsFromDefaults(record, template);
+    } catch (err) {
+      // A hostile template (throwing regions/defaults/slots accessor, a
+      // revoking Proxy) can throw mid-allocation, before the slotId is
+      // burned. Release the slot exactly once and rethrow untouched: the
+      // slot stays recyclable, no public record is half-alive, and the
+      // same template failing N times burns N slots that all come back -
+      // never N orphaned records. The id is not burned here: it was never
+      // handed out, so no handle can alias it.
+      this._releaseFailedMount(record);
+      throw err;
+    }
     const slotId = this._nextSlotId;
     this._nextSlotId += 1;
     record.slotId = slotId;
-    record.templateId = template.templateId;
+    record.templateId = resolvedTemplateId;
     record.template = template;
     record.alive = true;
     record.dirty.clear();
@@ -306,7 +334,7 @@ export class InstanceStore {
 
     const handle = Object.freeze({
       slotId,
-      templateId: template.templateId,
+      templateId: resolvedTemplateId,
       slotIndex,
       store: this,
     });

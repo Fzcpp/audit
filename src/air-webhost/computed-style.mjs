@@ -104,7 +104,6 @@ import {
   VISIBILITY,
   WHITE_SPACE,
   readStyleF32,
-  readStyleI32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { toCamelStyleProp, toKebabStyleProp } from '../air-vnode/helpers.mjs';
@@ -427,7 +426,12 @@ function fmtNum(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '0';
   if (n === 0) return '0';
-  const rounded = Math.round(n * 1e10) / 1e10;
+  // StyleRecord numeric slots are float32 (0.3 reads back as
+  // 0.30000001192092896, 16 * 1.2 as 19.200000762939453). Keep float32's
+  // ~7 significant digits so serialized CSS matches authored values.
+  const abs = Math.abs(n);
+  const decimals = Math.max(0, Math.min(12, 6 - Math.floor(Math.log10(abs))));
+  const rounded = Number(n.toFixed(decimals));
   return String(rounded === 0 ? 0 : rounded);
 }
 
@@ -826,7 +830,7 @@ function collectDocumentStylesheetTexts(doc, linkedTexts) {
     const tag = el && typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
     if (tag === 'style') {
       const text = typeof el.textContent === 'string' ? el.textContent : '';
-      if (text.trim()) out.push(text);
+      if (text.trim()) out.push(wrapSheetTextWithMedia(text, linkedSheetMedia(el)));
       return;
     }
     if (tag !== 'link' || !isStylesheetLink(el)) return;
@@ -1329,10 +1333,13 @@ function buildSnapshotValues(input) {
       values['padding-left'],
     ]);
     values.opacity = fmtNum(readStyleF32(record, STYLE_U32.OPACITY));
-    const zIndex = readStyleI32(record, STYLE_U32.Z_INDEX);
+    // Undeclared/`auto` z-index serializes as the CSS initial `auto`; the
+    // record slot stores 0 for both cases, so only an explicit integer
+    // declaration may produce a number.
     const zRaw = effTrim('z-index');
-    values['z-index'] = zRaw !== undefined && zRaw.toLowerCase() === 'auto' ? 'auto' : fmtNum(zIndex);
-    if (zRaw !== undefined && /^[+-]?\d+$/.test(zRaw)) values['z-index'] = zRaw;
+    values['z-index'] = zRaw !== undefined && /^[+-]?\d+$/.test(zRaw)
+      ? String(parseInt(zRaw, 10))
+      : 'auto';
     values['overflow-x'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_X)] || 'visible';
     values['overflow-y'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_Y)] || 'visible';
     values.overflow = values['overflow-x'] === values['overflow-y']
@@ -1835,8 +1842,15 @@ function buildSnapshotValues(input) {
     rawCustom,
     parentCustomComputed,
   );
+  // A resolver-produced rawCustom map already carries the winning cascade
+  // declarations (inline included, with CSS-wide keyword winners already
+  // applied). Re-merging inline values into names missing from that map
+  // would resurrect declarations that lost to an `!important` keyword
+  // winner (`initial`, or `inherit`/`unset` with no inherited value),
+  // which the resolver represents by omitting the name. Only synthesize from
+  // inline style when the entry carries no winner map at all.
   const nodeForCustom = pseudoName ? originEntry : entry;
-  if (nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
+  if (!rawCustom && nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
     try {
       const styleObj = safeNodeStyle(nodeForCustom.node);
       const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
@@ -1847,26 +1861,13 @@ function buildSnapshotValues(input) {
             inlineCustom.set(item[0], String(item[1]).trim());
           }
         }
-        const mergedLookup = new Map(rawCustom || []);
-        for (const [k, v] of inlineCustom) mergedLookup.set(k, v);
         const inlineComputed = computeCustomValues(
           inlineCustom,
           parentCustomComputed,
-          mergedLookup,
+          inlineCustom,
         );
-        // Inline declarations already won inside the resolver's cascade
-        // (rawCustom holds the winner, inline included), so only fill names
-        // absent from the resolver winner set; never overwrite or
-        // resurrect a name whose resolver winner computed to
-        // guaranteed-invalid (omitted from `custom`).
         for (const name of Object.keys(inlineComputed)) {
-          if (!rawCustom || !rawCustom.has(name)) {
-            custom[name] = inlineComputed[name];
-          }
-        }
-      } else if (typeof styleObj.getPropertyValue === 'function') {
-        for (const name of Object.keys(custom)) {
-          // already collected
+          custom[name] = inlineComputed[name];
         }
       }
     } catch {

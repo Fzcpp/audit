@@ -214,6 +214,22 @@ function normalizeTagName(rawTag) {
   return t.includes('__m0_expr_') ? '[dynamic]' : t;
 }
 
+function escapeSignatureToken(token) {
+  const s = typeof token === 'string' ? token : safeStringify(token);
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/\./g, '\\.')
+    .replace(/,/g, '\\,')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)')
+    .replace(/\s/g, (ch) => `\\${ch}`);
+}
+
+function unescapeSignatureToken(token) {
+  const s = typeof token === 'string' ? token : safeStringify(token);
+  return s.replace(/\\(.)/g, '$1');
+}
+
 function tokenizeHtmlFragment(input) {
   const s = input == null ? '' : safeStringify(input);
   const n = s.length;
@@ -411,12 +427,15 @@ function m0StaticClassesOf(node) {
   if (!isArraySafe(attrs)) return [];
   for (const a of attrs) {
     if (!a || typeof a !== 'object') continue;
-    if (safeGet(a, 'nameLower') === 'class') {
-      const v = safeGet(a, 'value');
-      const s = v == null ? '' : safeStringify(v);
-      for (const cls of s.split(/\s+/)) {
-        if (cls && !cls.includes('__M0_EXPR_')) out.add(cls);
-      }
+    const nameLower = safeGet(a, 'nameLower');
+    const name = safeGet(a, 'name');
+    const isClass = nameLower === 'class'
+      || (nameLower == null && typeof name === 'string' && name.toLowerCase() === 'class');
+    if (!isClass) continue;
+    const v = safeGet(a, 'value');
+    const s = v == null ? '' : safeStringify(v);
+    for (const cls of s.split(/\s+/)) {
+      if (cls && !cls.includes('__M0_EXPR_')) out.add(cls);
     }
   }
   return Array.from(out).sort(codeUnitCompare);
@@ -612,7 +631,19 @@ function makeElementNode(tag, classValue, childNodes) {
   const attrs = [];
   if (classValue !== undefined && classValue !== null) {
     let value = '';
-    if (isArraySafe(classValue)) {
+    let iterableItems = null;
+    if (typeof classValue !== 'string') {
+      try {
+        if (classValue instanceof Set) iterableItems = Array.from(classValue);
+      } catch { iterableItems = null; }
+    }
+    if (iterableItems) {
+      value = iterableItems.map((c) => {
+        if (c == null) return '';
+        if (typeof c === 'number' && !Number.isFinite(c)) return '';
+        return typeof c === 'string' ? c : safeStringify(c);
+      }).filter(Boolean).join(' ');
+    } else if (isArraySafe(classValue)) {
       value = classValue.map((c) => {
         if (c == null) return '';
         if (typeof c === 'number' && !Number.isFinite(c)) return '';
@@ -628,6 +659,44 @@ function makeElementNode(tag, classValue, childNodes) {
     attrs.push({ name: 'class', nameLower: 'class', value, hasValue: true });
   }
   return { tag: normalizeTagName(tag), attrs, children: isArraySafe(childNodes) ? childNodes : [] };
+}
+
+function collectAttrClassTokens(desc) {
+  const tokens = [];
+  const addValue = (v) => {
+    if (v == null) return;
+    if (isArraySafe(v)) {
+      for (let idx = 0; idx < v.length; idx += 1) {
+        let item;
+        try { item = v[idx]; } catch { continue; }
+        if (item == null) continue;
+        const s = typeof item === 'string' ? item : safeStringify(item);
+        for (const tok of s.split(/\s+/)) if (tok) tokens.push(tok);
+      }
+    } else {
+      const s = typeof v === 'string' ? v : safeStringify(v);
+      for (const tok of s.split(/\s+/)) if (tok) tokens.push(tok);
+    }
+  };
+  const attrs = safeGet(desc, 'attrs');
+  if (isArraySafe(attrs)) {
+    for (let idx = 0; idx < attrs.length; idx += 1) {
+      let a;
+      try { a = attrs[idx]; } catch { continue; }
+      if (!a || typeof a !== 'object') continue;
+      let nameRaw = safeGet(a, 'nameLower');
+      if (nameRaw == null || nameRaw === '') nameRaw = safeGet(a, 'name');
+      const name = (typeof nameRaw === 'string' ? nameRaw : safeStringify(nameRaw || '')).toLowerCase();
+      if (name === 'class') addValue(safeGet(a, 'value'));
+    }
+  } else if (attrs && typeof attrs === 'object') {
+    let keys;
+    try { keys = Object.keys(attrs); } catch { keys = []; }
+    for (const key of keys) {
+      if (typeof key === 'string' && key.toLowerCase() === 'class') addValue(safeGet(attrs, key));
+    }
+  }
+  return tokens.length ? tokens.join(' ') : undefined;
 }
 
 function descriptorToNode(desc, options, depth) {
@@ -653,19 +722,120 @@ function descriptorToNode(desc, options, depth) {
   else {
     const staticCls = attrValueFromList(safeGet(desc, 'staticAttrs'), 'class');
     const classNameRaw = safeGet(desc, 'className');
-    classValue = staticCls !== undefined ? staticCls : (classNameRaw !== undefined ? classNameRaw : attrValueFromList(safeGet(desc, 'attrs'), 'class'));
+    const attrCls = collectAttrClassTokens(desc);
+    classValue = staticCls !== undefined ? staticCls : (classNameRaw !== undefined ? classNameRaw : attrCls);
   }
   const childList = descriptorChildren(desc, options, d + 1);
-  const node = makeElementNode(rawTag, classValue, childList);
+  let effectiveClassValue = classValue;
+  if (effectiveClassValue === undefined || effectiveClassValue === null || effectiveClassValue === '') {
+    const parsedRaw = parsedRawSignatureChildren(desc, normalizedTag);
+    if (parsedRaw && parsedRaw.node) {
+      const rawClasses = m0StaticClassesOf(parsedRaw.node);
+      if (rawClasses.length) effectiveClassValue = rawClasses;
+    }
+  }
+  const node = makeElementNode(rawTag, effectiveClassValue, childList);
   node.tag = normalizedTag;
   return node;
+}
+
+function parseLooseShapeNodes(text) {
+  const s = typeof text === 'string' ? text : safeStringify(text);
+  const n = s.length;
+  let i = 0;
+  function skipSep() {
+    while (i < n && (/\s/.test(s[i]) || s[i] === ',')) i += 1;
+  }
+  function readToken(stopAtParenComma) {
+    let out = '';
+    while (i < n) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < n) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (/\s/.test(ch) || ch === '.') break;
+      if (stopAtParenComma && (ch === '(' || ch === ')' || ch === ',')) break;
+      out += ch;
+      i += 1;
+    }
+    return out;
+  }
+  function parseNode(depth) {
+    if (depth > MAX_NESTING_DEPTH) return null;
+    skipSep();
+    const rawTag = readToken(true);
+    if (!rawTag) return null;
+    const tag = normalizeTagName(rawTag);
+    if (!tag) return null;
+    const classes = [];
+    while (i < n && s[i] === '.') {
+      i += 1;
+      const cls = readToken(true);
+      if (!cls) return null;
+      classes.push(cls);
+    }
+    while (i < n && /\s/.test(s[i])) i += 1;
+    if (s[i] !== '(') return null;
+    i += 1;
+    const children = [];
+    for (;;) {
+      skipSep();
+      if (i >= n) return null;
+      if (s[i] === ')') {
+        i += 1;
+        break;
+      }
+      const child = parseNode(depth + 1);
+      if (!child) return null;
+      children.push(child);
+    }
+    return makeElementNode(tag, classes.length ? classes : undefined, children);
+  }
+  const out = [];
+  for (;;) {
+    skipSep();
+    if (i >= n) break;
+    const node = parseNode(0);
+    if (!node) return null;
+    out.push(node);
+  }
+  return out.length ? out : null;
+}
+
+function rawSignatureOf(desc) {
+  const tagSig = safeGet(desc, 'rawTagSignature');
+  if (tagSig !== undefined) return tagSig;
+  return safeGet(desc, 'rawComponentSignature');
+}
+
+function parsedRawSignatureChildren(desc, normalizedTag) {
+  const rawSig = rawSignatureOf(desc);
+  if (typeof rawSig !== 'string' || !rawSig.trim()) return null;
+  const parsed = parseLooseShapeNodes(rawSig.trim());
+  if (!parsed) return null;
+  let nodes = parsed;
+  if (nodes.length === 1 && nodes[0].tag === 'root' && normalizedTag !== 'root') {
+    nodes = nodes[0].children;
+  }
+  if (nodes.length === 1 && normalizedTag && nodes[0].tag === normalizedTag) {
+    return { node: nodes[0], children: nodes[0].children };
+  }
+  return { node: null, children: nodes };
 }
 
 function descriptorChildren(desc, opts, depth) {
   const d = depth || 0;
   if (d > MAX_NESTING_DEPTH) return [];
-  if (safeGet(desc, 'rawTagSignature') !== undefined || safeGet(desc, 'rawComponentSignature') !== undefined) {
-    return [];
+  const rawSig = rawSignatureOf(desc);
+  if (rawSig !== undefined) {
+    if (typeof rawSig !== 'string' || !rawSig.trim()) return [];
+    const descTagRaw = safeGet(desc, 'tag') !== undefined ? safeGet(desc, 'tag') : safeGet(desc, 'tagName');
+    const descTag = normalizeTagName(descTagRaw);
+    const parsed = parsedRawSignatureChildren(desc, descTag);
+    if (parsed) return parsed.children;
+    return [{ tag: '#raw', rawChildSummary: rawSig.trim(), attrs: [], children: [] }];
   }
   const childrenRaw = safeGet(desc, 'children');
   if (isArraySafe(childrenRaw)) {
@@ -677,6 +847,14 @@ function descriptorChildren(desc, opts, depth) {
       if (n) out.push(n);
     }
     return out;
+  }
+  if (childrenRaw && typeof childrenRaw === 'object') {
+    const n = descriptorToNode(childrenRaw, opts, d);
+    return n ? [n] : [];
+  }
+  if (typeof childrenRaw === 'string' && childrenRaw.trim() !== '') {
+    const n = makeElementNode(childrenRaw.trim(), undefined, []);
+    return n && n.tag ? [n] : [];
   }
   const childSummaryRaw = safeGet(desc, 'childSummary');
   if (childSummaryRaw !== undefined && childSummaryRaw !== null) {
@@ -693,7 +871,11 @@ function descriptorChildren(desc, opts, depth) {
     if (typeof childSummaryRaw !== 'string') return [];
     const text = childSummaryRaw.trim();
     if (!text) return [];
-    if (text.includes('(')) return [{ tag: '#raw', rawChildSummary: text, attrs: [], children: [] }];
+    if (text.includes('(')) {
+      const parsed = parseLooseShapeNodes(text);
+      if (parsed) return parsed;
+      return [{ tag: '#raw', rawChildSummary: text, attrs: [], children: [] }];
+    }
     return text.split(/[\s,]+/).filter(Boolean).map((t) => makeElementNode(t, undefined, [])).filter((n) => n.tag);
   }
   const childTagNamesRaw = safeGet(desc, 'childTagNames');
@@ -750,7 +932,7 @@ function serializeTagShape(node, depth) {
   if (tag === '#text') return '';
   if (tag === '#raw') {
     const r = safeGet(node, 'rawTagShape') || safeGet(node, 'rawChildSummary') || '';
-    return typeof r === 'string' ? r : safeStringify(r);
+    return `${tag}(${escapeSignatureToken(typeof r === 'string' ? r : safeStringify(r))},raw)`;
   }
   if (d > MAX_NESTING_DEPTH) return '';
   if (!tag) return '';
@@ -761,7 +943,7 @@ function serializeTagShape(node, depth) {
     const s = serializeTagShape(c, d + 1);
     if (s !== '') childShapes.push(s);
   }
-  return `${tag}(${childShapes.join(',')})`;
+  return `${escapeSignatureToken(tag)}(${childShapes.join(',')})`;
 }
 
 function serializeComponentShape(node, depth) {
@@ -770,13 +952,15 @@ function serializeComponentShape(node, depth) {
   const tag = safeGet(node, 'tag');
   if (tag === '#text') return '';
   if (tag === '#raw') {
-    const r = safeGet(node, 'rawChildSummary') || '';
-    return typeof r === 'string' ? r : safeStringify(r);
+    const r = safeGet(node, 'rawChildSummary') || safeGet(node, 'rawComponentShape') || safeGet(node, 'rawTagShape') || '';
+    return `${tag}(${escapeSignatureToken(typeof r === 'string' ? r : safeStringify(r))},raw)`;
   }
   if (d > MAX_NESTING_DEPTH) return '';
   if (!tag) return '';
   const classes = m0StaticClassesOf(node);
-  const tagPart = classes.length ? `${tag}.${classes.join('.')}` : tag;
+  const tagPart = classes.length
+    ? `${escapeSignatureToken(tag)}.${classes.map((c) => escapeSignatureToken(c)).join('.')}`
+    : escapeSignatureToken(tag);
   const children = safeGet(node, 'children');
   const childList = isArraySafe(children) ? children.filter((c) => c && typeof c === 'object' && safeGet(c, 'tag') !== '#text') : [];
   const childShapes = [];
@@ -787,13 +971,32 @@ function serializeComponentShape(node, depth) {
   return `${tagPart}(${childShapes.join(',')})`;
 }
 
+function countSignatureNodes(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let count = 0;
+  let i = 0;
+  let escaped = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (escaped) { escaped = false; i += 1; continue; }
+    if (ch === '\\') { escaped = true; i += 1; continue; }
+    if (ch === '(') count += 1;
+    i += 1;
+  }
+  return count;
+}
+
 function countElementNodesInTree(node, isRoot, depth) {
   const d = depth || 0;
   if (!node || typeof node !== 'object') return 0;
   const tag = safeGet(node, 'tag');
   if (tag === '#text') return 0;
   if (d > MAX_NESTING_DEPTH) return 0;
-  let count = isRoot ? 0 : (tag === '#raw' ? 0 : 1);
+  if (tag === '#raw') {
+    const raw = safeGet(node, 'rawChildSummary') || safeGet(node, 'rawTagShape') || safeGet(node, 'rawComponentShape') || '';
+    return countSignatureNodes(typeof raw === 'string' ? raw : safeStringify(raw)) ;
+  }
+  let count = isRoot ? 0 : 1;
   const children = safeGet(node, 'children');
   if (isArraySafe(children)) {
     for (const child of children) count += countElementNodesInTree(child, false, d + 1);
@@ -888,14 +1091,54 @@ export function parseShapeSignature(signature) {
   }
   function readWord() {
     const start = i;
-    while (i < n && !isStop(s[i])) i += 1;
+    let out = '';
+    while (i < n) {
+      if (s[i] === '\\' && i + 1 < n) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (isStop(s[i])) break;
+      out += s[i];
+      i += 1;
+    }
     if (i === start) fail('expected token');
-    return s.slice(start, i);
+    return out;
+  }
+  function parseRawToken() {
+    const start = i;
+    let out = '';
+    while (i < n) {
+      if (s[i] === '\\' && i + 1 < n) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (s[i] === ',') break;
+      if (s[i] === ')') break;
+      out += s[i];
+      i += 1;
+    }
+    if (i === start) fail('expected raw token');
+    return out;
   }
   function parseNode(depth) {
     if (depth > MAX_NESTING_DEPTH) fail('nesting too deep');
     skipWs();
     const tag = readWord();
+    if (tag === '#raw' && s[i] === '(') {
+      i += 1;
+      const raw = parseRawToken();
+      if (s[i] !== ',') fail('expected "," in #raw node');
+      i += 1;
+      skipWs();
+      const marker = readWord();
+      if (marker !== 'raw') fail('expected "raw" marker in #raw node');
+      skipWs();
+      if (s[i] !== ')') fail('expected ")" after #raw node');
+      i += 1;
+      return { tag: '#raw', classes: [], children: [], raw };
+    }
     const classes = [];
     while (i < n && s[i] === '.') {
       i += 1;
@@ -964,6 +1207,10 @@ function signatureNodeToInternal(node, depth) {
   const rawTag = safeGet(node, 'tag');
   const tag = isTagLike(rawTag) ? normalizeTagName(rawTag) : '';
   if (!tag) return null;
+  if (tag === '#raw') {
+    const raw = safeGet(node, 'raw');
+    return { tag: '#raw', rawChildSummary: typeof raw === 'string' ? raw : safeStringify(raw == null ? '' : raw), attrs: [], children };
+  }
   return { tag, attrs, children };
 }
 

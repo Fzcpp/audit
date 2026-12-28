@@ -263,6 +263,28 @@ export function createFboPool(options = {}) {
     trackedTexture = prevTex === undefined ? null : prevTex;
   }
 
+  function unbindFramebufferIfBound(framebuffer) {
+    if (!framebuffer) return;
+    if (getBoundDrawFramebuffer() === framebuffer) {
+      callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), null);
+      trackedDrawFramebuffer = null;
+    }
+    if (getBoundReadFramebuffer() === framebuffer) {
+      callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), null);
+      trackedReadFramebuffer = null;
+    }
+  }
+
+  function unbindTextureIfBound(texture) {
+    if (!texture) return;
+    if (getBoundTexture() === texture) restoreTexture(null);
+  }
+
+  function unbindRenderbufferIfBound(renderbuffer) {
+    if (!renderbuffer) return;
+    if (getBoundRenderbuffer() === renderbuffer) restoreRenderbuffer(null);
+  }
+
   function bucketKey(bw, bh, colorFormat, depthFormat) {
     return `${bw}x${bh}:${colorFormat.key}:${depthFormat ? depthFormat.key : 'none'}`;
   }
@@ -414,6 +436,11 @@ export function createFboPool(options = {}) {
     const wasInUse = slot.inUse;
     slot.inUse = false;
     if (wasInUse) inUseCount -= 1;
+    // Unbind before deleting so the pool's tracked state never points at a deleted
+    // object and no later restore path can rebind one.
+    unbindFramebufferIfBound(slot.framebuffer);
+    unbindRenderbufferIfBound(slot.renderbuffer);
+    unbindTextureIfBound(slot.texture);
     callIf(gl, 'deleteFramebuffer', slot.framebuffer);
     callIf(gl, 'deleteTexture', slot.texture);
     if (slot.renderbuffer) callIf(gl, 'deleteRenderbuffer', slot.renderbuffer);
@@ -553,6 +580,13 @@ export function createFboPool(options = {}) {
       reuseCount += 1;
     } else {
       slot = createSlot(bw, bh, colorFormat, depthFormat, reqW, reqH);
+      // pruneIdleCaps may have evicted this bucket's last idle slot and dropped the
+      // key; re-attach the bucket so the fresh slot stays reachable for reuse/dispose.
+      list = slotsByKey.get(key);
+      if (!list) {
+        list = [];
+        slotsByKey.set(key, list);
+      }
       list.push(slot);
       allocatedCount += 1;
       totalBytes += slot.bytes;
@@ -591,6 +625,11 @@ export function createFboPool(options = {}) {
     if (!slot.inUse || slot.handle !== handle) {
       throw new Error(`fboPool.release: handle ${String(handle.slotId)} is not currently acquired`);
     }
+    // A released lease must not stay bound: leaving it bound lets later draws land
+    // in recycled pool storage (or alias a re-acquired slot) and would make
+    // createSlot/clearSlot restore a released target as the caller's binding.
+    unbindFramebufferIfBound(slot.framebuffer);
+    unbindTextureIfBound(slot.texture);
     slot.inUse = false;
     inUseCount -= 1;
     touchSlot(slot);

@@ -39,10 +39,15 @@
  *     (native targets keep forwarding the option verbatim);
  *   - multiple changes between checks coalesce into one entry per target
  *     with the latest size;
- *   - a frame-level loop guard bounds re-entrant delivery: a callback that
- *     resizes its target and re-enters `checkSizes` from inside delivery
- *     gets at most one extra pass per frame, mirroring the spec loop
- *     protection instead of recursing until the stack gives out.
+ *   - a frame-level loop guard bounds re-entrant delivery: a re-entrant
+ *     `checkSizes` from inside a callback is dropped synchronously instead
+ *     of recursing; when a callback changed another observed target, the
+ *     service schedules at most one follow-up pass on a microtask so that
+ *     change is delivered without unbounded recursion (changes to the target
+ *     just delivered wait for the next external check, mirroring the spec
+ *     loop protection);
+ *   - re-observing an already-observed virtual target updates its `box`
+ *     option without firing another initial entry.
  * The 64-target virtual cap keeps excess targets silently unreported
  * (they can subscribe after a slot frees — see `observe`).
  */
@@ -194,6 +199,7 @@ export function createResizeObserverService(options = {}) {
   const active = new Set();
   let disposed = false;
   let delivering = false;
+  let followUpQueued = false;
 
   function isHostDisposed() {
     if (disposed) return true;
@@ -328,6 +334,7 @@ export function createResizeObserverService(options = {}) {
         record.pending = false;
         const measure = this._syncRecord(record, target);
         this._deliver([virtualEntry(target, measure, this._devicePixelRatio(target))]);
+        maybeScheduleFollowUp(new Set([target]), 1);
       });
     }
 
@@ -364,10 +371,15 @@ export function createResizeObserverService(options = {}) {
       if (isHostDisposed()) return;
       this._disconnected = false;
       active.add(this);
-      if (this._nativeTargets.has(target) || this._virtualTargets.has(target)) {
+      const box = readBoxOption(observeOptions);
+      const existing = this._virtualTargets.get(target);
+      if (existing) {
+        existing.box = box;
         return;
       }
-      const box = readBoxOption(observeOptions);
+      if (this._nativeTargets.has(target)) {
+        return;
+      }
       // Overflow targets stay subscribed-but-silent until a slot frees;
       // fall through so re-observe retries virtual subscription.
       if (this._virtualOverflow.has(target)
@@ -414,7 +426,7 @@ export function createResizeObserverService(options = {}) {
       active.delete(this);
     }
 
-    _checkSizes() {
+    _checkSizes(delivered) {
       if (this._disconnected || isHostDisposed()) return;
       if (this._virtualTargets.size === 0) return;
       const changed = [];
@@ -426,7 +438,23 @@ export function createResizeObserverService(options = {}) {
           changed.push(virtualEntry(target, result.measure, result.dpr));
         }
       }
-      if (changed.length > 0) this._deliver(changed);
+      if (changed.length > 0) {
+        if (delivered) {
+          for (const entry of changed) delivered.add(entry.target);
+        }
+        this._deliver(changed);
+      }
+    }
+
+    _hasPendingChangeOutside(excluded) {
+      if (this._disconnected || isHostDisposed()) return false;
+      for (const [target, record] of this._virtualTargets) {
+        if (record.pending || excluded.has(target)) continue;
+        const measure = measureOf(target);
+        const dpr = this._devicePixelRatio(target);
+        if (this._recordChanged(record, measure, dpr)) return true;
+      }
+      return false;
     }
   }
 
@@ -434,26 +462,60 @@ export function createResizeObserverService(options = {}) {
     Object.defineProperty(AirResizeObserver, 'name', { value: 'ResizeObserver', configurable: true });
   } catch { /* keep default class name */ }
 
-  function checkSizes() {
-    if (disposed || isHostDisposed()) return;
-    // Loop guard: a callback that resizes its target and re-enters
-    // checkSizes synchronously must not recurse. The re-entrant call is
-    // dropped; the next external check (host resize / frame) picks the
-    // change up again, mirroring the spec's loop protection.
-    if (delivering) return;
+  function hasPendingChangeOutside(excluded) {
+    for (const observer of active) {
+      try {
+        if (observer._hasPendingChangeOutside(excluded)) return true;
+      } catch { /* one broken observer must not block the scan */ }
+    }
+    return false;
+  }
+
+  function queueFollowUp(followUpsLeft) {
+    if (followUpQueued) return;
+    followUpQueued = true;
+    scheduleMicrotask(() => {
+      followUpQueued = false;
+      if (disposed || isHostDisposed()) return;
+      runPass(followUpsLeft);
+    });
+  }
+
+  function maybeScheduleFollowUp(delivered, followUpsLeft) {
+    if (disposed || isHostDisposed() || followUpsLeft <= 0) return;
+    if (!hasPendingChangeOutside(delivered)) return;
+    queueFollowUp(followUpsLeft - 1);
+  }
+
+  function runPass(followUpsLeft) {
     delivering = true;
+    const delivered = new Set();
     try {
       for (const observer of [...active]) {
-        try { observer._checkSizes(); } catch { /* one broken observer must not block others */ }
+        try { observer._checkSizes(delivered); } catch { /* one broken observer must not block others */ }
       }
     } finally {
       delivering = false;
     }
+    maybeScheduleFollowUp(delivered, followUpsLeft);
+  }
+
+  function checkSizes() {
+    if (disposed || isHostDisposed()) return;
+    // Loop guard: a callback that resizes its target and re-enters
+    // checkSizes synchronously must not recurse. The re-entrant call is
+    // dropped; a change to a *different* observed target is picked up by
+    // the single bounded microtask follow-up pass above, and changes to the
+    // target just delivered wait for the next external check (host resize /
+    // frame), mirroring the spec's loop protection.
+    if (delivering) return;
+    runPass(1);
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
+    followUpQueued = false;
     for (const observer of [...active]) {
       try { observer.disconnect(); } catch { /* ignore */ }
     }

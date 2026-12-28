@@ -99,7 +99,7 @@ const PASS_ISLAND_KIND_ALIASES = new Map([
 
 const BLEND_NAME_ALIASES = new Map([
   ['straight-alpha', 0], ['straight', 0], ['straight_alpha', 0], ['src-alpha', 0], ['src_alpha', 0],
-  ['srcalpha', 0], ['normal', 0], ['source-alpha', 0], ['0', 0],
+  ['srcalpha', 0], ['normal', 0], ['source-alpha', 0], ['source-over', 0], ['source_over', 0], ['sourceover', 0], ['0', 0],
   ['premult-accumulate', 1], ['premult_accumulate', 1], ['premult', 1], ['accumulate', 1],
   ['premultiplied', 1], ['layer', 1], ['blend-func-separate', 1], ['1', 1],
   ['premult-over', 2], ['premult_over', 2], ['over', 2], ['premultiplied-over', 2], ['2', 2],
@@ -198,6 +198,10 @@ function normalizeFactor(value, label) {
 }
 
 function blendStateFromFactors(input) {
+  const opRaw = input.compositeOperation !== undefined ? input.compositeOperation : input.globalCompositeOperation;
+  if (opRaw !== undefined) {
+    throw new RangeError(`compositeOperation: unsupported value ${safeDescribeValue(opRaw)} (additive/screen/multiply-style composite ops have no batchKey blendState and must not coalesce)`);
+  }
   let srcRGB;
   let dstRGB;
   let srcAlpha;
@@ -249,12 +253,49 @@ export function normalizeBlendState(input) {
     if (BLEND_NAME_ALIASES.has(compact)) return BLEND_NAME_ALIASES.get(compact);
     throw new RangeError(`blendMode: unsupported value ${safeDescribeValue(input)}`);
   }
-  if (typeof input === 'object') return blendStateFromFactors(input);
+  if (typeof input === 'object') {
+    const comp = input.compositeOperation !== undefined ? input.compositeOperation : input.globalCompositeOperation;
+    if (comp !== undefined) {
+      const state = normalizeCompositeOperation(comp);
+      return state === undefined ? BLEND_STATE.STRAIGHT_ALPHA : state;
+    }
+    return blendStateFromFactors(input);
+  }
   throw new TypeError(`blendMode: expected number/string/factors, got ${typeof input}`);
+}
+
+export function normalizeCompositeOperation(input) {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input === 'number') return requireInteger(input, 0, 3, 'compositeOperation');
+  if (typeof input === 'string') {
+    const key = input.trim().toLowerCase();
+    if (BLEND_NAME_ALIASES.has(key)) return BLEND_NAME_ALIASES.get(key);
+    const compact = key.replace(/\s+/g, '-');
+    if (BLEND_NAME_ALIASES.has(compact)) return BLEND_NAME_ALIASES.get(compact);
+    throw new RangeError(`compositeOperation: unsupported value ${safeDescribeValue(input)} (additive/screen/multiply-style composite ops have no batchKey blendState and must not coalesce)`);
+  }
+  if (typeof input === 'object') {
+    const raw = input.compositeOperation !== undefined ? input.compositeOperation
+      : (input.globalCompositeOperation !== undefined ? input.globalCompositeOperation
+        : (input.operation !== undefined ? input.operation : input.op));
+    if (raw !== undefined) return normalizeCompositeOperation(raw);
+    throw new TypeError('compositeOperation: expected string/number/{compositeOperation}');
+  }
+  throw new TypeError(`compositeOperation: expected number/string, got ${typeof input}`);
 }
 
 export function blendModeName(blendState) {
   return BLEND_STATE_NAMES[requireInteger(blendState, 0, 3, 'blendState')];
+}
+
+const TEX_BINDING_KEYS = ['texBinding', 'textureId', 'texId', 'imageId', 'imageResourceId', 'resourceId', 'resId', 'atlasPage', 'atlasPageId', 'page', 'pageIndex', 'texPage', 'textureRef', 'primary', 'texture0', 'binding'];
+const AUX_TEX_KEYS = ['auxTexId', 'auxTextureId', 'auxTex', 'secondary', 'texture1', 'auxBinding', 'aux'];
+
+function firstDefinedField(obj, keys) {
+  for (const key of keys) {
+    if (obj[key] !== undefined) return obj[key];
+  }
+  return undefined;
 }
 
 export function normalizeTextureSet(value) {
@@ -274,12 +315,10 @@ export function normalizeTextureSet(value) {
     return { texBinding, auxTexId, samplerMode: undefined };
   }
   if (typeof value === 'object') {
-    const rawBinding = value.texBinding !== undefined ? value.texBinding
-      : (value.primary !== undefined ? value.primary
-        : (value.texture0 !== undefined ? value.texture0 : (value.binding !== undefined ? value.binding : 0)));
-    const rawAux = value.auxTexId !== undefined ? value.auxTexId
-      : (value.aux !== undefined ? value.aux
-        : (value.texture1 !== undefined ? value.texture1 : (value.auxBinding !== undefined ? value.auxBinding : 0)));
+    const binding = firstDefinedField(value, TEX_BINDING_KEYS);
+    const rawBinding = binding !== undefined ? binding : 0;
+    const aux = firstDefinedField(value, AUX_TEX_KEYS);
+    const rawAux = aux !== undefined ? aux : 0;
     return {
       texBinding: requireInteger(rawBinding, 0, 0xffff, 'textureSet.texBinding'),
       auxTexId: requireInteger(rawAux, 0, 0xff, 'textureSet.auxTexId'),
@@ -287,6 +326,18 @@ export function normalizeTextureSet(value) {
     };
   }
   throw new TypeError(`textureSet: unsupported value ${safeDescribeValue(value)}`);
+}
+
+export function resolveTexBindingAlias(input) {
+  if (!input || typeof input !== 'object') return undefined;
+  const v = firstDefinedField(input, TEX_BINDING_KEYS);
+  return v !== undefined ? requireInteger(v, 0, 0xffff, 'texBinding') : undefined;
+}
+
+export function resolveAuxTexAlias(input) {
+  if (!input || typeof input !== 'object') return undefined;
+  const v = firstDefinedField(input, AUX_TEX_KEYS);
+  return v !== undefined ? requireInteger(v, 0, 0xff, 'auxTexId') : undefined;
 }
 
 export function packPassIslandId(kind, slot) {
@@ -375,6 +426,71 @@ export const STYLE_STATE_KEY_MAP = Object.freeze({
   flags: Object.freeze({ batchField: 'fragVariant', kind: 'u4' }),
   opacity: Object.freeze({ batchField: null, kind: 'per-instance', note: 'opacity is an instance field and never enters batchKey' }),
 });
+
+const GRADIENT_REF_KEYS = ['gradRef', 'gradientRef', 'gradientId', 'gradId'];
+const GRADIENT_STOP_BASE_KEYS = ['stopBase'];
+function readFirstDefined(input, keys) {
+  for (const key of keys) {
+    const v = input[key];
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function requireFiniteRefNumber(v, label) {
+  if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
+    throw new RangeError(`${label}: expected u32 integer, got ${safeDescribeValue(v)}`);
+  }
+  return v;
+}
+
+function canonicalGradientFingerprint(input) {
+  const ref = readFirstDefined(input, GRADIENT_REF_KEYS);
+  const nested = input.gradient;
+  let stopBase;
+  let stopCount;
+  let stopsFingerprint;
+  if (nested !== undefined && nested !== null) {
+    if (typeof nested === 'number') {
+      stopsFingerprint = `ref:${String(requireFiniteRefNumber(nested, 'gradient'))}`;
+    } else if (typeof nested === 'object' && !Array.isArray(nested) && !isTypedArray(nested)) {
+      stopBase = nested.stopBase;
+      stopCount = nested.stopCount;
+      const stops = nested.stops;
+      if (stops !== undefined) {
+        if (!Array.isArray(stops) && !isTypedArray(stops)) {
+          throw new TypeError('gradient.stops: expected an array');
+        }
+        const parts = [];
+        for (let i = 0; i < stops.length; i += 1) {
+          const s = stops[i];
+          parts.push(typeof s === 'object' && s !== null && !Array.isArray(s)
+            ? JSON.stringify({ o: s.offset ?? s.pos ?? s.position ?? null, c: s.color ?? s })
+            : JSON.stringify(s));
+        }
+        stopsFingerprint = `stops:${parts.join('|')}`;
+      }
+    } else if (Array.isArray(nested) || isTypedArray(nested)) {
+      const parts = [];
+      for (let i = 0; i < nested.length; i += 1) {
+        const s = nested[i];
+        parts.push(typeof s === 'object' && s !== null && !Array.isArray(s)
+          ? JSON.stringify({ o: s.offset ?? s.pos ?? s.position ?? null, c: s.color ?? s })
+          : JSON.stringify(s));
+      }
+      stopsFingerprint = `stops:${parts.join('|')}`;
+    } else {
+      throw new TypeError('gradient: unsupported value');
+    }
+  }
+  if (stopBase === undefined) stopBase = readFirstDefined(input, GRADIENT_STOP_BASE_KEYS);
+  if (stopCount === undefined && input.stopCount !== undefined) stopCount = input.stopCount;
+  if (ref !== undefined) requireFiniteRefNumber(ref, 'gradientRef');
+  if (stopBase !== undefined) requireFiniteRefNumber(stopBase, 'stopBase');
+  if (stopCount !== undefined) requireFiniteRefNumber(stopCount, 'stopCount');
+  const sig = [ref === undefined ? '' : String(ref), stopBase === undefined ? '' : String(stopBase), stopCount === undefined ? '' : String(stopCount), stopsFingerprint ?? ''].join('\x1f');
+  return sig === '\x1f\x1f\x1f' ? null : fnv1a32(sig);
+}
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -474,6 +590,30 @@ function checkPackedDescriptiveConsistency(input, unpacked) {
       throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field passIsland');
     }
   }
+  const packedTex = resolveTexBindingAlias(input);
+  if (packedTex !== undefined && packedTex !== unpacked.texBinding) {
+    throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field texBinding alias');
+  }
+  const packedAux = resolveAuxTexAlias(input);
+  if (packedAux !== undefined && packedAux !== unpacked.auxTexId) {
+    throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field auxTexId alias');
+  }
+  const packedComp = input.compositeOperation !== undefined ? input.compositeOperation
+    : (input.globalCompositeOperation !== undefined ? input.globalCompositeOperation : undefined);
+  if (packedComp !== undefined) {
+    const st = normalizeCompositeOperation(packedComp);
+    if (st !== undefined && st !== unpacked.blendState) {
+      throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field compositeOperation');
+    }
+  }
+  if (canonicalGradientFingerprint(input) !== null) {
+    const fp = canonicalGradientFingerprint(input);
+    const low = fp & 0xffff;
+    const high = (fp >>> 16) & 0xff;
+    if (unpacked.texBinding !== low || unpacked.auxTexId !== high) {
+      throw new RangeError('normalizeBatchKey: packed words disagree with descriptive gradient identity');
+    }
+  }
 }
 
 export function normalizeBatchKey(input) {
@@ -515,6 +655,10 @@ function normalizeBatchKeyInner(input) {
     : (hasProgramKind ? input.programKind : PROGRAM_KIND.VEC_A);
   const programKind = normalizeProgramKind(programKindRaw);
 
+  const compOp = input.compositeOperation !== undefined ? input.compositeOperation
+    : (input.globalCompositeOperation !== undefined ? input.globalCompositeOperation : undefined);
+  const compState = compOp !== undefined ? normalizeCompositeOperation(compOp) : undefined;
+
   let blendState;
   const hasBlendMode = input.blendMode !== undefined;
   const hasBlendState = input.blendState !== undefined;
@@ -529,26 +673,49 @@ function normalizeBatchKeyInner(input) {
     blendState = normalizeBlendState(input.blendMode);
   } else if (hasBlendState) {
     blendState = requireInteger(input.blendState, 0, 3, 'blendState');
+  } else if (compState !== undefined) {
+    // A caller carrying only compositeOperation/globalCompositeOperation (string or
+    // numeric) adopts its mapped blendState instead of colliding with the default.
+    blendState = compState;
   } else {
     blendState = BLEND_STATE.STRAIGHT_ALPHA;
   }
+  if (compState !== undefined && compState !== blendState) {
+    throw new RangeError(`normalizeBatchKey: compositeOperation/blendState mismatch (${compState} vs ${blendState})`);
+  }
 
   let textureSet;
+  const topTexBinding = resolveTexBindingAlias(input);
+  const topAuxTexId = resolveAuxTexAlias(input);
+  for (const key of TEX_BINDING_KEYS) {
+    const v = input[key];
+    if (v !== undefined && requireInteger(v, 0, 0xffff, key) !== topTexBinding) {
+      throw new RangeError(`normalizeBatchKey: conflicting texture binding aliases (${key} vs texBinding)`);
+    }
+  }
+  for (const key of AUX_TEX_KEYS) {
+    const v = input[key];
+    if (v !== undefined && requireInteger(v, 0, 0xff, key) !== topAuxTexId) {
+      throw new RangeError(`normalizeBatchKey: conflicting aux texture aliases (${key} vs auxTexId)`);
+    }
+  }
   if (input.textureSet !== undefined) {
     textureSet = normalizeTextureSet(input.textureSet);
-    if (input.texBinding !== undefined && requireInteger(input.texBinding, 0, 0xffff, 'texBinding') !== textureSet.texBinding) {
+    if (topTexBinding !== undefined && topTexBinding !== textureSet.texBinding) {
       throw new RangeError('normalizeBatchKey: textureSet/texBinding mismatch');
     }
-    if (input.auxTexId !== undefined && requireInteger(input.auxTexId, 0, 0xff, 'auxTexId') !== textureSet.auxTexId) {
+    if (topAuxTexId !== undefined && topAuxTexId !== textureSet.auxTexId) {
       throw new RangeError('normalizeBatchKey: textureSet/auxTexId mismatch');
     }
   } else {
     textureSet = {
-      texBinding: input.texBinding !== undefined ? requireInteger(input.texBinding, 0, 0xffff, 'texBinding') : 0,
-      auxTexId: input.auxTexId !== undefined ? requireInteger(input.auxTexId, 0, 0xff, 'auxTexId') : 0,
+      texBinding: topTexBinding !== undefined ? topTexBinding : 0,
+      auxTexId: topAuxTexId !== undefined ? topAuxTexId : 0,
       samplerMode: undefined,
     };
   }
+  const gradientFingerprint = canonicalGradientFingerprint(input);
+  const hasGradientIdentity = gradientFingerprint !== null;
 
   let targetId;
   if (input.passIsland !== undefined && input.passIsland !== null) {
@@ -585,6 +752,23 @@ function normalizeBatchKeyInner(input) {
     fragVariantRaw = requireInteger(input.flags, 0, 15, 'flags');
   }
 
+  const clipSetId = input.clipSetId !== undefined ? requireInteger(input.clipSetId, 0, U32_MAX, 'clipSetId') : 0;
+  let outTexBinding = textureSet.texBinding;
+  let outAuxTexId = textureSet.auxTexId;
+  if (hasGradientIdentity) {
+    if (outTexBinding !== 0 || outAuxTexId !== 0) {
+      throw new RangeError('normalizeBatchKey: gradient identity and texture binding cannot share the texBinding/auxTexId words of the 3-word key (explicit non-coalescing: split the batch upstream)');
+    }
+    // FROZEN-LAYOUT TRADE-OFF: the 3-word key has no dedicated gradient slot, so gradient
+    // identity is packed into the texBinding (16b) / auxTexId (8b) words, with the
+    // 0x00/0x00 fingerprint escaped to auxTexId 0xff. For gradient items the unpacked
+    // texBinding / auxTexId (and batchKey.textureSet) hold that gradient fingerprint and
+    // must NOT be consumed as a texture binding (consumers must branch on gradient identity
+    // before binding textures; a gradient item never carries a non-zero texture binding).
+    outTexBinding = gradientFingerprint & 0xffff;
+    outAuxTexId = (gradientFingerprint >>> 16) & 0xff;
+    if (outTexBinding === 0 && outAuxTexId === 0) outAuxTexId = 0xff;
+  }
   return {
     programKind,
     samplerMode,
@@ -592,9 +776,9 @@ function normalizeBatchKeyInner(input) {
     blendState,
     scissorId: input.scissorId !== undefined ? requireInteger(input.scissorId, 0, 0xff, 'scissorId') : 0,
     fragVariant: fragVariantRaw,
-    clipSetId: input.clipSetId !== undefined ? requireInteger(input.clipSetId, 0, U32_MAX, 'clipSetId') : 0,
-    texBinding: textureSet.texBinding,
-    auxTexId: textureSet.auxTexId,
+    clipSetId,
+    texBinding: outTexBinding,
+    auxTexId: outAuxTexId,
   };
 }
 
@@ -718,6 +902,74 @@ function asFailClosedTypeError(prefix, err) {
   return new TypeError(`${prefix} (${detail})`);
 }
 
+// order.mjs buildDrawPlan keys entries by calling canonicalizeStyleState(raw) and then
+// re-normalizing a fixed forwarded-field subset of raw (blendMode, blendState, textureSet,
+// texBinding, auxTexId, samplerMode, ...), so the alias spellings resolved here (textureId,
+// atlasPage, auxTextureId, compositeOperation, gradRef, gradient, stopBase, ...) never
+// reach normalizeBatchKey through that caller, and no gradient field is forwarded at all.
+// To keep the grouping boundary honest without editing order.mjs, canonicalizeStyleState
+// projects the resolved canonical values back onto the input as non-enumerable own
+// properties when the canonical spelling is absent (alias-only items keep their own
+// visible keys, so Object.keys/JSON output is unchanged), letting the forwarded subset
+// carry them. Because the forwarded subset never includes gradient identity, gradient items
+// always project the resolved gradient fingerprint (stored by normalizeBatchKey in
+// normalized.texBinding/auxTexId) through non-enumerable textureSet and any
+// present-but-zero texBinding/auxTexId overrides: otherwise a gradient item carrying the
+// canonical zero texture spelling that in-tree producers emit (textureSet [0,0]/0/{},
+// texBinding:0, auxTexId:0) either coalesces with plain/different-gradient items or throws
+// a spurious textureSet/texBinding mismatch. Those overrides replace existing zero texture
+// spellings non-enumerably (the zero spelling is omitted from Object.keys/JSON instead of
+// exposing the fingerprint as a texture binding), so a second canonicalizeStyleState call
+// (which spreads only enumerable own keys) re-derives the same fingerprint, keeping the
+// projection idempotent.
+// Items with canonical spellings need no projection and still work; non-extensible items
+// carrying any alias spelling fail closed instead of silently coalescing into a
+// neighbouring batch.
+const PROJECTION_ALIAS_KEYS = [
+  'textureId', 'texId', 'imageId', 'imageResourceId', 'resourceId', 'resId',
+  'atlasPage', 'atlasPageId', 'page', 'pageIndex', 'texPage', 'textureRef',
+  'primary', 'texture0', 'binding', 'auxTextureId', 'auxTex', 'secondary',
+  'texture1', 'auxBinding', 'aux',
+  'compositeOperation', 'globalCompositeOperation',
+  'gradRef', 'gradientRef', 'gradientId', 'gradId', 'gradient', 'stopBase', 'stopCount',
+];
+
+function projectCanonicalStyleForGrouping(input, normalized) {
+  const writes = [];
+  if (canonicalGradientFingerprint(input) !== null) {
+    writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+    if (input.texBinding !== undefined) writes.push(['texBinding', normalized.texBinding]);
+    if (input.auxTexId !== undefined) writes.push(['auxTexId', normalized.auxTexId]);
+  } else if (input.textureSet === undefined) {
+    writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+  }
+  if (input.samplerMode === undefined) writes.push(['samplerMode', normalized.samplerMode]);
+  if (input.blendMode === undefined && input.blendState === undefined) writes.push(['blendState', normalized.blendState]);
+  if (writes.length === 0) return;
+  let extensible = false;
+  try {
+    extensible = Object.isExtensible(input);
+  } catch (_) {
+    extensible = false;
+  }
+  if (!extensible) {
+    let hasAlias = false;
+    for (const key of PROJECTION_ALIAS_KEYS) {
+      if (input[key] !== undefined) {
+        hasAlias = true;
+        break;
+      }
+    }
+    if (hasAlias) {
+      throw new TypeError('canonicalizeStyleState: non-extensible input carries alias spellings that must be canonicalized on the item');
+    }
+    return;
+  }
+  for (const [key, value] of writes) {
+    Object.defineProperty(input, key, { value, enumerable: false, configurable: true, writable: true });
+  }
+}
+
 export function canonicalizeStyleState(input, opts = {}) {
   if (!input || typeof input !== 'object') throw new TypeError('canonicalizeStyleState: expected an object');
   let interner;
@@ -767,6 +1019,11 @@ export function canonicalizeStyleState(input, opts = {}) {
     // descriptor, never leak the raw getter error type.
     if (err instanceof RangeError || err instanceof TypeError) throw err;
     throw asFailClosedTypeError('canonicalizeStyleState: unreadable style state', err);
+  }
+  try {
+    projectCanonicalStyleForGrouping(input, normalized);
+  } catch (err) {
+    throw asFailClosedTypeError('canonicalizeStyleState: cannot project canonical style state onto input', err);
   }
   const packed = packBatchKey(normalized);
   return Object.freeze({

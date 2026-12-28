@@ -217,11 +217,63 @@ function itemClipRect(item, instances, index) {
   return null;
 }
 
+// M1248: peak gradient stop alpha. A role=gradient item's packed aColor.w
+// is only the FIRST stop's alpha (render-plan `emitGradientItem` copies
+// `stops[0].color` with element opacity folded into alpha and into the
+// `gradTable` stops, while the shader reads color exclusively from
+// `uGradTable`). A radial vignette such as
+// `radial-gradient(ellipse at 50% 45%, transparent 42%, rgba(4,8,13,0.62)
+// 100%)` therefore packs aColor.w = 0 even though its peak stop alpha is
+// 0.62, and the first-alpha read swept it below the present insert (the
+// flippy black-sky bug). Read the peak alpha from `item.gradient.stops`
+// (normalized `{ offset, color:[r,g,b,a] }` entries; array-shaped
+// `[offset, color]` stops are tolerated for hand-built stubs). The
+// normalized stops keep their unscaled alphas (render-plan scales only
+// the table copies), so element opacity multiplies the peak here.
+// Returns null when no usable stops list exists (caller falls back).
+function peakGradientStopAlpha(item) {
+  const gradient = item && typeof item === 'object' ? item.gradient : null;
+  if (!gradient || typeof gradient !== 'object') return null;
+  const stops = gradient.stops;
+  if (!Array.isArray(stops) || stops.length === 0) return null;
+  let peak = null;
+  for (const stop of stops) {
+    let alpha = null;
+    if (Array.isArray(stop)) {
+      // Legacy array stop: [offset, color] or [offset, r, g, b, a].
+      if (stop.length >= 5) alpha = Number(stop[4]);
+      else if (stop.length >= 2 && Array.isArray(stop[1])) alpha = Number(stop[1][3]);
+      else if (stop.length >= 2 && stop[1] && typeof stop[1] === 'object') {
+        alpha = Number(stop[1].a ?? stop[1].A ?? stop[1].alpha);
+      }
+    } else if (stop && typeof stop === 'object') {
+      const color = stop.color;
+      if (Array.isArray(color)) alpha = Number(color[3]);
+      else if (color && typeof color === 'object') alpha = Number(color.a ?? color.A ?? color.alpha);
+      else if (typeof stop.alpha === 'number') alpha = stop.alpha;
+    }
+    if (alpha === null || alpha === undefined || !Number.isFinite(alpha)) continue;
+    if (peak === null || alpha > peak) peak = alpha;
+  }
+  return peak;
+}
+
 // Effective paint alpha of a plan item: the packed instance color alpha
 // (aColor.w at INSTANCE_STRIDE offset 16+3) when instances are available,
 // else the item's own opacity / color hint. Returns 1 (opaque) when no
 // hint exists, so unkitted items are never swept under the insert.
+// M1248: role=gradient items use the PEAK stop alpha (times element
+// opacity when present and finite) instead of the packed first-stop
+// aColor.w; a missing/empty stops list falls back to the packed hint.
 function itemAlpha(item, instances, index) {
+  if (item && typeof item === 'object' && item.role === 'gradient') {
+    const peak = peakGradientStopAlpha(item);
+    if (peak !== null) {
+      const opacity = typeof item.opacity === 'number' && Number.isFinite(item.opacity)
+        ? item.opacity : 1;
+      return peak * opacity;
+    }
+  }
   if (instances && Number.isInteger(index) && index >= 0) {
     const base = index * INSTANCE_STRIDE_FLOATS;
     if (base + 19 < instances.length) {
