@@ -16,8 +16,8 @@
 //!   （森林按根行号升序）出发、每个节点按子行号升序 DFS 得到的 `0..node_count` 排列。
 //!   touched 区间一律用前序位置 `[start, end)` 表示。
 //!
-//! ABI v2 接线前尚无非测试调用方，模块级 `allow(dead_code)` 避免未接线期刷屏告警
-//! （与 `style::typed_style_v2` 同惯例）。
+//! 经 `v2_session` / `v2_abi` 与 wasm `air_layout_*` 导出面使用；模块级
+//! `allow(dead_code)` 保留给尚未接线的辅助（与 `style::typed_style_v2` 同惯例）。
 #![allow(dead_code)]
 
 use crate::audit_abi::FxHashMap;
