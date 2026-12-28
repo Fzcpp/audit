@@ -706,3 +706,112 @@ test('capture: capturePageInChrome returns the exact screenshot bytes served by 
   assert.equal(decoded.data[at], 8);
   assert.equal(decoded.data[at + 2], 77);
 });
+
+test('capture: captureAirSampleScreenshot forwards caller timeout budgets to the runner', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-visual-diff-air-'));
+  try {
+    const shotPath = path.join(tmpDir, 'out', 'air-sample-runner', 'screenshot.png');
+    fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+    const bytes = encodePng(makeOriginalTiny());
+    fs.writeFileSync(shotPath, bytes);
+    let seenOpts = null;
+    const result = await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      timeoutMs: 123456,
+      stepsTimeoutMs: 7777,
+      cdpTimeoutMs: 4242,
+      existsSync: () => true,
+      statSync: () => ({ isFile: () => true }),
+      env: {},
+    }, {
+      runSampleFn: async (opts) => {
+        seenOpts = opts;
+        return {
+          exitCode: 0,
+          screenshotPath: shotPath,
+          reportPath: path.join(tmpDir, 'out', 'report.json'),
+          report: { pass: true, ok: true, screenshot: { present: true, byteLength: bytes.byteLength } },
+        };
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(seenOpts.timeoutMs, 123456);
+    assert.equal(seenOpts.stepsTimeoutMs, 7777);
+    assert.equal(seenOpts.cdpTimeoutMs, 4242);
+
+    // Absent budgets stay absent (runner defaults unchanged).
+    let seenDefault = null;
+    await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      existsSync: () => true,
+      statSync: () => ({ isFile: () => true }),
+      env: {},
+    }, {
+      runSampleFn: async (opts) => {
+        seenDefault = opts;
+        return {
+          exitCode: 0,
+          screenshotPath: shotPath,
+          reportPath: path.join(tmpDir, 'out', 'report.json'),
+          report: { pass: true, ok: true, screenshot: { present: true, byteLength: bytes.byteLength } },
+        };
+      },
+    });
+    assert.equal('timeoutMs' in seenDefault, false);
+    assert.equal('stepsTimeoutMs' in seenDefault, false);
+    assert.equal('cdpTimeoutMs' in seenDefault, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('capture: captureAirSampleScreenshot preserves err.partial diagnostics from a throwing runner', async () => {
+  const thrown = new Error('chrome died mid-boot');
+  thrown.partial = {
+    sample: { ready: false, frameCount: 2 },
+    probe: { canvasCount: 1 },
+    consoleMessages: [{ type: 'error', text: 'boom' }],
+    pageErrors: [],
+    stderrTail: 'DevTools listening boom tail',
+    timedOut: true,
+  };
+  const result = await captureAirSampleScreenshot({
+    gameId: 'brick-breaker',
+  }, {
+    runSampleFn: async () => { throw thrown; },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 1);
+  assert.match(result.error, /chrome died mid-boot/);
+  assert.deepEqual(result.partial, thrown.partial);
+  assert.equal(result.stderrTail, 'DevTools listening boom tail');
+  assert.equal(result.partial.sample.frameCount, 2);
+});
+
+test('capture: captureOriginalScreenshot preserves partial stderrTail on capture throw', async () => {
+  const thrown = new Error('navigation failed: net::ERR');
+  thrown.code = 'NAVIGATION_ERROR';
+  thrown.partial = {
+    url: 'http://127.0.0.1:0/',
+    consoleMessages: [],
+    pageErrors: [{ text: 'early boom' }],
+    stderrTail: 'nav failure tail',
+    timedOut: false,
+  };
+  const result = await captureOriginalScreenshot({
+    gameId: 'brick-breaker',
+    gameDir: '/fake/games/brick-breaker/site',
+    existsSync: () => true,
+    statSync: () => ({ isFile: () => true }),
+    env: {},
+  }, {
+    acquireBrowserSlot: async () => createFakeSlot(),
+    startOriginalSiteServer: async () => ({ url: 'http://127.0.0.1:0', close: async () => {} }),
+    captureFn: async () => { throw thrown; },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.screenshotBytes, null);
+  assert.equal(result.stderrTail, 'nav failure tail');
+  assert.deepEqual(result.partial, thrown.partial);
+  assert.equal(result.pageErrors.length, 1);
+});

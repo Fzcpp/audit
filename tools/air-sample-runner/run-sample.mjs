@@ -1735,6 +1735,16 @@ export function parseSamplePollValue(rawVal) {
       && Number.isInteger(parsed.gameAgePumpedFrames) && parsed.gameAgePumpedFrames >= 0
       ? parsed.gameAgePumpedFrames
       : null,
+    // Runner-measured wall span when the page echoes it (the host runner
+    // overwrites with its own navigation->screenshot measurement; junk
+    // never fabricates a span).
+    wallToSettled: typeof parsed.wallToSettled === 'number' && Number.isFinite(parsed.wallToSettled) && parsed.wallToSettled >= 0
+      ? parsed.wallToSettled
+      : (isObjectLike(parsed.timings) && typeof parsed.timings.wallToSettled === 'number'
+        && Number.isFinite(parsed.timings.wallToSettled) && parsed.timings.wallToSettled >= 0
+        ? parsed.timings.wallToSettled
+        : null),
+    timings: isObjectLike(parsed.timings) ? parsed.timings : null,
     bootOptions: isObjectLike(parsed.bootOptions)
       ? {
         holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1870,6 +1880,77 @@ function finiteOrNull(v) {
 // recorded-only (never fails the report by itself); junk/absent stays null.
 function gameAgeOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+// Real measured timings (recorded-only, never gates): a value survives only
+// when it is a finite, non-negative number the boot actually measured. Junk,
+// negatives, NaN/Infinity and absent values stay `null` — never fabricated 0.
+function measuredMsOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function firstMeasuredMs(...values) {
+  for (const v of values) {
+    const n = measuredMsOrNull(v);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+/**
+ * Shape the measured last-frame timings for the report. Sources (first
+ * finite >= 0 wins, in order): the flat `diagnostics.lastFrame` the boot
+ * publishes (`frameMs` / `layoutMs` / `buildMs` / `uploadMs` / `drawMs` /
+ * `planMs` / `backdropMs` — runtime measures these around real phases and
+ * leaves unmeasured phases `null`), the boot `diagnostics.timing` summary
+ * mirror, the nested `lastFrame.timing` mirror, then the assembly
+ * `diagnostics`/`stats` `lastFrame` mirrors. `glUploadMs` is the GL upload
+ * phase (`uploadMs`); `planMs`/`backdropMs` have no dedicated boot phase
+ * timer today (the runtime folds plan-build+pack into `buildMs` and runs
+ * backdrop work inside the draw segment), so they read those fields when a
+ * boot publishes them and otherwise stay honest `null` beside the retained
+ * `buildMs` trace. `layoutRan` distinguishes a measured `layoutMs: 0` on an
+ * idle frame from an unmeasured `null` (boot publishes both faithfully).
+ * Recorded-only: never fails the report by itself.
+ */
+export function shapeTimingsSummary(sample) {
+  const s = isObjectLike(sample) ? sample : {};
+  const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
+  const lastFrame = diag && isObjectLike(diag.lastFrame) ? diag.lastFrame : null;
+  const timing = diag && isObjectLike(diag.timing) ? diag.timing : null;
+  const nestedTiming = lastFrame && isObjectLike(lastFrame.timing) ? lastFrame.timing : null;
+  const assembly = diag && isObjectLike(diag.assembly) ? diag.assembly : null;
+  const asmDiag = assembly && isObjectLike(assembly.diagnostics) ? assembly.diagnostics : null;
+  const asmStats = assembly && isObjectLike(assembly.stats) ? assembly.stats : null;
+  const asmLastFrame = (asmDiag && isObjectLike(asmDiag.lastFrame) ? asmDiag.lastFrame : null)
+    || (asmStats && isObjectLike(asmStats.lastFrame) ? asmStats.lastFrame : null);
+  const asmTiming = (asmDiag && isObjectLike(asmDiag.timing) ? asmDiag.timing : null)
+    || (asmStats && isObjectLike(asmStats.timing) ? asmStats.timing : null);
+  const read = (key) => [
+    lastFrame ? lastFrame[key] : undefined,
+    timing ? timing[key] : undefined,
+    nestedTiming ? nestedTiming[key] : undefined,
+    asmLastFrame ? asmLastFrame[key] : undefined,
+    asmTiming ? asmTiming[key] : undefined,
+  ];
+  const layoutRanValue = [lastFrame, nestedTiming, asmLastFrame]
+    .map((src) => (src ? src.layoutRan : undefined))
+    .find((v) => typeof v === 'boolean');
+  return {
+    frameMs: firstMeasuredMs(...read('frameMs')),
+    layoutMs: firstMeasuredMs(...read('layoutMs')),
+    layoutRan: layoutRanValue === undefined ? null : layoutRanValue,
+    planMs: firstMeasuredMs(...read('planMs')),
+    buildMs: firstMeasuredMs(...read('buildMs')),
+    glUploadMs: firstMeasuredMs(...read('glUploadMs'), ...read('uploadMs')),
+    uploadMs: firstMeasuredMs(...read('uploadMs'), ...read('glUploadMs')),
+    drawMs: firstMeasuredMs(...read('drawMs')),
+    backdropMs: firstMeasuredMs(...read('backdropMs')),
+    // Runner-side wall span (navigation -> screenshot bytes in hand),
+    // measured in captureSampleInChrome and attached to the sample poll;
+    // absent on captureFn-injected / pre-timing runs stays null.
+    wallToSettled: measuredMsOrNull(s.wallToSettled),
+  };
 }
 
 // M812 round-2 (review P2-2): the boot audio surface is boolean-or-plain-object
@@ -2265,6 +2346,9 @@ export function shapeDiagnosticsSummary(sample) {
     // M1426: bounded backdrop-gate summary from the raw diagnostics
     // (recorded-only; absent on pre-M1206 boots stays null).
     backdropGates: diag ? shapeBackdropGatesSummary(diag.backdropGates) : null,
+    // Measured last-frame timings (recorded-only; see shapeTimingsSummary).
+    // Fields are present on every summary: unmeasured phases read null.
+    timings: shapeTimingsSummary(s),
   };
 }
 
@@ -2789,6 +2873,12 @@ export function buildSampleReport(captured = {}, options = {}) {
       reasons: zeroDom.reasons,
     },
     console: consoleEvidence,
+    // Measured timings mirror (recorded-only; same object as
+    // `diagnostics.timings`): `frameMs`/`layoutMs`/`drawMs`/`glUploadMs`
+    // come from the boot's measured last frame, `planMs`/`backdropMs` are
+    // honest null until a boot phase timer publishes them, and
+    // `wallToSettled` is the runner's navigation->screenshot wall span.
+    timings: diagnostics.timings,
     screenshot,
     // M808: orphan-profile evidence (recorded-only; never fails the report —
     // a leftover temp profile is sweepable, not a sample failure). Absent on
@@ -4162,6 +4252,11 @@ export async function captureSampleInChrome(options, deps = {}) {
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
 
+    // Wall-clock origin for the measured navigation->screenshot span
+    // recorded as `wallToSettled` (recorded-only; never gates). Frozen-clock
+    // runs still measure real wall time — the virtual timeline is the game's
+    // render phase, not the host cost of producing the screenshot.
+    const navigationWallMs = Date.now();
     await cdp.send('Page.navigate', { url: options.url }, sessionId);
 
     // Poll window.__airSample until ready, error, or deadline.
@@ -4194,6 +4289,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    minGameAgeMs: typeof s.minGameAgeMs === "number" ? s.minGameAgeMs : null,',
       '    gameAgeMs: typeof s.gameAgeMs === "number" ? s.gameAgeMs : null,',
       '    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === "number" ? s.gameAgePumpedFrames : null,',
+      '    timings: s.timings && typeof s.timings === "object" ? s.timings : null,',
+      '    wallToSettled: typeof s.wallToSettled === "number" ? s.wallToSettled : null,',
       '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
@@ -4346,8 +4443,16 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
     partial.screenshotBytes = screenshotBytes;
     partial.screenshot = screenshotMeta;
+    // Measured wall span: navigation start -> screenshot attempt settled
+    // (bytes in hand or capture failed). Recorded-only; the span is only
+    // published when screenshot bytes were actually captured.
+    const settledWallToSettledMs = screenshotBytes && screenshotBytes.byteLength > 0
+      ? Math.max(0, Date.now() - navigationWallMs)
+      : null;
+    if (settledWallToSettledMs !== null) partial.wallToSettled = settledWallToSettledMs;
     if (sample && isObjectLike(screenshotMeta.stageBacking)) {
       sample.stageBacking = screenshotMeta.stageBacking;
+      if (settledWallToSettledMs !== null) sample.wallToSettled = settledWallToSettledMs;
       partial.sample = sample;
     }
 
@@ -4372,6 +4477,11 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.gameAgeMs === 'number') sample.gameAgeMs = late.gameAgeMs;
         if (typeof late.gameAgePumpedFrames === 'number') sample.gameAgePumpedFrames = late.gameAgePumpedFrames;
         if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
+        // Keep the runner-measured wall span (the in-page value, when a
+        // future boot publishes one, never overwrites the host measurement).
+        if (typeof sample.wallToSettled !== 'number' && typeof late.wallToSettled === 'number') {
+          sample.wallToSettled = late.wallToSettled;
+        }
         partial.sample = sample;
       }
     } catch {
@@ -4397,6 +4507,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       stepsPass: stepsResult ? stepsResult.stepsPass : null,
       stepsTimedOut: stepsResult ? stepsResult.timedOut === true : false,
       stepsCount: stepsResult ? stepsResult.steps.length : 0,
+      ...(typeof partial.wallToSettled === 'number' ? { wallToSettled: partial.wallToSettled } : {}),
       ...(isObjectLike(partial.frozenTimeline) ? { frozenTimeline: partial.frozenTimeline } : {}),
       profileCleanup: null,
       profileCleanupKept: options.keepProfile === true,
