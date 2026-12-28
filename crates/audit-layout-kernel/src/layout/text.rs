@@ -70,6 +70,20 @@ fn mark_space_unit(unit: &mut InlineItem) {
     }
 }
 
+/// M1505 (CSS 2.1 §10.8.1) fallback strut split without platform font metrics:
+/// ascent = (lineHeight - fontSize)/2 + 0.8em, descent = lineHeight - ascent.
+/// Keeps strutAscent + strutDescent === lineHeight even under negative half-leading.
+#[inline]
+pub(super) fn strut_fallback(line_height: f32, font_size: f32) -> (f32, f32) {
+    let line_height = if line_height.is_finite() { line_height } else { 0.0 };
+    let font_size = if font_size.is_finite() && font_size > 0.0 { font_size } else { 0.0 };
+    if line_height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let ascent = (line_height - font_size) / 2.0 + font_size * 0.8;
+    (ascent, line_height - ascent)
+}
+
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// strut 行盒：优先用平台给的字体度量（ascent/descent 或 normal 行高），
@@ -79,7 +93,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let style = self.style_of(index);
             let font_size = self.font_size_for(style, font);
             let line_height = self.line_height_with_style(index, style, font_size);
-            return self.strut_of_for_style(index, style, line_height, style.line_height_kind());
+            return self.strut_of_for_style(index, style, font_size, line_height, style.line_height_kind());
         }
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
@@ -113,7 +127,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let half = (line_box - natural) / 2.0;
                 (half + base_ascent, half + (natural - base_ascent).max(0.0))
             }
-            _ => (line_height * 0.8, line_height * 0.2),
+            _ => strut_fallback(line_height, font_size),
         };
         // 下沿不夹到 0：line-height 小于字身时它是负的，夹了行盒就会高出来。
         (ascent.max(0.0), descent)
@@ -155,7 +169,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if ascent > 0.0 { Some((ascent, natural - ascent)) } else { None }
     }
 
-    pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
+    pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, font_size: f32, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
         let raw = if crate::layout::WASM_BODY6_FAST { "" } else { style_value.get(Field::LineHeight) };
         if matches!(kind, LineHeightKind::Normal) {
             if let Some(pair) = self.strut_of_normal(index) {
@@ -176,7 +190,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let half = (line_box - natural) / 2.0;
                 (half + base_ascent, half + (natural - base_ascent).max(0.0))
             }
-            _ => (line_height * 0.8, line_height * 0.2),
+            _ => strut_fallback(line_height, font_size),
         };
         (ascent.max(0.0), descent)
     }
@@ -231,10 +245,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let half = (line_box - natural) / 2.0;
                 half + base_ascent
             } else {
-                line_height * 0.8
+                strut_fallback(line_height, font_size).0
             }
         } else {
-            line_height * 0.8
+            strut_fallback(line_height, font_size).0
         };
         let ascent = ascent.max(0.0);
         (line_height, ascent, line_height - ascent)

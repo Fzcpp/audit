@@ -119,6 +119,11 @@ const VALIGN_BASELINE: u8 = 0;
 const VALIGN_MIDDLE: u8 = 1;
 const VALIGN_TOP: u8 = 2;
 const VALIGN_BOTTOM: u8 = 3;
+const VALIGN_TEXT_TOP: u8 = 4;
+const VALIGN_TEXT_BOTTOM: u8 = 5;
+const VALIGN_SUB: u8 = 6;
+const VALIGN_SUPER: u8 = 7;
+const VALIGN_RAISE: u8 = 8;
 
 #[inline]
 fn valign_kind_of(raw: &str) -> u8 {
@@ -130,14 +135,83 @@ fn valign_kind_of(raw: &str) -> u8 {
     }
 }
 
+/// M1505: strip `!important` suffix and outer whitespace from a vertical-align token.
+fn clean_valign_token(raw: &str) -> &str {
+    let trimmed = style::trim_ws(raw);
+    if trimmed.ends_with('!') || trimmed.ends_with("important") || trimmed.ends_with("IMPORTANT") || trimmed.ends_with("Important") {
+        if let Some(index) = trimmed.rfind('!') {
+            let suffix = style::trim_ws(&trimmed[index + 1..]);
+            if suffix.eq_ignore_ascii_case("important") {
+                return style::trim_ws(&trimmed[..index]);
+            }
+        }
+    }
+    trimmed
+}
+
+/// Parse one `<length>` / `<percentage>` vertical-align token into (value, unit).
+/// Bare zero (including `0.0` / `+0`) is a valid px length; any other bare number
+/// or unknown unit is invalid (caller falls back to baseline).
+fn parse_valign_length_token(token: &str) -> Option<(f32, &str)> {
+    if token.is_empty() { return None; }
+    let bytes = token.as_bytes();
+    let mut index = 0usize;
+    if bytes[0] == b'+' || bytes[0] == b'-' { index = 1; }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            saw_digit = true;
+            index += 1;
+        } else if byte == b'.' && !saw_dot {
+            saw_dot = true;
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit { return None; }
+    let number_text = &token[..index];
+    let unit = &token[index..];
+    let value = crate::layout::numparse::parse_f32(number_text).ok()?;
+    if !value.is_finite() { return None; }
+    if unit.is_empty() {
+        return if value == 0.0 { Some((0.0, "px")) } else { None };
+    }
+    const UNITS: [&str; 15] = [
+        "px", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "q", "in", "pt", "pc",
+    ];
+    if unit == "%" {
+        return Some((value, "%"));
+    }
+    for known in UNITS {
+        if unit.eq_ignore_ascii_case(known) {
+            return Some((value, known));
+        }
+    }
+    None
+}
+
+/// M1505 CSS2.1 §10.8.1 vertical-align classification (declared/undeclared baseline
+/// share the baseline path; invalid strings fall back to baseline).
+fn classify_valign_value(raw: &str) -> u8 {
+    let token = clean_valign_token(raw);
+    if token.is_empty() || token.eq_ignore_ascii_case("baseline") { return VALIGN_BASELINE; }
+    if token.eq_ignore_ascii_case("middle") { return VALIGN_MIDDLE; }
+    if token.eq_ignore_ascii_case("top") { return VALIGN_TOP; }
+    if token.eq_ignore_ascii_case("bottom") { return VALIGN_BOTTOM; }
+    if token.eq_ignore_ascii_case("text-top") { return VALIGN_TEXT_TOP; }
+    if token.eq_ignore_ascii_case("text-bottom") { return VALIGN_TEXT_BOTTOM; }
+    if token.eq_ignore_ascii_case("sub") { return VALIGN_SUB; }
+    if token.eq_ignore_ascii_case("super") { return VALIGN_SUPER; }
+    if parse_valign_length_token(token).is_some() { return VALIGN_RAISE; }
+    VALIGN_BASELINE
+}
+
 #[inline]
 fn item_valign_kind(item: &InlineItem) -> u8 {
-    if crate::layout::INLINE_BOX_FLEX_FAST {
-        item.valign_kind
-    } else {
-        let _ = VALIGN_BASELINE;
-        valign_kind_of(valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST))
-    }
+    item.valign_kind
 }
 
 
@@ -170,8 +244,17 @@ pub(super) struct InlineItem {
     pub(super) margin_right: f32,
     /// 行内级盒的垂直外边距参与行盒基线对齐（display:inline 的上下外边距不适用，恒 0）。
     pub(super) margin_top: f32,
+    pub(super) margin_bottom: f32,
     pub(super) valign: String,
     pub(super) valign_kind: u8,
+    /// M1505: positive raises the box above the shared line baseline, negative lowers it
+    /// (px; sub/super/&lt;length&gt;/&lt;percentage&gt; values resolved against parent/element metrics).
+    pub(super) valign_raise: f32,
+    /// M1505: settled border-box top offset from the line top for this line.
+    pub(super) valign_offset: f32,
+    /// M1505: text-run item (inline Text unit or text-node inline box) used for
+    /// the `text-bottom` reference baseline.
+    pub(super) is_text: bool,
     /// 文本单元：属于哪一段（inline 序列里的序号）。
     pub(super) run: Option<usize>,
     /// 单元在 node.text 里的字符区间（结束不含）。
@@ -184,25 +267,17 @@ pub(super) struct InlineItem {
 }
 
 #[inline(never)]
-fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, x_height: f32, ascent: &mut f32, descent: &mut f32) {
-    // M1223：ascent/descent/x_height 非有限归零，防止行盒上下沿被 NaN 污染成 NaN。
+fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, _x_height: f32, ascent: &mut f32, descent: &mut f32) {
+    // M1223: sanitize non-finite metrics; M1505: only baseline-aligned items join the
+    // shared line ascent/descent during packing (explicit vertical-align values settle
+    // against the shared baseline later).
     let item_ascent = finite_or_zero(item_ascent);
     let item_descent = finite_or_zero(item_descent);
-    let x_height = finite_or_zero(x_height);
     *ascent = finite_or_zero(*ascent);
     *descent = finite_or_zero(*descent);
-    let height = item_ascent + item_descent;
-    match item_valign_kind(item) {
-        VALIGN_MIDDLE => {
-            let above = height / 2.0 + x_height / 2.0;
-            *ascent = finite_or_zero(ascent.max(above));
-            *descent = finite_or_zero(descent.max(height - above));
-        }
-        VALIGN_TOP | VALIGN_BOTTOM => {}
-        _ => {
-            *ascent = finite_or_zero(ascent.max(item_ascent));
-            *descent = finite_or_zero(descent.max(item_descent));
-        }
+    if item_valign_kind(item) == VALIGN_BASELINE {
+        *ascent = finite_or_zero(ascent.max(item_ascent));
+        *descent = finite_or_zero(descent.max(item_descent));
     }
 }
 
@@ -303,6 +378,7 @@ fn pack_wrap_line(
     *first_line = false;
 }
 
+#[allow(dead_code)]
 #[inline(never)]
 fn apply_edge_valign(line: &[usize], items: &[InlineItem], on_first: bool, ascent: &mut f32, descent: &mut f32) {
     // M1223：slot 越界跳过（不 panic）；度量非有限归零，避免 NaN 污染行盒上下沿。
@@ -547,8 +623,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             margin_left: 0.0,
             margin_right: 0.0,
             margin_top: 0.0,
+            margin_bottom: 0.0,
             valign: if crate::layout::INLINE_BOX_FLEX_FAST || crate::layout::LAYOUT_TRIM_FAST { String::new() } else { "baseline".to_string() },
             valign_kind: VALIGN_BASELINE,
+            valign_raise: 0.0,
+            valign_offset: 0.0,
+            is_text: true,
             line_metrics: None,
             run: None,
             start: 0,
@@ -558,6 +638,65 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+
+    /// M1505: baseline offset (relative to the element's border-box top) taken from the
+    /// in-flow text line boxes laid out in this subtree. Atomic inlines use their last
+    /// in-flow text line baseline (inline-flex/inline-grid: first in-flow line).
+    fn inline_subtree_text_baseline(&self, root: usize, prefer_first: bool, root_top: f32) -> Option<f32> {
+        let mut stack: Vec<usize> = vec![root];
+        let mut first: Option<f32> = None;
+        let mut last: Option<f32> = None;
+        while let Some(node) = stack.pop() {
+            if node != root {
+                let node_style = self.style_of(node);
+                if node_style.is_display_none() || node_style.is_out_of_flow() { continue; }
+            }
+            if let Some(record) = self.out.get(node).and_then(|slot| slot.as_ref()) {
+                if !record.lines.is_empty() {
+                    if prefer_first {
+                        if first.is_none() {
+                            if let Some(line) = record.lines.first() {
+                                first = Some(finite_or_zero(line.baseline) - finite_or_zero(root_top));
+                            }
+                        }
+                    } else if let Some(line) = record.lines.last() {
+                        last = Some(finite_or_zero(line.baseline) - finite_or_zero(root_top));
+                    }
+                }
+            }
+            let kids = self.nodes.children(node);
+            for kid in kids.iter().rev() { stack.push(*kid); }
+        }
+        if prefer_first { first } else { last }
+    }
+
+    fn resolve_vertical_align_raise(&self, token: &str, index: usize, style_value: &CompiledStyle, font_size: f32) -> Option<f32> {
+        let (value, unit) = parse_valign_length_token(token)?;
+        let font = finite_nonneg(font_size);
+        let line_height = finite_or_zero(self.line_height_of_for_style(index, style_value, font));
+        let viewport_w = if self.viewport_w.is_finite() { self.viewport_w.max(0.0) } else { 0.0 };
+        let viewport_h = if self.viewport_h.is_finite() { self.viewport_h.max(0.0) } else { 0.0 };
+        let rem = if self.root_font_size.is_finite() && self.root_font_size > 0.0 { self.root_font_size } else { 16.0 };
+        let out = match unit {
+            "px" => value,
+            "%" => line_height * value / 100.0,
+            "em" => value * font,
+            "rem" => value * rem,
+            "ex" | "ch" => value * font * 0.5,
+            "vw" => viewport_w * value / 100.0,
+            "vh" => viewport_h * value / 100.0,
+            "vmin" => viewport_w.min(viewport_h) * value / 100.0,
+            "vmax" => viewport_w.max(viewport_h) * value / 100.0,
+            "cm" => value * (96.0 / 2.54),
+            "mm" => value * (96.0 / 25.4),
+            "q" => value * (96.0 / 101.6),
+            "in" => value * 96.0,
+            "pt" => value * (96.0 / 72.0),
+            "pc" => value * 16.0,
+            _ => return None,
+        };
+        if out.is_finite() { Some(out) } else { None }
+    }
 
     pub(super) fn inline_element_item(&mut self, kid: usize, cw: f32, ch: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
         let kid_style = self.style_of(kid);
@@ -584,7 +723,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             .max(self.nodes.text_metrics(kid).map(|metrics| metrics.line_ascent).unwrap_or(0.0)));
         let kid_line_box = finite_nonneg(self.line_height_of(kid, kid_font));
         // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
-        let line_metrics = if is_inline_display && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
+        // M1505: only single-line inner content may use the font line metrics; a
+        // multi-line inline box (e.g. a wrapped text run) aligns by its last inner
+        // line baseline instead.
+        let single_line_inline_box = laid.content[3] <= kid_line_box + 0.01;
+        let line_metrics = if is_inline_display && measured_line_ascent > 0.0 && kid_line_box > 0.0 && single_line_inline_box {
             Some((measured_line_ascent, finite_nonneg(kid_line_box - measured_line_ascent)))
         } else {
             None
@@ -598,78 +741,51 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.is_flex_container(kid) || self.is_grid_container(kid)
         };
-        let mut border_ascent = if flex_or_grid {
-            let mut item_base = border_box_h + margin_bottom;
-            let entries = self.inline_of(kid);
-            for entry in entries {
-                match entry {
-                    InlineEntry::Text { ascent: text_ascent, trim_width, width, strut_ascent, .. } => {
-                        if finite_nonneg(trim_width.unwrap_or(*width)) <= 0.01 {
-                            continue;
-                        }
-                        // 只用行盒上沿（CJK 回退字体）算基线；交叉尺寸仍走 normalLineHeight。
-                        let base_ascent = finite_or_zero(if *strut_ascent > 0.0 { *strut_ascent } else { *text_ascent });
-                        item_base = finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + base_ascent);
-                        break;
-                    }
-                    InlineEntry::Element { path } => {
-                        let Some(node) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                        if self.is_display_none(node) || self.is_out_of_flow(node) {
-                            continue;
-                        }
-                        // 基线 = item 在容器里的纵向偏移 + item 自身的基线：
-                        // 有文本取它的文字基线（含自己的边框/内边距/半行距），没文本取它的底边。
-                        // 偏移直接取 flex 已经排好的结果（measure 那一趟写进了 out）。
-                        let child_rect = self
-                            .out
-                            .get(node)
-                            .and_then(|slot| slot.as_ref())
-                            .map(|item| item.rect)
-                            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                        let offset_in_container = finite_or_zero(finite_or_zero(child_rect[1]) - finite_or_zero(laid.rect[1]));
-                        let node_style = self.style_of(node);
-                        let node_font = self.font_size_of(node, kid_font);
-                        let node_padding = self.padding_edges(node, &node_style, cw, node_font);
-                        let node_border = self.border_edges(node, &node_style, cw, node_font);
-                        let inner_baseline = match self.nodes.text_metrics(node) {
-                            Some(metrics) => {
-                                let line_box = finite_or_zero(metrics.normal_line_height.unwrap_or(finite_or_zero(node_font) * 1.2));
-                                let half_leading = finite_or_zero((line_box - (finite_or_zero(metrics.ascent) + finite_or_zero(metrics.descent))) / 2.0);
-                                finite_or_zero(finite_or_zero(node_border.top) + finite_or_zero(node_padding.top) + half_leading + finite_or_zero(metrics.ascent))
-                            }
-                            None => finite_nonneg(child_rect[3]),
-                        };
-                        item_base = finite_or_zero(offset_in_container + inner_baseline);
-                        break;
-                    }
-                }
-            }
-            item_base
+        // M1505 (CSS 2.1 §10.8.1): atomic inline baseline = last in-flow text line
+        // baseline (inline-flex/inline-grid: first line); overflow != visible or no
+        // in-flow line boxes use the bottom margin edge. Non-replaced inline boxes
+        // use their inner line baseline (margin-bottom does not apply).
+        let clips_self = kid_style.clips_overflow();
+        let mut border_ascent = if !is_inline_display && clips_self {
+            border_box_h + margin_bottom
         } else {
-            match self.nodes.text_metrics(kid) {
-                Some(metrics) => {
-                    // 行内盒的 ascent 直接用平台实测的「行盒顶到基线」距离（line_ascent）：
-                    // 它已含半行距，且用的是这段文本真正解析到的字体（CJK 走回退字体，
-                    // 自然行高里还带 line gap）。退回公式时半行距用元素自己的 line-height。
-                    // inline-boxes 的 .tall：实测 19，公式 (20-31)/2+25 = 19.5，整行基线差 0.5–1.5。
-                    // 实测值挂在 fontMetrics 上（每个节点都有）；textMetrics 只在没有它时兜底。
-                    let base_ascent = if measured_line_ascent > 0.0 {
-                        measured_line_ascent
+            match self.inline_subtree_text_baseline(kid, flex_or_grid, finite_or_zero(laid.rect[1])) {
+                Some(relative) => relative,
+                None => {
+                    if is_inline_display {
+                        match self.nodes.text_metrics(kid) {
+                            Some(metrics) => {
+                                let base_ascent = if measured_line_ascent > 0.0 {
+                                    measured_line_ascent
+                                } else {
+                                    let font_ascent = finite_or_zero(if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent });
+                                    let natural = finite_or_zero(metrics.normal_line_height.unwrap_or(font_ascent + finite_or_zero(metrics.descent)));
+                                    let line_box = finite_or_zero(self.line_height_of(kid, kid_font));
+                                    finite_or_zero((line_box - natural) / 2.0 + font_ascent)
+                                };
+                                finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + base_ascent)
+                            }
+                            None => border_box_h,
+                        }
                     } else {
-                        let font_ascent = finite_or_zero(if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent });
-                        let natural = finite_or_zero(metrics.normal_line_height.unwrap_or(font_ascent + finite_or_zero(metrics.descent)));
-                        let line_box = finite_or_zero(self.line_height_of(kid, kid_font));
-                        finite_or_zero((line_box - natural) / 2.0 + font_ascent)
-                    };
-                    finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + base_ascent)
+                        border_box_h + margin_bottom
+                    }
                 }
-                None => border_box_h + margin_bottom,
             }
         };
         let mut line_metrics = line_metrics;
-        let __valign_raw = kid_style.field_keyword(Field::VerticalAlign, "baseline");
-        let mut valign_kind = valign_kind_of(__valign_raw);
-        let mut valign = if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { canonical_valign(__valign_raw, crate::layout::LAYOUT_TRIM_FAST) };
+        let cleaned_valign = clean_valign_token(kid_style.field_keyword(Field::VerticalAlign, "baseline"));
+        let mut valign_kind = classify_valign_value(cleaned_valign);
+        let mut valign_raise = match valign_kind {
+            VALIGN_SUB => -0.2 * finite_nonneg(font_size),
+            VALIGN_SUPER => 0.34 * finite_nonneg(font_size),
+            VALIGN_RAISE => match self.resolve_vertical_align_raise(cleaned_valign, kid, kid_style, kid_font) {
+                Some(raise) => raise,
+                None => { valign_kind = VALIGN_BASELINE; 0.0 }
+            },
+            _ => 0.0,
+        };
+        let mut valign = if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { cleaned_valign.to_string() };
         // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
@@ -693,11 +809,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         border_ascent = finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + finite_or_zero(inner.ascent));
                         valign = inner.valign;
                         valign_kind = inner.valign_kind;
+                        valign_raise = inner.valign_raise;
                         line_metrics = None;
                     }
                 }
             }
         }
+        let is_text = is_inline_display
+            && (self.nodes.text_metrics(kid).is_some() || !style::trim_ws(self.nodes.text(kid)).is_empty());
         InlineItem {
             first: None,
             index: Some(kid),
@@ -708,8 +827,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             margin_left: finite_or_zero(kid_margin.left),
             margin_right: finite_or_zero(kid_margin.right),
             margin_top,
+            margin_bottom,
             valign,
             valign_kind,
+            valign_raise,
+            valign_offset: 0.0,
+            is_text,
             line_metrics,
             run: None,
             start: 0,
@@ -1266,15 +1389,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let ascent = finite_or_zero(ascent_in);
         let line_height = finite_or_zero(line_height_in);
         let x_height = finite_or_zero(x_height_in);
-        let height = finite_or_zero(item.ascent) + finite_or_zero(item.descent);
-        let offset = match item_valign_kind(item) {
-            VALIGN_MIDDLE => finite_or_zero(ascent - (height / 2.0 + x_height / 2.0)),
-            VALIGN_TOP => 0.0,
-            VALIGN_BOTTOM => finite_or_zero(line_height - height),
-            _ => finite_or_zero(ascent - finite_or_zero(item.ascent)),
-        };
-        // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
-        let y = finite_or_zero(line_top + offset + finite_or_zero(item.margin_top));
+        let _ = (ascent, line_height, x_height);
+        // M1505: valign_offset (settled per line relative to line top) places the
+        // border box; layout_box positions at the border-box edge, so margin-top is
+        // included in the offset calculation's coordinate pair.
+        let y = finite_or_zero(line_top + finite_or_zero(item.valign_offset) + finite_or_zero(item.margin_top));
         let content_w = finite_nonneg(finite_nonneg(item.width) - finite_nonneg(self.intrinsic_chrome(kid, cw, font_size)));
         self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
         // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
@@ -1431,7 +1550,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         });
         let (strut_ascent_raw, strut_descent_raw) = if crate::layout::WASM_BODY5_FAST {
             match container_style {
-                Some(style) => self.strut_of_for_style(index, style, line_height_value, line_height_kind),
+                Some(style) => self.strut_of_for_style(index, style, font_size, line_height_value, line_height_kind),
                 None => self.strut_of(index, font_size),
             }
         } else {
@@ -1534,18 +1653,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let item_descent = finite_or_zero(item_descent);
             *ascent = finite_or_zero(*ascent);
             *descent = finite_or_zero(*descent);
-            let height = item_ascent + item_descent;
-            match item_valign_kind(item) {
-                VALIGN_MIDDLE => {
-                    let above = height / 2.0 + finite_or_zero(x_height) / 2.0;
-                    *ascent = finite_or_zero(ascent.max(above));
-                    *descent = finite_or_zero(descent.max(height - above));
-                }
-                VALIGN_TOP | VALIGN_BOTTOM => {}
-                _ => {
-                    *ascent = finite_or_zero(ascent.max(item_ascent));
-                    *descent = finite_or_zero(descent.max(item_descent));
-                }
+            let _ = x_height;
+            // M1505: only baseline-aligned items join the shared line ascent/descent.
+            if item_valign_kind(item) == VALIGN_BASELINE {
+                *ascent = finite_or_zero(ascent.max(item_ascent));
+                *descent = finite_or_zero(descent.max(item_descent));
             }
         };
         for (slot, item) in items.iter().enumerate() {
@@ -1612,39 +1724,87 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             lines.push(current);
         }
 
-        // 行盒：先按基线组与 middle 求上下沿，再让 top/bottom 贴到行盒边缘。
+        // M1505 (CSS 2.1 §10.8.1): resolve every line from the shared line baseline
+        // (parent strut + baseline-aligned items) and settle each vertical-align
+        // value against it. Line box spans max ascent above / max descent below
+        // the baseline; bottom-aligned items settle in a second pass against the
+        // final line bottom so middle/length/sub items can extend the line.
         let mut line_top = cy;
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut is_first_line = true;
         for line in &lines {
-            // M1223：越界 slot 跳过（不 panic）；上下沿非有限归零。
-            let mut ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
-            let mut descent = finite_or_zero(if is_first_line { first_descent } else { strut_descent });
-            let mut has_edge_valign = false;
+            let mut shared_ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
+            let mut shared_descent = finite_or_zero(if is_first_line { first_descent } else { strut_descent });
+            let mut max_outer = 0.0f32;
+            let mut text_bottom_offset = 0.0f32;
+            let mut saw_text = false;
+            let mut first_item_outer = 0.0f32;
+            let mut first_item_set = false;
             for slot in line {
                 let Some(item) = items.get(*slot) else { continue; };
                 let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
-                let height = finite_or_zero(item_ascent) + finite_or_zero(item_descent);
-                match item_valign_kind(item) {
-                    VALIGN_MIDDLE => {
-                        let above = height / 2.0 + finite_or_zero(x_height) / 2.0;
-                        ascent = finite_or_zero(ascent.max(above));
-                        descent = finite_or_zero(descent.max(height - above));
-                    }
-                    VALIGN_TOP | VALIGN_BOTTOM => {
-                        if crate::layout::WASM_BODY6_FAST { has_edge_valign = true; }
-                    }
-                    _ => {
-                        ascent = finite_or_zero(ascent.max(finite_or_zero(item_ascent)));
-                        descent = finite_or_zero(descent.max(finite_or_zero(item_descent)));
-                    }
+                let item_ascent = finite_or_zero(item_ascent);
+                let item_descent = finite_or_zero(item_descent);
+                let outer = item_ascent + item_descent;
+                if !first_item_set {
+                    first_item_outer = outer;
+                    first_item_set = true;
+                }
+                if outer > max_outer { max_outer = outer; }
+                if item_valign_kind(item) == VALIGN_BASELINE {
+                    if item_ascent > shared_ascent { shared_ascent = item_ascent; }
+                    if item_descent > shared_descent { shared_descent = item_descent; }
+                }
+                if item.is_text {
+                    if !saw_text || outer > text_bottom_offset { text_bottom_offset = outer; }
+                    saw_text = true;
                 }
             }
-            // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
-            if !crate::layout::WASM_BODY6_FAST || has_edge_valign {
-                apply_edge_valign(line, &items, is_first_line, &mut ascent, &mut descent);
+            if !saw_text { text_bottom_offset = first_item_outer; }
+            let row_bottom = max_outer.max(shared_ascent + shared_descent).max(0.0);
+            let mut final_bottom = row_bottom;
+            let mut bottom_slots: Vec<usize> = Vec::new();
+            let mut offsets: Vec<(usize, f32)> = Vec::with_capacity(line.len());
+            for slot in line {
+                let Some(item) = items.get(*slot) else { continue; };
+                if item.index.is_none() {
+                    offsets.push((*slot, finite_or_zero(shared_ascent - finite_or_zero(item.ascent))));
+                    continue;
+                }
+                let kind = item_valign_kind(item);
+                if kind == VALIGN_BOTTOM {
+                    bottom_slots.push(*slot);
+                    continue;
+                }
+                let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
+                let outer = finite_or_zero(item_ascent) + finite_or_zero(item_descent);
+                let margin_top = finite_or_zero(item.margin_top);
+                let offset = match kind {
+                    VALIGN_TOP => 0.0,
+                    VALIGN_TEXT_TOP => -margin_top,
+                    VALIGN_MIDDLE => shared_ascent + finite_or_zero(x_height) / 2.0 - outer / 2.0,
+                    VALIGN_SUB | VALIGN_SUPER | VALIGN_RAISE => {
+                        shared_ascent - finite_or_zero(item.valign_raise) - finite_or_zero(item.ascent)
+                    }
+                    VALIGN_TEXT_BOTTOM => text_bottom_offset - outer,
+                    _ => shared_ascent - finite_or_zero(item.ascent),
+                };
+                let offset = finite_or_zero(offset);
+                offsets.push((*slot, offset));
+                let moved_bottom = offset + outer;
+                if moved_bottom > final_bottom { final_bottom = moved_bottom; }
             }
-            let line_height = finite_or_zero(ascent) + finite_or_zero(descent);
+            for slot in bottom_slots {
+                let Some(item) = items.get(slot) else { continue; };
+                let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
+                let outer = finite_or_zero(item_ascent) + finite_or_zero(item_descent);
+                offsets.push((slot, finite_or_zero(final_bottom - outer)));
+            }
+            for (slot, offset) in offsets {
+                if let Some(item) = items.get_mut(slot) { item.valign_offset = offset; }
+            }
+            let ascent = finite_or_zero(shared_ascent);
+            let line_height = if final_bottom.is_finite() && final_bottom > 0.0 { final_bottom } else { max_outer.max(0.0) };
             let (inset_left, inset_right) = if crate::layout::WASM_BODY6_FAST && floats.is_empty() {
                 (0.0, 0.0)
             } else {

@@ -378,6 +378,9 @@ mod audit_inv_tests {
             out_touched: Vec::new(),
             oof_touched: Vec::new(),
             width_dirty_epochs: vec![0; n],
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            root_font_size: 16.0,
         }
     }
 

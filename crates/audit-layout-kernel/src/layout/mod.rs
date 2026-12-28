@@ -89,6 +89,9 @@ pub(crate) mod pseudo_box;
 mod table;
 mod text;
 
+#[cfg(test)]
+mod phase_c_semantics_tests;
+
 pub(crate) use cache::{CachedSubtree, LayoutCache};
 pub(crate) use cache::{CacheScratch, WASM_BODY10_FAST};
 pub(crate) use cache::TemplateMode;
@@ -591,6 +594,11 @@ struct Engine<'a, S: LayoutSource<'a>> {
     oof_touched: Vec<usize>,
     /// WasmBody11 C6：按 slot 的宽度备忘 dirty epoch（随 scratch 往返）。
     width_dirty_epochs: Vec<u32>,
+    /// 视口尺寸（vertical-align 的 vw/vh/vmin/vmax 单位解析用）。
+    viewport_w: f32,
+    viewport_h: f32,
+    /// rem 基准（与 style::resolved 的 16px 缺省一致，根元素字号可覆盖）。
+    root_font_size: f32,
 }
 
 /// 一层父网格的可继承信息：定尺寸后的轨道尺寸与每条线的名字。
@@ -804,6 +812,15 @@ fn run_engine<'a, S: LayoutSource<'a>>(
     } else {
         EngineScratch::default()
     };
+    let root_font_size = source.roots().first().map(|&root| {
+        let style = &styles[source.style_index(root)];
+        if style.has_font_size_field() {
+            let size = style.resolved_px(Field::FontSize, 16.0, 16.0);
+            if size.is_finite() && size > 0.0 { size } else { 16.0 }
+        } else {
+            16.0
+        }
+    }).unwrap_or(16.0);
     let mut engine = if crate::layout::WASM_BODY11_FAST {
         Engine {
             nodes: source,
@@ -832,6 +849,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             out_touched: std::mem::take(&mut scratch.out_touched),
             oof_touched: std::mem::take(&mut scratch.oof_touched),
             width_dirty_epochs: std::mem::take(&mut scratch.width_dirty_epochs),
+            viewport_w: viewport.width,
+            viewport_h: viewport.height,
+            root_font_size,
         }
     } else {
         Engine {
@@ -856,6 +876,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             out_touched: Vec::new(),
             oof_touched: Vec::new(),
             width_dirty_epochs: Vec::new(),
+            viewport_w: viewport.width,
+            viewport_h: viewport.height,
+            root_font_size,
         }
     };
     // display:none 节点不进入排版（父容器跳过 / 根跳过），输出层按无盒记录零盒；
@@ -872,7 +895,8 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         }
         let root_style = engine.style_of(root);
         let root_margin = engine.margin_edges(root, root_style, viewport.width, 16.0);
-        let root_y = engine.escaping_top(root, viewport.width, 16.0);
+        // M1505: 根元素外边距不与子元素折叠，根盒直接按自身 margin-top 定位。
+        let root_y = root_margin.top;
         let initial = [0.0, 0.0, viewport.width, viewport.height];
         engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None, &[]);
     }

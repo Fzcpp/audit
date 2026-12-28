@@ -39,6 +39,11 @@ pub(super) fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+#[inline]
+fn finite_nonneg(value: f32) -> f32 {
+    finite_or_zero(value).max(0.0)
+}
+
 /// 给定行盒纵向区间 [top, bottom]，返回相对包含块内容宽度 cw 的左右内缩。
 /// 与 float 外盒纵向相交才避让：左浮动累加最大右边界，右浮动取最小左边界。
 #[inline(never)]
@@ -122,8 +127,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     /// M351：block_fill 浮动子盒落位冷路径助手（241-node 冷场景无 float）。
+    /// M1505 起 `float` 仅作为垂直 margin 合并分隔边界，不再产生浮动位移；
+    /// 保留该助手供参考/回退，不在热路径调用。
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn block_fill_float_child(
         &mut self,
         kid: usize,
@@ -323,9 +330,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     (child_line_height - natural) / 2.0 + font_ascent
                 };
                 // 混有块级兄弟时裸行内元素进匿名块：按基线对齐到父块 strut（CSS 2.1 §10.8）。
-                // 行盒基线 = top + 父 strut 上沿；子行内盒顶 = 基线 − 子行内盒上沿。
+                // M1505: shared baseline = max(parent strut ascent, child ascent);
+                // line box = max ascent + max descent.
                 let (parent_ascent, parent_descent) = self.strut_of(index, font_size);
-                let baseline = top + parent_ascent;
+                let shared_ascent = parent_ascent.max(child_ascent);
+                let baseline = top + shared_ascent;
                 let child_top = baseline - child_ascent;
                 self.layout_box(kid, x, child_top, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 // Chrome 对外报的 inline 盒是字体盒（ascent+descent），基线在行盒基线上。
@@ -339,7 +348,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     entry.content = [x, box_top, metrics.width, box_h];
                 }
                 // 行盒高：父 strut 与子行内盒按基线对齐后的上/下沿各自取大求和。
-                let line_box = parent_ascent.max(child_ascent)
+                let line_box = shared_ascent
                     + parent_descent.max(child_line_height - child_ascent);
                 cursor = top + line_box;
             }
@@ -391,27 +400,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let kid_font = self.font_size_of(kid, font_size);
         let kid_margin = self.margin_edges(kid, kid_style, cw, kid_font);
-        let float_value = self.field_keyword(kid, Field::Float, "none");
-
-        if float_value == "left" || float_value == "right" {
-            self.block_fill_float_child(
-                kid, kid_margin, cx, cy, cw, ch, kid_font, base, cursor, floats, float_value,
-            );
-            return (cursor, pending, first, anon_lines_started);
-        }
-
-        // clear：换到相关浮动之下。
-        let clear = kid_style.field_keyword(Field::Clear, "none");
-        if clear != "none" {
-            let (new_cursor, new_pending) = block_fill_clear_child(floats, clear, cursor, pending);
-            cursor = new_cursor;
-            pending = new_pending;
-        }
+        let margin_top = finite_or_zero(kid_margin.top);
+        let margin_bottom = finite_or_zero(kid_margin.bottom);
 
         // 块容器里的**行内级**子盒（inline-flex / inline-grid / inline-block）：要包成匿名块
         // 并建行内格式化上下文（CSS 2.1 §9.2.1.1）：宽度收缩到内容宽，按合成基线（第一个
         // 在流子盒的底边；flex 容器的基线取自第一个弹性项）对齐到容器 strut。少了这条
         // .brand 会矮 6.5px——打砖块/水果忍者首页因此整页下移 3.28px。
+        // M1505: inline tokens are never float/clear margin-collapse boundaries.
         let kid_display = self.display_of(kid);
         if kid_display.starts_with("inline") && kid_display != "inline" {
             let (new_cursor, new_pending, new_first) = self.block_fill_inline_level_child(
@@ -422,25 +418,61 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // 块容器里的裸行内元素：对外报**文字盒**，但内容仍要真排一遍——
         // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
-        if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
+        if kid_display == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
             let (new_cursor, new_pending, new_first) = self.block_fill_bare_inline_child(
                 kid, index, kid_margin, kid_font, cx, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
             );
             return (new_cursor, new_pending, new_first, anon_lines_started);
         }
-        let escape = self.escaping_top(kid, cw, font_size);
-        let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
-        // 普通块子盒不建立新 BFC 时，同一 BFC 的 float 会侵入它的行盒；把当前浮动列表传下去。
+
+        // M1505: float / clear are collapse boundaries only (no float displacement;
+        // `float`/`clear` have no StyleRecord slot in ABI v2). Adjoining margins
+        // across them never collapse.
+        let float_value = self.field_keyword(kid, Field::Float, "none");
+        let floated = matches!(float_value, "left" | "right" | "inline-start" | "inline-end");
+        let clear_value = kid_style.field_keyword(Field::Clear, "none");
+        let clearance = !clear_value.is_empty() && clear_value != "none";
+        if floated || clearance {
+            let flow_top = finite_or_zero(cursor) + finite_or_zero(pending) + margin_top;
+            let child_floats: &[FloatBox] = if self.is_bfc_root(kid) { &[] } else { &floats[..] };
+            let laid = self.layout_box(kid, cx + finite_or_zero(kid_margin.left), flow_top, cw, ch, font_size, base, None, child_floats);
+            let child_h = finite_nonneg(laid.rect[3]);
+            if floated {
+                cursor = finite_or_zero(flow_top + child_h + margin_bottom);
+                pending = 0.0;
+            } else {
+                cursor = finite_or_zero(flow_top + child_h);
+                pending = margin_bottom;
+            }
+            first = false;
+            return (cursor, pending, first, anon_lines_started);
+        }
+
+        // M1505: adjacent in-flow block siblings collapse their adjoining margins
+        // (`max(positive) + min(negative)`); empty blocks (zero height, zero
+        // vertical border/padding, non-clipping, no flow content) collapse through
+        // and join the running margin chain without advancing the cursor.
+        let gap = collapse(finite_or_zero(pending), margin_top);
+        let flow_top = finite_or_zero(cursor) + gap;
         let child_floats: &[FloatBox] = if self.is_bfc_root(kid) { &[] } else { &floats[..] };
-        let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None, child_floats);
-        cursor = laid.rect[1] + laid.rect[3];
-        pending = laid.bottom_margin;
+        let laid = self.layout_box(kid, cx + finite_or_zero(kid_margin.left), flow_top, cw, ch, font_size, base, None, child_floats);
+        let child_h = finite_nonneg(laid.rect[3]);
+        let collapses_through = child_h == 0.0
+            && !kid_style.clips_overflow()
+            && self.block_border_padding_vertical_zero(kid, kid_style, cw, kid_font)
+            && self.is_flow_empty_block(kid);
+        if collapses_through {
+            pending = collapse(collapse(finite_or_zero(pending), margin_top), margin_bottom);
+        } else {
+            cursor = finite_or_zero(flow_top + child_h);
+            pending = margin_bottom;
+        }
         first = false;
         (cursor, pending, first, anon_lines_started)
     }
 
-    /// M426：block_fill 末尾匿名行 + 逃逸下边距冷路径助手（按 M405 计划；241-node FULL 场景
-    /// first 恒真且无 trailing_runs）。
+    /// M1505: block_fill 末尾匿名行与最终高度结算（pending 折叠保证金计入父块自动高度，
+    /// 不再向父级逃逸做父子折叠）。返回 (内容高度, 0)。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn block_fill_tail(
@@ -455,9 +487,6 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         floats: &[FloatBox],
         absorbs_top: bool,
         mut anon_lines_started: bool,
-        self_bfc_root: bool,
-        border_bottom: f32,
-        padding_bottom: f32,
         cy: f32,
         mut cursor: f32,
         mut pending: f32,
@@ -469,14 +498,94 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
             );
         }
-        if first {
-            return (0.0, 0.0);
+        let total = finite_or_zero(cursor) + finite_or_zero(pending) - finite_or_zero(cy);
+        (if total > 0.0 { total } else { 0.0 }, 0.0)
+    }
+
+    /// M1505：判断块容器是否没有任何在流内容（对应 JS `flowEmpty`）：
+    /// 无自身非空文本、无可见 inline 条目、无非折叠穿透的在流子盒。
+    fn is_flow_empty_block(&self, index: usize) -> bool {
+        if !style::trim_ws(self.nodes.text(index)).is_empty() {
+            return false;
         }
-        let escapes_bottom = border_bottom == 0.0 && padding_bottom == 0.0 && !self_bfc_root;
-        let bottom = if escapes_bottom { cursor } else { cursor + pending };
-        // 末尾子盒的下边距也要能穿出去，和自身的下边距一起参与父级的邻居折叠。
-        let escaped = if escapes_bottom { pending } else { 0.0 };
-        ((bottom - cy).max(0.0), escaped)
+        for entry in self.inline_of(index) {
+            match entry {
+                InlineEntry::Text { width, trim_width, text, advance_only, .. } => {
+                    let measured = finite_or_zero(trim_width.unwrap_or(*width));
+                    let visible = match text.as_deref() {
+                        Some(value) => !style::trim_ws(value).is_empty(),
+                        None => measured > 0.01,
+                    };
+                    if visible || (*advance_only && measured > 0.01) {
+                        return false;
+                    }
+                }
+                InlineEntry::Element { path } => {
+                    let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                    let kid_style = self.style_of(kid);
+                    if !kid_style.is_display_none() && !kid_style.is_out_of_flow() {
+                        return false;
+                    }
+                }
+            }
+        }
+        for kid in self.kids_of(index).iter().copied() {
+            let kid_style = self.style_of(kid);
+            if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                continue;
+            }
+            if kid_style.is_inline_display() {
+                return false;
+            }
+            if kid_style.is_flex_container() || kid_style.is_grid_container() || kid_style.is_table_container() {
+                return false;
+            }
+            let float_value = kid_style.field_keyword(Field::Float, "none");
+            if matches!(float_value, "left" | "right" | "inline-start" | "inline-end") {
+                return false;
+            }
+            let clear_value = kid_style.field_keyword(Field::Clear, "none");
+            if !clear_value.is_empty() && clear_value != "none" {
+                return false;
+            }
+            if !self.block_child_can_collapse_through_style(kid, kid_style) {
+                return false;
+            }
+            if !self.is_flow_empty_block(kid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn block_child_can_collapse_through_style(&self, index: usize, style_value: &CompiledStyle) -> bool {
+        let font_size = self.font_size_of(index, 16.0);
+        let padding = self.padding_edges(index, style_value, 0.0, font_size);
+        let border = self.border_edges(index, style_value, 0.0, font_size);
+        if finite_or_zero(padding.top) != 0.0 || finite_or_zero(padding.bottom) != 0.0
+            || finite_or_zero(border.top) != 0.0 || finite_or_zero(border.bottom) != 0.0
+        {
+            return false;
+        }
+        if style_value.clips_overflow() {
+            return false;
+        }
+        if style_value.height_len(0.0, font_size).map(|value| value > 0.0).unwrap_or(false) {
+            return false;
+        }
+        if style_value.min_height_len(0.0, font_size).map(|value| value > 0.0).unwrap_or(false) {
+            return false;
+        }
+        true
+    }
+
+    fn block_border_padding_vertical_zero(&self, index: usize, style_value: &CompiledStyle, cw: f32, font: f32) -> bool {
+        let padding = self.padding_edges(index, style_value, cw, font);
+        let border = self.border_edges(index, style_value, cw, font);
+        finite_or_zero(padding.top) == 0.0
+            && finite_or_zero(padding.bottom) == 0.0
+            && finite_or_zero(border.top) == 0.0
+            && finite_or_zero(border.bottom) == 0.0
     }
 
     /// 普通流堆叠。返回用掉的内容高度。
@@ -503,7 +612,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let padding = self.padding_edges(index, &style_value, cw, font_size);
         let border = self.border_edges(index, &style_value, cw, font_size);
         let self_bfc_root = self.is_bfc_root(index);
-        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self_text_empty && !self_bfc_root;
+        // M1505: parent-child margin collapse is not implemented; every child's
+        // top margin stays inside the parent (start pending at 0).
+        let _ = (border.top, padding.top, self_bfc_root);
+        let absorbs_top = false;
 
         // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
         // 继承同一 BFC 祖先块已登记的浮动盒；后续普通块子盒的行盒也要按它们避让。
@@ -547,12 +659,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             first = new_first;
             anon_lines_started = new_anon;
         }
-        if first && trailing_runs.is_empty() {
-            return (0.0, 0.0);
-        }
         self.block_fill_tail(
             index, &trailing_runs, cx, cw, ch, font_size, base, &floats,
-            absorbs_top, anon_lines_started, self_bfc_root, border.bottom, padding.bottom,
+            absorbs_top, anon_lines_started,
             cy, cursor, pending, first,
         )
     }
@@ -589,6 +698,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 }
 
 /// M351：block_fill 的 clear 冷路径助手；等价于原 float_bottom + below > cursor 推进。
+/// M1505 起 float 列表不再产生真实浮动，保留供旧测试/参考调用。
+#[allow(dead_code)]
 #[inline(never)]
 fn block_fill_clear_child(floats: &[FloatBox], clear: &str, cursor: f32, pending: f32) -> (f32, f32) {
     let clear_left = clear == "left" || clear == "both";
