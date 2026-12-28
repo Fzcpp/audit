@@ -123,7 +123,7 @@ function createPlanAssemblyFactory(events, { framePlans, withDrawPlan = true } =
   const drawCalls = [];
   const beginCalls = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const renderer = {
       beginFrame(options) {

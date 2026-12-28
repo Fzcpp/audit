@@ -10,10 +10,6 @@
  *   inline texts and `<link rel="stylesheet" href>` entries with URLs resolved against the
  *   document base (`<base href>` or the page URL).
  * - `collectScriptEntries(doc)`: diagnostic list of `<script>` elements (inline/external).
- * - `buildAssemblyHtml(doc, fallbackHtml)`: serializes the live document for the AIR1
- *   runtime assembly with `<style>` elements removed (their texts travel through the
- *   ordered `cssTexts` array instead, so cascade order matches document order and rules
- *   are not parsed twice).
  *
  * Bounded-concurrency and lazy font-face helpers (M950):
  * - `createResourceLoader`: deduplicates concurrent identical-URL raw fetches via
@@ -58,7 +54,6 @@
 
 import { resolveUrl, defaultBaseHref } from '../air-webhost/url.mjs';
 import { decodeUtf8Bytes, collectScriptElements } from '../air-webhost/scripts.mjs';
-import { serializeNode } from '../air-vnode/serialize.mjs';
 
 export function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -1769,49 +1764,6 @@ export function collectScriptEntries(doc) {
     });
   }
   return out;
-}
-
-/** Serialize the live document's documentElement (or fallback HTML) to an HTML string. */
-export function serializeDocumentHtml(doc, fallbackHtml = '') {
-  if (doc && doc.documentElement) {
-    try {
-      const inner = serializeNode(doc.documentElement);
-      if (typeof inner === 'string' && inner.length > 0) return `<!DOCTYPE html>${inner}`;
-    } catch {
-      // Fall through to the raw source HTML.
-    }
-  }
-  return typeof fallbackHtml === 'string' ? fallbackHtml : '';
-}
-
-/**
- * Build the HTML passed to the AIR1 runtime assembly: the live document (script mutations
- * included) with `<style>` elements removed, because inline style texts are supplied to the
- * assembly in the ordered `cssTexts` list alongside fetched external stylesheets.
- */
-export function buildAssemblyHtml(doc, fallbackHtml = '') {
-  if (doc && doc.documentElement && typeof doc.documentElement.cloneNode === 'function') {
-    try {
-      const clone = doc.documentElement.cloneNode(true);
-      let removed = 0;
-      if (clone && typeof clone.querySelectorAll === 'function') {
-        const styles = Array.from(clone.querySelectorAll('style'));
-        for (const el of styles) {
-          if (el && el.parentNode && typeof el.parentNode.removeChild === 'function') {
-            el.parentNode.removeChild(el);
-            removed += 1;
-          }
-        }
-      }
-      const html = `<!DOCTYPE html>${serializeNode(clone)}`;
-      if (html.length > '<!DOCTYPE html>'.length) {
-        return { html, strippedStyles: removed, fallback: false };
-      }
-    } catch {
-      // Fall through to the raw HTML when cloning/serialization is unavailable.
-    }
-  }
-  return { html: typeof fallbackHtml === 'string' ? fallbackHtml : '', strippedStyles: 0, fallback: true };
 }
 
 /** All canvas elements in document order. */

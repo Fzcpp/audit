@@ -44,7 +44,7 @@ function scissorCalls(gl) {
 function createBeginFrameAssemblyFactory(gl, control) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const root = doc.documentElement;
     const renderer = {
       beginFrame() {

@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
-import { createDocumentSync } from '../../src/air-web-boot/doc-sync.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -269,65 +270,46 @@ test('P1-1 inline display/pointer-events masking is honored by input hit testing
   }
 });
 
-test('P1-1 doc-sync wraps resolveNode/resolvePseudo/getRootFontSize with pseudo states and restores them', () => {
-  const live = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
-  const sync = createDocumentSync({ liveDoc: live, assemblyDoc: asm });
-  sync.pairAll();
-  sync.syncWholeTree();
-  const liveA = live.getElementById('a');
-  const asmA = asm.getElementById('a');
-  liveA.setPseudoState('hover', true);
-  const calls = [];
-  let treeRecord = null;
-  const fakeResolver = {
-    _styles: new Map(),
-    resolveTree(root, opts) {
-      calls.push(['resolveTree', opts]);
-      treeRecord = { id: 'tree' };
-      return { styles: new Map([[asmA, treeRecord]]) };
-    },
-    resolveDirty(nodes, opts) { calls.push(['resolveDirty', opts]); return { styles: new Map() }; },
-    resolveNode(node, opts) {
-      calls.push(['resolveNode', opts]);
-      const rec = { id: 'node', node };
-      this._styles.set(node, rec);
-      return rec;
-    },
-    resolvePseudo(node, pseudo, opts) {
-      calls.push(['resolvePseudo', pseudo, opts]);
-      return { id: 'pseudo' };
-    },
-    getRootFontSize(node, opts) {
-      calls.push(['getRootFontSize', opts]);
-      return 16;
-    },
-  };
+test('P1-1 single-tree resolver reads node._pseudo and stamps styleRecord directly on the same node', () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
+  const a = doc.getElementById('a');
+  const VP = { width: 100, height: 100, dpr: 1 };
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '#a', declarations: { color: 'rgb(10, 20, 30)' } },
+    { selector: '#a:hover', declarations: { color: 'rgb(200, 10, 10)' } },
+    { selector: '#a::before', declarations: { content: '"h"', color: 'rgb(1, 2, 3)' } },
+  ]);
   const originals = {
-    resolveTree: fakeResolver.resolveTree,
-    resolveDirty: fakeResolver.resolveDirty,
-    resolveNode: fakeResolver.resolveNode,
-    resolvePseudo: fakeResolver.resolvePseudo,
-    getRootFontSize: fakeResolver.getRootFontSize,
+    resolveTree: resolver.resolveTree,
+    resolveDirty: resolver.resolveDirty,
+    resolveNode: resolver.resolveNode,
+    resolvePseudo: resolver.resolvePseudo,
+    getRootFontSize: resolver.getRootFontSize,
   };
-  assert.equal(sync.attachResolver(fakeResolver), true);
-  const nodeRecord = fakeResolver.resolveNode(asmA);
-  assert.equal(typeof calls.find((c) => c[0] === 'resolveNode')[1].pseudoStates, 'function');
-  const seenPseudo = calls.find((c) => c[0] === 'resolveNode')[1].pseudoStates(asmA);
-  assert.ok(seenPseudo instanceof Set && seenPseudo.has('hover'));
-  assert.equal(liveA.styleRecord, nodeRecord, 'resolveNode chain result copied to live nodes');
-  fakeResolver.resolvePseudo(asmA, '::before');
-  assert.equal(typeof calls.find((c) => c[0] === 'resolvePseudo')[2].pseudoStates, 'function');
-  fakeResolver.getRootFontSize(asmA);
-  assert.equal(typeof calls.find((c) => c[0] === 'getRootFontSize')[1].pseudoStates, 'function');
-  fakeResolver.resolveTree(asm, {});
-  assert.equal(liveA.styleRecord, treeRecord);
-  sync.dispose();
-  assert.equal(fakeResolver.resolveTree, originals.resolveTree);
-  assert.equal(fakeResolver.resolveDirty, originals.resolveDirty);
-  assert.equal(fakeResolver.resolveNode, originals.resolveNode);
-  assert.equal(fakeResolver.resolvePseudo, originals.resolvePseudo);
-  assert.equal(fakeResolver.getRootFontSize, originals.getRootFontSize);
+  const base = resolver.resolveNode(a, { viewport: VP });
+  assert.ok(base, 'resolveNode returns the record');
+  assert.equal(a.styleRecord, base, 'resolveNode stamps the resolved StyleRecord on the same node');
+  assert.ok(Math.abs(readStyleF32(base, STYLE_U32.COLOR_R) - 10 / 255) < 1e-4, 'base color applies');
+
+  a.setPseudoState('hover', true);
+  const hovered = resolver.resolveNode(a, { viewport: VP });
+  assert.notEqual(hovered, base, 'default pseudoStates source reads node._pseudo without a wrapper');
+  assert.equal(a.styleRecord, hovered, 'hovered record is re-stamped on the same node');
+  assert.ok(Math.abs(readStyleF32(hovered, STYLE_U32.COLOR_R) - 200 / 255) < 1e-4, 'hover color applies');
+
+  const pseudo = resolver.resolvePseudo(a, '::before', { viewport: VP });
+  assert.ok(pseudo, 'resolvePseudo resolves on the same tree and reads _pseudo');
+  assert.equal(a.styleRecord, hovered, 'element record stays stamped after pseudo resolve');
+  assert.equal(typeof resolver.getRootFontSize(a, { viewport: VP }), 'number');
+
+  const tree = resolver.resolveTree(doc.documentElement, { viewport: VP });
+  assert.equal(tree.styles.get(a), a.styleRecord, 'resolveTree resolves the same node resolver stamps');
+  assert.equal(resolver.resolveTree, originals.resolveTree, 'resolver methods are never wrapped');
+  assert.equal(resolver.resolveDirty, originals.resolveDirty);
+  assert.equal(resolver.resolveNode, originals.resolveNode);
+  assert.equal(resolver.resolvePseudo, originals.resolvePseudo);
+  assert.equal(resolver.getRootFontSize, originals.getRootFontSize);
 });
 
 // ---------------------------------------------------------------------------

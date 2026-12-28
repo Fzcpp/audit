@@ -470,7 +470,7 @@ test('real presenter default built-in draw keeps working on render-only canvas2d
 // (3) Runtime render-only dirty + fallback, layout box query + fallback
 // ---------------------------------------------------------------------------
 
-test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty and skip style/layout until a live DOM mutation arrives', async () => {
+test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real redraw need (idle ticks stay clean, queued game rAF and DOM mutations redraw)', async () => {
   const html = [
     '<html><body><canvas id="gl" width="300" height="150"></canvas>',
     '<div id="hud" style="width:60px;height:20px;background:#00ff00"></div><script>start</script></body></html>',
@@ -493,41 +493,113 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty and skip style/
     assert.equal(boot.mode, 'webgl2-3d');
     const runtime = boot.runtimeHandle.runtime;
     const resolver = boot.runtimeHandle.styleResolver;
+    const markReasons = [];
+    const originalMark = runtime.markRenderOnlyDirty;
+    runtime.markRenderOnlyDirty = (reason) => {
+      markReasons.push(reason);
+      return originalMark.call(runtime, reason);
+    };
+    const originalRenderFrame = boot.runtimeHandle.renderFrame;
+    let assemblyRenderCalls = 0;
+    boot.runtimeHandle.renderFrame = function renderFrameSpy(ts) {
+      assemblyRenderCalls += 1;
+      return originalRenderFrame.call(this, ts);
+    };
+
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.assembly.renderOnly, false, 'first frame is a normal mount/layout frame');
     assert.equal(runtime.getStats().layoutCount, 1);
+    assert.deepEqual(markReasons, ['webgl2-3d-overlay'], 'first presented frame marks the overlay once');
     resolver.resetStats();
     const drawsAfterFirst = gl.callsOf('drawArraysInstanced').length;
+    assert.equal(assemblyRenderCalls, 1);
 
-    const second = boot.render(32);
-    assert.equal(second.rendered, true);
-    assert.equal(second.assembly.renderOnly, true, 'M547 render-only frame on the shared 3D overlay');
-    const statsAfterSecond = runtime.getStats();
-    assert.equal(statsAfterSecond.renderOnlyFrames, 1);
-    assert.equal(statsAfterSecond.renderOnlyRequests, 2, 'both presented frames requested render-only redraw (the mount frame already had pending full/layout dirty state)');
-    assert.equal(statsAfterSecond.renderOnlyDirty, false);
-    assert.equal(statsAfterSecond.layoutCount, 1, 'layout was not re-run');
+    // Truly idle ticks (no DOM/style/animation mutation, no queued game rAF): the overlay
+    // is not re-marked, renderOnlyRequests/planBuilds/layout stay flat and the runtime clean
+    // shortcut skips plan rebuild/draw, while assembly.renderFrame still runs each tick.
+    const idleTwo = boot.render(32);
+    const idleThree = boot.render(48);
+    for (const idle of [idleTwo, idleThree]) {
+      assert.equal(idle.rendered, false);
+      assert.equal(idle.assembly.reason, 'clean');
+      assert.equal(idle.mode, 'webgl2-3d');
+    }
+    assert.equal(assemblyRenderCalls, 3, 'assembly.renderFrame still runs once per idle tick');
+    assert.equal(markReasons.length, 1, 'idle ticks do not mark the overlay dirty');
+    const statsAfterIdle = runtime.getStats();
+    assert.equal(statsAfterIdle.renderOnlyRequests, 1, 'render-only requests stay at the first-frame value');
+    assert.equal(statsAfterIdle.renderOnlyFrames, 0);
+    assert.equal(statsAfterIdle.planBuilds, 1, 'planBuilds stays flat across idle ticks');
+    assert.equal(statsAfterIdle.layoutCount, 1, 'layout was not re-run');
     assert.equal(resolver.stats.recomputedCount, 0, 'style resolution was not re-run');
-    assert.equal(second.assembly.layoutMs, null, 'render-only frame reports no layout time');
+    assert.equal(gl.callsOf('drawArraysInstanced').length, drawsAfterFirst, 'idle ticks draw nothing');
+
+    // Pure WebGL redraw frames WITH a queued game rAF callback must mark the overlay
+    // dirty so the AIR1 UI is composited back over the new 3D frame on the shared buffer.
+    const loopTimestamps = [];
+    let keepLoop = true;
+    const gameLoop = (ts) => {
+      loopTimestamps.push(ts);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (keepLoop) boot.window.requestAnimationFrame(gameLoop);
+    };
+    boot.window.requestAnimationFrame(gameLoop);
+    const redraw = boot.render(64);
+    assert.equal(redraw.rendered, true);
+    assert.equal(redraw.assembly.renderOnly, true, 'M547 render-only frame on the shared 3D overlay');
+    assert.deepEqual(loopTimestamps, [64], 'queued game rAF callback drained inside the presented tick');
+    assert.equal(markReasons.length, 2, 'queued game redraw marks the overlay dirty once');
+    assert.equal(markReasons[1], 'webgl2-3d-overlay');
+    const statsAfterRedraw = runtime.getStats();
+    assert.equal(statsAfterRedraw.renderOnlyRequests, 2);
+    assert.equal(statsAfterRedraw.renderOnlyFrames, 1);
+    assert.equal(statsAfterRedraw.renderOnlyDirty, false);
+    assert.equal(statsAfterRedraw.layoutCount, 1, 'layout was not re-run');
+    assert.equal(resolver.stats.recomputedCount, 0, 'style resolution was not re-run');
+    assert.equal(redraw.assembly.layoutMs, null, 'render-only frame reports no layout time');
     assert.ok(gl.callsOf('drawArraysInstanced').length > drawsAfterFirst, 'overlay was still drawn');
 
-    const third = boot.render(48);
-    assert.equal(third.rendered, true);
-    assert.equal(third.assembly.renderOnly, true);
+    const redrawTwo = boot.render(80);
+    assert.equal(redrawTwo.rendered, true);
+    assert.equal(redrawTwo.assembly.renderOnly, true);
+    assert.deepEqual(loopTimestamps, [64, 80]);
+    assert.equal(markReasons.length, 3);
     assert.equal(runtime.getStats().renderOnlyFrames, 2);
     assert.equal(runtime.getStats().layoutCount, 1);
     assert.equal(resolver.stats.recomputedCount, 0);
 
-    // A live DOM mutation queued before the frame still runs style + layout (render-only never narrows dirty state).
+    // Let the loop stop: the queued callback still drains on its last tick, then the
+    // following tick is truly idle again (clean shortcut, no mark, flat planBuilds).
+    keepLoop = false;
+    const lastLoopTick = boot.render(96);
+    assert.equal(lastLoopTick.rendered, true);
+    assert.equal(lastLoopTick.assembly.renderOnly, true);
+    assert.deepEqual(loopTimestamps, [64, 80, 96]);
+    assert.equal(markReasons.length, 4);
+    const planBuildsAfterLoop = runtime.getStats().planBuilds;
+    const idleAgain = boot.render(112);
+    assert.equal(idleAgain.rendered, false);
+    assert.equal(idleAgain.assembly.reason, 'clean');
+    assert.equal(markReasons.length, 4, 'idle tick after the game loop stopped does not mark');
+    assert.equal(runtime.getStats().planBuilds, planBuildsAfterLoop, 'idle tick does not rebuild the plan');
+    assert.equal(runtime.getStats().layoutCount, 1);
+
+    // A live DOM mutation queued before the frame triggers one dirty mark and still
+    // runs style + layout (render-only never narrows dirty state).
     const hud = boot.doc.getElementById('hud');
     hud.style.width = '140px';
-    const fourth = boot.render(64);
-    assert.equal(fourth.rendered, true);
-    assert.equal(fourth.assembly.renderOnly, false, 'dirty live mutation forces a full layout frame');
+    const mutated = boot.render(128);
+    assert.equal(mutated.rendered, true);
+    assert.equal(mutated.assembly.renderOnly, false, 'dirty live mutation forces a full layout frame');
+    assert.equal(markReasons.length, 5, 'overlay state change marks dirty once on the next tick');
     assert.equal(runtime.getStats().layoutCount, 2);
     assert.ok(resolver.stats.recomputedCount > 0, 'style resolution re-ran for the mutated node');
     assert.equal(hud.clientWidth, 140);
+    const idleAfterMutation = boot.render(144);
+    assert.equal(idleAfterMutation.rendered, false);
+    assert.equal(idleAfterMutation.assembly.reason, 'clean');
+    assert.equal(markReasons.length, 5, 'no extra mark on the following idle tick');
   } finally {
     boot.dispose();
   }
@@ -549,7 +621,9 @@ function createRuntimeProbeAssemblyFactory(runtimeFactory) {
 test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, rejected or throwing', async () => {
   const html = '<html><body><div id="hud">hud</div></body></html>';
 
-  // Case 1: runtime has no markRenderOnlyDirty -> previous handleDirty STYLE-mask root mark.
+  // Case 1: runtime has no markRenderOnlyDirty -> previous handleDirty STYLE-mask root mark
+  // only when the overlay actually must redraw (first frame, queued game rAF redraw or real
+  // overlay dirty state); truly idle ticks skip the redundant root dirty.
   const dirtyCalls = [];
   const noRenderOnly = createRuntimeProbeAssemblyFactory(() => ({
     handleDirty(records) {
@@ -565,14 +639,39 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   try {
     await boot1.init();
     boot1.render(10);
-    boot1.render(20);
     const root = noRenderOnly.instances[0].root;
-    assert.equal(dirtyCalls.length, 2, 'fallback root dirty marked on both frames');
-    for (const records of dirtyCalls) {
-      assert.equal(records.length, 1);
-      assert.equal(records[0].node, root);
-      assert.equal(records[0].mask, DIRTY.STYLE);
-    }
+    assert.equal(dirtyCalls.length, 1, 'first presented frame forwards the STYLE root dirty fallback');
+    assert.equal(dirtyCalls[0].length, 1);
+    assert.equal(dirtyCalls[0][0].node, root);
+    assert.equal(dirtyCalls[0][0].mask, DIRTY.STYLE);
+
+    boot1.render(20);
+    assert.equal(dirtyCalls.length, 1, 'truly idle tick skips the redundant root dirty');
+
+    let gameRan = 0;
+    boot1.window.requestAnimationFrame(() => { gameRan += 1; });
+    boot1.render(30);
+    assert.equal(gameRan, 1, 'queued game rAF callback ran on the game-redraw tick');
+    assert.equal(dirtyCalls.length, 2, 'queued game redraw forwards the fallback root dirty again');
+    assert.equal(dirtyCalls[1].length, 1);
+    assert.equal(dirtyCalls[1][0].node, root);
+    assert.equal(dirtyCalls[1][0].mask, DIRTY.STYLE);
+
+    const hud = boot1.doc.getElementById('hud');
+    const docBatches = [];
+    const offDoc = boot1.doc.onDirtyBatch((batch) => docBatches.push(batch));
+    hud.textContent = 'changed';
+    boot1.render(40);
+    offDoc();
+    const rootStyleMarks = dirtyCalls.filter((records) => (
+      records.length === 1 && records[0].node === root && records[0].mask === DIRTY.STYLE
+    ));
+    assert.equal(rootStyleMarks.length, 3, 'real overlay dirty state forwards the fallback root STYLE mark too');
+    assert.equal(dirtyCalls.length, 3, 'DOM mutations are not manually forwarded to runtime.handleDirty (single doc.onDirtyBatch channel)');
+    assert.ok(
+      docBatches.some((batch) => batch.some((record) => record.node === hud && typeof record.mask === 'number' && record.mask !== 0)),
+      'the flushed DOM dirty record is delivered through the single document dirty channel once',
+    );
   } finally {
     boot1.dispose();
   }
@@ -660,36 +759,33 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   }
 });
 
-test('layout feedback prefers runtime.getLayoutBox over captured layout maps', () => {
+test('layout feedback prefers runtime.getLayoutBox over captured layout maps on the same single-tree node', () => {
   const live = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
   const liveA = live.getElementById('a');
-  const asmA = asm.getElementById('a');
   const runtimeCalls = [];
   const feedback = createLayoutFeedback({
     doc: live,
-    resolveNode: (node) => (node === liveA ? asmA : null),
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
   const engine = {
     layoutTree() {
-      return { nodes: new Map([[asmA, { x: 1, y: 1, w: 5, h: 5 }]]) };
+      return { nodes: new Map([[liveA, { x: 1, y: 1, w: 5, h: 5 }]]) };
     },
   };
   feedback.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
     runtime: {
       getLayoutBox(node) {
         runtimeCalls.push(node);
-        return node === asmA ? { x: 9, y: 8, w: 30, h: 20, contentW: 28 } : null;
+        return node === liveA ? { x: 9, y: 8, w: 30, h: 20, contentW: 28 } : null;
       },
     },
   });
   engine.layoutTree();
   const rect = feedback.getRect(liveA);
-  assert.deepEqual(runtimeCalls, [asmA]);
+  assert.deepEqual(runtimeCalls, [liveA], 'runtime query receives the queried node directly');
   assert.deepEqual(rect, {
     x: 9, y: 8, width: 30, height: 20, left: 9, top: 8, right: 39, bottom: 28, clipRect: null,
   });
@@ -705,10 +801,8 @@ test('layout feedback prefers runtime.getLayoutBox over captured layout maps', (
 
 test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and invalidates its cache on layout passes', () => {
   const live = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
   const liveB = live.getElementById('b');
-  const asmB = asm.getElementById('b');
-  let boxMap = new Map([[asmB, { x: 2, y: 3, w: 40, h: 10 }]]);
+  let boxMap = new Map([[liveB, { x: 2, y: 3, w: 40, h: 10 }]]);
   let layoutBoxesCalls = 0;
   const engine = {
     layoutTree() {
@@ -717,12 +811,11 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   };
   const feedback = createLayoutFeedback({
     doc: live,
-    resolveNode: (node) => (node === liveB ? asmB : null),
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
   feedback.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
     runtime: {
       layoutBoxes() {
@@ -738,7 +831,7 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   assert.equal(feedback.getRect(liveB).width, 40);
   assert.equal(layoutBoxesCalls, 1, 'layoutBoxes snapshot cached across lookups between layout passes');
 
-  boxMap = new Map([[asmB, { x: 4, y: 5, w: 60, h: 12 }]]);
+  boxMap = new Map([[liveB, { x: 4, y: 5, w: 60, h: 12 }]]);
   engine.layoutTree();
   const second = feedback.getRect(liveB);
   assert.equal(second.width, 60, 'layout pass invalidated the cached layoutBoxes snapshot');
@@ -749,14 +842,12 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   feedback.detach();
 });
 
-test('layout feedback falls back to captured layout maps with structural pairing when runtime query is absent', () => {
+test('layout feedback falls back to captured layout maps keyed by the same node when runtime query is absent', () => {
   const live = buildDocumentFromHtml('<html><body><div id="c"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="c"></div></body></html>');
   const liveC = live.getElementById('c');
-  const asmC = asm.getElementById('c');
   const engine = {
     layoutTree() {
-      return { nodes: new Map([[asmC, { x: 7, y: 8, w: 9, h: 10 }]]) };
+      return { nodes: new Map([[liveC, { x: 7, y: 8, w: 9, h: 10 }]]) };
     },
   };
   const feedback = createLayoutFeedback({
@@ -764,7 +855,7 @@ test('layout feedback falls back to captured layout maps with structural pairing
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asm, layoutEngine: engine });
+  feedback.attachAssembly({ doc: live, layoutEngine: engine });
   engine.layoutTree();
   const rect = feedback.getRect(liveC);
   assert.deepEqual(rect, {
@@ -774,7 +865,7 @@ test('layout feedback falls back to captured layout maps with structural pairing
   assert.equal(stats.runtimeQuery, false);
   assert.equal(stats.runtimeHits, 0);
   assert.ok(stats.hits >= 1);
-  assert.ok(stats.pairedNodes >= 1, 'structural pairing fallback paired live document nodes');
+  assert.ok(stats.captures >= 1);
   feedback.detach();
 });
 
@@ -791,11 +882,11 @@ test('real assembly layout feedback reports runtime box queries including post-i
   try {
     await boot.init();
     assert.equal(boot.layout.getStats().runtimeQuery, true);
+    assert.equal(boot.runtimeHandle.doc, boot.doc, 'single tree: runtime document is the live game document');
     boot.render(16);
     const box = boot.doc.getElementById('box');
     const rect = boot.layout.getRect(box);
-    const asmBox = boot.documentSync.resolveAssemblyNode(box);
-    const runtimeBox = boot.runtimeHandle.runtime.getLayoutBox(asmBox);
+    const runtimeBox = boot.runtimeHandle.runtime.getLayoutBox(box);
     assert.ok(runtimeBox, 'runtime getLayoutBox returned a box after the layout pass');
     assert.deepEqual(rect, {
       x: runtimeBox.x,
@@ -818,12 +909,10 @@ test('real assembly layout feedback reports runtime box queries including post-i
     boot.doc.body.appendChild(added);
     boot.render(32);
     const addedRect = boot.layout.getRect(added);
-    assert.ok(addedRect, 'post-init node got a runtime layout box through doc-sync pairing');
+    assert.ok(addedRect, 'post-init node got a runtime layout box on the same document');
     assert.equal(addedRect.width, 50);
     assert.equal(addedRect.height, 20);
-    const addedAsm = boot.documentSync.resolveAssemblyNode(added);
-    assert.ok(addedAsm);
-    const addedRuntimeBox = boot.runtimeHandle.runtime.getLayoutBox(addedAsm);
+    const addedRuntimeBox = boot.runtimeHandle.runtime.getLayoutBox(added);
     assert.ok(addedRuntimeBox);
     assert.equal(addedRuntimeBox.w, 50);
     assert.equal(addedRuntimeBox.h, 20);

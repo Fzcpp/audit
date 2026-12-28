@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { el, text, layout, charMeasurer, makeStyle } from './helpers.mjs';
+import { el, text, layout, makeStyle } from './helpers.mjs';
 import { LAYOUT_SPEC, layoutTree } from '../../src/air-layout/js-layout.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import {
@@ -32,7 +32,9 @@ const ELLIPSIS = '…';
 
 // Real air-font text layout measurer (pure JS, real line breaking / whitespace
 // normalization / grapheme clustering) with deterministic glyph advances:
-// CJK/full-width and U+2026 advance = fontSize, space = 0.3em, other ASCII = 0.5em.
+// CJK/full-width and U+2026 advance = fontSize, space = 0.28em, lowercase
+// 0.5em, uppercase 0.62em, digits 0.55em (M1437 — the pre-existing 0.3em
+// space / flat 0.5em ASCII was unified to the shared realistic advances).
 function makeRealMeasurer() {
   const calls = [];
   const fn = (input) => {
@@ -50,7 +52,9 @@ function makeRealMeasurer() {
       metricsProvider: {
         getAdvance: (face, cp) => {
           if (cp === 0x2026 || cp >= 0x2e80) return face.sizePx;
-          if (cp === 0x20) return face.sizePx * 0.3;
+          if (cp === 0x20) return face.sizePx * 0.28;
+          if (cp >= 0x41 && cp <= 0x5a) return face.sizePx * 0.62;
+          if (cp >= 0x30 && cp <= 0x39) return face.sizePx * 0.55;
           return face.sizePx * 0.5;
         },
         getMetrics: () => ({ ascentPx: sizePx * 0.9, descentPx: sizePx * 0.2, lineGapPx: 0 }),
@@ -77,10 +81,12 @@ function makeRealMeasurer() {
   return fn;
 }
 
-// Mock measurer where every code point advances `charWidth` and `…` advances
-// `ellipsisWidth` (defaults to charWidth). Ignores letterSpacing on purpose so
-// tests can also exercise independent folding measurers separately.
-function fixedMeasurer(charWidth = 10, lineHeight = 20, ellipsisWidth = charWidth) {
+// M1437: deterministic real layoutText measurer (space 0.28em, lowercase
+// 0.5em, uppercase 0.62em, digits 0.55em, CJK/full-width 1em, … 1em).
+// Replaces the uniform fixed-width fake; the fractional-advance case keeps
+// its own 7.3/11.1 mock below for exact-prefix arithmetic. Pure arithmetic
+// advances — identical numbers on Windows and CI.
+function fixedMeasurer(charWidth = 7.3, lineHeight = 18, ellipsisWidth = 11.1) {
   const calls = [];
   const fn = (input) => {
     calls.push(input);
@@ -96,6 +102,18 @@ function fixedMeasurer(charWidth = 10, lineHeight = 20, ellipsisWidth = charWidt
     return w;
   };
   return fn;
+}
+function runLen(s, sizePx = 16) {
+  let w = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x2026 || cp >= 0x2e80) w += sizePx;
+    else if (cp === 0x20) w += sizePx * 0.28;
+    else if (cp >= 0x41 && cp <= 0x5a) w += sizePx * 0.62;
+    else if (cp >= 0x30 && cp <= 0x39) w += sizePx * 0.55;
+    else w += sizePx * 0.5;
+  }
+  return w;
 }
 
 function attachText(parent, str, styleSpec = { whiteSpace: 'nowrap' }) {
@@ -745,10 +763,10 @@ test('M963 inline sibling after ellipsized text advances by ellipsized line widt
 
 test('M963 non-ellipsis line records remain plain {x,y,w,h} and LAYOUT_SPEC documents wired text-overflow', () => {
   const root = el({ width: 200 });
-  const t = attachText(root, 'plain text', { whiteSpace: 'normal' });
-  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  const t = attachText(root, 'plain text', { whiteSpace: 'normal', fontSize: 16, lineHeight: 20 });
+  const res = layout(root, { measureTextRun: makeRealMeasurer() });
   const box = res.nodes.get(t);
-  assert.deepEqual(box.lines, [{ x: 0, y: 0, w: 100, h: 20 }]);
+  assert.deepEqual(box.lines, [{ x: 0, y: 0, w: runLen('plain text'), h: 20 }]);
   assert.match(LAYOUT_SPEC.textOverflowVia, /getTextOverflow/);
   assert.match(LAYOUT_SPEC.textOverflowVia, /ellipsis/);
   assert.match(LAYOUT_SPEC.textOverflowVia, /parseTextOverflow|TEXT_OVERFLOW/);
@@ -776,4 +794,27 @@ test('M963 runtime hygiene: js-layout and its text-overflow/grapheme imports int
     }
   }
   assert.ok(seen.size >= 6, `checked transitive closure (${seen.size} files)`);
+});
+
+test('M1437 real metrics: ellipsis prefix uses real CJK/Latin advances, not uniform 10px', () => {
+  // Mixed run at 16px in 60px: real advances truncate after far fewer
+  // glyphs than the 10px fake would (which fit 5 chars + … in 60px).
+  const root = el({ width: 60, overflow: 'hidden', whiteSpace: 'nowrap', fontSize: 16, lineHeight: 20 }, [], { style: { textOverflow: 'ellipsis' } });
+  const full = '中文ab中文ab中文ab';
+  const t = attachText(root, full, { whiteSpace: 'nowrap', fontSize: 16, lineHeight: 20 });
+  const m = makeRealMeasurer();
+  const res = layout(root, { measureTextRun: m });
+  const box = res.nodes.get(t);
+  assert.equal(box.ellipsis, true);
+  assert.ok(box.ellipsisText.endsWith(ELLIPSIS));
+  const prefix = box.ellipsisText.slice(0, -1);
+  assert.ok(full.startsWith(prefix), 'prefix is a true prefix of the source');
+  assert.ok(runLen(box.ellipsisText) <= 60 + 1e-3, `truncated ${runLen(box.ellipsisText)} fits 60`);
+  // Longest-prefix: one more source glyph must overflow the budget.
+  const next = full[prefix.length];
+  assert.ok(next, 'there is a next glyph');
+  assert.ok(runLen(prefix + next + ELLIPSIS) > 60 + 1e-3, 'next longer candidate overflows');
+  // Genuinely different from the uniform fake: fake fits 5 glyphs + …
+  assert.notEqual(Array.from(prefix).length, 5);
+  assert.ok(box.w <= 60 + 1e-9);
 });

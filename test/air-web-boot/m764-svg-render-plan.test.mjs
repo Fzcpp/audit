@@ -1,8 +1,8 @@
 // M764: boot-side SVG plan emission wiring + truthful renderPlanSupported.
 //
 // Boot stamps the node -> registry-key bridge (`svgResourceOf`) onto the live
-// resourceMap: assembly svg node -> doc-sync paired live node -> registry
-// entry key. The flag flips to true ONLY after a presented frame's plan
+// resourceMap: single-tree plan svg node -> registry entry key. The flag
+// flips to true ONLY after a presented frame's plan
 // actually carried an svg quad (observed on the composite ctx); stub
 // assemblies, every-img pages, and pre-emission diagnostics keep it false.
 
@@ -85,7 +85,7 @@ function compositePlanAssembly({ itemsForTick } = {}) {
   return async (assemblyOptions) => {
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const { buildDocumentFromHtml } = await import('../../src/air-vnode/html-builder.mjs');
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { return renderer; },
       drawPlan() { return { drawCalls: 1, instanceCount: 1 }; },
@@ -130,7 +130,7 @@ test('m764 boot: bridge stamped on live resourceMap maps assembly svg node to re
     const [key] = [...boot.svgRegistry.entries.keys()];
     assert.ok(key, 'svg registered');
     assert.equal(typeof boot.resourceMap.svgResourceOf, 'function', 'bridge stamped on live map');
-    // The live document svg node maps directly (no doc-sync pairing needed).
+    // The single-tree plan node is the same live svg node the registry scanned.
     let liveSvg = null;
     const stack = [boot.doc.documentElement];
     while (stack.length && !liveSvg) {

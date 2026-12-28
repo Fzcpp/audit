@@ -151,7 +151,7 @@ function glGameEvaluator(events) {
 function clashAssembly(events, { cumulativeCounts = [5, 9, 21] } = {}) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const record = { options: assemblyOptions };
     const renderer = {
       beginFrame() { events.push('beginFrame'); return renderer; },

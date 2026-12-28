@@ -7,6 +7,8 @@ import {
 } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { COMPUTED_STYLE_PROPERTIES } from '../../src/air-webhost/computed-style.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -14,10 +16,24 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
-function hostWith(css, body) {
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
+
+function updateResolverCss(resolver, css) {
+  const compiled = compileCssTextsToRules([css]);
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+}
+
+function hostWith(css, body, resolver = makeResolver([css])) {
   const doc = docWith(`<html><head><style>${css}</style></head><body>${body}</body></html>`);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
-  return { doc, host, win: host.window };
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
+  return { doc, host, win: host.window, resolver };
 }
 
 test('M1341: re-poll after inline style mutation returns new color/width, old snapshot stays frozen', () => {
@@ -59,7 +75,7 @@ test('M1341: re-poll after inline style mutation returns new color/width, old sn
 });
 
 test('M1341: class and stylesheet mutations refresh computed color/width/font-size on the next call', () => {
-  const { doc, host, win } = hostWith(
+  const { doc, host, win, resolver } = hostWith(
     '.a { color: rgb(255, 0, 0); width: 10px; font-size: 12px; }'
     + '.b { color: rgb(0, 0, 255); width: 50px; font-size: 20px; }'
     + '@media (max-width: 500px) { .a { width: 7px; } }',
@@ -88,9 +104,10 @@ test('M1341: class and stylesheet mutations refresh computed color/width/font-si
     assert.equal(win.getComputedStyle(el).width, '10px');
   }
 
-  // Document stylesheet text mutation rebuilds the owned cascade.
+  // Stylesheet text mutation updates the single borrowed resolver's rules.
   const sheet = doc.querySelector('style');
   sheet.textContent = '.a { color: rgb(1, 2, 3); width: 99px; font-size: 30px; }';
+  updateResolverCss(resolver, sheet.textContent);
   s = win.getComputedStyle(el);
   assert.equal(s.color, 'rgb(1, 2, 3)');
   assert.equal(s.width, '99px');
@@ -98,6 +115,7 @@ test('M1341: class and stylesheet mutations refresh computed color/width/font-si
 
   // @media rule flips against the live viewport on re-poll.
   sheet.textContent = '.a { width: 10px; } @media (max-width: 500px) { .a { width: 7px; } }';
+  updateResolverCss(resolver, sheet.textContent);
   assert.equal(win.getComputedStyle(el).width, '10px');
   host.resize({ width: 400, height: 600, dpr: 1 });
   assert.equal(win.getComputedStyle(el).width, '7px');
@@ -176,7 +194,7 @@ test('M1341: camelCase and kebab getPropertyValue names agree for every tracked 
 });
 
 test('M1341: getPropertyValue returns string "" for missing/unknown properties and never non-strings', () => {
-  const { doc, host, win } = hostWith(
+  const { doc, host, win, resolver } = hostWith(
     '.card { font-size: 18px; --tone: rgb(1, 2, 3); }',
     '<div class="card" id="x"></div>',
   );
@@ -197,7 +215,7 @@ test('M1341: getPropertyValue returns string "" for missing/unknown properties a
   assert.equal(s.getPropertyValue({ toString() { throw new Error('boom'); } }), '');
   assert.equal(s.unknownProp, undefined, 'unknown camelCase direct read stays undefined');
 
-  const service = createComputedStyleService({ doc, getViewport: () => VIEWPORT });
+  const service = createComputedStyleService({ doc, getViewport: () => VIEWPORT, resolver });
   const direct = service.getComputedStyle(doc.getElementById('x'));
   assert.equal(direct.getPropertyValue('fontSize'), '18px');
   assert.equal(direct.getPropertyValue('font-size'), '18px');
@@ -294,7 +312,11 @@ test('M1341: <style media> attribute gates rules against the live viewport on re
     + '<style>#m { height: 40px; }</style>'
     + '</head><body><div id="m"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const resolver = makeResolver([
+    '@media (max-width: 500px) { #m { width: 21px; color: rgb(7, 8, 9); } }',
+    '#m { height: 40px; }',
+  ]);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
   const win = host.window;
   const el = doc.getElementById('m');
 

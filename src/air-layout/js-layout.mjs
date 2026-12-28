@@ -1091,8 +1091,12 @@ function mathLengthDecompOfRecord(env, node) {
     const record = env && typeof env.getStyle === 'function' ? env.getStyle(node) : null;
     if (record && typeof record === 'object') {
       const attached = record[MATH_LENGTH_KEY];
-      if (attached && typeof attached === 'object') return attached;
+      if (attached && typeof attached === 'object') {
+        if (cache && typeof cache.set === 'function' && node && typeof node === 'object') cache.set(node, attached);
+        return attached;
+      }
     }
+    if (cache && typeof cache.set === 'function' && node && typeof node === 'object') cache.set(node, null);
   } catch (_mathLengthError) {
     return null;
   }
@@ -1201,10 +1205,50 @@ function resolveMathDecomp(decomp, base, S, vp, rootFontSize) {
   return null;
 }
 
-function mathWidthOf(env, node, cbW, S, vp, rootFontSize) {
+function mathDecompHasPercentage(decomp) {
+  if (!decomp || typeof decomp !== 'object') return false;
+  if (Number.isFinite(decomp.pct) && decomp.pct !== 0) return true;
+  if (Array.isArray(decomp.branches)) {
+    for (let i = 0; i < decomp.branches.length; i++) {
+      const b = decomp.branches[i];
+      if (b && typeof b === 'object' && Number.isFinite(b.pct) && b.pct !== 0) return true;
+    }
+  }
+  return false;
+}
+
+function mathWidthDecompOf(env, node) {
   const decomp = mathLengthDecompOfRecord(env, node);
-  if (!decomp) return null;
+  if (!decomp || typeof decomp !== 'object') return null;
   const widthDecomp = decomp.width || decomp;
+  return widthDecomp && typeof widthDecomp === 'object' ? widthDecomp : null;
+}
+
+function hasPercentageMathWidth(env, node, S) {
+  if (!S || !S.width) return false;
+  if (S.width.u === UNIT.PCT || isPercentageMathLength(S.width)) return true;
+  return mathDecompHasPercentage(mathWidthDecompOf(env, node));
+}
+
+function hasPercentageMathHeight(env, node, S) {
+  if (!S || !S.height) return false;
+  if (S.height.u === UNIT.PCT || isPercentageMathLength(S.height)) return true;
+  const decomp = mathLengthDecompOfRecord(env, node);
+  return !!decomp && mathDecompHasPercentage(decomp.height);
+}
+
+// Intrinsic height with an indefinite containing block: fold non-percentage
+// math decompositions, and let percentage terms behave as auto (cyclic).
+function intrinsicHeightSpec(env, node, S, vp, rootFontSize) {
+  const mathH = mathHeightOf(env, node, null, S, vp, rootFontSize);
+  if (mathH != null) return mathH;
+  if (hasPercentageMathHeight(env, node, S)) return null;
+  return resolveLength(S.height, null, S, vp, rootFontSize);
+}
+
+function mathWidthOf(env, node, cbW, S, vp, rootFontSize) {
+  const widthDecomp = mathWidthDecompOf(env, node);
+  if (!widthDecomp) return null;
   return resolveMathDecomp(widthDecomp, cbW, S, vp, rootFontSize);
 }
 
@@ -1463,7 +1507,7 @@ function mathLengthDecompOf(len) {
 
 function isPercentageMathLength(len) {
   const d = mathLengthDecompOf(len);
-  return !!d && Number.isFinite(d.pct) && d.pct !== 0;
+  return !!d && mathDecompHasPercentage(d);
 }
 
 function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize, intrinsicPct = false) {
@@ -3175,13 +3219,17 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   // Percentages likewise behave as auto during intrinsic sizing (CSS Sizing
   // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
+  const pctWidth = hasPercentageMathWidth(env, node, S);
   // M740: empty inline with definite width keeps it intrinsically too (see
   // emptyInlineDeclaredBorderW note); non-empty inline keeps the ignore rule.
   const emptyInlineDeclared = intrinsicInline && !ignoreWidth && !pctWidth
     ? emptyInlineDeclaredBorderW(env, node, S, cbW)
     : null;
-  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  let specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  if (!ignoreWidth && !intrinsicInline) {
+    const mathW = mathWidthOf(env, node, cbW, S, vp, remBase);
+    if (mathW != null) specW = mathW;
+  }
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
@@ -3261,7 +3309,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   if (intrinsicInline) {
     const svgNat = svgIntrinsicSizeOf(node);
     if (svgNat && !hasChildNodes(node)) {
-      const specHInline = resolveLength(S.height, null, S, vp, remBase);
+      const specHInline = intrinsicHeightSpec(env, node, S, vp, remBase);
       if (specHInline == null) {
         return Math.max(0, svgNat.width + padH);
       }
@@ -3283,7 +3331,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
     const intrinsic = replacedIntrinsicOf(env, node);
     const ratio = intrinsicRatioForNode(env, node, decl, intrinsic);
     const padV = E.padV + E.borV;
-    const specH = resolveLength(S.height, null, S, vp, remBase);
+    const specH = intrinsicHeightSpec(env, node, S, vp, remBase);
     if (ratio && specH != null) {
       const contentH = Math.max(0, isBorderBox ? specH - padV : specH);
       const derived = contentH * (ratio.w / ratio.h) + padH;
@@ -3405,7 +3453,12 @@ function inlineHasInFlowContent(env, node) {
 function emptyInlineDeclaredBorderW(env, node, S, cbW) {
   if (!S || S.display !== DISPLAY.INLINE) return null;
   if (inlineHasInFlowContent(env, node)) return null;
-  const specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
+  let specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
+  {
+    const mathW = mathWidthOf(env, node, cbW, S, env.viewport, env.rootFontSize);
+    if (mathW != null) specW = mathW;
+    else if (cbW == null && hasPercentageMathWidth(env, node, S)) specW = null;
+  }
   if (specW == null) return null;
   const E = edgesFor(env, node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
@@ -3417,7 +3470,12 @@ function computeInlineItemBorderH(env, item, cbH) {
   const S = item.S;
   if (!S || S.display !== DISPLAY.INLINE) return null;
   if (inlineHasInFlowContent(env, item.node)) return null;
-  const specH = resolveLength(S.height, cbH, S, env.viewport, env.rootFontSize);
+  let specH = resolveLength(S.height, cbH, S, env.viewport, env.rootFontSize);
+  {
+    const mathH = mathHeightOf(env, item.node, cbH, S, env.viewport, env.rootFontSize);
+    if (mathH != null) specH = mathH;
+    else if (cbH == null && hasPercentageMathHeight(env, item.node, S)) specH = null;
+  }
   if (specH == null) {
     // M841: a childless inline <svg> with no declared height still has an
     // intrinsic height (viewBox / authored attributes) — the inline run
@@ -3463,7 +3521,12 @@ function computeInlineItemBorderW(env, item, cbW) {
   const padH = E.padH + E.borH;
   let borderW = null;
   if (S.display !== DISPLAY.INLINE) {
-    const specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
+    let specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
+    {
+      const mathW = mathWidthOf(env, item.node, cbW, S, env.viewport, env.rootFontSize);
+      if (mathW != null) specW = mathW;
+      else if (cbW == null && hasPercentageMathWidth(env, item.node, S)) specW = null;
+    }
     if (specW != null) borderW = isBorderBox ? specW : specW + padH;
   } else {
     // M740: empty inline with definite width keeps it (see helper note).
@@ -5738,7 +5801,12 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       if (bv != null) base = isBorderBox ? bv : bv + padMain;
     }
     if (base == null) {
-      const mv = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp, remBase);
+      let mv = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp, remBase);
+      const mathMain = isRow
+        ? mathWidthOf(env, kid, mainCb, kS, vp, remBase)
+        : mathHeightOf(env, kid, mainCb, kS, vp, remBase);
+      if (mathMain != null) mv = mathMain;
+      else if (mainCb == null && (isRow ? hasPercentageMathWidth(env, kid, kS) : hasPercentageMathHeight(env, kid, kS))) mv = null;
       if (mv != null) base = isBorderBox ? mv : mv + padMain;
     }
     const mainLead = isRow ? (isReverse ? E.marR : E.marL) : (isReverse ? E.marB : E.marT);
@@ -5752,14 +5820,19 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     let crossExplicit = null;
     let widthTarget = null;
     if (isRow) {
-      const cv = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
+      let cv = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
+      const mathCrossH = mathHeightOf(env, kid, definiteContentH, kS, vp, remBase);
+      if (mathCrossH != null) cv = mathCrossH;
+      else if (definiteContentH == null && hasPercentageMathHeight(env, kid, kS)) cv = null;
       if (cv != null) crossExplicit = Math.max(0, isBorderBox ? cv : cv + padV);
       // M813 (row flex): height auto + ratio -> cross natural derives from
       // the final main size via layoutElement's pre-content ratio during the
       // speculative measurement below (forcedBorderW + auto height). No
       // explicit cross seed needed; stretch in the line pass still wins.
     } else {
-      const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
+      let wv = resolveLength(kS.width, contentW, kS, vp, remBase);
+      const mathCrossW = mathWidthOf(env, kid, contentW, kS, vp, remBase);
+      if (mathCrossW != null) wv = mathCrossW;
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
       else if (effectiveAlignOf(elemFlexStyle.alignSelf) === 'stretch' && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
       else widthTarget = Math.min(preferredBorderW(env, kid, contentW, false, true), Math.max(0, contentW - E.marL - E.marR));
@@ -5771,7 +5844,10 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         const colIntrinsic = replacedIntrinsicOf(env, kid);
         const colRatio = colDecl && colDecl.w != null ? { w: colDecl.w, h: colDecl.h } : intrinsicRatioForNode(env, kid, colDecl, colIntrinsic);
         const colBasisAuto = basisSpec == null;
-        const specHCol = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
+        let specHCol = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
+        const mathColH = mathHeightOf(env, kid, definiteContentH, kS, vp, remBase);
+        if (mathColH != null) specHCol = mathColH;
+        else if (definiteContentH == null && hasPercentageMathHeight(env, kid, kS)) specHCol = null;
         if (colRatio && colBasisAuto && specHCol != null) {
           const contentHpx = Math.max(0, isBorderBox ? specHCol - padV : specHCol);
           widthTarget = contentHpx * (colRatio.w / colRatio.h) + padH;
@@ -7301,12 +7377,16 @@ function minContentBorderWCore(env, node, cbW, blockified, ignoreWidth) {
   // M579: same intrinsic rules as preferredBorderWCore — inline (non-blockified)
   // ignores width/min/max; percentages behave as auto during intrinsic sizing.
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
+  const pctWidth = hasPercentageMathWidth(env, node, S);
   // M740: empty inline keeps its definite declared width in min-content too.
   const emptyInlineDeclared = intrinsicInline && !pctWidth
     ? emptyInlineDeclaredBorderW(env, node, S, cbW)
     : null;
-  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  let specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  if (!ignoreWidth && !intrinsicInline) {
+    const mathW = mathWidthOf(env, node, cbW, S, vp, remBase);
+    if (mathW != null) specW = mathW;
+  }
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
@@ -7389,7 +7469,7 @@ function minContentBorderWCore(env, node, cbW, blockified, ignoreWidth) {
   if (intrinsicInline) {
     const svgNat = svgIntrinsicSizeOf(node);
     if (svgNat && !hasChildNodes(node)
-      && resolveLength(S.height, null, S, vp, remBase) == null) {
+      && intrinsicHeightSpec(env, node, S, vp, remBase) == null) {
       return Math.max(0, svgNat.width + padH);
     }
     return Math.max(0, inner + padH);
@@ -7401,7 +7481,7 @@ function minContentBorderWCore(env, node, cbW, blockified, ignoreWidth) {
     const intrinsic = replacedIntrinsicOf(env, node);
     const ratio = intrinsicRatioForNode(env, node, decl, intrinsic);
     const padV = E.padV + E.borV;
-    const specH = resolveLength(S.height, null, S, vp, remBase);
+    const specH = intrinsicHeightSpec(env, node, S, vp, remBase);
     if (ratio && specH != null) {
       const contentH = Math.max(0, isBorderBox ? specH - padV : specH);
       const derived = contentH * (ratio.w / ratio.h) + padH;
@@ -7515,7 +7595,11 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     const kS = it.S;
     const kE = it.kE;
     const padH = kE.padH + kE.borH;
-    const specW = resolveLength(kS.width, areaW, kS, vp, remBase);
+    let specW = resolveLength(kS.width, areaW, kS, vp, remBase);
+    {
+      const mathW = mathWidthOf(env, it.node, areaW, kS, vp, remBase);
+      if (mathW != null) specW = mathW;
+    }
     let usedW;
     if (specW != null) {
       usedW = Math.max(0, it.isBB ? specW : specW + padH);
@@ -7579,7 +7663,11 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     } else if (it.justify === 'center') x = areaX + (areaW - outerW) / 2 + kE.marL;
     else if (it.justify === 'end') x = areaX + areaW - outerW + kE.marL;
     else x = areaX + kE.marL;
-    const specH = resolveLength(kS.height, areaH, kS, vp, remBase);
+    let specH = resolveLength(kS.height, areaH, kS, vp, remBase);
+    {
+      const mathH = mathHeightOf(env, it.node, areaH, kS, vp, remBase);
+      if (mathH != null) specH = mathH;
+    }
     let usedH;
     if (specH != null) {
       usedH = Math.max(0, it.isBB ? specH : specH + it.padV);
@@ -7724,6 +7812,7 @@ function layoutElement(env, node, S, input) {
     {
       const mathW = mathWidthOf(env, node, cbW, S, vp, remBase);
       if (mathW != null) specW = mathW;
+      else if (cbW == null && hasPercentageMathWidth(env, node, S)) specW = null;
     }
     if (specW != null) {
       borderW = isBorderBox ? specW : specW + padH;
@@ -7825,6 +7914,7 @@ function layoutElement(env, node, S, input) {
     {
       const mathH = mathHeightOf(env, node, cbH, S, vp, remBase);
       if (mathH != null) specH = mathH;
+      else if (cbH == null && hasPercentageMathHeight(env, node, S)) specH = null;
     }
     if (specH != null) {
       borderH = isBorderBox ? specH : specH + padV;

@@ -105,7 +105,7 @@ test('M691 nonstarter pull-back across collapsible space and ZWSP boundary', () 
 test('M691 exported predicates unchanged (isCjkCodePoint / isProhibitLineStart)', () => {
   assert.equal(isCjkCodePoint(0xFF80), false); // halfwidth katakana still outside exported predicate (M678 pin)
   assert.equal(isCjkCodePoint(0x30A1), true);
-  assert.equal(isProhibitLineStart(0x30A1), false); // NS handling is internal, predicate semantics preserved
+  assert.equal(isProhibitLineStart(0x30A1), true); // M1427: NS set now in exported table (append-only)
   assert.equal(isProhibitLineStart(0x3002), true); // 。 still line-start prohibited
 });
 

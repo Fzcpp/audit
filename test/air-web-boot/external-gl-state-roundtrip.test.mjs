@@ -238,7 +238,7 @@ async function createRoundTripBoot({ mode = 'webgl2-3d', onGameFrame, onBeforeTh
   }).evaluate;
 
   const createAssembly = async (assemblyOptions) => {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = createWebGL2Renderer({ gl, width: WIDTH, height: HEIGHT, dpr: 1 });
     state.renderer = renderer;
     const origApplyRenderState = renderer._applyRenderState.bind(renderer);

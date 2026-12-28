@@ -432,7 +432,7 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   return stats;
 }
 
-function planItemRequiresCanonicalization(item) {
+function planItemRequiresCanonicalization(item, clipAncestry) {
   if (!item || typeof item !== 'object') return false;
   const flags = Math.round(finiteNumber(item.flags, 0));
   if (item.shadow && (flags & SHADOW_FLAG_MASK) === 0) return true;
@@ -471,6 +471,9 @@ function planItemRequiresCanonicalization(item) {
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
   if (planItemClipSignal(item).hasSignal) return true;
+  // M1415: a descendant that resolves a tree-inherited clip (ancestor item
+  // may live in another slice) must canonicalize to gain CLIP_PATH + slot.
+  if (clipAncestry && planItemInheritsTreeClip(item, clipAncestry)) return true;
   return false;
 }
 
@@ -800,7 +803,7 @@ function rectsOverlap(a, b) {
   return a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2] && a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3];
 }
 
-function planItemInheritedClipShapes(items) {
+function planItemInheritedClipShapesLegacy(items) {
   const inherited = new Map();
   const stack = [];
   for (let i = 0; i < items.length; i += 1) {
@@ -815,6 +818,112 @@ function planItemInheritedClipShapes(items) {
       stack.push({ shape: signal.shape, rect: rect || [0, 0, 0, 0] });
     } else if (signal.hasSignal || signal.hasSlot) {
       stack.length = 0;
+    }
+  }
+  return inherited;
+}
+
+// M1415: tree-ancestry helpers. buildRenderPlan publishes `nodeParentIds`
+// (child nodeId -> parent nodeId) and `nodeClipShapes` (clip-owner nodeId ->
+// resolvedClipPath) when a plan declares resolved clip-path geometry. The
+// renderer resolves inherited clips through that real DOM ancestry so:
+//  - a sliced draw view (which may not contain the ancestor item) still
+//    clips descendants identically to the unsliced plan;
+//  - overlapping fixed siblings never inherit an unrelated clip
+//    (the old bbox/paint-order heuristic is only the synthetic fallback for
+//    hand-built plans without tree metadata or items without a nodeId).
+function planItemNodeId(item) {
+  if (!item || typeof item !== 'object') return -1;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' && !Array.isArray(item.fields) ? item.fields : null;
+    const raw = item.nodeId !== undefined ? item.nodeId : (inner ? inner.nodeId : undefined);
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) return raw;
+    if (typeof raw === 'string' && raw !== '') {
+      const n = Number(raw);
+      if (Number.isInteger(n) && n >= 0) return n;
+    }
+  } catch (_e) { /* fall through */ }
+  return -1;
+}
+
+function lookupAncestryMap(map, key) {
+  if (map === null || map === undefined) return undefined;
+  try {
+    if (typeof map.get === 'function') return map.get(key);
+    if (typeof map !== 'object') return undefined;
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
+    const asString = String(key);
+    if (Object.prototype.hasOwnProperty.call(map, asString)) return map[asString];
+    if (typeof key === 'string') {
+      const asNumber = Number(key);
+      if (Number.isInteger(asNumber) && Object.prototype.hasOwnProperty.call(map, asNumber)) return map[asNumber];
+    }
+  } catch (_e) { /* hostile map: treat as absent */ }
+  return undefined;
+}
+
+function normalizeClipAncestry(source) {
+  if (!source || typeof source !== 'object' || ArrayBuffer.isView(source) || Array.isArray(source)) return null;
+  let parents = null;
+  let shapes = null;
+  try {
+    parents = source.nodeParentIds !== undefined && source.nodeParentIds !== null ? source.nodeParentIds : null;
+    shapes = source.nodeClipShapes !== undefined && source.nodeClipShapes !== null ? source.nodeClipShapes : null;
+  } catch (_e) {
+    return null;
+  }
+  if (parents === null && shapes === null) return null;
+  return { nodeParentIds: parents, nodeClipShapes: shapes };
+}
+
+function resolvePlanClipAncestry(...sources) {
+  for (let i = 0; i < sources.length; i += 1) {
+    const ancestry = normalizeClipAncestry(sources[i]);
+    if (ancestry) return ancestry;
+  }
+  return null;
+}
+
+function resolveTreeClipShape(nodeId, ancestry) {
+  if (!ancestry || typeof nodeId !== 'number' || !Number.isInteger(nodeId) || nodeId < 0) return null;
+  let current = nodeId;
+  for (let depth = 0; depth < 2048; depth += 1) {
+    const shape = lookupAncestryMap(ancestry.nodeClipShapes, current);
+    if (shape !== undefined && shape !== null && typeof shape === 'object') return shape;
+    const parent = lookupAncestryMap(ancestry.nodeParentIds, current);
+    if (parent === undefined || parent === null || parent === -1 || parent === '-1') return null;
+    if (typeof parent !== 'number' && typeof parent !== 'string') return null;
+    const next = typeof parent === 'string' && /^-?\d+$/.test(parent) ? Number(parent) : parent;
+    if (next === current) return null;
+    current = next;
+  }
+  return null;
+}
+
+function planItemInheritsTreeClip(item, ancestry) {
+  if (!ancestry || !item || typeof item !== 'object') return false;
+  const signal = planItemClipSignal(item);
+  if (signal.shape !== null || signal.hasSignal || signal.hasSlot) return false;
+  const nodeId = planItemNodeId(item);
+  if (nodeId < 0) return false;
+  return Boolean(resolveTreeClipShape(nodeId, ancestry));
+}
+
+function planItemInheritedClipShapes(items, ancestry) {
+  const legacy = planItemInheritedClipShapesLegacy(items);
+  if (!ancestry) return legacy;
+  const inherited = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const signal = planItemClipSignal(item);
+    if (signal.shape !== null || signal.hasSignal || signal.hasSlot) continue;
+    const nodeId = planItemNodeId(item);
+    if (nodeId >= 0) {
+      const shape = resolveTreeClipShape(nodeId, ancestry);
+      if (shape) inherited.set(i, shape);
+    } else if (legacy.has(i)) {
+      // Synthetic item without a nodeId: geometry containment fallback only.
+      inherited.set(i, legacy.get(i));
     }
   }
   return inherited;
@@ -1666,7 +1775,10 @@ export class WebGL2InstancedRenderer {
       if (victimIndex < 0) break;
       const victim = this._gradStateList.splice(victimIndex, 1)[0];
       this._gradStatesByData.delete(victim.sourceData);
-      if (victim.texture && typeof this.gl.deleteTexture === 'function') this.gl.deleteTexture(victim.texture);
+      if (victim.texture) {
+        if (victim.texture === this._frameGradTexture) this._frameGradTexture = UNKNOWN;
+        if (typeof this.gl.deleteTexture === 'function') this.gl.deleteTexture(victim.texture);
+      }
     }
   }
 
@@ -1721,11 +1833,11 @@ export class WebGL2InstancedRenderer {
     }
   }
 
-  _clipStateFor(data) {
-    let state = this._clipStatesByData.get(data);
+  _clipStateFor(key, sourceData) {
+    let state = this._clipStatesByData.get(key);
     if (!state) {
-      state = { sourceData: data, texture: null, lastUsedFrame: this._frameIndex };
-      this._clipStatesByData.set(data, state);
+      state = { key, sourceData, texture: null, lastUsedFrame: this._frameIndex };
+      this._clipStatesByData.set(key, state);
       this._clipStateList.push(state);
       if (this._clipStateList.length > MAX_CLIP_TEXTURES) this._evictClipStates(state);
     }
@@ -1747,8 +1859,11 @@ export class WebGL2InstancedRenderer {
       }
       if (victimIndex < 0) break;
       const victim = this._clipStateList.splice(victimIndex, 1)[0];
-      this._clipStatesByData.delete(victim.sourceData);
-      if (victim.texture && typeof this.gl.deleteTexture === 'function') this.gl.deleteTexture(victim.texture);
+      this._clipStatesByData.delete(victim.key !== undefined ? victim.key : victim.sourceData);
+      if (victim.texture) {
+        if (victim.texture === this._frameClipTexture) this._frameClipTexture = UNKNOWN;
+        if (typeof this.gl.deleteTexture === 'function') this.gl.deleteTexture(victim.texture);
+      }
     }
   }
 
@@ -1768,13 +1883,18 @@ export class WebGL2InstancedRenderer {
       const direct = sanitizeTextureHandle(norm.texture);
       return direct || this._defaultClipTexture;
     }
-    const state = this._clipStateFor(norm.data);
+    // M1415: key the GL state on the builder's stable owner token so growing
+    // ClipShapeTableBuilder (which replaces its _data array at 16->32 rows)
+    // reuses/refreshes one texture instead of orphaning it behind a WeakMap
+    // entry keyed on a stale array; plain data tables still key on the array.
+    const state = this._clipStateFor(norm.owner || norm.data, norm.data);
     if (!forceUploadCheck
       && state.texture
       && state.uploadedData === norm.data
       && state.uploadedWidth === norm.width
       && state.uploadedHeight === norm.height
-      && state.uploadedVersion === norm.version) {
+      && state.uploadedVersion === norm.version
+      && state.allocatedHeight >= norm.height) {
       return state.texture;
     }
     // M1313: see _gradTextureFor — the M1312 ensure restores the borrowed
@@ -2082,7 +2202,7 @@ export class WebGL2InstancedRenderer {
     }
   }
 
-  _repackLegacyPlanItems(items, planGradTable, planClipTable) {
+  _repackLegacyPlanItems(items, planGradTable, planClipTable, clipAncestry) {
     const count = items.length;
     // M700 R2 (rev2 P2-2): GLYPH items with text-shadow expand to copies +
     // fill; size the buffer for the expanded count and write through the
@@ -2116,19 +2236,19 @@ export class WebGL2InstancedRenderer {
     }
     const clipBuilder = this._repackClipBuilder;
     clipBuilder.reset();
-    // M788 R2 (rev-m788-r1 P2-1): descendant propagation on the repack
-    // path. The plan walker (air-runtime) does not stamp an inherited
-    // resolvedClipPath on descendant items, so this sweep threads the
-    // nearest ancestor shape to every later plain descendant by
-    // paint order (paint order = tree pre-order: an ancestor always
-    // precedes its descendants). Rules mirror the walker contract:
-    // nearest ancestor shape wins, an item's own shape replaces the
-    // inherited one (nested intersection stays the documented
-    // multi-clip follow-up), and a descendant of a clipped subtree
-    // outside the clip rect is skipped (it cannot paint anyway).
-    // Explicit slots (clipSlot/clipHandle >= 0) and resolves with no
+    // M1415: descendant propagation on the repack path. When the plan view
+    // publishes tree clip ancestry (nodeParentIds / nodeClipShapes from
+    // buildRenderPlan's DOM walk), an item inherits the nearest clipped
+    // ancestor's shape through real node ancestry — independent of which
+    // slice holds the ancestor item — so overlapping fixed siblings never
+    // inherit an unrelated clip. Only synthetic items without a nodeId (or
+    // hand-built plans carrying no ancestry maps) use the legacy M788 R2
+    // paint-order / bbox containment sweep. Rules in both modes: nearest
+    // ancestor shape wins, an item's own shape replaces the inherited one
+    // (nested intersection stays the documented multi-clip follow-up),
+    // explicit slots (clipSlot/clipHandle >= 0) and items with their own
     // clip signal are never overridden.
-    const inheritedByIndex = planItemInheritedClipShapes(items);
+    const inheritedByIndex = planItemInheritedClipShapes(items, clipAncestry || null);
     let writeIndex = 0;
     for (let i = 0; i < count; i += 1) {
       const inherited = inheritedByIndex.get(i);
@@ -2335,16 +2455,20 @@ export class WebGL2InstancedRenderer {
     let sourceInstances = instances;
     let legacyRepacked = false;
     let drawCount = count;
+    // M1415: tree clip ancestry (nodeParentIds / nodeClipShapes) rides every
+    // plan view (slice/or segment spread copies these fields), so a sliced
+    // draw still resolves the clipped ancestor that lives in another slice.
+    const clipAncestry = resolvePlanClipAncestry(plan, packedObj, ctxObj, this._boundPlan);
     if (planItems !== null && planItems.length === count) {
       let needsRepack = false;
       for (let i = 0; i < planItems.length; i += 1) {
-        if (planItemRequiresCanonicalization(planItems[i])) {
+        if (planItemRequiresCanonicalization(planItems[i], clipAncestry)) {
           needsRepack = true;
           break;
         }
       }
       if (needsRepack) {
-        const repacked = this._repackLegacyPlanItems(planItems, effectivePlanGradTable, effectivePlanClipTable);
+        const repacked = this._repackLegacyPlanItems(planItems, effectivePlanGradTable, effectivePlanClipTable, clipAncestry);
         sourceInstances = repacked.data;
         if (repacked.gradTable !== undefined) effectivePlanGradTable = repacked.gradTable;
         if (repacked.clipTable !== undefined) effectivePlanClipTable = repacked.clipTable;

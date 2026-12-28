@@ -2030,6 +2030,8 @@ export function createBackdropBlurPass(options = {}) {
         // draw (never a sigma division), which is the identity fast path
         // for the default executor; custom executors see the same zeros.
         const itemSaved = snapshotGLState(gl);
+        const savedViewport = itemSaved.viewport ? itemSaved.viewport.slice() : null;
+        let viewportExtended = false;
         let blurResult;
         try {
           // M1389: the default blur.mjs executor derives its sourceTexture
@@ -2060,9 +2062,9 @@ export function createBackdropBlurPass(options = {}) {
               passOpts.targetOriginY = baseOriginY + padY;
             }
             const targetBranch = targetFramebuffer !== undefined ? Boolean(targetFramebuffer) : Boolean(itemSaved.drawFb);
-            if (padY > 0 && !targetBranch && itemSaved.viewport && typeof gl.viewport === 'function') {
-              const vp = itemSaved.viewport;
-              gl.viewport(vp[0], vp[1], vp[2], vp[3] + padY);
+            if (padY > 0 && !targetBranch && savedViewport && typeof gl.viewport === 'function') {
+              viewportExtended = true;
+              gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3] + padY);
             }
           }
           if (segmentObserveDepth === 0) stats.blurCalls += 1;
@@ -2092,7 +2094,17 @@ export function createBackdropBlurPass(options = {}) {
             );
           }
         } finally {
-          restoreGLState(gl, itemSaved);
+          // M1434: the default-framebuffer viewport extension is always
+          // restored to the exact saved [x, y, w, h] before any other state
+          // restore runs, so an executor throw or a failing restore step can
+          // never leak the padded viewport to the host.
+          try {
+            if (viewportExtended && savedViewport && typeof gl.viewport === 'function') {
+              gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+            }
+          } finally {
+            restoreGLState(gl, itemSaved);
+          }
         }
 
         const passes = blurResult && Number.isFinite(blurResult.passCount) ? blurResult.passCount : 0;
@@ -2231,13 +2243,20 @@ export function createBackdropBlurPass(options = {}) {
         if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
         callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
         callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), saved.drawFb || null);
+        // M1434: the blit fallback copies the capture 1:1 into the bottom-left
+        // content rect (same placement as copyTexSubImage2D at (0, 0)) instead
+        // of stretching it over the pooled bucket (1000x900 -> 1024x928), and
+        // records the same snapshot source meta so downstream UV/region
+        // mapping is identical on both capture paths.
         if (typeof gl.blitFramebuffer === 'function' && typeof gl.copyTexSubImage2D !== 'function') {
           callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
           gl.blitFramebuffer(
-            vpInfo.viewport[0], vpInfo.viewport[1], vpInfo.viewport[0] + vpInfo.width, vpInfo.viewport[1] + vpInfo.height,
-            0, 0, handle.width, handle.height,
+            vpInfo.viewport[0], vpInfo.viewport[1],
+            vpInfo.viewport[0] + contentWidth, vpInfo.viewport[1] + contentHeight,
+            0, 0, contentWidth, contentHeight,
             enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST'),
           );
+          contentCaptured = true;
         } else if (typeof gl.copyTexSubImage2D === 'function') {
           callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);
@@ -2260,10 +2279,9 @@ export function createBackdropBlurPass(options = {}) {
         try { pool.release(handle); } catch { /* best-effort */ }
         throw err;
       }
-      // M1389: expose the unpadded capture rect for the copy path (1:1
-      // bottom-left anchored content inside the bucket texture). The
-      // blitFramebuffer fallback stretches the capture over the pooled
-      // handle and keeps the legacy texture-sized mapping.
+      // M1389/M1434: expose the unpadded capture rect for both copy and blit
+      // paths (1:1 bottom-left anchored content inside the bucket texture;
+      // the blit fallback uses the same placement and metadata as copy).
       if (contentCaptured) {
         registerSnapshotSourceMeta(handle.texture, {
           contentWidth,

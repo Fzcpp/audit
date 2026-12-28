@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -10,8 +12,12 @@ function hostWith(css, body) {
   const doc = buildDocumentFromHtml(
     `<html><head><style>${css}</style></head><body>${body}</body></html>`,
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
-  return { doc, host, win: host.window };
+  const compiled = compileCssTextsToRules([css]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
+  return { doc, host, win: host.window, resolver };
 }
 
 // Review r1 F1: an inline declaration must not resurrect a losing value

@@ -13,6 +13,8 @@ import {
   writeRenderInstance,
 } from '../../src/air-render/batch.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
+import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { parseBasicClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import {
   INSTANCE_FLAGS,
   INSTANCE_FLAGS_KNOWN_MASK,
@@ -524,4 +526,150 @@ test('M788 R2 P2-1: own shape replaces inherited, shadow copies inherit', () => 
   assert.equal(Math.round(a0[3]) & CLIP, CLIP);
   assert.equal(Math.round(a1[3]) & CLIP, CLIP);
   assert.notEqual(Math.round(a0[2]), Math.round(a1[2]), 'child keeps its own (nearest) shape row');
+});
+
+// M1415: tree-authoritative clip inheritance. buildRenderPlan publishes the
+// real DOM parent/child chain (nodeParentIds) + clip-owner shapes
+// (nodeClipShapes) and stamps inherited shapes onto descendants, so the
+// renderer resolves inherited clips through real ancestry instead of the
+// old paint-order/bbox-overlap approximation.
+function m1415El(nodeId, rect, style, children = []) {
+  return { nodeId, nodeType: 1, tagName: 'DIV', rect, style, childNodes: children };
+}
+
+function m1415ClipExtras(css, box) {
+  const clipPath = parseBasicClipPath(css);
+  const resolvedClipPath = resolveClipPathForBox(clipPath, box, {});
+  return { clipPath, resolvedClipPath, clipBox: { x: box.x, y: box.y, w: box.w, h: box.h } };
+}
+
+function m1415BuildDomPlan(root, extrasByNode) {
+  return buildRenderPlan({
+    root,
+    styleOf: (n) => n.style || null,
+    layoutOf: (n) => n.rect || null,
+    boxExtrasOf: (n) => (extrasByNode && extrasByNode.get(n)) || null,
+    viewport: { width: 1000, height: 900, scrollX: 0, scrollY: 0, dpr: 1 },
+  });
+}
+
+function m1415DrawDomPlan(renderer, plan) {
+  const packed = packRenderPlan(plan);
+  const view = {
+    ...plan,
+    instances: packed.buffer,
+    count: packed.instanceCount,
+    instanceCount: packed.instanceCount,
+  };
+  return renderer.drawPlan(view, packed, {});
+}
+
+test('M1415 tree ancestry: full-width fixed bar sibling after a clipped sidebar inherits NO clip', () => {
+  const sidebarBox = { x: 628, y: 100, w: 332, h: 789 };
+  const sidebarCss = 'polygon(0 0, 100% 0, 100% 749px, 292px 100%, 0 100%)';
+  const sidebarPoints = [[628, 100], [960, 100], [960, 849], [920, 889], [628, 889]];
+  const barBox = { x: 0, y: 821, w: 1000, h: 79 };
+  const root = m1415El(1, { x: 0, y: 0, w: 1000, h: 900 }, {});
+  const sidebarChild = m1415El(3, { x: 650, y: 600, w: 100, h: 60 }, { bgColor: [0.2, 0.8, 0.2, 1] });
+  const sidebar = m1415El(2, sidebarBox, { bgColor: [0.1, 0.12, 0.16, 1] }, [sidebarChild]);
+  const bar = m1415El(4, barBox, { bgColor: [0.05, 0.06, 0.08, 1] });
+  root.childNodes.push(sidebar, bar);
+  // The two bboxes overlap in x 628..960 and y 821..889: the old bbox
+  // heuristic attached the sidebar polygon to the bar and discarded its
+  // background outside the sidebar shape.
+  assert.ok(Math.max(sidebarBox.x, barBox.x) < Math.min(sidebarBox.x + sidebarBox.w, barBox.x + barBox.w));
+  assert.ok(Math.max(sidebarBox.y, barBox.y) < Math.min(sidebarBox.y + sidebarBox.h, barBox.y + barBox.h));
+
+  const extras = new Map([[sidebar, m1415ClipExtras(sidebarCss, sidebarBox)]]);
+  const plan = m1415BuildDomPlan(root, extras);
+  assert.deepEqual(plan.items.map((it) => it.nodeId), [2, 3, 4], 'sidebar bg, sidebar child, bar');
+  assert.ok(plan.items[0].resolvedClipPath, 'sidebar owner carries its own polygon');
+  assert.equal(plan.items[1].resolvedClipPath, undefined, 'sidebar child keeps metadata-free item (renderer resolves via tree ancestry)');
+  assert.equal(plan.items[2].resolvedClipPath, undefined, 'overlapping fixed sibling bar has no resolved clip');
+  assert.ok(plan.nodeParentIds && plan.nodeClipShapes && plan.nodeClipShapes['2'], 'tree ancestry maps published');
+
+  const gl = createMockGL2();
+  const r = createWebGL2Renderer({ gl, width: 1000, height: 900 });
+  r.beginFrame({ clear: false });
+  try {
+    m1415DrawDomPlan(r, plan);
+    const draw = gl.state.draws.find((d) => d.type === 'drawArraysInstanced');
+    assert.ok(draw, 'draw issued');
+    const aSidebar = fetchInstancedAttribute(draw, LOC.aParams, 0);
+    const aChild = fetchInstancedAttribute(draw, LOC.aParams, 1);
+    const aBar = fetchInstancedAttribute(draw, LOC.aParams, 2);
+    assert.equal(Math.round(aSidebar[3]) & CLIP, CLIP, 'sidebar background clipped by its own polygon');
+    assert.equal(Math.round(aChild[3]) & CLIP, CLIP, 'sidebar child inherits clip via real DOM ancestry');
+    assert.equal(Math.round(aChild[2]), Math.round(aSidebar[2]), 'child shares the sidebar polygon row');
+    assert.equal(Math.round(aBar[3]) & CLIP, 0, 'full-width fixed bar sibling inherits NO clip');
+    assert.equal(Math.round(aBar[2]), -1, 'bar auxHandle untouched');
+    // Clip row 0 holds the sidebar polygon (not a bbox-overlapping sibling's).
+    const row = r._repackClipBuilder.build().data;
+    const n = Math.round(row[2]);
+    const pts = [];
+    for (let i = 0; i < n; i += 1) pts.push([row[(1 + i * 2) * 4], row[(1 + i * 2) * 4 + 1]]);
+    assert.deepEqual(pts, sidebarPoints, 'clip row 0 is the sidebar polygon');
+    const sidebarShape = { type: 'polygon', fillRule: 'nonzero', points: sidebarPoints.map(([x, y]) => ({ x, y })) };
+    assert.equal(clipShapeCoveragePx(sidebarShape, 700, 630), 1, 'sidebar child center inside sidebar polygon');
+    assert.equal(clipShapeCoveragePx(sidebarShape, 500, 860), 0, 'bar center outside sidebar polygon (would be discarded if falsely clipped)');
+  } finally {
+    r.endFrame();
+    r.dispose();
+  }
+});
+
+test('M1415 tree ancestry: child in a later slice inherits the ancestor polygon though the ancestor item is absent', () => {
+  const profileBox = { x: 710, y: 622.28, w: 240, h: 180.52 };
+  const profileCss = 'polygon(0 0, 100% 0, 100% 166.52px, 226px 100%, 0 100%)';
+  const profilePoints = [[710, 622.28], [950, 622.28], [950, 788.8], [936, 802.8], [710, 802.8]];
+  const root = m1415El(10, { x: 0, y: 0, w: 1000, h: 900 }, {});
+  const parent = m1415El(11, profileBox, { bgColor: [0.3, 0.2, 0.1, 1] });
+  const child = m1415El(12, { x: 730, y: 700, w: 80, h: 30 }, { bgColor: [0.4, 0.8, 0.4, 1] });
+  parent.childNodes.push(child);
+  root.childNodes.push(parent);
+  const extras = new Map([[parent, m1415ClipExtras(profileCss, profileBox)]]);
+  const plan = m1415BuildDomPlan(root, extras);
+  assert.equal(plan.items.length, 2);
+  assert.equal(plan.items[0].nodeId, 11);
+  assert.equal(plan.items[1].nodeId, 12);
+
+  // Slice 2 holds only the child: the clipped ancestor box item lives in
+  // slice 1 and is absent here (this was the unclipped-profile-text bug).
+  const childOnlyItems = plan.items.slice(1);
+  assert.equal(childOnlyItems.some((it) => it.nodeId === 11), false, 'ancestor box item absent from slice 2');
+  const packed = packRenderPlan({ items: childOnlyItems });
+  const sliceView = {
+    ...plan,
+    items: childOnlyItems,
+    itemCount: childOnlyItems.length,
+    instances: packed.buffer,
+    count: childOnlyItems.length,
+    instanceCount: childOnlyItems.length,
+  };
+  const gl = createMockGL2();
+  const r = createWebGL2Renderer({ gl, width: 1000, height: 900 });
+  r.beginFrame({ clear: false });
+  try {
+    const stats = r.drawPlan(sliceView, packed, {});
+    assert.equal(stats.clippedInstances, 1, 'slice-2 child is clipped by its ancestor polygon');
+    const draw = gl.state.draws.find((d) => d.type === 'drawArraysInstanced');
+    const aChild = fetchInstancedAttribute(draw, LOC.aParams, 0);
+    assert.equal(Math.round(aChild[3]) & CLIP, CLIP, 'child carries CLIP_PATH in the later slice');
+    assert.equal(Math.round(aChild[2]), 0, 'child clip slot is the ancestor polygon row');
+    const row = r._repackClipBuilder.build().data;
+    const n = Math.round(row[2]);
+    assert.equal(n, profilePoints.length, 'clip row holds the 5-vertex ancestor polygon');
+    for (let i = 0; i < n; i += 1) {
+      const px = row[(1 + i * 2) * 4];
+      const py = row[(1 + i * 2) * 4 + 1];
+      assert.ok(Math.abs(px - profilePoints[i][0]) <= 1e-3 && Math.abs(py - profilePoints[i][1]) <= 1e-3,
+        `ancestor polygon vertex ${i} (${px},${py}) == (${profilePoints[i][0]},${profilePoints[i][1]})`);
+    }
+    const profileShape = { type: 'polygon', fillRule: 'nonzero', points: profilePoints.map(([x, y]) => ({ x, y })) };
+    assert.equal(clipShapeCoveragePx(profileShape, 770, 715), 1, 'child center inside ancestor polygon');
+    assert.equal(clipShapeCoveragePx(profileShape, 948, 800), 0, 'profile cut corner outside');
+  } finally {
+    r.endFrame();
+    r.dispose();
+  }
 });

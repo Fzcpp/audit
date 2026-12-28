@@ -228,8 +228,71 @@ test('M1002 backdrop-filter inherit follows a parent inline change', async () =>
     plans.length = 0;
     compositeCtxs.length = 0;
     assert.equal(handle.renderFrame(20).rendered, true);
-    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
-    assert.equal(planBlurs, 1, 'inherit picks up the parent inline blur');
+    const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
+    // M1420 CSS order: the wrap's backdrop-blur (node 6, full-plan index 0)
+    // and the inherited screen backdrop-blur (node 7, full-plan index 1) are
+    // adjacent at the head of the plan, so both backdrop items land in
+    // segment 0's run and the trailing draw segment carries none.
+    const fullPlan = compositeCtxs[0].plan;
+    const fullBackdropIndices = fullPlan.items
+      .map((item, index) => (item.kind === RENDER_KIND.BACKDROP_BLUR ? index : -1))
+      .filter((index) => index >= 0);
+    assert.deepEqual(fullBackdropIndices, [0, 1], 'full plan order is [wrap blur, screen blur, screen background]');
+    const wrapBlurItem = fullPlan.items[0];
+    const screenBlurItem = fullPlan.items[1];
+    const screenBgItem = fullPlan.items[2];
+    assert.equal(wrapBlurItem.kind, RENDER_KIND.BACKDROP_BLUR);
+    assert.equal(screenBlurItem.kind, RENDER_KIND.BACKDROP_BLUR);
+    assert.equal(screenBgItem.kind, RENDER_KIND.BOX);
+    assert.equal(screenBgItem.role, 'background');
+    assert.notEqual(wrapBlurItem.nodeId, screenBlurItem.nodeId, 'wrap and screen are distinct nodes');
+    assert.equal(screenBlurItem.nodeId, screenBgItem.nodeId, 'inherited screen backdrop and its background box share the screen node');
+    assert.equal(background.nodeId, screenBgItem.nodeId, 'draw view background is the screen box');
+    assert.equal(planBlurs, 2, 'both wrap and inherited screen backdrop items sit in segment 0 mirror');
+    assert.equal(compositeBlurs, 2, 'full composite plan carries both BACKDROP_BLUR items');
+    assert.equal(plans.length, 2, 'two draw segments for the two-item leading backdrop run');
+    const expectedMirrorRows = [
+      [wrapBlurItem.nodeId, 0, 9],
+      [screenBlurItem.nodeId, 1, 9],
+    ].sort((a, b) => a[1] - b[1]);
+    assert.deepEqual(
+      plans[0].backdropBlurs.map((b) => [b.nodeId, b.itemIndex, b.blur]).sort((a, b) => a[1] - b[1]),
+      expectedMirrorRows,
+      'segment 0 mirror holds wrap + screen backdrop items at their full-plan indices',
+    );
+    assert.equal(plans[0].itemCount, 0, 'segment 0 draws no content before the leading backdrop run');
+    assert.equal(plans[0].count, 0, 'segment 0 packed prefix is empty');
+    assert.equal(plans[1].backdropBlurs.length, 0, 'trailing segment has no backdrop items');
+    assert.equal(plans[1].count, 1, 'trailing segment draws only the inherited screen background box');
+    assert.deepEqual(plans[1].items.map((item) => [item.nodeId, item.kind, item.role]), [
+      [screenBgItem.nodeId, RENDER_KIND.BOX, 'background'],
+    ]);
+    // Cross-segment conservation: every backdrop item appears in exactly one
+    // segment mirror and the union matches the full plan's two BACKDROP_BLUR
+    // entries (no drop, no duplicate).
+    const mirrorIndices = plans.flatMap((plan) => (plan.backdropBlurs || []).map((b) => b.itemIndex));
+    assert.equal(mirrorIndices.length, 2, 'no backdrop item dropped or duplicated across segments');
+    assert.equal(new Set(mirrorIndices).size, 2, 'backdrop mirror indices are unique across segments');
+    assert.deepEqual([...mirrorIndices].sort((a, b) => a - b), [...fullBackdropIndices].sort((a, b) => a - b),
+      'union of segment mirror indices equals full-plan BACKDROP_BLUR indices');
+    const mirrorNodes = plans.flatMap((plan) => (plan.backdropBlurs || []).map((b) => b.nodeId));
+    assert.equal(mirrorNodes.length, 2, 'two backdrop node entries across segments');
+    assert.equal(new Set(mirrorNodes).size, 2, 'wrap and screen nodes each appear exactly once');
+    assert.deepEqual(
+      [...mirrorNodes].sort((a, b) => a - b),
+      [wrapBlurItem.nodeId, screenBlurItem.nodeId].sort((a, b) => a - b),
+      'union covers the wrap and screen nodes exactly',
+    );
+    assert.equal(fullPlan.backdropBlurs.length, 2, 'full plan backdrop mirror matches segment conservation');
+    assert.deepEqual(
+      fullPlan.backdropBlurs.map((b) => [b.nodeId, b.itemIndex]).sort((a, b) => a[1] - b[1]),
+      [[wrapBlurItem.nodeId, 0], [screenBlurItem.nodeId, 1]],
+      'full-plan mirror itemIndex points at the exact BACKDROP_BLUR items',
+    );
+    for (const index of fullBackdropIndices) {
+      assert.equal(fullPlan.items[index].kind, RENDER_KIND.BACKDROP_BLUR);
+      assert.deepEqual(fullPlan.items[index].backdropFilter, [{ type: 'blur', value: 9 }]);
+    }
     assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 9 }]);
   } finally {
     closeHandle(handle);

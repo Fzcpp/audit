@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { createLiveSvgStyleBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
+import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
@@ -95,7 +95,7 @@ function resourceEntry(map, key) {
 // P2-1: lazy live-node style bridge for the air-svg resource registry
 // ---------------------------------------------------------------------------
 
-test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the injected resolver and exposes rules/cache entries', () => {
+test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through the injected resolver and exposes rules/cache entries', () => {
   const doc = buildDocumentFromHtml(
     '<html><head></head><body><svg class="icon" viewBox="0 0 24 24"><path class="paint" d="M0 0h24v24z"/></svg></body></html>',
   );
@@ -108,10 +108,8 @@ test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the inj
   ]);
 
   let available = false;
-  const mapped = [];
-  const bridge = createLiveSvgStyleBridge({
+  const bridge = createSvgResolverBridge({
     getResolver: () => (available ? resolver : null),
-    mapNode: (node) => { mapped.push(node); return node; },
     getResolveOptions: () => ({ viewport: { width: 100, height: 100, dpr: 1 } }),
   });
 
@@ -123,12 +121,12 @@ test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the inj
   available = true;
   const record = bridge.resolveNode(svg);
   assert.ok(record, 'StyleRecord resolved once the resolver exists');
+  assert.equal(svg.styleRecord, record, 'resolver stamps the record on the same svg node');
   assert.equal(resolver._cache.get(svg).effective.get('color'), 'rgb(10, 20, 30)');
   const cached = bridge._cache.get(path);
-  assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the paired assembly cache entry');
+  assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the resolver entry for the same node');
   assert.equal(cached.effective.get('fill'), '#00ff00');
   assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
-  assert.ok(mapped.includes(svg) && mapped.includes(path), 'live nodes were mapped before resolving');
 
   const markup = serializeSvgNode(svg, { resolveStyle: bridge });
   assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
@@ -136,18 +134,22 @@ test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the inj
   assert.match(markup, /<path[^>]*color="rgb\(10, 20, 30\)"/);
 });
 
-test('m566 r1 P2-1: createLiveSvgStyleBridge returns null when mapNode has no paired assembly node or options throw', () => {
+test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exists and resolves the single node regardless of throwing options', () => {
   const doc = buildDocumentFromHtml('<html><body><svg viewBox="0 0 4 4"><rect width="1" height="1"/></svg></body></html>');
   const svg = doc.querySelector('svg');
-  const resolver = new StyleResolver();
-  const bridge = createLiveSvgStyleBridge({
-    getResolver: () => resolver,
-    mapNode: () => null,
+  let supplied = null;
+  const bridge = createSvgResolverBridge({
+    getResolver: () => supplied,
     getResolveOptions: () => { throw new Error('no viewport'); },
   });
   assert.equal(bridge.resolveNode(svg), null);
   assert.equal(bridge._cache.get(svg), undefined);
   assert.doesNotThrow(() => bridge.resolveNode(null));
+  supplied = new StyleResolver();
+  supplied.setRules([{ selector: 'svg', declarations: { color: 'rgb(1, 2, 3)' } }]);
+  const record = bridge.resolveNode(svg);
+  assert.ok(record, 'same-tree node resolves once a resolver exists');
+  assert.equal(svg.styleRecord, record);
 });
 
 test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline SVG registry keys and decoded markup', async () => {

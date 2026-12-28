@@ -415,7 +415,12 @@ test('end-to-end render plan integration: buildRenderPlan BACKDROP_BLUR items ap
     layoutOf: (n) => rects.get(n) || null,
     viewport: { width: 300, height: 200, dpr: 1 },
   });
-  assert.equal(plan.items[1].kind, RENDER_KIND.BACKDROP_BLUR);
+  assert.equal(plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR, 'backdrop item precedes the element own background');
+  assert.equal(plan.items[1].kind, RENDER_KIND.BOX, 'element background paints after the backdrop item');
+  assert.equal(plan.items[1].role, 'background');
+  assert.equal(plan.items[1].nodeId, 1, 'plan.items[1] is the element own background');
+  assert.equal(plan.items[2].kind, RENDER_KIND.BOX, 'child background follows the element own background');
+  assert.equal(plan.items[2].nodeId, 2, 'plan.items[2] is the child background');
 
   const env = createMockGL({ defaultViewportWidth: 300, defaultViewportHeight: 200 });
   env.gl.viewport(0, 0, 300, 200);

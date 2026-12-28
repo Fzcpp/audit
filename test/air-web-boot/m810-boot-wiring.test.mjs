@@ -87,7 +87,7 @@ function glGameEvaluator(events, { reregister = true } = {}) {
 function createPlanAssembly(events, planForFrame, { withDrawPlan = true } = {}) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const renderer = {
       beginFrame() {
@@ -320,7 +320,7 @@ test('webgl2-3d split drain: dispose inside the split drain aborts the tick (no 
   // Stub assembly whose renderer dispose is observable, mirroring the stub
   // in helpers.mjs, so the dispose ordering inside drawPlan is pinned.
   const factory = async (assemblyOptions) => {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { events.push('beginFrame'); return renderer; },
       drawPlan(plan) {
@@ -448,7 +448,7 @@ test('webgl2-3d fallback drain: dispose inside the end-of-tick drain aborts the 
   // DrawPlan-less stub (no renderer.drawPlan): the deferred drain has no
   // split point to consume it, so it runs in render()'s end-of-tick fallback.
   const factory = async (assemblyOptions) => {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { events.push('beginFrame'); return renderer; },
       endFrame() { events.push('endFrame'); },

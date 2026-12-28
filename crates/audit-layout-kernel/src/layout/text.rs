@@ -10,10 +10,14 @@ pub(super) fn is_cjk(ch: char) -> bool {
         | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x3000..=0x303F)
 }
 
-/// 不能出现在行首的字符（避头点）。
-pub(super) const NO_BREAK_BEFORE: &str = "。、，．：；！？）］｝〉》」』】〕…‥％‰℃,.:;!?)]}%";
-/// 不能出现在行尾的字符（避尾点）。
-pub(super) const NO_BREAK_AFTER: &str = "（［｛〈《「『【〔([{";
+/// 不能出现在行首的字符（避头点）+ 日文行首禁则小假名（UAX #14 NS/CJ 非起头字符：
+/// 长音符 ー、重复符 々ゝゞヽヾ、小假名与促音、片假名中点 ・）。
+/// 与 JS text-layout.mjs 的 LINE_BREAK_PROHIBIT_START 单一事实源对齐（M1430），
+/// 另保留 Rust 既有 ‥‰℃． 四项（JS 表外，属刻意保留的禁则）。
+pub(super) const NO_BREAK_BEFORE: &str = "。、，．：；！？）］｝〉》」』】〕〗〙〛｝｡｣…‥％‰℃’”,.:;!?)]}%ー々ゝゞヽヾぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ・";
+/// 不能出现在行尾的字符（避尾点）：开括号与开引号。
+/// 与 JS text-layout.mjs 的 LINE_BREAK_PROHIBIT_END 单一事实源对齐（M1430）。
+pub(super) const NO_BREAK_AFTER: &str = "（［｛〈《「『【〔〖〘〚｢‘“([{<";
 
 /// 两个字符之间能不能断开。拉丁整词不断、CJK 逐字可断、标点遵守避头尾。
 pub(super) fn can_break_between(prev: char, cur: char) -> bool {
@@ -263,5 +267,79 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if value > 0.0 { value } else { font_size * 1.2 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // M1430：行首禁则日文小假名 / 长音符 / 重复符 / 中点（与 JS LINE_BREAK_PROHIBIT_START 对齐）。
+    // 每个代表字前断行禁止，字后（接普通 CJK）允许断行。
+    #[test]
+    fn nonstarters_cannot_start_line() {
+        for ch in ['ー', '々', 'ぁ', 'っ', 'ャ', 'ゝ', 'ゞ', 'ヽ', '・', '。', '，', '」'] {
+            assert!(!can_break_between('汉', ch), "break before {:#x}", ch as u32);
+            assert!(can_break_between(ch, '汉'), "break after {:#x}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn normal_cjk_can_start_line() {
+        for ch in ['中', 'あ', '汉'] {
+            assert!(can_break_between('汉', ch), "break before {:#x}", ch as u32);
+        }
+        assert!(can_break_between('中', '文'));
+        assert!(can_break_between('汉', '字'));
+    }
+
+    #[test]
+    fn no_break_before_table_covers_prohibit_start() {
+        // JS LINE_BREAK_PROHIBIT_START（text-layout.mjs）逐字：不得缺项。
+        let prohibit_start = [
+            '，', '。', '、', '；', '：', '！', '？', '）', '】', '』', '」', '》', '〉',
+            '〕', '〗', '〙', '〛', '｝', '］', '｡', '｣', '’', '”', '…', '％',
+            ',', '.', ';', ':', '!', '?', ')', ']', '}', '%',
+            'ー', '々', 'ゝ', 'ゞ', 'ヽ', 'ヾ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ',
+            'ゃ', 'ゅ', 'ょ', 'ゎ', 'ゕ', 'ゖ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ',
+            'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ', '・',
+        ];
+        assert_eq!(prohibit_start.len(), 66);
+        for ch in prohibit_start {
+            assert!(NO_BREAK_BEFORE.contains(ch), "missing {:#x}", ch as u32);
+        }
+        // Rust 既有四项刻意保留（JS 表外；原表 ｝ 重复一处已去重并入上表）。
+        for ch in ['．', '‥', '‰', '℃'] {
+            assert!(NO_BREAK_BEFORE.contains(ch), "kept {:#x}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn open_brackets_and_quotes_cannot_end_line() {
+        // JS LINE_BREAK_PROHIBIT_END（含 ‘ “ 与 <）逐字 + 既有 Rust 项。
+        let prohibit_end = [
+            '（', '【', '「', '『', '《', '〈', '〔', '〖', '〘', '〚', '｛', '［', '｢',
+            '‘', '“', '(', '[', '{', '<',
+        ];
+        assert_eq!(prohibit_end.len(), 19);
+        for ch in prohibit_end {
+            assert!(NO_BREAK_AFTER.contains(ch), "missing {:#x}", ch as u32);
+            assert!(!can_break_between(ch, '汉'), "break after {:#x}", ch as u32);
+        }
+        // ‘“ 在旧表缺项时曾可断行（prev 非 CJK、cur CJK 即放行）；现显式禁止。
+        assert!(!can_break_between('‘', '汉'));
+        assert!(!can_break_between('“', '汉'));
+    }
+
+    #[test]
+    fn latin_word_integrity_preserved() {
+        assert!(!can_break_between('a', 'b'));
+        assert!(can_break_between('汉', 'a'));
+        assert!(can_break_between('a', '汉'));
+        assert!(can_break_between('a', ' '));
+        assert!(can_break_between(' ', 'b'));
+        // ASCII ‘<’ 属行尾禁则：其后断行禁止（can_break_between 不读 ASCII 快表，仍被 NO_BREAK_AFTER 挡）。
+        assert!(!can_break_between('<', 'a'));
+        assert!(!can_break_between('1', '%'));
     }
 }

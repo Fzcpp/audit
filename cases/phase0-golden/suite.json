@@ -1,0 +1,2679 @@
+{
+  "schema": "audit-phase0-suite/1",
+  "version": 1,
+  "createdAt": "2026-12-28T10:39:10.052Z",
+  "commitSha": "c3d649c55ded38df5f9b2b706cec36f592ff42d0",
+  "chromeVersion": "Chrome/159.0.8154.113",
+  "windowValid": false,
+  "perfClaim": false,
+  "goldensLocalOnly": true,
+  "goldenStoreRoot": ".team/ref-artifacts/phase0-goldens",
+  "description": "Phase 0 deterministic frozen-clock standalone dual-viewport original-vs-AIR baseline (frozen-clock seed 1000ms, 16ms virtual step). Golden PNGs are local-only artifacts under the main checkout .team/ref-artifacts/ (gitignored); sha256 hashes pin byte integrity.",
+  "rules": {
+    "standalone": true,
+    "frozenClockMs": 1000,
+    "defaultVirtualStepMs": 16,
+    "virtualStepMs": 16,
+    "perEntryVirtualStepMsNote": "Every entry records its own virtualStepMs (all 16ms). The AIR frozen driver hardcodes FROZEN_CLOCK_FRAME_STEP_MS=16 (browser-boot.mjs:154,2265-2270; no runner option/URL param exposes a larger step), so heavy 3D cells keep identical 16ms steps on both arms and instead raise AIR timeoutMs (clash-royale 300000ms, boxhead 600000ms).",
+    "systemFontsAir": true,
+    "viewports": [
+      {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      }
+    ]
+  },
+  "captureConfig": {
+    "baseRef": "c3d649c55ded38df5f9b2b706cec36f592ff42d0",
+    "origArm": {
+      "frozenClockMs": 1000,
+      "virtualStepMs": 16,
+      "advanceMs": "per-entry advanceMs (2000 menus; 6000 boxhead)",
+      "virtualTime": "seedMs + sum(step wait/click settle pumps) + advanceMs (exact, frozen virtual clock)",
+      "systemFonts": "real Chrome page fonts (top-level original)"
+    },
+    "airArm": {
+      "frozenClockMs": 1000,
+      "minGameAgeMs": "advanceMs + sum(step wait pumps) = same final virtual horizon as original",
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "virtualTime": "seedMs + observed gameAgeMs (single frozen-driver pump from seed; overshoot 0-2 steps from readiness batching/host ticks)"
+    },
+    "origReuseNote": "Original PNGs were captured on base 6d69bb9e (game sites unchanged by later AIR-only commits); AIR arms were re-captured on fast-forwarded base c3d649c5 (M1413/M1414/M1415/M1422) with systemFonts:true. Reused orig.png bytes are verified against the prior sha256 and PNG dimensions; cells whose original steps had failed were re-captured fresh."
+  },
+  "budgetPolicy": {
+    "tol24MaxRatio": "min(1, baseline.tol24Ratio + 0.0025) — baseline + 0.25 percentage points non-regression ceiling; MUST be ratcheted DOWN as Phase A-D fixes land and NEVER raised to hide a regression",
+    "meanAbsMax": "baseline.meanAbs + 0.5",
+    "modeMustMatch": true,
+    "requireZeroErrors": true,
+    "requireStepsPass": true
+  },
+  "baselineFailCount": 0,
+  "harnessErrorCount": 0,
+  "harnessErrors": [],
+  "entries": [
+    {
+      "id": "flippy-knife|menu|1000x900@1",
+      "gameId": "flippy-knife",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/flippy-knife/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\flippy-knife\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "120dd3dac99edf8612827c7ff603ccac6d24ebdb5f0ffda4059266480c2530df",
+      "airSha256": "27103bc8f7e685e72fa825e16622a33fd80bd0d84c15d0ed68029859dc03e1be",
+      "baseline": {
+        "tol24Ratio": 0.03826888888888889,
+        "tol24Pct": 3.826889,
+        "meanAbs": 2.8417030555555556,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.04076888888888889,
+        "tol24MaxPct": 4.076889,
+        "meanAbsMax": 3.3417030555555556,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-start",
+        "expr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true. First-pass (pre-M1414/M1415 base, systemFonts=false) showed overlapping CJK glyphs and, at 800x997, unequal 1fr cards / missing sky texture; this baseline is re-captured on base c3d649c5 with M1414/M1415 + systemFonts=true, residual diffs recorded honestly."
+    },
+    {
+      "id": "flippy-knife|menu|800x997@1",
+      "gameId": "flippy-knife",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/flippy-knife/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\flippy-knife\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "ade866e780f8d1412535beb449d9289a1cdb858e30941a91fb0b1c58f3f66b55",
+      "airSha256": "83586122789fcd319a218a9cf7a87535decdcc4f32dffdb9406f54ff32bf6cc7",
+      "baseline": {
+        "tol24Ratio": 0.054957372116349046,
+        "tol24Pct": 5.495737,
+        "meanAbs": 4.343630892678034,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.05745737211634905,
+        "tol24MaxPct": 5.745737,
+        "meanAbsMax": 4.843630892678034,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-start",
+        "expr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true. First-pass (pre-M1414/M1415 base, systemFonts=false) showed overlapping CJK glyphs and, at 800x997, unequal 1fr cards / missing sky texture; this baseline is re-captured on base c3d649c5 with M1414/M1415 + systemFonts=true, residual diffs recorded honestly. History: first-pass pre-M1414/M1415 capture showed 1fr mode-card overflow at 800px, overlapping glyph rects and missing sky canvas texture (M1421 follow-up); baseline below is post-fix re-capture."
+    },
+    {
+      "id": "fruit-ninja|menu|1000x900@1",
+      "gameId": "fruit-ninja",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/fruit-ninja/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\fruit-ninja\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "f55bbaa76533a2836e670c06894a6004591b0cd9efde1527481eaefefac2fb4e",
+      "airSha256": "0d00605f2de409657cedafb141fe35d09e31fcf5b29115e7f00687e543f26ab0",
+      "baseline": {
+        "tol24Ratio": 0.03871,
+        "tol24Pct": 3.871,
+        "meanAbs": 3.081742777777778,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.041210000000000004,
+        "tol24MaxPct": 4.121,
+        "meanAbsMax": 3.581742777777778,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-start",
+        "expr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true (same seed/advance as original)."
+    },
+    {
+      "id": "fruit-ninja|menu|800x997@1",
+      "gameId": "fruit-ninja",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/fruit-ninja/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\fruit-ninja\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "0ce0f1bf44de699838c1e0f7d3ae9b960e861ef115f127e88b4acaa44ee91b3b",
+      "airSha256": "17055d04529094453be1677d09ebb37681e025847892a0b198591e4a6eae87dd",
+      "baseline": {
+        "tol24Ratio": 0.05832121364092277,
+        "tol24Pct": 5.832121,
+        "meanAbs": 4.985841273821465,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.06082121364092277,
+        "tol24MaxPct": 6.082121,
+        "meanAbsMax": 5.485841273821465,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-start",
+        "expr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true (same seed/advance as original)."
+    },
+    {
+      "id": "brick-breaker|menu|1000x900@1",
+      "gameId": "brick-breaker",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/brick-breaker/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "d89cb04c58ba2fcc3350c2540770326495f1e745038f4b8018310b262a8cd114",
+      "airSha256": "9b26eba2626f4c843a3b43d411e53b872221bae5c4631c9f8be4eb9044564f2a",
+      "baseline": {
+        "tol24Ratio": 0.053574444444444445,
+        "tol24Pct": 5.357444,
+        "meanAbs": 4.845749722222222,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.05607444444444445,
+        "tol24MaxPct": 5.607444,
+        "meanAbsMax": 5.345749722222222,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-title",
+        "expr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true; level-select click runs on both arms (original static HTML click works pre-pump)."
+    },
+    {
+      "id": "brick-breaker|menu|800x997@1",
+      "gameId": "brick-breaker",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/brick-breaker/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "e2c7abba5cfef61510682de894bc5a5777937ddac8e036e768b0f8c0d6fff5b5",
+      "airSha256": "a09c19f70b7cc81379bb57120e257c83a0ea365bed19d33cdff6d65117cd75f7",
+      "baseline": {
+        "tol24Ratio": 0.05271690070210632,
+        "tol24Pct": 5.27169,
+        "meanAbs": 4.7167217276830495,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.055216900702106324,
+        "tol24MaxPct": 5.52169,
+        "meanAbsMax": 5.2167217276830495,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-title",
+        "expr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true; level-select click runs on both arms (original static HTML click works pre-pump)."
+    },
+    {
+      "id": "brick-breaker|level-select|1000x900@1",
+      "gameId": "brick-breaker",
+      "screenKey": "level-select",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [
+        {
+          "type": "click",
+          "selector": "#btn-campaign"
+        },
+        {
+          "type": "wait",
+          "ms": 900
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/brick-breaker/1000x900@1/level-select",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\1000x900@1\\level-select",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2900,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "c4d3be8a7c21ecd9116b89cbe1c338070a93956c726817a3647b0a2b6870cb24",
+      "airSha256": "108523ec5363afb784f161e4c34e162ba2294295ae2d9c75b933ea051c87de9c",
+      "baseline": {
+        "tol24Ratio": 0.027845555555555554,
+        "tol24Pct": 2.784556,
+        "meanAbs": 2.3211072222222224,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.030345555555555553,
+        "tol24MaxPct": 3.034556,
+        "meanAbsMax": 2.8211072222222224,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 900,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3900,
+        "airConfiguredMinGameAgeMs": 2900,
+        "airObservedMinGameAgeMs": 2900,
+        "airObservedGameAgeMs": 2944,
+        "airFinalVirtualMs": 3944,
+        "deltaMs": 44
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2900,
+        "gameAgeMsAir": 2944,
+        "origFinalVirtualMs": 3900,
+        "airFinalVirtualMs": 3944,
+        "virtualTimeDeltaMs": 44,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": true,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-level",
+        "expr": "(() => { const el = document.querySelector(\"#screen-level\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"level-select\", visible }; })()",
+        "predicate": {
+          "screen": "level-select",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true; level-select click runs on both arms (original static HTML click works pre-pump)."
+    },
+    {
+      "id": "brick-breaker|level-select|800x997@1",
+      "gameId": "brick-breaker",
+      "screenKey": "level-select",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [
+        {
+          "type": "click",
+          "selector": "#btn-campaign"
+        },
+        {
+          "type": "wait",
+          "ms": 900
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/brick-breaker/800x997@1/level-select",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\800x997@1\\level-select",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 2900,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "44dae183948941196e8d63dbe2695ec9c446a0e8ad4dae5f743b35219390b7d9",
+      "airSha256": "0b29fbe946cb30513e0c0022f47e9a8b36ea67069ee05200d68fa35995dab89c",
+      "baseline": {
+        "tol24Ratio": 0.026657472417251755,
+        "tol24Pct": 2.665747,
+        "meanAbs": 2.2073432798395185,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.029157472417251754,
+        "tol24MaxPct": 2.915747,
+        "meanAbsMax": 2.7073432798395185,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 900,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3900,
+        "airConfiguredMinGameAgeMs": 2900,
+        "airObservedMinGameAgeMs": 2900,
+        "airObservedGameAgeMs": 2944,
+        "airFinalVirtualMs": 3944,
+        "deltaMs": 44
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2900,
+        "gameAgeMsAir": 2944,
+        "origFinalVirtualMs": 3900,
+        "airFinalVirtualMs": 3944,
+        "virtualTimeDeltaMs": 44,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": true,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-level",
+        "expr": "(() => { const el = document.querySelector(\"#screen-level\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"level-select\", visible }; })()",
+        "predicate": {
+          "screen": "level-select",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true; level-select click runs on both arms (original static HTML click works pre-pump)."
+    },
+    {
+      "id": "sheep-sheep|menu|1000x900@1",
+      "gameId": "sheep-sheep",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/sheep-sheep/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\sheep-sheep\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "f217bb0c33ec79773de5202d79bd8591a01036c5b348f77a279ce7360b0f2b1d",
+      "airSha256": "674308eb1b950db49c132b0e29e783e724dc817f41184fb9b552847342bdcb5b",
+      "baseline": {
+        "tol24Ratio": 0.051674444444444446,
+        "tol24Pct": 5.167444,
+        "meanAbs": 4.9631388888888885,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.05417444444444445,
+        "tol24MaxPct": 5.417444,
+        "meanAbsMax": 5.4631388888888885,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#menu",
+        "expr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true (same seed/advance as original)."
+    },
+    {
+      "id": "sheep-sheep|menu|800x997@1",
+      "gameId": "sheep-sheep",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/sheep-sheep/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\sheep-sheep\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "a1d0df163dc67760ddfd8845956f88a8174eb35a196820f0a645b6da6e4c1561",
+      "airSha256": "666f7b99a38ab4ec0c1ac2cd7526a89aac2e0ec26cd2b7b0edb4fbdde1a1b5e3",
+      "baseline": {
+        "tol24Ratio": 0.0800075225677031,
+        "tol24Pct": 8.000752,
+        "meanAbs": 6.2118652833500505,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.0825075225677031,
+        "tol24MaxPct": 8.250752,
+        "meanAbsMax": 6.7118652833500505,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#menu",
+        "expr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR arms captured with systemFonts=true (same seed/advance as original)."
+    },
+    {
+      "id": "crossy-road|menu|1000x900@1",
+      "gameId": "crossy-road",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/crossy-road/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\crossy-road\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "6c7650b0d28aed98ac9719b1e2346b6edd4f1e2ead4fc37e5c787c37874f468d",
+      "airSha256": "e1e321b7b35030157afcf65e384893e2be59d093d38d7e0b5510f8f8af227478",
+      "baseline": {
+        "tol24Ratio": 0.1301811111111111,
+        "tol24Pct": 13.018111,
+        "meanAbs": 7.5028097222222225,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.1326811111111111,
+        "tol24MaxPct": 13.268111,
+        "meanAbsMax": 8.002809722222223,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2000,
+        "airFinalVirtualMs": 3000,
+        "deltaMs": 0
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2000,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3000,
+        "virtualTimeDeltaMs": 0,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#tutorial",
+        "expr": "(() => { const el = document.querySelector(\"#tutorial\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "Fresh temp Chrome profile: first-run tutorial modal is visible on both arms (localStorage tutorial flag unset); AIR systemFonts=true."
+    },
+    {
+      "id": "crossy-road|menu|800x997@1",
+      "gameId": "crossy-road",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/crossy-road/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\crossy-road\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "b9bf0cd61689be8211ef7f610a389ddcaa2671fac70038001f21581e861c3100",
+      "airSha256": "9ba56ae658181b2f4acb38e35d0798094f9d23e9c050073d4865ff7e6514e500",
+      "baseline": {
+        "tol24Ratio": 0.11579989969909729,
+        "tol24Pct": 11.57999,
+        "meanAbs": 7.026777833500502,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.1182998996990973,
+        "tol24MaxPct": 11.82999,
+        "meanAbsMax": 7.526777833500502,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#tutorial",
+        "expr": "(() => { const el = document.querySelector(\"#tutorial\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "Fresh temp Chrome profile: first-run tutorial modal is visible on both arms (localStorage tutorial flag unset); AIR systemFonts=true."
+    },
+    {
+      "id": "random-dice|menu|1000x900@1",
+      "gameId": "random-dice",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/random-dice/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "173ffe492db19945987b8e54d98163fd24e2b3128f37a1fdb30be2788362d6b7",
+      "airSha256": "1749c4eb73c30a2af3c9cfb397ebfd721fdf186f1243fdfb5c696a8dab40fb3f",
+      "baseline": {
+        "tol24Ratio": 0.06182222222222222,
+        "tol24Pct": 6.182222,
+        "meanAbs": 3.4510180555555556,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.06432222222222223,
+        "tol24MaxPct": 6.432222,
+        "meanAbsMax": 3.9510180555555556,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": ".screen.menu",
+        "expr": "(() => { const el = document.querySelector(\".screen.menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR systemFonts=true; menu shows no 退出 button in standalone AIR, matching top-level original. Difficulty steps prepend wait 2000 because original steps run before the frozen advance pump while random-dice builds its menu DOM asynchronously; AIR minGameAgeMs includes that wait so both arms capture at the same virtual horizon."
+    },
+    {
+      "id": "random-dice|menu|800x997@1",
+      "gameId": "random-dice",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/random-dice/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "cafa0de8d034a7548a2b3afa19111d865354264ebb16aa9e0c56896c3cfaf85f",
+      "airSha256": "e21f2725f9688eea167928a17378438d7e3076db1e74a73641e1c594f5f93cea",
+      "baseline": {
+        "tol24Ratio": 0.06164242728184554,
+        "tol24Pct": 6.164243,
+        "meanAbs": 3.505320649448345,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.06414242728184553,
+        "tol24MaxPct": 6.414243,
+        "meanAbsMax": 4.005320649448345,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2032,
+        "airFinalVirtualMs": 3032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2032,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": ".screen.menu",
+        "expr": "(() => { const el = document.querySelector(\".screen.menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "AIR systemFonts=true; menu shows no 退出 button in standalone AIR, matching top-level original. Difficulty steps prepend wait 2000 because original steps run before the frozen advance pump while random-dice builds its menu DOM asynchronously; AIR minGameAgeMs includes that wait so both arms capture at the same virtual horizon."
+    },
+    {
+      "id": "random-dice|difficulty|1000x900@1",
+      "gameId": "random-dice",
+      "screenKey": "difficulty",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [
+        {
+          "type": "wait",
+          "ms": 2000
+        },
+        {
+          "type": "click",
+          "selector": ".screen.menu button.primary.big"
+        },
+        {
+          "type": "wait",
+          "ms": 1200
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/random-dice/1000x900@1/difficulty",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\1000x900@1\\difficulty",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 5200,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 180000,
+        "airMs": 300000
+      },
+      "origSha256": "64ed3af3f5e89cd4b330099ed00caf12c26d77cb6a0e2f94d2ac2746417ce2ce",
+      "airSha256": "b7acb71199553691867d9487045bffbfa68bb9dbda74d474a896ab2628a10931",
+      "baseline": {
+        "tol24Ratio": 0.041985555555555554,
+        "tol24Pct": 4.198556,
+        "meanAbs": 1.7789077777777778,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.044485555555555556,
+        "tol24MaxPct": 4.448556,
+        "meanAbsMax": 2.2789077777777775,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 3200,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 6200,
+        "airConfiguredMinGameAgeMs": 5200,
+        "airObservedMinGameAgeMs": 5200,
+        "airObservedGameAgeMs": 5232,
+        "airFinalVirtualMs": 6232,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 5200,
+        "gameAgeMsAir": 5232,
+        "origFinalVirtualMs": 6200,
+        "airFinalVirtualMs": 6232,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": true,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": ".screen.difficulty",
+        "expr": "(() => { const el = document.querySelector(\".screen.difficulty\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"difficulty\", visible }; })()",
+        "predicate": {
+          "screen": "difficulty",
+          "visible": true
+        }
+      },
+      "notes": "AIR systemFonts=true; menu shows no 退出 button in standalone AIR, matching top-level original. Difficulty steps prepend wait 2000 because original steps run before the frozen advance pump while random-dice builds its menu DOM asynchronously; AIR minGameAgeMs includes that wait so both arms capture at the same virtual horizon."
+    },
+    {
+      "id": "random-dice|difficulty|800x997@1",
+      "gameId": "random-dice",
+      "screenKey": "difficulty",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [
+        {
+          "type": "wait",
+          "ms": 2000
+        },
+        {
+          "type": "click",
+          "selector": ".screen.menu button.primary.big"
+        },
+        {
+          "type": "wait",
+          "ms": 1200
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/random-dice/800x997@1/difficulty",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\800x997@1\\difficulty",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 5200,
+      "systemFontsAir": true,
+      "origReused": false,
+      "timeouts": {
+        "origMs": 90000,
+        "airMs": 90000
+      },
+      "origSha256": "9acfacf9981fd85fe267b8af7ebc1f598daeb6b23b45dfe705199583ab0edb11",
+      "airSha256": "ce2739f0289c1dfbea677e28d51365efe9f0aaebeb9800817f3ad568bb2b9ac8",
+      "baseline": {
+        "tol24Ratio": 0.04355942828485456,
+        "tol24Pct": 4.355943,
+        "meanAbs": 1.9063211509528586,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.04605942828485456,
+        "tol24MaxPct": 4.605943,
+        "meanAbsMax": 2.4063211509528584,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 3200,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 6200,
+        "airConfiguredMinGameAgeMs": 5200,
+        "airObservedMinGameAgeMs": 5200,
+        "airObservedGameAgeMs": 5232,
+        "airFinalVirtualMs": 6232,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 5200,
+        "gameAgeMsAir": 5232,
+        "origFinalVirtualMs": 6200,
+        "airFinalVirtualMs": 6232,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": false,
+        "stepsPassOrig": true,
+        "stepsPassAir": true,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": ".screen.difficulty",
+        "expr": "(() => { const el = document.querySelector(\".screen.difficulty\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"difficulty\", visible }; })()",
+        "predicate": {
+          "screen": "difficulty",
+          "visible": true
+        }
+      },
+      "notes": "AIR systemFonts=true; menu shows no 退出 button in standalone AIR, matching top-level original. Difficulty steps prepend wait 2000 because original steps run before the frozen advance pump while random-dice builds its menu DOM asynchronously; AIR minGameAgeMs includes that wait so both arms capture at the same virtual horizon."
+    },
+    {
+      "id": "clash-royale|menu|1000x900@1",
+      "gameId": "clash-royale",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/clash-royale/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\clash-royale\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": false,
+      "timeouts": {
+        "origMs": 180000,
+        "airMs": 300000
+      },
+      "origSha256": "6f872dfe346f190279dc52a4a1946a88c74a5a8df3bdf650218c2f782a325dc8",
+      "airSha256": "5627daf44f56133ab6bc2bc6f4db4eb9fb77142220ef65e36bcabdf8b5caafd1",
+      "baseline": {
+        "tol24Ratio": 0.05353111111111111,
+        "tol24Pct": 5.353111,
+        "meanAbs": 3.9491316666666667,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.056031111111111115,
+        "tol24MaxPct": 5.603111,
+        "meanAbsMax": 4.449131666666666,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": false,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-title",
+        "expr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "M1415 clip-table fix (f7752382) is included in re-capture base c3d649c5; menu screen only, residual clip diffs if any recorded honestly."
+    },
+    {
+      "id": "clash-royale|menu|800x997@1",
+      "gameId": "clash-royale",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/clash-royale/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\clash-royale\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "webgl2-3d",
+      "minGameAgeMs": 2000,
+      "systemFontsAir": true,
+      "origReused": false,
+      "timeouts": {
+        "origMs": 180000,
+        "airMs": 300000
+      },
+      "origSha256": "14873b7d72f28bc376e3535c954eecf8e9737079aa68fefcb4f3fbb4162b6ad0",
+      "airSha256": "c0753d6bd07a36cbce255045e13cb744f6bba0fe7d68495c6f56da2c1073816f",
+      "baseline": {
+        "tol24Ratio": 0.052339518555667,
+        "tol24Pct": 5.233952,
+        "meanAbs": 3.8905297141424273,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.054839518555667,
+        "tol24MaxPct": 5.483952,
+        "meanAbsMax": 4.390529714142428,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 2000,
+        "origFinalVirtualMs": 3000,
+        "airConfiguredMinGameAgeMs": 2000,
+        "airObservedMinGameAgeMs": 2000,
+        "airObservedGameAgeMs": 2016,
+        "airFinalVirtualMs": 3016,
+        "deltaMs": 16
+      },
+      "observed": {
+        "mode": "webgl2-3d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 2000,
+        "gameAgeMsAir": 2016,
+        "origFinalVirtualMs": 3000,
+        "airFinalVirtualMs": 3016,
+        "virtualTimeDeltaMs": 16,
+        "systemFontsAir": true,
+        "origReused": false,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#screen-title",
+        "expr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "M1415 clip-table fix (f7752382) is included in re-capture base c3d649c5; menu screen only, residual clip diffs if any recorded honestly."
+    },
+    {
+      "id": "boxhead|menu|1000x900@1",
+      "gameId": "boxhead",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 1000,
+        "height": 900,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 6000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/boxhead/1000x900@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\boxhead\\1000x900@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 6000,
+      "systemFontsAir": true,
+      "origReused": true,
+      "timeouts": {
+        "origMs": 240000,
+        "airMs": 600000
+      },
+      "origSha256": "92316facec4e70442b38bb2a4fcfa4168668c22dcd25b445c3b56407d1da9a4c",
+      "airSha256": "0c334810e4a56be15d8281451e663202c7054b99b80e17171b0298d1d91f48f3",
+      "baseline": {
+        "tol24Ratio": 0.015618888888888889,
+        "tol24Pct": 1.561889,
+        "meanAbs": 0.9978611111111111,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.01811888888888889,
+        "tol24MaxPct": 1.811889,
+        "meanAbsMax": 1.497861111111111,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 6000,
+        "origFinalVirtualMs": 7000,
+        "airConfiguredMinGameAgeMs": 6000,
+        "airObservedMinGameAgeMs": 6000,
+        "airObservedGameAgeMs": 6032,
+        "airFinalVirtualMs": 7032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 6000,
+        "gameAgeMsAir": 6032,
+        "origFinalVirtualMs": 7000,
+        "airFinalVirtualMs": 7032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": true,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 1000,
+        "height": 900,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#menu",
+        "expr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "Known isolated WebGL2 texture bridge (M1338) may report canvas2d for this 3D game; modeExpect records the observed AIR mode honestly. advanceMs=6000 so async MenuStage settles; AIR systemFonts=true. Observed AIR mode is canvas2d (isolated WebGL2 texture bridge, M1338) — recorded honestly as modeExpect."
+    },
+    {
+      "id": "boxhead|menu|800x997@1",
+      "gameId": "boxhead",
+      "screenKey": "menu",
+      "viewport": {
+        "width": 800,
+        "height": 997,
+        "dpr": 1
+      },
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 6000,
+      "virtualStepMs": 16,
+      "goldenDir": ".team/ref-artifacts/phase0-goldens/boxhead/800x997@1/menu",
+      "goldenDirAbs": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\boxhead\\800x997@1\\menu",
+      "goldenLocalOnly": true,
+      "status": "measured",
+      "modeExpect": "canvas2d",
+      "minGameAgeMs": 6000,
+      "systemFontsAir": true,
+      "origReused": false,
+      "timeouts": {
+        "origMs": 240000,
+        "airMs": 600000
+      },
+      "origSha256": "f62958c2f7dd5f3217a81a452a620216e666b461c6836c239c96a5f1b4769263",
+      "airSha256": "096cfbea77c0739841372e50e6a4347f080313647322c2efd0cda7e70d0a5c60",
+      "baseline": {
+        "tol24Ratio": 0.018844032096288866,
+        "tol24Pct": 1.884403,
+        "meanAbs": 1.2553745611835507,
+        "stepsPass": true,
+        "pass": true
+      },
+      "budget": {
+        "tol24MaxRatio": 0.021344032096288865,
+        "tol24MaxPct": 2.134403,
+        "meanAbsMax": 1.7553745611835507,
+        "modeMustMatch": true,
+        "requireZeroErrors": true,
+        "requireStepsPass": true
+      },
+      "virtualTime": {
+        "seedMs": 1000,
+        "virtualStepMs": 16,
+        "stepVirtualPumpMs": 0,
+        "advanceMs": 6000,
+        "origFinalVirtualMs": 7000,
+        "airConfiguredMinGameAgeMs": 6000,
+        "airObservedMinGameAgeMs": 6000,
+        "airObservedGameAgeMs": 6032,
+        "airFinalVirtualMs": 7032,
+        "deltaMs": 32
+      },
+      "observed": {
+        "mode": "canvas2d",
+        "embeddedObserved": false,
+        "frozenClockObservedAir": 1000,
+        "minGameAgeObservedAir": 6000,
+        "gameAgeMsAir": 6032,
+        "origFinalVirtualMs": 7000,
+        "airFinalVirtualMs": 7032,
+        "virtualTimeDeltaMs": 32,
+        "systemFontsAir": true,
+        "origReused": false,
+        "stepsPassOrig": true,
+        "stepsPassAir": null,
+        "origPageErrors": 0,
+        "origConsoleErrors": 0,
+        "airConsoleErrors": 0,
+        "airPageErrors": 0,
+        "statsConsistent": true,
+        "width": 800,
+        "height": 997,
+        "chromeVersionOrig": "Chrome/159.0.8154.113",
+        "chromeVersionAir": "Chrome/159.0.8154.113"
+      },
+      "expectEval": {
+        "selector": "#menu",
+        "expr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+        "predicate": {
+          "screen": "menu",
+          "visible": true
+        }
+      },
+      "notes": "Known isolated WebGL2 texture bridge (M1338) may report canvas2d for this 3D game; modeExpect records the observed AIR mode honestly. advanceMs=6000 so async MenuStage settles; AIR systemFonts=true. Observed AIR mode is canvas2d (isolated WebGL2 texture bridge, M1338) — recorded honestly as modeExpect."
+    }
+  ],
+  "suiteGateEntries": [
+    {
+      "id": "flippy-knife|menu|1000x900@1",
+      "goldenId": "flippy-knife|menu|1000x900@1",
+      "gameId": "flippy-knife",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "flippy-knife|menu|1000x900@1",
+          "tol24Max": 0.04076888888888889,
+          "meanAbsMax": 3.3417030555555556,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\flippy-knife\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "flippy-knife|menu|800x997@1",
+      "goldenId": "flippy-knife|menu|800x997@1",
+      "gameId": "flippy-knife",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "flippy-knife|menu|800x997@1",
+          "tol24Max": 0.05745737211634905,
+          "meanAbsMax": 4.843630892678034,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\flippy-knife\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "fruit-ninja|menu|1000x900@1",
+      "goldenId": "fruit-ninja|menu|1000x900@1",
+      "gameId": "fruit-ninja",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "fruit-ninja|menu|1000x900@1",
+          "tol24Max": 0.041210000000000004,
+          "meanAbsMax": 3.581742777777778,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\fruit-ninja\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "fruit-ninja|menu|800x997@1",
+      "goldenId": "fruit-ninja|menu|800x997@1",
+      "gameId": "fruit-ninja",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-start\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "fruit-ninja|menu|800x997@1",
+          "tol24Max": 0.06082121364092277,
+          "meanAbsMax": 5.485841273821465,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\fruit-ninja\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker|menu|1000x900@1",
+      "goldenId": "brick-breaker|menu|1000x900@1",
+      "gameId": "brick-breaker",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "brick-breaker|menu|1000x900@1",
+          "tol24Max": 0.05607444444444445,
+          "meanAbsMax": 5.345749722222222,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker|menu|800x997@1",
+      "goldenId": "brick-breaker|menu|800x997@1",
+      "gameId": "brick-breaker",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "brick-breaker|menu|800x997@1",
+          "tol24Max": 0.055216900702106324,
+          "meanAbsMax": 5.2167217276830495,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker|level-select|1000x900@1",
+      "goldenId": "brick-breaker|level-select|1000x900@1",
+      "gameId": "brick-breaker",
+      "screenKey": "level-select",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [
+        {
+          "type": "click",
+          "selector": "#btn-campaign"
+        },
+        {
+          "type": "wait",
+          "ms": 900
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2900,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "level-select",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-level\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"level-select\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "level-select",
+          "goldenId": "brick-breaker|level-select|1000x900@1",
+          "tol24Max": 0.030345555555555553,
+          "meanAbsMax": 2.8211072222222224,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\1000x900@1\\level-select\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker|level-select|800x997@1",
+      "goldenId": "brick-breaker|level-select|800x997@1",
+      "gameId": "brick-breaker",
+      "screenKey": "level-select",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [
+        {
+          "type": "click",
+          "selector": "#btn-campaign"
+        },
+        {
+          "type": "wait",
+          "ms": 900
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2900,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "level-select",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-level\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"level-select\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "level-select",
+          "goldenId": "brick-breaker|level-select|800x997@1",
+          "tol24Max": 0.029157472417251754,
+          "meanAbsMax": 2.7073432798395185,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\brick-breaker\\800x997@1\\level-select\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "sheep-sheep|menu|1000x900@1",
+      "goldenId": "sheep-sheep|menu|1000x900@1",
+      "gameId": "sheep-sheep",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "sheep-sheep|menu|1000x900@1",
+          "tol24Max": 0.05417444444444445,
+          "meanAbsMax": 5.4631388888888885,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\sheep-sheep\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "sheep-sheep|menu|800x997@1",
+      "goldenId": "sheep-sheep|menu|800x997@1",
+      "gameId": "sheep-sheep",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "sheep-sheep|menu|800x997@1",
+          "tol24Max": 0.0825075225677031,
+          "meanAbsMax": 6.7118652833500505,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\sheep-sheep\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "crossy-road|menu|1000x900@1",
+      "goldenId": "crossy-road|menu|1000x900@1",
+      "gameId": "crossy-road",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#tutorial\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "crossy-road|menu|1000x900@1",
+          "tol24Max": 0.1326811111111111,
+          "meanAbsMax": 8.002809722222223,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\crossy-road\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "crossy-road|menu|800x997@1",
+      "goldenId": "crossy-road|menu|800x997@1",
+      "gameId": "crossy-road",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#tutorial\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "crossy-road|menu|800x997@1",
+          "tol24Max": 0.1182998996990973,
+          "meanAbsMax": 7.526777833500502,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\crossy-road\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "random-dice|menu|1000x900@1",
+      "goldenId": "random-dice|menu|1000x900@1",
+      "gameId": "random-dice",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\".screen.menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "random-dice|menu|1000x900@1",
+          "tol24Max": 0.06432222222222223,
+          "meanAbsMax": 3.9510180555555556,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "random-dice|menu|800x997@1",
+      "goldenId": "random-dice|menu|800x997@1",
+      "gameId": "random-dice",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\".screen.menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "random-dice|menu|800x997@1",
+          "tol24Max": 0.06414242728184553,
+          "meanAbsMax": 4.005320649448345,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "random-dice|difficulty|1000x900@1",
+      "goldenId": "random-dice|difficulty|1000x900@1",
+      "gameId": "random-dice",
+      "screenKey": "difficulty",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 300000,
+      "stepsPath": null,
+      "steps": [
+        {
+          "type": "wait",
+          "ms": 2000
+        },
+        {
+          "type": "click",
+          "selector": ".screen.menu button.primary.big"
+        },
+        {
+          "type": "wait",
+          "ms": 1200
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 5200,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "difficulty",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\".screen.difficulty\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"difficulty\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "difficulty",
+          "goldenId": "random-dice|difficulty|1000x900@1",
+          "tol24Max": 0.044485555555555556,
+          "meanAbsMax": 2.2789077777777775,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\1000x900@1\\difficulty\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "random-dice|difficulty|800x997@1",
+      "goldenId": "random-dice|difficulty|800x997@1",
+      "gameId": "random-dice",
+      "screenKey": "difficulty",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 90000,
+      "stepsPath": null,
+      "steps": [
+        {
+          "type": "wait",
+          "ms": 2000
+        },
+        {
+          "type": "click",
+          "selector": ".screen.menu button.primary.big"
+        },
+        {
+          "type": "wait",
+          "ms": 1200
+        }
+      ],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 5200,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "difficulty",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\".screen.difficulty\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"difficulty\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "difficulty",
+          "goldenId": "random-dice|difficulty|800x997@1",
+          "tol24Max": 0.04605942828485456,
+          "meanAbsMax": 2.4063211509528584,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\random-dice\\800x997@1\\difficulty\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "clash-royale|menu|1000x900@1",
+      "goldenId": "clash-royale|menu|1000x900@1",
+      "gameId": "clash-royale",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 300000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "clash-royale|menu|1000x900@1",
+          "tol24Max": 0.056031111111111115,
+          "meanAbsMax": 4.449131666666666,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\clash-royale\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "clash-royale|menu|800x997@1",
+      "goldenId": "clash-royale|menu|800x997@1",
+      "gameId": "clash-royale",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 300000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 2000,
+      "minGameAgeMs": 2000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "webgl2-3d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#screen-title\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "clash-royale|menu|800x997@1",
+          "tol24Max": 0.054839518555667,
+          "meanAbsMax": 4.390529714142428,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\clash-royale\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "boxhead|menu|1000x900@1",
+      "goldenId": "boxhead|menu|1000x900@1",
+      "gameId": "boxhead",
+      "screenKey": "menu",
+      "width": 1000,
+      "height": 900,
+      "dpr": 1,
+      "timeoutMs": 600000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 6000,
+      "minGameAgeMs": 6000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "boxhead|menu|1000x900@1",
+          "tol24Max": 0.01811888888888889,
+          "meanAbsMax": 1.497861111111111,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\boxhead\\1000x900@1\\menu\\orig.png"
+        }
+      ]
+    },
+    {
+      "id": "boxhead|menu|800x997@1",
+      "goldenId": "boxhead|menu|800x997@1",
+      "gameId": "boxhead",
+      "screenKey": "menu",
+      "width": 800,
+      "height": 997,
+      "dpr": 1,
+      "timeoutMs": 600000,
+      "stepsPath": null,
+      "steps": [],
+      "frozenClockMs": 1000,
+      "advanceMs": 6000,
+      "minGameAgeMs": 6000,
+      "virtualStepMs": 16,
+      "standalone": true,
+      "embedded": false,
+      "systemFonts": true,
+      "modeExpect": "canvas2d",
+      "expectEval": {
+        "screen": "menu",
+        "visible": true
+      },
+      "expectEvalExpr": "(() => { const el = document.querySelector(\"#menu\"); const cs = el ? getComputedStyle(el) : null; const visible = !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden'; return { screen: \"menu\", visible }; })()",
+      "expectedGoldenPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "expectedAirPathResolver": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "screens": [
+        {
+          "name": "menu",
+          "goldenId": "boxhead|menu|800x997@1",
+          "tol24Max": 0.021344032096288865,
+          "meanAbsMax": 1.7553745611835507,
+          "originalPng": "D:\\Projects2027\\lowpoly-game\\.team\\ref-artifacts\\phase0-goldens\\boxhead\\800x997@1\\menu\\orig.png"
+        }
+      ]
+    }
+  ],
+  "suiteGateMapping": {
+    "runner": "audit/tools/air-visual-diff/suite-gate.mjs#runSuiteGate",
+    "entriesField": "suiteGateEntries",
+    "runSuiteGateOptions": {
+      "entries": "manifest.suiteGateEntries",
+      "outDir": "audit/out/air-visual-diff/suite-gate-phase0",
+      "failFast": false
+    },
+    "entryFieldsReadBySuiteGate": {
+      "entry": [
+        "id",
+        "gameId",
+        "modeExpect",
+        "expectEval",
+        "expectEvalExpr",
+        "stepsPath",
+        "width",
+        "height",
+        "dpr",
+        "timeoutMs",
+        "reportPath",
+        "screenshotPath",
+        "screens"
+      ],
+      "screen": [
+        "name",
+        "tol24Max",
+        "meanAbsMax",
+        "originalPng",
+        "imagePath",
+        "screenshotPath",
+        "actualPng",
+        "path"
+      ],
+      "note": "resolveSuiteEntries resolves originalPng ?? referencePng ?? expectedPng; evaluateScreen reads tol24Max/meanAbsMax and originalPng; evaluateExpectEval reads expectEval against eval-step evidence; evaluateEntryResult reads modeExpect/expectEval/stepsPass."
+    },
+    "standaloneFrozenAdapter": {
+      "required": true,
+      "reason": "suite-gate makeDefaultRunSample forwards stepsPath/expectEvalExpr/reportPath/screenshotPath/dimensions/chromePath/systemFonts/ignoreBrowserLocks, but does NOT forward standalone/embedded, frozenClockMs, minGameAgeMs, advanceMs or a raw steps array. Use the README adapter as deps.runSample to keep AIR standalone+frozen-clock+systemFonts.",
+      "adapterReadsEntryFields": [
+        "gameId",
+        "width",
+        "height",
+        "dpr",
+        "timeoutMs",
+        "steps",
+        "frozenClockMs",
+        "minGameAgeMs",
+        "standalone",
+        "embedded",
+        "systemFonts",
+        "expectEvalExpr",
+        "reportPath",
+        "screenshotPath"
+      ]
+    },
+    "expectedGoldenPathResolver": {
+      "template": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/orig.png",
+      "airTemplate": ".team/ref-artifacts/phase0-goldens/{gameId}/{viewportKey}/{screenKey}/air.png",
+      "roots": {
+        "mainCheckout": "D:/Projects2027/lowpoly-game",
+        "localStore": ".team/ref-artifacts/phase0-goldens"
+      },
+      "note": "Each suiteGateEntries[].screens[0].originalPng is pre-resolved to the absolute local path; expectedGoldenPathResolver documents the relocatable template for machines that mount the local store elsewhere."
+    }
+  }
+}

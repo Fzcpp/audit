@@ -58,8 +58,10 @@
  *     node keeps the legacy walk byte-identically (no svg quad, children visited as before).
  *     Pseudo-element visits never emit an svg quad (the origin element keeps its own).
  *   - `backdrop-filter: blur(...)` (`style.backdropBlur` > 0, plain styles and style records alike): one
- *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted after that element's
- *     shadow, background/border and IMG image items and before its descendants, in the same paint order.
+ *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted BEFORE that element's own
+ *     outer/inset shadows, background/border, gradient and IMG image items (and before its descendants) so
+ *     the pre-draw composite snapshot captures only content painted beneath the element — CSS backdrop-filter
+ *     filters what is behind the element and the element's own paint composites on top of the blurred result.
  *     Item contract: `bounds`/`rect` = element screen rect `[x, y, w, h]` (`bounds` is the same array
  *     value as `rect`), `blur`/`backdropBlur` = blur px, `radius`/`matrix` = element radius/transform,
  *     `color` = `[1, 1, 1, accumulatedOpacity]`, `opacity` = accumulated opacity, `extra` = `[blurPx, 0, 0, 0]`,
@@ -331,8 +333,24 @@
  * `itemCount` and `texturePages` exclude them (indices remapped) while keeping the full `backdropBlurs`
  * mirror; `air-runtime` packs and hands this view to the renderer while composite receives the full plan.
  *
- * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
- * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
+ * Instance packing: `packRenderPlan(plan, { writeInstance?, clipTableBuilder?, clipTable? })` produces one
+ * 40-float instance per item, aligned to `air-contracts/instance-layout.mjs` and the WebGL2 shader slot
+ * contract (ADR-026). M1420: concrete clip-path geometry is interned at pack time so prepacked/sliced draw
+ * paths (including runtime cumulative backdrop-segment replay where the renderer canonical-repack gate is
+ * skipped because the packed prefix length differs from the full draw-view item count) carry CLIP_PATH +
+ * valid clip-table slot indices instead of silently dropping polygon clipping. Each item's own
+ * `resolvedClipPath` wins, an explicit `clipSlot`/`clipHandle` is caller-owned, and plain descendants inherit
+ * through the plan tree ancestry maps (`nodeParentIds`/`nodeClipShapes`) when published, else the paint-order
+ * containment fallback — mirroring renderer.mjs M788 R2 / M1415. When any clip shape/slot is present the noted
+ * result carries `clipTable` (a ClipShapeTableBuilder descriptor) for the renderer to upload/bind; the builder
+ * is shared across calls that reuse the same `options` object, pass an explicit `clipTableBuilder`, or share
+ * a plan-carried clip ancestry map (`nodeClipShapes`/`nodeParentIds`) — including object-spread option clones
+ * and frozen options, via an enumerable own Symbol context on the options object (P2-1) — so slot indices stay
+ * consistent when segment packs are concatenated into one cumulative buffer. Clip-free plans (no resolved
+ * shape, no clip signal, no ancestry shapes) skip the clip pass and keep their exact prior result shape and
+ * byte-identical packed buffer.
+ *
+ * Field layout:
  *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,originX,originY] | aRadius=[tl,tr,br,bl]
  *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
  *   aExtra=[slot0, slot1, slot2, slot3]:
@@ -496,6 +514,7 @@ import {
   RENDER_KIND,
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
+import { ClipShapeTableBuilder } from '../air-render/batch.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import {
@@ -549,6 +568,9 @@ export const INSTANCE_FLAGS = Object.freeze({
   GRADIENT_REPEAT: 8,
   UV_FLIP_Y: 16,
   GLYPH_STROKE: 64,
+  // M1420: polygon clip-path slot flag (matches air-render/shaders.mjs
+  // INSTANCE_FLAGS.CLIP_PATH; aParams.z carries the clip table row slot).
+  CLIP_PATH: 128,
 });
 
 // CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
@@ -7011,6 +7033,38 @@ export function buildRenderPlan(input = {}) {
   // paints below resolve glyph colors against the element-box frame. Saved/restored around nested
   // visits so children that declare their own clip start from a clean frame.
   let activeTextGradient = null;
+  // M1415: tree-authoritative resolved clip-path inheritance. The walk knows
+  // the real DOM parent/child chain and publishes node ancestry + clip-owner
+  // maps on the plan (`nodeParentIds` / `nodeClipShapes`) so the renderer
+  // resolves an ancestor's concrete shape across draw slices even when the
+  // ancestor item is absent from the slice. Composite items (backdrop-blur /
+  // filter) are consumed outside the renderer's repack path, so they
+  // additionally carry the nearest clipped ancestor's shape on the item.
+  // Plans with no resolved clip geometry keep their prior exact shape.
+  const nodeParentIds = new Map();
+  const nodeClipShapes = new Map();
+  let sawResolvedClip = false;
+  let activeInheritedClip = null;
+  const resolvedClipShapeOf = (style) => {
+    if (!style || typeof style !== 'object') return null;
+    const shape = style.resolvedClipPath;
+    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+    sawResolvedClip = true;
+    return shape;
+  };
+  const recordNodeAncestry = (nodeId, parentNodeId, ownClipShape) => {
+    if (typeof nodeId !== 'number' || !Number.isInteger(nodeId) || nodeId < 0) return;
+    if (typeof parentNodeId === 'number' && Number.isInteger(parentNodeId)) {
+      nodeParentIds.set(nodeId, parentNodeId);
+    }
+    if (ownClipShape) nodeClipShapes.set(nodeId, cloneExtraValue(ownClipShape));
+  };
+  const clipChainFor = (ownClipShape, ownerNodeId, inherited) => {
+    if (ownClipShape) {
+      return { shape: ownClipShape, ownerNodeId: typeof ownerNodeId === 'number' ? ownerNodeId : -1 };
+    }
+    return inherited || null;
+  };
   const textGradientColorAt = (glyphRect) => {
     if (!activeTextGradient) return null;
     const gr = activeTextGradient;
@@ -7569,6 +7623,14 @@ export function buildRenderPlan(input = {}) {
     // cloned like the symbolic clipPath so plans never alias provider records.
     if (fields.resolvedClipPath !== undefined && fields.resolvedClipPath !== null) {
       item.resolvedClipPath = cloneExtraValue(fields.resolvedClipPath);
+    } else if ((item.kind === RENDER_KIND.BACKDROP_BLUR || item.role === 'backdrop-blur' || item.role === 'filter')
+      && activeInheritedClip && activeInheritedClip.shape) {
+      // M1415: composite items (backdrop-blur / filter) are consumed outside
+      // the renderer's repack path, so they carry the nearest clipped
+      // ancestor's concrete shape directly for parseItemMask; ordinary
+      // descendant draw items stay metadata-free and resolve the clip through
+      // the plan-level tree ancestry maps in the renderer.
+      item.resolvedClipPath = cloneExtraValue(activeInheritedClip.shape);
     }
     if (fields.clipBox !== undefined && fields.clipBox !== null) item.clipBox = cloneExtraValue(fields.clipBox);
     if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
@@ -8266,9 +8328,10 @@ export function buildRenderPlan(input = {}) {
     return negative.concat(zero, positive);
   }
 
-  // Shared element / pseudo-element box paint: shadows, gradient / background-image / background+border box,
-  // IMG image quad (elements only) and backdrop-blur item in legacy emission order. `meta` ({ pseudo }) is
-  // null for elements so element items / mirrors gain no fields.
+  // Shared element / pseudo-element box paint: backdrop-blur first (it only reads the framebuffer painted
+  // beneath the element; the element's own paint composites over the blurred backdrop), then shadows,
+  // gradient / background-image / background+border box, inset shadows and the IMG image quad. `meta`
+  // ({ pseudo }) is null for elements so element items / mirrors gain no fields.
   function paintBoxSurface(node, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta) {
     // M791: publish this box's clipped-text gradient frame for the text painted immediately after it
     // (text children / pseudo content). The caller restores the previous frame after the subtree walk.
@@ -8287,6 +8350,60 @@ export function buildRenderPlan(input = {}) {
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
+    // CSS backdrop-filter order: the blur snapshot reads only what was painted
+    // beneath this element (preceding siblings / ancestors / backdrop content),
+    // so the BACKDROP_BLUR item is emitted BEFORE this element's own outer
+    // shadows, background/border, inset shadow and image quad; those own-paint
+    // items composite on top of the blurred result. Descendants still follow.
+    // M1415: emitItem stamps the active inherited clip shape onto composite
+    // items (backdrop-blur / filter) when the item has no own resolvedClipPath.
+    if (style.backdropBlur > 0) {
+      const blurPx = style.backdropBlur;
+      const backdropIndex = emitItem({
+        kind: RENDER_KIND.BACKDROP_BLUR,
+        role: 'backdrop-blur',
+        nodeId,
+        rect: screen,
+        radius: boxRadius,
+        color: [1, 1, 1, opacity],
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        texOrAtlasPage: 0,
+        uvRect: DEFAULT_UV,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: [blurPx, 0, 0, 0],
+        bounds: screen,
+        blur: blurPx,
+        backdropBlur: blurPx,
+        backdrop: { blur: blurPx, radius: boxRadius.slice() },
+        ...(pseudoFields || {}),
+        ...(styleExtras || {}),
+      });
+      const backdropMirror = {
+        nodeId,
+        itemIndex: backdropIndex,
+        bounds: screen.slice(),
+        rect: screen.slice(),
+        radius: boxRadius.slice(),
+        blur: blurPx,
+        opacity,
+        ...(pseudoFields || {}),
+      };
+      // M1415: carry the concrete resolved clip geometry (own clip-path or
+      // inherited ancestor shape stamped on the item) onto the backdropBlurs
+      // mirror so the backdrop-blur pass masks the blur to the polygon
+      // bounds; symbolic-only clip metadata keeps the legacy mirror shape.
+      const backdropClipItem = items[backdropIndex];
+      if (backdropClipItem && backdropClipItem.resolvedClipPath) {
+        backdropMirror.resolvedClipPath = cloneExtraValue(backdropClipItem.resolvedClipPath);
+      }
+      backdropBlurs.push(backdropMirror);
+    }
     const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
     // M992: box-shadow layers only. The grouped side-table entry also carries
     // the text-shadow half (same handle); normalizeBoxShadows never falls
@@ -8847,45 +8964,6 @@ export function buildRenderPlan(input = {}) {
       }
     }
 
-    if (style.backdropBlur > 0) {
-      const blurPx = style.backdropBlur;
-      const backdropIndex = emitItem({
-        kind: RENDER_KIND.BACKDROP_BLUR,
-        role: 'backdrop-blur',
-        nodeId,
-        rect: screen,
-        radius: boxRadius,
-        color: [1, 1, 1, opacity],
-        borderColor: TRANSPARENT,
-        borderWidth: 0,
-        matrix: localMatrix,
-        clipRect: clipScreen,
-        textureRef: null,
-        texOrAtlasPage: 0,
-        uvRect: DEFAULT_UV,
-        auxHandle: -1,
-        flags: 0,
-        opacity,
-        extra: [blurPx, 0, 0, 0],
-        bounds: screen,
-        blur: blurPx,
-        backdropBlur: blurPx,
-        backdrop: { blur: blurPx, radius: boxRadius.slice() },
-        ...(pseudoFields || {}),
-        ...(styleExtras || {}),
-      });
-      backdropBlurs.push({
-        nodeId,
-        itemIndex: backdropIndex,
-        bounds: screen.slice(),
-        rect: screen.slice(),
-        radius: boxRadius.slice(),
-        blur: blurPx,
-        opacity,
-        ...(pseudoFields || {}),
-      });
-    }
-
     // M851: element `filter` composite item. The chain was parsed upstream
     // (air-style) but never painted; consume it through the air-composite
     // `buildFilterState` contract (stepwise matrices + stepwise clamp,
@@ -9159,6 +9237,10 @@ export function buildRenderPlan(input = {}) {
     const opacity = clamp01(ctx.opacity * style.opacity);
     const localMatrix = elementLocalTransform(originNode, style, rect, true).matrix;
     const styleExtras = extrasItemFields(style);
+    const pseudoClipShape = resolvedClipShapeOf(style);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = clipChainFor(pseudoClipShape, nodeId, ctx.inheritedClip || null);
+    try {
     let clipScreen = ctx.clipScreen;
     if (entry.clipRect !== null) {
       const extraClip = [entry.clipRect.x - viewport.scrollX, entry.clipRect.y - viewport.scrollY, entry.clipRect.w, entry.clipRect.h];
@@ -9179,6 +9261,9 @@ export function buildRenderPlan(input = {}) {
     }
     // Pseudo gradient frame consumed by emitPseudoContent above; restore the origin frame.
     activeTextGradient = savedTextGradient;
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   function visitTextNode(node, ctx) {
@@ -9228,6 +9313,14 @@ export function buildRenderPlan(input = {}) {
     const selectionRecord = cloneSelectionStyle(effectiveStyle.selectionStyle)
       || cloneSelectionStyle(ctx.inheritedSelectionStyle || null);
     const textExtras = extrasItemFields(effectiveStyle);
+    // M1415: register the text node's parent link (the renderer walks it to
+    // the clipped ancestor) and track the effective clip chain for any
+    // composite descendant emitted in this subtree.
+    const textNodeId = nodeIdOf(node);
+    recordNodeAncestry(textNodeId, ctx.parentNodeId, null);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = clipChainFor(resolvedClipShapeOf(effectiveStyle), textNodeId, ctx.inheritedClip || null);
+    try {
     // M850: ellipsis paint truncation. Only a layout-flagged box (M740/M790 already truncated
     // the measured line to the container) with a nowrap effective style paints the truncated
     // prefix + trailing ellipsis instead of the full provider run; everything else is legacy.
@@ -9378,6 +9471,9 @@ export function buildRenderPlan(input = {}) {
         }
       }
     }
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   function visit(node, ctx) {
@@ -9418,6 +9514,12 @@ export function buildRenderPlan(input = {}) {
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
+    const ownResolvedClip = resolvedClipShapeOf(style);
+    recordNodeAncestry(nodeId, ctx.parentNodeId, ownResolvedClip);
+    const inheritedClip = clipChainFor(ownResolvedClip, nodeId, ctx.inheritedClip || null);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = inheritedClip;
+    try {
     const { matrix: localMatrix, bakedShift } = elementLocalTransform(node, style, rect, false);
     const styleExtras = extrasItemFields(style);
 
@@ -9475,6 +9577,9 @@ export function buildRenderPlan(input = {}) {
     const childCtx = {
       clip: childClip,
       clipScreen: childClipScreen,
+      // M1415: tree clip context + parent node id for descendants/pseudos.
+      inheritedClip,
+      parentNodeId: nodeId,
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
@@ -9514,6 +9619,9 @@ export function buildRenderPlan(input = {}) {
       else visit(entry.child, childCtx);
     }
     activeTextGradient = savedTextGradient;
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   if (pseudoResolver) collectResolverPseudoEntries(root);
@@ -9521,6 +9629,8 @@ export function buildRenderPlan(input = {}) {
   visit(root, {
     clip: null,
     clipScreen: null,
+    inheritedClip: null,
+    parentNodeId: -1,
     opacity: 1,
     visible: true,
     inheritedTextStroke: null,
@@ -9563,6 +9673,13 @@ export function buildRenderPlan(input = {}) {
     gradTable: gradientTable.build(),
     viewport,
   };
+  // M1415: publish tree clip ancestry only for plans that actually declare
+  // resolved clip-path geometry, so clip-free plans keep their exact prior
+  // field set (byte-identical JSON / snapshots).
+  if (sawResolvedClip) {
+    plan.nodeParentIds = Object.fromEntries(nodeParentIds);
+    plan.nodeClipShapes = Object.fromEntries(nodeClipShapes);
+  }
   if (animationSamplingActive && animationSampleCount > 0) {
     Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {
       value: Object.freeze({
@@ -9826,9 +9943,235 @@ export function createDrawRenderPlan(plan) {
   };
 }
 
+// M1420: prepacked clip-path resolution. packRenderPlan output is consumed
+// directly by the renderer whenever its legacy-repack gate is skipped (for
+// example runtime cumulative backdrop-segment views, where the packed prefix
+// count differs from the full draw-view item count), so the packer itself
+// interns concrete clip shapes into the clip data-texture table, stamps
+// CLIP_PATH + the row slot in aParams[2..3], and returns the table descriptor
+// as `clipTable`. Resolution mirrors renderer.mjs M788 R2 / M1415: an item's
+// own resolvedClipPath wins, an explicit clipSlot/clipHandle is caller-owned,
+// plain descendants inherit through the plan tree ancestry maps
+// (nodeParentIds / nodeClipShapes) when published, else the paint-order /
+// bbox containment fallback. Clip-free plans (no resolved shapes, no clip
+// slots, no ancestry shapes) skip this pass and keep their exact prior result
+// shape and byte-identical packed buffer.
+//
+// M1420 P2-1: the shared builder context rides the caller's options object as
+// an enumerable own Symbol property so host `target` packOptions spreads
+// (`{ ...basePackOptions, target: scratch }`, runtime.mjs full/draw/segment
+// packs) copy the same context reference and keep slot numbering stable across
+// every segment of one frame. The Symbol is enumerable so object spread copies
+// it; options objects that cannot be mutated (Object.freeze / sealed / hostile
+// hosts) fall back to a WeakMap keyed by a plan-carried ancestry object
+// (`nodeClipShapes` / `nodeParentIds`, shared by identity across segment and
+// draw views) and then by the options object identity — never throwing.
+const PACK_CLIP_CTX_SYMBOL = Symbol('airRuntime.clipPackContext');
+const sharedPackClipBuilders = new WeakMap();
+
+function packClipContextOf(clipOptions) {
+  if (!clipOptions || typeof clipOptions !== 'object') return null;
+  try {
+    if (!Object.prototype.hasOwnProperty.call(clipOptions, PACK_CLIP_CTX_SYMBOL)) return null;
+    const ctx = clipOptions[PACK_CLIP_CTX_SYMBOL];
+    if (ctx && typeof ctx === 'object'
+      && ctx.builder && typeof ctx.builder.addShape === 'function'
+      && typeof ctx.builder.build === 'function') {
+      return ctx;
+    }
+  } catch (_packClipCtxReadError) { /* hostile options: treat as absent */ }
+  return null;
+}
+
+function attachPackClipContext(clipOptions, builder) {
+  if (!clipOptions || typeof clipOptions !== 'object') return;
+  try {
+    clipOptions[PACK_CLIP_CTX_SYMBOL] = { builder };
+  } catch (_packClipCtxWriteError) { /* frozen/sealed/hostile options: WeakMap fallback */ }
+}
+
+function packClipItemPick(item, key) {
+  if (!item || typeof item !== 'object') return undefined;
+  try {
+    if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+    const inner = item.fields && typeof item.fields === 'object' && !Array.isArray(item.fields) ? item.fields : null;
+    if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+  } catch (_packClipPickError) { /* hostile getter: treat as absent */ }
+  return undefined;
+}
+
+function packClipItemInfo(item) {
+  const info = { shape: null, hasSignal: false, hasSlot: false, slot: null };
+  if (!item || typeof item !== 'object') return info;
+  try {
+    const shape = packClipItemPick(item, 'resolvedClipPath');
+    if (shape !== undefined && shape !== null) {
+      info.shape = shape;
+      info.hasSignal = true;
+    }
+    const symbolic = packClipItemPick(item, 'clipPath');
+    if (symbolic !== undefined && symbolic !== null) info.hasSignal = true;
+    let slotRaw = packClipItemPick(item, 'clipSlot');
+    if (slotRaw === undefined) slotRaw = packClipItemPick(item, 'clipHandle');
+    if (typeof slotRaw === 'number' && Number.isFinite(slotRaw) && Math.round(slotRaw) >= 0) {
+      info.slot = Math.round(slotRaw);
+      info.hasSlot = true;
+    }
+  } catch (_packClipInfoError) { /* hostile item: keep no-signal */ }
+  return info;
+}
+
+function packClipItemNodeId(item) {
+  const raw = packClipItemPick(item, 'nodeId');
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) return raw;
+  if (typeof raw === 'string' && raw !== '') {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  return -1;
+}
+
+function packClipLookup(map, key) {
+  if (map === null || map === undefined) return undefined;
+  try {
+    if (typeof map.get === 'function') return map.get(key);
+    if (typeof map !== 'object') return undefined;
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
+    const asString = String(key);
+    if (Object.prototype.hasOwnProperty.call(map, asString)) return map[asString];
+    if (typeof key === 'string') {
+      const asNumber = Number(key);
+      if (Number.isInteger(asNumber) && Object.prototype.hasOwnProperty.call(map, asNumber)) return map[asNumber];
+    }
+  } catch (_packClipLookupError) { /* hostile map: treat as absent */ }
+  return undefined;
+}
+
+function packClipAncestryOf(plan) {
+  if (!plan || typeof plan !== 'object' || ArrayBuffer.isView(plan) || Array.isArray(plan)) return null;
+  try {
+    const parents = plan.nodeParentIds !== undefined && plan.nodeParentIds !== null ? plan.nodeParentIds : null;
+    const shapes = plan.nodeClipShapes !== undefined && plan.nodeClipShapes !== null ? plan.nodeClipShapes : null;
+    if (parents === null && shapes === null) return null;
+    return { nodeParentIds: parents, nodeClipShapes: shapes };
+  } catch (_packClipAncestryError) {
+    return null;
+  }
+}
+
+function packClipAncestryHasShapes(ancestry) {
+  if (!ancestry || ancestry.nodeClipShapes === null || ancestry.nodeClipShapes === undefined) return false;
+  try {
+    const shapes = ancestry.nodeClipShapes;
+    if (typeof shapes.get === 'function' && typeof shapes.size === 'number') return shapes.size > 0;
+    return Object.keys(shapes).length > 0;
+  } catch (_packClipShapesError) {
+    return false;
+  }
+}
+
+function packClipTreeShape(nodeId, ancestry) {
+  if (!ancestry || typeof nodeId !== 'number' || !Number.isInteger(nodeId) || nodeId < 0) return null;
+  let current = nodeId;
+  for (let depth = 0; depth < 2048; depth += 1) {
+    const shape = packClipLookup(ancestry.nodeClipShapes, current);
+    if (shape !== undefined && shape !== null && typeof shape === 'object') return shape;
+    const parent = packClipLookup(ancestry.nodeParentIds, current);
+    if (parent === undefined || parent === null || parent === -1 || parent === '-1') return null;
+    if (typeof parent !== 'number' && typeof parent !== 'string') return null;
+    const next = typeof parent === 'string' && /^-?\d+$/.test(parent) ? Number(parent) : parent;
+    if (next === current) return null;
+    current = next;
+  }
+  return null;
+}
+
+function packClipItemRect(item) {
+  const readRect = (value) => {
+    if (!value || typeof value !== 'object') return null;
+    if (typeof value.length === 'number' && value.length >= 4) {
+      const r = [Number(value[0]), Number(value[1]), Number(value[2]), Number(value[3])];
+      return r.every(Number.isFinite) ? r : null;
+    }
+    const r = [
+      Number(value.x !== undefined ? value.x : value.left),
+      Number(value.y !== undefined ? value.y : value.top),
+      Number(value.w !== undefined ? value.w : (value.width !== undefined ? value.width : 0)),
+      Number(value.h !== undefined ? value.h : (value.height !== undefined ? value.height : 0)),
+    ];
+    return r.every(Number.isFinite) ? r : null;
+  };
+  try {
+    return readRect(packClipItemPick(item, 'clipBox')) || readRect(packClipItemPick(item, 'rect'));
+  } catch (_packClipRectError) {
+    return null;
+  }
+}
+
+function packClipRectsOverlap(a, b) {
+  if (!a || !b) return false;
+  return a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2] && a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3];
+}
+
+function packClipLegacyInherited(items) {
+  const inherited = new Map();
+  const stack = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const info = packClipItemInfo(item);
+    const rect = packClipItemRect(item);
+    if (!info.hasSignal && !info.hasSlot) {
+      while (stack.length > 0 && rect && !packClipRectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
+      if (rect && stack.length > 0) inherited.set(i, stack[stack.length - 1].shape);
+    }
+    if (info.shape !== null) {
+      stack.push({ shape: info.shape, rect: rect || [0, 0, 0, 0] });
+    } else if (info.hasSignal || info.hasSlot) {
+      stack.length = 0;
+    }
+  }
+  return inherited;
+}
+
+// Returns null when the plan carries no clip geometry/slot/ancestry shapes at
+// all (clip-free fast path); otherwise one `{ shape, slot }` entry per item
+// (shape/slot null for unclipped items) so multi-call packs with shared
+// options still return the shared clip table descriptor on clip-free slices.
+function resolvePackClipInputs(items, ancestry) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  let anyShapeOrSlot = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const info = packClipItemInfo(items[i]);
+    if (info.shape !== null || info.slot !== null) anyShapeOrSlot = true;
+  }
+  const ancestryShapes = packClipAncestryHasShapes(ancestry);
+  if (!anyShapeOrSlot && !ancestryShapes) return null;
+  const hasAncestry = ancestry !== null;
+  let legacy = null;
+  const legacyShapes = () => {
+    if (legacy === null) legacy = packClipLegacyInherited(items);
+    return legacy;
+  };
+  const inputs = new Array(items.length);
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const info = packClipItemInfo(item);
+    let shape = info.shape;
+    if (shape === null && !info.hasSignal && !info.hasSlot) {
+      const nodeId = packClipItemNodeId(item);
+      if (hasAncestry && nodeId >= 0) shape = packClipTreeShape(nodeId, ancestry);
+      else shape = legacyShapes().get(i) || null;
+    }
+    inputs[i] = { shape, slot: info.slot };
+  }
+  return inputs;
+}
+
 /**
  * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
- * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength }`.
+ * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength, gradTable }`
+ * plus `clipTable` (a ClipShapeTableBuilder descriptor) when the plan carries resolved clip-path geometry /
+ * clip slots / tree clip ancestry. See the module header (Instance packing) for the M1420 clip contract.
  */
 export function packRenderPlan(plan, options = {}) {
   const items = plan && Array.isArray(plan.items) ? plan.items : [];
@@ -9841,11 +10184,97 @@ export function packRenderPlan(plan, options = {}) {
   }
   const buffer = target || new Float32Array(floatLength);
   const writer = customWriter || writeInstance;
+  const clipAncestry = packClipAncestryOf(plan);
+  const clipInputs = resolvePackClipInputs(items, clipAncestry);
+  const clipOptions = options && typeof options === 'object' ? options : null;
+  const explicitClipBuilder = clipOptions
+    && clipOptions.clipTableBuilder
+    && typeof clipOptions.clipTableBuilder.addShape === 'function'
+    && typeof clipOptions.clipTableBuilder.build === 'function'
+    ? clipOptions.clipTableBuilder
+    : null;
+  const suppliedClipTable = clipOptions && clipOptions.clipTable !== undefined && clipOptions.clipTable !== null
+    ? clipOptions.clipTable
+    : null;
+  let clipInputsHaveShapes = false;
+  if (clipInputs !== null) {
+    for (let i = 0; i < clipInputs.length; i += 1) {
+      if (clipInputs[i].shape !== null && clipInputs[i].shape !== undefined) {
+        clipInputsHaveShapes = true;
+        break;
+      }
+    }
+  }
+  const useSuppliedTableOnly = clipInputs !== null && suppliedClipTable !== null && explicitClipBuilder === null && !clipInputsHaveShapes;
+  let clipBuilder = explicitClipBuilder;
+  // P3-1: when options is frozen and the plan carries no ancestry carrier
+  // (nodeClipShapes / nodeParentIds), spread clones of that frozen options
+  // object cannot share this builder across clones; production runtime
+  // segment/draw views always carry the shared plan ancestry maps, which is
+  // the contract that keeps slots consistent there.
+  const ensureClipBuilder = () => {
+    if (clipBuilder !== null) return clipBuilder;
+    if (clipOptions !== null) {
+      const existingCtx = packClipContextOf(clipOptions);
+      if (existingCtx) {
+        clipBuilder = existingCtx.builder;
+        return clipBuilder;
+      }
+      const carrierKey = clipAncestry
+        ? (clipAncestry.nodeClipShapes && typeof clipAncestry.nodeClipShapes === 'object'
+          ? clipAncestry.nodeClipShapes
+          : (clipAncestry.nodeParentIds && typeof clipAncestry.nodeParentIds === 'object'
+            ? clipAncestry.nodeParentIds
+            : null))
+        : null;
+      let shared = null;
+      if (carrierKey !== null) {
+        shared = sharedPackClipBuilders.get(carrierKey) || null;
+        if (!shared) {
+          shared = new ClipShapeTableBuilder();
+          sharedPackClipBuilders.set(carrierKey, shared);
+        }
+      } else {
+        shared = sharedPackClipBuilders.get(clipOptions) || null;
+        if (!shared) {
+          shared = new ClipShapeTableBuilder();
+          sharedPackClipBuilders.set(clipOptions, shared);
+        }
+      }
+      clipBuilder = shared;
+      attachPackClipContext(clipOptions, clipBuilder);
+      return clipBuilder;
+    }
+    clipBuilder = new ClipShapeTableBuilder();
+    return clipBuilder;
+  };
+  if (clipInputs !== null && !useSuppliedTableOnly) ensureClipBuilder();
   for (let i = 0; i < count; i++) {
     const fields = renderPlanItemToInstanceFields(items[i]);
+    if (clipInputs !== null) {
+      const entry = clipInputs[i];
+      const params = Array.isArray(fields.aParams) ? fields.aParams : null;
+      if (params) {
+        if (entry.shape !== null && entry.shape !== undefined) {
+          const slot = ensureClipBuilder().addShape(entry.shape);
+          if (slot >= 0) {
+            params[2] = slot;
+            params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
+          } else {
+            // Present-but-invalid shape: fail closed to rect-only (mirrors
+            // batch.mjs applyClipSlotToInstance).
+            params[3] = Math.round(finiteOr(params[3], 0)) & ~INSTANCE_FLAGS.CLIP_PATH;
+            params[2] = -1;
+          }
+        } else if (entry.slot !== null) {
+          params[2] = entry.slot;
+          params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
+        }
+      }
+    }
     writer(buffer, i, fields);
   }
-  return {
+  const result = {
     buffer,
     instanceCount: count,
     strideFloats: INSTANCE_STRIDE_FLOATS,
@@ -9853,6 +10282,11 @@ export function packRenderPlan(plan, options = {}) {
     floatLength,
     gradTable: plan && plan.gradTable ? plan.gradTable : null,
   };
+  if (clipInputs !== null) {
+    if (useSuppliedTableOnly) result.clipTable = suppliedClipTable;
+    else if (clipBuilder !== null) result.clipTable = clipBuilder.build();
+  }
+  return result;
 }
 
 export const RENDER_PLAN_EXPORTS = Object.freeze({

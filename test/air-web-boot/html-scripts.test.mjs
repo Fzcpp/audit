@@ -144,12 +144,13 @@ test('inline styles and linked stylesheets are collected in document order and f
     assert.deepEqual(boot.getDiagnostics().css.textCount, 5);
     const assemblyOptions = stubAssembly.instances[0].record.options;
     assert.deepEqual(assemblyOptions.cssTexts, expected);
-    assert.equal(assemblyOptions.html.includes('<style'), false, 'style elements are stripped from the assembly HTML snapshot');
-    assert.ok(assemblyOptions.html.includes('class="card"'));
-    assert.ok(assemblyOptions.html.includes('js/game.js'));
+    assert.equal(assemblyOptions.doc, boot.doc, 'assembly receives the single live VirtualDocument (no HTML round-trip)');
+    assert.equal('html' in assemblyOptions, false, 'no serialized HTML snapshot is passed to the assembly');
     assert.equal(assemblyOptions.baseUrl, BASE);
-    assert.equal(boot.assemblyHtmlInfo.strippedStyles, 2);
-    assert.equal(boot.assemblyHtmlInfo.fallback, false);
+    assert.equal(boot.assemblyHtmlInfo, null, 'no assembly HTML snapshot is built');
+    assert.ok(boot.doc.querySelector('.card'), 'live document keeps its styled element');
+    assert.ok(boot.doc.querySelectorAll('style').length >= 2, 'style elements stay in the live document');
+    assert.equal(boot.scriptElements.some((entry) => entry.src === 'js/game.js'), true, 'script element travels in the live document');
     assert.deepEqual(fetchTable.requests.map((r) => r.url), [
       BASE,
       'https://games.test/box/css/theme.css',
@@ -459,10 +460,12 @@ test('script-created DOM and styles are captured in the assembly HTML snapshot a
     assert.deepEqual(boot.cssTexts, ['.base{color:#000}', '.hud{color:#fff}']);
     const assemblyOptions = stubAssembly.instances[0].record.options;
     assert.deepEqual(assemblyOptions.cssTexts, boot.cssTexts);
-    assert.ok(assemblyOptions.html.includes('id="hud"'));
-    assert.ok(assemblyOptions.html.includes('id="game"'));
-    assert.equal(assemblyOptions.html.includes('<style'), false);
-    assert.equal(boot.assemblyHtmlInfo.strippedStyles, 2);
+    assert.equal(assemblyOptions.doc, boot.doc, 'assembly receives the live document including script-added nodes');
+    assert.equal('html' in assemblyOptions, false, 'no serialized HTML snapshot is passed to the assembly');
+    assert.equal(boot.assemblyHtmlInfo, null);
+    assert.ok(boot.doc.getElementById('hud'), 'script-added node exists in the live document the assembly owns');
+    assert.ok(boot.doc.getElementById('game'), 'original markup stays in the live document');
+    assert.equal(boot.doc.querySelectorAll('style').length, 2, 'both style elements stay in the live document');
     assert.equal(boot.doc.getElementById('hud').textContent, 'score');
   } finally {
     boot.dispose();

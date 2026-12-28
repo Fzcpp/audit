@@ -95,7 +95,7 @@ function glGameEvaluator(events) {
 function segmentAssembly(events, frames) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { events.push('beginFrame'); return renderer; },
       drawPlan(plan) {

@@ -142,6 +142,7 @@ test('m853-r1: shader-blend draw uploads u_layerSize (vertex quad size) and u_ba
 
   // Non-multiple-of-32 placement: the pool bucket rounds 40x40 -> 64x64.
   const h = comp.beginGroup({ opacity: 1, bounds: [10, 20, 40, 40], blendMode: 'multiply' });
+  env.clearCalls();
   env.state.drawHistory.length = 0;
   env.state.copyHistory.length = 0;
   const params = comp.endGroup(h);
@@ -152,9 +153,70 @@ test('m853-r1: shader-blend draw uploads u_layerSize (vertex quad size) and u_ba
   assert.equal(params.backdropFrameWidth, 64, 'backdrop frame width is the bucket size');
   assert.equal(params.backdropFrameHeight, 64, 'backdrop frame height is the bucket size');
   assert.deepEqual(draw.uniforms.u_backdropFrameSize, [64, 64], 'shader samples the backdrop with frame dims, not placement dims');
-  assert.deepEqual(draw.uniforms.u_backdropRect, [10, 20, 40, 40], 'u_backdropRect stays the placement rect');
+  // M1433: the 40x40 snapshot is copied bottom-left anchored into the 64x64
+  // bucket (content rows 0..39, padY = 24). u_backdropRect.y anchors the
+  // shader's 1 - (page.y - y) / frame.y mapping on that band: y = y1 - bucketH
+  // = 60 - 64 = -4, so page.y in [20, 60] maps to v in [0, 40/64].
+  assert.deepEqual(draw.uniforms.u_backdropRect, [10, 20 + 40 - 64, 40, 40],
+    'u_backdropRect.y anchors the sampling window on the bottom-left snapshot band (y1 - bucketH)');
+  assert.deepEqual(params.backdropRect, [10, 20, 40, 40], 'params.backdropRect stays the placement rect');
+  {
+    const rect = draw.uniforms.u_backdropRect;
+    const frame = draw.uniforms.u_backdropFrameSize;
+    for (const [pageX, pageY] of [[10.5, 20.5], [30, 40], [49.5, 59.5]]) {
+      const u = (pageX - rect[0]) / frame[0];
+      const v = 1 - (pageY - rect[1]) / frame[1];
+      assert.ok(v >= 0 && v <= 40 / 64, `page (${pageX}, ${pageY}): sampled v ${v} inside copied content band [0, 40/64]`);
+      assert.ok(Math.abs(u * frame[0] - (pageX - 10)) < 1, 'sampled backdrop texel column is 1:1 (< 1 texel)');
+      assert.ok(Math.abs(v * frame[1] - (60 - pageY)) < 1, 'sampled backdrop texel row is 1:1 (< 1 texel)');
+      assert.ok(v * frame[1] >= 0 && v * frame[1] <= 40, 'sampled backdrop texel stays inside copied rows [0, 40]');
+    }
+    // Negative control: the literal placement y0 upload shifts page (10.5, 20.5)
+    // upward by padY = 24 texels into the uncleared padding rows.
+    const legacyRow = (1 - (20.5 - 20) / 64) * 64;
+    assert.ok(Math.abs(legacyRow - (60 - 20.5) - 24) < 1e-9, 'legacy upload sampled 24 texels above the copied content');
+  }
+  // The acquired backdrop FBO is cleared to transparent black before the copy.
+  const copyIdx = env.calls.findIndex((c) => c.method === 'copyTexSubImage2D');
+  const clearIdx = env.calls.findIndex((c) => c.method === 'clear' && (c.args[0] & GL.COLOR_BUFFER_BIT) === GL.COLOR_BUFFER_BIT);
+  assert.ok(copyIdx >= 0 && clearIdx >= 0 && clearIdx < copyIdx, 'backdrop bucket cleared before the copyTexSubImage2D snapshot');
+  assert.ok(env.state.clearHistory.some((r) => r.mask & GL.COLOR_BUFFER_BIT && r.scissorTest === false
+    && r.clearColor[0] === 0 && r.clearColor[1] === 0 && r.clearColor[2] === 0 && r.clearColor[3] === 0),
+  'backdrop clear is unscissored transparent black');
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
+
+  // M1433: blitFramebuffer fallback produces the identical UV placement
+  // (same dst (0,0,40,40), same uploaded backdrop uniforms) and clears first.
+  {
+    const { env: envB, pool: poolB, comp: compB } = setup();
+    const hostB = makeTarget(envB, 800, 600);
+    envB.gl.bindFramebuffer(envB.gl.DRAW_FRAMEBUFFER, hostB.fb);
+    envB.gl.viewport(0, 0, 800, 600);
+    const savedCopy = envB.gl.copyTexSubImage2D;
+    delete envB.gl.copyTexSubImage2D;
+    try {
+      const hB = compB.beginGroup({ opacity: 1, bounds: [10, 20, 40, 40], blendMode: 'multiply' });
+      envB.clearCalls();
+      envB.state.drawHistory.length = 0;
+      envB.state.blitHistory.length = 0;
+      compB.endGroup(hB);
+      const drawB = envB.state.drawHistory[envB.state.drawHistory.length - 1];
+      assert.deepEqual(drawB.uniforms.u_backdropFrameSize, draw.uniforms.u_backdropFrameSize,
+        'blit path uploads the same u_backdropFrameSize');
+      assert.deepEqual(drawB.uniforms.u_backdropRect, draw.uniforms.u_backdropRect,
+        'blit path uploads the same u_backdropRect sampling anchor');
+      assert.equal(envB.state.blitHistory.length, 1, 'blit fallback issued one blitFramebuffer');
+      assert.deepEqual(envB.state.blitHistory[0].dst, [0, 0, 40, 40], 'blit destination matches the copy placement');
+      const blitIdx = envB.calls.findIndex((c) => c.method === 'blitFramebuffer');
+      const clearIdxB = envB.calls.findIndex((c) => c.method === 'clear' && (c.args[0] & GL.COLOR_BUFFER_BIT) === GL.COLOR_BUFFER_BIT);
+      assert.ok(blitIdx >= 0 && clearIdxB >= 0 && clearIdxB < blitIdx, 'backdrop bucket cleared before the blitFramebuffer snapshot');
+      assert.equal(poolB.getStats().inUse, 0);
+      assert.deepEqual(envB.errors, []);
+    } finally {
+      envB.gl.copyTexSubImage2D = savedCopy;
+    }
+  }
 });
 
 test('m853-r1: stale u_layerSize is not reused across a normal group then a blend group', () => {
@@ -358,7 +420,8 @@ test('m853: endGroup snapshots the backdrop and draws multiply/overlay with BLEN
     assert.equal(draw.uniforms.u_blendId, id, `${mode} u_blendId uniform`);
     assert.equal(draw.uniforms.u_premult, 1);
     assert.equal(draw.uniforms.u_backdropPremult, 1);
-    assert.deepEqual(draw.uniforms.u_backdropRect, [10, 20, 40, 40]);
+    assert.deepEqual(draw.uniforms.u_backdropRect, [10, 20 + 40 - 64, 40, 40],
+      `${mode} u_backdropRect anchors the sampling window on the bottom-left snapshot band (y1 - bucketH)`);
     assert.equal(draw.uniforms.u_backdrop !== undefined, true, 'backdrop sampler bound');
     assert.equal(draw.textures.u_backdrop, params.backdropTexture, 'backdrop texture sampled');
     assert.equal(draw.textures.u_texture, h.texture, 'layer texture still sampled');

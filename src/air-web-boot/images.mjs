@@ -55,13 +55,12 @@
  * bounded most-recent failure (`lastError` / `lastFailure { message }`) so decode causes are
  * distinguishable in diagnostics (M760 sections 6.3/7) without copying source markup.
  *
- * `createLiveSvgStyleBridge({ getResolver, mapNode, getResolveOptions })` returns the lazy
- * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
- * paired assembly nodes and resolved through the current assembly StyleResolver (cascade
- * fill / stroke / color / opacity and reset reads included), returning null before the
- * assembly exists. Its `_cache` is a `Map` (required by air-svg's resolver-entry reader) that
- * resolves entries on demand without storing live nodes, so detached SVG subtrees are never
- * retained. Its `_rules` exposes only reset-relevant resolver rules: rules that declare a
+ * `createSvgResolverBridge({ getResolver, getResolveOptions })` returns the lazy
+ * `resolveStyle` object passed to air-svg's registry: SVG nodes resolve directly through the
+ * shared single-tree StyleResolver (cascade fill / stroke / color / opacity and reset reads
+ * included), returning null before the assembly exists. Its `_cache` is a `Map` (required by
+ * air-svg's resolver-entry reader) that reads entries on demand without a second retention
+ * map. Its `_rules` exposes only reset-relevant resolver rules: rules that declare a
  * reset-capable property with a reset keyword (`inherit` / `initial` / `unset` / `var()`), or
  * reset-capable declarations when such a keyword or an `!important` reset-capable declaration
  * exists (inline reset declarations are read directly from the node by air-svg, so typical
@@ -1018,15 +1017,14 @@ function isBridgeResetValue(value) {
 
 /**
  * Create the lazy `resolveStyle` bridge for air-svg's registry so inline SVG styles come from
- * the live document's computed cascade.
+ * the single-tree StyleResolver.
  *
- * The registry scans the live document, while the AIR1 assembly StyleResolver resolves the
- * paired assembly document, so the bridge translates each live node through `mapNode`
- * (doc-sync pairing) before delegating to the current assembly resolver. The returned object
+ * The registry scans the live document and the resolver resolves the same nodes (one shared
+ * VirtualDocument), so lookups go straight to `resolver.resolveNode(node)`. The returned object
  * matches air-svg's resolver-object shape:
- *   - `resolveNode(liveNode)` resolves the paired assembly node and returns its StyleRecord;
- *   - `_cache` is a Map (required by air-svg's resolver-entry reader) whose `get(liveNode)`
- *     resolves the assembly resolver cache entry on demand without storing live nodes
+ *   - `resolveNode(node)` resolves the node itself and returns its StyleRecord;
+ *   - `_cache` is a Map (required by air-svg's resolver-entry reader) whose `get(node)`
+ *     reads the resolver cache entry on demand without storing nodes in a second map
  *     (`effective` declarations drive cascade fill / stroke / color / opacity and reset reads);
  *   - `_rules` exposes only reset-relevant resolver rules (reset-capable declarations with
  *     `inherit` / `initial` / `unset` / `var()`, or all reset-capable rules when such a keyword
@@ -1036,12 +1034,10 @@ function isBridgeResetValue(value) {
  * returns null, so the registry falls back to inline style / presentation attributes only and
  * `refresh()` recomputes signatures (version bump) once the resolver appears.
  */
-export function createLiveSvgStyleBridge(options = {}) {
+export function createSvgResolverBridge(options = {}) {
   const opts = isObjectLike(options) ? options : {};
   const getResolver = typeof opts.getResolver === 'function' ? opts.getResolver : () => null;
-  const mapNode = typeof opts.mapNode === 'function' ? opts.mapNode : (node) => node;
   const getResolveOptions = typeof opts.getResolveOptions === 'function' ? opts.getResolveOptions : () => undefined;
-  const resolveLiveStyle = typeof opts.resolveLiveStyle === 'function' ? opts.resolveLiveStyle : null;
 
   function currentResolver() {
     let resolver = null;
@@ -1050,58 +1046,38 @@ export function createLiveSvgStyleBridge(options = {}) {
     return typeof resolver.resolveNode === 'function' ? resolver : null;
   }
 
-  function mapPaired(liveNode) {
-    if (!liveNode || typeof liveNode !== 'object') return null;
-    let mapped;
-    try { mapped = mapNode(liveNode); } catch { mapped = null; }
-    return mapped && typeof mapped === 'object' ? mapped : null;
-  }
-
   function resolveOptions() {
     let value;
     try { value = getResolveOptions(); } catch { value = undefined; }
     return isObjectLike(value) ? value : undefined;
   }
 
-  function cachedEntry(resolver, asmNode) {
+  function cachedEntry(resolver, node) {
     const cache = resolver ? resolver._cache : null;
     if (!cache || typeof cache.get !== 'function') return undefined;
     try {
-      const entry = cache.get(asmNode);
+      const entry = cache.get(node);
       return entry === null || entry === undefined ? undefined : entry;
     } catch {
       return undefined;
     }
   }
 
-  // Prefer the injected live-style hook (boot wires doc-sync's refreshLiveStyle, which
-  // invalidates stale resolver entries for dirty nodes before resolving); fall back to a
-  // direct resolver call when the hook is absent or returns nothing.
-  function resolveRecord(liveNode, resolver, asmNode, options) {
-    if (resolveLiveStyle) {
-      try {
-        const record = resolveLiveStyle(liveNode, resolver, options);
-        if (record !== null && record !== undefined) return record;
-      } catch {
-        // Fall through to the direct resolver call.
-      }
-    }
+  function resolveRecord(node, resolver, options) {
     try {
-      const record = resolver.resolveNode(asmNode, options);
+      const record = resolver.resolveNode(node, options);
       return record === null || record === undefined ? null : record;
     } catch {
       return null;
     }
   }
 
-  function resolveEntry(liveNode) {
+  function resolveEntry(node) {
     const resolver = currentResolver();
-    if (!resolver) return undefined;
-    const asmNode = mapPaired(liveNode);
-    if (!asmNode) return undefined;
-    const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
+    if (!resolver || !node || typeof node !== 'object') return undefined;
+    const record = resolveRecord(node, resolver, resolveOptions());
     if (!record) return undefined;
-    return cachedEntry(resolver, asmNode);
+    return cachedEntry(resolver, node);
   }
 
   // Map-compatible view without strong retention: air-svg's readResolverEntry checks
@@ -1161,14 +1137,10 @@ export function createLiveSvgStyleBridge(options = {}) {
     get _cache() {
       return entryCache;
     },
-    resolveNode(liveNode) {
+    resolveNode(node) {
       const resolver = currentResolver();
-      if (!resolver) return null;
-      const asmNode = mapPaired(liveNode);
-      if (!asmNode) return null;
-      const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
-      if (record === null || record === undefined) return null;
-      return record;
+      if (!resolver || !node || typeof node !== 'object') return null;
+      return resolveRecord(node, resolver, resolveOptions());
     },
   };
 }

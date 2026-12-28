@@ -19,14 +19,13 @@
  *
  * Computed styles (M903): `window.getComputedStyle(element, pseudoElement?)`
  * is backed by the air-style resolver cascade through the computed-style
- * service (see computed-style.mjs for the full contract). The service owns a
- * resolver fed from document `<style>` elements plus injected `cssTexts` in
- * bare-host mode, or borrows an injected `styleResolver` (assembly mode,
- * optionally with a `mapComputedNode` live-to-assembly mapper). The host
- * handle exposes `getComputedStyle`, `computedStyleService`,
- * `attachStyleResolver` and `setComputedCssTexts` so air-web-boot can
- * late-bind the assembly resolver once it exists; the borrowed resolver is
- * never replaced by the service.
+ * service (see computed-style.mjs for the full contract). A borrowed resolver
+ * injected via `styleResolver` / `getComputedStyleResolver` always wins; until
+ * one exists the host lazily owns ONE resolver bound to its own `doc` (fed
+ * from injected `cssTexts` + the document's current `<style>`/`<link>` texts,
+ * recompiled when that text signature changes). `attachStyleResolver`,
+ * `detachStyleResolver` and `setComputedCssTexts` are exposed on the handle;
+ * the single shared document tree is never duplicated.
  */
 import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
 import {
@@ -49,6 +48,8 @@ import { createScriptRunner } from './scripts.mjs';
 import { VURLSearchParams } from './url.mjs';
 import { createResizeObserverService } from './resize-observer.mjs';
 import { createComputedStyleService } from './computed-style.mjs';
+import { StyleResolver } from '../air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../air-assembly/css-text.mjs';
 
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
@@ -302,6 +303,175 @@ function createVirtualDateCtor(epochNow) {
   return AirVirtualDate;
 }
 
+function hostAttr(el, name) {
+  try {
+    if (el && typeof el.getAttribute === 'function') {
+      const value = el.getAttribute(name);
+      return value === null || value === undefined ? null : String(value);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function hostLinkedSheetText(el) {
+  if (!el || typeof el !== 'object') return '';
+  try {
+    const sheet = el.sheet;
+    if (sheet && typeof sheet === 'object') {
+      if (typeof sheet.cssText === 'string' && sheet.cssText.trim()) return sheet.cssText;
+      if (typeof sheet.text === 'string' && sheet.text.trim()) return sheet.text;
+      if (typeof sheet._cssText === 'string' && sheet._cssText.trim()) return sheet._cssText;
+      if (Array.isArray(sheet.cssRules)) {
+        const text = sheet.cssRules
+          .map((rule) => (rule && typeof rule.cssText === 'string' ? rule.cssText : ''))
+          .filter(Boolean)
+          .join('\n');
+        if (text.trim()) return text;
+      }
+    }
+  } catch {
+    // fall through to element carriers
+  }
+  for (const key of ['cssText', '_cssText', 'sheetText', '_sheetText', 'resourceText', '_resourceText']) {
+    try {
+      const value = el[key];
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch {
+      // hostile getter: try the next carrier
+    }
+  }
+  return '';
+}
+
+function hostSheetMedia(el) {
+  const media = hostAttr(el, 'media');
+  return media !== null && media.trim() !== '' ? media.trim() : null;
+}
+
+function hostIsStylesheetLink(el) {
+  const rel = hostAttr(el, 'rel');
+  if (rel === null) return false;
+  return rel.toLowerCase().split(/\s+/).filter(Boolean).includes('stylesheet');
+}
+
+function hostWrapMedia(text, media) {
+  if (typeof text !== 'string' || !text.trim()) return text;
+  const query = typeof media === 'string' ? media.trim() : '';
+  if (!query) return text;
+  return `@media ${query} {\n${text}\n}`;
+}
+
+function hostLinkedEntryText(entry) {
+  if (typeof entry === 'string') return entry.trim() ? entry : '';
+  if (!entry || typeof entry !== 'object') return '';
+  const raw = typeof entry.text === 'string' && entry.text.trim()
+    ? entry.text
+    : (typeof entry.cssText === 'string' ? entry.cssText : '');
+  if (!raw.trim()) return '';
+  return hostWrapMedia(raw, entry.media);
+}
+
+function hostWalkElements(doc, visit) {
+  const root = doc && typeof doc === 'object' ? doc : null;
+  if (!root) return;
+  const seen = new Set();
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 100000) {
+    guard += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if (node.nodeType === 1) visit(node);
+    let children = null;
+    try {
+      children = node.childNodes;
+    } catch {
+      children = null;
+    }
+    if (Array.isArray(children) || ArrayBuffer.isView(children)) {
+      for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+    }
+  }
+  if (guard >= 100000 || seen.size <= 1) {
+    try {
+      for (const el of doc.querySelectorAll('style') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+    try {
+      for (const el of doc.querySelectorAll('link') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+  }
+}
+
+// Document-order stylesheet texts for the host-owned single-document resolver:
+// `<style>` element texts and fetched `<link rel="stylesheet">` texts
+// interleaved in document order, then injected entries with no matching link.
+// Mirrors the previous owned collection contract so cascade order, media
+// attributes and injected cssTexts records behave identically.
+function collectHostStylesheetTexts(doc, injectedEntries) {
+  const out = [];
+  if (!doc || typeof doc !== 'object') return out;
+  const injected = Array.isArray(injectedEntries) ? injectedEntries : [];
+  const injectedByKey = new Map();
+  for (const entry of injected) {
+    if (!entry || typeof entry !== 'object') continue;
+    const raw = typeof entry.text === 'string' && entry.text.trim()
+      ? entry.text
+      : (typeof entry.cssText === 'string' ? entry.cssText : '');
+    if (!raw.trim()) continue;
+    for (const key of [entry.href, entry.url]) {
+      if (typeof key === 'string' && key.trim() !== '' && !injectedByKey.has(key)) {
+        injectedByKey.set(key, { text: raw, media: entry.media });
+      }
+    }
+  }
+  const docHrefs = new Set();
+  hostWalkElements(doc, (el) => {
+    const tag = el && typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    if (tag === 'style') {
+      const text = typeof el.textContent === 'string' ? el.textContent : '';
+      if (text.trim()) out.push(hostWrapMedia(text, hostSheetMedia(el)));
+      return;
+    }
+    if (tag !== 'link' || !hostIsStylesheetLink(el)) return;
+    if (hostAttr(el, 'disabled') !== null) return;
+    const href = hostAttr(el, 'href');
+    if (href !== null) docHrefs.add(href);
+    const ownText = hostLinkedSheetText(el);
+    if (ownText.trim()) {
+      out.push(hostWrapMedia(ownText, hostSheetMedia(el)));
+      return;
+    }
+    if (href !== null && injectedByKey.has(href)) {
+      const hit = injectedByKey.get(href);
+      out.push(hostWrapMedia(hit.text, hostSheetMedia(el) || hit.media));
+    }
+  });
+  for (const entry of injected) {
+    const text = hostLinkedEntryText(entry);
+    if (!text) continue;
+    if (typeof entry === 'string') {
+      out.push(text);
+      continue;
+    }
+    const href = typeof entry.href === 'string' ? entry.href : null;
+    const url = typeof entry.url === 'string' ? entry.url : null;
+    if ((href && docHrefs.has(href)) || (url && docHrefs.has(url))) continue;
+    out.push(text);
+  }
+  return out;
+}
+
 export function createAirWebHost(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('createAirWebHost requires an options object');
@@ -498,13 +668,16 @@ export function createAirWebHost(options = {}) {
   const ResizeObserverCtor = resizeObserverService.ResizeObserver;
 
   // M903: computed-style service. Borrowed mode wins when the caller injects
-  // a resolver (`options.styleResolver` or `env.styleResolver`); the mapper
-  // (`options.mapComputedNode` or `env.mapComputedNode`) translates live
-  // nodes to assembly nodes. `options.cssTexts` / `env.cssTexts` feed the
-  // owned resolver in bare-host mode. An injected `options.getComputedStyle`
-  // / `env.getComputedStyle` hook wins over the built-in service entirely
-  // (host style getter hook contract), while the service stays available on
-  // the handle for direct use.
+  // a resolver (`options.styleResolver` or `env.styleResolver`) or a lazy
+  // `getComputedStyleResolver` supplier returns the assembly resolver. Until
+  // that borrowed resolver exists (standalone bare host, or boot game scripts
+  // running before the AIR assembly is created) the host keeps ONE lazy
+  // resolver bound to its own `doc` — the same single document tree — fed
+  // from `cssTexts` plus the document's current `<style>`/`<link>` texts and
+  // invalidated whenever that text set's signature changes. An injected
+  // `options.getComputedStyle` / `env.getComputedStyle` hook wins over the
+  // built-in service entirely, while the service stays available on the
+  // handle for direct use.
   const injectedComputedHook = typeof options.getComputedStyle === 'function'
     ? options.getComputedStyle
     : (env.getComputedStyle && typeof env.getComputedStyle === 'function'
@@ -525,20 +698,83 @@ export function createAirWebHost(options = {}) {
   // borrowed resolver that only exists after host creation (boot's assembly
   // resolver); `getComputedCssTexts` supplies fetched stylesheet texts
   // (boot's ordered cssTexts, link sheets included) that arrive after the
-  // initial fetch. Both are re-polled by the service on every resolve.
+  // initial fetch. Both are re-polled on every resolve.
   const lazyComputedResolver = typeof options.getComputedStyleResolver === 'function'
     ? options.getComputedStyleResolver
     : (typeof env.getComputedStyleResolver === 'function' ? env.getComputedStyleResolver : null);
   const lazyComputedCssTexts = typeof options.getComputedCssTexts === 'function'
     ? options.getComputedCssTexts
     : (typeof env.getComputedCssTexts === 'function' ? env.getComputedCssTexts : null);
+
+  // Host-owned single-document resolver fallback: created lazily, reused for
+  // the host lifetime, rules rebuilt whenever the document style text set
+  // changes (style textContent edit, style add/remove, late cssTexts fetch).
+  let hostDocumentResolver = null;
+  let hostDocumentRuleSignature = null;
+  let hostCssTextsOverride = null;
+  function hostInjectedCssTexts() {
+    if (hostCssTextsOverride !== null) return hostCssTextsOverride.slice();
+    let lazyTexts = [];
+    if (lazyComputedCssTexts) {
+      try {
+        const supplied = lazyComputedCssTexts();
+        if (Array.isArray(supplied)) lazyTexts = supplied;
+      } catch {
+        lazyTexts = [];
+      }
+    }
+    return computedCssTexts.concat(lazyTexts);
+  }
+  function getHostDocumentResolver() {
+    if (!hostDocumentResolver) {
+      hostDocumentResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
+      hostDocumentRuleSignature = null;
+    }
+    const texts = collectHostStylesheetTexts(doc, hostInjectedCssTexts());
+    const signature = texts.join('\n---\n');
+    if (signature !== hostDocumentRuleSignature) {
+      const compiled = compileCssTextsToRules(texts);
+      hostDocumentResolver.setRules(compiled.rules);
+      const keyframes = compiled.keyframes || (compiled.stats && compiled.stats.keyframes);
+      hostDocumentResolver.setKeyframes(keyframes || []);
+      hostDocumentRuleSignature = signature;
+    }
+    return hostDocumentResolver;
+  }
+  let getResolverForService = null;
+  if (borrowedStyleResolver) {
+    if (lazyComputedResolver) {
+      getResolverForService = () => {
+        let supplied = null;
+        try {
+          supplied = lazyComputedResolver();
+        } catch {
+          supplied = null;
+        }
+        return supplied && typeof supplied === 'object' ? supplied : borrowedStyleResolver;
+      };
+    }
+  } else {
+    getResolverForService = () => {
+      if (lazyComputedResolver) {
+        let supplied = null;
+        try {
+          supplied = lazyComputedResolver();
+        } catch {
+          supplied = null;
+        }
+        if (supplied && typeof supplied === 'object') return supplied;
+      }
+      return getHostDocumentResolver();
+    };
+  }
   const computedStyleService = createComputedStyleService({
     doc,
     getViewport: getViewportCopy,
     resolver: borrowedStyleResolver,
     mapNode: borrowedNodeMapper,
     cssTexts: computedCssTexts,
-    getResolver: lazyComputedResolver,
+    getResolver: getResolverForService,
     getCssTexts: lazyComputedCssTexts,
     uaDefaults: options.uaDefaults,
   });
@@ -1212,6 +1448,9 @@ export function createAirWebHost(options = {}) {
     try { timerService.dispose(); } catch { /* ignore */ }
     try { mediaTracker.clear(); } catch { /* ignore */ }
     try { computedStyleService.dispose(); } catch { /* ignore */ }
+    hostDocumentResolver = null;
+    hostDocumentRuleSignature = null;
+    hostCssTextsOverride = null;
     try { resizeObserverService.dispose(); } catch { /* ignore */ }
     if (doc._eventErrorHandler === docEventErrorHandler) {
       doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
@@ -1244,7 +1483,10 @@ export function createAirWebHost(options = {}) {
     computedStyleService,
     attachStyleResolver: (resolver, mapper) => computedStyleService.attachResolver(resolver, mapper),
     detachStyleResolver: () => computedStyleService.detachResolver(),
-    setComputedCssTexts: (texts) => computedStyleService.setCssTexts(texts),
+    setComputedCssTexts: (texts) => {
+      hostCssTextsOverride = Array.isArray(texts) ? texts.slice() : [];
+      computedStyleService.setCssTexts(texts);
+    },
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,
     setInterval: timerService.setInterval,

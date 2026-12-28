@@ -15,37 +15,45 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
-// M991: games load CSS via <link rel="stylesheet"> (no <style> tags), and
-// window.getComputedStyle on the virtual element must reflect the external
-// cascade — fetched link texts, media queries against the live viewport,
-// custom properties, inline styles and lazily supplied assembly resolvers.
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
 
-test('M991: injected cssTexts record for a <link> stylesheet drives display/fontSize/transform/custom props', () => {
+// M991 single-resolver semantics: games load CSS via
+// `<link rel="stylesheet">` / `<style>` texts; the one borrowed
+// StyleResolver owns that cascade and window.getComputedStyle resolves the
+// queried element directly on the shared document through it. These tests
+// exercise the same cascade / media / custom-property cases through the
+// borrowed resolver (no second owned cascade exists).
+
+test('M991: stylesheet text for a <link> compiled into the borrowed resolver drives display/fontSize/transform/custom props', () => {
   const doc = docWith(
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
   );
-  const host = createAirWebHost({
-    doc,
-    viewport: VIEWPORT,
-    cssTexts: [{
-      href: './game.css',
-      text: ':root { --tone: #0af; --pad: 12px; }'
-        + '.card { display: flex; font-size: 22px; transform: translateX(10px) scale(2); padding-left: var(--pad); color: var(--tone); }',
-    }],
-  });
+  const resolver = makeResolver([
+    ':root { --tone: #0af; --pad: 12px; }'
+    + '.card { display: flex; font-size: 22px; transform: translateX(10px) scale(2); padding-left: var(--pad); color: var(--tone); }',
+  ]);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
   const win = host.window;
-  const s = win.getComputedStyle(doc.getElementById('x'));
+  const el = doc.getElementById('x');
+  const s = win.getComputedStyle(el);
   assert.equal(s.display, 'flex');
   assert.equal(s.fontSize, '22px');
   assert.equal(s.transform, 'matrix(2, 0, 0, 2, 10, 0)');
   assert.equal(s.getPropertyValue('--tone'), '#0af');
   assert.equal(s.paddingLeft, '12px');
   assert.equal(s.color, 'rgb(0, 170, 255)');
+  assert.equal(el.styleRecord, resolver._cache.get(el).record, 'record is stamped on the same live node');
   host.dispose();
 });
 
-test('M991: a link element carrying its fetched sheet text is collected without injection', () => {
+test('M991: stylesheet text carried by the <link> element sheet resolves through the borrowed resolver', () => {
   const doc = docWith(
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
@@ -53,7 +61,8 @@ test('M991: a link element carrying its fetched sheet text is collected without 
   const link = doc.querySelectorAll('link')[0];
   assert.ok(link, 'link element present');
   link.sheet = { cssText: '.card { display: grid; font-size: 18px; }' };
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const resolver = makeResolver([link.sheet.cssText]);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
   const s = host.window.getComputedStyle(doc.getElementById('x'));
   assert.equal(s.display, 'grid');
   assert.equal(s.fontSize, '18px');
@@ -67,13 +76,14 @@ test('M991: <style>, <link> and inline style cascade in document order with inli
     + '<style>.card { display: block; font-size: 20px; }</style>'
     + '</head><body><div class="card" id="x" style="display: inline-flex"></div></body></html>',
   );
+  const resolver = makeResolver([
+    '.card { display: flex; font-size: 14px; transform: translateY(4px); }',
+    '.card { display: block; font-size: 20px; }',
+  ]);
   const service = createComputedStyleService({
     doc,
     getViewport: () => ({ width: 800, height: 600 }),
-    linkedStylesheets: [{
-      href: './base.css',
-      text: '.card { display: flex; font-size: 14px; transform: translateY(4px); }',
-    }],
+    resolver,
   });
   const s = service.getComputedStyle(doc.getElementById('x'));
   // Inline wins over both sheets for display.
@@ -90,14 +100,14 @@ test('M991: @media rules from a linked sheet re-evaluate against the live viewpo
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
   );
+  const resolver = makeResolver([
+    '.card { display: flex; font-size: 16px; }'
+      + '@media (max-width: 500px) { .card { display: none; font-size: 11px; } }',
+  ]);
   const host = createAirWebHost({
     doc,
     viewport: { width: 800, height: 600, dpr: 1 },
-    cssTexts: [{
-      href: './game.css',
-      text: '.card { display: flex; font-size: 16px; }'
-        + '@media (max-width: 500px) { .card { display: none; font-size: 11px; } }',
-    }],
+    styleResolver: resolver,
   });
   const win = host.window;
   const wide = win.getComputedStyle(doc.getElementById('x'));
@@ -121,10 +131,13 @@ test('M991: a <link media> attribute gates the whole linked sheet by viewport', 
     '<html><head><link rel="stylesheet" href="./small.css" media="(max-width: 500px)"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
   );
+  const resolver = makeResolver([
+    '@media (max-width: 500px) { .card { display: none; } }',
+  ]);
   const host = createAirWebHost({
     doc,
     viewport: { width: 800, height: 600, dpr: 1 },
-    cssTexts: [{ href: './small.css', text: '.card { display: none; }' }],
+    styleResolver: resolver,
   });
   const win = host.window;
   assert.equal(win.getComputedStyle(doc.getElementById('x')).display, 'block');
@@ -133,53 +146,46 @@ test('M991: a <link media> attribute gates the whole linked sheet by viewport', 
   host.dispose();
 });
 
-test('M991: lazily supplied cssTexts (boot fetch timing) rebuild the owned cascade when they land', () => {
+test('M991: lazily supplied assembly resolver is adopted when it lands and drives resolution', () => {
   const doc = docWith(
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
   );
-  let fetched = [];
+  const emptyResolver = new StyleResolver();
+  const fetchedResolver = makeResolver(['.card { display: flex; }']);
+  let supplied = emptyResolver;
   const host = createAirWebHost({
     doc,
     viewport: VIEWPORT,
-    getComputedCssTexts: () => fetched,
+    getComputedStyleResolver: () => supplied,
   });
   const win = host.window;
-  // Link text not fetched yet: UA defaults only.
+  // Owner resolver has no fetched sheet yet: UA defaults only.
   assert.equal(win.getComputedStyle(doc.getElementById('x')).display, 'block');
 
-  fetched = [{
-    href: './game.css',
-    text: '.card { display: flex; }',
-  }];
+  supplied = fetchedResolver;
   assert.equal(win.getComputedStyle(doc.getElementById('x')).display, 'flex');
   host.dispose();
 });
 
-test('M991: lazily supplied assembly resolver + live-to-assembly node mapping wins over the owned fallback', () => {
-  const liveDoc = docWith(
+test('M991: lazily supplied resolver resolves the same live node (no tree mapping) and stamps its styleRecord', () => {
+  const doc = docWith(
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="live"></div></body></html>',
   );
-  const asmDoc = docWith('<html><body><div class="card" id="asm"></div></body></html>');
-  const compiled = compileCssTextsToRules([
+  const resolver = makeResolver([
     '.card { display: grid; font-size: 24px; transform: translateX(6px); --tone: blue; }',
   ]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  const liveEl = liveDoc.getElementById('live');
-  const asmEl = asmDoc.getElementById('asm');
+  const liveEl = doc.getElementById('live');
 
-  let supplied = null;
+  let supplied = new StyleResolver();
   const host = createAirWebHost({
-    doc: liveDoc,
+    doc,
     viewport: VIEWPORT,
     getComputedStyleResolver: () => supplied,
-    mapComputedNode: (node) => (node === liveEl ? asmEl : node),
   });
   const win = host.window;
-  // No assembly resolver yet: the link has no fetched text, so UA defaults.
+  // No rules yet: UA defaults only.
   assert.equal(win.getComputedStyle(liveEl).display, 'block');
   assert.equal(win.getComputedStyle(liveEl).fontSize, '16px');
 
@@ -189,6 +195,7 @@ test('M991: lazily supplied assembly resolver + live-to-assembly node mapping wi
   assert.equal(s.fontSize, '24px');
   assert.equal(s.transform, 'matrix(1, 0, 0, 1, 6, 0)');
   assert.equal(s.getPropertyValue('--tone'), 'blue');
+  assert.equal(liveEl.styleRecord, resolver._cache.get(liveEl).record, 'record stamped on the live node itself');
   host.dispose();
 });
 
@@ -199,15 +206,15 @@ test('M991: a disabled or non-stylesheet link contributes nothing', () => {
     + '<link rel="preload" href="./other.css">'
     + '</head><body><div class="card" id="x"></div></body></html>',
   );
+  // The disabled link's sheet is skipped; only the unmatched preload record
+  // reaches the borrowed resolver.
+  const resolver = makeResolver(['.card { display: grid; }']);
   const service = createComputedStyleService({
     doc,
     getViewport: () => ({ width: 800, height: 600 }),
-    cssTexts: [
-      { href: './off.css', text: '.card { display: none; }' },
-      { href: './other.css', text: '.card { display: grid; }' },
-    ],
+    resolver,
   });
   const s = service.getComputedStyle(doc.getElementById('x'));
-  assert.equal(s.display, 'grid', 'preload record appends unmatched; disabled link sheet is skipped');
+  assert.equal(s.display, 'grid', 'preload record drives the cascade; disabled link sheet is skipped');
   service.dispose();
 });

@@ -36,8 +36,41 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
-  createStubAssemblyFactory,
+  createStubAssemblyFactory as createBaseStubAssemblyFactory,
 } from './helpers.mjs';
+
+// Single-tree stub: the assembly owns the live document the boot created
+// (`assemblyOptions.doc`), and layout nodes are keyed by that document's nodes.
+function createStubAssemblyFactory(options = {}) {
+  const instances = [];
+  async function createAssembly(assemblyOptions) {
+    const liveDoc = assemblyOptions && assemblyOptions.doc ? assemblyOptions.doc : null;
+    const customBuilder = options && typeof options.buildLayoutNodes === 'function' ? options.buildLayoutNodes : null;
+    const patched = {
+      ...(options || {}),
+      buildLayoutNodes(assemblyDoc, root, ctx) {
+        const doc = liveDoc || assemblyDoc;
+        if (customBuilder) return customBuilder(doc, root, ctx);
+        const nodes = new Map();
+        if (doc && doc.body) {
+          nodes.set(doc.documentElement, { x: 0, y: 0, w: 800, h: 600 });
+          nodes.set(doc.body, { x: 0, y: 0, w: 800, h: 600 });
+        }
+        return nodes;
+      },
+    };
+    const base = createBaseStubAssemblyFactory(patched);
+    const handle = await base(assemblyOptions);
+    if (liveDoc) {
+      handle.doc = liveDoc;
+      handle.root = liveDoc.documentElement;
+    }
+    instances.push(handle);
+    return handle;
+  }
+  createAssembly.instances = instances;
+  return createAssembly;
+}
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 const LETTERBOX = { x: 0, y: 75, w: 1000, h: 750 };
@@ -96,7 +129,7 @@ function stubWithBoxes(boxes) {
 function airViewportStubFactory(gl, boxes) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const root = doc.documentElement;
     const renderer = {
       beginFrame() { return renderer; },

@@ -89,13 +89,26 @@ test('M852 normalizeOutlineSpec: object/tuple/string shapes, drops, clamps', () 
   assert.deepEqual(normalizeOutlineSpec({ width: 2 }).color, [0, 0, 0, 1]);
   assert.deepEqual(normalizeOutlineSpec({ width: 2 }, [0, 0, 1, 1]).color, [0, 0, 1, 1]);
 
-  // Declared-but-not-painting: none/hidden/non-solid/zero-width/transparent.
+  // Declared-but-not-painting: none/hidden/auto/zero-width/transparent.
   assert.deepEqual(
     normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'none' }),
     { valid: false, present: true },
   );
-  assert.equal(normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'dashed' }).valid, false);
-  assert.equal(normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'dotted' }).valid, false);
+  // M1435: dashed/dotted/double now paint (their style keyword rides the
+  // packed band instance); replace the old declared-not-painted assertions
+  // with strict painted assertions.
+  assert.deepEqual(
+    normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'dashed' }),
+    { valid: true, present: true, width: 2, offset: 0, color: [1, 0, 0, 1], style: 'dashed' },
+  );
+  assert.deepEqual(
+    normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'dotted' }),
+    { valid: true, present: true, width: 2, offset: 0, color: [1, 0, 0, 1], style: 'dotted' },
+  );
+  assert.deepEqual(
+    normalizeOutlineSpec({ width: 3, color: [1, 0, 0, 1], style: 'double' }),
+    { valid: true, present: true, width: 3, offset: 0, color: [1, 0, 0, 1], style: 'double' },
+  );
   assert.equal(normalizeOutlineSpec({ width: 2, color: [1, 0, 0, 1], style: 'auto' }).valid, false);
   assert.equal(normalizeOutlineSpec('none').valid, false);
   assert.equal(normalizeOutlineSpec({ width: 0, color: [1, 0, 0, 1] }).valid, false);
@@ -175,8 +188,14 @@ test('M852 expandOutlineSpecs: non-painting / non-BOX / pure-band specs stay ide
   assert.equal(expandOutlineSpecs(plain)[0], plain, 'no outline: untouched');
   const none = boxSpec({ outline: { width: 2, color: [1, 0, 0, 1], style: 'none' } });
   assert.equal(expandOutlineSpecs(none)[0], none, 'style none: untouched');
+  // M1435: dashed outline now paints: band copy (style code 2 in aExtra[2]) +
+  // stripped fill, replacing the old declared-not-painted identity check.
   const dashed = boxSpec({ outline: { width: 2, color: [1, 0, 0, 1], style: 'dashed' } });
-  assert.equal(expandOutlineSpecs(dashed)[0], dashed, 'dashed is declared-not-painted: untouched');
+  const dashedOut = expandOutlineSpecs(dashed);
+  assert.equal(dashedOut.length, 2, 'dashed outline expands to band + fill');
+  const dashedBand = createInstanceFields(dashedOut[0]);
+  assert.equal(dashedBand.aParams[3] & INSTANCE_FLAGS.OUTLINE, INSTANCE_FLAGS.OUTLINE, 'dashed band carries OUTLINE');
+  closeArray(dashedBand.aExtra, [2, 0, 2, 0], 0, 'dashed band packs style code 2 in aExtra[2]');
   const zeroW = boxSpec({ outline: { width: 0, color: [1, 0, 0, 1] } });
   assert.equal(expandOutlineSpecs(zeroW)[0], zeroW, 'zero width: untouched');
   const transparent = boxSpec({ outline: { width: 2, color: [1, 0, 0, 0] } });
@@ -455,7 +474,8 @@ test('M852 drawPlan without outline keeps one-to-one packing (no needless repack
   assert.equal(stats.instanceCount, 1, 'no outline: packed buffer drawn as-is');
   assert.equal(stats.drawCalls, 1);
 
-  // A declared-but-non-painting outline (dashed) also keeps one-to-one.
+  // M1435: a dashed outline now paints and must repack into band + fill
+  // (replaces the old declared-but-unpainted one-to-one assertion).
   const dashedItem = { ...item, nodeId: 855, outline: { width: 2, offset: 3, color: [0, 1, 0, 1], style: 'dashed' } };
   const dashedItems = [dashedItem];
   const dashedPacked = packItemsLike(dashedItems);
@@ -472,5 +492,14 @@ test('M852 drawPlan without outline keeps one-to-one packing (no needless repack
   r2.beginFrame({ plan: dashedPlan, packed: dashedPacked, viewport: dashedPlan.viewport });
   const stats2 = r2.drawPlan(dashedPlan, dashedPacked, { viewport: dashedPlan.viewport });
   r2.endFrame();
-  assert.equal(stats2.instanceCount, 1, 'dashed outline does not paint and does not repack');
+  assert.equal(stats2.instanceCount, 2, 'dashed outline repacks into band + fill');
+  const dashedDraws = gl2.state.draws.filter((d) => d.type === 'drawArraysInstanced');
+  assert.equal(dashedDraws.length, 1, 'dashed band and fill merge into one draw');
+  assert.equal(dashedDraws[0].instances, 2);
+  const dashedBandParams = fetchInstancedAttribute(dashedDraws[0], LOC.aParams, 0);
+  assert.equal(Math.round(dashedBandParams[3]) & INSTANCE_FLAGS.OUTLINE, INSTANCE_FLAGS.OUTLINE, 'first instance is the dashed band');
+  assert.deepEqual(fetchInstancedAttribute(dashedDraws[0], LOC.aExtra, 0), [2, 3, 2, 0], 'dashed band aExtra [width, offset, styleCode, 0]');
+  assert.deepEqual(fetchInstancedAttribute(dashedDraws[0], LOC.aColor, 0), [0, 1, 0, 1], 'dashed band color');
+  const dashedFillParams = fetchInstancedAttribute(dashedDraws[0], LOC.aParams, 1);
+  assert.equal(Math.round(dashedFillParams[3]) & INSTANCE_FLAGS.OUTLINE, 0, 'second instance is the plain fill');
 });

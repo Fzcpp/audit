@@ -99,10 +99,11 @@ test('real AIR1 layout boxes feed air-input hit testing so pointer clicks reach 
     assert.equal(rect.height, 40);
     assert.equal(btn.clientWidth, 100);
     assert.equal(btn.clientHeight, 40);
+    assert.equal(boot.runtimeHandle.doc, boot.doc, 'single tree: runtime document is the live game document');
     const layoutStats = boot.layout.getStats();
     assert.ok(layoutStats.captures >= 1);
     assert.ok(layoutStats.hits >= 1);
-    assert.ok(layoutStats.pairedNodes >= 3);
+    assert.ok(layoutStats.runtimeHits >= 1, 'single-tree runtime box query hits for the live node');
 
     const cx = rect.x + rect.width / 2;
     const cy = rect.y + rect.height / 2;

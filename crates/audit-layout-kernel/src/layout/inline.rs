@@ -47,30 +47,37 @@ fn no_break_before_fast(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '%')
     } else {
+        // M1430：与 text.rs NO_BREAK_BEFORE 对齐（含 〗〙〛｡｣’” 及 ー々ゝゞヽヾ小假名促音・）。
         matches!(ch,
             '。' | '、' | '，' | '．' | '：' | '；' | '！' | '？' | '）' | '］' | '｝'
-            | '〉' | '》' | '」' | '』' | '】' | '〕' | '…' | '‥' | '％' | '‰' | '℃')
+            | '〉' | '》' | '」' | '』' | '】' | '〕' | '〗' | '〙' | '〛' | '｡' | '｣'
+            | '…' | '‥' | '％' | '‰' | '℃' | '’' | '”'
+            | 'ー' | '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'
+            | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ'
+            | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ' | '・')
     }
 }
 
 #[inline]
 fn no_break_after_fast(ch: char) -> bool {
     if ch.is_ascii() {
-        matches!(ch, '(' | '[' | '{')
+        matches!(ch, '(' | '[' | '{' | '<')
     } else {
-        matches!(ch, '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔')
+        // M1430：与 text.rs NO_BREAK_AFTER 对齐（含 〖〘〚｢‘“）。
+        matches!(ch, '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔' | '〖' | '〘' | '〚' | '｢' | '‘' | '“')
     }
 }
 
 #[inline]
 pub(super) fn ascii_can_break_between_fast(prev: u8, cur: u8) -> bool {
+    // M1430：prev=='<' 与 slow 一致（NO_BREAK_AFTER 含 <，慢路 can_break_between 挡 ascii 对）。
     if matches!(prev, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
         || matches!(cur, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
     {
         return true;
     }
     if matches!(cur, b',' | b'.' | b':' | b';' | b'!' | b'?' | b')' | b']' | b'}' | b'%')
-        || matches!(prev, b'(' | b'[' | b'{')
+        || matches!(prev, b'(' | b'[' | b'{' | b'<')
     {
         return false;
     }
@@ -86,7 +93,7 @@ pub(super) fn can_break_between_fast(prev: char, cur: char) -> bool {
             return true;
         }
         if matches!(cur, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '%')
-            || matches!(prev, '(' | '[' | '{')
+            || matches!(prev, '(' | '[' | '{' | '<')
         {
             return false;
         }
@@ -1857,5 +1864,20 @@ mod tests {
             assert_eq!(no_break_before_fast(ch), super::text::NO_BREAK_BEFORE.contains(ch), "bmp nbb {:#x}", code);
             assert_eq!(no_break_after_fast(ch), super::text::NO_BREAK_AFTER.contains(ch), "bmp nba {:#x}", code);
         }
+    }
+
+    // M1430：默认快路（WASM_BODY3_FAST）同样禁止行首小假名等非起头字符。
+    #[test]
+    fn fast_path_nonstarters_cannot_start_line() {
+        for ch in ['ー', '々', 'ぁ', 'っ', '・'] {
+            assert!(!can_break_between_fast('汉', ch), "fast break before {:#x}", ch as u32);
+            assert!(!can_break_between('汉', ch), "slow break before {:#x}", ch as u32);
+        }
+        for ch in ['中', 'あ'] {
+            assert!(can_break_between_fast('汉', ch), "fast break before {:#x}", ch as u32);
+        }
+        assert!(!can_break_between_fast('“', '汉'));
+        assert!(!can_break_between_fast('‘', '汉'));
+        assert!(!can_break_between_fast('<', 'a'));
     }
 }

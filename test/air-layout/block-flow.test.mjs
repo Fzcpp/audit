@@ -1,7 +1,63 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, charMeasurer } from './helpers.mjs';
+import { el, text, layout } from './helpers.mjs';
 import { layoutTree, createJsLayout } from '../../src/air-layout/js-layout.mjs';
+import { layoutText } from '../../src/air-font/text-layout.mjs';
+import { TEXT_ALIGN } from '../../src/air-contracts/style-contract.mjs';
+
+// M1437: real air-font layoutText measurer with deterministic synthetic
+// advances (space 0.28em, lowercase/other 0.5em, uppercase 0.62em, digits
+// 0.55em, CJK/full-width 1em) — pure arithmetic, identical on every
+// platform/CI, no OS font files.
+const WS_NAMES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'pre-wrap'];
+function realAdvance(face, cp) {
+  if (cp >= 0x2e80) return face.sizePx;
+  if (cp === 0x20) return face.sizePx * 0.28;
+  if (cp >= 0x41 && cp <= 0x5a) return face.sizePx * 0.62;
+  if (cp >= 0x30 && cp <= 0x39) return face.sizePx * 0.55;
+  return face.sizePx * 0.5;
+}
+function makeRealMeasurer() {
+  const calls = [];
+  const fn = (input) => {
+    calls.push(input);
+    const style = input.style || {};
+    const sizePx = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    const lineHeightPx = Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : 20;
+    const ta = style.textAlign;
+    const textAlign = ta === TEXT_ALIGN.CENTER ? 'center'
+      : (ta === TEXT_ALIGN.RIGHT || ta === TEXT_ALIGN.END) ? 'right' : 'left';
+    const wsRaw = style.whiteSpace;
+    const whiteSpace = typeof wsRaw === 'string'
+      ? (wsRaw === 'break-spaces' ? 'pre-wrap' : wsRaw)
+      : (WS_NAMES[wsRaw] || 'normal');
+    const mw = Number.isFinite(input.maxWidth) ? input.maxWidth : input.availableWidth;
+    const r = layoutText({
+      text: String(input.text ?? ''),
+      font: { sizePx },
+      letterSpacing: Number.isFinite(style.letterSpacing) ? style.letterSpacing : 0,
+      lineHeightPx,
+      whiteSpace,
+      textAlign,
+      ...(Number.isFinite(mw) && mw >= 0 ? { maxWidth: mw } : {}),
+      metricsProvider: {
+        getAdvance: realAdvance,
+        getMetrics: () => ({ ascentPx: 0.88 * sizePx, descentPx: 0.12 * sizePx, lineGapPx: 0 }),
+        getKern: () => 0,
+      },
+    });
+    return {
+      width: r.width,
+      height: r.height,
+      lines: r.lines.map((l) => ({ x: l.x, y: l.y, w: l.width, h: l.height })),
+    };
+  };
+  fn.calls = calls;
+  return fn;
+}
+const ADV = { space: (s) => s * 0.28, lower: (s) => s * 0.5, upper: (s) => s * 0.62, digit: (s) => s * 0.55, cjk: (s) => s };
+const LH = Math.fround(19.2); // default StyleRecord line-height at 16px
+const approx = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 
 test('block flow: auto width fills containing block, children stack vertically', () => {
   const a = el({ height: 50 });
@@ -160,21 +216,43 @@ test('inline-block shrink-to-fit width when width is auto', () => {
 });
 
 test('inline text + inline-block mix wraps between runs', () => {
-  const measureTextRun = charMeasurer(10, 20);
+  const measureTextRun = makeRealMeasurer();
   const t1 = text('ab');
   const ib = el({ display: 'inline-block', width: 30, height: 20 });
   const t2 = text('cd');
   const ib2 = el({ display: 'inline-block', width: 40, height: 20 });
   const root = el({ width: 100 }, [t1, ib, t2, ib2]);
   const res = layout(root, { measureTextRun });
-  assert.deepEqual([res.nodes.get(t1).x, res.nodes.get(t1).w, res.nodes.get(t1).h], [0, 20, 20]);
-  assert.equal(res.nodes.get(ib).x, 20);
-  assert.equal(res.nodes.get(t2).x, 50);
+  const abW = 2 * ADV.lower(16); // 'ab' at 2 * 0.5em(16)
+  assert.deepEqual([res.nodes.get(t1).x, res.nodes.get(t1).w, res.nodes.get(t1).h], [0, abW, LH]);
+  assert.ok(approx(res.nodes.get(ib).x, abW), `ib x ${res.nodes.get(ib).x}`);
+  assert.ok(approx(res.nodes.get(t2).x, abW + 30), `t2 x ${res.nodes.get(t2).x}`);
   assert.equal(res.nodes.get(ib2).x, 0);
   assert.equal(res.nodes.get(ib2).y, 20);
   assert.equal(res.nodes.get(root).h, 40);
   assert.equal(res.stats.measuredTextNodes, 2);
   assert.equal(measureTextRun.calls.length, 2);
+});
+
+test('M1437 real metrics: mixed CJK+Latin run advances CJK at 1em, Latin at 0.5em (not uniform 10px)', () => {
+  const m = makeRealMeasurer();
+  const t = text('ab中文cd');
+  const root = el({ width: 400 }, [t]);
+  const res = layout(root, { measureTextRun: m });
+  const tb = res.nodes.get(t);
+  const mixedW = 4 * ADV.lower(16) + 2 * ADV.cjk(16); // ab cd lowercase + 2 CJK
+  assert.ok(approx(tb.w, mixedW), `mixed width ${tb.w} === ${mixedW}`);
+  assert.ok(!approx(tb.w, 6 * 10), 'uniform 10px/glyph would give 60');
+  assert.deepEqual(tb.lines.map((l) => [l.x, l.y, l.w, l.h]), [[0, 0, mixedW, LH]]);
+});
+
+test('M1437 real metrics: uppercase and digit advances differ from lowercase on the same run', () => {
+  const m = makeRealMeasurer();
+  const t = text('AB12');
+  const root = el({ width: 400 }, [t]);
+  const res = layout(root, { measureTextRun: m });
+  const expected = 2 * ADV.upper(16) + 2 * ADV.digit(16);
+  assert.ok(approx(res.nodes.get(t).w, expected), `upper+digit width ${res.nodes.get(t).w} === ${expected}`);
 });
 
 test('display:inline element ignores width/height and shrink-wraps content', () => {
