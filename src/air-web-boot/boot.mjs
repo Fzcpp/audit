@@ -20,7 +20,7 @@
  * half-scrubbing pass-through reads) and `boot.now()` / `boot.getVirtualTime()`
  * read the pinned instant (unseeded `virtualTime: true` pins on its first
  * read and virtual `options.virtualTime` also pins webhost `performance.now`
- * even when `options.clock` is set). In virtual dom-ui mode any changed tick instant
+ * even when `options.clock` is set). In virtual mode any changed tick instant
  * (forward advance or deliberate rewind scrub) marks the root STYLE dirty
  * before the assembly frame so time-based styling re-resolves at the new
  * instant instead of hitting the runtime clean shortcut; identical-instant
@@ -73,9 +73,8 @@
  *   7b. Collect `<style>` texts and `<link rel="stylesheet">` sheets in document order after
  *      scripts (reusing the prefetched texts for unchanged external URLs, fetching new ones) and
  *      feed the combined list to the assembly.
- *   8. Resolve the pipeline mode: explicit `options.mode` (`dom-ui`, `canvas2d`, `webgl2-3d`)
- *      or `'auto'` detection from the canvas backend (webgl2 passthrough -> webgl2-3d, any
- *      canvas / 2D context -> canvas2d, otherwise dom-ui).
+ *   8. Pipeline mode is fixed to the unified WebGL2 scene-pass pipeline (`PIPELINE_MODE =
+ *      'webgl2'`); legacy `options.mode` values are accepted but ignored.
  *   9. Create the air-input bridge over `doc` connected to `platform.onInput` (hit testing via
  *      the layout feedback provider).
  *  10. Create the AIR1 runtime assembly (`createAir1RuntimeAssembly`) for the page DOM UI using
@@ -93,56 +92,36 @@
  *      `resourceMap` caller entries seed the live
  *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
  *      Explicit host options (`contextAttributes`, `canvas`, `gl`) are validated and forwarded
- *      to host creation. For `canvas2d` also create the air-canvas-host texture presenter.
+ *      to host creation. The air-canvas-host texture presenter is created eagerly for a 2d
+ *      main canvas (or an unbound canvas when the caller supplied presenter intent).
  *  10b. Optional WebAudio shim: `options.audio` / `options.installAudio` (boolean or shim options
  *      object, `false`/`enabled:false` opts out) creates `air-audio` `createAudioShim()` and
  *      installs its `AudioContext` / `webkitAudioContext` globals on the webhost virtual window
  *      before game scripts run; `dispose()` closes contexts and uninstalls the globals.
- *  14b. Initial layout + resize notification (canvas2d / webgl2-3d, `options.notifyResizeOnInit`
+ *  14b. Initial layout + resize notification (when a main canvas exists, `options.notifyResizeOnInit`
  *      not `false`): run the layout engine once over the assembly document so the layout
  *      feedback provider reports real boxes, then dispatch a `resize` event on the virtual
  *      window (listeners + `onresize`). Scripts that sized their canvas from `clientWidth`
  *      before the assembly existed re-size it to the viewport here; `boot.initialLayout` /
  *      diagnostics `initialLayout` record `{ mode, layoutRan, resizeNotified }`.
  *
- * Pipeline modes (frame ordering in `render(timestamp)`):
- *   - dom-ui: drain queued game rAF/timers -> `assembly.renderFrame(timestamp)`. The AIR1
- *     assembly is the UI renderer for the original DOM page (renderer clears to background).
- *   - canvas2d: drain queued game rAF/timers -> presenter upload of the main game canvas
- *     (dirty-version driven) -> `assembly.renderFrame(timestamp)`. Inside the assembly frame the
- *     renderer `drawPlan` is wrapped: when the draw view carries render-plan items, the plan is
- *     split at the leading root (`html`/`body`) element prefix so the root page background is
- *     drawn first, the game canvas texture is presented over it, and the remaining DOM UI items
- *     draw on top (matching the original `<canvas>` child paint order); a root-only plan draws
- *     its root prefix, presents, and skips the empty suffix; without a root prefix the texture
- *     presents right after the clear, before the UI draw. The draw hook is
- *     `options.present(ctx)`, `options.drawGameTexture` via `presenter.draw({ drawFn, ... })`, a
- *     renderer `drawTextureQuad`/`compositeLayer`, or the presenter's built-in GL textured-quad
- *     draw `presenter.draw(presentCtx)` when the presenter exposes built-in draw capability
- *     (`drawBuiltIn`/`drawQuad`/`present`) and a shared GL context exists; without any of these
- *     (no presenter, no GL, not ready, or a custom presenter without built-in draw) the present
- *     step is reported as skipped in frame diagnostics. Renderers without a `drawPlan` method
- *     fall back to presenting inside the wrapped `beginFrame` after the clear.
- *   - webgl2-3d: game and AIR1 share the host WebGL2 context (`getSharedWebGLContext()` /
- *     `canvasBackend` passthrough). The shared native context's texture-source upload methods
- *     (`texImage2D` / `texSubImage2D` / `texImage3D` / `texSubImage3D`) are wrapped so virtual
- *     canvas sources (`VElement`) are swapped for their canvas-backend host backing canvas;
- *     M990: the shared context's `viewport()` is proxied so the game's default-framebuffer
- *     viewport lands in the primary virtual canvas's layout rect (letterbox) inside the
- *     full-viewport native buffer, and the owning canvas's `width`/`height` writes sync the
- *     native backing size; AIR's own passes bypass the proxy;
- *     `start()`/`render()` drive the assembly overlay with `clear: false` injected into
- *     `renderer.beginFrame` (unless `options.clearOnWebGL2: true`), so the game's 3D frame is
- *     preserved under the DOM UI overlay. M810 (M792): the single per-tick game-frame drain
- *     is deferred into the wrapped `drawPlan` split (root prefix -> game pass -> suffix,
- *     the same root-prefix split as canvas2d), so the opaque html/body background no longer
- *     covers the 3D `#stage` canvas; the drain stays once-per-tick (a second drawPlan in
- *     the same tick never re-runs it) and a renderer without `drawPlan` falls back to the
- *     pre-assembly drain position. The boot composite hook also delegates `snapshot(ctx)`
- *     (M810, unblocking the M765 pre-draw segmented backdrop path): an explicit caller
- *     `snapshot()` wins verbatim, otherwise the boot-owned default pipeline snapshots
- *     segment-scoped backdrop items, and segment-less requests return `null` so the runtime
- *     falls back to its classic composite-present pair.
+ * Pipeline (frame ordering in `render(timestamp)`):
+ *   The boot has a single pipeline (`PIPELINE_MODE = 'webgl2'`): every page renders through the
+ *   shared WebGL2 pass graph. The AIR1 renderer's wrapped `drawPlan` builds a deterministic
+ *   scene pass graph from the live VirtualDocument + main canvas (`scene-pass-graph.mjs`):
+ *   items whose node belongs to the root / ancestor / pre-canvas prefix paint first, then the
+ *   game node (a WebGL2 canvas draws directly on the shared context during the drain; a 2D
+ *   canvas uploads its Game2DTextureNode texture and presents at the canvas paint position with
+ *   `options.present(ctx)`, `drawGameTexture`, renderer `drawTextureQuad`/`compositeLayer`, or
+ *   the presenter's built-in GL draw), then the remaining DOM UI suffix. The single per-tick
+ *   game-frame drain runs once at the game node; a second drawPlan in the same tick never
+ *   re-runs it, and a renderer without `drawPlan` runs the drain from the wrapped `beginFrame`
+ *   fallback. Cumulative replay segments (`ctx.segmentIndex`) emit only the not-yet-emitted
+ *   range `[emitted, viewEnd)` and skip the already-emitted lead on later segments. The boot
+ *   composite hook delegates `snapshot(ctx)` (pre-draw segmented backdrop path) to the
+ *   boot-owned default pipeline, or an explicit caller `snapshot()` verbatim; the classic
+ *   post-draw self-blur fallback is removed and missing/failed snapshots fail closed with
+ *   `RenderContractError`.
  *
  * Single shared VirtualDocument: game scripts, the webhost, the AIR1 assembly's
  * StyleResolver, layout engine, runtime, render plan, air-input and getComputedStyle all
@@ -308,7 +287,7 @@
  * Host canvas and WebGL2 context: `applyScreenCanvasSizing()` sizes the host screen canvas
  * backing store to `round(viewport.width * dpr)` x `round(viewport.height * dpr)` and pins
  * its CSS box to `viewport.width` x `viewport.height` px at init and on host resize. In
- * `webgl2-3d` shared mode (M990 letterbox sync) that full-viewport native canvas is the
+ * shared mode (M990 letterbox sync) that full-viewport native canvas is the
  * invariant: the native backing stays viewport-sized so AIR overlay coordinates and HUD in
  * the letterbox bars share one coordinate space, while the game's virtual canvas (which may
  * sit in a letterbox rect strictly inside the viewport) is mapped into a sub-rectangle of
@@ -322,16 +301,15 @@
  * created, applied by recreating the owned host with the same screen canvas. Explicit host
  * options (`contextAttributes` / `canvas` / `gl`) are forwarded to `createBrowserHost(env, options)`.
  *
- * Shared-context presentation: `webgl2-3d` frames request a render-only redraw
- * (`runtime.markRenderOnlyDirty(reason)`, M547) so the AIR1 DOM UI overlay is rebuilt and
- * redrawn over the game's 3D pass without re-running style resolution or layout; `canvas2d`
- * frames do the same whenever the game rAF ran or a new canvas texture uploaded. M1414 gates
- * the `webgl2-3d` request to actual redraw need — the first presented frame, overlay state
- * changes flushed this tick (single live document dirty records, media-ready, layout/viewport
- * refresh, auto-mode switch) or queued game rAF callbacks that will repaint the shared 3D
- * buffer — so truly idle ticks skip the mark (runtime clean shortcut, planBuilds/layout flat)
- * while `assembly.renderFrame()` still runs every tick and active CSS animations advance
- * through the runtime's own animation gate. The live document is synchronized at most once
+ * Shared-context presentation: rendered frames request a render-only redraw
+ * (`runtime.markRenderOnlyDirty('scene-pass-overlay')`, M547) so the AIR1 DOM UI overlay is
+ * rebuilt and redrawn over the shared buffer without re-running style resolution or layout.
+ * M1414 gates the request to actual redraw need — the first presented frame, overlay state
+ * changes flushed this tick (single live document dirty records, media-ready, viewport
+ * change on canvas pages) or queued game rAF callbacks / a new canvas texture upload — so
+ * truly idle ticks skip the mark (runtime clean shortcut, planBuilds/layout flat) while
+ * `assembly.renderFrame()` still runs every tick and active CSS animations advance through
+ * the runtime's own animation gate. The live document is synchronized at most once
  * per tick (a second sync runs only when the game drain or a new live dirty record appeared
  * between the two call sites). `getBoundingClientRect()` reads on a dirty live document run
  * one bounded synchronous geometry flush per dirty generation (`layout.mjs` `flushGeometry`
@@ -343,10 +321,11 @@
  * the renderer's per-frame state caches so the next drawPlan re-applies
  * viewport/blend/caps/VAO/program/uniforms/textures (and endFrame restores the pre-frame
  * context snapshot). Host font registration + shared-context `texImage*` source unwrapping are
- * recorded in diagnostics (`glSourceUnwrap`). A rendered `webgl2-3d` frame counts into
+ * recorded in diagnostics (`glSourceUnwrap`). Every rendered frame counts into
  * `frames.sharedGlFrames` (and `frames.sharedGlPresentedFrames` = presenter presents +
- * shared-context frames) and flushes the shared context once; the canvas2d presenter counters
- * (`uploadedFrames` / `presentedFrames`) intentionally stay zero in `webgl2-3d` (M609).
+ * shared-context frames) and flushes the shared context once; the 2D canvas presenter
+ * counters (`uploadedFrames` / `presentedFrames`) count only actual 2D canvas uploads and
+ * presents.
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
@@ -395,7 +374,6 @@ import {
   createResourceLoader,
   collectCssSources,
   collectScriptEntries,
-  detectCanvasMode,
   findMainCanvas,
   isNodeConnected,
   isObjectLike,
@@ -405,7 +383,8 @@ import {
 import { createLayoutFeedback } from './layout.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
-import { collectRootNodeIds, evidenceBelowPrefixCount, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, rootProppedBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
+import { buildScenePassGraph, bufferedInstanceCount, collectRootNodeIds, sliceDrawPlanView } from './scene-pass-graph.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -416,8 +395,6 @@ import {
   resolveInitialViewport,
   DEFAULT_BOOT_VIEWPORT,
 } from './platform.mjs';
-
-export const AIR_WEB_BOOT_MODES = Object.freeze(['auto', 'dom-ui', 'canvas2d', 'webgl2-3d']);
 
 const QUIET_REQUEST_FRAME = () => 0;
 const QUIET_CANCEL_FRAME = () => {};
@@ -505,230 +482,6 @@ function normalizeClearColorValue(value) {
     if (!Number.isFinite(channel)) return null;
   }
   return channels;
-}
-
-// M1274: diagnostics-only mirrors of the present-split / buffered-segment gates.
-// They name the first gate that rejected a split (plus the first meta/items
-// mismatch index) so ONE boot.getDiagnostics() snapshot shows which branch a
-// wrapped drawPlan took and why the split path was skipped. Diagnostics only:
-// these helpers never alter plan/packed/ctx and never feed the real split.
-function diagItemAlpha(item, instances, index) {
-  if (item && typeof item === 'object' && item.role === 'gradient') {
-    const gradient = item.gradient;
-    const stops = gradient && typeof gradient === 'object' && Array.isArray(gradient.stops)
-      ? gradient.stops
-      : null;
-    if (stops && stops.length > 0) {
-      let peak = null;
-      for (const stop of stops) {
-        let alpha = null;
-        if (Array.isArray(stop)) {
-          if (stop.length >= 5) alpha = Number(stop[4]);
-          else if (stop.length >= 2 && Array.isArray(stop[1])) alpha = Number(stop[1][3]);
-          else if (stop.length >= 2 && stop[1] && typeof stop[1] === 'object') alpha = Number(stop[1].a ?? stop[1].A ?? stop[1].alpha);
-        } else if (stop && typeof stop === 'object') {
-          const color = stop.color;
-          if (Array.isArray(color)) alpha = Number(color[3]);
-          else if (color && typeof color === 'object') alpha = Number(color.a ?? color.A ?? color.alpha);
-          else if (typeof stop.alpha === 'number') alpha = stop.alpha;
-        }
-        if (alpha === null || alpha === undefined || !Number.isFinite(alpha)) continue;
-        if (peak === null || alpha > peak) peak = alpha;
-      }
-      if (peak !== null) {
-        const opacity = typeof item.opacity === 'number' && Number.isFinite(item.opacity) ? item.opacity : 1;
-        return peak * opacity;
-      }
-    }
-  }
-  if (instances && Number.isInteger(index) && index >= 0) {
-    const base = index * INSTANCE_STRIDE_FLOATS;
-    if (base + 19 < instances.length) {
-      const packed = Number(instances[base + 19]);
-      if (Number.isFinite(packed)) return packed;
-    }
-  }
-  if (typeof item.opacity === 'number' && Number.isFinite(item.opacity)) {
-    const colorA = Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])
-      ? item.color[3] : 1;
-    return item.opacity * colorA;
-  }
-  if (Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])) return item.color[3];
-  if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) return item.alpha;
-  return 1;
-}
-
-// Leading full-viewport opaque background items that a split-miss whole-plan
-// draw repaints AFTER the game drain (the overdraw-risk evidence for M1274).
-function diagLeadingOpaqueBackgroundCount(items, instances) {
-  try {
-    if (!Array.isArray(items) || items.length === 0) return 0;
-    const first = items[0];
-    const vp = first && Array.isArray(first.rect) && first.rect.length >= 4 ? first.rect : null;
-    if (!vp) return 0;
-    let count = 0;
-    while (count < items.length) {
-      const it = items[count];
-      if (!it || typeof it !== 'object') break;
-      if (it.role !== 'background' && it.role !== 'gradient' && it.role !== 'background-image') break;
-      if (it.pseudo !== undefined && it.pseudo !== null && it.pseudo !== '::before') break;
-      const rect = Array.isArray(it.rect) && it.rect.length >= 4 ? it.rect : null;
-      if (!rect || !Number.isFinite(rect[0]) || !Number.isFinite(rect[1]) || !Number.isFinite(rect[2]) || !Number.isFinite(rect[3])) break;
-      if (rect[0] !== vp[0] || rect[1] !== vp[1] || rect[2] < vp[2] || rect[3] < vp[3]) break;
-      if (!(diagItemAlpha(it, instances, count) >= 1)) break;
-      count += 1;
-    }
-    return count;
-  } catch {
-    return 0;
-  }
-}
-
-// Mirror planPresentSplit's rejection order (present-split.mjs) to name the
-// first gate that returned null. Only called when planPresentSplit already
-// returned null (so the trailing veil sub-gates are known to be the reason).
-function classifyPlanSplitReject(planArg, rootIds) {
-  try {
-    if (!planArg || typeof planArg !== 'object') return { reason: 'no-plan', index: -1 };
-    const items = Array.isArray(planArg.items) ? planArg.items : null;
-    if (!items || items.length === 0) return { reason: 'no-items', index: -1 };
-    const fullTotal = items.length;
-    const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-    if (!instances) return { reason: 'no-instances', index: -1 };
-    const hasCount = planArg.count !== undefined;
-    const hasInstanceCount = planArg.instanceCount !== undefined;
-    if (hasCount && hasInstanceCount && planArg.count !== planArg.instanceCount) {
-      return { reason: 'count-disagreement', index: -1 };
-    }
-    const declaredCount = hasCount ? planArg.count : (hasInstanceCount ? planArg.instanceCount : undefined);
-    let total = fullTotal;
-    let cumulative = false;
-    if (declaredCount !== undefined) {
-      if (!Number.isInteger(declaredCount) || declaredCount < 0 || declaredCount > fullTotal) {
-        return { reason: 'declared-count-invalid', index: -1 };
-      }
-      total = declaredCount;
-      cumulative = declaredCount < fullTotal;
-    } else if (instances.length < fullTotal * INSTANCE_STRIDE_FLOATS) {
-      const buffered = Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-      if (buffered <= 0) return { reason: 'packed-buffer-empty', index: -1 };
-      if (buffered >= fullTotal) return { reason: 'packed-buffer-short', index: -1 };
-      total = buffered;
-      cumulative = true;
-    }
-    if (total <= 0) return { reason: 'effective-total-zero', index: -1 };
-    if (instances.length < total * INSTANCE_STRIDE_FLOATS) return { reason: 'instances-short', index: -1 };
-    let metaVerified = false;
-    if (cumulative) {
-      const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
-      if (meta) {
-        if (meta.length < total) return { reason: 'meta-short', index: meta.length };
-        for (let i = 0; i < total; i += 1) {
-          if (meta[i] !== items[i]) return { reason: 'meta-mismatch', index: i };
-        }
-        metaVerified = true;
-      }
-      const packedMetaSource = planArg.packed && typeof planArg.packed === 'object'
-        ? (Array.isArray(planArg.packed.meta) ? planArg.packed.meta : null)
-        : null;
-      if (packedMetaSource && packedMetaSource !== meta) {
-        if (packedMetaSource.length < total) return { reason: 'packed-meta-short', index: packedMetaSource.length };
-        for (let i = 0; i < total; i += 1) {
-          if (packedMetaSource[i] !== items[i]) return { reason: 'packed-meta-mismatch', index: i };
-        }
-        metaVerified = true;
-      }
-    }
-    let hasBackdropEvidence = false;
-    if (cumulative) {
-      hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
-        || (planArg.packed && typeof planArg.packed === 'object'
-          && Array.isArray(planArg.packed.backdropBlurs) && planArg.packed.backdropBlurs.length > 0);
-      if (!metaVerified && !hasBackdropEvidence) return { reason: 'cumulative-no-evidence', index: -1 };
-      const idMatched = rootBackgroundPrefixCount(items.slice(0, total), rootIds) > 0;
-      if (!idMatched && !hasBackdropEvidence) return { reason: 'cumulative-foreign-ids-no-backdrop', index: -1 };
-    }
-    const viewItems = cumulative ? items.slice(0, total) : items;
-    const prefix = rootBackgroundPrefixCount(viewItems, rootIds);
-    if (prefix <= 0) {
-      const propped = rootProppedBackgroundPrefixCount(viewItems, instances);
-      if (propped <= 0) return { reason: 'no-root-prefix-or-backdrop-evidence', index: -1 };
-      if (propped > total) return { reason: 'propped-exceeds-total', index: propped };
-      if (cumulative && propped >= total) return { reason: 'propped-covers-total', index: propped };
-      if (cumulative && !metaVerified && !hasBackdropEvidence) return { reason: 'cumulative-no-evidence', index: -1 };
-      const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
-      if (!hasKnownIds) return { reason: 'none', index: -1 };
-      const next = viewItems[propped];
-      if (!next || typeof next !== 'object') return { reason: 'propped-next-missing', index: propped };
-      if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') {
-        return { reason: 'propped-next-not-backdrop', index: propped };
-      }
-      if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') {
-        return { reason: 'propped-next-pseudo', index: propped };
-      }
-      return { reason: 'propped-next-veil-gate', index: propped };
-    }
-    return { reason: 'none', index: -1 };
-  } catch {
-    return { reason: 'classify-error', index: -1 };
-  }
-}
-
-// Mirror bufferedSegmentSplit's rejection order (boot wrapped drawPlan) to name
-// the gate that rejected a cumulative-segment split after planPresentSplit did.
-function classifyBufferedSplitReject(planArg, rootIds, packedArg) {
-  try {
-    if (!planArg || typeof planArg !== 'object') return { reason: 'no-plan', index: -1 };
-    const items = Array.isArray(planArg.items) ? planArg.items : null;
-    if (!items || items.length === 0) return { reason: 'no-items', index: -1 };
-    const total = items.length;
-    const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-    if (!instances) return { reason: 'no-instances', index: -1 };
-    const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-    const buffered = Number.isInteger(declared) && declared >= 0 && declared <= total
-      ? declared
-      : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-    if (!Number.isInteger(buffered) || buffered <= 0) return { reason: 'buffered-empty', index: -1 };
-    if (buffered >= total) return { reason: 'not-cumulative-partial', index: -1 };
-    if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return { reason: 'instances-short', index: -1 };
-    for (const meta of [Array.isArray(planArg.meta) ? planArg.meta : null,
-      packedArg && Array.isArray(packedArg.meta) ? packedArg.meta : null]) {
-      if (meta && meta.length >= buffered) {
-        for (let i = 0; i < buffered; i += 1) {
-          if (!meta[i] || meta[i] !== items[i]) return { reason: 'buffered-meta-mismatch', index: i };
-        }
-      }
-    }
-    let prefix = rootBackgroundPrefixCount(items, rootIds)
-      + fullViewportVeilCount(items, rootIds, instances);
-    if (prefix <= 0) {
-      const hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
-        || (packedArg && Array.isArray(packedArg.backdropBlurs) && packedArg.backdropBlurs.length > 0);
-      if (!hasBackdropEvidence) return { reason: 'buffered-no-backdrop-evidence', index: -1 };
-      const propped = rootProppedBackgroundPrefixCount(items, instances);
-      if (propped <= 0) return { reason: 'buffered-no-prefix', index: -1 };
-      if (propped >= buffered) return { reason: 'buffered-propped-covers-buffer', index: propped };
-      const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
-      if (hasKnownIds) {
-        const next = items[propped];
-        if (!next || typeof next !== 'object') return { reason: 'buffered-propped-next-missing', index: propped };
-        if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') {
-          return { reason: 'buffered-propped-next-not-backdrop', index: propped };
-        }
-        if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') {
-          return { reason: 'buffered-propped-next-pseudo', index: propped };
-        }
-        const firstRect = Array.isArray(items[0] && items[0].rect) ? items[0].rect : null;
-        if (!firstRect || firstRect.length < 4) return { reason: 'buffered-no-viewport-rect', index: 0 };
-        return { reason: 'buffered-veil-gate', index: propped };
-      }
-      prefix = propped;
-    }
-    if (prefix <= 0 || prefix > buffered) return { reason: 'buffered-prefix-invalid', index: -1 };
-    return { reason: 'none', index: -1 };
-  } catch {
-    return { reason: 'classify-error', index: -1 };
-  }
 }
 
 function normalizePrecompiledRulesOption(value) {
@@ -933,15 +686,6 @@ function validateFactoryInput(input) {
     }
   }
 
-  const rawMode = options.mode !== undefined ? options.mode : (input.mode !== undefined ? input.mode : 'auto');
-  if (typeof rawMode !== 'string' || !AIR_WEB_BOOT_MODES.includes(rawMode)) {
-    throw airWebBootError(
-      CODES.MODE_INVALID,
-      `createAirGameBoot: unsupported mode "${String(rawMode)}" (expected one of ${AIR_WEB_BOOT_MODES.join(', ')})`,
-      { mode: rawMode },
-    );
-  }
-
   const baseUrl = input.baseUrl !== undefined ? input.baseUrl : options.baseUrl;
   if (baseUrl !== undefined && baseUrl !== null && typeof baseUrl !== 'string') {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: baseUrl must be a string');
@@ -1098,7 +842,6 @@ function validateFactoryInput(input) {
     host,
     options,
     deps,
-    mode: rawMode,
     baseUrl: typeof baseUrl === 'string' ? baseUrl : null,
     html: typeof html === 'string' ? html : null,
     viewportOption: viewportOption === undefined ? null : viewportOption,
@@ -1167,17 +910,16 @@ export function createAirGameBoot(input = {}) {
   let audioFinalStats = null;
   let presentError = null;
   let presentSuspended = 0;
-  // M810: per-tick split-drain state. `activeFrameDrain` holds the single
-  // game-frame drain for the tick currently inside `handle.renderFrame`
-  // (webgl2-3d split drain); `gameDrainConsumedInTick` memoizes the early
-  // drain result so the pre-assembly drain can never run the same queued
-  // callbacks twice in one tick.
+  // M810: per-tick scene-pass drain state. `activeFrameDrain` holds the single
+  // game-frame drain for the tick currently inside `handle.renderFrame`;
+  // `gameDrainConsumedInTick` memoizes the early drain result so the
+  // pre-assembly drain can never run the same queued callbacks twice in one tick.
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null, externalGl: null };
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
-  // and the viewport-proxy markers. Null until webgl2-3d mode + shared GL.
+  // and the viewport-proxy markers. Null until a shared-GL WebGL2 canvas binds.
   let letterboxOwner = null;
   let letterboxRect = null;
   let glViewportProxyState = null;
@@ -1190,8 +932,8 @@ export function createAirGameBoot(input = {}) {
   let safeAreaInsets = { top: 0, right: 0, bottom: 0, left: 0 };
   let wxSafeAreaCache = null;
   let animationInfo = null;
-  let resolvedMode = cfg.mode === 'auto' ? null : cfg.mode;
-  let detectedMode = null;
+  const PIPELINE_MODE = 'webgl2';
+  let activeSceneFrame = null;
   let baseUrlResolved = null;
   let cssSources = [];
   let cssTexts = [];
@@ -1326,8 +1068,8 @@ export function createAirGameBoot(input = {}) {
     resizeCoalesced: 0,
     resizeApplied: 0,
     resizeFlushCapped: 0,
-    // M933: later-segment backdrop prefix skips on webgl2-3d (cumulative
-    // replay segments whose leading root items the drain already passed).
+    // M933: later-segment backdrop prefix skips (cumulative replay segments
+    // whose leading items the drain / earlier segment already emitted).
     segmentPrefixSkips: 0,
     segmentPrefixSkippedInstances: 0,
   };
@@ -1342,9 +1084,9 @@ export function createAirGameBoot(input = {}) {
   // the pre-draw snapshot route counts into compositeSnapshotCalls and
   // compositeSnapshotBackdropRuns (and the compositeBackdropRuns total).
   const backdropGates = {
-    resolvedMode: resolvedMode || null,
-    mode: resolvedMode || null,
-    needsSplitDrain: false,
+    resolvedMode: PIPELINE_MODE,
+    mode: PIPELINE_MODE,
+    needsSplitDrain: true,
     noClear: false,
     hasCompositePresentFn: false,
     hasCompositeSnapshotFn: false,
@@ -1385,12 +1127,11 @@ export function createAirGameBoot(input = {}) {
   // / `planSplitReason` / `bufferedSplitReason` / `firstMismatchReason` /
   // `firstMismatchIndex` name the first gate that rejected a split; the count
   // fields mirror the values the decision used; `drainCallsThisDraw` counts the
-  // webgl2-3d game-drain inserts (`drainGameAtSplitPoint`) the last wrapped
-  // call executed (1 on both the split and split-miss branches, 0 on branches
-  // that return before the drain; canvas2d present inserts are not counted);
-  // `splitMissLeadingOpaqueCount` / `splitMissOpaqueBackgroundAfterDrain` record
-  // whether a split-miss whole-plan draw repaints leading full-viewport opaque
-  // AIR background items AFTER the game drain.
+  // game-drain inserts the last wrapped call executed (1 when the game node ran
+  // in that call, 0 otherwise); `splitTaken` is true when the scene-pass graph's
+  // insertion index lies strictly inside the draw view (`0 < insertion < viewEnd`).
+  // `splitMissLeadingOpaqueCount` / `splitMissOpaqueBackgroundAfterDrain` stay 0 /
+  // false on the scene-pass path (kept for diagnostics shape compatibility).
   const splitDiagnostics = {
     branch: 'none',
     splitTaken: false,
@@ -1448,8 +1189,8 @@ export function createAirGameBoot(input = {}) {
     screenCanvasSize: null,
     html: null,
     baseUrl: null,
-    mode: resolvedMode,
-    detectedMode: null,
+    mode: PIPELINE_MODE,
+    detectedMode: PIPELINE_MODE,
     noClearMode: false,
     clearColor: null,
     viewport: { ...viewport },
@@ -2263,15 +2004,6 @@ export function createAirGameBoot(input = {}) {
           pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
         }
       }
-      // M990: viewport proxy for the letterbox sub-rect (webgl2-3d shared mode
-      // only; installed once, identity until an owner rect is known).
-      if (resolvedMode === 'webgl2-3d') {
-        try {
-          installGlViewportProxy(gl);
-        } catch (err) {
-          pushError({ phase: 'canvas-letterbox', message: errorMessage(err) });
-        }
-      }
       sharedGlState.gl = gl;
       sharedGlState.error = null;
       return gl;
@@ -2341,7 +2073,7 @@ export function createAirGameBoot(input = {}) {
   }
 
   // ---------------------------------------------------------------------------
-  // M990 letterbox geometry (webgl2-3d shared mode only)
+  // M990 letterbox geometry (shared-GL WebGL2 main canvas only)
   //
   // Invariant: ONE native canvas displays both the game's 3D pass and the AIR
   // UI overlay, while the game's virtual canvas may sit in a letterbox rect
@@ -2484,6 +2216,18 @@ export function createAirGameBoot(input = {}) {
   // nativeH - offsetY - rectHPx + y*ratioY) — i.e. screen CSS
   // (rect.x + x*rect.w/bw, rect.y + (bh-y)*rect.h/bh) —
   // matches Chrome: game center lands at (rect.x + rect.w/2, rect.y + rect.h/2).
+  function ensureSharedViewportProxy() {
+    const gl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
+    if (!gl) return null;
+    if (glViewportProxyState) return glViewportProxyState;
+    try {
+      return installGlViewportProxy(gl);
+    } catch (err) {
+      pushError({ phase: 'canvas-letterbox', message: errorMessage(err) });
+      return null;
+    }
+  }
+
   function installGlViewportProxy(gl) {
     if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return null;
     if (glViewportProxyState && typeof gl.viewport === 'function' && gl.viewport.__airViewportProxyState === glViewportProxyState) {
@@ -2724,20 +2468,6 @@ export function createAirGameBoot(input = {}) {
   // mapping. Renderer is notified through the normal resize path only when
   // the mapping itself changes — see applyScreenCanvasSizing.
   function onVirtualCanvasSizeWrite(el) {
-    if (el && el !== letterboxOwner) {
-      // M1338: an isolated WebGL2 record renders into its own host-native
-      // canvas; mirror Chrome's canvas.width/height drawing-buffer resize so
-      // the game's first frame after setSize draws at full resolution instead
-      // of being cleared later by the presenter's upload-time sync.
-      try {
-        if (backend && typeof backend.isWebGL2Isolated === 'function'
-          && backend.isWebGL2Isolated(el) === true
-          && typeof backend.syncElement === 'function') {
-          backend.syncElement(el);
-        }
-      } catch { /* fail soft: upload-time sync still reconciles the backing */ }
-      return;
-    }
     if (!el || el !== letterboxOwner) return;
     const canvas = boot.screenCanvas;
     if (!canvas || typeof canvas !== 'object') return;
@@ -2800,11 +2530,11 @@ export function createAirGameBoot(input = {}) {
     } catch (err) {
       pushError({ phase: 'canvas-size', message: errorMessage(err) });
     }
-    // M990: in webgl2-3d shared mode the native canvas stays full-viewport
-    // (above); refresh the letterbox mapping (owner rect + backing sizes)
-    // and expose the geometry in diagnostics. No-op outside shared mode.
+    // M990: the native canvas stays full-viewport (above); refresh the
+    // letterbox mapping (owner rect + backing sizes) and expose the geometry
+    // in diagnostics. No-op when no WebGL2 canvas owns the shared context.
     let letterbox = null;
-    if (resolvedMode === 'webgl2-3d' && letterboxOwner) {
+    if (letterboxOwner) {
       try {
         const live = readVirtualLayoutRect(letterboxOwner);
         if (live) letterboxRect = live;
@@ -2851,7 +2581,7 @@ export function createAirGameBoot(input = {}) {
   }
 
   function isSharedExternalGlActive() {
-    return resolvedMode === 'webgl2-3d' && Boolean(sharedGlState && sharedGlState.gl);
+    return Boolean(sharedGlState && sharedGlState.gl);
   }
 
   function externalSnapshotWithInitialDefault(gl, snap) {
@@ -4351,105 +4081,57 @@ export function createAirGameBoot(input = {}) {
     return created;
   }
 
-  // M1220 + M1338: a live WebGL2 binding on a CONNECTED main canvas proves
-  // the page is WebGL2-primary, but only a SHARED passthrough binding (the
-  // game drawing on the screen GL) may promote to webgl2-3d: that mode
-  // skips upload/present and expects the game to paint on the shared
-  // buffer. An ISOLATED binding (boxhead's detached-at-getContext renderer
-  // canvas, M1314) renders into its own hidden native canvas and must stay
-  // on the canvas2d presenter path so that native canvas is uploaded and
-  // composited under the HUD every frame. Detached bindings
-  // (probeSoftwareRenderer) and 2d-bound main canvases never promote:
-  // fruit-ninja / brick-breaker stay canvas2d. Fail-soft: any backend shape
-  // problem simply means "no promotion".
-  function hasConnectedWebGL2Binding() {
+  function mainCanvasContextKind(canvas) {
+    if (!canvas || typeof canvas !== 'object') return null;
     try {
-      if (!backend || typeof backend.getStats !== 'function') return false;
-      if (typeof backend.getCanvasElements !== 'function') return false;
-      const stats = backend.getStats();
-      if (!stats || !(stats.webgl2Passthroughs + stats.webgl2IsolatedContexts > 0)) return false;
-      const main = findMainCanvas(doc, options);
-      if (!main || typeof main !== 'object') return false;
-      if (!isNodeConnected(main, doc)) return false;
-      if (typeof main.getContext !== 'function') return false;
-      // Re-requesting webgl2 on the main canvas returns its live binding
-      // (or null when 2d-bound / never requested). A live binding whose
-      // context is not lost is proof the main canvas is WebGL2-primary.
-      const gl = main.getContext('webgl2');
-      if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
-      if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return false;
-      if (typeof backend.isWebGL2Isolated === 'function' && backend.isWebGL2Isolated(main) === true) {
-        return false;
+      if (backend && typeof backend.getCanvasContextKind === 'function') {
+        return backend.getCanvasContextKind(canvas);
       }
-      return true;
+      if (backend && typeof backend.isWebGL2Element === 'function' && backend.isWebGL2Element(canvas)) return 'webgl2';
+      if (backend && typeof backend.getCanvasElements === 'function') {
+        const list = backend.getCanvasElements();
+        if (Array.isArray(list) && list.includes(canvas)) return '2d';
+      }
     } catch {
-      return false;
+      // Backend shape problems resolve to no canvas context.
     }
+    return null;
   }
 
-  function syncAutoMode() {
-    if (cfg.mode !== 'auto' || disposed) return false;
-    let nextDetected = detectCanvasMode(doc, backend);
-    if (nextDetected !== 'webgl2-3d' && hasConnectedWebGL2Binding()) {
-      nextDetected = 'webgl2-3d';
-    }
-    detectedMode = nextDetected;
-    boot.detectedMode = nextDetected;
-    if (nextDetected === resolvedMode) return false;
-    // M824 (mode-flip fail-safe): entering canvas2d acquires the presenter
-    // BEFORE the flip is committed, so a presenter-creation failure leaves
-    // `resolvedMode`/`boot.mode` on the previous mode (and its hooks intact)
-    // instead of half-flipping into canvas2d with no presenter and counting
-    // a switch that never landed. ensurePresenter() caches a live presenter,
-    // so re-entry after a transient GL failure retries cleanly next tick.
-    // A failure here is recorded, never thrown into the frame: the previous
-    // mode keeps presenting this tick and the flip retries on a later tick.
-    if (nextDetected === 'canvas2d' && !presenter) {
-      try {
-        ensurePresenter();
-      } catch (err) {
-        pushError({ phase: 'mode-switch', message: errorMessage(err) });
-        return false;
-      }
-    }
-    resolvedMode = nextDetected;
-    boot.mode = resolvedMode;
-    if (resolvedMode === 'canvas2d') {
-      ensurePresenter();
-    } else if (presenter) {
-      const oldPresenter = presenter;
-      presenter = null;
-      boot.presenter = null;
-      try {
-        if (typeof oldPresenter.dispose === 'function') oldPresenter.dispose();
-      } catch (err) {
-        pushError({ phase: 'mode-switch', message: errorMessage(err) });
-      }
-    }
-    installRendererHooks();
-    markRootDirty();
-    stats.modeSwitches += 1;
-    return true;
+  function hasCanvasPresenterIntent() {
+    return typeof deps.createPresenter === 'function'
+      || typeof options.present === 'function'
+      || typeof deps.present === 'function'
+      || typeof options.drawGameTexture === 'function'
+      || typeof deps.drawGameTexture === 'function';
+  }
+
+  function sceneGameKindFor(canvas) {
+    if (!canvas) return 'none';
+    const kind = mainCanvasContextKind(canvas);
+    if (kind === '2d') return '2d';
+    // WebGL2-bound canvas or a canvas element without a context yet: reserve the
+    // Game3DNode pass at the canvas's DOM paint position.
+    return '3d';
   }
 
   function installRendererHooks() {
     restoreRendererHooks();
     const clearColor = normalizeClearColorValue(options.clearColor);
     boot.clearColor = clearColor;
-    const noClear = resolvedMode === 'webgl2-3d' && options.clearOnWebGL2 !== true;
-    const needsPresent = resolvedMode === 'canvas2d';
-    // M810: webgl2-3d split drain wraps drawPlan too, so the game pass runs
-    // between the root prefix and the suffix (see below).
-    const needsSplitDrain = resolvedMode === 'webgl2-3d';
-    // M1206: record the exact install-scope gate values for diagnostics.
-    backdropGates.resolvedMode = resolvedMode || null;
-    backdropGates.mode = resolvedMode || null;
-    backdropGates.needsSplitDrain = needsSplitDrain;
-    backdropGates.noClear = noClear;
-    boot.noClearMode = noClear;
+    backdropGates.resolvedMode = PIPELINE_MODE;
+    backdropGates.mode = PIPELINE_MODE;
+    backdropGates.needsSplitDrain = true;
+    {
+      const initialCanvas = resolveMainCanvas();
+      const isWebGL2Canvas = Boolean(initialCanvas && mainCanvasContextKind(initialCanvas) === 'webgl2');
+      if (isWebGL2Canvas) ensureSharedViewportProxy();
+      const noClearInit = Boolean(isWebGL2Canvas && options.clearOnWebGL2 !== true);
+      backdropGates.noClear = noClearInit;
+      boot.noClearMode = noClearInit;
+    }
     const renderer = handle && handle.renderer;
     if (!renderer || typeof renderer.beginFrame !== 'function') return;
-    if (!clearColor && !noClear && !needsPresent && !needsSplitDrain) return;
     rendererHookRecord = {
       renderer,
       originalBegin: renderer.beginFrame,
@@ -4460,10 +4142,14 @@ export function createAirGameBoot(input = {}) {
       wrappedEndFrame: null,
     };
 
-    // Present the game canvas texture and isolate the renderer's per-frame GL state caches. The
-    // presenter may bind its own program/VAO/uniforms; resetting the caches makes the next
-    // drawPlan re-apply viewport/blend/caps/VAO/program/uniforms/textures (endFrame restores the
-    // pre-frame context snapshot).
+    function sharedNoClearNow() {
+      const canvas = resolveMainCanvas();
+      const noClear = Boolean(canvas && mainCanvasContextKind(canvas) === 'webgl2' && options.clearOnWebGL2 !== true);
+      backdropGates.noClear = noClear;
+      boot.noClearMode = noClear;
+      return noClear;
+    }
+
     function presentWithIsolation(timestamp) {
       try {
         presentInsideFrame(timestamp);
@@ -4479,36 +4165,16 @@ export function createAirGameBoot(input = {}) {
     const wrapped = function beginFrameWithBootPipeline(frameOptions) {
       const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
       const merged = { ...frameInput };
+      const noClear = sharedNoClearNow();
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
-      // M1298: only a genuine outer frame open snapshots the external GL
-      // state. A mid-frame re-begin (runtime.mjs segmented backdrop
-      // segRebegin) runs while the renderer is still inside its frame
-      // (`_inFrame === true`): capturing there would record AIR's mid-frame
-      // ACTIVE_TEXTURE=TEXTURE1 and glyph atlas on unit 0 as the external
-      // baseline (M1272: Three then skipped activeTexture and bound icons to
-      // physical unit 1 while map sampler 0 sampled the AIR atlas).
       const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
       if (!midFrameReback && supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
-      // M1338: beginFrame's renderer `_applyRenderState` sets AIR's own
-      // full-viewport viewport/scissor and marks `_stateReadyThisFrame`, so
-      // the split prefix drawPlan skips re-applying it. That call belongs to
-      // AIR, not the game — bypass the letterbox proxy exactly like
-      // drawPlan/endFrame or the prefix paints shifted/clipped by the
-      // letterbox offset. Nested helper preserves any outer bypass state.
       return withViewportProxyBypassed(() => original.call(this, merged));
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
 
-    // M990 P1-2: `endFrame` runs the renderer's `_restoreContextState`,
-    // which re-installs the beginFrame snapshot's viewport/scissor. The
-    // snapshot holds native (already letterbox-mapped) values read via
-    // `getParameter`, so the restore must bypass the viewport/scissor
-    // proxy — otherwise the native rect is re-interpreted as virtual
-    // backing px and double-maps (the restored GL viewport shifts by the
-    // letterbox offset). Wrap endFrame in the same bypass drawPlan uses;
-    // restoreRendererHooks unwraps it on dispose.
     if (rendererHookRecord.originalEndFrame) {
       const originalEndFrame = rendererHookRecord.originalEndFrame;
       const wrappedEndFrame = function endFrameWithLetterboxBypass(...args) {
@@ -4522,47 +4188,6 @@ export function createAirGameBoot(input = {}) {
       } catch { /* read-only endFrame host: hooks leave it untouched */ }
     }
 
-    if (!needsPresent && !needsSplitDrain) return;
-    const originalDrawPlan = rendererHookRecord.originalDrawPlan;
-    if (typeof originalDrawPlan !== 'function') {
-      // Renderer without drawPlan: fall back to presenting right after the clear.
-      // M810: webgl2-3d has no split point here either; render()'s deferred
-      // drain then runs in its end-of-tick fallback (exactly once), so the
-      // beginFrame wrapper stays a pure clear-color/no-clear merge for it.
-      const fallbackWrapped = function beginFrameWithBootPresent(frameOptions) {
-        const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
-        const merged = { ...frameInput };
-        if (noClear) merged.clear = false;
-        if (clearColor) merged.color = clearColor;
-        // M1338: AIR's beginFrame viewport/scissor must bypass the letterbox
-        // proxy (same rule as the drawPlan-coupled wrapper above).
-        const out = withViewportProxyBypassed(() => original.call(this, merged));
-        if (presentSuspended === 0 && needsPresent) {
-          const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
-            ? frameInput.timestamp
-            : (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp) ? lastRenderTimestamp : nowMs());
-          presentWithIsolation(ts);
-        }
-        return out;
-      };
-      renderer.beginFrame = fallbackWrapped;
-      rendererHookRecord.wrappedBegin = fallbackWrapped;
-      return;
-    }
-    // Paint order: root html/body backgrounds -> game canvas texture -> remaining DOM UI.
-    // Rendering the game texture under the whole plan lets the opaque body background cover it;
-    // split the draw at the root-element prefix so the canvas shows above the page backdrop and
-    // beneath the UI overlay (matching the original <canvas> child paint order). A root-only
-    // plan (`prefix === total`) still draws its root prefix before present and skips the empty
-    // suffix; only a plan without a root prefix presents before the whole plan.
-    // M810 (M792): webgl2-3d uses the same split, but the insert at the split
-    // point is this tick's single game-frame drain instead of a texture
-    // present: the game's shared-context 3D pass paints between the root
-    // prefix and the remaining UI, so the opaque html/body background
-    // (instances 0/1, full-screen) no longer covers the 3D `#stage` canvas.
-    // The drain defers to `activeFrameDrain` (armed by render()'s
-    // determinable path) and resets the renderer's per-frame GL caches
-    // afterwards, exactly like the canvas2d present isolation.
     const drawPlanTimestamp = (planArg, ctxArg) => {
       if (ctxArg && typeof ctxArg === 'object' && typeof ctxArg.timestamp === 'number' && Number.isFinite(ctxArg.timestamp)) {
         return ctxArg.timestamp;
@@ -4570,41 +4195,27 @@ export function createAirGameBoot(input = {}) {
       if (planArg && typeof planArg === 'object' && typeof planArg.timestamp === 'number' && Number.isFinite(planArg.timestamp)) {
         return planArg.timestamp;
       }
-      // Present hooks and presenter draws share the active render tick (or the pinned
-      // boot clock) instead of receiving `null` when drawPlan carries no timestamp (M680 P1).
       if (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp)) {
         return lastRenderTimestamp;
       }
       return nowMs();
     };
 
-    // M810 split-drain insert: run this tick's single game-frame drain at the
-    // split point. Deferred drains (armed by render()) run their callbacks
-    // here; an already-consumed drain is a no-op so a second drawPlan in the
-    // same tick (segmented backdrop draws) can never re-run the game loop.
-    // Cache reset mirrors the canvas2d present isolation because the game
-    // pass binds its own program/VAO/uniforms on the shared context.
-    function drainGameAtSplitPoint(timestamp) {
-      // M1274: count game-drain inserts per wrapped drawPlan invocation
-      // (diagnostics only; 1 on both the split and split-miss branches).
+    const segmentIndexOf = (ctxArg) => {
+      if (!ctxArg || typeof ctxArg !== 'object') return null;
+      const idx = ctxArg.segmentIndex;
+      return Number.isInteger(idx) && idx >= 0 ? idx : null;
+    };
+
+    // Run this tick's single game-frame drain at the scene pass's game node. Cache reset
+    // mirrors the 2D present isolation because the game pass binds its own program/VAO on the
+    // shared context. External GL state is bracketed around callbacks that actually run.
+    function runGameDrain(timestamp) {
       try {
         splitDiagnostics.drainCallsThisDraw += 1;
         splitDiagnostics.drainCallsTotal += 1;
       } catch { /* diagnostics only */ }
-      // On clean return, capture FRESH externalGlState from native GL (what
-      // the game's caches now expect). If a callback threw (thrown directly,
-      // reported via drainResult.errors, host callback error log, or frame-
-      // queue error counter), keep pre-drain externalGlState and roll back to
-      // it so partial throw-time state is not persisted as the new baseline.
-      // Either way AIR's frame caches are invalidated so the suffix re-binds
-      // AIR's VAO/state.
       const externalActive = supportsExternalGlHandoff(renderer);
-      // M1298: only bracket the external snapshot around a drain that will
-      // actually invoke game callbacks. A second drawPlan in the tick (the
-      // per-tick drain is already consumed) or an empty frame queue has no
-      // foreign code to run: restoring/re-capturing there would rewind AIR's
-      // mid-frame state and re-snapshot AIR's ACTIVE_TEXTURE/unit bindings as
-      // the external baseline (M1272).
       const drainReady = Boolean(activeFrameDrain && typeof activeFrameDrain.drain === 'function');
       let drainAlreadyConsumed = true;
       if (drainReady) {
@@ -4662,10 +4273,6 @@ export function createAirGameBoot(input = {}) {
             } catch { /* optional stats */ }
           }
         }
-        // M810 r2 (P2-1): a callback that disposed the boot already restored
-        // the renderer hooks and disposed the handle synchronously; touching
-        // the renderer's frame-cache reset here would run boot machinery on
-        // the torn-down renderer. Skip it once disposed.
         if (!disposed) {
           if (willRunDrainCallbacks) {
             if (externalActive && supportsExternalGlHandoff(renderer)) {
@@ -4679,230 +4286,152 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
-    // M933 (crossy runtime backdrop segments): the air-runtime backdrop path
-    // draws a tick as cumulative-replay segments — every segment carries the
-    // FULL plan items on the draw input (`runtime.mjs` drawSegmentPart passes
-    // `{ ...segDrawPlan, items: drawPlan.items }`) while the packed buffer
-    // grows cumulatively. Segment 0 therefore fails planPresentSplit's
-    // declared-count guard (190 packed != 337 items) and takes the
-    // drain-then-whole-plan fallback, which is exactly the backdrop ordering
-    // the split exists to avoid. Segment 1's cumulative pack coincides with
-    // the full count (337 == 337), so the split suddenly fires there: its
-    // 2-instance prefix repaints the opaque propagated html/body background
-    // (#7ecdf2), the once-per-tick drain is already consumed (no-op), and the
-    // 335-instance suffix repaints the same backdrop over the 3D scene.
-    // Decide the split/drain against the SAME packed space the renderer
-    // draws: when the declared count disagrees with items.length but the
-    // packed buffer still holds a leading prefix of that same plan
-    // (segment 0; instances match items[0..count) — packed meta when the
-    // runtime carries it, else the leading full-viewport opaque/zero-alpha
-    // paints the veil sweep recognizes), drain AFTER that buffered prefix
-    // instead of before the whole draw. The prefix paints, the game pass
-    // runs over it, and the segment-local instances after it (the segment's
-    // own UI, never the root backdrop) paint above the scene; segment-local
-    // buffers (count < items.length after the segment offset) keep the
-    // legacy fallback. Fail closed to the legacy path on any other shape.
-    function bufferedSegmentSplit(planArg, rootIds, packedArg) {
-      try {
-        if (!planArg || typeof planArg !== 'object') return null;
-        const items = Array.isArray(planArg.items) ? planArg.items : null;
-        if (!items || items.length === 0) return null;
-        const total = items.length;
-        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (!instances) return null;
-        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        const buffered = Number.isInteger(declared) && declared >= 0 && declared <= total
-          ? declared
-          : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-        if (!Number.isInteger(buffered) || buffered <= 0 || buffered >= total) return null;
-        if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return null;
-        for (const meta of [Array.isArray(planArg.meta) ? planArg.meta : null, packedArg && Array.isArray(packedArg.meta) ? packedArg.meta : null]) {
-          if (meta && meta.length >= buffered) {
-            let aligned = true;
-            for (let i = 0; i < buffered; i += 1) {
-              if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
-            }
-            if (!aligned) return null;
+    // Game scene pass: one drain per tick + the Game2DTextureNode upload/present at the
+    // canvas's paint position (2D main canvas only; WebGL2 canvases draw directly on the
+    // shared context during the drain).
+    function runGamePass(timestamp) {
+      const frame = activeSceneFrame;
+      if (frame && frame.gameDone) {
+        splitDiagnostics.drainCallsThisDraw = splitDiagnostics.drainCallsThisDraw || 0;
+        return;
+      }
+      if (frame) frame.gameDone = true;
+      const canvas = resolveMainCanvas();
+      if (canvas && mainCanvasContextKind(canvas) === 'webgl2') {
+        ensureSharedViewportProxy();
+        const noClearNow = options.clearOnWebGL2 !== true;
+        backdropGates.noClear = noClearNow;
+        boot.noClearMode = noClearNow;
+      }
+      withViewportProxyUnbypassed(() => runGameDrain(timestamp));
+      if (disposed) return;
+      const kind = mainCanvasContextKind(canvas);
+      // Game2DTextureNode: any main canvas that did not bind the shared WebGL2 context (2d
+      // context or a 2d canvas created lazily) uploads and presents here.
+      const shouldPresentCanvas = Boolean(canvas) && (kind === '2d'
+        || (kind === null && (presenter !== null || hasCanvasPresenterIntent())));
+      if (shouldPresentCanvas) {
+        let uploadResult = frame && frame.uploadResult ? frame.uploadResult : null;
+        if (!uploadResult) {
+          try {
+            uploadResult = uploadMainCanvas();
+          } catch (err) {
+            presentError = err;
+            stats.presentErrors += 1;
           }
+          if (frame) frame.uploadResult = uploadResult;
         }
-        let prefix = rootBackgroundPrefixCount(items, rootIds)
-          + fullViewportVeilCount(items, rootIds, instances);
-        if (prefix <= 0) {
-          // M1164: the same foreign-id shape planPresentSplit repairs for
-          // whole-plan draws (clash: plan roots 811/867 vs boot doc roots)
-          // only earns a buffered-segment split when the evidence run is
-          // followed by a translucent full-viewport veil — the clash
-          // [root bg][root bg][vignette] shape. The veil's packed alpha is
-          // read at the run's end INSIDE the buffered space: a run that
-          // extends to/past the buffered boundary leaves no in-segment veil
-          // to distinguish it from ordinary leading UI (M971 sheep shape),
-          // so the legacy drain-before-plan fallback stands there.
-          // Only a genuine segmented-runtime draw may earn this split: its
-          // segment view carries the segment's backdropBlurs mirror (segment
-          // 0 always closes at a backdrop run). Hand-made cumulative shapes
-          // without backdrop evidence keep the legacy fallback (M971).
-          const hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
-            || (packedArg && Array.isArray(packedArg.backdropBlurs) && packedArg.backdropBlurs.length > 0);
-          if (!hasBackdropEvidence) return null;
-          const propped = rootProppedBackgroundPrefixCount(items, instances);
-          if (propped <= 0 || propped >= buffered) return null;
-          const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
-          if (hasKnownIds) {
-            const next = items[propped];
-            if (!next || typeof next !== 'object') return null;
-            if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') return null;
-            if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') return null;
-            const firstRect = Array.isArray(items[0]?.rect) ? items[0].rect : null;
-            if (!firstRect || firstRect.length < 4 || !(firstRect[2] > 0) || !(firstRect[3] > 0)) return null;
-            const viewport = firstRect;
-            // Translucent check via the packed alpha slot (offset 19), same
-            // evidence planPresentSplit uses for the whole-plan shape.
-            const base = propped * INSTANCE_STRIDE_FLOATS;
-            const nextAlpha = instances && base + 19 < instances.length
-              ? Number(instances[base + 19])
-              : (Array.isArray(next.color) && typeof next.color[3] === 'number' ? next.color[3] : 1);
-            if (!Number.isFinite(nextAlpha) || nextAlpha <= 0 || nextAlpha >= 1) return null;
-            const rect = Array.isArray(next.rect) ? next.rect : null;
-            if (!rect || rect[0] !== viewport[0] || rect[1] !== viewport[1] || rect[2] < viewport[2] || rect[3] < viewport[3]) return null;
-          }
-          prefix = propped;
+        if (!disposed) {
+          // M990: the 2D present runs with the letterbox proxy armed.
+          withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
         }
-        if (prefix <= 0 || prefix > buffered) return null;
-        return { prefix, total: buffered };
-      } catch {
-        return null;
       }
     }
 
-    // Cumulative-replay segments carry the full `items` array while each
-    // segment's packed buffer holds only `count` instances matching
-    // `items[0..count)` in order (M1066 verified 0-float-diff against
-    // packRenderPlan(items[0..count))). Segment 0 paints [0..seg0Buffered)
-    // (below-insert prefix, game drain, then its buffered tail); every
-    // later segment k>=1 must paint ONLY the not-yet-drawn packed tail
-    // [drawnSoFar..count), never the root background [0..prefix) (which
-    // would cover the 3D scene while the drain is a no-op — clash #06090e)
-    // and never re-draw [prefix..drawnSoFar) (M971 double-compositing).
-    // Advance `seg0DrawnCount` to track the running emitted lead within the
-    // tick, and only trust it while segment 0's own meta matched items[0..N).
-    let seg0DrawnCount = 0;
-    let seg0DrawnPlanItems = null;
-    let seg0FullPlanItems = null;
-    let segChainTrusted = false;
-    let lastSegmentZeroTimestamp = null;
-    function leadingBufferedCount(planArg) {
-      try {
-        if (!planArg || typeof planArg !== 'object') return 0;
-        const items = Array.isArray(planArg.items) ? planArg.items : null;
-        if (!items || items.length === 0) return 0;
-        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (!instances) return 0;
-        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        const declaredValid = Number.isInteger(declared) && declared >= 0 && declared <= items.length;
-        const raw = declaredValid ? declared : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-        const buffered = Math.min(items.length, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
-        return buffered > 0 ? buffered : 0;
-      } catch {
-        return 0;
-      }
-    }
-    function metaMatchesLead(meta, items, count) {
-      if (!Array.isArray(meta)) return true;
-      if (meta.length < count) return false;
-      for (let i = 0; i < count; i += 1) {
-        if (meta[i] !== items[i]) return false;
-      }
-      return true;
-    }
-    function noteSegmentZeroDrawn(planArg, packedArg, splitFired) {
-      try {
-        const buffered = leadingBufferedCount(planArg);
-        const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
-        seg0DrawnCount = buffered;
-        seg0DrawnPlanItems = buffered > 0 && items ? items.slice(0, buffered) : null;
-        const planMetaOk = metaMatchesLead(planArg.meta, items, buffered);
-        const packedMetaOk = metaMatchesLead(packedArg && packedArg.meta, items, buffered);
-        segChainTrusted = !items || buffered === 0 || (planMetaOk && packedMetaOk);
-        // M1206 gate evidence (diagnostics only; mirrors the values above).
-        backdropGates.lastSeg0SplitFired = splitFired === true;
-        backdropGates.lastSegmentMetaMatches = planMetaOk && packedMetaOk;
-        // Only a split-miss fallback emits `planArg.items` verbatim, so only
-        // then does a later segment on the same array have nothing left to
-        // paint. A fired split emitted just its buffered lead (recorded
-        // above) and later segments skip that lead instead.
-        seg0FullPlanItems = !splitFired && buffered > 0 && items ? items : null;
-      } catch {
-        seg0DrawnCount = 0;
-        seg0DrawnPlanItems = null;
-        seg0FullPlanItems = null;
-        segChainTrusted = false;
-      }
-    }
-    function resetSegmentZeroDrawn() {
-      seg0DrawnCount = 0;
-      seg0DrawnPlanItems = null;
-      seg0FullPlanItems = null;
-      segChainTrusted = false;
-    }
-    function laterSegmentSkip(planArg, rootIds) {
-      try {
-        if (!planArg || typeof planArg !== 'object') return null;
-        const items = Array.isArray(planArg.items) ? planArg.items : null;
-        if (!items || items.length === 0) return null;
-        const total = items.length;
-        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (!instances) return null;
-        const buffered = leadingBufferedCount(planArg);
-        if (buffered <= 0) return null;
-        const prefix = evidenceBelowPrefixCount(items, instances, rootIds);
-        // M1066: with a verified cumulative lead from this tick's segment 0,
-        // draw only the packed range [start..buffered) not yet emitted. The
-        // slice end is `buffered` (never items.length when buffered < total),
-        // so intermediate segments neither replay root backgrounds nor read
-        // past their packed instances.
-        if (segChainTrusted && seg0DrawnCount > 0 && seg0DrawnPlanItems) {
-          let aligned = seg0DrawnCount <= total;
-          if (aligned) {
-            for (let i = 0; i < seg0DrawnCount; i += 1) {
-              if (seg0DrawnPlanItems[i] !== items[i]) { aligned = false; break; }
-            }
-          }
-          if (aligned) {
-            const tail = planCumulativeTailRange(planArg, rootIds, seg0DrawnCount);
-            if (!tail) return null;
-            if (tail.end - tail.start > 0) {
-              seg0DrawnCount = tail.end;
-              seg0DrawnPlanItems = items.slice(0, tail.end);
-            }
-            return { start: tail.start, end: tail.end };
-          }
-          return null;
+    if (typeof rendererHookRecord.originalDrawPlan !== 'function') {
+      const fallbackWrapped = function beginFrameWithBootGamePass(frameOptions) {
+        const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
+        const merged = { ...frameInput };
+        const noClear = sharedNoClearNow();
+        if (noClear) merged.clear = false;
+        if (clearColor) merged.color = clearColor;
+        const out = withViewportProxyBypassed(() => original.call(this, merged));
+        if (presentSuspended === 0 && activeSceneFrame && !activeSceneFrame.gameDone) {
+          const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
+            ? frameInput.timestamp
+            : (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp) ? lastRenderTimestamp : nowMs());
+          runGamePass(ts);
         }
-        if (instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
-        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        if (declared !== undefined && declared !== total) return null;
-        if (prefix >= total) return null;
-        return { start: prefix, end: total };
-      } catch {
-        return null;
-      }
+        return out;
+      };
+      renderer.beginFrame = fallbackWrapped;
+      rendererHookRecord.wrappedBegin = fallbackWrapped;
+      return;
     }
 
-    function segmentIndexOf(ctxArg) {
-      if (!ctxArg || typeof ctxArg !== 'object') return null;
-      const idx = ctxArg.segmentIndex;
-      return Number.isInteger(idx) && idx >= 0 ? idx : null;
+    const originalDrawPlan = rendererHookRecord.originalDrawPlan;
+
+    function updateSceneDrawDiagnostics(planArg, packedArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph) {
+      try {
+        const items = planArg && Array.isArray(planArg.items) ? planArg.items : [];
+        const instances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        const canvas = resolveMainCanvas();
+        const canvasKind = mainCanvasContextKind(canvas);
+        const declarations = planArg
+          ? (planArg.count !== undefined ? planArg.count : (planArg.instanceCount !== undefined ? planArg.instanceCount : undefined))
+          : undefined;
+        backdropGates.resolvedMode = PIPELINE_MODE;
+        backdropGates.mode = PIPELINE_MODE;
+        backdropGates.needsSplitDrain = true;
+        backdropGates.noClear = Boolean(canvas && canvasKind === 'webgl2' && options.clearOnWebGL2 !== true);
+        backdropGates.rootIdsSize = graph ? graph.rootIds.size : 0;
+        backdropGates.fullPlanBackdropBlursLen = planArg && Array.isArray(planArg.backdropBlurs)
+          ? planArg.backdropBlurs.length
+          : (ctxArg && Array.isArray(ctxArg.backdropBlurs) ? ctxArg.backdropBlurs.length : -1);
+        backdropGates.drawPlanItemsCount = totalItems;
+        let dbgBackdropCount = 0;
+        if (ctxArg && Array.isArray(ctxArg.backdropItems)) dbgBackdropCount = ctxArg.backdropItems.length;
+        else if (ctxArg && Array.isArray(ctxArg.backdropBlurs)) dbgBackdropCount = ctxArg.backdropBlurs.length;
+        else if (planArg && Array.isArray(planArg.backdropBlurs)) dbgBackdropCount = planArg.backdropBlurs.length;
+        backdropGates.drawViewBackdropItemCount = dbgBackdropCount;
+        if (segmentIndex === 0 || backdropGates.lastSegmentIndex < 0 || timestamp !== backdropGates._lastTimestamp) {
+          backdropGates.drawPlanCallsThisFrame = 0;
+        }
+        backdropGates._lastTimestamp = timestamp;
+        backdropGates.drawPlanCallsThisFrame += 1;
+        backdropGates.lastSegmentIndex = segmentIndex === null ? -1 : segmentIndex;
+        if (segmentIndex !== null) {
+          backdropGates.runtimeSegmentsLastCount = segmentIndex + 1;
+          backdropGates.lastSegmentCount = segmentIndex + 1;
+        }
+        backdropGates.rootBackgroundPrefixCount = graph ? graph.insertionIndex : 0;
+        backdropGates.rootProppedBackgroundPrefixCount = 0;
+        backdropGates.fullViewportVeilCount = 0;
+        backdropGates.evidenceFallbackTaken = false;
+        backdropGates.seg0FullPlanItemsPresent = false;
+        backdropGates.lastSegmentMetaMatches = !Array.isArray(planArg && planArg.meta)
+          || planArg.meta.length >= viewEnd
+          ? true : false;
+        backdropGates.lastSeg0SplitFired = segmentIndex === 0
+          ? Boolean(graph && graph.insertionIndex > 0 && graph.insertionIndex < viewEnd)
+          : backdropGates.lastSeg0SplitFired;
+        backdropGates.lastSplitPrefix = graph ? Math.min(graph.insertionIndex, viewEnd) : 0;
+        backdropGates.lastSplitTotal = viewEnd;
+        backdropGates.lastSplitReason = 'scene-pass-graph';
+        backdropGates.totalInstancesDrawnEstimate = viewEnd;
+        splitDiagnostics.drawPlanCalls += 1;
+        splitDiagnostics.drainCallsThisDraw = 0;
+        splitDiagnostics.segmentIndex = segmentIndex === null ? -1 : segmentIndex;
+        splitDiagnostics.branch = segmentIndex !== null ? 'scene-pass-segment' : 'scene-pass';
+        splitDiagnostics.splitTaken = Boolean(graph && graph.insertionIndex > 0 && graph.insertionIndex < viewEnd);
+        splitDiagnostics.splitMiss = !splitDiagnostics.splitTaken;
+        splitDiagnostics.rejectReason = 'none';
+        splitDiagnostics.planSplitReason = 'scene-pass-graph';
+        splitDiagnostics.bufferedSplitReason = 'not-attempted';
+        splitDiagnostics.firstMismatchReason = 'none';
+        splitDiagnostics.firstMismatchIndex = -1;
+        splitDiagnostics.itemsCount = totalItems;
+        splitDiagnostics.instancesCount = instances ? Math.floor(instances.length / INSTANCE_STRIDE_FLOATS) : 0;
+        splitDiagnostics.declaredCount = Number.isInteger(declarations) ? declarations : -1;
+        splitDiagnostics.bufferedCount = viewEnd;
+        splitDiagnostics.rootIdsSize = graph ? graph.rootIds.size : 0;
+        splitDiagnostics.rootPrefixCount = graph ? graph.insertionIndex : 0;
+        splitDiagnostics.proppedPrefixCount = 0;
+        splitDiagnostics.veilCount = 0;
+        splitDiagnostics.splitPrefix = graph ? Math.min(graph.insertionIndex, viewEnd) : 0;
+        splitDiagnostics.splitTotal = viewEnd;
+        splitDiagnostics.splitMissLeadingOpaqueCount = 0;
+        splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = false;
+        if (splitDiagnostics.splitTaken) splitDiagnostics.splitCalls += 1;
+        else splitDiagnostics.splitMissCalls += 1;
+      } catch { /* diagnostics only */ }
     }
 
-    const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
-      // M990: AIR's own passes must bypass the letterbox viewport proxy so
-      // `_applyRenderState`'s viewport(0,0,pixelWidth,pixelHeight) lands the
-      // overlay on viewport coordinates verbatim (HUD outside the letterbox
-      // rect included). The game drain between prefix/suffix runs un-bypassed.
-      return withViewportProxyBypassed(() => drawPlanWithBootPresentInner.call(this, planArg, packedArg, ctxArg));
+    const wrappedDrawPlan = function drawPlanWithBootScene(planArg, packedArg, ctxArg) {
+      return withViewportProxyBypassed(() => drawPlanWithBootSceneInner.call(this, planArg, packedArg, ctxArg));
     };
-    const drawPlanWithBootPresentInner = function drawPlanWithBootPresentInner(planArg, packedArg, ctxArg) {
-      if (presentSuspended !== 0) {
+    const drawPlanWithBootSceneInner = function drawPlanWithBootSceneInner(planArg, packedArg, ctxArg) {
+      if (presentSuspended !== 0 || !activeSceneFrame) {
         try {
           splitDiagnostics.branch = 'present-suspended';
           splitDiagnostics.splitTaken = false;
@@ -4921,258 +4450,106 @@ export function createAirGameBoot(input = {}) {
         } catch { /* diagnostics only */ }
         return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       }
+      const frame = activeSceneFrame;
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
-      const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const segmentIndex = segmentIndexOf(ctxArg);
-      // M1206: cheap O(1) gate evidence for this drawPlan call (diagnostics
-      // only; never read back by any gate, never alters plan/packed/ctx).
-      try {
-        const dbgItems = planArg && Array.isArray(planArg.items) ? planArg.items : null;
-        const dbgInstances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (segmentIndex === 0 || backdropGates.lastSegmentIndex < 0 || timestamp !== backdropGates._lastTimestamp) {
-          backdropGates.drawPlanCallsThisFrame = 0;
-        }
-        backdropGates._lastTimestamp = timestamp;
-        backdropGates.drawPlanCallsThisFrame += 1;
-        backdropGates.resolvedMode = resolvedMode || null;
-        backdropGates.mode = resolvedMode || null;
-        backdropGates.needsSplitDrain = needsSplitDrain;
-        backdropGates.noClear = noClear;
-        backdropGates.rootIdsSize = rootIds.size;
-        backdropGates.fullPlanBackdropBlursLen = planArg && Array.isArray(planArg.backdropBlurs)
-          ? planArg.backdropBlurs.length
-          : (ctxArg && Array.isArray(ctxArg.backdropBlurs) ? ctxArg.backdropBlurs.length : -1);
-        backdropGates.drawPlanItemsCount = dbgItems ? dbgItems.length : 0;
-        let dbgBackdropCount = 0;
-        if (ctxArg && Array.isArray(ctxArg.backdropItems)) dbgBackdropCount = ctxArg.backdropItems.length;
-        else if (ctxArg && Array.isArray(ctxArg.backdropBlurs)) dbgBackdropCount = ctxArg.backdropBlurs.length;
-        else if (dbgItems) {
-          for (let i = 0; i < dbgItems.length; i += 1) {
-            try { if (isBackdropBlurItem(dbgItems[i])) dbgBackdropCount += 1; } catch { /* diagnostic only */ }
-          }
-          if (dbgBackdropCount === 0 && planArg && Array.isArray(planArg.backdropBlurs)) {
-            dbgBackdropCount = planArg.backdropBlurs.length;
-          }
-        }
-        backdropGates.drawViewBackdropItemCount = dbgBackdropCount;
-        if (segmentIndex !== null) {
-          backdropGates.lastSegmentIndex = segmentIndex;
-          backdropGates.runtimeSegmentsLastCount = segmentIndex + 1;
-          backdropGates.lastSegmentCount = segmentIndex + 1;
-        }
-        if (dbgItems && dbgItems.length > 0) {
-          backdropGates.rootBackgroundPrefixCount = rootBackgroundPrefixCount(dbgItems, rootIds);
-          backdropGates.rootProppedBackgroundPrefixCount = rootProppedBackgroundPrefixCount(dbgItems, dbgInstances);
-          backdropGates.fullViewportVeilCount = fullViewportVeilCount(dbgItems, rootIds, dbgInstances);
-        } else {
-          backdropGates.rootBackgroundPrefixCount = 0;
-          backdropGates.rootProppedBackgroundPrefixCount = 0;
-          backdropGates.fullViewportVeilCount = 0;
-        }
-        backdropGates.seg0FullPlanItemsPresent = seg0FullPlanItems !== null;
-        // M1274: reset this draw's split-decision evidence (diagnostics only).
-        splitDiagnostics.drawPlanCalls += 1;
-        splitDiagnostics.drainCallsThisDraw = 0;
-        splitDiagnostics.segmentIndex = segmentIndex === null ? -1 : segmentIndex;
-        splitDiagnostics.branch = 'none';
-        splitDiagnostics.splitTaken = false;
-        splitDiagnostics.splitMiss = false;
-        splitDiagnostics.rejectReason = 'none';
-        splitDiagnostics.planSplitReason = 'none';
-        splitDiagnostics.bufferedSplitReason = 'not-attempted';
-        splitDiagnostics.firstMismatchReason = 'none';
-        splitDiagnostics.firstMismatchIndex = -1;
-        splitDiagnostics.splitPrefix = -1;
-        splitDiagnostics.splitTotal = 0;
-        splitDiagnostics.splitMissLeadingOpaqueCount = 0;
-        splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = false;
-        splitDiagnostics.itemsCount = dbgItems ? dbgItems.length : 0;
-        splitDiagnostics.instancesCount = dbgInstances ? Math.floor(dbgInstances.length / INSTANCE_STRIDE_FLOATS) : 0;
-        const dbgDeclaredCount = planArg
-          ? (planArg.count !== undefined ? planArg.count : (planArg.instanceCount !== undefined ? planArg.instanceCount : undefined))
-          : undefined;
-        splitDiagnostics.declaredCount = Number.isInteger(dbgDeclaredCount) ? dbgDeclaredCount : -1;
-        splitDiagnostics.bufferedCount = leadingBufferedCount(planArg);
-        splitDiagnostics.rootIdsSize = rootIds.size;
-        splitDiagnostics.rootPrefixCount = backdropGates.rootBackgroundPrefixCount;
-        splitDiagnostics.proppedPrefixCount = backdropGates.rootProppedBackgroundPrefixCount;
-        splitDiagnostics.veilCount = backdropGates.fullViewportVeilCount;
-      } catch { /* M1206 diagnostics are best-effort only */ }
-      // M971: segment 0 of a NEW tick clears last tick's emitted-lead record;
-      // segment 0 of the current tick (re-entrant draws share the record).
-      if (segmentIndex === 0 && lastSegmentZeroTimestamp !== timestamp) {
-        resetSegmentZeroDrawn();
-        lastSegmentZeroTimestamp = timestamp;
+      const items = planArg && Array.isArray(planArg.items) ? planArg.items : [];
+      const totalItems = items.length;
+      const instances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+      const declared = planArg && planArg.count !== undefined
+        ? planArg.count
+        : (planArg && planArg.instanceCount !== undefined ? planArg.instanceCount : undefined);
+      let buffered = bufferedInstanceCount(planArg);
+      if (buffered <= 0 && totalItems > 0) {
+        buffered = Number.isInteger(declared) && declared >= 0 ? declared : totalItems;
+        if (instances) buffered = Math.min(buffered, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
       }
-      // M971: a segment-0 fallback draw emitted the WHOLE plan (its items
-      // array went to the renderer verbatim), so a later cumulative segment
-      // on the same array this tick has nothing left to paint — suppress the
-      // replay instead of repainting the frame. Split segments record a
-      // sliced lead instead, so this never fires for them. The later plan
-      // must still be a well-formed cumulative draw (full items + packed
-      // instances at the declared count); hostile shapes keep the legacy
-      // passthrough below.
-      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1
-        && seg0FullPlanItems === planArg?.items && seg0FullPlanItems !== null
-        && ArrayBuffer.isView(planArg.instances)
-        && planArg.instances.length >= planArg.items.length * INSTANCE_STRIDE_FLOATS
-        && (planArg.count === undefined || planArg.count === planArg.items.length)
-        && (planArg.instanceCount === undefined || planArg.instanceCount === planArg.items.length)) {
-        // M1206: full-plan replay suppressed; nothing painted this segment.
-        try { splitDiagnostics.branch = 'later-segment-replay-suppressed'; } catch { /* diagnostics only */ }
-        backdropGates.lastLaterSegmentSkipStart = seg0FullPlanItems.length;
-        backdropGates.lastLaterSegmentSkipEnd = seg0FullPlanItems.length;
-        stats.segmentPrefixSkips += 1;
-        stats.segmentPrefixSkippedInstances += seg0FullPlanItems.length;
-        return { drawCalls: 0, instanceCount: 0 };
-      }
-      // M933: later cumulative-replay segments on webgl2-3d never re-emit the
-      // below-insert prefix over the scene (see bufferedSegmentSplit above).
-      // Segment 0 / segment-less draws keep the full split behaviour.
-      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
-        if (leadingBufferedCount(planArg) === 0 && planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
-          try { splitDiagnostics.branch = 'later-segment-no-buffer'; } catch { /* diagnostics only */ }
+      const viewEnd = Math.max(0, Math.min(buffered, totalItems));
+      const canvas = resolveMainCanvas();
+      const gameKind = sceneGameKindFor(canvas);
+      const graph = buildScenePassGraph({
+        doc: handle ? handle.doc : null,
+        plan: planArg,
+        mainCanvas: canvas,
+        gameKind,
+      });
+      const insertionRaw = Math.min(graph.insertionIndex, viewEnd);
+      updateSceneDrawDiagnostics(planArg, packedArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph);
+
+      if (segmentIndex !== null) {
+        // Cumulative backdrop-replay segments: each drawPlan call carries a running packed
+        // prefix of the full draw items. Emit only the not-yet-emitted range [emitted, viewEnd)
+        // and insert the game node pass at the scene graph's canvas position if it falls here.
+        if (segmentIndex === 0) frame.emitted = 0;
+        const start = Number.isInteger(frame.emitted) ? Math.max(0, Math.min(frame.emitted, viewEnd)) : 0;
+        if (start >= viewEnd) {
+          if (!frame.gameDone && insertionRaw <= start) runGamePass(timestamp);
           return { drawCalls: 0, instanceCount: 0 };
         }
-        const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
-        if (skip !== null) {
-          // M1206: record the later-segment skip decision actually taken.
-          try { splitDiagnostics.branch = 'later-segment-skip'; } catch { /* diagnostics only */ }
-          backdropGates.lastLaterSegmentSkipStart = skip.start;
-          backdropGates.lastLaterSegmentSkipEnd = skip.end;
-          backdropGates.totalInstancesDrawnEstimate = Math.max(0, skip.end - skip.start);
+        let result;
+        if (!frame.gameDone && insertionRaw <= viewEnd) {
+          if (insertionRaw > start) {
+            const pre = sliceDrawPlanView(planArg, packedArg, start, insertionRaw);
+            result = originalDrawPlan.call(this, pre.plan, pre.packed, ctxArg);
+          }
+          runGamePass(timestamp);
+          if (disposed) return result === undefined ? undefined : result;
+          if (insertionRaw < viewEnd) {
+            const post = sliceDrawPlanView(planArg, packedArg, Math.max(insertionRaw, start), viewEnd);
+            result = originalDrawPlan.call(this, post.plan, post.packed, ctxArg);
+          }
+          frame.emitted = viewEnd;
+          return result === undefined ? { drawCalls: 0, instanceCount: 0 } : result;
+        }
+        const skipPrefix = frame.gameDone ? insertionRaw : start;
+        const sliceStart = Math.max(start, skipPrefix);
+        if (sliceStart > 0) {
           stats.segmentPrefixSkips += 1;
-          stats.segmentPrefixSkippedInstances += Math.max(0, skip.start);
-          if (skip.start >= skip.end) return { drawCalls: 0, instanceCount: 0 };
-          const view = sliceDrawPlanView(planArg, packedArg, skip.start, skip.end);
-          return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+          stats.segmentPrefixSkippedInstances += sliceStart;
         }
-        backdropGates.lastLaterSegmentSkipStart = -1;
-        backdropGates.lastLaterSegmentSkipEnd = -1;
-        // M1066: even an unverified later segment never repaints the opaque
-        // root background prefix over the already-presented 3D frame, and
-        // never draws past its packed instance count. Its drain is consumed
-        // for the tick, so only the non-prefix packed tail can still paint.
-        if (planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
-          const buffered = leadingBufferedCount(planArg);
-          const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-          if (buffered > 0 && instances) {
-            const prefix = evidenceBelowPrefixCount(planArg.items, instances, rootIds);
-            if (buffered <= prefix) {
-              try { splitDiagnostics.branch = 'later-segment-slice-empty'; } catch { /* diagnostics only */ }
-              return { drawCalls: 0, instanceCount: 0 };
-            }
-            if (buffered < planArg.items.length || prefix > 0) {
-              try { splitDiagnostics.branch = 'later-segment-slice'; } catch { /* diagnostics only */ }
-              const view = sliceDrawPlanView(planArg, packedArg, prefix, buffered);
-              return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
-            }
-          }
+        if (sliceStart >= viewEnd) {
+          frame.emitted = viewEnd;
+          backdropGates.lastLaterSegmentSkipStart = start;
+          backdropGates.lastLaterSegmentSkipEnd = viewEnd;
+          return { drawCalls: 0, instanceCount: 0 };
         }
+        const view = sliceDrawPlanView(planArg, packedArg, sliceStart, viewEnd);
+        result = originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+        frame.emitted = viewEnd;
+        backdropGates.lastLaterSegmentSkipStart = sliceStart;
+        backdropGates.lastLaterSegmentSkipEnd = viewEnd;
+        backdropGates.totalInstancesDrawnEstimate = Math.max(0, viewEnd - sliceStart);
+        return result;
       }
-      let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
-      // M1206: which split branch fired (planPresentSplit returns no reason
-      // field; the branch is derived from its own prefix inputs).
-      let splitBranch = 'none';
-      if (split) {
-        splitBranch = backdropGates.rootBackgroundPrefixCount > 0 ? 'root-id' : 'evidence';
+
+      // Segment-less draw: split at the scene pass graph's game node position.
+      if (totalItems === 0 || viewEnd === 0) {
+        runGamePass(timestamp);
+        if (disposed) return undefined;
+        return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       }
-      const planSplitAccepted = split !== null;
-      if (!split && needsSplitDrain && rootIds.size > 0) {
-        split = bufferedSegmentSplit(planArg, rootIds, packedArg);
-        if (split) splitBranch = 'buffered-segment';
+      if (!frame.gameDone) {
+        let result;
+        if (insertionRaw > 0) {
+          const pre = sliceDrawPlanView(planArg, packedArg, 0, insertionRaw);
+          result = originalDrawPlan.call(this, pre.plan, pre.packed, ctxArg);
+        }
+        runGamePass(timestamp);
+        if (disposed) return result === undefined ? undefined : result;
+        if (insertionRaw < viewEnd) {
+          const post = sliceDrawPlanView(planArg, packedArg, insertionRaw, viewEnd);
+          result = originalDrawPlan.call(this, post.plan, post.packed, ctxArg);
+        }
+        return result === undefined ? { drawCalls: 0, instanceCount: 0 } : result;
       }
-      // M1274: split vs split-miss evidence for this wrapped draw call
-      // (diagnostics only; never read back by the decision above).
-      try {
-        const diagItems = planArg && Array.isArray(planArg.items) ? planArg.items : null;
-        const diagInstances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        const accepted = split !== null;
-        const planReject = planSplitAccepted
-          ? { reason: 'split', index: -1 }
-          : (rootIds.size > 0
-            ? classifyPlanSplitReject(planArg, rootIds)
-            : { reason: 'no-root-ids', index: -1 });
-        if (!planSplitAccepted && planReject.reason === 'none') planReject.reason = 'other';
-        let bufferedReject = { reason: 'not-attempted', index: -1 };
-        if (!planSplitAccepted && needsSplitDrain && rootIds.size > 0) {
-          bufferedReject = accepted
-            ? { reason: 'split', index: -1 }
-            : classifyBufferedSplitReject(planArg, rootIds, packedArg);
-          if (!accepted && bufferedReject.reason === 'none') bufferedReject.reason = 'other';
-        }
-        splitDiagnostics.branch = accepted ? splitBranch : 'split-miss';
-        splitDiagnostics.splitTaken = accepted;
-        splitDiagnostics.splitMiss = !accepted;
-        splitDiagnostics.planSplitReason = planReject.reason;
-        splitDiagnostics.bufferedSplitReason = bufferedReject.reason;
-        splitDiagnostics.rejectReason = accepted ? 'none' : planReject.reason;
-        splitDiagnostics.firstMismatchReason = 'none';
-        splitDiagnostics.firstMismatchIndex = -1;
-        if (!accepted) {
-          if (planReject.index >= 0) {
-            splitDiagnostics.firstMismatchReason = planReject.reason;
-            splitDiagnostics.firstMismatchIndex = planReject.index;
-          } else if (bufferedReject.index >= 0) {
-            splitDiagnostics.firstMismatchReason = bufferedReject.reason;
-            splitDiagnostics.firstMismatchIndex = bufferedReject.index;
-          } else {
-            splitDiagnostics.firstMismatchReason = planReject.reason;
-          }
-        } else if (planReject.reason !== 'split') {
-          // Buffered-segment branch rescued the draw: keep the plan-path
-          // rejection as the mismatch evidence.
-          splitDiagnostics.firstMismatchReason = planReject.reason;
-          splitDiagnostics.firstMismatchIndex = planReject.index;
-        }
-        splitDiagnostics.splitPrefix = split ? split.prefix : -1;
-        splitDiagnostics.splitTotal = split ? split.total : (diagItems ? diagItems.length : 0);
-        if (accepted) splitDiagnostics.splitCalls += 1;
-        else splitDiagnostics.splitMissCalls += 1;
-        if (!accepted) {
-          const opaqueLead = diagLeadingOpaqueBackgroundCount(diagItems, diagInstances);
-          splitDiagnostics.splitMissLeadingOpaqueCount = opaqueLead;
-          splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = opaqueLead > 0;
-        }
-      } catch { /* M1274 diagnostics only */ }
-      try {
-        backdropGates.lastSplitPrefix = split ? split.prefix : -1;
-        backdropGates.lastSplitTotal = split ? split.total : (planArg && Array.isArray(planArg.items) ? planArg.items.length : 0);
-        backdropGates.lastSplitReason = splitBranch;
-        backdropGates.evidenceFallbackTaken = splitBranch === 'evidence' || splitBranch === 'buffered-segment';
-        backdropGates.seg0FullPlanItemsPresent = seg0FullPlanItems !== null;
-      } catch { /* diagnostic only */ }
-      // M971: record segment 0's emitted lead BEFORE any drain callback can
-      // re-enter drawPlan (a game callback may draw or dispose mid-drain).
-      if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, packedArg, split !== null);
-      if (split) {
-        // M1206: instances painted by this split draw (prefix + suffix).
-        backdropGates.totalInstancesDrawnEstimate = Math.max(0, split.total);
-        const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
-        const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
-        // M990: the game drain runs with the letterbox proxy armed.
-        if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
-        else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
-        // M810 r2 (P2-1): the split drain runs arbitrary game rAF callbacks
-        // inside drawPlan — one may dispose the boot mid-frame. dispose()
-        // restores the renderer hooks and tears down the handle, so the
-        // captured originalDrawPlan would now draw the suffix onto the live,
-        // disposed renderer. Bail out with the prefix result instead;
-        // render() re-checks `disposed` after handle.renderFrame returns
-        // before any shared-GL accounting (D3), so the tick aborts cleanly.
-        if (disposed) return prefixResult;
-        if (split.prefix >= split.total) return prefixResult;
-        const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
-        return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
+      // A second drawPlan in the same tick (segmented or repeated draws): keep the same
+      // deterministic split without re-running the game pass.
+      if (insertionRaw > 0 && insertionRaw < viewEnd) {
+        const pre = sliceDrawPlanView(planArg, packedArg, 0, insertionRaw);
+        originalDrawPlan.call(this, pre.plan, pre.packed, ctxArg);
+        const post = sliceDrawPlanView(planArg, packedArg, insertionRaw, viewEnd);
+        return originalDrawPlan.call(this, post.plan, post.packed, ctxArg);
       }
-      // M990: the game drain runs with the letterbox proxy armed.
-      if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
-      else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
-      if (disposed) return undefined;
-      // M971: a segment-0 draw that took the legacy fallback (split miss)
-      // still emitted its whole buffered lead before the drain ran; the
-      // record above already captured it, so later cumulative segments
-      // skip exactly the replayed lead instead of repainting it.
       return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
     };
     renderer.drawPlan = wrappedDrawPlan;
@@ -5190,11 +4567,13 @@ export function createAirGameBoot(input = {}) {
   }
 
   // M990: adopt the primary virtual WebGL canvas as the shared-mode letterbox
-  // owner (webgl2-3d only). Adoption is sticky once a connected canvas is
-  // found; a disconnected owner is dropped on the next resolve.
+  // owner. Adoption is sticky once a connected canvas is found; a disconnected
+  // owner is dropped on the next resolve.
   function maybeAdoptLetterboxOwner(candidate) {
-    if (resolvedMode !== 'webgl2-3d') return;
-    if (candidate && typeof candidate === 'object' && isNodeConnected(candidate, doc)) {
+    const boundWebGL2 = Boolean(candidate && typeof candidate === 'object'
+      && mainCanvasContextKind(candidate) === 'webgl2');
+    if (boundWebGL2 && isNodeConnected(candidate, doc)) {
+      ensureSharedViewportProxy();
       if (letterboxOwner !== candidate) {
         letterboxOwner = candidate;
         letterboxRect = readVirtualLayoutRect(candidate);
@@ -5231,45 +4610,25 @@ export function createAirGameBoot(input = {}) {
     };
   }
 
-  function isIsolatedMainWebGL2Canvas(canvas) {
-    try {
-      return Boolean(canvas && typeof backend === 'object' && backend
-        && typeof backend.isWebGL2Isolated === 'function'
-        && backend.isWebGL2Isolated(canvas) === true);
-    } catch {
-      return false;
-    }
-  }
-
-  // M1338: present rect for an isolated WebGL2 main canvas. Unlike a 2d
-  // canvas, the game renders into its own host-native backing at the
-  // element's box; composite that texture at the element's layout rect so
-  // letterboxed 3D (boxhead 4:3 inside a wider viewport) lands where Chrome
-  // puts the canvas instead of stretching to the full viewport. Caller
-  // options.presentRect still wins when explicitly supplied.
-  function isolatedMainCanvasPresentRect() {
-    if (options.presentRect !== undefined) return null;
-    if (resolvedMode !== 'canvas2d') return null;
-    const canvas = resolveMainCanvas();
-    if (!isIsolatedMainWebGL2Canvas(canvas)) return null;
-    const rect = readVirtualLayoutRect(canvas);
-    if (!rect) return null;
-    return [rect.x, rect.y, rect.width, rect.height];
-  }
-
   function uploadMainCanvas() {
     if (disposed) return { uploaded: false, reason: 'disposed' };
-    if (resolvedMode !== 'canvas2d' || !presenter) return { uploaded: false, reason: 'mode' };
     const canvas = resolveMainCanvas();
     if (!canvas) return { uploaded: false, reason: 'no-canvas' };
+    const kind = mainCanvasContextKind(canvas);
+    if (kind === 'webgl2') return { uploaded: false, reason: 'webgl2' };
+    if (kind === null && !presenter && !hasCanvasPresenterIntent()) {
+      return { uploaded: false, reason: 'no-2d-context' };
+    }
+    if (!presenter) {
+      try {
+        ensurePresenter();
+      } catch (err) {
+        return { uploaded: false, reason: 'presenter-unavailable', error: errorMessage(err) };
+      }
+    }
+    if (!presenter) return { uploaded: false, reason: 'no-presenter' };
     stats.uploadCalls += 1;
     const uploadOptions = { backend };
-    if (isIsolatedMainWebGL2Canvas(canvas)) {
-      // M1338: an isolated WebGL2 context draws straight into its native
-      // canvas without 2d ops bumping the backend dirty version; force a
-      // fresh upload of the current pixels every presented frame.
-      uploadOptions.dirty = true;
-    }
     const result = presenter.upload(canvas, uploadOptions);
     if (result && result.uploaded === true) stats.uploadedFrames += 1;
     return result || { uploaded: false };
@@ -5289,7 +4648,7 @@ export function createAirGameBoot(input = {}) {
       gl: sharedGlState.gl,
       backend,
       doc,
-      mode: resolvedMode,
+      mode: PIPELINE_MODE,
       timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null,
       viewport: { ...viewport },
       info,
@@ -5306,7 +4665,7 @@ export function createAirGameBoot(input = {}) {
 
   function presentInsideFrame(timestamp) {
     if (disposed) return { presented: false, reason: 'disposed' };
-    if (resolvedMode !== 'canvas2d' || !presenter) return { presented: false, reason: 'mode' };
+    if (!presenter) return { presented: false, reason: 'no-presenter' };
     const ctx = buildPresentContext(timestamp);
     const hook = typeof options.present === 'function'
       ? options.present
@@ -5320,8 +4679,8 @@ export function createAirGameBoot(input = {}) {
       stats.presentedFrames += 1;
       return { presented: true, via: 'hook', result };
     }
-    const layoutPresentRect = isolatedMainCanvasPresentRect();
-    const presentRect = layoutPresentRect !== null ? layoutPresentRect : options.presentRect;
+    const layoutPresentRect = null;
+    const presentRect = options.presentRect;
     const ready = info ? info.ready === true : Boolean(typeof presenter.drawReady === 'function' && presenter.drawReady());
     const drawFn = typeof options.drawGameTexture === 'function'
       ? options.drawGameTexture
@@ -5412,8 +4771,10 @@ export function createAirGameBoot(input = {}) {
 
   function presentGameCanvas(drawOptions) {
     if (disposed) throw airWebBootError(CODES.DISPOSED, 'air-web-boot: presentGameCanvas called after dispose');
-    if (resolvedMode !== 'canvas2d' || !presenter) {
-      return { presented: false, reason: 'mode' };
+    if (!presenter) {
+      const canvas = resolveMainCanvas();
+      if (!canvas || mainCanvasContextKind(canvas) !== '2d') return { presented: false, reason: 'no-presenter' };
+      try { ensurePresenter(); } catch (err) { return { presented: false, reason: 'presenter-unavailable', error: errorMessage(err) }; }
     }
     const extra = drawOptions && typeof drawOptions === 'object' ? drawOptions : {};
     const info = typeof presenter.getTextureInfo === 'function' ? presenter.getTextureInfo() : null;
@@ -5656,9 +5017,9 @@ export function createAirGameBoot(input = {}) {
   // paints the updated plan and clears the dirty only after that paint.
   function flushGeometryForRead() {
     if (disposed || !handle) return false;
-    // Before the first render() the boot has not laid the page out in dom-ui mode
-    // (and canvas modes already ran the direct initial layout); keep the pre-first-frame
-    // "no layout boxes yet" contract instead of rendering a frame from a geometry read.
+    // Before the first render() the boot has not laid the page out (canvas pages
+    // already ran the direct initial layout); keep the pre-first-frame "no layout
+    // boxes yet" contract instead of rendering a frame from a geometry read.
     if (renderCalls === 0) return false;
     if (rendering || resizeFlushActive || geometryFlushActive) return false;
     if (typeof handle.renderFrame !== 'function') return false;
@@ -5906,7 +5267,7 @@ export function createAirGameBoot(input = {}) {
       rendered: false,
       frameIndex,
       timestamp: ts,
-      mode: resolvedMode,
+      mode: PIPELINE_MODE,
       reason,
       drainedCallbacks: drainInvoked,
       uploaded: !!(uploadResult && uploadResult.uploaded === true),
@@ -5932,7 +5293,7 @@ export function createAirGameBoot(input = {}) {
         reason: 'render-in-progress',
         frameIndex: renderCalls,
         timestamp: nowMs(),
-        mode: resolvedMode,
+        mode: PIPELINE_MODE,
         drainedCallbacks: 0,
         uploaded: false,
         upload: null,
@@ -5975,7 +5336,10 @@ export function createAirGameBoot(input = {}) {
       refreshMediaResources();
       if (mediaViewportChangedFlag) {
         mediaViewportChangedFlag = false;
-        overlayStateDirtyThisTick = true;
+        // A viewport-only cascade change (no DOM dirty records) needs an overlay
+        // redraw only when a canvas pass shares the buffer; pure DOM pages are
+        // already re-laid-out by the synchronous resize refresh.
+        if (resolveMainCanvas() !== null) overlayStateDirtyThisTick = true;
       }
       const mediaPendingCount = currentMediaPending();
       const mediaGate = evaluateMediaGate(mediaPendingCount);
@@ -6035,7 +5399,7 @@ export function createAirGameBoot(input = {}) {
           reason: 'images-pending',
           frameIndex,
           timestamp: ts,
-          mode: resolvedMode,
+          mode: PIPELINE_MODE,
           drainedCallbacks: drain.invoked,
           // M683 R5: held game callbacks are visible on the gated result
           // itself instead of requiring a separate frameQueue stats read.
@@ -6062,50 +5426,50 @@ export function createAirGameBoot(input = {}) {
         overlayMarkedThisTick = true;
         markOverlayDirty('media-ready');
       }
-      // M669: the game frame queue drains only on presented ticks (after the media
-      // gate above), so a clearing shared-context game pass is always followed by
-      // the AIR1 overlay redraw in the same tick. Mode detection runs after the
-      // drain (pre-M669 order): callbacks that create the first canvas/context
-      // switch the pipeline for this same tick.
-      // M810 (M792): in webgl2-3d the single per-tick drain is deferred into
-      // the wrapped drawPlan split point (root prefix -> game pass ->
-      // suffix) so the opaque html/body background no longer covers the 3D
-      // `#stage` canvas. Mode detection still runs first here (callbacks
-      // that create the first canvas/context switch the pipeline for this
-      // tick); the drain stays once-per-tick via `gameDrainConsumedInTick`
-      // — a second drawPlan (segmented pieces) never re-runs the game loop,
-      // and mode switches to canvas2d/dom-ui drain immediately as before.
-      gameDrainConsumedInTick = resolvedMode === 'webgl2-3d' ? null : { invoked: 0, errors: 0 };
-      if (gameDrainConsumedInTick === null) {
-        drain = { invoked: 0, errors: 0 };
-        const deferredTs = ts;
-        activeFrameDrain = {
-          drain(drainTs) {
-            if (gameDrainConsumedInTick !== null) return gameDrainConsumedInTick;
-            const at = typeof drainTs === 'number' && Number.isFinite(drainTs) ? drainTs : deferredTs;
-            const ran = gameFrameQueue ? gameFrameQueue.drain(at) : { invoked: 0, errors: 0 };
-            gameDrainConsumedInTick = ran;
-            drain = ran;
-            return ran;
-          },
-          get consumed() { return gameDrainConsumedInTick !== null; },
-        };
-      } else {
+      // Unified scene pass pipeline. A WebGL2 main canvas is the Game3DNode: its per-tick
+      // game drain is deferred into the wrapped drawPlan's scene-pass insert (between the
+      // below-canvas DOM pass and the overlay DOM pass) so the 3D pass paints after the
+      // root backgrounds and before the UI overlay. A 2D canvas / DOM page drains its game
+      // queue (and uploads the Game2DTextureNode texture) before the assembly frame; the
+      // 2D texture node present itself runs at the scene insert point. The drain stays
+      // once-per-tick via gameDrainConsumedInTick; a second drawPlan in the same tick never
+      // re-runs the game loop.
+      const preCanvas = resolveMainCanvas();
+      const preKind = mainCanvasContextKind(preCanvas);
+      const deferGameDrain = Boolean(preCanvas) && preKind !== '2d';
+      gameDrainConsumedInTick = deferGameDrain ? null : { invoked: 0, errors: 0 };
+      drain = { invoked: 0, errors: 0 };
+      activeSceneFrame = {
+        gameDone: false,
+        uploadResult: null,
+        emitted: 0,
+        segmentIndex: -1,
+        lastPlanItems: null,
+        preDrained: !deferGameDrain,
+      };
+      if (!deferGameDrain) {
         drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
         gameDrainConsumedInTick = drain;
+        if (preCanvas) {
+          const postDrainKind = mainCanvasContextKind(preCanvas);
+          if (postDrainKind !== 'webgl2') {
+            activeSceneFrame.uploadResult = uploadMainCanvas();
+            uploadResult = activeSceneFrame.uploadResult;
+          }
+        }
       }
-      let modeSwitchedThisTick = false;
-      if (cfg.mode === 'auto') modeSwitchedThisTick = syncAutoMode() === true;
-      if (modeSwitchedThisTick) overlayStateDirtyThisTick = true;
-      // M810: an auto-mode switch out of webgl2-3d consumes the deferred
-      // drain immediately so the game loop cannot skip a tick when the
-      // split-drain wrapper is replaced by the canvas2d present wrapper; a
-      // switch into webgl2-3d after an immediate drain keeps the consumed
-      // memo (the wrapped drawPlan insert no-ops).
-      if (gameDrainConsumedInTick === null && resolvedMode !== 'webgl2-3d') {
-        drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
-        gameDrainConsumedInTick = drain;
-      }
+      const deferredTs = ts;
+      activeFrameDrain = {
+        drain(drainTs) {
+          if (gameDrainConsumedInTick !== null) return gameDrainConsumedInTick;
+          const at = typeof drainTs === 'number' && Number.isFinite(drainTs) ? drainTs : deferredTs;
+          const ran = gameFrameQueue ? gameFrameQueue.drain(at) : { invoked: 0, errors: 0 };
+          gameDrainConsumedInTick = ran;
+          drain = ran;
+          return ran;
+        },
+        get consumed() { return gameDrainConsumedInTick !== null; },
+      };
       // M1414: the pre-drain sync already flushed live dirty state. Re-sync only
       // when the drain ran (game rAF callbacks can mutate the DOM before the
       // assembly frame) or new live dirty records appeared in between, so an
@@ -6115,16 +5479,16 @@ export function createAirGameBoot(input = {}) {
         const secondSyncResult = flushLiveDocumentDirty();
         if (docDirtyAfterDrain || syncRecordCount(secondSyncResult) > 0) overlayStateDirtyThisTick = true;
       }
-      if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
+      uploadResult = activeSceneFrame && activeSceneFrame.uploadResult ? activeSceneFrame.uploadResult : uploadResult;
       if (disposed || !handle) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
         return publishLastFrame(aborted, null, tickStartMs);
       }
-      const uploaded = !!(uploadResult && uploadResult.uploaded === true);
-      const gameRan = drain.invoked > 0;
-      if (resolvedMode === 'dom-ui' && bootClock && bootClock.isVirtual()
+      let uploaded = !!(uploadResult && uploadResult.uploaded === true);
+      let gameRan = drain.invoked > 0;
+      if (bootClock && bootClock.isVirtual()
         && typeof handle.styleResolver === 'object' && handle.styleResolver !== null) {
-        // M640 G3 (virtual mode only): a pinned-clock dom-ui frame whose
+        // M640 G3 (virtual mode only): a pinned-clock frame whose
         // instant changed since the previous presented tick must re-resolve
         // style at the new time so time-based styling can advance (or be
         // rewound for a screenshot scrub) instead of short-circuiting to
@@ -6140,25 +5504,17 @@ export function createAirGameBoot(input = {}) {
         }
         lastVirtualStyleTick = ts;
       }
-      if (resolvedMode === 'canvas2d' && (uploaded || gameRan)) {
-        // A newly uploaded game canvas frame (or any game rAF tick in canvas2d mode) must be
-        // presented even when the DOM UI is unchanged; the runtime render-only request
-        // bypasses the clean-frame shortcut without re-running style resolution or layout.
-        markOverlayDirty('canvas2d-present');
-        overlayMarkedThisTick = true;
-      } else if (resolvedMode === 'webgl2-3d') {
-        // Shared WebGL2-3D canvas: the game redraws its 3D pass on the same buffer, so the
-        // AIR1 UI overlay must be re-composited above it whenever a new 3D frame is pending
-        // (queued game rAF callbacks), on the first presented frame, or when overlay state
-        // changed this tick (single-document dirty records, media/viewport refresh, mode
-        // switch). Truly idle ticks skip the render-only request so the runtime clean
-        // shortcut keeps planBuilds/layout flat while assembly.renderFrame still runs each
-        // tick; active CSS animations advance through the runtime's own animation gate.
+      {
+        // Unified shared-WebGL2 scene pass: the game pass (3D drain / 2D canvas texture node)
+        // paints on the same buffer, so the AIR1 DOM overlay must be re-composited above it
+        // whenever a new frame is pending, on the first presented frame, or when overlay state
+        // changed this tick. Truly idle ticks skip the render-only request so the runtime clean
+        // shortcut keeps planBuilds/layout flat while assembly.renderFrame still runs each tick.
         const gameRedrawPending = gameFramesPending();
         const firstPresentedFrame = renderedFrames === 0;
         if (!overlayMarkedThisTick
-          && (firstPresentedFrame || overlayStateDirtyThisTick || gameRedrawPending || gameRan)) {
-          markOverlayDirty('webgl2-3d-overlay');
+          && (firstPresentedFrame || overlayStateDirtyThisTick || gameRedrawPending || gameRan || uploaded)) {
+          markOverlayDirty('scene-pass-overlay');
           overlayMarkedThisTick = true;
         }
       }
@@ -6183,18 +5539,30 @@ export function createAirGameBoot(input = {}) {
         presentError = null;
         throw err;
       }
-      // M810: a deferred split drain that never reached a drawPlan (renderer
-      // without drawPlan, clean-frame shortcut, or a gated/disposed return
-      // above) must still run exactly once this tick — otherwise a
-      // self-re-registering game loop stalls forever while frames present.
-      if (gameDrainConsumedInTick === null && resolvedMode === 'webgl2-3d') {
+      if (activeSceneFrame && activeSceneFrame.uploadResult) {
+        uploadResult = activeSceneFrame.uploadResult;
+        uploaded = !!(uploadResult && uploadResult.uploaded === true);
+      }
+      if (activeSceneFrame && activeSceneFrame.gameDone) gameRan = gameRan || (drain.invoked > 0);
+      // A deferred game pass that never reached a drawPlan (renderer without drawPlan,
+      // clean-frame shortcut, or a gated/disposed return above) must still run exactly once
+      // this tick — otherwise a self-re-registering game loop stalls forever while frames
+      // present. 2D canvas upload also happens here when the overlay skipped drawPlan.
+      if (gameDrainConsumedInTick === null) {
+        if (activeSceneFrame && !activeSceneFrame.gameDone) {
+          activeSceneFrame.gameDone = true;
+          const canvas = resolveMainCanvas();
+          if (canvas && mainCanvasContextKind(canvas) === '2d') {
+            activeSceneFrame.uploadResult = uploadMainCanvas();
+          }
+        }
         drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
         gameDrainConsumedInTick = drain;
-        // M810 r3 (P2-1 residual): the fallback drain's game callback may
-        // dispose the boot (drawPlan-less renderers rely on this drain point).
-        // Re-check before the rendered/shared-GL accounting below so a
-        // disposed boot never flushes or counts; the D3 aborted result
-        // carries the fallback drain count.
+        uploadResult = activeSceneFrame ? activeSceneFrame.uploadResult : uploadResult;
+        uploaded = !!(uploadResult && uploadResult.uploaded === true);
+        gameRan = drain.invoked > 0;
+        // A callback that disposed the boot (drawPlan-less renderers rely on this drain
+        // point) must abort before the rendered/shared-GL accounting below.
         if (disposed) {
           presentError = null;
           const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
@@ -6215,19 +5583,16 @@ export function createAirGameBoot(input = {}) {
       }
       if (rendered) {
         renderedFrames += 1;
-        if (resolvedMode === 'webgl2-3d') {
-          // Game 3D pass + AIR1 overlay both landed on the shared default framebuffer:
-          // count the frame as presented on the shared context (the canvas2d presenter
-          // counters stay zero in this mode by construction, M609) and submit the queued
-          // commands so an immediate compositor/`toDataURL` readback sees a complete frame.
-          stats.sharedGlFrames += 1;
-          const sharedGl = sharedGlState.gl;
-          if (sharedGl && typeof sharedGl.flush === 'function') {
-            try {
-              sharedGl.flush();
-            } catch (err) {
-              pushError({ phase: 'gl-flush', message: errorMessage(err) });
-            }
+        // Every rendered frame lands on the single shared WebGL2 default framebuffer:
+        // count it as a shared-context presented frame and submit the queued commands so an
+        // immediate compositor/`toDataURL` readback sees a complete frame.
+        stats.sharedGlFrames += 1;
+        const sharedGl = sharedGlState.gl;
+        if (sharedGl && typeof sharedGl.flush === 'function') {
+          try {
+            sharedGl.flush();
+          } catch (err) {
+            pushError({ phase: 'gl-flush', message: errorMessage(err) });
           }
         }
       } else if (assemblyResult && assemblyResult.error) {
@@ -6237,7 +5602,7 @@ export function createAirGameBoot(input = {}) {
         rendered,
         frameIndex,
         timestamp: ts,
-        mode: resolvedMode,
+        mode: PIPELINE_MODE,
         drainedCallbacks: drain.invoked,
         uploaded: !!(uploadResult && uploadResult.uploaded === true),
         upload: summarizeUpload(uploadResult),
@@ -6280,7 +5645,7 @@ export function createAirGameBoot(input = {}) {
         rendered: false,
         frameIndex,
         timestamp: ts,
-        mode: resolvedMode,
+        mode: PIPELINE_MODE,
         drainedCallbacks: drain.invoked,
         uploaded: !!(uploadResult && uploadResult.uploaded === true),
         upload: summarizeUpload(uploadResult),
@@ -6292,10 +5657,11 @@ export function createAirGameBoot(input = {}) {
       return failure;
     } finally {
       phaseTickActive = false;
-      // M810: close the split-drain window so a stray drawPlan outside this
-      // tick (resize layout passes, manual renderer calls) can never consume
-      // the next tick's game queue through a stale deferred drain.
+      // M810: close the scene-pass drain window so a stray drawPlan outside
+      // this tick (resize layout passes, manual renderer calls) can never
+      // consume the next tick's game queue through a stale deferred drain.
       activeFrameDrain = null;
+      activeSceneFrame = null;
       try {
         if (pendingResize && !disposed) flushPendingResize();
       } catch (err) {
@@ -6856,11 +6222,9 @@ export function createAirGameBoot(input = {}) {
     // the style bridge (live->assembly resolver) is present for the first baked raster.
     refreshSvgResources(true, true);
 
-    // 10. Mode resolution
-    detectedMode = detectCanvasMode(doc, backend);
-    resolvedMode = cfg.mode === 'auto' ? detectedMode : cfg.mode;
-    boot.detectedMode = detectedMode;
-    boot.mode = resolvedMode;
+    // 10. Unified pipeline (single shared WebGL2 path; no mode machine)
+    boot.detectedMode = PIPELINE_MODE;
+    boot.mode = PIPELINE_MODE;
 
     // 11. Input bridge
     const ibExtra = isObjectLike(options.inputBridge) && !Array.isArray(options.inputBridge) ? options.inputBridge : {};
@@ -7069,10 +6433,9 @@ export function createAirGameBoot(input = {}) {
     // `lastComposite` diagnostics keep their shape. Best-effort: pipeline
     // construction failure falls back to the pre-M737 no-op (counted in
     // diagnostics) instead of failing init on backdrop-unrelated pages.
-    // Composite runs after `drawPlan` (air-runtime), so in webgl2-3d it
-    // snapshots the shared buffer post-overlay — the pre-existing runtime
-    // ordering (M548); reordering the pass before the overlay draw is an
-    // air-runtime change outside this scope and stays a finding.
+    // Composite runs after `drawPlan` (air-runtime); backdrop items are consumed
+    // by the pre-draw snapshot() path, while composite() with backdrop items fails
+    // closed (`classic post-draw composite fallback is removed`).
     // The shared GL is usually created AFTER assembly creation (step 13
     // `getSharedGL()` / game `getContext('webgl2')` passthrough), so the
     // default pipeline is created lazily on first composite by peeking at
@@ -7084,9 +6447,22 @@ export function createAirGameBoot(input = {}) {
     // Lazily create the boot-owned default pipeline on whichever hook entry
     // point reaches it first (`composite()` post-draw or `snapshot()`
     // pre-draw, M810). Peek-only GL read: never initialize a context here.
+    const makeBootContractError = (field, reason, valueSummary, cause) => {
+      const causeMessage = cause && typeof cause.message === 'string' && cause.message.length > 0 ? cause.message : null;
+      const fullReason = causeMessage && !reason.includes(causeMessage) ? `${reason}: ${causeMessage}` : reason;
+      const error = new RenderContractError([{
+        index: null,
+        nodeId: null,
+        field,
+        reason: fullReason,
+        valueSummary: valueSummary === undefined || valueSummary === null ? null : String(valueSummary),
+      }], 1);
+      if (cause !== undefined && cause !== null) error.cause = cause;
+      return error;
+    };
     const ensureBootCompositePipeline = () => {
       if (bootCompositePipeline) return bootCompositePipeline;
-      if (compositeDefaultAttempted) return null;
+      if (compositeDefaultAttempted) return bootCompositePipeline || null;
       const compositeGl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
       if (!compositeGl) return null;
       compositeDefaultAttempted = true;
@@ -7095,8 +6471,59 @@ export function createAirGameBoot(input = {}) {
         boot.compositePipeline = bootCompositePipeline;
       } catch (err) {
         pushError({ phase: 'composite-default', message: errorMessage(err) });
+        throw makeBootContractError('composite', 'default composite pipeline creation failed', null, err);
       }
       return bootCompositePipeline;
+    };
+    const countCompositeItems = (ctx, planLike) => {
+      let backdropCount = 0;
+      const hasPlanItems = Boolean(planLike && typeof planLike === 'object' && Array.isArray(planLike.items));
+      const hasPlanMirrors = Boolean(planLike && typeof planLike === 'object'
+        && (Array.isArray(planLike.backdropBlurs) || Array.isArray(planLike.filters)));
+      const hasCtxSegments = Boolean(ctx && typeof ctx === 'object'
+        && (Array.isArray(ctx.backdropItems) || Array.isArray(ctx.backdropBlurs)
+          || Array.isArray(ctx.filterItems) || Array.isArray(ctx.filters)));
+      if (!hasPlanItems && !hasPlanMirrors && !hasCtxSegments) {
+        // Stub/empty plans ({ boxes: [] } etc.) carry no composite work.
+        return { backdropCount: 0, filterCount: 0 };
+      }
+      if (hasPlanItems) {
+        try {
+          backdropCount = collectBackdropBlurItems(planLike).length;
+        } catch (err) {
+          throw makeBootContractError('backdrop-filter', 'invalid backdrop-filter plan', null, err);
+        }
+      }
+      if (backdropCount === 0) {
+        const mirrors = [planLike, ctx];
+        for (const src of mirrors) {
+          if (src && Array.isArray(src.backdropBlurs)) {
+            try {
+              backdropCount = Math.max(backdropCount, collectBackdropBlurItems(src.backdropBlurs).length);
+            } catch (err) {
+              throw makeBootContractError('backdrop-filter', 'invalid backdrop-filter mirror', null, err);
+            }
+          }
+        }
+      }
+      if (ctx && Array.isArray(ctx.backdropItems)) backdropCount = Math.max(backdropCount, ctx.backdropItems.length);
+      if (ctx && Array.isArray(ctx.backdropBlurs)) backdropCount = Math.max(backdropCount, ctx.backdropBlurs.length);
+      let filterCount = 0;
+      if (planLike && Array.isArray(planLike.filters)) filterCount = Math.max(filterCount, planLike.filters.length);
+      if (ctx && Array.isArray(ctx.filterItems)) filterCount = Math.max(filterCount, ctx.filterItems.length);
+      if (ctx && Array.isArray(ctx.filters)) filterCount = Math.max(filterCount, ctx.filters.length);
+      return { backdropCount, filterCount };
+    };
+    const firstComposite = (ctx, planLike) => {
+      const list = (ctx && Array.isArray(ctx.backdropItems) && ctx.backdropItems.length > 0)
+        ? ctx.backdropItems
+        : ((planLike && Array.isArray(planLike.items)) ? planLike.items : []);
+      for (const entry of list) {
+        const item = entry && typeof entry === 'object' && entry.item ? entry.item : entry;
+        if (!item || typeof item !== 'object') continue;
+        return { entry, item };
+      }
+      return { entry: null, item: null };
     };
     // M1206: exact runtime segmentation-gate inputs. Runtime checks
     // `compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()`
@@ -7110,17 +6537,14 @@ export function createAirGameBoot(input = {}) {
         stats.compositeCalls += 1;
         backdropGates.compositeHookCallCount = stats.compositeCalls;
         boot.lastComposite = ctx || null;
-        // M764: observe presented-plan svg emission for the truthful
-        // renderPlanSupported gate. Read-only, never throws into the frame.
         try {
           const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
           const items = planLike && Array.isArray(planLike.items) ? planLike.items : null;
           if (items && items.some((it) => it && it.role === 'svg')) svgPlanSupportedObserved = true;
         } catch {
-          // Observation is best-effort; diagnostics stay as they were.
+          // Read-only diagnostics observation only.
         }
         if (userComposite) {
-          // M1206: record the delegated result kind (return value unchanged).
           try {
             if (typeof userComposite.composite === 'function') {
               const delegated = userComposite.composite(ctx);
@@ -7142,173 +6566,167 @@ export function createAirGameBoot(input = {}) {
           backdropGates.compositeHookLastPresentResultType = 'undefined';
           return undefined;
         }
-        ensureBootCompositePipeline();
-        if (bootCompositePipeline && typeof bootCompositePipeline.composite === 'function') {
-          // Only forward when the plan actually carries backdrop items
-          // (collectBackdropBlurItems is the pass's own predicate: kind/
-          // role/backdropBlurs mirrors). Stub plans ({ boxes }) and plain
-          // plans no-op silently instead of throwing INVALID_PLAN into
-          // boot.errors every frame; a plan WITH backdrop items always
-          // forwards, so no real blur work is ever skipped here.
-          let backdropCount = 0;
-          try {
-            const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
-            backdropCount = collectBackdropBlurItems(planLike).length;
-            // M1164: post-draw ctx.plan may be the segment DRAW VIEW whose
-            // items already exclude backdrop-blur items while the full-plan
-            // `backdropBlurs` mirror still carries them; collectBackdropBlurItems
-            // prefers items and reads 0 there, so also count the mirror.
-            if (backdropCount === 0) {
-              const mirrors = [planLike, ctx];
-              for (const src of mirrors) {
-                if (src && Array.isArray(src.backdropBlurs)) {
-                  backdropCount = Math.max(backdropCount, collectBackdropBlurItems(src.backdropBlurs).length);
-                }
-              }
-            }
-          } catch {
-            backdropCount = 0;
-          }
-          if (backdropCount === 0) {
-            backdropGates.compositeHookLastPresentResultType = 'undefined';
-            return undefined;
-          }
-          stats.compositeBackdropRuns += 1;
-          // Fail-soft like construction: assembly-owned default pipelines throw
-          // fail-closed (CompositePipelineError). A blur-pass failure must not
-          // fail the whole frame over the decorative pass; record and no-op.
-          try {
-            const delegated = bootCompositePipeline.composite(ctx);
-            backdropGates.compositeHookLastPresentResultType = backdropGateResultType(delegated);
-            backdropGates.compositeHookLastPresentError = null;
-            return delegated;
-          } catch (err) {
-            backdropGates.compositeHookLastPresentResultType = 'error';
-            backdropGates.compositeHookLastPresentError = String(errorMessage(err)).slice(0, 240);
-            pushError({ phase: 'composite-default', message: errorMessage(err) });
-            return undefined;
-          }
+        const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
+        const { backdropCount, filterCount } = countCompositeItems(ctx, planLike);
+        if (backdropCount > 0) {
+          // M1511: the classic post-draw self-blur composite fallback is removed. Backdrop
+          // items are consumed by the pre-draw snapshot() path; reaching composite() with
+          // backdrop items means no pre-draw snapshot path ran (self-blurred pixels otherwise).
+          const { entry, item } = firstComposite(ctx, planLike);
+          const error = makeBootContractError(
+            'backdrop-filter',
+            'classic post-draw composite fallback is removed; BACKDROP_BLUR items require the pre-draw snapshot() path',
+            item ? `blur=${item.blur !== undefined ? item.blur : item.backdropBlur}` : null,
+            null,
+          );
+          if (entry && Number.isInteger(entry.itemIndex)) error.itemIndex = entry.itemIndex;
+          if (item && item.nodeId !== undefined) error.nodeId = item.nodeId;
+          backdropGates.compositeHookLastPresentResultType = 'error';
+          backdropGates.compositeHookLastPresentError = String(error.message).slice(0, 240);
+          throw error;
         }
-        backdropGates.compositeHookLastPresentResultType = 'undefined';
-        return undefined;
+        if (filterCount === 0) {
+          backdropGates.compositeHookLastPresentResultType = 'undefined';
+          return undefined;
+        }
+        const pipeline = ensureBootCompositePipeline();
+        if (!pipeline || typeof pipeline.composite !== 'function') {
+          const error = makeBootContractError(
+            'filter',
+            'element filter composite requires the shared WebGL2 context to create the composite pipeline',
+            null,
+            null,
+          );
+          backdropGates.compositeHookLastPresentResultType = 'error';
+          backdropGates.compositeHookLastPresentError = String(error.message).slice(0, 240);
+          throw error;
+        }
+        stats.compositeFilterRuns = (stats.compositeFilterRuns || 0) + 1;
+        let delegated;
+        try {
+          delegated = pipeline.composite(ctx);
+        } catch (err) {
+          backdropGates.compositeHookLastPresentResultType = 'error';
+          backdropGates.compositeHookLastPresentError = String(errorMessage(err)).slice(0, 240);
+          throw err;
+        }
+        backdropGates.compositeHookLastPresentResultType = backdropGateResultType(delegated);
+        backdropGates.compositeHookLastPresentError = null;
+        return delegated;
       },
-      // M810: delegate the pre-draw snapshot to the same owner as
-      // composite() — an explicit caller composite that exposes snapshot()
-      // wins verbatim; otherwise the boot-owned default pipeline (created
-      // lazily here when GL is reachable) snapshots when the segment
-      // carries backdrop items, and segment-less requests return null so
-      // the runtime falls back to its classic composite-present pair.
-      // This unblocks the M765 segmented backdrop path on the web-boot
-      // route: without it the hook's missing snapshot() made
-      // `hasCompositeSnapshot()` false and the runtime never segmented.
-      // M1426 counters: a delegated snapshot that succeeds with
-      // `itemCount > 0` backdrop items adds that count to both
-      // `compositeSnapshotBackdropRuns` and the `compositeBackdropRuns`
-      // total (counters only — delegation/return values unchanged).
+      // M810/M1511: pre-draw snapshot delegation. An explicit caller composite that exposes
+      // snapshot() wins verbatim; otherwise the boot-owned default pipeline snapshots the
+      // segment. Missing/failed snapshots always fail closed with a structured
+      // RenderContractError — never a classic post-draw self-blur fallback.
       snapshot(ctx, options) {
         stats.compositeSnapshotCalls += 1;
-        // M1206: wrapper-observed snapshot call count + last result kind.
         backdropGates.compositeHookSnapshotCallCount = stats.compositeSnapshotCalls;
         backdropGates.hasCompositeSnapshotFn = true;
         boot.lastComposite = ctx || null;
-        // M824 (M737 ownership symmetry): an explicit caller composite owns
-        // the whole composite pass on the composite() route, so it owns the
-        // snapshot route too. A caller `snapshot()` wins verbatim; a caller
-        // with only `composite()`/`present()` gets `null` here (the runtime
-        // classic fallback re-enters the caller's own composite per segment)
-        // instead of the boot-owned pipeline silently snapshotting segments
-        // the caller never sees — and no boot pipeline is constructed for a
-        // caller-owned pass. Only the no-caller-composite route below may
-        // build/forward to the boot-owned default pipeline.
+        const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
+        const { backdropCount, filterCount } = countCompositeItems(ctx, planLike);
+        if (backdropCount === 0 && filterCount === 0) {
+          backdropGates.compositeHookSnapshotResultType = 'null';
+          backdropGates.compositeHookSnapshotError = null;
+          return null;
+        }
+        const { entry, item } = firstComposite(ctx, planLike);
+        const annotate = (error) => {
+          if (entry && Number.isInteger(entry.itemIndex)) error.itemIndex = entry.itemIndex;
+          if (item && item.nodeId !== undefined) error.nodeId = item.nodeId;
+          return error;
+        };
         if (userComposite) {
-          if (typeof userComposite.snapshot === 'function') {
-            // M1206: side-effect-safe observation around the REAL call.
-            try {
-              const delegated = userComposite.snapshot(ctx, options);
-              // M1426 counter only: real pipeline snapshots carry
-              // `itemCount` (backdrop items in the segment).
-              if (delegated && delegated.ok === true
-                && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
-                stats.compositeSnapshotBackdropRuns += delegated.itemCount;
-                stats.compositeBackdropRuns += delegated.itemCount;
-              }
-              backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
-              backdropGates.compositeHookSnapshotError = null;
-              return delegated;
-            } catch (err) {
-              backdropGates.compositeHookSnapshotResultType = 'error';
-              backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
-              throw err;
-            }
+          if (typeof userComposite.snapshot !== 'function') {
+            const error = annotate(makeBootContractError(
+              backdropCount > 0 ? 'backdrop-filter' : 'filter',
+              'pre-draw composite snapshot is required for composite items, but the caller composite exposes no snapshot() hook',
+              backdropCount > 0 ? `backdropItems=${backdropCount}` : `filters=${filterCount}`,
+              null,
+            ));
+            backdropGates.compositeHookSnapshotResultType = 'error';
+            backdropGates.compositeHookSnapshotError = String(error.message).slice(0, 240);
+            throw error;
           }
-          backdropGates.compositeHookSnapshotResultType = 'null';
-          backdropGates.compositeHookSnapshotError = null;
-          return null;
-        }
-        ensureBootCompositePipeline();
-        if (!bootCompositePipeline || typeof bootCompositePipeline.snapshot !== 'function') {
-          backdropGates.compositeHookSnapshotResultType = 'null';
-          backdropGates.compositeHookSnapshotError = null;
-          return null;
-        }
-        let backdropCount = 0;
-        try {
-          const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
-          backdropCount = collectBackdropBlurItems(planLike).length;
-          // M1164: break the circular snapshot gate. The first snapshot()
-          // probe carries the FULL plan, whose `items` may already be the
-          // draw view (backdrop items excluded) while the plan's
-          // `backdropBlurs` mirror still proves backdrop work exists.
-          // collectBackdropBlurItems prefers items and reads 0 there, so
-          // mirror evidence must forward too — otherwise segmentation never
-          // engages and ctx.backdropItems never materialises.
-          if (backdropCount === 0) {
-            const mirrors = [planLike, ctx];
-            for (const src of mirrors) {
-              if (src && Array.isArray(src.backdropBlurs)) {
-                backdropCount = Math.max(backdropCount, collectBackdropBlurItems(src.backdropBlurs).length);
-              }
-            }
+          let delegated;
+          try {
+            delegated = userComposite.snapshot(ctx, options);
+          } catch (err) {
+            backdropGates.compositeHookSnapshotResultType = 'error';
+            backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
+            if (err instanceof RenderContractError) throw annotate(err);
+            throw annotate(makeBootContractError(
+              backdropCount > 0 ? 'backdrop-filter' : 'filter',
+              'pre-draw composite snapshot threw',
+              null,
+              err,
+            ));
           }
-          const segmentItems = ctx && typeof ctx === 'object' && Array.isArray(ctx.backdropItems)
-            ? ctx.backdropItems.length
-            : 0;
-          const segmentBlurs = ctx && typeof ctx === 'object' && Array.isArray(ctx.backdropBlurs)
-            ? ctx.backdropBlurs.length
-            : 0;
-          // Segment-scoped snapshots forward even when the full plan has no
-          // backdrop items of its own (the segment IS the backdrop set).
-          backdropCount = Math.max(backdropCount, segmentItems, segmentBlurs);
-        } catch {
-          backdropCount = 0;
-        }
-        if (backdropCount === 0) {
-          backdropGates.compositeHookSnapshotResultType = 'null';
-          backdropGates.compositeHookSnapshotError = null;
-          return null;
-        }
-        // Fail-soft like composite(): a snapshot failure must not fail the
-        // whole frame over the decorative pass. Returning null hands the
-        // runtime its classic composite-present fallback, which itself
-        // no-ops through this hook when no backdrop work forwards.
-        try {
-          const delegated = bootCompositePipeline.snapshot(ctx, options);
-          // M1426 counter only: real pipeline snapshots carry
-          // `itemCount` (backdrop items in the segment).
-          if (delegated && delegated.ok === true
-            && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
+          if (delegated === null || delegated === undefined || delegated === false
+            || (typeof delegated === 'object' && delegated.ok === false)) {
+            const error = annotate(makeBootContractError(
+              backdropCount > 0 ? 'backdrop-filter' : 'filter',
+              'pre-draw composite snapshot failed or returned no snapshot',
+              backdropCount > 0 ? `backdropItems=${backdropCount}` : `filters=${filterCount}`,
+              delegated && typeof delegated === 'object' && delegated.error ? delegated.error : null,
+            ));
+            backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
+            backdropGates.compositeHookSnapshotError = String(error.message).slice(0, 240);
+            throw error;
+          }
+          if (delegated.ok === true && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
             stats.compositeSnapshotBackdropRuns += delegated.itemCount;
             stats.compositeBackdropRuns += delegated.itemCount;
           }
           backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
           backdropGates.compositeHookSnapshotError = null;
           return delegated;
-        } catch (err) {
-          backdropGates.compositeHookSnapshotResultType = 'null';
-          backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
-          pushError({ phase: 'composite-default', message: errorMessage(err) });
-          return null;
         }
+        const pipeline = ensureBootCompositePipeline();
+        if (!pipeline || typeof pipeline.snapshot !== 'function') {
+          const error = annotate(makeBootContractError(
+            backdropCount > 0 ? 'backdrop-filter' : 'filter',
+            'pre-draw composite snapshot requires the shared WebGL2 context to create the composite pipeline',
+            backdropCount > 0 ? `backdropItems=${backdropCount}` : `filters=${filterCount}`,
+            null,
+          ));
+          backdropGates.compositeHookSnapshotResultType = 'error';
+          backdropGates.compositeHookSnapshotError = String(error.message).slice(0, 240);
+          throw error;
+        }
+        let delegated;
+        try {
+          delegated = pipeline.snapshot(ctx, options);
+        } catch (err) {
+          backdropGates.compositeHookSnapshotResultType = 'error';
+          backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
+          if (err instanceof RenderContractError) throw annotate(err);
+          throw annotate(makeBootContractError(
+            backdropCount > 0 ? 'backdrop-filter' : 'filter',
+            'pre-draw composite snapshot threw',
+            null,
+            err,
+          ));
+        }
+        if (delegated === null || delegated === undefined || delegated === false
+          || (typeof delegated === 'object' && delegated.ok === false)) {
+          const error = annotate(makeBootContractError(
+            backdropCount > 0 ? 'backdrop-filter' : 'filter',
+            'pre-draw composite snapshot failed or returned no snapshot',
+            backdropCount > 0 ? `backdropItems=${backdropCount}` : `filters=${filterCount}`,
+            delegated && typeof delegated === 'object' && delegated.error ? delegated.error : null,
+          ));
+          backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
+          backdropGates.compositeHookSnapshotError = String(error.message).slice(0, 240);
+          throw error;
+        }
+        if (delegated.ok === true && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
+          stats.compositeSnapshotBackdropRuns += delegated.itemCount;
+          stats.compositeBackdropRuns += delegated.itemCount;
+        }
+        backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
+        backdropGates.compositeHookSnapshotError = null;
+        return delegated;
       },
     };
     backdropGates.hasCompositePresentFn = typeof compositeHook.composite === 'function' || typeof compositeHook.present === 'function';
@@ -7574,39 +6992,37 @@ export function createAirGameBoot(input = {}) {
     attachRuntimeResourceMap();
     refreshMediaResources({ forceSvg: true });
 
-    // 13. Presenter (canvas2d) and shared context exposure
-    if (resolvedMode === 'canvas2d') {
-      ensurePresenter();
-    } else {
-      try {
-        boot.gl = getSharedGL();
-      } catch {
-        boot.gl = null;
+    // 13. Shared context exposure + lazy 2D canvas texture presenter
+    try {
+      boot.gl = getSharedGL();
+    } catch {
+      boot.gl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
+    }
+    {
+      const initialCanvas = resolveMainCanvas();
+      const initialKind = mainCanvasContextKind(initialCanvas);
+      if (initialCanvas && (initialKind === '2d' || (initialKind === null && hasCanvasPresenterIntent()))) {
+        ensurePresenter();
       }
     }
 
-    // 14. Renderer hooks (presentation inside the cleared frame for canvas2d, no-clear for webgl2)
+    // 14. Renderer hooks (unified scene pass graph pipeline)
     installRendererHooks();
 
-    // 14b. Initial layout + resize notification for canvas pipeline modes (M558): scripts that
-    //      ran before the assembly existed sized their canvases from clientWidth=0 (1x1 backing)
-    //      and only re-size from a window resize event. Lay out once, then notify resize while
-    //      layout boxes report the real viewport so the game canvas matches the viewport.
-    if ((resolvedMode === 'canvas2d' || resolvedMode === 'webgl2-3d') && options.notifyResizeOnInit !== false) {
+    // 14b. Initial layout + resize notification (M558): scripts that ran before the assembly
+    //      existed sized their canvases from clientWidth=0 (1x1 backing) and only re-size from
+    //      a window resize event. Lay out once, then notify resize while layout boxes report the
+    //      real viewport so the game canvas matches the viewport.
+    if (options.notifyResizeOnInit !== false && resolveMainCanvas() !== null) {
       const layoutRan = runInitialLayout();
       checkDisposed('initial-layout');
-      // M990: adopt the primary canvas + refresh the letterbox mapping now
-      // that the initial layout boxes exist (game resize listeners below may
-      // already write canvas.width/height — the size hook covers those).
-      if (resolvedMode === 'webgl2-3d') {
-        try {
-          maybeAdoptLetterboxOwner(resolveMainCanvas());
-          if (boot.screenCanvas) applyScreenCanvasSizing();
-        } catch { /* letterbox adoption is fail-soft */ }
-      }
+      try {
+        maybeAdoptLetterboxOwner(resolveMainCanvas());
+        if (boot.screenCanvas) applyScreenCanvasSizing();
+      } catch { /* letterbox adoption is fail-soft */ }
       const resizeNotified = notifyInitialResize();
       initialLayoutInfo = {
-        mode: resolvedMode,
+        mode: PIPELINE_MODE,
         layoutRan,
         resizeNotified,
       };
@@ -7614,7 +7030,7 @@ export function createAirGameBoot(input = {}) {
       checkDisposed('initial-resize');
     } else {
       initialLayoutInfo = {
-        mode: resolvedMode,
+        mode: PIPELINE_MODE,
         layoutRan: false,
         resizeNotified: false,
       };
@@ -7914,7 +7330,7 @@ export function createAirGameBoot(input = {}) {
       started,
       disposed,
       mode: boot.mode || null,
-      detectedMode,
+      detectedMode: PIPELINE_MODE,
       noClearMode: boot.noClearMode === true,
       clearColor: boot.clearColor ? boot.clearColor.slice() : null,
       ownsHost,
@@ -7956,7 +7372,7 @@ export function createAirGameBoot(input = {}) {
         presentCalls: stats.presentCalls,
         presentedFrames: stats.presentedFrames,
         sharedGlFrames: stats.sharedGlFrames,
-        sharedGlPresentedFrames: stats.presentedFrames + stats.sharedGlFrames,
+        sharedGlPresentedFrames: stats.sharedGlFrames,
         // M840: aggregated per-tick game drains over presented ticks.
         // `drainedFrames` counts presented ticks, `drainedCallbacks` the
         // total game rAF callbacks they invoked, `emptyDrainFrames` the

@@ -52,7 +52,7 @@ function svgBoot({ html = boxheadHtml(), bootOptions = {}, envExtra = {} } = {})
     baseUrl: BASE,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       ...bootOptions,
@@ -132,7 +132,7 @@ test('m786: svgOptions.decodeTimeoutMs validation rejects bad values, null means
   const stub = createStubAssemblyFactory({});
   const baseOptions = {
     html: '<html><body></body></html>',
-    mode: 'dom-ui',
+    mode: 'webgl2',
     virtualTime: 0,
     evaluator: createRecordingEvaluator().evaluate,
     deps: { createAssembly: stub },

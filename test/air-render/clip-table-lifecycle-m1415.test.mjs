@@ -248,7 +248,7 @@ function createInstrumentedGL(initialPixelStore = {}) {
     return result;
   };
 
-  return {
+  const env = {
     gl,
     enums,
     pixelStore,
@@ -256,6 +256,7 @@ function createInstrumentedGL(initialPixelStore = {}) {
     deletedBindings,
     uploads,
     draws,
+    planDrawStart: 0,
     unitBinding,
     clipUnitBinding: () => unitBinding(gl.TEXTURE0 + TEXTURE_UNIT_CLIP),
     gradUnitBinding: () => unitBinding(gl.TEXTURE0 + TEXTURE_UNIT_GRAD),
@@ -265,8 +266,11 @@ function createInstrumentedGL(initialPixelStore = {}) {
       uploads.length = 0;
       draws.length = 0;
       deletedBindings.length = 0;
+      env.planDrawStart = 0;
     },
   };
+  gl.__airTestEnv = env;
+  return env;
 }
 
 // Shader-equivalent clipShapeCoverage() over uploaded RGBA32F texels: texel
@@ -453,6 +457,7 @@ function buildProfileTextPlan() {
 }
 
 function drawPlanThroughRenderer(renderer, plan, ctx = {}) {
+  if (renderer && renderer._testEnvMarker) { /* no-op */ }
   const packed = packRenderPlan(plan);
   const view = {
     ...plan,
@@ -461,6 +466,9 @@ function drawPlanThroughRenderer(renderer, plan, ctx = {}) {
     instanceCount: packed.instanceCount,
     packed,
   };
+  if (renderer && renderer.gl && renderer.gl.__airTestEnv) {
+    renderer.gl.__airTestEnv.planDrawStart = renderer.gl.__airTestEnv.draws.length;
+  }
   return renderer.drawPlan(view, packed, ctx);
 }
 
@@ -477,12 +485,29 @@ function drawSliceThroughRenderer(renderer, plan, start, end, ctx = {}, textures
     packed,
     ...(textures !== undefined ? { textures } : {}),
   };
+  if (renderer && renderer.gl && renderer.gl.__airTestEnv) {
+    renderer.gl.__airTestEnv.planDrawStart = renderer.gl.__airTestEnv.draws.length;
+  }
   return renderer.drawPlan(view, packed, ctx);
 }
 
-function lastDraw(env) {
+// Stencil clip draws split a batch into clip-state runs; tests inspect the
+// logical plan draw by merging the runs of the most recent drawPlan call.
+function mergedLastDraw(env) {
   assert.ok(env.draws.length > 0, 'expected a drawArraysInstanced call');
-  return env.draws[env.draws.length - 1];
+  const last = env.draws[env.draws.length - 1];
+  // Stencil clip draws split one drawPlan call into clip-state runs; merge the
+  // runs of the most recent drawPlan call (tracked from planDrawStart).
+  const draws = env.draws;
+  const start = Math.min(Number.isInteger(env.planDrawStart) ? env.planDrawStart : 0, draws.length - 1);
+  if (start === draws.length - 1) return last;
+  const instances = [];
+  for (let i = start; i < draws.length; i += 1) instances.push(...draws[i].instances);
+  return {
+    ...last,
+    instanceCount: instances.length,
+    instances,
+  };
 }
 
 function clippedInstancesOf(draw) {
@@ -689,7 +714,7 @@ test('M1415 renderer height transitions 1->2, 2->1, 1->17, 17->2 on one renderer
     drawPlanThroughRenderer(renderer, buildBrandPlan());
     assertPixelStoreEquals(env, foreign, 'after brand draw');
     for (const up of env.uploads.slice(uploadStart1)) assertTrackedUploadPinned(up, 'brand upload');
-    const brandDraw = lastDraw(env);
+    const brandDraw = mergedLastDraw(env);
     assert.equal(brandDraw.clipTextureDeleted, false);
     assert.equal(brandDraw.instanceCount, 1);
     assert.equal(env.deletedBindings.length, 0);
@@ -705,7 +730,7 @@ test('M1415 renderer height transitions 1->2, 2->1, 1->17, 17->2 on one renderer
     drawPlanThroughRenderer(renderer, buildSeg6Plan());
     assertPixelStoreEquals(env, foreign, 'after seg6 draw');
     for (const up of env.uploads.slice(uploadStart2)) assertTrackedUploadPinned(up, 'seg6 upload');
-    const seg6Draw = lastDraw(env);
+    const seg6Draw = mergedLastDraw(env);
     assert.equal(seg6Draw.instanceCount, 17, '15 arena items + 1 profile card + 1 exit button');
     assert.equal(seg6Draw.clipTextureDeleted, false, 'seg6 draw samples a LIVE clip texture');
     assert.equal(env.deletedTextures.has(seg6Draw.clipTexture), false);
@@ -753,7 +778,7 @@ test('M1415 renderer height transitions 1->2, 2->1, 1->17, 17->2 on one renderer
     // 2->1: brand slice again after the two-row table.
     drawPlanThroughRenderer(renderer, buildBrandPlan());
     assertPixelStoreEquals(env, foreign, 'after brand 2->1 draw');
-    const brandAgain = lastDraw(env);
+    const brandAgain = mergedLastDraw(env);
     assert.equal(brandAgain.clipTextureDeleted, false);
     assert.equal(brandAgain.clipTexture, brandTexture, '2->1 slices keep the same capacity-16 texture live');
     assertPolygonClose(extractRowShape(brandAgain.clipTextureRows, 0).points, BRAND_POINTS, 'brand after 2->1');
@@ -766,7 +791,7 @@ test('M1415 renderer height transitions 1->2, 2->1, 1->17, 17->2 on one renderer
     // deleted and never bound again, new texture is live with all 17 rows.
     drawPlanThroughRenderer(renderer, buildManyShapesPlan(17));
     assertPixelStoreEquals(env, foreign, 'after 17-shape draw');
-    const manyDraw = lastDraw(env);
+    const manyDraw = mergedLastDraw(env);
     assert.equal(manyDraw.clipTextureDeleted, false, '17-shape draw samples a LIVE texture');
     assert.notEqual(manyDraw.clipTexture, twoRowTexBeforeGrowth, 'capacity growth 16->32 allocates a new texture');
     assert.equal(env.deletedTextures.has(twoRowTexBeforeGrowth), true, 'old 16-row texture deleted');
@@ -793,7 +818,7 @@ test('M1415 renderer height transitions 1->2, 2->1, 1->17, 17->2 on one renderer
     // refreshes rows in the SAME 32-row texture without shrinking/recreating.
     drawPlanThroughRenderer(renderer, buildSeg6Plan());
     assertPixelStoreEquals(env, foreign, 'after seg6 post-growth');
-    const seg6Again = lastDraw(env);
+    const seg6Again = mergedLastDraw(env);
     assert.equal(seg6Again.clipTexture, manyDraw.clipTexture, 'post-growth slice reuses the capacity-32 texture');
     assert.equal(seg6Again.clipTextureDeleted, false);
     assertPolygonClose(extractRowShape(seg6Again.clipTextureRows, 0).points, ARENA_POINTS, 'post-growth row 0');
@@ -825,7 +850,7 @@ test('M1415 16->32 growth (17 shapes) and 33 shapes: every slot row valid and in
       const plan = buildManyShapesPlan(shapeCount);
       drawPlanThroughRenderer(renderer, plan);
       assertPixelStoreEquals(env, foreign, `${shapeCount} shapes after draw`);
-      const draw = lastDraw(env);
+      const draw = mergedLastDraw(env);
       assert.equal(draw.clipTextureDeleted, false);
       assert.equal(env.deletedBindings.length, 0);
       assert.equal(draw.instanceCount, shapeCount);
@@ -867,7 +892,7 @@ test('M1415 sequential slices: slice A brand (1 shape) then slice B seg6 (2 shap
   try {
     // Slice A: one-shape brand polygon.
     drawPlanThroughRenderer(renderer, buildBrandPlan());
-    const drawA = lastDraw(env);
+    const drawA = mergedLastDraw(env);
     assert.equal(drawA.clipTextureDeleted, false);
     assertPolygonClose(extractRowShape(drawA.clipTextureRows, 0).points, BRAND_POINTS, 'slice A row 0');
     assert.equal(evalCoverageFromTexels(drawA.clipTextureRows, 0, 450, 350, 1), 1, 'slice A brand interior');
@@ -886,7 +911,7 @@ test('M1415 sequential slices: slice A brand (1 shape) then slice B seg6 (2 shap
     assertPixelStoreEquals(env, foreign, 'slice B restores foreign pixel store');
     for (const up of env.uploads.slice(uploadStart)) assertTrackedUploadPinned(up, 'slice B upload');
 
-    const drawB = lastDraw(env);
+    const drawB = mergedLastDraw(env);
     assert.equal(drawB.clipTextureDeleted, false, 'slice B clip texture live');
     assert.equal(drawB.clipTexture, tableTexture, 'slice B refreshes the same capacity-16 texture');
     const rowsB = drawB.clipTextureRows;
@@ -919,7 +944,7 @@ test('M1415 sequential slices: slice A brand (1 shape) then slice B seg6 (2 shap
   renderer2.beginFrame({ clear: false });
   try {
     drawPlanThroughRenderer(renderer2, buildSeg6Plan());
-    const draw = lastDraw(env);
+    const draw = mergedLastDraw(env);
     assert.equal(draw.clipTextureDeleted, false);
     assert.equal(evalCoverageFromTexels(draw.clipTextureRows, 0, 800, 570, 1), 1);
     assert.equal(evalCoverageFromTexels(draw.clipTextureRows, 1, 800, 700, 1), 1);
@@ -971,7 +996,7 @@ test('M1415 cross-slice ancestor clip inheritance: parent polygon box in slice 1
   try {
     const atlasTexture = env.gl.createTexture();
     drawSliceThroughRenderer(renderer, plan, sliceStart, plan.items.length, {}, [atlasTexture]);
-    const draw = lastDraw(env);
+    const draw = mergedLastDraw(env);
     assert.equal(draw.clipTextureDeleted, false);
     assert.equal(draw.instanceCount, sliceItems.length);
     const clipped = clippedInstancesOf(draw);
@@ -1057,7 +1082,7 @@ test('M1415 renderer tree ancestry: hand-built plan with nodeParentIds/nodeClipS
   renderer.beginFrame({ clear: false });
   try {
     renderer.drawPlan(view, packed, {});
-    const draw = lastDraw(env);
+    const draw = mergedLastDraw(env);
     assert.equal(draw.instanceCount, 2);
     const childInst = draw.instances[0];
     const barInst = draw.instances[1];
@@ -1186,7 +1211,7 @@ test('M1415 draw-slice plan view preserves tree ancestry maps for sliced draws',
       textures: [atlasTexture],
     };
     renderer.drawPlan(view, packed, {});
-    const draw = lastDraw(env);
+    const draw = mergedLastDraw(env);
     const clipped = clippedInstancesOf(draw);
     assert.equal(clipped.length, items.length, 'tree ancestry resolves every stripped descendant');
     const rows = draw.clipTextureRows;

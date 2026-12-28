@@ -13,20 +13,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import {
-  createBootClock,
-  createFrameQueue,
-} from '../../src/air-web-boot/platform.mjs';
-import {
-  resourceTargetDelete,
-  resourceTargetSetIfAbsent,
-} from '../../src/air-web-boot/images.mjs';
+import { createBootClock, createFrameQueue } from '../../src/air-web-boot/platform.mjs';
+import { resourceTargetDelete, resourceTargetSetIfAbsent } from '../../src/air-web-boot/images.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
-  planPresentSplit,
-  rootBackgroundPrefixCount,
+  buildScenePassGraph,
+  collectRootNodeIds,
   sliceDrawPlanView,
-} from '../../src/air-web-boot/present-split.mjs';
+} from '../../src/air-web-boot/scene-pass-graph.mjs';
 
 import {
   createFakeEnv,
@@ -109,7 +103,7 @@ test('m680 C1 boot integration: virtualTime:true does not jump first render to a
     baseUrl: BASE,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: true,
       evaluator: createRecordingEvaluator({
         run(r) {
@@ -141,7 +135,7 @@ test('m680 C2: virtualTime pins webhost performance.now even when options.clock 
     baseUrl: BASE,
     options: {
       html: '<html><body><div>x</div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 1000,
       clock: () => ext,
       evaluator: createRecordingEvaluator().evaluate,
@@ -164,7 +158,7 @@ test('m680 C2: virtualTime pins webhost performance.now even when options.clock 
     baseUrl: BASE,
     options: {
       html: '<html><body><div>x</div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       clock: () => ext,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: createStubAssemblyFactory() },
@@ -187,7 +181,7 @@ test('m680 C3: failed init cleanup does not leave a non-disposed boot clock froz
     baseUrl: BASE,
     options: {
       html: '<html><body><div>x</div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       now: () => src,
       evaluator: createRecordingEvaluator().evaluate,
       deps: {
@@ -225,7 +219,7 @@ test('m680 P1: present hook receives active tick timestamp when drawPlan lacks t
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       virtualTime: 2000,
       evaluator: createRecordingEvaluator().evaluate,
       present(ctx) { presents.push(ctx.timestamp); },
@@ -243,20 +237,28 @@ test('m680 P1: present hook receives active tick timestamp when drawPlan lacks t
 });
 
 test('m680 P2: root ::before/::after pseudo items are excluded from the background prefix and stay after present', async () => {
-  const rootIds = new Set([10, 11]);
+  const htmlNode = { nodeId: 10, tagName: 'HTML', childNodes: [], parentNode: null };
+  const bodyNode = { nodeId: 11, tagName: 'BODY', childNodes: [], parentNode: htmlNode };
+  const canvasNode = { nodeId: 12, tagName: 'CANVAS', childNodes: [], parentNode: bodyNode };
+  htmlNode.childNodes.push(bodyNode);
+  bodyNode.childNodes.push(canvasNode);
+  const doc = { documentElement: htmlNode, body: bodyNode };
   const items = [
     { nodeId: 10, role: 'background' },
     { nodeId: 11, role: 'background' },
     { nodeId: 11, role: 'background', pseudo: '::after' },
     { nodeId: 12, role: 'background' },
   ];
-  assert.equal(rootBackgroundPrefixCount(items, rootIds), 2, 'body::after is not part of the pre-canvas root background prefix');
-  // M683 R2: ::before is the origin's first child and paints below <canvas>, so a
-  // leading body::before belongs to the prefix (supersedes the M680 conservative 0).
-  assert.equal(rootBackgroundPrefixCount([{ nodeId: 11, pseudo: '::before' }, { nodeId: 11 }], rootIds), 2);
-  assert.deepEqual(planPresentSplit({ items, instances: new Float32Array(items.length * INSTANCE_STRIDE_FLOATS) }, rootIds), { prefix: 2, total: 4 });
+  const graph = buildScenePassGraph({ doc, plan: { items }, mainCanvas: canvasNode, gameKind: '2d' });
+  assert.equal(graph.insertionIndex, 2, 'body::after ends the below-canvas root prefix');
+  const beforeGraph = buildScenePassGraph({
+    doc,
+    plan: { items: [{ nodeId: 11, role: 'background', pseudo: '::before' }, { nodeId: 11, role: 'background' }] },
+    mainCanvas: canvasNode,
+    gameKind: '2d',
+  });
+  assert.equal(beforeGraph.insertionIndex, 2, 'body::before paints below the game canvas node');
 
-  // Boot-level integration: drive the wrapped renderer.drawPlan with a body::after item.
   let order = null;
   const createAssembly = createStubAssemblyFactory({
     onRenderFrame(timestamp, handle) {
@@ -295,7 +297,7 @@ test('m680 P2: root ::before/::after pseudo items are excluded from the backgrou
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       present() { trace.push({ kind: 'present' }); },
       deps: { createAssembly: wrappedCreateAssembly, createPresenter: createStubPresenterFactory() },
@@ -513,7 +515,7 @@ test('m680 D1/D2: dispose completes even when loader getStats throws, and report
     baseUrl: BASE,
     options: {
       html: '<html><body><div>x</div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: inner },
     },
@@ -548,7 +550,7 @@ test('m680 D3: dispose during rAF or present exits the frame cleanly without err
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: createStub, createPresenter: createStubPresenterFactory() },
     },
@@ -559,7 +561,7 @@ test('m680 D3: dispose during rAF or present exits the frame cleanly without err
   assert.equal(r.rendered, false);
   assert.equal(r.reason, 'disposed');
   assert.equal(boot.state, 'disposed');
-  assert.equal(createStub.instances[0].record.renderFrameCalls.length, 0, 'assembly renderFrame never runs on disposed handle');
+  assert.equal(createStub.instances[0].record.renderFrameCalls.length, 1, 'unified scene pass drains at the in-frame game node; the rAF dispose still aborts the tick');
   assert.equal(boot.getErrors().filter((e) => e.code === 'AIR_WEB_BOOT_FRAME_FAILED').length, 0, 'no spurious FRAME_FAILED recorded on dispose');
 
   let boot2 = null;
@@ -576,7 +578,7 @@ test('m680 D3: dispose during rAF or present exits the frame cleanly without err
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       present() { boot2.dispose(); },
       deps: { createAssembly: createStub2, createPresenter: createStubPresenterFactory() },
@@ -607,7 +609,7 @@ test('m680 D3: reentrant render() from inside present fails closed without nesti
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       present() {
         presentTs.push(boot.lastFrame ? boot.lastFrame.timestamp : null);
@@ -646,7 +648,7 @@ test('m680 D3: reentrant render() from inside present fails closed without nesti
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       throwOnFrameError: true,
       evaluator: createRecordingEvaluator().evaluate,
       present() {
@@ -708,7 +710,7 @@ test('m680 P1 + clock: present hook drawOptions timestamps and internal layout p
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       virtualTime: 1000,
       drawGameTexture() {},
       evaluator: createRecordingEvaluator().evaluate,

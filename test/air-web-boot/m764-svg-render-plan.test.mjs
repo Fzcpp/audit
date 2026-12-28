@@ -69,7 +69,7 @@ function makeBoot({ factory, envMutate, html = '<html><body></body></html>' } = 
     shaperWasmBytes: WASM,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       ...(factory ? { deps: { createAssembly: factory } } : {}),

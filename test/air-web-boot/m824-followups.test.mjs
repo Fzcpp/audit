@@ -24,6 +24,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
@@ -116,7 +117,7 @@ function webglBoot({ events, composite, factory, prePipeline } = {}) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: glGameEvaluator(events).evaluate,
       ...(composite ? { composite } : {}),
@@ -127,7 +128,7 @@ function webglBoot({ events, composite, factory, prePipeline } = {}) {
   return { boot, envBundle };
 }
 
-test('m824 snapshot asymmetry: composite-only caller owns the pass, snapshot returns null and builds no pipeline', async () => {
+test('m824 snapshot asymmetry: composite-only caller owns the pass, pre-draw snapshot fails closed with no pipeline', async () => {
   const events = [];
   const userCalls = [];
   const { boot } = webglBoot({
@@ -141,12 +142,16 @@ test('m824 snapshot asymmetry: composite-only caller owns the pass, snapshot ret
     const hook = boot.runtimeHandle.record.options.composite;
     assert.equal(typeof hook.snapshot, 'function', 'hook still exposes snapshot() for the runtime gate');
     const ctx = segmentCtx();
-    assert.equal(hook.snapshot(ctx), null, 'no caller snapshot(): null classic fallback, not the boot pipeline');
+    assert.throws(
+      () => hook.snapshot(ctx),
+      (err) => err instanceof RenderContractError && /snapshot/.test(err.message),
+      'caller composite without snapshot() fails closed (classic post-draw fallback removed)',
+    );
     assert.equal(boot.compositePipeline, null, 'caller-owned pass never builds the boot-owned pipeline');
     const bootFrames = boot.getDiagnostics().frames;
     assert.equal(bootFrames.compositeSnapshotCalls, 1);
     assert.equal(bootFrames.compositeBackdropRuns, 0, 'no backdrop run counted for work the caller never ran');
-    // The classic fallback re-enters the caller's own composite verbatim.
+    // The caller's own composite stays reachable verbatim for non-backdrop plans.
     assert.deepEqual(hook.composite(ctx), { user: true });
     assert.equal(userCalls.length, 1);
     assert.equal(userCalls[0], ctx);
@@ -156,7 +161,7 @@ test('m824 snapshot asymmetry: composite-only caller owns the pass, snapshot ret
   }
 });
 
-test('m824 snapshot asymmetry: present-only caller gets null snapshot and keeps its present route', async () => {
+test('m824 snapshot asymmetry: present-only caller fails closed on pre-draw snapshot and keeps its present route', async () => {
   const events = [];
   const presentCalls = [];
   const { boot } = webglBoot({
@@ -168,7 +173,11 @@ test('m824 snapshot asymmetry: present-only caller gets null snapshot and keeps 
   try {
     await boot.init();
     const hook = boot.runtimeHandle.record.options.composite;
-    assert.equal(hook.snapshot(segmentCtx()), null, 'present-only caller reports no snapshot capability');
+    assert.throws(
+      () => hook.snapshot(segmentCtx()),
+      (err) => err instanceof RenderContractError && /snapshot/.test(err.message),
+      'present-only caller reports no snapshot capability and fails closed',
+    );
     assert.equal(boot.compositePipeline, null, 'no boot pipeline built for a present-owned pass');
     const ctx = { plan: { items: [BACKDROP_ITEM] }, viewport: { ...VIEWPORT }, timestamp: 32 };
     assert.deepEqual(hook.composite(ctx), { viaPresent: true }, 'present alias still honored on the composite route');
@@ -258,79 +267,6 @@ test('m824 svg bridge: shared boot map keeps one bridge identity across attach (
     // The stamped bridge still resolves through live state (null for an
     // unregistered node), proving the retained closure is the boot bridge.
     assert.equal(boot.resourceMap.svgResourceOf({ nodeType: 1 }), null);
-  } finally {
-    boot.dispose();
-  }
-});
-
-test('m824 mode-flip: canvas2d presenter failure keeps the previous mode and retries next tick', async () => {
-  const html = '<html><body><div id="app">x</div><script>late</script></body></html>';
-  let presenterShouldFail = true;
-  const presenterStub = createStubPresenterFactory();
-  const flakyPresenter = (presenterOptions) => {
-    if (presenterShouldFail) throw new Error('presenter unavailable (injected)');
-    return presenterStub(presenterOptions);
-  };
-  flakyPresenter.instances = presenterStub.instances;
-  const evaluator = createRecordingEvaluator({
-    run(record) {
-      const win = record.win;
-      win.__made = false;
-      win.__loop = () => {
-        win.requestAnimationFrame(win.__loop);
-        if (win.__made) return;
-        win.__made = true;
-        const canvas = win.document.createElement('canvas');
-        canvas.id = 'late';
-        canvas.width = 40;
-        canvas.height = 20;
-        win.document.body.appendChild(canvas);
-        win.__ctx = canvas.getContext('2d');
-        win.__ctx.fillRect(0, 0, 4, 4);
-      };
-      win.requestAnimationFrame(win.__loop);
-    },
-  });
-  const stubAssembly = createStubAssemblyFactory();
-  const envBundle = createFakeEnv();
-  const boot = createAirGameBoot({
-    env: envBundle.env,
-    baseUrl: undefined,
-    options: {
-      html,
-      evaluator: evaluator.evaluate,
-      deps: { createAssembly: stubAssembly, createPresenter: flakyPresenter },
-    },
-  });
-  try {
-    await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
-    assert.equal(boot.detectedMode, 'dom-ui');
-
-    // Tick 1: the drain creates the canvas, auto-detection sees canvas2d,
-    // but presenter creation fails. The flip must not land.
-    const failedFlip = boot.render(16);
-    assert.equal(boot.detectedMode, 'canvas2d', 'detection still records canvas2d');
-    assert.equal(boot.mode, 'dom-ui', 'resolved mode stays on the previous mode after a presenter failure');
-    assert.equal(failedFlip.mode, 'dom-ui', 'frame reports the mode that actually presented');
-    assert.equal(boot.presenter, null, 'no half-installed presenter');
-    assert.equal(boot.getDiagnostics().modeSwitches, 0, 'the failed flip is not counted as a switch');
-    assert.equal(
-      boot.errors.filter((e) => e.phase === 'mode-switch').length,
-      1,
-      'the presenter failure is recorded once, never thrown into the frame',
-    );
-    assert.equal(presenterStub.instances.length, 0, 'no presenter was constructed on the failed tick');
-
-    // Tick 2: the transient failure clears; the same canvas now flips for real.
-    presenterShouldFail = false;
-    const landedFlip = boot.render(32);
-    assert.equal(landedFlip.mode, 'canvas2d', 'retry flips on the next tick');
-    assert.equal(boot.mode, 'canvas2d');
-    assert.equal(boot.detectedMode, 'canvas2d');
-    assert.equal(presenterStub.instances.length, 1, 'presenter constructed exactly once, on the landing tick');
-    assert.equal(boot.presenter, presenterStub.instances[0]);
-    assert.equal(boot.getDiagnostics().modeSwitches, 1, 'only the landed flip counts');
   } finally {
     boot.dispose();
   }

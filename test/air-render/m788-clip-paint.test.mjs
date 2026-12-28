@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CLIP_SHAPE_INVALID,
   ClipShapeTableBuilder,
   RenderBatcher,
   clipShapeCoveragePx,
@@ -183,8 +184,11 @@ test('M788 fields: valid shape sets CLIP_PATH, bare bit cleared, invalid shape f
   const bareBit = createInstanceFields(boxSpec({ flags: CLIP }));
   assert.equal(bareBit.aParams[3] & CLIP, 0, 'a bare bit with no shape/slot never survives');
 
-  const invalid = createInstanceFields(boxSpec({ resolvedClipPath: { type: 'bogus' } }));
-  assert.equal(invalid.aParams[3] & CLIP, 0, 'invalid shape paints rect-only');
+  assert.throws(
+    () => createInstanceFields(boxSpec({ resolvedClipPath: { type: 'bogus' } })),
+    (err) => err instanceof RangeError && err.code === CLIP_SHAPE_INVALID,
+    'present-but-invalid shape fails closed instead of painting unclipped',
+  );
 
   const bySlot = createInstanceFields(boxSpec({ clipSlot: 3 }));
   assert.equal(bySlot.aParams[3] & CLIP, CLIP, 'descendant prepacked slot sets the bit');
@@ -226,13 +230,15 @@ test('M788 pack: RenderBatcher interns the shape, descendant shares slot 0, batc
   assert.deepEqual(Array.from(row.slice(12, 14)), [110, 10]);
 });
 
-test('M788 pack: invalid shape drops to rect-only, oversize polygon never prefix-clipped', () => {
+test('M788 pack: invalid shape fails closed (throws), oversize polygon never prefix-clipped', () => {
   const b = new RenderBatcher();
-  const idx = b.push(boxSpec({ resolvedClipPath: { type: 'polygon', points: [[0, 0], [1, 1]] } }));
-  const out = b.build();
-  assert.equal(out.clipTable.shapeCount, 0);
-  assert.equal(paramsAt(out.instances, idx)[3] & CLIP, 0);
-  assert.equal(paramsAt(out.instances, idx)[2], -1);
+  assert.throws(
+    () => b.push(boxSpec({ resolvedClipPath: { type: 'polygon', points: [[0, 0], [1, 1]] } })),
+    (err) => err instanceof RangeError && err.code === CLIP_SHAPE_INVALID,
+    'invalid shape never produces an unclipped instance',
+  );
+  assert.equal(b.instanceCount, 0);
+  assert.equal(b.clipTable.shapeCount, 0);
 });
 
 test('M788 pack: groupInstances + writeRenderInstance paths intern; no-clip bytes unchanged', () => {
@@ -426,7 +432,7 @@ test('M788 documented follow-ups: raw arrays, multi-clip, url/path/mask stay out
   // Unsupported shapes (url()/path() parse to null upstream; mask-image
   // layering is air-composite territory) normalize to null = rect-only.
   assert.equal(normalizeResolvedClipShape({ type: 'path', d: 'M0 0h10v10z' }), null);
-  assert.equal(clipShapeCoveragePx({ type: 'path', d: 'M0 0h10v10z' }, 5, 5), 1, 'unsupported shapes report full coverage (rect-only fallback)');
+  assert.equal(clipShapeCoveragePx({ type: 'path', d: 'M0 0h10v10z' }, 5, 5), 0, 'unsupported/invalid shapes fail closed (zero coverage)');
 });
 
 // M788 R2 (rev-m788-r1 P2-2): valid-but-degenerate CSS shapes normalize to

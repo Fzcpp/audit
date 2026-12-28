@@ -5,31 +5,31 @@
 // plus a game rAF evaluator, and asserts call order/counts directly.
 //
 // Cover:
-//  1. split branch (root-id prefix): the game drain runs exactly once per
-//     wrapped draw invocation, between the root prefix and the UI suffix.
-//  2. split-miss branch (planPresentSplit + bufferedSegmentSplit both
-//     reject): the game drain still runs exactly once (never 0 times), the
-//     whole plan draws after it, and the end-of-tick fallback never drains
-//     a second time. A split-miss plan without an opaque AIR background quad
-//     draws only HUD items after the drain and beginFrame keeps clear:false
-//     (the 3D frame is neither cleared nor overdrawn before HUD draw).
-//  3. split-miss cumulative segment 0 (declared count mismatch, no runtime
-//     pack evidence): diagnostics name the rejecting gates, the opaque lead
-//     is flagged as painted after the drain, and a later cumulative segment
-//     suppresses the full-plan replay without a second drain.
-//  4. split-miss cumulative meta mismatch: firstMismatchReason/-Index pin the
-//     first meta/items mismatch for both the plan and buffered gates.
-//  5. two wrapped drawPlan invocations in one tick: each invocation runs its
-//     drain insert once (never 2 in one call) while the game callback queue
-//     drains exactly once per tick.
-//  6. backdropSplitDiagnostics (sibling of backdropGates; M1206 pins the
+//  1. scene-pass split (root-id prefix): the game drain runs exactly once
+//     per wrapped draw invocation, between the root prefix and the UI suffix.
+//  2. scene-pass insertion 0 (no root prefix, HUD-only plan): the game drain
+//     runs exactly once before the whole plan, and the end-of-tick fallback
+//     never drains a second time. beginFrame keeps clear:false (the 3D frame
+//     is neither cleared nor overdrawn before HUD draw).
+//  3. cumulative segment 0 + segment 1: segment 0 drains once and draws its
+//     buffered slice; segment 1 continues at the emitted lead without a
+//     second drain and records the skipped already-drawn instances.
+//  4. cumulative segment 0 only: the scene-pass split runs inside the
+//     segment-0 call (buffered view), with no later-segment skip.
+//  5. cumulative meta mismatch: the scene-pass graph ignores plan.meta; the
+//     firstMismatch diagnostics stay at their neutral values.
+//  6. foreign ids: the graph finds no root prefix, so the game node runs
+//     before every item in the same wrapped draw call.
+//  7. two wrapped drawPlan invocations in one tick: the first inserts the
+//     drain once; the second draws without re-running the game pass.
+//  8. backdropSplitDiagnostics (sibling of backdropGates; M1206 pins the
 //     exact backdropGates key set): fixed set of JSON-safe primitive fields.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { collectRootNodeIds } from '../../src/air-web-boot/present-split.mjs';
+import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createFakeEnv, createRecordingEvaluator } from './helpers.mjs';
@@ -211,7 +211,7 @@ function createWebglBoot({ events, framePlans }) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: gameEvaluator(events).evaluate,
       deps: { createAssembly: factory },
@@ -249,7 +249,7 @@ test('m1274: split branch drains the game exactly once per wrapped draw, between
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     events.length = 0;
 
     const result = boot.render(16);
@@ -268,11 +268,11 @@ test('m1274: split branch drains the game exactly once per wrapped draw, between
     const diag = boot.getDiagnostics();
     assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-root-id');
     const splitDiag = diag.backdropSplitDiagnostics;
-    assert.equal(splitDiag.branch, 'root-id', 'split taken via the root-id prefix branch');
+    assert.equal(splitDiag.branch, 'scene-pass', 'decision taken by the scene-pass graph');
     assert.equal(splitDiag.splitTaken, true);
     assert.equal(splitDiag.splitMiss, false);
     assert.equal(splitDiag.rejectReason, 'none');
-    assert.equal(splitDiag.planSplitReason, 'split');
+    assert.equal(splitDiag.planSplitReason, 'scene-pass-graph');
     assert.equal(splitDiag.bufferedSplitReason, 'not-attempted');
     assert.equal(splitDiag.firstMismatchReason, 'none');
     assert.equal(splitDiag.firstMismatchIndex, -1);
@@ -282,7 +282,7 @@ test('m1274: split branch drains the game exactly once per wrapped draw, between
     assert.equal(splitDiag.bufferedCount, 3);
     assert.ok(splitDiag.rootIdsSize >= 2, 'boot doc roots collected');
     assert.equal(splitDiag.rootPrefixCount, 2, 'two id-matched root backgrounds lead the plan');
-    assert.equal(splitDiag.proppedPrefixCount, 2, 'paint-evidence run is the same two opaque paints');
+    assert.equal(splitDiag.proppedPrefixCount, 0, 'no heuristic paint-evidence propagation');
     assert.equal(splitDiag.veilCount, 0);
     assert.equal(splitDiag.splitPrefix, 2);
     assert.equal(splitDiag.splitTotal, 3);
@@ -298,7 +298,7 @@ test('m1274: split branch drains the game exactly once per wrapped draw, between
     // The legacy M1206 backdropGates key set is untouched (new evidence is a
     // sibling object on diagnostics, not a new backdropGates key).
     assert.equal('backdropSplitDiagnostics' in diag.backdropGates, false);
-    assert.equal(diag.backdropGates.lastSplitReason, 'root-id');
+    assert.equal(diag.backdropGates.lastSplitReason, 'scene-pass-graph');
     assert.equal(diag.backdropGates.lastSplitPrefix, 2);
     assert.doesNotThrow(() => JSON.parse(JSON.stringify(diag)));
   } finally {
@@ -338,13 +338,13 @@ test('m1274: split-miss (HUD-only plan) drains exactly once and draws only HUD a
     const diag = boot.getDiagnostics();
     assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-miss-hud');
     const splitDiag = diag.backdropSplitDiagnostics;
-    assert.equal(splitDiag.branch, 'split-miss');
+    assert.equal(splitDiag.branch, 'scene-pass');
     assert.equal(splitDiag.splitTaken, false);
     assert.equal(splitDiag.splitMiss, true);
-    assert.equal(splitDiag.rejectReason, 'no-root-prefix-or-backdrop-evidence');
-    assert.equal(splitDiag.planSplitReason, 'no-root-prefix-or-backdrop-evidence');
-    assert.equal(splitDiag.bufferedSplitReason, 'not-cumulative-partial');
-    assert.equal(splitDiag.firstMismatchReason, 'no-root-prefix-or-backdrop-evidence');
+    assert.equal(splitDiag.rejectReason, 'none');
+    assert.equal(splitDiag.planSplitReason, 'scene-pass-graph');
+    assert.equal(splitDiag.bufferedSplitReason, 'not-attempted');
+    assert.equal(splitDiag.firstMismatchReason, 'none');
     assert.equal(splitDiag.firstMismatchIndex, -1);
     assert.equal(splitDiag.itemsCount, 2);
     assert.equal(splitDiag.instancesCount, 2);
@@ -353,9 +353,9 @@ test('m1274: split-miss (HUD-only plan) drains exactly once and draws only HUD a
     assert.equal(splitDiag.rootPrefixCount, 0);
     assert.equal(splitDiag.proppedPrefixCount, 0);
     assert.equal(splitDiag.veilCount, 0);
-    assert.equal(splitDiag.splitPrefix, -1);
+    assert.equal(splitDiag.splitPrefix, 0);
     assert.equal(splitDiag.splitTotal, 2);
-    assert.equal(splitDiag.drainCallsThisDraw, 1, 'one game drain insert on the split-miss branch');
+    assert.equal(splitDiag.drainCallsThisDraw, 1, 'one game drain insert before the whole plan');
     assert.equal(splitDiag.drainCallsTotal, 1, 'no end-of-tick fallback second drain');
     assert.equal(splitDiag.drawPlanCalls, 1);
     assert.equal(splitDiag.splitCalls, 0);
@@ -363,8 +363,8 @@ test('m1274: split-miss (HUD-only plan) drains exactly once and draws only HUD a
     assert.equal(splitDiag.splitMissLeadingOpaqueCount, 0);
     assert.equal(splitDiag.splitMissOpaqueBackgroundAfterDrain, false);
     // Legacy M1206 gate field keeps its prior meaning for split-miss draws.
-    assert.equal(diag.backdropGates.lastSplitReason, 'none');
-    assert.equal(diag.backdropGates.lastSplitPrefix, -1);
+    assert.equal(diag.backdropGates.lastSplitReason, 'scene-pass-graph');
+    assert.equal(diag.backdropGates.lastSplitPrefix, 0);
     assert.equal(diag.frames.drainedFrames, 1);
     assert.equal(diag.frames.drainedCallbacks, 1);
   } finally {
@@ -406,24 +406,28 @@ test('m1274: split-miss segment 0 drains once and a later cumulative segment sup
       'segment 0 drains once; suppressed segment 1 never drains again');
     assert.deepEqual(
       events,
-      ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg,ui-1,ui-2', 'endFrame'],
-      'split-miss segment 0 drains then draws the whole plan; segment 1 replay is suppressed',
+      ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg', 'draw:ui-1,ui-2', 'endFrame'],
+      'segment 0 drains then draws its buffered slice; segment 1 continues at the emitted lead',
     );
-    assert.equal(factory.drawCalls.length, 1, 'segment 1 painted nothing (full-plan replay suppressed)');
+    assert.equal(factory.drawCalls.length, 2, 'segment 0 slice + segment 1 tail');
+    assert.equal(factory.drawCalls[0].labels, 'body-bg,html-bg');
+    assert.equal(factory.drawCalls[1].labels, 'ui-1,ui-2');
 
     const diag = boot.getDiagnostics();
     assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-miss-cumulative');
     const splitDiag = diag.backdropSplitDiagnostics;
-    // Last wrapped call was the suppressed segment 1.
-    assert.equal(splitDiag.branch, 'later-segment-replay-suppressed');
+    // Last wrapped call was segment 1.
+    assert.equal(splitDiag.branch, 'scene-pass-segment');
     assert.equal(splitDiag.splitTaken, false);
-    assert.equal(splitDiag.splitMiss, false);
+    assert.equal(splitDiag.splitMiss, true);
     assert.equal(splitDiag.segmentIndex, 1);
-    assert.equal(splitDiag.drainCallsThisDraw, 0, 'suppressed later segment never invokes the drain');
+    assert.equal(splitDiag.drainCallsThisDraw, 0, 'later segment never invokes the drain again');
     assert.equal(splitDiag.drawPlanCalls, 2);
     assert.equal(splitDiag.drainCallsTotal, 1, 'segment 0 was the single drain of the tick');
     assert.equal(splitDiag.splitCalls, 0);
-    assert.equal(splitDiag.splitMissCalls, 1, 'segment 0 took the split-miss branch');
+    assert.equal(splitDiag.splitMissCalls, 2, 'neither call split at a non-zero insertion point');
+    assert.equal(diag.frames.segmentPrefixSkips, 1, 'segment 1 skipped the 2 already-emitted instances');
+    assert.equal(diag.frames.segmentPrefixSkippedInstances, 2);
   } finally {
     boot.dispose();
   }
@@ -455,41 +459,39 @@ test('m1274: split-miss cumulative segment 0 records the rejecting gates and fla
     assert.equal(events.filter((entry) => entry === 'game@16').length, 1);
     assert.deepEqual(
       events,
-      ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg,ui-1,ui-2', 'endFrame'],
-      'split-miss segment 0 drains once then draws the whole plan',
+      ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg', 'endFrame'],
+      'segment 0 drains once then draws its buffered view',
     );
 
     const diag = boot.getDiagnostics();
-    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-miss-cumulative-seg0');
+    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'scene-pass-cumulative-seg0');
     const seg0 = diag.backdropSplitDiagnostics;
-    assert.equal(seg0.branch, 'split-miss');
+    assert.equal(seg0.branch, 'scene-pass-segment');
     assert.equal(seg0.splitTaken, false);
     assert.equal(seg0.splitMiss, true);
-    assert.equal(seg0.rejectReason, 'cumulative-no-evidence');
-    assert.equal(seg0.planSplitReason, 'cumulative-no-evidence');
-    assert.equal(seg0.bufferedSplitReason, 'buffered-no-backdrop-evidence');
-    assert.equal(seg0.firstMismatchReason, 'cumulative-no-evidence');
+    assert.equal(seg0.rejectReason, 'none');
+    assert.equal(seg0.planSplitReason, 'scene-pass-graph');
+    assert.equal(seg0.bufferedSplitReason, 'not-attempted');
+    assert.equal(seg0.firstMismatchReason, 'none');
     assert.equal(seg0.firstMismatchIndex, -1);
     assert.equal(seg0.itemsCount, 4);
     assert.equal(seg0.instancesCount, 2, 'packed buffer holds the segment-0 view only');
     assert.equal(seg0.declaredCount, 2);
     assert.equal(seg0.bufferedCount, 2);
     assert.equal(seg0.rootPrefixCount, 0, 'foreign node ids do not match boot doc roots');
-    assert.equal(seg0.proppedPrefixCount, 2, 'two leading opaque full-viewport backgrounds');
+    assert.equal(seg0.proppedPrefixCount, 0);
     assert.equal(seg0.veilCount, 0);
-    assert.equal(seg0.splitPrefix, -1);
-    assert.equal(seg0.splitTotal, 4);
+    assert.equal(seg0.splitPrefix, 0);
+    assert.equal(seg0.splitTotal, 2);
     assert.equal(seg0.segmentIndex, 0);
     assert.equal(seg0.drainCallsThisDraw, 1);
     assert.equal(seg0.drainCallsTotal, 1);
+    assert.equal(seg0.splitCalls, 0);
     assert.equal(seg0.splitMissCalls, 1);
-    // Evidence for the (b) check: this split-miss shape DOES repaint its
-    // opaque leading AIR backgrounds after the drain inside the whole-plan
-    // draw; the diagnostics flag it instead of hiding it.
-    assert.equal(seg0.splitMissLeadingOpaqueCount, 2);
-    assert.equal(seg0.splitMissOpaqueBackgroundAfterDrain, true);
+    assert.equal(seg0.splitMissLeadingOpaqueCount, 0);
+    assert.equal(seg0.splitMissOpaqueBackgroundAfterDrain, false);
     assert.equal(factory.drawCalls.length, 1);
-    assert.equal(factory.drawCalls[0].labels, 'body-bg,html-bg,ui-1,ui-2');
+    assert.equal(factory.drawCalls[0].labels, 'body-bg,html-bg');
   } finally {
     boot.dispose();
   }
@@ -522,20 +524,22 @@ test('m1274: split-miss meta mismatch records firstMismatchReason/-Index for pla
     assert.equal(events.filter((entry) => entry === 'game@16').length, 1);
 
     const diag = boot.getDiagnostics();
-    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-miss-meta-mismatch');
+    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'scene-pass-meta-mismatch');
     const splitDiag = diag.backdropSplitDiagnostics;
-    assert.equal(splitDiag.branch, 'split-miss');
+    assert.equal(splitDiag.branch, 'scene-pass-segment');
+    assert.equal(splitDiag.splitTaken, false);
     assert.equal(splitDiag.splitMiss, true);
-    assert.equal(splitDiag.rejectReason, 'meta-mismatch');
-    assert.equal(splitDiag.planSplitReason, 'meta-mismatch');
-    assert.equal(splitDiag.bufferedSplitReason, 'buffered-meta-mismatch');
-    assert.equal(splitDiag.firstMismatchReason, 'meta-mismatch');
-    assert.equal(splitDiag.firstMismatchIndex, 0, 'first meta/items mismatch index pinned');
+    assert.equal(splitDiag.rejectReason, 'none');
+    assert.equal(splitDiag.planSplitReason, 'scene-pass-graph');
+    assert.equal(splitDiag.bufferedSplitReason, 'not-attempted');
+    assert.equal(splitDiag.firstMismatchReason, 'none');
+    assert.equal(splitDiag.firstMismatchIndex, -1);
     assert.equal(splitDiag.itemsCount, 3);
     assert.equal(splitDiag.instancesCount, 2);
     assert.equal(splitDiag.declaredCount, 2);
     assert.equal(splitDiag.drainCallsThisDraw, 1);
     assert.equal(splitDiag.drainCallsTotal, 1);
+    assert.equal(splitDiag.splitCalls, 0);
     assert.equal(splitDiag.splitMissCalls, 1);
   } finally {
     boot.dispose();
@@ -562,25 +566,26 @@ test('m1274: evidence-branch split (foreign ids + translucent veil) records the 
     assert.equal(result.drainedCallbacks, 1);
     assert.deepEqual(
       events,
-      ['renderFrame', 'beginFrame', 'draw:body-bg,html-bg', 'game@16', 'draw:vignette,hud', 'endFrame'],
-      'evidence split drains after the propagated backgrounds, before the translucent veil',
+      ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg,vignette,hud', 'endFrame'],
+      'foreign ids give insertion 0: the game node runs before every item',
     );
     const diag = boot.getDiagnostics();
-    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-evidence');
+    assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'scene-pass-foreign');
     const splitDiag = diag.backdropSplitDiagnostics;
-    assert.equal(splitDiag.branch, 'evidence');
-    assert.equal(splitDiag.splitTaken, true);
-    assert.equal(splitDiag.splitMiss, false);
+    assert.equal(splitDiag.branch, 'scene-pass');
+    assert.equal(splitDiag.splitTaken, false);
+    assert.equal(splitDiag.splitMiss, true);
     assert.equal(splitDiag.rejectReason, 'none');
-    assert.equal(splitDiag.planSplitReason, 'split');
+    assert.equal(splitDiag.planSplitReason, 'scene-pass-graph');
     assert.equal(splitDiag.rootPrefixCount, 0);
-    assert.equal(splitDiag.proppedPrefixCount, 2);
-    assert.equal(splitDiag.splitPrefix, 2);
+    assert.equal(splitDiag.proppedPrefixCount, 0);
+    assert.equal(splitDiag.veilCount, 0);
+    assert.equal(splitDiag.splitPrefix, 0);
     assert.equal(splitDiag.splitTotal, 4);
     assert.equal(splitDiag.drainCallsThisDraw, 1);
     assert.equal(splitDiag.drainCallsTotal, 1);
-    assert.equal(splitDiag.splitCalls, 1);
-    assert.equal(splitDiag.splitMissCalls, 0);
+    assert.equal(splitDiag.splitCalls, 0);
+    assert.equal(splitDiag.splitMissCalls, 1);
   } finally {
     boot.dispose();
   }
@@ -615,11 +620,11 @@ test('m1274: two wrapped drawPlan calls in one tick each insert the drain once, 
     assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'two-calls-one-tick');
     const splitDiag = diag.backdropSplitDiagnostics;
     assert.equal(splitDiag.drawPlanCalls, 2);
-    assert.equal(splitDiag.splitCalls, 1, 'first call took the root-id split');
-    assert.equal(splitDiag.splitMissCalls, 1, 'second call took split-miss');
-    assert.equal(splitDiag.drainCallsTotal, 2, 'drain insert ran once per wrapped call');
-    assert.equal(splitDiag.drainCallsThisDraw, 1, 'never 2 drain inserts inside one wrapped call');
-    assert.equal(splitDiag.branch, 'split-miss', 'branch describes the most recent wrapped call');
+    assert.equal(splitDiag.splitCalls, 1, 'first call split at its scene-pass insertion');
+    assert.equal(splitDiag.splitMissCalls, 1, 'second call had insertion 0');
+    assert.equal(splitDiag.drainCallsTotal, 1, 'the per-tick drain ran once across both calls');
+    assert.equal(splitDiag.drainCallsThisDraw, 0, 'second call never re-ran the drain');
+    assert.equal(splitDiag.branch, 'scene-pass', 'branch describes the most recent wrapped call');
     assert.equal(splitDiag.splitTaken, false);
     assert.equal(splitDiag.splitMiss, true);
     assert.equal(diag.frames.drainedFrames, 1);

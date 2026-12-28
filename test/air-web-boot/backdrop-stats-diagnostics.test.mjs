@@ -105,7 +105,7 @@ function webglBoot({ events, composite, prePipeline } = {}) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: glGameEvaluator(events).evaluate,
       ...(composite ? { composite } : {}),
@@ -216,12 +216,15 @@ test('m1426: m810 sentinel snapshots (no itemCount) and backdrop-less requests s
       false,
       'additive key appears only once > 0 (legacy frames keep their exact shape)',
     );
-    // Classic route unchanged: one backdrop-bearing composite() is +1 on
-    // the total and does not touch the snapshot subset.
-    hook.composite({ plan: { items: [BACKDROP_ITEM] }, packed: { instanceCount: 1 }, viewport: { ...VIEWPORT }, timestamp: 48 });
+    // M1511: classic post-draw backdrop composite is removed and fails closed;
+    // the total backdrop-run counter stays at the snapshot-observed count (0 here).
+    assert.throws(
+      () => hook.composite({ plan: { items: [BACKDROP_ITEM] }, packed: { instanceCount: 1 }, viewport: { ...VIEWPORT }, timestamp: 48 }),
+      (err) => err && err.code === 'RENDER_CONTRACT_INVALID',
+    );
     const after = boot.getDiagnostics().frames;
     assert.equal(after.compositeCalls, 1);
-    assert.equal(after.compositeBackdropRuns, 1);
+    assert.equal(after.compositeBackdropRuns, 0);
     assert.equal('compositeSnapshotBackdropRuns' in after, false);
   } finally {
     boot.dispose();

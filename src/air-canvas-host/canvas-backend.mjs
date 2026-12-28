@@ -154,9 +154,8 @@
 //   plain wrapper may silently fix without changing its contract.
 // - Texture-source unwrap injection (M1192): options.installGlSourceUnwrap /
 //   options.unwrapTextureSourceInstaller, when a function, is invoked as
-//   installer(gl, api) for every WebGL2 context this backend vends to game
-//   code (shared passthrough, isolated provider, isolated probe early-return,
-//   and host-backing fallback mint) before the context is returned/cached.
+//   installer(gl, api) for the single shared WebGL2 context this backend
+//   vends to game code before the context is returned/cached.
 //   air-canvas-host deliberately does not import air-web-boot/gl-sources.mjs
 //   (inverted layering); boot injects the real installer, which resolves
 //   virtual canvas sources via api.getHostCanvas. Without the option the
@@ -165,20 +164,14 @@
 //   getStats().glSourceUnwrapInstallErrors). The `api` argument is the
 //   backend's own public api object, so getHostCanvas /
 //   getOrCreateHostCanvas are always available to the installer.
-// - WebGL2 context identity (M988): only the designated primary/screen
-//   canvas (screenCanvas option/env, or host.getScreenCanvas()) — or, with
-//   no designator, a connected canvas / first live binding — receives the
-//   shared host screen GL. Detached throwaway probes (e.g. random-dice
-//   probeSoftwareRenderer's document.createElement('canvas')) get an
-//   isolated per-element native context (minted on the element's own host
-//   backing, or via opts/env getIsolatedWebGL2 / host
-//   getIsolatedWebGL2Context), so their WEBGL_lose_context.loseContext()
-//   can never lose the AIR screen context. Repeated getContext('webgl2')
-//   on the same element returns the same cached gl; a cached context
-//   reporting isContextLost() is dropped and re-acquired cleanly, and a
-//   getter handing back a lost context is never bound. Stats expose
-//   webgl2IsolatedContexts and webgl2Recoveries alongside the legacy
-//   webgl2Passthroughs counter.
+// - WebGL2 context identity (unified routing, Phase D): every
+//   getContext('webgl2') — connected or detached, main or probe — binds the
+//   single shared host screen GL. No second/isolated context is minted here
+//   and a getIsolatedWebGL2 provider is never consulted. Repeated
+//   getContext('webgl2') on the same element returns the same cached gl; a
+//   cached context reporting isContextLost() is dropped and re-acquired
+//   cleanly, and a getter handing back a lost context is never bound. Stats
+//   expose webgl2Passthroughs and webgl2Recoveries.
 // - Shadow rendering (M980): this backend never synthesizes shadow draws.
 //   shadowBlur/shadowColor/shadowOffsetX/Y are forwarded verbatim to the
 //   host 2D context, which draws the shadow behind the shape (source-over
@@ -1944,47 +1937,6 @@ export function createCanvasBackend(options = {}) {
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
-  // M988: only a designated primary/screen element may bind to the shared
-  // host screen GL. When a screenCanvas is designated (opts / env / host
-  // getScreenCanvas), detached and non-primary canvases get isolated
-  // per-element contexts so a throwaway probe's loseContext() can never
-  // lose the screen context. Resolved lazily (host getScreenCanvas may
-  // mint on first call) and re-checked per request. Boot does not pass a
-  // designator, so connected-vs-detached routing below carries the real
-  // browser path; explicit designation wins when present.
-  function resolveDesignatedScreenCanvas() {
-    if (isObjectLike(opts.screenCanvas)) return opts.screenCanvas;
-    if (env && isObjectLike(env.screenCanvas)) return env.screenCanvas;
-    const hosts = [opts.host, opts.platform, env ? env.host : null, env ? env.platform : null];
-    for (const candidate of hosts) {
-      if (candidate && typeof candidate.getScreenCanvas === 'function') {
-        try {
-          const canvas = candidate.getScreenCanvas();
-          if (isObjectLike(canvas)) return canvas;
-        } catch {
-          // A throwing designator never blocks context acquisition.
-        }
-      }
-    }
-    return null;
-  }
-  const isolateWebGL2 = typeof opts.getIsolatedWebGL2 === 'function'
-    ? opts.getIsolatedWebGL2
-    : (typeof opts.createIsolatedWebGL2 === 'function'
-      ? opts.createIsolatedWebGL2
-      : (env && typeof env.getIsolatedWebGL2 === 'function'
-        ? env.getIsolatedWebGL2
-        : (env && typeof env.createIsolatedWebGL2 === 'function'
-          ? env.createIsolatedWebGL2
-          : (opts.host && typeof opts.host.getIsolatedWebGL2Context === 'function'
-            ? (element, attrs) => opts.host.getIsolatedWebGL2Context(element, attrs)
-            : (opts.platform && typeof opts.platform.getIsolatedWebGL2Context === 'function'
-              ? (element, attrs) => opts.platform.getIsolatedWebGL2Context(element, attrs)
-              : (env && env.host && typeof env.host.getIsolatedWebGL2Context === 'function'
-                ? (element, attrs) => env.host.getIsolatedWebGL2Context(element, attrs)
-                : (env && env.platform && typeof env.platform.getIsolatedWebGL2Context === 'function'
-                  ? (element, attrs) => env.platform.getIsolatedWebGL2Context(element, attrs)
-                  : null)))))));
   const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
   const maxCanvasSize = opts.maxCanvasSize === undefined || opts.maxCanvasSize === null
     ? null
@@ -2027,7 +1979,6 @@ export function createCanvasBackend(options = {}) {
   let zeroClampedSyncs = 0;
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
-  let webgl2IsolatedContexts = 0;
   let webgl2Recoveries = 0;
   let toDataURLCalls = 0;
   let toDataURLFallbackEncodes = 0;
@@ -2060,7 +2011,6 @@ export function createCanvasBackend(options = {}) {
         context2dAttrs: null,
         webgl2Context: null,
         webgl2Attempted: false,
-        webgl2Isolated: false,
         dirtyVersion: 0,
         width: 0,
         height: 0,
@@ -2364,70 +2314,6 @@ export function createCanvasBackend(options = {}) {
     return rec.context2d;
   }
 
-  function hasLiveWebGL2Binding() {
-    for (const other of allRecords) {
-      if (other === null || other === undefined) continue;
-      if (other.context2d) continue;
-      if (other.webgl2Context && !isContextLostGl(other.webgl2Context)) return true;
-    }
-    return false;
-  }
-
-  function readElementConnected(element) {
-    try {
-      return element && typeof element === 'object' && 'isConnected' in element
-        ? element.isConnected === true
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  function isPrimaryWebGL2Element(element) {
-    const designated = resolveDesignatedScreenCanvas();
-    if (designated) {
-      if (element === designated) return true;
-      // The designated host canvas itself (or an alias canonicalized to
-      // its record element) still maps to the shared screen GL.
-      const byDesignated = records.get(designated);
-      if (!!byDesignated && byDesignated.element === element && !!byDesignated.webgl2Context) return true;
-      // M1220: the designated canvas is the AIR host's native screen
-      // canvas (#air-canvas); game code never requests a context on it
-      // directly — it requests one on its own virtual stage canvas.
-      // A CONNECTED virtual element with no live WebGL2 binding yet is
-      // that main game canvas and must bind the shared screen GL
-      // (passthrough), otherwise every WebGL2 game resolves isolated
-      // and boot auto-detection stays canvas2d with a black 3D stage
-      // (boxhead M1214). Detached elements (probes) stay isolated, and
-      // once any live binding exists a second connected element is no
-      // longer treated as primary here (first-binding ownership).
-      if (readElementConnected(element) === true) {
-        const own = records.get(element);
-        if (own && own.webgl2Context && !isContextLostGl(own.webgl2Context)) return true;
-        return !hasLiveWebGL2Binding();
-      }
-      return false;
-    }
-    // No designator: HTML semantics route by connectivity. A detached
-    // throwaway canvas (probeSoftwareRenderer's document.createElement)
-    // must never receive the shared screen context, while the game's
-    // connected stage canvas (attached in the virtual document) does.
-    // Elements without an isConnected signal (bare test doubles, wx
-    // canvases) fall back to first-live-binding ownership.
-    const connected = readElementConnected(element);
-    if (connected === true) return true;
-    if (connected === false) return false;
-    const own = records.get(element);
-    if (own && own.webgl2Context) return true;
-    return !hasLiveWebGL2Binding();
-  }
-
-  // M1192: run the injected texture-source unwrap installer (if any) on a
-  // context this backend is about to vend to game code. Fail-soft: a
-  // throwing installer never blocks acquisition (consistent with the
-  // backend's non-strict error policy). `api` is assigned before any
-  // getContext call can run, so the installer always receives the full
-  // public api (getHostCanvas / getOrCreateHostCanvas).
   function installGlSourceUnwrapOnContext(gl) {
     if (!glSourceUnwrapInstaller || !gl || !isObjectLike(gl)) return;
     glSourceUnwrapInstallAttempts += 1;
@@ -2439,99 +2325,40 @@ export function createCanvasBackend(options = {}) {
     }
   }
 
-  function acquireIsolatedWebGL2(rec, element, attrs) {
-    if (typeof isolateWebGL2 === 'function') {
-      return isolateWebGL2(element, attrs) || null;
-    }
-    const width = readDimension(element, 'width');
-    const height = readDimension(element, 'height');
-    const hostCanvas = ensureHostCanvas(rec, width, height, 'getContext');
-    if (!hostCanvas || typeof hostCanvas.getContext !== 'function') return null;
-    return hostCanvas.getContext('webgl2', attrs) || null;
-  }
-
+  // Unified WebGL2 routing (blueprint §4.1): every getContext('webgl2') — detached or
+  // connected, main or probe — binds the single shared main context. No second context is
+  // minted here; isolated context creation and the offscreen texture copy bridge are retired.
   function getContextWebGL2(element, attrs) {
     const rec = getOrCreateRecord(element, 'getContext');
     webgl2Requests += 1;
     if (rec.context2d) {
       return null;
     }
-    // M988 recovery: a cached context that reports lost is dropped (and
-    // its shared-canvas alias unregistered when isolated) so this call
-    // re-acquires cleanly instead of handing a dead context to the game.
+    // M988 recovery: a cached context that reports lost is dropped so this call re-acquires
+    // cleanly instead of handing a dead context to the game.
     if (rec.webgl2Context && isContextLostGl(rec.webgl2Context)) {
-      const staleCanvas = rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas)
-        ? rec.webgl2Context.canvas
-        : null;
       rec.webgl2Context = null;
       rec.webgl2Attempted = false;
       webgl2Recoveries += 1;
-      if (rec.webgl2Isolated && staleCanvas && staleCanvas !== rec.element && records.get(staleCanvas) === rec) {
-        records.delete(staleCanvas);
-      }
-      rec.webgl2Isolated = false;
       if (rec.hostCanvas && rec.directHostCanvas && rec.hostCanvas !== rec.element) {
         rec.hostCanvas = null;
         rec.directHostCanvas = false;
       }
     }
     if (rec.webgl2Attempted) {
-      // M1220: a null cached context is a FAILED acquisition, not a
-      // binding. Caching it forever poisoned the page: one transient
-      // failure (host not ready, first getContext raced host creation)
-      // made every later webgl2 request — including Three's
-      // default-attributes retry — return null. Only a live context is
-      // final; anything else re-acquires below. (rec.context2d above is
-      // still the one permanent rejection.)
       if (rec.webgl2Context) return rec.webgl2Context;
       rec.webgl2Attempted = false;
     }
     rec.webgl2Attempted = true;
-    const designated = resolveDesignatedScreenCanvas();
-    const isolated = !isPrimaryWebGL2Element(element);
-    if (isolated && typeof isolateWebGL2 !== 'function' && typeof getWebGL2 === 'function') {
-      // Detached element with no isolated provider: probe its backing
-      // native canvas first. A null there means the host cannot vend an
-      // isolated context (legacy fake/text hosts) — only then may the
-      // shared getter serve, because no real screen context is at risk.
-      // Primary routing (connected/designated) is unaffected.
-      let probeGl = null;
-      try {
-        probeGl = acquireIsolatedWebGL2(rec, element, attrs);
-      } catch {
-        probeGl = null;
-      }
-      if (probeGl && !isContextLostGl(probeGl)) {
-        installGlSourceUnwrapOnContext(probeGl);
-        rec.webgl2Context = probeGl;
-        rec.webgl2Isolated = true;
-        webgl2IsolatedContexts += 1;
-        rec.hostCanvas = probeGl.canvas && isObjectLike(probeGl.canvas) ? probeGl.canvas : element;
-        rec.directHostCanvas = true;
-        if (!records.has(rec.hostCanvas)) records.set(rec.hostCanvas, rec);
-        markRecordDirty(rec);
-        return probeGl;
-      }
-      // Fall through to the shared getter below (isolated flag retained
-      // so stats stay truthful for legacy non-vending hosts).
-    }
-    if (!isolated && typeof getWebGL2 !== 'function') {
-      rec.webgl2Context = null;
+    if (typeof getWebGL2 !== 'function') {
       rec.webgl2Attempted = false;
       return null;
     }
     let gl = null;
     try {
-      gl = isolated
-        ? (typeof isolateWebGL2 === 'function'
-          ? (isolateWebGL2(element, attrs) || null)
-          : (typeof getWebGL2 === 'function' ? (getWebGL2(element, attrs) || null) : acquireIsolatedWebGL2(rec, element, attrs)))
-        : (getWebGL2(element, attrs) || null);
+      gl = getWebGL2(element, attrs) || null;
     } catch (err) {
       rec.webgl2Context = null;
-      // M1220: a throwing getter is transient until proven otherwise —
-      // never latch it as a permanent binding (see the cache check at
-      // the top of this function).
       rec.webgl2Attempted = false;
       errors += 1;
       if (strictErrors) {
@@ -2545,41 +2372,41 @@ export function createCanvasBackend(options = {}) {
       }
       return null;
     }
-    // A getter may hand back a lost cached context (e.g. a host that
-    // cached the screen gl before a probe killed it): never bind it.
     if (gl && isContextLostGl(gl)) {
       webgl2Recoveries += 1;
       gl = null;
     }
     if (gl) installGlSourceUnwrapOnContext(gl);
     rec.webgl2Context = gl;
-    rec.webgl2Isolated = isolated && !!gl;
     if (gl) {
-      if (isolated) webgl2IsolatedContexts += 1;
-      else webgl2Passthroughs += 1;
+      webgl2Passthroughs += 1;
       rec.hostCanvas = gl.canvas && isObjectLike(gl.canvas) ? gl.canvas : element;
       rec.directHostCanvas = true;
       if (!records.has(rec.hostCanvas)) records.set(rec.hostCanvas, rec);
       markRecordDirty(rec);
     } else {
-      // M1220: null / lost-context acquisition must not latch.
       rec.webgl2Attempted = false;
     }
     return gl;
   }
 
-  // M1338: true when this canvas element's live WebGL2 binding is an
-  // ISOLATED context (detached-at-getContext probe/main canvas or a
-  // non-primary element), i.e. it renders into its own host-native canvas
-  // and never draws on the shared screen GL. Boot uses this to keep such
-  // pages on the presenter upload/present pipeline instead of treating
-  // them as shared webgl2-3d passthrough.
-  function isWebGL2Isolated(canvasEl) {
-    assertUsable('isWebGL2Isolated');
+  // Context kind bound to a canvas element: 'webgl2' (shared context), '2d', or null.
+  function getCanvasContextKind(canvasEl) {
+    assertUsable('getCanvasContextKind');
+    if (!isObjectLike(canvasEl)) return null;
+    const rec = lookupRecord(canvasEl);
+    if (!rec) return null;
+    if (rec.webgl2Context && !isContextLostGl(rec.webgl2Context)) return 'webgl2';
+    if (rec.context2d) return '2d';
+    return null;
+  }
+
+  // True when the canvas element bound the single shared WebGL2 context.
+  function isWebGL2Element(canvasEl) {
+    assertUsable('isWebGL2Element');
     if (!isObjectLike(canvasEl)) return false;
     const rec = lookupRecord(canvasEl);
     if (!rec || rec.context2d || !rec.webgl2Context) return false;
-    if (rec.webgl2Isolated !== true) return false;
     return !isContextLostGl(rec.webgl2Context);
   }
 
@@ -3054,7 +2881,6 @@ export function createCanvasBackend(options = {}) {
       zeroClampedSyncs,
       webgl2Requests,
       webgl2Passthroughs,
-      webgl2IsolatedContexts,
       webgl2Recoveries,
       glSourceUnwrapInstallAttempts,
       glSourceUnwrapInstallErrors,
@@ -3099,7 +2925,8 @@ export function createCanvasBackend(options = {}) {
 
   const api = {
     getContext,
-    isWebGL2Isolated,
+    isWebGL2Element,
+    getCanvasContextKind,
     toDataURL,
     getHostCanvas,
     getOrCreateHostCanvas,

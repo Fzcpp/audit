@@ -10,11 +10,10 @@ import {
 } from '../../src/air-web-boot/gl-sources.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
+  buildScenePassGraph,
   collectRootNodeIds,
-  planPresentSplit,
-  rootBackgroundPrefixCount,
   sliceDrawPlanView,
-} from '../../src/air-web-boot/present-split.mjs';
+} from '../../src/air-web-boot/scene-pass-graph.mjs';
 import {
   buildTestTtf,
   createFakeEnv,
@@ -176,45 +175,38 @@ test('gl-sources: installGlSourceUnwrap returns not-installed for invalid contex
   assert.equal(frozenResult.stats.backendErrors >= 1, true);
 });
 
-test('present-split: rootBackgroundPrefixCount only counts the leading root html/body items', () => {
-  const doc = { documentElement: { nodeId: 10 }, body: { nodeId: 11 } };
+test('scene-pass-graph: insertion index counts the leading root html/body items before the canvas', () => {
+  const htmlNode = { nodeId: 10, tagName: 'HTML', childNodes: [], parentNode: null };
+  const bodyNode = { nodeId: 11, tagName: 'BODY', childNodes: [], parentNode: htmlNode };
+  const canvasNode = { nodeId: 12, tagName: 'CANVAS', childNodes: [], parentNode: bodyNode };
+  htmlNode.childNodes.push(bodyNode);
+  bodyNode.childNodes.push(canvasNode);
+  const doc = { documentElement: htmlNode, body: bodyNode };
   const rootIds = collectRootNodeIds(doc);
   assert.deepEqual([...rootIds].sort((a, b) => a - b), [10, 11]);
   const items = [
     { nodeId: 10, role: 'background' },
     { nodeId: 11, role: 'background' },
-    { nodeId: 12, role: 'background' },
-    { nodeId: 11, role: 'border' },
+    { nodeId: 12, role: 'box' },
+    { nodeId: 11, role: 'border', pseudo: '::after' },
   ];
-  assert.equal(rootBackgroundPrefixCount(items, rootIds), 2);
-  assert.equal(rootBackgroundPrefixCount([{ nodeId: 12 }, { nodeId: 10 }], rootIds), 0);
-  assert.equal(rootBackgroundPrefixCount(items, null), 0);
-  assert.equal(rootBackgroundPrefixCount(items, new Set()), 0);
+  const graph = buildScenePassGraph({ doc, plan: { items }, mainCanvas: canvasNode, gameKind: '2d' });
+  assert.equal(graph.insertionIndex, 2);
+  assert.deepEqual(graph.passes.map((p) => p.kind), ['dom', 'game2d', 'dom']);
+  const noCanvas = buildScenePassGraph({ doc, plan: { items }, mainCanvas: null, gameKind: 'none' });
+  assert.equal(noCanvas.insertionIndex, 0);
   assert.equal(collectRootNodeIds(null).size, 0);
   assert.equal(collectRootNodeIds({ documentElement: {}, body: null }).size, 0);
   assert.deepEqual([...collectRootNodeIds({ documentElement: { id: 4 }, body: { nodeId: 5 } })].sort(), [4, 5]);
 });
 
-test('present-split: planPresentSplit guards non-split inputs and sliceDrawPlanView slices instances', () => {
-  const rootIds = new Set([1, 2]);
-  const makeItems = () => [{ nodeId: 1 }, { nodeId: 2 }, { nodeId: 3 }, { nodeId: 4 }];
+test('scene-pass-graph: sliceDrawPlanView slices instances and mirrors', () => {
   const stride = INSTANCE_STRIDE_FLOATS;
   assert.equal(stride, 44, 'instance stride is 44 floats (aRadiusY appended by M1492)');
   const instances = new Float32Array(4 * stride);
   for (let i = 0; i < instances.length; i += 1) instances[i] = i;
-  const plan = { items: makeItems(), instances, count: 4, instanceCount: 4, textures: { t: 1 }, gradTable: { g: 1 } };
-  assert.deepEqual(planPresentSplit(plan, rootIds), { prefix: 2, total: 4 });
-  assert.equal(planPresentSplit({ ...plan, items: [{ nodeId: 3 }, { nodeId: 1 }] }, rootIds), null);
-  assert.deepEqual(
-    planPresentSplit({ ...plan, items: [{ nodeId: 1 }, { nodeId: 2 }], count: 2, instanceCount: 2 }, rootIds),
-    { prefix: 2, total: 2 },
-    'root-only plan keeps the split so the root background paints before present',
-  );
-  assert.equal(planPresentSplit({ ...plan, instances: new Float32Array(4) }, rootIds), null);
-  assert.equal(planPresentSplit({ ...plan, count: 3 }, rootIds), null);
-  assert.equal(planPresentSplit({ items: makeItems() }, rootIds), null);
-  assert.equal(planPresentSplit(null, rootIds), null);
-
+  const items = [{ nodeId: 1 }, { nodeId: 2 }, { nodeId: 3 }, { nodeId: 4 }];
+  const plan = { items, instances, count: 4, instanceCount: 4, textures: { t: 1 }, gradTable: { g: 1 } };
   const packed = { buffer: instances, instanceCount: 4, strideFloats: stride, floatLength: 4 * stride, byteLength: 4 * stride * 4, gradTable: { g: 1 } };
   const view = sliceDrawPlanView({ ...plan, packed }, packed, 2, 4);
   assert.equal(view.plan.items.length, 2);
@@ -233,19 +225,7 @@ test('present-split: planPresentSplit guards non-split inputs and sliceDrawPlanV
   assert.equal(packed.instanceCount, 4, 'source pack is not mutated');
 });
 
-test('present-split: root-only and mixed-root plans report prefix <= total; slice views drop full-plan batches', () => {
-  const rootIds = new Set([10, 11]);
-  const makePlan = (items) => ({
-    items,
-    instances: new Float32Array(items.length * INSTANCE_STRIDE_FLOATS),
-    count: items.length,
-    instanceCount: items.length,
-  });
-  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 10 }, { nodeId: 11 }]), rootIds), { prefix: 2, total: 2 });
-  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 10 }]), rootIds), { prefix: 1, total: 1 });
-  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 11 }, { nodeId: 13 }, { nodeId: 10 }]), rootIds), { prefix: 1, total: 3 });
-  assert.equal(planPresentSplit(makePlan([{ nodeId: 12 }, { nodeId: 13 }]), rootIds), null);
-
+test('scene-pass-graph: slice views drop full-plan batches and keep only below-canvas items before the game node', () => {
   const stride = INSTANCE_STRIDE_FLOATS;
   const items = [{ nodeId: 10 }, { nodeId: 11 }, { nodeId: 12 }, { nodeId: 13 }];
   const instances = new Float32Array(items.length * stride);
@@ -399,8 +379,8 @@ test('real assembly canvas2d: initial layout + resize notification resizes the g
     assert.deepEqual(resizeSeen[1], { clientWidth: 1000, clientHeight: 900, innerWidth: 1000 });
     assert.equal(boot.doc.getElementById('game').width, 1000, 'canvas backing sized from the initial layout resize notify');
     assert.equal(boot.doc.getElementById('game').height, 900);
-    assert.deepEqual(boot.initialLayout, { mode: 'canvas2d', layoutRan: true, resizeNotified: true });
-    assert.deepEqual(boot.getDiagnostics().initialLayout, { mode: 'canvas2d', layoutRan: true, resizeNotified: true });
+    assert.deepEqual(boot.initialLayout, { mode: 'webgl2', layoutRan: true, resizeNotified: true });
+    assert.deepEqual(boot.getDiagnostics().initialLayout, { mode: 'webgl2', layoutRan: true, resizeNotified: true });
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.uploaded, true);
@@ -602,7 +582,7 @@ test('boot initial resize: stub assembly resize listener reads captured layout b
   try {
     await disabled.boot.init();
     assert.deepEqual(disabled.seen, [], 'notifyResizeOnInit:false skips the init resize event');
-    assert.deepEqual(disabled.boot.initialLayout, { mode: 'canvas2d', layoutRan: false, resizeNotified: false });
+    assert.deepEqual(disabled.boot.initialLayout, { mode: 'webgl2', layoutRan: false, resizeNotified: false });
     assert.equal(disabled.stub.instances[0].record.layoutTreeCalls, 0, 'initial layout is skipped too');
   } finally {
     disabled.boot.dispose();
@@ -624,9 +604,9 @@ test('boot initial resize: stub assembly resize listener reads captured layout b
   });
   try {
     await domUi.init();
-    assert.equal(domUi.mode, 'dom-ui');
+    assert.equal(domUi.mode, 'webgl2');
     assert.deepEqual(domUiSeen, [], 'dom-ui mode does not dispatch an init resize event');
-    assert.deepEqual(domUi.initialLayout, { mode: 'dom-ui', layoutRan: false, resizeNotified: false });
+    assert.deepEqual(domUi.initialLayout, { mode: 'webgl2', layoutRan: false, resizeNotified: false });
   } finally {
     domUi.dispose();
   }
@@ -730,7 +710,7 @@ test('real assembly webgl2-3d: shared native context uploads unwrap virtual canv
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.window.__gl, gl, 'shared context identity is preserved');
     assert.equal(boot.getSharedWebGLContext(), gl);
     const offscreen = boot.window.__offscreen;

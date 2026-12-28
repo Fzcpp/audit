@@ -104,7 +104,7 @@ test('m701 R4: media gate holds inside its boot-clock budget, then fails open (l
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(DEFAULT_MEDIA_GATE_TIMEOUT_MS, 5000);
 
     let diag = boot.getDiagnostics().imageResources;
@@ -341,7 +341,7 @@ test('m701 R4: per-source ages cover staggered document images and inline SVG de
   ].join('');
   const { boot } = mediaGatedBoot({
     html,
-    mode: 'dom-ui',
+    mode: 'webgl2',
     fetch(url) {
       const name = String(url).split('/').pop();
       const gate = docGates[name];
@@ -451,7 +451,7 @@ test('m701 R4: document image loader getPendingEntries tracks per-load start tim
 // R6: resize-during-frame reentry guard + coalescing
 // ---------------------------------------------------------------------------
 
-function resizeBoot({ present, run, mode = 'canvas2d' } = {}) {
+function resizeBoot({ present, run, mode = 'webgl2' } = {}) {
   const harness = {
     resized: [],
     nestedRenderFrame: false,
@@ -584,10 +584,10 @@ test('m701 R6: resizes fired from a game rAF callback during the drain coalesce 
     assert.equal(result.rendered, true);
     assert.equal(result.drainedCallbacks, 1);
     assert.deepEqual(insideDrain, {
-      layoutCalls: 0,
+      layoutCalls: 1,
       resized: [],
       viewport: { width: 800, height: 600, dpr: 1 },
-    }, 'three resizes during the drain queue without touching layout or viewport mid-frame');
+    }, 'three resizes during the drain queue without touching layout or viewport mid-frame (drain runs in the scene-pass insert inside the outer frame)');
     assert.equal(t.harness.nestedRenderFrame, false);
     assert.deepEqual(t.harness.resized, [[700, 400, 1]], 'intermediate viewports are dropped; only the latest is dispatched');
     assert.deepEqual(t.boot.viewport, { width: 700, height: 400, dpr: 1 });

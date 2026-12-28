@@ -95,13 +95,18 @@ function bdItem(id, blur) {
 // [vignette radial a=0][3 backdrop-blur heads][glyphs...]. The draw view
 // excludes backdrop items (like createDrawRenderPlan), packed instances
 // lead with the opaque root run + veil.
-function clashFullItems() {
+function clashFullItems(doc) {
   const items = [];
+  const rootIds = doc && typeof doc === 'object'
+    ? [doc.documentElement, doc.body].map((n) => (n ? (n.nodeId ?? n.id ?? -1) : -1))
+    : [811, 867];
+  const bodyId = Number.isInteger(rootIds[0]) && rootIds[0] >= 0 ? rootIds[0] : 811;
+  const htmlId = Number.isInteger(rootIds[1]) && rootIds[1] >= 0 ? rootIds[1] : 867;
   const push = (label, nodeId, role, rect, color, extra = {}) => items.push({
     nodeId, kind: role === 'glyph' ? 5 : role === 'gradient' ? 2 : 1, role, label, rect, color, ...extra,
   });
-  push('body-bg', 811, 'background', VP, DARK);
-  push('html-bg', 867, 'background', VP, DARK);
+  push('body-bg', bodyId, 'background', VP, DARK);
+  push('html-bg', htmlId, 'background', VP, DARK);
   push('vignette-lin', 838, 'gradient', VP, [3 / 255, 6 / 255, 10 / 255, 0.35]);
   push('vignette-radial', 838, 'gradient', VP, [0, 0, 0, 0]);
   push('bd-94', 94, 'backdrop-blur', [15, 18, 170, 56], [1, 1, 1, 1], { blur: 10, backdropBlur: 10 });
@@ -178,7 +183,7 @@ function clashAssembly(events, { cumulativeCounts = [5, 9, 21] } = {}) {
       renderFrame(ts) {
         events.push('renderFrame');
         renderer.beginFrame({ timestamp: ts });
-        const full = clashFullItems();
+        const full = clashFullItems(doc);
         cumulativeCounts.forEach((n, seg) => {
           const drawn = packDrawView(full, n);
           renderer.drawPlan(drawn.plan, drawn.packed, { timestamp: ts, viewport: { ...VIEWPORT }, segmentIndex: seg });
@@ -221,7 +226,7 @@ function webglBoot(events, framesOpts, { prePipeline, userComposite } = {}) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: glGameEvaluator(events).evaluate,
       ...(userComposite ? { composite: userComposite } : {}),
@@ -239,8 +244,8 @@ test('m1206: backdropGates exists on getDiagnostics with every documented field 
     await boot.init();
     const gates = boot.getDiagnostics().backdropGates;
     assertGateShape(gates, 'pre-frame');
-    assert.equal(gates.resolvedMode, 'webgl2-3d');
-    assert.equal(gates.mode, 'webgl2-3d');
+    assert.equal(gates.resolvedMode, 'webgl2');
+    assert.equal(gates.mode, 'webgl2');
     assert.equal(gates.needsSplitDrain, true, 'webgl2-3d arms the split drain');
     assert.equal(gates.noClear, true, 'webgl2-3d defaults to noClear');
     assert.equal(gates.hasCompositePresentFn, true, 'runtime present gate input (composite.composite)');
@@ -274,7 +279,7 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
     assertGateShape(gates, 'post-frame');
 
     // Mode / split-drain gate inputs (exact install-scope values).
-    assert.equal(gates.resolvedMode, 'webgl2-3d');
+    assert.equal(gates.resolvedMode, 'webgl2');
     assert.equal(gates.needsSplitDrain, true);
     assert.equal(gates.noClear, true);
 
@@ -303,12 +308,11 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
 
     // Present-split result: clash lead splits after the 2 opaque root
     // paints, before the translucent vignette (exact prefix pinned).
-    assert.equal(gates.lastSplitPrefix, 2, 'drain lands after [body bg][html bg], before the veil');
+    assert.equal(gates.lastSplitPrefix, 2, 'scene pass inserts the game node after [body bg][html bg], before the veil');
     assert.ok(gates.lastSplitTotal > gates.lastSplitPrefix);
-    assert.ok(['root-id', 'evidence', 'buffered-segment'].includes(gates.lastSplitReason),
-      `split branch named: ${gates.lastSplitReason}`);
+    assert.equal(gates.lastSplitReason, 'scene-pass-graph', 'deterministic scene pass graph replaced the heuristics');
     assert.ok(gates.rootIdsSize > 0, 'boot collected root ids');
-    assert.equal(gates.rootProppedBackgroundPrefixCount, 2, 'paint-evidence run is the 2 opaque root paints');
+    assert.equal(gates.rootProppedBackgroundPrefixCount, 0, 'no paint-evidence heuristics (scene pass graph only)');
     assert.ok(gates.totalInstancesDrawnEstimate > 0, 'split draw painted a positive instance estimate');
     assert.equal(gates.lastLaterSegmentSkipEnd - gates.lastLaterSegmentSkipStart, gates.totalInstancesDrawnEstimate,
       'estimate mirrors the final later-segment slice actually painted');
@@ -323,7 +327,10 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
 
     // Behavior unchanged: opaque root paints only before the drain.
     const gameAt = events.indexOf('game@16');
-    assert.ok(gameAt > events.indexOf('draw:body-bg,html-bg'), 'drain after the root prefix');
+    assert.ok(gameAt >= 0, 'game drain ran in the scene pass');
+    const bodyDrawIdx = events.findIndex((e) => e.startsWith('draw:') && e.includes('body-bg'));
+    assert.ok(bodyDrawIdx >= 0, 'root background drawn');
+    assert.ok(bodyDrawIdx < gameAt, 'drain after the root prefix');
     const afterDrain = events.slice(gameAt + 1).filter((e) => e.startsWith('draw:')).join(' ');
     assert.equal(afterDrain.includes('body-bg'), false, 'body-bg never repaints after the drain');
   } finally {
@@ -331,7 +338,7 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
   }
 });
 
-test('m1206: snapshot returning null is recorded verbatim (segmentation would fall back)', async () => {
+test('m1206: snapshot returning null fails closed and is recorded as an error', async () => {
   const events = [];
   const userComposite = {
     calls: 0, snapshotCalls: 0,
@@ -342,13 +349,15 @@ test('m1206: snapshot returning null is recorded verbatim (segmentation would fa
   try {
     await boot.init();
     events.length = 0;
-    boot.render(16);
+    const result = boot.render(16);
+    assert.equal(result.rendered, false, 'null snapshot fails the frame closed');
+    assert.match(result.error || '', /RenderContractError|returned no snapshot/);
     const gates = boot.getDiagnostics().backdropGates;
     assertGateShape(gates, 'null-snapshot');
     assert.equal(gates.hasCompositeSnapshotFn, true, 'hook still exposes snapshot()');
     assert.ok(gates.compositeHookSnapshotCallCount > 0, 'snapshot hook was invoked');
-    assert.equal(gates.compositeHookSnapshotResultType, 'null', 'last observed snapshot result recorded');
-    assert.equal(gates.compositeHookSnapshotError, null);
+    assert.equal(gates.compositeHookSnapshotResultType, 'null', 'last observed caller snapshot result recorded');
+    assert.match(String(gates.compositeHookSnapshotError), /returned no snapshot|failed/);
     assert.equal(userComposite.snapshotCalls, gates.compositeHookSnapshotCallCount,
       'boot counter matches real caller-snapshot invocations (wrapper is side-effect-safe)');
   } finally {

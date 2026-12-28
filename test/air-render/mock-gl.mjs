@@ -60,6 +60,18 @@ export function createMockGL2(overrides = {}) {
     BLEND_EQUATION_RGB: 0x8009,
     BLEND_EQUATION_ALPHA: 0x883d,
     SCISSOR_BOX: 0x0c10,
+    STENCIL_VALUE_MASK: 0x0b93,
+    STENCIL_REF: 0x0b97,
+    STENCIL_FUNC: 0x0b92,
+    STENCIL_FAIL: 0x0b94,
+    STENCIL_PASS_DEPTH_FAIL: 0x0b95,
+    STENCIL_PASS_DEPTH_PASS: 0x0b96,
+    STENCIL_WRITEMASK: 0x0b98,
+    EQUAL: 0x0202,
+    ALWAYS: 0x0207,
+    KEEP: 0x1e00,
+    INVERT: 0x150a,
+    REPLACE: 0x1e01,
   };
 
   const calls = [];
@@ -78,6 +90,9 @@ export function createMockGL2(overrides = {}) {
     clearColor: null,
     viewport: [0, 0, 300, 150],
     scissor: null,
+    stencilMask: 0xff,
+    stencilFunc: { func: 0x0207, ref: 0, mask: 0xff },
+    stencilOp: { sfail: 0x1e00, dpfail: 0x1e00, dppass: 0x1e00 },
     clearCalls: [],
     programsUsed: [],
     draws: [],
@@ -342,6 +357,15 @@ export function createMockGL2(overrides = {}) {
     scissor: (x, y, w, h) => {
       state.scissor = [x, y, w, h];
     },
+    stencilMask: (mask) => {
+      state.stencilMask = Number(mask) & 0xff;
+    },
+    stencilFunc: (func, ref, mask) => {
+      state.stencilFunc = { func, ref: Number(ref) & 0xff, mask: Number(mask) & 0xff };
+    },
+    stencilOp: (sfail, dpfail, dppass) => {
+      state.stencilOp = { sfail, dpfail, dppass };
+    },
     activeTexture: (unit) => {
       state.activeTextureUnit = unit;
     },
@@ -407,6 +431,13 @@ export function createMockGL2(overrides = {}) {
         case constants.BLEND_EQUATION_RGB: return state.blendEquation;
         case constants.BLEND_EQUATION_ALPHA: return state.blendEquationAlpha;
         case constants.SCISSOR_BOX: return state.scissor ? state.scissor.slice() : [0, 0, 300, 150];
+        case constants.STENCIL_WRITEMASK: return state.stencilMask;
+        case constants.STENCIL_FUNC: return state.stencilFunc.func;
+        case constants.STENCIL_REF: return state.stencilFunc.ref;
+        case constants.STENCIL_VALUE_MASK: return state.stencilFunc.mask;
+        case constants.STENCIL_FAIL: return state.stencilOp.sfail;
+        case constants.STENCIL_PASS_DEPTH_FAIL: return state.stencilOp.dpfail;
+        case constants.STENCIL_PASS_DEPTH_PASS: return state.stencilOp.dppass;
         default: return undefined;
       }
     },

@@ -78,7 +78,7 @@ test('m969 real assembly: translated element hits at visual position, misses unt
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     const first = boot.render(16);
     assert.equal(first.rendered, true);
 

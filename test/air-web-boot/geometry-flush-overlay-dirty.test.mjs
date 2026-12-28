@@ -107,19 +107,19 @@ test('M1414 idle webgl2-3d ticks keep overlay dirty marks, planBuilds and layout
   const { boot, gl } = createWebglBoot(html);
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const spy = spyRuntimeOverlay(boot);
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.assembly.renderOnly, false, 'first frame is a normal mount/layout frame');
-    assert.deepEqual(spy.markReasons, ['webgl2-3d-overlay']);
+    assert.deepEqual(spy.markReasons, ['scene-pass-overlay']);
     const drawsAfterFirst = gl.state.draws.length;
     const IDLE_TICKS = 6;
     for (let i = 0; i < IDLE_TICKS; i += 1) {
       const idle = boot.render(32 + i * 16);
       assert.equal(idle.rendered, false);
       assert.equal(idle.assembly.reason, 'clean');
-      assert.equal(idle.mode, 'webgl2-3d');
+      assert.equal(idle.mode, 'webgl2');
       const stats = spy.runtime.getStats();
       assert.equal(spy.markReasons.length, 1, 'idle tick does not call markRenderOnlyDirty');
       assert.equal(stats.renderOnlyRequests, 1, 'render-only requests stay at the first-frame value');
@@ -292,7 +292,7 @@ test('M1414 idle render ticks flush the single document once per tick (duplicate
   const { boot } = createDomBoot(html);
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.documentSync, null, 'no document mirror exists on the single tree');
     let flushCalls = 0;
     const originalFlush = boot.doc.flushDirtyBatch;

@@ -26,7 +26,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { collectRootNodeIds, planPresentSplit } from '../../src/air-web-boot/present-split.mjs';
+import { buildScenePassGraph, collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
@@ -158,7 +158,7 @@ function webglBoot({ events, planForFrame, evaluator, composite, prePipeline, wi
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: (evaluator || glGameEvaluator(events)).evaluate,
       ...(composite ? { composite } : {}),
@@ -185,16 +185,21 @@ test('webgl2-3d split drain: root prefix -> game drain -> suffix, once per tick'
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     events.length = 0;
 
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.drainedCallbacks, 1, 'the single per-tick drain ran at the split point');
-    assert.deepEqual(
-      planPresentSplit(seenPlan.plan, collectRootNodeIds(factory.instances[0].doc)),
-      { prefix: 2, total: 3 },
-      'fixture plan really carries a 2-item root prefix',
+    assert.equal(
+      buildScenePassGraph({
+        doc: factory.instances[0].doc,
+        plan: seenPlan.plan,
+        mainCanvas: factory.instances[0].doc.getElementById('gl'),
+        gameKind: '3d',
+      }).insertionIndex,
+      2,
+      'fixture plan really carries a 2-item below-canvas DOM prefix',
     );
     assert.deepEqual(
       events,
@@ -370,7 +375,7 @@ test('webgl2-3d split drain: dispose inside the split drain aborts the tick (no 
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: evaluator.evaluate,
       deps: { createAssembly: factory },
@@ -379,7 +384,7 @@ test('webgl2-3d split drain: dispose inside the split drain aborts the tick (no 
   bootRef = boot;
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     events.length = 0;
     const result = boot.render(16);
     assert.equal(result.rendered, false, 'dispose during the split drain aborts the frame (D3), no rendered:true');
@@ -423,8 +428,8 @@ test('webgl2-3d split drain: drawPlan-less renderer falls back to draining once 
     assert.equal(result.drainedCallbacks, 1, 'deferred drain is not lost when no drawPlan consumes it');
     assert.deepEqual(
       events,
-      ['renderFrame', 'beginFrame', 'endFrame', 'game@16'],
-      'game drains exactly once, after the drawPlan-less frame, before the tick ends',
+      ['renderFrame', 'beginFrame', 'game@16', 'endFrame'],
+      'unified scene pass drains the game inside the drawPlan-less frame between beginFrame and endFrame',
     );
   } finally {
     boot.dispose();
@@ -488,7 +493,7 @@ test('webgl2-3d fallback drain: dispose inside the end-of-tick drain aborts the 
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: evaluator.evaluate,
       deps: { createAssembly: factory },
@@ -497,7 +502,7 @@ test('webgl2-3d fallback drain: dispose inside the end-of-tick drain aborts the 
   bootRef = boot;
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     events.length = 0;
     const result = boot.render(16);
     assert.equal(result.rendered, false, 'dispose during the fallback drain aborts the frame (D3), no rendered:true');
@@ -505,8 +510,8 @@ test('webgl2-3d fallback drain: dispose inside the end-of-tick drain aborts the 
     assert.equal(result.drainedCallbacks, 1, 'the fallback drain ran the disposing callback exactly once');
     assert.deepEqual(
       events,
-      ['renderFrame', 'beginFrame', 'endFrame', 'game@16', 'assemblyDispose', 'rendererDispose'],
-      'drawPlan-less frame completes, then the fallback game callback disposes the boot synchronously',
+      ['renderFrame', 'beginFrame', 'game@16', 'assemblyDispose', 'rendererDispose', 'endFrame'],
+      'unified scene pass runs the game drain after beginFrame; dispose tears down, then the stub endFrame is a no-op',
     );
     assert.equal(disposeCount, 1, 'assembly disposed exactly once inside the fallback callback');
     const frames = boot.getDiagnostics().frames;
@@ -538,7 +543,7 @@ test('canvas2d keeps the immediate pre-assembly drain (split-drain is webgl2-3d 
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       deps: {
         createAssembly: createStubAssemblyFactory({ events }),
@@ -548,7 +553,7 @@ test('canvas2d keeps the immediate pre-assembly drain (split-drain is webgl2-3d 
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     events.length = 0;
     const result = boot.render(16);
     assert.equal(result.rendered, true);
@@ -629,21 +634,26 @@ test('composite hook delegates snapshot() to the boot-owned pipeline for backdro
     assert.equal(fakePipeline.snapshotCalls[0][1], opts);
 
     const plain = hook.snapshot({ plan: { items: [{ nodeId: 1 }] }, viewport: { ...VIEWPORT }, timestamp: 32 });
-    assert.equal(plain, null, 'segment-less snapshot returns null (runtime classic fallback)');
+    assert.equal(plain, null, 'backdrop-less snapshot request returns null (no composite work)');
     assert.equal(fakePipeline.snapshotCalls.length, 1, 'no pipeline snapshot for backdrop-less requests');
 
-    hook.composite({ plan: { items: [BACKDROP_ITEM] }, packed: { instanceCount: 1 }, viewport: { ...VIEWPORT }, timestamp: 48 });
-    assert.equal(fakePipeline.compositeCalls.length, 1, 'composite() delegation unchanged');
+    // M1511: classic post-draw composite with BACKDROP_BLUR items is removed; the hook fails
+    // closed instead of self-blurring the element's own background.
+    assert.throws(
+      () => hook.composite({ plan: { items: [BACKDROP_ITEM] }, packed: { instanceCount: 1 }, viewport: { ...VIEWPORT }, timestamp: 48 }),
+      (err) => err && err.code === 'RENDER_CONTRACT_INVALID' && /classic post-draw composite fallback/.test(err.message),
+      'post-draw backdrop composite fails closed',
+    );
     const frames = boot.getDiagnostics().frames;
     assert.equal(frames.compositeSnapshotCalls, 2);
     assert.equal(frames.compositeCalls, 1);
-    assert.equal(frames.compositeBackdropRuns, 1);
+    assert.equal(frames.compositeBackdropRuns, 0);
   } finally {
     boot.dispose();
   }
 });
 
-test('composite hook snapshot() is fail-soft without GL: null result, no throw, no construction error', async () => {
+test('composite hook snapshot() fails closed without GL (RenderContractError, no silent null)', async () => {
   const envBundle = createFakeEnv({ webgl2: null });
   const events = [];
   const factory = createPlanAssembly(events, (doc) => makePlan(doc, [{ label: 'ui' }]));
@@ -652,7 +662,7 @@ test('composite hook snapshot() is fail-soft without GL: null result, no throw, 
     baseUrl: undefined,
     options: {
       html: '<html><body><div id="ui">x</div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: createRecordingEvaluator({}).evaluate,
       deps: { createAssembly: factory },
@@ -662,14 +672,17 @@ test('composite hook snapshot() is fail-soft without GL: null result, no throw, 
     await boot.init();
     const hook = factory.instances[0].record.options.composite;
     assert.equal(typeof hook.snapshot, 'function');
-    assert.equal(hook.snapshot(segmentCtx()), null, 'no GL reachable: snapshot delegates to nothing, returns null');
-    assert.equal(hook.composite({ plan: { items: [BACKDROP_ITEM] } }), undefined);
-    assert.equal(boot.getDiagnostics().frames.compositeSnapshotCalls, 1);
-    assert.equal(
-      boot.errors.filter((e) => e.phase === 'composite-default').length,
-      0,
-      'GL-less pages never attempt pipeline construction from the hook',
+    assert.throws(
+      () => hook.snapshot(segmentCtx()),
+      (err) => err && err.code === 'RENDER_CONTRACT_INVALID' && /shared WebGL2 context/.test(err.message),
+      'no GL reachable: pre-draw backdrop snapshot fails closed instead of returning null',
     );
+    assert.throws(
+      () => hook.composite({ plan: { items: [BACKDROP_ITEM] } }),
+      (err) => err && err.code === 'RENDER_CONTRACT_INVALID',
+      'post-draw backdrop composite is removed even without GL',
+    );
+    assert.equal(boot.getDiagnostics().frames.compositeSnapshotCalls, 1);
   } finally {
     boot.dispose();
   }

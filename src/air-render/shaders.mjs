@@ -896,7 +896,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '// 1px-density AA band at the boundary. Mirrors the CPU reference in',
   '// batch.mjs (clipShapeCoveragePx).',
   'float clipShapeCoverage(vec2 p, int slot) {',
-  '  if (slot < 0) return 1.0;',
+  '  if (slot < 0) return 0.0;',
   '  vec4 head = texelFetch(uClipTable, ivec2(0, slot), 0);',
   '  int shapeKind = int(head.x + 0.5);',
   '  int pointCount = int(head.z + 0.5);',
@@ -979,7 +979,8 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float insideDist = min(min(lp.x, lp.y), min(r.z - lp.x, r.w - lp.y));',
   '    return clamp(0.5 + insideDist * uDpr, 0.0, 1.0);',
   '  }',
-  '  return 1.0;',
+  '  // Fail closed: an unknown/missing clip shape kind covers nothing (never 1.0).',
+  '  return 0.0;',
   '}',
   'void main() {',
   '  if (vClipRect.z >= 0.0 && vClipRect.w >= 0.0) {',
@@ -1743,6 +1744,32 @@ export const sampleGradientStopsCpu = sampleGradient;
 function finiteNumber(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
+
+// M1484 / Phase D: stencil clip mask geometry shader. The stencil-clip stack
+// (stencil-clip.mjs) feeds triangle vertices in layout-frame CSS px through
+// options.drawGeometry; this program maps them into the clip target (screen =
+// layout - clipScroll) for colorMask(false) stencil writes.
+export const STENCIL_CLIP_VERTEX_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'layout(location = 0) in vec2 aPos;',
+  'uniform vec2 uViewport;',
+  'uniform vec2 uClipScroll;',
+  'void main() {',
+  '  vec2 screen = aPos - uClipScroll;',
+  '  vec2 vp = max(uViewport, vec2(1.0));',
+  '  gl_Position = vec4(screen.x / vp.x * 2.0 - 1.0, 1.0 - screen.y / vp.y * 2.0, 0.0, 1.0);',
+  '}',
+].join('\n');
+
+export const STENCIL_CLIP_FRAGMENT_SHADER = [
+  '#version 300 es',
+  'precision mediump float;',
+  'out vec4 outColor;',
+  'void main() {',
+  '  outColor = vec4(0.0);',
+  '}',
+].join('\n');
 
 export const INSTANCE_VERTEX_SHADER = MAIN_VERTEX_SHADER;
 export const INSTANCE_FRAGMENT_SHADER = MAIN_FRAGMENT_SHADER;

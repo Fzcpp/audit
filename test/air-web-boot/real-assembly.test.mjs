@@ -32,7 +32,7 @@ test('real AIR1 runtime assembly renders the original DOM page in dom-ui mode an
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.presenter, null);
     assert.ok(boot.runtimeHandle, 'real assembly handle exposed');
     assert.equal(boot.runtimeHandle.version, 'air-assembly/1');
@@ -88,7 +88,7 @@ test('real AIR1 layout boxes feed air-input hit testing so pointer clicks reach 
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     const btn = boot.doc.getElementById('btn');
     assert.equal(btn.clientWidth, 0, 'no layout boxes before the first frame');
     const first = boot.render(16);
@@ -155,8 +155,8 @@ test('real assembly + real canvas texture presenter upload game canvas frames an
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
-    assert.equal(boot.detectedMode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     assert.ok(boot.presenter, 'real air-canvas-host presenter created');
     assert.equal(typeof boot.presenter.upload, 'function');
     assert.equal(boot.presenter.getTextureInfo().ready, false);
@@ -234,7 +234,7 @@ test('real assembly in webgl2-3d mode shares the host context and skips renderer
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.presenter, null);
     assert.equal(boot.noClearMode, true);
     assert.equal(boot.window.__gameGl, gl);
@@ -269,7 +269,7 @@ test('real assembly with canvas2d and no present hook draws the built-in present
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const result = boot.render(16);
     assert.equal(result.rendered, true);
     assert.equal(result.uploaded, true);

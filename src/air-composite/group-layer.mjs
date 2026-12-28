@@ -71,8 +71,10 @@ function drainGlError(gl) {
   let code = 0;
   try {
     code = gl.getError() || 0;
-  } catch {
-    return 0;
+  } catch (err) {
+    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getError threw: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1);
+    error.cause = err;
+    throw error;
   }
   return code;
 }
@@ -88,8 +90,10 @@ function safeGetParameter(gl, pname) {
   if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
   try {
     return gl.getParameter(pname);
-  } catch {
-    return undefined;
+  } catch (err) {
+    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
+    error.cause = err;
+    throw error;
   }
 }
 

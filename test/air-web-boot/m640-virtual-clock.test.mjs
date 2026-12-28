@@ -183,7 +183,7 @@ test('m640 live boot shares one tick instant across rAF, assembly and diagnostic
 test('m640 virtual boot pins webhost performance.now and marks style on changed dom-ui ticks (r1 P2-1)', async () => {
   const frameSnapshots = [];
   const { boot, createAssembly } = stubBoot(
-    { virtualTime: 1000, mode: 'dom-ui' },
+    { virtualTime: 1000, mode: 'webgl2' },
     {
       onRenderFrame(timestamp, handle) {
         // Snapshot delivery at frame time: proves the STYLE mark ran BEFORE

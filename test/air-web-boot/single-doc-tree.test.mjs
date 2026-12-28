@@ -42,7 +42,7 @@ async function createRealBoot(css, bodyHtml, options = {}) {
     viewport: VP,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       ...(options.font ? { fontBytes: buildTestTtf(), fontFamily: 'TestSans' } : {}),
     },

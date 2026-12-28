@@ -35,11 +35,11 @@ function makeFakeClockBoot(options = {}) {
     onRenderFrame: options.onRenderFrame,
   });
   const bootOptions = {
-    html: DOM_HTML,
-    mode: options.mode || 'dom-ui',
+    html: options.html || DOM_HTML,
+    mode: options.mode || 'webgl2',
     deps: { createAssembly: stubAssembly },
   };
-  if (options.mode === 'canvas2d' && options.usePresenter !== false) {
+  if (options.mode === 'webgl2' && options.usePresenter !== false) {
     bootOptions.deps.createPresenter = createStubPresenterFactory();
   }
   if (options.virtualTime !== undefined) bootOptions.virtualTime = options.virtualTime;
@@ -136,7 +136,7 @@ test('m966 bootTotalMs uses raw monotonic wall clock (latched on first presented
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 5000,
       now: () => sourceNow,
       deps: { createAssembly: stubAssembly },
@@ -175,7 +175,7 @@ test('m966 assembly mount/firstFrame timings and build/upload/draw passthrough a
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
     fontBytes: buildTestTtf(),
-    options: { html, mode: 'dom-ui', bootPrewarmMs: 12.5, now: () => sourceNow },
+    options: { html, mode: 'webgl2', bootPrewarmMs: 12.5, now: () => sourceNow },
   });
   try {
     await boot.init();
@@ -231,7 +231,7 @@ test('m966 published __audit diagnostics snapshot carries non-null layoutMs and 
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
     fontBytes: buildTestTtf(),
-    options: { html, mode: 'dom-ui' },
+    options: { html, mode: 'webgl2' },
   });
   try {
     await boot.init();
@@ -301,7 +301,7 @@ test('m966 hostile clock functions and throwing/Symbol/NaN result getters never 
     fetchText: createFetchTable({ [BASE]: DOM_HTML }).fetchText,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       deps: { createAssembly: async () => hostileHandle },
     },
   });
@@ -333,7 +333,7 @@ test('m966 normal frame loop with default real clock works without throwing and 
     baseUrl: BASE,
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
-    options: { html, mode: 'dom-ui' },
+    options: { html, mode: 'webgl2' },
   });
   try {
     await boot.start();
@@ -358,7 +358,11 @@ test('m966 normal frame loop with default real clock works without throwing and 
 
 test('m966 canvas2d initial layout populates layoutFirstMs and dispose restores layoutTree identity', async () => {
   const engineOriginalCheck = createStubAssemblyFactory({ layoutDurationsUnused: 1 });
-  const { boot, stubAssembly } = makeFakeClockBoot({ mode: 'canvas2d', layoutDurations: [5, 9] });
+  const { boot, stubAssembly } = makeFakeClockBoot({
+    mode: 'webgl2',
+    html: '<html><body><canvas id="game" width="64" height="32"></canvas><div>clock</div></body></html>',
+    layoutDurations: [5, 9],
+  });
   assert.ok(engineOriginalCheck);
   try {
     await boot.init();

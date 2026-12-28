@@ -157,7 +157,7 @@ test('m717: gate budget is measured from the first pending tick even when media 
 // Resize flush cap diagnostics (M701 bound, pinned here as M717 G2)
 // ---------------------------------------------------------------------------
 
-function resizeBoot({ present, mode = 'canvas2d' } = {}) {
+function resizeBoot({ present, mode = 'webgl2' } = {}) {
   const harness = {
     resized: [],
     nestedRenderFrame: false,
@@ -258,7 +258,7 @@ test('m717: STALE svg ensure rejection (entry invalidated mid-decode) does not p
     baseUrl: BASE,
     options: {
       html: '<html><body><div id="host"></div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: stub },
@@ -324,7 +324,7 @@ test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (reg
     baseUrl: BASE,
     options: {
       html: '<html><body><div id="host"></div><div id="host2"></div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       svgOptions: { maxEntries: 1 },
@@ -400,7 +400,7 @@ test('m717 r3: boot handler skip keeps CAP_EXCEEDED ensure rejection out of last
     baseUrl: BASE,
     options: {
       html: '<html><body><div id="host"></div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: stub },
@@ -492,7 +492,7 @@ test('m717 r3: svgOptions validation pins Infinity/array rejection and null/unde
   const stub = createStubAssemblyFactory({});
   const baseOptions = {
     html: '<html><body><div id="host"></div></body></html>',
-    mode: 'dom-ui',
+    mode: 'webgl2',
     virtualTime: 0,
     evaluator: createRecordingEvaluator().evaluate,
     deps: { createAssembly: stub },

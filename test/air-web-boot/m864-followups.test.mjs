@@ -42,11 +42,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import {
-  collectRootNodeIds,
-  fullViewportVeilCount,
-  planPresentSplit,
-} from '../../src/air-web-boot/present-split.mjs';
+import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
@@ -72,68 +68,6 @@ function planWith(spec) {
   const items = spec.map(({ _a, _clip, ...rest }) => rest);
   return { items, instances };
 }
-
-test('m864 veil sweep: a sub-viewport packed clip stops the sweep even at alpha 0/1', () => {
-  const doc = buildDocumentFromHtml('<html><body></body></html>');
-  const rootIds = collectRootNodeIds(doc);
-  const bodyId = [...rootIds][1];
-
-  // Opaque propagated background, full-viewport rect, but the packed clip
-  // scissors it to the left half: it is NOT a full-viewport paint and must
-  // stay above the insert (the drain lands before it, legacy M840 rule for
-  // non-fullscreen items).
-  const clipped = planWith([
-    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, _a: 1 },
-    { nodeId: 2816, kind: 1, role: 'background', label: 'propagated', rect: VP, _a: 1, _clip: [0, 0, 500, 900] },
-    { nodeId: 3032, kind: 3, role: 'gradient', label: 'grad0', rect: VP, _a: 0 },
-    { nodeId: 3801, kind: 2, role: 'gradient', label: 'veil', rect: VP, _a: 0.85 },
-  ]);
-  assert.equal(fullViewportVeilCount(clipped.items, rootIds, clipped.instances), 0, 'clipped opaque paint is never swept below the insert');
-  assert.deepEqual(
-    planPresentSplit({ ...clipped, count: clipped.items.length, itemCount: clipped.items.length }, rootIds),
-    { prefix: 1, total: 4 },
-    'split falls back to the legacy root prefix',
-  );
-
-  // Same shape with an item-level clipRect hint: the packed clip defaults to
-  // unclipped, so the hint alone must stop the sweep.
-  const hinted = planWith([
-    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, _a: 1 },
-    { nodeId: 2816, kind: 1, role: 'background', label: 'propagated', rect: VP, _a: 1, clipRect: [0, 0, 500, 900] },
-    { nodeId: 3801, kind: 2, role: 'gradient', label: 'veil', rect: VP, _a: 0.85 },
-  ]);
-  assert.equal(fullViewportVeilCount(hinted.items, rootIds, hinted.instances), 0, 'item.clipRect sub-rect stops the sweep');
-});
-
-test('m864 veil sweep: unclipped and viewport-covering clips keep the M840 sweep', () => {
-  const doc = buildDocumentFromHtml('<html><body></body></html>');
-  const rootIds = collectRootNodeIds(doc);
-  const bodyId = [...rootIds][1];
-
-  // The live M840 shape with explicit packed clips: unclipped paints sweep,
-  // a viewport-covering clip sweeps, the translucent veil still stops it.
-  const live = planWith([
-    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, _a: 1, _clip: NO_CLIP },
-    { nodeId: 2816, kind: 1, role: 'background', label: 'propagated', rect: VP, _a: 1, _clip: [0, 0, 1000, 900] },
-    { nodeId: 3032, kind: 3, role: 'gradient', label: 'grad0', rect: VP, _a: 0, _clip: NO_CLIP },
-    { nodeId: 3080, kind: 3, role: 'gradient', label: 'grad1', rect: VP, _a: 0, clipRect: NO_CLIP },
-    { nodeId: 3801, kind: 2, role: 'gradient', label: 'veil', rect: VP, _a: 0.85 },
-  ]);
-  assert.equal(fullViewportVeilCount(live.items, rootIds, live.instances), 3, 'unclipped + viewport-covering clips sweep exactly as M840');
-  assert.deepEqual(
-    planPresentSplit({ ...live, count: live.items.length, itemCount: live.items.length }, rootIds),
-    { prefix: 4, total: 5 },
-  );
-
-  // A clip offset from the viewport origin (even viewport-sized) is not a
-  // full-viewport paint: it covers a shifted window, so it stays above.
-  const shifted = planWith([
-    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, _a: 1 },
-    { nodeId: 2816, kind: 1, role: 'background', label: 'propagated', rect: VP, _a: 1, _clip: [10, 0, 1000, 900] },
-    { nodeId: 3801, kind: 2, role: 'gradient', label: 'veil', rect: VP, _a: 0.85 },
-  ]);
-  assert.equal(fullViewportVeilCount(shifted.items, rootIds, shifted.instances), 0, 'origin-shifted clip is not a full-viewport paint');
-});
 
 // --- renderer clip bookmark across the boot split insert -------------------
 
@@ -213,7 +147,7 @@ test('m864 boot split drain resets the renderer clip bookmark between prefix and
     baseUrl: undefined,
     options: {
       html: '<html><body><canvas id="gl" width="640" height="360"></canvas><script>setupgl</script></body></html>',
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: evaluator.evaluate,
       deps: { createAssembly },
@@ -221,7 +155,7 @@ test('m864 boot split drain resets the renderer clip bookmark between prefix and
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.ok(bootRenderer, 'real renderer captured');
 
     const result = boot.render(16);

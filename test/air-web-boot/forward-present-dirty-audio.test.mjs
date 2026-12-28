@@ -221,7 +221,7 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.runtimeHandle.fontState, 'loaded', 'multi-face font registration completed through boot');
     assert.equal(envBundle.fontFaces.length, 2, 'both configured font faces reached the host FontFace registration');
     assert.deepEqual(envBundle.fontFaces.map((face) => face.family).sort(), ['TestCjk', 'TestSans']);
@@ -269,7 +269,7 @@ test('canvas2d without present hook calls presenter.draw(presentCtx) built-in dr
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const presenter = boot.presenter;
     assert.ok(presenter);
     const result = boot.render(16);
@@ -283,7 +283,7 @@ test('canvas2d without present hook calls presenter.draw(presentCtx) built-in dr
     assert.equal(ctx.gl, envBundle.gl);
     assert.equal(ctx.backend, boot.canvasBackend);
     assert.equal(ctx.doc, boot.doc);
-    assert.equal(ctx.mode, 'canvas2d');
+    assert.equal(ctx.mode, 'webgl2');
     assert.equal(ctx.timestamp, 16);
     assert.equal(ctx.frameIndex, 1);
     assert.deepEqual(ctx.viewport, { width: 640, height: 480, dpr: 1 });
@@ -435,7 +435,7 @@ test('real presenter default built-in draw keeps working on render-only canvas2d
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.uploaded, true);
@@ -490,7 +490,7 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real r
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const runtime = boot.runtimeHandle.runtime;
     const resolver = boot.runtimeHandle.styleResolver;
     const markReasons = [];
@@ -510,7 +510,7 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real r
     assert.equal(first.rendered, true);
     assert.equal(first.assembly.renderOnly, false, 'first frame is a normal mount/layout frame');
     assert.equal(runtime.getStats().layoutCount, 1);
-    assert.deepEqual(markReasons, ['webgl2-3d-overlay'], 'first presented frame marks the overlay once');
+    assert.deepEqual(markReasons, ['scene-pass-overlay'], 'first presented frame marks the overlay once');
     resolver.resetStats();
     const drawsAfterFirst = gl.callsOf('drawArraysInstanced').length;
     assert.equal(assemblyRenderCalls, 1);
@@ -523,7 +523,7 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real r
     for (const idle of [idleTwo, idleThree]) {
       assert.equal(idle.rendered, false);
       assert.equal(idle.assembly.reason, 'clean');
-      assert.equal(idle.mode, 'webgl2-3d');
+      assert.equal(idle.mode, 'webgl2');
     }
     assert.equal(assemblyRenderCalls, 3, 'assembly.renderFrame still runs once per idle tick');
     assert.equal(markReasons.length, 1, 'idle ticks do not mark the overlay dirty');
@@ -550,7 +550,7 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real r
     assert.equal(redraw.assembly.renderOnly, true, 'M547 render-only frame on the shared 3D overlay');
     assert.deepEqual(loopTimestamps, [64], 'queued game rAF callback drained inside the presented tick');
     assert.equal(markReasons.length, 2, 'queued game redraw marks the overlay dirty once');
-    assert.equal(markReasons[1], 'webgl2-3d-overlay');
+    assert.equal(markReasons[1], 'scene-pass-overlay');
     const statsAfterRedraw = runtime.getStats();
     assert.equal(statsAfterRedraw.renderOnlyRequests, 2);
     assert.equal(statsAfterRedraw.renderOnlyFrames, 1);
@@ -634,7 +634,7 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   const boot1 = createAirGameBoot({
     env: createFakeEnv().env,
     baseUrl: undefined,
-    options: { html, mode: 'webgl2-3d', deps: { createAssembly: noRenderOnly } },
+    options: { html, mode: 'webgl2', deps: { createAssembly: noRenderOnly } },
   });
   try {
     await boot1.init();
@@ -692,13 +692,13 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   const boot2 = createAirGameBoot({
     env: createFakeEnv().env,
     baseUrl: undefined,
-    options: { html, mode: 'webgl2-3d', deps: { createAssembly: rejectedAssembly } },
+    options: { html, mode: 'webgl2', deps: { createAssembly: rejectedAssembly } },
   });
   try {
     await boot2.init();
     boot2.render(11);
     assert.equal(rejectedReasons.length, 1);
-    assert.equal(rejectedReasons[0], 'webgl2-3d-overlay');
+    assert.equal(rejectedReasons[0], 'scene-pass-overlay');
     assert.equal(rejectedCalls.length, 1);
     assert.equal(rejectedCalls[0][0].mask, DIRTY.STYLE);
   } finally {
@@ -719,7 +719,7 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   const boot3 = createAirGameBoot({
     env: createFakeEnv().env,
     baseUrl: undefined,
-    options: { html, mode: 'webgl2-3d', deps: { createAssembly: throwingAssembly } },
+    options: { html, mode: 'webgl2', deps: { createAssembly: throwingAssembly } },
   });
   try {
     await boot3.init();
@@ -747,12 +747,12 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   const boot4 = createAirGameBoot({
     env: createFakeEnv().env,
     baseUrl: undefined,
-    options: { html, mode: 'webgl2-3d', deps: { createAssembly: acceptedAssembly } },
+    options: { html, mode: 'webgl2', deps: { createAssembly: acceptedAssembly } },
   });
   try {
     await boot4.init();
     boot4.render(13);
-    assert.deepEqual(acceptedReasons, ['webgl2-3d-overlay']);
+    assert.deepEqual(acceptedReasons, ['scene-pass-overlay']);
     assert.equal(acceptedCalls.length, 0, 'STYLE-mask root dirty is not emitted when render-only is accepted');
   } finally {
     boot4.dispose();

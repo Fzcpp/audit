@@ -35,13 +35,18 @@ function planWith(spec) {
   return { items, instances, count: items.length, itemCount: items.length };
 }
 
-function makeCrossyLikePlan() {
+function makeCrossyLikePlan(doc) {
+  const rootIds = doc && typeof doc === 'object'
+    ? [doc.documentElement, doc.body].map((n) => (n ? (n.nodeId ?? n.id ?? -1) : -1))
+    : [];
+  const bodyId = Number.isInteger(rootIds[0]) && rootIds[0] >= 0 ? rootIds[0] : 945;
+  const htmlId = Number.isInteger(rootIds[1]) && rootIds[1] >= 0 ? rootIds[1] : 947;
   return planWith([
-    { nodeId: 945, kind: 1, role: 'background', label: 'body-bg', rect: VP, color: SKY, _a: 1 },
-    { nodeId: 947, kind: 1, role: 'background', label: 'html-bg', rect: VP, color: SKY, _a: 1 },
-    { nodeId: 1013, kind: 2, role: 'gradient', label: 'vignette', rect: VP, color: [1, 1, 1, 0.08], _a: 0.08 },
-    { nodeId: 1452, kind: 2, role: 'gradient', label: 'menu-grad', rect: VP, color: [0.376, 0.745, 0.91, 0.38], _a: 0.38 },
-    { nodeId: 1458, kind: 5, role: 'glyph', label: 'text', _a: 1 },
+    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, color: SKY, _a: 1 },
+    { nodeId: htmlId, kind: 1, role: 'background', label: 'html-bg', rect: VP, color: SKY, _a: 1 },
+    { nodeId: 9001013, kind: 2, role: 'gradient', label: 'vignette', rect: VP, color: [1, 1, 1, 0.08], _a: 0.08 },
+    { nodeId: 9001452, kind: 2, role: 'gradient', label: 'menu-grad', rect: VP, color: [0.376, 0.745, 0.91, 0.38], _a: 0.38 },
+    { nodeId: 9001458, kind: 5, role: 'glyph', label: 'text', _a: 1 },
   ]);
 }
 
@@ -178,7 +183,7 @@ function makeRealRendererAssembly(gl, hooks) {
       },
       renderFrame(ts) {
         renderer.beginFrame({ timestamp: ts, clear: false });
-        const plan = makeCrossyLikePlan();
+        const plan = makeCrossyLikePlan(assemblyOptions.doc || doc);
         renderer.drawPlan(plan, { buffer: plan.instances, instanceCount: plan.items.length }, { timestamp: ts, viewport: { ...VIEWPORT } });
         renderer.endFrame({ timestamp: ts });
         return { rendered: true, instanceCount: 1, drawCalls: 1 };
@@ -200,14 +205,14 @@ async function bootWithAssembly(envGl, assembly, hooks) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: makeGameEvaluator(envGl, hooks).evaluate,
       deps: { createAssembly: assembly },
     },
   });
   await boot.init();
-  assert.equal(boot.mode, 'webgl2-3d');
+  assert.equal(boot.mode, 'webgl2');
   return boot;
 }
 
@@ -361,7 +366,7 @@ test('m989 foreign renderer with restore hook: boot brackets the drain with it (
       },
       renderFrame(ts) {
         renderer.beginFrame({ timestamp: ts });
-        const plan = makeCrossyLikePlan();
+        const plan = makeCrossyLikePlan(assemblyOptions.doc || doc);
         renderer.drawPlan(plan, { buffer: plan.instances, instanceCount: plan.items.length }, { timestamp: ts, viewport: { ...VIEWPORT } });
         renderer.endFrame({ timestamp: ts });
         return { rendered: true, instanceCount: 1, drawCalls: 1 };
@@ -428,7 +433,7 @@ test('m989 foreign renderer without any GL hook: boot unbinds the bound VAO arou
       },
       renderFrame(ts) {
         renderer.beginFrame({ timestamp: ts });
-        const plan = makeCrossyLikePlan();
+        const plan = makeCrossyLikePlan(assemblyOptions.doc || doc);
         renderer.drawPlan(plan, { buffer: plan.instances, instanceCount: plan.items.length }, { timestamp: ts, viewport: { ...VIEWPORT } });
         renderer.endFrame({ timestamp: ts });
         return { rendered: true, instanceCount: 1, drawCalls: 1 };

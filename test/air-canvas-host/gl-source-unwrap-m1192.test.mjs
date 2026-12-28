@@ -8,10 +8,12 @@ import { createFakeHostCanvasFactory, createVirtualCanvasElement } from './helpe
 
 // M1192: every WebGL2 context the canvas backend vends to game code must
 // carry the tex* source unwrap (virtual canvas -> host backing canvas).
-// The backend receives the installer by dependency injection
-// (options.installGlSourceUnwrap) so air-canvas-host never imports
-// air-web-boot/gl-sources.mjs (layering). These fakes model native GL:
-// upload methods record the exact source argument they received.
+// Unified routing (Phase D) means every getContext('webgl2') — connected or
+// detached — returns the single shared context; the legacy isolated provider
+// option is never consulted. The backend receives the installer by dependency
+// injection (options.installGlSourceUnwrap) so air-canvas-host never imports
+// air-web-boot/gl-sources.mjs (layering). These fakes model native GL: upload
+// methods record the exact source argument they received.
 
 function makeFakeGl(canvas, label) {
   const calls = [];
@@ -82,18 +84,16 @@ function exerciseUploads(gl, virtual) {
   gl.texSubImage2D(0x0de1, 0, 0, 0, 64, 32, 0x1908, 0x1401, virtual);
 }
 
-test('M1192 isolated provider context gets tex source unwrapping', () => {
+test('M1192 unified shared context gets tex source unwrapping (detached probe binds the shared GL)', () => {
   const screenCanvas = makeNativeCanvas('screen-native');
   const screenGl = screenCanvas.getContext('webgl2');
-  const isolatedGlById = new Map();
+  let isolatedCalls = 0;
   const backend = createCanvasBackend({
     createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
-    getIsolatedWebGL2: (element) => {
-      if (!isolatedGlById.has(element.id)) {
-        isolatedGlById.set(element.id, makeNativeCanvas(`iso:${element.id}`).getContext('webgl2'));
-      }
-      return isolatedGlById.get(element.id);
+    getIsolatedWebGL2: () => {
+      isolatedCalls += 1;
+      return makeNativeCanvas('iso').getContext('webgl2');
     },
     installGlSourceUnwrap,
   });
@@ -102,11 +102,10 @@ test('M1192 isolated provider context gets tex source unwrapping', () => {
   const probe = detached(createVirtualCanvasElement({ id: 'probe', width: 64, height: 32 }));
 
   const stageGl = backend.getContext(stage, 'webgl2');
-  assert.equal(stageGl, screenGl, 'primary still binds shared GL');
-
+  assert.equal(stageGl, screenGl, 'primary binds the shared GL');
   const probeGl = backend.getContext(probe, 'webgl2');
-  assert.ok(probeGl, 'probe receives isolated context');
-  assert.notEqual(probeGl, screenGl);
+  assert.equal(probeGl, screenGl, 'detached probe binds the same shared GL (no isolated context)');
+  assert.equal(isolatedCalls, 0, 'legacy isolated provider is never consulted');
 
   // Virtual source canvas with a 2d host backing minted by this backend.
   const srcVirtual = createVirtualCanvasElement({ id: 'src', width: 64, height: 32 });
@@ -119,28 +118,17 @@ test('M1192 isolated provider context gets tex source unwrapping', () => {
   assertUploadsUnwrapped(probeGl, srcVirtual, host);
 
   const stats = backend.getStats();
-  assert.equal(stats.glSourceUnwrapInstallAttempts >= 2, true, 'installer ran for shared + isolated');
+  assert.equal(stats.glSourceUnwrapInstallAttempts >= 1, true, 'installer ran for the shared context');
   assert.equal(stats.glSourceUnwrapInstallErrors, 0);
-  assert.equal(stats.glSourceUnwrapInstalledContexts >= 2, true);
+  assert.equal(stats.glSourceUnwrapInstalledContexts >= 1, true);
+  assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated-context counter removed');
 });
 
-test('M1192 probe early-return context (host-backing fallback) is wrapped', () => {
+test('M1192 detached probe without isolated provider binds the wrapped shared context', () => {
   const screenCanvas = makeNativeCanvas('screen-native-2');
   const screenGl = screenCanvas.getContext('webgl2');
   const backend = createCanvasBackend({
-    createHostCanvas: (w, h, el) => {
-      const canvas = {
-        width: w,
-        height: h,
-        _gl: null,
-        getContext(kind) {
-          if (kind !== 'webgl2') return null;
-          if (!this._gl) this._gl = makeFakeGl(this, `backing:${el && el.id}`);
-          return this._gl;
-        },
-      };
-      return canvas;
-    },
+    createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
     installGlSourceUnwrap,
   });
@@ -148,22 +136,22 @@ test('M1192 probe early-return context (host-backing fallback) is wrapped', () =
   const stage = connected(createVirtualCanvasElement({ id: 'pstage', width: 800, height: 600 }));
   backend.getContext(stage, 'webgl2');
 
-  // Detached element, no isolated provider injected: getContextWebGL2 takes
-  // the probe early-return path (acquireIsolatedWebGL2 on the host backing)
-  // and RETURNS that probe context to the game caller.
   const probe = detached(createVirtualCanvasElement({ id: 'pprobe', width: 64, height: 32 }));
   const probeGl = backend.getContext(probe, 'webgl2');
-  assert.ok(probeGl, 'probe early-return context is game-facing');
-  assert.notEqual(probeGl, screenGl);
-  assert.equal(backend.getStats().webgl2IsolatedContexts >= 1, true);
+  assert.ok(probeGl, 'probe context is game-facing');
+  assert.equal(probeGl, screenGl, 'probe receives the shared context (no host-backing fallback mint)');
 
   const stats = backend.getStats();
-  assert.equal(stats.glSourceUnwrapInstallAttempts >= 2, true, 'probe context wrapped on early return');
-  const probeHost = backend.getHostCanvas(probe);
-  assert.ok(probeHost, 'probe element has host backing (its GL canvas)');
-  probeGl.texSubImage2D(0x0de1, 0, 0, 0, 0x1908, 0x1401, probe);
+  assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated-context counter removed');
+  assert.equal(stats.glSourceUnwrapInstallAttempts >= 1, true, 'probe acquisition installed unwrap on the shared context');
+
+  const srcVirtual = createVirtualCanvasElement({ id: 'pprobe-src', width: 64, height: 32 });
+  backend.getContext(srcVirtual, '2d');
+  const host = backend.getHostCanvas(srcVirtual);
+  assert.ok(host, 'source virtual canvas has a host backing');
+  probeGl.texSubImage2D(0x0de1, 0, 0, 0, 0x1908, 0x1401, srcVirtual);
   const last = probeGl.calls[probeGl.calls.length - 1];
-  assert.equal(last[1][6], probeHost, 'virtual probe canvas source unwrapped to its host');
+  assert.equal(last[1][6], host, 'virtual source canvas unwrapped to its host backing');
 });
 
 test('M1192 without installer option backend vends contexts unwrapped (backward compatible)', () => {
@@ -172,12 +160,11 @@ test('M1192 without installer option backend vends contexts unwrapped (backward 
   const backend = createCanvasBackend({
     createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
-    getIsolatedWebGL2: (element) => makeNativeCanvas(`iso:${element.id}`).getContext('webgl2'),
   });
 
   const probe = detached(createVirtualCanvasElement({ id: 'noinst', width: 64, height: 32 }));
   const gl = backend.getContext(probe, 'webgl2');
-  assert.ok(gl, 'context still vended without installer');
+  assert.equal(gl, screenGl, 'context still vended without installer');
   const srcVirtual = createVirtualCanvasElement({ id: 'noinst-src', width: 64, height: 32 });
   backend.getContext(srcVirtual, '2d');
   const host = backend.getHostCanvas(srcVirtual);
@@ -197,12 +184,11 @@ test('M1192 throwing installer is fail-soft and counted', () => {
   const backend = createCanvasBackend({
     createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
-    getIsolatedWebGL2: (element) => makeNativeCanvas(`iso:${element.id}`).getContext('webgl2'),
     installGlSourceUnwrap: () => { throw new Error('installer boom'); },
   });
   const probe = detached(createVirtualCanvasElement({ id: 'throwinst', width: 64, height: 32 }));
   const gl = backend.getContext(probe, 'webgl2');
-  assert.ok(gl, 'context acquisition survives a throwing installer');
+  assert.equal(gl, screenGl, 'context acquisition survives a throwing installer');
   const stats = backend.getStats();
   assert.equal(stats.glSourceUnwrapInstallAttempts, 1);
   assert.equal(stats.glSourceUnwrapInstallErrors, 1);
@@ -216,7 +202,6 @@ test('M1192 installer receives backend api exposing getHostCanvas and getOrCreat
   const backend = createCanvasBackend({
     createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
-    getIsolatedWebGL2: (element) => makeNativeCanvas(`iso:${element.id}`).getContext('webgl2'),
     installGlSourceUnwrap: (gl, api) => {
       seen.push({ gl, api });
       return installGlSourceUnwrap(gl, api);
@@ -224,7 +209,7 @@ test('M1192 installer receives backend api exposing getHostCanvas and getOrCreat
   });
   const probe = detached(createVirtualCanvasElement({ id: 'apiProbe', width: 64, height: 32 }));
   const gl = backend.getContext(probe, 'webgl2');
-  assert.ok(gl);
+  assert.equal(gl, screenGl);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].gl, gl);
   assert.equal(seen[0].api, backend, 'installer receives the backend public api object');

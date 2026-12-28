@@ -20,7 +20,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { collectRootNodeIds } from '../../src/air-web-boot/present-split.mjs';
+import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
@@ -149,7 +149,7 @@ function webglBoot(events, frames) {
     baseUrl: undefined,
     options: {
       html: GL_HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       notifyResizeOnInit: false,
       evaluator: glGameEvaluator(events).evaluate,
       deps: { createAssembly: factory },
@@ -244,17 +244,14 @@ test('seg-skip-overlay: crossy segment 0 (190 buffered) + segment 1 (337 cumulat
   }
 });
 
-test('seg-skip-overlay: segment 0 split miss (legacy fallback) still records the emitted lead for segment 1', async () => {
+test('seg-skip-overlay: segment 0 with foreign root ids drains before the plan, then segment 1 continues from the emitted lead', async () => {
   const events = [];
   const { boot } = webglBoot(events, (doc) => {
     const full = sheepItems(doc, 224);
-    // Segment 0 whose root prefix misses (foreign ids): planPresentSplit
-    // returns null and bufferedSegmentSplit needs a root/veil prefix, so the
-    // legacy fallback drains then draws the WHOLE plan (all 224 items, not
-    // just the buffered lead — the pre-existing fallback behavior). Segment 1
-    // must then be a no-op rather than a second full repaint: laterSegmentSkip
-    // returns null on the foreign shape (no prefix), so the wrapper pins the
-    // segment-0 count and suppresses the replay entirely.
+    // The first two items carry foreign node ids, so the scene-pass graph finds
+    // no root prefix (insertion index 0): the game node runs before any item and
+    // segment 0 emits its entire buffered slice [0..3). Segment 1 must continue
+    // at the emitted lead [3..224) without repainting the overlay.
     const foreign = full.map((item, i) => (i < 2 ? { ...item, nodeId: 424242 + i } : item));
     return [
       [pack(foreign, 3, { meta: foreign.slice(0, 3) }), 0],
@@ -265,23 +262,29 @@ test('seg-skip-overlay: segment 0 split miss (legacy fallback) still records the
     await boot.init();
     events.length = 0;
     let result;
-    assert.doesNotThrow(() => { result = boot.render(16); }, 'frame loop never throws on the fallback shape');
+    assert.doesNotThrow(() => { result = boot.render(16); }, 'frame loop never throws on the foreign-id shape');
     assert.equal(result.rendered, true);
     const draws = drawnLabels(events);
-    assert.equal(draws.length, 1, 'segment 1 replay suppressed after the fallback drew everything');
-    assert.equal(draws[0].length, 224, 'legacy fallback draws the whole plan once (pre-existing behavior)');
-    assert.equal(labelCounts(draws).get('menu-overlay'), 1, 'overlay drawn exactly once even on the fallback path');
+    assert.equal(draws.length, 2, 'segment 0 buffered slice + segment 1 tail');
+    assert.deepEqual(draws[0], ['body-bg', 'veil0', 'menu-overlay'], 'segment 0 draws its buffered slice [0..3) above the game');
+    assert.equal(draws[1][0], 'ui3', 'segment 1 continues at the emitted lead [3..224)');
+    assert.equal(draws[1].length, 221, 'items [3..224) draw');
+    assert.equal(labelCounts(draws).get('menu-overlay'), 1, 'overlay drawn exactly once');
+    const gameAt = events.indexOf('game@16');
+    assert.ok(gameAt > events.indexOf('beginFrame'), 'game node runs inside the frame');
+    assert.ok(gameAt < events.indexOf('draw:body-bg,veil0,menu-overlay'), 'insertion 0 places the game before every item');
   } finally {
     boot.dispose();
   }
 });
 
-test('seg-skip-overlay: a later segment with no segment-0 record this tick keeps the M933 prefix skip', async () => {
+test('seg-skip-overlay: a later segment with no segment-0 record this tick still splits at the scene-pass insertion', async () => {
   const events = [];
   const { boot } = webglBoot(events, (doc) => {
     const full = sheepItems(doc, 224);
-    // No segment 0 at all this tick: laterSegmentSkip has nothing to extend
-    // from, so the M933 prefix-only skip stands (legacy behavior).
+    // No segment 0 at all this tick: the segment-1 draw is the first draw of the
+    // frame, so the unified scene-pass split runs here (root prefix -> game ->
+    // suffix) and no prefix skip is recorded.
     return [[pack(full, 224), 1]];
   });
   try {
@@ -290,10 +293,13 @@ test('seg-skip-overlay: a later segment with no segment-0 record this tick keeps
     const result = boot.render(16);
     assert.equal(result.rendered, true);
     const draws = drawnLabels(events);
-    assert.equal(draws.length, 1, 'one suffix draw');
-    assert.equal(draws[0][0], 'menu-overlay', 'without a segment-0 record the skip is the M933 prefix (2), overlay still paints');
-    assert.equal(draws[0].length, 222, 'items [2..224) draw');
-    assert.equal(boot.getDiagnostics().frames.segmentPrefixSkippedInstances, 2, 'prefix-only skip recorded');
+    assert.equal(draws.length, 2, 'scene-pass split prefix + suffix');
+    assert.deepEqual(draws[0], ['body-bg', 'veil0'], 'root prefix paints before the game');
+    assert.equal(draws[1][0], 'menu-overlay', 'suffix starts at the insertion index (2)');
+    assert.equal(draws[1].length, 222, 'items [2..224) draw');
+    const frames = boot.getDiagnostics().frames;
+    assert.equal(frames.segmentPrefixSkips, undefined, 'no later-segment skip when segment 1 consumed the drain');
+    assert.equal(frames.segmentPrefixSkippedInstances, undefined, 'no skipped instances');
   } finally {
     boot.dispose();
   }

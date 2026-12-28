@@ -1,7 +1,7 @@
 /**
  * WebGL2 shared-context source unwrapping for air-web-boot (M558, hardened M1180).
  *
- * In `webgl2-3d` mode the game receives the native shared WebGL2 context directly. A game
+ * In the unified shared-context pipeline the game receives the native shared WebGL2 context directly. A game
  * that creates canvases through the virtual document (`document.createElement('canvas')`)
  * and uploads them with `texImage2D` / `texSubImage2D` passes a virtual element (`VElement`)
  * as the WebIDL `TexImageSource`; the native context rejects it with "Overload resolution

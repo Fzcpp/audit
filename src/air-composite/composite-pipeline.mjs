@@ -84,6 +84,7 @@
  *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero host globals, zero eval, LF endings.
  */
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
@@ -140,8 +141,10 @@ function safeGetParameter(gl, pname) {
   if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
   try {
     return gl.getParameter(pname);
-  } catch {
-    return undefined;
+  } catch (err) {
+    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
+    error.cause = err;
+    throw error;
   }
 }
 
@@ -196,16 +199,36 @@ const FILTER_FORWARD_KEYS = Object.freeze([
 
 export function createCompositePipelineError(code, message, details = undefined, cause = undefined, Ctor = Error) {
   const ErrCtor = typeof Ctor === 'function' ? Ctor : Error;
-  const err = new ErrCtor(message);
+  const detailObj = details && typeof details === 'object' ? { ...details } : {};
+  const field = typeof detailObj.stage === 'string' && detailObj.stage.length > 0
+    ? detailObj.stage
+    : (typeof detailObj.phase === 'string' && detailObj.phase.length > 0 ? detailObj.phase : 'CompositePipelineError');
+  const index = Number.isInteger(detailObj.failedItemIndex) ? detailObj.failedItemIndex : null;
+  const err = new RenderContractError([{
+    index,
+    nodeId: typeof detailObj.nodeId === 'number' || typeof detailObj.nodeId === 'string' ? detailObj.nodeId : null,
+    field,
+    reason: String(message),
+    valueSummary: code,
+  }], 1);
+  // Preserve the structured pass-error surface while staying an instance of RenderContractError.
   err.name = 'CompositePipelineError';
+  err.message = String(message);
   err.code = code;
-  err.details = details && typeof details === 'object' ? { ...details } : {};
-  if (details && typeof details === 'object') {
-    for (const [key, value] of Object.entries(details)) {
-      if (err[key] === undefined) err[key] = value;
-    }
+  err.details = detailObj;
+  for (const [key, value] of Object.entries(detailObj)) {
+    if (err[key] === undefined) err[key] = value;
   }
   if (cause !== undefined) err.cause = cause;
+  if (Ctor && Ctor !== Error && err instanceof Ctor === false) {
+    // Keep constructor compatibility for callers passing TypeError/RangeError.
+    try { Object.setPrototypeOf(err, Ctor.prototype); } catch { /* keep RenderContractError */ }
+    // Restore RenderContractError identity fields after prototype swap.
+    err.name = 'CompositePipelineError';
+    err.code = code;
+    err.details = detailObj;
+    if (cause !== undefined) err.cause = cause;
+  }
   return err;
 }
 
@@ -1477,7 +1500,13 @@ export function createCompositePipeline(options = {}) {
         released = true;
         stats.segmentPresents += 0;
         if (rawRelease) {
-          try { rawRelease(); } catch { /* best-effort */ }
+          try {
+            rawRelease();
+          } catch (err) {
+            const error = new RenderContractError([{ index: null, nodeId: null, field: 'release', reason: `snapshot release threw: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1);
+            error.cause = err;
+            throw error;
+          }
         }
       };
       // M1032: once a present succeeds, the pass's own present() has already
@@ -1663,17 +1692,23 @@ export function createCompositePipeline(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    let firstError = null;
     try {
       backdropPass.dispose();
-    } catch {
-      // best-effort teardown of the internal backdrop pass
+    } catch (err) {
+      firstError = err;
     }
     if (elementFilterOwned && elementFilterPass && typeof elementFilterPass.dispose === 'function') {
       try {
         elementFilterPass.dispose();
-      } catch {
-        // best-effort teardown of the internal element filter pass
+      } catch (err) {
+        if (firstError === null) firstError = err;
       }
+    }
+    if (firstError !== null) {
+      const error = new RenderContractError([{ index: null, nodeId: null, field: 'dispose', reason: `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`, valueSummary: null }], 1);
+      error.cause = firstError;
+      throw error;
     }
   }
 

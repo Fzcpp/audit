@@ -619,7 +619,7 @@ test('P1-3 owned host defaults to depth/antialias and forwards game WebGL2 conte
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(spy.calls.length, 2, 'owned host recreated once to apply game-requested context attributes');
     assert.deepEqual(spy.calls[0].options.contextAttributes, { depth: true, antialias: true, preserveDrawingBuffer: true }, 'default owned host requests 3D-appropriate depth/antialias and a preserved drawing buffer (M609)');
     assert.equal(spy.calls[1].argc, 2);
@@ -666,7 +666,7 @@ test('P1-3 game getContext(webgl2, {depth:true, antialias:true}) reaches the scr
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(spy.calls.length, 1, 'matching context attributes need no host recreation');
     assert.deepEqual(spy.calls[0].options.contextAttributes, { depth: true, antialias: true, preserveDrawingBuffer: true });
     assert.ok(spy.seen.length >= 1);
@@ -786,7 +786,7 @@ test('P1-4 webgl2-3d per-frame redraw uses a narrow dirty mask instead of full s
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const resolver = boot.runtimeHandle.styleResolver;
     const totalElements = 1 + 60;
     boot.render(16);

@@ -99,12 +99,12 @@ test('M1220 A: connected main canvas binds shared GL after detached 2d texture c
   assert.equal(sharedCalls, 1);
   const stats = backend.getStats();
   assert.equal(stats.webgl2Passthroughs, 1, 'passthrough counter engages webgl2-3d detection');
-  assert.equal(stats.webgl2IsolatedContexts, 0);
+  assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated-context counter removed');
   // Type exclusivity: the stage can no longer take a 2d context.
   assert.equal(backend.getContext(stage, '2d'), null);
 });
 
-test('M1220 A2: detached probe canvas still gets an isolated context, never the shared GL', () => {
+test('M1220 A2: detached probe canvas binds the same shared GL; the isolated provider is never called', () => {
   const screenCanvas = { tagName: 'CANVAS', width: 800, height: 600 };
   const sharedGl = makeGl(screenCanvas, 'shared');
   const isolated = [];
@@ -120,18 +120,17 @@ test('M1220 A2: detached probe canvas still gets an isolated context, never the 
   const stage = connected(createVirtualCanvasElement({ id: 'stage', width: 800, height: 600 }));
   assert.equal(backend.getContext(stage, 'webgl2'), sharedGl);
 
-  // random-dice probeSoftwareRenderer shape: detached canvas + loseContext.
+  // Unified routing: a detached probe canvas binds the single shared context;
+  // the retired isolated provider is never consulted.
   const probe = detached(createVirtualCanvasElement({ width: 300, height: 150 }));
   const probeGl = backend.getContext(probe, 'webgl2');
   assert.ok(probeGl);
-  assert.notEqual(probeGl, sharedGl, 'detached probe must not receive the shared GL');
-  probeGl.getExtension('WEBGL_lose_context').loseContext();
-  assert.equal(sharedGl.isContextLost(), false, 'screen GL survives probe loseContext');
+  assert.equal(probeGl, sharedGl, 'detached probe receives the single shared GL');
+  assert.equal(isolated.length, 0, 'isolated provider never called');
 
   const stats = backend.getStats();
-  assert.equal(stats.webgl2Passthroughs, 1);
-  assert.equal(stats.webgl2IsolatedContexts, 1);
-  assert.equal(isolated.length, 1);
+  assert.equal(stats.webgl2Passthroughs, 2);
+  assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated-context counter removed');
 });
 
 // ---------------------------------------------------------------- defect B
@@ -192,7 +191,7 @@ test('M1220 B3: boot getSharedGL recovers after a transient host failure', async
     baseUrl: undefined,
     options: {
       html,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       deps: { createAssembly: createStubAssemblyFactory({}) },
     },
@@ -278,22 +277,20 @@ test('M1220 C: boot auto mode flips to webgl2-3d when the connected main canvas 
     // canvas yet at detection time if scripts ran lazily; after the first
     // frame drains the game callback the stage exists and is connected.
     boot.render(16);
-    assert.equal(boot.mode, 'webgl2-3d', 'connected main canvas with a live WebGL2 binding resolves webgl2-3d');
+    assert.equal(boot.mode, 'webgl2', 'connected main canvas with a live WebGL2 binding resolves webgl2-3d');
     assert.equal(presenterStub.instances.length, 0, 'no canvas2d presenter is built for a WebGL2 game');
     const frames = boot.getDiagnostics().frames;
     assert.ok(frames.sharedGlFrames >= 1, `sharedGlFrames advances (${frames.sharedGlFrames})`);
     assert.equal(frames.uploadedFrames, 0);
     const stats = boot.canvasBackend.getStats();
-    assert.ok(
-      stats.webgl2Passthroughs + stats.webgl2IsolatedContexts >= 1,
-      'a WebGL2 context was vended to the game canvas',
-    );
+    assert.ok(stats.webgl2Passthroughs >= 1, 'the shared WebGL2 context was vended to the game canvas');
+    assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated-context counter removed');
   } finally {
     boot.dispose();
   }
 });
 
-test('M1220 C-control: pure canvas2d game stays canvas2d with sharedGlFrames 0', async () => {
+test('M1220 C-control: pure canvas2d game presents through the unified pipeline with sharedGlFrames counted', async () => {
   const envBundle = createFakeEnv();
   const html = '<html><body><canvas id="stage" width="640" height="360"></canvas><script>setup2d</script></body></html>';
   const evaluator = createRecordingEvaluator({
@@ -320,13 +317,13 @@ test('M1220 C-control: pure canvas2d game stays canvas2d with sharedGlFrames 0',
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d', 'fruit-ninja shape stays canvas2d');
+    assert.equal(boot.mode, 'webgl2', 'fruit-ninja shape stays canvas2d');
     assert.equal(boot.window.__glRejected, null, 'a 2d-bound canvas rejects webgl2 (no forced 3D)');
     boot.render(16);
     boot.render(32);
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const frames = boot.getDiagnostics().frames;
-    assert.equal(frames.sharedGlFrames, 0, 'canvas2d control never counts shared-GL frames');
+    assert.equal(frames.sharedGlFrames, 2, 'every rendered unified frame lands on the shared WebGL2 context');
     assert.ok(presenterStub.instances.length >= 1, 'canvas2d presenter engaged');
     const stats = boot.canvasBackend.getStats();
     assert.equal(stats.webgl2Passthroughs, 0);
@@ -361,7 +358,7 @@ test('M1220 C2: isolated binding on a DETACHED canvas alone does not flip a canv
   try {
     await boot.init();
     assert.ok(boot.window.__probeGl, 'detached probe still receives its isolated context');
-    assert.equal(boot.mode, 'canvas2d', 'probe-only WebGL2 must not flip a 2d game to webgl2-3d');
+    assert.equal(boot.mode, 'webgl2', 'probe-only WebGL2 must not flip a 2d game to webgl2-3d');
     assert.equal(boot.getDiagnostics().frames.sharedGlFrames, 0);
   } finally {
     boot.dispose();

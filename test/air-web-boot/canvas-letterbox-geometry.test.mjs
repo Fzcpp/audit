@@ -194,7 +194,7 @@ function letterboxBoot(extra = {}) {
     viewport: { ...VP },
     options: {
       html: extra.html || letterboxHtml(),
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       deps: { createAssembly: stub },
     },
@@ -212,7 +212,7 @@ test('m990: native screen canvas stays full-viewport and letterbox mapping is ex
   const { boot, envBundle } = letterboxBoot();
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const screen = envBundle.screenCanvas;
     // Native backing + CSS box: full viewport, never offset/shrunk.
     assert.equal(screen.width, 1000);
@@ -340,7 +340,7 @@ test('m990: non-letterbox full-viewport game is unchanged (identity mapping, ver
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const screen = envBundle.screenCanvas;
     assert.equal(screen.width, 1000);
     assert.equal(screen.height, 900);
@@ -397,7 +397,7 @@ test('m990: canvas2d mode is untouched (no letterbox mapping, no proxy)', async 
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const info = boot.getDiagnostics().screenCanvas;
     assert.equal('letterbox' in info, false, 'canvas2d keeps the pre-M990 diagnostics shape (no letterbox key)');
     assert.equal(envBundle.gl.viewport.__airViewportProxyState, undefined, 'no viewport proxy installed');

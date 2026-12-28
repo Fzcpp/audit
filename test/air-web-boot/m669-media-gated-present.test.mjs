@@ -107,7 +107,7 @@ test('webgl2-3d: media-gated ticks hold game rAF callbacks instead of clearing t
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.getDiagnostics().imageResources.docImages.pending, 1);
 
     const gated = boot.render(16);
@@ -178,7 +178,7 @@ test('dom-ui: media-gated ticks also hold game callbacks until the first present
   const events = [];
   const { boot, gate } = gatedBoot({
     html: DOM_HTML,
-    mode: 'dom-ui',
+    mode: 'webgl2',
     events,
     game(win, ev) {
       win.requestAnimationFrame((ts) => ev.push(`game@${ts}`));
@@ -186,7 +186,7 @@ test('dom-ui: media-gated ticks also hold game callbacks until the first present
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     const gated = boot.render(16);
     assert.equal(gated.reason, 'images-pending');
     assert.equal(gated.drainedCallbacks, 0);
