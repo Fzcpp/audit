@@ -208,6 +208,7 @@ import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
 import { StyleResolver, matchesMedia } from '../air-style/resolver.mjs';
 import { parseFilterList } from '../air-style/values.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
+import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
 import { createAirRuntime } from '../air-runtime/runtime.mjs';
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
@@ -2034,6 +2035,20 @@ export function createAir1RuntimeAssembly(options = {}) {
   let imageError = null;
   let svgState = 'none';
   let svgError = null;
+  let layoutState = 'none';
+  let layoutError = null;
+  let loadedEngineForDispose = null;
+  function assertLayoutReadyForFrame() {
+    if (layoutState === 'failed') {
+      throw layoutError || airAssemblyError(AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED, 'layout kernel wasm load failed');
+    }
+    if (layoutState === 'pending') {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.LAYOUT_WASM_NOT_READY,
+        'createAir1RuntimeAssembly: layout kernel wasm load is still pending',
+      );
+    }
+  }
   function assertFontReadyForFrame() {
     if (fontState === 'failed') {
       throw fontError || airAssemblyError(AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED, 'host font registration failed');
@@ -2308,8 +2323,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     // flex/root-font-size/margin-auto/pseudo hooks + pseudo-element paint descriptors). The
     // original method is restored on dispose().
     originalLayoutTree = layoutEngine.layoutTree;
+    let activeRawLayoutTree = originalLayoutTree;
     originalLayoutPseudos = typeof layoutEngine.layoutPseudos === 'function' ? layoutEngine.layoutPseudos : null;
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
+      assertLayoutReadyForFrame();
       assertFontReadyForFrame();
       assertImagesReadyForFrame();
       assertSvgReadyForFrame();
@@ -2345,7 +2362,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch (_sideTableWiringError) {
         // Leave hostile caller hooks untouched; layout handles them fail-soft.
       }
-      const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
+      const layoutResult = activeRawLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
       // so painted pseudo descriptors use the same style/content source as layout.
       const pseudoHooks = {};
@@ -2650,10 +2667,17 @@ export function createAir1RuntimeAssembly(options = {}) {
     const baseCancelFrame = typeof options.cancelFrame === 'function'
       ? options.cancelFrame
       : (handle) => effectivePlatform.cancelFrame(handle);
+    const needsAutoLayoutWasm = !hasDefaultLayoutWasmSource()
+      && !['layoutWasmBytes', 'layoutWasmExports', 'layoutExports', 'layoutInstance',
+        'layoutWasmInstance', 'layoutWasmModule', 'wasmBytes', 'wasmModule'].some(
+        (k) => layoutEngineOptions[k] !== undefined && layoutEngineOptions[k] !== null,
+      );
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
     let svgGatePending = svgState === 'pending';
-    const gatingEnabled = fontGatePending || imageGatePending || svgGatePending;
+    let layoutGatePending = needsAutoLayoutWasm;
+    if (layoutGatePending) layoutState = 'pending';
+    const gatingEnabled = fontGatePending || imageGatePending || svgGatePending || layoutGatePending;
     let frameGateHeld = gatingEnabled;
     let gateSeq = 1;
     const heldFrames = new Map();
@@ -2705,7 +2729,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
 
     function maybeReleaseFrameGate() {
-      if (fontGatePending || imageGatePending || svgGatePending) return;
+      if (fontGatePending || imageGatePending || svgGatePending || layoutGatePending) return;
       releaseFrameGate();
     }
 
@@ -3215,34 +3239,167 @@ export function createAir1RuntimeAssembly(options = {}) {
       })
       : null;
 
+    const fetchLayoutWasmCandidate = async (url) => {
+      let payload = await effectivePlatform.fetchBytes(url);
+      if (payload && typeof payload.arrayBuffer === 'function') {
+        if (payload.ok === false || (typeof payload.status === 'number' && payload.status >= 400)) {
+          throw new Error(`request failed (${payload.status}) for ${url}`);
+        }
+        payload = await payload.arrayBuffer();
+      }
+      if (payload instanceof ArrayBuffer) payload = new Uint8Array(payload);
+      else if (ArrayBuffer.isView(payload) && !(payload instanceof Uint8Array)) {
+        payload = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+      }
+      if (!(payload instanceof Uint8Array) || payload.byteLength === 0) {
+        throw new Error(`layout kernel wasm response from ${url} is not non-empty bytes`);
+      }
+      const WA = (typeof WebAssembly !== 'undefined') ? WebAssembly : null;
+      if (!WA || typeof WA.Module !== 'function' || typeof WA.Instance !== 'function') {
+        throw new Error('WebAssembly is unavailable for layout kernel instantiation');
+      }
+      const mod = new WA.Module(payload);
+      const inst = new WA.Instance(mod, {});
+      const exportsObj = inst && inst.exports ? inst.exports : null;
+      if (!exportsObj || typeof exportsObj.air_layout_session_new !== 'function'
+        || typeof exportsObj.air_layout_abi_version !== 'function'
+        || (exportsObj.air_layout_abi_version() >>> 0) !== 2) {
+        throw new Error(`layout kernel wasm from ${url} lacks ABI v2 exports`);
+      }
+      const candidateEngine = createLayoutEngine({ ...layoutEngineOptions, layoutExports: exportsObj });
+      return candidateEngine;
+    };
+
+    const layoutWasmPromise = needsAutoLayoutWasm
+      ? (async () => {
+        layoutState = 'pending';
+        const customUrl = typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0
+          ? options.layoutWasmUrl
+          : (typeof userLayoutOptions.layoutWasmUrl === 'string' && userLayoutOptions.layoutWasmUrl.length > 0
+            ? userLayoutOptions.layoutWasmUrl
+            : null);
+        const rel = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+        const candidates = [];
+        const addCandidate = (value) => {
+          if (typeof value === 'string' && value.length > 0 && !candidates.includes(value)) candidates.push(value);
+        };
+        const resolveAgainst = (base, target) => {
+          try {
+            if (typeof URL === 'function' && base) return new URL(target, base).href;
+          } catch { /* fall through */ }
+          return target;
+        };
+        if (customUrl) {
+          addCandidate(resolveAgainst(baseUrl, customUrl));
+          addCandidate(customUrl);
+        } else {
+          if (baseUrl) {
+            addCandidate(resolveAgainst(baseUrl, `/${rel}`));
+            addCandidate(resolveAgainst(baseUrl, rel));
+          }
+          addCandidate(`/${rel}`);
+          let envHref = null;
+          try {
+            const loc = options.env && options.env.location;
+            if (loc && typeof loc.href === 'string') envHref = loc.href;
+          } catch { /* ignore */ }
+          if (envHref) {
+            addCandidate(resolveAgainst(envHref, `/${rel}`));
+            addCandidate(resolveAgainst(envHref, rel));
+          }
+          addCandidate(rel);
+        }
+
+        const fetchErrors = [];
+        let loadedEngine = null;
+        let loadedUrl = null;
+        for (const candidate of candidates) {
+          try {
+            loadedEngine = await fetchLayoutWasmCandidate(candidate);
+            loadedUrl = candidate;
+            break;
+          } catch (err) {
+            fetchErrors.push(`${candidate}: ${errorMessage(err)}`);
+          }
+        }
+        if (disposed) {
+          if (loadedEngine && typeof loadedEngine.dispose === 'function') {
+            try { loadedEngine.dispose(); } catch { /* best effort */ }
+          }
+          return { ok: false, disposed: true, error: null };
+        }
+        if (!loadedEngine) {
+          layoutState = 'failed';
+          layoutGatePending = false;
+          layoutError = airAssemblyError(
+            AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED,
+            `createAir1RuntimeAssembly: failed to load layout kernel wasm (${fetchErrors.join(' | ')})`,
+          );
+          maybeReleaseFrameGate();
+          try { runtime.handleDirty([{ node: root, mask: null }]); } catch { /* best effort */ }
+          return { ok: false, loaded: false, url: null, error: layoutError };
+        }
+
+        const disposeInitialEngine = typeof layoutEngine.dispose === 'function'
+          ? layoutEngine.dispose.bind(layoutEngine)
+          : null;
+        activeRawLayoutTree = loadedEngine.layoutTree;
+        originalLayoutTree = activeRawLayoutTree;
+        loadedEngineForDispose = loadedEngine;
+        originalLayoutPseudos = typeof loadedEngine.layoutPseudos === 'function' ? loadedEngine.layoutPseudos : null;
+        if (originalLayoutPseudos) layoutEngine.layoutPseudos = wrappedLayoutPseudos;
+        for (const method of ['getLayoutBox', 'layoutBoxes', 'layoutOf', 'getStats', 'resetStats', 'invalidateCache', 'getCapabilities']) {
+          if (typeof loadedEngine[method] === 'function') {
+            try { layoutEngine[method] = loadedEngine[method].bind(loadedEngine); } catch { /* best effort */ }
+          }
+        }
+        layoutState = 'ready';
+        layoutGatePending = false;
+        maybeReleaseFrameGate();
+        try {
+          if (disposeInitialEngine) disposeInitialEngine();
+        } catch { /* best effort */ }
+        try { runtime.handleDirty([{ node: root, mask: null }]); } catch { /* already dirty */ }
+        return { ok: true, loaded: true, url: loadedUrl, error: null };
+      })()
+      : Promise.resolve({ ok: true, loaded: false, url: null, error: null });
+
     const readyParts = [fontPromise];
     if (imagePromise) readyParts.push(imagePromise);
     if (svgPromise) readyParts.push(svgPromise);
+    if (needsAutoLayoutWasm) readyParts.push(layoutWasmPromise);
+    const combineReadyParts = (results) => {
+      const fontResult = results[0];
+      let cursor = 1;
+      let imageResult = null;
+      let svgResult = null;
+      let layoutResult = null;
+      if (imagePromise) { imageResult = results[cursor]; cursor += 1; }
+      if (svgPromise) { svgResult = results[cursor]; cursor += 1; }
+      if (needsAutoLayoutWasm) { layoutResult = results[cursor]; cursor += 1; }
+      const combined = { ...fontResult };
+      const parts = [fontResult];
+      if (imagePromise) {
+        combined.images = imageResult;
+        parts.push(imageResult);
+      }
+      if (svgPromise) {
+        combined.svg = svgResult;
+        parts.push(svgResult);
+      }
+      if (needsAutoLayoutWasm) {
+        combined.layoutWasm = layoutResult;
+        parts.push(layoutResult);
+      }
+      combined.ok = parts.every((part) => Boolean(part && part.ok));
+      const firstError = parts.find((part) => part && part.error);
+      if (firstError) combined.error = firstError.error;
+      if (parts.some((part) => part && part.disposed)) combined.disposed = true;
+      return combined;
+    };
     const readyPromise = readyParts.length === 1
       ? fontPromise
-      : Promise.all(readyParts).then((results) => {
-        const fontResult = results[0];
-        let cursor = 1;
-        let imageResult = null;
-        let svgResult = null;
-        if (imagePromise) { imageResult = results[cursor]; cursor += 1; }
-        if (svgPromise) { svgResult = results[cursor]; cursor += 1; }
-        const combined = { ...fontResult };
-        const parts = [fontResult];
-        if (imagePromise) {
-          combined.images = imageResult;
-          parts.push(imageResult);
-        }
-        if (svgPromise) {
-          combined.svg = svgResult;
-          parts.push(svgResult);
-        }
-        combined.ok = parts.every((part) => Boolean(part && part.ok));
-        const firstError = parts.find((part) => part && part.error);
-        if (firstError) combined.error = firstError.error;
-        if (parts.some((part) => part && part.disposed)) combined.disposed = true;
-        return combined;
-      });
+      : Promise.all(readyParts).then(combineReadyParts);
 
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
@@ -3257,6 +3414,9 @@ export function createAir1RuntimeAssembly(options = {}) {
         backgroundInfoByKey = new Map();
       } catch {
         // ignore
+      }
+      if (layoutState === 'pending') {
+        return { rendered: false, reason: 'layout-wasm-pending', pending: true };
       }
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
@@ -3377,6 +3537,11 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (loadedEngineForDispose) {
+        const toDispose = loadedEngineForDispose;
+        loadedEngineForDispose = null;
+        try { if (typeof toDispose.dispose === 'function') toDispose.dispose(); } catch { /* best effort */ }
+      }
       if (attachedDocTransformSideTables && doc) {
         try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
         attachedDocTransformSideTables = false;
