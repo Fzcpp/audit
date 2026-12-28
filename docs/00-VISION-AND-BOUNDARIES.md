@@ -17,7 +17,14 @@
 | 【估算/推断】 | 由实测占比、采样折算或结构模型推算的覆盖估算、预期收益、成本上限 | 必须写清推算依据与不确定来源，严禁当作已测成绩汇报 |
 | 【未证实待验】 | 尚未在干净持锁浏览器窗、微信模拟器或真机上验证的机制行为与目标可达性 | 必须指明验证里程碑（M0a/M0b/M1/M2/M3）与验证入口 |
 
-### 0.1 当前阶段坐标（2026-12-25 MS1 停点收口核对）
+### 0.1 当前阶段坐标（最新核对：2026-12-29；下方保留 2026-12-25 历史快照）
+
+**最新坐标（2026-12-29，`Fzcpp/audit` `main` 核对）**：项目处于**无妥协 AIR1 重建的过渡期中段**（终态蓝图见 [`docs/ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md)，不再处于早期 `mountIR` 原型或「MS1 方案 A 停机等待」阶段——ADR-023 已取代方案 A 停机条款；2026-12-29 用户为完成仓库拓扑统一与路线讨论**临时要求暂停新后台 Agent 并停止 40 分钟巡检 cron**，属会话级暂停而非终止长期方向）。
+
+- **终态双端同核心（ADR-028 固化）**：最终交付与正式验收目标平台是**微信小游戏分包合集**（ADR-025，普通分包；非小程序 `miniprogram`），终态性能以微信 L4 真机为准、由用户主导验收；**浏览器同时是终态一等宿主与日常开发/像素/性能主工作流**（ADR-026/ADR-028），两端跑同一引擎核心、同一 Rust 布局 wasm（ABI v2）、同一 `VirtualDocument`、同一 `StyleRecord v2` 与同一 WebGL2 pass 图，**浏览器端也不用浏览器 DOM 排版显示**（像素画进 `<canvas>` WebGL2）。
+- **过渡期现实**：`doc-sync` 已删、单树已成；微信 `wx-entry`/打包已切到 `createWxAirBoot` 单栈；但布局仍是 JS `src/air-layout/js-layout.mjs`（Rust ABI v2 内部模块已合入但未开 `air_layout_*` wasm 导出、未接管运行链），样式仍混读 80 字 v1 `StyleRecord`（`STYLE_STRIDE_U32=80`）+ `BoxExtras` + side getter，`present-split`、离屏隔离 `canvas-backend` 与三模式机尚未删除。
+- **仓库拓扑（ADR-027）**：日常开发与 PR 全部直接在 `Fzcpp/audit` 独立仓 `main` 进行（本机主检出 `D:\Projects2027\audit`）；`Fzcpp/audit` 源码已同步至 PR #255（squash merge `d1e0d71`）。外层 `lowpoly-game` 中 `audit` 恢复标准 submodule gitlink（`160000`），仅在发布节点由 Chief bump。
+- **性能与硬门诚实口径（不放宽）**：§3 H1–H8 与 §4 全部硬门数值（含 ≤20ms 挂载、`inkMassMax=0.15`、盒 ≤0.5px 等）**继续有效不放宽**；M1/M2 正式 `windowValid=true` 性能硬门**仍未通过**。当前 AIR1 引擎 vs 原版 DOM 的同环境正式 A/B 计时**未产出**：近期浏览器采集报告均为 `windowValid=false, perfClaim=false`，采集工具强制 SwiftShader 软光栅且 `browser-boot.mjs` 未记录 `frameMs`；正式日常性能窗按 ADR-026 回**本机硬件 GPU `windowValid=true`**（微信校准按用户安排后移）。下表为 **2026-12-25 `142a554` 历史快照**（保留留档不回改；其中方案 A 停机、26 目录与 mountIR 旧主线描述均已过时，以 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 顶部 §0 与 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) 顶部 §0 为准）：
 
 **当前坐标：MS1 里程碑停点收口阶段（用户拍板方案 A：现有任务合并 + MS1 六道验收闸 + 文档 ADR 同步后全部开发 Agent 停下等用户审核）。截至现核对基点 `tower-base-20261224 = 142a554`（早期 M74 快照基点为 `58613f0`），`src/` 26 个模块目录、`tools/` 17 个工具目录（含 M73 `ms1`）已合入；自有 Rust 字体度量 crate `crates/audit-font-shaper`（M72）与自有 Rust 布局内核 crate `crates/audit-layout-kernel`（M71，merge `142a554`）均已合入主干；M73（merge `7cc4dcb`）、M74（merge `69c267d`）、M75（merge `61554b2`）均已合入，MS1 六道闸正式报告已生成于 `reports/ms1/`。按 ADR-022，`Fzcpp/audit` 与 `Fzcpp/audit-lab` 已转为 GitHub 公开开源仓（public）。硬门诚实口径：M0a 静态门与 M0b-a 原版 DOM 采样完成；M0b-b 干净窗基线（M34）两次正式窗均 `windowValid=false`；M1 像素子项在 M47 无文本合成夹具上 `irAlignedTemplate` 双口径通过，但 M1 整体硬门、M2、M3 均未在正式 `windowValid=true` 窗验收达标，六道闸脚本 pass 不等于 M1/M2 硬门全过。** 详细模块清单、MS1 六道闸定义与下一阶段候选方向以 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准，逐项原始数字与边界见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)。
 

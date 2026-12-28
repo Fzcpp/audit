@@ -4,6 +4,11 @@
 
 **引用与证据约定**：本文未加 `audit/` 前缀的架构内部目录（如 `src/ir/`、`src/runtime/`、`prototypes/`、`tools/m0/`、`reports/`）相对 `audit/` 仓根；凡 `compat/`、`layout-kernel/`、`perf-cases/`、`conformance/` 开头以及指代底座实现的 `src/layout/`、`src/page/`、`src/gl/`、`src/text/` 开头的 `路径:行号` 均相对 typora 仓根，基线 commit = `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha **`c8b2f04`**，已在 `typora-wt-audit` 逐行打开核对）；`games/<id>/...:行号` 相对 `lowpoly-game` 根仓。论断标签统一为【代码实证】【估算/推断】【未证实待验】（定义见 `00` §0）。**阶段口径（2026-12-24 更新）**：早期「纯文档与契约冻结期、未运行任何浏览器」的描述已过时——M0b 已完成**原版 Chrome 游戏 DOM 功能采样**（非计时窗），M21 已完成 **WebGL2 批 A 单夹具原型实测**（未达 M1 像素与单槽 ≤0.05ms 硬门）；M0b 干净窗四块切屏计时重测已由 M34 跑完两次正式持锁窗并合入报告（merge `ae6102c`），但两次均 `windowValid=false`，故 `c8b2f04` 正式干净窗基线账本仍未产出，所有完整 M1/M2 性能与像素硬门结果仍为【未证实待验】，不在本文承诺达标或真机流畅。
 
+> **【2026-12-29 架构口径分界说明（重要）】** 本文 §1～§2 及以下章节描述的「离线模板 IR + 保留态 `InstanceStore` 实例块 + L1/L2/L3 分级回退 + 按需实例化 `UINode` 桥视图 + 外部 LK2/`layout_kernel` adapter」是立项至 MS1 阶段（ADR-002 等）的**组件 IR / opt-in 路线架构**，当前保留作模块演进与存量代码地图参考，**不再是现行无妥协重建的终态定义**。现行终态架构单一事实源为 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md)（`docs/ARCHITECTURE-NO-COMPROMISE.md`）与 ADR-026 / ADR-027 / ADR-028：
+> - **终态五唯一**：唯一 `VirtualDocument` 单树（非「IR 实例存储 + DOM 桥视图」两套表示；`doc-sync` 已删）；`air-style` 唯一解析器 + `StyleRecord v2`（128×u32）+ side 表（不是 `BoxExtras`/多 getter/多 parser）；唯一 Rust `audit-layout-kernel` ABI v2 持久布局内核（不是 `js-layout` 与 LK2 双引擎，运行期零 L1/L2/L3 引擎回退档）；唯一 WebGL2 场景 pass 图（不是三模式机/overlay/split）；唯一资源与字体管线（离线 FontAsset 而非多套 shaper 封装）。
+> - **双端同核心**：浏览器与微信小游戏跑同一核心与同一份 Rust wasm，浏览器端也不用 DOM 显示；微信 `wx-entry`/打包入口已切到 `createWxAirBoot` 单栈（M1491），旧 `src/runtime`、`src/lk2`、`src/layout-l2`、`src/dom-bridge` 等模块仍在磁盘上作为历史/待退役模块或离线参考存在，不能当成新主链默认路径。
+> - **路径口径**：本文所述仓内目录相对本仓（`Fzcpp/audit`）仓库根；早期文字里出现的 `audit/` 前缀是旧外层仓子目录视角，现行仓根即 `package.json` 所在层级（如 `src/air-runtime/runtime.mjs`）。当前哪些已合入 `main`、哪些仍是过渡件或仅在未合分支，以 `docs/ARCHITECTURE-NO-COMPROMISE.md` 顶部状态栏和 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 顶部 §0 为准。
+
 ## 1. 设计总纲：把三种纠缠拆开
 
 在 typora 现架构里，`UINode` DOM 树同时承担四个角色：游戏写入的接口对象、级联缓存宿主（`_computed`）、布局输入源（`rust-backend` 遍历建 `entries`）与每帧 `collect` 绘制收集源（`src/page/scene.js`）。这条耦合链从代码上解释了为什么单点优化难以奏效【代码实证】：

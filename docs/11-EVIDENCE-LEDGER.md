@@ -1,5 +1,34 @@
 # 11 · 证据账本：历史参照、M0a/M0b/M1/M2 局部实测、MS1 与持续自治批次证据对照
 
+## 0. 最新证据坐标与未达标总表（2026-12-29，`Fzcpp/audit` `main`）
+
+> 下方 §1～§14 为从立项、MS1 到 2026-12-26/27 各批次的历史证据留档（其中 `mountIR`/`LK2` 原型指标与 typora `M0b` 基线指标均非当前 AIR1 直驱运行链成绩）。**现行结论以本节与 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 顶部状态栏为准。** 所有数字均按三类证据标签标注。
+
+### 0.1 已合入 `main`（PR #255 / 历史 PR，经独立评审与测试）的本轮关键证据【代码实证 / 报告实测】
+
+| 领域 / 来源 | 实测/核对数字 | 证据层级与边界 |
+|---|---|---|
+| 仓库与 CI（PR #255） | `main` squash 合入 `d1e0d715`；PR #255 云端 `scope-guard` / `directed-tests`（Node 20）/ `kernel-gate` 全 `success`；推送前本地全量预检：`scope-check` PASS（230 files / 70 scope globs / 0 pollution）；映射 947 个测试文件分 5 批 `--test-concurrency=1` 串行全过，合计 **tests 11,679 / pass 11,668 / fail 0 / skipped 11**（批退出码全 0） | CI 与本地纯 Node 真实退出码实证；本地预检为绕开 Windows 32K 命令行限制分 5 批，文件集合与 CI `resolveDirectedTests` 同一函数输出 |
+| Rust 内核与 ABI v2 前置件 | `cargo test --offline --locked` **553 passed / 0 failed**（含 M1507 `v2_abi.rs` 24 项测试）；重编 release wasm 与提交 `dist` wasm 均 **548,830 B、26 exports、stride 12**，通过 `kernel-gate` 4 必需导出与 `audit_session_new` 冒烟（M1507 重编后 sha256 `cacca7530e450e7bf4dea59808d2dc5dbabe388fd9eeba31ea741a7544e49a35`，预算 ≤584,723 B 不变） | 纯 Rust/Node + WebAssembly 静态与实例化冒烟；`v2_abi` 等模块仍为 `pub(crate)` 私有，**未导出 `air_layout_*` 进运行包、未在浏览器/微信接线布局** |
+| `box-shadow` 二维高斯卷积（M1510） | 独立评审用自写 GLSL 解释器逐句执行 `MAIN_FRAGMENT_SHADER` 提取函数：对独立二维积分 oracle 最大绝对覆盖率误差 **8.5e-4**（圆点/卡片/面板/椭圆角/零角半径 × sigma 0.5–40，边界 0.005）；砖块 CAMPAIGN 圆点 ΔR：新模型 **`[6.14, 4.94, 3.79, 2.77, 1.93, 1.28, 0.81]` ≈ `[6,5,4,3,2,1,1]`** vs Chrome 实测 `[5,5,3,1,1,1,0]`（平均绝对差 0.827），旧 1D 模型 `[37.84,28.75,21.03,14.79,9.99,6.47,4.02]` 全部超标；直边/圆角带交界最大跳变 `3.6e-6`；`air-render` 751/751、`air-canvas-host` 467/467 pass；`shaders.mjs` 回归 `shaders.test`+`shadow-2d-convolution` 在合并后 `tower-base` 复跑绿 | 【代码实证 + 独立 oracle 数值验证】；**尚未在真实 GPU 浏览器编译该 shader 做像素门复测**（评审纯 Node 纪律未开 Chrome），GLSL 仅做静态 ES 3.00 检查与解释器执行 |
+| 冻结时钟精确泵帧（M1485 R3） | 种子 1000ms、`[click, wait 900ms]`、post target 3900ms：模拟宿主在就绪后额外排空 `k = 0/1/3/6` 帧下，点击时刻均保持 `1000ms`、`startVirtualMs == planner preStepsTargetVirtualMs == 1000`、首帧后 `dt=16`（1016ms）、`afterStepsVirtualMs=1900`、`postStepsPumpedMs=2000`、最终 `3900`、overshoot `0`；去掉就绪 `boot.stop()` 的变异检查使 3 项测试转红；合跑 `air-sample-runner`+`air-visual-diff` **663/663 pass** | 纯 Node 假宿主/fake CDP 验证**虚拟时钟与步骤时序确定性**，非真实墙钟性能 |
+| 微信单栈入口与分包（M1491 + PR #255 集成修复） | 实测主包 **17,833 B**（初始 L1 构建配置）；PR #255 最终引擎 bundle `loaded=92 / pruned=3 / moduleCount=89`、**bytes = 3,906,776 B**（< 3.85 MiB 目标 4,037,017 B，且 < 十进制 4,000,000 B；预算常量未改）；`platform-wx` + `wx-package-gate` 合并前分支复跑 **457 tests / 456 pass / 0 fail / 1 skip exit 0**；`vm codeGeneration:{strings:false,wasm:true}` mock-wx E2E 跑出 `drawCalls>0` 并干净 dispose | 【L1-static-file-bytes-only + mock-wx `vm` 实证】；**不是 L3 微信模拟器或 L4 真机运行证据**；`audit-wasm` 分包含双 wasm 约 725 KB |
+| 脏域与运行时一致性（M1493） | 独立评审 68 步随机序列（350 节点）全步比对：脏域帧所有盒、plan items（paint/color/matrix）与 text runs 与全新全量重算每步一致；`:hover`/`:focus` 伪类重绘通过 | 纯 Node 随机差分 oracle（非 GPU 像素与帧耗时测量） |
+| 已合入的渲染基础件计数/测试证据 | `air-composite` 626/626（M1499 合入后实测）；`air-webhost` 739/739（M1508 合入后实测，`boxShadow` 等从 `'none'` 修正为真实解析字符串）；`air-web-boot` 559/559 在主干 `tower-base` 抽检通过（M1492 步长 40 残留已在 PR #255 修净） | 纯 Node 套件；其中 `boxShadow` 等为纯 Node webhost 计算样式，非浏览器截图 |
+
+### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
+
+| 目标项 | 现状结论 | 原因与已有事实边界 |
+|---|---|---|
+| 当前 AIR1 vs 原版 DOM 的 `windowValid=true` 性能对比 | **未测出成绩（【未证实待验】）** | 现行 `browser-boot.mjs` 不采 `frameMs`/`layoutMs`/`drawMs`；近期浏览器报告均 `windowValid=false, perfClaim=false`；**禁止**宣称「audit 理论上限高所以现在已经比 DOM 快」 |
+| M1 冷挂载 ≤20ms / M2 冷切 `frameMs` ≤20–25ms、`wallToSettled` ≤40–50ms | **未通过** | 旧 `mountIR` 原型非独占窗 `syncMs` 23.7ms（DPR1 中位）与 own-rust 远程无效窗 57.8/62.7ms 均 >20ms 且非当前 AIR1 直驱；当前 AIR1 尚无干净窗正式挂载读数 |
+| 高负载 + SwiftShader 下的单格浏览器采集 | **未通过（卡死/超时实录）** | 2026-12-29 高并发 CPU 满载下：AIR clash battle ~26 min 主进程退出（DevTools 端口拒连，孤儿渲染进程自旋，由 Chief 精确清 PID 恢复 Chrome=0）；加固 driver 后 `brick-breaker level-1` canary attempt 1 撞 480s 硬看门狗超时（看门狗与孤儿清理有效 `chromeAfter=0`），attempt 2 被 agent 2h 超时打断。对比参考：原版 clash battle 黄金采集单格 `durationMs=71,587ms`（同样 `windowValid=false`）。解释：软光栅下 JS 布局/DOM shim/全屏 FBO 每帧总开销大 + 负载争抢；非干净硬件 GPU 正式结论 |
+| 18 格对局像素对拍（含 M1485/M1492 等修复后的新结果） | **未完成（M1496 `paused`）** | 旧 M1457 轮参考结果（2026-12-28，当时未含后续修复，`windowValid=false, perfClaim=false`）：完成配对屏 tol24 如 brick-breaker level-1 **1.0692%**、fruit-ninja gameplay **0.9359%**、flippy-knife gameplay **0.9268%**（相位差嫌疑）、random-dice difficulty **4.0356%**、brick-breaker level-select **2.7846%**，crossy gameplay **30.9582%**（3D 世界桥接差异），clash deck 与 sheep board 走 fallback 对（14.95% / 20.23%，非硬门通过）。新修复后的 18 格重测**未产出** |
+| 未合分支上的布局/合成修复（M1503/M1505/M1511） | **不在 `main`（代码完成，分支自测过，未独立复审）** | M1503 `f4f51018`（`air-layout` 842/842）、M1505 `f956b88a`（`air-layout` 844/844、`air-web-boot` 559/559，打砖块面板高 366.2 vs Chrome 367 来自分支自测）、M1511 `cf32bc5b`（各分支套件全绿）。引用时必须标「分支自测、未合入 `main`」 |
+| 微信模拟器（L3）与真机（L4）运行 `wx-air-boot` | **未验证（【未证实待验】）** | M1491 只到 L1-static + mock-wx `vm` 层；平台坑清单（`WXWebAssembly` 包路径/iOS Promise 宏任务/JSVM 禁 eval/WebGL2 ≥2.24.0 与 iOS 高性能实例限制）见 `docs/07`，终验待用户主导 |
+
+---
+
 > 本文把 `audit` 当前所有可引用的定量证据按来源归档成表，每张表标明来源 JSON / Markdown 路径与生成（或复现）命令。写任何汇报、PR、看板文案或对外结论前，先按本文核对「证据层级、测量 commit、窗口有效性、分母口径」，禁止把历史参照当 `c8b2f04` 现测、把原型实测当 M1 达标、把【估算】当【实测】、把非独占参考窗/合成白名单夹具/纯 Node 模拟子项通过当完整硬门通过。
 >
 > 关联文档：愿景与硬边界 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)、硬门与里程碑 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)、当前进展与路线图 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)、操作手册 [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)、基线 8 组差异（静态审计 + M33 动态实测回填索引）[`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)、拍板记录 [`DECISIONS.md`](DECISIONS.md)（ADR-001～ADR-023，含 ADR-021 Rust 自有化、ADR-022 公开开源仓/许可证对齐主仓与 ADR-023 持续自治推进授权）。

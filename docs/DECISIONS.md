@@ -814,6 +814,7 @@
   - **硬门与可推翻条件**：本 ADR 不放宽任何既有数值硬门（分包首次挂载 ≤20ms 北极星、`drawMs` / `kernel_step` / 像素容差等均维持）。架构方向（砍 overlay、零 DOM 核心、只准 WebGL2 无回退、AIR1 v2 单一格式、非微信日常校准、本机性能窗）仅用户本人可改判；AIR1 v2 字段偏移与 stride 如需演进，须经显式契约变更提交、双侧同步（编译器与 loader）并补偏移/重叠负例测试。
 
 - **关联**：`src/air-contracts/`（`abi.mjs`、`vnode-contract.mjs`、`style-contract.mjs`、`instance-layout.mjs`、`platform-contract.mjs`、`diagnostics-contract.mjs`、`validate.mjs`、`index.mjs`）【代码实证】；`test/air-contracts/contracts.test.mjs`【代码实证】；ADR-006、ADR-007、ADR-009、ADR-011、ADR-012、ADR-014、ADR-019、ADR-020、ADR-021、ADR-023、ADR-024、ADR-025；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)、[`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)、[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)、[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)、[`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)（其中与本 ADR 冲突的旧运行时 overlay/回退与日常微信平台口径以本 ADR 为准，历史原文与历史报告不回改）。
+> 后续修订：① 本条第 9 项与 Consequences 中「`INSTANCE_STRIDE_FLOATS = 40` / 160B / 10 个 vec4 属性」已被 **M1492** 四角椭圆半径 SDF ABI 演进为 **`INSTANCE_STRIDE_FLOATS = 44`（176 B）**：新增 `aRadiusY` location 11（`offsetFloats: 40`，实例属性 location 扩至 11），`instance-layout.mjs`、`validate.mjs` 与 shader 已同步，`test/air-contracts` 等按 44 钉住；本条 40 浮点为 2026-12-26 时点冻结值。② 本条第 12 项中「维持已恢复的 40 分钟定时巡检」属 2026-12-26 会话时点安排：2026-12-29 用户为仓库统一与路线对齐指示暂停后台 Agent，巡检 cron（`01MAXQ63BXC1S26CVDGC874353`）已删除，恢复需用户点名；长期自主推进方向本身不变。③ 日常与终态宿主双端关系由 **ADR-028** 进一步澄清固化。
 
 
 ---
@@ -835,3 +836,22 @@
   - **在 `lowpoly-game` 外层仓直接把 `audit/` 从普通目录切回 gitlink 并继续用外层 Tower 管 `audit/src` 文件**：外层 worktree 对 `160000` gitlink 只记录一个 commit sha，无法对子模块内源码做文件级 scope-gate、分支合并和评审；「外层 Tower 直接改子文件」与「同分支 gitlink」在 git 模型上互斥，否决。要让外层 Tower 不迁移而保留 `audit` 源码直接合并，只能继续普通文件跟踪（即保留病灶），因此选择把 Tower 直接移到 `Fzcpp/audit` 仓上运行。
 - **可推翻条件**：是否挂外层 gitlink、在哪一仓做日常开发属托管拓扑决策，只有用户本人拍板可改；改回子树镜像双轨需明确证明直接仓 PR 流存在不可解的硬阻塞（如新仓分支保护机制故障且无法修复）并经用户确认。
 - **关联**：ADR-001、ADR-003、ADR-012、ADR-016、ADR-022、ADR-026；[`../AGENTS.md`](../AGENTS.md) §1A/§2/§3；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md)；`tools/pr-gate/{scope-check,directed-tests}.mjs`、`.github/workflows/pr-gate.yml`。
+
+
+---
+
+## ADR-028：终态双端同核心定位——微信小游戏合集为最终交付/正式验收平台，浏览器为同核心一等宿主与日常主工作流；当前处于过渡期中段（2026-12-29 用户确认）
+
+- **状态**：已批准（用户 2026-12-29 在连续路线对齐对话中明确确认三点：① 当前是过渡形态；② 终态计划在最终目标平台正常运行（按 ADR-025 为**微信小游戏合集**），尽管尚未验证但计划如此；③ 终态在浏览器同样可以正常运行）。
+- **背景与问题**：过渡期间仓库内同时存在早期「组件 IR + DOM 桥 + mountIR 预览」文档叙述、无妥协重建蓝图与线上旧适配构建说明，容易让人误以为「终态只面向微信、浏览器只是临时试验田」或「线上 Audit 开关的组件模板预览就是终态」。本条把宿主定位与阶段坐标一次性固化，与 ADR-025/ADR-026 对齐而不改写其原文。
+- **决策**：
+  1. **终态唯一引擎、双端同核心**：终态只有一套引擎核心（唯一 `VirtualDocument`、唯一 `StyleRecord v2` + typed side 表、唯一 Rust `audit-layout-kernel` ABI v2 wasm 布局、唯一 WebGL2 pass 图、离线预烘焙规则/模板/FontAsset），浏览器与微信小游戏共享全部核心代码与同一个布局 wasm ABI。
+  2. **浏览器端也是终态正式宿主，且不用浏览器 DOM 排版显示**：浏览器端终态把原游戏 HTML 解析进自有 `VirtualDocument`，运行原游戏脚本操作虚拟树，布局由 Rust wasm 求值，像素由引擎 WebGL2 画进 `<canvas>` WebGL2 context；浏览器只提供宿主 API（标准 `WebAssembly`、Canvas 2D 图集光栅、WebGL2 context、`requestAnimationFrame`、鼠标键盘事件），**不回落到 DOM 显示、不存在「微信一套引擎、网页另一套预览」的双实现**。线上总站 Audit 开关的目标形态就是这套同核心引擎。
+  3. **微信小游戏为最终交付与正式验收目标**：产品终态交付形态为微信小游戏分包合集（普通分包共享引擎与单实例 wasm；主包薄启动器；各游戏预烘焙数据/FontAsset 进各自分包），正式终态性能验收以微信 L4 真机为准（L3 模拟器仅作功能佐证），由用户主导模拟器与真机测试（与 ADR-025/ADR-026 一致）。
+  4. **日常主工作流是浏览器**：日常 CSS/布局/渲染正确性与性能迭代在浏览器进行（像素 Oracle 为同环境原版 Chrome 截图；日常性能主口径按 ADR-026 回本机硬件 GPU `windowValid=true` 干净窗），浏览器全达标后再进入用户主导的微信 L3/L4 校准，不日常做微信真机对齐。
+  5. **阶段定性为「过渡期中段」**：判定是否已达终态以 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 五个唯一事实源与退役清单为准，不以「已合入多少模块/单测多少绿」代替。2026-12-29 核对 `main` 坐标：单树与微信入口单栈已到终态骨架；JS `js-layout.mjs`、80 字 v1 槽+`BoxExtras` 混读、三模式机/`present-split`/离屏隔离 context 桥、默认运行期 CSS 文本编译、wx L3/L4 未验证均属未完成的过渡状态，须如实披露，禁止包装成「终态已达成」。
+- **被否替代方案**：
+  - **微信专用引擎 + 浏览器简化预览双实现**：两套渲染/布局行为必然漂移，线上开关失去对终态的代表性，违背用户「不留兼容性包袱/双轨」要求，否决。
+  - **终态在浏览器回退用原生 DOM 显示、只微信用 WebGL2**：两套排版与合成语义导致浏览器工作流无法预测微信表现，否决。
+- **可推翻条件**：终态宿主定位、双端是否同核心由用户本人拍板决定；硬门数值不因本条放宽。
+- **关联**：ADR-025（最终目标微信小游戏合集与 boot 预热口径）、ADR-026（AIR1 直驱零 DOM 与日常本机性能窗口径，注意其步长已被 44 浮点后续修订）、ADR-027（单仓开发与外层标准 submodule 拓扑）；[`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md)；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0。
