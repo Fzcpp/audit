@@ -19,6 +19,11 @@
  *   5. Legacy no-face / shaper behavior is byte-for-byte unchanged, and an
  *      optional system-font baker check skips cleanly when no TTF is present
  *      (the synthetic codec tests never skip).
+ *   6. Phase F F-1 assembly passthrough: `createAir1RuntimeAssembly` forwards
+ *      `fontAsset`/`fontAssets`/`fontAssetFamily`/`strictFontAsset` verbatim to
+ *      `createAssemblyFontEngine`, so the same FontAsset provider, strict
+ *      missing-advance errors and fail-closed validation are reachable from the
+ *      assembly layer (no duplicate validation in assembly.mjs).
  */
 
 import test from 'node:test';
@@ -43,10 +48,15 @@ import {
   createAssemblyFontEngine,
 } from '../../src/air-assembly/font-engine.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { buildTestTtf } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { buildTestTtf, createFakePlatform } from './helpers.mjs';
 
 const FONT_SHAPER_WASM_URL = new URL(
   '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+  import.meta.url,
+);
+const FAF1_FIXTURE_URL = new URL(
+  '../../crates/audit-layout-kernel/tests/fixtures/font_asset_v1.faf1',
   import.meta.url,
 );
 
@@ -892,5 +902,225 @@ test('M1498 invalid FontAsset options fail closed with INVALID_OPTIONS / SHAPER_
     () => createAssemblyFontEngine({ fontAsset: SIMPLE_BYTES, fontBytes: new Uint8Array([1, 2, 3]) }),
     (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
     'opening raw fontBytes still requires a shaper',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Phase F F-1: createAir1RuntimeAssembly passthrough. All four options are
+// forwarded verbatim; normalization/validation stays in font-engine (single
+// source), so assembly-layer errors keep the font-engine codes/messages.
+// ---------------------------------------------------------------------------
+
+function createAssemblyFontAssetHandle(overrides = {}) {
+  const platform = createFakePlatform({ viewport: { width: 800, height: 600, dpr: 1 } });
+  return createAir1RuntimeAssembly({
+    platform,
+    html: '<div style="width:200px;height:40px">A</div>',
+    ...overrides,
+  });
+}
+
+function closeAssemblyHandle(handle) {
+  try {
+    handle.dispose();
+  } catch (_error) {
+    // ignore cleanup errors in tests that already asserted
+  }
+}
+
+test('F-1 assembly: fontAsset FAF1 bytes become the metrics truth source (fontAssetBacked, no shaper wasm needed)', () => {
+  const handle = createAssemblyFontAssetHandle({
+    // Committed Rust fixture bytes (2232 B): unitsPerEm 2048, fontSizePx 16,
+    // A advance 10.5px, ascent 12.796875 / descent 3.203125 / lineGap 0.5234375.
+    fontAsset: new Uint8Array(readFileSync(FAF1_FIXTURE_URL)),
+    fontAssetFamily: 'FixtureSans',
+    fontFamily: 'FixtureSans',
+  });
+  try {
+    assert.equal(handle.fontEngine.fontAssetBacked, true, 'assembly reaches FontAsset provider');
+    assert.equal(handle.fontEngine.metricsProvider.fontAssetBacked, true);
+    assert.equal(handle.fontEngine.shaper, null, 'FontAsset mode needs no shaper wasm');
+    assert.equal(handle.fontEngine.faceOpened, false);
+    const fontStats = handle.getStats().font;
+    assert.equal(fontStats.metricsSource, 'font-asset');
+    assert.equal(fontStats.fontAssetCount, 1);
+    assert.deepEqual(fontStats.fontAssetFamilies, ['FixtureSans'], 'fontAssetFamily binding forwarded');
+
+    const provider = handle.fontEngine.metricsProvider;
+    const face = { family: 'FixtureSans', sizePx: 32 }; // 32 / 16 = 2
+    assert.equal(provider.getAdvance(face, 0x41), 21, 'fixture A advance 10.5px * 2');
+    assert.equal(provider.getAdvance(face, 0x56), 20.5, 'fixture V advance 10.25px * 2');
+    assert.equal(provider.getAdvance({ family: 'FixtureSans', sizePx: 16 }, 0x41), 10.5, 'baked size returns stored px');
+    assert.equal(provider.getKern(face, 0x41, 0x56), -2.5, 'fixture (A,V) kern -1.25px * 2');
+    const metrics = provider.getMetrics(face);
+    assert.equal(metrics.unitsPerEm, 2048);
+    closeTo(metrics.ascentPx, 12.796875 * 2, 1e-9, 'fixture ascent scaled');
+    closeTo(metrics.descentPx, 3.203125 * 2, 1e-9, 'fixture descent scaled');
+    closeTo(metrics.lineHeightPx, (12.796875 + 3.203125 + 0.5234375) * 2, 1e-9, 'fixture line height scaled');
+    assert.equal(metrics.source, 'font-asset');
+
+    // End-to-end through the assembly font engine measure path.
+    const measured = handle.fontEngine.measureText('AV', { family: 'FixtureSans', sizePx: 32, whiteSpace: 'nowrap' });
+    closeTo(measured.width, 21 + 20.5 - 2.5, 1e-9, 'measureText width = fixture advances + (A,V) kern');
+    closeTo(measured.height, (12.796875 + 3.203125 + 0.5234375) * 2, 1e-9, 'FontAsset real line height, not 1.2em');
+    assert.ok(Math.abs(measured.height - 32 * 1.2) > 0.5, 'never the legacy 1.2em guess');
+  } finally {
+    closeAssemblyHandle(handle);
+  }
+});
+
+test('F-1 assembly: strict mode (default) throws FontAssetMissingAdvanceError for uncovered code points', () => {
+  const handle = createAssemblyFontAssetHandle({
+    fontAsset: PARTIAL_BYTES,
+    fontFamily: 'Partial',
+  });
+  try {
+    assert.equal(handle.fontEngine.fontAssetBacked, true);
+    const face = { family: 'Partial', sizePx: 20 };
+    const provider = handle.fontEngine.metricsProvider;
+    assert.equal(provider.getAdvance(face, 0x41), 12, 'covered A resolves through assembly layer');
+    const err = captureMissingAdvance(
+      () => provider.getAdvance(face, 0x42),
+      'assembly strict: B excluded by coverage intervals',
+    );
+    assert.equal(err.codePoint, 0x42);
+    assert.equal(err.family, 'Partial');
+    captureMissingAdvance(
+      () => handle.fontEngine.measureText('AB', { family: 'Partial', sizePx: 20, whiteSpace: 'nowrap' }),
+      'assembly strict: measureText propagates structured error',
+    );
+    // An explicit strictFontAsset: true behaves identically to the default.
+    const explicit = createAssemblyFontAssetHandle({
+      fontAsset: PARTIAL_BYTES,
+      fontFamily: 'Partial',
+      strictFontAsset: true,
+    });
+    try {
+      captureMissingAdvance(
+        () => explicit.fontEngine.metricsProvider.getAdvance(face, 0x42),
+        'assembly explicit strictFontAsset: true',
+      );
+    } finally {
+      closeAssemblyHandle(explicit);
+    }
+  } finally {
+    closeAssemblyHandle(handle);
+  }
+});
+
+test('F-1 assembly: strictFontAsset false forwards to font-engine (still never 0.5em without shaper face)', () => {
+  const handle = createAssemblyFontAssetHandle({
+    fontAsset: PARTIAL_BYTES,
+    fontFamily: 'Partial',
+    strictFontAsset: false,
+  });
+  try {
+    assert.equal(handle.fontEngine.fontAssetBacked, true);
+    const err = captureMissingAdvance(
+      () => handle.fontEngine.metricsProvider.getAdvance({ family: 'Partial', sizePx: 20 }, 0x42),
+      'assembly strict=false without shaper face still fails closed',
+    );
+    assert.equal(err.codePoint, 0x42);
+  } finally {
+    closeAssemblyHandle(handle);
+  }
+});
+
+test('F-1 assembly: fontAssets multi-asset forms reach the fallback chain (map and ordered array)', () => {
+  const mapHandle = createAssemblyFontAssetHandle({
+    fontAsset: LATIN_BYTES,
+    fontFamily: 'LatinAsset',
+    fontAssets: { CjkAsset: CJK_BYTES },
+  });
+  try {
+    assert.equal(mapHandle.getStats().font.fontAssetCount, 2);
+    assert.deepEqual(mapHandle.getStats().font.fontAssetFamilies, [null, 'CjkAsset']);
+    const provider = mapHandle.fontEngine.metricsProvider;
+    assert.equal(provider.getAdvance({ family: 'LatinAsset', sizePx: 20 }, 0x41), 12.4, 'primary LatinAsset advance');
+    assert.equal(provider.getAdvance({ family: 'LatinAsset', sizePx: 20 }, 0x6700), 20, 'fallback CjkAsset advance through assembly');
+    const cjkMetrics = provider.getMetrics({ family: 'CjkAsset', sizePx: 20 });
+    assert.equal(cjkMetrics.unitsPerEm, 2048);
+    assert.equal(cjkMetrics.family, 'CjkAsset');
+    const measured = mapHandle.fontEngine.measureText('A\u6700V', { family: 'LatinAsset', sizePx: 20, whiteSpace: 'nowrap' });
+    closeTo(measured.width, 12.4 + 20 + 14, 1e-9, 'mixed-script width via assembly font engine');
+  } finally {
+    closeAssemblyHandle(mapHandle);
+  }
+
+  const arrayHandle = createAssemblyFontAssetHandle({
+    fontAsset: LATIN_BYTES,
+    fontFamily: 'LatinAsset',
+    fontAssets: [CJK_BYTES],
+  });
+  try {
+    assert.equal(arrayHandle.getStats().font.fontAssetCount, 2);
+    assert.deepEqual(arrayHandle.getStats().font.fontAssetFamilies, [null, null]);
+    assert.equal(
+      arrayHandle.fontEngine.metricsProvider.getAdvance({ family: 'LatinAsset', sizePx: 20 }, 0x6700),
+      20,
+      'ordered-array fallback asset resolves through assembly',
+    );
+  } finally {
+    closeAssemblyHandle(arrayHandle);
+  }
+
+  // fontAssets alone (no primary fontAsset) also activates FontAsset mode.
+  const onlyHandle = createAssemblyFontAssetHandle({
+    fontAssets: { CjkAsset: CJK_BYTES },
+    fontFamily: 'CjkAsset',
+  });
+  try {
+    assert.equal(onlyHandle.fontEngine.fontAssetBacked, true);
+    assert.equal(onlyHandle.getStats().font.fontAssetCount, 1);
+    assert.equal(
+      onlyHandle.fontEngine.metricsProvider.getAdvance({ family: 'CjkAsset', sizePx: 20 }, 0x6700),
+      20,
+    );
+  } finally {
+    closeAssemblyHandle(onlyHandle);
+  }
+});
+
+test('F-1 assembly: invalid FontAsset options fail closed through createAir1RuntimeAssembly', () => {
+  const corrupt = SIMPLE_BYTES.slice();
+  corrupt[corrupt.length - 1] ^= 0xff;
+  const cases = [
+    {
+      label: 'corrupt FAF1 bytes',
+      options: { fontAsset: corrupt },
+      pattern: /FontAsset|FAF1|checksum/,
+    },
+    {
+      label: 'empty object asset',
+      options: { fontAsset: {} },
+      pattern: /FontAsset object/,
+    },
+    {
+      label: 'non-object fontAssets',
+      options: { fontAssets: 42 },
+      pattern: /options\.fontAssets/,
+    },
+    {
+      label: 'empty fontAssets map',
+      options: { fontAssets: {} },
+      pattern: /resolved to no FontAsset/,
+    },
+  ];
+  for (const { label, options, pattern } of cases) {
+    assert.throws(
+      () => createAssemblyFontAssetHandle(options),
+      (err) => err && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS && pattern.test(err.message),
+      `assembly layer rejects ${label} with INVALID_OPTIONS`,
+    );
+  }
+  // Raw face bytes still require a shaper even when a FontAsset is supplied:
+  // the passthrough must not mask the font-engine SHAPER_REQUIRED branch.
+  assert.throws(
+    () => createAssemblyFontAssetHandle({
+      fontAsset: SIMPLE_BYTES,
+      fontBytes: new Uint8Array([1, 2, 3]),
+    }),
+    (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+    'assembly layer keeps SHAPER_REQUIRED for raw fontBytes without shaper',
   );
 });
