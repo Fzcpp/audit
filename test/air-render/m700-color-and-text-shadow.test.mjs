@@ -9,6 +9,7 @@ import {
   normalizeStops,
   normalizeTextShadowLayers,
   parseColor,
+  TEXT_SHADOW_SPLAT_TAPS,
   writeInstanceWithTextShadow,
 } from '../../src/air-render/batch.mjs';
 import { parseColor as parseAirStyleColor } from '../../src/air-style/values.mjs';
@@ -179,7 +180,7 @@ function glyphSpec(extra = {}) {
   };
 }
 
-test('M700 expandGlyphTextShadowSpecs: copies precede fill in reverse layer order', () => {
+test('M700/M1397 expandGlyphTextShadowSpecs: copies precede fill in reverse layer order (Gaussian splat, natural size)', () => {
   const spec = glyphSpec({
     textShadow: [
       { x: 2, y: 0, blur: 0, color: [1, 0, 0, 1] },
@@ -188,33 +189,47 @@ test('M700 expandGlyphTextShadowSpecs: copies precede fill in reverse layer orde
     textStroke: { width: 3, color: [0, 1, 0, 1] },
   });
   const out = expandGlyphTextShadowSpecs(spec);
-  // M923: the paintable stroke adds a hollow stroke-under-fill copy
-  // between the shadow copies and the fill.
-  assert.equal(out.length, 4, '2 shadow copies + M923 stroke copy + fill');
-  assert.equal(out[3], spec, 'fill spec identity preserved last');
+  // M1397: the blurred layer expands to 24 normalized Gaussian taps at
+  // natural 20x24 quad size; the sharp layer stays one copy; the fill tail
+  // carries the single GLYPH_STROKE pass (no separate hollow stroke copy).
+  assert.equal(out.length, TEXT_SHADOW_SPLAT_TAPS + 2, '24 blurred taps + 1 sharp copy + fill');
+  assert.equal(out[out.length - 1], spec, 'fill spec identity preserved last');
   // CSS paints first-listed shadow on top => emitted first is the LAST layer.
-  closeArray(out[0].rect, [8, 22, 24, 28], 0, 'blurred layer rect: shifted by (0,4), grown by blur=2 on every side');
-  closeArray(out[0].color, [0, 0, 1, 0.5]);
-  closeArray(out[1].rect, [12, 20, 20, 24], 0, 'sharp layer rect: shifted by x=2 only');
-  closeArray(out[1].color, [1, 0, 0, 1]);
-  // Copies carry no stroke/shadow payload and share the fill UVs/flags path.
-  for (const copy of out.slice(0, 2)) {
+  let survivors = 1;
+  for (let i = 0; i < TEXT_SHADOW_SPLAT_TAPS; i += 1) {
+    const f = createInstanceFields(out[i]);
+    closeArray(f.aColor.slice(0, 3), [0, 0, 1], 0, `blurred tap ${i}: layer rgb`);
+    assert.ok(f.aColor[3] > 0 && f.aColor[3] < 0.5, `blurred tap ${i}: alpha attenuated`);
+    closeArray(f.aPosSize.slice(2), [20, 24], 0, `blurred tap ${i}: natural quad size`);
+    assert.equal(f.aParams[3] & 64, 0, `blurred tap ${i}: no stroke bit`);
+    const dx = f.aPosSize[0] - 10;
+    const dy = f.aPosSize[1] - 20 - 4;
+    assert.ok(Math.hypot(dx, dy) <= 2 * (2 / 2) + 1e-9, `blurred tap ${i}: inside 2*sigma radius`);
+    survivors *= (1 - f.aColor[3]);
+  }
+  assert.ok(Math.abs((1 - survivors) - 0.5) < 1e-6, 'blurred layer full-overlap peak alpha = 0.5');
+  closeArray(out[TEXT_SHADOW_SPLAT_TAPS].rect, [12, 20, 20, 24], 0, 'sharp layer copy at x=2, natural size');
+  closeArray(out[TEXT_SHADOW_SPLAT_TAPS].color, [1, 0, 0, 1]);
+  // Every shadow tap carries no stroke/shadow payload and shares the fill UVs/flags path.
+  for (const copy of out.slice(0, -1)) {
     assert.equal(copy.textStroke, undefined);
     assert.equal(copy.textShadow, undefined);
     assert.deepEqual(copy.uvRect, spec.uvRect);
     assert.equal(copy.kind, RENDER_KIND.GLYPH);
+    assert.equal(createInstanceFields(copy).aParams[3] & 64, 0, 'copy carries no GLYPH_STROKE');
   }
-  // M923 stroke copy: hollow (transparent fill), same rect as the fill,
-  // carries the full stroke encoding so createInstanceFields packs it as
-  // a stroke instance beneath the real fill.
-  const strokeFields = createInstanceFields(out[2]);
-  closeArray(strokeFields.aPosSize, spec.rect, 0, 'stroke copy rect = fill rect');
-  closeArray(strokeFields.aColor, [0, 0, 0, 0], 0, 'stroke copy fill is transparent (hollow)');
-  assert.equal(strokeFields.aParams[3] & 64, 64, 'stroke copy carries GLYPH_STROKE');
-  assert.equal(strokeFields.aExtra[0], 3, 'stroke copy width = spec width');
-  closeArray(strokeFields.aBorderColor, [0, 1, 0, 1], 0, 'stroke copy border = stroke color');
+  // Single stroke pass lives on the fill tail (shader combined branch
+  // composites the contour band strictly beneath the fill).
+  const fillFields = createInstanceFields(spec);
+  assert.equal(fillFields.aParams[3] & 64, 64, 'fill carries the single GLYPH_STROKE');
+  assert.equal(fillFields.aExtra[0], 3, 'fill stroke width = spec width');
+  let strokeInstances = 0;
+  for (const s of out) {
+    if ((createInstanceFields(s).aParams[3] & 64) !== 0) strokeInstances += 1;
+  }
+  assert.equal(strokeInstances, 1, 'exactly one GLYPH_STROKE instance per glyph');
   // Fill keeps its stroke spec.
-  assert.deepEqual(out[3].textStroke, spec.textStroke);
+  assert.deepEqual(out[out.length - 1].textStroke, spec.textStroke);
 });
 
 test('M700 expandGlyphTextShadowSpecs: pass-through cases stay identity', () => {
@@ -270,16 +285,25 @@ test('M700 RenderBatcher.push expands text-shadow copies; fill index returned', 
   assert.equal(built.drawCalls, 1, 'copies share page/program and merge into one draw');
 });
 
-test('M700 groupInstances expands text-shadow copies and keeps meta aligned', () => {
+test('M700/M1397 groupInstances expands text-shadow taps and keeps meta aligned', () => {
   const specs = [
     { kind: RENDER_KIND.BOX, rect: [0, 0, 5, 5], color: [1, 0, 0, 1] },
     glyphSpec({ textShadow: [{ x: 2, y: 0, blur: 1, color: [0, 0, 0, 1] }] }),
   ];
   const result = groupInstances(specs);
-  assert.equal(result.instanceCount, 3, 'box + shadow copy + fill');
-  assert.equal(result.count, 3);
-  closeArray(Array.from(result.instances.subarray(INSTANCE_STRIDE_FLOATS + OFF_POS, INSTANCE_STRIDE_FLOATS + OFF_POS + 4)), [11, 19, 22, 26], 0, 'copy blurred rect');
-  closeArray(Array.from(result.instances.subarray(2 * INSTANCE_STRIDE_FLOATS + OFF_POS, 2 * INSTANCE_STRIDE_FLOATS + OFF_POS + 4)), [10, 20, 20, 24], 0, 'fill rect');
+  const expected = 1 + TEXT_SHADOW_SPLAT_TAPS + 1;
+  assert.equal(result.instanceCount, expected, 'box + 24 Gaussian taps + fill');
+  assert.equal(result.count, expected);
+  // blur 1 => sigma 0.5, taps within radius 2*sigma = 1px of (10+2, 20).
+  for (let i = 1; i <= TEXT_SHADOW_SPLAT_TAPS; i += 1) {
+    const base = i * INSTANCE_STRIDE_FLOATS + OFF_POS;
+    const pos = Array.from(result.instances.subarray(base, base + 4));
+    closeArray(pos.slice(2), [20, 24], 0, `tap ${i}: natural quad size`);
+    assert.ok(Math.abs(pos[0] - 12) <= 1 + 1e-4 && Math.abs(pos[1] - 20) <= 1 + 1e-4,
+      `tap ${i}: offset inside Gaussian splat radius`);
+  }
+  const fillBase = (expected - 1) * INSTANCE_STRIDE_FLOATS + OFF_POS;
+  closeArray(Array.from(result.instances.subarray(fillBase, fillBase + 4)), [10, 20, 20, 24], 0, 'fill rect');
 });
 
 test('M700 shadow copy alpha multiplies fill alpha; stroke stays on fill only', () => {
@@ -318,23 +342,15 @@ test('M700 R2 P2-1: copies strip flat stroke aliases, fields-nested stroke, and 
   ];
   for (const [name, spec] of shapes) {
     const out = expandGlyphTextShadowSpecs(spec);
-    // M923: shapes carrying a paintable stroke spec additionally emit a
-    // hollow stroke-under-fill copy (index 1) before the fill; raw-bit
-    // shapes (no stroke payload, M923 normalizeTextStrokeSpec = null)
-    // keep the legacy [copy, fill] shape.
-    const expectStrokeCopy = !name.startsWith('raw ') && !name.startsWith('prepacked') && !name.startsWith('aPosSize');
-    assert.equal(out.length, expectStrokeCopy ? 3 : 2, `${name}: expands to copy(+stroke copy) + fill`);
+    // M1397: every shape emits one shadow tap + the fill identity; stroke is
+    // a single combined pass on the fill (no duplicate hollow stroke copy).
+    assert.equal(out.length, 2, `${name}: expands to copy + fill`);
     assert.equal(out[out.length - 1], spec, `${name}: fill spec identity preserved`);
-    if (expectStrokeCopy) {
-      const strokeFields = createInstanceFields(out[1]);
-      closeArray(strokeFields.aColor, [0, 0, 0, 0], 0, `${name}: stroke copy is hollow`);
-      assert.equal(strokeFields.aParams[3] & 64, 64, `${name}: stroke copy carries GLYPH_STROKE`);
-      assert.equal(strokeFields.aExtra[0], 2, `${name}: stroke copy width`);
-    }
     const copyFields = createInstanceFields(out[0]);
     assert.deepEqual(copyFields.aExtra, [0, 0, 0, 0], `${name}: copy aExtra zeroed`);
     assert.deepEqual(copyFields.aBorderColor, [0, 0, 0, 0], `${name}: copy border transparent`);
     assert.equal(copyFields.aParams[3] & 64, 0, `${name}: copy GLYPH_STROKE cleared`);
+    closeArray(copyFields.aPosSize.slice(2), [20, 24], 0, `${name}: copy keeps natural quad size`);
     // The fill still encodes its stroke (when the shape actually packs one).
     // Raw-bit shapes carry no stroke spec payload, so the M660 reconciliation
     // clears the bit on the fill too — only the copy clearing is asserted.
@@ -344,6 +360,11 @@ test('M700 R2 P2-1: copies strip flat stroke aliases, fields-nested stroke, and 
     if (!name.startsWith('raw ') && !name.startsWith('aPosSize') && name !== 'fields-nested flat aliases') {
       assert.equal(fillFields.aParams[3] & 64, 64, `${name}: fill keeps GLYPH_STROKE`);
     }
+    let strokeInstances = 0;
+    for (const s of out) {
+      if ((createInstanceFields(s).aParams[3] & 64) !== 0) strokeInstances += 1;
+    }
+    assert.ok(strokeInstances <= 1, `${name}: at most one GLYPH_STROKE pass`);
     // Original spec is not mutated by expansion.
     assert.equal(spec.textShadow, layer, `${name}: source spec untouched`);
   }

@@ -254,6 +254,7 @@ function sectionEntriesFromInput(input) {
         });
       } else {
         const kind = readSectionField(s, 'kind', i);
+        assertUint32(kind, `sections[${i}].kind`, AIR_ERROR_CODES.BAD_VALUE);
         const value = readSectionField(s, 'value', i);
         const auxRaw = readSectionField(s, 'aux', i);
         let enc;

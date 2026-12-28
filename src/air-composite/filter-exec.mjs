@@ -112,6 +112,11 @@ import {
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 import {
+  getSnapshotSourceMeta,
+  registerSnapshotSourceMeta,
+  unregisterSnapshotSourceMeta,
+} from './backdrop-blur-pass.mjs';
+import {
   buildFilterState,
   FILTER_MAX_OPS,
   isIdentityColorMatrix,
@@ -2688,22 +2693,56 @@ export function createElementFilterPass(options = {}) {
 
           let working;
           if (sourceTexture !== undefined && sourceTexture !== null) {
-            const srcW = callOpts.sourceWidth !== undefined ? Number(callOpts.sourceWidth) : (input && input.sourceWidth !== undefined ? Number(input.sourceWidth) : vpInfo.width);
-            const srcH = callOpts.sourceHeight !== undefined ? Number(callOpts.sourceHeight) : (input && input.sourceHeight !== undefined ? Number(input.sourceHeight) : vpInfo.height);
+            const rawSrcW = callOpts.sourceWidth !== undefined
+              ? Number(callOpts.sourceWidth)
+              : (input && typeof input === 'object' && input.sourceWidth !== undefined ? Number(input.sourceWidth) : undefined);
+            const rawSrcH = callOpts.sourceHeight !== undefined
+              ? Number(callOpts.sourceHeight)
+              : (input && typeof input === 'object' && input.sourceHeight !== undefined ? Number(input.sourceHeight) : undefined);
+            const srcW = rawSrcW !== undefined ? rawSrcW : vpInfo.width;
+            const srcH = rawSrcH !== undefined ? rawSrcH : vpInfo.height;
             const vw = srcW > 0 ? srcW : Math.max(1, rw);
             const vh = srcH > 0 ? srcH : Math.max(1, rh);
-            working = {
-              handle: null,
-              texture: sourceTexture,
-              uvRect: [
-                region[0] / vw,
-                1 - (region[1] + region[3]) / vh,
-                (region[0] + region[2]) / vw,
-                1 - region[1] / vh,
-              ],
-              logicalW: vw,
-              logicalH: vh,
-            };
+            // M1389: pooled snapshot textures carry bucket padding past the
+            // captured content (1000x900 copied at texel (0, 0) into a
+            // 1024x928 bucket; bottom-up content rows 0..contentHeight).
+            // Map the CSS-scaled region onto the content texels inside the
+            // texture instead of the padded size; exact-size textures
+            // (content === texture) reduce to the legacy formula.
+            const snapshotMeta = getSnapshotSourceMeta(sourceTexture);
+            const snapshotMetaMatches = snapshotMeta !== null
+              && (rawSrcW === undefined || rawSrcW === snapshotMeta.textureWidth)
+              && (rawSrcH === undefined || rawSrcH === snapshotMeta.textureHeight);
+            if (snapshotMetaMatches) {
+              const texW = snapshotMeta.textureWidth;
+              const texH = snapshotMeta.textureHeight;
+              const contentH = snapshotMeta.contentHeight;
+              working = {
+                handle: null,
+                texture: sourceTexture,
+                uvRect: [
+                  region[0] / texW,
+                  (contentH - (region[1] + region[3])) / texH,
+                  (region[0] + region[2]) / texW,
+                  (contentH - region[1]) / texH,
+                ],
+                logicalW: texW,
+                logicalH: texH,
+              };
+            } else {
+              working = {
+                handle: null,
+                texture: sourceTexture,
+                uvRect: [
+                  region[0] / vw,
+                  1 - (region[1] + region[3]) / vh,
+                  (region[0] + region[2]) / vw,
+                  1 - region[1] / vh,
+                ],
+                logicalW: vw,
+                logicalH: vh,
+              };
+            }
           } else {
             const snapHandle = acquireTracked(rw, rh);
             const savedVp = itemSaved.viewport || [0, 0, vpInfo.width || rw, vpInfo.height || rh];
@@ -3161,7 +3200,10 @@ export function createElementFilterPass(options = {}) {
     const saved = snapshotGLState(gl);
     try {
       callIf(gl, 'flush');
-      const handle = pool.acquire({ width: Math.ceil(vpInfo.width), height: Math.ceil(vpInfo.height), needDepth: false });
+      const contentWidth = Math.ceil(vpInfo.width);
+      const contentHeight = Math.ceil(vpInfo.height);
+      const handle = pool.acquire({ width: contentWidth, height: contentHeight, needDepth: false });
+      let contentCaptured = false;
       try {
         callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), handle.framebuffer);
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
@@ -3180,9 +3222,10 @@ export function createElementFilterPass(options = {}) {
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);
           gl.copyTexSubImage2D(
             enumOf(gl, 'TEXTURE_2D'), 0, 0, 0,
-            vpInfo.viewport[0], vpInfo.viewport[1], Math.ceil(vpInfo.width), Math.ceil(vpInfo.height),
+            vpInfo.viewport[0], vpInfo.viewport[1], contentWidth, contentHeight,
           );
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), null);
+          contentCaptured = true;
         } else {
           throw fail(
             ELEMENT_FILTER_ERROR_CODES.FBO_UNAVAILABLE,
@@ -3196,10 +3239,21 @@ export function createElementFilterPass(options = {}) {
         try { pool.release(handle); } catch { /* best-effort */ }
         throw err;
       }
+      if (contentCaptured) {
+        registerSnapshotSourceMeta(handle.texture, {
+          contentWidth,
+          contentHeight,
+          textureWidth: handle.width,
+          textureHeight: handle.height,
+          framebuffer: handle.framebuffer,
+        });
+      }
       const sourceTexture = handle.texture;
       const sourceWidth = handle.width;
       const sourceHeight = handle.height;
+      const sourceBounds = contentCaptured ? [0, 0, contentWidth, contentHeight] : [0, 0, handle.width, handle.height];
       const releaseSnapshot = () => {
+        unregisterSnapshotSourceMeta(handle.texture);
         try { pool.release(handle); } catch { /* best-effort */ }
       };
       const presentSegment = (presentCtx, presentOpts = {}) => {
@@ -3241,6 +3295,9 @@ export function createElementFilterPass(options = {}) {
         sourceTexture,
         sourceWidth,
         sourceHeight,
+        sourceBounds,
+        contentWidth: sourceBounds[2],
+        contentHeight: sourceBounds[3],
         viewport: vpInfo.viewport.slice(),
         snapshotFlushed: true,
         liveCanvas: true,

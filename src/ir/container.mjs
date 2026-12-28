@@ -240,6 +240,7 @@ export class IrContainer {
 
   _view(index, Ctor, alignBytes, label) {
     const meta = this.section(index);
+    checkRange(this.bytes, meta.byteOffset, meta.byteLength, label);
     const absOffset = this.byteOffset + meta.byteOffset;
     if (meta.byteOffset % alignBytes !== 0 || absOffset % Ctor.BYTES_PER_ELEMENT !== 0) {
       throw new RangeError(`${label}: byteOffset ${meta.byteOffset} is not ${Ctor.BYTES_PER_ELEMENT}-byte aligned`);
@@ -297,7 +298,8 @@ export function openContainer(arrayBuffer, options = {}) {
   const engineHash = r.u32();
   const fontProfileHash = r.u32();
   const sectionCount = r.u16();
-  r.u16();
+  const reserved = r.u16();
+  if (reserved !== 0) throw new Error(`openContainer: reserved header field at offset 26 must be 0, got ${reserved}`);
 
   if (headerSize % 4 !== 0) throw new Error(`openContainer: headerSize ${headerSize} is not 4-byte aligned`);
   if (headerSize < FIXED_HEADER_SIZE) throw new Error(`openContainer: headerSize ${headerSize} smaller than fixed header`);
@@ -321,6 +323,28 @@ export function openContainer(arrayBuffer, options = {}) {
     if (byteOffset < headerSize) throw new Error(`openContainer: section[${i}] byteOffset ${byteOffset} overlaps header/directory`);
     if (byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
       throw new Error(`openContainer: section[${i}] range [${byteOffset}, ${byteOffset + byteLength}) exceeds byteLength ${bytes.byteLength}`);
+    }
+    // P2-1 layering (SPEC §8.7.3): this generic guard checks the *declared*
+    // product only. Sections whose own deeper layer owns an exact expected
+    // stride must surface that layer's rejection instead of this generic
+    // message: SEC_STRINGS (0x0002) must have stride 0 (air1-pool-view /
+    // load-template), and the LK2 sections 0x0011..0x0013 must match their
+    // bake schemas (lk2-sections). Those shapes therefore fall through by
+    // default; every other section type stays fail-closed here. Explicit
+    // opt-outs (allowInconsistentStrideCount / validateStrideCount:false)
+    // still open any shape for callers that own the rejection themselves.
+    const deferToDeeperLayer =
+      sectionType === 0x0002 ? elementStride !== 0 : sectionType >= 0x0011 && sectionType <= 0x0013;
+    if (
+      elementStride > 0 &&
+      elementCount * elementStride !== byteLength &&
+      !deferToDeeperLayer &&
+      options.allowInconsistentStrideCount !== true &&
+      options.validateStrideCount !== false
+    ) {
+      throw new Error(
+        `openContainer: section[${i}] elementStride (${elementStride}) * elementCount (${elementCount}) = ${elementCount * elementStride} does not match byteLength ${byteLength} (expected elementCount * elementStride == byteLength)`,
+      );
     }
     sections.push({
       index: i,

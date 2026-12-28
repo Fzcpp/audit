@@ -27,6 +27,16 @@
  *     `options.svgResourceOf` / `getSvgResource` / `svgRegistry` inputs and
  *     caller `resourceMap` entries win over the assembly wiring.
  *
+ * Raster size contract (M1374): the registry entry width/height (and the
+ * decode request) come from `svgIntrinsicSizeOf` — explicit width/height
+ * attributes win, a single authored axis rescales through the viewBox
+ * aspect, otherwise the viewBox size — upscaled (never downscaled) to a
+ * definite CSS-pixel display width (`svgCssWidthPxOf`, via the style
+ * resolver or inline style) when larger. A node with neither size source
+ * fails closed with BAD_DIMENSIONS instead of a 0x0 raster. The initial
+ * registry dpr is `options.svg.dpr` when configured, else the assembly
+ * viewport dpr, else 1.
+ *
  * Frames are held (`reason: 'svg-pending'`, like images) while decodes are
  * in flight; a decode/upload failure fails frames closed with
  * `AirAssemblyError(SVG_DECODE_FAILED)` instead of drawing without the svg
@@ -194,6 +204,11 @@ export function createAssemblySvgResources(options = {}) {
       && (w < reqW || h < reqH)) {
       return { ...decoded, width: Math.max(w, reqW), height: Math.max(h, reqH) };
     }
+    // M1374: a degenerate (0x0 / missing / non-finite) bitmap report
+    // must stay degenerate so the raster cache rejects it as
+    // DECODE_FAILED and the entry fails closed. Padding it here would
+    // invent pixels that were never decoded and upload a blank
+    // texture under a ready/page stamp.
     return decoded;
   };
   const userResourceMap = opts.resourceMap;
@@ -220,7 +235,16 @@ export function createAssemblySvgResources(options = {}) {
       decodeImage,
       resolveStyle: resolver && typeof resolver.resolveNode === 'function' ? resolver : undefined,
       ...(cfg.maxEntries !== undefined ? { maxEntries: cfg.maxEntries } : {}),
-      ...(cfg.dpr !== undefined ? { dpr: cfg.dpr } : {}),
+      // M1374: fall back to the assembly viewport dpr (the caller in
+      // assembly.mjs always passes `viewport`) when options.svg.dpr is
+      // not configured, so a hi-dpr host rasterizes at display density
+      // instead of silently decoding every icon at dpr 1 and upscaling.
+      // An explicit svgOptions.dpr still wins.
+      ...(cfg.dpr !== undefined
+        ? { dpr: cfg.dpr }
+        : (opts.viewport && Number(opts.viewport.dpr) > 0 && Number.isFinite(Number(opts.viewport.dpr))
+          ? { dpr: Number(opts.viewport.dpr) }
+          : {})),
     });
   } catch (err) {
     throw airAssemblyError(
@@ -265,6 +289,7 @@ export function createAssemblySvgResources(options = {}) {
   let nextPage = SVG_PAGE_BASE;
   let decodedTotal = 0;
   let failedTotal = 0;
+  let uploadFailedTotal = 0;
   let lastError = null;
   const ensurePromises = new Map();
   const ensureRejected = new Set();
@@ -290,6 +315,14 @@ export function createAssemblySvgResources(options = {}) {
         const existing = mergedGet(key);
         if (existing && existing !== resource) continue;
       }
+      // M1374: never merge a pageless assembly svg resource. Upload
+      // failures recorded by prepareForRuntime leave textureRef/page
+      // unset; publishing it anyway lets the render plan fall back to
+      // page 0 (blank/black quad). Fail closed instead: the failure is
+      // surfaced via load()/failure() and frames are held/failed by
+      // the assembly svg-state gate.
+      if (resource.textureRef === undefined || resource.textureRef === null
+        || resource.page === undefined || resource.page === null) continue;
       if (!mergedHas(key)) mergedSet(key, resource);
     }
     // Prune keys whose entry left the ready set (invalidated/removed nodes).
@@ -307,6 +340,10 @@ export function createAssemblySvgResources(options = {}) {
   // Upload one decoded svg resource and stamp its page onto both the shared
   // resource object and the registry entry (entry stamping re-resolves the
   // resource through ensureEntry, mirroring boot's syncSvgEntryTexture).
+  // Returns false (and records an upload failure for load()/failure()) when
+  // the size is undeterminable or the pipeline upload throws — the caller
+  // (`syncDecodedEntries`) then keeps the pageless resource OUT of the
+  // merged render-plan map so no page-0 quad can be emitted for it.
   function prepareForRuntime(key, resource, entry) {
     if (!resource || typeof resource !== 'object') return false;
     if (resource.textureRef !== undefined && resource.textureRef !== null
@@ -317,7 +354,17 @@ export function createAssemblySvgResources(options = {}) {
       ? resource.naturalHeight : resource.height;
     const width = Math.round(Number(wRaw));
     const height = Math.round(Number(hRaw));
-    if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) return false;
+    // M1374: an undeterminable or non-finite upload size is an upload
+    // failure, not a silent skip — the resource would otherwise merge
+    // into the render-plan map with no textureRef/page and the plan's
+    // page-0 fallback draws a blank/black quad (or the renderer fails
+    // closed much later with no svg context). Record it so load()/
+    // sync()/failure() surface SVG_DECODE_FAILED like a decode failure.
+    if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+      uploadFailedTotal += 1;
+      lastError = `svg texture upload has invalid dimensions ${String(wRaw)}x${String(hRaw)} for ${key}`;
+      return false;
+    }
     const page = nextPage;
     try {
       texturePipeline.createImageTexture({
@@ -329,7 +376,14 @@ export function createAssemblySvgResources(options = {}) {
         filter: 'linear',
         wrap: 'clamp',
       });
-    } catch (_uploadError) {
+    } catch (uploadError) {
+      // M1374: the pipeline never registered this page, so the page id
+      // is not burned (nextPage only advances on success below) and a
+      // later sync() retries the same upload. Record the failure so
+      // load() reports ok:false and failure() fails frames closed
+      // instead of merging a pageless resource.
+      uploadFailedTotal += 1;
+      lastError = errorMessage(uploadError);
       return false;
     }
     nextPage += 1;
@@ -349,6 +403,23 @@ export function createAssemblySvgResources(options = {}) {
       prepareForRuntime(key, entry.resource, entry);
     }
     mergeReadyEntries();
+  }
+
+  // M1374: live upload-failure check (vs the cumulative
+  // `uploadFailedTotal` attempt counter in stats). A failed upload is
+  // retried by the next syncDecodedEntries(), so failure gating follows
+  // the *current* pageless-ready state: once a retry uploads the page,
+  // the failure clears. A ready entry whose resource still lacks
+  // textureRef/page after a sync attempt is an unresolved failure.
+  function hasUploadFailure() {
+    if (!registry || registry.disposed === true) return false;
+    for (const entry of registry.entries.values()) {
+      if (!entry || entry.status !== 'ready' || !entry.resource) continue;
+      const resource = entry.resource;
+      if (resource.textureRef === undefined || resource.textureRef === null
+        || resource.page === undefined || resource.page === null) return true;
+    }
+    return false;
   }
 
   // Timer service for the optional decode bound. Injected via
@@ -471,7 +542,9 @@ export function createAssemblySvgResources(options = {}) {
         });
       }
     }
-    return { pending, ready, error, entries };
+    // M1374: upload failures are surfaced in the summary so every
+    // load()/sync() caller sees them without reaching into getStats().
+    return { pending, ready, error, uploadFailed: uploadFailedTotal, entries };
   }
 
   function load() {
@@ -481,13 +554,13 @@ export function createAssemblySvgResources(options = {}) {
     if (ensurePromises.size === 0) {
       syncDecodedEntries();
       const summary = loadSummary();
-      return Promise.resolve({ ok: summary.error === 0, ...summary });
+      return Promise.resolve({ ok: summary.error === 0 && !hasUploadFailure(), ...summary });
     }
     return Promise.allSettled([...ensurePromises.values()]).then(() => {
       if (disposed) return { ok: false, disposed: true, ...loadSummary() };
       syncDecodedEntries();
       const summary = loadSummary();
-      return { ok: summary.error === 0 && ensureRejected.size === 0, ...summary };
+      return { ok: summary.error === 0 && ensureRejected.size === 0 && !hasUploadFailure(), ...summary };
     });
   }
 
@@ -509,7 +582,10 @@ export function createAssemblySvgResources(options = {}) {
     ensureResources();
     syncDecodedEntries();
     const summary = loadSummary();
-    return { ok: summary.error === 0, pendingPromises: [...ensurePromises.values()], ...summary };
+    // M1374: a failed texture upload must fail the sync closed (frames
+    // are held/failed by the caller on ok:false) instead of reporting
+    // an all-ready summary for pageless resources.
+    return { ok: summary.error === 0 && !hasUploadFailure(), pendingPromises: [...ensurePromises.values()], ...summary };
   }
 
   stampAssemblySvgBridge(merged, svgResourceOf);
@@ -528,8 +604,11 @@ export function createAssemblySvgResources(options = {}) {
         requested: summary.entries.length,
         loaded: summary.ready,
         pending: summary.pending + ensurePromises.size,
+        // M1374: `failed` counts decode failures; texture-upload
+        // failures are reported separately (and folded into failure()).
         failed: failedTotal,
         error: summary.error,
+        uploadFailed: uploadFailedTotal,
         decodedTotal,
         lastError,
         pages: [...registry.entries.values()]
@@ -538,7 +617,7 @@ export function createAssemblySvgResources(options = {}) {
       };
     },
     failure() {
-      if (failedTotal > 0 || ensureRejected.size > 0) {
+      if (failedTotal > 0 || ensureRejected.size > 0 || hasUploadFailure()) {
         return airAssemblyError(
           AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
           `createAir1RuntimeAssembly: inline svg decode failed: ${lastError || 'unknown error'}`,

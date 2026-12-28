@@ -1125,7 +1125,10 @@ export function resolvePseudoStates(pseudoStates, node) {
   }
   if (pseudoStates instanceof Map || (typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap)) {
     let v = pseudoStates.get(node);
-    if (v === undefined && node && node.nodeId !== undefined) v = pseudoStates.get(node.nodeId);
+    if (v === undefined && node && node.nodeId !== undefined) {
+      v = pseudoStates.get(node.nodeId);
+      if (v === undefined) v = pseudoStates.get(String(node.nodeId));
+    }
     return normalizeStateList(v);
   }
   if (typeof pseudoStates === 'object') {
@@ -1405,6 +1408,56 @@ function matchAttribute(simple, node) {
   }
 }
 
+const DISABLEABLE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTGROUP', 'OPTION', 'FIELDSET', 'OBJECT']);
+
+function tagUpper(node) {
+  try {
+    return String((node && node.tagName) || '').toUpperCase();
+  } catch {
+    return '';
+  }
+}
+
+function isInFirstLegendOf(node, fieldset) {
+  let par = parentNodeOf(node);
+  const seen = new Set([node]);
+  while (par && par !== fieldset && !seen.has(par)) {
+    seen.add(par);
+    if (isElementNode(par) && tagUpper(par) === 'LEGEND' && parentNodeOf(par) === fieldset) {
+      for (const c of childElements(fieldset)) {
+        if (tagUpper(c) === 'LEGEND') return c === par;
+      }
+      return false;
+    }
+    par = parentNodeOf(par);
+  }
+  return false;
+}
+
+function isEffectivelyDisabled(node, pseudoStates) {
+  if (resolvePseudoStates(pseudoStates, node).includes('disabled')) return true;
+  if (getAttribute(node, 'disabled') !== null || node.disabled === true) return true;
+  const tag = tagUpper(node);
+  let inOptgroupScope = tag === 'OPTION';
+  let cur = parentNodeOf(node);
+  const seen = new Set([node]);
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const curTag = tagUpper(cur);
+    if (curTag === 'SELECT') inOptgroupScope = false;
+    if (isElementNode(cur) && curTag === 'FIELDSET'
+      && (getAttribute(cur, 'disabled') !== null || cur.disabled === true)) {
+      if (!isInFirstLegendOf(node, cur)) return true;
+    }
+    if (inOptgroupScope && isElementNode(cur) && curTag === 'OPTGROUP'
+      && (getAttribute(cur, 'disabled') !== null || cur.disabled === true)) {
+      return true;
+    }
+    cur = parentNodeOf(cur);
+  }
+  return false;
+}
+
 function matchSimple(simple, node, pseudoStates, depth = 0) {
   if (depth > MAX_MATCH_DEPTH) return false;
   switch (simple.kind) {
@@ -1421,13 +1474,18 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
     case 'pseudo': {
       const name = simple.name;
       if (STATE_PSEUDOS.has(name)) return resolvePseudoStates(pseudoStates, node).includes(name);
-      if (name === 'disabled') return getAttribute(node, 'disabled') !== null || node.disabled === true;
-      if (name === 'enabled') {
-        const tag = String(node.tagName).toUpperCase();
-        if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTGROUP', 'OPTION', 'FIELDSET'].includes(tag)) return false;
-        return !(getAttribute(node, 'disabled') !== null || node.disabled === true);
+      if (name === 'disabled') {
+        if (!DISABLEABLE_TAGS.has(tagUpper(node))) return false;
+        return isEffectivelyDisabled(node, pseudoStates);
       }
-      if (name === 'checked') return getAttribute(node, 'checked') !== null || node.checked === true;
+      if (name === 'enabled') {
+        if (!DISABLEABLE_TAGS.has(tagUpper(node))) return false;
+        return !isEffectivelyDisabled(node, pseudoStates);
+      }
+      if (name === 'checked') {
+        return getAttribute(node, 'checked') !== null || node.checked === true
+          || resolvePseudoStates(pseudoStates, node).includes('checked');
+      }
       if (name === 'first-child') return elementIndex(node) === 1;
       if (name === 'last-child') {
         const p = parentNodeOf(node);

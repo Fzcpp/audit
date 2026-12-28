@@ -481,10 +481,14 @@ export function splitTopLevelCss(text, delimiter) {
   return parts;
 }
 
-/** Parse a declaration block (`a: 1px; b: red !important`) into normalized declarations. */
+/**
+ * Parse a declaration block (`a: 1px; b: red !important`) into normalized declarations.
+ * Block comments are removed first with the same quote/url-preserving rules as
+ * `stripCssComments`, so inline `style` strings parse identically to stylesheet rule blocks.
+ */
 export function parseCssDeclarations(blockText) {
   const out = [];
-  const segments = splitTopLevelCss(blockText, ';');
+  const segments = splitTopLevelCss(stripCssComments(blockText), ';');
   for (const segment of segments) {
     const entry = segment.trim();
     if (!entry) continue;
@@ -534,7 +538,7 @@ export function parseCssDeclarations(blockText) {
     let value = entry.slice(colon + 1).trim();
     if (!prop || !value) continue;
     let important = false;
-    const imp = /^(.*?)\s*!\s*important\s*$/i.exec(value);
+    const imp = /^([\s\S]*?)\s*!\s*important\s*$/i.exec(value);
     if (imp) {
       value = imp[1].trim();
       important = true;

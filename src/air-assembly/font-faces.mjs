@@ -33,6 +33,16 @@
  *     default family (in face declaration order) so per-code-point coverage fallback visits every
  *     configured face without requiring a duplicated `fontFamilies` list.
  *
+ *   - CSS `@font-face` shaped descriptors are also accepted: `parseFontFaceCss(cssText, bytesByUrl?)` /
+ *     `fontFaceDescriptorFromCssRule(rule, bytesByUrl?)` convert raw CSS text / declaration objects
+ *     (`font-family`, `src`, `font-weight`, `font-style`, `unicode-range`) into the descriptor shape
+ *     above, selecting one clean `url` via `pickFontFaceSource` (`FONT_SRC_FORMAT_PRIORITY`:
+ *     woff2 > woff > truetype > opentype > embedded-opentype > svg, then unformatted, then unknown
+ *     formats; `local()` entries never yield a URL). Malformed rules (missing family/src) are skipped
+ *     without throwing. Normalized faces carry the selected `url`/`format`, the raw `src` string and
+ *     the ordered candidate `urls`; `options.bytesByUrl` (Map or plain object) supplies inline bytes
+ *     for URL descriptors when `bytes` is absent.
+ *
  * Full CSS family lists: air-runtime now preserves complete CSS family lists natively (`fontFamilyList` /
  * `fontFamilyCss` + `parseFontFamilyList`), so no side-table re-encoding is needed. `encodeFontFamilySideTableValue`
  * is retained as a pure helper for callers that still keep parity with legacy double-parse behavior; single
@@ -147,6 +157,286 @@ export function normalizeFaceStyle(value, label, fallback = 'normal') {
     if (text === 'normal' || text === 'italic' || text === 'oblique') return text;
   }
   throw invalid(`${label}.style must be 'normal', 'italic' or 'oblique', got ${describeBadValue(value)}`);
+}
+
+export const FONT_SRC_FORMAT_PRIORITY = Object.freeze([
+  'woff2', 'woff', 'truetype', 'opentype', 'embedded-opentype', 'svg',
+]);
+
+const SRC_ITEM_RE = /^\s*(local|url|format|tech)\s*\(/i;
+
+function readCssFunctionArgument(text, start) {
+  let depth = 1;
+  let quote = null;
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote !== null) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return { raw: text.slice(start, i), next: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function unquoteCssToken(raw) {
+  const text = String(raw).trim();
+  if (text === '') return '';
+  const quote = text[0];
+  if ((quote === '"' || quote === "'") && text.length >= 2 && text[text.length - 1] === quote) {
+    return text.slice(1, -1).replace(/\\(.)/g, '$1');
+  }
+  return text.replace(/\\(.)/g, '$1');
+}
+
+export function parseFontFaceSrc(srcValue) {
+  const out = [];
+  if (typeof srcValue !== 'string' || srcValue.trim() === '') return out;
+  let rest = srcValue;
+  while (rest.length > 0) {
+    const match = SRC_ITEM_RE.exec(rest);
+    if (!match) {
+      const comma = rest.indexOf(',');
+      if (comma < 0) break;
+      rest = rest.slice(comma + 1);
+      continue;
+    }
+    const kind = match[1].toLowerCase();
+    const argStart = match[0].length;
+    const parsed = readCssFunctionArgument(rest, argStart);
+    if (parsed === null) break;
+    let format = null;
+    let tech = null;
+    let end = parsed.next;
+    let tail = rest.slice(end);
+    for (;;) {
+      const tailMatch = SRC_ITEM_RE.exec(tail);
+      if (!tailMatch) break;
+      const tailParsed = readCssFunctionArgument(tail, tailMatch[0].length);
+      if (tailParsed === null) break;
+      const tailKind = tailMatch[1].toLowerCase();
+      if (tailKind === 'format') format = unquoteCssToken(tailParsed.raw).trim().toLowerCase();
+      else if (tailKind === 'tech') tech = unquoteCssToken(tailParsed.raw).trim().toLowerCase();
+      else break;
+      end += tailParsed.next;
+      tail = rest.slice(end);
+    }
+    const value = unquoteCssToken(parsed.raw).trim();
+    if (kind === 'url' && value !== '') out.push({ kind, url: value, format, tech });
+    else if (kind === 'local' && value !== '') out.push({ kind, local: value, format, tech });
+    const comma = rest.indexOf(',', end);
+    if (comma < 0) break;
+    rest = rest.slice(comma + 1);
+  }
+  return out;
+}
+
+export function pickFontFaceSource(srcValue) {
+  const items = parseFontFaceSrc(srcValue);
+  const urls = items.filter((item) => item.kind === 'url');
+  if (urls.length === 0) return null;
+  for (let rank = 0; rank < FONT_SRC_FORMAT_PRIORITY.length; rank += 1) {
+    const wanted = FONT_SRC_FORMAT_PRIORITY[rank];
+    const hit = urls.find((item) => item.format === wanted);
+    if (hit) return { url: hit.url, format: hit.format, tech: hit.tech ?? null, rank };
+  }
+  const bare = urls.find((item) => item.format === null);
+  if (bare) return { url: bare.url, format: null, tech: bare.tech ?? null, rank: FONT_SRC_FORMAT_PRIORITY.length };
+  const first = urls[0];
+  return { url: first.url, format: first.format, tech: first.tech ?? null, rank: FONT_SRC_FORMAT_PRIORITY.length + 1 };
+}
+
+function firstStringValue(obj, keys) {
+  for (const key of keys) {
+    const value = tryGet(obj, key);
+    if (value === HOSTILE_GET) return HOSTILE_GET;
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+}
+
+function bytesForUrl(bytesByUrl, url) {
+  if (!bytesByUrl || typeof url !== 'string' || url === '') return null;
+  try {
+    if (bytesByUrl instanceof Map) return bytesByUrl.get(url) ?? null;
+    if (isPlainObject(bytesByUrl)) return bytesByUrl[url] ?? null;
+  } catch (_err) {
+    return null;
+  }
+  return null;
+}
+
+export function fontFaceDescriptorFromCssRule(rule, bytesByUrl) {
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return null;
+  const familyValue = firstStringValue(rule, ['font-family', 'fontFamily', 'family', 'name']);
+  if (familyValue === HOSTILE_GET || familyValue === undefined) return null;
+  let familyNames;
+  try {
+    familyNames = parseFontFamilyList(familyValue);
+  } catch (_err) {
+    return null;
+  }
+  const family = familyNames && familyNames.length > 0 ? String(familyNames[0]).trim() : '';
+  if (family === '') return null;
+  const srcValue = firstStringValue(rule, ['src', 'source']);
+  const pick = typeof srcValue === 'string' ? pickFontFaceSource(srcValue) : null;
+  const urls = typeof srcValue === 'string'
+    ? parseFontFaceSrc(srcValue).filter((item) => item.kind === 'url').map((item) => item.url)
+    : [];
+  let inlineBytes = null;
+  for (const key of ['bytes', 'fontBytes', 'data']) {
+    const value = tryGet(rule, key);
+    if (value === HOSTILE_GET) return null;
+    if (value !== undefined && value !== null) { inlineBytes = binaryBytes(value); break; }
+  }
+  if (!inlineBytes && pick) inlineBytes = binaryBytes(bytesForUrl(bytesByUrl, pick.url));
+  const weightRaw = tryGet(rule, 'font-weight');
+  const styleRaw = tryGet(rule, 'font-style');
+  const unicodeRaw = tryGet(rule, 'unicode-range');
+  const stretchRaw = tryGet(rule, 'font-stretch');
+  const faceIndexRaw = tryGet(rule, 'faceIndex');
+  if (weightRaw === HOSTILE_GET || styleRaw === HOSTILE_GET || unicodeRaw === HOSTILE_GET
+    || stretchRaw === HOSTILE_GET || faceIndexRaw === HOSTILE_GET) return null;
+  const descriptor = {
+    family,
+    weight: weightRaw !== undefined && weightRaw !== null ? weightRaw : rule.weight,
+    style: styleRaw !== undefined && styleRaw !== null ? styleRaw : rule.style,
+    faceIndex: faceIndexRaw,
+  };
+  if (inlineBytes) descriptor.bytes = inlineBytes;
+  if (unicodeRaw !== undefined && unicodeRaw !== null) descriptor.unicodeRange = unicodeRaw;
+  else if (rule.unicodeRange !== undefined) descriptor.unicodeRange = rule.unicodeRange;
+  if (stretchRaw !== undefined && stretchRaw !== null) descriptor.stretch = stretchRaw;
+  else if (rule.stretch !== undefined) descriptor.stretch = rule.stretch;
+  if (pick) {
+    descriptor.url = pick.url;
+    descriptor.format = pick.format;
+    descriptor.src = srcValue;
+    descriptor.urls = urls;
+  }
+  return descriptor;
+}
+
+function skipCssComment(text, start) {
+  const end = text.indexOf('*/', start + 2);
+  return end < 0 ? text.length : end + 2;
+}
+
+function findFontFaceAtRule(text, from) {
+  let idx = from;
+  while (idx < text.length) {
+    const ch = text[idx];
+    if (ch === '/' && text[idx + 1] === '*') { idx = skipCssComment(text, idx); continue; }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      idx += 1;
+      while (idx < text.length) {
+        if (text[idx] === '\\') { idx += 2; continue; }
+        if (text[idx] === quote) { idx += 1; break; }
+        idx += 1;
+      }
+      continue;
+    }
+    if (ch === '@' && idx + 10 <= text.length
+      && text.slice(idx, idx + 10).toLowerCase() === '@font-face') return idx;
+    idx += 1;
+  }
+  return -1;
+}
+
+function splitCssDeclarations(body) {
+  const chunks = [];
+  let current = '';
+  let quote = null;
+  let depth = 0;
+  for (let idx = 0; idx < body.length; idx += 1) {
+    const ch = body[idx];
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\' && idx + 1 < body.length) { current += body[idx + 1]; idx += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+    if (ch === '\\' && idx + 1 < body.length) { current += ch + body[idx + 1]; idx += 1; continue; }
+    if (ch === '/' && body[idx + 1] === '*') {
+      current += ' ';
+      idx = skipCssComment(body, idx) - 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    if (ch === ';' && depth === 0) { chunks.push(current); current = ''; continue; }
+    current += ch;
+  }
+  chunks.push(current);
+  return chunks;
+}
+
+export function parseFontFaceCss(cssText, bytesByUrl, opts) {
+  const out = [];
+  if (typeof cssText !== 'string' || cssText.length === 0) return out;
+  const requireUsableSource = !opts || opts.requireUsableSource !== false;
+  let i = 0;
+  const len = cssText.length;
+  while (i < len) {
+    const at = findFontFaceAtRule(cssText, i);
+    if (at < 0) break;
+    let j = at + '@font-face'.length;
+    while (j < len) {
+      if (/\s/.test(cssText[j])) { j += 1; continue; }
+      if (cssText[j] === '/' && cssText[j + 1] === '*') { j = skipCssComment(cssText, j); continue; }
+      break;
+    }
+    if (cssText[j] !== '{') { i = at + 1; continue; }
+    let depth = 1;
+    let k = j + 1;
+    let quote = null;
+    while (k < len && depth > 0) {
+      const ch = cssText[k];
+      if (quote !== null) {
+        if (ch === '\\') { k += 2; continue; }
+        if (ch === quote) quote = null;
+        k += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; k += 1; continue; }
+      if (ch === '/' && cssText[k + 1] === '*') {
+        k = skipCssComment(cssText, k);
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') depth -= 1;
+      k += 1;
+    }
+    if (depth !== 0) break;
+    const body = cssText.slice(j + 1, k - 1);
+    const rule = {};
+    for (const chunk of splitCssDeclarations(body)) {
+      const colon = chunk.indexOf(':');
+      if (colon < 0) continue;
+      const prop = chunk.slice(0, colon).trim().toLowerCase();
+      const val = chunk.slice(colon + 1).trim().replace(/\s*!important\s*$/i, '');
+      if (prop !== '' && val !== '') rule[prop] = val;
+    }
+    const descriptor = fontFaceDescriptorFromCssRule(rule, bytesByUrl);
+    i = k;
+    if (descriptor === null) continue;
+    const hasUsableSource = descriptor.bytes !== undefined
+      || (typeof descriptor.url === 'string' && descriptor.url !== '');
+    if (requireUsableSource && !hasUsableSource) continue;
+    out.push(descriptor);
+  }
+  return out;
 }
 
 function normalizeFaceIndex(value, label) {
@@ -603,26 +893,42 @@ export function filterFacesForCodePoint(faces, codePoint) {
   }
 }
 
-function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fontFaces') {
+function resolveDescriptorBytes(raw, bytesByUrl) {
+  const rawBytes = raw.bytes !== undefined
+    ? raw.bytes
+    : (raw.fontBytes !== undefined ? raw.fontBytes : raw.data);
+  const direct = binaryBytes(rawBytes);
+  if (direct && direct.byteLength > 0) return direct;
+  const pick = pickFontFaceSource(raw.src !== undefined ? raw.src : raw.source);
+  if (pick) {
+    const fromMap = binaryBytes(bytesForUrl(bytesByUrl, pick.url));
+    if (fromMap && fromMap.byteLength > 0) return fromMap;
+  }
+  return direct;
+}
+
+function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fontFaces', bytesByUrl) {
   const label = `${labelPrefix}[${index}]`;
   if (!isPlainObject(raw)) {
     throw invalid(`${label} must be an object face descriptor { family, bytes, weight?, style?, faceIndex? }`);
   }
-  const family = normalizeFaceFamily(raw.family !== undefined ? raw.family : raw.fontFamily, label);
-  const rawBytes = raw.bytes !== undefined
-    ? raw.bytes
-    : (raw.fontBytes !== undefined ? raw.fontBytes : raw.data);
-  const bytes = binaryBytes(rawBytes);
+  const familySource = raw.family !== undefined ? raw.family
+    : (raw.fontFamily !== undefined ? raw.fontFamily
+      : (raw['font-family'] !== undefined ? raw['font-family'] : raw.name));
+  const family = normalizeFaceFamily(familySource, label);
+  const bytes = resolveDescriptorBytes(raw, bytesByUrl);
   if (!bytes || bytes.byteLength === 0) {
     throw invalid(`${label}.bytes must be non-empty binary data (Uint8Array, ArrayBuffer or view)`);
   }
-  const weightRaw = raw.weight !== undefined ? raw.weight : raw.fontWeight;
+  const weightRaw = raw.weight !== undefined ? raw.weight
+    : (raw.fontWeight !== undefined ? raw.fontWeight : raw['font-weight']);
   const weightRangeRaw = raw.weightRange !== undefined
     ? raw.weightRange
     : (raw.fontWeightRange !== undefined ? raw.fontWeightRange : weightRaw);
   const weightRange = normalizeFaceWeightRange(weightRangeRaw, label, defaults.weightRange ?? defaults.weight);
   const styleParsed = normalizeFaceStyleAngle(
-    raw.style !== undefined ? raw.style : raw.fontStyle,
+    raw.style !== undefined ? raw.style
+      : (raw.fontStyle !== undefined ? raw.fontStyle : raw['font-style']),
     label,
     defaults.style,
   );
@@ -633,6 +939,10 @@ function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fo
     ? DEFAULT_UNICODE_RANGE
     : normalizeUnicodeRange(unicodeRaw, `${label}.unicodeRange`);
   const faceIndex = normalizeFaceIndex(raw.faceIndex !== undefined ? raw.faceIndex : raw.index, label);
+  const stretchRaw = raw.stretch !== undefined ? raw.stretch : raw['font-stretch'];
+  const srcValue = raw.src !== undefined ? raw.src : raw.source;
+  const srcItems = typeof srcValue === 'string' ? parseFontFaceSrc(srcValue) : [];
+  const srcPick = typeof srcValue === 'string' ? pickFontFaceSource(srcValue) : null;
   return Object.freeze({
     family,
     familyKey: family.toLowerCase(),
@@ -643,9 +953,13 @@ function normalizeFaceDescriptor(raw, index, defaults, labelPrefix = 'options.fo
     style: styleParsed.style,
     styleAngle: styleParsed.angle,
     unicodeRange,
-    stretch: normalizeStretchValue(raw.stretch),
+    stretch: normalizeStretchValue(stretchRaw),
     faceIndex,
     bytes,
+    url: srcPick ? srcPick.url : (typeof raw.url === 'string' && raw.url.trim() !== '' ? raw.url.trim() : null),
+    format: srcPick ? srcPick.format : (typeof raw.format === 'string' && raw.format.trim() !== '' ? raw.format.trim().toLowerCase() : null),
+    src: typeof srcValue === 'string' ? srcValue : null,
+    urls: srcItems.filter((item) => item.kind === 'url').map((item) => item.url),
     sizePx: defaults.sizePx,
     sourceIndex: index,
   });
@@ -705,13 +1019,18 @@ function normalizeFamilyDescriptor(entry, index, defaults) {
         {
           family: names[0],
           bytes: rawBytes,
-          weight: entry.weight !== undefined ? entry.weight : entry.fontWeight,
+          weight: entry.weight !== undefined ? entry.weight
+            : (entry.fontWeight !== undefined ? entry.fontWeight : entry['font-weight']),
           weightRange: entry.weightRange !== undefined ? entry.weightRange : entry.fontWeightRange,
-          style: entry.style !== undefined ? entry.style : entry.fontStyle,
+          style: entry.style !== undefined ? entry.style
+            : (entry.fontStyle !== undefined ? entry.fontStyle : entry['font-style']),
+          src: entry.src !== undefined ? entry.src : entry.source,
+          url: entry.url,
+          format: entry.format,
           unicodeRange: entry.unicodeRange !== undefined
             ? entry.unicodeRange
             : (entry['unicode-range'] !== undefined ? entry['unicode-range'] : entry.unicodeRanges),
-          stretch: entry.stretch,
+          stretch: entry.stretch !== undefined ? entry.stretch : entry['font-stretch'],
           faceIndex: entry.faceIndex !== undefined ? entry.faceIndex : entry.index,
         },
         0,
@@ -747,7 +1066,8 @@ export function normalizeFontFaceOptions(options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const hasFontFaces = opts.fontFaces !== undefined && opts.fontFaces !== null;
   const hasFontFamilies = opts.fontFamilies !== undefined && opts.fontFamilies !== null;
-  if (!hasFontFaces && !hasFontFamilies) return null;
+  const hasFontFaceCss = typeof opts.fontFaceCss === 'string' && opts.fontFaceCss.trim() !== '';
+  if (!hasFontFaces && !hasFontFamilies && !hasFontFaceCss) return null;
 
   const defaultWeightRange = normalizeFaceWeightRange(opts.defaultFontWeight, 'options.defaultFontWeight', 400);
   const defaults = {
@@ -759,13 +1079,22 @@ export function normalizeFontFaceOptions(options = {}) {
     style: normalizeFaceStyleAngle(opts.defaultFontStyle, 'options.defaultFontStyle', 'normal').style,
   };
 
+  const bytesByUrl = opts.bytesByUrl !== undefined ? opts.bytesByUrl : null;
   const faces = [];
+  if (typeof opts.fontFaceCss === 'string' && opts.fontFaceCss.trim() !== '') {
+    const cssFaces = parseFontFaceCss(opts.fontFaceCss, bytesByUrl);
+    for (let i = 0; i < cssFaces.length; i += 1) {
+      const descriptor = cssFaces[i];
+      if (!descriptor.bytes) continue;
+      faces.push(normalizeFaceDescriptor(descriptor, i, defaults, 'options.fontFaceCss', bytesByUrl));
+    }
+  }
   if (hasFontFaces) {
     if (!Array.isArray(opts.fontFaces)) {
       throw invalid('options.fontFaces must be an array of face descriptors');
     }
     for (let i = 0; i < opts.fontFaces.length; i += 1) {
-      faces.push(normalizeFaceDescriptor(opts.fontFaces[i], i, defaults));
+      faces.push(normalizeFaceDescriptor(opts.fontFaces[i], i, defaults, 'options.fontFaces', bytesByUrl));
     }
   }
 

@@ -39,6 +39,15 @@
  * color option becomes a root color override that is actually serialized
  * (replacing any authored/resolved root color), so the key color segment
  * always matches the baked root color. Empty means no concrete root color.
+ * When the root declares a concrete `fill` paint (resolved style fill first,
+ * then inline style / fill attribute, with `currentColor` resolved through
+ * the effective root color or an explicit variant color), the variant id
+ * also carries `|f=<encoded fill>` so different fill colors never share one
+ * entry's bitmap — the baked raster depends on the full resolved fill color
+ * (M1393: paint color alpha is baked as the paired `*-opacity` property, so
+ * alpha-only differences are part of the fill identity too). The segment is
+ * omitted when the root declares no fill, keeping the historic key shape
+ * (SVG's default black fill then applies).
  * A variant whose color (explicit or derived) contains `var(...)` is
  * keyed by the resolved color when the variant's `customProps` scope (or
  * the inline ancestor scope) resolves it, and the entry stores that
@@ -134,7 +143,7 @@
 
 import { createSvgRasterCache, SvgRasterError } from './raster-cache.mjs';
 import {
-  rootEffectiveColor, resolvedStyleSignature,
+  rootEffectiveColor, rootEffectiveFill, resolvedStyleSignature,
   mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue,
   svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
 } from './serialize.mjs';
@@ -295,6 +304,18 @@ function rootColorFor(node, resolveStyle, customProps) {
   }
 }
 
+// M1393: resolved root fill paint for variant identity. Mirrors the
+// serializer's root fill resolution (currentColor resolved through the
+// effective root color or an explicit variant color) so the key segment
+// tracks exactly what the raster bakes; '' when the root declares no fill.
+function rootFillFor(node, resolveStyle, customProps, colorOverride) {
+  try {
+    return rootEffectiveFill(node, { resolveStyle, customProps, colorOverride });
+  } catch {
+    return '';
+  }
+}
+
 // M742-r2 P2-1: deterministic fingerprint of the effective var() scope
 // a variant bakes against. The scope is built exactly like
 // serializeSvgNode's boot scope (inline ancestors above the svg root,
@@ -365,7 +386,7 @@ function encodeKeySegment(value) {
   }
 }
 
-function needsDiscriminator(encodedColor, encodedScope, widthStr, heightStr, dprStr) {
+function needsDiscriminator(encodedColor, encodedScope, encodedFill, widthStr, heightStr, dprStr) {
   // The historic id `WxH@DPR|color[|scope]` is ambiguous iff a segment can
   // be re-read as another segment: that requires a literal '|' in the
   // color (color/scope boundary), a literal '&'/'=' that lets a scope
@@ -378,16 +399,22 @@ function needsDiscriminator(encodedColor, encodedScope, widthStr, heightStr, dpr
   // fingerprints always contain '&'/'=' by construction and therefore
   // always carry the discriminator suffix (see variantIdFor). Lone
   // surrogates are percent-encoded above (%uXXXX) and contain no
-  // separators.
+  // separators. M1393: a non-empty fill segment (`|f=<encoded>`) always
+  // carries the discriminator so its boundary stays unambiguous next to a
+  // crafted color or scope segment.
   if (encodedScope) return true;
+  if (encodedFill) return true;
   if (/[|&=@x]/.test(encodedColor)) return true;
   if (/[|&=@x]/.test(widthStr) || /[|&=@x]/.test(heightStr)) return true;
   if (/[|&=@x]/.test(dprStr)) return true;
   return false;
 }
 
-function variantDiscriminator(widthStr, heightStr, dprStr, encodedColor, encodedScope) {
+function variantDiscriminator(widthStr, heightStr, dprStr, encodedColor, encodedScope, encodedFill) {
   const parts = [widthStr, heightStr, dprStr, encodedColor, encodedScope];
+  // Only fill-bearing variants (M1393) extend the tuple; fill-less variants
+  // keep their pre-M1393 discriminator spelling byte-identically.
+  if (encodedFill) parts.push(encodedFill);
   return parts.map((p) => `${p.length}:${p}`).join('|');
 }
 
@@ -649,6 +676,7 @@ export function createSvgResourceRegistry(options = {}) {
     const h = spec.height === null ? 'auto' : String(spec.height);
     const encodedColor = encodeKeySegment(spec.color);
     const scope = spec.scopeKey || '';
+    const encodedFill = spec.fillKey ? encodeKeySegment(spec.fillKey) : '';
     const dprStr = String(spec.dpr);
     // M742-r2 P2-1: a non-empty effective scope always contributes its
     // fingerprint, so the same authored color token under two scopes
@@ -657,12 +685,18 @@ export function createSvgResourceRegistry(options = {}) {
     // pre-M742 key shape for plain variants.
     let base = `${w}x${h}@${dprStr}|${encodedColor}`;
     if (scope) base += `|${scope}`;
+    // M1393: a concrete root fill paint adds its own resolved identity so
+    // different fill colors (including alpha-only variants, since paint
+    // alpha is baked into the raster's paired *-opacity property) never
+    // share one entry; omitted when the root declares no fill.
+    if (encodedFill) base += `|f=${encodedFill}`;
     // M1318: append the length-prefixed discriminator whenever the plain
     // concatenation could be re-read as a different (size, dpr, color,
-    // scope) tuple (scoped variants always; plain variants keep their
-    // historic ids, including lone-surrogate colors via encodeKeySegment).
-    if (needsDiscriminator(encodedColor, scope, w, h, dprStr)) {
-      base += `|${variantDiscriminator(w, h, dprStr, encodedColor, scope)}`;
+    // scope, fill) tuple (scoped/filled variants always; plain variants
+    // keep their historic ids, including lone-surrogate colors via
+    // encodeKeySegment).
+    if (needsDiscriminator(encodedColor, scope, encodedFill, w, h, dprStr)) {
+      base += `|${variantDiscriminator(w, h, dprStr, encodedColor, scope, encodedFill)}`;
     }
     return base;
   }
@@ -674,6 +708,7 @@ export function createSvgResourceRegistry(options = {}) {
       height: size ? size.height : null,
       dpr: defaultDpr,
       color: rootColorFor(node, resolveStyle),
+      fillKey: rootFillFor(node, resolveStyle),
       explicitColor: null,
       customProps: null,
       scopeKey: '',
@@ -785,14 +820,20 @@ export function createSvgResourceRegistry(options = {}) {
     }
     const explicitWidth = v.width !== null && v.width !== undefined;
     const explicitHeight = v.height !== null && v.height !== undefined;
+    const fillKey = rootFillFor(
+      node,
+      resolveStyle,
+      customProps,
+      explicitColor !== null ? color : undefined,
+    );
     if (explicitWidth !== explicitHeight) {
       const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
       return {
-        width: scaled.width, height: scaled.height, dpr, color, explicitColor, customProps, scopeKey,
+        width: scaled.width, height: scaled.height, dpr, color, fillKey, explicitColor, customProps, scopeKey,
       };
     }
     return {
-      width, height, dpr, color, explicitColor, customProps, scopeKey,
+      width, height, dpr, color, fillKey, explicitColor, customProps, scopeKey,
     };
   }
 

@@ -623,6 +623,120 @@ function bakeCurrentColor(value, color) {
   return out;
 }
 
+// M1393: paint channels whose CSS color alpha rides a paired *-opacity
+// property. `currentColor` (or a resolved external paint) with alpha < 1 is
+// split into an opaque rgb() carrier plus that alpha, so the standalone paint
+// attribute stays a three-channel color every SVG paint parser accepts and
+// the alpha is applied exactly once when the raster is composited: the
+// renderer's SVG quad tint is `[1, 1, 1, opacity]` (render-plan) and the
+// fragment shader premultiplies the sampled straight-alpha texel once.
+const PAINT_ALPHA_PROPS = Object.freeze({
+  fill: 'fill-opacity',
+  stroke: 'stroke-opacity',
+  'stop-color': 'stop-opacity',
+  'flood-color': 'flood-opacity',
+});
+
+function splitTopLevelSlash(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      if (depth === 0) return -1;
+      depth -= 1;
+    } else if (ch === '/' && depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parsePaintAlphaToken(raw) {
+  if (raw === null || raw === undefined) return 1;
+  const text = String(raw).trim();
+  if (!text) return 1;
+  if (text.endsWith('%')) {
+    const n = Number(text.slice(0, -1));
+    return Number.isFinite(n) ? clamp01(n / 100) : null;
+  }
+  const n = Number(text);
+  return Number.isFinite(n) ? clamp01(n) : null;
+}
+
+function hslChannelsToOpaqueRgb(parts) {
+  const parseDeg = (raw) => Number(String(raw).toLowerCase().replace(/deg$/, ''));
+  const parsePct = (raw) => Number(String(raw).endsWith('%') ? String(raw).slice(0, -1) : raw);
+  const h = parseDeg(parts[0]);
+  const s = parsePct(parts[1]) / 100;
+  const l = parsePct(parts[2]) / 100;
+  if (![h, s, l].every(Number.isFinite)) return null;
+  const hue = ((h % 360) + 360) % 360 / 360;
+  const sat = clamp01(s);
+  const lig = clamp01(l);
+  const q = lig <= 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+  const p = 2 * lig - q;
+  const chan = (t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const toByte = (v) => Math.round(clamp01(v) * 255);
+  if (sat === 0) {
+    const gray = toByte(lig);
+    return `rgb(${gray}, ${gray}, ${gray})`;
+  }
+  return `rgb(${toByte(chan(hue + 1 / 3))}, ${toByte(chan(hue))}, ${toByte(chan(hue - 1 / 3))})`;
+}
+
+/**
+ * Split a CSS paint color carrying alpha < 1 into an opaque rgb()/hex
+ * spelling plus the numeric alpha. Returns null for opaque or unsupported
+ * spellings (the caller then keeps the baked value verbatim).
+ */
+function splitOpaquePaintColor(color) {
+  if (typeof color !== 'string') return null;
+  const s = color.trim();
+  const fn = /^(rgba?|hsla?)\((.*)\)$/i.exec(s);
+  if (fn) {
+    const kind = fn[1].toLowerCase();
+    const inner = fn[2];
+    const slashAt = splitTopLevelSlash(inner);
+    let channelsRaw = inner;
+    let alphaRaw = null;
+    if (slashAt >= 0) {
+      channelsRaw = inner.slice(0, slashAt);
+      alphaRaw = inner.slice(slashAt + 1);
+    }
+    const parts = channelsRaw.trim().split(/\s*,\s*|\s+/).filter(Boolean);
+    if (slashAt < 0 && parts.length === 4) alphaRaw = parts.pop();
+    if (parts.length !== 3) return null;
+    const alpha = parsePaintAlphaToken(alphaRaw);
+    if (alpha === null || alpha >= 0.9995) return null;
+    const opaque = kind.startsWith('rgb')
+      ? `rgb(${parts[0]}, ${parts[1]}, ${parts[2]})`
+      : hslChannelsToOpaqueRgb(parts);
+    return opaque === null ? null : { opaque, alpha };
+  }
+  const hex = /^#([0-9a-f]{4}|[0-9a-f]{8})$/i.exec(s);
+  if (hex) {
+    const h = hex[1];
+    const alpha = h.length === 8
+      ? parseInt(h.slice(6, 8), 16) / 255
+      : parseInt(`${h[3]}${h[3]}`, 16) / 255;
+    if (alpha >= 0.9995) return null;
+    const opaque = h.length === 8
+      ? `#${h.slice(0, 6)}`
+      : `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+    return { opaque, alpha };
+  }
+  return null;
+}
+
 function tagLowerOf(node) {
   // M910: hostile getters on `_tagLower`/`tagName`/`nodeName` degrade to ''.
   let lower = undefined;
@@ -3117,6 +3231,97 @@ export function rootEffectiveColor(node, options = {}) {
 }
 
 /**
+ * Effective authored/resolved root `fill` paint of an <svg> node, mirroring
+ * the root fill resolution serializeElement applies (resolved style fill
+ * first, then inline style, then presentation attribute; an inherited-only
+ * resolver value does not outrank an authored fill attribute). `currentColor`
+ * tokens resolve against the node's effective root color — or the caller's
+ * `colorOverride` (e.g. a registry variant's explicit color) — so the value
+ * captures the concrete baked paint including any CSS color alpha. Returns
+ * '' when the root declares no concrete fill: SVG's default black fill then
+ * applies and the variant key's color segment alone identifies the bake.
+ * @param {object} node
+ * @param {{resolveStyle?: *, customProps?: object|Map, colorOverride?: string}} [options]
+ * @returns {string}
+ */
+export function rootEffectiveFill(node, options = {}) {
+  if (!node || typeof node !== 'object') return '';
+  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+  const ctx = {
+    resolveStyle,
+    width: null,
+    height: null,
+    color: null,
+    usesXlink: false,
+    derived: { width: null, height: null },
+  };
+  let resolved = null;
+  try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
+  let inlineDecls = [];
+  try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
+  let attrs;
+  try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
+  const varScope = customScopeFor(node, null);
+  if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
+    for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
+  }
+  for (const d of inlineDecls) {
+    if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
+  }
+  mergeCustomPropsIntoScope(varScope, options && options.customProps);
+  const resolveVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
+    ? resolveVarTokens(value, varScope)
+    : value);
+  const sanitizeFill = (raw) => {
+    if (raw === null || raw === undefined) return null;
+    const v = resolveVarsIn(raw);
+    if (v === null || v === undefined) return null;
+    return sanitizeResolvedPresentationValue('fill', v);
+  };
+  const attrFill = attrs.has('fill') ? attrs.get('fill').value : null;
+  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+    ? resolved[RESOLVED_DIRECT_CASCADES]
+    : null;
+  let ownFill = resolved && resolved.fill !== undefined
+    ? sanitizeFill(resolved.fill)
+    : null;
+  if (ownFill !== null
+    && directCascades !== null
+    && !directCascades.has('fill')
+    && attrFill !== null) {
+    ownFill = null;
+  }
+  if (ownFill === null) ownFill = sanitizeFill(declValue(inlineDecls, 'fill'));
+  if (ownFill === null) ownFill = attrFill !== null ? sanitizeFill(attrFill) : null;
+  if (ownFill === null) return '';
+  const low = ownFill.trim().toLowerCase();
+  if (low === 'inherit' || low === 'unset' || low === 'initial') return '';
+  if (/currentcolor/i.test(ownFill)) {
+    const override = options && typeof options.colorOverride === 'string'
+      ? options.colorOverride.trim()
+      : '';
+    const overrideLow = override.toLowerCase();
+    const color = override !== ''
+      && overrideLow !== 'currentcolor' && overrideLow !== 'inherit'
+      && overrideLow !== 'unset' && overrideLow !== 'initial'
+      ? override
+      : rootEffectiveColor(node, {
+        resolveStyle,
+        customProps: options && options.customProps,
+      });
+    if (!color || color.toLowerCase() === 'currentcolor') {
+      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
+    }
+    const colorLow = color.trim().toLowerCase();
+    if (colorLow === 'inherit' || colorLow === 'unset' || colorLow === 'initial') {
+      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
+    }
+    return bakeCurrentColor(ownFill, color);
+  }
+  return ownFill;
+}
+
+/**
  * Deterministic signature of the resolved computed style serializeSvgNode
  * would apply to one element, or '' when no resolveStyle is configured.
  * @param {object} node
@@ -3387,6 +3592,24 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       ? effectiveColor
       : null);
 
+  // M1393: paint values that carry color alpha (a CSS `fill: currentColor`
+  // resolved against a translucent root color, or a resolved external
+  // `fill: rgba(...)`) keep an opaque rgb() carrier; the alpha is recorded
+  // per element and folded into the paired *-opacity channel below. Authored
+  // attribute / inline-style rgba paints without currentColor are untouched.
+  const syntheticPaintAlpha = new Map();
+  const bakePaintChannel = (prop, value, splitResolvedAlpha) => {
+    const src = String(value ?? '');
+    if (PAINT_ALPHA_PROPS[prop] === undefined) return bakeCurrentColor(src, effectiveColor);
+    const baked = bakeCurrentColor(src, effectiveColor);
+    const fromCurrentColor = /currentcolor/i.test(src) && baked !== src;
+    if (!fromCurrentColor && splitResolvedAlpha !== true) return baked;
+    const split = splitOpaquePaintColor(baked);
+    if (split === null) return baked;
+    syntheticPaintAlpha.set(prop, split.alpha);
+    return split.opaque;
+  };
+
   const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
   if (resolved) {
@@ -3437,7 +3660,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
           const attrEntry = attrs.get(prop);
           if (!attrEntry || attrEntry.value.trim() === safe) continue;
         }
-        v = bakeCurrentColor(safe, effectiveColor);
+        v = PAINT_ALPHA_PROPS[prop] !== undefined
+          ? bakePaintChannel(prop, safe, true)
+          : bakeCurrentColor(safe, effectiveColor);
       }
       if (v === '') continue;
       overrides.set(prop, v);
@@ -3556,7 +3781,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       // emits (`2` -> `1`, `50%` -> `0.5`).
       attrEntry.value = OPACITY_PROPS.has(prop)
         ? fmtNum(parseOpacityValue(substituted))
-        : bakeCurrentColor(folded, effectiveColor);
+        : bakePaintChannel(prop, folded, false);
     } else {
       attrs.delete(prop);
     }
@@ -3667,7 +3892,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (BAKE_PROPS.has(propLower)) {
       const safeInline = sanitizeResolvedPresentationValue(propLower, resolveVarsIn(d.value));
       if (safeInline === null) return null;
-      return { prop: d.prop, value: bakeCurrentColor(safeInline, effectiveColor), important: d.important };
+      return { prop: d.prop, value: bakePaintChannel(propLower, safeInline, false), important: d.important };
     }
     // M742-r2 P2-2: inline opacity-family declarations get the same
     // substitution plus a numeric clamp, clamped to the same [0,1]
@@ -3710,7 +3935,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (entry && !overrides.has(propName)) {
       const safeAttr = sanitizeResolvedPresentationValue(propName, resolveVarsIn(entry.value));
       if (safeAttr === null) attrs.delete(propName);
-      else entry.value = bakeCurrentColor(safeAttr, effectiveColor);
+      else entry.value = bakePaintChannel(propName, safeAttr, false);
     }
   }
   // M742-r2 P2-2: authored opacity presentation attributes
@@ -3754,9 +3979,55 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       entry.value = sub;
     }
   }
+  // Fold synthetic paint alpha into the paired *-opacity channel. The paired
+  // opacity inherits down the standalone tree, so a child that declares its
+  // own opaque paint cancels an ancestor's baked color alpha (color alpha
+  // belongs to the paint value, not to the inherited *-opacity property);
+  // track the paint alpha and CSS *-opacity in effect for children.
+  const prevPaintState = ctx.paintState || null;
+  const nextPaintState = {};
+  for (const paintProp of Object.keys(PAINT_ALPHA_PROPS)) {
+    const opacityProp = PAINT_ALPHA_PROPS[paintProp];
+    const prevEntry = prevPaintState && prevPaintState[paintProp]
+      ? prevPaintState[paintProp]
+      : null;
+    const prevAlpha = prevEntry ? prevEntry.alpha : undefined;
+    const prevCssOpacity = prevEntry ? prevEntry.cssOpacity : 1;
+    const hasSynthetic = syntheticPaintAlpha.has(paintProp);
+    const inlinePaint = winningInlineDecl(finalInlineDecls, paintProp);
+    const ownPaint = overrides.has(paintProp) || inlinePaint !== null || attrs.has(paintProp);
+    const overrideOpacity = overrides.has(opacityProp)
+      ? parseOpacityValue(overrides.get(opacityProp))
+      : null;
+    const inlineOpacity = winningInlineDecl(finalInlineDecls, opacityProp);
+    const inlineOpacityValue = inlineOpacity ? parseOpacityValue(inlineOpacity.value) : null;
+    const attrOpacity = attrs.has(opacityProp)
+      ? parseOpacityValue(attrs.get(opacityProp).value)
+      : null;
+    const ownCssOpacity = overrideOpacity !== null
+      ? overrideOpacity
+      : (inlineOpacityValue !== null ? inlineOpacityValue : attrOpacity);
+    const nextAlpha = hasSynthetic
+      ? syntheticPaintAlpha.get(paintProp)
+      : (ownPaint ? undefined : prevAlpha);
+    const nextCssOpacity = ownCssOpacity !== null ? ownCssOpacity : prevCssOpacity;
+    const prevProduct = (prevAlpha === undefined ? 1 : prevAlpha) * prevCssOpacity;
+    const nextProduct = (nextAlpha === undefined ? 1 : nextAlpha) * nextCssOpacity;
+    const alphaActive = hasSynthetic || (prevAlpha !== undefined && prevAlpha < 1);
+    if (alphaActive && Math.abs(nextProduct - prevProduct) > 1e-6) {
+      const value = fmtNum(nextProduct);
+      if (inlineOpacity) inlineOpacity.value = value;
+      else overrides.set(opacityProp, value);
+    }
+    if (nextAlpha !== undefined || nextCssOpacity !== 1) {
+      nextPaintState[paintProp] = { alpha: nextAlpha, cssOpacity: nextCssOpacity };
+    }
+  }
   // Per-element var scope for children (custom props inherit down).
   const prevVarScope = ctx.varScope;
+  const prevPaintStateCtx = ctx.paintState;
   ctx.varScope = varScope;
+  ctx.paintState = nextPaintState;
   for (const [prop, v] of overrides) {
     const existing = attrs.get(prop);
     if (existing) existing.value = v;
@@ -3889,6 +4160,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   } finally {
     ancestors.delete(node);
     ctx.varScope = prevVarScope;
+    ctx.paintState = prevPaintStateCtx;
   }
   if (nestedViewport && inner) {
     inner = `<g transform="${escapeAttr(matrixTransformAttr(nestedViewport.matrix))}">`
@@ -4079,6 +4351,9 @@ export function serializeSvgNode(svgNode, options = {}) {
     usesXlink: false,
     derived,
     varScope: bootScope,
+    // M1393: inherited paint alpha / CSS *-opacity state for currentColor
+    // paint splits (see serializeElement).
+    paintState: null,
     // M1007: >0 while serializing children of a `display:none` element.
     // Non-root elements are omitted before recursing, so this stays 0 in
     // practice; it is the belt-and-suspenders guard serializeChildNode

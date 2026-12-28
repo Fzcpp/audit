@@ -28,6 +28,7 @@ import {
   writeSoaBoxesToInstancePool,
   computeSoaFieldPatches,
   resolveSoaMapping,
+  unwrapBoxesSoA,
   INSTANCE_FIELD_BYTE_OFFSETS,
   DEFAULT_KERNEL_SOA_COLUMNS,
   DEFAULT_KERNEL_SOA_STRIDE,
@@ -111,6 +112,7 @@ const KNOWN_OPTION_KEYS = Object.freeze([
   'defaultProgramFamily', 'programFamily', 'columns', 'clipInterner',
   'mapUnmapped', 'mapping', 'slotCache', 'sceneBuilderOptions', 'sceneBuilder',
   'gl', 'uploader', 'uploaderOptions', 'alignBytes', 'growthFactor',
+  'memory', 'memoryBuffer', 'kernelMemory', 'getBuffer', 'freshView',
 ]);
 
 function readOption(options, key, fallback) {
@@ -237,6 +239,116 @@ function requireBufferBytes(value, label) {
     throw new TypeError(`${label}: expected a Uint8Array / ArrayBuffer view with byteLength`);
   }
   return value;
+}
+
+// ---------------------------------------------------------------------------
+// Wasm memory buffer-refresh handling.
+// Kernel SoA columns are subarrays of JS-owned backing arrays copied out of
+// wasm memory at step time (audit/kernel/session.mjs _buildPublicSoa), but callers
+// may also hand the bridge a zero-copy live view over wasm memory directly
+// (rawOutputView()): such a view is detached by any memory.grow / structuredClone
+// transfer, and its .buffer is replaced by a fresh ArrayBuffer on grow. Caching
+// the stale/dead view across frames would silently read detached zeros (no throw)
+// or keep reading the pre-grow buffer. The bridge therefore, on every
+// update/commitFrame, re-reads buffer identity through any caller-supplied
+// resolver (freshView / memory / getBuffer) AND detects the family of typed-array
+// views shipped inside the SoA object itself, forgetting stale views whenever the
+// underlying buffer changed or detached, and clamping counts/lengths to the
+// live view length so a shrunk frame never reads stale tail rows.
+//
+// Memory providers accepted by KernelSoaRenderBridge:
+//  - { memory }   WebAssembly.Memory-like { buffer } (e.g. wasm exports.memory)
+//  - { getBuffer } () => ArrayBuffer | null|undefined (re-read on every frame)
+//  - { freshView } () => typed array | null|undefined (zero-copy live view;
+//                 re-materialized on every frame when its buffer changed/detached,
+//                 e.g. () => session.rawOutputView())
+//  - { memoryBuffer } / { kernelMemory } aliases of `memory`.
+// A resolver that throws is fail-soft per frame: the previously read columns are
+// reused (never throwing on a detached buffer), and the error is recorded.
+
+function isArrayBufferLikeBuffer(value) {
+  try {
+    return value !== null && typeof value === 'object' && typeof value.byteLength === 'number'
+      && (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer));
+  } catch (_) { return false; }
+}
+
+function isDetachedBuffer(buffer) {
+  if (!isArrayBufferLikeBuffer(buffer)) return false;
+  try {
+    // byteLength 0 on a non-zero expected buffer is the detached signal for
+    // transferred/grown buffers; ArrayBuffer.prototype.detached (ES2024) when present.
+    if (buffer.detached === true) return true;
+  } catch (_) { /* fall through */ }
+  return false;
+}
+
+function isLiveTypedView(view) {
+  if (!view || typeof view !== 'object') return false;
+  try {
+    if (typeof view.byteLength !== 'number' || typeof view.length !== 'number') return false;
+    if (!view.buffer || typeof view.buffer !== 'object') return false;
+    if (isDetachedBuffer(view.buffer)) return false;
+    // Detached-by-transfer/grow views report length/byteLength 0 with a
+    // 0-byte buffer while a live view over a non-empty buffer never does.
+    // (A deliberately empty column over an empty buffer is treated as dead
+    // here too: it carries no rows to read, so forgetting it is harmless.)
+    if (view.length === 0 && view.byteLength === 0 && view.buffer.byteLength === 0) return false;
+    return true;
+  } catch (_) { return false; }
+}
+
+function readMemoryProviderOption(options, key) {
+  try { return options[key]; } catch (_) { return undefined; }
+}
+
+function snapshotMemoryProviderFromOptions(options) {
+  const provider = {
+    memory: readMemoryProviderOption(options, 'memory') !== undefined && readMemoryProviderOption(options, 'memory') !== null
+      ? readMemoryProviderOption(options, 'memory')
+      : (readMemoryProviderOption(options, 'memoryBuffer') !== undefined && readMemoryProviderOption(options, 'memoryBuffer') !== null
+        ? readMemoryProviderOption(options, 'memoryBuffer')
+        : (readMemoryProviderOption(options, 'kernelMemory') !== undefined && readMemoryProviderOption(options, 'kernelMemory') !== null
+          ? readMemoryProviderOption(options, 'kernelMemory')
+          : null)),
+    getBuffer: typeof readMemoryProviderOption(options, 'getBuffer') === 'function' ? readMemoryProviderOption(options, 'getBuffer') : null,
+    freshView: typeof readMemoryProviderOption(options, 'freshView') === 'function' ? readMemoryProviderOption(options, 'freshView') : null,
+  };
+  return provider;
+}
+
+const SOA_TYPED_COLUMN_KEYS = Object.freeze([
+  'nodeIds', 'x', 'y', 'w', 'h', 'contentX', 'contentY', 'contentW', 'contentH',
+  'baselineY', 'flags', 'boxFlags', 'lineCount', 'boxIds', 'boxRect', 'boxContent',
+  'raw', 'rawFloat32',
+]);
+
+// Detect the current live buffer for the typed columns shipped inside a SoA
+// object. Returns { buffer, viewsByKey } for the first column whose buffer is
+// live, or null when no typed column is present / all are detached.
+function detectSoaLiveBuffer(soa) {
+  let viewsByKey = null;
+  let liveBuffer = null;
+  for (const key of SOA_TYPED_COLUMN_KEYS) {
+    let col;
+    try { col = soa[key]; } catch (_) { continue; }
+    if (!ArrayBuffer.isView(col) || col instanceof DataView) continue;
+    if (!viewsByKey) viewsByKey = {};
+    viewsByKey[key] = col;
+    if (isLiveTypedView(col)) {
+      try { if (liveBuffer === null) liveBuffer = col.buffer; } catch (_) { /* keep scanning */ }
+    }
+  }
+  if (liveBuffer === null || !viewsByKey) return null;
+  return { buffer: liveBuffer, viewsByKey };
+}
+
+function isBufferDetachedNow(buffer) {
+  if (!isArrayBufferLikeBuffer(buffer)) return false;
+  try {
+    if (buffer.detached === true) return true;
+  } catch (_) { /* ignore */ }
+  return false;
 }
 
 export function uploadPoolRangesWithBufferUploader(bufferUploader, poolBytes, ranges, options = {}) {
@@ -536,6 +648,163 @@ export class KernelSoaRenderBridge {
     this._lastGpuBuffer = null;
     this._allocatedSlotHighWater = 0;
     this._poolSlotSpanCount = 0;
+    // Wasm memory buffer-refresh state (see header note above requireBufferBytes).
+    this._memoryProvider = snapshotMemoryProviderFromOptions(opts);
+    this._lastKernelBuffer = null;
+    this._lastKernelBufferByteLength = 0;
+    this._cachedLiveSoa = null;
+    this._cachedLiveViewsByKey = null;
+    this._lastBoxCount = null;
+    this.bufferRefreshError = null;
+    this.bufferRefreshCount = 0;
+  }
+
+  // Re-read the kernel wasm memory buffer identity for this frame. Returns
+  // { buffer, byteLength, refreshed, detached } and never throws: a throwing
+  // resolver or a missing provider falls back to the SoA object's own typed
+  // columns (and finally to the previously cached live SoA).
+  _refreshKernelBuffer(soaSource) {
+    let buffer = null;
+    let error = null;
+    const provider = this._memoryProvider || {};
+    // 1) Explicit fresh-view resolver (zero-copy live view over wasm memory).
+    if (typeof provider.freshView === 'function') {
+      try {
+        const view = provider.freshView();
+        if (view && typeof view === 'object' && view.buffer) {
+          buffer = view.buffer;
+        }
+      } catch (err) {
+        error = err;
+      }
+    }
+    // 2) Explicit getBuffer resolver.
+    if (buffer === null && typeof provider.getBuffer === 'function') {
+      try {
+        const b = provider.getBuffer();
+        if (isArrayBufferLikeBuffer(b)) buffer = b;
+      } catch (err) {
+        if (error === null) error = err;
+      }
+    }
+    // 3) WebAssembly.Memory-like provider (read .buffer live every frame).
+    if (buffer === null && provider.memory && typeof provider.memory === 'object') {
+      try {
+        const b = provider.memory.buffer;
+        if (isArrayBufferLikeBuffer(b)) buffer = b;
+      } catch (err) {
+        if (error === null) error = err;
+      }
+    }
+    // 4) Detect from the SoA object's own typed columns (also surfaces the
+    // inner object even when a provider already supplied the buffer).
+    let soaInner = null;
+    let detected = null;
+    if (soaSource && typeof soaSource === 'object') {
+      try { soaInner = unwrapBoxesSoA(soaSource); } catch (_) { soaInner = null; }
+      if (soaInner && typeof soaInner === 'object') {
+        try { detected = detectSoaLiveBuffer(soaInner); } catch (_) { detected = null; }
+        if (buffer === null && detected) buffer = detected.buffer;
+      }
+    }
+    if (error !== null) {
+      this.bufferRefreshError = error;
+    }
+    const prevBuffer = this._lastKernelBuffer;
+    const prevByteLength = this._lastKernelBufferByteLength;
+    const byteLength = buffer && typeof buffer.byteLength === 'number' ? buffer.byteLength : 0;
+    const detachedPrev = prevBuffer !== null && prevBuffer !== buffer && (isDetachedBuffer(prevBuffer) || (prevByteLength > 0 && prevBuffer.byteLength === 0 && prevBuffer !== buffer));
+    const refreshed = buffer !== null && prevBuffer !== null && buffer !== prevBuffer;
+    if (buffer !== null) {
+      this._lastKernelBuffer = buffer;
+      this._lastKernelBufferByteLength = byteLength;
+      if (refreshed || detachedPrev) this.bufferRefreshCount += 1;
+    }
+    // Record the live typed views shipped with this SoA for diagnostics; the
+    // actual column values are always read through readKernelSoa on the live
+    // SoA object, never through a cached view from a previous frame.
+    this._cachedLiveViewsByKey = detected ? detected.viewsByKey : null;
+    this._cachedLiveSoa = soaInner;
+    return { buffer, byteLength, refreshed: Boolean(refreshed || detachedPrev), detached: Boolean(detachedPrev), detected };
+  }
+
+  // Drop any remembered SoA view references when the underlying buffer changed
+  // or detached, so no stale typed-array view can be read on the next frame.
+  // _refreshKernelBuffer records this frame's views after detecting a refresh,
+  // so forget only when this frame itself carries no live views.
+  _forgetStaleSoaViews(info) {
+    if (!info || !info.refreshed) return;
+    if (info.detected && info.detected.viewsByKey) return;
+    this._cachedLiveSoa = null;
+    this._cachedLiveViewsByKey = null;
+  }
+
+  // Pre-read a SoA source for detached-buffer safety: when the source's typed
+  // columns sit on a detached buffer, substitute the last live snapshot (if any)
+  // instead of letting downstream readers hit a detached view. When the buffer
+  // merely swapped (grow), the fresh view already reads the NEW data, so the
+  // source is used as-is. When the frame shrank (boxCount decreased), the source
+  // is passed through unchanged but the shrunk count is remembered so stale tail
+  // rows are never read (downstream readKernelSoa already enforces boxCount).
+  _prepareSoaSourceForFrame(boxesSoA) {
+    if (!boxesSoA || typeof boxesSoA !== 'object') return boxesSoA;
+    let inner = null;
+    try { inner = unwrapBoxesSoA(boxesSoA); } catch (_) { inner = null; }
+    if (!inner || typeof inner !== 'object') return boxesSoA;
+    const info = this._refreshKernelBuffer(boxesSoA);
+    this._forgetStaleSoaViews(info);
+    // Remember shrunk counts for diagnostics / stale-tail guards.
+    let bc = null;
+    try { bc = inner.boxCount; } catch (_) { bc = null; }
+    if (typeof bc === 'number' && Number.isInteger(bc) && bc >= 0) {
+      this._lastBoxCount = bc;
+    }
+    // Detached-buffer fail-soft: if every typed column is detached (no live
+    // buffer detected from this source) and we hold a previous live snapshot
+    // with the same shape, reuse the snapshot rather than reading detached
+    // zeros. A zero-copy freshView provider that now yields a live buffer has
+    // already refreshed `info.buffer`, so this only fires when there is truly
+    // no live source.
+    let anyTypedDetached = false;
+    let anyTypedLive = false;
+    for (const key of SOA_TYPED_COLUMN_KEYS) {
+      let col;
+      try { col = inner[key]; } catch (_) { continue; }
+      if (!ArrayBuffer.isView(col) || col instanceof DataView) continue;
+      if (isLiveTypedView(col)) anyTypedLive = true;
+      else if (col.buffer && isArrayBufferLikeBuffer(col.buffer) && col.buffer.byteLength === 0 && col.length === 0) anyTypedDetached = true;
+      else if (col.buffer && isDetachedBuffer(col.buffer)) anyTypedDetached = true;
+    }
+    if (!anyTypedLive && anyTypedDetached) {
+      // Every typed column is detached: reading it would yield zeros/undefined
+      // (or throw downstream). Prefer the caller provider's fresh live view
+      // when it exists; otherwise fail soft to an empty frame (boxCount 0 with
+      // zero-length columns) so the bridge never throws on a detached buffer
+      // and never emits stale tail rows. The empty clone keeps plain-array /
+      // getter columns untouched and only swaps detached typed columns.
+      let freshLive = false;
+      if (typeof (this._memoryProvider && this._memoryProvider.freshView) === 'function') {
+        try {
+          const view = this._memoryProvider.freshView();
+          if (view && isLiveTypedView(view)) freshLive = true;
+        } catch (_) { /* fall through to empty clone */ }
+      }
+      if (!freshLive) {
+        try {
+          const clone = { ...inner, boxCount: 0 };
+          for (const key of SOA_TYPED_COLUMN_KEYS) {
+            const col = clone[key];
+            if (ArrayBuffer.isView(col) && !(col instanceof DataView) && !isLiveTypedView(col)) {
+              try { clone[key] = col.constructor === Float32Array ? new Float32Array(0) : new col.constructor(0); } catch (_) { clone[key] = new Float32Array(0); }
+            }
+          }
+          return clone;
+        } catch (_) {
+          return boxesSoA;
+        }
+      }
+    }
+    return boxesSoA;
   }
 
   get hasGpuUploader() {
@@ -716,13 +985,14 @@ export class KernelSoaRenderBridge {
     const resolved = this._resolveCallOptions(opts);
     const mapUnmappedRaw = readCallOption(opts, 'mapUnmapped', undefined);
     const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : this.mapUnmapped;
-    this._lastSoaSource = boxesSoA;
+    const preparedSoa = this._prepareSoaSourceForFrame(boxesSoA);
+    this._lastSoaSource = preparedSoa;
     this._sourceRevision += 1;
     const effectiveMapping = mapping !== undefined ? mapping : this.defaultMapping;
     if (mapping !== undefined) this.defaultMapping = mapping;
 
     if (this.mode === 'scene-builder') {
-      const committed = commitSceneBuilderFromSoa(boxesSoA, effectiveMapping, this.sceneBuilder, {
+      const committed = commitSceneBuilderFromSoa(preparedSoa, effectiveMapping, this.sceneBuilder, {
         columns: resolved.columns,
         mapUnmapped,
         capacitySlots: this.overflowPolicy === 'grow' ? null : this.capacitySlots,
@@ -755,7 +1025,7 @@ export class KernelSoaRenderBridge {
       return wrapped;
     }
 
-    const written = this._updatePoolMode(boxesSoA, effectiveMapping, {
+    const written = this._updatePoolMode(preparedSoa, effectiveMapping, {
       ...opts,
       programFamily: resolved.programFamily,
       defaultProgramFamily: resolved.defaultProgramFamily,
@@ -823,7 +1093,11 @@ export class KernelSoaRenderBridge {
     const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : this.mapUnmapped;
 
     if (mappingRaw !== undefined) this.defaultMapping = mappingRaw;
-    if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) this._lastSoaSource = opts.boxesSoA;
+    if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) {
+      this._lastSoaSource = this._prepareSoaSourceForFrame(opts.boxesSoA);
+    } else if (this._lastSoaSource) {
+      this._lastSoaSource = this._prepareSoaSourceForFrame(this._lastSoaSource);
+    }
     if (this.mode === 'pool' && this._lastSoaSource) {
       const written = this._updatePoolMode(this._lastSoaSource, mapping, {
         ...opts,

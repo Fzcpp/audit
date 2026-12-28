@@ -131,7 +131,13 @@ function internalValidatePackage(source, options, label) {
   const opts = options || {};
   const expectedVersion = opts.expectedVersion === undefined ? undefined : opts.expectedVersion;
   const container = openContainer(source, expectedVersion === undefined ? {} : { expectedVersion });
+  const sourceBuffer = container.buffer;
+  const sourceByteOffset = container.byteOffset;
+  const sourceByteLength = container.byteLength;
   const bytes = container.bytes;
+  // Non-4-aligned sub-view sources are rejected downstream by the view
+  // constructors (decodeStringPool / container views) with an alignment
+  // RangeError; aligned sources keep the zero-copy path untouched.
   if (bytes.byteLength !== container.byteLength) {
     throw new RangeError(`${label}: input byteLength mismatch`);
   }
@@ -435,6 +441,9 @@ function internalValidatePackage(source, options, label) {
 
   return {
     container,
+    sourceBuffer,
+    sourceByteOffset,
+    sourceByteLength,
     pool,
     stringCount,
     slotsU32,
@@ -613,6 +622,9 @@ function buildStateDescriptor(ctx, stateDirIndex, localStateIndex) {
 function buildSlotDescriptor(ctx, slotIdx, localSlotIndex) {
   const meta = ctx.slotDecodedMeta[slotIdx];
   const sb = slotIdx * SLOT_U32_FIELDS;
+  // 槽位描述符保持可变纯对象：air1-runtime-bridge 等消费者会在自己打开的副本上
+  // 挂载 contentByteOffset 或覆写 byteOffset；每次 open 都从源重建描述符，
+  // 因此单次打开的改写不会污染后续挂载的默认值。
   return {
     index: slotIdx,
     slotIndex: slotIdx,
@@ -672,7 +684,7 @@ function buildTemplateDescriptor(ctx, templateIndex, options) {
     states[i] = buildStateDescriptor(ctx, meta.statePatchStart + i, i);
   }
 
-  return {
+  return Object.freeze({
     templateIndex,
     templateId: meta.templateId,
     templateKeyU32: meta.templateKeyU32,
@@ -705,16 +717,16 @@ function buildTemplateDescriptor(ctx, templateIndex, options) {
     },
     slots,
     states,
-    sourceBuffer: ctx.container.buffer,
-    sourceByteOffset: ctx.container.byteOffset,
-    sourceByteLength: ctx.container.byteLength,
+    sourceBuffer: ctx.sourceBuffer,
+    sourceByteOffset: ctx.sourceByteOffset,
+    sourceByteLength: ctx.sourceByteLength,
     schemaHash: ctx.container.schemaHash,
     engineHash: ctx.container.engineHash,
     fontProfileHash: ctx.container.fontProfileHash,
     formatVersion: ctx.container.formatVersion,
     specVersion: SPEC_VERSION,
     stringPool: ctx.pool,
-  };
+  });
 }
 
 function resolveTemplateIndex(ctx, options, label) {

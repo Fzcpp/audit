@@ -601,6 +601,24 @@ function assembleSharedPlan(soa, entries, meta, options) {
   };
 }
 
+// Columns metadata actually applied to a read: an explicit options.columns always wins; otherwise
+// mirror the source-level `columns` map readKernelSoa accepts (plain SoA or { boxesSoA } wrapper).
+function sourceColumnsMap(source) {
+  try {
+    if (!source || typeof source !== 'object') return undefined;
+    const direct = source.columns;
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
+    const nested = source.boxesSoA;
+    if (nested && typeof nested === 'object') {
+      const inner = nested.columns;
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) return inner;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
   const opts = requireDrawOptionsObject(options, 'buildDrawPlanFromSoa: options');
   const normalizedSoaOpt = readDrawOption(opts, 'normalizedSoa', 'options');
@@ -641,7 +659,7 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
   assembled.slotConflicts = resolved.slotConflicts;
   assembled.overflowKeys = overflowKeys;
   assembled.getPoolSlotForKey = (k) => (assembled.slotMap.has(k) ? assembled.slotMap.get(k) : null);
-  assembled.columns = columnsOpt;
+  assembled.columns = columnsOpt !== undefined ? columnsOpt : sourceColumnsMap(boxesSoA);
   return assembled;
 }
 
@@ -786,6 +804,13 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   const poolBaseOpt = poolBaseOptRaw !== undefined && poolBaseOptRaw !== null
     ? requireByteOffsetDraw(poolBaseOptRaw, 'options.poolByteOffset')
     : readDrawOption(builderOpts, 'poolByteOffset', 'builderOrOptions');
+  // The 3-argument commitSceneBuilderFromSoa(soa, mapping, options) form must forward its
+  // columns map like the 4-argument builder form; otherwise a custom-stride raw layout falls
+  // back to the kernel stride-12 default columns and reads rect fields from the wrong columns.
+  const columnsOptRaw = readDrawOption(options, 'columns', 'options');
+  const columnsOpt = columnsOptRaw !== undefined
+    ? columnsOptRaw
+    : (builderGiven ? undefined : readDrawOption(builderOpts, 'columns', 'builderOrOptions'));
   const builder = builderGiven
     ? builderOrOptions
     : createSceneBuilder({
@@ -806,7 +831,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   const capacitySlots = resolveDrawCapacitySlots(options);
   const overflowPolicy = requireDrawOverflowPolicy(readDrawOption(options, 'overflowPolicy', 'options'));
   const normalizedSoaOpt = readDrawOption(options, 'normalizedSoa', 'options');
-  const soa = normalizedSoaOpt || readKernelSoa(boxesSoA, { columns: readDrawOption(options, 'columns', 'options') });
+  const soa = normalizedSoaOpt || readKernelSoa(boxesSoA, { columns: columnsOpt });
   const mapUnmappedRaw = readDrawOption(options, 'mapUnmapped', 'options');
   const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : mapping == null;
 
@@ -1120,6 +1145,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     slotMap,
     slotIdByNodeKey,
     slotIdToSceneSlot,
+    columns: columnsOpt !== undefined ? columnsOpt : sourceColumnsMap(boxesSoA),
     getPoolSlotForKey: (key) => (slotMap.has(key) ? slotMap.get(key) : null),
     consumeUploads: (consumeOptions) => builder.consumeUploads(consumeOptions),
     consumeUploadsBatches: () => builder.consumeUploads({ maxMergeGapBytes: uploadMergeGap }),

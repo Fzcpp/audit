@@ -423,7 +423,7 @@ test('P2-5: hostile uvRect.map and atlasOptions ownKeys never throw synchronousl
   pipeline.dispose();
 });
 
-test('P2-6 (probe): real image loader with assembly.mjs-constructed pipeline uploads relative-vs-absolute spellings separately', async () => {
+test('P2-6 (probe): real image loader dedupes relative-vs-absolute spellings to one decode/upload on the shared page', async () => {
   const decodeInputs = [];
   const descriptors = normalizeImageDescriptors([
     { src: 'icons/sword.png' },
@@ -450,9 +450,16 @@ test('P2-6 (probe): real image loader with assembly.mjs-constructed pipeline upl
   });
   const result = await loader.load();
   assert.equal(result.ok, true, `image loader uploads all descriptors (${result.message || ''})`);
-  assert.equal(decodeCount, 4, 'each descriptor decoded once by the loader (decode dedup is not claimed here)');
-  assert.ok(decodeInputs.every((input) => input === 'https://site.com/games/clash/icons/sword.png'), 'loader resolves every spelling to the same absolute decode input');
-  assert.equal(gl.calls.filter((c) => c.method === 'createTexture').length, 2, 'probe: three relative spellings share rel:/icons/sword.png; the absolute spelling uploads separately until assembly.mjs forwards baseUrl (coordination item)');
+  assert.equal(decodeCount, 1, 'M1372 loader dedup: four spellings of one resolved URL decode once');
+  assert.deepEqual(decodeInputs, ['https://site.com/games/clash/icons/sword.png'], 'loader resolves every spelling to the same absolute decode input');
+  assert.equal(gl.calls.filter((c) => c.method === 'createTexture').length, 1, 'M1372 dedup: all four spellings share a single upload on the shared IMAGE_PAGE_BASE page');
+  const entries = loader.getEntries();
+  assert.equal(entries.length, 1, 'getEntries lists only the unique uploaded page after dedup');
+  assert.equal(entries[0].page, IMAGE_PAGE_BASE, 'the single uploaded page is IMAGE_PAGE_BASE');
+  assert.equal(loader.getStats().loaded, 4, 'getStats().loaded counts every descriptor including duplicates');
+  assert.deepEqual(loader.getStats().pages, [IMAGE_PAGE_BASE], 'getStats().pages lists only the unique uploaded page');
+  assert.equal(result.entries.length, 4, 'load() result publishes an entry per descriptor');
+  assert.ok(result.entries.every((entry) => entry.page === IMAGE_PAGE_BASE), 'all four descriptor entries share IMAGE_PAGE_BASE');
   texturePipeline.dispose();
 });
 

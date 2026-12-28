@@ -12,9 +12,11 @@ import {
   normalizeTextStrokeSpec,
   parseTextShadowString,
   textShadowBlurSteps,
+  textShadowGaussianTaps,
   GradientTableBuilder,
   MAX_TEXT_SHADOW_BLUR_PX,
   MAX_TEXT_SHADOW_HALO_STEPS,
+  TEXT_SHADOW_SPLAT_TAPS,
   writeInstanceWithTextShadow,
   writeInstanceWithTextStroke,
 } from '../../src/air-render/batch.mjs';
@@ -113,40 +115,42 @@ test('M923 stroke width: flat strokeWidth wins only when finite positive; px str
 
 // --- (2) stroke painted UNDER fill: batch order ---------------------------
 
-test('M923 stroke-before-fill: expansion emits [shadow..., hollow stroke copy, fill]', () => {
+test('M1397/M923 single-stroke: stroke+shadow emits [shadow..., fill]; fill carries the only GLYPH_STROKE instance', () => {
   const spec = glyphSpec({
     textStroke: { width: 2, color: [0, 1, 0, 1] },
     textShadow: [{ x: 3, y: 1, blur: 0, color: [1, 0, 0, 0.5] }],
   });
   const out = expandGlyphTextShadowSpecs(spec);
-  assert.equal(out.length, 3, 'shadow copy + stroke copy + fill');
-  assert.equal(out[2], spec, 'fill identity last');
+  assert.equal(out.length, 2, 'shadow copy + fill (no duplicate hollow stroke copy)');
+  assert.equal(out[1], spec, 'fill identity last');
   const shadow = createInstanceFields(out[0]);
-  assert.deepEqual(shadow.aPosSize, [13, 21, 20, 24], 'shadow shifted copy first');
+  assert.deepEqual(shadow.aPosSize, [13, 21, 20, 24], 'shadow shifted copy first, natural 20x24 size');
   assert.equal(shadow.aParams[3] & STROKE_BIT, 0, 'shadow copy has no stroke bit');
-  const strokeCopy = createInstanceFields(out[1]);
-  assert.deepEqual(strokeCopy.aPosSize, [10, 20, 20, 24], 'stroke copy at fill rect');
-  closeArray(strokeCopy.aColor, [0, 0, 0, 0], 0, 'stroke copy fill transparent (hollow band only)');
-  assert.equal(strokeCopy.aParams[3] & STROKE_BIT, STROKE_BIT, 'stroke copy carries the stroke');
-  assert.equal(strokeCopy.aExtra[0], 2, 'stroke copy width');
-  closeArray(strokeCopy.aBorderColor, [0, 1, 0, 1], 0, 'stroke copy color');
-  const fill = createInstanceFields(out[2]);
-  closeArray(fill.aColor, [1, 1, 1, 1], 0, 'real fill paints last (over the stroke band)');
-  assert.equal(fill.aParams[3] & STROKE_BIT, STROKE_BIT, 'fill keeps its own stroke encoding');
+  closeArray(shadow.aColor, [1, 0, 0, 0.5], 1e-9, 'shadow copy tinted by layer color');
+  const fill = createInstanceFields(out[1]);
+  assert.deepEqual(fill.aPosSize, [10, 20, 20, 24], 'fill at unshifted rect');
+  closeArray(fill.aColor, [1, 1, 1, 1], 0, 'real fill paints over the stroke band');
+  assert.equal(fill.aParams[3] & STROKE_BIT, STROKE_BIT, 'fill carries the single combined stroke+fill pass');
+  assert.equal(fill.aExtra[0], 2, 'stroke width verbatim');
+  closeArray(fill.aBorderColor, [0, 1, 0, 1], 0, 'stroke color');
+  let strokeInstances = 0;
+  for (const s of out) {
+    if ((createInstanceFields(s).aParams[3] & STROKE_BIT) !== 0) strokeInstances += 1;
+  }
+  assert.equal(strokeInstances, 1, 'exactly one GLYPH_STROKE instance per glyph (no double stroke)');
 
   // The combined writer (RenderBatcher.push) preserves the same order in
-  // the instance buffer, stroke instance strictly before the fill index.
+  // the instance buffer, shadow strictly before the single stroke fill.
   const batcher = new RenderBatcher();
   const fillIndex = batcher.push(spec);
-  assert.equal(batcher.instanceCount, 3);
-  assert.equal(fillIndex, 2);
+  assert.equal(batcher.instanceCount, 2);
+  assert.equal(fillIndex, 1);
   const data = batcher.instances;
   assert.equal(Math.round(data[OFF_PARAMS + 3]) & STROKE_BIT, 0, 'instance 0: shadow, no stroke');
-  assert.equal(Math.round(data[INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 1: stroke copy');
+  assert.equal(Math.round(data[INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 1: fill with single stroke pass');
   assert.equal(data[INSTANCE_STRIDE_FLOATS + OFF_EXTRA], 2, 'instance 1: stroke width slot');
-  assert.equal(Math.round(data[2 * INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 2: fill');
-  assert.equal(batcher.build().count, 3);
-  assert.equal(batcher.build().drawCalls, 1, 'all three merge into one draw in order');
+  assert.equal(batcher.build().count, 2);
+  assert.equal(batcher.build().drawCalls, 1, 'both merge into one draw in order');
 });
 
 test('M923 R2 stroke-before-fill: stroke-only spec splits into explicit [hollow stroke, fill] (P2-2)', () => {
@@ -258,34 +262,53 @@ test('M923 R2 gradient-through-glyph + stroke: stroke copy is hollow solid, fill
   assert.equal(fillFields.aExtra[0], 2, 'fill stroke width intact');
 });
 
-test('M923 stroke-before-fill: hollow title spec (transparent fill) + shadow expands, stroke copy before fill', () => {
+test('M1397/M923 hollow title spec (transparent fill) + shadow: 24 natural-size Gaussian taps, single stroke', () => {
   // fruit-ninja .title-outline shape: color transparent, 2px stroke,
-  // 38px blur shadow. This is the M918 fruit glow-loss shape.
+  // 38px blur shadow. This is the M918 fruit glow-loss shape and the M1394
+  // magnified-halo root-cause shape.
   const spec = glyphSpec({
     color: [0, 0, 0, 0],
     textStroke: { width: 2, color: [243 / 255, 234 / 255, 216 / 255, 0.74] },
     textShadow: [{ x: 0, y: 0, blur: 38, color: [243 / 255, 234 / 255, 216 / 255, 0.1] }],
   });
   const out = expandGlyphTextShadowSpecs(spec);
-  // 8 halo steps + sharp core (9) + stroke copy + fill = 11.
-  assert.equal(out.length, 11, 'blur halo + stroke copy + fill (transparent fill no longer suppresses the shadow)');
-  assert.equal(out[out.length - 1], spec, 'fill identity last');
-  const strokeCopy = createInstanceFields(out[out.length - 2]);
-  assert.equal(strokeCopy.aParams[3] & STROKE_BIT, STROKE_BIT, 'second-to-last is the stroke copy');
-  assert.equal(strokeCopy.aExtra[0], 2);
-  closeArray(strokeCopy.aColor, [0, 0, 0, 0], 0, 'hollow stroke copy');
-  // Every halo ring precedes the stroke copy; ring alphas rise inward and
-  // the sharp core carries the full layer alpha (fill alpha 0 does NOT
-  // scale the shadow — Chrome paints it at layer alpha).
-  const ringAlphas = out.slice(0, -2).map((s) => createInstanceFields(s).aColor[3]);
-  assert.equal(ringAlphas.length, 9);
-  for (let i = 1; i < ringAlphas.length; i += 1) {
-    assert.ok(ringAlphas[i] > ringAlphas[i - 1], `halo alpha rises inward (${i})`);
+  assert.equal(out.length, TEXT_SHADOW_SPLAT_TAPS + 1, '24 Gaussian splat taps + single hollow fill');
+  assert.equal(out[out.length - 1], spec, 'hollow fill identity last');
+  const baseFill = createInstanceFields(spec);
+  assert.equal(baseFill.aParams[3] & STROKE_BIT, STROKE_BIT, 'fill carries GLYPH_STROKE once');
+  assert.equal(baseFill.aExtra[0], 2, 'fill stroke width');
+  closeArray(baseFill.aColor, [0, 0, 0, 0], 0, 'hollow fill remains transparent (band only)');
+  const sigma = 38 / 2;
+  const tapAlphas = [];
+  for (let i = 0; i < out.length - 1; i += 1) {
+    const tap = out[i];
+    const f = createInstanceFields(tap);
+    assert.equal(f.aParams[3] & STROKE_BIT, 0, `tap ${i}: no GLYPH_STROKE flag`);
+    assert.equal(tap.textStroke, undefined, `tap ${i}: stroke payload stripped`);
+    assert.deepEqual(f.aUVRect, baseFill.aUVRect, `tap ${i}: UV rect unchanged (1:1 sampling)`);
+    assert.deepEqual(f.aPosSize.slice(2), [20, 24], `tap ${i}: natural 20x24 quad (never magnified)`);
+    const dx = f.aPosSize[0] - 10;
+    const dy = f.aPosSize[1] - 20;
+    assert.ok(Math.hypot(dx, dy) <= 2.2 * sigma + 1e-9, `tap ${i}: inside 2.2*sigma splat radius`);
+    assert.ok(f.aColor[3] > 0 && f.aColor[3] < 0.1, `tap ${i}: alpha strictly below layer alpha`);
+    closeArray(f.aColor.slice(0, 3), [243 / 255, 234 / 255, 216 / 255], 1e-9, `tap ${i}: rgb = layer rgb`);
+    tapAlphas.push(f.aColor[3]);
   }
-  assert.ok(Math.abs(ringAlphas[ringAlphas.length - 1] - 0.1) < 1e-9, 'core ring at full layer alpha');
-  // The outermost ring is the largest rect (grown by the full blur).
-  const outer = createInstanceFields(out[0]).aPosSize;
-  assert.deepEqual(outer, [-28, -18, 96, 100], 'outermost halo grown by blur=38 around shifted rect');
+  // Kernel is emitted outer ring (12) -> middle (8) -> inner (4): alpha
+  // non-decreasing inward and piecewise constant per ring.
+  for (let i = 1; i < tapAlphas.length; i += 1) {
+    assert.ok(tapAlphas[i] >= tapAlphas[i - 1] - 1e-12, `tap alpha non-decreasing inward (${i})`);
+  }
+  assert.ok(tapAlphas[0] < tapAlphas[12] && tapAlphas[12] < tapAlphas[20], 'outer/middle/inner rings ordered');
+  let strokeInstances = 0;
+  for (const s of out) {
+    if ((createInstanceFields(s).aParams[3] & STROKE_BIT) !== 0) strokeInstances += 1;
+  }
+  assert.equal(strokeInstances, 1, 'exactly one GLYPH_STROKE instance (0.74 stroke composites once)');
+  // Full-overlap peak alpha matches layer alpha exactly (fill alpha 0 does
+  // NOT scale the shadow — Chrome paints it at layer alpha).
+  const survivors = tapAlphas.reduce((acc, a) => acc * (1 - a), 1);
+  assert.ok(Math.abs((1 - survivors) - 0.1) < 1e-6, 'composite peak alpha === layer alpha 0.1');
 });
 
 // --- (3) text-shadow blur honored on every emission path ------------------
@@ -313,18 +336,31 @@ test('M923 shadow blur: stepped halo profile is bounded and gaussian-shaped', ()
   }
 });
 
-test('M923 shadow blur: every emission path expands layers (direct, batcher, group, combined writer, buffer writer)', () => {
+test('M1397/M923 shadow blur: every emission path expands layers into 24 natural-size Gaussian taps', () => {
   const layer = { x: 2, y: 3, blur: 18, color: [1, 0, 0, 0.3] };
   const spec = glyphSpec({ textShadow: [layer] });
-  const expected = 1 + textShadowBlurSteps(18, 0.3).length;
+  const expected = 1 + TEXT_SHADOW_SPLAT_TAPS;
+  assert.equal(textShadowGaussianTaps(18, 0.3).length, TEXT_SHADOW_SPLAT_TAPS, 'splat tap count');
 
   const direct = expandGlyphTextShadowSpecs(spec);
   assert.equal(direct.length, expected, 'expandGlyphTextShadowSpecs');
   assert.equal(direct[direct.length - 1], spec);
-  closeArray(direct[0].rect, [10 + 2 - 18, 20 + 3 - 18, 20 + 36, 24 + 36], 0, 'outermost halo rect = offset shifted, grown by full blur');
-  closeArray(direct[0].color.slice(0, 3), [1, 0, 0], 0, 'halo rgb = layer rgb');
-  assert.ok(direct[0].color[3] < 0.3, 'outermost halo alpha attenuated');
-  assert.ok(Math.abs(direct[direct.length - 2].color[3] - 0.3) < 1e-9, 'core alpha = layer alpha (opaque fill)');
+  const firstTap = textShadowGaussianTaps(18, 0.3)[0];
+  closeArray(direct[0].rect, [10 + 2 + firstTap.dx, 20 + 3 + firstTap.dy, 20, 24], 1e-9,
+    'first tap = layer offset + Gaussian offset, natural 20x24 quad (no rect growth)');
+  closeArray(direct[0].color.slice(0, 3), [1, 0, 0], 0, 'tap rgb = layer rgb');
+  let survivors = 1;
+  for (let i = 0; i < direct.length - 1; i += 1) {
+    const f = createInstanceFields(direct[i]);
+    assert.equal(f.aParams[3] & STROKE_BIT, 0, `tap ${i}: flags=0 coverage path (no stroke bit)`);
+    assert.deepEqual(f.aPosSize.slice(2), [20, 24], `tap ${i}: natural quad size`);
+    assert.ok(f.aColor[3] > 0 && f.aColor[3] < 0.3, `tap ${i}: per-tap alpha strictly below layer alpha`);
+    const dx = f.aPosSize[0] - 10 - 2;
+    const dy = f.aPosSize[1] - 20 - 3;
+    assert.ok(Math.hypot(dx, dy) <= 2.2 * (18 / 2) + 1e-9, `tap ${i}: inside 2.2*sigma`);
+    survivors *= (1 - f.aColor[3]);
+  }
+  assert.ok(Math.abs((1 - survivors) - 0.3) < 1e-6, 'full-overlap composite equals layer alpha 0.3');
 
   assert.equal(expandShadowSpecs(spec).length, expected, 'expandShadowSpecs (combined writer path)');
   assert.equal(expandShadowSpecs(spec)[expected - 1], spec);
@@ -332,19 +368,20 @@ test('M923 shadow blur: every emission path expands layers (direct, batcher, gro
   const batcher = new RenderBatcher();
   const fillIndex = batcher.push(spec);
   assert.equal(batcher.instanceCount, expected, 'RenderBatcher.push');
-  assert.equal(fillIndex, expected - 1, 'push returns the fill index after all halos');
+  assert.equal(fillIndex, expected - 1, 'push returns the fill index after all taps');
   assert.equal(batcher.build().count, expected);
 
   const grouped = groupInstances([spec]);
   assert.equal(grouped.instanceCount, expected, 'groupInstances');
-  assert.equal(grouped.batches.length, 1, 'halos merge into one draw');
+  assert.equal(grouped.batches.length, 1, 'taps merge into one draw');
   assert.equal(grouped.batches[0].count, expected);
 
   const target = new Float32Array(INSTANCE_STRIDE_FLOATS * (expected + 1));
   const next = writeInstanceWithTextShadow(target, 0, spec);
   assert.equal(next, expected, 'writeInstanceWithTextShadow');
-  assert.deepEqual(Array.from(target.subarray(OFF_POS, OFF_POS + 4)), [10 + 2 - 18, 20 + 3 - 18, 56, 60],
-    'buffer instance 0 is the outermost halo');
+  closeArray(Array.from(target.subarray(OFF_POS, OFF_POS + 4)),
+    [10 + 2 + firstTap.dx, 20 + 3 + firstTap.dy, 20, 24], 1e-3,
+    'buffer instance 0 is the outermost Gaussian tap at natural size');
 });
 
 test('M923 shadow strings: CSS forms parse; malformed strings never throw and drop only the bad layer', () => {
@@ -512,6 +549,13 @@ test('M923 transparent fill carve-out: invisible un-stroked glyph stays identity
     textShadow: [{ x: 1, y: 1, blur: 0, color: [0, 0, 0, 1] }],
   });
   const expanded = expandGlyphTextShadowSpecs(hollow);
-  assert.equal(expanded.length, 3, 'shadow + stroke copy + fill');
-  assert.equal(expanded[2], hollow);
+  assert.equal(expanded.length, 2, 'shadow copy + single hollow stroke fill');
+  assert.equal(expanded[1], hollow);
+  assert.deepEqual(createInstanceFields(expanded[0]).aPosSize, [11, 21, 20, 24],
+    'hard shadow copy shifted by (1,1) with natural size');
+  let strokeInstances = 0;
+  for (const s of expanded) {
+    if ((createInstanceFields(s).aParams[3] & STROKE_BIT) !== 0) strokeInstances += 1;
+  }
+  assert.equal(strokeInstances, 1, 'hollow stroked fill emits exactly one GLYPH_STROKE instance');
 });

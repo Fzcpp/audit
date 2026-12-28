@@ -1524,6 +1524,15 @@ export class WebGL2InstancedRenderer {
 
   _applyRenderState() {
     const gl = this.gl;
+    // M1390: AIR always paints to the default framebuffer. Binding
+    // FRAMEBUFFER to null (which sets both READ and DRAW) guarantees AIR
+    // quads never land in a foreign game render target (e.g. a Three.js
+    // EffectComposer RT left bound mid-pass); the snapshot/restore paths
+    // put the exact foreign binding back after AIR. Guarded for minimal
+    // mock GLs without bindFramebuffer.
+    if (typeof gl.bindFramebuffer === 'function') {
+      gl.bindFramebuffer(gl.FRAMEBUFFER !== undefined ? gl.FRAMEBUFFER : 0x8d40, null);
+    }
     gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
     if (gl.DEPTH_TEST !== undefined) gl.disable(gl.DEPTH_TEST);
     if (gl.CULL_FACE !== undefined) gl.disable(gl.CULL_FACE);
