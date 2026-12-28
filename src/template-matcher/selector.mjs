@@ -30,7 +30,11 @@ function stableStringifyForSort(value, seen) {
   if (t === 'bigint') return `bi:${value.toString()}`;
   if (t === 'undefined') return 'undefined';
   if (t === 'symbol') return `sym:${JSON.stringify(String(value))}`;
-  if (t === 'function') return `fn:${JSON.stringify(value.name || '')}`;
+  if (t === 'function') {
+    let src = '';
+    try { src = Function.prototype.toString.call(value); } catch { src = ''; }
+    return `fn:${JSON.stringify(value.name || '')}:${JSON.stringify(src)}`;
+  }
   const cache = seen || new Map();
   if (cache.has(value)) return `@${cache.get(value)}`;
   cache.set(value, cache.size + 1);
@@ -568,9 +572,13 @@ function isTextTarget(elInfo, context) {
   return false;
 }
 
+function isValidSlotCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
+}
+
 function textSlotCountOfEntry(entry) {
-  if (typeof entry.textSlotCount === 'number') return entry.textSlotCount;
-  if (entry.slotCounts && typeof entry.slotCounts.TextSlot === 'number') return entry.slotCounts.TextSlot;
+  if (isValidSlotCount(entry.textSlotCount)) return entry.textSlotCount;
+  if (isValidSlotCount(entry.slotCounts && entry.slotCounts.TextSlot)) return entry.slotCounts.TextSlot;
   if (Array.isArray(entry.slots) && entry.slots.length > 0) {
     return entry.slots.filter((s) => s && (s.type === 'text' || s.type === 'TextSlot')).length;
   }
@@ -578,10 +586,10 @@ function textSlotCountOfEntry(entry) {
 }
 
 function expectedTextSlotCount(elInfo, context) {
-  if (typeof context.textSlotCount === 'number') return context.textSlotCount;
-  if (typeof elInfo.textSlotCount === 'number') return elInfo.textSlotCount;
+  if (isValidSlotCount(context.textSlotCount)) return context.textSlotCount;
+  if (isValidSlotCount(elInfo.textSlotCount)) return elInfo.textSlotCount;
   if (Array.isArray(elInfo.textSlots)) return elInfo.textSlots.length;
-  if (typeof elInfo.textSlots === 'number') return elInfo.textSlots;
+  if (isValidSlotCount(elInfo.textSlots)) return elInfo.textSlots;
   return undefined;
 }
 
@@ -793,6 +801,8 @@ export function createTemplateSelector(options = {}) {
         template: templateCopy,
         templateId: base.templateId,
         templateSourceId: base.templateSourceId,
+        componentShapeKey: base.componentShapeKey,
+        tagShapeKey: base.tagShapeKey,
         variantKey: base.variantKey,
       };
     }
@@ -942,7 +952,7 @@ export function createTemplateSelector(options = {}) {
           if (markupRec && typeof markupRec.text === 'string') {
             elInfo.html = markupRec.text;
           }
-          elementCount = typeof rec.elementCount === 'number' ? rec.elementCount : 0;
+          elementCount = isValidSlotCount(rec.elementCount) ? rec.elementCount : 0;
         } else if (rec.tagName || rec.tag) {
           elInfo = rec;
         } else {

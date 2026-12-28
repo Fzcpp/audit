@@ -48,7 +48,13 @@
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
- * presentation attributes instead, so the baked value always wins. The same
+ * presentation attributes instead, so the baked value always wins. An
+ * element whose computed `display` is `none` or whose computed opacity is 0
+ * — from the resolver cascade (a host stylesheet rule such as
+ * `.hud-icon .sound-off { opacity: 0 }`), a winning inline declaration, or
+ * the presentation attribute — is omitted entirely (M1007, svgcsscascade);
+ * `visibility: hidden` rides the M703 presentation-attribute bake so a
+ * descendant's own `visibility: visible` still shows. The same
  * bake now covers the M690 set (stop-opacity/flood-opacity as clamped
  * opacity numbers, and font-size/font-family/font-weight/font-style/
  * letter-spacing/word-spacing/text-anchor as sanitized presentation values —
@@ -207,6 +213,12 @@ const STRICT_VAR_PROPS = new Set([
   'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
   'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
   'font-size', 'letter-spacing', 'word-spacing',
+  // M982: `vector-effect` joins the strict set so a resolvable
+  // `var(--ve, non-scaling-stroke)` in an inline style, an authored
+  // attribute, or a resolved value bakes concretely instead of leaving a
+  // dangling token the standalone rasterizer would drop (which silently
+  // re-enables stroke scaling for non-scaling-stroke line icons).
+  'vector-effect',
 ]);
 
 // M720: URL-valued reference props. Only local fragment / safe data:image
@@ -1348,6 +1360,45 @@ const PAINT_FALLBACK_WIDE_KEYWORDS = new Set([
   'initial', 'inherit', 'unset', 'revert', 'revert-layer',
 ]);
 
+// M982 r2: value-domain check for STRICT_VAR_PROPS winners before the
+// inline->attribute fold. The paint sanitizer accepts any balanced ident
+// token, so a bogus ident (`stroke-width: bogus-value-xyz`) would otherwise
+// fold into both carriers agreeing on an invalid value; the fold must
+// instead keep the valid authored carrier.
+function isValidStrictFoldValue(prop, raw) {
+  const t = String(raw ?? '').trim();
+  if (!t) return false;
+  const low = t.toLowerCase();
+  const isLengthToken = (tok) => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-z%]+)?$/i.test(tok)
+    || /^calc\(.+\)$/is.test(tok);
+  switch (prop) {
+    case 'stroke-linecap':
+      return low === 'butt' || low === 'round' || low === 'square';
+    case 'stroke-linejoin':
+      return low === 'miter' || low === 'round' || low === 'bevel' || low === 'arcs';
+    case 'stroke-miterlimit':
+      return /^\+?(?:\d+\.?\d*|\.\d+)$/.test(t);
+    case 'vector-effect':
+      return low === 'none' || low === 'non-scaling-stroke'
+        || low === 'non-scaling-size' || low === 'non-rotation'
+        || low === 'fixed-position';
+    case 'stroke-dasharray': {
+      if (low === 'none') return true;
+      const toks = t.split(/[\s,]+/).filter(Boolean);
+      return toks.length > 0 && toks.every(isLengthToken);
+    }
+    case 'font-size':
+      return isLengthToken(t)
+        || ['xx-small', 'x-small', 'small', 'medium', 'large', 'x-large',
+          'xx-large', 'xxx-large', 'larger', 'smaller', 'math'].includes(low);
+    case 'letter-spacing':
+    case 'word-spacing':
+      return low === 'normal' || isLengthToken(t);
+    default: // stroke-width, stroke-dashoffset: a single length/percentage
+      return isLengthToken(t);
+  }
+}
+
 function isPaintServerProp(propLower) {
   return propLower === 'fill' || propLower === 'stroke';
 }
@@ -2482,22 +2533,37 @@ function parseViewBox(raw) {
 const PAR_ALIGN_RE = /^(xMin|xMid|xMax)(YMin|YMid|YMax)$/;
 
 /**
- * Parse a `preserveAspectRatio` attribute (M910). Returns
- * `{alignX, alignY, meetOrSlice}` with `meetOrSlice` in
+ * Parse a `preserveAspectRatio` attribute (M910; M1053 case-sensitivity).
+ * Returns `{alignX, alignY, meetOrSlice}` with `meetOrSlice` in
  * `'meet'|'slice'`, or `{align: 'none'}` for `none`, or null for
  * missing/garbage input (callers apply the SVG default `xMidYMid meet`).
  * A bare alignment without a meet/slice token defaults to `meet`.
+ *
+ * The SVG grammar is case-sensitive and whitespace-trimmed: only the
+ * exact tokens `none`, `xMin`/`xMid`/`xMax` + `YMin`/`YMid`/`YMax`, and
+ * `meet`/`slice` are valid — `NONE`, `xmidymid`, `MEET` and `Slice` are
+ * invalid values and fall back to the default. A leading `defer`
+ * keyword (SVG2, for `<image>` references) is accepted and skipped.
+ * Any token beyond the grammar (`xMinYMin meet extra`, `none extra`)
+ * invalidates the whole value, which also falls back to the default.
  */
 function parsePreserveAspectRatio(raw) {
   if (typeof raw !== 'string') return null;
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return null;
-  if (tokens[0].toLowerCase() === 'none') return { align: 'none' };
-  const m = PAR_ALIGN_RE.exec(tokens[0]);
+  let i = 0;
+  if (tokens[0] === 'defer') i += 1;
+  if (i >= tokens.length) return null;
+  if (tokens[i] === 'none') {
+    return i === tokens.length - 1 ? { align: 'none' } : null;
+  }
+  const m = PAR_ALIGN_RE.exec(tokens[i]);
   if (!m) return null;
   let meetOrSlice = 'meet';
-  if (tokens.length > 1) {
-    const t = tokens[1].toLowerCase();
+  if (tokens.length > i + 1) {
+    // Exactly one optional meet/slice token may follow the alignment.
+    if (tokens.length !== i + 2) return null;
+    const t = tokens[i + 1];
     if (t === 'meet' || t === 'slice') meetOrSlice = t;
     else return null;
   }
@@ -2523,14 +2589,24 @@ function parAlignOffset(align, viewportSize, viewBoxSize) {
  * (possibly negative under slice) distributed by xMin/xMid/xMax and
  * YMin/YMid/YMax. Returns null for non-positive/non-finite inputs.
  */
+function allFiniteMatrix(m) {
+  return m.every((n) => Number.isFinite(n));
+}
+
 function viewportTransform(viewportW, viewportH, viewBox, par) {
   if (!(viewportW > 0) || !(viewportH > 0)
     || !Number.isFinite(viewportW) || !Number.isFinite(viewportH)) return null;
-  if (!viewBox || !(viewBox.width > 0) || !(viewBox.height > 0)) return null;
+  if (!viewBox || !(viewBox.width > 0) || !(viewBox.height > 0)
+    || !Number.isFinite(viewBox.width) || !Number.isFinite(viewBox.height)
+    || !Number.isFinite(viewBox.minX) || !Number.isFinite(viewBox.minY)) return null;
   if (par && par.align === 'none') {
     const sx = viewportW / viewBox.width;
     const sy = viewportH / viewBox.height;
-    return [sx, 0, 0, sy, -viewBox.minX * sx, -viewBox.minY * sy];
+    const m = [sx, 0, 0, sy, -viewBox.minX * sx, -viewBox.minY * sy];
+    // M1053: a subnormal viewBox can overflow sx to Infinity (and
+    // Infinity * 0 to NaN in the translation); never hand callers a
+    // non-finite matrix — the degenerate-viewBox contract is null.
+    return allFiniteMatrix(m) ? m : null;
   }
   const sx = viewportW / viewBox.width;
   const sy = viewportH / viewBox.height;
@@ -2542,7 +2618,10 @@ function viewportTransform(viewportW, viewportH, viewBox, par) {
   const alignY = par ? par.alignY : 'YMid';
   const e = parAlignOffset(alignX, viewportW, scaledW) - viewBox.minX * s;
   const f = parAlignOffset(alignY, viewportH, scaledH) - viewBox.minY * s;
-  return [s, 0, 0, s, e, f];
+  const m = [s, 0, 0, s, e, f];
+  // M1053: `minX * s` can overflow to Infinity for extreme (but finite)
+  // inputs even when s itself is finite; fail closed to null instead.
+  return allFiniteMatrix(m) ? m : null;
 }
 
 /**
@@ -2579,17 +2658,30 @@ function resolveNestedViewport(node, parentW, parentH) {
     const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
     if (pct) {
       const n = Number(pct[1]);
-      return parentSize > 0 && Number.isFinite(n)
-        ? (n / 100) * parentSize
-        : null;
+      // M1053: a percentage result must stay finite — an extreme
+      // percentage of a huge parent overflows to Infinity, which the
+      // caller's `> 0` gate would wrongly accept (Infinity > 0) and
+      // bake. Non-finite resolutions stay unresolvable (null).
+      if (!(parentSize > 0) || !Number.isFinite(n) || !Number.isFinite(parentSize)) return null;
+      const v = (n / 100) * parentSize;
+      return Number.isFinite(v) ? v : null;
     }
     const abs = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(t);
     if (!abs) return null;
     const n = Number(abs[1]);
     return Number.isFinite(n) && n > 0 ? n : null;
   };
-  let w = parseLen(attrValueFor(node, 'width'), parentW);
-  let h = parseLen(attrValueFor(node, 'height'), parentH);
+  // M1053: a `0%` length is a concrete 0 here (unlike the unresolvable
+  // `0` absolute below, which stays null per the M615 root-size
+  // contract): 0% of any parent — including an unknown one — is 0, so
+  // the axis resolves to 0 and the caller's `> 0` viewport gate rejects
+  // the bake instead of silently falling through to the viewBox size.
+  const parseLenOrZeroPct = (raw, parentSize) => {
+    if (typeof raw !== 'string' || raw.trim() !== '0%') return parseLen(raw, parentSize);
+    return 0;
+  };
+  let w = parseLenOrZeroPct(attrValueFor(node, 'width'), parentW);
+  let h = parseLenOrZeroPct(attrValueFor(node, 'height'), parentH);
   // One resolved attribute axis does NOT aspect-fill here yet: the
   // caller (serializeElement) first lets an inline-style declaration
   // supply the other axis, and only aspect-fills when both channels
@@ -2602,7 +2694,13 @@ function resolveNestedViewport(node, parentW, parentH) {
     if (w !== null && h === null) h = (w * vb.height) / vb.width;
     else if (h !== null && w === null) w = (h * vb.width) / vb.height;
   }
-  return { width: w, height: h };
+  // M1053: aspect-filled axes must stay finite and non-negative; an
+  // extreme fill (e.g. 0 * Infinity ratio) can yield NaN/Infinity that
+  // leaks into the public size or slips past the bake's `> 0` gate.
+  return {
+    width: w !== null && Number.isFinite(w) && w >= 0 ? w : null,
+    height: h !== null && Number.isFinite(h) && h >= 0 ? h : null,
+  };
 }
 
 /**
@@ -2623,10 +2721,12 @@ export function svgNestedViewportSize(node, parentW, parentH) {
     const vb = parseViewBox(attrValueFor(node, 'viewbox'));
     if (!vb) return { width, height };
     if (width !== null && height === null) {
-      return { width, height: (width * vb.height) / vb.width };
+      const filled = (width * vb.height) / vb.width;
+      return { width, height: Number.isFinite(filled) && filled >= 0 ? filled : null };
     }
     if (height !== null && width === null) {
-      return { width: (height * vb.width) / vb.height, height };
+      const filled = (height * vb.width) / vb.height;
+      return { width: Number.isFinite(filled) && filled >= 0 ? filled : null, height };
     }
     return { width, height };
   } catch {
@@ -3092,6 +3192,12 @@ function serializeChildNode(node, ctx, inheritedColor, depth, ancestors) {
   if (!node || typeof node !== 'object') return '';
   if (node.nodeType === 3) return escapeText(textDataOf(node));
   if (node.nodeType === 1) {
+    // M1007: `display: none` on an ancestor (inline style or a matching
+    // host stylesheet rule already resolved/baked on the ancestor)
+    // generates no boxes for the subtree, so the descendant is omitted
+    // without resolving it — a child cannot re-show itself. The flag is
+    // set by serializeElement on `ctx` for its own subtree only.
+    if (ctx.displayNoneDepth > 0) return '';
     return serializeElement(node, ctx, inheritedColor, depth, ancestors, false);
   }
   if (node.nodeType === 11 || node.nodeType === 9) {
@@ -3332,6 +3438,206 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     // emits a color for this element.
     overrides.set('color', bakeCurrentColor(useShadowColor, effectiveColor));
   }
+  // M982: with no resolver override for a presentation prop, a winning
+  // inline declaration outranks a stale authored presentation attribute
+  // in the true cascade (inline style > presentation attribute, which
+  // has author-origin specificity 0). Emitting both carried the stale
+  // attribute into a standalone markup whose decoder must re-apply
+  // that priority (line icons relying on `style="fill:none"` over a
+  // stray `fill="blue"` attribute painted filled wherever the host did
+  // not cascade). Fold the winning inline value into the attribute when
+  // it sanitizes as a presentation value, keep the inline declaration
+  // verbatim, and drop it when the inline value cannot be carried as an
+  // attribute (unresolvable var(), url() fallbacks, keywords) — the
+  // inline declaration alone then carries the true value. This runs
+  // only for direct presentation attributes the standalone viewer
+  // understands (CSS_PRESENTATION_ATTRS plus the M720 keyword set);
+  // `color`/`opacity` keep the resolver/override paths above, and a
+  // resolver reset/override for the prop already handled it.
+  const INLINE_ATTR_FOLD_PROPS = new Set([
+    ...CSS_PRESENTATION_ATTRS,
+    'vector-effect', 'paint-order', 'visibility',
+  ]);
+  for (const prop of INLINE_ATTR_FOLD_PROPS) {
+    if (prop === 'color' || prop === 'opacity') continue;
+    if (overrides.has(prop)) continue;
+    const attrEntry = attrs.get(prop);
+    if (!attrEntry) continue;
+    const winner = winningInlineDecl(inlineDecls, prop);
+    if (!winner) continue;
+    // M982: fold only the *concrete* winning inline value. A `var()`
+    // token the scope cannot resolve, or a paint-server value whose
+    // emitted inline form recovers a fallback (`url(ext) #f80` ->
+    // `#f80`) while the raw winner does not sanitize as-is, keeps both
+    // carriers authored: in the standalone output the inline
+    // declaration still outranks the attribute, and the earlier
+    // channels (BAKE_PROPS literal rewrite, strict substitution on
+    // numeric props, paint-fallback recovery) have already aligned
+    // each carrier with what the viewer will compute. Folding the raw
+    // winner in those cases would instead plant a value the inline
+    // channel deliberately did not emit (e.g. folding `currentColor`
+    // over `url(#grad)`).
+    const rawWinner = String(winner.value ?? '').trim();
+    // M982 r2 (P2-1): a CSS-wide keyword winner (`fill: inherit`,
+    // `stroke-width: initial`, …) must never fold into the presentation
+    // attribute. A presentation attribute is not a declaration carrier
+    // for wide keywords — decoders that drop the invalid attribute value
+    // fall back to the property initial (black fill) instead of
+    // inheriting, and the serializer's own reset machinery (resolver
+    // `RESOLVED_RESETS` / paint-fallback handling) already resolves
+    // these when a resolver is present. Leave both carriers authored
+    // exactly as base: the inline declaration resolves in the
+    // standalone viewer. The check runs on the raw winner and also on
+    // a `var()`-substituted result, since a custom property can carry
+    // a wide keyword (`--p: inherit`).
+    if (PAINT_FALLBACK_WIDE_KEYWORDS.has(rawWinner.toLowerCase())) continue;
+    let strictSub = null;
+    let strictConcrete = false;
+    if (/var\(/.test(rawWinner)) {
+      strictSub = resolveOpacityVarsIn(rawWinner).trim();
+      if (/var\(/.test(strictSub)) continue;
+      // The strict pass only "succeeded" when it actually substituted;
+      // an untouched token (defensive re-check above) still continues.
+      if (strictSub !== rawWinner) strictConcrete = true;
+    }
+    if (isPaintServerProp(prop)
+      && recoverPaintServerFallback(rawWinner) !== null
+      && sanitizeCssPaintValue(rawWinner) === null) {
+      continue;
+    }
+    // M982 r2 (P2-2): for STRICT_VAR_PROPS and the opacity family the
+    // inline channel substitutes literal fallbacks strictly
+    // (`resolveOpacityVarsIn`); folding the non-strict result kept the
+    // stale attribute (`stroke-width="9"` + `stroke-width: 2`), the
+    // exact carrier split the fold exists to remove. Fold the strict
+    // value instead. Paint props keep the non-strict P2-2
+    // authored-token contract.
+    const isStrictFold = STRICT_VAR_PROPS.has(prop) || OPACITY_PROPS.has(prop);
+    const substituted = isStrictFold && strictConcrete
+      ? strictSub
+      : resolveVarsIn(rawWinner);
+    if (/var\(/.test(substituted)) continue;
+    if (PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())) continue;
+    // M982: a currentColor-shaped winner belongs to the BAKE channels
+    // (standalone-token bake in each carrier, P2-2 pinned contract):
+    // folding the baked color over a paint-server attribute would
+    // clobber a `url(#…)` reference the pin preserves.
+    if (/currentcolor/i.test(substituted)) continue;
+    // M982 r2 (P2-3): never fold a winner that fails its value domain
+    // (bogus `fill-opacity`/`stroke-width` idents). The paint sanitizer
+    // accepts any balanced ident, so both carriers agreeing on an
+    // invalid value is worse than keeping the valid authored carrier
+    // for the standalone decoder to fall back on.
+    if (OPACITY_PROPS.has(prop)) {
+      if (parseOpacityValue(substituted) === null) continue;
+    } else if (STRICT_VAR_PROPS.has(prop)) {
+      if (!isValidStrictFoldValue(prop, substituted)) continue;
+    }
+    const folded = sanitizeResolvedPresentationValue(prop, substituted);
+    if (folded !== null) {
+      // Opacity-family folds go through the numeric clamp so the
+      // attribute carries the same [0,1] value the inline channel
+      // emits (`2` -> `1`, `50%` -> `0.5`).
+      attrEntry.value = OPACITY_PROPS.has(prop)
+        ? fmtNum(parseOpacityValue(substituted))
+        : bakeCurrentColor(folded, effectiveColor);
+    } else {
+      attrs.delete(prop);
+    }
+  }
+  // M1007 (svgcsscascade): compute the cascaded hide/opacity state of THIS
+  // element, in true cascade order, so a host stylesheet rule such as
+  // `.hud-icon .sound-off { opacity: 0 }` takes effect in standalone output.
+  // Channels, highest first: an `!important` resolver/inline winner, then
+  // the winning inline style declaration, then a matching stylesheet rule
+  // (the `overrides` bake from resolveStyle), then the presentation
+  // attribute. The `overrides` map already encodes rule > attribute (with
+  // inherited-only values suppressed for inherited props), so the inline
+  // winner must outrank it — but a bare StyleRecord's default opacity of 1
+  // must not (the M720 RECORD_OPACITY_CASCADE guard keeps that contract).
+  // `display: none` omits the whole subtree in a browser (no child can
+  // re-show it); `visibility: hidden` hides paint but a descendant may
+  // override with `visible`, so only `display` (and effective opacity 0,
+  // which already paints nothing and must not depend on viewer support
+  // for group opacity) omit nodes outright. `visibility` needs no fold:
+  // the resolver bake above already emits it as a presentation attribute.
+  // Precedence mirrors the bake contract above: a resolver-supplied value
+  // (`overrides`, which for a real StyleResolver is the fully cascaded
+  // computed style — stylesheet rules, `!important` and the inline style
+  // already ordered by the resolver) is the baked value and wins; the
+  // winning inline declaration is next (it outranks the presentation
+  // attribute, author-origin specificity 0); the attribute is last. Wide
+  // keywords and unresolvable var() tokens never decide visibility here.
+  const computedKeyword = (prop) => {
+    if (overrides.has(prop)) return overrides.get(prop);
+    const winner = winningInlineDecl(inlineDecls, prop);
+    if (winner) {
+      const raw = String(winner.value ?? '').trim();
+      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+        const substituted = resolveVarsIn(raw).trim();
+        if (!/var\(/.test(substituted)
+          && !PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())) {
+          return substituted;
+        }
+      }
+    }
+    const attrEntry = attrs.get(prop);
+    return attrEntry ? attrEntry.value : null;
+  };
+  const computedOpacity = () => {
+    if (overrides.has('opacity')) {
+      const parsed = parseOpacityValue(overrides.get('opacity'));
+      if (parsed !== null) return parsed;
+    }
+    const winner = winningInlineDecl(inlineDecls, 'opacity');
+    if (winner) {
+      const raw = String(winner.value ?? '').trim();
+      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+        const parsed = parseOpacityValue(resolveOpacityVarsIn(raw));
+        if (parsed !== null) return parsed;
+      }
+    }
+    const attrEntry = attrs.get('opacity');
+    if (attrEntry) {
+      const parsed = parseOpacityValue(resolveOpacityVarsIn(attrEntry.value));
+      if (parsed !== null) return parsed;
+    }
+    return 1;
+  };
+  if (!isRoot) {
+    // `display` is carried as a presentation attribute by the M720 bake,
+    // and that pin (a Map/plain-object `display: 'none'` value baked onto
+    // an authored `display` attribute) must survive verbatim. A real
+    // element is omitted only when a *stylesheet/inline CSS* value — the
+    // resolver override when the resolveStyle source is a real
+    // StyleResolver (its `effective` map already ordered rules, inline
+    // style and `!important`), or a winning inline declaration — computes
+    // to `none`. A plain-object/Map/function resolveStyle value has no
+    // cascade provenance, so its `display: none` keeps the authored
+    // attribute bake instead of deleting the element. Opacity 0 omits
+    // from any carrier: `opacity` IS a presentation attribute and group
+    // opacity 0 paints nothing in any viewer.
+    let omitForDisplay = false;
+    if (overrides.has('display') && overrides.get('display').toLowerCase() === 'none') {
+      const isResolverObject = resolved
+        && (resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+          || resolved[RESOLVED_RESETS] !== null && resolved[RESOLVED_RESETS] !== undefined
+          || resolved[RECORD_NORMALIZED] !== true && resolved[CUSTOM_PROPS] !== undefined
+          && ctx.resolveStyle !== null && ctx.resolveStyle !== undefined
+          && typeof ctx.resolveStyle.resolveNode === 'function');
+      if (isResolverObject) omitForDisplay = true;
+    }
+    if (!omitForDisplay) {
+      const inlineDisplay = computedKeyword('display');
+      if (typeof inlineDisplay === 'string' && inlineDisplay.toLowerCase() === 'none'
+        && winningInlineDecl(inlineDecls, 'display') !== null
+        && !overrides.has('display')) {
+        omitForDisplay = true;
+      }
+    }
+    if (omitForDisplay) return '';
+    if (computedOpacity() === 0) return '';
+  }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
     finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
@@ -3506,7 +3812,8 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       if (resolved.height === null) resolved.height = h;
     }
     if (resolved.width !== null && resolved.height !== null
-      && resolved.width > 0 && resolved.height > 0) {
+      && resolved.width > 0 && resolved.height > 0
+      && Number.isFinite(resolved.width) && Number.isFinite(resolved.height)) {
       const vb = parseViewBox(attrValueFor(node, 'viewbox'));
       if (vb) {
         let x = parseSvgLengthAttr(attrValueFor(node, 'x'));
@@ -3551,6 +3858,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   let inner = '';
   try {
     const prevViewport = ctx.viewportSize;
+    const prevDisplayNoneDepth = ctx.displayNoneDepth || 0;
     if (nestedViewport) {
       ctx.viewportSize = { width: nestedViewport.width, height: nestedViewport.height };
     }
@@ -3560,6 +3868,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
     } finally {
       ctx.viewportSize = prevViewport;
+      ctx.displayNoneDepth = prevDisplayNoneDepth;
     }
   } finally {
     ancestors.delete(node);
@@ -3754,6 +4063,11 @@ export function serializeSvgNode(svgNode, options = {}) {
     usesXlink: false,
     derived,
     varScope: bootScope,
+    // M1007: >0 while serializing children of a `display:none` element.
+    // Non-root elements are omitted before recursing, so this stays 0 in
+    // practice; it is the belt-and-suspenders guard serializeChildNode
+    // consults (and the root <svg> itself is never omitted).
+    displayNoneDepth: 0,
     // M910: root viewport for nested % resolution — the baked raster
     // size when known, else the derived viewBox size.
     viewportSize: (() => {

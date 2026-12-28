@@ -144,7 +144,19 @@ export function encodeDirEntry(entry) {
   if (!entry || typeof entry !== 'object') {
     throw new AirFormatError('dir entry must be an object');
   }
-  const { kind, offset, byteLength, itemCount, aux = 0 } = entry;
+  let fields;
+  try {
+    fields = {
+      kind: entry.kind,
+      offset: entry.offset,
+      byteLength: entry.byteLength,
+      itemCount: entry.itemCount,
+      aux: entry.aux === undefined ? 0 : entry.aux,
+    };
+  } catch {
+    throw new AirFormatError('dir entry fields must be readable');
+  }
+  const { kind, offset, byteLength, itemCount, aux } = fields;
   assertU32(kind, 'kind');
   assertU32(offset, 'offset');
   assertU32(byteLength, 'byteLength');
@@ -173,7 +185,16 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
   if (hasFileLen && (!Number.isInteger(fileByteLength) || fileByteLength < 0)) {
     return { ok: false, errors: [`invalid fileByteLength: ${String(fileByteLength)}`] };
   }
-  const derivedDirEnd = AIR_HEADER_BYTES + sections.length * AIR_DIR_ENTRY_BYTES;
+  let sectionLength;
+  try {
+    sectionLength = sections.length;
+  } catch {
+    return { ok: false, errors: ['sections length must be readable'] };
+  }
+  if (!Number.isInteger(sectionLength) || sectionLength < 0) {
+    return { ok: false, errors: ['sections length must be a non-negative integer'] };
+  }
+  const derivedDirEnd = AIR_HEADER_BYTES + sectionLength * AIR_DIR_ENTRY_BYTES;
   const effectiveDirEnd = Number.isFinite(dirEnd)
     ? Math.max(AIR_HEADER_BYTES, derivedDirEnd, dirEnd)
     : derivedDirEnd;
@@ -181,24 +202,49 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
   const knownKinds = new Set(Object.values(SECTION_KIND));
   const ranges = [];
   let stringsCount = 0;
+  const seenKinds = new Set();
 
-  for (let i = 0; i < sections.length; i++) {
-    const s = sections[i];
+  for (let i = 0; i < sectionLength; i++) {
+    let s;
+    try {
+      s = sections[i];
+    } catch {
+      errors.push(`sections[${i}] must be readable`);
+      continue;
+    }
     if (!s || typeof s !== 'object') {
       errors.push(`sections[${i}] must be an object`);
       continue;
     }
-    const { kind, offset, byteLength, itemCount } = s;
-    for (const [key, val] of [['kind', kind], ['offset', offset], ['byteLength', byteLength], ['itemCount', itemCount], ['aux', s.aux ?? 0]]) {
+    let kind, offset, byteLength, itemCount, aux, reserved;
+    try {
+      kind = s.kind;
+      offset = s.offset;
+      byteLength = s.byteLength;
+      itemCount = s.itemCount;
+      aux = s.aux ?? 0;
+      reserved = s.reserved;
+    } catch {
+      errors.push(`sections[${i}] fields must be readable`);
+      continue;
+    }
+    for (const [key, val] of [['kind', kind], ['offset', offset], ['byteLength', byteLength], ['itemCount', itemCount], ['aux', aux]]) {
       if (!Number.isInteger(val) || val < 0 || val > 0xffffffff) {
         errors.push(`sections[${i}].${key} must be uint32, got ${String(val)}`);
       }
     }
-    if (s.reserved !== undefined && s.reserved !== 0) {
+    if (reserved !== undefined && reserved !== 0) {
       errors.push(`sections[${i}].reserved must be 0`);
     }
     if (Number.isInteger(kind) && !knownKinds.has(kind)) {
       errors.push(`sections[${i}].kind ${kind} is not a known AIR1 v2 SECTION_KIND`);
+    }
+    if (Number.isInteger(kind)) {
+      if (seenKinds.has(kind)) {
+        errors.push(`sections[${i}].kind ${kind} duplicates an earlier section kind`);
+      } else {
+        seenKinds.add(kind);
+      }
     }
     if (!Number.isInteger(offset) || !Number.isInteger(byteLength)) continue;
 
@@ -208,7 +254,7 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
     if (offset % AIR_SECTION_ALIGN !== 0) {
       errors.push(`sections[${i}].offset ${offset} not aligned to ${AIR_SECTION_ALIGN}`);
     }
-    if (offset + byteLength < offset) {
+    if (offset + byteLength > 0xffffffff) {
       errors.push(`sections[${i}] offset+byteLength overflow`);
     } else if (hasFileLen && offset + byteLength > fileByteLength) {
       errors.push(`sections[${i}] range [${offset}, ${offset + byteLength}) exceeds fileByteLength ${fileByteLength}`);
@@ -231,11 +277,18 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
   }
 
   const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
-  for (let i = 1; i < sorted.length; i++) {
-    const prev = sorted[i - 1];
+  let maxEnd = -1;
+  let maxEndIdx = -1;
+  let maxEndStart = 0;
+  for (let i = 0; i < sorted.length; i++) {
     const cur = sorted[i];
-    if (cur.start < prev.end) {
-      errors.push(`sections[${prev.i}] and sections[${cur.i}] overlap ([${prev.start},${prev.end}) vs [${cur.start},${cur.end}))`);
+    if (cur.start < maxEnd) {
+      errors.push(`sections[${maxEndIdx}] and sections[${cur.i}] overlap ([${maxEndStart},${maxEnd}) vs [${cur.start},${cur.end}))`);
+    }
+    if (cur.end > maxEnd) {
+      maxEnd = cur.end;
+      maxEndIdx = cur.i;
+      maxEndStart = cur.start;
     }
   }
 

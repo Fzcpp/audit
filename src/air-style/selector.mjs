@@ -6,7 +6,11 @@
  *   selector-list := complex (',' complex)*
  *   complex       := compound (combinator compound)*   combinator: ' ' '>' '+' '~'
  *   compound      := (type | '*' | '#'id | '.'class | '['attr']' | ':pseudo' | '::pseudo-element')+
- *   attr          := name [ (= | ~= | ^= | $= | *=) value ] [i|s]
+ *   attr          := name [ (= | ~= | |= | ^= | $= | *=) value ] [i|s]
+ *   Type/universal may carry a namespace prefix: `ns|E`, `*|E`, `|E`, `ns|*`,
+ *   `*|*`, `|*` (Selectors 4 §6.1.1); the prefix is dropped for matching
+ *   (this engine's nodes carry a plain tagName, no namespaceURI) and the
+ *   remainder parses as the usual type/universal/compound parts.
  *   pseudo        := :hover :active :focus :focus-visible :focus-within
  *                    :disabled :checked :enabled :first-child :last-child
  *                    :only-child :first-of-type :last-of-type :only-of-type
@@ -355,7 +359,7 @@ function parseAttribute(text, pos) {
   if (ch === '=') {
     op = '=';
     i += 1;
-  } else if ((ch === '~' || ch === '^' || ch === '$' || ch === '*') && text[i + 1] === '=') {
+  } else if ((ch === '~' || ch === '^' || ch === '$' || ch === '*' || ch === '|') && text[i + 1] === '=') {
     op = `${ch}=`;
     i += 2;
   } else {
@@ -468,6 +472,29 @@ function parseRelativeSelectorList(content, depth = 0) {
   return relatives;
 }
 
+function readNamespaceElement(text, pos, simples) {
+  // After `|` (Selectors 4 §6.1.1): `*`, an element type, or nothing (the
+  // compound continues with `.class`/`#id`/`[...]`/`:pseudo`). Returns the
+  // position after the element part. `|` alone (no following type/universal,
+  // e.g. a combinator) is a syntax error at the compound level.
+  if (pos >= text.length || isWs(text[pos]) || text[pos] === ',' || text[pos] === '>' || text[pos] === '+' || text[pos] === '~') {
+    throw new SelectorError('Namespace separator "|" must be followed by a type or universal selector', { selector: text, position: pos });
+  }
+  if (text[pos] === '*') {
+    simples.push({ kind: 'universal', specificity: [0, 0, 0] });
+    return pos + 1;
+  }
+  if (isIdentStart(text[pos])) {
+    const r = readIdent(text, pos);
+    simples.push({ kind: 'type', name: r.name.toUpperCase(), specificity: [0, 0, 1] });
+    return r.pos;
+  }
+  if (text[pos] === '.' || text[pos] === '#' || text[pos] === '[' || text[pos] === ':') {
+    return pos;
+  }
+  throw new SelectorError(`Unexpected character '${text[pos]}' after namespace separator`, { selector: text, position: pos });
+}
+
 function parseCompound(text, startPos, depth = 0) {
   if (depth > MAX_SELECTOR_DEPTH) {
     throw new SelectorError('Selector nesting too deep', { selector: text, position: startPos });
@@ -491,8 +518,21 @@ function parseCompound(text, startPos, depth = 0) {
       pos = afterRes.pos;
       continue;
     }
+    if (ch === '|') {
+      // No-namespace type/universal: `|E` / `|*`. Prefix namespace kept only
+      // for AST consumers; element matching is namespace-agnostic (elements
+      // in this engine carry a plain tagName, no namespaceURI).
+      if (simples.length !== 0) throw new SelectorError('Namespace selector must come first', { selector: text, position: pos });
+      pos = readNamespaceElement(text, pos + 1, simples);
+      continue;
+    }
     if (ch === '*') {
       if (simples.length !== 0) throw new SelectorError('Universal selector must come first', { selector: text, position: pos });
+      if (text[pos + 1] === '|') {
+        // `*|E` / `*|*` / `*|.class` (any-namespace / bare compound).
+        pos = readNamespaceElement(text, pos + 2, simples);
+        continue;
+      }
       simples.push({ kind: 'universal', specificity: [0, 0, 0] });
       pos += 1;
       continue;
@@ -603,6 +643,12 @@ function parseCompound(text, startPos, depth = 0) {
         throw new SelectorError(`Unexpected type selector at position ${pos}`, { selector: text, position: pos });
       }
       const r = readIdent(text, pos);
+      if (text[r.pos] === '|') {
+        // `ns|E` / `ns|*`: `|` directly after the prefix is the namespace
+        // separator, not part of the type name.
+        pos = readNamespaceElement(text, r.pos + 1, simples);
+        continue;
+      }
       simples.push({ kind: 'type', name: r.name.toUpperCase(), specificity: [0, 0, 1] });
       pos = r.pos;
       continue;
@@ -1047,14 +1093,20 @@ function descendantsOf(node) {
 function filteredSiblings(simple, node, pseudoStates, depth = 0) {
   const sibs = elementSiblings(node);
   let list = sibs;
-  if (simple.name === 'nth-of-type' || simple.name === 'nth-last-of-type'
+  const ofType = simple.name === 'nth-of-type' || simple.name === 'nth-last-of-type'
     || simple.name === 'first-of-type' || simple.name === 'last-of-type'
-    || simple.name === 'only-of-type') {
+    || simple.name === 'only-of-type';
+  if (Array.isArray(simple.of)) {
+    // Selectors 4 §9.2.1/§9.3: with `of S` the child index counts only
+    // siblings matching S (the element type restriction of :nth-*-of-type
+    // does not apply on top of S - `:nth-of-type(1 of .item)` matches an
+    // <li class=item> that is the 1st .item sibling even when <li>s without
+    // .item precede it in the same-type run; likewise `:nth-child(1 of .item)`
+    // matches a non-first-child <span class=item>).
+    list = list.filter((s) => simple.of.some((c) => matchComplex(c, s, pseudoStates, depth + 1)));
+  } else if (ofType) {
     const tag = String(node.tagName).toUpperCase();
     list = sibs.filter((s) => String(s.tagName).toUpperCase() === tag);
-  }
-  if (Array.isArray(simple.of)) {
-    list = list.filter((s) => simple.of.some((c) => matchComplex(c, s, pseudoStates, depth + 1)));
   }
   return list;
 }
@@ -1177,6 +1229,13 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
   return false;
 }
 
+function asciiLowerCase(s) {
+  // Selectors 4 §6.3.1: the `i` flag folds ASCII case only (A-Z -> a-z);
+  // non-ASCII letters (e.g. U+212A KELVIN SIGN, U+017F) stay distinct, unlike
+  // Unicode `toLowerCase`.
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
 function matchAttribute(simple, node) {
   const val = getAttribute(node, simple.name);
   if (val === null) return false;
@@ -1184,12 +1243,13 @@ function matchAttribute(simple, node) {
   let a = val;
   let b = simple.value;
   if (simple.caseInsensitive) {
-    a = a.toLowerCase();
-    b = b.toLowerCase();
+    a = asciiLowerCase(a);
+    b = asciiLowerCase(b);
   }
   switch (simple.op) {
     case '=': return a === b;
     case '~=': return b !== '' && !/[\t\n\f\r ]/.test(b) && a.split(/[\t\n\f\r ]+/).includes(b);
+    case '|=': return a === b || (b !== '' && a.startsWith(`${b}-`));
     case '^=': return b !== '' && a.startsWith(b);
     case '$=': return b !== '' && a.endsWith(b);
     case '*=': return b !== '' && a.includes(b);

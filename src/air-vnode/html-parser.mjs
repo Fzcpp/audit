@@ -1,16 +1,26 @@
 /**
  * 轻量 HTML 解析器（纯 JS，无 DOM 依赖）。
- * 支持：doctype 跳过、注释、引号/无引号属性、自闭合、void 标签、重复属性首者胜、
+ * 支持：doctype 跳过、注释（含 <!-->/<!--->/--!>  abruptly-closed 形态）、
+ * 引号/无引号属性、自闭合（HTML 非 void 元素按锁定宽容契约遵从 `/>` 立即
+ * 关闭（M1027 Option A，见自闭合分支注释），SVG 外来内容同样遵从 `/>`；
+ * void 标签永不入栈）、HTML void 结束标签（`</br>`→`<br>`、
+ * 其余丢弃）、游离 `</p>` 插入空 `<p></p>`、重复属性首者胜、
  * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签；
  * 二者仅限 HTML 上下文，SVG 子树内按普通元素解析）、
  * SVG 上下文传播与大小写白名单（viewBox/preserveAspectRatio 等属性、linearGradient/clipPath
  * 等标签；foreignObject 子树回到 HTML 上下文）、实体解码、基础容错
  * （未闭合标签在 EOF 自动收口、孤立结束标签忽略、错层结束标签回退到最近匹配）。
+ * 首换行丢弃：`<pre>`/`<listing>`/`<textarea>`/`<title>` 的首个文本块丢弃一个
+ * 开头 LF（`<pre>` 仅当 LF 紧跟开始标签时；`<textarea>`/`<title>` 对整个 RCDATA
+ * 内容生效）。MathML `<math>` 子树暂按 HTML 嵌套处理（无 MathML 命名空间），
+ * 仅 `<svg>`/`<foreignObject>` 参与外来内容上下文传播（M1027）。
  * 隐式结束标签（M649，同类标签互斥关闭）：`<li>`/`<dt>`/`<dd>`/`<option>`/
  * `<optgroup>`/`<td>`/`<th>`/`<tr>`/`<thead>`/`<tbody>`/`<tfoot>` 与开始 `<p>` 的块级
  * 标签集合在同层出现时自动关闭前一同类元素（扫描栈上最近的同类/上位元素，一并
  * 关闭其内层；`<button>`/`<a>`/`<caption>`/`<colgroup>` 中不越界搜索）；表格内
  * stray 内容的 foster parenting 暂不实现（内容仍留在表格内，见 M649 report）。
+ * M1027 增补：同层 `<button>`/`<a>`/`<form>`/标题（h1–h6 互斥）开始标签关闭
+ * 前一同类元素（`<option>` 不越过 `<optgroup>` 屏障关闭组外 option，见 M649）。
  *
  * 注意：为避免 nodes.mjs <-> html-parser.mjs 循环依赖下的 TDZ，
  * 本文件维护标签集合的本地副本，不从本文件导出 VOID_TAGS/RAWTEXT_TAGS
@@ -33,6 +43,7 @@ const P_CLOSING_START_TAGS = new Set([
   'main', 'menu', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul',
 ]);
 const P_TAG_SET = new Set(['p']);
+const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 const IMPLIED_CLOSE_ON = new Map([
   ['li', new Set(['li'])],
   ['dt', new Set(['dt', 'dd'])],
@@ -45,6 +56,15 @@ const IMPLIED_CLOSE_ON = new Map([
   ['thead', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
   ['tbody', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
   ['tfoot', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
+  ['button', new Set(['button'])],
+  ['a', new Set(['a'])],
+  ['form', new Set(['form'])],
+  ['h1', HEADING_TAGS],
+  ['h2', HEADING_TAGS],
+  ['h3', HEADING_TAGS],
+  ['h4', HEADING_TAGS],
+  ['h5', HEADING_TAGS],
+  ['h6', HEADING_TAGS],
 ]);
 // Barriers: the implied-close scan never crosses these. Per-rule sets mirror
 // the spec scopes (list-item scope stops at ul/ol, table scope at table, …);
@@ -61,11 +81,26 @@ const IMPLIED_CLOSE_BARRIERS = new Map([
   ['thead', new Set(['table'])],
   ['tbody', new Set(['table'])],
   ['tfoot', new Set(['table'])],
+  // Active-formatting / button / form-pointer maxima reshaped as implied
+  // closes: a nested start closes the open same element (adoption agency
+  // would split formatting elements; nesting a second <a> is never valid).
+  ['button', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['a', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['form', new Set(['template'])],
+  ['h1', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['h2', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['h3', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['h4', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['h5', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['h6', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
   // 'p' rule: button scope (button + table-cell/caption scope containers).
   ['p', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
 ]);
 const PARSER_RAWTEXT_TAGS = new Set(['script', 'style']);
 const PARSER_RCDATA_TAGS = new Set(['textarea', 'title']);
+// Elements whose content drops ONE leading LF (textarea/title/pre/listing).
+const LEADING_LF_DROP_TAGS = new Set(['textarea', 'title', 'pre', 'listing']);
+const TAG_NAME_CHAR_RE = /[A-Za-z0-9\-_]/;
 export { decodeEntities };
 
 function makeElement(ownerDocument, tag, inSvg) {
@@ -112,7 +147,14 @@ function append(parent, node) {
   parent.appendChild(node);
 }
 
-const TAG_NAME_CHAR_RE = /[A-Za-z0-9\-_]/;
+// Drop one leading LF (\n or \r\n) from a fresh element's first text chunk.
+function dropLeadingLf(parent, data) {
+  if (data.length === 0) return data;
+  if (parent.childNodes && parent.childNodes.length) return data;
+  if (data.startsWith('\r\n')) return data.slice(2);
+  if (data.startsWith('\n')) return data.slice(1);
+  return data;
+}
 
 function parseStartTag(s, start, parentSvg) {
   // s[start] === '<' 且 s[start+1] 为字母
@@ -229,17 +271,44 @@ export function parseHtmlFragment(html, options = {}) {
     if (t && t.nodeType === 1) return t._svgNamespace === true && t._tagLower !== 'foreignobject';
     return baseInSvg;
   };
+  // True only immediately after a just-opened pre/listing (pending LF drop);
+  // any non-text token clears it.
+  let pendingLfDrop = false;
   let i = 0;
   const n = s.length;
   while (i < n) {
     if (s.startsWith('<!--', i)) {
-      const end = s.indexOf('-->', i + 4);
+      pendingLfDrop = false;
+      // Abrupt empty comments: <!--> and <!---> (spec comment-start states).
+      if (s.startsWith('<!-->', i)) {
+        append(top(), makeComment(ownerDocument, ''));
+        i += 5;
+        continue;
+      }
+      if (s.startsWith('<!--->', i)) {
+        append(top(), makeComment(ownerDocument, ''));
+        i += 6;
+        continue;
+      }
+      // Comment data ends at the first `-->` or `--!>` (incorrectly closed).
+      const endNormal = s.indexOf('-->', i + 4);
+      const endBang = s.indexOf('--!>', i + 4);
+      let end = -1;
+      let closeLen = 3;
+      if (endNormal >= 0 && (endBang < 0 || endNormal <= endBang)) {
+        end = endNormal;
+        closeLen = 3;
+      } else if (endBang >= 0) {
+        end = endBang;
+        closeLen = 4;
+      }
       const data = end < 0 ? s.slice(i + 4) : s.slice(i + 4, end);
       append(top(), makeComment(ownerDocument, data));
-      i = end < 0 ? n : end + 3;
+      i = end < 0 ? n : end + closeLen;
       continue;
     }
     if (s.startsWith('<![CDATA[', i)) {
+      pendingLfDrop = false;
       const end = s.indexOf(']]>', i + 9);
       const data = end < 0 ? s.slice(i + 9) : s.slice(i + 9, end);
       append(top(), makeCData(ownerDocument, data));
@@ -247,11 +316,13 @@ export function parseHtmlFragment(html, options = {}) {
       continue;
     }
     if (s.startsWith('<!', i) || s.startsWith('<?', i)) {
+      pendingLfDrop = false;
       const gt = s.indexOf('>', i);
       i = gt < 0 ? n : gt + 1;
       continue;
     }
     if (s.startsWith('</', i)) {
+      pendingLfDrop = false;
       let j = i + 2;
       while (j < n && /\s/.test(s[j])) j++;
       const nameStart = j;
@@ -260,6 +331,44 @@ export function parseHtmlFragment(html, options = {}) {
       const gt = s.indexOf('>', j);
       i = gt < 0 ? n : gt + 1;
       if (!name) continue;
+      // </br> is treated as a <br> start tag (spec); other void end tags drop.
+      if (name === 'br' && !currentSvg()) {
+        append(top(), makeElement(ownerDocument, 'br', false));
+        continue;
+      }
+      // HTML5 "in body" </p>: "If the stack of open elements does not have
+      // a p element in button scope, then insert an HTML element for a
+      // 'p' start tag token with no attributes. Close a p element."
+      // Button scope (WHATWG 13.2.4.2): walking down from the current
+      // node, the target node itself matches first; a scoping element
+      // (applet/caption/html/marquee/object/table/td/template/th/button)
+      // reached BEFORE any p fails the search. So inside `<button>` (or
+      // `<p><button>`) no p is in button scope: a phantom empty <p></p>
+      // is inserted at the current position and immediately closed,
+      // leaving the outer p/button open. Chrome div.innerHTML/DOMParser
+      // and parse5's hasInButtonScope/pEndTagInBody agree on this.
+      if (name === 'p' && !currentSvg()) {
+        let hitBarrier = false;
+        let inButtonScope = false;
+        for (let k = stack.length - 1; k >= 1; k--) {
+          const t = stack[k]._tagLower;
+          if (t === 'p') { inButtonScope = true; break; }
+          if (IMPLIED_CLOSE_BARRIERS.get('p').has(t)) { hitBarrier = true; break; }
+        }
+        if (!inButtonScope) {
+          // No p in button scope — whether the walk hit a scoping barrier
+          // (hitBarrier) or reached the stack bottom: insert the phantom
+          // empty <p></p> here; the "close a p element" step pops it, so
+          // it never stays on the stack. (Three-outcome spell-out: found
+          // p → fall through to the generic close; barrier → still
+          // insert here per spec, NOT ignore the end tag.)
+          void hitBarrier;
+          append(top(), makeElement(ownerDocument, 'p', false));
+          continue;
+        }
+        // p in button scope: fall through to the generic close below,
+        // which pops the nearest <p> and everything above it.
+      }
       // 回退到最近的同名打开元素并连同其上层一并关闭；找不到则忽略。
       for (let k = stack.length - 1; k >= 1; k--) {
         if (stack[k]._tagLower === name) { stack.length = k; break; }
@@ -280,26 +389,47 @@ export function parseHtmlFragment(html, options = {}) {
       }
       append(top(), el);
       i = parsed.end;
-      if (parsed.selfClosing || PARSER_VOID_TAGS.has(parsed.tagLower)) {
+      if (PARSER_VOID_TAGS.has(parsed.tagLower) && !parsed.inSvg) {
+        pendingLfDrop = false;
+        continue;
+      }
+      // Self-closing: SVG foreign content honors /> (element closes
+      // immediately). HTML-namespace non-void tags also honor it (locked
+      // tolerant contract: style-and-html + M583 G2-deferred tests expect
+      // `<custom/>tail` closed with tail as sibling; HTML5 spec would
+      // ignore the slash and keep the element open — Tower clarification
+      // requested for M1027, see the html-parser-void-foreign test header).
+      // Void names inside SVG are ordinary foreign elements (e.g. <svg><br/>).
+      if (parsed.selfClosing) {
+        pendingLfDrop = false;
         continue;
       }
       // rawtext/RCDATA 只属于 HTML 上下文；SVG 子树内的 <title>/<script> 是普通容器元素。
       if (!parsed.inSvg && (PARSER_RAWTEXT_TAGS.has(parsed.tagLower) || PARSER_RCDATA_TAGS.has(parsed.tagLower))) {
         const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tagLower);
         const close = findRawtextClose(s, lower, i, parsed.tagLower);
-        const raw = s.slice(i, close.contentEnd);
+        let raw = s.slice(i, close.contentEnd);
+        if (isRcdata) raw = dropLeadingLf(el, raw);
         if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeEntities(raw) : raw));
         i = close.after;
+        pendingLfDrop = false;
         continue;
       }
       stack.push(el);
+      // pre/listing ignore the FIRST LF of their first text chunk (the
+      // "next token is LF" rule); a following start tag cancels it.
+      pendingLfDrop = !parsed.inSvg && LEADING_LF_DROP_TAGS.has(parsed.tagLower);
       continue;
     }
     // 纯文本：读到下一个 '<' 或 EOF（孤立 '<' 也按文本字符并入）。
     let j = i;
     if (s[j] === '<') j++;
     while (j < n && s[j] !== '<') j++;
-    const rawText = s.slice(i, j);
+    let rawText = s.slice(i, j);
+    if (pendingLfDrop) {
+      rawText = dropLeadingLf(top(), rawText);
+      pendingLfDrop = false;
+    }
     if (rawText) append(top(), makeText(ownerDocument, decodeEntities(rawText)));
     i = j;
   }

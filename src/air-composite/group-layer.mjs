@@ -1,5 +1,5 @@
 import { createCompositePrograms, normalizeRadii, shaderSources } from './blur.mjs';
-import { buildFilterMatrix } from './filters.mjs';
+import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -346,6 +346,25 @@ export function normalizeLayerBlendMode(blendMode) {
   return classifyLayerBlendMode(blendMode).mode;
 }
 
+/**
+ * Normalizes a group opacity to a finite number clamped to [0, 1]: absent
+ * (`undefined`/`null`) defaults to 1 (no dimming, identity composite), finite
+ * values clamp, and non-finite values (NaN, ±Infinity, non-numeric strings)
+ * fail closed with a RangeError instead of uploading a poisoned alpha
+ * (which could blank the group or leak NaN into the blend). Callers such as
+ * the hostile-getter / Proxy sweeps catch that RangeError before any FBO is
+ * acquired, so a bad alpha never leaves a group on the stack. Pure helper —
+ * no GL state is touched.
+ */
+export function normalizeGroupOpacity(raw) {
+  if (raw === undefined || raw === null) return 1;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw new RangeError(`normalizeGroupOpacity: opacity must be finite, got ${String(raw)}`);
+  }
+  return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+
 const BLEND_FACTOR_NAMES = new Set([
   'ZERO', 'ONE', 'SRC_COLOR', 'ONE_MINUS_SRC_COLOR', 'SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA',
   'DST_ALPHA', 'ONE_MINUS_DST_ALPHA', 'DST_COLOR', 'ONE_MINUS_DST_COLOR',
@@ -460,6 +479,15 @@ const FILTER_UNIFORM_MAX_STEPS = 8;
  * drop-shadow-only descriptor still normalizes (shadow geometry remains a
  * filter-exec concern); `supported: false` is blocked unless the unsupported
  * list is drop-shadow-only.
+ *
+ * Identity collapse (M958): after all fail-closed checks above, a descriptor
+ * with zero blur, alpha 1, and steps whose matrices/offsets are ALL exact
+ * identity (tolerance 0 — brightness(1), contrast(1), saturate(1), sepia(0),
+ * grayscale(0), hue-rotate(0), invert(0), or any chain of exact identity steps)
+ * normalizes to `null` just like `filter: 'none'`. Filter-specific work (filter
+ * isolation flag and non-zero `u_filterStepCount`) is skipped for such groups,
+ * while the group's own layer FBO is still opened normally so group opacity,
+ * blend mode, or explicit `isolated` isolation semantics are untouched.
  */
 export function normalizeGroupFilter(filter) {
   if (filter === undefined || filter === null) return null;
@@ -526,7 +554,14 @@ export function normalizeGroupFilter(filter) {
   const alpha = alphaRaw < 0 ? 0 : alphaRaw > 1 ? 1 : alphaRaw;
   const blurRaw = descriptor.blurPx !== undefined && descriptor.blurPx !== null ? Number(descriptor.blurPx) : 0;
   const blurPx = Number.isFinite(blurRaw) && blurRaw > 0 ? blurRaw : 0;
-  if (steps.length === 0 && alpha === 1 && blurPx <= 0) return null;
+  // M958: collapse provably exact identity descriptors (brightness(1),
+  // contrast(1), saturate(1), sepia(0), grayscale(0), hue-rotate(0), invert(0),
+  // all-noop step lists with zero blur and alpha 1) to `null` AFTER all
+  // fail-closed unsupported/truncated/finite checks above. Non-identity steps
+  // or alpha != 1 still return a descriptor; `blurPx > 0` still returns a
+  // descriptor for filter-exec (group-layer only uploads colour uniforms, and
+  // callers decide blur passes separately).
+  if (alpha === 1 && blurPx <= 0 && steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))) return null;
   return Object.freeze({
     kind: 'filter-steps',
     steps: Object.freeze(steps.map((step) => Object.freeze({
@@ -1032,6 +1067,18 @@ export function createLayerCompositor(options = {}) {
       return params;
     }
 
+    // Opacity-group isolation contract (exactly one group-alpha multiply):
+    // `entry.opacity` is consumed here — uploaded once as `u_opacity` and
+    // applied by the group fragment as `src * (u_opacity * coverage *
+    // u_filterAlpha)` — and is never folded into the interior child state
+    // set by beginGroup (clear + premultiplied-over accumulation at full
+    // child alpha, exposed as `interiorBlend` on the entry). The compositor
+    // keeps no ambient "current group opacity" for children to multiply by,
+    // so overlapping children accumulate at full strength inside the FBO and
+    // dim exactly once, when the finished group texture composites. Nested
+    // groups compose the same way per level: each level's alpha applies
+    // only when that level's texture composites into its parent.
+
     if (wantsShaderBlend) {
       // Fail closed when the backdrop snapshot cannot be produced: copyTexSubImage2D or
       // blitFramebuffer missing, or the parent target is the default framebuffer (no
@@ -1325,11 +1372,31 @@ export function createLayerCompositor(options = {}) {
   function beginGroup(groupOptions = {}) {
     if (disposed) throw new Error('createLayerCompositor: compositor has been disposed');
     const opts = typeof groupOptions === 'number' ? { opacity: groupOptions } : groupOptions || {};
-    let opacity = opts.opacity === undefined || opts.opacity === null ? 1 : Number(opts.opacity);
-    if (!Number.isFinite(opacity)) {
-      throw new RangeError(`beginGroup: opacity must be finite, got ${String(opts.opacity)}`);
+    // `alpha` is the alias the composite params expose (`params.alpha`), so
+    // accept it when `opacity` is absent instead of silently compositing the
+    // group at full strength (group alpha applied zero times). Explicit
+    // `opacity` wins when both are present. Each option is read once, before
+    // any FBO acquire; finite values clamp to [0, 1] and non-finite values
+    // fail closed (RangeError) exactly like the pinned opacity contract.
+    let opacityRaw;
+    try {
+      opacityRaw = opts.opacity;
+    } catch {
+      throw new RangeError('beginGroup: opacity must be finite, got unreadable opacity');
     }
-    opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
+    if (opacityRaw === undefined || opacityRaw === null) {
+      try {
+        opacityRaw = opts.alpha;
+      } catch {
+        throw new RangeError('beginGroup: opacity must be finite, got unreadable alpha');
+      }
+    }
+    let opacity;
+    try {
+      opacity = normalizeGroupOpacity(opacityRaw);
+    } catch {
+      throw new RangeError(`beginGroup: opacity must be finite, got ${String(opacityRaw)}`);
+    }
 
     const rawBlendMode = opts.blendMode !== undefined && opts.blendMode !== null && !(typeof opts.blendMode === 'string' && opts.blendMode.trim() === '') ? opts.blendMode : opts.mixBlendMode;
     const blendHook = normalizeBlendHook(gl, opts.blend);
@@ -1379,6 +1446,14 @@ export function createLayerCompositor(options = {}) {
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
 
+    // Opacity groups must start fully transparent: the group texture is the
+    // premultiplied accumulation of the children, and the single group-alpha
+    // multiply at composite time is only correct against `(0, 0, 0, 0)`.
+    // A caller-supplied non-transparent clearColor would bake strength into
+    // every pixel (ghosts / squares outside the children), so the default
+    // transparent clear is enforced for opacity groups (`opacity < 1`), and
+    // clear-validated but ignored for every other group — the same isolation
+    // a `filter`-driven group relies on. Read once, before any acquire.
     const rawClearColor = opts.clearColor === undefined || opts.clearColor === null
       ? [0, 0, 0, 0]
       : opts.clearColor;
@@ -1394,7 +1469,7 @@ export function createLayerCompositor(options = {}) {
         throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
       }
       return n;
-    });
+    }).map((n) => (opacity < 1 ? 0 : n));
 
     // M872 extended quad: callers (element-filter execution) may rasterize a
     // window larger than the element content rect (blur/drop-shadow reach).
@@ -1534,6 +1609,11 @@ export function createLayerCompositor(options = {}) {
       applyBlendFuncSeparate(gl, interiorBlendFactors(gl, premultiplied));
       applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
 
+      // Interior child state is deliberately alpha-neutral: no group-opacity
+      // multiplier is installed for the children to pick up (see the
+      // opacity-group isolation contract in drawCompositeQuad). The blend
+      // set above is the plain premultiplied-over (default) or
+      // straight-alpha accumulation for `premultiplied: false`.
       blendModesUsed.add(blendInfo.cssBlendMode);
       if (groupFilter !== null) filteredGroupCount += 1;
       stack.push(entry);

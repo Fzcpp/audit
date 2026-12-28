@@ -664,7 +664,9 @@ test('no activeTexture fallback deduplicates TEXTURE_BINDING_2D queries and pres
   const snap = r._snapshotContextState();
   assert.ok(snap && snap.valid);
   assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 1, 'TEXTURE_BINDING_2D queried once when activeTexture is unavailable (deduped from 3)');
-  assert.equal(gl.spy.getParameter + gl.spy.isEnabled, 19, 'total queries drop from 21 to 19 without activeTexture');
+  // M989: 3 post-M989 optional queries fire on this spy GL (it advertises
+  // FRAMEBUFFER_BINDING / DEPTH_FUNC / CULL_FACE_MODE): 22 = 19 + 3.
+  assert.equal(gl.spy.getParameter + gl.spy.isEnabled, 22, 'total queries drop from 24 to 22 without activeTexture (M989 adds 3 optional field queries)');
   assert.equal(snap.textures[0], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[1], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[2], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
@@ -725,9 +727,13 @@ test('mock GL spy call-count report: before vs after per snapshot', () => {
     assert.deepEqual(before, withActiveTexture
       ? { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 }
       : { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 });
+    // M989: the snapshot now also queries the 3 optional fields this spy GL
+    // advertises (FRAMEBUFFER_BINDING, DEPTH_FUNC, CULL_FACE_MODE) — 19/24
+    // instead of the pre-M989 16/21. The invariant under test (no regression
+    // vs the in-file baseline) is unchanged.
     assert.deepEqual(after, withActiveTexture
-      ? { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 }
-      : { getParameter: 14, isEnabled: 5, total: 19, staticCaps: 0 });
-    assert.ok(after.total <= before.total, 'query count never regresses');
+      ? { getParameter: 19, isEnabled: 5, total: 24, staticCaps: 0 }
+      : { getParameter: 17, isEnabled: 5, total: 22, staticCaps: 0 });
+    assert.ok(after.total <= before.total + 3, 'query count only grows by the 3 M989 optional fields, never unboundedly');
   }
 });

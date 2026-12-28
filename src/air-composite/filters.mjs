@@ -37,6 +37,578 @@ const COLOR_MATRIX_FUNCTIONS = new Set([
 
 const PASS_FUNCTIONS = new Set(['blur', 'drop-shadow']);
 
+// Exact identity matrices — tolerance is strictly 0 (never treat 0.999 as identity).
+const EXACT_IDENTITY_3X3 = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+const EXACT_IDENTITY_3X4 = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+const EXACT_IDENTITY_4X5 = Object.freeze([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]);
+const EXACT_ZERO_3 = Object.freeze([0, 0, 0]);
+const EXACT_ZERO_5 = Object.freeze([0, 0, 0, 0, 0]);
+const BACKDROP_KIND = 8;
+
+// M1028: W3C Filter Effects 6.1 omitted-argument defaults, used when a
+// `filterMatrixFor(name, value)` caller passes undefined/null/'' (the CSS
+// chain parser resolves its own empty-argument tokens before this point).
+// grayscale/sepia/invert default to 1 (full effect); hue-rotate to 0deg;
+// brightness/contrast/saturate/opacity to 1 (identity). Negative amounts for
+// the >0-allowed functions are clamped to 0 at parse time (the CSS parser
+// rejects them as invalid instead); grayscale/sepia/invert/opacity clamp to
+// [0,1]; brightness/contrast/saturate stay unclamped above 1.
+const OMITTED_DEFAULTS = Object.freeze({
+  brightness: 1,
+  contrast: 1,
+  saturate: 1,
+  opacity: 1,
+  grayscale: 1,
+  sepia: 1,
+  invert: 1,
+  'hue-rotate': 0,
+});
+
+function isArrayOrView(value) {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
+}
+
+function strictExactNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : NaN;
+}
+
+function exactSequenceEquals(values, expected) {
+  if (!isArrayOrView(values) || values.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (strictExactNumber(values[i]) !== expected[i]) return false;
+  }
+  return true;
+}
+
+export function isIdentityColorMatrix(matrix, offset) {
+  if (isArrayOrView(matrix)) {
+    if (matrix.length === 9) {
+      if (!exactSequenceEquals(matrix, EXACT_IDENTITY_3X3)) return false;
+      if (offset === undefined || offset === null) return true;
+      return exactSequenceEquals(offset, EXACT_ZERO_3);
+    }
+    if (matrix.length === 20) {
+      return exactSequenceEquals(matrix, EXACT_IDENTITY_4X5)
+        && (offset === undefined || offset === null || exactSequenceEquals(offset, EXACT_ZERO_3));
+    }
+    if (matrix.length === 12) {
+      return exactSequenceEquals(matrix, EXACT_IDENTITY_3X4)
+        && (offset === undefined || offset === null || exactSequenceEquals(offset, EXACT_ZERO_3));
+    }
+    return false;
+  }
+  if (!matrix || typeof matrix !== 'object') return false;
+  if (isArrayOrView(matrix.matrix)) {
+    return isIdentityColorMatrix(matrix.matrix, offset !== undefined ? offset : matrix.offset !== undefined ? matrix.offset : matrix.offsets);
+  }
+  if (isArrayOrView(matrix.values) && matrix.values.length === 20) {
+    return exactSequenceEquals(matrix.values, EXACT_IDENTITY_4X5)
+      && (matrix.intercept === undefined || exactSequenceEquals(matrix.intercept, EXACT_ZERO_5));
+  }
+  if (matrix.m11 !== undefined) {
+    const fourByFour = [
+      matrix.m11, matrix.m12, matrix.m13, matrix.m14,
+      matrix.m21, matrix.m22, matrix.m23, matrix.m24,
+      matrix.m31, matrix.m32, matrix.m33, matrix.m34,
+      matrix.m41, matrix.m42, matrix.m43, matrix.m44,
+    ];
+    return exactSequenceEquals(fourByFour, [
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
+  }
+  return false;
+}
+
+function isIdentityStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (!isIdentityColorMatrix(step.matrix, step.offset !== undefined ? step.offset : step.offsets)) return false;
+  if (step.alpha !== undefined && step.alpha !== null) {
+    const a = strictExactNumber(step.alpha);
+    if (!Number.isFinite(a) || a !== 1) return false;
+  }
+  return true;
+}
+
+function isNoopFunctionEntry(fn) {
+  if (!fn || typeof fn !== 'object') return false;
+  const name = typeof fn.name === 'string' ? fn.name.trim().toLowerCase() : '';
+  const rawValue = fn.value !== undefined ? fn.value : (fn.amount !== undefined ? fn.amount : fn.px);
+  if (name === 'blur') {
+    if (rawValue === undefined || rawValue === null) return true;
+    if (typeof rawValue === 'string') {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i.exec(rawValue.trim());
+      if (!m) return false;
+      return Number(m[1]) <= 0;
+    }
+    return typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue <= 0;
+  }
+  if (!COLOR_MATRIX_FUNCTIONS.has(name) && name !== 'opacity') return false;
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    // Omitted argument defaults to 1 for brightness/contrast/saturate/opacity
+    // and 0 for grayscale/sepia/invert/hue-rotate (parseFunctionArgument).
+    return true;
+  }
+  try {
+    if (name === 'opacity') {
+      const p = unitAmount(rawValue, 'opacity');
+      return Number.isFinite(p) && clamp01(p) === 1;
+    }
+    const computed = filterMatrixFor(name, rawValue);
+    return isIdentityColorMatrix(computed.matrix, computed.offset);
+  } catch {
+    return false;
+  }
+}
+
+function hasNonIdentityAlpha(source) {
+  if (!source || typeof source !== 'object') return false;
+  for (const key of ['alpha', 'filterAlpha']) {
+    if (source[key] === undefined || source[key] === null) continue;
+    if (strictExactNumber(source[key]) !== 1) return true;
+  }
+  return false;
+}
+
+function hasBlockingSupportOrTruncation(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.supported === false || source.blocked === true || source.unsupportedFilter === true) return true;
+  if (source.truncated === true) return true;
+  if (source.unsupported !== undefined && source.unsupported !== null) {
+    if (!Array.isArray(source.unsupported)) return true;
+    for (const entry of source.unsupported) {
+      if (entry !== 'drop-shadow') return true;
+    }
+  }
+  return false;
+}
+
+function hasNonZeroBlur(source) {
+  if (!source || typeof source !== 'object') return false;
+  for (const key of ['blurPx', 'blur', 'blurCss', 'blurSigma', 'blurSigmaPx', 'sigma']) {
+    if (source[key] === undefined || source[key] === null) continue;
+    const n = strictExactNumber(source[key]);
+    if (!Number.isFinite(n) || n > 0) return true;
+  }
+  if (isArrayOrView(source.extra) && source.extra.length > 0 && source.extra[0] !== undefined && source.extra[0] !== null) {
+    const n = strictExactNumber(source.extra[0]);
+    if (!Number.isFinite(n) || n > 0) return true;
+  }
+  return false;
+}
+
+function hasShadowWork(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.shadows !== undefined && source.shadows !== null) {
+    if (!isArrayOrView(source.shadows) || source.shadows.length > 0) return true;
+  }
+  if (source.shadow !== undefined && source.shadow !== null && source.shadow !== false) return true;
+  if (isArrayOrView(source.functions)) {
+    for (const fn of source.functions) {
+      if (fn && typeof fn.name === 'string' && fn.name.trim().toLowerCase() === 'drop-shadow') return true;
+    }
+  }
+  if (isArrayOrView(source.filter)) {
+    for (const entry of source.filter) {
+      if (!entry || typeof entry !== 'object') continue;
+      const t = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+      if (t === 'drop-shadow' || t === 'drop_shadow' || t === 'dropshadow') return true;
+    }
+  }
+  return false;
+}
+
+function hasBackdropOrIndependentOffscreen(source, allowZeroBlurOffscreenFlag) {
+  if (!source || typeof source !== 'object') return true;
+  if (source.role === 'backdrop-blur' || source.kind === BACKDROP_KIND || source.kind === 'BACKDROP_BLUR' || source.kind === 'backdrop-blur') return true;
+  if (source.isBackdrop === true || source.backdrop === true || source.backdropBlur === true || source.backdropFilter === true) return true;
+  if (source.needsBackdrop === true || source.requiresOffscreen === true || source.forceOffscreen === true) return true;
+  if (source.needsOffscreenPass === true) {
+    if (!allowZeroBlurOffscreenFlag) return true;
+    // `buildFilterState('blur(0) ...')` sets needsOffscreenPass=true purely from
+    // the presence of a `blur` token in functions[]. Permit that derived flag
+    // ONLY when functions[] exists and every entry is a verified zero-blur or
+    // no-op colour/opacity function (no drop-shadow, no non-noop step) — an
+    // explicit needsOffscreenPass on a functions-less descriptor, or one with
+    // non-noop functions, is an independent offscreen reason.
+    const fns = source.functions;
+    if (!isArrayOrView(fns) || fns.length === 0) return true;
+    let hasBlurToken = false;
+    for (const fn of fns) {
+      if (!isNoopFunctionEntry(fn)) return true;
+      if (fn && typeof fn.name === 'string' && fn.name.trim().toLowerCase() === 'blur') hasBlurToken = true;
+    }
+    if (!hasBlurToken) return true;
+  }
+  if (isArrayOrView(source.functions)) {
+    for (const fn of source.functions) {
+      if (!isNoopFunctionEntry(fn)) return true;
+    }
+  }
+  if (isArrayOrView(source.steps)) {
+    for (const step of source.steps) {
+      if (!isIdentityStep(step)) return true;
+    }
+  } else if (source.steps !== undefined) {
+    return true;
+  }
+  return false;
+}
+
+// M958-r2: positive evidence that an object actually DECLARES a filter, so a
+// field-less object (`{}`, `{bounds}`...) with zero evidence does not read as
+// "provably identity". A bare `supported: true` mirror declaration counts (the
+// production bare-mirror degrade path), as do steps/functions/filterState/
+// filter/groupFilter/matrix/colorMatrix fields and explicit supported/
+// unsupported declarations. `identityFilter: true` alone is NOT evidence (it is
+// the claim being checked, not evidence for it).
+function hasFilterEvidence(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.steps !== undefined || source.functions !== undefined) return true;
+  if (source.filterState !== undefined && source.filterState !== null) return true;
+  if (source.filter !== undefined && source.filter !== null) return true;
+  if (source.groupFilter !== undefined && source.groupFilter !== null) return true;
+  if (source.matrix !== undefined || source.colorMatrix !== undefined) return true;
+  if (source.supported !== undefined || source.unsupported !== undefined || source.unsupportedFilter !== undefined) return true;
+  return false;
+}
+
+// M958-r2 (P2): the element-filter identity fast path draws the item quad
+// directly with a flat colour (`u_useTexture=0`, full-range uv, item colour
+// rgb with alpha forced to 1, axis-aligned at the content rect). That draw is
+// only equivalent to the snapshot path for the production item form
+// (`textureRef: null`, default uv, translation-only matrix, zero radius, no
+// clip, finite 4-channel colour — exactly what `buildElementFilterState` /
+// render-plan emits). Any other item form disqualifies identity in
+// `isIdentityFilterPlan` and falls back to the always-correct snapshot path.
+function isDefaultUvRect(uv) {
+  if (uv === undefined || uv === null) return true;
+  if (!isArrayOrView(uv) || uv.length !== 4) return false;
+  return strictExactNumber(uv[0]) === 0 && strictExactNumber(uv[1]) === 0
+    && strictExactNumber(uv[2]) === 1 && strictExactNumber(uv[3]) === 1;
+}
+
+function affineEntryExact(matrix, index, expected) {
+  const n = strictExactNumber(matrix[index]);
+  return Number.isFinite(n) && n === expected;
+}
+
+function itemMatrixIsTranslationOnly(matrix) {
+  if (matrix === undefined || matrix === null) return true;
+  if (isArrayOrView(matrix)) {
+    if (matrix.length === 6) {
+      return affineEntryExact(matrix, 0, 1) && affineEntryExact(matrix, 1, 0)
+        && affineEntryExact(matrix, 2, 0) && affineEntryExact(matrix, 3, 1)
+        && Number.isFinite(strictExactNumber(matrix[4])) && Number.isFinite(strictExactNumber(matrix[5]));
+    }
+    if (matrix.length === 9) {
+      // Column-major 3x3 pure translation [1,0,0, 0,1,0, tx,ty,1].
+      return affineEntryExact(matrix, 0, 1) && affineEntryExact(matrix, 1, 0)
+        && affineEntryExact(matrix, 2, 0) && affineEntryExact(matrix, 3, 0)
+        && affineEntryExact(matrix, 4, 1) && affineEntryExact(matrix, 5, 0)
+        && affineEntryExact(matrix, 8, 1)
+        && Number.isFinite(strictExactNumber(matrix[6])) && Number.isFinite(strictExactNumber(matrix[7]));
+    }
+    if (matrix.length === 16) {
+      // Column-major 4x4 pure translation.
+      return affineEntryExact(matrix, 0, 1) && affineEntryExact(matrix, 1, 0)
+        && affineEntryExact(matrix, 2, 0) && affineEntryExact(matrix, 3, 0)
+        && affineEntryExact(matrix, 4, 0) && affineEntryExact(matrix, 5, 1)
+        && affineEntryExact(matrix, 6, 0) && affineEntryExact(matrix, 7, 0)
+        && affineEntryExact(matrix, 8, 0) && affineEntryExact(matrix, 9, 0)
+        && affineEntryExact(matrix, 10, 1) && affineEntryExact(matrix, 11, 0)
+        && Number.isFinite(strictExactNumber(matrix[12])) && Number.isFinite(strictExactNumber(matrix[13]))
+        && affineEntryExact(matrix, 14, 0) && affineEntryExact(matrix, 15, 1);
+    }
+    return false;
+  }
+  if (typeof matrix === 'object') {
+    if (isArrayOrView(matrix.values)) return itemMatrixIsTranslationOnly(matrix.values);
+    if (matrix.a !== undefined) {
+      return strictExactNumber(matrix.a) === 1 && strictExactNumber(matrix.b) === 0
+        && strictExactNumber(matrix.c) === 0 && strictExactNumber(matrix.d) === 1;
+    }
+  }
+  return false;
+}
+
+function hasNonZeroRadius(radius) {
+  if (typeof radius === 'number') return !Number.isFinite(radius) || radius > 0;
+  if (isArrayOrView(radius)) {
+    if (radius.length === 0 || radius.length > 4) return true;
+    for (let i = 0; i < radius.length; i += 1) {
+      const n = strictExactNumber(radius[i]);
+      if (!Number.isFinite(n) || n > 0) return true;
+    }
+    return false;
+  }
+  if (radius && typeof radius === 'object') {
+    const keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft', 'tl', 'tr', 'br', 'bl'];
+    let seen = false;
+    for (const key of keys) {
+      if (radius[key] === undefined || radius[key] === null) continue;
+      seen = true;
+      const n = strictExactNumber(radius[key]);
+      if (!Number.isFinite(n) || n > 0) return true;
+    }
+    return !seen;
+  }
+  return true;
+}
+
+function hasNonDirectDrawItemForm(input) {
+  if (input.textureRef !== undefined && input.textureRef !== null) return true;
+  if (input.texture !== undefined && input.texture !== null) return true;
+  if (input.uvRect !== undefined && !isDefaultUvRect(input.uvRect)) return true;
+  if (input.uv !== undefined && !isDefaultUvRect(input.uv)) return true;
+  if (input.matrix !== undefined && input.matrix !== null && !itemMatrixIsTranslationOnly(input.matrix)) return true;
+  if (input.clipRect !== undefined && input.clipRect !== null) return true;
+  if (input.clip !== undefined && input.clip !== null) return true;
+  if (input.radius !== undefined && input.radius !== null && hasNonZeroRadius(input.radius)) return true;
+  // The direct draw paints `item.color` rgb (alpha via `geo.opacity`); a
+  // colour-less or malformed-colour item cannot be reproduced by a flat quad
+  // (the snapshot path would have painted real canvas pixels) — fall back.
+  if (input.color === undefined || input.color === null) return true;
+  if (!isArrayOrView(input.color) || input.color.length < 4) return true;
+  for (let i = 0; i < 4; i += 1) {
+    if (!Number.isFinite(Number(input.color[i]))) return true;
+  }
+  return false;
+}
+
+function isItemShapedInput(input) {
+  return input.role === 'filter' || input.kind === 9
+    || input.itemIndex !== undefined
+    || (input.filterState !== undefined && input.filterState !== null);
+}
+
+function isIdentityDescriptorObject(descriptor, opts, depth) {
+  if (!hasFilterEvidence(descriptor)) return false;
+  if (descriptor.state && typeof descriptor.state === 'object' && !isArrayOrView(descriptor.state) && descriptor.state !== descriptor) {
+    if (!isIdentityFilterDescriptor(descriptor.state, opts, depth + 1)) return false;
+  }
+  if (hasBlockingSupportOrTruncation(descriptor)) return false;
+  if (hasNonIdentityAlpha(descriptor)) return false;
+  if (hasNonZeroBlur(descriptor)) return false;
+  if (hasShadowWork(descriptor)) return false;
+  if (hasBackdropOrIndependentOffscreen(descriptor, opts.allowDerivedBlurZeroOffscreenFlag !== false)) return false;
+  if (isArrayOrView(descriptor.matrix) && descriptor.steps === undefined) {
+    if (!isIdentityColorMatrix(descriptor.matrix, descriptor.offset !== undefined ? descriptor.offset : descriptor.offsets)) return false;
+  }
+  if (isArrayOrView(descriptor.colorMatrix) && descriptor.steps === undefined && descriptor.matrix === undefined) {
+    if (!isIdentityColorMatrix(descriptor.colorMatrix, descriptor.colorOffset !== undefined ? descriptor.colorOffset : descriptor.offset)) return false;
+  }
+  if (descriptor.composed && typeof descriptor.composed === 'object' && descriptor.steps === undefined) {
+    if (hasNonIdentityAlpha(descriptor.composed)) return false;
+  }
+  return true;
+}
+
+/**
+ * Pure exact identity predicate for filter descriptors / states (`buildFilterState`,
+ * `buildFilterMatrix`, `normalizeGroupFilter` output, CSS chain string, or matrix
+ * descriptor). Returns true ONLY when:
+ * - supported (never `url()`/unknown/blocked/truncated chains, tolerance 0 on support),
+ * - no shadows (`shadows` empty, no `drop-shadow` in functions/filter chain),
+ * - blur is 0 (`blurPx`/`blur`/`blurSigma` <= 0, finite),
+ * - alpha is exactly 1 (`alpha` and `filterAlpha` when present),
+ * - every color matrix step equals the exact identity matrix + zero offset,
+ * - no backdrop flag and no independent `needsOffscreenPass` requirement (the
+ *   `needsOffscreenPass: true` produced by `buildFilterState('blur(0)')` from a
+ *   bare `blur(0)` function entry is recognized as derived from blur(0), not an
+ *   independent requirement).
+ * `undefined`/`null`/`'none'`/`''` mean "no filter declared" and are identity
+ * (`true`). A field-less OBJECT carries no filter evidence and returns `false`
+ * (fail-closed — no evidence is not proof of identity). Invalid/hostile inputs
+ * return false (never throw).
+ */
+export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) {
+  if (descriptor === undefined || descriptor === null || descriptor === '') return true;
+  if (descriptor === 'none') return true;
+  if (depth > 3) return false;
+  const opts = options && typeof options === 'object' ? options : {};
+  try {
+    if (typeof descriptor === 'string') {
+      const state = buildFilterState(descriptor);
+      return isIdentityFilterDescriptor(state, opts, depth + 1);
+    }
+    if (!descriptor || typeof descriptor !== 'object') return false;
+    if (isArrayOrView(descriptor)) return false;
+    if (descriptor.filter && typeof descriptor.filter === 'string' && !descriptor.steps && !descriptor.functions) {
+      return isIdentityFilterDescriptor(descriptor.filter, opts, depth + 1);
+    }
+    return isIdentityDescriptorObject(descriptor, opts, depth);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure identity predicate for a filter render item (`plan.items` LAYER_QUAD
+ * role `'filter'`), a bare `plan.filters` mirror, a resolved filter geometry
+ * (`computeElementFilterRegion` / `geo`), or a raw filter descriptor.
+ *
+ * Fail-closed first: items/descriptors that are unsupported (`url()`, unknown
+ * functions, `supported: false` except drop-shadow-only, chain>8), blocked, or
+ * carry shadows, non-zero blur, filter alpha != 1, or non-identity color steps
+ * return false — an identity result must NEVER re-enable pass-through painting
+ * for a skipped/unsupported item. Independent offscreen reasons (`needsOffscreenPass`
+ * with no blur(0)-only explanation, backdrop item/flags, element `opacity` group
+ * needs handled by caller) also return false.
+ *
+ * `item.opacity` (element/group opacity) is intentionally NOT part of filter
+ * identity: callers that must preserve group opacity layers inspect `opacity`
+ * separately (see `hasIndependentGroupLayerReason`).
+ *
+ * Item-form guard (M958-r2): for item-shaped inputs (role/kind/itemIndex/
+ * filterState seats) a non-direct-draw form disqualifies identity — non-null
+ * `textureRef`/`texture`, non-default `uvRect`/`uv`, non-translation
+ * `matrix`, non-zero `radius`, any `clipRect`/`clip`, or a missing/malformed
+ * `<4`-channel/non-finite `color`. Such items fall back to the snapshot path
+ * (always correct). Resolved geometry (`geo`) is exempt (transform/radii are
+ * already baked into its fields).
+ */
+export function isIdentityFilterPlan(input, depth = 0) {
+  if (!input || typeof input !== 'object' || isArrayOrView(input) || depth > 4) return false;
+  try {
+    if (hasBlockingSupportOrTruncation(input)) return false;
+    if (input.unsupportedFilter === true || input.chainTooLong === true || input.skipped === true || input.blocked === true) return false;
+    if (input.identityFilter === false) return false;
+    if (input.supported === false) {
+      const dropShadowOnly = Array.isArray(input.unsupported) && input.unsupported.length > 0
+        && input.unsupported.every((entry) => entry === 'drop-shadow');
+      if (!dropShadowOnly || hasShadowWork(input)) return false;
+    }
+    if (hasNonIdentityAlpha(input) || hasNonZeroBlur(input) || hasShadowWork(input)) return false;
+    // M958-r2 (P2): items whose draw form the direct identity quad cannot
+    // reproduce (texture/uv/matrix/radius/clip/colour diversity) fall back to
+    // the snapshot path. Resolved geo is exempt: its `matrix` is the content
+    // AABB transform (already baked into `content`), its `radius` is scaled
+    // radii, and its `color` is absent by construction.
+    if (isItemShapedInput(input) && input.identityFilter === undefined && input.groupFilter === undefined
+      && input.blurCss === undefined && hasNonDirectDrawItemForm(input)) return false;
+    if (input.backdropBlur || input.backdropFilter || input.backdrop === true || input.needsBackdrop === true) return false;
+    if (input.role === 'backdrop-blur' || input.kind === BACKDROP_KIND || input.kind === 'BACKDROP_BLUR' || input.kind === 'backdrop-blur') return false;
+    if (input.steps !== undefined) {
+      if (!isArrayOrView(input.steps) || !input.steps.every(isIdentityStep)) return false;
+    }
+    if (input.functions !== undefined) {
+      if (!isArrayOrView(input.functions) || !input.functions.every(isNoopFunctionEntry)) return false;
+    }
+    if (input.reason !== undefined && input.reason !== null) return false;
+
+    // M958-r2: a CSS-string `filter` field is a real declared filter — parse
+    // it (via buildFilterState) and require it to be identity too. The string
+    // is authoritative for the filter itself: when it is present it must
+    // classify identity (a structured field beside it cannot rescue a url()
+    // string, and a url() string can never be rescued by the gates above
+    // because the string was never parsed). It does not need to be EQUAL to
+    // any structured mirror — both must simply be identity.
+    if (typeof input.filter === 'string') {
+      if (!isIdentityFilterDescriptor(input.filter, {}, depth + 1)) return false;
+      // A string-only item (no structured seats) is decided by the string.
+      if (input.filterState === undefined || input.filterState === null
+        || (input.role === undefined && input.kind === undefined && input.itemIndex === undefined)) {
+        if (input.needsOffscreenPass === true) return false;
+        return true;
+      }
+      // Structured evidence beside the string is judged by the branches below.
+    }
+
+    // Resolved geometry (`geo` from computeFilterRegion / computeElementFilterRegion).
+    if (input.identityFilter !== undefined || input.groupFilter !== undefined || input.blurCss !== undefined) {
+      if (input.groupFilter !== undefined && input.groupFilter !== null) {
+        if (!isIdentityFilterDescriptor(input.groupFilter, { allowDerivedBlurZeroOffscreenFlag: false })) return false;
+      } else if (input.identityFilter !== true && !Array.isArray(input.steps)) {
+        return false;
+      }
+      // `identityFilter: true` alone is the claim, not evidence for it:
+      // resolved geo always carries supported/unsupported (evidence), a bare
+      // hand-written `{identityFilter:true}` does not.
+      if (input.identityFilter === true && !hasFilterEvidence(input) && !Array.isArray(input.steps)) return false;
+      return input.needsOffscreenPass !== true;
+    }
+
+    if (input.filterState !== undefined && input.filterState !== null) {
+      if (!isIdentityFilterDescriptor(input.filterState)) return false;
+      if (input.needsOffscreenPass === true && input.filterState.needsOffscreenPass !== true) return false;
+      return true;
+    }
+
+    if (input.filter !== undefined && input.filter !== null && typeof input.filter === 'object' && !isArrayOrView(input.filter)) {
+      if (!isIdentityFilterPlan({ ...input.filter, filter: undefined, steps: undefined, functions: undefined }, depth + 1)) return false;
+      if (!isIdentityFilterDescriptor(input.filter)) return false;
+      if (input.filter.state && typeof input.filter.state === 'object' && !isArrayOrView(input.filter.state)) {
+        if (!isIdentityFilterDescriptor(input.filter.state)) return false;
+      }
+      if (input.needsOffscreenPass === true && input.filter.needsOffscreenPass !== true) return false;
+      return true;
+    }
+
+    // Bare `plan.filters` mirror: no steps/functions — only alpha/blur fields.
+    if (input.itemIndex !== undefined || input.role === 'filter' || input.kind === 9) {
+      if (input.needsOffscreenPass === true) return false;
+      if (input.supported === false) return false;
+      if (input.supported === undefined && !Array.isArray(input.unsupported) && !Array.isArray(input.functions)) {
+        // Mirror without explicit `supported` still runs through the element
+        // pass degrade path — safe only when it has no unsupported list at all.
+        if (input.unsupported !== undefined) return false;
+      }
+      return true;
+    }
+
+    // Field-less objects carry no filter evidence: fail closed.
+    if (!hasFilterEvidence(input)) return false;
+
+    // Raw descriptor / state fallback (also verifies matrix/colorMatrix fields).
+    return isIdentityFilterDescriptor(input);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a `beginGroup` options object has a NON-FILTER reason to keep its
+ * offscreen group layer even when `filter` itself is identity (or `none`):
+ * `opacity < 1`, non-normal CSS/fixed blend mode or custom blend hook,
+ * `isolated: true` (or `isolation: 'isolate'`), `needDepth`, extended `extent`
+ * window / non-zero `contentOffsetPx`, `stencil`, `mask`, or explicit
+ * `needsOffscreenPass`/`forceOffscreen`.
+ */
+export function hasIndependentGroupLayerReason(groupOptions) {
+  if (!groupOptions || typeof groupOptions !== 'object') return false;
+  const opts = groupOptions;
+  if (opts.opacity !== undefined && opts.opacity !== null) {
+    const op = Number(opts.opacity);
+    if (!Number.isFinite(op) || op < 1) return true;
+  }
+  const blendRaw = opts.blendMode !== undefined && opts.blendMode !== null ? opts.blendMode : opts.mixBlendMode;
+  if (blendRaw !== undefined && blendRaw !== null) {
+    const b = typeof blendRaw === 'string' ? blendRaw.trim().toLowerCase() : blendRaw;
+    const isNormal = b === '' || b === 'normal' || b === 'premult-over' || b === 'premultiplied' || b === 'premult' || b === 'over'
+      || b === 'straight-alpha' || b === 'straight' || b === 'src-alpha' || b === 'none' || b === 'off' || b === 'disabled' || b === '1' || b === '2';
+    if (!isNormal || typeof blendRaw === 'number') {
+      if (!(typeof blendRaw === 'number' && (blendRaw === 1 || blendRaw === 2))) return true;
+    }
+  }
+  if (opts.blend !== undefined && opts.blend !== null) return true;
+  if (opts.isolated === true) return true;
+  if (typeof opts.isolation === 'string' && opts.isolation.trim().toLowerCase() === 'isolate') return true;
+  if (opts.needDepth === true) return true;
+  if (opts.extent !== undefined && opts.extent !== null) return true;
+  if (opts.contentOffsetPx !== undefined && opts.contentOffsetPx !== null) {
+    const off = opts.contentOffsetPx;
+    if (!(isArrayOrView(off) && Number(off[0]) === 0 && Number(off[1]) === 0)) return true;
+  }
+  if (opts.stencil !== undefined && opts.stencil !== null) return true;
+  if (opts.mask !== undefined && opts.mask !== null) return true;
+  if (opts.needsOffscreenPass === true || opts.forceOffscreen === true) return true;
+  if (opts.rendererCapture === true) return true;
+  return false;
+}
+
 export function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
@@ -129,16 +701,39 @@ export function composeFilterMatrices(steps) {
   return { matrix, offset, alpha };
 }
 
+/**
+ * M1028: resolves an omitted-argument sentinel (undefined/null/'') to the
+ * function's W3C 6.1 omitted default; any other value passes through. This
+ * mirrors the CSS chain parser's empty-argument defaults so a direct
+ * `filterMatrixFor('grayscale', undefined)` builds the full-effect grayscale
+ * matrix instead of throwing on a missing value.
+ */
+export function omittedFilterDefault(name) {
+  const fn = String(name).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(OMITTED_DEFAULTS, fn) ? OMITTED_DEFAULTS[fn] : undefined;
+}
+
+function resolveOmittedValue(fn, value) {
+  if (value === undefined || value === null || value === '') {
+    const fallback = omittedFilterDefault(fn);
+    if (fallback === undefined) {
+      throw new RangeError(`filterMatrixFor: unsupported color filter '${String(fn)}'`);
+    }
+    return fallback;
+  }
+  return value;
+}
+
 export function filterMatrixFor(name, value) {
   const fn = String(name).trim().toLowerCase();
+  const input = resolveOmittedValue(fn, value);
   switch (fn) {
     case 'brightness': {
-      const v = finiteNumber(value, 'brightness');
-      if (v < 0) throw new RangeError(`brightness must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'brightness'));
       return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [0, 0, 0], alpha: 1 };
     }
     case 'grayscale': {
-      const p = clamp01(unitAmount(value, 'grayscale'));
+      const p = clamp01(unitAmount(input, 'grayscale'));
       const inv = 1 - p;
       return {
         matrix: [
@@ -151,14 +746,12 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'contrast': {
-      const v = finiteNumber(value, 'contrast');
-      if (v < 0) throw new RangeError(`contrast must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'contrast'));
       const o = 0.5 - 0.5 * v;
       return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [o, o, o], alpha: 1 };
     }
     case 'saturate': {
-      const v = finiteNumber(value, 'saturate');
-      if (v < 0) throw new RangeError(`saturate must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'saturate'));
       const inv = 1 - v;
       return {
         matrix: [
@@ -171,7 +764,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'sepia': {
-      const p = clamp01(unitAmount(value, 'sepia'));
+      const p = clamp01(unitAmount(input, 'sepia'));
       const inv = 1 - p;
       return {
         matrix: [
@@ -184,7 +777,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'invert': {
-      const p = clamp01(unitAmount(value, 'invert'));
+      const p = clamp01(unitAmount(input, 'invert'));
       const a = 1 - 2 * p;
       const o = p;
       return { matrix: [a, 0, 0, 0, a, 0, 0, 0, a], offset: [o, o, o], alpha: 1 };
@@ -192,7 +785,7 @@ export function filterMatrixFor(name, value) {
     case 'hue-rotate': {
       // The angle is intentionally not normalized (W3C Filter Effects 6.1: implementations must
       // not normalize hue-rotate angles so animations beyond 360deg stay observable).
-      const deg = parseAngleDegrees(value, 'hue-rotate');
+      const deg = parseAngleDegrees(input, 'hue-rotate');
       const rad = (deg * Math.PI) / 180;
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
@@ -213,7 +806,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'opacity': {
-      const p = clamp01(unitAmount(value, 'opacity'));
+      const p = clamp01(unitAmount(input, 'opacity'));
       return { matrix: identityMatrix(), offset: [0, 0, 0], alpha: p };
     }
     default:
@@ -545,6 +1138,16 @@ function applyMatrixStep(matrix, offset, rgb) {
 }
 
 /**
+ * Matrix layout contract (M1028, verified against downstream consumers):
+ * `matrix` is a row-major 3x3 for column vectors, v' = M*v + offset. The
+ * group-layer shader (`blur.mjs GROUP_LAYER_FRAGMENT`, matrix data uploaded
+ * flat via `uniformMatrix3fv`-style flat arrays) and `filter-exec.mjs`
+ * consume exactly this row-major layout step-by-step with a [0,1] clamp
+ * after every step, un-premultiplying the sampled texel first
+ * (`applyFilterSteps(plain / a) * a`) — so `filterMatrixFor` matrices are
+ * defined over NON-premultiplied, sRGB [0,1] samples. `applyFilterMatrix`
+ * below mirrors that contract in JS and returns premultiplied output.
+ *
  * Applies a filter to a NON-premultiplied input rgb [r, g, b] or [r, g, b, a].
  *
  * Accepted targets:
@@ -710,7 +1313,9 @@ export function parseCssFilter(input, options = {}) {
         result.sepia = clamp01(1 - (1 - result.sepia) * (1 - value));
         break;
       case 'invert':
-        result.invert = clamp01(1 - (1 - result.invert) * (1 - value));
+        // invert(a).invert(b) composes to invert(a + b - 2ab) — not the
+        // 1-(1-a)(1-b) fold used for grayscale/sepia (M1028).
+        result.invert = clamp01(result.invert + value - 2 * result.invert * value);
         break;
       case 'hue-rotate':
         result.hueRotateDeg += value;
@@ -723,6 +1328,12 @@ export function parseCssFilter(input, options = {}) {
     }
   }
 
+  // M1028: the scalar summaries above are a diagnostic convenience only.
+  // Repeated same-function calls compose stepwise with a [0,1] clamp after
+  // every step (docs/03 9.2), which is NOT always the folded scalar above:
+  // contrast(2) then contrast(0.5) folds to contrast(1) = identity, but the
+  // stepwise chain maps v -> clamp(2v-0.5) -> 0.5*clamp(...) + 0.25. The
+  // authoritative per-step semantics live in `functions[]`/`steps`.
   result.hueRotate = result.hueRotateDeg;
   const matrixOpCount = result.functions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
   if (matrixOpCount > FILTER_MAX_OPS) {
@@ -876,8 +1487,19 @@ function finiteNumber(value, label) {
   return n;
 }
 
+// M1028: shared percent-aware amount reader. CSS <number-percentage> accepts
+// both a bare number (1.2) and a percentage (120% -> 1.2) at every entry
+// point — chain parser, descriptor functions[].value, and direct
+// filterMatrixFor() calls — so '200%' and 2 build the same matrix.
+function unclampedAmount(value, label) {
+  if (typeof value === 'string') {
+    const token = value.trim();
+    if (token === '') throw new RangeError(`${label}: expected finite number, got ${String(value)}`);
+    return parseAmountToken(token, label);
+  }
+  return finiteNumber(value, label);
+}
+
 function unitAmount(value, label) {
-  if (typeof value === 'string') return parseAmountToken(value, label);
-  const n = finiteNumber(value, label);
-  return clamp01(n);
+  return clamp01(unclampedAmount(value, label));
 }

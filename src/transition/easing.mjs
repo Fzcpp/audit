@@ -54,16 +54,9 @@ function assertFiniteNumber(value, label) {
   return number;
 }
 
-function sampleCubic(a, b, c, t) {
-  return ((a * t + b) * t + c) * t;
-}
-
-function sampleSlope(a, b, c, t) {
-  return (3 * a * t + 2 * b) * t + c;
-}
-
 /**
- * Create a CSS cubic-bezier easing function of one argument (progress x).
+ * Create a CSS cubic-bezier easing function of one argument (input progress = x on the curve).
+ * Solves Bx(u) = inputProgress for the parameter u in [0, 1], then returns By(u).
  * Endpoints x=0 -> 0 and x=1 -> 1 are exact for all x1,x2 in [0,1]. Outside
  * [0,1], CSS Easing 1 §2.2.1 extends along the endpoint tangents.
  */
@@ -79,24 +72,25 @@ export function cubicBezier(x1, y1, x2, y2) {
   const cx = 3 * p1x;
   const bx = 3 * (p2x - p1x) - cx;
   const ax = 1 - cx - bx;
-  // Extreme finite y (|y| near Number.MAX_VALUE) overflows 3*y to Infinity and
-  // poisons every interior evaluation with NaN. Evaluate the y polynomial in
-  // Bernstein form with the finite control values directly instead of the
-  // expanded coefficients; the x polynomial keeps the fast Horner form.
-  const cy = 3 * p1y;
-  const by = 3 * (p2y - p1y) - cy;
-  const ay = 1 - cy - by;
-  const yFinite = Number.isFinite(cy) && Number.isFinite(by) && Number.isFinite(ay);
-  const sampleY = yFinite
-    ? (t) => ((ay * t + by) * t + cy) * t
-    : (t) => {
-      const omt = 1 - t;
-      return 3 * omt * omt * t * p1y + 3 * omt * t * t * p2y + t * t * t;
-    };
+  const mcx = 3 * (1 - p2x);
+  const mbx = 3 * ((1 - p1x) - (1 - p2x)) - mcx;
+  const max_ = 1 - mcx - mbx;
+  // Bernstein basis avoids Horner cancellation for large or steeply opposed y1,y2
+  // (e.g. By(0.5) for (1e15, -1e15) must be 0.125, not 0 from lost t^3) and never
+  // overflows 3*y when y approaches Number.MAX_VALUE.
+  const sampleY = (t) => {
+    const omt = 1 - t;
+    return 3 * omt * omt * t * p1y + 3 * omt * t * t * p2y + t * t * t;
+  };
+  // By(1 - s) evaluated directly in s avoids 1 - s rounding when s < 1.1e-16.
+  const sampleMirroredY = (s) => {
+    const oms = 1 - s;
+    return oms * oms * oms + 3 * oms * oms * s * p2y + 3 * oms * s * s * p1y;
+  };
 
   // Endpoint tangent slopes for out-of-range input progress (CSS Easing 1 §2.2.1
-  // rules 2 & 3; vertical tangent fallback to 0 slope matches WebKit UnitBezier.h
-  // and WPT css/css-easing/timing-functions-output.html).
+  // with vertical-tangent saturation matching WebKit UnitBezier.h and WPT
+  // css/css-easing/cubic-bezier-timing-functions-output.html).
   let negSlope = 0;
   if (p1x > 0) negSlope = p1y / p1x;
   else if (p1y === 0 && p2x > 0) negSlope = p2y / p2x;
@@ -105,6 +99,15 @@ export function cubicBezier(x1, y1, x2, y2) {
   if (p2x < 1) posSlope = (1 - p2y) / (1 - p2x);
   else if (p2y === 1 && p1x < 1) posSlope = (1 - p1y) / (1 - p1x);
   else if (p2y === 1 && p1y === 1) posSlope = 1;
+
+  // Parameter bracket tolerance derived from the Lipschitz bound on By:
+  // |dBy/dt| <= 3 * max(|y1|, |y2 - y1|, |1 - y2|), so |By(t) - By(t_root)| <= maxDyDt * bracketWidth.
+  // Terminating on parameter width instead of |x(t) - progress| avoids premature exit
+  // where x(t) is steep or flat relative to y(t).
+  const maxDyDt = 3 * Math.max(Math.abs(p1y), Math.abs(p2y - p1y), Math.abs(1 - p2y));
+  const bracketTol = Number.isFinite(maxDyDt) && maxDyDt > 0
+    ? Math.max(1e-16, Math.min(1e-11, 1e-11 / maxDyDt))
+    : 1e-12;
 
   const identity = p1x === p1y && p2x === p2y;
 
@@ -115,41 +118,46 @@ export function cubicBezier(x1, y1, x2, y2) {
     if (progress === 0) return 0;
     if (progress === 1) return 1;
     if (identity) return progress;
-    if (progress < 0) return negSlope * progress;
-    if (progress > 1) return 1 + posSlope * (progress - 1);
+    if (progress < 0) return negSlope === 0 ? 0 : negSlope * progress;
+    if (progress > 1) return posSlope === 0 ? 1 : 1 + posSlope * (progress - 1);
 
-    let t = progress;
-    // Newton-Raphson with bracket tracking, then bisection fallback. Bracket width
-    // (not just |x(t)-progress|) bounds the parameter error so flat x-inflections
-    // (e.g. cubic-bezier(1,0,0,1) with x'(0.5)=0) also achieve y accuracy < 1e-6.
+    // Mirror u -> s = 1 - u for progress >= 0.5 so both endpoints are solved near 0
+    // without 1 - t cancellation when x1 or 1 - x2 is tiny.
+    const mirrored = progress >= 0.5;
+    const target = mirrored ? 1 - progress : progress;
     let low = 0;
     let high = 1;
-    for (let i = 0; i < 8; i += 1) {
-      const error = sampleCubic(ax, bx, cx, t) - progress;
-      if (Math.abs(error) < 1e-11) return sampleY(t);
-      if (error > 0) high = t;
-      else low = t;
-      const slope = sampleSlope(ax, bx, cx, t);
-      if (Math.abs(slope) < 1e-7) break;
-      const next = t - error / slope;
-      if (!(next > low && next < high)) break;
+    let t = target;
+
+    for (let i = 0; i < 64; i += 1) {
+      const value = mirrored
+        ? ((max_ * t + mbx) * t + mcx) * t
+        : ((ax * t + bx) * t + cx) * t;
+      if (value === target) {
+        return mirrored ? sampleMirroredY(t) : sampleY(t);
+      }
+      if (value < target) low = t;
+      else high = t;
+      if (high - low <= bracketTol) {
+        const mid = (low + high) * 0.5;
+        return mirrored ? sampleMirroredY(mid) : sampleY(mid);
+      }
+
+      // Bracketed Newton-Raphson with bisection fallback whenever the tangent is
+      // flat or the Newton step leaves [low, high].
+      const slope = mirrored
+        ? (3 * max_ * t + 2 * mbx) * t + mcx
+        : (3 * ax * t + 2 * bx) * t + cx;
+      let next = NaN;
+      if (slope > 1e-14) {
+        const candidate = t - (value - target) / slope;
+        if (candidate > low && candidate < high) next = candidate;
+      }
+      if (Number.isNaN(next)) next = (low + high) * 0.5;
       t = next;
     }
-
-    // Bisection fallback: at most 30 iterations -> bracket width < 2^-30 (~9.3e-10),
-    // so |t - t_exact| < 1e-9 and y error is far below 1e-6.
-    t = (low + high) * 0.5;
-    for (let i = 0; i < 40; i += 1) {
-      if (high - low <= 1e-11) return sampleY(t);
-      const x = sampleCubic(ax, bx, cx, t);
-      if (Math.abs(x - progress) < 1e-11 && Math.abs(sampleSlope(ax, bx, cx, t)) > 1e-4) {
-        return sampleY(t);
-      }
-      if (x < progress) low = t;
-      else high = t;
-      t = (low + high) * 0.5;
-    }
-    return sampleY(t);
+    const mid = (low + high) * 0.5;
+    return mirrored ? sampleMirroredY(mid) : sampleY(mid);
   }
 
   return evaluate;

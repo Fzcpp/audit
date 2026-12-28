@@ -214,7 +214,15 @@ function deriveItemKeyBase(spec, item, index) {
 }
 
 function oldBaseKey(node, index) {
-  if (node && typeof node.key === 'string' && node.key !== '' && !node.key.includes('\u0000')) return node.key;
+  if (node && typeof node.key === 'string' && node.key !== '') {
+    const nulIndex = node.key.indexOf('\u0000');
+    if (nulIndex === -1) return node.key;
+    // Genuine base keys escape raw NULs, so a raw NUL can only be the
+    // duplicate-key dedup suffix separator (`base + NUL + n`, n >= 2).
+    // Recover the base so the caller's occurrence counter re-derives the
+    // same suffixed key instead of falling back to attrs/position.
+    if (/^[0-9]+$/.test(node.key.slice(nulIndex + 1))) return node.key.slice(0, nulIndex);
+  }
   if (node && node.type === 'element' && node.attrs) {
     if (node.attrs['data-key']) return `k:${escapeKeyPart(node.attrs['data-key'])}`;
     if (node.attrs.id) return `k:${escapeKeyPart(node.attrs.id)}`;
@@ -917,44 +925,48 @@ const MAX_TREE_DEPTH = 1000;
 
 function inspectOldTree(oldRoot) {
   const seen = new Set();
-  let stackExceeded = false;
   let aliased = false;
-  const visit = (node, depth) => {
-    if (!node || typeof node !== 'object') return;
+  const stack = [];
+  if (Array.isArray(oldRoot.children)) {
+    for (let i = oldRoot.children.length - 1; i >= 0; i -= 1) stack.push([oldRoot.children[i], 1]);
+  }
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (!node || typeof node !== 'object') continue;
     if (seen.has(node)) {
       aliased = true;
-      return;
+      continue;
     }
     seen.add(node);
-    if (depth > MAX_TREE_DEPTH) stackExceeded = true;
+    if (depth > MAX_TREE_DEPTH) return { stackExceeded: true, aliased };
     if (Array.isArray(node.children)) {
-      for (const child of node.children) visit(child, depth + 1);
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push([node.children[i], depth + 1]);
     }
-  };
-  if (Array.isArray(oldRoot.children)) {
-    for (const child of oldRoot.children) visit(child, 1);
   }
-  return { stackExceeded, aliased };
+  return { stackExceeded: false, aliased };
 }
 
 function planTreeDepth(root) {
   let maxDepth = 0;
-  const visit = (node, depth) => {
-    if (!node || typeof node !== 'object') return;
-    if (depth > maxDepth) maxDepth = depth;
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) visit(child, depth + 1);
-    }
-    if (node.type === 'element' && node.itemRoot) visit(node.itemRoot, depth + 1);
-  };
+  const stack = [];
   if (Array.isArray(root.children)) {
-    for (const child of root.children) visit(child, 1);
+    for (let i = root.children.length - 1; i >= 0; i -= 1) stack.push([root.children[i], 1]);
   }
   if (root.fragments) {
     for (const expr of Object.keys(root.fragments)) {
       const spec = root.fragments[expr];
-      if (spec && spec.itemRoot) visit(spec.itemRoot, 1);
+      if (spec && spec.itemRoot) stack.push([spec.itemRoot, 1]);
     }
+  }
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (depth > maxDepth) maxDepth = depth;
+    if (maxDepth > MAX_TREE_DEPTH) return maxDepth;
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push([node.children[i], depth + 1]);
+    }
+    if (node.type === 'element' && node.itemRoot) stack.push([node.itemRoot, depth + 1]);
   }
   return maxDepth;
 }

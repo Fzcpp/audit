@@ -10,6 +10,14 @@
  *   decodeImage / 字形栅格化均不向 DOM 插入节点。`options.canvas` 注入既有 canvas 时跳过自建与挂载，
  *   `options.gl` 注入既有 WebGL2 context 时跳过二次 `getContext`。
  * - WebGL2 缺失时 fail-fast：抛 Error("WebGL2 required: no fallback")，绝不回退 webgl / 2d。
+ * - WebGL2 上下文身份（M988）：getWebGL2Context() 只在屏幕画布上取/缓存唯一
+ *   屏幕上下文，且返回前以 isContextLost() 复查——已丢失的缓存（含注入 gl）
+ *   先尝试一次 WEBGL_lose_context.restoreContext()，仍丢失则丢弃缓存并在
+ *   屏幕画布上重新 getContext（宿主对同一画布返回同一上下文对象或新对象，
+ *   由调用方按引用同一性判定），绝不死循环。getIsolatedWebGL2Context(el)
+ *   （非契约附加方法）为非屏幕画布铸造独立的原生画布上下文并按元素身份
+ *   WeakMap 缓存（同元素同 gl、异元素异 gl），丢失条目丢弃后重铸一次；
+ *   铸造画布若与屏幕画布同一引用则 fail-fast，杜绝探针 loseContext 误伤屏幕。
  * - `options.contextAttributes` 与默认属性合并：只接受已知键且类型/枚举合法，非法一律抛 TypeError。
  * - 宿主画布工厂回退链（仅当未注入 canvas/gl）：`env.document.createElement("canvas")`
  *   → `env.realDocument.createElement("canvas")` → `env.createCanvas()`
@@ -599,11 +607,48 @@ export function createBrowserHost(env, options) {
     return screenCanvas;
   }
 
+  function isLostGl(ctx) {
+    try {
+      return !!ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost() === true;
+    } catch {
+      return false;
+    }
+  }
+
   function getWebGL2Context() {
+    // M988: never hand out a cached context that reports lost. A lost
+    // cache entry (and a lost injected gl) is dropped so the next lines
+    // re-acquire cleanly; restoreContext is attempted once per loss in
+    // case the host can bring the same context back. No retry loop —
+    // a context that stays lost after one restore attempt is returned
+    // by getContext semantics below (or fails closed), never spun on.
+    if (glContext && isLostGl(glContext)) {
+      const lostContext = glContext;
+      glContext = null;
+      try {
+        const ext = typeof lostContext.getExtension === 'function'
+          ? lostContext.getExtension('WEBGL_lose_context')
+          : null;
+        if (ext && typeof ext.restoreContext === 'function') ext.restoreContext();
+      } catch {
+        // Best-effort restore; re-acquisition below decides the outcome.
+      }
+      if (glContext === null && !isLostGl(lostContext)) {
+        glContext = lostContext;
+        return glContext;
+      }
+      glContext = null;
+      glError = null;
+    }
     if (glContext) return glContext;
     if (glError) throw glError;
     if (resolvedOptions.gl !== undefined) {
       glContext = resolvedOptions.gl;
+      if (isLostGl(glContext)) {
+        glContext = null;
+        glError = new Error(WEBGL2_REQUIRED_MESSAGE);
+        throw glError;
+      }
       return glContext;
     }
     const canvas = getScreenCanvas();
@@ -624,8 +669,47 @@ export function createBrowserHost(env, options) {
       glError = new Error(WEBGL2_REQUIRED_MESSAGE);
       throw glError;
     }
+    if (isLostGl(ctx)) {
+      glError = new Error(WEBGL2_REQUIRED_MESSAGE);
+      throw glError;
+    }
     glContext = ctx;
     return glContext;
+  }
+
+  // M988: isolated per-element WebGL2 acquisition for non-screen canvases.
+  // Mints a throwaway native canvas (never the screen canvas) and returns
+  // its own webgl2 context, cached per element identity so repeated calls
+  // for the same element return the same gl while different elements get
+  // different contexts. A lost cached entry is dropped and re-minted once.
+  const isolatedGlCache = new WeakMap();
+  function getIsolatedWebGL2Context(element) {
+    if (!element || (typeof element !== 'object' && typeof element !== 'function')) {
+      throw new TypeError('BrowserHost.getIsolatedWebGL2Context requires a canvas element object');
+    }
+    const cached = isolatedGlCache.get(element);
+    if (cached && !isLostGl(cached)) return cached;
+    if (cached) isolatedGlCache.delete(element);
+    let canvas = null;
+    const doc = resolveHostDocument(env);
+    if (doc) {
+      canvas = doc.createElement('canvas');
+    } else {
+      const wxCreateCanvas = resolveHostCreateCanvas(env);
+      if (wxCreateCanvas) canvas = wxCreateCanvas();
+    }
+    if (!canvas || typeof canvas !== 'object' || typeof canvas.getContext !== 'function') {
+      throw new Error('BrowserHost.getIsolatedWebGL2Context: no detached canvas factory available');
+    }
+    if (screenCanvas && canvas === screenCanvas) {
+      throw new Error('BrowserHost.getIsolatedWebGL2Context: factory returned the screen canvas');
+    }
+    const ctx = canvas.getContext('webgl2', { ...contextAttributes });
+    if (!ctx || isLostGl(ctx)) {
+      throw new Error(WEBGL2_REQUIRED_MESSAGE);
+    }
+    isolatedGlCache.set(element, ctx);
+    return ctx;
   }
 
   function getContextAttributes() {
@@ -1346,6 +1430,7 @@ export function createBrowserHost(env, options) {
   const host = {
     getScreenCanvas,
     getWebGL2Context,
+    getIsolatedWebGL2Context,
     getContextAttributes,
     getViewport,
     now,

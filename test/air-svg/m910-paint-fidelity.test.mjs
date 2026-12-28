@@ -397,9 +397,11 @@ test('M910: inline style beats the presentation attribute without a resolver', (
     '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red" style="fill: blue; stroke-width: 2px"/></svg>',
   );
   const out = serializeSvgNode(svg, { width: 24, height: 24 });
-  // Both carriers survive; in the standalone document the inline style
-  // outranks the presentation attribute per the CSS cascade.
-  assert.match(out, /fill="red" style="fill: blue; stroke-width: 2px"/);
+  // M982 correction: the winning inline declaration is folded into the
+  // stale attribute (both carriers now agree on `blue`); the pre-M982
+  // output kept `fill="red"` and relied on the standalone viewer
+  // re-applying inline > attribute priority.
+  assert.match(out, /fill="blue" style="fill: blue; stroke-width: 2px"/);
 });
 
 test('M910: fill-opacity/stroke-opacity inherit resets copy the ancestor value', () => {

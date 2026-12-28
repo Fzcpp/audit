@@ -1,7 +1,28 @@
+import { canonicalAttrName, canonicalSvgTagName } from './helpers.mjs';
 /**
  * 纯 JS HTML 序列化与实体辅助（无 DOM 依赖，可浏览器/wx 复用）。
  * rawtext（script/style）内容原样输出；RCDATA（textarea/title）按文本转义，
  * 以便再次解析时实体解码回原文。公开的 parse/serialize 入口在 html-parser.mjs。
+ *
+ * Serialization rules (HTML fragment serialization, M1030):
+ * - Text nodes: `&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`, NBSP -> `&nbsp;`.
+ *   A node value is already the unescaped string, so escaping each `&` once
+ *   is correct, never a double-escape: value `&amp;` serializes to
+ *   `&amp;amp;` and parses back to `&amp;`.
+ * - Attributes (always double-quoted): `&` -> `&amp;`, `"` -> `&quot;`,
+ *   NBSP -> `&nbsp;`. `<`/`>` stay literal inside the quoted value and
+ *   round-trip unchanged.
+ * - Raw-text children of HTML `script`/`style` print verbatim (no entity
+ *   escaping); SVG `script`/`style`/`title` are ordinary elements there.
+ * - Void HTML elements (`img`, `br`, `input`, ...) print no end tag and no
+ *   `/>` when childless. Per the documented AIR (M599) tolerance a void
+ *   element that was given children keeps them visible (`<br>x</br>`)
+ *   instead of silently dropping them. Foreign (SVG) elements always print
+ *   an explicit end tag (`<rect></rect>`, never a void shortcut), even when
+ *   the tag name collides with an HTML void name.
+ * - SVG tag/attribute case is preserved via `canonicalSvgTagName` /
+ *   `canonicalAttrName` (e.g. `viewBox`, `preserveAspectRatio`,
+ *   `linearGradient`); HTML names are lowercased.
  */
 // Serializers emit NBSP as &nbsp; (HTML fragment serialization), so a
 // parse->serialize->parse round trip preserves U+00A0 and stays byte stable.
@@ -79,42 +100,75 @@ const VOID_TAGS_FOR_SERIALIZE = new Set([
   'param', 'source', 'track', 'wbr',
 ]);
 const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style']);
-const RCDATA_TAGS_FOR_SERIALIZE = new Set(['textarea', 'title']);
+// RCDATA (textarea/title) needs no special case here: its text children
+// take the ordinary escapeText path, which is exactly the RCDATA rule.
+function serializeChildren(node, rawText) {
+  return (node.childNodes || []).map((c) => {
+    if (rawText && (c.nodeType === 3 || c.nodeType === 4)) return String(c.data ?? '');
+    return serializeNode(c);
+  }).join('');
+}
+function isRawTextParent(node) {
+  const parent = node && node.parentNode;
+  if (!parent || parent.nodeType !== 1 || parent._svgNamespace === true) return false;
+  return RAWTEXT_TAGS_FOR_SERIALIZE.has(String(parent._tagLower || parent.tagName || '').toLowerCase());
+}
 export function serializeNode(node) {
   if (!node) return '';
-  if (node.nodeType === 3) return escapeText(node.data ?? '');
-  if (node.nodeType === 4) return `<![CDATA[${node.data ?? ''}]]>`;
+  // Fragment serialization is context-dependent: a text/CDATA child of an
+  // HTML raw-text element serializes verbatim. This keeps a direct
+  // serializeNode(child) call (e.g. the innerHTML getter mapping over
+  // childNodes) in agreement with the parent's outerHTML.
+  if (node.nodeType === 3) return isRawTextParent(node) ? String(node.data ?? '') : escapeText(node.data ?? '');
+  if (node.nodeType === 4) return isRawTextParent(node) ? String(node.data ?? '') : `<![CDATA[${node.data ?? ''}]]>`;
   if (node.nodeType === 8) return `<!--${node.data ?? ''}-->`;
-  if (node.nodeType === 11) return (node.childNodes || []).map(serializeNode).join('');
-  if (node.nodeType === 9) return (node.childNodes || []).map(serializeNode).join('');
+  if (node.nodeType === 11 || node.nodeType === 9) return serializeChildren(node, false);
   if (node.nodeType === 1) {
     const isSvg = node._svgNamespace === true;
-    const tag = typeof node._tagCanonical === 'string'
-      ? node._tagCanonical
-      : String(node._tagLower || node.tagName || 'div').toLowerCase();
-    const tagLower = String(node._tagLower || tag).toLowerCase();
+    const tagLower = String(node._tagLower || node.tagName || 'div').toLowerCase();
+    // Tag case: trust canonical SVG names verbatim (mixed case from
+    // createElementNS survives); otherwise re-derive so a node whose
+    // _tagCanonical was lowercased (or is missing) still prints the
+    // canonical camelCase SVG name instead of a lossy lowercase form.
+    const tag = isSvg
+      ? (typeof node._tagCanonical === 'string' && /[A-Z]/.test(node._tagCanonical)
+        ? node._tagCanonical
+        : canonicalSvgTagName(tagLower))
+      : tagLower;
     let attrs = '';
+    const emitAttr = (name, value) => {
+      attrs += ` ${canonicalAttrName(name, isSvg)}="${escapeAttr(value ?? '')}"`;
+    };
     if (node._attrs && typeof node._attrs.entries === 'function') {
-      for (const [name, value] of node._attrs) attrs += ` ${name}="${escapeAttr(value ?? '')}"`;
+      for (const [name, value] of node._attrs) emitAttr(name, value);
     } else {
       const names = typeof node.getAttributeNames === 'function' ? node.getAttributeNames() : [];
       for (const name of names) {
         const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
-        attrs += ` ${name}="${escapeAttr(v ?? '')}"`;
+        emitAttr(name, v);
       }
     }
     const raw = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
-    const rcdata = !isSvg && RCDATA_TAGS_FOR_SERIALIZE.has(tagLower);
     const kids = node.childNodes || [];
-    const inner = kids.map((c) => {
-      if (raw && (c.nodeType === 3 || c.nodeType === 4)) return String(c.data ?? '');
-      if (rcdata && c.nodeType === 3) return escapeText(c.data ?? '');
-      return serializeNode(c);
-    }).join('');
+    const inner = serializeChildren(node, raw);
     if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower) && !kids.length) return `<${tag}${attrs}>`;
     return `<${tag}${attrs}>${inner}</${tag}>`;
   }
   return '';
+}
+/**
+ * Serialize only the children of `node` (what `innerHTML` reads).
+ * A raw-text parent (`script`/`style`, HTML namespace only) keeps its
+ * text children verbatim instead of escaping them as ordinary text, so
+ * `serializeInner(script)` agrees with the innerHTML getter (which maps
+ * `serializeNode` over the children; text nodes consult their parent).
+ */
+export function serializeInner(node) {
+  if (!node || node.nodeType !== 1) return serializeNode(node);
+  const isSvg = node._svgNamespace === true;
+  const tagLower = String(node._tagLower || node.tagName || '').toLowerCase();
+  const rawText = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
+  return serializeChildren(node, rawText);
 }
 /*
  * HTML numeric-reference C1 remap (0x80-0x9F windows-1252 table).

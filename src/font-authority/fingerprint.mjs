@@ -43,6 +43,45 @@ function tagText(bytes, offset) {
   return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
 }
 
+function findFaceTable(tables, tag) {
+  return tables.find((t) => t.tag === tag) || null;
+}
+
+function readOs2Descriptor(bytes, tables) {
+  const os2 = findFaceTable(tables, 'OS/2');
+  if (!os2 || os2.length < 64 || os2.offset + 64 > bytes.byteLength) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    version: view.getUint16(os2.offset, false),
+    weightClass: view.getUint16(os2.offset + 4, false),
+    fsSelection: view.getUint16(os2.offset + 62, false),
+  };
+}
+
+function readFvarAxes(bytes, tables) {
+  const fvar = findFaceTable(tables, 'fvar');
+  if (!fvar || fvar.length < 16 || fvar.offset + 16 > bytes.byteLength) return [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const axesArrayOffset = view.getUint16(fvar.offset + 4, false);
+  const axisCount = view.getUint16(fvar.offset + 8, false);
+  const axisSize = view.getUint16(fvar.offset + 10, false);
+  if (axisSize < 20 || axesArrayOffset < 16) return [];
+  const start = fvar.offset + axesArrayOffset;
+  if (start + axisCount * axisSize > fvar.offset + fvar.length) return [];
+  const axes = [];
+  for (let i = 0; i < axisCount; i += 1) {
+    const rec = start + i * axisSize;
+    const fixed = (o) => view.getInt32(rec + o, false) / 65536;
+    axes.push({
+      tag: tagText(bytes, rec),
+      minValue: fixed(4),
+      defaultValue: fixed(8),
+      maxValue: fixed(12),
+    });
+  }
+  return axes;
+}
+
 export function listSfntTables(fontBytes, faceIndex = 0) {
   const bytes = toByteView(fontBytes);
   let sfntOffset;
@@ -70,6 +109,7 @@ export function listSfntTables(fontBytes, faceIndex = 0) {
 }
 
 export function computeTableFingerprint(tables, bytes) {
+  const view = toByteView(bytes);
   let hash = FNV1A32_OFFSET_BASIS;
   const feedByte = (b) => {
     hash ^= b & 0xff;
@@ -82,11 +122,31 @@ export function computeTableFingerprint(tables, bytes) {
     feedByte((n >>> 8) & 0xff);
     feedByte(n & 0xff);
   };
-  for (const t of tables) {
-    for (let i = 0; i < 4; i += 1) feedByte(t.tag.charCodeAt(i));
+  const canonical = [...tables];
+  // The tag is a fixed four-byte field: pad short/malformed tags with 0x20
+  // (space) so distinct tags can never alias through undefined/NaN feeds.
+  const tagByte = (t, i) => {
+    const code = typeof t.tag === 'string' && i < t.tag.length ? t.tag.charCodeAt(i) : 0x20;
+    return Number.isFinite(code) ? code & 0xff : 0x20;
+  };
+  canonical.sort((a, b) => {
+    for (let i = 0; i < 4; i += 1) {
+      const d = tagByte(a, i) - tagByte(b, i);
+      if (d !== 0) return d;
+    }
+    const len = a.length - b.length;
+    if (len !== 0) return len;
+    const sum = (a.checkSum >>> 0) - (b.checkSum >>> 0);
+    if (sum !== 0) return sum;
+    return a.offset - b.offset;
+  });
+  for (const t of canonical) {
+    for (let i = 0; i < 4; i += 1) feedByte(tagByte(t, i));
     feedU32Be(t.length);
     feedU32Be(t.checkSum);
-    for (let p = t.offset; p < t.offset + t.length; p += 1) feedByte(bytes[p]);
+    const start = Math.max(0, Math.min(view.byteLength, Math.trunc(Number(t.offset)) || 0));
+    const end = Math.max(start, Math.min(view.byteLength, start + (Math.trunc(Number(t.length)) || 0)));
+    for (let p = start; p < end; p += 1) feedByte(view[p]);
   }
   return hash >>> 0;
 }
@@ -114,7 +174,20 @@ export function computeFontFingerprint(fontBytes, faceIndex = 0) {
   } catch {
     sfntInfo = null;
   }
-  const digest = `fnv:${toHex32(fontHash)}:tbl:${toHex32(tablesHash)}:hca:${toHex32(headCheckSumAdjustment)}`;
+  const os2 = readOs2Descriptor(bytes, tables);
+  const variableAxes = readFvarAxes(bytes, tables);
+  const formatNumber = (value) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return String(value);
+    return Number.isInteger(value) ? String(value) : String(Math.round(value * 65536) / 65536);
+  };
+  const axesPart = variableAxes.length > 0
+    ? variableAxes.map((a) => `${a.tag}:${formatNumber(a.minValue)}/${formatNumber(a.defaultValue)}/${formatNumber(a.maxValue)}`).join(',')
+    : '';
+  const digest = `fnv:${toHex32(fontHash)}:tbl:${toHex32(tablesHash)}:hca:${toHex32(headCheckSumAdjustment)}`
+    + `:face:${face}`
+    + (sfntInfo && sfntInfo.familyName ? `:fam:${sfntInfo.familyName}` : '')
+    + (os2 ? `:usw:${os2.weightClass}:fssel:${toHex32(os2.fsSelection >>> 0)}:os2v:${os2.version}` : '')
+    + (axesPart ? `:axes:${axesPart}` : '');
   return {
     fontHash,
     fontHashHex: toHex32(fontHash),
@@ -129,6 +202,11 @@ export function computeFontFingerprint(fontBytes, faceIndex = 0) {
     glyphCount: sfntInfo ? sfntInfo.glyphCount : 0,
     hasGsub: tables.some((t) => t.tag === 'GSUB'),
     hasLiga: hasLigaFeature(bytes, face),
+    os2Version: os2 ? os2.version : null,
+    weightClass: os2 ? os2.weightClass : null,
+    fsSelection: os2 ? os2.fsSelection : null,
+    isItalic: os2 ? (os2.fsSelection & 0x0001) !== 0 : false,
+    variableAxes,
   };
 }
 

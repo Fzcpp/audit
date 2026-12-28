@@ -32,7 +32,38 @@
  *
  * Tab 顺序：正值 `tabindex` 升序优先，其后默认（天然 0 或 `tabindex="0"`）按 DOM 前序；负值不参与。
  * 当前焦点为 `tabindex="-1"` 等列表外可聚焦元素时，按 DOM 序（含正值段位置）推出相邻停靠点。
+ *
+ * 焦点转移事件序列（M977，纯函数层原语，与 bridge.mjs `focusElement` /
+ * `blurActiveElement` 同口径）：
+ * - `focusSequenceEvents(prev, next)` 返回有序描述符列表：A→B 时依次为
+ *   `blur`（A，bubbles:false，relatedTarget:B）→ `focusout`（A，bubbles:true，relatedTarget:B）→
+ *   `focus`（B，bubbles:false，relatedTarget:A）→ `focusin`（B，bubbles:true，relatedTarget:A）；
+ *   初始聚焦（prev 为 null/body）只有 focus/focusin 对且 relatedTarget 为 null；
+ *   失焦（next 为 null）只有 blur/focusout 对且 relatedTarget 为 null；prev 与 next 相同为空列表。
+ * - `moveFocus(doc, next)` 按描述符派发并维护 `doc.activeElement`：blur/focusout 派发期间
+ *   activeElement 为 body（无 body 时 documentElement），focus/focusin 派发期间为目标元素；
+ *   目标已是当前焦点时无事件并返回 false（幂等）；目标不可聚焦或未接入文档时无事件、
+ *   activeElement 不变、返回 false；next 为 null 时仅失焦当前元素。全程不抛错：宿主
+ *   activeElement getter/setter、dispatchEvent 或判定过程的异常被收敛，后续步骤照常。
+ * - 监听器异常按宿主分发器约定不穿透：air-vnode 事件系统把异常路由到
+ *   `doc._eventErrorHandler` / 模块级处理器并继续其余监听器；`moveFocus` 自身对
+ *   dispatchEvent 抛错同样收敛（与 bridge 的 dispatchEventSafe 一致），保证序列完整。
+ * - 本层只负责事件与 activeElement；`:focus` 等伪类对账（_pseudo）仍在调用方
+ *   （bridge 的焦点通道 / vnode 节点 focus()），本助手不写伪类。
+ * - `focusElementProgrammatic(doc, el, options)`（M1052 程序化聚焦原语）：与节点
+ *   `el.focus(options)` 的规范口径对齐——`options` 为可选 FocusOptions 对象，
+ *   `undefined`/`null`/非对象安全（不抛 TypeError，未知键忽略）；不可聚焦
+ *   （disabled/hidden/display:none 经 `isExcluded` 命中、未接入文档）时不改变
+ *   `activeElement`、不派发事件并返回 false；`tabindex<0` 元素可编程聚焦；
+ *   `options.preventScroll === true` 时不做 scroll-into-view（且不调用元素
+ *   `scrollIntoView`，本层不擅自滚动），否则委托 `moveFocus` 后对文档内元素
+ *   调用其 `scrollIntoView`（宿主实现，抛错收敛）。返回是否真正切焦。
+ * - `blurActiveProgrammatic(doc)`（M1052）：把当前焦点元素失焦回
+ *   body/documentElement（与 `moveFocus(doc, null)` 同口径，含 blur/focusout
+ *   顺序）；焦点已在哨兵上时返回 false 不派发。
  */
+
+import { VEvent } from '../air-vnode/events.mjs';
 
 const FOCUSABLE_TAGS = new Set(['BUTTON', 'SELECT', 'TEXTAREA', 'SUMMARY']);
 const ACTIVATABLE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 'radio']);
@@ -712,4 +743,239 @@ export function nearestFocusable(start, options = {}) {
     guard += 1;
   }
   return null;
+}
+
+// ---- 焦点转移事件序列与派发（M977） ----
+
+function isElementNode(node) {
+  try {
+    return !!node && typeof node === 'object' && node.nodeType === 1;
+  } catch {
+    return false;
+  }
+}
+
+function readActiveElement(doc) {
+  if (!doc || (typeof doc !== 'object' && typeof doc !== 'function')) return null;
+  let active = null;
+  try { active = doc.activeElement; } catch { return null; }
+  return isElementNode(active) ? active : null;
+}
+
+function bodyOf(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  let body = null;
+  try { body = doc.body; } catch { body = null; }
+  return isElementNode(body) ? body : null;
+}
+
+function documentElementOf(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  let el = null;
+  try { el = doc.documentElement; } catch { el = null; }
+  return isElementNode(el) ? el : null;
+}
+
+// 焦点归属哨兵：body/documentElement 视为「无焦点元素」，与 bridge 口径一致
+// （activeElementNode 只在 bridge 内部用；此处 prev/target 同样把 body 归哨兵）。
+function isFocusSentinel(node, doc) {
+  return !node || node === bodyOf(doc) || node === documentElementOf(doc);
+}
+
+function isConnectedToDocRoot(el, doc) {
+  // 从 el 上溯确认可达 doc/root；无 doc 时仅当上溯到文档节点或 body 链顶判已接入。
+  // doc.documentElement/doc.body 经安全助手预读一次（宿主 getter 抛错收敛为
+  // null），上溯过程的 nodeType/parentNode 读取同样逐个收敛，保证全程不抛错。
+  const rootEl = doc ? documentElementOf(doc) : null;
+  const bodyEl = doc ? bodyOf(doc) : null;
+  let cur = el;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && guard < 100000) {
+    let nodeType = null;
+    try { nodeType = cur.nodeType; } catch { return false; }
+    if (nodeType === 9) return true;
+    if (doc && cur === doc) return true;
+    if (rootEl && cur === rootEl) return true;
+    if (bodyEl && cur === bodyEl) return true;
+    let parent = null;
+    try { parent = cur.parentNode; } catch { return false; }
+    cur = parent;
+    guard += 1;
+  }
+  return false;
+}
+
+/**
+ * 焦点转移的有序事件描述符（纯计算，不派发、不写 activeElement）。
+ * prev/next 为元素或 null；body/documentElement 视为无焦点（哨兵）。A→B 依次为
+ * blur(A,false,B) → focusout(A,true,B) → focus(B,false,A) → focusin(B,true,A)；
+ * 初始聚焦仅 focus/focusin 且 relatedTarget=null；失焦仅 blur/focusout 且 relatedTarget=null；
+ * 同元素返回空列表。描述符：{ type, target, bubbles, relatedTarget }（target/relatedTarget 为元素或 null）。
+ * @param {object|null} prev
+ * @param {object|null} next
+ * @param {object} [doc] 用于识别 body 哨兵；缺省时仅按 null 哨兵
+ * @returns {Array<{type:string,target:object,bubbles:boolean,relatedTarget:object|null}>}
+ */
+export function focusSequenceEvents(prev, next, doc = null) {
+  const oldEl = isElementNode(prev) && !isFocusSentinel(prev, doc) ? prev : null;
+  const newEl = isElementNode(next) && !isFocusSentinel(next, doc) ? next : null;
+  if (oldEl && newEl && oldEl === newEl) return [];
+  const out = [];
+  if (oldEl) {
+    out.push({ type: 'blur', target: oldEl, bubbles: false, relatedTarget: newEl });
+    out.push({ type: 'focusout', target: oldEl, bubbles: true, relatedTarget: newEl });
+  }
+  if (newEl) {
+    out.push({ type: 'focus', target: newEl, bubbles: false, relatedTarget: oldEl });
+    out.push({ type: 'focusin', target: newEl, bubbles: true, relatedTarget: oldEl });
+  }
+  return out;
+}
+
+function writeActiveElement(doc, value) {
+  try { doc.activeElement = value; } catch { /* 宿主 setter 异常收敛：序列照常推进 */ }
+}
+
+function dispatchFocusStep(step) {
+  const target = step.target;
+  if (!target || typeof target.dispatchEvent !== 'function') return;
+  let ev = null;
+  try {
+    ev = new VEvent(step.type, { bubbles: step.bubbles === true, cancelable: false, detail: 0 });
+  } catch { return; }
+  try { ev.relatedTarget = step.relatedTarget || null; } catch { /* 只读事件：放弃补齐 */ }
+  try { target.dispatchEvent(ev); } catch {
+    // 监听器异常按宿主分发器约定不穿透（air-vnode 路由到错误钩子后继续）；
+    // 宿主自有分发抛错时在此收敛，保证后续序列步骤照常执行。
+  }
+}
+
+/**
+ * 按规范顺序移动焦点：旧元素 blur/focusout 后、新元素 focus/focusin，
+ * 并维护 `doc.activeElement`（失焦阶段为 body/documentElement/null，聚焦阶段为目标）。
+ * 目标已是当前焦点、无可聚焦目标或未接入文档时不派发任何事件并返回 false；
+ * `next` 为 null 时只失焦当前元素。判定或派发异常一律收敛（不抛错），返回焦点是否改变。
+ * 本助手不写 `_pseudo` 焦点伪类——伪类对账仍在 bridge/vnode 的既有通道。
+ *
+ * 重入改焦（与 bridge.mjs `dispatchFocusEvent` 同口径）：成对步骤派发前
+ * 重读 `doc.activeElement`，处理器已把它改到第三个真实元素时，过期成对
+ * 事件（focusout/focusin）被抑制且计划内后续步骤跳过，既成焦点不被
+ * 预置写入覆盖；回落 body 哨兵（非接管）不抑制，序列照常推进。
+ * @param {object} doc
+ * @param {object|null} next 目标元素；null 表示失焦
+ * @param {{ isExcluded?: (node: object) => boolean }} [options] 透传 isFocusableElement
+ * @returns {boolean} 是否发生焦点切换（派发了序列）
+ */
+export function moveFocus(doc, next, options = {}) {
+  if (!doc || typeof doc !== 'object') return false;
+  let prev = null;
+  try { prev = readActiveElement(doc); } catch { prev = null; }
+  const oldEl = prev && !isFocusSentinel(prev, doc) ? prev : null;
+  let target = null;
+  if (next !== null && next !== undefined) {
+    if (!isElementNode(next)) return false;
+    if (isFocusSentinel(next, doc)) {
+      target = null;
+    } else {
+      let focusable = false;
+      try { focusable = isFocusableElement(next, options || {}); } catch { focusable = false; }
+      if (!focusable) return false;
+      if (!isConnectedToDocRoot(next, doc)) return false;
+      target = next;
+    }
+  }
+  if (!oldEl && !target) return false;
+  if (oldEl && target && oldEl === target) return false;
+  const steps = focusSequenceEvents(oldEl, target, doc);
+  const fallback = bodyOf(doc) || documentElementOf(doc);
+  // 重入守卫（与 bridge.mjs dispatchFocusEvent 同口径）：处理器把焦点改到
+  // 第三个真实元素时，过期成对事件（focusout/focusin）抑制且计划内后续
+  // 步骤跳过，既成焦点不被预置写入覆盖。回落 body 哨兵、仍留在旧元素
+  // （我们自己的写入被宿主 setter 抛错收敛）都不视为接管，序列照常推进。
+  let expectedActive = oldEl;
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    const isBlurPair = step.type === 'blur' || step.type === 'focusout';
+    if (step.type === 'focusout' || step.type === 'focusin') {
+      const ownerNow = readActiveElement(doc);
+      const ownerEl = ownerNow && !isFocusSentinel(ownerNow, doc) ? ownerNow : null;
+      const expectedOwner = step.type === 'focusout' ? oldEl : target;
+      if (ownerEl && ownerEl !== expectedOwner && ownerEl !== fallback) break;
+    }
+    if (isBlurPair) {
+      // 失焦阶段：activeElement 先落回 body（与 bridge/vnode blur() 口径一致）。
+      if (expectedActive === oldEl) writeActiveElement(doc, fallback);
+      expectedActive = fallback;
+    } else {
+      // 聚焦阶段：focus/focusin 处理器内 activeElement 已是新目标。
+      if (expectedActive !== target) writeActiveElement(doc, target);
+      expectedActive = target;
+    }
+    dispatchFocusStep(step);
+  }
+  if (!target) {
+    // 失焦收尾：焦点仍是我们写入的哨兵时落定；已被处理器改到别处则尊重它。
+    if (readActiveElement(doc) === expectedActive) writeActiveElement(doc, fallback);
+  }
+  return steps.length > 0;
+}
+
+/**
+ * FocusOptions 规范化（M1052）：`undefined`/`null`/非对象一律安全降级为缺省对象，
+ * 未知键忽略，`preventScroll` 仅 `=== true` 时为真（与 bridge 的
+ * `preventScrollOnFocus` 同口径）。不抛错：getter 抛错收敛为 false。
+ * @param {*} options
+ * @returns {{ preventScroll: boolean }}
+ */
+export function normalizeFocusOptions(options) {
+  if (!options || typeof options !== 'object') return { preventScroll: false };
+  let preventScroll = false;
+  try { preventScroll = options.preventScroll === true; } catch { preventScroll = false; }
+  return { preventScroll };
+}
+
+/**
+ * 程序化聚焦原语（M1052），对齐元素 `focus(options)` 的 FocusOptions 口径：
+ * options 可缺省/`null`/含未知键（不抛 TypeError）；`tabindex<0` 可聚焦；
+ * disabled/hidden（`isExcluded` 命中，含 display:none）或未接入文档时无副作用
+ * 返回 false。聚焦成功后：`preventScroll === true` 时不调用 `scrollIntoView`，
+ * 否则若元素有 `scrollIntoView` 方法则以 `{ block: 'nearest', inline: 'nearest' }`
+ * 调用（抛错收敛，与 bridge `scrollIntoViewForFocus` 的宿主钩子口径一致）。
+ * @param {object} doc
+ * @param {object|null} el
+ * @param {*} [options] FocusOptions 或缺省；透传给 `isFocusableElement` 的
+ *   `isExcluded` 经第三参数 `focusOptions` 同名键：当 options 含函数型
+ *   `isExcluded` 时一并透传（与 `moveFocus` 的 options 口径兼容）。
+ * @returns {boolean} 是否真正发生焦点切换
+ */
+export function focusElementProgrammatic(doc, el, options = undefined) {
+  if (!doc || typeof doc !== 'object') return false;
+  if (!isElementNode(el) || isFocusSentinel(el, doc)) return false;
+  const normalized = normalizeFocusOptions(options);
+  const passthrough = (options && typeof options === 'object' && typeof options.isExcluded === 'function')
+    ? options
+    : {};
+  let moved = false;
+  try { moved = moveFocus(doc, el, passthrough); } catch { moved = false; }
+  if (!moved) return false;
+  if (!normalized.preventScroll && typeof el.scrollIntoView === 'function') {
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* 宿主钩子抛错收敛 */ }
+  }
+  return true;
+}
+
+/**
+ * 程序化失焦原语（M1052）：当前真实焦点元素经 `moveFocus(doc, null)` 失焦回
+ * body/documentElement（blur/focusout 顺序与 M977 一致）；无真实焦点时
+ * 不派发事件并返回 false。焦点元素已被移除（脱离文档）时同样完成失焦收尾，
+ * 不把 `activeElement` 留在脱离节点上。
+ * @param {object} doc
+ * @returns {boolean} 是否发生失焦
+ */
+export function blurActiveProgrammatic(doc) {
+  if (!doc || typeof doc !== 'object') return false;
+  let prev = null;
+  try { prev = readActiveElement(doc); } catch { prev = null; }
+  if (!prev || isFocusSentinel(prev, doc)) return false;
+  try { return moveFocus(doc, null); } catch { return false; }
 }

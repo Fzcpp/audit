@@ -10,12 +10,20 @@
  *   - `adaptPseudoContentForLayout(contentInfo)` / `adaptPseudoContentForPaint(contentInfo)`: adapt
  *     `StyleResolver#getPseudoContent(node, pseudo, options) -> { kind, raw, text, unsupported } | null`
  *     to the two consumers without decoding twice. Layout and paint both decode CSS string
- *     literals exactly once:
+ *     literals exactly once (hex escapes such as `\2713` / `\1F512`, the optional single-whitespace
+ *     terminator after a hex escape, backslash-newline continuations and escaped quotes/backslashes
+ *     are all resolved by the consumers' own CSS string decoders, so `raw` passes through verbatim):
  *       * `kind: 'string'` keeps the raw CSS literal (`raw`) so a literal `"none"` stays text and
- *         escapes stay single-decoded; fallback to `text` only when a custom resolver omits `raw`.
+ *         escapes stay single-decoded; fallback to `text` only when a custom resolver omits `raw`
+ *         (layout re-quotes it so a literal `none` is never mistaken for the keyword). Function
+ *         detection (`counter()` / `attr()` / `url()`) runs on the outside-quotes view of `raw`, so
+ *         a quoted literal like `"counter(x)"` or `"encounter(x)"` stays literal text while a bare
+ *         resolved `counter(...)` uses `text` and a bare unresolvable `attr(...)` / `url(...)`
+ *         yields no text in both adapters.
  *       * `kind: 'none' | 'normal'` suppress the pseudo box in layout (`'none'`) and yield no paint
  *         text (`''`). A missing content declaration (`null`) behaves the same way for layout
- *         (CSS `content: normal` generates no box).
+ *         (CSS `content: normal` generates no box), while `content: ""` (`kind: 'string'` with an
+ *         empty literal) keeps the empty pseudo box (`'""'`).
  *       * `kind: 'unsupported'` (`attr()` / `counter()` / `url()` ...) generates an empty-content
  *         box in layout (`''`) and no paint text (`''`), matching the resolver contract that
  *         `text` is empty and the runtime treats it as no text.
@@ -84,14 +92,43 @@ export function isPseudoLayoutNode(node) {
  * @param {*} contentInfo StyleResolver ContentInfo, string or null/undefined
  * @returns {string}
  */
+// Returns `s` with string-literal spans blanked out, so function detection runs on the grammar
+// outside quotes and never mistakes literal text such as `"counter(x)"` for a `counter()` call.
+function pseudoContentOutsideQuotes(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < s.length && s[i] !== quote) {
+        if (s[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const PSEUDO_RESOLVED_COUNTER = /\bcounters?\s*\(/i;
+const PSEUDO_UNRESOLVED_FUNCTION = /\b(?:attr|url)\s*\(/i;
+
 export function adaptPseudoContentForLayout(contentInfo) {
   if (typeof contentInfo === 'string') return contentInfo;
   if (!contentInfo || typeof contentInfo !== 'object') return 'none';
   if (contentInfo.kind === 'string') {
     if (typeof contentInfo.raw === 'string' && contentInfo.raw !== '') {
-      if (/\bcounter\s*\(/i.test(contentInfo.raw) || /\bcounters\s*\(/i.test(contentInfo.raw)) {
+      const outside = pseudoContentOutsideQuotes(contentInfo.raw);
+      if (PSEUDO_RESOLVED_COUNTER.test(outside)) {
         return `"${String(contentInfo.text || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\d ').replace(/\n/g, '\\a ')}"`;
       }
+      if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return '';
       return contentInfo.raw;
     }
     if (typeof contentInfo.text === 'string' && contentInfo.text !== '') {
@@ -121,12 +158,11 @@ export function adaptPseudoContentForPaint(contentInfo) {
   if (!contentInfo || typeof contentInfo !== 'object') return '';
   if (contentInfo.kind === 'string') {
     if (typeof contentInfo.raw === 'string' && contentInfo.raw.trim() !== '') {
-      if (/^\s*(counter|counters)\s*\(/i.test(contentInfo.raw)) {
+      const outside = pseudoContentOutsideQuotes(contentInfo.raw);
+      if (PSEUDO_RESOLVED_COUNTER.test(outside)) {
         return typeof contentInfo.text === 'string' ? contentInfo.text : '';
       }
-      if (/counter\s*\(/i.test(contentInfo.raw) || /counters\s*\(/i.test(contentInfo.raw)) {
-        return typeof contentInfo.text === 'string' ? contentInfo.text : '';
-      }
+      if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return '';
       return contentInfo.raw;
     }
     return typeof contentInfo.text === 'string' ? contentInfo.text : '';

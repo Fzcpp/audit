@@ -1,5 +1,23 @@
 // Pure buffer glyph atlas page allocator and blitter (row-band shelf packing).
 // Pure JS, host-agnostic: manages a CPU Uint8Array mirror with no platform calls.
+//
+// UV / gutter contract (M1036):
+// - alloc() returns the BITMAP origin (x, y): the caller blits glyph pixels at
+//   exactly that origin (no extra slot+pad offset — the shelf pen already
+//   starts at `padding` and advances by width + gap per slot).
+// - padding (page border) and gap (between slots) are both clamped to >= 1px.
+//   With bilinear filtering a fragment at a glyph quad edge blends the edge
+//   texel with the texel just outside the UV rect; a >= 1px zero gutter makes
+//   that outside texel transparent padding, so neighbor ink can never bleed
+//   in at integer or fractional (scaled/subpixel) sample positions, and
+//   clamp-to-edge at the page border samples gutter, never wrapped texels.
+// - Texture upload is UNPACK_FLIP_Y_WEBGL=false (pinned by texture-manager),
+//   so CPU row 0 (top) is GL v=0. UVs therefore use the edge convention
+//   u0 = x / pageW, v0 = y / pageH, u1 = (x + w) / pageW, v1 = (y + h) / pageH
+//   (v0 < v1, top-origin) — see uvRect() below. The rect covers the bitmap
+//   only, never the padded slot outer rect.
+
+import { coalesceDirtyRects } from './atlas-dirty.mjs';
 
 const CHANNELS_BY_FORMAT = Object.freeze({
   r8: 1,
@@ -83,9 +101,18 @@ export function createGlyphPageAllocator(options = {}) {
   const channels = CHANNELS_BY_FORMAT[rawFormat];
 
   const paddingOption = readOption(options, 'padding');
-  const padding = paddingOption === undefined ? 1 : requireNonNegInt(paddingOption, 'padding');
+  // M1036: the page border and inter-slot gutter are bleeding guards, not
+  // optional spacing. padding: 0 / gap: 0 would pack glyphs flush against
+  // each other (and the page edge): bilinear sampling at a quad edge then
+  // blends in the neighboring glyph's ink (or, with repeat wrap, the texel
+  // from the opposite page edge). Clamp both to >= 1px while keeping the
+  // explicit-0 value accepted (callers migrated from air-font padding: 0
+  // must not suddenly throw); stats() reports the effective (>= 1) values.
+  const rawPadding = paddingOption === undefined ? 1 : requireNonNegInt(paddingOption, 'padding');
+  const padding = Math.max(1, rawPadding);
   const gapOption = readOption(options, 'gap');
-  const gap = gapOption === undefined ? padding : requireNonNegInt(gapOption, 'gap');
+  const rawGap = gapOption === undefined ? padding : requireNonNegInt(gapOption, 'gap');
+  const gap = Math.max(1, rawGap);
 
   const pixels = new Uint8Array(width * height * channels);
   const maxX = width - padding;
@@ -108,6 +135,8 @@ export function createGlyphPageAllocator(options = {}) {
   let lastFailureSize = null;
   let blitCount = 0;
   let blitBytes = 0;
+  let dirtyRects = [];
+  let dirtyFull = false;
 
   function alloc(size = {}) {
     if (!size || typeof size !== 'object') {
@@ -202,11 +231,62 @@ export function createGlyphPageAllocator(options = {}) {
     }
     blitCount += 1;
     blitBytes += w * h * channels;
+    if (!dirtyFull) {
+      dirtyRects.push({ x, y, w, h });
+      if (dirtyRects.length > 64) {
+        dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
+      }
+    }
     return { x, y, width: w, height: h };
+  }
+
+  // Normalized UV rect for a bitmap at pixel rect (x, y, w, h) — top-origin,
+  // FLIP_Y=false edge convention (see header): u0 = x / width, v0 = y / height,
+  // u1 = (x + w) / width, v1 = (y + h) / height, with u1 > u0 and v1 > v0
+  // always (never swapped). The rect is the bitmap only; callers must pass
+  // an alloc() origin + glyph size, not the padded slot outer rect, so the
+  // gutter texels stay outside the sampled rect.
+  function uvRect(rect = {}) {
+    if (!rect || typeof rect !== 'object') {
+      throw new TypeError('glyph-page.uvRect: rect must be an object { x, y, width, height }');
+    }
+    const x = requireNonNegInt(rect.x, 'x');
+    const y = requireNonNegInt(rect.y, 'y');
+    const w = requirePositiveInt(rect.width, 'width');
+    const h = requirePositiveInt(rect.height, 'height');
+    if (x + w > width || y + h > height) {
+      throw new RangeError(
+        `glyph-page.uvRect: rect (${x}, ${y}, ${w}, ${h}) out of page bounds ${width}x${height}`,
+      );
+    }
+    return {
+      u0: x / width,
+      v0: y / height,
+      u1: (x + w) / width,
+      v1: (y + h) / height,
+      x,
+      y,
+      width: w,
+      height: h,
+      pageWidth: width,
+      pageHeight: height,
+    };
   }
 
   function getPixels() {
     return pixels;
+  }
+
+  function getDirtyRects() {
+    if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
+    return coalesceDirtyRects(dirtyRects, { width, height });
+  }
+
+  function consumeDirtyRects() {
+    const out = getDirtyRects();
+    dirtyRects = [];
+    dirtyFull = false;
+    return out;
   }
 
   function clear() {
@@ -223,6 +303,8 @@ export function createGlyphPageAllocator(options = {}) {
     lastFailureSize = null;
     blitCount = 0;
     blitBytes = 0;
+    dirtyRects = [];
+    dirtyFull = true;
   }
 
   // Occupancy snapshot for callers deciding when to retire a page. Allocated
@@ -257,7 +339,7 @@ export function createGlyphPageAllocator(options = {}) {
     };
   }
 
-  const api = { alloc, blit, getPixels, clear, reset: clear, getStats };
+  const api = { alloc, blit, uvRect, getPixels, clear, reset: clear, getStats, getDirtyRects, consumeDirtyRects };
   Object.defineProperties(api, {
     width: { value: width, enumerable: false },
     height: { value: height, enumerable: false },

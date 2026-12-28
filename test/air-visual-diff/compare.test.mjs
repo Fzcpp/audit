@@ -200,7 +200,7 @@ test('compare: capture mode uses injected capture fakes and writes all artifacts
   });
 });
 
-test('compare: --no-air capture smoke diffs the original against itself', async () => {
+test('compare: --no-air capture smoke is original-only with null parity (M997 self-diff trap removed)', async () => {
   await withTempDir('air-visual-diff-compare-', async (tmpDir) => {
     const outDir = path.join(tmpDir, 'out', 'diff');
     const result = await runVisualDiffCompare({
@@ -212,9 +212,35 @@ test('compare: --no-air capture smoke diffs the original against itself', async 
       captureOriginalFn: async () => makeFakeCaptureResult(),
     });
     assert.equal(result.exitCode, 0);
-    assert.equal(result.report.summary.diffPixels, 0);
-    assert.equal(result.report.summary.identical, true);
-    assert.equal(result.report.capture.original.mode, 'capture-original-only');
+    // M997: the old self-diff assertions (summary.identical===true,
+    // diffPixels===0, mode 'capture-original-only') pinned the trap that
+    // made surveys mistake orig/report.json for passing AIR parity; they
+    // are replaced by the original-only contract below.
+    assert.equal(result.report.mode, 'original-only');
+    assert.equal(result.report.summary, null);
+    assert.equal(result.report.identical, null);
+    assert.equal(result.report.diffPixels, null);
+    assert.equal(result.report.diffRatio, null);
+    assert.equal(result.report.airParity, null);
+    assert.ok(typeof result.report.note === 'string' && result.report.note.includes('original-only'));
+    assert.equal(result.report.capture.original.mode, 'original-only');
+    assert.equal(result.report.capture.air.mode, 'original-only');
+    assert.equal(result.report.images.air.present, false);
+    assert.equal(result.report.images.overlay.present, false);
+    assert.equal(result.report.images.triptych.present, false);
+    assert.equal(result.airBytes, null);
+    assert.equal(result.overlayBytes, null);
+    assert.equal(result.triptychBytes, null);
+    assert.equal(fs.existsSync(result.outPaths.originalOutPath), true);
+    assert.equal(fs.existsSync(result.outPaths.airOutPath), false);
+    assert.equal(fs.existsSync(result.outPaths.diffOutPath), false);
+    assert.equal(fs.existsSync(result.outPaths.triptychOutPath), false);
+    const written = JSON.parse(fs.readFileSync(result.outPaths.reportPath, 'utf8'));
+    assert.equal(written.mode, 'original-only');
+    assert.equal(written.summary, null);
+    assert.equal(written.identical, null);
+    assert.equal(written.pass, true);
+    assert.ok(!fs.readFileSync(result.outPaths.htmlPath, 'utf8').includes('pixel-identical'));
   });
 });
 

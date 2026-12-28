@@ -82,7 +82,17 @@ export function createMediaTracker(options = {}) {
       if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
         throw new TypeError('dispatchEvent requires an event with a non-empty type');
       }
-      return dispatchTo(mql, event);
+      const result = dispatchTo(mql, event);
+      if (event.type === 'change' && typeof mql.onchange === 'function') {
+        try {
+          mql.onchange.call(mql, event);
+        } catch (err) {
+          if (onHandlerError) {
+            try { onHandlerError(err, mql); } catch { /* ignore */ }
+          }
+        }
+      }
+      return result;
     };
     lists.add(mql);
     return mql;

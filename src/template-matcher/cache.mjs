@@ -4,66 +4,149 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+function isWeakKeySafe(value) {
+  if (value !== null && typeof value === 'object') return true;
+  if (typeof value === 'function') return true;
+  if (typeof value === 'symbol') {
+    if (Symbol.keyFor(value) !== undefined) return false;
+    try {
+      new WeakMap().set(value, null);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+const symbolIds = new WeakMap();
+const symbolIdFallback = new Map();
+let nextSymbolId = 0;
+
+function symbolIdentity(symbol) {
+  const registered = Symbol.keyFor(symbol);
+  if (registered !== undefined) return `g:${JSON.stringify(registered)}`;
+  let id = symbolIdFallback.get(symbol);
+  if (id !== undefined) return `l:${id}`;
+  try {
+    id = symbolIds.get(symbol);
+  } catch {
+    id = undefined;
+  }
+  if (id === undefined) {
+    nextSymbolId += 1;
+    id = nextSymbolId;
+    try {
+      symbolIds.set(symbol, id);
+    } catch {
+      symbolIdFallback.set(symbol, id);
+    }
+  }
+  return `l:${id}`;
+}
+
+const functionIds = new WeakMap();
+let nextFunctionId = 0;
+
+function functionIdentity(fn) {
+  let id = functionIds.get(fn);
+  if (id === undefined) {
+    nextFunctionId += 1;
+    id = nextFunctionId;
+    functionIds.set(fn, id);
+  }
+  return `#${id}:${JSON.stringify(fn.name || '')}`;
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
 function stableSerialize(value, seen) {
   if (value === null) return 'null';
   const t = typeof value;
-  if (t === 'string') return JSON.stringify(value);
+  if (t === 'string') return `s${JSON.stringify(value)}`;
   if (t === 'number') {
-    if (Number.isNaN(value)) return 'n:NaN';
-    if (value === Infinity) return 'n:Infinity';
-    if (value === -Infinity) return 'n:-Infinity';
-    if (Object.is(value, -0)) return 'n:-0';
-    return JSON.stringify(value);
+    if (Number.isNaN(value)) return 'nNaN';
+    if (value === Infinity) return 'nInfinity';
+    if (value === -Infinity) return 'n-Infinity';
+    if (Object.is(value, -0)) return 'n-0';
+    return `n${JSON.stringify(value)}`;
   }
-  if (t === 'boolean') return JSON.stringify(value);
-  if (t === 'bigint') return `${value.toString()}n`;
+  if (t === 'boolean') return value ? 'btrue' : 'bfalse';
+  if (t === 'bigint') return `B${value.toString()}n`;
   if (t === 'undefined') return 'undefined';
-  if (t === 'symbol') return `symbol:${String(value)}`;
-  if (t === 'function') return `function:${value.name || ''}`;
+  if (t === 'symbol') return `y${symbolIdentity(value)}`;
+  if (t === 'function') return `f${functionIdentity(value)}`;
   if (!seen) seen = new Set();
   if (seen.has(value)) throw new TypeError('normalizeMatchCacheKey: circular reference');
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return `[${value.map((item) => stableSerialize(item, seen)).join(',')}]`;
+      const parts = [];
+      for (let i = 0; i < value.length; i += 1) {
+        parts.push(Object.prototype.hasOwnProperty.call(value, i) ? stableSerialize(value[i], seen) : 'H');
+      }
+      return `a${value.length}:[${parts.join(',')}]`;
     }
     if (value instanceof Set) {
-      const items = Array.from(value).map((item) => stableSerialize(item, new Set(seen)));
-      items.sort();
-      return `Set(${items.join(',')})`;
+      const items = Array.from(value)
+        .map((item) => stableSerialize(item, new Set(seen)))
+        .sort();
+      return `S{${items.join(',')}}`;
     }
     if (value instanceof Map) {
-      const entries = Array.from(value.entries()).map(
-        ([k, v]) => `${stableSerialize(k, new Set(seen))}:${stableSerialize(v, new Set(seen))}`,
-      );
-      entries.sort();
-      return `Map(${entries.join(',')})`;
+      const entries = Array.from(value.entries())
+        .map(
+          ([k, v]) => `${stableSerialize(k, new Set(seen))}=>${stableSerialize(v, new Set(seen))}`,
+        )
+        .sort();
+      return `M{${entries.join(',')}}`;
     }
     if (value instanceof Date) {
       const ms = value.getTime();
-      return `Date(${Number.isNaN(ms) ? 'NaN' : ms})`;
+      return `D${Number.isNaN(ms) ? 'NaN' : ms}`;
     }
     if (value instanceof RegExp) {
-      return `RegExp(${JSON.stringify(value.source)}:${value.flags})`;
+      return `R${JSON.stringify(value.source)}:${JSON.stringify(value.flags)}`;
+    }
+    if (ArrayBuffer.isView(value)) {
+      let bytes;
+      if (value instanceof DataView) {
+        bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      } else {
+        bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      }
+      const ctorName = value.constructor && value.constructor.name ? value.constructor.name : 'View';
+      return `V${JSON.stringify(ctorName)}:${bytesToHex(bytes)}`;
+    }
+    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) {
+      return `P${bytesToHex(new Uint8Array(value))}`;
     }
     const keys = Object.keys(value).sort();
     const parts = [];
     for (const k of keys) {
-      if (typeof value[k] === 'function') continue;
       parts.push(`${JSON.stringify(k)}:${stableSerialize(value[k], seen)}`);
     }
     const symbolKeys = Object.getOwnPropertySymbols(value)
       .filter((symbol) => Object.prototype.propertyIsEnumerable.call(value, symbol))
-      .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0));
-    for (const symbol of symbolKeys) {
-      if (typeof value[symbol] !== 'function') {
-        parts.push(`symbol:${JSON.stringify(String(symbol))}:${stableSerialize(value[symbol], seen)}`);
-      }
+      .map((symbol) => ({ symbol, text: symbolIdentity(symbol) }))
+      .sort((a, b) => (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+    for (const { symbol, text } of symbolKeys) {
+      parts.push(`yk${text}:${stableSerialize(value[symbol], seen)}`);
     }
-    const ctorName = value.constructor && value.constructor.name ? value.constructor.name : '';
-    const prefix = ctorName && ctorName !== 'Object' ? `${ctorName}(` : '{';
-    const suffix = ctorName && ctorName !== 'Object' ? ')' : '}';
-    return `${prefix}${parts.join(',')}${suffix}`;
+    let ctorName = '';
+    try {
+      ctorName = value.constructor && value.constructor.name ? value.constructor.name : '';
+    } catch {
+      ctorName = '';
+    }
+    const prefix = ctorName && ctorName !== 'Object' ? `${ctorName}({` : '{';
+    return `${prefix}${parts.join(',')}}`;
   } finally {
     seen.delete(value);
   }
@@ -82,7 +165,7 @@ function primitiveCacheKey(value) {
   }
   if (typeof value === 'boolean') return `b:${value}`;
   if (typeof value === 'bigint') return `bi:${value.toString()}`;
-  if (typeof value === 'symbol') return `sym:${String(value)}`;
+  if (typeof value === 'symbol') return `y${symbolIdentity(value)}`;
   return stableSerialize(value, undefined);
 }
 
@@ -100,33 +183,31 @@ export function createMatchCache(options = {}) {
   const normalizeKey = typeof opts.normalizeKey === 'function' ? opts.normalizeKey : null;
 
   let objectCache = new WeakMap();
-  const symbolCache = new Map();
   const lruMap = new Map();
   let hits = 0;
   let misses = 0;
   let evictions = 0;
 
-  function touchLru(key, value) {
-    lruMap.delete(key);
-    lruMap.set(key, value);
+  function touchLru(mapKey, value) {
+    lruMap.delete(mapKey);
+    lruMap.set(mapKey, value);
   }
 
   function resolveMapKey(key) {
-    const mapKey = normalizeKey ? normalizeKey(key) : key;
-    if (mapKey !== null && typeof mapKey === 'object') return normalizeMatchCacheKey(mapKey);
-    return primitiveCacheKey(mapKey);
+    if (normalizeKey) {
+      const mapKey = normalizeKey(key);
+      if (mapKey !== null && typeof mapKey === 'object') return stableSerialize(mapKey, undefined);
+      return primitiveCacheKey(mapKey);
+    }
+    return primitiveCacheKey(key);
+  }
+
+  function useWeakRoute(key) {
+    return !normalizeKey && isWeakKeySafe(key);
   }
 
   function get(key) {
-    if (typeof key === 'symbol' && !normalizeKey) {
-      if (symbolCache.has(key)) {
-        hits += 1;
-        return symbolCache.get(key);
-      }
-      misses += 1;
-      return undefined;
-    }
-    if (isObjectLike(key) && !normalizeKey) {
+    if (useWeakRoute(key)) {
       if (objectCache.has(key)) {
         hits += 1;
         return objectCache.get(key);
@@ -146,11 +227,7 @@ export function createMatchCache(options = {}) {
   }
 
   function set(key, value) {
-    if (typeof key === 'symbol' && !normalizeKey) {
-      symbolCache.set(key, value);
-      return value;
-    }
-    if (isObjectLike(key) && !normalizeKey) {
+    if (useWeakRoute(key)) {
       objectCache.set(key, value);
       return value;
     }
@@ -164,20 +241,17 @@ export function createMatchCache(options = {}) {
   }
 
   function has(key) {
-    if (typeof key === 'symbol' && !normalizeKey) return symbolCache.has(key);
-    if (isObjectLike(key) && !normalizeKey) return objectCache.has(key);
+    if (useWeakRoute(key)) return objectCache.has(key);
     return lruMap.has(resolveMapKey(key));
   }
 
   function deleteKey(key) {
-    if (typeof key === 'symbol' && !normalizeKey) return symbolCache.delete(key);
-    if (isObjectLike(key) && !normalizeKey) return objectCache.delete(key);
+    if (useWeakRoute(key)) return objectCache.delete(key);
     return lruMap.delete(resolveMapKey(key));
   }
 
   function clear() {
     lruMap.clear();
-    symbolCache.clear();
     objectCache = new WeakMap();
     hits = 0;
     misses = 0;

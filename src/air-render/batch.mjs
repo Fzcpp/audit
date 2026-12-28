@@ -172,6 +172,19 @@
  *   `color` 为基色、`borderColor` 为 accent/标记色、`radius` 为控件圆角），
  *   或在控件盒 item 上携带 `formControl` 对象，renderer 的 repack
  *   （`planItemHasFormControl`）与本模块的组合展开保证它落屏。
+ * - 非均匀边框（M996，M967 §4 #4 / §5 #5）：盒形 spec 携带逐边宽度
+ *   `borderWidths: [top, right, bottom, left]`（CSS px；render-plan 的
+ *   style 级 4 元组）且四边不全相等时，`RenderBatcher.push` /
+ *   `groupInstances` / renderer repack 在打包前把描边展开：填充副本
+ *   （`borderWidth` 剥为 0、`extra` 归零）先行，随后每条非零边一条
+ *   纯填充条带副本（四角互不重叠切分，见 `expandPerSideBorderSpecs`），
+ *   条带本身按纯 BOX 填充打包（`aColor = borderColor`、`aExtra[0] = 0`
+ *   描边宽度、`aBorderColor` 透明），绝不复用四边 ring（否则条带厚度等于
+ *   ring 宽度会把内环 SDF 塌缩到条带中线）。匀边（四边相等，
+ *   含全零与标量 `borderWidth`）保持旧单实例 fast path 逐字不变；
+ *   160 字节实例步长与 shader 布局不变。四边皆零且标量亦零时不展开、
+ *   不改 `extra`（旧行为）。逐边色（`borderColors`）不在本模型内：
+ *   只有单色 `borderColor` 时展开，非单色模型保持单实例 fast path。
  */
 
 import {
@@ -773,6 +786,7 @@ export class GradientTableBuilder {
     this._data = new Float32Array(capTexels * 4);
     this._map = new Map();
     this._stopCount = 0;
+    this._seededStopCount = 0;
     this.version = 1;
     this._descriptor = {
       data: this._data,
@@ -802,9 +816,97 @@ export class GradientTableBuilder {
   reset() {
     this._map.clear();
     this._stopCount = 0;
+    this._seededStopCount = 0;
     this.version += 1;
     this._sync();
     return this;
+  }
+
+  // M970: seed the builder with an existing table's stops verbatim at
+  // indices [0..N) so a repack that APPENDS newly-interned stops (e.g.
+  // glyph textGradient the plan table does not know) never shifts the
+  // pre-interned stopBase values other items still reference. The seeded
+  // prefix is copied byte-for-byte (positions/colors) and registered in
+  // the dedup map per maximal run is impractical, so runs of stops are
+  // registered as single-stop entries: an appended gradient whose stops
+  // byte-match a seeded stop-run suffix still interns after N (append
+  // only, never a backward alias into the prefix), which keeps every
+  // pre-existing index stable. Returns the seeded stop count N (0 when
+  // the table is absent/unreadable). Deterministic: callers reset()
+  // first, so re-seeding the same pristine table reproduces identical
+  // layout frame after frame.
+  seedFromTable(table) {
+    this._seededStopCount = 0;
+    if (!table || typeof table !== 'object') return 0;
+    let data = null;
+    let stopCount = 0;
+    try {
+      const resolved = typeof table.build === 'function' && !ArrayBuffer.isView(table) && !table.data
+        ? table.build()
+        : table;
+      if (!resolved || typeof resolved !== 'object') return 0;
+      data = resolved.data;
+      if (data && typeof data.length === 'number') {
+        if (typeof resolved.stopCount === 'number' && Number.isFinite(resolved.stopCount) && resolved.stopCount > 0) {
+          stopCount = Math.floor(resolved.stopCount);
+        } else {
+          // No stopCount metadata: the table is a raw texel buffer whose
+          // length is capacity-padded (zero texels past the used region),
+          // so seeding by length would invent phantom stops. Only a
+          // usedTexels/texelCount field can bound the true stop count;
+          // without one, fall back to the trailing-nonzero extent.
+          const usedTexels = typeof resolved.usedTexels === 'number' && Number.isFinite(resolved.usedTexels)
+            ? Math.floor(resolved.usedTexels)
+            : (typeof resolved.texelCount === 'number' && Number.isFinite(resolved.texelCount)
+              ? Math.floor(resolved.texelCount)
+              : NaN);
+          if (Number.isFinite(usedTexels) && usedTexels > 0) {
+            stopCount = Math.floor(usedTexels / GRADIENT_TABLE_LAYOUT.TEXELS_PER_STOP);
+          } else {
+            let lastNonZero = -1;
+            for (let i = data.length - 1; i >= 0; i -= 1) {
+              if (data[i] !== 0) { lastNonZero = i; break; }
+            }
+            stopCount = lastNonZero >= 0
+              ? Math.floor(lastNonZero / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP) + 1
+              : 0;
+          }
+        }
+      } else if (ArrayBuffer.isView(resolved)) {
+        data = resolved;
+        let lastNonZero = -1;
+        for (let i = data.length - 1; i >= 0; i -= 1) {
+          if (data[i] !== 0) { lastNonZero = i; break; }
+        }
+        stopCount = lastNonZero >= 0
+          ? Math.floor(lastNonZero / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP) + 1
+          : 0;
+      } else {
+        return 0;
+      }
+    } catch (_e) {
+      return 0;
+    }
+    if (!data || typeof data.length !== 'number' || stopCount <= 0) return 0;
+    stopCount = Math.min(stopCount, Math.floor(data.length / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP));
+    if (stopCount <= 0) return 0;
+    const neededTexels = stopCount * GRADIENT_TABLE_LAYOUT.TEXELS_PER_STOP;
+    if (neededTexels > this.capacityTexels) {
+      const nextCapTexels = nextPowerOfTwo(Math.max(neededTexels, this.capacityTexels * 2));
+      const nextData = new Float32Array(nextCapTexels * 4);
+      nextData.set(this._data);
+      this._data = nextData;
+    }
+    const floats = stopCount * GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP;
+    for (let i = 0; i < floats; i += 1) {
+      const v = data[i];
+      this._data[i] = typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    }
+    this._stopCount = stopCount;
+    this._seededStopCount = stopCount;
+    this.version += 1;
+    this._sync();
+    return stopCount;
   }
 
   _sync() {
@@ -838,6 +940,15 @@ export class GradientTableBuilder {
     }
 
     const stopBase = this._stopCount;
+    // M970 seeded-prefix guard: on a builder seeded by seedFromTable()
+    // whose dedup map has no entry for these stops, addStops must still
+    // APPEND after the seeded prefix (the normal path below does exactly
+    // that: stopBase starts at the seeded count). A dedup-map hit can
+    // never alias into the seeded region because seeding registers no
+    // multi-stop entries — single-stop appends of a stop that happens to
+    // match a seeded stop therefore duplicate the texels at the tail
+    // instead of rebasing a pre-interned index, which is the stable
+    // behaviour the repack invariant needs.
     const data = this._data;
     for (let j = 0; j < count; j += 1) {
       const s = normalized[j];
@@ -1642,6 +1753,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (rxRaw === undefined || rxRaw === null) rxRaw = radius;
       if (ryRaw === undefined || ryRaw === null) ryRaw = radius;
     }
+    // M981: an explicit scalar `radius` is a CIRCLE radius (CSS circle
+    // sizing), so it feeds rx and ry equally. When no radius and no axis
+    // radii are given, the CSS default ellipse (farthest-corner) spans the
+    // box: rx = w/2 and ry = h/2 are DIFFERENT on a non-square box
+    // (200x100 -> [100, 50]), which keeps elliptical contours; collapsing
+    // both to one scalar would force circular rings. Only an explicitly
+    // single-axis radius (rx without ry or vice versa) still mirrors to
+    // the other axis above, matching the historical scalar-radius path.
     const rx = Math.max(0.0001, finiteOr(rxRaw, finiteOr(slotRx, posSize[2] * 0.5)));
     const ry = Math.max(0.0001, finiteOr(ryRaw, finiteOr(slotRy, posSize[3] * 0.5)));
     const centerRaw = pick('center');
@@ -3139,7 +3258,402 @@ export function expandShadowSpecs(spec) {
     }
     return outlined;
   }
+  // M996: per-side border decomposition in the no-shadow / no-outline path
+  // yields [fill, ...edge strips] (fill painted first, strips above it).
+  // Specs carrying boxShadow / outline / form-control declarations already
+  // returned above or are rejected by expandPerSideBorderSpecs guardrails,
+  // so they keep the uniform fast path.
+  const sides = expandPerSideBorderSpecs(spec);
+  if (sides.length > 1) return sides;
   return expandGlyphTextShadowSpecs(spec);
+}
+
+// M996: per-side border widths for one box-family spec, normalized to
+// `[top, right, bottom, left]` CSS px (clamped >= 0), or null when the
+// spec takes the uniform fast path. Sources, in precedence order:
+// `borderWidths` (render-plan style 4-tuple; a bare number broadcasts),
+// then the per-side longhands `borderWidthTop/Right/Bottom/Left`, then
+// the scalar `borderWidth` (uniform by definition). The declared width
+// also accepts the plan `extra[0]` slot and a `0.5px` string width, but
+// both collapse to one scalar and read as uniform by design. A spec is
+// per-side only when the four widths are not all equal; four equal
+// numbers (including all zero) stay on the uniform fast path byte-for-
+// byte. Any non-finite / negative component clamps to 0; hostile getters
+// degrade to the fast path. Never throws.
+export function normalizePerSideBorderWidths(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
+    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    const pick = (key) => {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const clampSide = (raw) => Math.max(0, finiteOr(raw, 0));
+    let widths = null;
+    const rawWidths = pick('borderWidths');
+    if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
+      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+    } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
+      const v = clampSide(rawWidths);
+      widths = [v, v, v, v];
+    }
+    if (widths === null) {
+      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
+      if (longhands.some((v) => v !== undefined)) {
+        widths = [
+          clampSide(longhands[0]),
+          clampSide(longhands[1]),
+          clampSide(longhands[2]),
+          clampSide(longhands[3]),
+        ];
+      }
+    }
+    if (widths === null) return null;
+    const [t, r, b, l] = widths;
+    if (t === r && r === b && b === l) return null;
+    if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return null;
+    return widths;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function perSideSpecCtx(spec) {
+  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  const pick = (key) => {
+    if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  return { inner, pick, kind };
+}
+
+// M996: index of the border-width slot inside a kind's `extra`/`aExtra`
+// quad (see the slot layout at the top of this file): BOX keeps it at 0,
+// LINEAR_GRAD / CONIC_GRAD at 3. RADIAL_GRAD has no border slot at all
+// (its shader branch never draws a ring), so it returns -1 and its
+// geometry slots are left untouched.
+function perSideBorderSlotIndex(kind) {
+  if (kind === RENDER_KIND.LINEAR_GRAD || kind === CONIC_GRAD_KIND) return 3;
+  if (kind === RENDER_KIND.BOX || kind === 0) return 0;
+  return -1;
+}
+
+// M996: clone a spec with the per-side border declaration removed
+// (outer and fields-nested) and the uniform collapse cleared, so a
+// derived copy packs as a plain fill / pure strip and never re-expands.
+// Only the kind's own border slot is zeroed: a LINEAR_GRAD/CONIC_GRAD
+// carrier keeps its angle/stopBase/stopCount (LINEAR) or fromAngle/
+// center (CONIC) slots — including explicit `aExtra` carriers, which
+// createInstanceFields otherwise copies verbatim — and a RADIAL_GRAD
+// carrier keeps rx/ry/center entirely (the shader guard
+// `borderW > 0 && bCol.a > 0` plus the zeroed scalar keep any ring off,
+// and radial has no ring branch to begin with). Identity specs
+// (non-objects / arrays / typed views) pass through. Never throws.
+function stripPerSideBorders(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
+  try {
+    let borderSlot = 0;
+    try {
+      borderSlot = perSideBorderSlotIndex(perSideSpecCtx(spec).kind);
+    } catch (_e) {
+      borderSlot = 0;
+    }
+    const clearBorderSlot = (raw) => {
+      if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
+      const out = [0, 1, 2, 3].map((i) => finiteOr(raw[i], 0));
+      out[borderSlot] = 0;
+      return out;
+    };
+    const copy = { ...spec };
+    delete copy.borderWidths;
+    delete copy.borderWidthTop;
+    delete copy.borderWidthRight;
+    delete copy.borderWidthBottom;
+    delete copy.borderWidthLeft;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.borderWidths;
+      delete fieldsCopy.borderWidthTop;
+      delete fieldsCopy.borderWidthRight;
+      delete fieldsCopy.borderWidthBottom;
+      delete fieldsCopy.borderWidthLeft;
+      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
+      if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
+      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlot(fieldsCopy.extra);
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlot(fieldsCopy.aExtra);
+      copy.fields = fieldsCopy;
+    }
+    if (copy.borderWidth !== undefined) copy.borderWidth = 0;
+    if (copy.border !== undefined) delete copy.border;
+    if (copy.extra !== undefined) copy.extra = clearBorderSlot(copy.extra);
+    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlot(copy.aExtra);
+    return copy;
+  } catch (_e) {
+    return spec;
+  }
+}
+
+// M996: expand one box-family spec carrying non-uniform per-side border
+// widths into `[fill, ...edge strips]`. The fill is the spec with the
+// border declaration stripped (uniform width 0, rect/radius/color/
+// matrix/clip untouched — the shader border ring stays inoperative
+// because `extra[0]` is 0). Each non-zero side then becomes a plain
+// BOX fill strip: rect = that side's clamped band, `color = borderColor`
+// (fill color directly, NOT `aBorderColor` ring paint), `extra[0] = 0`
+// (borderWidth 0, aBorderColor transparent) and `kind = BOX`. Painting
+// strips as plain fills is required: a BOX ring of width T on a strip of
+// thickness T collapses `bIn` cross-axis half-extent to 0 (the inner SDF
+// hole lands on the strip centerline and carves a semi-transparent
+// centerline trench). Corner ownership is a non-overlapping abutment:
+// the top and bottom strips span the full box width (they own the
+// corners), and the left/right strips are inset between them, so no
+// fragment is ever covered by two strips and alpha can never
+// double-blend at a corner.
+// Rounded-corner approximation: strip radii keep the outer corners'
+// radius on the band's outer corners (top TL/TR, bottom BR/BL, sides
+// square), which `sdRoundedBox` clamps to the band's own half-extents.
+// When border widths are non-uniform AND radii are non-zero, the mitered
+// CSS border contour (diagonal corner seams, radius reduced by border
+// thickness) is NOT reproduced; strips approximate corners with their
+// axis-aligned bands so a non-uniform rounded border may poke slightly
+// outside the rounded outer contour at a corner where the adjacent side
+// width is smaller. Neither evidenced shape (`.start-foot` 1px top,
+// `.brand-title` 3px left) has non-zero radius; non-uniform rounded
+// corners intentionally take this documented approximation.
+// Transforms: strip and fill share the box's `aMatLoc1` and baked box
+// `aMatLoc2` (with token `origin`/`originX` carriers removed so
+// `createInstanceFields` copies `aMatLoc2` verbatim); each strip's
+// `aPosSize.xy` is expressed as the box origin plus its band offset so
+// the vertex formula `pos.xy + origin + M*(local - origin) + t` maps
+// box-local strip points to the exact same screen positions as on the
+// untransformed-offset fill box. `aMatLoc2` is resolved from `posSize`
+// via `createInstanceFields` on the fill clone (which only transforms
+// `origin` tokens and reads `originX`/`originY` off `posSize`).
+// Uniform widths, non-box kinds, already-encoded shadow / outline /
+// form-control instances, prepacked arrays, and specs without a
+// resolvable rect pass through untouched (identity element).
+// Per-side colors (`borderColors`) are outside the single-color border
+// model shared with render-plan and the shader: their presence keeps
+// the uniform fast path instead of painting half the model. Never
+// throws.
+export function expandPerSideBorderSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let widths = null;
+  let ctx = null;
+  try {
+    widths = normalizePerSideBorderWidths(spec);
+    if (!widths) return [spec];
+    ctx = perSideSpecCtx(spec);
+  } catch (_e) {
+    return [spec];
+  }
+  if (!ctx) return [spec];
+  const { inner, pick, kind } = ctx;
+  if (kind !== RENDER_KIND.BOX && kind !== 0
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+    && kind !== CONIC_GRAD_KIND) return [spec];
+  try {
+    if (pick('borderColors') !== undefined) return [spec];
+    if (pick('role') === 'form-control' || pick('role') === 'outline' || pick('role') === 'per-side-border') return [spec];
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    const flags = sanitizeInstanceFlags(flagsRaw);
+    const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
+      | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
+    if ((flags & guardMask) !== 0) return [spec];
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return [spec];
+    if (pick('outline') !== undefined || pick('outlines') !== undefined) return [spec];
+    if (pick('formControl') !== undefined) return [spec];
+  } catch (_e) {
+    return [spec];
+  }
+  let rect = null;
+  let radii = null;
+  try {
+    const posSizeRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    if (posSizeRaw) {
+      rect = readVec4(posSizeRaw, [0, 0, 0, 0]);
+    } else if (rectRaw && typeof rectRaw.length === 'number') {
+      rect = readVec4(rectRaw, [0, 0, 0, 0]);
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rect = [
+        finiteOr(rectRaw.x, 0),
+        finiteOr(rectRaw.y, 0),
+        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
+        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
+      ];
+    } else {
+      rect = [
+        finiteOr(pick('x'), 0),
+        finiteOr(pick('y'), 0),
+        finiteOr(pick('w') !== undefined ? pick('w') : pick('width'), 0),
+        finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
+      ];
+    }
+    const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
+      : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
+    radii = normalizeRadii(radiiRaw);
+  } catch (_e) {
+    return [spec];
+  }
+  if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
+  const [topW, rightW, bottomW, leftW] = widths;
+  const [bx, by, bw, bh] = rect;
+  // Oversized widths (legal CSS: a border wider than its box) are
+  // clamped to the box so the strips stay pairwise disjoint and a
+  // fragment is never covered twice: the top strip takes
+  // min(topW, bh), the bottom strip takes whatever of the box remains
+  // below it, and the side strips live in the gap between the two
+  // (their heights already self-limit via the max(0, ...) sideH, which
+  // now reads the clamped bands). Left/right share the box width the
+  // same way: the left strip takes min(leftW, bw) and the right strip
+  // takes whatever of the box remains to its right, so two oversized
+  // side borders abut instead of overlapping.
+  const topBand = Math.min(topW, bh);
+  const bottomBand = Math.max(0, Math.min(bottomW, bh - topBand));
+  const sideH = Math.max(0, bh - topBand - bottomBand);
+  const leftBand = Math.min(leftW, bw);
+  const rightBand = Math.min(rightW, Math.max(0, bw - leftBand));
+  let fill = null;
+  try {
+    fill = stripPerSideBorders(spec);
+  } catch (_e) {
+    return [spec];
+  }
+  if (!fill || typeof fill !== 'object') return [spec];
+  const strips = [
+    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
+    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
+    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
+  ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
+  if (strips.length === 0) return [spec];
+  const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+  let borderColor = null;
+  try {
+    borderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : null;
+  } catch (_e) {
+    borderColor = null;
+  }
+  // Resolve the box's local transform frame once from the full box rect.
+  // Shader vertex mapping is screen = pos.xy + o + M*(pLocal - o) + t, where
+  // pLocal is measured from the instance's own rect top-left. For a strip at
+  // box-local offset d = (dx, dy), a point pStrip in strip-local coords is
+  // pBox = d + pStrip in box-local coords, so setting
+  //   stripPos.xy = boxPos.xy + M*d
+  // gives screenStrip = boxPos.xy + M*d + o + M*(pStrip - o) + t
+  //                   = boxPos.xy + o + M*(d + pStrip - o) + t (exact match).
+  let boxFields = null;
+  try {
+    boxFields = createInstanceFields(fill, null);
+  } catch (_e) {
+    boxFields = null;
+  }
+  if (!boxFields) return [spec];
+  const boxPos = boxFields.aPosSize;
+  const boxMat1 = boxFields.aMatLoc1;
+  const boxMat2 = boxFields.aMatLoc2;
+  const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
+  const out = [fill];
+  for (const strip of strips) {
+    let copy = null;
+    try {
+      copy = { ...fill };
+    } catch (_e) {
+      return [spec];
+    }
+    if (copy === null || typeof copy !== 'object') return [spec];
+    const dx = strip.rect[0] - bx;
+    const dy = strip.rect[1] - by;
+    const stripPos = [
+      boxPos[0] + boxMat1[0] * dx + boxMat1[2] * dy,
+      boxPos[1] + boxMat1[1] * dx + boxMat1[3] * dy,
+      strip.rect[2],
+      strip.rect[3],
+    ];
+    const stripMat2 = boxMat2.slice();
+    copy.kind = RENDER_KIND.BOX;
+    copy.role = 'per-side-border';
+    copy.rect = strip.rect.slice();
+    copy.aPosSize = stripPos;
+    copy.radius = strip.radius.slice();
+    copy.aRadius = strip.radius.slice();
+    copy.color = paintColor.slice();
+    copy.aColor = paintColor.slice();
+    copy.extra = [0, 0, 0, 0];
+    copy.aExtra = [0, 0, 0, 0];
+    copy.borderWidth = 0;
+    copy.borderColor = [0, 0, 0, 0];
+    copy.aBorderColor = [0, 0, 0, 0];
+    copy.matrix = boxMat1.slice();
+    copy.aMatLoc1 = boxMat1.slice();
+    copy.aMatLoc2 = stripMat2;
+    // Drop `opacity` on strip clones: for non-plan specs createInstanceFields
+    // scales `color` alpha by `opacity` (whereas uniform `aBorderColor` alpha
+    // is never scaled there — render-plan already pre-scales borderColor for
+    // plan items, and planShape skips opacity in createInstanceFields). With
+    // opacity removed, packed strip `aColor` alpha equals uniform `aBorderColor.a`.
+    delete copy.opacity;
+    delete copy.origin;
+    delete copy.transformOrigin;
+    delete copy.originX;
+    delete copy.originY;
+    delete copy.tx;
+    delete copy.ty;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      fieldsCopy.kind = RENDER_KIND.BOX;
+      fieldsCopy.rect = strip.rect.slice();
+      fieldsCopy.aPosSize = stripPos.slice();
+      fieldsCopy.radius = strip.radius.slice();
+      fieldsCopy.aRadius = strip.radius.slice();
+      fieldsCopy.color = paintColor.slice();
+      fieldsCopy.aColor = paintColor.slice();
+      fieldsCopy.extra = [0, 0, 0, 0];
+      fieldsCopy.aExtra = [0, 0, 0, 0];
+      fieldsCopy.borderWidth = 0;
+      fieldsCopy.borderColor = [0, 0, 0, 0];
+      fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      fieldsCopy.matrix = boxMat1.slice();
+      fieldsCopy.aMatLoc1 = boxMat1.slice();
+      fieldsCopy.aMatLoc2 = stripMat2.slice();
+      delete fieldsCopy.opacity;
+      delete fieldsCopy.origin;
+      delete fieldsCopy.transformOrigin;
+      delete fieldsCopy.originX;
+      delete fieldsCopy.originY;
+      delete fieldsCopy.tx;
+      delete fieldsCopy.ty;
+      copy.fields = fieldsCopy;
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
+// M996: write one spec plus its per-side border edge strips (see
+// expandPerSideBorderSpecs) starting at instanceIndex; returns the next
+// free instance index. Routes through the combined expansion, so specs
+// carrying boxShadow / textShadow / outline layers compose with the
+// strips exactly like the other expansion writers. Uniform specs write
+// exactly one instance, byte-identical to writeRenderInstance.
+export function writeInstanceWithPerSideBorders(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }
 
 // M852 helper: clone a spec with every outline declaration removed (outer
@@ -4656,14 +5170,15 @@ export class RenderBatcher {
   push(item, meta) {
     // M700/M741: text-shadow (GLYPH) and box-shadow (BOX) copies are
     // written before the fill instance; the returned index is the fill
-    // instance index (copies precede it).
+    // instance index. M996 per-side border strips paint AFTER the fill
+    // ([fill, ...strips]), so skip strip roles when updating fillIndex.
     const start = this._instanceCount;
     const expanded = expandShadowSpecs(item);
     this._ensureCapacity(start + expanded.length);
     let fillIndex = start;
     this._instanceCount = writeInstanceWithTextShadow(this._data, start, item, this.gradientTable, (written, index) => {
       this._meta.push(meta !== undefined ? meta : (isPlainObjectItem(written) ? written : undefined));
-      fillIndex = index;
+      if (!written || typeof written !== 'object' || written.role !== 'per-side-border') fillIndex = index;
     }, this.clipTable);
     return fillIndex;
   }

@@ -64,6 +64,28 @@
 //   element so getContext never mints a second record/backing for the same
 //   canvas. syncElement through a host-canvas alias syncs from the record's
 //   element attributes exactly like syncElement(element).
+// - Dirty sub-rect tracking (M943, additive, opt-in consumption): every
+//   successful painting call also faults `rect` (or null / 'full') into the
+//   record's cumulative device-pixel bounding box alongside the version bump:
+//   fillRect/clearRect/strokeRect, drawImage (destination rect in 3/5/9-arg
+//   forms), fillText/strokeText (conservative font-size/length estimate padded
+//   for alignment/baseline/direction), and putImageData (destination box).
+//   Any op that cannot be tightly bounded (shadow blur/offset or non-transparent
+//   shadowColor or filter, a full-canvas/composite-read op such as
+//   'destination-out'/'source-in', path fill/stroke, unknown transform state,
+//   or an op whose own rect covers > 50% of the canvas) faults 'full'. The
+//   cumulative box coarsens to 'full' once its area exceeds 50% of the canvas.
+//   Transform matrices are tracked purely from transform call arguments (the
+//   wrapper never calls host getTransform/measureText during dirty tracking,
+//   so host op logs stay byte-identical to unwrapped painting). peekDirtyRect()
+//   returns a detached { x, y, width, height } copy clipped to [0,W]x[0,H]
+//   (null when clean, 'full' when the whole canvas is dirty); consumeDirtyRects()
+//   returns that and resets the box (pass { reset: false } to peek), while
+//   resetDirtyRects() resets unconditionally. peek/consume/reset never throw
+//   when disposed (they return null / 'full' / false). A resize resets the box
+//   to 'full' so the next upload is always a full one, and records start 'full'
+//   until their first reset/consume. Painting with wrapContexts:false or before
+//   a wrapped 2d context exists faults 'full' (never a stale sub-rect).
 // - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
 //   context, the wrapper fans dirty callbacks out to every live owner (M635)
 //   and resolves drawImage/createPattern/putImageData sources through each
@@ -93,8 +115,11 @@
 //   matrix), setLineDash/getLineDash/lineDashOffset through a tracked copy
 //   (getLineDash returns a fresh array; host setLineDash is called before
 //   the tracked copy commits, so a throwing/missing host never desyncs
-//   tracked vs host state), drawImage 9-arg negative-dw/dh by swapping
-//   source/dest rects before forwarding, and the numeric/string state
+//   tracked vs host state), drawImage normalized before forwarding
+//   (M1016: negative sw/sh/dw/dh rects flipped positive, source rects
+//   overhanging the image clipped with the destination rect clipped in
+//   the same proportion, fully-outside/zero-area sources dropped without
+//   a host call), and the numeric/string state
 //   props globalAlpha, lineWidth, shadowBlur, shadowOffsetX/Y with spec
 //   ignore rules plus globalCompositeOperation restricted to the spec 26
 //   values (invalid writes ignored). Hostile getters/valueOf/toString on
@@ -105,11 +130,146 @@
 //   the raw context, and when two backends share one raw context an
 //   enhanceContext owner upgrades the shared tracking state (seeded from
 //   the host) for every owner, surfaced truthfully via getStats().
+// - globalAlpha / color alpha composition (M1048): effective alpha is
+//   globalAlpha * colorAlpha applied exactly ONCE. fillStyle/strokeStyle
+//   (rgba() strings included) forward VERBATIM and the validated
+//   globalAlpha writes through unchanged, so the host composites the
+//   product a single time (rgba(...,0.35) at globalAlpha=0.5 reaches the
+//   host as 0.35 x 0.5 = 0.175; no backend pass rewrites the color string
+//   or multiplies again). Enhanced writes ignore NaN/Infinity/<0/>1
+//   (previous value retained, never clamped, NaN never reaches the
+//   host); globalAlpha=0 forwards so the host draws fully transparent.
+//   save/restore rolls host globalAlpha back to the pre-save value (M1048
+//   write-back, same pattern as shadow/smoothing M980/M1016) so tracked
+//   and host state agree even on hosts without a save stack — the count-
+//   door countdown ring paints per-frame inside save/restore, so a stale
+//   host alpha here is the M937 brighter-than-Chrome symptom. Readback of
+//   globalAlpha answers the tracked value (never the host's).
+// - Plain wrapper (enhanceContext off, the boot default): the Proxy is a
+//   pure pass-through — globalAlpha/fillStyle/strokeStyle writes reach the
+//   host verbatim and readbacks answer the host state, so alpha
+//   composition is the host's single application. The spec-ignore rule
+//   then belongs to the host; a host that stores raw writes (NaN, 2, -1)
+//   is a host-fidelity divergence (pinned by M1048), not something the
+//   plain wrapper may silently fix without changing its contract.
+// - WebGL2 context identity (M988): only the designated primary/screen
+//   canvas (screenCanvas option/env, or host.getScreenCanvas()) — or, with
+//   no designator, a connected canvas / first live binding — receives the
+//   shared host screen GL. Detached throwaway probes (e.g. random-dice
+//   probeSoftwareRenderer's document.createElement('canvas')) get an
+//   isolated per-element native context (minted on the element's own host
+//   backing, or via opts/env getIsolatedWebGL2 / host
+//   getIsolatedWebGL2Context), so their WEBGL_lose_context.loseContext()
+//   can never lose the AIR screen context. Repeated getContext('webgl2')
+//   on the same element returns the same cached gl; a cached context
+//   reporting isContextLost() is dropped and re-acquired cleanly, and a
+//   getter handing back a lost context is never bound. Stats expose
+//   webgl2IsolatedContexts and webgl2Recoveries alongside the legacy
+//   webgl2Passthroughs counter.
+// - Shadow rendering (M980): this backend never synthesizes shadow draws.
+//   shadowBlur/shadowColor/shadowOffsetX/Y are forwarded verbatim to the
+//   host 2D context, which draws the shadow behind the shape (source-over
+//   with the shadowColor alpha) per the HTML Canvas spec — the host maps
+//   shadowBlur to a Gaussian standard deviation of shadowBlur / 2, the
+//   same convention the AIR composite blur path uses (sigma = blurPx / 2
+//   feeding buildSeparableKernel in air-composite/blur.mjs, and
+//   sigma = blurPx * 0.5 in the air-render shadow shaders). The exported
+//   shadowBlurSigma / shadowHaloExtent helpers pin that conversion
+//   (halo = 3 * sigma) so downstream consumers never apply a second /2.
+//   Shadow offsets forward verbatim in user space: the backend never
+//   scales them by the current transform (the host applies them per spec,
+//   unaffected by CTM scale/rotation), and the M943 dirty accounting
+//   faults 'full' for any active shadow so a sub-rect upload can never
+//   clip the blurred halo. With enhanceContext, shadowColor is tracked
+//   alongside shadowBlur/shadowOffsetX/Y (seeded from the host; any
+//   non-empty string write forwards verbatim — the host parser owns CSS
+//   color validity, so hsl()/lab()/color() glow forms the local alpha
+//   helper doesn't classify are never dropped here — while non-string
+//   and '' writes are ignored per CSSOM, leaving the previous color
+//   untouched), saved/restored with the stack, and written back to the
+//   host on restore so tracked and host state stay in sync even with
+//   hosts lacking a save stack.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
 export const CANVAS_DEFAULT_WIDTH = 300;
 export const CANVAS_DEFAULT_HEIGHT = 150;
+
+// ---- M980 shadowBlur sigma contract (pure helpers, never throw) ----
+// The HTML Canvas spec defines shadow rendering with
+// `let sigma be shadowBlur / 2` and a Gaussian blur of that standard
+// deviation. Every downstream AIR consumer already speaks that language:
+// air-composite/blur.mjs and filter-exec.mjs derive
+// `sigma = blurPx / 2` for buildSeparableKernel(sigma, radius), and the
+// air-render OUTER/INSET shadow shaders use `sigma = blurPx * 0.5` with a
+// tail truncated at +-3 sigma. ShadowBlur therefore forwards to the host
+// 2D context VERBATIM (the host applies the /2 itself); these helpers pin
+// the conversion so no consumer applies a second /2 (which would make
+// glow halos twice as tight) or none at all (twice as wide).
+export function shadowBlurSigma(shadowBlur) {
+  try {
+    const n = Number(shadowBlur);
+    return Number.isFinite(n) && n > 0 ? n / 2 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Blurred-shadow reach beyond the offset shadow shape: the Gaussian tail
+// the composite/shader paths truncate at 3 sigma (radiusCap = ceil(3*sigma)).
+export function shadowHaloExtent(shadowBlur) {
+  return 3 * shadowBlurSigma(shadowBlur);
+}
+
+// Parse a CSS color's alpha channel for the enhanced shadowColor tracker.
+// Returns the alpha in [0, 1] for rgba()/rgb() with an alpha argument,
+// #rgb/#rgba/#rrggbb/#rrggbbaa hex, and the named colors this backend
+// treats as fully transparent ('' / 'transparent' / rgba(0,0,0,0) /
+// #00000000, mirroring contextHasShadowOrFilter). Opaque named colors and
+// every other parseable opaque form return 1. Anything unparseable
+// (hostile toString, non-string, malformed) returns NaN so callers apply
+// the spec ignore rule instead of guessing. Alpha is reported exactly as
+// written — never forced to 1 — because the shadow composites source-over
+// with this alpha (a forced 1 would double-brighten light glow colors).
+export function parseShadowColorAlpha(color) {
+  try {
+    if (typeof color !== 'string') return NaN;
+    const s = color.trim().toLowerCase();
+    if (s === '') return 0;
+    if (s === 'transparent') return 0;
+    if (s.startsWith('#')) {
+      const hex = s.slice(1);
+      if (!/^[0-9a-f]+$/.test(hex)) return NaN;
+      if (hex.length === 3 || hex.length === 6) return 1;
+      if (hex.length === 4) return parseInt(hex[3], 16) / 15;
+      if (hex.length === 8) return parseInt(hex.slice(6, 8), 16) / 255;
+      return NaN;
+    }
+    const fn = /^rgba?\(([^)]*)\)$/.exec(s);
+    if (fn) {
+      const parts = fn[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length !== 3 && parts.length !== 4) return NaN;
+      for (let i = 0; i < 3; i += 1) {
+        const channel = parts[i].endsWith('%') ? parseFloat(parts[i]) : Number(parts[i]);
+        if (!Number.isFinite(channel)) return NaN;
+      }
+      if (parts.length === 3) return 1;
+      const alphaRaw = parts[3];
+      if (alphaRaw.endsWith('%')) {
+        const pct = parseFloat(alphaRaw);
+        return Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : NaN;
+      }
+      const alpha = Number(alphaRaw);
+      return Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : NaN;
+    }
+    // Any other non-empty identifier (named color / currentColor / system
+    // keyword): the host parser owns the verdict. Report opaque (1) only
+    // for a plain identifier token; anything else is unparseable here.
+    return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
+  } catch {
+    return NaN;
+  }
+}
 
 const CANVAS_TAGS = new Set(['canvas', '#canvas']);
 
@@ -129,6 +289,303 @@ const NON_PAINTING_CONTEXT_METHODS = new Set([
 // wrapped ImageData is unwrapped there too (M616); its trailing dirty-rect
 // numbers are never touched.
 const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
+
+// ---- M943 dirty sub-rect tracking (pure helpers, never throw) ----
+// Sentinel returned by faultRectForOp for ops whose affected region cannot be
+// tightly bounded: the caller faults the whole canvas.
+const FULL_DIRTY = Symbol('m943.fullDirty');
+
+function rectFromNumbers(x, y, w, h, nonFiniteMode) {
+  const rx = safeNum(x);
+  const ry = safeNum(y);
+  const rw = safeNum(w);
+  const rh = safeNum(h);
+  // Canvas rect painting silently ignores non-finite arguments (spec), so
+  // the fillRect family passes 'null' (a true no-op fault); other ops keep
+  // the conservative FULL_DIRTY default.
+  if (!Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rw) || !Number.isFinite(rh)) {
+    return nonFiniteMode === 'null' ? null : FULL_DIRTY;
+  }
+  if (rw === 0 || rh === 0) return null;
+  if (rw < 0 || rh < 0) {
+    return { x: rw < 0 ? rx + rw : rx, y: rh < 0 ? ry + rh : ry, width: Math.abs(rw), height: Math.abs(rh) };
+  }
+  return { x: rx, y: ry, width: rw, height: rh };
+}
+
+function clipRectToCanvas(raw, cw, ch) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const W = Number.isFinite(cw) && cw > 0 ? Math.floor(cw) : 0;
+  const H = Number.isFinite(ch) && ch > 0 ? Math.floor(ch) : 0;
+  if (W <= 0 || H <= 0) return null;
+  const x0 = Math.max(0, Math.floor(raw.x));
+  const y0 = Math.max(0, Math.floor(raw.y));
+  const x1 = Math.min(W, Math.ceil(raw.x + raw.width));
+  const y1 = Math.min(H, Math.ceil(raw.y + raw.height));
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function unionDirtyRect(acc, next, cw, ch) {
+  if (acc === FULL_DIRTY || next === FULL_DIRTY) return FULL_DIRTY;
+  if (next === null || next === undefined) return acc;
+  if (acc === null || acc === undefined) return next;
+  const x0 = Math.min(acc.x, next.x);
+  const y0 = Math.min(acc.y, next.y);
+  const x1 = Math.max(acc.x + acc.width, next.x + next.width);
+  const y1 = Math.max(acc.y + acc.height, next.y + next.height);
+  const out = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  const W = Number.isFinite(cw) && cw > 0 ? cw : 0;
+  const H = Number.isFinite(ch) && ch > 0 ? ch : 0;
+  if (W > 0 && H > 0 && out.width * out.height > 0.5 * W * H) return FULL_DIRTY;
+  return out;
+}
+
+// Expand a local-space rect by the affine AABB of its four corners. A
+// non-finite transform faulted 'full'.
+function transformRectAABB(rect, matrix) {
+  if (!rect || typeof rect !== 'object') return rect;
+  const [a, b, c, d, e, f] = matrix;
+  if (![a, b, c, d, e, f].every((n) => Number.isFinite(n))) return FULL_DIRTY;
+  const corners = [
+    [rect.x, rect.y],
+    [rect.x + rect.width, rect.y],
+    [rect.x, rect.y + rect.height],
+    [rect.x + rect.width, rect.y + rect.height],
+  ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
+  const xs = corners.map((p) => p[0]);
+  const ys = corners.map((p) => p[1]);
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    width: Math.max(...xs) - Math.min(...xs),
+    height: Math.max(...ys) - Math.min(...ys),
+  };
+}
+
+const FULL_CANVAS_COMPOSITE_OPS = new Set([
+  'destination-out', 'destination-in', 'source-in', 'source-out', 'source-atop',
+  'destination-atop', 'xor', 'copy',
+]);
+
+// Tracked enhanced state value: throws / NaN / Symbol fault 'full' (never a
+// NaN dimension, never a throw once the host call has succeeded).
+function trackedStateNum(obj, key) {
+  try {
+    const v = obj && typeof obj === 'object' ? obj[key] : undefined;
+    if (typeof v === 'symbol' || typeof v === 'bigint') return FULL_DIRTY;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : FULL_DIRTY;
+  } catch {
+    return FULL_DIRTY;
+  }
+}
+
+function readNumericProp(ctx, key, fallback) {
+  try {
+    const v = ctx ? ctx[key] : undefined;
+    if (typeof v === 'symbol' || typeof v === 'bigint') return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  } catch {
+    return NaN;
+  }
+}
+
+function contextHasShadowOrFilter(ctx) {
+  try {
+    const blur = readNumericProp(ctx, 'shadowBlur', NaN);
+    const ox = readNumericProp(ctx, 'shadowOffsetX', NaN);
+    const oy = readNumericProp(ctx, 'shadowOffsetY', NaN);
+    if (!Number.isFinite(blur) || !Number.isFinite(ox) || !Number.isFinite(oy)) return true;
+    if (blur > 0 || ox !== 0 || oy !== 0) return true;
+    const filter = ctx ? ctx.filter : undefined;
+    if (typeof filter === 'string' && filter.trim() !== '' && filter.trim().toLowerCase() !== 'none') return true;
+    const color = ctx ? ctx.shadowColor : undefined;
+    if (color === undefined || color === null) return false;
+    if (typeof color !== 'string') return true;
+    const normalized = color.replace(/\s+/g, '').toLowerCase();
+    if (normalized === '' || normalized === 'transparent' || normalized === 'rgba(0,0,0,0)' || normalized === '#00000000') {
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function readFontPx(ctx) {
+  try {
+    const px = parseFontSizePx(ctx.font);
+    return Number.isFinite(px) && px > 0 ? px : 10;
+  } catch {
+    return 10;
+  }
+}
+
+// M943 (round-3 P1): additional per-character advance a Canvas2D host adds on
+// top of glyph advances from ctx.letterSpacing (and ctx.wordSpacing on space
+// characters) — `fillText('HELLO', 600, 100)` at 16px with letterSpacing 50px
+// inks out to x=898, far past the `str.length * fontPx` estimate, so the
+// sub-rect upload silently missed ink. Accepts a finite number or a CSS
+// length string ('30px', '30', '-2px'); reads guarded like every other state
+// prop (hostile getter / Symbol / bigint -> 0, never throw). Only a positive
+// spacing widens the bound: a negative spacing contracts the run, and the
+// baseline estimate already over-covers non-spaced advances, so clamping at
+// zero keeps the old bound safe instead of shrinking it.
+function readTextSpacingPx(ctx, key) {
+  try {
+    const v = ctx ? ctx[key] : undefined;
+    if (v === undefined || v === null || typeof v === 'symbol' || typeof v === 'bigint') return 0;
+    let n;
+    if (typeof v === 'number') {
+      n = v;
+    } else if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === '' || s === 'normal') return 0;
+      n = parseFloat(s);
+    } else {
+      n = Number(v);
+    }
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function textRectForOp(ctx, name, args) {
+  const text = args[0];
+  const x = safeNum(args[1]);
+  const y = safeNum(args[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return FULL_DIRTY;
+  let str = '';
+  if (text !== undefined && text !== null) {
+    if (typeof text === 'symbol') return FULL_DIRTY;
+    try {
+      str = String(text);
+    } catch {
+      return FULL_DIRTY;
+    }
+  }
+  const fontPx = readFontPx(ctx);
+  // M943 P1-1: maxWidth must never shrink the dirty bound (host condensing,
+  // letterSpacing and advances can exceed it safely only when the bound stays
+  // wide). The box must span [lx - padX, x + w + padX] (equivalently
+  // lx + w + padX on the right) for every textAlign/direction combination.
+  // M943 round-3 P1: the per-char estimate must also cover the host's
+  // letterSpacing/wordSpacing advances — a real host lays out each glyph at
+  // glyphAdvance + letterSpacing (plus wordSpacing after spaces), which at
+  // e.g. 50-100px spacing dwarfs fontPx, so the pad grows by the full spaced
+  // run length on BOTH sides (covers start/center/right/end + rtl flips
+  // without depending on the alignment branch below). The pad keeps its
+  // fontPx*2 glyph-overhang margin so the no-spacing bounds are unchanged.
+  const spaceCount = (str.match(/ /g) || []).length;
+  const spacedExtra = str.length * readTextSpacingPx(ctx, 'letterSpacing')
+    + spaceCount * readTextSpacingPx(ctx, 'wordSpacing');
+  const wEst = str.length * fontPx;
+  let align = 'start';
+  try {
+    const a = ctx.textAlign;
+    if (typeof a === 'string') align = a;
+  } catch {
+    return FULL_DIRTY;
+  }
+  let x0 = x;
+  let x1 = x + wEst;
+  if (align === 'center') {
+    x0 = x - wEst / 2;
+    x1 = x + wEst / 2;
+  } else if (align === 'right' || align === 'end') {
+    x0 = x - wEst;
+    x1 = x;
+  } else if (align !== 'start' && align !== 'left') {
+    // Unknown alignment string: widen to cover start and right placements.
+    x0 = x - wEst;
+    x1 = x + wEst;
+  }
+  // Conservative overestimate (never calls host measureText, never touches
+  // host opLog): also covers direction:rtl (start/end flip, so union both
+  // sides), italic overhang, wide glyphs, and every textBaseline alignment.
+  // spacedExtra widens both sides so letter-spaced ink stays inside the box
+  // for every alignment (start extends right, right/end extend left, center
+  // extends both — the symmetric pad covers all three without branching).
+  const padX = wEst + spacedExtra + fontPx * 2;
+  x0 -= padX;
+  x1 += padX;
+  // M943 P1-1: strokeText ink extends by half the stroke width beyond the
+  // glyph box on every side (lineWidth = 100 extends ~50px past the glyph).
+  if (name === 'strokeText') {
+    const lw = readNumericProp(ctx, 'lineWidth', 1);
+    const half = Number.isFinite(lw) ? Math.abs(lw) / 2 + fontPx : fontPx + 1;
+    x0 -= half;
+    x1 += half;
+    return { x: x0, y: y - fontPx * 2 - half, width: x1 - x0, height: fontPx * 4 + half * 2 };
+  }
+  return { x: x0, y: y - fontPx * 2, width: x1 - x0, height: fontPx * 4 };
+}
+
+function imageDataDestRect(args) {
+  let imgW = NaN;
+  let imgH = NaN;
+  try {
+    const src = args[0];
+    imgW = safeNum(src && src.width);
+    imgH = safeNum(src && src.height);
+  } catch {
+    return FULL_DIRTY;
+  }
+  const dx = safeNum(args[1]);
+  const dy = safeNum(args[2]);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(imgW) || !Number.isFinite(imgH)) {
+    return FULL_DIRTY;
+  }
+  if (imgW <= 0 || imgH <= 0) return null;
+  return { x: dx, y: dy, width: imgW, height: imgH };
+}
+
+// Returns null (no-op), FULL_DIRTY, or a local-space rect. Never throws.
+function faultRectForOp(ctx, state, name, args) {
+  if (name === 'fillRect' || name === 'clearRect' || name === 'strokeRect') {
+    const r = rectFromNumbers(args[0], args[1], args[2], args[3], 'null');
+    if (r === FULL_DIRTY || r === null) return r;
+    if (name === 'strokeRect') {
+      const lw = readNumericProp(ctx, 'lineWidth', 1);
+      const half = (Number.isFinite(lw) ? Math.abs(lw) : 1) / 2 + 1;
+      return { x: r.x - half, y: r.y - half, width: r.width + half * 2, height: r.height + half * 2 };
+    }
+    return r;
+  }
+  if (name === 'drawImage') {
+    if (args.length === 3) {
+      const sx = safeNum(args[1]);
+      const sy = safeNum(args[2]);
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return FULL_DIRTY;
+      let sw = NaN;
+      let sh = NaN;
+      try {
+        const src = args[0];
+        sw = safeNum(src && src.width);
+        sh = safeNum(src && src.height);
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (!Number.isFinite(sw) || !Number.isFinite(sh)) return FULL_DIRTY;
+      if (sw <= 0 || sh <= 0) return null;
+      return { x: sx - 1, y: sy - 1, width: sw + 2, height: sh + 2 };
+    }
+    if (args.length === 5) return rectFromNumbers(args[1], args[2], args[3], args[4]);
+    if (args.length === 9) return rectFromNumbers(args[5], args[6], args[7], args[8]);
+    return FULL_DIRTY;
+  }
+  if (name === 'putImageData') {
+    if (args.length === 3 || args.length === 7) return imageDataDestRect(args);
+    return FULL_DIRTY;
+  }
+  if (name === 'fillText' || name === 'strokeText') {
+    return textRectForOp(ctx, name, args);
+  }
+  return FULL_DIRTY;
+}
 
 const WRAPPED_CONTEXTS = new WeakMap();
 const RAW_CONTEXTS = new WeakMap();
@@ -181,9 +638,133 @@ function registerWrappedOwner(context, owner) {
     shadowBlur: 0,
     shadowOffsetX: 0,
     shadowOffsetY: 0,
+    // M980: shadowColor tracked verbatim (never normalized, alpha never
+    // forced to 1) so save/restore and write-back keep host and tracked
+    // state in sync; the spec default is transparent black.
+    shadowColor: 'rgba(0, 0, 0, 0)',
+    // M1016: imageSmoothingEnabled tracked boolean (spec default true),
+    // saved/restored with the stack like the other state props.
+    smoothing: true,
     composite: 'source-over',
+    // M943: transform matrix tracked purely from method arguments so dirty
+    // tracking never calls host getTransform()/measureText() (which would
+    // pollute host op logs and break wrapper transparency).
+    dirtyMatrix: [1, 0, 0, 1, 0, 0],
+    dirtyStack: [],
+    dirtyTransformUnknown: false,
   };
   if (state.enhance) seedEnhancedStateFromHost(state, context);
+
+  function updateDirtyMatrixForCall(name, args) {
+    // M943 P1-2: keep dirtyStack balanced with the real host save stack at
+    // all times (always push on save, even while unknown, and restore both
+    // matrix and unknown flag). Skipping a push while unknown unbalances the
+    // stack so a later restore pops an outer entry and installs the wrong
+    // matrix once setTransform/resetTransform has cleared the unknown flag.
+    if (name === 'save') {
+      state.dirtyStack.push({ m: state.dirtyMatrix.slice(), unknown: state.dirtyTransformUnknown === true });
+      return;
+    }
+    if (name === 'restore') {
+      const prev = state.dirtyStack.pop();
+      if (prev) {
+        state.dirtyMatrix = Array.isArray(prev.m) ? prev.m.slice() : [1, 0, 0, 1, 0, 0];
+        state.dirtyTransformUnknown = prev.unknown === true;
+      } else {
+        // Unbalanced restore (host ignores it): no tracked entry to restore.
+        // Fault conservative from here on rather than trusting a stale matrix.
+        state.dirtyTransformUnknown = true;
+      }
+      return;
+    }
+    if (name === 'resetTransform') {
+      state.dirtyMatrix = [1, 0, 0, 1, 0, 0];
+      state.dirtyTransformUnknown = false;
+      return;
+    }
+    if (name === 'setTransform') {
+      if (args.length === 0) {
+        state.dirtyMatrix = [1, 0, 0, 1, 0, 0];
+        state.dirtyTransformUnknown = false;
+        return;
+      }
+      let nums = null;
+      if (args.length >= 6) {
+        const cand = args.slice(0, 6).map(safeNum);
+        if (cand.every((n) => Number.isFinite(n))) nums = cand;
+      } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+        const o = args[0];
+        const cand = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(o, k));
+        if (cand.every((n) => Number.isFinite(n))) nums = cand;
+      }
+      if (nums) {
+        state.dirtyMatrix = nums;
+        state.dirtyTransformUnknown = false;
+      } else {
+        state.dirtyTransformUnknown = true;
+      }
+      return;
+    }
+    if (name === 'translate' || name === 'scale' || name === 'rotate' || name === 'transform') {
+      let local = null;
+      if (name === 'translate') {
+        const tx = safeNum(args[0]);
+        const ty = safeNum(args[1]);
+        if (Number.isFinite(tx) && Number.isFinite(ty)) local = [1, 0, 0, 1, tx, ty];
+      } else if (name === 'scale') {
+        const sx = safeNum(args[0]);
+        const sy = safeNum(args[1]);
+        if (Number.isFinite(sx) && Number.isFinite(sy)) local = [sx, 0, 0, sy, 0, 0];
+      } else if (name === 'rotate') {
+        const a = safeNum(args[0]);
+        if (Number.isFinite(a)) local = [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0];
+      } else if (args.length >= 6) {
+        const cand = args.slice(0, 6).map(safeNum);
+        if (cand.every((n) => Number.isFinite(n))) local = cand;
+      }
+      if (local) state.dirtyMatrix = matrixMultiply(state.dirtyMatrix, local);
+      else state.dirtyTransformUnknown = true;
+    }
+  }
+
+  // M943: compute the dirty fault for a successful painting call (or update
+  // tracked transform state after a successful non-painting call). Never
+  // throws and never invokes methods on the host context.
+  function noteCallForDirty(name, args) {
+    try {
+      const isTransform = name === 'save' || name === 'restore' || name === 'translate' || name === 'rotate'
+        || name === 'scale' || name === 'transform' || name === 'setTransform' || name === 'resetTransform';
+      if (isTransform) {
+        updateDirtyMatrixForCall(name, args);
+        return undefined;
+      }
+      if (NON_PAINTING_CONTEXT_METHODS.has(name)) {
+        return undefined;
+      }
+      // Painting op: decide the fault.
+      if (name === 'putImageData') {
+        // putImageData ignores transform, composite, shadow, and clip by spec.
+        return faultRectForOp(context, state, name, args);
+      }
+      if (contextHasShadowOrFilter(context)) return FULL_DIRTY;
+      let comp = null;
+      try {
+        comp = context.globalCompositeOperation;
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (typeof comp !== 'string') return FULL_DIRTY;
+      if (FULL_CANVAS_COMPOSITE_OPS.has(comp)) return FULL_DIRTY;
+      const raw = faultRectForOp(context, state, name, args);
+      if (raw === FULL_DIRTY || raw === null) return raw;
+      if (state.dirtyTransformUnknown) return FULL_DIRTY;
+      const moved = transformRectAABB(raw, state.dirtyMatrix);
+      if (moved === FULL_DIRTY) return FULL_DIRTY;
+      return moved;
+    } catch {
+      return FULL_DIRTY;
+    }
+  }
   function callEnhanced(name, args) {
     const target = context;
     // Source resolution runs exactly like the generic bound path.
@@ -214,9 +795,12 @@ function registerWrappedOwner(context, owner) {
     }
     const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
     if (paint) {
+      const fault = noteCallForDirty(name, callArgs);
       for (const owner of owners) {
-        try { owner.onMutate(); } catch { /* never throw on enhanced path */ }
+        try { owner.onMutate(fault); } catch { /* never throw on enhanced path */ }
       }
+    } else {
+      noteCallForDirty(name, callArgs);
     }
     return result;
   }
@@ -276,6 +860,8 @@ function registerWrappedOwner(context, owner) {
           shadowBlur: state.shadowBlur,
           shadowOffsetX: state.shadowOffsetX,
           shadowOffsetY: state.shadowOffsetY,
+          shadowColor: state.shadowColor,
+          smoothing: state.smoothing,
           composite: state.composite,
         });
         return callEnhanced(name, args);
@@ -285,6 +871,8 @@ function registerWrappedOwner(context, owner) {
       return (...args) => {
         const result = callEnhanced(name, args);
         const snap = state.stack.pop();
+        // round-1 P2: seed guard — a snap pushed before seedEnhancedStateFromHost
+        // ran (upgrade race) may predate the smoothing seed; never restore undefined.
         if (snap) {
           state.matrix = snap.matrix;
           state.dash = snap.dash;
@@ -294,7 +882,24 @@ function registerWrappedOwner(context, owner) {
           state.shadowBlur = snap.shadowBlur;
           state.shadowOffsetX = snap.shadowOffsetX;
           state.shadowOffsetY = snap.shadowOffsetY;
+          state.shadowColor = snap.shadowColor;
+          state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
           state.composite = snap.composite;
+          // M980 write-back: hosts without a save stack (or shared-wrapper
+          // co-owners) would keep the post-save shadow state otherwise;
+          // guarded so a throwing host setter never breaks restore.
+          writeShadowStateToHost(context, state);
+          // M1016: same write-back for imageSmoothingEnabled so the host
+          // readback (which wins over tracked) also rolls back.
+          try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
+          // M1048: same write-back for globalAlpha so the host (which
+          // applies globalAlpha * colorAlpha once) rolls back to the
+          // pre-save value even on hosts without a save stack. The
+          // tracked value was validated on write (finite, in [0, 1]) and
+          // the snapshot predates any later invalid write, so exactly
+          // one validated value reaches the host; guarded like the
+          // shadow/smoothing write-backs above.
+          try { context.globalAlpha = state.alpha; } catch { /* tracked value still answers */ }
         }
         return result;
       };
@@ -373,8 +978,9 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'drawImage') {
       return (...args) => {
-        const swapped = swapNegativeDrawImage(args);
-        return callEnhanced(name, swapped || args);
+        const normalized = normalizeDrawImageArgs(args, (src) => ownersResolveSource(owners, src));
+        if (normalized === null) return undefined;
+        return callEnhanced(name, normalized);
       };
     }
     return null;
@@ -397,6 +1003,23 @@ function registerWrappedOwner(context, owner) {
       if (state.enhance && prop === 'globalCompositeOperation') {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
+      }
+      // M980: tracked shadowColor answers verbatim (alpha untouched); the
+      // host value wins whenever it reads back as a string, so a host
+      // that normalized the write still reports its own form — including
+      // CSS color forms (hsl()/lab()/color()) the local alpha helper
+      // cannot classify. Non-string host reads fall back to tracked.
+      if (state.enhance && prop === 'shadowColor') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'string' ? cur : state.shadowColor;
+      }
+      // M1016: imageSmoothingEnabled is a boolean state prop (spec default
+      // true). The host value wins whenever it reads back as a boolean
+      // (hosts that normalize the write keep their form); otherwise the
+      // tracked value answers. Writes are tracked + forwarded below.
+      if (state.enhance && prop === 'imageSmoothingEnabled') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'boolean' ? cur : state.smoothing;
       }
       const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
@@ -424,11 +1047,35 @@ function registerWrappedOwner(context, owner) {
             }
             args[0] = resolved;
           }
-          const result = Reflect.apply(target[prop], target, args);
+          // M1016: the plain path shares the enhanced path's drawImage
+          // normalization (sign flips + proportional source clipping) so
+          // plain and enhanced wrappers agree arg-for-arg; a broken or
+          // fully-outside source rect is dropped here without a host call.
+          // round-1 P1-2: the source was resolved ONCE above (length>0
+          // guard) and args[0] already holds that exact value — measure
+          // and forward IT, never re-resolve. A second resolveDrawSourceForBackend
+          // pass could mint a host canvas and measure a different object
+          // than the one forwarded. 0-arg drawImage skips resolution
+          // entirely (a real host throws; the fake host records it).
+          let callArgs = args;
+          if (name === 'drawImage' && args.length === 9) {
+            const normalized = normalizeDrawImageArgs(args, (src) => src);
+            if (normalized === null) return undefined;
+            callArgs = normalized;
+          }
+          const result = Reflect.apply(target[prop], target, callArgs);
           // Bump dirty only after the host call succeeds: a throwing paint or a
           // throwing source resolver must not advance the version (M694).
           if (paint) {
-            for (const owner of owners) owner.onMutate();
+            let fault;
+            try {
+              fault = noteCallForDirty(name, callArgs);
+            } catch {
+              fault = FULL_DIRTY;
+            }
+            for (const owner of owners) owner.onMutate(fault === undefined ? FULL_DIRTY : fault);
+          } else {
+            try { noteCallForDirty(name, callArgs); } catch { /* tracing must never throw */ }
           }
           return result;
         });
@@ -462,6 +1109,30 @@ function registerWrappedOwner(context, owner) {
         if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
         state.composite = value;
         try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
+      // M980: shadowColor is a string state prop. Any non-empty string
+      // forwards VERBATIM so the rgba alpha reaches the host exactly as
+      // written (never forced to 1, never premultiplied twice — the host
+      // composites source-over with it), and the host parser owns CSS
+      // color validity: hsl()/lab()/color() forms this backend's
+      // parseShadowColorAlpha helper cannot classify must not be dropped
+      // here, or their glow silently vanishes. Only non-string writes
+      // and '' are ignored per CSSOM, leaving the previous color
+      // untouched; accepted writes are tracked verbatim for readback and
+      // restore write-back (never thrown, hostile objects included).
+      if (state.enhance && prop === 'shadowColor') {
+        if (typeof value !== 'string' || value === '') return true;
+        state.shadowColor = value;
+        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
+      // M1016: imageSmoothingEnabled writes are Boolean-coerced per
+      // WebIDL boolean conversion (undefined → false), tracked, and
+      // forwarded to the host verbatim so capable hosts keep the value.
+      if (state.enhance && prop === 'imageSmoothingEnabled') {
+        state.smoothing = Boolean(value);
+        try { target[prop] = state.smoothing; } catch { /* tracked value still answers */ }
         return true;
       }
       target[prop] = value;
@@ -533,6 +1204,15 @@ function seedEnhancedStateFromHost(state, context) {
   state.shadowBlur = sb >= 0 ? sb : 0;
   state.shadowOffsetX = num('shadowOffsetX', 0);
   state.shadowOffsetY = num('shadowOffsetY', 0);
+  // M980: seed the tracked shadowColor verbatim from the host (guarded
+  // read; a non-string host value keeps the transparent default).
+  const hostShadowColor = readStateProp(context, 'shadowColor');
+  state.shadowColor = typeof hostShadowColor === 'string' ? hostShadowColor : 'rgba(0, 0, 0, 0)';
+  // round-1 P2: seed the tracked smoothing like shadowColor, so an enhanced
+  // wrap over a host preset to false snapshots false on save(); otherwise
+  // restore() would write the default true back over the host's false.
+  const hostSmoothing = readStateProp(context, 'imageSmoothingEnabled');
+  if (typeof hostSmoothing === 'boolean') state.smoothing = hostSmoothing;
   state.dashOffset = num('lineDashOffset', 0);
   const comp = readStateProp(context, 'globalCompositeOperation');
   state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
@@ -571,6 +1251,15 @@ const VALID_COMPOSITE_OPS = new Set([
 const NUMERIC_STATE_PROPS = new Set([
   'globalAlpha', 'lineWidth', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'lineDashOffset',
 ]);
+
+// M980: push the tracked shadow quad back to the host after restore
+// (values forward verbatim; guarded so a throwing host setter is a no-op).
+function writeShadowStateToHost(context, state) {
+  try { context.shadowBlur = state.shadowBlur; } catch { /* tracked value still answers */ }
+  try { context.shadowOffsetX = state.shadowOffsetX; } catch { /* tracked value still answers */ }
+  try { context.shadowOffsetY = state.shadowOffsetY; } catch { /* tracked value still answers */ }
+  try { context.shadowColor = state.shadowColor; } catch { /* tracked value still answers */ }
+}
 
 function isIdentityMatrix(m) {
   return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
@@ -787,11 +1476,99 @@ function dashListValid(list) {
   return true;
 }
 
-// 9-arg drawImage negative-size swap. Returns null when no swap applies
-// (non-9-arg form, non-numeric rect, or the spec zero-size no-op case
-// dw === 0 || dh === 0, which stays forwarded verbatim).
-function swapNegativeDrawImage(args) {
-  if (args.length !== 9) return null;
+// ---- M1016 drawImage normalization (shared by plain + enhanced) ----
+// The HTML Canvas drawImage algorithm: the source rectangle is the
+// quadrilateral through (sx,sy)/(sx+sw,sy+sh) (negative sw/sh flip it),
+// the destination likewise (negative dw/dh flip it), the source rect is
+// clipped to the image bounds with the destination clipped in the same
+// proportion, image data is processed in the original direction, and a
+// zero sw/sh draws nothing. Mock hosts (and wx-style hosts) only record
+// arguments, so this backend forwards already-normalized POSITIVE rects:
+// a 9-arg call becomes [src, cSx, cSy, cSw, cSh, cDx, cDy, cDw, cDh] with
+// every size >= 0, and a source rect fully outside the image (or a broken
+// source whose size cannot be read) returns null — the caller must NOT
+// call the host, mirroring "nothing is drawn" for the host never seeing
+// the bad rect. resolveSource maps the caller's source value to the exact
+// value that will be forwarded (owner resolution, once); clipping is
+// measured on that value's INTRINSIC size — naturalWidth/naturalHeight for
+// images, videoWidth/videoHeight for videos, width/height for canvases /
+// ImageBitmaps / OffscreenCanvases — so an <img width=300> sprite sheet
+// with naturalWidth=100 clips against 100, not 300 (round-1 P1-1).
+// (0 is the internal "drop" code in normalizeDrawImageArgs' contract.)
+function ownersResolveSource(owners, src) {
+  let resolved = src;
+  for (const owner of owners) {
+    if (typeof owner.resolveDrawSource !== 'function') continue;
+    const next = owner.resolveDrawSource(resolved);
+    if (next !== resolved) {
+      resolved = next;
+      break;
+    }
+  }
+  return resolved;
+}
+
+function readSourceSize(source, resolveSource) {
+  const measured = typeof resolveSource === 'function' ? resolveSource(source) : source;
+  // Per the HTML Standard the source bounds are the image's INTRINSIC size:
+  // naturalWidth/naturalHeight for images, videoWidth/videoHeight for videos
+  // (canvas / ImageBitmap / OffscreenCanvas expose width/height as their
+  // intrinsic size). A loaded <img width=300> with naturalWidth=100 must clip
+  // against 100. Precedence per axis (round-1 P1-1): natural*, then video*,
+  // then width/height. A finite intrinsic read >= 0 WINS outright — including
+  // 0, which means unloaded/broken ("no frame yet" for video) and drops via
+  // the imgW/imgH <= 0 guard rather than falling back to the layout width;
+  // only a NaN (unreadable/absent) intrinsic read falls through. Mixed pairs
+  // resolve per axis so a source exposing only naturalWidth still measures.
+  const pick = (naturalKey, videoKey, plainKey) => {
+    const nv = safePropNum(measured, naturalKey);
+    if (Number.isFinite(nv) && nv >= 0) return nv;
+    const vv = safePropNum(measured, videoKey);
+    if (Number.isFinite(vv) && vv >= 0) return vv;
+    return safePropNum(measured, plainKey);
+  };
+  return {
+    imgW: pick('naturalWidth', 'videoWidth', 'width'),
+    imgH: pick('naturalHeight', 'videoHeight', 'height'),
+  };
+}
+
+function clipAxis(s, span, d, dSpan, imgSize) {
+  // s/span describe the (possibly flipped) source interval in image px;
+  // d/dSpan the destination interval. The clipped source interval is
+  // intersected with [0, imgSize]; the destination interval is clipped in
+  // the same proportion. `inside` is true when no clipping happened.
+  const s0 = Math.min(s, s + span);
+  const s1 = Math.max(s, s + span);
+  const cs0 = Math.max(s0, 0);
+  const cs1 = Math.min(s1, imgSize);
+  const destLeftMin = dSpan >= 0 ? d : d + dSpan;
+  const destSpanAbs = Math.abs(dSpan);
+  const srcSpanAbs = Math.abs(span);
+  const f0 = (cs0 - s0) / srcSpanAbs;
+  const fw = (cs1 - cs0) / srcSpanAbs;
+  // When source and destination flip in opposite directions, the clipped
+  // left part of the source corresponds to the clipped right part of the
+  // destination, so the retained fraction anchors from the far edge.
+  const disagree = (span < 0) !== (dSpan < 0);
+  const startFrac = disagree ? 1 - f0 - fw : f0;
+  return {
+    cs0,
+    cSpanAbs: cs1 - cs0,
+    cd: destLeftMin + startFrac * destSpanAbs,
+    cdSpanAbs: fw * destSpanAbs,
+    inside: cs0 === s0 && cs1 === s1,
+  };
+}
+
+// Normalizes a drawImage call. Returns the arg array to forward (the
+// original args when nothing applies — 3/5-arg forms, non-finite numbers,
+// or a 9-arg rect already inside the image), a normalized 9-arg array with
+// positive sizes, or null when the spec draws nothing: zero sw/sh,
+// source fully outside the image, or a 9-arg source whose size is unreadable
+// (broken image: draw nothing without throwing, never call the host).
+function normalizeDrawImageArgs(args, resolveSource) {
+  if (args.length !== 9) return args;
   const sx = safeNum(args[1]);
   const sy = safeNum(args[2]);
   const sw = safeNum(args[3]);
@@ -800,19 +1577,21 @@ function swapNegativeDrawImage(args) {
   const dy = safeNum(args[6]);
   const dw = safeNum(args[7]);
   const dh = safeNum(args[8]);
-  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)
-    || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) return null;
-  if (dw === 0 || dh === 0 || sw === 0 || sh === 0) return null;
-  if (dw >= 0 && dh >= 0 && sw >= 0 && sh >= 0) return null;
-  const ndw = Math.abs(dw);
-  const ndh = Math.abs(dh);
-  const nsw = Math.abs(sw);
-  const nsh = Math.abs(sh);
-  const ndx = dw < 0 ? dx + dw : dx;
-  const ndy = dh < 0 ? dy + dh : dy;
-  const nsx = sw < 0 ? sx + sw : sx;
-  const nsy = sh < 0 ? sy + sh : sy;
-  return [args[0], nsx, nsy, nsw, nsh, ndx, ndy, ndw, ndh];
+  if (![sx, sy, sw, sh, dx, dy, dw, dh].every((n) => Number.isFinite(n))) return args;
+  if (sw === 0 || sh === 0) return null;
+  const { imgW, imgH } = readSourceSize(args[0], resolveSource);
+  if (!Number.isFinite(imgW) || !Number.isFinite(imgH) || imgW <= 0 || imgH <= 0) return null;
+  const ax = clipAxis(sx, sw, dx, dw, imgW);
+  const ay = clipAxis(sy, sh, dy, dh, imgH);
+  if (ax.cSpanAbs <= 0 || ay.cSpanAbs <= 0) return null;
+  const unchanged = ax.inside && ay.inside && sw >= 0 && sh >= 0 && dw >= 0 && dh >= 0;
+  if (unchanged) return args;
+  const clean = (v) => (v === 0 ? 0 : v);
+  return [
+    args[0],
+    clean(ax.cs0), clean(ay.cs0), clean(ax.cSpanAbs), clean(ay.cSpanAbs),
+    clean(ax.cd), clean(ay.cd), clean(ax.cdSpanAbs), clean(ay.cdSpanAbs),
+  ];
 }
 
 function readAttrRaw(element, name) {
@@ -1016,6 +1795,14 @@ function resolveRealCanvasFactory(opts, env) {
   return null;
 }
 
+function isContextLostGl(gl) {
+  try {
+    return !!gl && typeof gl.isContextLost === 'function' && gl.isContextLost() === true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveWebGL2Getter(options) {
   if (typeof options.getWebGL2 === 'function') return options.getWebGL2;
   if (typeof options.getWebGL2Context === 'function') return options.getWebGL2Context;
@@ -1048,6 +1835,47 @@ export function createCanvasBackend(options = {}) {
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
+  // M988: only a designated primary/screen element may bind to the shared
+  // host screen GL. When a screenCanvas is designated (opts / env / host
+  // getScreenCanvas), detached and non-primary canvases get isolated
+  // per-element contexts so a throwaway probe's loseContext() can never
+  // lose the screen context. Resolved lazily (host getScreenCanvas may
+  // mint on first call) and re-checked per request. Boot does not pass a
+  // designator, so connected-vs-detached routing below carries the real
+  // browser path; explicit designation wins when present.
+  function resolveDesignatedScreenCanvas() {
+    if (isObjectLike(opts.screenCanvas)) return opts.screenCanvas;
+    if (env && isObjectLike(env.screenCanvas)) return env.screenCanvas;
+    const hosts = [opts.host, opts.platform, env ? env.host : null, env ? env.platform : null];
+    for (const candidate of hosts) {
+      if (candidate && typeof candidate.getScreenCanvas === 'function') {
+        try {
+          const canvas = candidate.getScreenCanvas();
+          if (isObjectLike(canvas)) return canvas;
+        } catch {
+          // A throwing designator never blocks context acquisition.
+        }
+      }
+    }
+    return null;
+  }
+  const isolateWebGL2 = typeof opts.getIsolatedWebGL2 === 'function'
+    ? opts.getIsolatedWebGL2
+    : (typeof opts.createIsolatedWebGL2 === 'function'
+      ? opts.createIsolatedWebGL2
+      : (env && typeof env.getIsolatedWebGL2 === 'function'
+        ? env.getIsolatedWebGL2
+        : (env && typeof env.createIsolatedWebGL2 === 'function'
+          ? env.createIsolatedWebGL2
+          : (opts.host && typeof opts.host.getIsolatedWebGL2Context === 'function'
+            ? (element, attrs) => opts.host.getIsolatedWebGL2Context(element, attrs)
+            : (opts.platform && typeof opts.platform.getIsolatedWebGL2Context === 'function'
+              ? (element, attrs) => opts.platform.getIsolatedWebGL2Context(element, attrs)
+              : (env && env.host && typeof env.host.getIsolatedWebGL2Context === 'function'
+                ? (element, attrs) => env.host.getIsolatedWebGL2Context(element, attrs)
+                : (env && env.platform && typeof env.platform.getIsolatedWebGL2Context === 'function'
+                  ? (element, attrs) => env.platform.getIsolatedWebGL2Context(element, attrs)
+                  : null)))))));
   const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
   const maxCanvasSize = opts.maxCanvasSize === undefined || opts.maxCanvasSize === null
     ? null
@@ -1077,6 +1905,8 @@ export function createCanvasBackend(options = {}) {
   let zeroClampedSyncs = 0;
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
+  let webgl2IsolatedContexts = 0;
+  let webgl2Recoveries = 0;
   let toDataURLCalls = 0;
   let toDataURLFallbackEncodes = 0;
   let unsupportedKindRequests = 0;
@@ -1105,6 +1935,7 @@ export function createCanvasBackend(options = {}) {
         context2dAttrs: null,
         webgl2Context: null,
         webgl2Attempted: false,
+        webgl2Isolated: false,
         dirtyVersion: 0,
         width: 0,
         height: 0,
@@ -1112,11 +1943,16 @@ export function createCanvasBackend(options = {}) {
         directHostCanvas: false,
         encodeCanvas: null,
         wrapperOwner: null,
+        // M943 dirty sub-rect state: FULL_DIRTY until the first successful
+        // consume proves a sub-rect upload; null = clean.
+        dirtyRect: FULL_DIRTY,
+        dirtyFull: true,
+        lastExternalVersion: undefined,
       };
       // One registration object per record for the shared-wrapper owner set
       // (M645); release()/dispose() unregister exactly this object.
       rec.wrapperOwner = {
-        onMutate: () => markRecordDirty(rec),
+        onMutate: (fault) => markRecordDirty(rec, fault),
         resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
         enhance: enhanceContext,
         onMeasureText: () => { enhancedMeasureTextCalls += 1; },
@@ -1127,8 +1963,60 @@ export function createCanvasBackend(options = {}) {
     return rec;
   }
 
-  function markRecordDirty(rec) {
+  function markRecordDirty(rec, fault) {
     rec.dirtyVersion += 1;
+    faultRecordRect(rec, fault);
+  }
+
+  // M943: fold one painting call's fault into the record's cumulative box.
+  // `undefined` (custom onMutate without a fault) faults 'full' — never stale.
+  function faultRecordRect(rec, fault) {
+    if (fault === undefined || fault === FULL_DIRTY) {
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
+      return;
+    }
+    if (fault === null) return;
+    // A 'full' accumulation is sticky until a reset/upload: a later small
+    // rect must not shrink it back to a sub-rect.
+    if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return;
+    const cw = Number(rec.width);
+    const ch = Number(rec.height);
+    if (!(cw > 0) || !(ch > 0) || !Number.isFinite(cw) || !Number.isFinite(ch)) {
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
+      return;
+    }
+    if (rec.dirtyRect !== null && rec.dirtyRect !== undefined) {
+      const next = clipRectToCanvas(fault, cw, ch);
+      if (next === null) return;
+      rec.dirtyRect = unionDirtyRect(rec.dirtyRect, next, cw, ch);
+      rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+      return;
+    }
+    const clipped = clipRectToCanvas(fault, cw, ch);
+    rec.dirtyRect = clipped === null ? null : (clipped.width * clipped.height > 0.5 * cw * ch ? FULL_DIRTY : clipped);
+    rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+  }
+
+  function peekRecordDirtyRect(rec) {
+    try {
+      // Unwrapped recording is impossible: never claim a sub-rect (M943).
+      if (wrapContexts === false || !rec.context2d) return 'full';
+      if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return 'full';
+      if (rec.dirtyRect === null || rec.dirtyRect === undefined) return null;
+      const clipped = clipRectToCanvas(rec.dirtyRect, rec.width, rec.height);
+      if (clipped === null) return null;
+      if (rec.width > 0 && rec.height > 0 && clipped.width * clipped.height > 0.5 * rec.width * rec.height) return 'full';
+      return { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height };
+    } catch {
+      return 'full';
+    }
+  }
+
+  function resetRecordDirtyRect(rec) {
+    rec.dirtyRect = null;
+    rec.dirtyFull = false;
   }
 
   function assertSizeWithinCap(width, height, operation) {
@@ -1252,10 +2140,13 @@ export function createCanvasBackend(options = {}) {
     }
 
     if (sizeChanged) {
-      markRecordDirty(rec);
+      markRecordDirty(rec, FULL_DIRTY);
       rec.width = targetW;
       rec.height = targetH;
       rec.sizeInitialized = true;
+      // M943: a resize always forces the next upload full.
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
     }
   }
 
@@ -1348,23 +2239,124 @@ export function createCanvasBackend(options = {}) {
     return rec.context2d;
   }
 
+  function hasLiveWebGL2Binding() {
+    for (const other of allRecords) {
+      if (other === null || other === undefined) continue;
+      if (other.context2d) continue;
+      if (other.webgl2Context && !isContextLostGl(other.webgl2Context)) return true;
+    }
+    return false;
+  }
+
+  function isPrimaryWebGL2Element(element) {
+    const designated = resolveDesignatedScreenCanvas();
+    if (designated) {
+      if (element === designated) return true;
+      // The designated host canvas itself (or an alias canonicalized to
+      // its record element) still maps to the shared screen GL.
+      const byDesignated = records.get(designated);
+      return !!byDesignated && byDesignated.element === element && !!byDesignated.webgl2Context;
+    }
+    // No designator: HTML semantics route by connectivity. A detached
+    // throwaway canvas (probeSoftwareRenderer's document.createElement)
+    // must never receive the shared screen context, while the game's
+    // connected stage canvas (attached in the virtual document) does.
+    // Elements without an isConnected signal (bare test doubles, wx
+    // canvases) fall back to first-live-binding ownership.
+    let connected;
+    try {
+      connected = element && typeof element === 'object' && 'isConnected' in element
+        ? element.isConnected === true
+        : undefined;
+    } catch {
+      connected = undefined;
+    }
+    if (connected === true) return true;
+    if (connected === false) return false;
+    const own = records.get(element);
+    if (own && own.webgl2Context) return true;
+    return !hasLiveWebGL2Binding();
+  }
+
+  function acquireIsolatedWebGL2(rec, element, attrs) {
+    if (typeof isolateWebGL2 === 'function') {
+      return isolateWebGL2(element, attrs) || null;
+    }
+    const width = readDimension(element, 'width');
+    const height = readDimension(element, 'height');
+    const hostCanvas = ensureHostCanvas(rec, width, height, 'getContext');
+    if (!hostCanvas || typeof hostCanvas.getContext !== 'function') return null;
+    return hostCanvas.getContext('webgl2', attrs) || null;
+  }
+
   function getContextWebGL2(element, attrs) {
     const rec = getOrCreateRecord(element, 'getContext');
     webgl2Requests += 1;
     if (rec.context2d) {
       return null;
     }
+    // M988 recovery: a cached context that reports lost is dropped (and
+    // its shared-canvas alias unregistered when isolated) so this call
+    // re-acquires cleanly instead of handing a dead context to the game.
+    if (rec.webgl2Context && isContextLostGl(rec.webgl2Context)) {
+      const staleCanvas = rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas)
+        ? rec.webgl2Context.canvas
+        : null;
+      rec.webgl2Context = null;
+      rec.webgl2Attempted = false;
+      webgl2Recoveries += 1;
+      if (rec.webgl2Isolated && staleCanvas && staleCanvas !== rec.element && records.get(staleCanvas) === rec) {
+        records.delete(staleCanvas);
+      }
+      rec.webgl2Isolated = false;
+      if (rec.hostCanvas && rec.directHostCanvas && rec.hostCanvas !== rec.element) {
+        rec.hostCanvas = null;
+        rec.directHostCanvas = false;
+      }
+    }
     if (rec.webgl2Attempted) {
       return rec.webgl2Context;
     }
     rec.webgl2Attempted = true;
-    if (typeof getWebGL2 !== 'function') {
+    const designated = resolveDesignatedScreenCanvas();
+    const isolated = !isPrimaryWebGL2Element(element)
+      || (designated && element !== designated && !(records.get(designated) && records.get(designated).element === element));
+    if (isolated && typeof isolateWebGL2 !== 'function' && typeof getWebGL2 === 'function') {
+      // Detached element with no isolated provider: probe its backing
+      // native canvas first. A null there means the host cannot vend an
+      // isolated context (legacy fake/text hosts) — only then may the
+      // shared getter serve, because no real screen context is at risk.
+      // Primary routing (connected/designated) is unaffected.
+      let probeGl = null;
+      try {
+        probeGl = acquireIsolatedWebGL2(rec, element, attrs);
+      } catch {
+        probeGl = null;
+      }
+      if (probeGl && !isContextLostGl(probeGl)) {
+        rec.webgl2Context = probeGl;
+        rec.webgl2Isolated = true;
+        webgl2IsolatedContexts += 1;
+        rec.hostCanvas = probeGl.canvas && isObjectLike(probeGl.canvas) ? probeGl.canvas : element;
+        rec.directHostCanvas = true;
+        if (!records.has(rec.hostCanvas)) records.set(rec.hostCanvas, rec);
+        markRecordDirty(rec);
+        return probeGl;
+      }
+      // Fall through to the shared getter below (isolated flag retained
+      // so stats stay truthful for legacy non-vending hosts).
+    }
+    if (!isolated && typeof getWebGL2 !== 'function') {
       rec.webgl2Context = null;
       return null;
     }
     let gl = null;
     try {
-      gl = getWebGL2(element, attrs) || null;
+      gl = isolated
+        ? (typeof isolateWebGL2 === 'function'
+          ? (isolateWebGL2(element, attrs) || null)
+          : (typeof getWebGL2 === 'function' ? (getWebGL2(element, attrs) || null) : acquireIsolatedWebGL2(rec, element, attrs)))
+        : (getWebGL2(element, attrs) || null);
     } catch (err) {
       rec.webgl2Context = null;
       errors += 1;
@@ -1379,9 +2371,17 @@ export function createCanvasBackend(options = {}) {
       }
       return null;
     }
+    // A getter may hand back a lost cached context (e.g. a host that
+    // cached the screen gl before a probe killed it): never bind it.
+    if (gl && isContextLostGl(gl)) {
+      webgl2Recoveries += 1;
+      gl = null;
+    }
     rec.webgl2Context = gl;
+    rec.webgl2Isolated = isolated && !!gl;
     if (gl) {
-      webgl2Passthroughs += 1;
+      if (isolated) webgl2IsolatedContexts += 1;
+      else webgl2Passthroughs += 1;
       rec.hostCanvas = gl.canvas && isObjectLike(gl.canvas) ? gl.canvas : element;
       rec.directHostCanvas = true;
       if (!records.has(rec.hostCanvas)) records.set(rec.hostCanvas, rec);
@@ -1762,8 +2762,51 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasEl)) return false;
     const rec = lookupRecord(canvasEl);
     if (!rec) return false;
-    markRecordDirty(rec);
+    markRecordDirty(rec, FULL_DIRTY);
     return true;
+  }
+
+  // M943 dirty-rect read/consume/reset. Never throw when disposed: peek
+  // returns null and consume returns 'full' (a disposed backend uploads full).
+  function peekDirtyRect(canvasElOrInput) {
+    try {
+      if (disposed) return null;
+      if (!isObjectLike(canvasElOrInput)) return null;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) return null;
+      return peekRecordDirtyRect(rec);
+    } catch {
+      return 'full';
+    }
+  }
+
+  function consumeDirtyRects(canvasElOrInput, options) {
+    try {
+      if (disposed) return 'full';
+      if (!isObjectLike(canvasElOrInput)) return null;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) return null;
+      const rect = peekRecordDirtyRect(rec);
+      const opts = options && typeof options === 'object' ? options : {};
+      const doReset = opts.reset !== false && rect !== null;
+      if (doReset) resetRecordDirtyRect(rec);
+      return rect;
+    } catch {
+      return 'full';
+    }
+  }
+
+  function resetDirtyRects(canvasElOrInput) {
+    try {
+      if (disposed) return false;
+      if (!isObjectLike(canvasElOrInput)) return false;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) return false;
+      resetRecordDirtyRect(rec);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function syncElement(canvasEl) {
@@ -1818,6 +2861,8 @@ export function createCanvasBackend(options = {}) {
       zeroClampedSyncs,
       webgl2Requests,
       webgl2Passthroughs,
+      webgl2IsolatedContexts,
+      webgl2Recoveries,
       unsupportedKindRequests,
       enhancedMeasureTextCalls,
       // P2-4: effective flag — true when this backend asked for enhancement
@@ -1863,6 +2908,9 @@ export function createCanvasBackend(options = {}) {
     getOrCreateHostCanvas,
     getRawContext2D,
     getDirtyVersion,
+    peekDirtyRect,
+    consumeDirtyRects,
+    resetDirtyRects,
     markDirty,
     syncElement,
     getCanvasElements,

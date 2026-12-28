@@ -199,16 +199,17 @@ test('M772 grouped entry end-to-end: resolver grouped boxShadow -> plan role:sha
   assert.equal(Math.round(fetchInstancedAttribute(draws[0], LOC.aParams, 0)[3]) & 1, 1, 'drawn instance 0 carries OUTER_SHADOW');
 });
 
-test('M772 grouped text-only entry characterization (M741 P2-1, air-runtime owner): text layers mis-emit as a BOX shadow', () => {
-  // Pre-existing air-runtime behaviour (normalizeShadows falls back to the
-  // textShadow half for box painting). Locked here so the air-runtime fix
-  // must update this test deliberately; the glyph text-shadow itself is
-  // covered by the M700 GLYPH path.
+test('M772 grouped text-only entry (M741 P2-1 fixed by M992): text layers no longer mis-emit as a BOX shadow', () => {
+  // M992 fixed the air-runtime leak (`normalizeBoxShadows` returns [] for a
+  // grouped entry carrying only a textShadow half, instead of falling back
+  // to it as box-shadow layers). This characterization is updated
+  // deliberately to the corrected behaviour: the text-only element paints
+  // exactly one background item and no shadow item; the glyph text-shadow
+  // itself is covered by the M700 GLYPH path.
   const plan = groupedPlan({ textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }] });
-  assert.equal(plan.items.length, 2);
-  assert.equal(plan.items[0].role, 'shadow', 'text-only grouped entry still emits a BOX shadow item today');
-  assert.equal(plan.items[0].flags & 1, 1);
-  closeArray(plan.items[0].extra, [2, 0, 3, 0], 0, 'text layer geometry becomes the box-shadow encoding');
+  assert.equal(plan.items.length, 1, 'text-only grouped entry yields just the background item');
+  assert.equal(plan.items[0].role, 'background', 'no BOX shadow item is emitted for text layers (M992)');
+  assert.equal(plan.items[0].flags & 1, 0, 'background item carries no OUTER_SHADOW flag');
 });
 
 // --- M772: hostile getters degrade to identity -----------------------------

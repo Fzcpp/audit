@@ -35,6 +35,20 @@
  * hook stops that frame cleanly (`reason: 'disposed'`) without touching torn
  * down handles (M680 D3).
  *
+ * Phase timing (M966): every frame result (`boot.lastFrame`, `getDiagnostics().lastFrame`)
+ * carries finite non-negative `layoutMs` (`0` when `layoutRan === false`, measured around
+ * the layout pass on `nowMs()`), `layoutRan`, `styleMs`, `frameMs`, plus `buildMs` /
+ * `uploadMs` / `drawMs` passthrough from the assembly result (null when unmeasured).
+ * `timing` summaries (on `lastFrame.timing`, `boot.timing`, `getDiagnostics().timing`,
+ * `getDiagnostics().assembly.stats.timing`, `getDiagnostics().assembly.diagnostics.timing`,
+ * and published `__audit` snapshots) keep `bootPrewarmMs`/`mountMs`/`firstFrameMs` and add
+ * `bootTotalMs` (raw wall monotonic ms from boot start to first presented frame, measured
+ * via `rawNowMs()` in live mode and the raw clock source chain in virtual mode; `bootMs` is
+ * its alias), `layoutFirstMs` (first layout pass on `nowMs()`), and the latest frame's
+ * phase split. Previously `lastFrame` was the raw boot result without top-level timing
+ * fields, while `assembly` `lastFrame.layoutMs` came from the runtime timer (null on
+ * clean/render-only frames) rather than renderer timers.
+ *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
  *   2. Fetch the game HTML from `baseUrl` (or use `options.html`) and build the live
@@ -113,6 +127,10 @@
  *     `canvasBackend` passthrough). The shared native context's texture-source upload methods
  *     (`texImage2D` / `texSubImage2D` / `texImage3D` / `texSubImage3D`) are wrapped so virtual
  *     canvas sources (`VElement`) are swapped for their canvas-backend host backing canvas;
+ *     M990: the shared context's `viewport()` is proxied so the game's default-framebuffer
+ *     viewport lands in the primary virtual canvas's layout rect (letterbox) inside the
+ *     full-viewport native buffer, and the owning canvas's `width`/`height` writes sync the
+ *     native backing size; AIR's own passes bypass the proxy;
  *     `start()`/`render()` drive the assembly overlay with `clear: false` injected into
  *     `renderer.beginFrame` (unless `options.clearOnWebGL2: true`), so the game's 3D frame is
  *     preserved under the DOM UI overlay. M810 (M792): the single per-tick game-frame drain
@@ -278,7 +296,15 @@
  *
  * Host canvas and WebGL2 context: `applyScreenCanvasSizing()` sizes the host screen canvas
  * backing store to `round(viewport.width * dpr)` x `round(viewport.height * dpr)` and pins
- * its CSS box to `viewport.width` x `viewport.height` px at init and on host resize. An owned
+ * its CSS box to `viewport.width` x `viewport.height` px at init and on host resize. In
+ * `webgl2-3d` shared mode (M990 letterbox sync) that full-viewport native canvas is the
+ * invariant: the native backing stays viewport-sized so AIR overlay coordinates and HUD in
+ * the letterbox bars share one coordinate space, while the game's virtual canvas (which may
+ * sit in a letterbox rect strictly inside the viewport) is mapped into a sub-rectangle of
+ * the buffer by a viewport proxy on the shared GL context, and its `width`/`height`
+ * attribute writes sync the native backing size exactly like Chrome resizes the element's
+ * own buffer (`screenCanvasSize.letterbox` records the live mapping; see
+ * applyScreenCanvasSizing). An owned
  * host is created with 3D-appropriate default WebGL2 context attributes (`depth: true`,
  * `antialias: true`) unless explicitly overridden; game `canvas.getContext('webgl2', attrs)`
  * requests are merged with `options.contextAttributes` and, before the shared context is
@@ -360,7 +386,7 @@ import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
-import { collectRootNodeIds, fullViewportVeilCount, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
+import { collectRootNodeIds, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -832,6 +858,12 @@ export function createAirGameBoot(input = {}) {
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null };
+  // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
+  // canvas that owns the shared screen canvas, its last known layout rect,
+  // and the viewport-proxy markers. Null until webgl2-3d mode + shared GL.
+  let letterboxOwner = null;
+  let letterboxRect = null;
+  let glViewportProxyState = null;
   let glSourceUnwrap = null;
   let initialLayoutInfo = null;
   let hostCreationOptions = null;
@@ -1026,6 +1058,7 @@ export function createAirGameBoot(input = {}) {
     svgRegistry: null,
     docImageLoader: null,
     imageResources: null,
+    timing: null,
   };
 
   function pushError(entry) {
@@ -1128,6 +1161,311 @@ export function createAirGameBoot(input = {}) {
     const clock = ensureBootClock();
     if (clock && typeof clock.rawNow === 'function') return clock.rawNow();
     return nowMs();
+  }
+
+  // M966 boot/frame phase timing. All clock reads go through nowMs() (boot
+  // monotonic clock) or rawNowMs() (raw unheld wall clock), never Date.now,
+  // and every helper fails closed to a finite number when a clock is missing
+  // or throws.
+  function safePhaseNowMs() {
+    try {
+      const v = nowMs();
+      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  // Raw wall monotonic instant for `bootTotalMs` (boot start -> first presented
+  // frame, real wall ms). `rawNowMs()` is already raw/unheld in live mode; under
+  // `virtualTime` the boot clock pins `rawNow()` to the virtual instant, so read
+  // the raw source chain there to measure real wall time even in virtual mode.
+  function rawWallNowMs() {
+    try {
+      const clock = ensureBootClock();
+      if (clock && typeof clock.isVirtual === 'function' && clock.isVirtual()) {
+        const src = readClockSource();
+        if (typeof src === 'number' && Number.isFinite(src)) return src;
+      }
+    } catch {
+      // Fall through to rawNowMs().
+    }
+    try {
+      const raw = rawNowMs();
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    } catch {
+      // Clock unavailable: fall back to finite 0 below.
+    }
+    return 0;
+  }
+
+  function elapsedOrZero(start, end) {
+    if (typeof start !== 'number' || !Number.isFinite(start) || typeof end !== 'number' || !Number.isFinite(end)) return 0;
+    const delta = end - start;
+    return Number.isFinite(delta) && delta > 0 ? delta : 0;
+  }
+
+  function finiteNonNegOrNull(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function safeReadProp(obj, key) {
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+    try {
+      return obj[key];
+    } catch {
+      return undefined;
+    }
+  }
+
+  const bootStartWallMs = rawWallNowMs();
+  let bootTotalMsLatched = null;
+  let firstLayoutMs = null;
+  let lastMeasuredLayoutMs = null;
+  let lastMeasuredStyleMs = null;
+  let phaseTickActive = false;
+  let tickLayoutMs = 0;
+  let tickLayoutCalls = 0;
+  let tickStyleMs = 0;
+  let tickStyleCalls = 0;
+  let lastFramePhase = null;
+  let phaseTimingHooks = null;
+
+  function noteMeasuredLayout(durationMs) {
+    lastMeasuredLayoutMs = durationMs;
+    if (firstLayoutMs === null) firstLayoutMs = durationMs;
+  }
+
+  // Builds the boot timing summary: preserves assembly mount fields
+  // (`bootPrewarmMs`, `mountMs`, `firstFrameMs`) and adds `bootTotalMs` (raw wall
+  // monotonic ms from boot start to first presented frame; until then reports
+  // elapsed-so-far so it is always finite), `bootMs` (alias of `bootTotalMs`),
+  // `layoutFirstMs` (first layout pass duration on the `nowMs()` boot clock),
+  // `layoutLastMs` (last measured layout pass, persists across clean frames),
+  // plus the latest tick's `frameMs`/`layoutMs`/`styleMs`/`buildMs`/`uploadMs`/`drawMs` split.
+  function buildTimingSummary(baseTiming) {
+    const p = lastFramePhase;
+    const totalMs = bootTotalMsLatched !== null
+      ? bootTotalMsLatched
+      : elapsedOrZero(bootStartWallMs, rawWallNowMs());
+    return {
+      bootPrewarmMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'bootPrewarmMs')),
+      mountMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'mountMs')),
+      firstFrameMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'firstFrameMs')),
+      bootTotalMs: totalMs,
+      bootMs: totalMs,
+      layoutFirstMs: firstLayoutMs,
+      layoutLastMs: lastMeasuredLayoutMs,
+      frameMs: p ? p.frameMs : null,
+      layoutMs: p ? p.layoutMs : (lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0),
+      layoutRan: p ? p.layoutRan : false,
+      styleMs: p ? p.styleMs : null,
+      buildMs: p ? p.buildMs : null,
+      uploadMs: p ? p.uploadMs : null,
+      drawMs: p ? p.drawMs : null,
+    };
+  }
+
+  function enrichAssemblyLastFrame(lf) {
+    if (!lf || typeof lf !== 'object') lf = {};
+    try {
+      const out = { ...lf };
+      const reported = finiteNonNegOrNull(safeReadProp(lf, 'layoutMs'));
+      const layoutRan = reported !== null || (lastFramePhase ? lastFramePhase.layoutRan : false);
+      out.layoutMs = reported !== null
+        ? reported
+        : (lastFramePhase && lastFramePhase.layoutRan ? lastFramePhase.layoutMs : (lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0));
+      if (!Object.prototype.hasOwnProperty.call(out, 'layoutRan')) out.layoutRan = layoutRan;
+      if (!Object.prototype.hasOwnProperty.call(out, 'styleMs')) out.styleMs = lastFramePhase ? lastFramePhase.styleMs : lastMeasuredStyleMs;
+      return out;
+    } catch {
+      return { layoutMs: lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0, layoutRan: lastMeasuredLayoutMs !== null };
+    }
+  }
+
+  function enrichAssemblyBlock(block) {
+    if (!block || typeof block !== 'object') return block;
+    try {
+      const out = { ...block };
+      out.timing = buildTimingSummary(safeReadProp(block, 'timing'));
+      out.lastFrame = enrichAssemblyLastFrame(safeReadProp(block, 'lastFrame'));
+      return out;
+    } catch {
+      return {
+        timing: buildTimingSummary(null),
+        lastFrame: { layoutMs: lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0, layoutRan: lastMeasuredLayoutMs !== null },
+      };
+    }
+  }
+
+  function enrichPublishedDiagnosticsSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return snapshot;
+    try {
+      const out = { ...snapshot };
+      out.timing = buildTimingSummary(safeReadProp(snapshot, 'timing'));
+      const rawLf = safeReadProp(snapshot, 'lastFrame');
+      if (rawLf && typeof rawLf === 'object') {
+        const lf = enrichAssemblyLastFrame(rawLf);
+        lf.layoutRan = safeReadProp(rawLf, 'layoutMs') !== null || (lastFramePhase ? lastFramePhase.layoutRan : false);
+        out.lastFrame = lf;
+      }
+      return out;
+    } catch {
+      return snapshot;
+    }
+  }
+
+  // Finalizes a frame result into `boot.lastFrame` with non-null finite `layoutMs`
+  // (0 when layout did not run; `layoutRan` distinguishes skipped from zero-cost),
+  // plus `layoutRan`, `frameMs`, `styleMs` and `buildMs`/`uploadMs`/`drawMs`
+  // passthrough from the assembly result, and an additive `timing` summary.
+  function publishLastFrame(frame, assemblyResult, tickStartMs) {
+    const asmLayoutMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'layoutMs'));
+    const layoutRan = tickLayoutCalls > 0 || asmLayoutMs !== null;
+    const layoutMs = tickLayoutCalls > 0 ? tickLayoutMs : (asmLayoutMs !== null ? asmLayoutMs : 0);
+    const asmFrameMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'frameMs'));
+    const frameMs = asmFrameMs !== null ? asmFrameMs : elapsedOrZero(tickStartMs, safePhaseNowMs());
+    const styleMs = tickStyleCalls > 0 ? tickStyleMs : 0;
+    const buildMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'buildMs'));
+    const uploadMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'uploadMs'));
+    const drawMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'drawMs'));
+    lastFramePhase = { frameMs, layoutMs, layoutRan: !!layoutRan, styleMs, buildMs, uploadMs, drawMs };
+    const timing = buildTimingSummary(null);
+    if (frame && typeof frame === 'object') {
+      try {
+        frame.layoutMs = layoutMs;
+        frame.layoutRan = !!layoutRan;
+        frame.styleMs = styleMs;
+        frame.frameMs = frameMs;
+        frame.buildMs = buildMs;
+        frame.uploadMs = uploadMs;
+        frame.drawMs = drawMs;
+        frame.timing = timing;
+      } catch {
+        // Frozen result object: still expose fields via getDiagnostics().
+      }
+    }
+    if (bootTotalMsLatched === null && safeReadProp(frame, 'rendered') === true) {
+      bootTotalMsLatched = elapsedOrZero(bootStartWallMs, rawWallNowMs());
+      timing.bootTotalMs = bootTotalMsLatched;
+      timing.bootMs = bootTotalMsLatched;
+    }
+    boot.lastFrame = frame;
+    boot.timing = timing;
+    return frame;
+  }
+
+  function wrapTimedMethod(target, methodName, onDuration, onError) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+    let original;
+    try { original = target[methodName]; } catch { return null; }
+    if (typeof original !== 'function') return null;
+    const wrapped = function timedPhaseCall(...args) {
+      const t0 = safePhaseNowMs();
+      let out;
+      try {
+        out = original.apply(this, args);
+      } catch (err) {
+        const d = elapsedOrZero(t0, safePhaseNowMs());
+        if (onError) onError(d);
+        throw err;
+      }
+      onDuration(elapsedOrZero(t0, safePhaseNowMs()));
+      return out;
+    };
+    try {
+      target[methodName] = wrapped;
+      if (target[methodName] !== wrapped) return null;
+    } catch {
+      return null;
+    }
+    return { target, methodName, original, wrapped };
+  }
+
+  function wrapPlainMethod(target, methodName, transform) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+    let original;
+    try { original = target[methodName]; } catch { return null; }
+    if (typeof original !== 'function') return null;
+    const wrapped = function wrappedStatsCall(...args) {
+      const out = original.apply(this, args);
+      try {
+        return transform(out);
+      } catch {
+        return out;
+      }
+    };
+    try {
+      target[methodName] = wrapped;
+      if (target[methodName] !== wrapped) return null;
+    } catch {
+      return null;
+    }
+    return { target, methodName, original, wrapped };
+  }
+
+  // Installed after layoutFeedback.attachAssembly / docSync.attachResolver /
+  // resolverEnvWrap so these wrappers sit outermost, and restored FIRST in
+  // cleanupResources() so each inner wrapper's identity-checked restore runs.
+  function installPhaseTimingHooks(targetHandle) {
+    if (phaseTimingHooks) return;
+    const unwinds = [];
+    try {
+      const engine = targetHandle ? targetHandle.layoutEngine : null;
+      const layoutUnwind = wrapTimedMethod(engine, 'layoutTree', (d) => {
+        noteMeasuredLayout(d);
+        if (phaseTickActive) {
+          tickLayoutMs += d;
+          tickLayoutCalls += 1;
+        }
+      }, (d) => {
+        noteMeasuredLayout(d);
+        if (phaseTickActive) {
+          tickLayoutMs += d;
+          tickLayoutCalls += 1;
+        }
+      });
+      if (layoutUnwind) unwinds.push(layoutUnwind);
+
+      const resolver = targetHandle ? targetHandle.styleResolver : null;
+      for (const methodName of ['resolveTree', 'resolveDirty']) {
+        const styleUnwind = wrapTimedMethod(resolver, methodName, (d) => {
+          lastMeasuredStyleMs = d;
+          if (phaseTickActive) {
+            tickStyleMs += d;
+            tickStyleCalls += 1;
+          }
+        }, (d) => {
+          if (phaseTickActive) {
+            tickStyleMs += d;
+            tickStyleCalls += 1;
+          }
+        });
+        if (styleUnwind) unwinds.push(styleUnwind);
+      }
+
+      const statsUnwind = wrapPlainMethod(targetHandle, 'getStats', (out) => enrichAssemblyBlock(out));
+      if (statsUnwind) unwinds.push(statsUnwind);
+      const diagUnwind = wrapPlainMethod(targetHandle, 'diagnostics', (out) => enrichAssemblyBlock(out));
+      if (diagUnwind) unwinds.push(diagUnwind);
+    } catch {
+      // Best-effort instrumentation: never fail assembly setup.
+    }
+    phaseTimingHooks = { unwinds };
+  }
+
+  function restorePhaseTimingHooks() {
+    const record = phaseTimingHooks;
+    phaseTimingHooks = null;
+    if (!record) return;
+    for (let i = record.unwinds.length - 1; i >= 0; i -= 1) {
+      const u = record.unwinds[i];
+      try {
+        if (u.target[u.methodName] === u.wrapped) u.target[u.methodName] = u.original;
+      } catch {
+        // Best-effort restore.
+      }
+    }
   }
 
   // M763: current held gap in raw-wall ms (0 while not held). After a
@@ -1501,6 +1839,15 @@ export function createAirGameBoot(input = {}) {
           pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
         }
       }
+      // M990: viewport proxy for the letterbox sub-rect (webgl2-3d shared mode
+      // only; installed once, identity until an owner rect is known).
+      if (resolvedMode === 'webgl2-3d') {
+        try {
+          installGlViewportProxy(gl);
+        } catch (err) {
+          pushError({ phase: 'canvas-letterbox', message: errorMessage(err) });
+        }
+      }
       sharedGlState.gl = gl;
       return gl;
     } catch (err) {
@@ -1536,6 +1883,13 @@ export function createAirGameBoot(input = {}) {
     } catch {
       // Best-effort restore.
     }
+    try {
+      if (record.wrappedEndFrame && record.renderer && record.renderer.endFrame === record.wrappedEndFrame) {
+        record.renderer.endFrame = record.originalEndFrame;
+      }
+    } catch {
+      // Best-effort restore.
+    }
   }
 
   function resolveHostOptions() {
@@ -1556,6 +1910,407 @@ export function createAirGameBoot(input = {}) {
       out.contextAttributes = { ...BOOT_WEBGL2_CONTEXT_ATTRIBUTES };
     }
     return Object.keys(out).length > 0 ? out : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M990 letterbox geometry (webgl2-3d shared mode only)
+  //
+  // Invariant: ONE native canvas displays both the game's 3D pass and the AIR
+  // UI overlay, while the game's virtual canvas may sit in a letterbox rect
+  // strictly inside the viewport (boxhead: virtual canvas 1000x750 at
+  // viewport (0,75) inside a 1000x900 viewport — M937 §3.2/§4.4). Chrome keeps
+  // two surfaces: the game canvas element at its CSS rect, HTML HUD above it.
+  // On the shared surface this reconciles with a full-viewport native canvas:
+  //   - Native CSS box stays full-viewport (fixed 0,0,vpW,vpH) and the native
+  //     backing store stays viewport*dpr, so AIR overlay coordinates (which
+  //     `renderer` maps 1:1 from viewport CSS px into pixelWidth/pixelHeight)
+  //     and HUD in the letterbox bars (y < 75) land on the same screen pixels
+  //     as Chrome — the native canvas is never CSS-offset or shrunk.
+  //   - The game's GL commands target a sub-rectangle of that buffer: a
+  //     viewport proxy on the shared context translates/scales the game's
+  //     default-framebuffer viewport() into the virtual canvas layout rect
+  //     scaled by the backing-store ratio (native px per virtual backing px),
+  //     with GL-origin (bottom-left) conversion. Non-default framebuffers
+  //     pass through untouched. AIR's own overlay passes are untouched too:
+  //     the proxy is disarmed for exactly the calls AIR issues itself (its
+  //     viewport() calls arrive through the same patched function — a bypass
+  //     flag distinguishes them). The renderer's `_restoreContextState` also
+  //     re-installs the game's saved viewport — the snapshot
+  //     (`getParameter(VIEWPORT)` at beginFrame) holds the already-mapped
+  //     native rect, so that restore must bypass too: boot wraps the
+  //     renderer's `endFrame` in the same bypass, and AIR's own
+  //     `_applyBatchScissor` calls (inside drawPlan) are bypassed likewise.
+  //   - `gl.scissor` gets the identical treatment (same mapping, same
+  //     FBO/bypass/identity rules): a game scissor test denominates its box
+  //     in virtual backing px, and the native clip must land on the
+  //     letterbox sub-rect, not on viewport px.
+  //   - The proxy is an installer-owned patch on the shared/host context:
+  //     `dispose()` (or a failed init's cleanup) restores the original
+  //     `viewport`/`scissor`, clears the markers, and drops the doc
+  //     `_canvasSizeHook`, so a later owner of the same context never
+  //     inherits a stale mapping. Install is identity-guarded, so a second
+  //     boot on the same context reuses the one live proxy instead of
+  //     stacking a second wrap.
+  //   - `canvas.width/height` writes on the owning virtual canvas sync the
+  //     native backing size (via the doc-level `_canvasSizeHook` installed
+  //     below): the native canvas takes the virtual backing size exactly like
+  //     Chrome resizes the element's own buffer when Three.js calls
+  //     `renderer.setSize(w, h)` + `setPixelRatio(p)`. The last known layout
+  //     rect is kept so the next `applyScreenCanvasSizing()` restores the
+  //     full-viewport backing (a native resize clears the buffer; the game
+  //     redraws next frame).
+  // Full-viewport (non-letterbox) games — layout rect == viewport rect, or
+  // no layout yet — keep the pre-M990 behavior byte-for-byte: ratio 1, offset
+  // 0, and the proxy is never installed.
+  // ---------------------------------------------------------------------------
+
+  // Layout rect of a virtual node as {x,y,width,height} CSS px (logical),
+  // tolerant of every provider shape; null when unknown/invalid. The
+  // provider's `clipRect` (ancestor clipping) is deliberately ignored: the
+  // letterbox rect is the element's own box, matching Chrome's canvas CSS box.
+  function readVirtualLayoutRect(node) {
+    if (!node || typeof node !== 'object') return null;
+    let raw = null;
+    try {
+      if (layoutFeedback && typeof layoutFeedback.getRect === 'function') raw = layoutFeedback.getRect(node);
+    } catch {
+      raw = null;
+    }
+    if (!raw || typeof raw !== 'object') {
+      try {
+        raw = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+      } catch {
+        raw = null;
+      }
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    let x = num(raw.x) !== null ? num(raw.x) : num(raw.left);
+    let y = num(raw.y) !== null ? num(raw.y) : num(raw.top);
+    let w = num(raw.width) !== null ? num(raw.width) : num(raw.w);
+    let h = num(raw.height) !== null ? num(raw.height) : num(raw.h);
+    if (w === null && num(raw.left) !== null && num(raw.right) !== null) w = num(raw.right) - num(raw.left);
+    if (h === null && num(raw.top) !== null && num(raw.bottom) !== null) h = num(raw.bottom) - num(raw.top);
+    if (x === null && num(raw.right) !== null && w !== null) x = num(raw.right) - w;
+    if (y === null && num(raw.bottom) !== null && h !== null) y = num(raw.bottom) - h;
+    if (x === null || y === null || w === null || h === null) return null;
+    if (!(w > 0) || !(h > 0)) return null;
+    return { x, y, width: w, height: h };
+  }
+
+  function sameLetterboxRect(a, b) {
+    if (!a || !b) return a === b;
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+  }
+
+  // The shared-mode geometry mapping. `backing` is the virtual canvas's own
+  // backing size (attributes, px); `native` is the native canvas backing
+  // size (viewport*dpr). Returns ratios (native px per virtual backing px)
+  // and the GL viewport rect for a game viewport(x,y,w,h) call, or null when
+  // the mapping is the identity (full-viewport / unknown geometry).
+  function computeLetterboxMapping(rect, backingW, backingH, nativeW, nativeH) {
+    if (!rect) return null;
+    const bw = Number(backingW);
+    const bh = Number(backingH);
+    const nw = Number(nativeW);
+    const nh = Number(nativeH);
+    if (!(bw > 0) || !(bh > 0) || !(nw > 0) || !(nh > 0)) return null;
+    if (!Number.isFinite(bw) || !Number.isFinite(bh) || !Number.isFinite(nw) || !Number.isFinite(nh)) return null;
+    const vpW = Number(viewport.width);
+    const vpH = Number(viewport.height);
+    const isFullViewport = rect.x === 0 && rect.y === 0
+      && rect.width === vpW && rect.height === vpH
+      && nw === Math.max(1, Math.round(vpW * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)))
+      && nh === Math.max(1, Math.round(vpH * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)));
+    if (isFullViewport) return null;
+    // Ratios are native px per virtual *CSS* px (rect size), not per
+    // backing px: the game's viewport is denominated in its own backing
+    // px, but it must land on the screen rect the element occupies. The
+    // conversion game-px -> CSS-px is rect/backing (Three sizes the
+    // backing to the CSS size times pixelRatio), so one game px covers
+    // ratio = (native/vp) * (rect/backing) native px. At dpr=1 with
+    // backing == rect CSS size the ratio is exactly 1 and the letterbox
+    // maps 1:1: center (500,375 backing) -> CSS (500,450). The native
+    // buffer rows are then CSS y 75..825 (GL 75..825 bottom-up in a
+    // 900px buffer), leaving rows for the HUD bars untouched.
+    const rectScaleX = rect.width / bw;
+    const rectScaleY = rect.height / bh;
+    return {
+      offsetXPx: Math.round(rect.x * (nw / vpW)),
+      offsetYPx: Math.round(rect.y * (nh / vpH)),
+      rectHPx: Math.round(rect.height * (nh / vpH)),
+      ratioX: (nw / vpW) * rectScaleX,
+      ratioY: (nh / vpH) * rectScaleY,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    };
+  }
+
+  // Viewport proxy state on the shared GL context. `bypass` marks calls AIR
+  // issues itself; while bypassed, viewport() forwards verbatim. Otherwise a
+  // default-framebuffer viewport(x,y,w,h) (virtual backing px) is translated
+  // into the letterbox sub-rect of the native buffer (GL bottom-left origin):
+  //   nx = offsetX + x*ratioX, nw = w*ratioX
+  //   ny = nativeH - offsetY - rectHPx + y*ratioY, nh = h*ratioY
+  // so a point at virtual-backing (x,y) (GL bottom-up in the game's own
+  // buffer) maps to native GL (offsetX + x*ratioX,
+  // nativeH - offsetY - rectHPx + y*ratioY) — i.e. screen CSS
+  // (rect.x + x*rect.w/bw, rect.y + (bh-y)*rect.h/bh) —
+  // matches Chrome: game center lands at (rect.x + rect.w/2, rect.y + rect.h/2).
+  function installGlViewportProxy(gl) {
+    if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return null;
+    if (glViewportProxyState && typeof gl.viewport === 'function' && gl.viewport.__airViewportProxyState === glViewportProxyState) {
+      return glViewportProxyState;
+    }
+    if (gl.__airViewportProxyState && typeof gl.viewport === 'function' && gl.viewport.__airViewportProxyState === gl.__airViewportProxyState) {
+      glViewportProxyState = gl.__airViewportProxyState;
+      return glViewportProxyState;
+    }
+    let original = null;
+    try {
+      original = gl.viewport;
+    } catch {
+      original = null;
+    }
+    if (typeof original !== 'function') return null;
+    const state = {
+      original,
+      originalScissor: null,
+      wrappedScissor: null,
+      gl: null,
+      bypass: false,
+      mapping: null,
+      nativeW: 0,
+      nativeH: 0,
+      result: null,
+    };
+    const wrapped = function airViewportProxy(x, y, w, h) {
+      if (state.bypass || typeof original !== 'function') return original.call(this, x, y, w, h);
+      if (!letterboxOwner) return original.call(this, x, y, w, h);
+      const m = refreshLetterboxMapping(state.nativeW, state.nativeH);
+      if (!m) return original.call(this, x, y, w, h);
+      // Non-default framebuffer: render targets are not letterboxed.
+      let boundFbo = undefined;
+      let fboBinding = undefined;
+      try {
+        fboBinding = gl.FRAMEBUFFER_BINDING;
+        boundFbo = typeof gl.getParameter === 'function' && fboBinding !== undefined ? gl.getParameter(fboBinding) : undefined;
+      } catch {
+        boundFbo = undefined;
+      }
+      if (boundFbo !== null && boundFbo !== undefined) return original.call(this, x, y, w, h);
+      const nx = Math.round(m.offsetXPx + Number(x) * m.ratioX);
+      const nw = Math.round(Number(w) * m.ratioX);
+      // GL bottom edge of the mapped viewport: the element rect's bottom
+      // sits at native row (nativeH - offsetYPx - rectHPx); the game's
+      // viewport bottom edge (backing GL y) is y backing px above the
+      // backing bottom (= rect bottom), i.e. y*ratioY native px higher.
+      // Full-backing viewports (y=0,h=bh) land exactly on [rectBottomGL,
+      // rectBottomGL+rectHPx); sub-rects convert with the same flip.
+      const ny = Math.round(m.nativeH - m.offsetYPx - m.rectHPx + Number(y) * m.ratioY);
+      const nh = Math.round(Number(h) * m.ratioY);
+      return original.call(this, nx, ny, nw, nh);
+    };
+    // Scissor twin of the viewport proxy (same mapping/FBO/bypass rules):
+    // a game scissor box denominates in virtual backing px, so the native
+    // clip must translate into the letterbox sub-rect exactly like the
+    // viewport — unproxied, a scissored pass would clip against
+    // full-viewport native coordinates and bleed into the HUD bars.
+    let originalScissor = null;
+    try {
+      originalScissor = gl.scissor;
+    } catch {
+      originalScissor = null;
+    }
+    let wrappedScissor = null;
+    if (typeof originalScissor === 'function') {
+      wrappedScissor = function airScissorProxy(x, y, w, h) {
+        if (state.bypass || typeof originalScissor !== 'function') return originalScissor.call(this, x, y, w, h);
+        if (!letterboxOwner) return originalScissor.call(this, x, y, w, h);
+        const m = refreshLetterboxMapping(state.nativeW, state.nativeH);
+        if (!m) return originalScissor.call(this, x, y, w, h);
+        let boundFbo = undefined;
+        let fboBinding = undefined;
+        try {
+          fboBinding = gl.FRAMEBUFFER_BINDING;
+          boundFbo = typeof gl.getParameter === 'function' && fboBinding !== undefined ? gl.getParameter(fboBinding) : undefined;
+        } catch {
+          boundFbo = undefined;
+        }
+        if (boundFbo !== null && boundFbo !== undefined) return originalScissor.call(this, x, y, w, h);
+        const nx = Math.round(m.offsetXPx + Number(x) * m.ratioX);
+        const nw = Math.round(Number(w) * m.ratioX);
+        const ny = Math.round(m.nativeH - m.offsetYPx - m.rectHPx + Number(y) * m.ratioY);
+        const nh = Math.round(Number(h) * m.ratioY);
+        return originalScissor.call(this, nx, ny, nw, nh);
+      };
+      try {
+        Object.defineProperty(wrappedScissor, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+      } catch { /* marker is best-effort */ }
+    }
+    state.originalScissor = originalScissor;
+    state.wrappedScissor = wrappedScissor;
+    state.gl = gl;
+    try {
+      Object.defineProperty(wrapped, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+      gl.viewport = wrapped;
+    } catch {
+      return null;
+    }
+    if (wrappedScissor) {
+      try {
+        gl.scissor = wrappedScissor;
+      } catch {
+        try { gl.viewport = original; } catch { /* best-effort rollback */ }
+        return null;
+      }
+    }
+    try {
+      Object.defineProperty(gl, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+    } catch {
+      try { gl.__airViewportProxyState = state; } catch { /* non-extensible context object */ }
+    }
+    try {
+      Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+    } catch {
+      try { gl.__airScissorProxyState = state; } catch { /* non-extensible context object */ }
+    }
+    state.result = { installed: true };
+    glViewportProxyState = state;
+    return state;
+  }
+
+  // Undo installGlViewportProxy on the GL it owns: restore the original
+  // viewport/scissor (only while our wrapper is still installed — a later
+  // owner may have replaced it), clear the context markers, and drop this
+  // boot's view of the mapping. Called from dispose/cleanup so a shared or
+  // hosted context never keeps the letterbox mapping after this boot ends.
+  function restoreGlViewportProxy() {
+    const state = glViewportProxyState;
+    if (!state) return false;
+    glViewportProxyState = null;
+    const gl = state.gl;
+    if (!gl) return false;
+    let restored = false;
+    try {
+      if (typeof gl.viewport === 'function'
+        && gl.viewport.__airViewportProxyState === state
+        && typeof state.original === 'function') {
+        gl.viewport = state.original;
+        restored = true;
+      }
+    } catch { /* best-effort restore */ }
+    try {
+      if (state.wrappedScissor && typeof gl.scissor === 'function'
+        && gl.scissor.__airScissorProxyState === state
+        && typeof state.originalScissor === 'function') {
+        gl.scissor = state.originalScissor;
+        restored = true;
+      }
+    } catch { /* best-effort restore */ }
+    try {
+      if (gl.__airViewportProxyState === state) delete gl.__airViewportProxyState;
+    } catch { /* non-configurable marker: leave it */ }
+    try {
+      if (gl.__airScissorProxyState === state) delete gl.__airScissorProxyState;
+    } catch { /* non-configurable marker: leave it */ }
+    if (sharedGlState && sharedGlState.gl === gl) sharedGlState.gl = null;
+    letterboxOwner = null;
+    letterboxRect = null;
+    state.mapping = null;
+    return restored;
+  }
+
+  // Refresh the proxy mapping from the current owner rect + backing sizes.
+  // Called lazily on every game viewport() (via the mapping getter below)
+  // and eagerly from applyScreenCanvasSizing / the size hook, so layout or
+  // resize changes are picked up without a dedicated invalidation path.
+  function refreshLetterboxMapping(nativeW, nativeH) {
+    const state = glViewportProxyState;
+    if (!state || typeof nativeW !== 'number' || typeof nativeH !== 'number'
+      || !(nativeW > 0) || !(nativeH > 0) || !Number.isFinite(nativeW) || !Number.isFinite(nativeH)) {
+      if (state) state.mapping = null;
+      return null;
+    }
+    state.nativeW = nativeW;
+    state.nativeH = nativeH;
+    const owner = letterboxOwner;
+    if (!owner) {
+      state.mapping = null;
+      return null;
+    }
+    let rect = letterboxRect;
+    const live = readVirtualLayoutRect(owner);
+    if (live) {
+      rect = live;
+      letterboxRect = live;
+    }
+    let backingW = 0;
+    let backingH = 0;
+    try { backingW = Number(owner.width); } catch { backingW = 0; }
+    try { backingH = Number(owner.height); } catch { backingH = 0; }
+    const nw = Number(nativeW);
+    const nh = Number(nativeH);
+    const mapping = computeLetterboxMapping(rect, backingW, backingH, nw, nh);
+    if (mapping) {
+      mapping.backingW = backingW;
+      mapping.backingH = backingH;
+      mapping.nativeW = nw;
+      mapping.nativeH = nh;
+    }
+    state.mapping = mapping;
+    return mapping;
+  }
+
+  // Bypass helpers for callers wrapping AIR's own passes (drawPlan hooks): AIR's
+  // viewport() calls must forward verbatim while bypassed; the game drain calls
+  // run un-bypassed (the double-wrap keeps the drain cursor honest even when
+  // drawPlan re-enters from game code). No state = identity.
+  function withViewportProxyBypassed(fn) {
+    const state = glViewportProxyState;
+    if (!state) return fn();
+    const prev = state.bypass;
+    state.bypass = true;
+    try {
+      return fn();
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  function withViewportProxyUnbypassed(fn) {
+    const state = glViewportProxyState;
+    if (!state) return fn();
+    const prev = state.bypass;
+    state.bypass = false;
+    try {
+      return fn();
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  // Doc-level canvas width/height hook (nodes.mjs notifyCanvasBackingSize):
+  // when the written element owns the shared screen canvas, sync the native
+  // backing size to the virtual backing size (Chrome semantics), then let
+  // applyScreenCanvasSizing restore the full-viewport backing + refresh the
+  // mapping. Renderer is notified through the normal resize path only when
+  // the mapping itself changes — see applyScreenCanvasSizing.
+  function onVirtualCanvasSizeWrite(el) {
+    if (!el || el !== letterboxOwner) return;
+    const canvas = boot.screenCanvas;
+    if (!canvas || typeof canvas !== 'object') return;
+    let vw = 0;
+    let vh = 0;
+    try { vw = Number(el.width); } catch { vw = 0; }
+    try { vh = Number(el.height); } catch { vh = 0; }
+    if (!(vw > 0) || !(vh > 0) || !Number.isFinite(vw) || !Number.isFinite(vh)) return;
+    try {
+      if (canvas.width !== vw) canvas.width = vw;
+    } catch { /* fail soft: diagnostics path in applyScreenCanvasSizing reports */ }
+    try {
+      if (canvas.height !== vh) canvas.height = vh;
+    } catch { /* fail soft */ }
+    applyScreenCanvasSizing();
   }
 
   function applyScreenCanvasSizing() {
@@ -1603,9 +2358,47 @@ export function createAirGameBoot(input = {}) {
     } catch (err) {
       pushError({ phase: 'canvas-size', message: errorMessage(err) });
     }
+    // M990: in webgl2-3d shared mode the native canvas stays full-viewport
+    // (above); refresh the letterbox mapping (owner rect + backing sizes)
+    // and expose the geometry in diagnostics. No-op outside shared mode.
+    let letterbox = null;
+    if (resolvedMode === 'webgl2-3d' && letterboxOwner) {
+      try {
+        const live = readVirtualLayoutRect(letterboxOwner);
+        if (live) letterboxRect = live;
+      } catch { /* keep last known rect */ }
+      letterbox = refreshLetterboxMapping(width, height);
+    }
+    // M990 P2-3: the `letterbox` key joins the diagnostics shape only when
+    // a mapping exists, so non-shared/full-viewport consumers keep the
+    // pre-M990 {width,height,cssWidth,cssHeight,dpr,cssApplied} shape.
     const info = { width, height, cssWidth, cssHeight, dpr, cssApplied };
+    if (letterbox) info.letterbox = { ...letterbox };
     boot.screenCanvasSize = info;
     return info;
+  }
+
+  // M989: rewind a renderer's native GL state to its cached pre-AIR snapshot
+  // on the shared WebGL2 context. The built-in renderer exposes
+  // restoreRendererContextState() (non-consuming: the beginFrame snapshot
+  // stays owned by endFrame); a foreign renderer without that method gets a
+  // best-effort VAO unbind so its instance VAO can never stay ambient-bound
+  // across the game drain. Never throws into the frame loop.
+  function restoreRendererContextState(renderer) {
+    if (!renderer || typeof renderer !== 'object') return false;
+    try {
+      if (typeof renderer.restoreRendererContextState === 'function') {
+        return renderer.restoreRendererContextState() === true;
+      }
+      const gl = sharedGlState.gl;
+      if (gl && typeof gl.bindVertexArray === 'function') {
+        gl.bindVertexArray(null);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   function resetRendererFrameCaches(renderer) {
@@ -1616,8 +2409,10 @@ export function createAirGameBoot(input = {}) {
       if ('_frameProgram' in renderer) renderer._frameProgram = null;
       if ('_frameTexture' in renderer) renderer._frameTexture = null;
       if ('_frameGradTexture' in renderer) renderer._frameGradTexture = null;
+      if ('_frameClipTexture' in renderer) renderer._frameClipTexture = null;
       if ('_samplersProgram' in renderer) renderer._samplersProgram = null;
       if ('_uniformsDirty' in renderer) renderer._uniformsDirty = true;
+      if ('_foreignDirty' in renderer) renderer._foreignDirty = true;
       if ('_scissorOn' in renderer) renderer._scissorOn = false;
       // M864 r2 (P2-1): re-baseline the renderer's clip-stat bookmark
       // (_trackInstanceClips _lastClip/_hasLastClip) exactly as
@@ -3084,6 +3879,8 @@ export function createAirGameBoot(input = {}) {
       wrappedBegin: null,
       originalDrawPlan: typeof renderer.drawPlan === 'function' ? renderer.drawPlan : null,
       wrappedDrawPlan: null,
+      originalEndFrame: typeof renderer.endFrame === 'function' ? renderer.endFrame : null,
+      wrappedEndFrame: null,
     };
 
     // Present the game canvas texture and isolate the renderer's per-frame GL state caches. The
@@ -3111,6 +3908,25 @@ export function createAirGameBoot(input = {}) {
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
+
+    // M990 P1-2: `endFrame` runs the renderer's `_restoreContextState`,
+    // which re-installs the beginFrame snapshot's viewport/scissor. The
+    // snapshot holds native (already letterbox-mapped) values read via
+    // `getParameter`, so the restore must bypass the viewport/scissor
+    // proxy — otherwise the native rect is re-interpreted as virtual
+    // backing px and double-maps (the restored GL viewport shifts by the
+    // letterbox offset). Wrap endFrame in the same bypass drawPlan uses;
+    // restoreRendererHooks unwraps it on dispose.
+    if (rendererHookRecord.originalEndFrame) {
+      const originalEndFrame = rendererHookRecord.originalEndFrame;
+      const wrappedEndFrame = function endFrameWithLetterboxBypass(...args) {
+        return withViewportProxyBypassed(() => originalEndFrame.apply(this, args));
+      };
+      try {
+        renderer.endFrame = wrappedEndFrame;
+        rendererHookRecord.wrappedEndFrame = wrappedEndFrame;
+      } catch { /* read-only endFrame host: hooks leave it untouched */ }
+    }
 
     if (!needsPresent && !needsSplitDrain) return;
     const originalDrawPlan = rendererHookRecord.originalDrawPlan;
@@ -3173,6 +3989,14 @@ export function createAirGameBoot(input = {}) {
     // Cache reset mirrors the canvas2d present isolation because the game
     // pass binds its own program/VAO/uniforms on the shared context.
     function drainGameAtSplitPoint(timestamp) {
+      // M989: bracket the game drain with a native-GL restore on the shared
+      // context. Before: AIR's prefix drawPlan left its instance VAO/state
+      // bound; rewind to the pre-AIR snapshot so the game's Three.js pass
+      // never observes AIR's VAO (loc 1..10 divisor 1) as current. After:
+      // the game pass rebound its own VAO/program/textures; rewind again so
+      // the AIR suffix drawPlan starts from the exact pre-AIR state. Errors
+      // from the drain itself are recorded exactly as before.
+      if (!disposed) restoreRendererContextState(renderer);
       try {
         if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
           activeFrameDrain.drain(timestamp);
@@ -3185,7 +4009,10 @@ export function createAirGameBoot(input = {}) {
         // the renderer hooks and disposed the handle synchronously; touching
         // the renderer's frame-cache reset here would run boot machinery on
         // the torn-down renderer. Skip it once disposed.
-        if (!disposed) resetRendererFrameCaches(renderer);
+        if (!disposed) {
+          restoreRendererContextState(renderer);
+          resetRendererFrameCaches(renderer);
+        }
       }
     }
 
@@ -3212,7 +4039,7 @@ export function createAirGameBoot(input = {}) {
     // own UI, never the root backdrop) paint above the scene; segment-local
     // buffers (count < items.length after the segment offset) keep the
     // legacy fallback. Fail closed to the legacy path on any other shape.
-    function bufferedSegmentSplit(planArg, rootIds) {
+    function bufferedSegmentSplit(planArg, rootIds, packedArg) {
       try {
         if (!planArg || typeof planArg !== 'object') return null;
         const items = Array.isArray(planArg.items) ? planArg.items : null;
@@ -3226,13 +4053,14 @@ export function createAirGameBoot(input = {}) {
           : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
         if (!Number.isInteger(buffered) || buffered <= 0 || buffered >= total) return null;
         if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return null;
-        const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
-        if (meta && meta.length >= buffered) {
-          let aligned = true;
-          for (let i = 0; i < buffered; i += 1) {
-            if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+        for (const meta of [Array.isArray(planArg.meta) ? planArg.meta : null, packedArg && Array.isArray(packedArg.meta) ? packedArg.meta : null]) {
+          if (meta && meta.length >= buffered) {
+            let aligned = true;
+            for (let i = 0; i < buffered; i += 1) {
+              if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+            }
+            if (!aligned) return null;
           }
-          if (!aligned) return null;
         }
         const rootPrefix = rootBackgroundPrefixCount(items, rootIds);
         const veil = fullViewportVeilCount(items, rootIds, instances);
@@ -3244,12 +4072,74 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
-    // M933: on a later cumulative segment (segmentIndex >= 1) the drain is
-    // already consumed, so a firing split must not re-emit the leading root
-    // prefix + veil over the presented scene. Skip exactly that below-insert
-    // prefix (computed in the same item space) and draw only the suffix;
-    // foreground items at/above the cut still paint. Any other shape keeps
-    // the legacy full draw. Never throws in the frame loop.
+    // Cumulative-replay segments carry the full `items` array while each
+    // segment's packed buffer holds only `count` instances matching
+    // `items[0..count)` in order (M1066 verified 0-float-diff against
+    // packRenderPlan(items[0..count))). Segment 0 paints [0..seg0Buffered)
+    // (below-insert prefix, game drain, then its buffered tail); every
+    // later segment k>=1 must paint ONLY the not-yet-drawn packed tail
+    // [drawnSoFar..count), never the root background [0..prefix) (which
+    // would cover the 3D scene while the drain is a no-op — clash #06090e)
+    // and never re-draw [prefix..drawnSoFar) (M971 double-compositing).
+    // Advance `seg0DrawnCount` to track the running emitted lead within the
+    // tick, and only trust it while segment 0's own meta matched items[0..N).
+    let seg0DrawnCount = 0;
+    let seg0DrawnPlanItems = null;
+    let seg0FullPlanItems = null;
+    let segChainTrusted = false;
+    let lastSegmentZeroTimestamp = null;
+    function leadingBufferedCount(planArg) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return 0;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return 0;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances) return 0;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        const declaredValid = Number.isInteger(declared) && declared >= 0 && declared <= items.length;
+        const raw = declaredValid ? declared : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+        const buffered = Math.min(items.length, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+        return buffered > 0 ? buffered : 0;
+      } catch {
+        return 0;
+      }
+    }
+    function metaMatchesLead(meta, items, count) {
+      if (!Array.isArray(meta)) return true;
+      if (meta.length < count) return false;
+      for (let i = 0; i < count; i += 1) {
+        if (meta[i] !== items[i]) return false;
+      }
+      return true;
+    }
+    function noteSegmentZeroDrawn(planArg, packedArg, splitFired) {
+      try {
+        const buffered = leadingBufferedCount(planArg);
+        const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
+        seg0DrawnCount = buffered;
+        seg0DrawnPlanItems = buffered > 0 && items ? items.slice(0, buffered) : null;
+        segChainTrusted = !items || buffered === 0 || (
+          metaMatchesLead(planArg.meta, items, buffered)
+          && metaMatchesLead(packedArg && packedArg.meta, items, buffered)
+        );
+        // Only a split-miss fallback emits `planArg.items` verbatim, so only
+        // then does a later segment on the same array have nothing left to
+        // paint. A fired split emitted just its buffered lead (recorded
+        // above) and later segments skip that lead instead.
+        seg0FullPlanItems = !splitFired && buffered > 0 && items ? items : null;
+      } catch {
+        seg0DrawnCount = 0;
+        seg0DrawnPlanItems = null;
+        seg0FullPlanItems = null;
+        segChainTrusted = false;
+      }
+    }
+    function resetSegmentZeroDrawn() {
+      seg0DrawnCount = 0;
+      seg0DrawnPlanItems = null;
+      seg0FullPlanItems = null;
+      segChainTrusted = false;
+    }
     function laterSegmentSkip(planArg, rootIds) {
       try {
         if (!planArg || typeof planArg !== 'object') return null;
@@ -3257,13 +4147,39 @@ export function createAirGameBoot(input = {}) {
         if (!items || items.length === 0) return null;
         const total = items.length;
         const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
-        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        if (declared !== undefined && declared !== total) return null;
+        if (!instances) return null;
+        const buffered = leadingBufferedCount(planArg);
+        if (buffered <= 0) return null;
         const prefix = rootBackgroundPrefixCount(items, rootIds)
           + fullViewportVeilCount(items, rootIds, instances);
-        if (prefix <= 0 || prefix >= total) return null;
-        return prefix;
+        // M1066: with a verified cumulative lead from this tick's segment 0,
+        // draw only the packed range [start..buffered) not yet emitted. The
+        // slice end is `buffered` (never items.length when buffered < total),
+        // so intermediate segments neither replay root backgrounds nor read
+        // past their packed instances.
+        if (segChainTrusted && seg0DrawnCount > 0 && seg0DrawnPlanItems) {
+          let aligned = seg0DrawnCount <= total;
+          if (aligned) {
+            for (let i = 0; i < seg0DrawnCount; i += 1) {
+              if (seg0DrawnPlanItems[i] !== items[i]) { aligned = false; break; }
+            }
+          }
+          if (aligned) {
+            const tail = planCumulativeTailRange(planArg, rootIds, seg0DrawnCount);
+            if (!tail) return null;
+            if (tail.end - tail.start > 0) {
+              seg0DrawnCount = tail.end;
+              seg0DrawnPlanItems = items.slice(0, tail.end);
+            }
+            return { start: tail.start, end: tail.end };
+          }
+          return null;
+        }
+        if (instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        if (declared !== undefined && declared !== total) return null;
+        if (prefix >= total) return null;
+        return { start: prefix, end: total };
       } catch {
         return null;
       }
@@ -3276,31 +4192,87 @@ export function createAirGameBoot(input = {}) {
     }
 
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
+      // M990: AIR's own passes must bypass the letterbox viewport proxy so
+      // `_applyRenderState`'s viewport(0,0,pixelWidth,pixelHeight) lands the
+      // overlay on viewport coordinates verbatim (HUD outside the letterbox
+      // rect included). The game drain between prefix/suffix runs un-bypassed.
+      return withViewportProxyBypassed(() => drawPlanWithBootPresentInner.call(this, planArg, packedArg, ctxArg));
+    };
+    const drawPlanWithBootPresentInner = function drawPlanWithBootPresentInner(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const segmentIndex = segmentIndexOf(ctxArg);
+      // M971: segment 0 of a NEW tick clears last tick's emitted-lead record;
+      // segment 0 of the current tick (re-entrant draws share the record).
+      if (segmentIndex === 0 && lastSegmentZeroTimestamp !== timestamp) {
+        resetSegmentZeroDrawn();
+        lastSegmentZeroTimestamp = timestamp;
+      }
+      // M971: a segment-0 fallback draw emitted the WHOLE plan (its items
+      // array went to the renderer verbatim), so a later cumulative segment
+      // on the same array this tick has nothing left to paint — suppress the
+      // replay instead of repainting the frame. Split segments record a
+      // sliced lead instead, so this never fires for them. The later plan
+      // must still be a well-formed cumulative draw (full items + packed
+      // instances at the declared count); hostile shapes keep the legacy
+      // passthrough below.
+      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1
+        && seg0FullPlanItems === planArg?.items && seg0FullPlanItems !== null
+        && ArrayBuffer.isView(planArg.instances)
+        && planArg.instances.length >= planArg.items.length * INSTANCE_STRIDE_FLOATS
+        && (planArg.count === undefined || planArg.count === planArg.items.length)
+        && (planArg.instanceCount === undefined || planArg.instanceCount === planArg.items.length)) {
+        stats.segmentPrefixSkips += 1;
+        stats.segmentPrefixSkippedInstances += seg0FullPlanItems.length;
+        return { drawCalls: 0, instanceCount: 0 };
+      }
       // M933: later cumulative-replay segments on webgl2-3d never re-emit the
       // below-insert prefix over the scene (see bufferedSegmentSplit above).
       // Segment 0 / segment-less draws keep the full split behaviour.
       if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
+        if (leadingBufferedCount(planArg) === 0 && planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
+          return { drawCalls: 0, instanceCount: 0 };
+        }
         const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
         if (skip !== null) {
-          const view = sliceDrawPlanView(planArg, packedArg, skip, planArg.items.length);
           stats.segmentPrefixSkips += 1;
-          stats.segmentPrefixSkippedInstances += skip;
+          stats.segmentPrefixSkippedInstances += Math.max(0, skip.start);
+          if (skip.start >= skip.end) return { drawCalls: 0, instanceCount: 0 };
+          const view = sliceDrawPlanView(planArg, packedArg, skip.start, skip.end);
           return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+        }
+        // M1066: even an unverified later segment never repaints the opaque
+        // root background prefix over the already-presented 3D frame, and
+        // never draws past its packed instance count. Its drain is consumed
+        // for the tick, so only the non-prefix packed tail can still paint.
+        if (planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
+          const buffered = leadingBufferedCount(planArg);
+          const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+          if (buffered > 0 && instances) {
+            const prefix = rootBackgroundPrefixCount(planArg.items, rootIds)
+              + fullViewportVeilCount(planArg.items, rootIds, instances);
+            if (buffered <= prefix) return { drawCalls: 0, instanceCount: 0 };
+            if (buffered < planArg.items.length || prefix > 0) {
+              const view = sliceDrawPlanView(planArg, packedArg, prefix, buffered);
+              return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+            }
+          }
         }
       }
       let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
       if (!split && needsSplitDrain && rootIds.size > 0) {
-        split = bufferedSegmentSplit(planArg, rootIds);
+        split = bufferedSegmentSplit(planArg, rootIds, packedArg);
       }
+      // M971: record segment 0's emitted lead BEFORE any drain callback can
+      // re-enter drawPlan (a game callback may draw or dispose mid-drain).
+      if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, packedArg, split !== null);
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
-        if (needsPresent) presentWithIsolation(timestamp);
-        else drainGameAtSplitPoint(timestamp);
+        // M990: the game drain runs with the letterbox proxy armed.
+        if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
+        else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
         // M810 r2 (P2-1): the split drain runs arbitrary game rAF callbacks
         // inside drawPlan — one may dispose the boot mid-frame. dispose()
         // restores the renderer hooks and tears down the handle, so the
@@ -3313,9 +4285,14 @@ export function createAirGameBoot(input = {}) {
         const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
         return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
       }
-      if (needsPresent) presentWithIsolation(timestamp);
-      else drainGameAtSplitPoint(timestamp);
+      // M990: the game drain runs with the letterbox proxy armed.
+      if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
+      else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
       if (disposed) return undefined;
+      // M971: a segment-0 draw that took the legacy fallback (split miss)
+      // still emitted its whole buffered lead before the drain ran; the
+      // record above already captured it, so later cumulative segments
+      // skip exactly the replayed lead instead of repainting it.
       return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
     };
     renderer.drawPlan = wrappedDrawPlan;
@@ -3323,9 +4300,33 @@ export function createAirGameBoot(input = {}) {
   }
 
   function resolveMainCanvas() {
-    if (mainCanvas && isNodeConnected(mainCanvas, doc)) return mainCanvas;
+    if (mainCanvas && isNodeConnected(mainCanvas, doc)) {
+      maybeAdoptLetterboxOwner(mainCanvas);
+      return mainCanvas;
+    }
     mainCanvas = doc ? findMainCanvas(doc, options) : null;
+    maybeAdoptLetterboxOwner(mainCanvas);
     return mainCanvas;
+  }
+
+  // M990: adopt the primary virtual WebGL canvas as the shared-mode letterbox
+  // owner (webgl2-3d only). Adoption is sticky once a connected canvas is
+  // found; a disconnected owner is dropped on the next resolve.
+  function maybeAdoptLetterboxOwner(candidate) {
+    if (resolvedMode !== 'webgl2-3d') return;
+    if (candidate && typeof candidate === 'object' && isNodeConnected(candidate, doc)) {
+      if (letterboxOwner !== candidate) {
+        letterboxOwner = candidate;
+        letterboxRect = readVirtualLayoutRect(candidate);
+        if (boot.screenCanvas) applyScreenCanvasSizing();
+      }
+      return;
+    }
+    if (letterboxOwner && !isNodeConnected(letterboxOwner, doc)) {
+      letterboxOwner = null;
+      letterboxRect = null;
+      if (glViewportProxyState) glViewportProxyState.mapping = null;
+    }
   }
 
   function summarizeUpload(result) {
@@ -3936,6 +4937,12 @@ export function createAirGameBoot(input = {}) {
     lastRenderTimestamp = ts;
     renderCalls += 1;
     const frameIndex = renderCalls;
+    const tickStartMs = safePhaseNowMs();
+    tickLayoutMs = 0;
+    tickLayoutCalls = 0;
+    tickStyleMs = 0;
+    tickStyleCalls = 0;
+    phaseTickActive = true;
     let drain = { invoked: 0, errors: 0 };
     let uploadResult = null;
     try {
@@ -3946,8 +4953,7 @@ export function createAirGameBoot(input = {}) {
       // after the gate below; dispose-during-drain is caught after it.
       if (disposed) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, 0, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       syncLiveDocument();
       refreshMediaResources();
@@ -4028,8 +5034,7 @@ export function createAirGameBoot(input = {}) {
             ? { clockHeld: true, heldElapsedMs: mediaGateHeldMsLast, heldTicks: mediaGateHeldTicks }
             : {}),
         };
-        boot.lastFrame = gated;
-        return gated;
+        return publishLastFrame(gated, null, tickStartMs);
       }
       if (mediaReadyDirty) {
         mediaReadyDirty = false;
@@ -4081,8 +5086,7 @@ export function createAirGameBoot(input = {}) {
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       if (disposed || !handle) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
@@ -4120,16 +5124,14 @@ export function createAirGameBoot(input = {}) {
       } catch (err) {
         if (disposed) {
           const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-          boot.lastFrame = aborted;
-          return aborted;
+          return publishLastFrame(aborted, null, tickStartMs);
         }
         throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: assembly renderFrame threw: ${errorMessage(err)}`, { cause: err });
       }
       if (disposed) {
         presentError = null;
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       if (presentError) {
         const err = presentError;
@@ -4151,8 +5153,7 @@ export function createAirGameBoot(input = {}) {
         if (disposed) {
           presentError = null;
           const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-          boot.lastFrame = aborted;
-          return aborted;
+          return publishLastFrame(aborted, null, tickStartMs);
         }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
@@ -4220,8 +5221,7 @@ export function createAirGameBoot(input = {}) {
         }
         gameClockHeldTicks = 0;
       }
-      boot.lastFrame = result;
-      return result;
+      return publishLastFrame(result, assemblyResult, tickStartMs);
     } catch (err) {
       const wrapped = isAirWebBootError(err)
         ? err
@@ -4229,8 +5229,7 @@ export function createAirGameBoot(input = {}) {
       if (disposed) {
         presentError = null;
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts });
       const failure = {
@@ -4244,10 +5243,11 @@ export function createAirGameBoot(input = {}) {
         error: wrapped.message,
         code: wrapped.code,
       };
-      boot.lastFrame = failure;
+      publishLastFrame(failure, null, tickStartMs);
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
     } finally {
+      phaseTickActive = false;
       // M810: close the split-drain window so a stray drawPlan outside this
       // tick (resize layout passes, manual renderer calls) can never consume
       // the next tick's game queue through a stale deferred drain.
@@ -4268,6 +5268,10 @@ export function createAirGameBoot(input = {}) {
 
   function cleanupResources() {
     const errors = [];
+    phaseTickActive = false;
+    // Unwind boot phase-timing wrappers first (outermost last installed) so
+    // layoutFeedback / docSync / resolverEnvWrap / assembly restore in LIFO order.
+    restorePhaseTimingHooks();
     pendingResize = null;
     resizeFlushActive = false;
     const attempt = (label, fn) => {
@@ -4344,6 +5348,18 @@ export function createAirGameBoot(input = {}) {
       attempt('layout', () => layout.detach());
     }
     attempt('rendererHooks', restoreRendererHooks);
+    // M990 P1-1: restore the shared-context viewport/scissor proxy this
+    // boot installed (after renderer hooks, so no frame path can re-arm
+    // it), and detach the doc-level canvas-size hook pointing at this
+    // disposed boot.
+    attempt('canvasLetterboxProxy', restoreGlViewportProxy);
+    try {
+      if (doc && doc._canvasSizeHook && doc._canvasSizeHook.__airLetterboxHook === true) {
+        try { delete doc._canvasSizeHook; } catch { /* read-only doc host */ }
+      }
+    } catch { /* best-effort detach */ }
+    letterboxOwner = null;
+    letterboxRect = null;
     if (presenter) {
       const pr = presenter;
       presenter = null;
@@ -4555,6 +5571,19 @@ export function createAirGameBoot(input = {}) {
     }
     doc.setCanvasBackend(backend);
     boot.canvasBackend = backend;
+    // M990: canvas width/height attribute writes on virtual canvases notify
+    // the boot so the owning canvas's native backing store syncs (see
+    // onVirtualCanvasSizeWrite). Fail-soft: a document that cannot take the
+    // hook field simply never syncs.
+    try {
+      const hook = (el) => onVirtualCanvasSizeWrite(el);
+      // M990 P1-1: tagged (non-enumerable) so dispose can detach exactly
+      // this boot's hook without disturbing another owner's field.
+      try {
+        Object.defineProperty(hook, '__airLetterboxHook', { value: true, configurable: true, enumerable: false });
+      } catch { /* marker is best-effort */ }
+      doc._canvasSizeHook = hook;
+    } catch { /* read-only document host */ }
 
     // 5. Layout feedback provider
     layoutFeedback = createLayoutFeedback({
@@ -4597,6 +5626,23 @@ export function createAirGameBoot(input = {}) {
       viewport: viewportWithSafeArea(),
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
+      // M991: the window computed-style surface on live (virtual) nodes must
+      // reflect the external `<link>` cascade, not only `<style>` texts +
+      // UA/inline values. The host's computed-style service consults two
+      // lazy hooks: one adopts the assembly resolver (which owns every
+      // fetched link text in document order, media included) as soon as the
+      // assembly handle exists, and `mapComputedNode` pairs each live node
+      // with its assembly counterpart via doc-sync — the same lazy pairing
+      // the SVG style bridge uses. Until the assembly exists the service
+      // keeps its owned fallback resolver, which now also consumes the
+      // fetched `cssTexts` list via `getComputedCssTexts()` below.
+      [`get${'Computed'}StyleResolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+        ? handle.styleResolver
+        : null),
+      mapComputedNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
+        ? docSync.resolveAssemblyNode(liveNode)
+        : null),
+      getComputedCssTexts: () => cssTexts.slice(),
     };
     // M640: pin the webhost clock to the boot clock so game timers,
     // `performance.now()` and the frame tick share one instant. A caller
@@ -4780,11 +5826,58 @@ export function createAirGameBoot(input = {}) {
 
     // 11. Input bridge
     const ibExtra = isObjectLike(options.inputBridge) && !Array.isArray(options.inputBridge) ? options.inputBridge : {};
+    // M969: layout feedback returns boxes with M922's pure-translation
+    // %-shift already baked in (runtime boxes keep `resolvedTransform`).
+    // The bridge resolves the full transform matrix from the forwarded
+    // side tables and inverse-maps the pointer into the box's own space,
+    // so it must be given the PRE-transform box — otherwise a centered
+    // element shifts twice. Un-shift by the runtime box's resolved
+    // pure-translation part only (non-translation matrices never moved
+    // layout boxes); every failure path returns the rect unchanged.
+    const bootInputLayoutOf = (node) => {
+      const rect = layoutFeedback.getRect(node);
+      if (!rect || typeof rect !== 'object') return rect;
+      try {
+        const runtimeHandle = handle && typeof handle === 'object'
+          && handle.runtime && typeof handle.runtime === 'object'
+          ? handle.runtime
+          : null;
+        if (!runtimeHandle || typeof runtimeHandle.getLayoutBox !== 'function') return rect;
+        let assemblyNode = null;
+        try {
+          assemblyNode = docSync && typeof docSync.resolveAssemblyNode === 'function'
+            ? docSync.resolveAssemblyNode(node)
+            : null;
+        } catch {
+          assemblyNode = null;
+        }
+        const box = runtimeHandle.getLayoutBox(assemblyNode || node);
+        const rt = box ? box.resolvedTransform : null;
+        if (!Array.isArray(rt) || rt.length !== 6) return rect;
+        if (!(rt[0] === 1 && rt[1] === 0 && rt[2] === 0 && rt[3] === 1)) return rect;
+        const tx = Number(rt[4]);
+        const ty = Number(rt[5]);
+        if (!Number.isFinite(tx) || !Number.isFinite(ty) || (tx === 0 && ty === 0)) return rect;
+        const x = rect.x - tx;
+        const y = rect.y - ty;
+        return {
+          ...rect,
+          x,
+          y,
+          left: x,
+          top: y,
+          right: x + rect.width,
+          bottom: y + rect.height,
+        };
+      } catch {
+        return rect;
+      }
+    };
     const inputBridgeOptions = {
       doc,
       platform: bootPlatform,
       getViewport: () => readLiveViewport(),
-      getLayoutOf: (node) => layoutFeedback.getRect(node),
+      getLayoutOf: bootInputLayoutOf,
       now: () => nowMs(),
     };
     for (const key of ['clickThresholdPx', 'clickIntervalMs', 'compatMouse', 'viewportToDocument']) {
@@ -4797,6 +5890,78 @@ export function createAirGameBoot(input = {}) {
         ? deps.getStyleOf
         : (typeof ibExtra.getStyleOf === 'function' ? ibExtra.getStyleOf : null));
     inputBridgeOptions.getStyleOf = inputStyleOf || bootStyleOf;
+    // M969: forward live transform side tables to the input bridge. The
+    // bridge hit-tests the live doc, while M947 attaches
+    // `_transformSideTables` to the assembly doc only — without this
+    // forwarding, a %-translated element's StyleRecord TRANSFORM_REF
+    // resolves to its abs-only matrix and hit-testing targets the
+    // untransformed box. The getter reads the CURRENT handle on every
+    // hit-test (the bridge is created before the assembly exists), the
+    // assembly doc's attached getter wins where present (runtime/assembly
+    // merged view), then resolver live tables, then an explicit caller
+    // hook. Every source is fail-soft: absence or a throw yields null
+    // (ordinary untransformed hit-testing), never an init failure.
+    const callerSideTables = typeof options.getSideTables === 'function'
+      ? options.getSideTables
+      : (typeof deps.getSideTables === 'function'
+        ? deps.getSideTables
+        : (typeof ibExtra.getSideTables === 'function'
+          ? ibExtra.getSideTables
+          : (options.sideTables !== undefined
+            ? options.sideTables
+            : (deps.sideTables !== undefined ? deps.sideTables : ibExtra.sideTables))));
+    const bootInputSideTables = () => {
+      try {
+        const current = handle && typeof handle === 'object' ? handle : null;
+        if (current) {
+          if (typeof current.getSideTables === 'function') {
+            const tables = current.getSideTables();
+            if (tables && typeof tables === 'object') return tables;
+          }
+          const assemblyDoc = current.doc && typeof current.doc === 'object' ? current.doc : null;
+          const attached = assemblyDoc ? assemblyDoc._transformSideTables : null;
+          if (typeof attached === 'function') {
+            const tables = attached();
+            if (tables && typeof tables === 'object') return tables;
+          } else if (attached && typeof attached === 'object') {
+            return attached;
+          }
+          const resolver = current.styleResolver && typeof current.styleResolver === 'object'
+            ? current.styleResolver
+            : null;
+          const resolverTables = resolver ? resolver._tables : null;
+          if (resolverTables && typeof resolverTables === 'object') {
+            return {
+              shadows: resolverTables.shadows,
+              transforms: resolverTables.transforms,
+              gradients: resolverTables.gradients,
+              images: resolverTables.images,
+              fontFamilies: resolverTables.fontFamilies,
+              backgroundLayers: resolverTables.backgroundLayers,
+            };
+          }
+          const runtimeHandle = current.runtime && typeof current.runtime === 'object'
+            ? current.runtime
+            : null;
+          if (runtimeHandle && typeof runtimeHandle.getSideTables === 'function') {
+            const tables = runtimeHandle.getSideTables();
+            if (tables && typeof tables === 'object') return tables;
+          }
+        }
+      } catch {
+        // Fall through to the explicit caller hook / null below.
+      }
+      try {
+        const tables = typeof callerSideTables === 'function' ? callerSideTables() : callerSideTables;
+        return tables && typeof tables === 'object' ? tables : null;
+      } catch {
+        return null;
+      }
+    };
+    // Always forwarded: the getter returns null (never throws) when no
+    // source supplies tables, and a null result falls through to the
+    // bridge/hit-test live-doc `_transformSideTables` fallback.
+    inputBridgeOptions.getSideTables = bootInputSideTables;
     const createBridgeFn = typeof deps.createInputBridge === 'function' ? deps.createInputBridge : createAirInputBridge;
     try {
       inputBridge = createBridgeFn(inputBridgeOptions);
@@ -5023,6 +6188,18 @@ export function createAirGameBoot(input = {}) {
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
+    // M966: forward enriched diagnostics snapshots (finite `lastFrame.layoutMs`,
+    // `timing.bootTotalMs` / `layoutFirstMs`) to caller publishDiagnostics or the
+    // host's own publisher (`window.__audit` via BrowserHost). Never throws on
+    // enrichment failure.
+    const innerPublishDiagnostics = typeof options.publishDiagnostics === 'function'
+      ? options.publishDiagnostics
+      : (bootPlatform && typeof bootPlatform.publishDiagnostics === 'function'
+        ? (snapshot) => bootPlatform.publishDiagnostics(snapshot)
+        : null);
+    if (innerPublishDiagnostics) {
+      assemblyOptions.publishDiagnostics = (snapshot) => innerPublishDiagnostics(enrichPublishedDiagnosticsSnapshot(snapshot));
+    }
     // M640: runtime phase timing reads the boot clock so one tick instant is
     // shared with rAF drains, webhost timers and the present step. An explicit
     // caller `options.now` already feeds the clock source chain, so forwarding
@@ -5232,6 +6409,8 @@ export function createAirGameBoot(input = {}) {
         throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly failed to become ready: ${reason}`, { cause: readyResult.error || null });
       }
     }
+    installPhaseTimingHooks(handle);
+    boot.timing = buildTimingSummary(null);
     attachRuntimeResourceMap();
     refreshMediaResources({ forceSvg: true });
 
@@ -5256,6 +6435,15 @@ export function createAirGameBoot(input = {}) {
     if ((resolvedMode === 'canvas2d' || resolvedMode === 'webgl2-3d') && options.notifyResizeOnInit !== false) {
       const layoutRan = runInitialLayout();
       checkDisposed('initial-layout');
+      // M990: adopt the primary canvas + refresh the letterbox mapping now
+      // that the initial layout boxes exist (game resize listeners below may
+      // already write canvas.width/height — the size hook covers those).
+      if (resolvedMode === 'webgl2-3d') {
+        try {
+          maybeAdoptLetterboxOwner(resolveMainCanvas());
+          if (boot.screenCanvas) applyScreenCanvasSizing();
+        } catch { /* letterbox adoption is fail-soft */ }
+      }
       const resizeNotified = notifyInitialResize();
       initialLayoutInfo = {
         mode: resolvedMode,
@@ -5592,14 +6780,15 @@ export function createAirGameBoot(input = {}) {
       assembly: activeHandle ? {
         version: activeHandle.version !== undefined ? activeHandle.version : null,
         fontState: activeHandle.fontState !== undefined ? activeHandle.fontState : null,
-        stats: typeof activeHandle.getStats === 'function' ? safeCall(() => activeHandle.getStats(), null) : null,
-        diagnostics: typeof activeHandle.diagnostics === 'function' ? safeCall(() => activeHandle.diagnostics(), null) : null,
+        stats: typeof activeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null)) : null,
+        diagnostics: typeof activeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.diagnostics(), null)) : null,
       } : (boot.runtimeHandle ? {
         version: boot.runtimeHandle.version !== undefined ? boot.runtimeHandle.version : null,
         fontState: boot.runtimeHandle.fontState !== undefined ? boot.runtimeHandle.fontState : null,
-        stats: typeof boot.runtimeHandle.getStats === 'function' ? safeCall(() => boot.runtimeHandle.getStats(), null) : null,
-        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? safeCall(() => boot.runtimeHandle.diagnostics(), null) : null,
+        stats: typeof boot.runtimeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.getStats(), null)) : null,
+        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.diagnostics(), null)) : null,
       } : null),
+      timing: buildTimingSummary(null),
       errors: boot.errors.slice(),
       teardownErrors: teardownErrors.slice(),
       documentSync: boot.documentSync && typeof boot.documentSync.getStats === 'function'
@@ -5621,7 +6810,7 @@ export function createAirGameBoot(input = {}) {
         stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
       } : null,
       imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : safeCall(() => buildMediaSnapshot(), lastMediaSnapshot),
-      lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
+      lastFrame: boot.lastFrame ? { ...boot.lastFrame, timing: boot.lastFrame.timing ? { ...boot.lastFrame.timing } : buildTimingSummary(null) } : null,
     };
   }
 

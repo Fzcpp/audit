@@ -19,7 +19,9 @@
 import {
   AUX_NONE, STYLE_STRIDE_U32, STYLE_U32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
-import { normalizeRect } from './geometry.mjs';
+import {
+  clientToDocumentPoint, documentToScreenPoint, normalizeClientPoint, normalizeRect,
+} from './geometry.mjs';
 
 export const IDENTITY_TRANSFORM = Object.freeze([1, 0, 0, 1, 0, 0]);
 /** 默认 transform-origin 为盒宽/盒高的 50% 50%（CSS 默认值）。 */
@@ -400,7 +402,8 @@ export function inverseTransform(matrix) {
 function readPointInput(x, y) {
   let px = x;
   let py = y;
-  if (x && typeof x === 'object' && y === undefined) {
+  const yIsOptions = y !== null && typeof y === 'object';
+  if (x && typeof x === 'object' && (y === undefined || yIsOptions)) {
     px = x.x;
     py = x.y;
   }
@@ -421,10 +424,10 @@ export function transformPoint(matrix, x, y) {
   if (!pt) return null;
   const m = normalizeTransformMatrix(matrix);
   if (!m) return null;
-  return {
-    x: cleanZero(m[0] * pt.x + m[2] * pt.y + m[4]),
-    y: cleanZero(m[1] * pt.x + m[3] * pt.y + m[5]),
-  };
+  const outX = m[0] * pt.x + m[2] * pt.y + m[4];
+  const outY = m[1] * pt.x + m[3] * pt.y + m[5];
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: cleanZero(outX), y: cleanZero(outY) };
 }
 
 /**
@@ -438,6 +441,174 @@ export function inverseTransformPoint(matrix, x, y) {
   const inv = inverseTransform(matrix);
   if (!inv) return null;
   return transformPoint(inv, x, y);
+}
+
+function isNoneTransformString(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'none';
+}
+
+function hasPercentCoeffs(value) {
+  return value.pctW !== undefined
+    || value.pctH !== undefined
+    || value.pctX !== undefined
+    || value.pctY !== undefined;
+}
+
+function pointOptions(options, y) {
+  const yOpts = y !== null && typeof y === 'object' && !Array.isArray(y) ? y : null;
+  const opts = options !== null && typeof options === 'object' ? options : {};
+  return yOpts ? { ...yOpts, ...opts } : opts;
+}
+
+function boxTransformParams(box, transform, options) {
+  const rect = normalizeRect(box);
+  if (!rect) return null;
+  const opts = options && typeof options === 'object' ? options : {};
+  const parseOpts = { ...opts, boxWidth: rect.width, boxHeight: rect.height };
+  let matrixRaw = transform;
+  let originRaw = opts.origin !== undefined ? opts.origin : opts.transformOrigin;
+  try {
+    if (
+      transform
+      && typeof transform === 'object'
+      && !isArrayLike(transform)
+    ) {
+      if (transform.transform !== undefined) {
+        matrixRaw = transform.transform;
+        if (transform.origin !== undefined) originRaw = transform.origin;
+        else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
+      } else if (transform.matrix !== undefined && !hasPercentCoeffs(transform)) {
+        matrixRaw = transform.matrix;
+        if (transform.origin !== undefined) originRaw = transform.origin;
+        else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
+      } else if (transform.origin !== undefined || transform.transformOrigin !== undefined) {
+        originRaw = transform.origin !== undefined ? transform.origin : transform.transformOrigin;
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (matrixRaw === null || matrixRaw === undefined || isNoneTransformString(matrixRaw)) {
+    return { rect, docMatrix: IDENTITY_TRANSFORM.slice(), scroll: opts.scroll };
+  }
+  const matrix = normalizeTransformMatrix(matrixRaw, parseOpts);
+  if (!matrix) return null;
+  if (isIdentityTransform(matrix)) {
+    return { rect, docMatrix: IDENTITY_TRANSFORM.slice(), scroll: opts.scroll };
+  }
+  const docMatrix = composeTransformMatrix(
+    matrix,
+    originRaw === undefined ? null : originRaw,
+    rect,
+  );
+  if (!docMatrix) return null;
+  return { rect, docMatrix, scroll: opts.scroll };
+}
+
+/**
+ * 元素局部坐标（未变换布局盒空间）→ 文档坐标：经盒文档矩阵 D（与绘制/命中同一矩阵）。
+ * 无变换/恒等矩阵（含 CSS 字符串 `'none'`，与 `getHitRect` 同口径）时按布局盒原点平移；
+ * 奇异/非法返回 null（绝不返回 NaN 点）。`options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
+ * @param {any} box 布局盒（文档坐标，任意 `normalizeRect` 可识别形态）
+ * @param {any} transform 矩阵、CSS 字符串、`{matrix, pctW, pctH}` 记录或 `{matrix|transform, origin|transformOrigin}` 描述符
+ * @param {number|{x:number,y:number}} x
+ * @param {number|{ origin?: any, transformOrigin?: any, scroll?: any }} [y]
+ * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
+ * @returns {{x:number,y:number}|null}
+ */
+export function localToDocumentPoint(box, transform, x, y, options = {}) {
+  const pt = readPointInput(x, y);
+  if (!pt) return null;
+  const params = boxTransformParams(box, transform, pointOptions(options, y));
+  if (!params) return null;
+  return transformPoint(params.docMatrix, {
+    x: params.rect.x + pt.x,
+    y: params.rect.y + pt.y,
+  });
+}
+
+/**
+ * 文档坐标 → 元素局部坐标（未变换布局盒空间）：经 D 的逆映射回布局盒坐标再减盒原点，
+ * 与 hit-test 的逆映射判定同口径。无变换/恒等矩阵时仅减盒原点；奇异/非法返回 null。
+ * `options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
+ * @param {any} box
+ * @param {any} transform
+ * @param {number|{x:number,y:number}} x
+ * @param {number|{ origin?: any, transformOrigin?: any, scroll?: any }} [y]
+ * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
+ * @returns {{x:number,y:number}|null}
+ */
+export function documentToLocalPoint(box, transform, x, y, options = {}) {
+  const pt = readPointInput(x, y);
+  if (!pt) return null;
+  const params = boxTransformParams(box, transform, pointOptions(options, y));
+  if (!params) return null;
+  const docPt = inverseTransformPoint(params.docMatrix, pt.x, pt.y);
+  if (!docPt) return null;
+  const outX = docPt.x - params.rect.x;
+  const outY = docPt.y - params.rect.y;
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: cleanZero(outX), y: cleanZero(outY) };
+}
+
+/**
+ * 元素局部坐标 → 屏幕（客户区）坐标：先到文档坐标，再减滚动偏移（`page = client + scroll`）。
+ * `options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
+ * @param {any} box
+ * @param {any} transform
+ * @param {number|{x:number,y:number}} x
+ * @param {number|{ origin?: any, transformOrigin?: any, scroll?: any }} [y]
+ * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
+ * @returns {{x:number,y:number}|null}
+ */
+export function localToScreenPoint(box, transform, x, y, options = {}) {
+  const effOpts = pointOptions(options, y);
+  const docPt = localToDocumentPoint(box, transform, x, y, effOpts);
+  if (!docPt) return null;
+  return documentToScreenPoint(docPt, effOpts.scroll);
+}
+
+/**
+ * 屏幕（客户区）坐标 → 元素局部坐标：先加滚动偏移到文档坐标，再经 D 逆映射回局部空间。
+ * 输入可为 `(box, transform, clientX, clientY, opts)` 或 `(box, transform, {clientX, clientY}, opts)`
+ * / `(box, transform, {pageX, pageY}, opts)`；`x/y` 字段按文档坐标原样处理（不加滚动）。
+ * `options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
+ * @param {any} box
+ * @param {any} transform
+ * @param {number|{clientX?:number,clientY?:number,pageX?:number,pageY?:number,x?:number,y?:number}} x
+ * @param {number|{origin?: any, transformOrigin?: any, scroll?: any}} [y]
+ * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
+ * @returns {{x:number,y:number}|null}
+ */
+export function screenToLocalPoint(box, transform, x, y, options = {}) {
+  const effOpts = pointOptions(options, y);
+  let docPt = null;
+  if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
+    docPt = normalizeClientPoint(x, effOpts.scroll);
+  } else if (typeof x === 'number' && typeof y === 'number') {
+    docPt = clientToDocumentPoint(x, y, effOpts.scroll);
+  } else {
+    return null;
+  }
+  if (!docPt) return null;
+  return documentToLocalPoint(box, transform, docPt.x, docPt.y, effOpts);
+}
+
+/**
+ * 元素局部偏移量（即指针事件的 offsetX/offsetY）：屏幕/客户坐标经逆变换后的局部坐标。
+ * 与 `screenToLocalPoint` 同口径；命中盒内返回的偏移落在 `[0, width) × [0, height)`（半开）。
+ * @param {any} box
+ * @param {any} transform
+ * @param {any} point
+ * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
+ * @returns {{x:number,y:number}|null}
+ */
+export function offsetPointOf(box, transform, point, options = {}) {
+  if (!point || typeof point !== 'object') return null;
+  const opts = options && typeof options === 'object' ? options : {};
+  const docPt = normalizeClientPoint(point, opts.scroll);
+  if (!docPt) return null;
+  return documentToLocalPoint(box, transform, docPt.x, docPt.y, opts);
 }
 
 function parseOriginToken(token, axis, width, height) {

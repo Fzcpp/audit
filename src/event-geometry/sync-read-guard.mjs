@@ -129,6 +129,7 @@ export function createSyncReadGuard(options = {}) {
     apiCounts: Object.create(null),
   };
   const flushHistory = [];
+  let readDepth = 0;
 
   function unwrap(target) {
     let current = target;
@@ -385,11 +386,19 @@ export function createSyncReadGuard(options = {}) {
     if (flushHistory.length > HISTORY_LIMIT) flushHistory.splice(0, flushHistory.length - HISTORY_LIMIT);
 
     if (metricsSink && typeof metricsSink === 'object') {
-      if (typeof metricsSink.recordSyncFlush === 'function') {
-        metricsSink.recordSyncFlush({ reason: SYNC_FLUSH_REASON, trigger, api: apiName, instanceId, durationMs });
+      try {
+        if (typeof metricsSink.recordSyncFlush === 'function') {
+          metricsSink.recordSyncFlush({ reason: SYNC_FLUSH_REASON, trigger, api: apiName, instanceId, durationMs });
+        }
+      } catch {
+        // metrics hooks must never break a read that already flushed fresh
       }
-      if (typeof metricsSink.onSyncFlush === 'function') {
-        metricsSink.onSyncFlush(SYNC_FLUSH_REASON, { trigger, api: apiName, instanceId });
+      try {
+        if (typeof metricsSink.onSyncFlush === 'function') {
+          metricsSink.onSyncFlush(SYNC_FLUSH_REASON, { trigger, api: apiName, instanceId });
+        }
+      } catch {
+        // metrics hooks must never break a read that already flushed fresh
       }
     }
     mirrorMetricsToSink();
@@ -402,17 +411,27 @@ export function createSyncReadGuard(options = {}) {
     const decision = evaluateNeed(resolved);
     stats.readCount += 1;
     if (decision.need) {
+      // Depth is tracked by runGuardedRead at the public entry point, so
+      // it already reads >=1 here during the flush-critical section.
       performSyncFlush(resolved, apiName, decision.trigger);
       return { ...resolved, flushed: true, trigger: decision.trigger };
     }
     stats.cleanReadHits += 1;
     stats.lastApi = apiName;
     if (metricsSink && typeof metricsSink === 'object') {
-      if (typeof metricsSink.recordCleanRead === 'function') {
-        metricsSink.recordCleanRead({ api: apiName, instanceId: resolved.instanceId });
+      try {
+        if (typeof metricsSink.recordCleanRead === 'function') {
+          metricsSink.recordCleanRead({ api: apiName, instanceId: resolved.instanceId });
+        }
+      } catch {
+        // metrics hooks must never break a clean read
       }
-      if (typeof metricsSink.onCleanRead === 'function') {
-        metricsSink.onCleanRead({ api: apiName, instanceId: resolved.instanceId });
+      try {
+        if (typeof metricsSink.onCleanRead === 'function') {
+          metricsSink.onCleanRead({ api: apiName, instanceId: resolved.instanceId });
+        }
+      } catch {
+        // metrics hooks must never break a clean read
       }
     }
     mirrorMetricsToSink();
@@ -474,6 +493,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function getBoundingClientRect(target, options = {}) {
+    return runGuardedRead(() => getBoundingClientRectImpl(target, options));
+  }
+
+  function getBoundingClientRectImpl(target, options = {}) {
     const prep = prepare(target, 'getBoundingClientRect');
     const ctx = { api: 'getBoundingClientRect', instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     if (typeof readNativeRect === 'function') {
@@ -495,6 +518,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function getClientRects(target) {
+    return runGuardedRead(() => getClientRectsImpl(target));
+  }
+
+  function getClientRectsImpl(target) {
     const prep = prepare(target, 'getClientRects');
     const ctx = { api: 'getClientRects', instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     const customReader = typeof options.readNativeClientRects === 'function' ? options.readNativeClientRects : null;
@@ -540,6 +567,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function readNumericProp(target, prop) {
+    return runGuardedRead(() => readNumericPropImpl(target, prop));
+  }
+
+  function readNumericPropImpl(target, prop) {
     const prep = prepare(target, prop);
     const ctx = { api: prop, prop, instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     if (SCROLL_NAMES.has(prop)) {
@@ -598,6 +629,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function ensureFresh(target, info = {}) {
+    return runGuardedRead(() => ensureFreshImpl(target, info));
+  }
+
+  function ensureFreshImpl(target, info = {}) {
     const apiName = (info && (info.api || info.apiName)) || 'ensureFresh';
     let explicitId = info && (info.instanceId !== undefined && info.instanceId !== null ? info.instanceId : null);
     if (explicitId === null && (target === undefined || target === null) && info && Array.isArray(info.instanceIds) && info.instanceIds.length === 1) {
@@ -647,6 +682,17 @@ export function createSyncReadGuard(options = {}) {
     return out;
   }
 
+  function runGuardedRead(fn) {
+    readDepth += 1;
+    try {
+      return fn();
+    } finally {
+      // Clamp at 0: resetMetrics() may run mid-read from a flush-driven
+      // callback, and its finally must never drive depth negative.
+      readDepth = Math.max(0, readDepth - 1);
+    }
+  }
+
   function readGuarded(target, name, ...args) {
     switch (name) {
       case 'getBoundingClientRect': return guard.getBoundingClientRect(target, ...args);
@@ -660,19 +706,48 @@ export function createSyncReadGuard(options = {}) {
   function install(target, installOptions = {}) {
     if (!isObject(target)) throw new TypeError('SyncReadGuard.install: target must be an object');
     const names = Array.isArray(installOptions.names) ? installOptions.names : GUARDED_GEOMETRY_NAMES;
+    const previous = installedOriginals.get(target);
     const originals = new Map();
     for (const name of names) {
+      if (previous && previous.has(name)) {
+        originals.set(name, previous.get(name));
+        continue;
+      }
       if (!originals.has(name)) {
         originals.set(name, Object.prototype.hasOwnProperty.call(target, name)
           ? Object.getOwnPropertyDescriptor(target, name)
           : null);
       }
-      const desc = Object.assign({}, getDescriptor(name), {
-        enumerable: installOptions.enumerable !== undefined ? Boolean(installOptions.enumerable) : true,
-      });
-      Object.defineProperty(target, name, desc);
     }
-    installedOriginals.set(target, originals);
+    const applied = [];
+    try {
+      for (const name of names) {
+        const desc = Object.assign({}, getDescriptor(name), {
+          enumerable: installOptions.enumerable !== undefined ? Boolean(installOptions.enumerable) : true,
+        });
+        Object.defineProperty(target, name, desc);
+        applied.push(name);
+      }
+    } catch (err) {
+      for (let i = applied.length - 1; i >= 0; i -= 1) {
+        const name = applied[i];
+        try {
+          const orig = originals.get(name);
+          if (orig) Object.defineProperty(target, name, orig);
+          else delete target[name];
+        } catch {
+          // best-effort rollback of the names applied before the failure
+        }
+      }
+      if (previous) installedOriginals.set(target, previous);
+      else installedOriginals.delete(target);
+      throw err;
+    }
+    const merged = previous ? new Map(previous) : new Map();
+    for (const [name, desc] of originals) {
+      if (!merged.has(name)) merged.set(name, desc);
+    }
+    installedOriginals.set(target, merged);
     try {
       Object.defineProperty(target, '__syncReadGuardInstalled', { value: true, configurable: true, enumerable: false });
     } catch {
@@ -684,12 +759,15 @@ export function createSyncReadGuard(options = {}) {
   function uninstall(target) {
     if (!isObject(target) || !installedOriginals.has(target)) return false;
     const originals = installedOriginals.get(target);
-    for (const [name, desc] of originals.entries()) {
-      if (desc) Object.defineProperty(target, name, desc);
-      else delete target[name];
+    try {
+      for (const [name, desc] of originals.entries()) {
+        if (desc) Object.defineProperty(target, name, desc);
+        else delete target[name];
+      }
+    } finally {
+      try { delete target.__syncReadGuardInstalled; } catch { /* marker is optional */ }
+      installedOriginals.delete(target);
     }
-    delete target.__syncReadGuardInstalled;
-    installedOriginals.delete(target);
     return true;
   }
 
@@ -757,6 +835,7 @@ export function createSyncReadGuard(options = {}) {
       };
     },
     get flushHistory() { return flushHistory.slice(); },
+    get readDepth() { return readDepth; },
     getBoundingClientRect,
     getClientRects,
     offsetWidth: (target) => readNumericProp(target, 'offsetWidth'),
@@ -794,6 +873,10 @@ export function createSyncReadGuard(options = {}) {
     getDescriptor,
     descriptors,
     resetMetrics() {
+      // Zero depth only when idle: sections already on the stack hold
+      // outstanding increments whose finally blocks will unwind them;
+      // zeroing here would drive depth negative (clamped regardless).
+      if (readDepth <= 0) readDepth = 0;
       stats.syncFlushCount = 0;
       stats.cleanReadHits = 0;
       stats.readCount = 0;

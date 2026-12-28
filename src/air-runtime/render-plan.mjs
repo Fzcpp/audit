@@ -874,6 +874,177 @@ function normalizeRadius(value) {
   return ZERO4.slice();
 }
 
+// M992: box-relative border-radius resolution. The packed StyleRecord stores
+// radius slots as plain px floats (the air-style resolver resolves `%` against
+// the viewport width, so `border-radius: 50%` on a 42px box written into a
+// 1000px viewport lands as 500px), while plain resolved styles may still carry
+// the raw declaration (`borderRadius: '50%'`, slash-elliptical forms, per-corner
+// longhands). Corner radii are CSS-relative to the element's own border box
+// (horizontal % of width, vertical % of height); the item radius contract is
+// four scalar radii (one per corner, circle SDF in the shader), so elliptical
+// pairs collapse to their smaller axis after the CSS Backgrounds corner-overlap
+// scaling (no side's two adjacent radii may exceed the side length).
+function expandRadiusQuad(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0 || tokens.length > 4) return null;
+  if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
+  if (tokens.length === 2) return [tokens[0], tokens[1], tokens[0], tokens[1]];
+  if (tokens.length === 3) return [tokens[0], tokens[1], tokens[2], tokens[1]];
+  return tokens.slice();
+}
+
+function parseRadiusLengthToken(token, percentBase, lengthCtx) {
+  const t = String(token).trim().toLowerCase();
+  if (t === '') return null;
+  if (t === '0') return 0;
+  let len = null;
+  try {
+    len = parseLength(t);
+  } catch (_radiusLengthError) {
+    return null;
+  }
+  if (!len) return null;
+  const needsBase = len.unit === '%'
+    || (len.unit === 'calc' && typeof len.expression === 'string' && len.expression.includes('%'));
+  if (needsBase && !(percentBase > 0)) return null;
+  let px = null;
+  try {
+    px = resolveLength(len, { ...(lengthCtx || {}), percentBase });
+  } catch (_radiusResolveError) {
+    return null;
+  }
+  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+}
+
+// Returns [[rx, ry] x TL, TR, BR, BL] in px, or null when the raw value is
+// absent/malformed (callers then fall back to the numeric radius slots).
+function parseBorderRadiusRaw(raw, boxWidth, boxHeight, lengthCtx) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    const v = Math.max(0, finiteOr(raw, 0));
+    return [[v, v], [v, v], [v, v], [v, v]];
+  }
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length !== 4) return null;
+    const pairs = [];
+    for (let i = 0; i < 4; i += 1) {
+      const corner = raw[i];
+      let pair = null;
+      if (Array.isArray(corner) || ArrayBuffer.isView(corner)) {
+        if (corner.length === 2) {
+          const hx = parseRadiusLengthToken(corner[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(corner[1], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        }
+      } else if (typeof corner === 'number') {
+        const v = Math.max(0, finiteOr(corner, 0));
+        pair = [v, v];
+      } else if (typeof corner === 'string') {
+        const toks = splitValueTokens(corner.trim());
+        if (toks.length === 1) {
+          const hx = parseRadiusLengthToken(toks[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(toks[0], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        } else if (toks.length === 2) {
+          const hx = parseRadiusLengthToken(toks[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(toks[1], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        }
+      }
+      if (!pair) return null;
+      pairs.push(pair);
+    }
+    return pairs;
+  }
+  if (typeof raw === 'object') {
+    if (Array.isArray(raw.corners)) return parseBorderRadiusRaw(raw.corners, boxWidth, boxHeight, lengthCtx);
+    return null;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (text === '') return null;
+  if (text === '0') return [[0, 0], [0, 0], [0, 0], [0, 0]];
+  let slashParts = null;
+  try {
+    slashParts = splitTopLevel(text, '/');
+  } catch (_radiusSplitError) {
+    return null;
+  }
+  if (!slashParts || slashParts.length > 2) return null;
+  let hTokens = null;
+  let vTokens = null;
+  try {
+    hTokens = expandRadiusQuad(splitValueTokens(slashParts[0].trim()));
+    vTokens = expandRadiusQuad(splitValueTokens((slashParts.length === 2 ? slashParts[1] : slashParts[0]).trim()));
+  } catch (_radiusTokenError) {
+    return null;
+  }
+  if (!hTokens || !vTokens) return null;
+  const pairs = [];
+  for (let i = 0; i < 4; i += 1) {
+    const hx = parseRadiusLengthToken(hTokens[i], boxWidth, lengthCtx);
+    const vy = parseRadiusLengthToken(vTokens[i], boxHeight, lengthCtx);
+    if (hx === null || vy === null) return null;
+    pairs.push([hx, vy]);
+  }
+  return pairs;
+}
+
+// Raw border-radius declaration carried by a plain style / box-extras record:
+// an explicit `radiusRaw`, else a string `borderRadius` / `border-radius` /
+// string `radius`, else the four per-corner longhands as `{ corners }`. An
+// explicit numeric/array `radius` stays authoritative (returns null) so the
+// pre-existing numeric-radius path is untouched.
+function radiusRawFromStyleFields(fields) {
+  if (!fields || typeof fields !== 'object') return null;
+  if (fields.radiusRaw !== undefined && fields.radiusRaw !== null) return fields.radiusRaw;
+  if (typeof fields.radius === 'number' || Array.isArray(fields.radius) || ArrayBuffer.isView(fields.radius)) return null;
+  if (typeof fields.radius === 'string' && fields.radius.trim() !== '') return fields.radius;
+  const shorthand = typeof fields.borderRadius === 'string' ? fields.borderRadius
+    : (typeof fields['border-radius'] === 'string' ? fields['border-radius'] : null);
+  if (shorthand !== null && shorthand.trim() !== '') return shorthand;
+  const corners = [
+    fields.borderTopLeftRadius !== undefined ? fields.borderTopLeftRadius : fields['border-top-left-radius'],
+    fields.borderTopRightRadius !== undefined ? fields.borderTopRightRadius : fields['border-top-right-radius'],
+    fields.borderBottomRightRadius !== undefined ? fields.borderBottomRightRadius : fields['border-bottom-right-radius'],
+    fields.borderBottomLeftRadius !== undefined ? fields.borderBottomLeftRadius : fields['border-bottom-left-radius'],
+  ];
+  if (corners.some((value) => value !== undefined && value !== null)) return { corners };
+  return null;
+}
+
+function effectiveScalarRadii(pairs, boxWidth, boxHeight) {
+  const w = Math.max(0, finiteOr(boxWidth, 0));
+  const h = Math.max(0, finiteOr(boxHeight, 0));
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  const [tl, tr, br, bl] = pairs;
+  let f = 1;
+  const sides = [
+    [tl[0] + tr[0], w],
+    [tr[1] + br[1], h],
+    [br[0] + bl[0], w],
+    [bl[1] + tl[1], h],
+  ];
+  for (const [sum, side] of sides) {
+    if (sum > side) f = Math.min(f, side / sum);
+  }
+  return pairs.map(([rx, ry]) => Math.max(0, Math.min(rx * f, ry * f)));
+}
+
+// Effective scalar corner radii for one painted box: a raw declaration wins
+// (resolved against this box), otherwise the numeric slots are clamped by the
+// same corner-overlap rule so a viewport-resolved 500px slot on a 42px box (or
+// a genuine 100px pill) paints as the 21px pill radius the box allows.
+function resolveBoxRadius(style, rect, lengthCtx) {
+  if (!style) return ZERO4.slice();
+  const w = rect ? Math.max(0, finiteOr(rect.w, 0)) : 0;
+  const h = rect ? Math.max(0, finiteOr(rect.h, 0)) : 0;
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  const rawPairs = parseBorderRadiusRaw(style.radiusRaw, w, h, lengthCtx);
+  if (rawPairs) return effectiveScalarRadii(rawPairs, w, h);
+  const base = normalizeRadius(style.radius);
+  return effectiveScalarRadii(base.map((v) => [v, v]), w, h);
+}
+
 function matrixRecordCoeffs(raw) {
   if (!raw || typeof raw !== 'object') return false;
   try {
@@ -942,6 +1113,7 @@ function defaultNormalizedStyle() {
     borderWidth: 0,
     borderStyle: BORDER_STYLE.NONE,
     radius: [0, 0, 0, 0],
+    radiusRaw: null,
     opacity: 1,
     zIndex: 0,
     display: DISPLAY.BLOCK,
@@ -1051,6 +1223,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BR), 0)),
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BL), 0)),
     ],
+    // M992: a raw border-radius declaration on the style/extras wins at paint
+    // time (resolved against the element box in resolveBoxRadius); the f32
+    // slots above only carry already-resolved px (viewport-based for `%`).
+    radiusRaw: radiusRawFromStyleFields(extras),
     opacity: clamp01(f(STYLE_U32.OPACITY)),
     zIndex: i32(STYLE_U32.Z_INDEX),
     display: u(STYLE_U32.DISPLAY),
@@ -1665,32 +1841,104 @@ function parseDecorationColorToken(token, currentColor) {
   return direct || undefined;
 }
 
-function parseDecorationLengthToken(token, fontSize, rootFontSize) {
-  if (typeof token === 'number') return Number.isFinite(token) ? Math.max(0, token) : null;
-  if (typeof token !== 'string') return null;
-  const t = token.trim().toLowerCase();
-  if (!t || t === 'auto') return null;
-  const len = parseLength(t);
-  if (!len) return null;
-  const px = resolveLength(len, {
-    parentFontSize: fontSize,
-    rootFontSize,
-    percentBase: fontSize,
-  });
-  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+const DECORATION_META = Symbol('textDecorationMeta');
+
+function stripImportantSuffix(text) {
+  return typeof text === 'string' ? text.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
+function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {}) {
+  const allowNegative = options && options.allowNegative === true;
+  let value = null;
+  if (typeof token === 'number') {
+    value = Number.isFinite(token) ? token : null;
+  } else if (typeof token === 'string') {
+    const t = stripImportantSuffix(token).toLowerCase();
+    if (!t || t === 'auto' || t === 'from-font') return null;
+    const len = parseLength(t);
+    if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+    value = resolveLength(len, {
+      parentFontSize: fontSize,
+      rootFontSize,
+      percentBase: fontSize,
+    });
+  }
+  if (value === null || !Number.isFinite(value)) return null;
+  if (!allowNegative && value < 0) return null;
+  return value;
+}
+
+function parseDecorationThicknessValue(value, fontSize, rootFontSize) {
+  if (typeof value === 'string') {
+    const t = stripImportantSuffix(value).toLowerCase();
+    if (t === 'from-font') return 'from-font';
+    if (!t || t === 'auto') return null;
+  }
+  const px = parseDecorationLengthToken(value, fontSize, rootFontSize, { allowNegative: false });
+  return px === null ? null : px;
+}
+
+function withDecorationMeta(record, meta) {
+  if (!record || typeof record !== 'object') return record;
+  if (meta && Object.keys(meta).length > 0) {
+    try {
+      Object.defineProperty(record, DECORATION_META, {
+        value: meta,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    } catch (_e) { /* non-fatal */ }
+  }
+  return record;
+}
+
+function decorationMetaOf(record) {
+  if (!record || typeof record !== 'object') return null;
+  try {
+    return record[DECORATION_META] || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function applyDeclarationText(text, onProperty) {
+  if (typeof text !== 'string' || typeof onProperty !== 'function') return;
+  for (const part of splitTopLevel(text, ';')) {
+    let colon = -1;
+    let depth = 0;
+    let quote = null;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') depth += 1;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ':' && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    let prop = part.slice(0, colon).trim().toLowerCase().replace(/\s+/g, '');
+    if (!prop) continue;
+    if (prop === 'textdecoration') prop = 'text-decoration';
+    else if (prop === 'textdecorationline') prop = 'text-decoration-line';
+    else if (prop === 'textdecorationstyle') prop = 'text-decoration-style';
+    else if (prop === 'textdecorationcolor') prop = 'text-decoration-color';
+    else if (prop === 'textdecorationthickness') prop = 'text-decoration-thickness';
+    else if (prop === 'textunderlineoffset') prop = 'text-underline-offset';
+    onProperty(prop, stripImportantSuffix(part.slice(colon + 1)));
+  }
 }
 
 /**
  * Pure: normalize a `text-decoration` declaration set into the runtime record
- * `{ lines, style, color, thickness, offset }` (M850; `color: null` = currentColor,
- * `thickness` / `offset`: resolved px or null for auto). Reads, in order: a pre-shaped
- * record (`{ lines, style, ... }` — a non-empty `lines` array wins outright), the
- * `text-decoration` shorthand (line keywords, a style keyword, a color token, a thickness
- * token; `none` alone yields no lines), and the `textDecorationLine` / `textDecorationStyle` /
- * `textDecorationColor` / `textDecorationThickness` / `textUnderlineOffset` longhands
- * (camelCase or kebab keys, multi-token line lists accepted). `options` supplies
- * `{ fontSize, rootFontSize, currentColor }` for length/color resolution. Returns null when
- * no line keyword is present or the input is unusable; never throws on hostile getters.
+ * `{ lines, style, color, thickness, offset }` (`color: null` = currentColor,
+ * `thickness`: resolved px, `'from-font'`, or null for auto; `offset`: resolved px
+ * or null for auto). Accepts shorthand strings (including `none` alone), declaration
+ * strings (`text-decoration-line: ...`), pre-shaped `{ lines }` records, and longhand
+ * fields (camelCase or kebab; longhands win over shorthand as in the CSS cascade).
  */
 export function normalizeTextDecoration(raw, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -1701,141 +1949,238 @@ export function normalizeTextDecoration(raw, options = {}) {
     if (raw === null || raw === undefined) return null;
     const linesFound = new Set();
     let style = 'solid';
-    let styleSeen = false;
     let color = null;
     let thickness = null;
     let offset = null;
+    let explicitColor = false;
+    let explicitThickness = false;
+    let colorInitial = false;
+    let linesReset = false;
+
+    const resetInitial = () => {
+      style = 'solid';
+      color = null;
+      thickness = null;
+      offset = null;
+      explicitColor = true;
+      colorInitial = true;
+      explicitThickness = false;
+    };
+    const applyColorToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        color = null;
+        explicitColor = true;
+        colorInitial = true;
+        return;
+      }
+      if (low === 'inherit') return;
+      if (low === 'currentcolor') {
+        color = currentColor ? currentColor.slice(0, 4) : null;
+        explicitColor = true;
+        colorInitial = false;
+        return;
+      }
+      if (typeof value === 'string') {
+        const parsedColor = parseDecorationColorToken(value, currentColor);
+        if (parsedColor !== undefined) {
+          color = parsedColor;
+          explicitColor = true;
+          colorInitial = false;
+        }
+      } else {
+        const normalizedColor = normalizeColor4(value, null);
+        if (normalizedColor) {
+          color = normalizedColor;
+          explicitColor = true;
+          colorInitial = false;
+        }
+      }
+    };
+    const applyThicknessToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'auto' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        thickness = null;
+        explicitThickness = true;
+        return;
+      }
+      const parsed = parseDecorationThicknessValue(value, fontSize, rootFontSize);
+      if (parsed !== null) {
+        thickness = parsed;
+        explicitThickness = true;
+      }
+    };
+    const applyOffsetToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'auto' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        offset = null;
+        return;
+      }
+      const parsed = parseDecorationLengthToken(value, fontSize, rootFontSize, { allowNegative: true });
+      if (parsed !== null) offset = parsed;
+    };
     const addLineToken = (token) => {
       if (typeof token !== 'string') return;
       const t = token.trim().toLowerCase();
-      if (TEXT_DECORATION_LINES.includes(t)) linesFound.add(t);
+      if (TEXT_DECORATION_LINES.includes(t)) {
+        linesFound.add(t);
+        linesReset = false;
+      }
+    };
+    const applyLineList = (value) => {
+      if (typeof value === 'string') {
+        const tokens = splitValueTokens(stripImportantSuffix(value));
+        const lowAll = tokens.map((t) => t.trim().toLowerCase()).filter(Boolean);
+        if (lowAll.includes('none') || lowAll.includes('initial') || lowAll.includes('unset') || lowAll.includes('revert')) {
+          linesFound.clear();
+          linesReset = true;
+          return;
+        }
+        for (const low of lowAll) addLineToken(low);
+      } else if (Array.isArray(value)) {
+        linesFound.clear();
+        for (const entry of value) addLineToken(entry);
+      }
+    };
+    const applyStyleToken = (value) => {
+      if (typeof value !== 'string') return;
+      const low = stripImportantSuffix(value).toLowerCase();
+      if (TEXT_DECORATION_STYLES.includes(low)) style = low;
+      else if (low === 'initial' || low === 'unset') style = 'solid';
     };
     const applyShorthand = (value) => {
       if (typeof value !== 'string') return;
-      const resetColor = !color;
-      let tokens = [];
-      try {
-        tokens = splitValueTokens(value);
-      } catch (_e) {
+      const cleaned = stripImportantSuffix(value);
+      const lowTrim = cleaned.toLowerCase();
+      if (lowTrim === 'none') {
+        linesFound.clear();
+        linesReset = true;
+        return;
+      }
+      if (lowTrim === 'initial' || lowTrim === 'unset' || lowTrim === 'revert' || lowTrim === 'revert-layer') {
+        linesFound.clear();
+        linesReset = true;
+        resetInitial();
+        return;
+      }
+      const tokens = splitValueTokens(cleaned);
+      if (tokens.some((t) => t.trim().toLowerCase() === 'none')) {
+        linesFound.clear();
+        linesReset = true;
         return;
       }
       for (const token of tokens) {
         const t = token.trim();
         if (!t) continue;
         const low = t.toLowerCase();
-        if (low === 'none') continue;
         if (TEXT_DECORATION_LINES.includes(low)) {
           linesFound.add(low);
+          linesReset = false;
           continue;
         }
         if (TEXT_DECORATION_STYLES.includes(low)) {
           style = low;
-          styleSeen = true;
           continue;
         }
-        if (low === 'auto') continue;
+        if (low === 'auto' || low === 'from-font') {
+          applyThicknessToken(low);
+          continue;
+        }
+        if (low === 'initial' || low === 'unset') {
+          color = null;
+          explicitColor = true;
+          colorInitial = true;
+          thickness = null;
+          continue;
+        }
         const parsedColor = parseDecorationColorToken(t, currentColor);
-        if (parsedColor !== undefined) {
-          color = parsedColor;
+        if (parsedColor !== undefined || low === 'currentcolor') {
+          applyColorToken(low === 'currentcolor' ? 'currentcolor' : t);
           continue;
         }
-        const parsedLength = parseDecorationLengthToken(t, fontSize, rootFontSize);
-        if (parsedLength !== null) thickness = parsedLength;
+        const parsedLength = parseDecorationLengthToken(t, fontSize, rootFontSize, { allowNegative: false });
+        if (parsedLength !== null) {
+          thickness = parsedLength;
+          explicitThickness = true;
+        }
       }
-      void resetColor;
+    };
+    const applyPreset = (obj) => {
+      for (const entry of obj.lines) addLineToken(entry);
+      if (linesFound.size === 0 && obj.line !== undefined) addLineToken(obj.line);
+      const presetStyle = obj.textDecorationStyle !== undefined ? obj.textDecorationStyle
+        : (obj['text-decoration-style'] !== undefined ? obj['text-decoration-style'] : obj.style);
+      applyStyleToken(presetStyle);
+      applyColorToken(obj.color !== undefined ? obj.color
+        : (obj.textDecorationColor !== undefined ? obj.textDecorationColor : obj['text-decoration-color']));
+      applyThicknessToken(obj.textDecorationThickness !== undefined ? obj.textDecorationThickness
+        : (obj['text-decoration-thickness'] !== undefined ? obj['text-decoration-thickness'] : obj.thickness));
+      applyOffsetToken(obj.textUnderlineOffset !== undefined ? obj.textUnderlineOffset
+        : (obj['text-underline-offset'] !== undefined ? obj['text-underline-offset'] : obj.offset));
+    };
+    const applyLonghands = (obj, includeBare) => {
+      const lineValue = obj.textDecorationLine !== undefined ? obj.textDecorationLine : obj['text-decoration-line'];
+      if (lineValue !== undefined) applyLineList(lineValue);
+      const styleValue = obj.textDecorationStyle !== undefined ? obj.textDecorationStyle : obj['text-decoration-style'];
+      if (styleValue !== undefined) applyStyleToken(styleValue);
+      else if (includeBare && typeof obj.style === 'string' && TEXT_DECORATION_STYLES.includes(obj.style.trim().toLowerCase())) {
+        applyStyleToken(obj.style);
+      }
+      applyColorToken(obj.textDecorationColor !== undefined ? obj.textDecorationColor : obj['text-decoration-color']);
+      applyThicknessToken(obj.textDecorationThickness !== undefined ? obj.textDecorationThickness
+        : (obj['text-decoration-thickness'] !== undefined ? obj['text-decoration-thickness'] : obj.thickness));
+      applyOffsetToken(obj.textUnderlineOffset !== undefined ? obj.textUnderlineOffset
+        : (obj['text-underline-offset'] !== undefined ? obj['text-underline-offset'] : obj.offset));
     };
     if (typeof raw === 'string') {
-      applyShorthand(raw);
+      if (raw.indexOf(':') >= 0) {
+        applyDeclarationText(raw, (prop, value) => {
+          if (prop === 'text-decoration') applyShorthand(value);
+          else if (prop === 'text-decoration-line') applyLineList(value);
+          else if (prop === 'text-decoration-style') applyStyleToken(value);
+          else if (prop === 'text-decoration-color') applyColorToken(value);
+          else if (prop === 'text-decoration-thickness') applyThicknessToken(value);
+          else if (prop === 'text-underline-offset') applyOffsetToken(value);
+        });
+      } else {
+        applyShorthand(raw);
+      }
     } else if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
       if (Array.isArray(raw.lines) && raw.lines.length > 0) {
-        for (const entry of raw.lines) addLineToken(entry);
-        if (linesFound.size === 0 && raw.line !== undefined) addLineToken(raw.line);
-        // M871: preset records may carry the bare `style`/`textDecorationStyle`
-        // spelling or a kebab `text-decoration-style` key; longhand spellings win
-        // over the bare preset field when both ride along, and the thickness/color
-        // longhands get the same treatment below.
-        const presetStyle = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
-          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : raw.style);
-        if (typeof presetStyle === 'string' && TEXT_DECORATION_STYLES.includes(presetStyle.trim().toLowerCase())) {
-          style = presetStyle.trim().toLowerCase();
-          styleSeen = true;
-        }
-        const presetColor = raw.color !== undefined ? raw.color
-          : (raw.textDecorationColor !== undefined ? raw.textDecorationColor : raw['text-decoration-color']);
-        if (presetColor !== null && presetColor !== undefined) {
-          if (typeof presetColor === 'string') {
-            const parsedColor = parseDecorationColorToken(presetColor, currentColor);
-            if (parsedColor !== undefined) color = parsedColor;
-          } else {
-            const normalizedColor = normalizeColor4(presetColor, null);
-            if (normalizedColor) color = normalizedColor;
-          }
-        }
-        const presetThickness = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
-          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
-        if (typeof presetThickness === 'number' && Number.isFinite(presetThickness)) thickness = Math.max(0, presetThickness);
-        else if (typeof presetThickness === 'string') thickness = parseDecorationLengthToken(presetThickness, fontSize, rootFontSize);
-        const presetOffset = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
-          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
-        if (typeof presetOffset === 'number' && Number.isFinite(presetOffset)) offset = Math.max(0, presetOffset);
-        else if (typeof presetOffset === 'string') offset = parseDecorationLengthToken(presetOffset, fontSize, rootFontSize);
+        applyPreset(raw);
       } else {
-        const shorthand = raw.textDecoration !== undefined ? raw.textDecoration
-          : (raw['text-decoration'] !== undefined ? raw['text-decoration'] : undefined);
-        if (shorthand !== undefined && shorthand !== null) applyShorthand(shorthand);
-        const lineValue = raw.textDecorationLine !== undefined ? raw.textDecorationLine
-          : (raw['text-decoration-line'] !== undefined ? raw['text-decoration-line'] : undefined);
-        if (typeof lineValue === 'string') {
-          for (const token of splitValueTokens(lineValue)) addLineToken(token);
-        } else if (Array.isArray(lineValue)) {
-          for (const entry of lineValue) addLineToken(entry);
-        }
-        const styleValue = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
-          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : undefined);
-        if (typeof styleValue === 'string' && TEXT_DECORATION_STYLES.includes(styleValue.trim().toLowerCase())) {
-          style = styleValue.trim().toLowerCase();
-          styleSeen = true;
-        } else if (styleValue === undefined && typeof raw.style === 'string' && TEXT_DECORATION_STYLES.includes(raw.style.trim().toLowerCase())) {
-          // M871: bare `style` spelling on a longhand source (glyph/run records).
-          style = raw.style.trim().toLowerCase();
-          styleSeen = true;
-        }
-        const colorValue = raw.textDecorationColor !== undefined ? raw.textDecorationColor
-          : (raw['text-decoration-color'] !== undefined ? raw['text-decoration-color'] : undefined);
-        if (colorValue !== undefined && colorValue !== null) {
-          if (typeof colorValue === 'string') {
-            const parsedColor = parseDecorationColorToken(colorValue, currentColor);
-            if (parsedColor !== undefined) color = parsedColor;
-          } else {
-            const normalizedColor = normalizeColor4(colorValue, null);
-            if (normalizedColor) color = normalizedColor;
+        const shorthand = raw.textDecoration !== undefined ? raw.textDecoration : raw['text-decoration'];
+        if (shorthand !== undefined && shorthand !== null) {
+          if (typeof shorthand === 'string') applyShorthand(shorthand);
+          else if (shorthand && typeof shorthand === 'object') {
+            if (Array.isArray(shorthand.lines)) applyPreset(shorthand);
+            else if (shorthand.value !== undefined) applyShorthand(shorthand.value);
           }
         }
-        const thicknessValue = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
-          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
-        if (thicknessValue !== undefined && thicknessValue !== null) {
-          const parsedLength = parseDecorationLengthToken(thicknessValue, fontSize, rootFontSize);
-          if (parsedLength !== null) thickness = parsedLength;
-        }
-        const offsetValue = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
-          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
-        if (offsetValue !== undefined && offsetValue !== null) {
-          const parsedLength = parseDecorationLengthToken(offsetValue, fontSize, rootFontSize);
-          if (parsedLength !== null) offset = parsedLength;
-        }
+        applyLonghands(raw, true);
       }
     } else {
       return null;
     }
     if (linesFound.size === 0) return null;
-    void styleSeen;
-    return {
+    const meta = {};
+    if (linesReset) meta.noneReset = true;
+    if (Array.isArray(currentColor)) meta.originColor = currentColor.slice(0, 4);
+    if (explicitColor) {
+      meta.colorMode = colorInitial ? 'initial' : (color ? 'explicit' : 'currentcolor');
+    }
+    if (explicitThickness) meta.thicknessExplicit = true;
+    const resolvedThickness = typeof thickness === 'number' ? thickness : (thickness === 'from-font' ? 'from-font' : null);
+    return withDecorationMeta({
       lines: TEXT_DECORATION_LINES.filter((line) => linesFound.has(line)),
       style,
       color: color ? color.slice() : null,
-      thickness,
+      thickness: resolvedThickness,
       offset,
-    };
+    }, meta);
   } catch (_e) {
     return null;
   }
@@ -1843,16 +2188,20 @@ export function normalizeTextDecoration(raw, options = {}) {
 
 // M850: resolve the effective text-decoration record for one style-ish source set.
 // Priority order: a pre-shaped record (`source.textDecoration` object with lines) beats the
-// shorthand/longhand fields on the same source; the shorthand beats longhands when present.
+// shorthand/longhand fields on the same source; longhands override shorthand components.
 // `baseColor` supplies currentColor so `currentColor` tokens resolve eagerly when known.
 function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   if (!source || typeof source !== 'object') return null;
   try {
+    const fontPx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0
+      ? fontSize
+      : (isStyleRecord(source) ? Math.max(1, finiteOr(readStyleF32(source, STYLE_U32.FONT_SIZE), 16)) : Math.max(1, finiteOr(source.fontSize, 16)));
+    const rootPx = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : DEFAULT_ROOT_FONT_SIZE;
     const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
     if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {
-      return normalizeTextDecoration(record, { fontSize, rootFontSize, currentColor: baseColor });
+      return normalizeTextDecoration(record, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
     }
-    return normalizeTextDecoration(source, { fontSize, rootFontSize, currentColor: baseColor });
+    return normalizeTextDecoration(source, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
   } catch (_e) {
     return null;
   }
@@ -1860,13 +2209,18 @@ function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
 
 function cloneTextDecoration(record) {
   if (!record || typeof record !== 'object' || !Array.isArray(record.lines)) return null;
-  return {
+  const thickness = record.thickness === 'from-font'
+    ? 'from-font'
+    : (typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null);
+  const cloned = {
     lines: record.lines.slice(),
     style: typeof record.style === 'string' ? record.style : 'solid',
     color: Array.isArray(record.color) ? record.color.slice() : null,
-    thickness: typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null,
+    thickness,
     offset: typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null,
   };
+  const meta = decorationMetaOf(record);
+  return withDecorationMeta(cloned, meta ? { ...meta } : null);
 }
 
 // M871: `::selection` style record `{ backgroundColor, color }` (either channel
@@ -2767,7 +3121,7 @@ function shadowHasPercentageLength(text) {
 function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string' && (Array.isArray(raw) || ArrayBuffer.isView(raw) || typeof raw === 'object') && !Array.isArray(raw)) {
-    const norm = normalizeShadows(raw).map((layer) => ({
+    const norm = normalizeBoxShadows(raw).map((layer) => ({
       x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
     }));
     return norm;
@@ -3196,7 +3550,7 @@ export function sampleAnimatedStyle(input = {}) {
   const getStaticShadowLayers = () => {
     if (staticShadowLayers === null) {
       const raw = resolveSideRef(input.sideTables, 'shadow', style.shadowRef);
-      staticShadowLayers = raw ? normalizeShadows(raw).map((layer) => ({
+      staticShadowLayers = raw ? normalizeBoxShadows(raw).map((layer) => ({
         x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
       })) : [];
     }
@@ -3519,7 +3873,7 @@ function captureTransitionComputed(style, sideTables) {
     shadowRaw = null;
   }
   const shadow = shadowRaw
-    ? cloneTransitionShadowLayers(normalizeShadows(shadowRaw).map((layer) => ({
+    ? cloneTransitionShadowLayers(normalizeBoxShadows(shadowRaw).map((layer) => ({
       x: finiteOr(layer.x, 0),
       y: finiteOr(layer.y, 0),
       blur: Math.max(0, finiteOr(layer.blur, 0)),
@@ -4031,7 +4385,8 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (textDecoration === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
     try {
       const fontSizeHint = explicit.fontSizeHint;
-      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, null);
+      const hintColor = explicit.colorHint !== undefined ? explicit.colorHint : null;
+      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, hintColor);
     } catch (_decorationError) {
       textDecoration = null;
     }
@@ -4170,7 +4525,11 @@ export function normalizeStyle(raw, sideTables, extras) {
   const bgImageResId = s.bgImageResId !== undefined
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
-  const boxFields = mergeBoxExtrasFields(explicitBoxFieldsFromStyle(s), extras);
+  const explicitFields = explicitBoxFieldsFromStyle(s);
+  explicitFields.fontSizeHint = Math.max(1, finiteOr(s.fontSize, 16));
+  explicitFields.rootFontSizeHint = DEFAULT_ROOT_FONT_SIZE;
+  explicitFields.colorHint = normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR);
+  const boxFields = mergeBoxExtrasFields(explicitFields, extras);
   const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
   const fontFamilyStrId = refValue(s.fontFamilyStrId);
   const sideInfo = fontFamilyStrId !== null ? resolveFontFamilyInfo(sideTables, fontFamilyStrId) : { name: null, list: null, css: null };
@@ -4207,6 +4566,14 @@ export function normalizeStyle(raw, sideTables, extras) {
     borderWidth,
     borderStyle,
     radius: normalizeRadius(s.radius !== undefined ? s.radius : s.borderRadius),
+    // M992: raw declaration kept for box-relative resolution at paint time;
+    // an explicit numeric/array `radius` wins over it (see
+    // radiusRawFromStyleFields). Box extras supply it only when the style
+    // itself does not declare one.
+    radiusRaw: (() => {
+      const own = radiusRawFromStyleFields(s);
+      return own !== null ? own : radiusRawFromStyleFields(extras);
+    })(),
     opacity: clamp01(finiteOr(s.opacity, 1)),
     zIndex: exactInt(s.zIndex, 0),
     display: enumFrom(s.display, DISPLAY_BY_NAME, DISPLAY.BLOCK),
@@ -4398,6 +4765,15 @@ function normalizeShadowLayers(list) {
  *   - a grouped entry `{ boxShadow: [layer...], textShadow: [layer...] }`.
  */
 function normalizeShadows(raw) {
+  return normalizeBoxShadows(raw);
+}
+
+// M992: box-shadow layers only. A grouped side-table entry
+// (`{ boxShadow, textShadow }` — the resolver interns both lists under ONE
+// handle) yields its `boxShadow` half verbatim (empty stays empty); the
+// text-shadow half NEVER falls back into a box-shadow result. Ungrouped
+// layer lists / flat layers / tuples keep the legacy treatment.
+function normalizeBoxShadows(raw) {
   if (!raw || typeof raw !== 'object') return [];
   if (ArrayBuffer.isView(raw)) {
     const single = normalizeShadowLayer(raw);
@@ -4411,12 +4787,10 @@ function normalizeShadows(raw) {
     return single ? [single] : [];
   }
   if (Array.isArray(raw.boxShadow)) {
-    const box = normalizeShadowLayers(raw.boxShadow);
-    if (box.length > 0) return box;
+    return normalizeShadowLayers(raw.boxShadow);
   }
   if (Array.isArray(raw.textShadow)) {
-    const text = normalizeShadowLayers(raw.textShadow);
-    if (text.length > 0) return text;
+    return [];
   }
   if (raw.x === undefined && raw.y === undefined && raw.offsetX === undefined && raw.offsetY === undefined
     && raw.blur === undefined && raw.blurRadius === undefined && raw.spread === undefined && raw.color === undefined) {
@@ -4424,6 +4798,19 @@ function normalizeShadows(raw) {
   }
   const single = normalizeShadowLayer(raw);
   return single ? [single] : [];
+}
+
+// M992: text-shadow layers only (the mirror of normalizeBoxShadows): a
+// grouped entry yields its `textShadow` half; box layers never leak in.
+function normalizeTextShadowsGrouped(raw) {
+  if (!raw || typeof raw !== 'object') return [];
+  if (Array.isArray(raw.textShadow)) {
+    return normalizeTextShadowLayers(raw.textShadow);
+  }
+  if (Array.isArray(raw.boxShadow)) {
+    return [];
+  }
+  return normalizeTextShadowLayers(raw);
 }
 
 function readStopOffset(stop) {
@@ -5611,14 +5998,16 @@ function textDecorationBars(record, glyphs, fontSize) {
   const bars = [];
   if (!record || !Array.isArray(record.lines) || !Array.isArray(glyphs) || glyphs.length === 0) return bars;
   const sizePx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
-  const thickness = record.thickness !== null && record.thickness !== undefined
+  const thickness = typeof record.thickness === 'number' && Number.isFinite(record.thickness) && record.thickness > 0
     ? record.thickness
     : Math.max(1, sizePx * 0.05);
-  if (!(thickness > 0)) return bars;
+  if (!(thickness > 0) || !Number.isFinite(thickness)) return bars;
   const styleName = TEXT_DECORATION_STYLES.includes(record.style) ? record.style : 'solid';
-  const offset = record.offset !== null && record.offset !== undefined ? record.offset : null;
+  const offset = typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null;
   const pushBar = (line, x, y, w) => {
-    if (w > 0) bars.push({ rect: { x, y, w, h: thickness }, line, style: styleName, thickness });
+    if (w > 0 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w)) {
+      bars.push({ rect: { x, y, w, h: thickness }, line, style: styleName, thickness });
+    }
   };
   for (const line of record.lines) {
     if (line === 'blink') continue;
@@ -5682,13 +6071,21 @@ function textDecorationBars(record, glyphs, fontSize) {
 // M850: resolve the decoration record for one paint level. An explicitly carried raw value
 // (glyph/run) wins outright (normalizing to null = declared none, no fallback); otherwise
 // the style's normalized record, otherwise the inherited ancestor record.
+const NONE_DECORATION = Object.freeze({ lines: Object.freeze([]) });
+
 function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootFontSize, fallbackColor, inheritedRecord) {
   try {
     if (rawValue !== undefined) {
-      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor });
+      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor }) || NONE_DECORATION;
     }
     const fromStyle = cloneTextDecoration(styleRecord);
-    if (fromStyle) return fromStyle;
+    if (fromStyle) {
+      const meta = decorationMetaOf(fromStyle);
+      if (!meta || !Array.isArray(meta.originColor)) {
+        return withDecorationMeta(fromStyle, { ...(meta || {}), originColor: Array.isArray(fallbackColor) ? fallbackColor.slice(0, 4) : null });
+      }
+      return fromStyle;
+    }
   } catch (_e) {
     return cloneTextDecoration(inheritedRecord);
   }
@@ -6873,12 +7270,27 @@ export function buildRenderPlan(input = {}) {
   // thickness }, plus `pseudo` for pseudo content).
   function emitTextDecorationBars(bars, record, fallbackColor, nodeId, opacity, clipScreen, matrix, fontSize, pseudo) {
     if (!Array.isArray(bars) || bars.length === 0 || !record) return;
-    const baseColor = record.color ? record.color.slice() : fallbackColor.slice();
+    if (Array.isArray(record.color) && record.color.length >= 4 && !(record.color[3] > 0)) return;
+    const meta = decorationMetaOf(record);
+    const originColor = meta && Array.isArray(meta.originColor) ? meta.originColor : null;
+    const baseColor = record.color ? record.color.slice()
+      : (originColor ? originColor.slice() : (Array.isArray(fallbackColor) ? fallbackColor.slice() : [0, 0, 0, 1]));
     baseColor[3] = clamp01(baseColor[3] * opacity);
     if (!(baseColor[3] > 0)) return;
     for (const bar of bars) {
       const screen = toScreenRect(bar.rect, viewport);
       if (!rectIntersectsClip(screen, clipScreen)) continue;
+      if (Array.isArray(clipScreen) && clipScreen.length >= 4 && clipScreen[2] > 0 && clipScreen[3] > 0) {
+        const left = Math.max(screen[0], clipScreen[0]);
+        const right = Math.min(screen[0] + screen[2], clipScreen[0] + clipScreen[2]);
+        const top = Math.max(screen[1], clipScreen[1]);
+        const bottom = Math.min(screen[1] + screen[3], clipScreen[1] + clipScreen[3]);
+        if (!(right > left && bottom > top)) continue;
+        screen[0] = left;
+        screen[1] = top;
+        screen[2] = right - left;
+        screen[3] = bottom - top;
+      }
       const index = emitItem({
         kind: RENDER_KIND.BOX,
         role: 'text-decoration',
@@ -6975,6 +7387,29 @@ export function buildRenderPlan(input = {}) {
         ...(pseudo ? { pseudo } : null),
       });
     }
+  }
+
+  // M1069: attach `borderWidths: [top, right, bottom, left]` only when a box-family item
+  // has a visible border whose four side widths are not all equal (and at least one side
+  // is positive). Uniform widths, zero borders, invisible border color, and non-box kinds
+  // omit the field so legacy item/box snapshots and the uniform shader path stay byte-identical.
+  function nonUniformBorderWidths4(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const w = [
+        Math.max(0, finiteOr(Number(raw[0]), 0)),
+        Math.max(0, finiteOr(Number(raw[1]), 0)),
+        Math.max(0, finiteOr(Number(raw[2]), 0)),
+        Math.max(0, finiteOr(Number(raw[3]), 0)),
+      ];
+      if (w[0] === w[1] && w[1] === w[2] && w[2] === w[3]) return null;
+      return w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0 ? w : null;
+    }
+    if (typeof raw === 'object' && (raw.top !== undefined || raw.left !== undefined)) {
+      return nonUniformBorderWidths4([raw.top, raw.right, raw.bottom, raw.left]);
+    }
+    return null;
   }
 
   function emitItem(fields) {
@@ -7114,6 +7549,12 @@ export function buildRenderPlan(input = {}) {
       if (cloned) item.selectionStyle = cloned;
     }
     if (fields.ellipsis === true) item.ellipsis = true;
+    if ((item.kind === RENDER_KIND.BOX || item.kind === RENDER_KIND.LINEAR_GRAD || item.kind === RENDER_KIND.RADIAL_GRAD)
+      && item.borderWidth > 0
+      && Array.isArray(item.borderColor) && item.borderColor[3] > 0) {
+      const perSide = nonUniformBorderWidths4(fields.borderWidths);
+      if (perSide) item.borderWidths = perSide;
+    }
     const index = items.length;
     items.push(item);
     return index;
@@ -7199,11 +7640,18 @@ export function buildRenderPlan(input = {}) {
     const { nodeId, style, rect, screen, clipScreen, localMatrix, opacity, baseMeta, singleAux, index } = opts;
     const gradient = entry.norm.gradient;
     const lengthUnresolved = entry.norm.lengthUnresolved;
+    // M992: gradient layers share the element's box-relative radii (opts may
+    // carry the paintBoxSurface resolution; standalone calls resolve here).
+    const layerRadius = Array.isArray(opts.radius) ? opts.radius : resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
       nodeId,
       screenRect: screen,
       localRect: rect,
-      radius: style.radius,
+      radius: layerRadius,
       matrix: localMatrix,
       clipScreen,
       opacity,
@@ -7300,7 +7748,7 @@ export function buildRenderPlan(input = {}) {
     }
     const axis = gradientAxisAlignedKind(gradient.angle);
     if (axis === null) return fallback('angled-repeating');
-    if (style.radius.some((value) => value > 0)) return fallback('rounded-corners');
+    if (layerRadius.some((value) => value > 0)) return fallback('rounded-corners');
     const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
     const periodPx = period * axisLength;
     const phasePx = pFirst * axisLength;
@@ -7693,8 +8141,21 @@ export function buildRenderPlan(input = {}) {
     }
     const nodeId = nodeIdOf(node);
     const pseudoFields = meta ? { pseudo: meta.pseudo } : null;
+    // M992: every box-surface item below shares this element's box-relative
+    // corner radii (shadow, background color/gradient/image, border,
+    // backdrop-blur, filter) so no path sees the raw viewport-resolved f32
+    // slots or a stale zero.
+    const boxRadius = resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
-    const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
+    // M992: box-shadow layers only. The grouped side-table entry also carries
+    // the text-shadow half (same handle); normalizeBoxShadows never falls
+    // back to it, so a text-shadow-only element paints no shadow quad here
+    // (its glyph halo still rides style.textShadowRef onto glyph items).
+    const shadows = shadowRaw ? normalizeBoxShadows(shadowRaw) : [];
     for (const shadow of shadows) {
       // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
       // aExtra carries [blur, spread, offsetX, offsetY].
@@ -7713,7 +8174,7 @@ export function buildRenderPlan(input = {}) {
         role: 'shadow',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: shadowColor,
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -7798,7 +8259,7 @@ export function buildRenderPlan(input = {}) {
           role: 'background',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: fill,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -7817,7 +8278,7 @@ export function buildRenderPlan(input = {}) {
           itemIndex: index,
           role: 'background',
           rect: screen.slice(),
-          radius: style.radius.slice(),
+          radius: boxRadius.slice(),
           color: fill.slice(),
           borderColor: TRANSPARENT.slice(),
           borderWidth: 0,
@@ -7844,6 +8305,7 @@ export function buildRenderPlan(input = {}) {
             baseMeta,
             singleAux,
             index: entry.index,
+            radius: boxRadius,
           });
           mirrorLayers[entry.index] = result.mirror;
           continue;
@@ -7857,7 +8319,7 @@ export function buildRenderPlan(input = {}) {
             role: 'background-image',
             nodeId,
             rect: screen,
-            radius: style.radius,
+            radius: boxRadius,
             color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
@@ -7944,7 +8406,7 @@ export function buildRenderPlan(input = {}) {
           role: 'gradient',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: firstColor,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -7969,7 +8431,7 @@ export function buildRenderPlan(input = {}) {
           role: 'background-image',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8013,10 +8475,11 @@ export function buildRenderPlan(input = {}) {
         role,
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: fill,
         borderColor,
         borderWidth,
+        borderWidths: style.borderWidths,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
@@ -8032,7 +8495,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: index,
         role,
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         color: fill.slice(),
         borderColor: borderColor.slice(),
         borderWidth,
@@ -8046,10 +8509,11 @@ export function buildRenderPlan(input = {}) {
         role: 'border',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: TRANSPARENT,
         borderColor,
         borderWidth: style.borderWidth,
+        borderWidths: style.borderWidths,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
@@ -8065,7 +8529,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: index,
         role: 'border',
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         color: TRANSPARENT.slice(),
         borderColor: borderColor.slice(),
         borderWidth: style.borderWidth,
@@ -8096,7 +8560,7 @@ export function buildRenderPlan(input = {}) {
           role: 'svg',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8164,7 +8628,7 @@ export function buildRenderPlan(input = {}) {
           role: 'image',
           nodeId,
           rect: imageRectScreen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8207,7 +8671,7 @@ export function buildRenderPlan(input = {}) {
         role: 'backdrop-blur',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8223,7 +8687,7 @@ export function buildRenderPlan(input = {}) {
         bounds: screen,
         blur: blurPx,
         backdropBlur: blurPx,
-        backdrop: { blur: blurPx, radius: style.radius.slice() },
+        backdrop: { blur: blurPx, radius: boxRadius.slice() },
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
@@ -8232,7 +8696,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: backdropIndex,
         bounds: screen.slice(),
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         blur: blurPx,
         opacity,
         ...(pseudoFields || {}),
@@ -8261,7 +8725,7 @@ export function buildRenderPlan(input = {}) {
         role: 'filter',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8285,7 +8749,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: filterIndex,
         bounds: screen.slice(),
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         blur: filterBlurPx,
         opacity,
         filterAlpha: elementFilterState.filterAlpha !== undefined ? elementFilterState.filterAlpha : elementFilterState.alpha,
@@ -8443,12 +8907,18 @@ export function buildRenderPlan(input = {}) {
     const gradAtContent = placeholderGradient ? textGradientColorAt(contentRect) : null;
     const fill = (gradAtContent || (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color)).slice();
     fill[3] = clamp01(fill[3] * opacity);
+    // M992: the placeholder quad shares the pseudo box's resolved radii.
+    const pseudoPlaceholderRadius = resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const index = emitItem({
       kind: RENDER_KIND.BOX,
       role: 'pseudo-content',
       nodeId,
       rect: screen,
-      radius: style.radius,
+      radius: pseudoPlaceholderRadius,
       color: fill,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -8472,7 +8942,7 @@ export function buildRenderPlan(input = {}) {
       itemIndex: index,
       role: 'pseudo-content',
       rect: screen.slice(),
-      radius: style.radius.slice(),
+      radius: pseudoPlaceholderRadius.slice(),
       color: fill.slice(),
       borderColor: TRANSPARENT.slice(),
       borderWidth: 0,
@@ -8693,11 +9163,14 @@ export function buildRenderPlan(input = {}) {
         });
         // M850: bars paint after the run's glyphs. Precedence: first painted glyph >
         // run > effective style > inherited ancestor record (mirrors text-stroke).
-        const decorationRecord = firstGlyphDecoration
-          || runDecoration
-          || cloneTextDecoration(effectiveStyle.textDecoration)
-          || cloneTextDecoration(ctx.inheritedTextDecoration || null);
-        if (decorationRecord) {
+        const ownStyleDecoration = cloneTextDecoration(effectiveStyle.textDecoration);
+        const styleDecoration = ownStyleDecoration
+          ? resolveDecorationForPaint(undefined, ownStyleDecoration, effectiveStyle.fontSize, rootFontSize, effectiveStyle.color, null)
+          : null;
+        const decorationRecord = firstGlyphDecoration !== null ? firstGlyphDecoration
+          : (runDecoration !== null ? runDecoration
+            : (styleDecoration || cloneTextDecoration(ctx.inheritedTextDecoration || null)));
+        if (decorationRecord && decorationRecord.lines.length > 0) {
           emitTextDecorationBars(
             textDecorationBars(decorationRecord, paintedGlyphs, effectiveStyle.fontSize),
             decorationRecord, baseColor, nodeIdOf(node), opacity, ctx.clipScreen, IDENTITY_MATRIX, effectiveStyle.fontSize, null,
@@ -8788,8 +9261,13 @@ export function buildRenderPlan(input = {}) {
       inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
         ? style.textShadowRef
         : (ctx.inheritedTextShadow || null),
-      // M850: text-decoration inherits like text-stroke (nearest declared record wins).
-      inheritedTextDecoration: cloneTextDecoration(style.textDecoration) || ctx.inheritedTextDecoration || null,
+      // M850: text-decoration propagates to descendants (nearest declared record wins),
+      // keeping the originating element's color unless a closer decoration overrides it.
+      inheritedTextDecoration: (() => {
+        const own = cloneTextDecoration(style.textDecoration);
+        if (own) return resolveDecorationForPaint(undefined, own, style.fontSize, rootFontSize, style.color, null);
+        return ctx.inheritedTextDecoration || null;
+      })(),
       // M871: `::selection` declaration inherits the same way.
       inheritedSelectionStyle: cloneSelectionStyle(style.selectionStyle) || ctx.inheritedSelectionStyle || null,
       parentStyle: style,

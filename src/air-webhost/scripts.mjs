@@ -50,10 +50,16 @@
  *       `[object Module]`, so only own exports exist (`"toString" in ns` and
  *       `import { constructor }` cannot leak Object.prototype members);
  *     - dynamic import(...) resolves against the importing module URL and
- *       loads through the same per-run URL cache (fetched once, evaluated
- *       once; failures are cached and re-reject for later callers with the
- *       current importer attribution); calls are serialized in call order so
- *       concurrent dynamic imports cannot race the cache; a dynamic import
+ *       loads through the same per-run URL cache keyed by the full resolved
+ *       URL including its query string (`?v=1` and `?v=2` are distinct
+ *       modules evaluated once each; the same URL resolves the same
+ *       namespace object with side effects run once); calls are serialized
+ *       in call order so concurrent dynamic imports cannot race the cache;
+ *       failures are cached and re-reject for later callers with the
+ *       current importer attribution. Per spec, dynamic import() always
+ *       returns a Promise: disposal, resolution, load, link and evaluation
+ *       failures all surface as rejections of that promise, never as a
+ *       synchronous throw out of the import() call; a dynamic import
  *       returns a promise for the target namespace and rejects with the
  *       structured MODULE_LOAD_ERROR / MODULE_IMPORT_UNRESOLVED /
  *       MODULE_SYNTAX_ERROR / MODULE_EVALUATE_ERROR codes; passing
@@ -1592,8 +1598,13 @@ export function createScriptRunner(context) {
       return result;
     }
 
-    async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext, options) {
-      if (hostDisposed()) throw disposedDynamicImportError(specifier, importerUrl, importerRecord);
+    function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext, options) {
+      // Per spec, dynamic import() always returns a Promise: every failure
+      // (disposal, resolution, load, link or evaluation) surfaces as a
+      // rejection of that promise, never as a synchronous throw out of the
+      // import() call. loadDynamicModuleNow is async so its failures are
+      // already rejections; the disposal check must join the same queued
+      // promise chain instead of throwing synchronously here.
       return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options);
     }
 

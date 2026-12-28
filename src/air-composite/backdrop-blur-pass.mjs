@@ -15,7 +15,10 @@
  *      `scale`/`dpr` and snapped to integer pixels `[floor(x0), ceil(x1))`) into a pooled FBO
  *      texture with blur reach margin;
  *   2. runs the existing blur chain (`blur-snapshot-chain`, dual-kawase by default or separable
- *      gaussian) with `blurPx = item.blur * blurScale`;
+ *      gaussian) with `blurPx = item.blur * blurScale` (M985: CSS `blur(Npx)`
+ *      sigma = N in device px after blurScale; blur.mjs halves it again for
+ *      its half-resolution kernel, so the effective sigma is exactly N *
+ *      blurScale — see `resolveBackdropBlurUnits`);
  *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
  *      using the item's supported coverage mask (per-corner `radius` scaled and clamped to half
  *      the region size for rounded-rect; polygon / inset / circle / ellipse geometry from the
@@ -58,6 +61,14 @@
  * partial compositing. GL state (including the scissor box) is snapshotted/restored in
  * `finally` and all pooled FBO handles acquired by `blur.mjs` are released on success and failure.
  *
+ * M985 edge clamp: an explicit `sourceTexture` is bound on unit 0 and given
+ * `TEXTURE_WRAP_S/T = CLAMP_TO_EDGE` before the executor runs (caller binding
+ * restored), so blur taps past the snapshot edge clamp to edge texels instead
+ * of wrapping / sampling transparent black; `sourceValidRect`/`sourceUvRect`
+ * on passOpts pin the valid UV sub-rect. Pooled snapshot textures already
+ * carry CLAMP_TO_EDGE from `fbo-pool.mjs`. `blur(0)` still composites through
+ * the executor (one identity composite draw, zero blur-chain draws).
+ *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero DOM globals, zero eval, LF endings.
  */
 import {
@@ -97,6 +108,11 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  TEXTURE_WRAP_S: 0x2802,
+  TEXTURE_WRAP_T: 0x2803,
+  CLAMP_TO_EDGE: 0x812f,
+  COLOR_BUFFER_BIT: 0x4000,
+  NEAREST: 0x2600,
 });
 
 export const BACKDROP_BLUR_ERROR_CODES = Object.freeze({
@@ -787,6 +803,175 @@ function itemRawBounds(item) {
   return undefined;
 }
 
+// M985 edge clamp: a caller-supplied `sourceTexture` (snapshot() present
+// path, composite({ sourceTexture })) may have been created outside the
+// FBO pool and could carry REPEAT wrap; blur sampling outside the valid
+// window UV (panel edges, half-res kernel taps past the snapshot rect)
+// would then wrap to the opposite edge instead of clamping. Before the
+// executor runs we actively bind the texture on unit 0 and set
+// TEXTURE_WRAP_S/T = CLAMP_TO_EDGE only (filter modes are the caller's
+// choice and are left untouched), then restore the caller's unit-0
+// binding and ACTIVE_TEXTURE. The save order matters: the caller's
+// ACTIVE_TEXTURE is recorded first, TEXTURE0 is activated, and only then
+// is TEXTURE_BINDING_2D read — it is per-unit state of the *active* unit,
+// so reading it before activating TEXTURE0 would return the wrong unit's
+// texture and clobber unit 0 on restore. Wrap params are permanent once
+// set; restoring bindings + active unit is the contract. Pooled snapshot
+// textures already carry CLAMP_TO_EDGE from fbo-pool creation, so the
+// live-canvas path is untouched. Returns true only when both
+// texParameteri calls actually ran; consumers must not report an edge
+// clamp when this returns false.
+export function clampSourceTextureToEdge(gl, texture) {
+  if (!texture || (typeof texture !== 'object' && typeof texture !== 'function')) return false;
+  if (!gl || typeof gl.texParameteri !== 'function') return false;
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const savedActiveRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const savedActive = savedActiveRaw === undefined || savedActiveRaw === null ? texture0 : savedActiveRaw;
+  let prevTex = null;
+  if (savedActive === texture0) {
+    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    prevTex = raw === undefined ? null : raw;
+  } else {
+    callIf(gl, 'activeTexture', texture0);
+    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    prevTex = raw === undefined ? null : raw;
+  }
+  let ok = true;
+  try {
+    callIf(gl, 'activeTexture', texture0);
+    callIf(gl, 'bindTexture', textureTarget, texture);
+    callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
+    callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_T'), enumOf(gl, 'CLAMP_TO_EDGE'));
+  } catch {
+    ok = false;
+  } finally {
+    try {
+      callIf(gl, 'activeTexture', texture0);
+      callIf(gl, 'bindTexture', textureTarget, prevTex);
+    } catch {
+      // best-effort restore; clamping result already recorded above
+    }
+    callIf(gl, 'activeTexture', savedActive);
+  }
+  return ok;
+}
+
+function parseFiniteNumberValue(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// M985: finite source-size/bounds sanitising for the sourceTexture path.
+// Returns null (meaning "use the executor default") for missing or
+// hostile values instead of letting NaN reach blur.mjs UV math: a NaN
+// sourceWidth previously produced NaN bounds/copy rects downstream.
+// Positive finite values pass (floored, >= 1); sourceBounds must be four
+// finite numbers with x1 > x0 / y1 > y0.
+export function sanitizeSourceBounds(rawBounds, rawW, rawH) {
+  let width = null;
+  let height = null;
+  const w = parseFiniteNumberValue(rawW);
+  const h = parseFiniteNumberValue(rawH);
+  if (w !== null && w > 0) width = Math.max(1, Math.floor(w));
+  if (h !== null && h > 0) height = Math.max(1, Math.floor(h));
+  let bounds = null;
+  if (Array.isArray(rawBounds) || ArrayBuffer.isView(rawBounds)) {
+    if (rawBounds.length >= 4) {
+      const b = [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]].map(parseFiniteNumberValue);
+      if (b.every((v) => v !== null) && b[2] > b[0] && b[3] > b[1]) bounds = b;
+    }
+  } else if (rawBounds && typeof rawBounds === 'object') {
+    const bx = parseFiniteNumberValue(rawBounds.x !== undefined ? rawBounds.x : rawBounds.left);
+    const by = parseFiniteNumberValue(rawBounds.y !== undefined ? rawBounds.y : rawBounds.top);
+    const bw = parseFiniteNumberValue(rawBounds.x1 !== undefined ? rawBounds.x1 : (rawBounds.width !== undefined ? ((bx ?? 0) + (rawBounds.width ?? NaN)) : rawBounds.x1));
+    const bh = parseFiniteNumberValue(rawBounds.y1 !== undefined ? rawBounds.y1 : (rawBounds.height !== undefined ? ((by ?? 0) + (rawBounds.height ?? NaN)) : rawBounds.y1));
+    if (bx !== null && by !== null && bw !== null && bh !== null && bw > bx && bh > by) bounds = [bx, by, bw, bh];
+  }
+  return { bounds, width, height };
+}
+
+// M985: valid UV rect of the backdrop snapshot within `sourceTexture`.
+// `sourceBounds` is [x0, y0, x1, y1] in source pixels; `sourceWidth` /
+// `sourceHeight` (or explicit `sourceTextureWidth/Height`) give the full
+// texture size. When no finite size is known the whole texture is
+// reported as [0, 0, 1, 1] (the executor then relies on CLAMP_TO_EDGE).
+// This value is wrapper-side evidence for custom executors only; the
+// default blur.mjs executor computes its own window UV rect and ignores
+// it (see the passOpts assignment in apply()).
+export function resolveSourceValidRect(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawW = opts.sourceTextureWidth !== undefined ? opts.sourceTextureWidth : opts.sourceWidth;
+  const rawH = opts.sourceTextureHeight !== undefined ? opts.sourceTextureHeight : opts.sourceHeight;
+  const { bounds, width, height } = sanitizeSourceBounds(opts.sourceBounds, rawW, rawH);
+  if (bounds && width !== null && height !== null) {
+    const x0 = Math.min(1, Math.max(0, bounds[0] / width));
+    const y0 = Math.min(1, Math.max(0, bounds[1] / height));
+    const x1 = Math.min(1, Math.max(x0, bounds[2] / width));
+    const y1 = Math.min(1, Math.max(y0, bounds[3] / height));
+    return Object.freeze([x0, y0, x1, y1]);
+  }
+  return Object.freeze([0, 0, 1, 1]);
+}
+
+// M985: CSS `blur(Npx)` sigma convention vs the `blur.mjs` executor units.
+// Filter Effects defines `blur(Npx)` as a Gaussian with standard deviation
+// sigma = N (unlike Canvas2D `shadowBlur`, whose sigma is N/2). The shared
+// executor in blur.mjs takes `blurPx` in DEVICE PX (the CSS radius scaled
+// by blurScale/dpr) and converts internally:
+//   - separable gaussian: the chain first copies the snapshot to HALF
+//     resolution, then forms `sigma = blurPx / 2` fed to
+//     buildSeparableKernel(sigma, ceil(sigma * 3)) with texelSize based on
+//     the half-res size — so sigma in half-res texels is blurPx/2 and the
+//     effective sigma in device px is (blurPx/2) * 2 = blurPx = CSS N *
+//     blurScale. (filter-exec.mjs element blur mirrors the `/2` WITHOUT
+//     the half-res copy; that path is a separate mission's scope.)
+//   - dual-kawase (default): `blurPx` is the kawase reference radius
+//     (strength = clamp(blurPx / 8, 0.5, 8)) in buildDualKawasePasses,
+//     likewise applied at half resolution and below.
+// So the exact factor for THIS wrapper is 1: executor `blurPx` = scaled CSS
+// radius, and `blurSigma` below reports that same device-px sigma (the
+// CSS-correct value), with `kernelSigma` = blurPx/2 naming the half-res
+// kernel sigma blur.mjs builds. Zero stays zero in every unit and never
+// reaches a sigma division (blur.mjs plans zero passes at blurPx 0).
+export function resolveBackdropBlurUnits(cssBlur, blurScale = 1) {
+  const css = Number(cssBlur);
+  if (!Number.isFinite(css) || css < 0) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `blur radius must be a non-negative finite number, got ${String(cssBlur)}`,
+      { blur: cssBlur },
+      undefined,
+      RangeError,
+    );
+  }
+  const scaleRaw = blurScale === undefined || blurScale === null ? 1 : Number(blurScale);
+  if (!Number.isFinite(scaleRaw) || scaleRaw <= 0) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      `blurScale must be a positive finite number, got ${String(blurScale)}`,
+      { blurScale },
+      undefined,
+      RangeError,
+    );
+  }
+  const sigmaDevice = css * scaleRaw;
+  return Object.freeze({
+    cssBlurRadius: css,
+    blurScale: scaleRaw,
+    blurSigma: sigmaDevice,
+    blurSigmaPx: sigmaDevice,
+    sigma: sigmaDevice,
+    kernelSigma: sigmaDevice / 2,
+    blurPx: sigmaDevice,
+    blurIsZero: css === 0 || sigmaDevice === 0,
+  });
+}
+
 function itemBlurCss(item) {
   const candidates = [
     item.blur,
@@ -1088,7 +1273,11 @@ function computeRegionFromItem(item, context) {
   const maskSkipReason = maskOversize ? 'mask-polygon-too-large' : null;
   const skipped = skipForRegion || maskOversize;
   const finalReason = skipForRegion ? reason : maskSkipReason;
-  const blurPx = blurCss * blurScale;
+  // resolveBackdropBlurUnits is intentionally algorithm-independent: the
+  // CSS->sigma mapping (factor 1) is the same for gaussian and kawase;
+  // each executor branch converts blurPx to its own kernel internally.
+  const blurUnits = resolveBackdropBlurUnits(blurCss, blurScale);
+  const blurPx = blurUnits.blurPx;
 
   return {
     bounds: boundsCss,
@@ -1105,6 +1294,12 @@ function computeRegionFromItem(item, context) {
     blurCss,
     blurPx,
     blur: blurPx,
+    blurSigma: blurUnits.blurSigma,
+    blurSigmaPx: blurUnits.blurSigmaPx,
+    sigma: blurUnits.sigma,
+    kernelSigma: blurUnits.kernelSigma,
+    cssBlurRadius: blurUnits.cssBlurRadius,
+    blurIsZero: blurUnits.blurIsZero,
     opacity,
     algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
     levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
@@ -1172,6 +1367,13 @@ export function computeBackdropBlurRegion(item, options = {}) {
     maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
+    blurCss: geo.blurCss,
+    blurSigma: geo.blurSigma,
+    blurSigmaPx: geo.blurSigmaPx,
+    sigma: geo.sigma,
+    kernelSigma: geo.kernelSigma,
+    cssBlurRadius: geo.cssBlurRadius,
+    blurIsZero: geo.blurIsZero,
     opacity: geo.opacity,
     algorithm: geo.algorithm,
     levels: geo.levels,
@@ -1196,6 +1398,13 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
+    blurCss: geo.blurCss,
+    blurSigma: geo.blurSigma,
+    blurSigmaPx: geo.blurSigmaPx,
+    sigma: geo.sigma,
+    kernelSigma: geo.kernelSigma,
+    cssBlurRadius: geo.cssBlurRadius,
+    blurIsZero: geo.blurIsZero,
     opacity: geo.opacity,
     algorithm: geo.algorithm,
     skipped: geo.skipped,
@@ -1573,6 +1782,13 @@ export function createBackdropBlurPass(options = {}) {
           maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
+          blurCss: geo.blurCss,
+          blurSigma: geo.blurSigma,
+          blurSigmaPx: geo.blurSigmaPx,
+          sigma: geo.sigma,
+          kernelSigma: geo.kernelSigma,
+          cssBlurRadius: geo.cssBlurRadius,
+          blurIsZero: geo.blurIsZero,
           opacity: geo.opacity,
           algorithm: geo.algorithm,
           skipped: geo.skipped,
@@ -1608,6 +1824,12 @@ export function createBackdropBlurPass(options = {}) {
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
+          blurSigma: geo.blurSigma,
+          blurSigmaPx: geo.blurSigmaPx,
+          sigma: geo.sigma,
+          kernelSigma: geo.kernelSigma,
+          cssBlurRadius: geo.cssBlurRadius,
+          blurIsZero: geo.blurIsZero,
           opacity: geo.opacity,
           algorithm: geo.algorithm,
           levels: geo.levels,
@@ -1628,6 +1850,54 @@ export function createBackdropBlurPass(options = {}) {
             ? callOpts[key]
             : (input && typeof input === 'object' && input[key] !== undefined ? input[key] : undefined);
           if (value !== undefined) passOpts[key] = value;
+        }
+        // M985: sanitise the source rect before it reaches the executor so
+        // NaN/hostile sizes can never produce NaN UVs, and pin the valid
+        // UV sub-rect + edge-clamp evidence on passOpts. Hostile getters
+        // on the raw values degrade to "unspecified" (executor default).
+        {
+          let rawB;
+          let rawW;
+          let rawH;
+          try { rawB = passOpts.sourceBounds; } catch { rawB = undefined; }
+          try { rawW = passOpts.sourceWidth; } catch { rawW = undefined; }
+          try { rawH = passOpts.sourceHeight; } catch { rawH = undefined; }
+          const sanitized = sanitizeSourceBounds(rawB, rawW, rawH);
+          if (sanitized.bounds) passOpts.sourceBounds = sanitized.bounds.slice();
+          else delete passOpts.sourceBounds;
+          if (sanitized.width !== null) passOpts.sourceWidth = sanitized.width;
+          else delete passOpts.sourceWidth;
+          if (sanitized.height !== null) passOpts.sourceHeight = sanitized.height;
+          else delete passOpts.sourceHeight;
+          const validRectSrc = {
+            sourceBounds: passOpts.sourceBounds,
+            sourceWidth: passOpts.sourceWidth,
+            sourceHeight: passOpts.sourceHeight,
+            sourceTextureWidth: passOpts.sourceWidth,
+            sourceTextureHeight: passOpts.sourceHeight,
+          };
+          // Custom-executor pass-through evidence ONLY: the default
+          // blur.mjs executor ignores these four fields and computes its
+          // own `plan.sourceUvRect` (window mapped into page-texture UV
+          // with GL flip) + window-UV clamping internally. `sourceUvRect`
+          // here is therefore NOT the same rect as blur.mjs's plan field
+          // (wrapper value = snapshot sub-rect in source-texture UV);
+          // a custom executor must not feed it back into blur.mjs's
+          // options as if it were the plan rect, or the mapping would be
+          // applied twice. Real default-path edge protection is the
+          // shader window-UV clamp + pooled CLAMP_TO_EDGE (pre-existing)
+          // and the texParameteri clamp below for caller textures.
+          passOpts.sourceValidRect = resolveSourceValidRect(validRectSrc).slice();
+          passOpts.sourceUvRect = passOpts.sourceValidRect.slice();
+          passOpts.edgeClamp = 'CLAMP_TO_EDGE';
+          passOpts.wrapMode = 'CLAMP_TO_EDGE';
+          itemResult.sourceValidRect = passOpts.sourceValidRect.slice();
+          itemResult.sourceUvRect = passOpts.sourceUvRect.slice();
+          itemResult.edgeClamp = 'CLAMP_TO_EDGE';
+          itemResult.wrapMode = 'CLAMP_TO_EDGE';
+          if (sourceTexture !== undefined && sourceTexture !== null) {
+            itemResult.sourceTextureClamped = clampSourceTextureToEdge(gl, sourceTexture) === true;
+          }
         }
         if (targetFramebuffer !== undefined) {
           passOpts.targetFramebuffer = targetFramebuffer;
@@ -1650,6 +1920,10 @@ export function createBackdropBlurPass(options = {}) {
           }
         }
 
+        // M985: blur(0) flows to the executor with blurPx 0 / blurIsZero —
+        // blur.mjs plans zero blur passes and issues only the composite
+        // draw (never a sigma division), which is the identity fast path
+        // for the default executor; custom executors see the same zeros.
         const itemSaved = snapshotGLState(gl);
         let blurResult;
         try {

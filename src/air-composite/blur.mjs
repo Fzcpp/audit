@@ -77,32 +77,40 @@ function strictFiniteNumber(value) {
 }
 
 export function buildSeparableKernel(sigma, radius) {
-  const s = Number(sigma);
+  const s = strictFiniteNumber(sigma);
   if (sigma === undefined || sigma === null || (Number.isFinite(s) && s <= 0)) {
     return [1];
   }
   if (!Number.isFinite(s)) {
     throw new RangeError(`buildSeparableKernel: sigma must be finite, got ${String(sigma)}`);
   }
-  let r = radius === undefined ? Math.ceil(s * 3) : radius;
+  // Default radius derives from sigma; clamp it to the shader tap budget so
+  // a large sigma blurs at max width instead of throwing mid-pass. An
+  // explicit radius over the budget stays fail-closed (existing contract).
+  let r = radius === undefined
+    ? Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(s * 3))
+    : strictFiniteNumber(radius);
   if (!Number.isFinite(r) || r < 0) {
     throw new RangeError(`buildSeparableKernel: radius must be >= 0, got ${String(radius)}`);
   }
   r = Math.floor(r);
-  if (r === 0) return [1];
   if (r > MAX_GAUSSIAN_KERNEL_RADIUS) {
     throw new RangeError(`buildSeparableKernel: radius ${r} exceeds maximum ${MAX_GAUSSIAN_KERNEL_RADIUS}`);
   }
-
-  const denom = 2 * s * s;
+  if (r === 0) return [1];
   const weights = new Array(2 * r + 1);
   let sum = 0;
   for (let i = -r; i <= r; i += 1) {
-    const w = Math.exp(-(i * i) / denom);
+    // Divide by sigma before squaring: 2*s*s underflows to 0 for tiny sigma
+    // (~1e-200), turning every off-centre tap into exp(-Infinity)=0 and the
+    // centre into 0/0=NaN, which then poisoned the whole kernel (NaN sum ->
+    // [NaN, NaN, NaN] -> black glow). (i/s)^2 stays finite for valid inputs.
+    const t = i / s;
+    const w = Math.exp(-(t * t) / 2);
     weights[i + r] = w;
     sum += w;
   }
-  if (sum <= 0) return [1];
+  if (!Number.isFinite(sum) || sum <= 0) return [1];
   for (let i = 0; i < weights.length; i += 1) {
     weights[i] = weights[i] / sum;
   }
@@ -113,9 +121,11 @@ export function buildSeparableKernel(sigma, radius) {
     weights[half + i] = sym;
   }
   const sum2 = weights.reduce((a, b) => a + b, 0);
+  if (!Number.isFinite(sum2)) return [1];
   const centerIdx = half;
   weights[centerIdx] += 1 - sum2;
-  return weights;
+  if (weights.every((w) => Number.isFinite(w))) return weights;
+  return [1];
 }
 
 export function buildDualKawasePasses(blurPx, levels = 2, baseSize) {

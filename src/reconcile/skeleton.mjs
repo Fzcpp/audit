@@ -223,7 +223,7 @@ export function decodeHtmlEntities(input) {
       const isHex = body[1] === 'x' || body[1] === 'X';
       const digits = isHex ? body.slice(2) : body.slice(1);
       const cp = parseInt(digits, isHex ? 16 : 10);
-      return Number.isFinite(cp) ? codePointText(cp) : whole;
+      return codePointText(cp);
     }
     if (Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, body)) return NAMED_ENTITIES[body];
     return whole;
@@ -675,7 +675,7 @@ export function tokenizeHtml(input, options = {}) {
         continue;
       }
       const gt = s.indexOf('>', i + 3);
-      if (gt === -1) {
+      if (gt === -1) { // EOF inside an end tag: discard the incomplete end tag (Chrome).
         i = n;
         continue;
       }
@@ -771,6 +771,7 @@ export function tokenizeHtml(input, options = {}) {
       }
 
       tokens.push({ type: 'open', tag, attrs, selfClosing, closed, raw: s.slice(i, j) });
+      if (!closed) markMalformed('unterminated-tag');
       i = j;
 
       if (!selfClosing && (tag === 'pre' || tag === 'listing' || tag === 'textarea')) {
@@ -863,7 +864,9 @@ export function splitCssDeclarations(text) {
 
 export function styleObjectFromDeclarations(declarations) {
   const style = {};
+  if (!declarations) return style;
   for (const decl of declarations) {
+    if (!decl || decl.property == null) continue;
     let name = String(decl.property).trim();
     if (!name) continue;
     if (!name.startsWith('--')) name = name.toLowerCase();
@@ -886,7 +889,8 @@ function makeStaticPart(value) {
 }
 
 function partsAllStatic(parts) {
-  for (const part of parts) if (part.type !== 'static') return false;
+  if (!Array.isArray(parts)) return false;
+  for (const part of parts) if (!part || part.type !== 'static') return false;
   return true;
 }
 
@@ -1024,9 +1028,11 @@ function buildPlanTree(source, options) {
     fragmentInNonText: false,
     malformedInterpolation: false,
     malformedInterpolationReason: null,
+    closedTag: true,
   };
   state.flags = flags;
   const tokens = tokenizeHtml(source, { interpolate, flags, normalizeNewlines });
+  flags.closedTag = tokens.every((tok) => tok.type !== 'open' || tok.closed !== false);
   const root = { type: 'root', children: [] };
   const stack = [root];
   let hasCommentNode = false;
@@ -1298,7 +1304,7 @@ function pathLookup(data, path) {
     const segs = path.split('.');
     let cur = data;
     for (const seg of segs) {
-      if (cur == null || !(typeof cur === 'object' || typeof cur === 'function') || !(seg in cur)) {
+      if (cur == null || !(typeof cur === 'object' || typeof cur === 'function') || !Object.prototype.hasOwnProperty.call(cur, seg)) {
         return { ok: false, value: undefined };
       }
       cur = cur[seg];
@@ -1349,9 +1355,11 @@ function toDisplayString(value) {
 
 export function renderPartsToString(parts, resolveValue) {
   let out = '';
+  if (!Array.isArray(parts)) return out;
   for (const part of parts) {
-    if (part.type === 'static') out += part.value;
-    else out += toDisplayString(resolveValue(part));
+    if (!part) continue;
+    if (part.type === 'static') out += part.value == null ? '' : part.value;
+    else out += toDisplayString(typeof resolveValue === 'function' ? resolveValue(part) : '');
   }
   return out;
 }
@@ -1379,6 +1387,7 @@ export function renderStyle(parts, resolveValue) {
 
 export function renderAttrMap(planElement, resolveValue) {
   const attrs = {};
+  if (!planElement || !Array.isArray(planElement.attrs)) return attrs;
   for (const attr of planElement.attrs) {
     Object.defineProperty(attrs, attr.name, {
       value: renderPartsToString(attr.parts, resolveValue), enumerable: true, writable: true, configurable: true,
@@ -1388,6 +1397,7 @@ export function renderAttrMap(planElement, resolveValue) {
 }
 
 export function renderTextPlan(planText, resolveValue) {
+  if (!planText) return '';
   return renderPartsToString(planText.parts, resolveValue);
 }
 
@@ -1395,7 +1405,9 @@ export function renderTextPlan(planText, resolveValue) {
 // shape keys (same ordinal algorithm as the M0 analyzer)
 
 function planElementChildren(node) {
-  return (node.children || []).filter((c) => c && c.type === 'element');
+  if (!node || typeof node !== 'object') return [];
+  const children = Array.isArray(node.children) ? node.children : [];
+  return children.filter((c) => c && c.type === 'element');
 }
 
 function serializeTagShapePlan(node) {
@@ -1698,6 +1710,13 @@ function escapeCommentData(data) {
   return String(data == null ? '' : data).replace(/--!?>/g, (m) => (m === '-->' ? '--&gt;' : '--!&gt;'));
 }
 
+function defaultSlotValue(slotData, part) {
+  if (!part || !part.expr || slotData == null) return '';
+  if (!Object.prototype.hasOwnProperty.call(slotData, part.expr)) return '';
+  const value = slotData[part.expr];
+  return value == null ? '' : String(value);
+}
+
 function formatStyleAttr(style) {
   const keys = Object.keys(style).sort(codeUnitCompare);
   return keys.map((k) => `${k}: ${style[k]}`).join('; ');
@@ -1766,9 +1785,10 @@ function serializeNodeInnerHtml(node, rawTextParent, resolveValue) {
 }
 
 export function nodeToHtml(node, options = {}) {
-  const resolveValue = typeof options.resolveValue === 'function'
-    ? options.resolveValue
-    : (part) => (part && part.expr ? String(options.slotData ? options.slotData[part.expr] ?? '' : '') : '');
+  const opts = options && typeof options === 'object' ? options : {};
+  const resolveValue = typeof opts.resolveValue === 'function'
+    ? opts.resolveValue
+    : (part) => defaultSlotValue(opts.slotData, part);
   return serializeNodeInnerHtml(node, false, resolveValue);
 }
 
@@ -1777,9 +1797,10 @@ export function serializeNodeToHtml(node, options = {}) {
 }
 
 export function serializeHtml(rootOrNodes, options = {}) {
-  const resolveValue = typeof options.resolveValue === 'function'
-    ? options.resolveValue
-    : (part) => (part && part.expr ? String(options.slotData ? options.slotData[part.expr] ?? '' : '') : '');
+  const opts = options && typeof options === 'object' ? options : {};
+  const resolveValue = typeof opts.resolveValue === 'function'
+    ? opts.resolveValue
+    : (part) => defaultSlotValue(opts.slotData, part);
   if (Array.isArray(rootOrNodes)) {
     return rootOrNodes.map((c) => serializeNodeInnerHtml(c, false, resolveValue)).join('');
   }

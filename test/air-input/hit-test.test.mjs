@@ -144,7 +144,10 @@ test('pointer-events none passes through to lower sibling, children keep own sem
   assert.equal(s.hit(10, 10).target, bottom);
 
   s.set(overlayKid, 0, 0, 100, 100);
-  assert.equal(s.hit(10, 10).target, overlayKid);
+  // CSS inheritance (M986): undeclared child inherits `none` and passes through.
+  assert.equal(s.hit(10, 10).target, bottom, 'undeclared child inherits none');
+  overlayKid.style.pointerEvents = 'auto';
+  assert.equal(s.hit(10, 10).target, overlayKid, 'explicit auto hits through parent none');
 
   overlayKid.style.pointerEvents = 'none';
   assert.equal(s.hit(10, 10).target, bottom);
@@ -216,7 +219,10 @@ test('text hit follows its direct parent style for pointer-events none and visib
   p1.style.pointerEvents = 'none';
   s.set(p1, 100, 100, 100, 100);
   s.set(s1.firstChild, 10, 10, 50, 20);
-  assert.equal(s.hit(20, 20).target, s1, 'pointer-events is per-node: default span receives its text hit');
+  // CSS inheritance (M986): undeclared span inherits p1 `none` -> text passes through.
+  assert.equal(s.hit(20, 20), null, 'undeclared span inherits pe none');
+  s1.style.pointerEvents = 'auto';
+  assert.equal(s.hit(20, 20)?.target, s1, 'explicit auto span re-enables its text');
   s1.style.pointerEvents = 'none';
   assert.equal(s.hit(20, 20), null);
   s1.style.pointerEvents = '';
@@ -226,7 +232,11 @@ test('text hit follows its direct parent style for pointer-events none and visib
   s2.parentNode.style.visibility = 'hidden';
   s.set(s2.parentNode, 200, 0, 100, 100);
   s.set(s2.firstChild, 210, 10, 50, 20);
-  assert.equal(s.hit(220, 20).target, s2, 'visibility hidden parent does not hide default-visible descendant span/text');
+  // CSS inheritance (M986): undeclared span inherits hidden -> null;
+  // explicit `visible` overrides the hidden ancestor (CSS visibility rule).
+  assert.equal(s.hit(220, 20), null, 'undeclared span inherits visibility hidden');
+  s2.style.visibility = 'visible';
+  assert.equal(s.hit(220, 20)?.target, s2, 'explicit visible span hits through hidden parent');
   s2.style.visibility = 'hidden';
   assert.equal(s.hit(220, 20), null);
 });

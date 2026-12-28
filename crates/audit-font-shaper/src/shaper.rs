@@ -392,7 +392,7 @@ fn gpos_pair_kern_units(
     right: GlyphId,
 ) -> Option<i32> {
     let gpos = face.tables().gpos?;
-    let mut total = 0i32;
+    let mut total = 0i64;
     let mut found = false;
 
     for &lookup_idx in lookups {
@@ -419,14 +419,16 @@ fn gpos_pair_kern_units(
                 }
             };
             if let Some((v1, v2)) = records {
-                total += i32::from(v1.x_advance) + i32::from(v2.x_advance);
+                total = total
+                    .saturating_add(i64::from(v1.x_advance))
+                    .saturating_add(i64::from(v2.x_advance));
                 found = true;
             }
         }
     }
 
     if found {
-        Some(total)
+        Some(total.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
     } else {
         None
     }
@@ -863,7 +865,7 @@ fn check_cmap_unicode_formats(face: &Face<'_>) -> Result<(), ShaperError> {
 }
 
 pub fn kern_table_kern_units(face: &Face<'_>, left: GlyphId, right: GlyphId) -> i32 {
-    let mut total = 0i32;
+    let mut total = 0i64;
     if let Some(kern) = face.tables().kern {
         for subtable in kern.subtables {
             if !subtable.horizontal
@@ -874,17 +876,22 @@ pub fn kern_table_kern_units(face: &Face<'_>, left: GlyphId, right: GlyphId) -> 
                 continue;
             }
             if let Some(value) = subtable.glyphs_kerning(left, right) {
-                total += i32::from(value);
+                total = total.saturating_add(i64::from(value));
             }
         }
     }
-    total
+    total.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 fn advance_in_face(face: &Face<'_>, units_per_em: u32, font_size_px: f32, code_point: u32) -> f32 {
     if is_combining_mark_or_variation_selector(code_point) {
         return 0.0;
     }
+    // Unpaired surrogates (0xD800..=0xDFFF) and out-of-range scalars
+    // (> 0x10FFFF) are not `char`s: `char::from_u32` returns `None` and
+    // they meter as `.notdef` (glyph 0), never a panic. `glyph_index`
+    // returning `None` also falls back to glyph 0, so unmapped code
+    // points get the .notdef advance (documented behaviour since M72).
     let units = match char::from_u32(code_point) {
         Some(ch) => {
             let glyph = face.glyph_index(ch).unwrap_or(GlyphId(0));
@@ -892,7 +899,12 @@ fn advance_in_face(face: &Face<'_>, units_per_em: u32, font_size_px: f32, code_p
         }
         None => face.glyph_hor_advance(GlyphId(0)).unwrap_or(0),
     };
-    font_size_px * (f32::from(units)) / (units_per_em as f32)
+    let advance = font_size_px * (f32::from(units)) / (units_per_em as f32);
+    if advance.is_finite() {
+        advance.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 fn kern_in_face(
@@ -924,7 +936,12 @@ fn kern_in_face(
         kern_table_kern_units(face, left_glyph, right_glyph)
     };
 
-    font_size_px * (units as f32) / (units_per_em as f32)
+    let kern = font_size_px * (units as f32) / (units_per_em as f32);
+    if kern.is_finite() {
+        kern
+    } else {
+        0.0
+    }
 }
 
 #[derive(Debug)]
@@ -947,7 +964,7 @@ impl FaceMetrics {
         if !font_size_px.is_finite() || font_size_px < 0.0 {
             return Err(ShaperError::InvalidFontSize);
         }
-        let face = Face::parse(bytes, face_index).map_err(ShaperError::from)?;
+        let face = crate::safety::parse_face(bytes, face_index)?;
         check_cmap_unicode_formats(&face)?;
         let units_per_em = face.units_per_em();
         if units_per_em == 0 {
@@ -956,7 +973,14 @@ impl FaceMetrics {
 
         let hhea = face.tables().hhea;
         let font_hash = fnv1a_32(bytes);
-        let gpos_kern_lookups = collect_gpos_kern_lookups(&face);
+        let gpos_kern_lookups = if face.tables().gpos.is_some() {
+            crate::safety::filter_safe_gpos_pair_lookups(
+                crate::safety::raw_table_bytes(bytes, face_index, b"GPOS"),
+                collect_gpos_kern_lookups(&face),
+            )
+        } else {
+            Vec::new()
+        };
         let gsub_liga_lookups = collect_gsub_lookup_indices(&face, &GSUB_LIGA_TAGS);
         let gsub_context_lookups =
             collect_gsub_lookup_indices(&face, &[b"ccmp", b"locl", b"rlig", b"dist", b"abvm", b"blwm"]);
@@ -988,23 +1012,26 @@ impl FaceMetrics {
 
     #[inline]
     pub fn ascender_px(&self) -> f32 {
-        self.font_size_px * (f32::from(self.ascender_units)) / (self.units_per_em as f32)
+        let v = self.font_size_px * (f32::from(self.ascender_units)) / (self.units_per_em as f32);
+        if v.is_finite() { v } else { 0.0 }
     }
 
     #[inline]
     pub fn descender_px(&self) -> f32 {
-        self.font_size_px * (f32::from(self.descender_units)) / (self.units_per_em as f32)
+        let v = self.font_size_px * (f32::from(self.descender_units)) / (self.units_per_em as f32);
+        if v.is_finite() { v } else { 0.0 }
     }
 
     #[inline]
     pub fn line_height_px(&self) -> f32 {
         let line_units = i32::from(self.ascender_units) - i32::from(self.descender_units)
             + i32::from(self.line_gap_units);
-        self.font_size_px * (line_units as f32) / (self.units_per_em as f32)
+        let v = self.font_size_px * (line_units as f32) / (self.units_per_em as f32);
+        if v.is_finite() { v } else { 0.0 }
     }
 
     pub fn advance_of(&self, code_point: u32) -> f32 {
-        match Face::parse(&self.font_bytes, self.face_index) {
+        match crate::safety::parse_face(&self.font_bytes, self.face_index) {
             Ok(face) => advance_in_face(&face, self.units_per_em, self.font_size_px, code_point),
             Err(_) => 0.0,
         }
@@ -1021,7 +1048,7 @@ impl FaceMetrics {
     /// [`GlyphBBoxCode::NoGlyph`] (ttf-parser's format-4 `idRangeOffset == 0` path can yield
     /// `Some(GlyphId(0))` for the mandatory `U+FFFF` sentinel and for wrap-to-0 deltas).
     pub fn glyph_bbox(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
-        let Ok(face) = Face::parse(&self.font_bytes, self.face_index) else {
+        let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) else {
             return Err(GlyphBBoxCode::NoFace);
         };
         let Some(ch) = char::from_u32(code_point) else {
@@ -1030,7 +1057,9 @@ impl FaceMetrics {
         let Some(glyph) = face.glyph_index(ch).filter(|g| g.0 != 0) else {
             return Err(GlyphBBoxCode::NoGlyph);
         };
-        let Some(rect) = face.glyph_bounding_box(glyph) else {
+        let Some(rect) =
+            crate::safety::safe_glyph_bounding_box(&self.font_bytes, self.face_index, &face, glyph)
+        else {
             return Err(GlyphBBoxCode::NoOutline);
         };
         Ok([
@@ -1042,7 +1071,7 @@ impl FaceMetrics {
     }
 
     pub fn kern_of(&self, left_cp: u32, right_cp: u32) -> f32 {
-        match Face::parse(&self.font_bytes, self.face_index) {
+        match crate::safety::parse_face(&self.font_bytes, self.face_index) {
             Ok(face) => kern_in_face(
                 &face,
                 &self.gpos_kern_lookups,
@@ -1065,7 +1094,7 @@ impl FaceMetrics {
         {
             return ShapingCode::Ok;
         }
-        let Ok(face) = Face::parse(&self.font_bytes, self.face_index) else {
+        let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) else {
             return ShapingCode::Ok;
         };
         let mut glyphs = Vec::with_capacity(code_points.len());
@@ -1093,7 +1122,7 @@ impl FaceMetrics {
     pub fn fill_advances(&self, code_points: &[u32], out: &mut Vec<f32>) -> u32 {
         out.clear();
         out.reserve(code_points.len());
-        if let Ok(face) = Face::parse(&self.font_bytes, self.face_index) {
+        if let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) {
             for &cp in code_points {
                 out.push(advance_in_face(
                     &face,

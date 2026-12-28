@@ -2566,6 +2566,29 @@ function installScriptSurface(el) {
   });
 }
 
+/**
+ * M990: after a canvas width/height attribute write (property setter, setAttribute,
+ * _setAttrRaw, or removal back to the 300x150 default), notify the document-level
+ * backing-size hook if one is wired (`doc._canvasSizeHook(el, 'width'|'height', value)`
+ * with value = the unsigned attribute read-back). The hook is how boot syncs a
+ * shared (webgl2-3d) virtual canvas to the native host canvas backing store — in
+ * Chrome, `canvas.width = w` resizes the element's own drawing buffer, so Three.js
+ * `renderer.setSize(w, h)` + `setPixelRatio(p)` writing the virtual attributes must
+ * reach the native shared canvas. Canvas elements only; every failure fails soft
+ * (hook absence/throw never breaks the attribute write itself).
+ */
+function notifyCanvasBackingSize(el, key) {
+  if (!el || el._tagLower !== 'canvas') return;
+  const doc = el.ownerDocument;
+  const hook = doc ? doc._canvasSizeHook : null;
+  if (typeof hook !== 'function') return;
+  try {
+    hook(el, key, readUnsignedAttr(el, key, key === 'width' ? 300 : 150));
+  } catch {
+    // A broken backing hook must never break the attribute write (fail soft).
+  }
+}
+
 function installCanvasSurface(el) {
   Object.defineProperties(el, {
     width: {
@@ -3570,17 +3593,19 @@ export class VElement extends VNode {
       },
       contains(t) { return self._cls.includes(validateClassToken(t)); },
       add(...tokens) {
+        // Atomic (DOMTokenList spec): validate every token before mutating,
+        // so an invalid token throws with no partial mutation.
+        const toks = tokens.map((t) => validateClassToken(t));
         let changed = false;
-        for (const t of tokens) {
-          const tok = validateClassToken(t);
+        for (const tok of toks) {
           if (!self._cls.includes(tok)) { self._cls.push(tok); changed = true; }
         }
         if (changed) self._syncClassAttr(DIRTY.CLASS);
       },
       remove(...tokens) {
+        const toks = tokens.map((t) => validateClassToken(t));
         let changed = false;
-        for (const t of tokens) {
-          const tok = validateClassToken(t);
+        for (const tok of toks) {
           const i = self._cls.indexOf(tok);
           if (i >= 0) { self._cls.splice(i, 1); changed = true; }
         }
@@ -3617,7 +3642,10 @@ export class VElement extends VNode {
       values() { return self._cls.values(); },
       get value() { return self._cls.join(' '); },
       set value(v) {
-        self._cls = parseClassList(v == null ? '' : String(v));
+        // Update `_cls` in place (never swap the array object) so iterators
+        // handed out earlier stay live views of the token set.
+        const next = parseClassList(v == null ? '' : String(v));
+        self._cls.splice(0, self._cls.length, ...next);
         self._syncClassAttr(DIRTY.CLASS);
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
@@ -3784,7 +3812,8 @@ export class VElement extends VNode {
       }
     }
     if (key === 'class') {
-      this._cls = parseClassList(val);
+      // In-place update keeps classList iterators handed out earlier live.
+      this._cls.splice(0, this._cls.length, ...parseClassList(val));
       this._attrs.set('class', this._cls.join(' '));
     }
     if (key === 'style') {
@@ -3818,6 +3847,7 @@ export class VElement extends VNode {
     if (key === 'disabled') this._disabled = true;
     if (key === 'hidden') this._hidden = true;
     if (key === 'id') this._notifyIdChange(oldId, val || null);
+    if (key === 'width' || key === 'height') notifyCanvasBackingSize(this, key);
     this._enqueueDirty(DIRTY.ATTR);
   }
   _removeAttrRaw(name) {
@@ -3833,7 +3863,7 @@ export class VElement extends VNode {
         requestImageLoad(this);
       }
     }
-    if (key === 'class') this._cls = [];
+    if (key === 'class') this._cls.length = 0;
     if (key === 'style') {
       this._styleAttrSyncing = true;
       try { this._styleDecl._replaceEntries([]); } finally { this._styleAttrSyncing = false; }
@@ -3865,6 +3895,7 @@ export class VElement extends VNode {
       || this._tagLower === 'button' || this._tagLower === 'option')
       && !this._valueDirty) this._value = this._tagLower === 'textarea' ? this.textContent : undefined;
     if (key === 'id') this._notifyIdChange(oldId, null);
+    if (had && (key === 'width' || key === 'height')) notifyCanvasBackingSize(this, key);
     if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     return had;
   }
@@ -3877,7 +3908,7 @@ export class VElement extends VNode {
   get className() { return this._cls.join(' '); }
   set className(v) {
     const s = v == null ? '' : String(v);
-    this._cls = parseClassList(s);
+    this._cls.splice(0, this._cls.length, ...parseClassList(s));
     this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(DIRTY.CLASS | DIRTY.ATTR);
   }
@@ -4226,6 +4257,25 @@ export class VElement extends VNode {
     } else {
       for (const k of kids) this.appendChild(k);
     }
+  }
+  insertAdjacentElement(position, element) {
+    const pos = String(position).toLowerCase();
+    if (pos !== 'beforebegin' && pos !== 'afterbegin' && pos !== 'beforeend' && pos !== 'afterend') {
+      throw new TypeError(`insertAdjacentElement position "${position}" is not valid`);
+    }
+    if (!element || typeof element !== 'object' || element.nodeType !== 1 || !Array.isArray(element.childNodes)) {
+      throw new TypeError('insertAdjacentElement parameter 2 must be an Element');
+    }
+    if (pos === 'beforebegin' || pos === 'afterend') {
+      const parent = this.parentNode;
+      if (!parent) return null;
+      const ref = pos === 'beforebegin' ? this : this.nextSibling;
+      parent.insertBefore(element, ref);
+      return element;
+    }
+    if (pos === 'afterbegin') this.insertBefore(element, this.firstChild);
+    else this.appendChild(element);
+    return element;
   }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }

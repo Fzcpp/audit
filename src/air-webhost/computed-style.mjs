@@ -11,9 +11,12 @@
  *   computed declarations in browsers.
  * - Property access uses camelCase IDL names (`animationName`,
  *   `transitionDuration`, `transform`); `getPropertyValue` accepts kebab-case
- *   or camelCase names. Custom properties (`--name`) keep their case and are
- *   returned with `var()` references substituted when resolvable, otherwise
- *   as the raw declared token stream. Unknown camelCase reads return
+ *   or camelCase names. Custom properties (`--name`) keep their case and
+ *   return their computed value: the cascaded token stream with `var()`
+ *   references substituted. An unresolvable `var()` or the `initial`
+ *   keyword makes the property guaranteed-invalid, so it is omitted from
+ *   the snapshot and reads return the empty string; `inherit`/`unset`
+ *   take the parent's computed value. Unknown camelCase reads return
  *   `undefined`; unknown `getPropertyValue` reads return the empty string.
  * - Animation and transition longhands always serialize from the structured
  *   cascade records (comma lists joined with `, `, times in seconds such as
@@ -30,9 +33,12 @@
  *   containing-block size is available in the bare host. Other declared
  *   length values resolve em, rem, vw, vh and calc() against the computed
  *   font-size context; unresolved values return the declared text.
- * - Pseudo-element queries (`::before` and friends) resolve through the
- *   resolver pseudo cascade; a pseudo-element with no matching rule still
- *   returns a declaration carrying inherited and initial values.
+ * - Pseudo-element queries (`::before` and friends, legacy `before`/`after`)
+ *   resolve through the resolver pseudo cascade (including `content`); a
+ *   pseudo-element with no matching rule still returns a declaration carrying
+ *   values inherited from its originating element and initial values for
+ *   non-inherited properties. Unknown or malformed pseudo-element names
+ *   throw `TypeError`.
  *
  * Resolver integration: the service either owns a `StyleResolver` fed from
  * document style elements plus injected CSS texts (bare-host mode), or
@@ -43,6 +49,16 @@
  * When a node mapping is supplied, resolution runs against the paired
  * assembly node so selector matching, inheritance and pseudo states reflect
  * the rendered cascade exactly.
+ *
+ * External stylesheets (M991): games that load all of their CSS through
+ * `<link rel="stylesheet">` elements never carry it in `<style>` texts, so
+ * the owned resolver also collects fetched link texts — interleaved with
+ * `<style>` texts in document order, each wrapped in its `media` attribute
+ * query when present — from the link element's own sheet/text carrier or
+ * from injected `options.cssTexts` / `options.linkedStylesheets` entries
+ * keyed by href. Media queries (attribute and `@media` alike) re-evaluate
+ * against the live viewport on every resolve, so a viewport change flips
+ * gated rules with no rule rebuild.
  *
  * Pure JS: no host globals, no dynamic code generation and no host builtin
  * imports are used in this module.
@@ -288,11 +304,13 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'grid-template-columns',
   'grid-template-rows',
   'grid-auto-flow',
+  'content',
 ]);
 
 const KNOWN_PROP_SET = new Set(COMPUTED_STYLE_PROPERTIES);
 
 const INITIAL_VALUES = Object.freeze({
+  content: 'normal',
   position: 'static',
   visibility: 'visible',
   'pointer-events': 'auto',
@@ -680,6 +698,90 @@ function formatMatrix(matrix) {
   return `matrix(${matrix.map(fmtNum).join(', ')})`;
 }
 
+function safeElementAttr(el, name) {
+  try {
+    if (el && typeof el.getAttribute === 'function') {
+      const value = el.getAttribute(name);
+      return value === null || value === undefined ? null : String(value);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// Text of one linked stylesheet element, from whichever carrier the host
+// populated: an accessor-owned `sheet.cssText` / `sheet.text`, a
+// `cssText`/`_cssText`/`sheetText` own field, or the resource text the
+// document stashes alongside the link. Returns '' when the stylesheet was
+// never fetched (the caller then consults injected cssTexts keyed by href).
+function linkedSheetText(el) {
+  if (!el || typeof el !== 'object') return '';
+  try {
+    const sheet = el.sheet;
+    if (sheet && typeof sheet === 'object') {
+      if (typeof sheet.cssText === 'string' && sheet.cssText.trim()) return sheet.cssText;
+      if (typeof sheet.text === 'string' && sheet.text.trim()) return sheet.text;
+      if (typeof sheet._cssText === 'string' && sheet._cssText.trim()) return sheet._cssText;
+      if (Array.isArray(sheet.cssRules)) {
+        const text = sheet.cssRules
+          .map((rule) => (rule && typeof rule.cssText === 'string' ? rule.cssText : ''))
+          .filter(Boolean)
+          .join('\n');
+        if (text.trim()) return text;
+      }
+    }
+  } catch {
+    // fall through to the element-level carriers below
+  }
+  for (const key of ['cssText', '_cssText', 'sheetText', '_sheetText', 'resourceText', '_resourceText']) {
+    try {
+      const value = el[key];
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch {
+      // hostile getter: try the next carrier
+    }
+  }
+  return '';
+}
+
+function linkedSheetMedia(el) {
+  const media = safeElementAttr(el, 'media');
+  return media !== null && media.trim() !== '' ? media.trim() : null;
+}
+
+function isStylesheetLink(el) {
+  const rel = safeElementAttr(el, 'rel');
+  if (rel === null) return false;
+  return rel.toLowerCase().split(/\s+/).filter(Boolean).includes('stylesheet');
+}
+
+// Wrap one stylesheet text in its `media` attribute query (when present) so
+// the compiler attaches the query to every rule it produces; the resolver
+// then re-evaluates it against the live viewport on every resolve. Nested
+// `@media` blocks inside the text combine with the attribute query in the
+// compiler.
+function wrapSheetTextWithMedia(text, media) {
+  if (typeof text !== 'string' || !text.trim()) return text;
+  const query = typeof media === 'string' ? media.trim() : '';
+  if (!query) return text;
+  return `@media ${query} {\n${text}\n}`;
+}
+
+// Flatten one injected linked-stylesheet entry to its CSS text (media
+// wrapped). Entries are either bare strings or
+// `{ href?, url?, media?, text|cssText }` records (the shape boot's CSS
+// source collection produces). Non-string / textless entries yield ''.
+function linkedEntryText(entry) {
+  if (typeof entry === 'string') return entry.trim() ? entry : '';
+  if (!entry || typeof entry !== 'object') return '';
+  const raw = typeof entry.text === 'string' && entry.text.trim()
+    ? entry.text
+    : (typeof entry.cssText === 'string' ? entry.cssText : '');
+  if (!raw.trim()) return '';
+  return wrapSheetTextWithMedia(raw, entry.media);
+}
+
 function collectDocumentStyleTexts(doc) {
   const out = [];
   if (!doc || typeof doc.querySelectorAll !== 'function') return out;
@@ -696,12 +798,254 @@ function collectDocumentStyleTexts(doc) {
   return out;
 }
 
+// Document-order stylesheet texts for the owned resolver: `<style>` element
+// texts and fetched `<link rel="stylesheet">` texts interleaved in document
+// order (cascade order matters when both target the same element). A link
+// contributes its own sheet text when available; otherwise the injected
+// `linkedTexts` entry keyed by its href/url. A link whose text is nowhere
+// available contributes nothing — the resolver then falls back to UA and
+// inline values for its rules, exactly as before this collection existed.
+function collectDocumentStylesheetTexts(doc, linkedTexts) {
+  const out = [];
+  if (!doc || typeof doc.querySelectorAll !== 'function') return out;
+  const injected = Array.isArray(linkedTexts) ? linkedTexts : [];
+  const injectedByKey = new Map();
+  for (const entry of injected) {
+    if (!entry || typeof entry !== 'object') continue;
+    const raw = typeof entry.text === 'string' && entry.text.trim()
+      ? entry.text
+      : (typeof entry.cssText === 'string' ? entry.cssText : '');
+    if (!raw.trim()) continue;
+    for (const key of [entry.href, entry.url]) {
+      if (typeof key === 'string' && key.trim() !== '' && !injectedByKey.has(key)) {
+        injectedByKey.set(key, { text: raw, media: entry.media });
+      }
+    }
+  }
+  walkStyleElements(doc, (el) => {
+    const tag = el && typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    if (tag === 'style') {
+      const text = typeof el.textContent === 'string' ? el.textContent : '';
+      if (text.trim()) out.push(text);
+      return;
+    }
+    if (tag !== 'link' || !isStylesheetLink(el)) return;
+    if (safeElementAttr(el, 'disabled') !== null) return;
+    const href = safeElementAttr(el, 'href');
+    const ownText = linkedSheetText(el);
+    if (ownText.trim()) {
+      out.push(wrapSheetTextWithMedia(ownText, linkedSheetMedia(el)));
+      return;
+    }
+    if (href !== null && injectedByKey.has(href)) {
+      const hit = injectedByKey.get(href);
+      // The link element's own `media` attribute gates the fetched text;
+      // fall back to the entry's media when the element carries none.
+      out.push(wrapSheetTextWithMedia(hit.text, linkedSheetMedia(el) || hit.media));
+    }
+  });
+  return out;
+}
+
+// Depth-first document-order walk over element nodes. Falls back to a
+// tag-union query when the tree shape is unavailable (a bare node without
+// childNodes), keeping <style> handling identical to the query-only path.
+function walkStyleElements(doc, visit) {
+  const root = doc && typeof doc === 'object' ? doc : null;
+  if (!root) return;
+  const seen = new Set();
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 100000) {
+    guard += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if (node.nodeType === 1) visit(node);
+    let children = null;
+    try {
+      children = node.childNodes;
+    } catch {
+      children = null;
+    }
+    if (Array.isArray(children) || ArrayBuffer.isView(children)) {
+      for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+    }
+  }
+  if (guard >= 100000 || seen.size <= 1) {
+    // No usable tree (stub document): fall back to tag queries so <style>
+    // collection keeps working on query-only documents.
+    try {
+      for (const el of doc.querySelectorAll('style') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+    try {
+      for (const el of doc.querySelectorAll('link') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+  }
+}
+
+const SUPPORTED_PSEUDO_ELEMENT_BASES = new Set([
+  'before',
+  'after',
+  'first-line',
+  'first-letter',
+  'selection',
+  'placeholder',
+  'marker',
+  'backdrop',
+  'cue',
+  'file-selector-button',
+]);
+const FUNCTIONAL_PSEUDO_ELEMENT_BASES = new Set(['part', 'slotted']);
+
+function normalizePseudoArgument(pseudoElement) {
+  if (pseudoElement === undefined || pseudoElement === null) return null;
+  let raw;
+  try {
+    raw = String(pseudoElement).trim();
+  } catch {
+    throw new TypeError('getComputedStyle pseudo-element must be a string');
+  }
+  if (raw === '') return null;
+  const normalized = normalizePseudoElement(raw);
+  if (normalized === null) {
+    throw new TypeError(`getComputedStyle pseudo-element is malformed: ${raw}`);
+  }
+  const openParen = normalized.indexOf('(');
+  const base = openParen === -1 ? normalized.slice(2) : normalized.slice(2, openParen);
+  if (openParen === -1) {
+    if (!SUPPORTED_PSEUDO_ELEMENT_BASES.has(base)) {
+      throw new TypeError(`getComputedStyle unknown pseudo-element: ${raw}`);
+    }
+  } else if (!FUNCTIONAL_PSEUDO_ELEMENT_BASES.has(base)) {
+    throw new TypeError(`getComputedStyle malformed pseudo-element: ${raw}`);
+  }
+  return normalized;
+}
+
 function readEffective(entry) {
   return entry && entry.effective instanceof Map ? entry.effective : null;
 }
 
 function readRawCustom(entry) {
   return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
+}
+
+// Node `style` read that cannot throw on hostile getters/Proxies.
+function safeNodeStyle(node) {
+  try {
+    return node && typeof node === 'object' ? node.style : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeNameText(input) {
+  if (input === null || input === undefined) return '';
+  try {
+    return String(input).trim();
+  } catch {
+    return '';
+  }
+}
+
+// Computed custom-property value for one entry: cascade winners already won
+// in the resolver, so this only substitutes var() chains (with the resolver's
+// own resolveVars, same lookup it used internally) and applies the CSS-wide
+// keywords. Unresolvable var() / `initial` => guaranteed-invalid (omit);
+// `inherit`/`unset` => parent computed value (omit at the root).
+// `parentCustomChain` is the ordered list of ancestor computed maps
+// (nearest first, root last); a keyword winner walks it until a
+// non-keyword computed value is found, so `inherit`/`unset` survive
+// through parents that themselves resolved via a keyword.
+function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomChain) {
+  const out = {};
+  if (!rawCustom) return out;
+  const source = lookupMap || rawCustom;
+  const chain = [];
+  if (parentCustom !== undefined && parentCustom !== null) chain.push(parentCustom);
+  if (Array.isArray(parentCustomChain)) {
+    for (const level of parentCustomChain) {
+      if (level !== undefined && level !== null) chain.push(level);
+    }
+  }
+  const parentGet = (name) => {
+    for (const level of chain) {
+      if (level instanceof Map) {
+        if (level.has(name)) return level.get(name);
+      } else if (Object.prototype.hasOwnProperty.call(level, name)) {
+        return level[name];
+      }
+    }
+    return undefined;
+  };
+  // A var() reference to a property whose winner on this element is a
+  // CSS-wide keyword must see the keyword's computed result, not the
+  // literal keyword text.
+  const lookup = (name) => {
+    if (!source.has(name)) return undefined;
+    const raw = source.get(name);
+    const kw = String(raw).trim().toLowerCase();
+    if (kw === 'inherit' || kw === 'unset') return parentGet(name);
+    if (kw === 'initial') return undefined;
+    return raw;
+  };
+  for (const [name, rawValue] of rawCustom.entries()) {
+    const declared = String(rawValue).trim();
+    const keyword = declared.toLowerCase();
+    if (keyword === 'initial') continue;
+    if (keyword === 'inherit' || keyword === 'unset') {
+      const inherited = parentGet(name);
+      if (inherited !== undefined) out[name] = inherited;
+      continue;
+    }
+    const resolved = resolveVars(declared, lookup);
+    if (resolved === null || resolved === undefined) continue;
+    out[name] = String(resolved).trim();
+  }
+  return out;
+}
+
+// Resolve `inherit`/`unset` custom values for a parent entry against its
+// whole ancestor chain: walk `parentNode` links upward (cycle/depth
+// guarded) and compute each level's map with the level above it as
+// parent, nearest first. Returns `[parentComputed, grandparentComputed,
+// ...]` ordered nearest-first for `computeCustomValues`. The resolver's
+// own `_resolveNodeEntry` already chains `rawCustom` through the
+// ancestors, so walking the DOM upward from the parent is the only
+// reliable source of per-level keyword winners.
+function parentCustomChainFor(parentNode, resolver, resolveOptions, safeResolveEntry) {
+  const chain = [];
+  const seen = new Set();
+  let childComputed = null;
+  let cur = parentNode;
+  let depth = 0;
+  while (cur && typeof cur === 'object' && !seen.has(cur) && depth < 64) {
+    seen.add(cur);
+    depth += 1;
+    let entry = null;
+    try {
+      entry = safeResolveEntry ? safeResolveEntry(resolver, cur, resolveOptions) : null;
+    } catch {
+      entry = null;
+    }
+    // Entries are element records with a rawCustom side map; a compute
+    // that yields no map at all stops the walk rather than guessing.
+    if (!entry || !readRawCustom(entry)) break;
+    const computed = computeCustomValues(readRawCustom(entry), childComputed);
+    chain.push(computed);
+    childComputed = computed;
+    cur = cur.parentNode;
+  }
+  return chain;
 }
 
 function fontSizeOf(entry, fallback) {
@@ -819,7 +1163,7 @@ class ComputedStyleSnapshot {
   }
 
   getPropertyValue(name) {
-    const text = String(name == null ? '' : name).trim();
+    const text = safeNameText(name);
     if (!text) return '';
     if (text.startsWith('--')) {
       return this._store.custom.has(text) ? this._store.custom.get(text) : '';
@@ -845,6 +1189,7 @@ function buildSnapshotValues(input) {
   const {
     entry,
     originEntry,
+    parentEntry,
     pseudoName,
     viewport,
     allStyleTexts,
@@ -919,6 +1264,11 @@ function buildSnapshotValues(input) {
       return raw;
     }
     return undefined;
+  }
+
+  if (!record) {
+    values['font-size'] = fmtPx(fontSize);
+    values.color = fmtColor(color);
   }
 
   if (record) {
@@ -1028,16 +1378,45 @@ function buildSnapshotValues(input) {
   }
 
   const styleDeclValues = (name) => {
-    if (!entry || !entry.node || !entry.node.style || typeof entry.node.style.getPropertyValue !== 'function') {
+    if (pseudoName) return undefined;
+    const entryStyle = safeNodeStyle(entry && entry.node);
+    if (!entryStyle || typeof entryStyle.getPropertyValue !== 'function') {
       return undefined;
     }
     try {
-      const v = entry.node.style.getPropertyValue(name);
+      const v = entryStyle.getPropertyValue(name);
       return v === '' || v === null || v === undefined ? undefined : String(v);
     } catch {
       return undefined;
     }
   };
+
+  {
+    const info = input.contentInfo && typeof input.contentInfo === 'object'
+      ? input.contentInfo
+      : (entry && entry.contentInfo && typeof entry.contentInfo === 'object' ? entry.contentInfo : null);
+    const rawContent = effTrim('content');
+    const lowContent = rawContent !== undefined ? rawContent.toLowerCase() : '';
+    const emptyKeyword = pseudoName ? 'none' : 'normal';
+    if (lowContent === 'none' || lowContent === 'normal') {
+      values.content = lowContent;
+    } else if (info && info.kind === 'string') {
+      if (typeof info.raw === 'string' && info.raw.trim() !== '') {
+        values.content = info.raw.trim();
+      } else {
+        const text = typeof info.text === 'string' ? info.text : '';
+        values.content = `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+    } else if (info && (info.kind === 'none' || info.kind === 'normal')) {
+      values.content = info.kind === 'none' ? 'none' : 'normal';
+    } else if (rawContent !== undefined && rawContent !== '') {
+      values.content = lowContent === 'initial' || lowContent === 'inherit' || lowContent === 'unset'
+        ? emptyKeyword
+        : rawContent;
+    } else {
+      values.content = emptyKeyword;
+    }
+  }
 
   const colorOverride = colorCss('color');
   if (colorOverride !== undefined) values.color = colorOverride;
@@ -1445,25 +1824,44 @@ function buildSnapshotValues(input) {
     ]);
   }
 
-  const custom = {};
   const rawCustom = readRawCustom(entry);
-  if (rawCustom) {
-    const lookup = (name) => (rawCustom.has(name) ? String(rawCustom.get(name)) : undefined);
-    for (const [name, rawValue] of rawCustom.entries()) {
-      const rawText = String(rawValue);
-      const resolved = resolveVars(rawText, lookup);
-      custom[name] = resolved !== null && resolved !== undefined ? String(resolved).trim() : rawText.trim();
-    }
-  }
+  const parentCustomComputed = computeCustomValues(
+    readRawCustom(parentEntry),
+    null,
+    undefined,
+    Array.isArray(input.parentCustomChain) ? input.parentCustomChain : undefined,
+  );
+  const custom = computeCustomValues(
+    rawCustom,
+    parentCustomComputed,
+  );
   const nodeForCustom = pseudoName ? originEntry : entry;
-  if (nodeForCustom && nodeForCustom.node && nodeForCustom.node.style) {
+  if (nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
     try {
-      const styleObj = nodeForCustom.node.style;
+      const styleObj = safeNodeStyle(nodeForCustom.node);
       const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
       if (Array.isArray(entries)) {
+        const inlineCustom = new Map();
         for (const item of entries) {
           if (item && typeof item[0] === 'string' && item[0].startsWith('--')) {
-            if (!(item[0] in custom)) custom[item[0]] = String(item[1]).trim();
+            inlineCustom.set(item[0], String(item[1]).trim());
+          }
+        }
+        const mergedLookup = new Map(rawCustom || []);
+        for (const [k, v] of inlineCustom) mergedLookup.set(k, v);
+        const inlineComputed = computeCustomValues(
+          inlineCustom,
+          parentCustomComputed,
+          mergedLookup,
+        );
+        // Inline declarations already won inside the resolver's cascade
+        // (rawCustom holds the winner, inline included), so only fill names
+        // absent from the resolver winner set; never overwrite or
+        // resurrect a name whose resolver winner computed to
+        // guaranteed-invalid (omitted from `custom`).
+        for (const name of Object.keys(inlineComputed)) {
+          if (!rawCustom || !rawCustom.has(name)) {
+            custom[name] = inlineComputed[name];
           }
         }
       } else if (typeof styleObj.getPropertyValue === 'function') {
@@ -1497,7 +1895,17 @@ function buildSnapshotValues(input) {
  *   node itself (bare-host mode) and the owned resolver is fed from document
  *   style elements plus `cssTexts`.
  * - `cssTexts`: extra CSS texts appended after document style elements
- *   (owned mode only).
+ *   (owned mode only). String entries join the cascade in order; record
+ *   entries (`{ href?, url?, media?, text|cssText }`) act as the fetched
+ *   text for the matching `<link>` element (document-order position and
+ *   the link's own `media` attribute win), or append at the end when no
+ *   link matches.
+ * - `linkedStylesheets`: same record entry shape, dedicated to external
+ *   link texts (merged into the owned cascade the same way `cssTexts`
+ *   records are).
+ * - `getResolver()`: optional lazy borrowed-resolver supplier, consulted
+ *   when no resolver was injected at construction (boot passes the
+ *   assembly handle's `styleResolver` once the assembly exists).
  * - `uaDefaults`: forwarded to the owned resolver (default true).
  *
  * Returned service API (the host getter hook contract):
@@ -1528,11 +1936,35 @@ export function createComputedStyleService(options = {}) {
   let borrowedResolver = options.resolver && typeof options.resolver === 'object' ? options.resolver : null;
   let nodeMapper = typeof options.mapNode === 'function' ? options.mapNode : null;
   let cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts.slice() : [];
+  let linkedStylesheets = Array.isArray(options.linkedStylesheets) ? options.linkedStylesheets.slice() : [];
+  const getResolverFn = typeof options.getResolver === 'function' ? options.getResolver : null;
+  const getCssTextsFn = typeof options.getCssTexts === 'function' ? options.getCssTexts : null;
   let ownedResolver = null;
   let ownedSnapshot = '';
   let detachedResolver = null;
   let detachedMapper = null;
   let hasDetached = false;
+
+  // Lazy borrowed mode (M991): boot owns the assembly resolver only after
+  // the assembly is created, long after the webhost exists. A resolver
+  // supplied through `options.getResolver()` is adopted on first use (and
+  // re-checked when it changes identity); the owned rule set is never
+  // pushed onto a borrowed resolver.
+  function pollBorrowedResolver() {
+    if (borrowedResolver || !getResolverFn) return borrowedResolver;
+    try {
+      const supplied = getResolverFn();
+      if (supplied && typeof supplied === 'object') {
+        detachedResolver = null;
+        detachedMapper = null;
+        hasDetached = false;
+        borrowedResolver = supplied;
+      }
+    } catch {
+      // supplier failure keeps the owned fallback resolver
+    }
+    return borrowedResolver;
+  }
 
   function makeOwnedResolver() {
     const resolver = new StyleResolver({
@@ -1543,10 +1975,57 @@ export function createComputedStyleService(options = {}) {
     return resolver;
   }
 
+  // Lazily supplied cssTexts (boot fetches link sheets after host creation
+  // and publishes them on its ordered list): re-polled on every owned-mode
+  // collect so the signature check in `ensureOwnedCurrent` rebuilds the
+  // owned rule set as soon as the fetched texts land. Explicit
+  // `setCssTexts` calls replace the injected list, not the supplier.
+  let lazyCssTexts = [];
+
+  function pollLazyCssTexts() {
+    if (!getCssTextsFn) return;
+    try {
+      const supplied = getCssTextsFn();
+      if (Array.isArray(supplied)) lazyCssTexts = supplied.slice();
+    } catch {
+      // supplier failure keeps the last injected list
+    }
+  }
+
+  // Owned-mode cascade texts in effective order: document `<style>` texts
+  // and fetched `<link>` texts interleaved in document order, then any
+  // injected entries with no matching link element, then bare string
+  // `cssTexts` in their given order.
+  function collectOwnedTexts() {
+    pollLazyCssTexts();
+    const injected = cssTexts.concat(linkedStylesheets).concat(lazyCssTexts);
+    const docTexts = collectDocumentStylesheetTexts(doc, injected);
+    const docHrefs = new Set();
+    walkStyleElements(doc, (el) => {
+      if (el && typeof el.tagName === 'string' && el.tagName.toLowerCase() === 'link' && isStylesheetLink(el)) {
+        const href = safeElementAttr(el, 'href');
+        if (href !== null) docHrefs.add(href);
+      }
+    });
+    const extras = [];
+    for (const entry of injected) {
+      const text = linkedEntryText(entry);
+      if (!text) continue;
+      if (typeof entry === 'string') {
+        extras.push(text);
+        continue;
+      }
+      const href = typeof entry.href === 'string' ? entry.href : null;
+      const url = typeof entry.url === 'string' ? entry.url : null;
+      if ((href && docHrefs.has(href)) || (url && docHrefs.has(url))) continue;
+      extras.push(text);
+    }
+    return docTexts.concat(extras);
+  }
+
   function refreshOwned() {
     if (!ownedResolver) ownedResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
-    const docTexts = collectDocumentStyleTexts(doc);
-    const all = docTexts.concat(cssTexts.filter((t) => typeof t === 'string' && t.trim()));
+    const all = collectOwnedTexts();
     const signature = all.join('\n---\n');
     ownedSnapshot = signature;
     const compiled = compileCssTextsToRules(all);
@@ -1557,17 +2036,16 @@ export function createComputedStyleService(options = {}) {
   }
 
   function ensureOwnedCurrent() {
-    if (borrowedResolver) return borrowedResolver;
+    if (pollBorrowedResolver()) return borrowedResolver;
     if (!ownedResolver) return makeOwnedResolver();
-    const docTexts = collectDocumentStyleTexts(doc);
-    const all = docTexts.concat(cssTexts.filter((t) => typeof t === 'string' && t.trim()));
+    const all = collectOwnedTexts();
     const signature = all.join('\n---\n');
     if (signature !== ownedSnapshot) refreshOwned();
     return ownedResolver;
   }
 
   function activeResolver() {
-    if (borrowedResolver) return borrowedResolver;
+    if (pollBorrowedResolver()) return borrowedResolver;
     return ensureOwnedCurrent();
   }
 
@@ -1607,13 +2085,7 @@ export function createComputedStyleService(options = {}) {
     if (!isElementNode(element)) {
       throw new TypeError('getComputedStyle requires an Element');
     }
-    let pseudoName = null;
-    if (pseudoElement !== undefined && pseudoElement !== null && String(pseudoElement).trim() !== '') {
-      pseudoName = normalizePseudoElement(String(pseudoElement));
-      if (pseudoName === null) {
-        throw new TypeError(`getComputedStyle pseudo-element is malformed: ${String(pseudoElement)}`);
-      }
-    }
+    const pseudoName = normalizePseudoArgument(pseudoElement);
     const resolver = activeResolver();
     const viewport = getViewportFn() || { width: 0, height: 0 };
     const targetNode = resolveTargetNode(element);
@@ -1637,60 +2109,19 @@ export function createComputedStyleService(options = {}) {
     let originEntry = null;
     try {
       if (pseudoName) {
-        const pseudoRecord = typeof resolver.resolvePseudo === 'function'
-          ? resolver.resolvePseudo(targetNode, pseudoName, resolveOptions)
-          : null;
         originEntry = resolver._resolveNodeEntry
           ? safeResolveEntry(resolver, targetNode, resolveOptions)
           : null;
-        if (pseudoRecord) {
-          entry = lookupEntry(resolver, targetNode, pseudoName) || {
-            node: targetNode,
-            record: pseudoRecord,
-            effective: null,
-            rawCustom: originEntry ? originEntry.rawCustom : null,
-            fontSize: originEntry ? originEntry.fontSize : 16,
-            rootFontSizeForChildren: originEntry ? originEntry.rootFontSizeForChildren : 16,
-            color: originEntry ? originEntry.color : null,
-          };
-          if (!entry.effective && resolver._pseudoCache) {
-            const byPseudo = resolver._pseudoCache.get(targetNode);
-            const cached = byPseudo ? byPseudo.get(pseudoName) : null;
-            if (cached) entry = cached;
-          }
+        entry = resolvePseudoEntryFor(resolver, targetNode, pseudoName, resolveOptions, originEntry);
+        if (entry) {
           if (!entry.node) entry = { ...entry, node: targetNode };
-        } else {
-          entry = originEntry;
-          if (entry) {
-            entry = {
-              ...entry,
-              node: targetNode,
-              record: entry.record,
-            };
-          }
-          // No matching pseudo rule: carry origin values with pseudo name so
-          // custom properties still resolve from the originating element.
           if (originEntry) {
-            entry = {
-              node: targetNode,
-              record: originEntry.record,
-              effective: originEntry.effective,
-              rawCustom: originEntry.rawCustom,
-              fontSize: originEntry.fontSize,
-              rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
-              color: originEntry.color,
-              boxExtras: originEntry.boxExtras,
-              animationStyle: originEntry.animationStyle,
-              flexBasis: originEntry.flexBasis,
-              tableStyle: originEntry.tableStyle,
-              gridStyle: originEntry.gridStyle,
-              textStroke: originEntry.textStroke,
-              whiteSpace: originEntry.whiteSpace,
-              wordBreak: originEntry.wordBreak,
-              overflowWrap: originEntry.overflowWrap,
-              sideTables: originEntry.sideTables,
-              tables: resolver._tables,
-            };
+            if (!entry.rawCustom) entry = { ...entry, rawCustom: originEntry.rawCustom };
+            if (!Number.isFinite(entry.fontSize)) entry = { ...entry, fontSize: originEntry.fontSize };
+            if (!Number.isFinite(entry.rootFontSizeForChildren)) {
+              entry = { ...entry, rootFontSizeForChildren: originEntry.rootFontSizeForChildren };
+            }
+            if (!entry.color) entry = { ...entry, color: originEntry.color };
           }
         }
       } else {
@@ -1710,8 +2141,9 @@ export function createComputedStyleService(options = {}) {
     }
 
     if (!entry) {
-      // Unresolvable node (detached foreign element): snapshot still carries
-      // inline declarations plus initial values.
+      // Unresolvable node (detached foreign element): element snapshots carry
+      // inline declarations plus initial values; pseudo snapshots never copy
+      // the originating element's own inline declarations.
       let record = null;
       try {
         record = typeof resolver.resolveNode === 'function'
@@ -1722,21 +2154,23 @@ export function createComputedStyleService(options = {}) {
       }
       entry = {
         node: targetNode,
-        record,
+        record: pseudoName ? null : record,
         effective: new Map(),
         rawCustom: new Map(),
         fontSize: 16,
         rootFontSizeForChildren: 16,
         color: { r: 0, g: 0, b: 0, a: 1 },
       };
-      originEntry = entry;
-      const inline = readInlineEffective(element);
-      entry.effective = inline;
-      const rawCustom = new Map();
-      for (const [key, value] of inline.entries()) {
-        if (key.startsWith('--')) rawCustom.set(key, value);
+      if (!pseudoName) {
+        const inline = readInlineEffective(element);
+        entry.effective = inline;
+        const rawCustom = new Map();
+        for (const [key, value] of inline.entries()) {
+          if (key.startsWith('--')) rawCustom.set(key, value);
+        }
+        entry.rawCustom = rawCustom;
       }
-      entry.rawCustom = rawCustom;
+      originEntry = entry;
     }
 
     const sideTables = resolver._tables
@@ -1752,10 +2186,39 @@ export function createComputedStyleService(options = {}) {
       }
     }
 
+    let parentEntry = null;
+    let parentCustomChain = null;
+    try {
+      if (pseudoName && originEntry) {
+        // A pseudo-element inherits custom properties from its
+        // originating element, whose own keyword winners resolve
+        // against the element's parent chain.
+        parentEntry = originEntry;
+        const originParent = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
+        parentCustomChain = originParent
+          ? parentCustomChainFor(originParent, resolver, resolveOptions, safeResolveEntry)
+          : [];
+      } else {
+        const parentNode = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
+        parentEntry = parentNode
+          ? safeResolveEntry(resolver, parentNode, resolveOptions)
+          : null;
+        parentCustomChain = parentNode && parentNode.parentNode
+          ? parentCustomChainFor(parentNode.parentNode, resolver, resolveOptions, safeResolveEntry)
+          : [];
+      }
+    } catch {
+      parentEntry = null;
+      parentCustomChain = null;
+    }
+
     const data = buildSnapshotValues({
       entry: entryView,
       originEntry: pseudoName ? originEntry : entryView,
+      parentEntry,
+      parentCustomChain,
       pseudoName,
+      contentInfo: pseudoName ? readPseudoContentInfo(resolver, targetNode, pseudoName, resolveOptions, entryView) : null,
       viewport,
       allStyleTexts: null,
       ownedResolver: borrowedResolver ? null : resolver,
@@ -1787,6 +2250,96 @@ export function createComputedStyleService(options = {}) {
     }
   }
 
+  function makeResolverCtx(resolver, resolveOptions) {
+    const prepared = typeof resolver._prepareContext === 'function'
+      ? resolver._prepareContext(resolveOptions)
+      : {
+        viewport: resolveOptions.viewport || { width: 0, height: 0 },
+        pseudoStates: resolveOptions.pseudoStates !== undefined ? resolveOptions.pseudoStates : null,
+        contextKey: 'computed-style',
+      };
+    const styles = resolver._styles || (resolver._styles = new Map());
+    return {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+  }
+
+  function resolvePseudoEntryFor(resolver, node, pseudoName, resolveOptions, originEntry) {
+    let pseudoRecord = null;
+    if (typeof resolver.resolvePseudo === 'function') {
+      pseudoRecord = resolver.resolvePseudo(node, pseudoName, resolveOptions);
+    }
+    if (pseudoRecord) {
+      const cached = lookupEntry(resolver, node, pseudoName);
+      if (cached && cached.record) return cached;
+      if (typeof resolver._resolvePseudoEntry === 'function') {
+        const viaInternal = resolver._resolvePseudoEntry(node, pseudoName, resolveOptions);
+        if (viaInternal) return viaInternal;
+      }
+      return {
+        node,
+        pseudoElement: pseudoName,
+        record: pseudoRecord,
+        effective: null,
+        rawCustom: originEntry ? originEntry.rawCustom : null,
+        fontSize: originEntry ? originEntry.fontSize : 16,
+        rootFontSizeForChildren: originEntry ? originEntry.rootFontSizeForChildren : 16,
+        color: originEntry ? originEntry.color : null,
+      };
+    }
+    // No pseudo rule matched this element/pseudo pair: compute an entry that
+    // cascades ONLY pseudo rules (none matched) and inherits from the origin
+    // element, rather than copying the element's non-inherited styles.
+    if (originEntry && typeof resolver._computeEntryMemoized === 'function') {
+      try {
+        const ctx = makeResolverCtx(resolver, resolveOptions);
+        const pseudoKey = typeof originEntry.pseudoKey === 'string' ? originEntry.pseudoKey : '';
+        const computed = resolver._computeEntryMemoized(node, originEntry, ctx, pseudoKey, pseudoName, undefined);
+        if (computed && computed.record) return computed;
+      } catch {
+        // fall through to inherited-only synthesis below
+      }
+    }
+    if (originEntry) {
+      const inherited = originEntry.inheritedEffective instanceof Map
+        ? new Map(originEntry.inheritedEffective)
+        : new Map();
+      if (!inherited.has('color') && originEntry.color) {
+        inherited.set('color', fmtColor(originEntry.color));
+      }
+      if (!inherited.has('font-size') && Number.isFinite(originEntry.fontSize)) {
+        inherited.set('font-size', fmtPx(originEntry.fontSize));
+      }
+      return {
+        node,
+        pseudoElement: pseudoName,
+        record: null,
+        effective: inherited,
+        rawCustom: originEntry.rawCustom instanceof Map ? new Map(originEntry.rawCustom) : new Map(),
+        fontSize: originEntry.fontSize,
+        rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
+        color: originEntry.color,
+      };
+    }
+    return null;
+  }
+
+  function readPseudoContentInfo(resolver, node, pseudoName, resolveOptions, entry) {
+    if (entry && entry.contentInfo && typeof entry.contentInfo === 'object') return entry.contentInfo;
+    if (typeof resolver.getPseudoContent === 'function') {
+      try {
+        const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
+        if (info && typeof info === 'object') return info;
+      } catch {
+        // best effort
+      }
+    }
+    return null;
+  }
+
   function lookupEntry(resolver, node, pseudoName) {
     try {
       const byPseudo = resolver._pseudoCache ? resolver._pseudoCache.get(node) : null;
@@ -1798,7 +2351,7 @@ export function createComputedStyleService(options = {}) {
 
   function readInlineEffective(node) {
     const out = new Map();
-    const styleObj = node && node.style ? node.style : null;
+    const styleObj = safeNodeStyle(node);
     if (!styleObj) return out;
     try {
       if (typeof styleObj._entriesArray === 'function') {
@@ -1823,6 +2376,11 @@ export function createComputedStyleService(options = {}) {
 
   function setCssTexts(texts) {
     cssTexts = Array.isArray(texts) ? texts.slice() : [];
+    if (!borrowedResolver) refreshOwned();
+  }
+
+  function setLinkedStylesheets(entries) {
+    linkedStylesheets = Array.isArray(entries) ? entries.slice() : [];
     if (!borrowedResolver) refreshOwned();
   }
 
@@ -1864,6 +2422,7 @@ export function createComputedStyleService(options = {}) {
     detachedMapper = null;
     hasDetached = false;
     cssTexts = [];
+    linkedStylesheets = [];
   }
 
   if (!borrowedResolver) makeOwnedResolver();
@@ -1871,6 +2430,7 @@ export function createComputedStyleService(options = {}) {
   return {
     getComputedStyle: computeStyleFor,
     setCssTexts,
+    setLinkedStylesheets,
     refresh: () => {
       if (!borrowedResolver) refreshOwned();
     },

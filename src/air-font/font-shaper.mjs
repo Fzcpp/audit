@@ -7,6 +7,10 @@
  *   - getMetrics(face) -> { unitsPerEm, ascent, descent, lineGap, ... }（px，ascent/descent 均为正幅值）
  *
  * face 参数可以是 openFace 返回的 face 句柄、{ family, sizePx, weight, style } 字体描述，或省略（用当前默认 face）。
+ * M1022 可变字体：openFace/描述的 variations（[{tag,value}]/{tag:value}/Map）或非 400 的 weight
+ * 会合成为 wght 变化坐标，拼入全部度量/advance/kern 缓存键与共享 wasm 已加载三元组，
+ * 并在 wasm 暴露可选 fs_set_variation 时应用；当前 pin 的 wasm 无此导出时保持默认轮廓（静态安全）。
+ * 显式 variations（哪怕为空数组）优先于 weight 合成。
  * 同 family 多 face 时按「样式偏好序（italic/oblique 互为次选、normal 最后）+ CSS Fonts 4 字重回退桶
  *（目标 400–500 取 [target,500] 最小字重优先等，与 air-font-stack weightPreferenceRank 同口径）」选最近的 face
  *（未指定 weight/style 时不参与排序、保持注册序）；字体描述还可带 fallbackFamilies / fallbacks / fallbackFamily
@@ -43,6 +47,16 @@ export const FONT_SHAPER_REQUIRED_EXPORTS = Object.freeze([
   ...FONT_SHAPER_REQUIRED_FUNCTIONS,
 ]);
 
+// Optional variable-font variation export (M1022): NOT in REQUIRED lists above,
+// so bind to the pinned 14-fs_* wasm stays valid; when a future wasm build
+// exports it, this bridge applies wght coordinates through it. That build is
+// a tracked Rust follow-up (add fs_set_variation, store coords in FaceMetrics,
+// rebuild+repin wasm) and is out of this JS-only scope: until it lands the
+// pinned wasm genuinely lacks variation support, so wghtApplied stays false
+// and outlines shape at the default instance even though coordinates are
+// canonicalized and cache-keyed.
+export const FONT_SHAPER_VARIATION_FUNCTION = 'fs_set_variation';
+
 export const SHAPING_OK = 0;
 export const SHAPING_UNSUPPORTED_LIGATURE = 41;
 export const SHAPING_UNSUPPORTED_CONTEXTUAL = 42;
@@ -63,6 +77,7 @@ export const FONT_SHAPER_ERROR = Object.freeze({
   DISPOSED: 'DISPOSED',
   INVALID_FALLBACK_OPTIONS: 'INVALID_FALLBACK_OPTIONS',
   INVALID_COVERAGE: 'INVALID_COVERAGE',
+  INVALID_VARIATION: 'INVALID_VARIATION',
 });
 
 const FACE_REC = Symbol('airFontFaceRecord');
@@ -84,7 +99,7 @@ function allocateFaceId() {
 function getSharedWasmState(exportsObj) {
   let state = SHARED_WASM_STATE.get(exportsObj);
   if (!state) {
-    state = { faceId: null, sizePx: null, inputOwner: null, loaded: false };
+    state = { faceId: null, sizePx: null, variationKey: '', inputOwner: null, inputByteLength: 0, loaded: false };
     SHARED_WASM_STATE.set(exportsObj, state);
   }
   return state;
@@ -116,7 +131,7 @@ function resolveFaceOptions(optionsOrSize) {
   if (!Number.isFinite(sizePx) || sizePx <= 0) {
     throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(opts.fontSizePx !== undefined ? opts.fontSizePx : opts.sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
   }
-  return { faceIndex, sizePx, opts };
+  return { faceIndex, sizePx, opts, variationsInput: opts.variations };
 }
 
 export class FontShaperError extends Error {
@@ -454,7 +469,9 @@ function fallbackFamilyList(target, label) {
 }
 
 function faceFontId(faceRec) {
-  return `${faceRec.family}|${faceRec.weight}|${faceRec.style}|${faceRec.faceIndex}`;
+  const base = `${faceRec.family}|${faceRec.weight}|${faceRec.style}|${faceRec.faceIndex}`;
+  const vKey = faceRec.variationKey || variationKeyOf(faceRec.variations || null);
+  return vKey ? `${base}|${vKey}` : base;
 }
 
 function normalizeWeight(weight) {
@@ -553,6 +570,100 @@ function fallbackFamilyKeys(target) {
 // Default 64 sizes per face (LRU by Map insertion order); 0 means unbounded.
 export const DEFAULT_METRICS_CACHE_LIMIT = 64;
 
+// Per-face advance/kern result cache bound: entries are keyed by exact sizePx and code point
+// (pure functions of the face's private bytes, faceIndex and sizePx once parsed). Bounded FIFO
+// eviction keeps memory flat under adversarial code-point/size streams.
+const ADVANCE_QUERY_CACHE_LIMIT = 32768;
+const KERN_QUERY_CACHE_LIMIT = 32768;
+
+// M1022: per-face variation state. `rec.variations` is the canonical frozen
+// list ({ tag, value } sorted by tag) established at openFace time, and
+// `rec.variationKey` its cache key. Every size/advance/kern cache key and the
+// shared-wasm loaded-state triple include it so a variable font shaped at two
+// wght values never collides (weight-900 must not reuse weight-400 outlines).
+const VARIATION_TAG_RE = /^[ -~]{4}$/;
+
+function normalizeVariationTag(tag) {
+  return typeof tag === 'string' ? tag : '';
+}
+
+// Canonicalize a variations input (array of {tag,value} / [tag,value] pairs,
+// { tag: value } map, or Map) into a frozen [{ tag, value }] sorted by tag.
+// Tags must be exactly 4 printable ASCII chars (OpenType tags are bytes).
+// Returns null when nothing usable is present (undefined/null/empty).
+function canonicalVariations(input, label = 'variations') {
+  if (input === undefined || input === null) return null;
+  const fail = (message) => {
+    throw new FontShaperError(message, FONT_SHAPER_ERROR.INVALID_VARIATION);
+  };
+  const raw = [];
+  const pushPair = (tag, value) => {
+    const t = normalizeVariationTag(tag);
+    if (!VARIATION_TAG_RE.test(t)) {
+      fail(`${label} tag must be exactly 4 printable ASCII characters, got ${JSON.stringify(tag)}`);
+    }
+    const v = Number(value);
+    if (!Number.isFinite(v)) {
+      fail(`${label} value for tag "${t}" must be a finite number, got ${String(value)}`);
+    }
+    raw.push({ tag: t, value: v });
+  };
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (Array.isArray(item)) pushPair(item[0], item[1]);
+      else if (item && typeof item === 'object') {
+        const tag = item.tag !== undefined ? item.tag : item.axis;
+        pushPair(tag, item.value !== undefined ? item.value : item.coordinate);
+      } else fail(`${label} entries must be { tag, value } objects or [tag, value] pairs`);
+    }
+  } else if (input instanceof Map) {
+    for (const [tag, value] of input) pushPair(tag, value);
+  } else if (typeof input === 'object') {
+    for (const [tag, value] of Object.entries(input)) pushPair(tag, value);
+  } else {
+    fail(`${label} must be an array, a Map, or a { tag: value } object, got ${typeof input}`);
+  }
+  if (raw.length === 0) return null;
+  raw.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+  const out = [];
+  for (const pair of raw) {
+    const last = out[out.length - 1];
+    if (last && last.tag === pair.tag) last.value = pair.value;
+    else out.push({ tag: pair.tag, value: pair.value });
+  }
+  for (const pair of out) Object.freeze(pair);
+  return Object.freeze(out);
+}
+
+function variationKeyOf(canonical) {
+  return canonical ? canonical.map((p) => `${p.tag}=${p.value}`).join(',') : '';
+}
+
+// Resolve the effective variation list for a face record: explicit variations
+// win; otherwise synthesize wght from the (normalized) descriptor weight.
+function effectiveVariationsFor(explicit, weight) {
+  if (explicit !== undefined) return canonicalVariations(explicit);
+  const w = Number(weight);
+  if (Number.isFinite(w) && w !== 400) {
+    return Object.freeze([Object.freeze({ tag: 'wght', value: w })]);
+  }
+  return null;
+}
+
+// metricsBySize keys: bare numeric size (back-compat with existing records
+// and tests that read has(sizePx)) or `${sizePx}+${variationKey}`.
+function metricsCacheKey(sizePx, variationKey) {
+  return variationKey ? `${sizePx}+${variationKey}` : sizePx;
+}
+
+function boundedCachePut(map, key, value, limit) {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export class AirFontShaper {
   constructor(exportsObj, options = {}) {
     const check = validateFontShaperExports(exportsObj);
@@ -589,44 +700,110 @@ export class AirFontShaper {
     if (n > 0) {
       new Uint8Array(this.memory.buffer, ptr, n).set(bytes);
     }
+    this._shared.inputByteLength = n;
   }
 
-  _ensureFaceSize(faceRec, sizePx) {
+  // Apply the canonical variation list to the just-parsed wasm face through
+  // the OPTIONAL fs_set_variation export when present. Returns true when a
+  // variation-capable export exists and every coordinate was accepted;
+  // returns false (no throw) when the pinned wasm predates the export, so
+  // static callers keep the historical default-outline behavior. Callers
+  // that explicitly requested variations gate on this result themselves.
+  // M1022 honesty note (review r1 p2-2): the name `wghtApplied` below records
+  // only this bridge's outcome — true means the optional setter accepted
+  // every coordinate right after fs_parse_face; false covers both "no setter
+  // in the pinned wasm" and "setter rejected" and must never be read as
+  // "wght shaped". With the pinned wasm outlines stay at the default
+  // instance until the tracked Rust follow-up rebuilds+repins the wasm.
+  _applyVariationsToWasm(variations) {
+    const setter = this.exports[FONT_SHAPER_VARIATION_FUNCTION];
+    if (typeof setter !== 'function' || !variations || variations.length === 0) return false;
+    for (const pair of variations) {
+      const tagCode = (pair.tag.charCodeAt(0) << 24) | (pair.tag.charCodeAt(1) << 16)
+        | (pair.tag.charCodeAt(2) << 8) | pair.tag.charCodeAt(3);
+      const rc = setter(tagCode >>> 0, Number(pair.value));
+      if (rc !== 0) return false;
+    }
+    return true;
+  }
+
+  _ensureFaceSize(faceRec, sizePx, variationsOverride) {
     if (!Number.isFinite(sizePx) || sizePx <= 0) {
       throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
     }
-    // 加载状态挂在共享 exports（wasm engine 实例）上：同一 instance 的多个包装互相可见，绝不各自以为「已解析」
+    // 加载状态挂在共享 exports（wasm engine 实例）上：同一 instance 的多个包装互相可见，绝不各自以为「已解析」。
+    // Rust FaceMetrics 在 fs_parse_face 时私有拷贝了 font_bytes，fs_advance_of/fs_kern_of/fs_fill_advances/fs_check_shaping
+    // 只读这份私有 metrics、不读 input 缓冲：因此 getAdvances/checkShaping 覆写 input 码点区不影响已解析的 metrics，
+    // 缓存命中只看 loaded + faceId + sizePx + variationKey（外加 fs_font_hash 校验防止外部裸 exports 调用篡改 metrics）。
+    // M1022: a variable font shaped at wght 900 must never reuse the wght-400
+    // resident metrics, so the shared loaded triple and every per-face cache
+    // key below carry the canonical variation key.
+    const variations = variationsOverride !== undefined
+      ? canonicalVariations(variationsOverride)
+      : (faceRec.variations || null);
+    const vKey = variationKeyOf(variations);
+    const mKey = metricsCacheKey(sizePx, vKey);
     const state = this._shared;
     const owner = `font:${faceRec.id}`;
-    if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx && state.inputOwner === owner) {
-      const cached = faceRec.metricsBySize.get(sizePx);
+    if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx
+      && (state.variationKey || '') === vKey) {
+      const cached = faceRec.metricsBySize.get(mKey);
       if (cached) {
-        // LRU touch: reinsert so the bound below evicts the least-recent size.
-        faceRec.metricsBySize.delete(sizePx);
-        faceRec.metricsBySize.set(sizePx, cached);
-        return cached;
+        if ((this.exports.fs_font_hash() >>> 0) === cached.fontHash) {
+          // LRU touch: reinsert so the bound below evicts the least-recent size.
+          faceRec.metricsBySize.delete(mKey);
+          faceRec.metricsBySize.set(mKey, cached);
+          return cached;
+        }
+        // metrics 被桥外调用方替换：强制重写 input 字节后再解析
+        state.loaded = false;
+        state.inputOwner = null;
+        state.inputByteLength = 0;
       }
     }
-    if (state.inputOwner !== owner) {
+    const byteLength = faceRec.bytes.byteLength;
+    // 仅当 input 仍完整保留本 face 的字节（owner 匹配、长度未截断）才跳过 19.7MB 拷贝；
+    // 解析后用 wasm 对实际 input 算出的 fnv1a(fontHash) 与首次解析记录的 hash 比对，绝不读陈旧字节。
+    const canSkipCopy = state.inputOwner === owner
+      && state.inputByteLength === byteLength
+      && (this.exports.fs_input_capacity() >>> 0) === byteLength;
+    if (!canSkipCopy) {
       this._writeBytesToInput(faceRec.bytes);
       state.inputOwner = owner;
     }
     state.loaded = false;
-    const rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+    let rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
     this.lastErrorCode = rc;
+    let fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+    const hashMismatch = rc === 0 && faceRec.fontHash !== undefined && fontHash !== faceRec.fontHash;
+    if (canSkipCopy && (rc !== 0 || hashMismatch)) {
+      // 跳过重写的前提是 input 字节仍是本 face 的字节；若外部裸调用方动过 input，parse 可能报 UnknownMagic
+      // 或解析到别的字节导致 fontHash 不符——此时必须重写精确字节并重试一次，绝不返回错误字体的度量。
+      this._writeBytesToInput(faceRec.bytes);
+      state.inputOwner = owner;
+      state.loaded = false;
+      rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+      this.lastErrorCode = rc;
+      fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+    }
     if (rc !== 0) {
       state.loaded = false;
       state.faceId = null;
       state.sizePx = null;
+      state.variationKey = '';
       state.inputOwner = null;
+      state.inputByteLength = 0;
       throw new FontShaperError(`fs_parse_face failed with native error code ${rc}`, FONT_SHAPER_ERROR.FACE_PARSE_FAILED, {
         nativeCode: rc,
         parseErrorCode: rc,
       });
     }
+    faceRec.fontHash = fontHash;
+    if (variations && variations.length > 0) {
+      faceRec.wghtApplied = this._applyVariationsToWasm(variations);
+    }
 
     const unitsPerEm = this.exports.fs_units_per_em() >>> 0;
-    const fontHash = this.exports.fs_font_hash() >>> 0;
     const ascPx = this.exports.fs_ascender_px();
     const descSignedPx = this.exports.fs_descender_px();
     const lineHeightPx = this.exports.fs_line_height_px();
@@ -655,9 +832,12 @@ export class AirFontShaper {
       descenderUnits: scale ? Math.round(descSignedPx * scale) : 0,
       lineGapUnits: scale ? Math.round(lineGap * scale) : 0,
       faceIndex: faceRec.faceIndex,
+      variations: variations ? variations.map((pair) => ({ tag: pair.tag, value: pair.value })) : [],
+      variationKey: vKey,
+      weight: faceRec.weight,
     };
-    faceRec.metricsBySize.delete(sizePx);
-    faceRec.metricsBySize.set(sizePx, metrics);
+    faceRec.metricsBySize.delete(mKey);
+    faceRec.metricsBySize.set(mKey, metrics);
     const cacheLimit = this.metricsCacheLimit;
     if (cacheLimit > 0) {
       while (faceRec.metricsBySize.size > cacheLimit) {
@@ -668,6 +848,7 @@ export class AirFontShaper {
     }
     state.faceId = faceRec.id;
     state.sizePx = sizePx;
+    state.variationKey = vKey;
     state.inputOwner = owner;
     state.loaded = true;
     return metrics;
@@ -675,8 +856,10 @@ export class AirFontShaper {
 
   /**
    * 打开字体 face。
-   * openFace(fontBytes, { faceIndex=0, fontSizePx=16, family, weight, style } = {})
-   * openFace({ bytes, faceIndex, fontSizePx, family, weight, style })
+   * openFace(fontBytes, { faceIndex=0, fontSizePx=16, family, weight, style, variations } = {})
+   * openFace({ bytes, faceIndex, fontSizePx, family, weight, style, variations })
+   * variations: [{ tag, value }] / { tag: value } / Map; when omitted a
+   * non-400 weight synthesizes a wght coordinate (M1022).
    * openFace(fontBytes, fontSizePxNumber)
    */
   openFace(fontBytesOrSpec, optionsOrSize = {}) {
@@ -693,19 +876,24 @@ export class AirFontShaper {
     if (bytes.byteLength === 0) {
       throw new FontShaperError('fontBytes must not be empty', FONT_SHAPER_ERROR.INVALID_FONT_BYTES);
     }
-    const { faceIndex, sizePx, opts } = resolveFaceOptions(optsInput);
+    const { faceIndex, sizePx, opts, variationsInput } = resolveFaceOptions(optsInput);
 
     const resolvedFamily = opts.family !== undefined ? opts.family : (opts.fontFamily !== undefined ? opts.fontFamily : `face-${this._faces.length + 1}`);
+    const weight = normalizeWeight(opts.weight);
+    const variations = effectiveVariationsFor(variationsInput, weight);
     const rec = {
       id: allocateFaceId(),
       bytes,
       faceIndex,
       family: resolvedFamily,
       familyKey: normalizeFontFamilyKey(resolvedFamily),
-      weight: normalizeWeight(opts.weight),
+      weight,
       style: normalizeStyle(opts.style),
       sizePx,
       metricsBySize: new Map(),
+      variations,
+      variationKey: variationKeyOf(variations),
+      wghtApplied: false,
     };
 
     const metrics = this._ensureFaceSize(rec, sizePx);
@@ -730,6 +918,9 @@ export class AirFontShaper {
       lineGapPx: metrics.lineGapPx,
       lineHeightPx: metrics.lineHeightPx,
       lineHeight: metrics.lineHeightPx,
+      variations: variations ? variations.map((pair) => ({ tag: pair.tag, value: pair.value })) : [],
+      variationKey: rec.variationKey,
+      wghtApplied: rec.wghtApplied === true,
     };
     Object.defineProperty(handle, FACE_REC, { value: rec, enumerable: false });
     rec.handle = handle;
@@ -761,10 +952,19 @@ export class AirFontShaper {
     return this._faces.some((rec) => rec.familyKey === key);
   }
 
-  _resolveFace(target, sizeOverride) {
+  _resolveFace(target, sizeOverride, variationsOverride) {
     this._assertAlive();
     let rec = null;
     let sizePx = sizeOverride;
+    // M1022: per-call variations come from the descriptor (variations /
+    // variationSettings?) only via `variations`; validate eagerly here so a
+    // bad descriptor fails closed instead of silently shaping at default.
+    let callVariations;
+    if (variationsOverride !== undefined) {
+      callVariations = canonicalVariations(variationsOverride, 'variations');
+    } else if (target && typeof target === 'object' && !target[FACE_REC] && target.variations !== undefined) {
+      callVariations = canonicalVariations(target.variations, 'variations');
+    }
 
     if (target === undefined || target === null) {
       rec = this._defaultFace;
@@ -809,7 +1009,15 @@ export class AirFontShaper {
       throw new FontShaperError('no open face; call openFace(fontBytes, options) before querying metrics', FONT_SHAPER_ERROR.NO_OPEN_FACE);
     }
     const effectiveSize = sizePx !== undefined ? Number(sizePx) : rec.sizePx;
-    return { faceRec: rec, sizePx: effectiveSize };
+    // Explicit per-call variations win; otherwise the face record's own
+    // (openFace-established) list applies. `undefined` means "use the
+    // record's"; an explicit empty/null canonicalizes back to the record's
+    // only when it was not provided at all (canonicalVariations -> null).
+    return {
+      faceRec: rec,
+      sizePx: effectiveSize,
+      variations: callVariations !== undefined && callVariations !== null ? callVariations : undefined,
+    };
   }
 
   /**
@@ -835,17 +1043,22 @@ export class AirFontShaper {
       if (bytes.byteLength === 0) {
         throw new FontShaperError('fontBytes must not be empty', FONT_SHAPER_ERROR.INVALID_FONT_BYTES);
       }
-      const { faceIndex, sizePx } = resolveFaceOptions(maybeOptions);
+      const { faceIndex, sizePx, variationsInput } = resolveFaceOptions(maybeOptions);
+      const tempWeight = maybeOptions && typeof maybeOptions === 'object' ? normalizeWeight(maybeOptions.weight) : 400;
+      const tempVariations = effectiveVariationsFor(variationsInput, tempWeight);
       const tempRec = {
         id: allocateFaceId(),
         bytes,
         faceIndex,
         family: 'metrics-temp',
         familyKey: '',
-        weight: 400,
+        weight: tempWeight,
         style: 'normal',
         sizePx,
         metricsBySize: new Map(),
+        variations: tempVariations,
+        variationKey: variationKeyOf(tempVariations),
+        wghtApplied: false,
       };
       // 不 push 到 this._faces、不改 this._defaultFace / this.face
       const m = this._ensureFaceSize(tempRec, sizePx);
@@ -853,6 +1066,7 @@ export class AirFontShaper {
       this._shared.loaded = false;
       this._shared.faceId = null;
       this._shared.sizePx = null;
+      this._shared.variationKey = '';
       return {
         unitsPerEm: m.unitsPerEm,
         ascent: m.ascent,
@@ -871,8 +1085,16 @@ export class AirFontShaper {
 
   getMetrics(faceOrSpec) {
     this._assertAlive();
-    const { faceRec, sizePx } = this._resolveFace(faceOrSpec);
-    const metrics = this._ensureFaceSize(faceRec, sizePx);
+    const { faceRec, sizePx, variations } = this._resolveFace(faceOrSpec);
+    const mKey = metricsCacheKey(sizePx, variationKeyOf(variations !== undefined ? variations : (faceRec.variations || null)));
+    // metricsBySize 已是该 (faceRec, sizePx, variations) 解析结果的快照；命中时无需触碰 wasm 当前 metrics
+    let metrics = faceRec.metricsBySize.get(mKey);
+    if (metrics) {
+      faceRec.metricsBySize.delete(mKey);
+      faceRec.metricsBySize.set(mKey, metrics);
+    } else {
+      metrics = this._ensureFaceSize(faceRec, sizePx, variations);
+    }
     const handle = faceOrSpec && typeof faceOrSpec === 'object' && !faceOrSpec[FACE_REC] ? faceOrSpec : null;
     return {
       ...metrics,
@@ -909,9 +1131,27 @@ export class AirFontShaper {
     if (cp < 0) {
       throw new FontShaperError(`invalid codePoint ${String(cpInput)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
-    const { faceRec, sizePx } = this._resolveFace(faceTarget);
-    this._ensureFaceSize(faceRec, sizePx);
-    return this.exports.fs_advance_of(cp >>> 0);
+    const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
+    const vKey = variationKeyOf(variations !== undefined ? variations : (faceRec.variations || null));
+    // wasm 只有一个全局 metrics 槽，跨 face/字号交替查询若每次都切回会重跑整份字体解析；
+    // fs_advance_of 对给定 (bytes, faceIndex, sizePx, variations, cp) 是纯函数，
+    // 缓存其精确 f32 返回值逐位一致（M1022：key 含 variationKey 防 wght 碰撞）。
+    const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
+    const key = vKey ? `${sizePx}|${cp}|${vKey}` : `${sizePx}|${cp}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      // A cached value stays correct, but with variations in play the wasm
+      // resident instance must match this (face, size, variations) triple
+      // before any later uncached query reads it, so re-ensure on mismatch
+      // (exact-triple hits stay a cheap hash check). Pure-static workloads
+      // (no variations requested or resident) keep the zero-cost fast path.
+      if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
+      return hit;
+    }
+    this._ensureFaceSize(faceRec, sizePx, variations);
+    const value = this.exports.fs_advance_of(cp >>> 0);
+    boundedCachePut(cache, key, value, ADVANCE_QUERY_CACHE_LIMIT);
+    return value;
   }
 
   glyphAdvance(faceOrCodePoint, maybeCodePoint) {
@@ -933,8 +1173,9 @@ export class AirFontShaper {
       cpsIterable = faceOrCodePoints;
       out = maybeCodePoints;
     }
-    const { faceRec, sizePx } = this._resolveFace(faceTarget);
-    this._ensureFaceSize(faceRec, sizePx);
+    const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
+    this._ensureFaceSize(faceRec, sizePx, variations);
+    const vKey = variationKeyOf(variations !== undefined ? variations : (faceRec.variations || null));
 
     const cps = [];
     if (typeof cpsIterable === 'string') {
@@ -954,14 +1195,17 @@ export class AirFontShaper {
 
     const count = cps.length;
     const byteCount = count * 4;
-    this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-    const ptr = this.exports.fs_input_ptr() >>> 0;
+    // fs_fill_advances 固定从 input[0..count*4] 读码点且绝不改写 wasm 的已解析 metrics：
+    // 只需在覆写了字节时把 inputOwner 标为 'cps'（下次真正 fs_parse_face 前会重写 face 字节），
+    // 绝不清 loaded/faceId/sizePx——下一次同 face+size 的单字 getAdvance/getKern 直接命中驻留 face。
     if (byteCount > 0) {
+      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
+      const ptr = this.exports.fs_input_ptr() >>> 0;
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < count; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._shared.inputOwner = 'cps';
+      this._shared.inputByteLength = 0;
     }
-    this._shared.inputOwner = 'cps';
-    this._shared.loaded = false;
 
     const writtenRaw = this.exports.fs_fill_advances(count >>> 0) >>> 0;
     const written = Math.min(writtenRaw, count);
@@ -972,6 +1216,13 @@ export class AirFontShaper {
     }
     if (written > 0) {
       result.set(new Float32Array(this.memory.buffer, outPtr, written), 0);
+    }
+    if (written > 0) {
+      const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
+      for (let i = 0; i < written; i += 1) {
+        const key = vKey ? `${sizePx}|${cps[i]}|${vKey}` : `${sizePx}|${cps[i]}`;
+        if (!cache.has(key)) boundedCachePut(cache, key, result[i], ADVANCE_QUERY_CACHE_LIMIT);
+      }
     }
     return result;
   }
@@ -995,9 +1246,19 @@ export class AirFontShaper {
     if (left < 0 || right < 0) {
       throw new FontShaperError(`invalid kerning code points: ${String(leftInput)}, ${String(rightInput)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
-    const { faceRec, sizePx } = this._resolveFace(faceTarget);
-    this._ensureFaceSize(faceRec, sizePx);
-    return this.exports.fs_kern_of(left >>> 0, right >>> 0);
+    const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
+    const vKey = variationKeyOf(variations !== undefined ? variations : (faceRec.variations || null));
+    const cache = faceRec.kernCache || (faceRec.kernCache = new Map());
+    const key = vKey ? `${sizePx}|${left}|${right}|${vKey}` : `${sizePx}|${left}|${right}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
+      return hit;
+    }
+    this._ensureFaceSize(faceRec, sizePx, variations);
+    const value = this.exports.fs_kern_of(left >>> 0, right >>> 0);
+    boundedCachePut(cache, key, value, KERN_QUERY_CACHE_LIMIT);
+    return value;
   }
 
   kern(faceOrLeft, aOrRight, maybeRight) {
@@ -1015,8 +1276,8 @@ export class AirFontShaper {
     const hasFaceArg = arguments.length >= 2;
     const faceTarget = hasFaceArg ? faceOrCodePoints : undefined;
     const input = hasFaceArg ? maybeCodePoints : faceOrCodePoints;
-    const { faceRec, sizePx } = this._resolveFace(faceTarget);
-    this._ensureFaceSize(faceRec, sizePx);
+    const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
+    this._ensureFaceSize(faceRec, sizePx, variations);
 
     const cps = [];
     for (const item of input) {
@@ -1028,14 +1289,15 @@ export class AirFontShaper {
     if (typeof fn !== 'function') return { code: 0, ok: true, reason: 'ok' };
 
     const byteCount = cps.length * 4;
-    this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-    const ptr = this.exports.fs_input_ptr() >>> 0;
     if (byteCount > 0) {
+      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
+      const ptr = this.exports.fs_input_ptr() >>> 0;
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._shared.inputOwner = 'cps';
+      this._shared.inputByteLength = 0;
     }
-    this._shared.inputOwner = 'cps';
-    this._shared.loaded = false;
+    // fs_check_shaping 在 Rust 中是 &self 只读调用，不改写已解析 metrics，无需失效 loaded
     const code = fn.call(this.exports, cps.length >>> 0);
     return { code, ok: code === SHAPING_OK, reason: shapingReasonForCode(code) };
   }
@@ -1051,6 +1313,8 @@ export class AirFontShaper {
     const defaultFallbacks = defaults.fallbackFamilies !== undefined
       ? defaults.fallbackFamilies
       : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily);
+    const defaultVariations = defaults.variations !== undefined ? defaults.variations : undefined;
+    if (defaultVariations !== undefined) canonicalVariations(defaultVariations, 'defaults.variations');
     const resolveTarget = (face) => {
       if (face !== undefined && face !== null) {
         if (typeof face === 'object' && !face[FACE_REC]) {
@@ -1081,12 +1345,16 @@ export class AirFontShaper {
             }
             return { ...face, familyList: merged, fallbackFamilies: merged };
           }
+          if (defaultVariations !== undefined && face.variations === undefined) {
+            return { ...face, variations: defaultVariations };
+          }
         }
         return face;
       }
       if (defaultFamily !== undefined) {
         const target = { family: defaultFamily, sizePx: defaultSizePx !== undefined ? defaultSizePx : face && face.sizePx };
         if (defaultFallbacks !== undefined) target.fallbackFamilies = defaultFallbacks;
+        if (defaultVariations !== undefined) target.variations = defaultVariations;
         return target;
       }
       return undefined;
@@ -1160,7 +1428,17 @@ export class AirFontShaper {
         if (Number.isFinite(n) && n > 0) sizePx = n;
       }
     }
-    return { family: rec.family, weight: rec.weight, style: rec.style, sizePx };
+    const descriptor = { family: rec.family, weight: rec.weight, style: rec.style, sizePx };
+    // M1022: carry the face record's variation list (or a caller-supplied
+    // per-call list) so downstream getAdvance/getMetrics resolve to the
+    // same wght instance the record was opened with.
+    const source = isObjectFace && face.variations !== undefined ? face.variations : rec.variations;
+    if (source) {
+      descriptor.variations = Array.isArray(source)
+        ? source.map((pair) => ({ tag: pair.tag, value: pair.value }))
+        : source;
+    }
+    return descriptor;
   }
 
   /**
@@ -1402,6 +1680,7 @@ export class AirFontShaper {
       state.loaded = false;
       state.faceId = null;
       state.sizePx = null;
+      state.variationKey = '';
     }
     this._faces.length = 0;
     this._defaultFace = null;

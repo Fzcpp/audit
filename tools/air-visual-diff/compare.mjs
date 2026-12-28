@@ -16,8 +16,10 @@
  *
  * Modes:
  *   - `--original/--air <png>` (both): offline diff of existing screenshots.
- *   - `--no-air`: capture the original page only via headless Chrome CDP,
- *     diff against itself (identical baseline) — useful as a capture smoke.
+ *   - `--no-air`: capture the original page only via headless Chrome CDP
+ *     (M997 original-only mode: `report.mode === 'original-only'`, parity
+ *     fields `null`, no fake `air.png`/`diff.png`/`triptych.png` — a capture
+ *     smoke, never AIR parity evidence).
  *   - default: capture the original page screenshot, run the AIR sample
  *     runner (`tools/air-sample-runner/run-sample.mjs`) for the AIR
  *     screenshot, then diff. `--game-dir` (and `--games-root`) resolve one
@@ -112,6 +114,9 @@ import {
   parseFrozenAdvanceArg,
   parseVirtualStepArg,
   sanitizeFrozenClockOption,
+  sanitizeOriginalStepsTimeoutMs,
+  sanitizeOriginalStepSettleOption,
+  loadOriginalStepsSource,
   FROZEN_CLOCK_DEFAULT_SEED_MS,
 } from './capture.mjs';
 import {
@@ -484,6 +489,10 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
       case '--min-frames': options.minFrames = consumePositiveIntNumber('minFrames'); break;
       case '--wait-for': options.waitForExpression = consume(); break;
+      case '--steps-file': options.stepsFile = consume(); break;
+      case '--steps-json': options.stepsJson = consume(); break;
+      case '--steps-timeout-ms': options.stepsTimeoutMs = consumePositiveIntNumber('stepsTimeoutMs'); break;
+      case '--step-screenshot-settle-ms': options.stepScreenshotSettleMs = consumeNonNegativeIntNumber('stepScreenshotSettleMs'); break;
       case '--label': options.label = consume(); break;
       case '--notes': options.notes = consume(); break;
       case '--mask': options.maskRegions.push(consume()); break;
@@ -542,7 +551,11 @@ export function formatCompareHelp() {
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --original <png>         Existing original screenshot (offline mode; pair with --air)',
     '  --air <png>              Existing AIR screenshot (offline mode; pair with --original)',
-    '  --no-air                 Capture original only and diff against itself (capture smoke)',
+    '  --no-air                 Capture original only (capture smoke; original-only mode, parity fields null, no fake air/diff images)',
+    '  --steps-file <file.json> Scripted steps JSON array executed on the original capture via real CDP input (M997; AIR runner step vocabulary; file wins over --steps-json)',
+    '  --steps-json <json>      Scripted steps as an inline JSON array (M997; alternative to --steps-file)',
+    '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000)',
+    '  --step-screenshot-settle-ms <ms> Wall settle before original step screenshots (M997; default: 50; clamped <=200 on the original arm)',
     '  --out-dir <dir>          Output directory inside an out/ directory (default: out/air-visual-diff/<game>; reports/ and non-out paths refused)',
     '  <out-dir>                Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
     '  --report/--out <file>    Report JSON path (default: <out-dir>/report.json; --report and --out are mutually exclusive)',
@@ -661,6 +674,12 @@ export function evaluateOriginalCapture(captured, consoleErrorAllowlist) {
     pageErrors,
     consoleMessages,
     timedOut,
+    steps: isObj && Array.isArray(captured.steps) ? captured.steps : null,
+    stepsResults: isObj && Array.isArray(captured.stepsResults) ? captured.stepsResults : (isObj && Array.isArray(captured.steps) ? captured.steps : null),
+    stepsPass: isObj && captured.stepsPass === true ? true : (isObj && captured.stepsPass === false ? false : null),
+    stepsTimedOut: isObj && captured.stepsTimedOut === true,
+    stepScreenshots: isObj && Array.isArray(captured.stepScreenshots) ? captured.stepScreenshots : [],
+    stepsSource: isObj && isObjectLike(captured.stepsSource) ? captured.stepsSource : null,
     ...(isObj && isObjectLike(captured.frozenClock) ? { frozenClock: captured.frozenClock } : {}),
     error: isObj && typeof captured.error === 'string' && captured.error.length > 0
       ? captured.error
@@ -783,6 +802,20 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   if (frozenClockMs === null && (advanceMs !== undefined || virtualStepMs !== undefined)) {
     frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS;
   }
+  // M997 scripted steps: validate the original-arm step options fail-closed
+  // (usage class) BEFORE any capture; malformed steps JSON refuses here too
+  // rather than half-running inside the original capture.
+  let stepsTimeoutMs;
+  let stepScreenshotSettleMs;
+  try {
+    stepsTimeoutMs = sanitizeOriginalStepsTimeoutMs(opts.stepsTimeoutMs);
+    stepScreenshotSettleMs = sanitizeOriginalStepSettleOption(opts.stepScreenshotSettleMs);
+    if (opts.stepsFile !== undefined || opts.stepsJson !== undefined || Array.isArray(opts.steps)) {
+      loadOriginalStepsSource(opts);
+    }
+  } catch (err) {
+    throw wrapUsage(err);
+  }
   const maskRegions = parseMaskOption(opts.maskRegions);
 
   let outPaths;
@@ -854,6 +887,12 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       ...(advanceMs === undefined ? {} : { advanceMs }),
       ...(virtualStepMs === undefined ? {} : { virtualStepMs }),
       waitForExpression: opts.waitForExpression,
+      ...(opts.stepsFile !== undefined ? { stepsFile: opts.stepsFile } : {}),
+      ...(opts.stepsJson !== undefined ? { stepsJson: opts.stepsJson } : {}),
+      ...(Array.isArray(opts.steps) ? { steps: opts.steps } : {}),
+      ...(stepsTimeoutMs === null ? {} : { stepsTimeoutMs }),
+      ...(stepScreenshotSettleMs === null ? {} : { stepScreenshotSettleMs }),
+      stepsOutDir: outPaths.outDir,
       ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
       env: opts.env,
       existsSync: opts.existsSync,
@@ -861,13 +900,20 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       consoleErrorAllowlist,
     }, deps);
     const evaluated = evaluateOriginalCapture(captured, consoleErrorAllowlist);
-    const originalMode = opts.noAir === true ? 'capture-original-only' : 'capture';
+    // M997: --no-air is original-only capture smoke, NEVER a self-diff. The
+    // fake `airBytes = originalBytes` copy and the resulting `identical=true`
+    // report are removed: no AIR arm runs, no diff is computed, and parity
+    // fields are null-poisoned below. Capture-error fail-closed checks above
+    // are unchanged.
+    const originalMode = opts.noAir === true ? 'original-only' : 'capture';
     captureMeta = { mode: originalMode, ...evaluated.meta };
     if (evaluated.problems.length > 0) {
       reasons.push(`original capture failed: ${evaluated.problems.join('; ')}`);
     } else {
       originalBytes = evaluated.bytes;
-      if (opts.noAir === true) airBytes = evaluated.bytes;
+    }
+    if (opts.noAir === true) {
+      airMeta = { mode: 'original-only', ok: false, error: 'AIR arm skipped (--no-air original-only; no AIR capture ran)' };
     }
 
     if (opts.noAir !== true) {
@@ -913,9 +959,21 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     }
   }
 
+  const originalOnly = !offline && opts.noAir === true;
   let diff = null;
   let overlayBytes = null;
-  if (originalBytes && airBytes) {
+  if (originalOnly) {
+    // M997: never decode-as-AIR or self-diff the original in --no-air mode.
+    // Decode the original best-effort ONLY for viewport dimensions; the
+    // report's summary/parity stays null and no diff artifacts are built.
+    if (originalBytes) {
+      try {
+        originalImage = normalizeImageInput(originalBytes, 'original');
+      } catch {
+        originalImage = null;
+      }
+    }
+  } else if (originalBytes && airBytes) {
     try {
       originalImage = normalizeImageInput(originalBytes, 'original');
       airImage = normalizeImageInput(airBytes, 'air');
@@ -1000,6 +1058,90 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   const html = buildVisualDiffHtmlReport({ ...reportInput, overlayBytes });
   const markdown = buildVisualDiffMarkdownReport(reportInput);
 
+  if (originalOnly) {
+    // M997 original-only poison: post-process the report so a survey can
+    // never mistake this capture smoke for passing AIR parity. Capture
+    // health (`pass`/`ok` from the build above, original digest, load /
+    // console / page-error evidence) is preserved; every parity field is
+    // null and the self-diff artifacts are absent. `report.summary` null is
+    // the historical "no diff" shape; top-level parity fields are explicit.
+    report.mode = 'original-only';
+    // `pass`/`ok` describe CAPTURE health in original-only mode: drop the
+    // builder's diff/air-missing reasons (no AIR arm exists to be missing)
+    // and derive the verdict from the original capture evaluation.
+    report.reasons = report.reasons.filter((r) => !/diff result missing|air image missing/.test(r));
+    const originalCaptureOk = Boolean(captureMeta && captureMeta.ok === true);
+    report.pass = originalCaptureOk && report.reasons.length === 0;
+    report.ok = report.pass;
+    report.summary = null;
+    report.airParity = null;
+    report.identical = null;
+    report.diffPixels = null;
+    report.diffRatio = null;
+    report.note = 'original-only capture (--no-air): no AIR arm ran and no parity diff was computed; identical/diffPixels/diffRatio/airParity are null because there is no AIR screenshot to compare. pass/ok describe capture health only, not AIR parity.';
+    if (report.images) report.images.air = { present: false, byteLength: 0, sha256: null };
+    if (report.images) report.images.overlay = { present: false, byteLength: 0, sha256: null };
+    if (report.images) report.images.triptych = { present: false, byteLength: 0, sha256: null };
+    if (report.images) report.images.hotspotSheet = { present: false, byteLength: 0, sha256: null };
+    if (report.artifacts) {
+      report.artifacts.triptych = null;
+      report.artifacts.hotspotSheet = null;
+    }
+    report.thresholdVerdict = null;
+    report.topRegions = [];
+    report.tiles = [];
+    report.grid = null;
+    // HTML/Markdown were built from the pre-poison report; rebuild so the
+    // rendered equality claim also disappears (summary missing, AIR panel
+    // unavailable, no self-diff overlay/triptych bytes embedded).
+    const poisonedHtml = buildVisualDiffHtmlReport({
+      ...reportInput,
+      air: null,
+      airBytes: null,
+      diff: null,
+      triptychBytes: null,
+      hotspotSheetBytes: null,
+      overlayBytes: null,
+      meta: { ...reportInput.meta, notes: report.note },
+    });
+    const poisonedMarkdown = buildVisualDiffMarkdownReport({
+      ...reportInput,
+      air: null,
+      airBytes: null,
+      diff: null,
+      triptychBytes: null,
+      hotspotSheetBytes: null,
+      meta: { ...reportInput.meta, notes: report.note },
+    });
+    // Write outputs only after every path was guard-checked above.
+    // Original-only: original.png (+ step-*.png already written by the
+    // capture) and report files only — NEVER air.png/diff.png/triptych.png.
+    if (originalBytes && originalBytes.byteLength > 0) writeFileGuarded(outPaths.originalOutPath, originalBytes);
+    writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
+    writeFileGuarded(outPaths.htmlPath, poisonedHtml);
+    if (outPaths.markdownPath) writeFileGuarded(outPaths.markdownPath, poisonedMarkdown);
+
+    return {
+      report,
+      html: poisonedHtml,
+      markdown: poisonedMarkdown,
+      exitCode: report.pass ? 0 : 1,
+      outPaths,
+      originalBytes,
+      airBytes: null,
+      overlayBytes: null,
+      triptychBytes: null,
+      hotspotSheetBytes: null,
+      hotspotSheetTileCount: 0,
+      sampleReport: null,
+      sampleExitCode: undefined,
+      steps: captureMeta ? (captureMeta.stepsResults || captureMeta.steps || null) : null,
+      stepsResults: captureMeta ? (captureMeta.stepsResults || null) : null,
+      stepsPass: captureMeta ? (captureMeta.stepsPass ?? null) : null,
+      stepScreenshots: captureMeta ? (captureMeta.stepScreenshots || []) : [],
+    };
+  }
+
   // Write outputs only after every path was guard-checked above. Screenshots
   // are written only when the capture succeeded; report JSON/HTML are always
   // written so a fail-closed run still leaves evidence behind (never under
@@ -1027,6 +1169,10 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     hotspotSheetTileCount,
     sampleReport,
     sampleExitCode,
+    steps: captureMeta ? (captureMeta.stepsResults || captureMeta.steps || null) : null,
+    stepsResults: captureMeta ? (captureMeta.stepsResults || null) : null,
+    stepsPass: captureMeta ? (captureMeta.stepsPass ?? null) : null,
+    stepScreenshots: captureMeta ? (captureMeta.stepScreenshots || []) : [],
   };
 }
 

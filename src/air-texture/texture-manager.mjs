@@ -16,6 +16,56 @@
 //   with the record (release/destroy/recreate) and is cleared wholesale by
 //   invalidateBindCache()/onContextLost() — a restored context holds fresh
 //   GL objects at defaults, so the next re-apply re-issues the full set.
+//
+// M951: glyph atlas dirty-rect coalescing and batched uploads.
+// - Full-page immediate updateSubTexture on pixel-backed r8/rgba8 textures
+//   (the air-assembly texture-pipeline flush path) diffs incoming bytes against
+//   a CPU shadow of what was last uploaded to the GPU and uploads only tight
+//   coalesced sub-rects (<= maxRects, default 4 texSubImage2D calls, area ratio
+//   1.5, greedy closest merge). Large deltas (>= fullUploadCoalesceThreshold,
+//   default 50% of atlas area) or zero-delta calls fall back to a single full
+//   page texSubImage2D. Every immediate updateSubTexture stays synchronous, so
+//   callers that draw right after updateSubTexture/sync never sample stale pixels.
+// - queueAtlasUpdate(texIdOrKey, { x, y, width, height, data, page, full }) (or
+//   markAtlasDirty / updateSubTexture with defer:true) accumulates glyph dirty
+//   rects and defers texSubImage2D until flushAtlasUploads() — which also runs
+//   before bindTexture(texId) and, when autoFlushOnDraw:true is passed, inside
+//   GL draw hooks. GL draw hooks are OPT-IN (autoFlushOnDraw === true) so the
+//   synchronous production pipeline pays zero per-draw wrapper overhead, and
+//   when enabled they save and restore unit 0's live TEXTURE_BINDING_2D around
+//   the flush so a draw never samples the last uploaded atlas by accident.
+// - All deferred extractions read from a full-size CPU staging mirror seeded
+//   with the texture's initial pixel data (never a zero-filled stand-in) and
+//   kept in sync on every immediate update, staged data write and page rect
+//   snapshot. Staged `data` always takes precedence over `page` for the same
+//   queued rect. Partial immediate updates never overwrite full-page sources.
+// - Full upload / clear / release / context loss clears or replaces pending
+//   rects. Steady-state idle flushes of the deferred queue issue zero
+//   texSubImage2D calls. M934 per-texture param cache and filter selection and
+//   M908 live-binding verification are unchanged.
+
+// M1037: atlas page overflow eviction, dirty-upload failure retention and
+// UNPACK restore.
+// - Budget eviction: release(texId) keeps its legacy ledger contract and
+//   destroys a sole-reference record immediately (clearing its batcher
+//   state); releaseToZero() is the explicit opt-in that keeps a record
+//   unreferenced-but-alive, and createTexture over maxTextureBytes evicts
+//   zero-ref, no-pending records (oldest texId first) before hard-rejecting.
+//   evictUnusedTexture() evicts one on demand. Live refCount>=1 textures
+//   are never evicted.
+// - Failure-atomic flush: flushAtlasUploadsInternal peeks, consumes only
+//   after every texSubImage2D succeeds (a `false` return counts as failure
+//   like a throw), and restores the exact unsent rects on failure so the
+//   next flush retries them verbatim.
+// - UNPACK save/restore: every pin section (createTexture upload,
+//   uploadSubRectNow, flushAtlasUploads*, immediate and coalesced
+//   updateSubTexture) snapshots the live caller UNPACK_FLIP_Y /
+//   PREMULTIPLY / ALIGNMENT / SKIP_* tuple before pinning and restores it
+//   in a finally; nested sections restore once at the outermost exit.
+//   restoreUnpackState() remains an explicit escape hatch for hosts that
+//   batch several manager calls under one pin.
+
+import { coalesceDirtyRects, createAtlasUploadBatcher, extractTightlyPackedSubRect, normalizeDirtyRect } from './atlas-dirty.mjs';
 
 const FALLBACK_GL = Object.freeze({
   TEXTURE_2D: 0x0de1,
@@ -289,6 +339,52 @@ export function createTextureManager(options = {}) {
   let texParameteriIssuedTotal = 0;
   let texParameteriSuppressedTotal = 0;
 
+  // M951: glyph atlas dirty-rect batching state.
+  // GL draw hooks are opt-in (autoFlushOnDraw === true); the production
+  // texture pipeline uploads synchronously inside updateSubTexture before
+  // any draw and must not pay a JS wrapper on every drawArrays call.
+  const autoDrawHookOption = readOption(options, 'autoFlushOnDraw');
+  const maxDirtyRectsOption = readOption(options, 'maxDirtyRects');
+  const maxDirtyRects = Number.isInteger(maxDirtyRectsOption) && maxDirtyRectsOption >= 1
+    ? maxDirtyRectsOption
+    : 4;
+  const unionAreaRatioOption = readOption(options, 'unionAreaRatio');
+  const unionAreaRatio = Number.isFinite(unionAreaRatioOption) && unionAreaRatioOption > 0
+    ? unionAreaRatioOption
+    : 1.5;
+  const fullUploadCoalesceThresholdOption = readOption(options, 'fullUploadCoalesceThreshold');
+  const fullUploadCoalesceThreshold = Number.isFinite(fullUploadCoalesceThresholdOption)
+    && fullUploadCoalesceThresholdOption > 0 && fullUploadCoalesceThresholdOption <= 1
+    ? fullUploadCoalesceThresholdOption
+    : 0.5;
+  const coalesceFullUploadsOption = readOption(options, 'coalesceFullUploads');
+  const atlasBatcher = createAtlasUploadBatcher({ maxRects: maxDirtyRects, unionAreaRatio });
+  // atlasMirrors: full-texture CPU staging mirror of desired pixel contents
+  // (seeded from real initial data, synced on every staged and immediate write).
+  // atlasGpuShadows: full-texture CPU shadow of what was last actually uploaded
+  // to the GPU (updated only after successful GL texSubImage2D writes).
+  const atlasMirrors = new Map();
+  const atlasGpuShadows = new Map();
+  let pendingUploadsFlushed = 0;
+  let pendingUploadRectsFlushed = 0;
+  let queuedDirtyRectsTotal = 0;
+  let fullPageCoalescedUploads = 0;
+  let fullPageCoalescedSubRects = 0;
+  let fullPageUploadsFallback = 0;
+  let fullPageUploadBytesSaved = 0;
+  let installingDrawHook = false;
+  let removeDrawHooks = null;
+
+  // M1037: atlas page-overflow eviction state + upload-failure accounting.
+  // The manager never allocates glyph pixels itself (glyph-page/air-font do);
+  // its page-overflow surface is texture-creation budget: prefer reusing a
+  // zero-ref atlas texture's slot (eviction) over a hard budget rejection,
+  // and account failed deferred uploads so callers can observe retries.
+  let flushFailuresTotal = 0;
+  let flushRetryRectsTotal = 0;
+  let evictedTexturesTotal = 0;
+  let lastFlushFailure = null;
+
   // Bind caches are keyed by texture unit; a missing key means the GL binding for
   // that unit is unknown (external code may have bound anything), so the next bind
   // must be issued explicitly.
@@ -506,9 +602,114 @@ export function createTextureManager(options = {}) {
     return issued;
   }
 
+  // M1037: per-manager last-known caller UNPACK_* tuple. normalizeUnpackState
+  // pins the atlas tuple before every upload, so the pinned interval is
+  // exactly the texSubImage2D calls below: upload wrappers restore the
+  // snapshot in a finally once the calls return. Without a restore, a game's
+  // own later uploads (e.g. Three.js crossy 3D textures expecting its FLIP_Y /
+  // alignment) would silently inherit the atlas pins. The snapshot is read
+  // live before pinning (single guarded read per getter like M861): the pinned
+  // tuple carries no caller information, so a live tuple that still equals the
+  // pins must never overwrite the held snapshot. restoreUnpackState() remains
+  // a public escape hatch for hosts that manage UNPACK state across a batch
+  // of manager calls themselves.
+  const UNPACK_PNAMES_EARLY = [UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS, UNPACK_FLIP_Y_WEBGL, UNPACK_PREMULTIPLY_ALPHA_WEBGL, UNPACK_ALIGNMENT];
+  let callerUnpackSnapshot = null;
+  let unpackPinsOutstanding = 0;
+
+  function readUnpackSnapshot() {
+    const getParam = glMethod('getParameter');
+    if (typeof getParam !== 'function') return null;
+    const entries = [];
+    for (const pname of UNPACK_PNAMES_EARLY) {
+      if (pname === undefined || pname === null) continue;
+      let v;
+      try {
+        v = getParam.call(gl, pname);
+      } catch (_err) {
+        continue;
+      }
+      if (typeof v === 'number' || typeof v === 'boolean') entries.push([pname, v]);
+    }
+    return entries;
+  }
+
+  // Applies held entries via pixelStorei. Map -> single guarded fn read so a
+  // flip-flopping getter can never escape mid-restore.
+  function applyUnpackEntries(entries) {
+    if (!entries || entries.length === 0) return;
+    const pixelStoreiFn = glMethod('pixelStorei');
+    if (typeof pixelStoreiFn !== 'function') return;
+    for (const [pname, value] of entries) {
+      try {
+        pixelStoreiFn.call(gl, pname, value);
+      } catch (_err) {
+        // Best-effort: a throwing restore must never mask the upload.
+      }
+    }
+  }
+
+  function restoreCallerUnpackSnapshot() {
+    applyUnpackEntries(callerUnpackSnapshot);
+  }
+
+  // Bracket one pinned upload sequence: normalizeUnpackState() pins for the
+  // section; done() restores the caller tuple exactly once when the last
+  // nested section exits (including on throw). Nested pins (coalesced
+  // full-page loop reusing uploadSubRectNow, draw hooks around a flush) must
+  // stay pinned for the outer section, so only the outermost exit restores.
+  function unpackPinSection() {
+    unpackPinsOutstanding += 1;
+    try {
+      normalizeUnpackState();
+    } catch (err) {
+      // M1037 (P1-3): a throwing pixelStorei during the pin must not leak
+      // the outstanding-pin counter, or no later upload ever restores.
+      unpackPinsOutstanding -= 1;
+      if (unpackPinsOutstanding === 0) {
+        restoreCallerUnpackSnapshot();
+        callerUnpackSnapshot = null;
+      }
+      throw err;
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      unpackPinsOutstanding -= 1;
+      if (unpackPinsOutstanding <= 0) {
+        unpackPinsOutstanding = 0;
+        restoreCallerUnpackSnapshot();
+        callerUnpackSnapshot = null;
+      }
+    };
+  }
+
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
   // state (docs/07 §6.1): skip origin 0, no vertical flip, no premultiply, 1-byte alignment.
+  const PINNED_UNPACK_VALUES = new Map([
+    [UNPACK_SKIP_PIXELS, 0],
+    [UNPACK_SKIP_ROWS, 0],
+    [UNPACK_FLIP_Y_WEBGL, false],
+    [UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
+    [UNPACK_ALIGNMENT, 1],
+  ]);
+
   function normalizeUnpackState() {
+    // M1037: refresh the caller snapshot from live GL state ONLY when the
+    // caller actually re-dirtied something since our last pin (live differs
+    // from the pinned tuple). When live still equals the pinned tuple the
+    // caller has not touched unpack state, so the previously held snapshot
+    // (captured before our first pin) must survive. getParameter is one
+    // guarded call per pname (M861-safe); minimal mocks that report no
+    // numbers/booleans leave any prior snapshot untouched.
+    const snap = readUnpackSnapshot();
+    if (snap && snap.length > 0) {
+      const differsFromPinned = snap.some(
+        ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value !== PINNED_UNPACK_VALUES.get(pname),
+      );
+      if (differsFromPinned || !callerUnpackSnapshot) callerUnpackSnapshot = snap;
+    }
     // Single guarded read (M861 follow-up): re-reading gl.pixelStorei per
     // pin let a flip-flopping getter escape createTexture/updateSubTexture
     // raw; cache the fn and .call(gl, ...) like activeTexture.
@@ -529,6 +730,540 @@ export function createTextureManager(options = {}) {
     if (UNPACK_ALIGNMENT !== undefined && UNPACK_ALIGNMENT !== null) {
       pixelStoreiFn.call(gl, UNPACK_ALIGNMENT, 1);
     }
+  }
+
+  // Copies a tightly packed `w x h` sub-rect of pixel bytes `src` (row stride
+  // `srcStridePx * bpp`) into `dst` at (x, y) (row stride `dstStridePx * bpp`).
+  function blitIntoMirror(dst, dstStridePx, x, y, w, h, src, srcStridePx, bpp) {
+    const rowBytes = w * bpp;
+    const srcStride = srcStridePx * bpp;
+    for (let row = 0; row < h; row += 1) {
+      const srcStart = row * srcStride;
+      const dstStart = ((y + row) * dstStridePx + x) * bpp;
+      if (srcStart + rowBytes > src.length || dstStart + rowBytes > dst.length) return false;
+      dst.set(src.subarray(srcStart, srcStart + rowBytes), dstStart);
+    }
+  }
+
+  function copyFullToShadow(target, source, byteLength) {
+    if (!target || target.length !== byteLength) {
+      const next = new Uint8Array(byteLength);
+      next.set(source.subarray(0, byteLength));
+      return next;
+    }
+    target.set(source.subarray(0, byteLength));
+    return target;
+  }
+
+  function ensureMirror(rec, seedPixels) {
+    let mirror = atlasMirrors.get(rec.texId);
+    if (mirror && mirror.length === rec.byteLength) return mirror;
+    mirror = new Uint8Array(rec.byteLength);
+    if (seedPixels && seedPixels.length >= rec.byteLength) {
+      mirror.set(seedPixels.subarray(0, rec.byteLength));
+    }
+    atlasMirrors.set(rec.texId, mirror);
+    return mirror;
+  }
+
+  // Read live pixel bytes + pixel stride width from a page-like object.
+  function readPagePixels(page) {
+    if (!page || typeof page !== 'object') return null;
+    let raw = null;
+    try {
+      raw = typeof page.getPixels === 'function' ? page.getPixels() : page.data;
+    } catch (_err) {
+      return null;
+    }
+    if (!raw) return null;
+    try {
+      const view = asPixelView(raw, 'r8', 'data');
+      const pw = Number(page.width);
+      return { pixels: view, width: Number.isInteger(pw) && pw > 0 ? pw : 0 };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  // Diff incoming full-page bytes against the GPU shadow (what is actually on
+  // the GPU now) into <= maxRects coalesced dirty sub-rects. Row runs bridge
+  // tiny <=2 texel gaps and coalesce incrementally so pathological scattered
+  // input never blows up the rect list.
+  function diffFullPageRects(pixels, shadow, width, height, bpp) {
+    const rowStride = width * bpp;
+    let rects = [];
+    for (let y = 0; y < height; y += 1) {
+      const rowBase = y * rowStride;
+      let x = 0;
+      while (x < width) {
+        const idx = rowBase + x * bpp;
+        let differs = false;
+        for (let b = 0; b < bpp; b += 1) {
+          if (pixels[idx + b] !== shadow[idx + b]) { differs = true; break; }
+        }
+        if (!differs) {
+          x += 1;
+          continue;
+        }
+        const startX = x;
+        let lastDiff = x;
+        let scanX = x + 1;
+        while (scanX < width) {
+          const sIdx = rowBase + scanX * bpp;
+          let d = false;
+          for (let b = 0; b < bpp; b += 1) {
+            if (pixels[sIdx + b] !== shadow[sIdx + b]) { d = true; break; }
+          }
+          if (d) {
+            lastDiff = scanX;
+            scanX += 1;
+            continue;
+          }
+          let bridged = -1;
+          for (let gap = 1; gap <= 2 && scanX + gap < width; gap += 1) {
+            const gIdx = rowBase + (scanX + gap) * bpp;
+            let gd = false;
+            for (let b = 0; b < bpp; b += 1) {
+              if (pixels[gIdx + b] !== shadow[gIdx + b]) { gd = true; break; }
+            }
+            if (gd) { bridged = scanX + gap; break; }
+          }
+          if (bridged === -1) break;
+          scanX = bridged;
+        }
+        rects.push({ x: startX, y, w: lastDiff - startX + 1, h: 1 });
+        if (rects.length >= 48) {
+          rects = coalesceDirtyRects(rects, {
+            width,
+            height,
+            maxRects: Math.max(maxDirtyRects, 8),
+            unionAreaRatio,
+          });
+        }
+        x = lastDiff + 1;
+      }
+    }
+    return coalesceDirtyRects(rects, { width, height, maxRects: maxDirtyRects, unionAreaRatio });
+  }
+
+  // Perform an immediate sub-rect upload from a tightly packed buffer
+  // (UNPACK_ALIGNMENT=1 via normalizeUnpackState). Updates the GPU shadow on
+  // success only so the shadow always mirrors real GL texture contents.
+  function uploadSubRectNow(rec, x, y, width, height, pixels) {
+    const byteLength = width * height * rec.bytesPerPixel;
+    let failed = false;
+    // M1037: the pin interval is exactly this upload; the finally restores
+    // the caller's UNPACK_* tuple (on success, false-return and throw).
+    const restoreUnpack = unpackPinSection();
+    try {
+    withActiveUnit(0, () => {
+      forceBindOnActiveUnit(rec.texId, rec.handle, 0);
+      // M1037: a `false` return is failure exactly like a throw — do not
+      // account bytes or touch the GPU shadow; caller retains dirty rects.
+      if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels) === false) {
+        failed = true;
+        return;
+      }
+      uploadBytesFrame += byteLength;
+      uploadBytesTotal += byteLength;
+      uploadsFrame += 1;
+      uploadsTotal += 1;
+    });
+    } finally {
+      restoreUnpack();
+    }
+    if (failed) return false;
+    const shadow = atlasGpuShadows.get(rec.texId);
+    if (shadow && shadow.length === rec.byteLength) {
+      blitIntoMirror(shadow, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+    }
+    pendingUploadRectsFlushed += 1;
+    return byteLength;
+  }
+
+  // Save and restore unit 0's live TEXTURE_BINDING_2D around deferred flushes
+  // that run inside draw hooks (after the renderer already bound its draw
+  // texture). Reconciles the manager's unit-0 bind cache without touching the
+  // M934 per-texture appliedParams cache.
+  function savePrimaryBinding() {
+    // Query live binding only when the context exposes TEXTURE_BINDING_2D as a
+    // real constant (all real WebGL2 contexts do). Minimal mocks that omit the
+    // constant return null from getParameter for unknown pnames even while a
+    // texture is bound — trusting that null would wrongly unbind unit 0. For
+    // such mocks fall back to manager's last-known unit-0 handle cache.
+    let live;
+    let hasConst = false;
+    try {
+      hasConst = gl.TEXTURE_BINDING_2D !== undefined && gl.TEXTURE_BINDING_2D !== null;
+    } catch (_err) {
+      hasConst = false;
+    }
+    if (hasConst) {
+      live = withActiveUnit(0, () => readBoundHandleOnActiveUnit());
+    }
+    if (live !== undefined) return { known: true, handle: live };
+    if (boundHandleByUnit.has(0)) return { known: true, handle: boundHandleByUnit.get(0) };
+    return { known: false, handle: null };
+  }
+
+  function restorePrimaryBindingValue(savedOrHandle) {
+    const isRecord = savedOrHandle !== null && typeof savedOrHandle === 'object'
+      && Object.prototype.hasOwnProperty.call(savedOrHandle, 'known')
+      && Object.prototype.hasOwnProperty.call(savedOrHandle, 'handle');
+    const saved = isRecord ? savedOrHandle : { known: true, handle: savedOrHandle ?? null };
+    if (!saved.known) {
+      boundHandleByUnit.delete(0);
+      boundTexIdByUnit.delete(0);
+      primaryBoundTexId = null;
+      return;
+    }
+    withActiveUnit(0, () => {
+      gl.bindTexture(TEXTURE_2D, saved.handle);
+    });
+    const mapped = saved.handle !== null ? byHandle.get(saved.handle) : undefined;
+    const tid = mapped !== undefined ? mapped : null;
+    boundHandleByUnit.set(0, saved.handle);
+    boundTexIdByUnit.set(0, tid);
+    primaryBoundTexId = tid;
+  }
+
+  // Draw-hook context preservation: uploads pin UNPACK_* state, so a flush run
+  // inside a draw hook must also restore the caller's UNPACK_* values before
+  // the real draw executes. Direct updateSubTexture calls are unchanged (they
+  // still leave ALIGNMENT=1 pinned as contract tests require).
+  const UNPACK_PNAMES = UNPACK_PNAMES_EARLY;
+
+  function saveUploadContextForDraw() {
+    // pixelStorei state is only readable via getParameter; if unavailable we
+    // omit unknown pnames (never guess fake values). When GL still shows
+    // exactly our pinned tuple the live read carries no caller information:
+    // the snapshot taken just before pinning is the exact value the pre-draw
+    // caller configured (M1037), so keep it instead of the pinned tuple.
+    const live = readUnpackSnapshot();
+    const pinned = live !== null && live.length === UNPACK_PNAMES_EARLY.length && live.every(
+      ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value === PINNED_UNPACK_VALUES.get(pname),
+    );
+    const unpack = pinned ? (callerUnpackSnapshot ? callerUnpackSnapshot.slice() : []) : (live || []);
+    return { primary: savePrimaryBinding(), unpack };
+  }
+
+  function restoreUploadContextForDraw(ctx) {
+    if (!ctx) return;
+    restorePrimaryBindingValue(ctx.primary);
+    applyUnpackEntries(ctx.unpack);
+  }
+
+  function queueAtlasDirty(texIdOrKey, update = {}) {
+    const rec = requireRecord(texIdOrKey, 'queueAtlasUpdate');
+    const u = isObjectLike(update) ? update : {};
+    const width = rec.width;
+    const height = rec.height;
+    const bpp = rec.bytesPerPixel;
+    const hasData = u.data !== undefined && u.data !== null;
+    const hasPage = Boolean(u.page && typeof u.page === 'object');
+
+    const hasRect = u.rect !== undefined || u.x !== undefined || u.y !== undefined
+      || u.width !== undefined || u.height !== undefined || u.w !== undefined || u.h !== undefined;
+    const raw = u.rect !== undefined && u.rect !== null ? u.rect : u;
+    const rx = raw.x === undefined ? 0 : Number(raw.x);
+    const ry = raw.y === undefined ? 0 : Number(raw.y);
+    const rw = raw.w !== undefined ? Number(raw.w) : (raw.width !== undefined ? Number(raw.width) : width);
+    const rh = raw.h !== undefined ? Number(raw.h) : (raw.height !== undefined ? Number(raw.height) : height);
+    const full = u.full === true || (!hasRect && !hasData && !hasPage);
+
+    // Validate data length up-front so invalid calls throw before any state mutation.
+    let dataView = null;
+    if (hasData) {
+      dataView = asPixelView(u.data, rec.format, 'data');
+      const expected = full ? rec.byteLength : Math.max(0, rw) * Math.max(0, rh) * bpp;
+      if (dataView.byteLength < expected) {
+        throw new RangeError(`queueAtlasUpdate: data byteLength ${dataView.byteLength} is smaller than required ${expected}`);
+      }
+    }
+
+    let mirror = atlasMirrors.get(rec.texId);
+    if (!mirror || mirror.length !== rec.byteLength) {
+      // If this texture's initial contents came from a native `source` rather
+      // than pixel `data`, we have no CPU copy of its clean pixels; deferring
+      // partial sub-rects from an empty mirror would overwrite clean pixels
+      // with zeros. Fall back to an immediate exact partial upload instead.
+      if (rec.nativeSourceOnly) {
+        if (full && !hasData && !hasPage) {
+          throw new RangeError('queueAtlasUpdate: full defer on a native-source texture requires data or page');
+        }
+        if (!full) {
+          const n = normalizeDirtyRect({ x: rx, y: ry, w: rw, h: rh }, width, height);
+          if (n && dataView) {
+            const tight = extractTightlyPackedSubRect(dataView, Math.max(1, Math.floor(rw)), {
+              x: n.x - Math.floor(Number(rx)),
+              y: n.y - Math.floor(Number(ry)),
+              w: n.w,
+              h: n.h,
+            }, bpp);
+            if (tight) {
+              api.updateSubTexture(rec.texId, { x: n.x, y: n.y, width: n.w, height: n.h, data: tight });
+              return true;
+            }
+          }
+        }
+      }
+      // Seed mirror from real texture contents (GPU shadow = exact last uploaded
+      // bytes), never blind zeros when prior pixel contents exist.
+      const gpuShadow = atlasGpuShadows.get(rec.texId);
+      mirror = ensureMirror(rec, gpuShadow || null);
+    }
+
+    if (full) {
+      if (dataView) {
+        ensureMirror(rec).set(dataView.subarray(0, rec.byteLength));
+      } else if (hasPage) {
+        const pp = readPagePixels(u.page);
+        if (pp && pp.pixels.length >= rec.byteLength) {
+          // Copy using page row stride (handles matching-width atlas pages).
+          const srcStridePx = pp.width > 0 ? pp.width : width;
+          if (srcStridePx === width) {
+            mirror.set(pp.pixels.subarray(0, rec.byteLength));
+          } else {
+            blitIntoMirror(mirror, width, 0, 0, width, height, pp.pixels, srcStridePx, bpp);
+          }
+        }
+      } else if (rec.nativeSourceOnly) {
+        throw new RangeError('queueAtlasUpdate: full defer on a native-source texture requires data or page');
+      }
+      if (hasData || hasPage) rec.nativeSourceOnly = false;
+      atlasBatcher.markFull(rec.texId, { width, height });
+      queuedDirtyRectsTotal += 1;
+      return true;
+    }
+
+    // Stage page pixels first, then staged `data` on top so `data` always wins
+    // for the queued rect even when both `page` and `data` are passed (P2-2).
+    // Work in source coordinates before atlas-bound clipping so rects that
+    // partially extend past (0,0) still copy the right sub-rect offsets.
+    const norm = normalizeDirtyRect({ x: rx, y: ry, w: rw, h: rh }, width, height);
+    if (norm && hasPage) {
+      const pp = readPagePixels(u.page);
+      if (pp && pp.width > 0) {
+        const originX = Math.floor(Number(rx));
+        const originY = Math.floor(Number(ry));
+        const pageMaxRow = Math.floor(pp.pixels.length / (pp.width * bpp));
+        const cx0 = Math.max(norm.x, originX, 0);
+        const cy0 = Math.max(norm.y, originY, 0);
+        const cx1 = Math.min(norm.x + norm.w, originX + Math.floor(rw), width, pp.width);
+        const cy1 = Math.min(norm.y + norm.h, originY + Math.floor(rh), height, pageMaxRow);
+        for (let row = cy0; row < cy1; row += 1) {
+          const sOff = (row * pp.width + cx0) * bpp;
+          const dOff = (row * width + cx0) * bpp;
+          const len = (cx1 - cx0) * bpp;
+          if (len > 0 && sOff + len <= pp.pixels.length && dOff + len <= mirror.length) {
+            mirror.set(pp.pixels.subarray(sOff, sOff + len), dOff);
+          }
+        }
+      }
+    }
+    if (norm && dataView) {
+      // `data` is tightly packed rw x rh starting at (rx, ry); map the
+      // normalized atlas rect back into data's local (0..rw, 0..rh) coordinates.
+      const originX = Math.floor(Number(rx));
+      const originY = Math.floor(Number(ry));
+      const dataRowStride = Math.max(1, Math.floor(rw));
+      const local = {
+        x: norm.x - originX,
+        y: norm.y - originY,
+        w: norm.w,
+        h: norm.h,
+      };
+      const tight = extractTightlyPackedSubRect(dataView, dataRowStride, local, bpp);
+      if (tight) {
+        blitIntoMirror(mirror, width, norm.x, norm.y, norm.w, norm.h, tight, norm.w, bpp);
+      }
+    }
+    const added = atlasBatcher.markDirty(rec.texId, { x: rx, y: ry, w: rw, h: rh }, { width, height });
+    if (added) queuedDirtyRectsTotal += 1;
+    return added;
+  }
+
+  function flushAtlasUploadsInternal(texFilter) {
+    // M1037: one pin section per flush; inner uploadSubRectNow sections stay
+    // pinned (no restore/repin churn between transfers) and the caller
+    // tuple lands back exactly once when the flush returns or throws.
+    const restoreUnpack = unpackPinSection();
+    try {
+      return flushAtlasUploadsInner(texFilter);
+    } finally {
+      restoreUnpack();
+    }
+  }
+
+  function flushAtlasUploadsInner(texFilter) {
+    const keys = atlasBatcher.pendingKeys();
+    if (keys.length === 0) return { uploaded: 0, rects: 0, bytes: 0 };
+    let uploaded = 0;
+    let rects = 0;
+    let bytes = 0;
+    for (const key of keys) {
+      if (texFilter !== undefined && key !== texFilter) continue;
+      const rec = byId.get(key);
+      if (!rec) {
+        atlasBatcher.clear(key);
+        continue;
+      }
+      const snapshot = atlasBatcher.peek(key);
+      const mirror = atlasMirrors.get(rec.texId);
+      if (!mirror || mirror.length !== rec.byteLength) {
+        // No full-size CPU mirror to draw from: keep pending rather than
+        // fabricating pixels, and leave dirty state intact.
+        continue;
+      }
+      const transfers = snapshot.full
+        ? [{ x: 0, y: 0, width: rec.width, height: rec.height }]
+        : snapshot.rects.map((r) => ({ x: r.x, y: r.y, width: r.w, height: r.h }));
+
+      // Extract all buffers BEFORE clearing so a failed GL call never drops
+      // unsent pixels silently; on failure re-mark full so a later flush repairs.
+      const payloads = [];
+      let extractFailed = false;
+      for (const t of transfers) {
+        if (t.width === rec.width && t.height === rec.height && t.x === 0 && t.y === 0) {
+          payloads.push(new Uint8Array(mirror));
+        } else {
+          const tight = extractTightlyPackedSubRect(mirror, rec.width, t, rec.bytesPerPixel);
+          if (!tight) { extractFailed = true; break; }
+          payloads.push(tight);
+        }
+      }
+      if (extractFailed) {
+        // M1037: retry the exact peeked rects first; only a persistently
+        // unextractable mirror escalates — a single extract failure keeps
+        // accounting visible via pending state + failure counters.
+        flushFailuresTotal += 1;
+        flushRetryRectsTotal += transfers.length;
+        lastFlushFailure = { texId: rec.texId, reason: 'extract-failed', rects: transfers.length };
+        atlasBatcher.restore(key, snapshot);
+        continue;
+      }
+
+      // M1037 failure-atomic flush: peek first (snapshot above), consume ONLY
+      // after every texSubImage2D succeeds. texSubImage2D returning `false`
+      // is treated as failure exactly like a throw (some GL wrappers signal
+      // failure that way) — pending rects are restored so the next flush
+      // retries the exact unsent rects instead of losing them or falling
+      // back to a blunt full-page re-upload.
+      atlasBatcher.consume(key);
+      let failureError = null;
+      let failureIndex = -1;
+      for (let i = 0; i < transfers.length; i += 1) {
+        const t = transfers[i];
+        let result;
+        try {
+          result = uploadSubRectNow(rec, t.x, t.y, t.width, t.height, payloads[i]);
+        } catch (err) {
+          failureError = err;
+          failureIndex = i;
+          break;
+        }
+        if (result === false) {
+          failureError = new Error('createTextureManager.flushAtlasUploads: texSubImage2D returned false');
+          failureIndex = i;
+          break;
+        }
+        bytes += result;
+        uploaded += 1;
+        rects += 1;
+      }
+      if (failureError) {
+        // M1037: record failure BEFORE rethrow (visible even to no-catch
+        // callers via getAtlasDirtyStats); re-mark exact unsent rects.
+        // Re-mark only the FAILED + unsent rects (already-uploaded prefix is
+        // on the GPU and tracked in gpuShadow); never drop to full silently.
+        const remaining = transfers.slice(failureIndex).map((t) => ({ x: t.x, y: t.y, w: t.width, h: t.height }));
+        const restoreSnap = snapshot.full
+          ? { full: true, rects: [] }
+          : { full: false, rects: remaining };
+        atlasBatcher.restore(key, restoreSnap);
+        flushFailuresTotal += 1;
+        flushRetryRectsTotal += remaining.length;
+        lastFlushFailure = { texId: rec.texId, reason: 'upload-failed', rects: remaining.length };
+        throw failureError;
+      }
+      pendingUploadsFlushed += 1;
+    }
+    return { uploaded, rects, bytes };
+  }
+
+  function ensureDrawHooks() {
+    if (removeDrawHooks || autoDrawHookOption !== true) return;
+    if (installingDrawHook) return;
+    installingDrawHook = true;
+    try {
+      const candidates = [
+        'drawArrays',
+        'drawElements',
+        'drawArraysInstanced',
+        'drawElementsInstanced',
+        'drawRangeElements',
+        'blitFramebuffer',
+        'copyTexSubImage2D',
+        'readPixels',
+      ];
+      const originals = [];
+      for (const name of candidates) {
+        let fn;
+        try {
+          fn = gl[name];
+        } catch (_err) {
+          fn = undefined;
+        }
+        if (typeof fn !== 'function') continue;
+        const wrapped = function batchedDrawHook(...args) {
+          const ctx = saveUploadContextForDraw();
+          const restore = () => {
+            try {
+              restoreUploadContextForDraw(ctx);
+            } catch (_restoreError) {
+              boundHandleByUnit.delete(0);
+              boundTexIdByUnit.delete(0);
+              primaryBoundTexId = null;
+            }
+          };
+          try {
+            api.flushAtlasUploads();
+          } catch (err) {
+            restore();
+            throw err;
+          }
+          // Restore unit 0's bound texture and UNPACK state BEFORE the real
+          // draw runs so the draw samples what the renderer bound/configured.
+          restore();
+          return fn.apply(this, args);
+        };
+        try {
+          gl[name] = wrapped;
+          originals.push([name, fn]);
+        } catch (_assignError) {
+          // Non-writable GL method (some mocks / host bindings): bindTexture
+          // and explicit flush hooks still cover the draw boundary.
+        }
+      }
+      if (originals.length > 0) {
+        removeDrawHooks = () => {
+          for (const [name, fn] of originals) {
+            try {
+              if (gl[name] !== undefined) gl[name] = fn;
+            } catch (_restoreError) {
+              // best-effort restore
+            }
+          }
+          removeDrawHooks = null;
+        };
+      }
+    } finally {
+      installingDrawHook = false;
+    }
+  }
+
+  if (autoDrawHookOption === true) {
+    ensureDrawHooks();
   }
 
   function resolveRecord(texIdOrKey) {
@@ -579,6 +1314,9 @@ export function createTextureManager(options = {}) {
 
   function destroyRecord(rec) {
     if (!byId.has(rec.texId)) return false;
+    atlasBatcher.clear(rec.texId);
+    atlasMirrors.delete(rec.texId);
+    atlasGpuShadows.delete(rec.texId);
     // Unaccount before the host delete so a throwing gl.deleteTexture can
     // neither wedge the record half-live nor lose the accounting (M774;
     // mirrors the create-failure rollback below).
@@ -660,7 +1398,13 @@ export function createTextureManager(options = {}) {
 
       if (key !== undefined && byKey.has(key)) {
         const existing = byId.get(byKey.get(key));
-        if (existing) {
+        if (existing && existing.refCount <= 0) {
+          // M1037: a zero-ref record parked via releaseToZero() belongs to a
+          // previous owner. Never hand it back with stale pixels or pending
+          // uploads — retire it and create a fresh texture for this caller.
+          destroyRecord(existing);
+          byKey.delete(key);
+        } else if (existing) {
           if (existing.width !== width) {
             throw keyMismatchError(key, 'width', width, existing.width);
           }
@@ -692,10 +1436,32 @@ export function createTextureManager(options = {}) {
 
       const byteLength = width * height * enums.bytesPerPixel;
       if (totalTextureBytes + byteLength > maxTextureBytes) {
-        budgetRejectionsTotal += 1;
-        throw new RangeError(
-          `createTexture: texture budget exceeded (${totalTextureBytes} + ${byteLength} > ${maxTextureBytes} bytes)`,
-        );
+        // M1037: before rejecting a new atlas page, deterministically evict
+        // zero-reference textures (oldest texId first, no pending uploads)
+        // until the page fits. Live (refCount>=1) textures are never
+        // evicted — a Chinese-label page must not blank a still-bound atlas.
+        // Candidates are records explicitly marked unreferenced-but-alive
+        // via releaseToZero(); legacy release() already destroyed and freed
+        // its budget. Never evict pending uploads that belong to a live page.
+        while (totalTextureBytes + byteLength > maxTextureBytes) {
+          let victim = null;
+          for (const rec of byId.values()) {
+            if (rec.refCount <= 0 && !atlasBatcher.hasPending(rec.texId)) {
+              if (!victim || rec.texId < victim.texId) victim = rec;
+            }
+          }
+          if (!victim) break;
+          if (!destroyRecord(victim)) break;
+          evictedTexturesTotal += 1;
+        }
+        if (totalTextureBytes + byteLength > maxTextureBytes) {
+          // Live pages (refCount >= 1) are never evicted; hard-reject with a
+          // structured RangeError so the caller never gets a blank page.
+          budgetRejectionsTotal += 1;
+          throw new RangeError(
+            `createTexture: texture budget exceeded (${totalTextureBytes} + ${byteLength} > ${maxTextureBytes} bytes)`,
+          );
+        }
       }
 
       const hasData = createOptions.data !== undefined && createOptions.data !== null;
@@ -732,6 +1498,10 @@ export function createTextureManager(options = {}) {
         [TEXTURE_WRAP_T, wrapMode],
       ]);
 
+      // M1037: restore caller UNPACK_* on every exit (success, false
+      // return, throw) so initial page uploads leak no pinned state either.
+      let uploadFailed = false;
+      const restoreUnpack = unpackPinSection();
       try {
         withActiveUnit(0, () => {
           // M908: a fresh handle is never the live binding, but verify the
@@ -744,21 +1514,28 @@ export function createTextureManager(options = {}) {
           applyTextureParams(pendingRec, desiredParams);
 
           if (hasData) {
-            normalizeUnpackState();
-            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels);
+            if (gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels) === false) {
+              uploadFailed = true;
+              return;
+            }
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
           } else if (hasSource) {
-            normalizeUnpackState();
-            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource);
+            if (gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource) === false) {
+              uploadFailed = true;
+              return;
+            }
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
           }
         });
+        if (uploadFailed) {
+          throw new Error('createTexture: texSubImage2D returned false');
+        }
       } catch (err) {
         for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
           if (Object.is(boundHandle, handle)) {
@@ -779,6 +1556,8 @@ export function createTextureManager(options = {}) {
           }
         }
         throw err;
+      } finally {
+        restoreUnpack();
       }
 
       const texId = nextTexId;
@@ -804,9 +1583,24 @@ export function createTextureManager(options = {}) {
         bytesPerPixel: enums.bytesPerPixel,
         byteLength,
         refCount: 1,
+        nativeSourceOnly: Boolean(hasSource),
       };
       byId.set(texId, rec);
       byHandle.set(handle, texId);
+      // M951: seed CPU staging mirror and GPU shadow for byte-backed pixel
+      // textures so deferred coalesced flushes never sample uninitialized
+      // (zero) clean pixels and full-page updates can diff against exact GPU
+      // contents. Native `source` textures keep nativeSourceOnly until pixel
+      // data uploads establish real CPU shadows.
+      if (formatName === 'r8' || formatName === 'rgba8') {
+        if (hasData) {
+          atlasMirrors.set(texId, new Uint8Array(pixels.subarray(0, byteLength)));
+          atlasGpuShadows.set(texId, new Uint8Array(pixels.subarray(0, byteLength)));
+        } else if (!hasSource) {
+          atlasMirrors.set(texId, new Uint8Array(byteLength));
+          atlasGpuShadows.set(texId, new Uint8Array(byteLength));
+        }
+      }
       if (key !== undefined) byKey.set(key, texId);
       if (isCachedBound(0, handle)) {
         boundTexIdByUnit.set(0, texId);
@@ -912,7 +1706,143 @@ export function createTextureManager(options = {}) {
         return bindHandleOnUnit(null, null, targetUnit);
       }
       const rec = requireRecord(texIdOrNull, 'bindTexture');
+      // M951: flushing before binding for draw guarantees bind-for-draw
+      // never returns a texture with unflushed glyph pixels. When binding
+      // on a non-zero unit, keep unit 0's prior binding intact after flush.
+      if (atlasBatcher.hasPending(rec.texId)) {
+        const saved = targetUnit === 0 ? null : savePrimaryBinding();
+        try {
+          flushAtlasUploadsInternal(rec.texId);
+        } finally {
+          if (saved) restorePrimaryBindingValue(saved);
+        }
+      }
       return bindHandleOnUnit(rec.texId, rec.handle, targetUnit);
+    },
+
+    // M951: explicit unit-0 binding save/restore helpers used by draw hooks
+    // (both textureManager's opt-in hooks and createGlyphAtlasUploader's hooks)
+    // so pre-draw atlas uploads never leave the last uploaded atlas texture
+    // bound on unit 0 in place of the texture the draw intends to sample.
+    savePrimaryBinding() {
+      return savePrimaryBinding();
+    },
+    restorePrimaryBinding(savedOrHandle) {
+      restorePrimaryBindingValue(savedOrHandle);
+    },
+    invalidateUnitZeroBindingCache() {
+      boundHandleByUnit.delete(0);
+      boundTexIdByUnit.delete(0);
+      primaryBoundTexId = null;
+    },
+    saveUploadContextForDraw() {
+      return saveUploadContextForDraw();
+    },
+    restoreUploadContextForDraw(ctx) {
+      restoreUploadContextForDraw(ctx);
+    },
+    flushAtlasTexture(texIdOrKey) {
+      const rec = requireRecord(texIdOrKey, 'flushAtlasTexture');
+      if (atlasBatcher.hasPending(rec.texId)) {
+        return flushAtlasUploadsInternal(rec.texId);
+      }
+      return { uploaded: 0, rects: 0, bytes: 0 };
+    },
+
+    // M951: dirty-rect coalescing API for glyph atlas textures.
+    queueAtlasUpdate(texIdOrKey, update = {}) {
+      return queueAtlasDirty(texIdOrKey, update);
+    },
+
+    markAtlasDirty(texIdOrKey, rect, extra = {}) {
+      return queueAtlasDirty(texIdOrKey, { ...(isObjectLike(extra) ? extra : {}), ...(isObjectLike(rect) ? rect : {}), full: false });
+    },
+
+    markAtlasFullDirty(texIdOrKey, extra = {}) {
+      return queueAtlasDirty(texIdOrKey, { ...(isObjectLike(extra) ? extra : {}), full: true });
+    },
+
+    // Marks an entire atlas dirty with its current CPU pixel source (e.g.
+    // page.data or page.getPixels()) so a full upload replaces pending rects.
+    markAtlasPixels(texIdOrKey, dataOrPage) {
+      if (!isObjectLike(dataOrPage)) return queueAtlasDirty(texIdOrKey, { full: true, data: dataOrPage });
+      if (typeof dataOrPage.getPixels === 'function' || dataOrPage.data) {
+        const pixels = typeof dataOrPage.getPixels === 'function' ? dataOrPage.getPixels() : dataOrPage.data;
+        return queueAtlasDirty(texIdOrKey, { full: true, data: pixels });
+      }
+      return queueAtlasDirty(texIdOrKey, { full: true, data: dataOrPage });
+    },
+
+    flushAtlasUploads(texIdOrKey) {
+      const filter = texIdOrKey === undefined || texIdOrKey === null ? undefined : requireRecord(texIdOrKey, 'flushAtlasUploads').texId;
+      return flushAtlasUploadsInternal(filter);
+    },
+
+    flushBeforeDraw() {
+      return flushAtlasUploadsInternal(undefined);
+    },
+
+    getAtlasDirtyStats() {
+      return {
+        pendingTextures: atlasBatcher.pendingKeys().length,
+        flushedUploads: pendingUploadsFlushed,
+        flushedRects: pendingUploadRectsFlushed,
+        queuedDirtyRects: queuedDirtyRectsTotal,
+        fullPageCoalescedUploads,
+        fullPageCoalescedSubRects,
+        fullPageUploadsFallback,
+        fullPageUploadBytesSaved,
+        // M1037 additive failure/eviction accounting (see module header).
+        flushFailures: flushFailuresTotal,
+        flushRetryRects: flushRetryRectsTotal,
+        evictedTextures: evictedTexturesTotal,
+        lastFlushFailure: lastFlushFailure ? { ...lastFlushFailure } : null,
+      };
+    },
+
+    // M1037: evict one zero-reference texture to free budget for a new atlas
+    // page. Only textures whose refCount has been explicitly released to 0
+    // via releaseToZero() (never live refCount>=1 records) are candidates;
+    // deterministic oldest-texId-first order. Returns the evicted texId or
+    // null when nothing is evictable. Callers (uploader/atlas overflow
+    // policy) decide WHEN to evict; this primitive guarantees it never drops
+    // a still-referenced texture.
+    evictUnusedTexture() {
+      let victim = null;
+      for (const rec of byId.values()) {
+        if (rec.refCount <= 0 && atlasBatcher.hasPending(rec.texId) === false) {
+          if (!victim || rec.texId < victim.texId) victim = rec;
+        }
+      }
+      if (!victim) return null;
+      // destroyRecord unaccounts + deletes GL handle; count only on real destroy.
+      const destroyed = destroyRecord(victim);
+      if (destroyed) evictedTexturesTotal += 1;
+      return destroyed ? victim.texId : null;
+    },
+
+    // M1037: mark a texture evictable (refCount -> 0) without destroying it,
+    // so a later createTexture over budget can evict it deterministically.
+    // Live textures (refCount>=1) refuse: returns false, record untouched.
+    releaseToZero(texIdOrKey) {
+      const rec = resolveRecord(texIdOrKey);
+      if (!rec) return false;
+      // Only drop to zero when the sole reference is being given up; callers
+      // holding extra acquires must release those first (refcount contract).
+      if (rec.refCount > 1) return false;
+      rec.refCount = 0;
+      return true;
+    },
+
+    // M1037: snapshot + restore the caller's UNPACK_* state around an atlas
+    // upload so game textures (Three.js/crossy) never inherit the pinned
+    // atlas tuple after the upload returns. See normalizeUnpackState.
+    restoreUnpackState() {
+      const had = callerUnpackSnapshot !== null;
+      restoreCallerUnpackSnapshot();
+      callerUnpackSnapshot = null;
+      unpackPinsOutstanding = 0;
+      return had;
     },
 
     updateSubTexture(texIdOrKey, update = {}) {
@@ -948,6 +1878,106 @@ export function createTextureManager(options = {}) {
         nativeSource = unwrapSource(update.source);
       }
 
+      const isFullUpload = x === 0 && y === 0 && width === rec.width && height === rec.height;
+      // M951: opt-in deferred/coalesced queue. For native-source textures with
+      // no CPU shadow of clean pixels, deferral could overwrite clean pixels
+      // inside merged bounding boxes, so fall through to immediate upload.
+      if (update.defer === true || update.coalesce === true) {
+        if (!hasPixels) {
+          throw new TypeError('updateSubTexture: defer/coalesce requires tightly packed pixel data');
+        }
+        if (!rec.nativeSourceOnly || atlasMirrors.has(rec.texId)) {
+          queueAtlasDirty(rec.texId, { x, y, w: width, h: height, data: pixels });
+          return byteLength;
+        }
+      }
+
+      // M951: production full-page glyph atlas flush optimization. When
+      // texture-pipeline uploads the whole page buffer via immediate
+      // updateSubTexture on a pixel-backed r8/rgba8 texture, diff incoming
+      // bytes against the GPU shadow and upload only tight coalesced dirty
+      // sub-rects (<= maxRects, default 4) instead of the whole 1024x2048 page.
+      // Falls back to a single full-page upload on large/cleared deltas
+      // (>= fullUploadCoalesceThreshold area, default 50%) or when zero bytes
+      // changed (preserving M908 redundant-upload bind/accounting behavior).
+      // Always synchronous: by the time updateSubTexture returns, GPU pixels
+      // already match `pixels` everywhere.
+      if (
+        isFullUpload && hasPixels
+        && (rec.format === 'r8' || rec.format === 'rgba8')
+        && coalesceFullUploadsOption !== false
+        && update.coalesce !== false
+        && update.full !== true
+        && !rec.nativeSourceOnly
+      ) {
+        const shadow = atlasGpuShadows.get(rec.texId);
+        const coherentShadow = shadow && shadow.length === rec.byteLength;
+        if (coherentShadow) {
+          const rects = diffFullPageRects(pixels, shadow, rec.width, rec.height, rec.bytesPerPixel);
+          const atlasArea = rec.width * rec.height;
+          let sumArea = 0;
+          for (const r of rects) sumArea += r.w * r.h;
+          if (rects.length > 0 && sumArea < fullUploadCoalesceThreshold * atlasArea) {
+            const payloads = [];
+            for (const r of rects) {
+              const tight = extractTightlyPackedSubRect(pixels, rec.width, r, rec.bytesPerPixel);
+              if (!tight) break;
+              payloads.push({ rect: r, tight });
+            }
+            if (payloads.length === rects.length) {
+              // M1037: one pin section for the whole coalesced loop; the
+              // inner uploadSubRectNow sections stay pinned for the outer
+              // section and only the outermost finally restores.
+              let coalescedFailed = false;
+              const restoreUnpack = unpackPinSection();
+              try {
+                for (const item of payloads) {
+                  if (uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight) === false) {
+                    coalescedFailed = true;
+                    break;
+                  }
+                }
+              } finally {
+                restoreUnpack();
+              }
+              if (coalescedFailed) {
+                // P1-2: uploadSubRectNow only blits shadow for sub-rects that
+                // actually landed. Abort before full-mirror sync and before
+                // atlasBatcher.clear so unsent rects are still retried.
+                throw new Error('updateSubTexture: coalesced texSubImage2D returned false');
+              }
+              const mirror = ensureMirror(rec, pixels);
+              mirror.set(pixels.subarray(0, rec.byteLength));
+              rec.nativeSourceOnly = false;
+              atlasBatcher.clear(rec.texId);
+              fullPageCoalescedUploads += 1;
+              fullPageCoalescedSubRects += rects.length;
+              fullPageUploadBytesSaved += Math.max(0, byteLength - sumArea * rec.bytesPerPixel);
+              return byteLength;
+            }
+          }
+          fullPageUploadsFallback += 1;
+        }
+      }
+
+      // M1037 (P1-2): supersede pending rects ONLY after the immediate GL
+      // upload succeeds — a failed upload must leave dirty rects queued for
+      // retry instead of losing them.
+      const snapshotPendingRects = () => {
+        if (!atlasBatcher.hasPending(rec.texId)) return null;
+        const pending = atlasBatcher.peek(rec.texId);
+        if (!pending) return null;
+        return pending.full
+          ? { full: true, rects: [] }
+          : { full: false, rects: pending.rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h })) };
+      };
+      const pendingBeforeImmediate = snapshotPendingRects();
+
+      // M1037: auto-restore around the immediate upload — the pinned tuple
+      // is visible to the game only inside this call (success or throw).
+      let immediateFailed = false;
+      const restoreUnpack = unpackPinSection();
+      try {
       withActiveUnit(0, () => {
         // M908: never trust the dedup cache alone here. The renderer rebinds
         // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
@@ -955,17 +1985,78 @@ export function createTextureManager(options = {}) {
         // different texture; texSubImage2D would then upload new glyph
         // pixels into the wrong texture and the atlas stays blank.
         forceBindOnActiveUnit(rec.texId, rec.handle, 0);
-        normalizeUnpackState();
+        // M1037: snapshot-then-pin happens in unpackPinSection() below:
+        // normalizeUnpackState reads live caller UNPACK_* (re-dirtied by the
+        // game between atlas uploads) BEFORE pinning, refreshing
+        // callerUnpackSnapshot when live differs from the pinned tuple.
+        // The pin itself overwrites all five pnames, so no restore-then-pin
+        // interlude is needed for upload correctness.
         if (hasPixels) {
-          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
+          if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels) === false) {
+            immediateFailed = true;
+            return;
+          }
         } else {
-          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource);
+          if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource) === false) {
+            immediateFailed = true;
+            return;
+          }
         }
         uploadBytesFrame += byteLength;
         uploadBytesTotal += byteLength;
         uploadsFrame += 1;
         uploadsTotal += 1;
       });
+      } finally {
+        restoreUnpack();
+      }
+      if (immediateFailed) {
+        // P1-2: throw (like a GL exception) so neither gpuShadow/mirror nor
+        // caller retry assumptions are poisoned by a failed upload.
+        throw new Error('updateSubTexture: texSubImage2D returned false');
+      }
+
+      // Upload succeeded: now supersede pending rects covered by it.
+      if (isFullUpload || update.replacePending === true) {
+        atlasBatcher.clear(rec.texId);
+      } else if (pendingBeforeImmediate) {
+        atlasBatcher.clear(rec.texId);
+        if (pendingBeforeImmediate.full) {
+          // A pending full dirty covers pixels outside this partial rect;
+          // keep it pending so those pixels still reach the GPU.
+          atlasBatcher.markFull(rec.texId, { width: rec.width, height: rec.height });
+        } else {
+          for (const r of pendingBeforeImmediate.rects) {
+            const inside = r.x >= x && r.y >= y && (r.x + r.w) <= (x + width) && (r.y + r.h) <= (y + height);
+            if (!inside) {
+              atlasBatcher.markDirty(rec.texId, r, { width: rec.width, height: rec.height });
+            }
+          }
+        }
+      }
+
+      // Post-success CPU bookkeeping (never record state for a failed GL call).
+      if (hasPixels) {
+        if (isFullUpload) {
+          // Real full-page pixel source: replace both mirror and GPU shadow
+          // with exact uploaded full-page bytes. Never store partial buffers.
+          rec.nativeSourceOnly = false;
+          atlasMirrors.set(rec.texId, copyFullToShadow(atlasMirrors.get(rec.texId), pixels, rec.byteLength));
+          atlasGpuShadows.set(rec.texId, copyFullToShadow(atlasGpuShadows.get(rec.texId), pixels, rec.byteLength));
+        } else {
+          // Partial immediate pixel upload: sync an existing mirror and GPU
+          // shadow at the uploaded rect, but never allocate a full mirror from
+          // a partial sub-rect buffer (clean base would be unknown/wrong).
+          if (atlasMirrors.has(rec.texId) || !rec.nativeSourceOnly) {
+            const mirror = ensureMirror(rec, atlasGpuShadows.get(rec.texId) || null);
+            blitIntoMirror(mirror, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+          }
+          const shadow = atlasGpuShadows.get(rec.texId);
+          if (shadow && shadow.length === rec.byteLength) {
+            blitIntoMirror(shadow, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+          }
+        }
+      }
       return byteLength;
     },
 
@@ -991,6 +2082,18 @@ export function createTextureManager(options = {}) {
     // the restored context. Safe to call redundantly (idempotent).
     onContextLost() {
       api.invalidateBindCache();
+      // M951: a restored context holds fresh empty GL textures; sub-rect
+      // deltas are no longer sufficient — mark textures with a real CPU
+      // mirror full-dirty so the next flush re-uploads complete texture
+      // contents (seeded from initial pixels and kept in sync on updates).
+      // Also drop GPU shadows' authority: they will be re-synced from mirror
+      // on the next full flush.
+      for (const rec of byId.values()) {
+        const mirror = atlasMirrors.get(rec.texId);
+        if (mirror && mirror.length === rec.byteLength && !rec.nativeSourceOnly) {
+          atlasBatcher.markFull(rec.texId, { width: rec.width, height: rec.height });
+        }
+      }
       return api.getStats();
     },
 
@@ -1088,9 +2191,14 @@ export function createTextureManager(options = {}) {
       boundTexIdByUnit.clear();
       primaryBoundTexId = null;
       lastKnownActiveEnum = null;
+      atlasBatcher.clear();
+      atlasMirrors.clear();
+      atlasGpuShadows.clear();
+      if (removeDrawHooks) removeDrawHooks();
       if (hasError) throw firstError;
     },
   };
 
+  Object.defineProperty(api, 'gl', { value: gl, enumerable: false });
   return api;
 }

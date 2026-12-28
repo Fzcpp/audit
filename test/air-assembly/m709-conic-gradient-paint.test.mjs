@@ -47,7 +47,7 @@ function closeHandle(handle) {
 
 const GRADIENT_KINDS = new Set([RENDER_KIND.LINEAR_GRAD, RENDER_KIND.RADIAL_GRAD]);
 
-test('M709 layer adapter marks conic gradients unsupported and preserves other layers by reference', () => {
+test('M709 layer adapter passes readable conic gradients through paintable and preserves other layers by reference (M974)', () => {
   const linear = { type: 'gradient', gradient: { type: 'linear', stops: [] } };
   const radial = { type: 'gradient', gradient: { type: 'radial', stops: [] } };
   const url = { type: 'url', url: 'hero.png' };
@@ -72,6 +72,8 @@ test('M709 layer adapter marks conic gradients unsupported and preserves other l
   const adapted = adaptBackgroundLayersForPaint(mixed);
   assert.notEqual(adapted, mixed);
   assert.equal(adapted.length, 3);
+  // M974: a conic layer with no readable stops at all still fails closed
+  // to the unsupported marker (this fixture carries `stops: []`).
   assert.deepEqual(adapted[0], { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: conic.gradient });
   assert.equal(adapted[1], linear);
   assert.equal(adapted[2], url);
@@ -82,7 +84,7 @@ test('M709 layer adapter marks conic gradients unsupported and preserves other l
   assert.equal(conicOnly[0].type, 'conic-gradient');
 });
 
-test('M709 assembly renders a conic-only background as its background color box, never as a linear gradient', () => {
+test('M709/M974 assembly renders a conic-only background as its background color box plus one conic paint, never as a linear gradient', () => {
   const { gl, handle } = build({
     html: '<div style="width:40px;height:20px;background-color:#00ff00;background-image:conic-gradient(red, blue)"></div>',
   });
@@ -90,7 +92,8 @@ test('M709 assembly renders a conic-only background as its background color box,
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true);
     const instances = decodeNewInstances(gl);
-    assert.equal(instances.filter((i) => GRADIENT_KINDS.has(i.params[0])).length, 0, 'conic must not emit gradient paint');
+    assert.equal(instances.filter((i) => GRADIENT_KINDS.has(i.params[0])).length, 0, 'conic must not emit linear/radial paint');
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'conic paints once as M900 kind 10');
     const box = instances.find((i) => i.params[0] === RENDER_KIND.BOX && colorMatches(i.color, [0, 1, 0, 1], 0.02));
     assert.ok(box, 'background-color box still painted');
     assert.ok(Math.abs(box.posSize[2] - 40) < 1e-4);
@@ -100,7 +103,7 @@ test('M709 assembly renders a conic-only background as its background color box,
   }
 });
 
-test('M709 assembly conic-only background without color/border emits no drawable instances', () => {
+test('M709/M974 assembly conic-only background without color/border paints one conic instance', () => {
   const { gl, handle } = build({
     html: '<div style="width:40px;height:20px;background-image:conic-gradient(red, blue)"></div>',
   });
@@ -109,13 +112,14 @@ test('M709 assembly conic-only background without color/border emits no drawable
     assert.equal(result.rendered, true);
     const instances = decodeNewInstances(gl);
     assert.equal(instances.filter((i) => GRADIENT_KINDS.has(i.params[0])).length, 0);
-    assert.equal(result.instanceCount, 0, 'metadata-only conic produces no paint items');
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'the conic layer itself paints');
+    assert.equal(result.instanceCount, 1, 'one conic paint item, no legacy linear emission');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M709 assembly keeps paintable linear/radial layers in mixed conic lists and drops only conic paint', () => {
+test('M709/M974 assembly keeps paintable linear/radial layers in mixed conic lists, each in its own kind', () => {
   const linear = build({
     html: '<div style="width:100px;height:50px;background-image:conic-gradient(red, blue), linear-gradient(90deg, red, blue)"></div>',
   });
@@ -124,7 +128,8 @@ test('M709 assembly keeps paintable linear/radial layers in mixed conic lists an
     assert.equal(result.rendered, true);
     const instances = decodeNewInstances(linear.gl);
     const linearInstances = instances.filter((i) => i.params[0] === RENDER_KIND.LINEAR_GRAD);
-    assert.equal(linearInstances.length, 1, 'only the linear layer paints');
+    assert.equal(linearInstances.length, 1, 'the linear layer paints as linear');
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'the conic layer paints as conic');
     assert.equal(instances.filter((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD).length, 0);
     assert.ok(Math.abs(linearInstances[0].posSize[2] - 100) < 1e-4);
     assert.ok(Math.abs(linearInstances[0].posSize[3] - 50) < 1e-4);
@@ -141,13 +146,14 @@ test('M709 assembly keeps paintable linear/radial layers in mixed conic lists an
     const instances = decodeNewInstances(radial.gl);
     const radialInstances = instances.filter((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD);
     assert.equal(radialInstances.length, 1, 'radial layer paints once');
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'repeating conic paints once as conic');
     assert.equal(instances.filter((i) => i.params[0] === RENDER_KIND.LINEAR_GRAD).length, 0, 'repeating conic does not paint linear');
   } finally {
     closeHandle(radial.handle);
   }
 });
 
-test('M709 assembly pseudo-element conic gradient stays metadata-only too', () => {
+test('M709/M974 assembly pseudo-element conic gradient paints as conic, never as linear', () => {
   const { gl, handle } = build({
     html: '<style>.p::before { content: ""; position: absolute; left: 0; top: 0; width: 30px; height: 20px; background-image: conic-gradient(red, blue); }</style><div class="p" style="position: relative; width: 60px; height: 40px;"></div>',
   });
@@ -156,6 +162,7 @@ test('M709 assembly pseudo-element conic gradient stays metadata-only too', () =
     assert.equal(result.rendered, true);
     const instances = decodeNewInstances(gl);
     assert.equal(instances.filter((i) => GRADIENT_KINDS.has(i.params[0])).length, 0, 'pseudo conic must not paint as linear');
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'pseudo conic paints as conic');
     const resolved = handle.styleResolver;
     const origin = handle.doc.querySelector('.p');
     const layers = resolved.getBackgroundLayers(origin, '::before');

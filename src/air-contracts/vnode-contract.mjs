@@ -51,6 +51,7 @@
  * @property {number} buttons - 当前按下按键位掩码。
  * @property {string} [key] - 键盘 key 值（键盘事件提供）。
  * @property {string} [code] - 键盘 code 值（键盘事件提供）。
+ * @property {number} [deltaX] - 滚轮横向增量（wheel 事件提供）。
  * @property {number} [deltaY] - 滚轮纵向增量（wheel 事件提供）。
  * @property {boolean} [ctrlKey] - Ctrl 修饰键状态。
  * @property {boolean} [shiftKey] - Shift 修饰键状态。
@@ -86,6 +87,7 @@ export const HOST_INPUT_EVENT_REQUIRED_FIELDS = Object.freeze([
 export const HOST_INPUT_EVENT_OPTIONAL_FIELDS = Object.freeze([
   'key',
   'code',
+  'deltaX',
   'deltaY',
   'ctrlKey',
   'shiftKey',
@@ -93,12 +95,37 @@ export const HOST_INPUT_EVENT_OPTIONAL_FIELDS = Object.freeze([
   'pointerId',
 ]);
 
+function describeDirtyMaskValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
+function normalizeDirtyMaskOperand(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`${label}: expected a finite number dirty mask, got ${describeDirtyMaskValue(value)}`);
+  }
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(`${label}: expected a non-negative integer dirty mask, got ${describeDirtyMaskValue(value)}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
 /**
  * 纯函数：合并两个 DIRTY 位掩码并裁剪到已知位。
+ *
+ * 操作数必须是有限非负整数（`number`）；非有限/非数字抛 `TypeError`，
+ * 非整数或负数抛 `RangeError`——静默截断/强转会把损坏的掩码变成
+ * `TEXT` 或全脏位，掩盖调用方错误并错误触发/丢失失效。超出
+ * `DIRTY_MASK` 的未知位按上位裁剪（与既有契约一致），`-0` 规范为 `+0`。
  * @param {number} a
  * @param {number} b
  * @returns {number}
  */
 export function mergeDirtyMask(a, b) {
-  return ((a | 0) | (b | 0)) & DIRTY_MASK;
+  const left = normalizeDirtyMaskOperand(a, 'mergeDirtyMask(a)');
+  const right = normalizeDirtyMaskOperand(b, 'mergeDirtyMask(b)');
+  return (left | right) & DIRTY_MASK;
 }

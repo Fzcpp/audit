@@ -13,6 +13,15 @@
  *   pending request and the host drives frames with `tick(timestamp)`.
  * - Idle: without `markDirty`, `requestFrame` is never called.
  * - `stats` getter / `getStats()`: `{ scheduled, coalesced, framesExecuted, lastReason }`.
+ *
+ * rAF delivery contract (M1010): the host callback registered with
+ * `requestFrame` is a one-shot, identity-bound wrapper — a host that fires a
+ * cancelled or already-consumed callback (cancel race) cannot consume a
+ * later pending frame early. The timestamp delivered to `onFrame` is the
+ * host's frame timestamp verbatim (never a delta, never clamped except to
+ * stay monotonically non-decreasing across frames); a non-finite host
+ * timestamp falls back to the injected `now()`. A host whose `requestFrame`
+ * throws rolls the pending claim back instead of wedging the scheduler.
  */
 export function createFrameScheduler(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -30,19 +39,38 @@ export function createFrameScheduler(options = {}) {
   let coalesced = 0;
   let framesExecuted = 0;
   let lastReason = null;
+  let generation = 0;
+  let lastDeliveredTs = null;
 
   function normalizeReason(reason) {
     return reason === undefined || reason === null ? null : String(reason);
   }
 
-  function tick(timestamp) {
-    if (!pending) return false;
+  function resolveTimestamp(timestamp) {
+    let ts = typeof timestamp === 'number' && Number.isFinite(timestamp)
+      ? timestamp
+      : (now ? now() : timestamp);
+    // Monotonic non-decreasing delivery (DOMHighResTimeStamp): a backwards
+    // host/virtual clock reading is held at the last delivered value; the
+    // true wall gap is never otherwise altered (games clamp dt themselves).
+    if (typeof ts === 'number' && Number.isFinite(ts)) {
+      if (lastDeliveredTs !== null && ts < lastDeliveredTs) ts = lastDeliveredTs;
+      lastDeliveredTs = ts;
+    }
+    return ts;
+  }
+
+  function tickFrame(timestamp, gen) {
+    if (!pending || gen !== generation) return false;
     pending = false;
     frameHandle = null;
     framesExecuted += 1;
-    const ts = timestamp === undefined && now ? now() : timestamp;
-    onFrame(ts);
+    onFrame(resolveTimestamp(timestamp));
     return true;
+  }
+
+  function tick(timestamp) {
+    return tickFrame(timestamp, generation);
   }
 
   function markDirty(reason) {
@@ -52,13 +80,26 @@ export function createFrameScheduler(options = {}) {
       if (normalized !== null) lastReason = normalized;
       return false;
     }
+    generation += 1;
+    const gen = generation;
     pending = true;
-    scheduled += 1;
     lastReason = normalized;
     if (requestFrame) {
-      const handle = requestFrame(tick);
-      if (pending) frameHandle = handle === undefined ? null : handle;
+      let handle;
+      try {
+        handle = requestFrame((timestamp) => tickFrame(timestamp, gen));
+      } catch (err) {
+        // Registration failed: roll the claim back (unless the host somehow
+        // already consumed the frame synchronously before throwing) so the
+        // scheduler is not wedged pending forever and a retry can succeed.
+        if (pending && gen === generation) pending = false;
+        throw err;
+      }
+      scheduled += 1;
+      if (pending && gen === generation) frameHandle = handle === undefined ? null : handle;
       else frameHandle = null;
+    } else {
+      scheduled += 1;
     }
     return true;
   }
@@ -77,17 +118,25 @@ export function createFrameScheduler(options = {}) {
     return handle;
   }
 
+  function invalidatePending() {
+    generation += 1;
+    pending = false;
+  }
+
   function stop() {
     const wasPending = pending;
-    pending = false;
-    if (wasPending) cancelCurrent();
-    else frameHandle = null;
+    if (wasPending) {
+      invalidatePending();
+      cancelCurrent();
+    } else {
+      frameHandle = null;
+    }
     return wasPending;
   }
 
   function takePending() {
     if (!pending) return false;
-    pending = false;
+    invalidatePending();
     cancelCurrent();
     return true;
   }

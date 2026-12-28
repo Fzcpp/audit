@@ -733,8 +733,10 @@ test('buildRenderPlan unwraps grouped shadow side-table entries and emits every 
     },
     viewport: { width: 200, height: 200 },
   });
-  assert.equal(textOnly.items.length, 1, 'textShadow group is unwrapped when boxShadow list is empty');
-  assert.deepEqual(textOnly.items[0].shadow, { x: 1, y: 2, blur: 0, spread: 0, color: [0, 0, 1, 0.75] });
+  // M992: a textShadow-only grouped entry must NOT leak into box-shadow quads;
+  // text-shadow paints via the glyph halo (textShadowRef), never as element shadow boxes.
+  assert.equal(textOnly.items.filter((i) => i.role === 'shadow').length, 0, 'textShadow-only group paints no box-shadow quads (M992)');
+  assert.equal(textOnly.items.length, 0, 'textShadow-only group emits no shadow items at all');
 });
 
 test('buildRenderPlan culls IMG texture quads outside an overflow-hidden clip and resolves side-table bg images', () => {

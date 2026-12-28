@@ -23,7 +23,12 @@ export const SHAPE_ROUTE_REASONS = Object.freeze({
   PRE_WRAP: 'pre-wrap-complex-wrap',
 });
 
+function isValidCodePointInt(cp) {
+  return typeof cp === 'number' && Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff;
+}
+
 export function isCombiningMarkCodePoint(cp) {
+  if (!isValidCodePointInt(cp)) return false;
   return (cp >= 0x0300 && cp <= 0x036f)
     || (cp >= 0x0483 && cp <= 0x0489)
     || (cp >= 0x0591 && cp <= 0x05bd)
@@ -33,14 +38,18 @@ export function isCombiningMarkCodePoint(cp) {
     || (cp >= 0x1dc0 && cp <= 0x1dff)
     || (cp >= 0x20d0 && cp <= 0x20ff)
     || (cp >= 0xfe20 && cp <= 0xfe2f)
-    || (cp >= 0x3099 && cp <= 0x309a);
+    || (cp >= 0x3099 && cp <= 0x309a)
+    || (cp >= 0x302a && cp <= 0x302f);
 }
 
 export function isVariationSelectorCodePoint(cp) {
+  if (!isValidCodePointInt(cp)) return false;
   return (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef);
 }
 
 export function isComplexScriptCodePoint(cp) {
+  if (!isValidCodePointInt(cp)) return false;
+  if (cp === 0xfeff) return false;
   return (cp >= 0x0600 && cp <= 0x08ff)
     || (cp >= 0x0900 && cp <= 0x0dff)
     || (cp >= 0xfb50 && cp <= 0xfdff)
@@ -48,6 +57,7 @@ export function isComplexScriptCodePoint(cp) {
 }
 
 export function isRtlCodePoint(cp) {
+  if (!isValidCodePointInt(cp)) return false;
   return (cp >= 0x0590 && cp <= 0x05ff)
     || (cp >= 0x200e && cp <= 0x200f)
     || (cp >= 0x202a && cp <= 0x202e)
@@ -55,13 +65,14 @@ export function isRtlCodePoint(cp) {
 }
 
 export function isSimpleCjkSingleUnit(cp) {
+  if (!isValidCodePointInt(cp)) return false;
   if (cp > 0xffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
   if ((cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff)) return true;
-  if (cp >= 0x3000 && cp <= 0x303f) return cp !== 0x3030;
+  if (cp >= 0x3000 && cp <= 0x303f) return cp !== 0x3030 && !isCombiningMarkCodePoint(cp);
   if (cp >= 0xff01 && cp <= 0xff60) return true;
-  if (cp >= 0xffe0 && cp <= 0xffe5) return true;
+  if (cp >= 0xffe0 && cp <= 0xffe6) return true;
   if (cp >= 0x3041 && cp <= 0x3096) return true;
-  if (cp >= 0x30a1 && cp <= 0x30fa) return true;
+  if (cp >= 0x30a1 && cp <= 0x30fb) return true;
   if (cp >= 0x30fd && cp <= 0x30fe) return true;
   return false;
 }
@@ -80,18 +91,37 @@ function isKnownLigaturePair(cpA, cpB, ligaPresent) {
 function parseLetterSpacing(input, fontSizePx) {
   if (input === undefined || input === null || input === '' || input === 'normal') return 0;
   if (typeof input === 'number') return Number.isFinite(input) ? input : NaN;
-  const s = String(input).trim().toLowerCase();
+  if (typeof input !== 'string') return NaN;
+  const s = input.trim().toLowerCase();
   if (!s || s === 'normal') return 0;
   if (s.endsWith('px')) {
-    const n = Number.parseFloat(s.slice(0, -2));
+    const numPart = s.slice(0, -2).trim();
+    if (!numPart) return NaN;
+    const n = Number(numPart);
     return Number.isFinite(n) ? n : NaN;
   }
+  if (s.endsWith('rem')) {
+    const numPart = s.slice(0, -3).trim();
+    if (!numPart) return NaN;
+    const n = Number(numPart);
+    return Number.isFinite(n) ? n * fontSizePx : NaN;
+  }
   if (s.endsWith('em')) {
-    const n = Number.parseFloat(s.slice(0, -2));
+    const numPart = s.slice(0, -2).trim();
+    if (!numPart) return NaN;
+    const n = Number(numPart);
     return Number.isFinite(n) ? n * fontSizePx : NaN;
   }
   const n = Number(s);
   return Number.isFinite(n) ? n : NaN;
+}
+
+function normalizeKernelKeyword(value) {
+  if (value === false) return 'none';
+  if (typeof value !== 'string') return value;
+  const s = value.trim().toLowerCase();
+  if (s === 'none' || s === 'off') return 'none';
+  return s;
 }
 
 function decide(route, reasonCode, needsAdvancedShaping, extra = {}) {
@@ -117,9 +147,10 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
   const letterSpacingPx = parseLetterSpacing(letterSpacingRaw, fontSizePx);
 
   const fontKerningRaw = spec.fontKerning !== undefined ? spec.fontKerning : (spec.fontKerningPx !== undefined ? spec.fontKerningPx : opts.fontKerning);
+  const normalizedKerning = normalizeKernelKeyword(fontKerningRaw);
   const includeKerning = spec.includeKerning !== undefined
     ? Boolean(spec.includeKerning)
-    : (fontKerningRaw !== 'none' && fontKerningRaw !== false && spec.kerning !== false);
+    : (normalizedKerning !== 'none' && spec.kerning !== false);
 
   const hasLigaOpt = opts.hasLiga !== undefined ? opts.hasLiga : spec.hasLiga;
   const ligaPresent = hasLigaOpt === true
@@ -143,12 +174,12 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
     || (spec.fontFeatures && typeof spec.fontFeatures === 'object' && spec.fontFeatures.liga === false)
     || (typeof spec.fontFeatureSettings === 'string' && /["']?liga["']?\s+(?:0|off)\b/i.test(spec.fontFeatureSettings));
 
-  const direction = String(spec.direction || opts.direction || '').toLowerCase();
+  const direction = String(spec.direction || opts.direction || '').trim().toLowerCase();
   if (direction === 'rtl') {
     return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.DIRECTION_RTL, true, { fontSizePx, letterSpacingPx });
   }
 
-  const whiteSpace = String(spec.whiteSpace || opts.whiteSpace || 'normal').toLowerCase();
+  const whiteSpace = String(spec.whiteSpace || opts.whiteSpace || 'normal').trim().toLowerCase();
   if (whiteSpace !== 'normal' && whiteSpace !== 'nowrap' && whiteSpace !== 'pre') {
     return decide(L2_FALLBACK_ROUTE, whiteSpace === 'pre-wrap' ? SHAPE_ROUTE_REASONS.PRE_WRAP : SHAPE_ROUTE_REASONS.UNSUPPORTED_WHITE_SPACE, true, { fontSizePx, letterSpacingPx });
   }
@@ -221,8 +252,14 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
       if (i > 0 && cps[i - 1] === 0x20) return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.CONSECUTIVE_SPACE, true, { index: i });
       if (i === 0 || i === cps.length - 1) return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.EDGE_SPACE, true, { index: i });
     }
-    if (hasKnownKernPair && i + 1 < cps.length && includeKerning && opts.knowsKernPair(cps[i], cps[i + 1])) {
-      hasKernPairInRun = true;
+    if (hasKnownKernPair && includeKerning) {
+      try {
+        if (i + 1 < cps.length && opts.knowsKernPair(cps[i], cps[i + 1])) {
+          hasKernPairInRun = true;
+        }
+      } catch {
+        return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.KERN_DISABLE_UNSUPPORTED, true, { letterSpacingPx: Number.isFinite(letterSpacingPx) ? letterSpacingPx : 0 });
+      }
     }
   }
 
@@ -237,5 +274,9 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
     return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LETTER_SPACING, true, { letterSpacingPx, hasKernPairInRun: false });
   }
 
-  return decide(L1_ROUTE, SHAPE_ROUTE_REASONS.OK, false, { fontSizePx, letterSpacingPx: Number.isFinite(letterSpacingPx) ? letterSpacingPx : 0 });
+  if (!Number.isFinite(letterSpacingPx)) {
+    return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LETTER_SPACING, true, { letterSpacingPx: 0, hasKernPairInRun: false });
+  }
+
+  return decide(L1_ROUTE, SHAPE_ROUTE_REASONS.OK, false, { fontSizePx, letterSpacingPx });
 }

@@ -555,18 +555,20 @@ test('M854 assembly keeps plain gradients on the legacy full-box paint', () => {
   }
 });
 
-test('M854 assembly emits conic procedural params to the plan mirror without linear paint', () => {
+test('M854/M974 assembly emits conic procedural params to the plan mirror and paints conic (never linear)', () => {
   const { gl, handle } = build({
     html: '<div style="width:40px;height:20px;background-image:conic-gradient(from 45deg at 30% 70%, red, blue)"></div>',
   });
   try {
     assert.equal(handle.renderFrame(10).rendered, true);
-    assert.equal(decodeNewInstances(gl).length, 0, 'conic never paints as linear');
+    const instances = decodeNewInstances(gl);
+    assert.equal(instances.length, 1, 'conic paints once');
+    assert.equal(instances[0].params[0], 10, 'conic paints as kind 10, never as linear');
     const mirror = handle.getBackgroundMirror();
     assert.equal(mirror.length, 1, 'conic-only node gains a mirror entry');
     const layer = mirror[0].layers[0];
-    assert.equal(layer.type, 'conic-gradient');
-    assert.equal(layer.paint, 'metadata-only');
+    assert.equal(layer.type, 'gradient');
+    assert.equal(layer.paint, 'single');
     assert.equal(layer.procedural.kind, 'conic');
     assert.equal(layer.procedural.angleDeg, 45);
     assert.deepEqual(layer.procedural.center.x, { type: 'length', length: { value: 30, unit: '%' } });
@@ -582,10 +584,12 @@ test('M854 assembly emits conic procedural params to the plan mirror without lin
   try {
     assert.equal(mixed.handle.renderFrame(10).rendered, true);
     const instances = decodeNewInstances(mixed.gl);
-    assert.equal(instances.length, 1, 'only the linear layer paints, retiled');
-    assert.deepEqual(instances[0].posSize, [5, 6, 20, 10]);
+    assert.equal(instances.length, 2, 'both layers paint, retiled (conic as kind 10)');
+    assert.ok(instances.every((i) => i.posSize[0] === 5 && i.posSize[1] === 6 && i.posSize[2] === 20 && i.posSize[3] === 10));
+    assert.ok(instances.some((i) => i.params[0] === 10), 'conic layer paints as conic');
     const mirror = mixed.handle.getBackgroundMirror();
     assert.equal(mirror[0].layers[0].procedural.kind, 'conic');
+    assert.equal(mirror[0].layers[0].paint, 'tiles');
     assert.equal(mirror[0].layers[1].paint, 'tiles');
   } finally {
     closeHandle(mixed.handle);

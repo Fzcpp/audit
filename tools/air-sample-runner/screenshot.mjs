@@ -44,6 +44,17 @@
  * sized, else `#air-canvas`, else the largest visible canvas. Callers pin the
  * game's quality settings via the runner page (`?pin-render-scale` /
  * `?pin-auto-quality=0`) so the usual case settles after one clean streak.
+ *
+ * Step-driven checkpoints (M978): `--steps-file` `{type:'screenshot'}` steps must
+ * NOT run the streak poll above — on a live-animated 3D canvas the poll budget
+ * (60 rAFs) costs ~1s at best, and a stuck/slow compositor can stretch a single
+ * checkpoint to the whole steps timeout (M972 measured 63.4s, holding a browser
+ * slot fleet-wide). Step captures therefore pass `stepFastSettle: true` (with an
+ * optional bounded `stepSettleMs` wall settle, default 50ms via
+ * `--step-screenshot-settle-ms`): the settle-stability loop is bypassed, capture
+ * proceeds once the stage backing dimensions are valid (a ≤2-poll read resolves
+ * as soon as a sized canvas exists), after ≤2 rAFs. The default (non-step) path
+ * is byte-for-byte the legacy streak settle — only step callers opt in.
  */
 
 export const DEFAULT_SCREENSHOT_WAIT_EXPRESSION =
@@ -154,6 +165,70 @@ export function buildStageSettleExpression(options = {}) {
 
 export const DEFAULT_STAGE_SETTLE_EXPRESSION = buildStageSettleExpression();
 
+// M978: step-checkpoint fast path. `stepSettleMs` is the optional wall settle
+// applied before a step capture (bounded [0, 10000] by the runner CLI / step
+// sanitiser); the in-page probe below polls the stage backing at most twice
+// (2 rAFs) and resolves as soon as a sized canvas exists — it never waits for
+// pixel/backing stability, so an animated canvas cannot stall a checkpoint.
+export const STEP_SCREENSHOT_SETTLE_MAX_MS = 10000;
+export const DEFAULT_STEP_SCREENSHOT_SETTLE_MS = 50;
+
+/** Sanitize a step-screenshot wall settle (M978): finite [0, 10000] wins, junk -> null. */
+export function sanitizeStepSettleMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > STEP_SCREENSHOT_SETTLE_MAX_MS) return null;
+  return value;
+}
+
+/**
+ * Build the fast step-settle probe (M978): reads the stage backing (`#stage`,
+ * else `#air-canvas`, else the largest visible canvas — same picker as the
+ * streak settle) on at most 2 animation frames and resolves
+ * `{ ok:true, stable:true, polls, stageBacking }` immediately once a sized
+ * canvas exists. Missing canvas after 2 polls still resolves (capture
+ * proceeds; the CDP/canvas paths fail closed on their own). Never polls for
+ * stability: strings are capped to 3000 bytes by the runner report path.
+ */
+export function buildFastStageSettleExpression() {
+  return [
+  'new Promise((resolve) => {',
+  '  let polls = 0;',
+  '  let last = { width: null, height: null, canvasId: null };',
+  '  function pickCanvas() {',
+  '    const ids = ["stage", "air-canvas"];',
+  '    for (let i = 0; i < ids.length; i += 1) {',
+  '      const c = document.getElementById(ids[i]);',
+  '      if (c && typeof c.width === "number" && c.width > 0 && typeof c.height === "number" && c.height > 0) return c;',
+  '    }',
+  '    const all = document.querySelectorAll ? document.querySelectorAll("canvas") : [];',
+  '    let best = null;',
+  '    for (let i = 0; i < all.length; i += 1) {',
+  '      const c = all[i];',
+  '      if (!c || typeof c.width !== "number" || !(c.width > 0) || typeof c.height !== "number" || !(c.height > 0)) continue;',
+  '      const r = typeof c.getBoundingClientRect === "function" ? c.getBoundingClientRect() : { width: c.clientWidth || 0, height: c.clientHeight || 0 };',
+  '      if (!r || !(r.width > 0) || !(r.height > 0)) continue;',
+  '      if (!best || c.width * c.height > best.width * best.height) best = c;',
+  '    }',
+  '    return best;',
+  '  }',
+  '  function tick() {',
+  '    polls += 1;',
+  '    const c = pickCanvas();',
+  '    const w = c && typeof c.width === "number" && c.width > 0 ? c.width : null;',
+  '    const h = c && typeof c.height === "number" && c.height > 0 ? c.height : null;',
+  '    last = { width: w, height: h, canvasId: c && c.id ? String(c.id) : null };',
+  '    if ((w !== null && h !== null) || polls >= 2) {',
+  '      resolve(JSON.stringify({ ok: true, stable: w !== null && h !== null, polls, stageBacking: last }));',
+  '      return;',
+  '    }',
+  '    requestAnimationFrame(tick);',
+  '  }',
+  '  requestAnimationFrame(tick);',
+  '})',
+  ].join('\n');
+}
+
+export const DEFAULT_FAST_STAGE_SETTLE_EXPRESSION = buildFastStageSettleExpression();
+
 /** Parse a settle-expression result value into `{ stable, polls, stageBacking }` or null. */
 export function parseStageSettleResult(value) {
   if (typeof value !== 'string' || value.length === 0) return null;
@@ -249,12 +324,24 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *                      (M938; default 0 = no sleep, legacy behavior). Junk
  *                      (negative/NaN/non-numeric) sanitises to 0. `sleep`
  *                      injects the delay (defaults to `setTimeout`).
+ *   stepFastSettle     M978 step-checkpoint fast path (default false — legacy
+ *                      streak settle). When true, the streak stability poll is
+ *                      bypassed for a ≤2-poll valid-backing probe (animated
+ *                      canvases cannot stall a step checkpoint for ~60s);
+ *                      `settleExpression: false` still skips entirely and an
+ *                      explicit `settleExpression` string still wins.
+ *   stepSettleMs       M978 optional wall settle for step captures (bounded
+ *                      [0, 10000], default 0 here; the runner CLI defaults it
+ *                      to `DEFAULT_STEP_SCREENSHOT_SETTLE_MS`. Junk/out-of-
+ *                      range sanitises to 0). Slept before the fast probe.
  *
- * Resolves `{ bytes, via, attempts, errors, stageBacking, settle, settleMs }` where
+ * Resolves `{ bytes, via, attempts, errors, stageBacking, settle, settleMs, stepSettleMs }` where
  * `stageBacking` is the settle poll's last read backing size
  * (`{ width: null, height: null, canvasId: null }` when the settle never ran
- * or found no canvas) and `settle` is `{ stable, polls }`
- * (`stable: null` when skipped/failed).
+ * or found no canvas), `settle` is `{ stable, polls }`
+ * (`stable: null` when skipped/failed), `settleMs` is the effective wall
+ * settle slept (M938), and `stepSettleMs` is the effective step wall settle
+ * (M978; 0 on the legacy path).
  */
 export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -270,14 +357,21 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const waitExpression = typeof opts.waitExpression === 'string' && opts.waitExpression.length > 0
     ? opts.waitExpression
     : DEFAULT_SCREENSHOT_WAIT_EXPRESSION;
+  // M978: step checkpoints opt into the fast settle (≤2-poll valid-backing
+  // probe, no stability wait); every other caller keeps the legacy streak
+  // poll byte-for-byte. An explicit `settleExpression: false` / string still
+  // wins over the flag so existing call-site overrides keep working.
+  const stepFastSettle = opts.stepFastSettle === true;
   const settleExpression = opts.settleExpression === false
     ? null
     : (typeof opts.settleExpression === 'string' && opts.settleExpression.length > 0
       ? opts.settleExpression
-      : buildStageSettleExpression({
-        stableReads: opts.settleStableReads,
-        maxPolls: opts.settleMaxPolls,
-      }));
+      : (stepFastSettle
+        ? buildFastStageSettleExpression()
+        : buildStageSettleExpression({
+          stableReads: opts.settleStableReads,
+          maxPolls: opts.settleMaxPolls,
+        })));
   // M938: wall-clock settle before the first capture (`--settle-ms` parity
   // with the original capture tool). Junk sanitises to 0 (legacy no-sleep);
   // the effective value rides on every result shape below. Hostile values
@@ -288,6 +382,14 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const settleSleep = typeof opts.sleep === 'function'
     ? opts.sleep
     : ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
+  // M978: bounded step wall settle (only consulted on the step fast path;
+  // the legacy `settleMs` sleep above is unchanged for main captures).
+  let rawStepSettleMs = Number.NaN;
+  try { rawStepSettleMs = Number(opts.stepSettleMs); } catch { rawStepSettleMs = Number.NaN; }
+  const stepSettleMs = stepFastSettle
+    && Number.isFinite(rawStepSettleMs) && rawStepSettleMs > 0 && rawStepSettleMs <= STEP_SCREENSHOT_SETTLE_MAX_MS
+    ? rawStepSettleMs
+    : 0;
   const errors = [];
   let attempts = 0;
   let stageBacking = { width: null, height: null, canvasId: null };
@@ -335,6 +437,13 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       errors.push(`settle sleep failed: ${errorMessageOf(err)}`);
     }
   }
+  if (stepSettleMs > 0) {
+    try {
+      await settleSleep(stepSettleMs);
+    } catch (err) {
+      errors.push(`step settle sleep failed: ${errorMessageOf(err)}`);
+    }
+  }
   await runStageSettle();
   await waitPresentedFrame();
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -348,7 +457,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       const data = shotRes && typeof shotRes.data === 'string' ? shotRes.data : '';
       if (data) {
         const bytes = base64ToBytes(data);
-        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle, settleMs };
+        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
         errors.push('cdp capture returned undecodable base64');
       } else {
         errors.push('cdp capture returned no data');
@@ -378,7 +487,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
         }
         if (parsed && parsed.ok === true) {
           const bytes = decodePngDataUrl(parsed.dataUrl);
-          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle, settleMs };
+          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
           errors.push('canvas toDataURL did not return non-empty PNG bytes');
         } else {
           errors.push(`canvas toDataURL unavailable${parsed && parsed.error ? `: ${parsed.error}` : ''}`);
@@ -391,5 +500,5 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
-  return { bytes: null, via: null, attempts, errors, stageBacking, settle, settleMs };
+  return { bytes: null, via: null, attempts, errors, stageBacking, settle, settleMs, stepSettleMs };
 }

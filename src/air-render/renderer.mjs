@@ -15,11 +15,17 @@
  *   texturePages ID 列表当作句柄）；句柄必须是非 null 对象/函数（WebGLTexture 或 { handle } 包装），
  *   缺失时默认抛结构化 Error（code=ERR_AIR_RENDER_TEXTURE_MISSING），可选 missingTexturePolicy:'skip'。
  * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1,2/程序/viewport/
- *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps（isEnabled 开关）/scissor 矩形；
+ *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原；blendColor 的 RGBA 亦保存还原）/
+ *   caps（isEnabled 开关）/scissor 矩形/depthFunc+cullFace+depthMask+frontFace/framebuffer 绑定（FRAMEBUFFER 及
+ *   READ/DRAW_FRAMEBUFFER_BINDING，绑定目标顺序为整体优先、缺失时回退到 READ/DRAW 双目标）；
  *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态，逐帧实时查询、绝不跨帧缓存，
  *   且每次快照返回独立对象/数组，保留多份快照无别名污染。不可变 MAX_* 能力常量经 _staticContextCaps()
  *   按 gl WeakMap 缓存一次（上下文丢失或 _invalidateContextStateCache() 后自动失效重查）；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
+ * - M989 共享 GL 交错隔离：每个 drawPlan 结束（成功或抛错）都把原生 GL 还原到 drawPlan 入口状态
+ *   （beginFrame 的 pre-AIR 快照仍归 endFrame）；boot 的跨平面插入若拿到的是不做该还原的外国 renderer，
+ *   则由 boot 侧在 game drain 前后经 restoreRendererContextState() 还原缓存的 pre-AIR 快照。
+ *   这样 Three.js 的 WebGLBindingStates 缓存不会读到 AIR 实例 VAO（loc 1..10 divisor 1）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
  * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下（program 解析后
  *   等于 this.program，包括调用方显式传入默认 program 的情形）drawPlan 跳过它们
@@ -43,6 +49,12 @@
  * - 具体 clip-path（M788）：plan/spec 携带 resolvedClipPath 时经 clip 数据纹理
  *   （uClipTable/uClipScroll，TEXTURE_UNIT_CLIP）按槽绘制，clippedInstances
  *   计入 lastFrame；无 clip 的帧绘制路径不变。
+ * - `-webkit-text-stroke` 字形描边（M1015）：plan item 携带 `textStroke`
+ *   对象（或扁平 strokeWidth/strokeColor）时经 repack 路径落屏——空心填充
+ *   （color alpha 为 0，flippy .title-outline 形态）展开为单个 GLYPH_STROKE
+ *   实例（aExtra=[strokeWidthPx, sdfRadiusPx, 0, 0] CSS px、aBorderColor=
+ *   描边色），可见填充展开为 [空心描边副本, 填充]。判据与 batch 的
+ *   normalizeTextStrokeSpec / expandGlyphStrokeSpecs 同口径，无描边帧路径不变。
  * - CSS outline 空心带（M852）：plan item 携带 `outline` 对象（或扁平
  *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
  *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
@@ -78,6 +90,7 @@ import {
   writeRenderInstance,
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
+  normalizeTextStrokeSpec,
   expandBoxShadowSpecs,
   expandOutlineSpecs,
   expandFormControlSpecs,
@@ -119,7 +132,16 @@ const GL = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  BLEND_COLOR: 0x8005,
   SCISSOR_BOX: 0x0c10,
+  FRAMEBUFFER_BINDING: 0x8ca6,
+  READ_FRAMEBUFFER_BINDING: 0x8caa,
+  DRAW_FRAMEBUFFER_BINDING: 0x8ca9,
+  ELEMENT_ARRAY_BUFFER_BINDING: 0x8895,
+  DEPTH_WRITEMASK: 0x0b70,
+  DEPTH_FUNC: 0x0b74,
+  CULL_FACE_MODE: 0x0b45,
+  FRONT_FACE: 0x0b46,
   DEPTH_TEST: 0x0b71,
   CULL_FACE: 0x0b44,
   SCISSOR_TEST: 0x0c11,
@@ -187,6 +209,9 @@ function readContextStaticCaps(gl) {
   return caps;
 }
 
+// M989: texture units AIR binds its samplers on. Snapshot/restore only ever
+// touch these units (never a foreign unit such as a game's unit 5/7).
+const AIR_TEXTURE_UNITS = Object.freeze([TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]);
 const CONTEXT_CAP_NAMES = ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST', 'STENCIL_TEST'];
 
 function resolveContextCapEnum(gl, name) {
@@ -197,6 +222,29 @@ function resolveContextCapEnum(gl, name) {
 function copyQuadParam(raw) {
   if (!raw || typeof raw.length !== 'number') return null;
   return [raw[0], raw[1], raw[2], raw[3]];
+}
+
+function paramEnum(gl, name) {
+  return gl[name] !== undefined ? gl[name] : GL[name];
+}
+
+function safeGetParameter(gl, pname) {
+  try {
+    return gl.getParameter(pname);
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+// M989: query an optional shared-context field (blendColor, depthMask,
+// depthFunc, cullFaceMode, frontFace, framebuffer bindings) only when the
+// GL actually advertises the enum constant. A mock/minimal GL without the
+// constant never sees the query (and undefined is never passed to
+// getParameter); a throwing getParameter degrades to undefined so restore
+// can skip the field. Reads are client-cached in real WebGL2: no sync stall.
+function optionalContextParam(gl, name) {
+  if (gl[name] === undefined) return undefined;
+  return safeGetParameter(gl, gl[name]);
 }
 
 const QUAD_VERTICES = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
@@ -403,16 +451,121 @@ function planItemRequiresCanonicalization(item) {
   // plain fill with no shadow slots) needs the same repack so its layers
   // become OUTER/INSET_SHADOW instances instead of vanishing.
   if (planItemHasGlyphGradient(item)) return true;
+  // M1015: paintable text stroke must canonicalize (see planItemHasTextStroke)
+  // — including alpha-0 hollow fills, whose expansion is a single instance
+  // (expandGlyphStrokeSpecs identity) so the length>1 trigger below misses it.
+  if (planItemHasTextStroke(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
   if (planItemHasConicGradient(item)) return true;
   if (planItemHasOutline(item)) return true;
   if (planItemHasFormControl(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
+  // M1069: non-uniform per-side `borderWidths` ([t, r, b, l]) must enter
+  // `_repackLegacyPlanItems` so the canonical batch expansion can decompose
+  // it into a zero-border fill plus per-side strips. Uniform 4-tuples,
+  // scalar-only `borderWidth`, and all-zero widths keep the direct fast path.
+  if (planItemHasNonUniformBorderWidths(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
   if (planItemClipSignal(item).hasSignal) return true;
   return false;
+}
+
+// M1069: mirrors the acceptance guardrails of the canonical per-side border
+// decomposition in `batch.mjs` (`normalizePerSideBorderWidths` +
+// `expandPerSideBorderSpecs`) without importing optional batch exports, so
+// this module stays loadable both before and after that decomposition lands.
+// Never throws; hostile getters degrade to false (uniform fast path).
+function planItemHasNonUniformBorderWidths(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const pick = (key) => {
+      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const clampSide = (raw) => Math.max(0, finiteNumber(raw, 0));
+    let widths = null;
+    const rawWidths = pick('borderWidths');
+    if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
+      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+    } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
+      const v = clampSide(rawWidths);
+      widths = [v, v, v, v];
+    }
+    if (widths === null) {
+      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
+      if (longhands.some((v) => v !== undefined)) {
+        widths = [
+          clampSide(longhands[0]),
+          clampSide(longhands[1]),
+          clampSide(longhands[2]),
+          clampSide(longhands[3]),
+        ];
+      }
+    }
+    if (widths === null) return false;
+    const [t, r, b, l] = widths;
+    if (t === r && r === b && b === l) return false;
+    if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return false;
+
+    let kindRaw = pick('kind');
+    if (kindRaw === undefined) {
+      const params = pick('aParams');
+      kindRaw = params ? params[0] : undefined;
+    }
+    const kind = kindRaw !== undefined ? Math.round(finiteNumber(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+    if (kind !== RENDER_KIND.BOX && kind !== 0
+      && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+      && kind !== CONIC_GRAD_KIND) return false;
+
+    if (pick('borderColors') !== undefined) return false;
+    const role = pick('role');
+    if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? params[3] : 0;
+    }
+    if (flagsRaw !== null && flagsRaw !== undefined && (typeof flagsRaw === 'object' || typeof flagsRaw === 'function')) return false;
+    const flags = Math.max(0, Math.round(finiteNumber(flagsRaw, 0))) & 0x7ff;
+    const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
+      | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
+    if ((flags & guardMask) !== 0) return false;
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return false;
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return false;
+    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return false;
+    if (pick('outline') !== undefined || pick('outlines') !== undefined) return false;
+    if (pick('formControl') !== undefined) return false;
+
+    const posSizeRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    let rw = 0;
+    let rh = 0;
+    if (posSizeRaw) {
+      rw = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[2], 0) : 0;
+      rh = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[3], 0) : 0;
+    } else if (rectRaw && typeof rectRaw.length === 'number') {
+      rw = finiteNumber(rectRaw[2], 0);
+      rh = finiteNumber(rectRaw[3], 0);
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rw = finiteNumber(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
+      rh = finiteNumber(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
+    } else {
+      const wRaw = pick('w');
+      const hRaw = pick('h');
+      rw = finiteNumber(wRaw !== undefined ? wRaw : pick('width'), 0);
+      rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
+    }
+    return rw > 0 && rh > 0;
+  } catch (_e) {
+    return false;
+  }
 }
 
 // True when expanding this item would yield more than one instance. The
@@ -473,6 +626,28 @@ function planItemHasGlyphGradient(item) {
     return kind === RENDER_KIND.GLYPH;
   } catch (_e) { return false; }
 }
+// M1015: a GLYPH plan item carrying a paintable text stroke (`textStroke`
+// box, outer or fields-nested, or the flat strokeWidth/strokeColor aliases)
+// must go through the repack path so createInstanceFields stamps the
+// GLYPH_STROKE bit with aExtra=[strokeWidthPx, sdfRadiusPx, 0, 0] (CSS px)
+// and aBorderColor=stroke color, exactly as the shader's stroke branch
+// expects. The legacy M520 packed buffer is written verbatim (kind/flags/
+// extra slots only) and drops the stroke declaration entirely — a hollow
+// .title-outline glyph (color alpha 0) then uploads an invisible plain
+// instance with no stroke at all. Guardrail lives in
+// normalizeTextStrokeSpec (GLYPH-only, finite positive width, alpha>0
+// color, never throws), so stroke-free / unpaintable items keep the
+// direct path byte-identically (mirrors expandGlyphTextShadowSpecs being
+// the length>1 trigger for visible fills via planItemHasTextShadow).
+function planItemHasTextStroke(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    return normalizeTextStrokeSpec(item) !== null;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
@@ -481,7 +656,8 @@ function planItemHasTextShadow(item) {
     // trigger covers stroke-only repack too: a packed-once stroked glyph
     // item must enter `_repackLegacyPlanItems` to gain its explicit
     // stroke-before-fill instance pair. Already-hollow / stroke-free
-    // items still expand to identity (length 1) and keep the direct path.
+    // items still expand to identity (length 1) and keep the direct path
+    // (hollow paintable strokes canonicalize via planItemHasTextStroke).
     return expandGlyphTextShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
@@ -692,6 +868,11 @@ export class WebGL2InstancedRenderer {
     this._disposed = false;
     this._stateReadyThisFrame = false;
     this._savedState = null;
+    // M989: set once a stand-alone drawPlan opened the implicit frame via
+    // _startFrame. Such frames restore per drawPlan call (see drawPlan);
+    // an explicit beginFrame frame clears it and restores only at endFrame
+    // (boot brackets its own game drain meanwhile).
+    this._drawPlanOpenedFrame = false;
     this._scissorOn = false;
 
     this._textures = options.textures !== undefined ? options.textures : options.textureBindings;
@@ -936,12 +1117,14 @@ export class WebGL2InstancedRenderer {
       const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
       const textures = { 0: null, 1: null, 2: null };
       if (typeof gl.activeTexture === 'function') {
-        gl.activeTexture(texture0Enum + TEXTURE_UNIT_MAIN);
-        textures[TEXTURE_UNIT_MAIN] = gl.getParameter(GL.TEXTURE_BINDING_2D);
-        gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
-        textures[TEXTURE_UNIT_GRAD] = gl.getParameter(GL.TEXTURE_BINDING_2D);
-        gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
-        textures[TEXTURE_UNIT_CLIP] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        // M989: only units AIR itself binds (0/1/2). A foreign active unit
+        // (e.g. a game's TEXTURE5) is recorded, never re-scanned, and is put
+        // back exactly by the final activeTexture() below.
+        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+          const unit = AIR_TEXTURE_UNITS[i];
+          gl.activeTexture(texture0Enum + unit);
+          textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        }
         gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
       } else {
         const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
@@ -964,6 +1147,11 @@ export class WebGL2InstancedRenderer {
         valid: true,
         vao: gl.getParameter(GL.VERTEX_ARRAY_BINDING),
         arrayBuffer: gl.getParameter(GL.ARRAY_BUFFER_BINDING),
+        // M989: element-array binding belongs to the currently bound VAO. It
+        // is read here (with that VAO still bound) for diagnostics and for
+        // the AIR-VAO cleanup path; restore never re-applies it to a foreign
+        // VAO (see _applyContextState).
+        elementArrayBuffer: optionalContextParam(gl, 'ELEMENT_ARRAY_BUFFER_BINDING'),
         activeTexture,
         textures,
         program: gl.getParameter(GL.CURRENT_PROGRAM),
@@ -976,6 +1164,14 @@ export class WebGL2InstancedRenderer {
         blendDstAlpha: gl.getParameter(GL.BLEND_DST_ALPHA),
         blendEquation: gl.getParameter(GL.BLEND_EQUATION_RGB),
         blendEquationAlpha: gl.getParameter(GL.BLEND_EQUATION_ALPHA),
+        blendColor: copyQuadParam(optionalContextParam(gl, 'BLEND_COLOR')),
+        depthMask: optionalContextParam(gl, 'DEPTH_WRITEMASK'),
+        depthFunc: optionalContextParam(gl, 'DEPTH_FUNC'),
+        cullFaceMode: optionalContextParam(gl, 'CULL_FACE_MODE'),
+        frontFace: optionalContextParam(gl, 'FRONT_FACE'),
+        framebuffer: optionalContextParam(gl, 'FRAMEBUFFER_BINDING'),
+        readFramebuffer: optionalContextParam(gl, 'READ_FRAMEBUFFER_BINDING'),
+        drawFramebuffer: optionalContextParam(gl, 'DRAW_FRAMEBUFFER_BINDING'),
         caps,
       };
     } catch (err) {
@@ -983,35 +1179,55 @@ export class WebGL2InstancedRenderer {
     }
   }
 
-  _restoreContextState() {
+  // M989: apply a snapshot to the live context. Shared by endFrame (the
+  // beginFrame pre-AIR snapshot) and by the per-drawPlan entry restore, and
+  // exposed to boot via restoreRendererContextState() for foreign renderers
+  // whose drawPlan does not restore itself. Order matters: the saved VAO is
+  // rebound FIRST — ELEMENT_ARRAY_BUFFER and the vertex attrib pointers live
+  // on the bound VAO, so touching them while the AIR VAO is still bound would
+  // clobber the foreign VAO's element binding / attrib state. The saved
+  // ELEMENT_ARRAY_BUFFER_BINDING is therefore never re-applied to a foreign
+  // VAO; it is only restored when the saved VAO *is* the AIR VAO (the entry
+  // state of a drawPlan that started with AIR's own VAO ambient-bound),
+  // where AIR legitimately owns that binding.
+  _applyContextState(saved) {
     const gl = this.gl;
-    const saved = this._savedState;
-    this._savedState = null;
-    if (!saved || !saved.valid) {
-      if (this._vaoBoundThisFrame) {
-        if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
-        this._vaoBoundThisFrame = false;
-      }
-      if (typeof gl.activeTexture === 'function') {
-        gl.activeTexture(gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0);
-      }
-      return;
-    }
     if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
     this._vaoBoundThisFrame = false;
-    if (typeof gl.bindBuffer === 'function') gl.bindBuffer(gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892, saved.arrayBuffer !== undefined ? saved.arrayBuffer : null);
+    if (typeof gl.bindBuffer === 'function') {
+      const arrayBufferTarget = gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892;
+      gl.bindBuffer(arrayBufferTarget, saved.arrayBuffer !== undefined ? saved.arrayBuffer : null);
+      if (saved.vao !== undefined && saved.vao !== null && saved.vao === this.vao
+        && saved.elementArrayBuffer !== undefined && typeof gl.ELEMENT_ARRAY_BUFFER === 'number') {
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, saved.elementArrayBuffer);
+      }
+    }
     const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
     if (typeof gl.activeTexture === 'function' && typeof gl.bindTexture === 'function') {
       const target2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : GL.TEXTURE_2D;
-      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]) {
+      const savedTextures = saved.textures || {};
+      for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+        const unit = AIR_TEXTURE_UNITS[i];
+        // M989: skip the bind when the saved binding is unknown (undefined
+        // from a partial mock snapshot) instead of clobbering the unit with
+        // null. A known null still restores as null.
+        if (savedTextures[unit] === undefined) continue;
         gl.activeTexture(texture0Enum + unit);
-        gl.bindTexture(target2d, saved.textures[unit] !== undefined ? saved.textures[unit] : null);
+        gl.bindTexture(target2d, savedTextures[unit]);
       }
       gl.activeTexture(saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum);
     }
-    if (this._frameProgram !== UNKNOWN && typeof gl.useProgram === 'function') {
-      if (saved.program !== undefined && saved.program !== this._frameProgram) gl.useProgram(saved.program);
-      else if ((saved.program === null || saved.program === undefined) && this._frameProgram !== null) gl.useProgram(null);
+    if (typeof gl.useProgram === 'function') {
+      // The saved program always wins: a foreign program may have been left
+      // current by code interleaved between the snapshot and this restore
+      // (boot game drain), and useProgram(null) is the correct restore when
+      // the entry state had no program. The pre-M989 "only restore when AIR
+      // switched programs" gate could leave a foreign program current.
+      gl.useProgram(saved.program !== undefined ? saved.program : null);
+      this._frameProgram = saved.program !== undefined ? saved.program : null;
+    }
+    if (saved.framebuffer !== undefined || saved.readFramebuffer !== undefined || saved.drawFramebuffer !== undefined) {
+      this._restoreFramebufferBindings(saved);
     }
     if (saved.viewport && typeof gl.viewport === 'function') gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
     if (saved.colorMask && typeof gl.colorMask === 'function') gl.colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
@@ -1034,8 +1250,23 @@ export class WebGL2InstancedRenderer {
     } else if (typeof gl.blendEquation === 'function') {
       gl.blendEquation(eqRGB);
     }
+    if (saved.blendColor && typeof gl.blendColor === 'function') {
+      gl.blendColor(saved.blendColor[0], saved.blendColor[1], saved.blendColor[2], saved.blendColor[3]);
+    }
     if (saved.scissorBox && typeof gl.scissor === 'function') {
       gl.scissor(saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
+    }
+    if (saved.depthMask !== undefined && saved.depthMask !== null && typeof gl.depthMask === 'function') {
+      gl.depthMask(Boolean(saved.depthMask));
+    }
+    if (saved.depthFunc !== undefined && saved.depthFunc !== null && typeof gl.depthFunc === 'function') {
+      gl.depthFunc(saved.depthFunc);
+    }
+    if (saved.cullFaceMode !== undefined && saved.cullFaceMode !== null && typeof gl.cullFace === 'function') {
+      gl.cullFace(saved.cullFaceMode);
+    }
+    if (saved.frontFace !== undefined && saved.frontFace !== null && typeof gl.frontFace === 'function') {
+      gl.frontFace(saved.frontFace);
     }
     if (saved.caps && typeof gl.enable === 'function' && typeof gl.disable === 'function') {
       for (let i = 0; i < CONTEXT_CAP_NAMES.length; i += 1) {
@@ -1046,6 +1277,70 @@ export class WebGL2InstancedRenderer {
         else gl.disable(capEnum);
       }
     }
+  }
+
+  _restoreFramebufferBindings(saved) {
+    const gl = this.gl;
+    if (typeof gl.bindFramebuffer !== 'function') return;
+    const framebufferTarget = gl.FRAMEBUFFER !== undefined ? gl.FRAMEBUFFER : 0x8d40;
+    const readTarget = gl.READ_FRAMEBUFFER !== undefined ? gl.READ_FRAMEBUFFER : 0x8ca8;
+    const drawTarget = gl.DRAW_FRAMEBUFFER !== undefined ? gl.DRAW_FRAMEBUFFER : 0x8ca9;
+    if (saved.framebuffer !== undefined) {
+      gl.bindFramebuffer(framebufferTarget, saved.framebuffer);
+      return;
+    }
+    // Mock/minimal GLs without FRAMEBUFFER_BINDING: restore the read/draw
+    // pair when both were captured, else whichever single target is known.
+    if (saved.readFramebuffer !== undefined && saved.drawFramebuffer !== undefined) {
+      gl.bindFramebuffer(readTarget, saved.readFramebuffer);
+      gl.bindFramebuffer(drawTarget, saved.drawFramebuffer);
+    } else if (saved.readFramebuffer !== undefined) {
+      gl.bindFramebuffer(readTarget, saved.readFramebuffer);
+    } else if (saved.drawFramebuffer !== undefined) {
+      gl.bindFramebuffer(drawTarget, saved.drawFramebuffer);
+    }
+  }
+
+  // M989: boot-facing shared-GL handoff. Restores the cached pre-AIR snapshot
+  // (taken at beginFrame) to the live context WITHOUT consuming it, so boot
+  // can bracket a foreign drawPlan / game drain on a shared WebGL2 context:
+  // pre-AIR state goes back in before external game code runs, and the same
+  // snapshot is re-applied afterwards (the game pass will have rebound its
+  // own VAO/program/textures) so the suffix drawPlan starts from the exact
+  // pre-AIR state. endFrame still owns the final restore; this method is a
+  // no-op when no frame snapshot is cached (stand-alone drawPlan frames
+  // restore themselves per call). Never throws into boot's frame loop.
+  restoreRendererContextState() {
+    try {
+      const saved = this._savedState;
+      if (!saved || !saved.valid) return false;
+      this._applyContextState(saved);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  _restoreContextState() {
+    const gl = this.gl;
+    const saved = this._savedState;
+    this._savedState = null;
+    if (!saved || !saved.valid) {
+      if (this._vaoBoundThisFrame) {
+        if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+        this._vaoBoundThisFrame = false;
+      }
+      if (typeof gl.activeTexture === 'function') {
+        gl.activeTexture(gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0);
+      }
+      // M989: with no snapshot the AIR VAO may still be ambient-bound (e.g. a
+      // mock GL without getParameter). The foreign VAO identity is unknown,
+      // but leaving code to draw with AIR's divisor-1 VAO is exactly the
+      // M989 fault — unbind to the default VAO instead.
+      if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+      return;
+    }
+    this._applyContextState(saved);
   }
 
   _applyRenderState() {
@@ -1355,6 +1650,9 @@ export class WebGL2InstancedRenderer {
   beginFrame(options = {}) {
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     const opts = options && typeof options === 'object' ? options : {};
+    // M989: an explicit beginFrame owns the frame (drawPlans inside it do
+    // not per-call restore; endFrame / boot's split drain restore).
+    this._drawPlanOpenedFrame = false;
     if (!this._inFrame) this._startFrame();
     else this._resetFrameState(this._frameIndex);
 
@@ -1450,6 +1748,13 @@ export class WebGL2InstancedRenderer {
 
   _bindInstanceAttribOffsets(firstInstance) {
     const gl = this.gl;
+    // M989: vertexAttribPointer captures the ARRAY_BUFFER bound at call time
+    // into the bound VAO. Bind instanceBuffer explicitly instead of relying
+    // on whichever buffer ambient code left bound — a foreign ARRAY_BUFFER
+    // binding here would silently repoint loc 1..10 at the wrong buffer.
+    if (typeof gl.bindBuffer === 'function') {
+      gl.bindBuffer(gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892, this.instanceBuffer);
+    }
     const baseBytes = firstInstance * INSTANCE_STRIDE_BYTES;
     for (const attrib of INSTANCE_ATTRIBS) {
       gl.vertexAttribPointer(
@@ -1597,6 +1902,21 @@ export class WebGL2InstancedRenderer {
     }
     const builder = this._repackBuilder;
     builder.reset();
+    // M970: seed the repack builder with every stop of the plan table at
+    // its original index BEFORE writing any item. Pre-interned gradient
+    // items (menu-card stopBase=2, buttons stopBase=4/6, ...) keep their
+    // stopBase byte-identical and keep sampling the plan stops, while
+    // newly-interned stops (glyph textGradient, un-interned conic/linear
+    // gradients) append after the seeded prefix and are stamped with the
+    // appended base (+N). Returning builder.build() alone previously
+    // dropped all plan stops and aliased those indices onto the appended
+    // textGradient stops (sheep-sheep solid #a6e15c flood). Seeding is
+    // rebuilt from the pristine plan table on every repack, so repeated
+    // frames / repacks never double-append or drift indices; with no
+    // plan table the builder behaves exactly as before.
+    if (builder && typeof builder.seedFromTable === 'function') {
+      builder.seedFromTable(planGradTable);
+    }
     const clipBuilder = this._repackClipBuilder;
     clipBuilder.reset();
     // M788 R2 (rev-m788-r1 P2-1): descendant propagation on the repack
@@ -1622,13 +1942,80 @@ export class WebGL2InstancedRenderer {
     }
     return {
       data: this._repackBuffer,
+      // M970: builder.build() here is the COMBINED table (seeded plan
+      // prefix + appended stops) whenever the builder holds anything;
+      // fall back to the plan table itself only when both are empty so
+      // the GPU upload still comes from the same buffer the packed
+      // stopBase indices reference (see _gradTextureFor /
+      // ensureGradientTableGLTexture keying on data+version).
       gradTable: builder.stopCount > 0 ? builder.build() : planGradTable,
       clipTable: clipBuilder.shapeCount > 0 ? clipBuilder.build() : planClipTable,
       instanceCount: writeIndex,
     };
   }
 
+  // M989: restore-before-handoff. A stand-alone drawPlan (no explicit
+  // beginFrame frame around it — including successive stand-alone calls
+  // that share the implicitly opened frame) restores the exact native GL
+  // state captured at its entry, on success and on throw alike, so AIR
+  // never leaves its instance VAO (loc 1..10, divisor 1) or render state
+  // bound for the next drawer. Inside an explicit beginFrame/endFrame
+  // frame the state legitimately stays applied between drawPlans (the
+  // frame is one AIR pass); the handoff to foreign game code inside such
+  // a frame is boot's split drain, which rewinds to the beginFrame
+  // snapshot via restoreRendererContextState() before and after the game
+  // callbacks — see boot.mjs drainGameAtSplitPoint. Frame binding
+  // trackers are invalidated after a stand-alone restore because the
+  // native program/texture-unit state they cache has been rewound.
+  _restoreAfterDrawPlan(entryState) {
+    try {
+      if (entryState && entryState.valid) {
+        this._applyContextState(entryState);
+      } else {
+        // No usable snapshot (minimal mock GL without getParameter): the
+        // foreign VAO identity is unknown, but the AIR VAO must not stay
+        // ambient-bound for the next drawer.
+        if (typeof this.gl.bindVertexArray === 'function') this.gl.bindVertexArray(null);
+        this._vaoBoundThisFrame = false;
+        if (typeof this.gl.activeTexture === 'function') {
+          this.gl.activeTexture(this.gl.TEXTURE0 !== undefined ? this.gl.TEXTURE0 : GL.TEXTURE0);
+        }
+      }
+    } catch (_err) {
+      // Best-effort isolation: a throwing restore must not mask the
+      // drawPlan result (or its error) for the caller.
+    }
+    this._frameProgram = UNKNOWN;
+    this._frameTexture = UNKNOWN;
+    this._frameGradTexture = UNKNOWN;
+    this._frameClipTexture = UNKNOWN;
+    this._samplersProgram = UNKNOWN;
+    this._uniformsDirty = true;
+    this._foreignDirty = true;
+    this._scissorOn = false;
+  }
+
   drawPlan(planArg, packedArg, ctxArg) {
+    if (this._inFrame && !this._drawPlanOpenedFrame) {
+      // Explicit beginFrame frame: state stays applied across drawPlans;
+      // endFrame (and boot's split-drain bracketing) own the restore.
+      return this._drawPlanImpl(planArg, packedArg, ctxArg);
+    }
+    const enteredInFrame = this._inFrame;
+    const entryState = this._snapshotContextState();
+    try {
+      return this._drawPlanImpl(planArg, packedArg, ctxArg);
+    } finally {
+      this._restoreAfterDrawPlan(entryState);
+      this._stateReadyThisFrame = false;
+      // The impl opened the implicit frame via _startFrame; remember that
+      // successive stand-alone drawPlans keep restoring per call while
+      // stats keep accumulating until an explicit endFrame.
+      if (!enteredInFrame && this._inFrame) this._drawPlanOpenedFrame = true;
+    }
+  }
+
+  _drawPlanImpl(planArg, packedArg, ctxArg) {
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     if (!this._inFrame) {
       this._startFrame();
@@ -1726,6 +2113,10 @@ export class WebGL2InstancedRenderer {
     }
     this._stats.instanceBufferBytes = this.instanceBufferBytes;
     if (count === 0) {
+      // M989: an empty drawPlan still applied AIR render state at entry
+      // (_applyRenderState / _applyViewportOption may have rebound the
+      // viewport); the finally restore in drawPlan rewinds it. Sync the
+      // empty-frame stats before returning so lastFrame reflects this call.
       this._syncLastFrame();
       return this.lastFrame;
     }
@@ -2100,6 +2491,7 @@ export class WebGL2InstancedRenderer {
       this._restoreContextState();
       this._inFrame = false;
     }
+    this._drawPlanOpenedFrame = false;
     this._syncLastFrame();
     return this.lastFrame;
   }

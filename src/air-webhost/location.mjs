@@ -9,9 +9,11 @@
  * component present in the href while the getter reads `''`); the `pathname`
  * setter root-normalizes dot segments like native (empty becomes `/` for
  * special or slash-rooted URLs, `''` for non-special authority URLs, and the
- * value is ignored for opaque-path URLs). Component setters navigate through
- * the same hooks, so the history stack stays in sync; the host layer turns a
- * fragment-only change into a `hashchange` event.
+ * value is ignored for opaque-path URLs). A component assignment that does
+ * not change the URL is a complete no-op (no hooks, no history entry), like
+ * native setters; an effective one navigates through the same hooks, so the
+ * history stack stays in sync and the host layer turns a fragment-only
+ * change into an asynchronous `hashchange` event.
  */
 import { defaultBaseHref, encodeUrlText, parseUrl, resolveUrl } from './url.mjs';
 
@@ -117,7 +119,16 @@ export function createLocation(baseUrl, options) {
   }
 
   function componentNavigate(prop, value) {
-    const { next, previous } = navigate(withComponent(current, prop, value));
+    // A setter that leaves the URL unchanged (same fragment/search/path, or
+    // an ignored opaque-path pathname write) is a no-op in native browsers:
+    // no navigation hooks fire, so no spurious history entry or hashchange.
+    const target = withComponent(current, prop, value);
+    const resolved = resolveUrl(target, current.href);
+    const parsed = parseUrl(resolved);
+    const next = parsed ? parsed.href : target;
+    if (next === current.href) return;
+    const previous = current.href;
+    if (parsed) current = parsed;
     if (onAssign) onAssign(next, previous);
   }
 

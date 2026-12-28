@@ -5,19 +5,60 @@
  *   (plus requestFrame/cancelFrame when present) so tests and hosts control
  *   time deterministically; setInterval re-arms a fresh timeout after each tick.
  * - Default: a queue driven by the virtual clock. Deadlines are always computed
- *   and compared with now() (never a rAF frame timestamp). When the platform
+ *   and compared with now() (never a rAF frame timestamp). The host passes the
+ *   same resolveNow used by performance.now and virtual Date.now, so timer
+ *   deadlines and Date.now advance on one shared timeline. When the platform
  *   offers requestFrame, frames pump due timers. When requestFrame is absent,
  *   an injected host timer (env.setTimeout fallback) pumps the queue instead.
  * - Timers are bounded: an interval re-arms from the current time so a delayed
  *   frame cannot leave it permanently behind or cause a catch-up storm.
  *
+ * - HTML timer semantics: extra arguments are forwarded to the callback,
+ *   delays are Number()-coerced and clamped (NaN/negative/non-finite -> 0,
+ *   values >= 2^32 wrap modulo 2^32), intervals clamp to a 1ms minimum,
+ *   nested timeouts clamp to 4ms from nesting level 5, and setTimeout /
+ *   setInterval share one ID pool so either clear function cancels either
+ *   kind. One-shot timers leave the active set before their callback runs;
+ *   intervals stay registered while their callback runs so self-clear works.
+ *
  * Callbacks are wrapped so throws are routed to onCallbackError instead of
  * escaping into the scheduler. dispose() cancels every pending task.
  */
 
+/**
+ * HTML timer delay coercion: the delay is converted with Number() and clamped
+ * at zero, so "100", NaN, negative and non-finite values all resolve to a
+ * non-negative delay (0 for NaN/negative/non-finite). A zero delay never
+ * produces a negative deadline, so the fake/virtual clock cannot tight-loop.
+ */
 function normalizeDelay(delay) {
-  const n = Number(delay);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  try {
+    const n = Number(delay);
+    return Number.isFinite(n) && n > 0 ? n % 4294967296 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * HTML timer interval coercion: the interval delay is clamped to at least the
+ * 1ms minimum. A zero/negative/NaN interval therefore never spins the virtual
+ * clock in an unbounded tight loop; setTimeout keeps the plain 0 clamp above.
+ */
+function normalizeIntervalDelay(delay) {
+  const n = normalizeDelay(delay);
+  return n < 1 ? 1 : n;
+}
+
+/**
+ * HTML nesting clamp: after five nested timeouts the effective delay is at
+ * least 4ms. The nesting level of a timer is the nesting level of the timer
+ * whose callback scheduled it, plus one (a timer scheduled outside any timer
+ * callback has level 0). Intervals are never nesting-clamped.
+ */
+function nestedDelay(delay, nestingLevel) {
+  if (nestingLevel >= 5) return Math.max(delay, 4);
+  return delay;
 }
 
 function pickFunction(...candidates) {
@@ -50,6 +91,7 @@ export function createPlatformTimerQueue(options = {}) {
   const records = new Map();
   let nextId = 1;
   let sequence = 0;
+  let callbackNestingLevel = -1;
   let framePending = false;
   let frameHandle = null;
   let requestingFrame = false;
@@ -60,11 +102,20 @@ export function createPlatformTimerQueue(options = {}) {
   let pumpDue = 0;
   let pumpGeneration = 0;
   let pumpFloor = -Infinity;
+  const platformFrameHandles = new Map();
 
   function currentNow() {
     const raw = now();
     if (!usePump) return raw;
     return raw < pumpFloor ? pumpFloor : raw;
+  }
+
+  function hasQueueRecords() {
+    for (const rec of records.values()) {
+      if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
+      return true;
+    }
+    return false;
   }
 
   function requestTick() {
@@ -77,13 +128,16 @@ export function createPlatformTimerQueue(options = {}) {
     if (disposed) throw new Error('AirWebHost timer queue is disposed');
     const id = nextId;
     nextId += 1;
-    const d = normalizeDelay(delay);
+    const nestingLevel = kind === 'interval' ? 0 : callbackNestingLevel + 1;
+    let d = kind === 'interval' ? normalizeIntervalDelay(delay) : normalizeDelay(delay);
+    if (kind === 'timeout') d = nestedDelay(d, nestingLevel);
     const rec = {
       id,
       kind,
       cb,
       args,
       delay: d,
+      nestingLevel,
       due: currentNow() + d,
       seq: sequence,
     };
@@ -94,6 +148,8 @@ export function createPlatformTimerQueue(options = {}) {
   }
 
   function invokeRecord(rec, time, frameTimestamp) {
+    const previousNestingLevel = callbackNestingLevel;
+    callbackNestingLevel = rec.nestingLevel;
     try {
       if (rec.kind === 'frame') {
         rec.cb(typeof frameTimestamp === 'number' && Number.isFinite(frameTimestamp) ? frameTimestamp : time);
@@ -104,21 +160,30 @@ export function createPlatformTimerQueue(options = {}) {
       if (onError) {
         try { onError(err, rec.kind); } catch { /* ignore */ }
       }
+    } finally {
+      callbackNestingLevel = previousNestingLevel;
     }
   }
 
   function runDue(time, frameTimestamp) {
     const due = [];
     for (const rec of records.values()) {
+      if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
       if (rec.due <= time) due.push(rec);
     }
     due.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
     for (const rec of due) {
       if (!records.has(rec.id)) continue;
       if (rec.kind === 'interval') {
+        // Re-arm before invoking: the interval stays in the active map while
+        // its callback runs, so clearTimeout/clearInterval(ownId) inside the
+        // callback can remove it and it never fires again.
+        rec.due = time + rec.delay;
         invokeRecord(rec, time, frameTimestamp);
-        if (records.has(rec.id)) rec.due = time + rec.delay;
       } else {
+        // One-shot timers leave the active set before the callback runs, so
+        // clearTimeout(ownId) inside the callback is a safe no-op and
+        // re-scheduling from inside the callback works.
         records.delete(rec.id);
         invokeRecord(rec, time, frameTimestamp);
       }
@@ -136,7 +201,7 @@ export function createPlatformTimerQueue(options = {}) {
     } finally {
       running = false;
     }
-    if (!disposed && records.size > 0 && !requestingFrame) scheduleFrame();
+    if (!disposed && hasQueueRecords() && !requestingFrame) scheduleFrame();
   }
 
   function cancelPump() {
@@ -178,7 +243,12 @@ export function createPlatformTimerQueue(options = {}) {
     }
     let earliest = Infinity;
     for (const rec of records.values()) {
+      if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
       if (rec.due < earliest) earliest = rec.due;
+    }
+    if (earliest === Infinity) {
+      cancelPump();
+      return;
     }
     const current = currentNow();
     const delay = earliest > current ? earliest - current : 0;
@@ -209,7 +279,7 @@ export function createPlatformTimerQueue(options = {}) {
   }
 
   function scheduleFrame() {
-    if (disposed || framePending || records.size === 0 || !hasPlatformFrame) return;
+    if (disposed || framePending || !hasQueueRecords() || !hasPlatformFrame) return;
     framePending = true;
     requestingFrame = true;
     let handle;
@@ -245,27 +315,84 @@ export function createPlatformTimerQueue(options = {}) {
   function requestFrame(cb) {
     if (typeof cb !== 'function') throw new TypeError('requestFrame callback must be a function');
     if (hasPlatformFrame) {
-      return platform.requestFrame((timestamp) => {
-        cb(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now());
+      // Claim a queue ID up front and keep the platform handle in a side map:
+      // the returned ID comes from the same pool as setTimeout/setInterval,
+      // so it can never collide with a timer ID even if the platform reuses
+      // its own small integer handles.
+      const id = nextId;
+      nextId += 1;
+      records.set(id, {
+        id,
+        kind: 'frame',
+        cb,
+        args: [],
+        delay: 0,
+        nestingLevel: callbackNestingLevel + 1,
+        due: Infinity,
+        seq: sequence,
       });
+      sequence += 1;
+      let handle;
+      try {
+        handle = platform.requestFrame((timestamp) => {
+          if (!records.has(id)) return;
+          records.delete(id);
+          platformFrameHandles.delete(id);
+          const previousNestingLevel = callbackNestingLevel;
+          callbackNestingLevel = callbackNestingLevel + 1;
+          try {
+            cb(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now());
+          } catch (err) {
+            if (onError) {
+              try { onError(err, 'frame'); } catch { /* ignore */ }
+            }
+          } finally {
+            callbackNestingLevel = previousNestingLevel;
+          }
+        });
+      } catch (err) {
+        records.delete(id);
+        throw err;
+      }
+      platformFrameHandles.set(id, handle === undefined ? null : handle);
+      return id;
     }
     return addRecord('frame', cb, 16, []);
   }
 
+  // Frame records live in the same shared ID space as timer records, so a
+  // queued frame can be cancelled through this path; a platform frame handle
+  // (foreign ID space) is only forwarded to the platform canceller.
   function cancelFrame(id) {
-    if (hasPlatformFrame) {
-      if (platformCancel) {
-        try { platformCancel(id); } catch { /* ignore platform cancel failures */ }
+    const rec = records.get(id);
+    if (rec && rec.kind === 'frame') {
+      if (platformFrameHandles.has(id)) {
+        const handle = platformFrameHandles.get(id);
+        platformFrameHandles.delete(id);
+        clearTimer(id);
+        if (platformCancel) {
+          try { platformCancel(handle); } catch { /* ignore platform cancel failures */ }
+        }
+        return;
       }
+      clearTimer(id);
       return;
     }
-    clearTimer(id);
+    if (hasPlatformFrame && platformCancel) {
+      try { platformCancel(id); } catch { /* ignore platform cancel failures */ }
+    }
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
     records.clear();
+    if (platformCancel) {
+      for (const handle of platformFrameHandles.values()) {
+        try { platformCancel(handle); } catch { /* ignore */ }
+      }
+    }
+    platformFrameHandles.clear();
     cancelPump();
     if (framePending && frameHandle !== null && platformCancel) {
       try { platformCancel(frameHandle); } catch { /* ignore */ }
@@ -290,6 +417,11 @@ export function createPlatformTimerQueue(options = {}) {
  * Unified timer service exposed on the virtual window.
  * Uses the injected scheduler when provided (falling back to a platform queue
  * for missing primitives), tracks every task, and cancels them on dispose().
+ * setTimeout, setInterval and requestAnimationFrame share one ID pool here,
+ * so any of clearTimeout / clearInterval / cancelAnimationFrame cancels any
+ * of them. Extra arguments are forwarded to timer callbacks, delays are
+ * Number()-coerced and clamped at zero, intervals clamp to a 1ms minimum,
+ * and nested timeouts clamp to 4ms from nesting level 5 (HTML semantics).
  */
 export function createTimerService(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -343,6 +475,7 @@ export function createTimerService(options = {}) {
   const tasks = new Map();
   let nextId = 1;
   let disposed = false;
+  let callbackNestingLevel = -1;
 
   function assertAlive() {
     if (disposed) throw new Error('AirWebHost is disposed');
@@ -372,18 +505,26 @@ export function createTimerService(options = {}) {
     if (typeof cb !== 'function') throw new TypeError('setTimeout callback must be a function');
     const id = nextId;
     nextId += 1;
-    const task = { kind: 'timeout', cancel: null };
+    const nestingLevel = callbackNestingLevel + 1;
+    const task = { kind: 'timeout', cancel: null, nestingLevel };
     tasks.set(id, task);
     let ran = false;
     const wrapped = () => {
       ran = true;
       if (!tasks.has(id)) return;
+      // Remove from the active set before running the callback so that
+      // clearTimeout(ownId) inside the callback is a safe no-op and
+      // re-scheduling from inside the callback works.
       tasks.delete(id);
-      try { cb(...args); } catch (err) { reportCallbackError(err, 'timeout'); }
+      const previousNestingLevel = callbackNestingLevel;
+      callbackNestingLevel = nestingLevel;
+      try { cb(...args); } catch (err) { reportCallbackError(err, 'timeout'); } finally {
+        callbackNestingLevel = previousNestingLevel;
+      }
     };
     let primitive;
     try {
-      primitive = rawSetTimeout(wrapped, normalizeDelay(delay), []);
+      primitive = rawSetTimeout(wrapped, nestedDelay(normalizeDelay(delay), nestingLevel), []);
     } catch (err) {
       tasks.delete(id);
       throw err;
@@ -399,8 +540,8 @@ export function createTimerService(options = {}) {
     if (typeof cb !== 'function') throw new TypeError('setInterval callback must be a function');
     const id = nextId;
     nextId += 1;
-    const d = normalizeDelay(delay);
-    const task = { kind: 'interval', cancel: null };
+    const d = normalizeIntervalDelay(delay);
+    const task = { kind: 'interval', cancel: null, nestingLevel: 0 };
     tasks.set(id, task);
     function arm() {
       if (disposed || !tasks.has(id)) return;
@@ -409,7 +550,14 @@ export function createTimerService(options = {}) {
         fired = true;
         if (disposed || !tasks.has(id)) return;
         task.cancel = null;
-        try { cb(...args); } catch (err) { reportCallbackError(err, 'interval'); }
+        // The task stays registered while the callback runs, so
+        // clearTimeout/clearInterval(ownId) inside the callback removes it;
+        // the interval is only re-armed afterwards if still registered.
+        const previousNestingLevel = callbackNestingLevel;
+        callbackNestingLevel = task.nestingLevel;
+        try { cb(...args); } catch (err) { reportCallbackError(err, 'interval'); } finally {
+          callbackNestingLevel = previousNestingLevel;
+        }
         if (!disposed && tasks.has(id)) arm();
       };
       let primitive;
@@ -438,7 +586,11 @@ export function createTimerService(options = {}) {
       if (!tasks.has(id)) return;
       tasks.delete(id);
       const time = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now();
-      try { cb(time); } catch (err) { reportCallbackError(err, 'animation-frame'); }
+      const previousNestingLevel = callbackNestingLevel;
+      callbackNestingLevel = task.nestingLevel;
+      try { cb(time); } catch (err) { reportCallbackError(err, 'animation-frame'); } finally {
+        callbackNestingLevel = previousNestingLevel;
+      }
     };
     let primitive;
     try {
@@ -457,7 +609,7 @@ export function createTimerService(options = {}) {
     if (typeof cb !== 'function') throw new TypeError('requestAnimationFrame callback must be a function');
     const id = nextId;
     nextId += 1;
-    const task = { kind: 'raf', cancel: null };
+    const task = { kind: 'raf', cancel: null, nestingLevel: callbackNestingLevel + 1 };
     tasks.set(id, task);
     armFrame(task, id, cb);
     return id;

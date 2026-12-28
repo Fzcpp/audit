@@ -420,7 +420,9 @@ function sliceBackgroundLayersMirror(entries, start, end) {
  * the full plan/pack are omitted so the renderer groups only the sliced instances. Plan
  * mirror arrays (`boxes`, `images`, `textRuns`, `backgroundLayers`, `backdropBlurs`) are
  * filtered and remapped to the slice's 0-based item indices so `itemCount` and mirrors agree
- * (M680 P3, mirroring `createDrawRenderPlan` index remapping).
+ * (M680 P3, mirroring `createDrawRenderPlan` index remapping). `meta` is kept aligned with
+ * the sliced instances only when the source `meta` was itself instance-aligned; otherwise
+ * it is omitted so the renderer falls back to the sliced `items` (M1066).
  */
 export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const items = planArg.items.slice(start, end);
@@ -453,6 +455,22 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     instanceCount: count,
     packed: packedSource ? packed : planArg.packed,
   };
+  const sourcePackedInstances = packedSource && ArrayBuffer.isView(packedSource.buffer)
+    ? Math.floor(packedSource.buffer.length / stride)
+    : -1;
+  const metaAligned = Array.isArray(planArg.meta) && (
+    planArg.meta.length === planArg.items.length
+    || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
+  );
+  if (metaAligned) {
+    plan.meta = planArg.meta.slice(start, end);
+  } else {
+    delete plan.meta;
+  }
+  if (packed && Array.isArray(packed.meta)) {
+    if (metaAligned) packed.meta = plan.meta;
+    else delete packed.meta;
+  }
   if ('boxes' in planArg) plan.boxes = sliceMirrorEntries(planArg.boxes, start, end);
   if ('images' in planArg) plan.images = sliceMirrorEntries(planArg.images, start, end);
   if ('backdropBlurs' in planArg) plan.backdropBlurs = sliceMirrorEntries(planArg.backdropBlurs, start, end);
@@ -467,4 +485,57 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     plan.texturePages = [...pages].sort((a, b) => a - b);
   }
   return { plan, packed };
+}
+
+/**
+ * Count the instances actually packed into a draw input's buffer, bounded by
+ * `items.length` and the buffer length (M1066). Cumulative backdrop segments
+ * carry the full `items` array while `count`/`instanceCount` and `instances`
+ * hold only the cumulative packed prefix; a slice must never read past it.
+ */
+export function bufferedInstanceCount(planArg) {
+  if (!planArg || typeof planArg !== 'object') return 0;
+  const items = Array.isArray(planArg.items) ? planArg.items : null;
+  const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+  if (!items || !instances) return 0;
+  const total = items.length;
+  if (total === 0) return 0;
+  const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+  const raw = Number.isInteger(declared) && declared >= 0
+    ? declared
+    : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+  if (!Number.isInteger(raw) || raw <= 0) return 0;
+  return Math.min(total, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+}
+
+/**
+ * Plan the tail range `[start, end)` of a cumulative backdrop-replay segment
+ * (`segmentIndex >= 1`) that still has to be painted this tick (M1066).
+ *
+ * air-runtime's segmented backdrop path replays cumulative instance buffers
+ * (`instances[0..buffered)` packs `items[0..buffered)` in order) on every
+ * segment. Segment 0 already painted `[0..seg0Drawn)` (root prefix before the
+ * game drain, the segment-0 tail after it). Re-painting `[0..prefix)` on later
+ * segments repaints the opaque html/body background over the already-drawn 3D
+ * scene while the once-per-tick drain is a no-op (clash-royale `#06090e` arena).
+ *
+ * This helper returns `{ start, end, buffered }` where `end === buffered`
+ * (only packed instances, never unpacked tail `items`) and
+ * `start = min(end, max(belowPrefix, verifiedLead))`. `verifiedLead` is used
+ * only when the caller has verified it is a leading prefix of THIS `items`
+ * array; pass 0 when there is no verified segment-0 lead. `belowPrefix` is
+ * always >= the root background + below-insert veil sweep so opaque root
+ * backgrounds can never land after the drain.
+ */
+export function planCumulativeTailRange(planArg, rootIds, verifiedLead = 0) {
+  const buffered = bufferedInstanceCount(planArg);
+  if (buffered <= 0) return null;
+  const items = planArg.items;
+  const instances = planArg.instances;
+  const belowPrefix = rootBackgroundPrefixCount(items, rootIds)
+    + fullViewportVeilCount(items, rootIds, instances);
+  const lead = Number.isInteger(verifiedLead) && verifiedLead > 0 ? verifiedLead : 0;
+  const rawStart = Math.max(Math.min(belowPrefix, buffered), lead);
+  const start = Math.max(0, Math.min(buffered, rawStart));
+  return { start, end: buffered, buffered };
 }

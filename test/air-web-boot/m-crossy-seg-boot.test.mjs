@@ -11,8 +11,10 @@
 // suffix repainted the opaque backdrop over the scene. These tests pin the
 // boot fix: segment-0 split is decided against the buffered packed space
 // (prefix paints, then the single drain, then the segment-local rest), later
-// segments skip exactly the below-insert prefix, foreground UI still paints,
-// and the boxhead single-prefix veil split is unchanged.
+// segments skip the whole segment-0 emitted lead (M971: the M933 prefix
+// alone double-drew [prefix..seg0Buffered), proven by the M957 sheep
+// survey), foreground UI still paints, and the boxhead single-prefix veil
+// split is unchanged.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -187,7 +189,7 @@ test('m-crossy-seg: segment 0 (190 buffered / 337 items) splits at the buffered 
   }
 });
 
-test('m-crossy-seg: segment 1 (337 cumulative) skips the root prefix; foreground UI still paints', async () => {
+test('m-crossy-seg: segment 1 (337 cumulative) skips the segment-0 lead; foreground UI still paints', async () => {
   const events = [];
   const { boot } = webglBoot(events, (doc) => {
     const full = crossyItems(doc, 337);
@@ -205,18 +207,22 @@ test('m-crossy-seg: segment 1 (337 cumulative) skips the root prefix; foreground
     const draws = drawnLabels(events);
     assert.deepEqual(draws[0], ['html-bg', 'body-bg'], 'segment 0: prefix before the drain');
     assert.equal(draws[1][0], 'vignette', 'segment 0 suffix starts above the scene');
+    // M971: segment 0 already emitted [0..190) (prefix + post-drain suffix),
+    // so the cumulative segment-1 replay must skip that whole lead — the
+    // M933 prefix-only skip (2) double-drew the 188-instance suffix head.
     assert.deepEqual(
       draws[2].slice(0, 3),
-      ['vignette', 'grad0', 'menu-grad'],
-      'segment 1: below-insert prefix skipped, suffix starts at the vignette',
+      ['ui190', 'ui191', 'ui192'],
+      'segment 1: segment-0 lead skipped, suffix starts at the first not-yet-drawn item',
     );
     assert.equal(draws[2].includes('html-bg'), false, 'segment 1 never repaints html bg over the scene');
     assert.equal(draws[2].includes('body-bg'), false, 'segment 1 never repaints body bg #7ecdf2 over the scene');
-    assert.equal(draws[2].length, 335, '335-instance suffix keeps every foreground item');
+    assert.equal(draws[2].includes('vignette'), false, 'segment 1 never repaints the segment-0 suffix head');
+    assert.equal(draws[2].length, 147, '147-instance tail [190..337) keeps every not-yet-drawn foreground item');
     assert.ok(draws[2].includes('ui336'), 'foreground HUD glyphs still paint on segment 1');
     const diag = boot.getDiagnostics();
     assert.equal(diag.frames.segmentPrefixSkips, 1, 'one later-segment skip recorded');
-    assert.equal(diag.frames.segmentPrefixSkippedInstances, 2, 'two prefix instances skipped');
+    assert.equal(diag.frames.segmentPrefixSkippedInstances, 190, 'the full segment-0 buffered lead (190) is skipped');
   } finally {
     boot.dispose();
   }

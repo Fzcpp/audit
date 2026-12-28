@@ -1,0 +1,289 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createAirWebHost,
+  createComputedStyleService,
+} from '../../src/air-webhost/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+
+const VIEWPORT = { width: 800, height: 600, dpr: 1 };
+
+function docWith(html) {
+  return buildDocumentFromHtml(html);
+}
+
+const CASCADE_CSS = ''
+  + '.foo { color: rgb(10, 20, 30); font-size: 22px; display: flex; width: 120px; --brand: rgb(1, 2, 3); }'
+  + '.foo::before { content: "pre"; display: inline-block; color: rgb(200, 30, 40); font-size: 13px; }'
+  + '.foo::after { content: "post"; display: inline; color: rgb(20, 160, 90); font-size: 17px; }'
+  + '.bar::before { content: "bar-only"; color: rgb(9, 9, 9); }';
+
+test('M1078: ::before / ::after resolve pseudo cascade distinct from element getComputedStyle', () => {
+  const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x">text</div></body></html>`);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const el = doc.getElementById('x');
+
+  const elementStyle = win.getComputedStyle(el);
+  const before = win.getComputedStyle(el, '::before');
+  const after = win.getComputedStyle(el, '::after');
+
+  assert.equal(elementStyle.display, 'flex');
+  assert.equal(elementStyle.fontSize, '22px');
+  assert.equal(elementStyle.color, 'rgb(10, 20, 30)');
+
+  assert.equal(before.getPropertyValue('content'), '"pre"');
+  assert.equal(before.content, '"pre"');
+  assert.equal(before.getPropertyValue('display'), 'inline-block');
+  assert.equal(before.display, 'inline-block');
+  assert.equal(before.getPropertyValue('color'), 'rgb(200, 30, 40)');
+  assert.equal(before.color, 'rgb(200, 30, 40)');
+  assert.equal(before.fontSize, '13px');
+  assert.notEqual(before.getPropertyValue('content'), elementStyle.getPropertyValue('content'));
+  assert.notEqual(before.display, elementStyle.display);
+  assert.notEqual(before.color, elementStyle.color);
+  assert.equal(before.getPropertyValue('--brand'), 'rgb(1, 2, 3)');
+
+  assert.equal(after.getPropertyValue('content'), '"post"');
+  assert.equal(after.display, 'inline');
+  assert.equal(after.color, 'rgb(20, 160, 90)');
+  assert.equal(after.fontSize, '17px');
+
+  const unrelated = win.getComputedStyle(doc.querySelector('.foo'), '::first-line');
+  assert.equal(unrelated.getPropertyValue('content'), 'none');
+  assert.notEqual(unrelated.getPropertyValue('content'), '"bar-only"');
+  host.dispose();
+});
+
+test('M1078: pseudo argument normalization accepts legacy/case/whitespace forms and element-mode empty forms', () => {
+  const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x"></div></body></html>`);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const el = doc.getElementById('x');
+
+  const canonicalBefore = win.getComputedStyle(el, '::before');
+  for (const alias of ['before', ':before', '::BEFORE', 'BEFORE', '  ::before  ', ' ::BEFORE\t']) {
+    const s = win.getComputedStyle(el, alias);
+    assert.equal(s.getPropertyValue('content'), '"pre"', `${JSON.stringify(alias)} resolves ::before content`);
+    assert.equal(s.display, canonicalBefore.display, `${JSON.stringify(alias)} matches ::before display`);
+    assert.equal(s.color, canonicalBefore.color, `${JSON.stringify(alias)} matches ::before color`);
+    assert.equal(s.fontSize, canonicalBefore.fontSize, `${JSON.stringify(alias)} matches ::before fontSize`);
+  }
+
+  for (const alias of ['after', ':after', '::AFTER']) {
+    const s = win.getComputedStyle(el, alias);
+    assert.equal(s.getPropertyValue('content'), '"post"', `${alias} resolves ::after content`);
+    assert.equal(s.display, 'inline');
+  }
+
+  for (const emptyArg of [undefined, null, '', '   ']) {
+    const s = win.getComputedStyle(el, emptyArg);
+    assert.equal(s.display, 'flex');
+    assert.equal(s.color, 'rgb(10, 20, 30)');
+    assert.equal(s.fontSize, '22px');
+    assert.equal(s.getPropertyValue('content'), 'normal', `element mode for ${JSON.stringify(emptyArg)}`);
+  }
+  host.dispose();
+});
+
+test('M1078: pseudo rules from external <link> stylesheets (M991) resolve in cascade, media and document order', () => {
+  const doc = docWith(
+    '<html><head><link rel="stylesheet" href="./base.css"><style>.foo::before { letter-spacing: 2px; }</style></head>'
+    + '<body><div class="foo" id="x"></div></body></html>',
+  );
+  const link = doc.querySelectorAll('link')[0];
+  link.sheet = {
+    cssText: '.foo { color: rgb(50, 50, 50); display: flex; font-size: 20px; }'
+      + '.foo::before { content: "link-pre"; color: rgb(12, 34, 56); display: block; font-size: 15px; }'
+      + '.foo::after { content: "link-post"; display: inline-block; }'
+      + '@media (max-width: 500px) { .foo::before { content: "narrow"; display: none; color: rgb(99, 88, 77); } }',
+  };
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const el = doc.getElementById('x');
+
+  // Both sheets contribute to ::before: link supplies content/color/display/fontSize, later <style> adds letter-spacing.
+  const wideBefore = win.getComputedStyle(el, '::before');
+  assert.equal(wideBefore.getPropertyValue('content'), '"link-pre"');
+  assert.equal(wideBefore.color, 'rgb(12, 34, 56)');
+  assert.equal(wideBefore.letterSpacing, '2px');
+  assert.equal(wideBefore.display, 'block');
+  assert.equal(wideBefore.fontSize, '15px');
+  assert.equal(wideBefore.getPropertyValue('--missing'), '');
+  assert.equal(win.getComputedStyle(el, '::after').getPropertyValue('content'), '"link-post"');
+
+  host.resize({ width: 400, height: 600, dpr: 1 });
+  const narrowBefore = win.getComputedStyle(el, '::before');
+  assert.equal(narrowBefore.getPropertyValue('content'), '"narrow"');
+  assert.equal(narrowBefore.display, 'none');
+  assert.equal(narrowBefore.color, 'rgb(99, 88, 77)');
+  assert.equal(win.getComputedStyle(el).display, 'flex', 'element mode unaffected by pseudo media rule');
+  host.dispose();
+});
+
+test('M1078: injected link records without link.sheet also drive pseudo cascade and lazily land', () => {
+  const doc = docWith(
+    '<html><head><link rel="stylesheet" href="./late.css"></head><body><div class="foo" id="x"></div></body></html>',
+  );
+  let fetched = [];
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    cssTexts: [{ href: './injected.css', text: '.foo::before { content: "inj"; color: rgb(7, 8, 9); }' }],
+    getComputedCssTexts: () => fetched,
+  });
+  const el = doc.getElementById('x');
+  assert.equal(host.window.getComputedStyle(el, '::before').getPropertyValue('content'), '"inj"');
+  assert.equal(host.window.getComputedStyle(el, '::before').color, 'rgb(7, 8, 9)');
+
+  fetched = [{ href: './late.css', text: '.foo::after { content: "late"; display: flex; }' }];
+  const after = host.window.getComputedStyle(el, '::after');
+  assert.equal(after.getPropertyValue('content'), '"late"');
+  assert.equal(after.display, 'flex');
+  host.dispose();
+});
+
+test('M1078: pseudo with no matching rule inherits from origin without copying non-inherited element styles', () => {
+  const doc = docWith(
+    '<html><head><style>'
+    + '.foo { display: flex; width: 50px; height: 40px; background-color: rgb(9, 9, 9); animation-name: spin; color: rgb(11, 22, 33); font-size: 18px; --c: teal; }'
+    + '.foo::before { content: "has-before"; }'
+    + '</style></head><body><div class="foo" id="x" style="transform: translateX(12px); color: rgb(44, 55, 66)"></div></body></html>',
+  );
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const el = doc.getElementById('x');
+
+  const before = win.getComputedStyle(el, '::before');
+  assert.equal(before.getPropertyValue('content'), '"has-before"');
+  assert.equal(before.color, 'rgb(44, 55, 66)', 'matched pseudo without display rule inherits inline color');
+  assert.notEqual(before.display, 'flex', 'pseudo display does not inherit element flex');
+  assert.equal(before.width, 'auto');
+  assert.equal(before.height, 'auto');
+  assert.equal(before.backgroundColor, 'rgba(0, 0, 0, 0)');
+  assert.equal(before.animationName, 'none');
+  assert.equal(before.transform, 'none');
+  assert.equal(before.getPropertyValue('--c'), 'teal');
+
+  const after = win.getComputedStyle(el, '::after');
+  assert.equal(after.getPropertyValue('content'), 'none', 'unmatched pseudo content is none');
+  assert.equal(after.color, 'rgb(44, 55, 66)', 'unmatched pseudo inherits inline color from origin');
+  assert.equal(after.fontSize, '18px', 'unmatched pseudo inherits font-size from origin');
+  assert.notEqual(after.display, 'flex', 'unmatched pseudo does not copy element display:flex');
+  assert.equal(after.width, 'auto');
+  assert.equal(after.height, 'auto');
+  assert.equal(after.backgroundColor, 'rgba(0, 0, 0, 0)');
+  assert.equal(after.animationName, 'none');
+  assert.equal(after.transform, 'none', 'inline element transform does not leak into pseudo');
+  assert.equal(after.getPropertyValue('--c'), 'teal', 'custom properties still inherit from origin');
+  host.dispose();
+});
+
+test('M1078: content variants (multi-string, none/normal, inherit, counter) and custom-property override', () => {
+  const doc = docWith(
+    '<html><head><style>'
+    + '#a { --t: "fallback"; content: "origin"; }'
+    + '#a::before { content: "hello " "world"; --t: "pseudo"; }'
+    + '#a::after { content: none; }'
+    + '#b::before { content: normal; }'
+    + '#c { content: "origin"; }'
+    + '#c::before { content: inherit; }'
+    + '#d::before { content: counter(item); --t: var(--t); }'
+    + '</style></head><body>'
+    + '<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>'
+    + '</body></html>',
+  );
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+
+  const aBefore = win.getComputedStyle(doc.getElementById('a'), '::before');
+  assert.equal(aBefore.getPropertyValue('content'), '"hello " "world"');
+  assert.equal(aBefore.getPropertyValue('--t'), '"pseudo"');
+  assert.equal(win.getComputedStyle(doc.getElementById('a'), '::after').getPropertyValue('content'), 'none');
+  assert.equal(win.getComputedStyle(doc.getElementById('b'), '::before').getPropertyValue('content'), 'normal');
+  assert.equal(win.getComputedStyle(doc.getElementById('c'), '::before').getPropertyValue('content'), '"origin"');
+
+  const counterBefore = win.getComputedStyle(doc.getElementById('d'), '::before');
+  assert.equal(typeof counterBefore.getPropertyValue('content'), 'string');
+  host.dispose();
+});
+
+test('M1078: borrowed resolver with node mapper resolves pseudo against mapped assembly node', () => {
+  const liveDoc = docWith('<html><body><div class="live" id="live"></div></body></html>');
+  const asmDoc = docWith('<html><body><div class="card" id="asm"></div></body></html>');
+  const compiled = compileCssTextsToRules([
+    '.card { color: rgb(10, 20, 30); display: flex; } .card::before { content: "asm-pre"; color: rgb(90, 80, 70); display: inline-block; }',
+  ]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  const liveEl = liveDoc.getElementById('live');
+  const asmEl = asmDoc.getElementById('asm');
+
+  const host = createAirWebHost({ doc: liveDoc, viewport: VIEWPORT, styleResolver: resolver });
+  assert.equal(host.window.getComputedStyle(liveEl, '::before').getPropertyValue('content'), 'none');
+
+  host.attachStyleResolver(resolver, (node) => (node === liveEl ? asmEl : node));
+  const before = host.window.getComputedStyle(liveEl, '::before');
+  assert.equal(before.getPropertyValue('content'), '"asm-pre"');
+  assert.equal(before.color, 'rgb(90, 80, 70)');
+  assert.equal(before.display, 'inline-block');
+  assert.equal(host.window.getComputedStyle(liveEl).color, 'rgb(10, 20, 30)');
+  host.detachStyleResolver();
+  assert.equal(host.window.getComputedStyle(liveEl, '::before').getPropertyValue('content'), 'none');
+  host.dispose();
+});
+
+test('M1078: invalid, unknown or malformed pseudo strings throw TypeError and element mode stays intact', () => {
+  const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x"></div></body></html>`);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const el = doc.getElementById('x');
+  const service = createComputedStyleService({
+    doc,
+    getViewport: () => VIEWPORT,
+    cssTexts: [CASCADE_CSS],
+  });
+
+  const invalid = [
+    '::unknown',
+    'unknown',
+    '::not-a-real-pseudo',
+    'hover',
+    '::hover',
+    ':hover',
+    'first-child',
+    '::first-child',
+    'auto',
+    'none',
+    'not a pseudo',
+    '::before(',
+    '::before()',
+    'before(2)',
+    '::part()',
+    ':::before',
+    '123',
+    '::123',
+  ];
+  for (const bad of invalid) {
+    assert.throws(() => win.getComputedStyle(el, bad), TypeError, `win.getComputedStyle TypeError for ${JSON.stringify(bad)}`);
+    assert.throws(() => service.getComputedStyle(el, bad), TypeError, `service TypeError for ${JSON.stringify(bad)}`);
+  }
+
+  for (const badNonString of [0, 123, true, false, {}, Symbol('before')]) {
+    assert.throws(() => win.getComputedStyle(el, badNonString), TypeError);
+  }
+  assert.equal(win.getComputedStyle(el, []).display, 'flex', 'empty array stringifies to empty string (element mode)');
+
+  assert.throws(() => win.getComputedStyle(null, '::before'), TypeError);
+  assert.throws(() => win.getComputedStyle(doc.createTextNode('x'), '::unknown'), TypeError);
+
+  assert.equal(win.getComputedStyle(el).display, 'flex');
+  assert.equal(win.getComputedStyle(el).color, 'rgb(10, 20, 30)');
+  assert.equal(win.getComputedStyle(el, '::before').getPropertyValue('content'), '"pre"');
+  service.dispose();
+  host.dispose();
+});

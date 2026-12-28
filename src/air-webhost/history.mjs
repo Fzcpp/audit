@@ -10,8 +10,11 @@
  * oldURL instead of relying on any separately tracked href — silent
  * pushState/replaceState moves never disturb that attribution. pushState /
  * replaceState throw a SecurityError synchronously when the resolved URL is
- * cross-origin (or has a different origin) relative to the current location,
- * leaving the stack and location untouched, like real History methods.
+ * cross-origin (or has a different origin) relative to the current entry URL,
+ * leaving the stack and location untouched, like real History methods. The
+ * origin is checked against the current entry URL (not a same-URL href that
+ * an external navigation may have moved away from the entry stack).
+ * pushState/replaceState never dispatch `popstate` or `hashchange`.
  */
 import { parseUrl, resolveUrl } from './url.mjs';
 
@@ -54,9 +57,15 @@ export function createHistory(options) {
   }
 
   function resolvePushUrl(url) {
-    const entryUrl = resolveUrl(String(url), loc.href);
+    // Resolve against the current entry URL, which is also the origin the
+    // spec compares against: an external location.assign already moved
+    // loc.href (and recorded its entry), so both agree in normal flow, but
+    // pinning the entry keeps a diverged same-URL href from weakening the
+    // cross-origin guard.
+    const baseHref = entries.length > 0 ? entries[index].url : loc.href;
+    const entryUrl = resolveUrl(String(url), baseHref);
     const nextOrigin = originOf(entryUrl);
-    const currentOrigin = originOf(loc.href);
+    const currentOrigin = originOf(baseHref);
     if (nextOrigin !== currentOrigin) {
       const err = new Error(`Cannot access a cross-origin state object from location '${currentOrigin}' for '${entryUrl}'`);
       err.name = 'SecurityError';

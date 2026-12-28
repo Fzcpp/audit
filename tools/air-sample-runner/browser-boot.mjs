@@ -961,6 +961,37 @@ export function resolveFontsManifestUrl(baseUrl, manifestUrl) {
 }
 
 /**
+ * Normalize one manifest font entry's weight/style/faceIndex into the descriptors the
+ * shaper face stack and the host `FontFace` registration both consume (weight clamped to
+ * the CSS 1-1000 range, style whitelisted to normal/italic/oblique, faceIndex a
+ * non-negative integer). Exported for tests; `loadSystemFontFaces` and
+ * `createResilientFontLoader` share it so a manifest `weight: 900` / `style: 'italic'`
+ * entry registers the same descriptor everywhere.
+ */
+export function normalizeSystemFontDescriptor(entry) {
+  const rawWeight = Number(entry && entry.weight);
+  const weight = Number.isFinite(rawWeight) && rawWeight >= 1 && rawWeight <= 1000 ? rawWeight : 400;
+  const style = entry && (entry.style === 'italic' || entry.style === 'oblique') ? entry.style : 'normal';
+  const faceIndex = entry && Number.isInteger(entry.faceIndex) && entry.faceIndex >= 0 ? entry.faceIndex : 0;
+  return { weight, style, faceIndex };
+}
+
+/**
+ * FontFace descriptors for one system font face. Browsers read the weight/style from the
+ * font bytes themselves unless told otherwise, so a variable font
+ * (`bahnschrift.ttf`/`CascadiaCode.ttf`) registered without descriptors collapses to its
+ * default instance (400) and `900 48px Bahnschrift` rasterizes synthetic-bold 400 glyphs.
+ * Passing the manifest weight/style makes each registered face match its CSS weight/style
+ * selection. `faceIndex` is deliberately not a FontFace descriptor: browsers reject TrueType
+ * collections in `FontFace`, so collection faces (`.ttc`, e.g. `msyh.ttc` face 0/1) are
+ * skipped by the loader below and the `faceIndex` only routes the shaper's metric opening.
+ */
+export function systemFontFaceDescriptors(face) {
+  const { weight, style } = normalizeSystemFontDescriptor(face);
+  return { weight: String(weight), style };
+}
+
+/**
  * Load the opt-in system font manifest and its font files through `env.fetch` for local
  * pixel-parity tests (serve-sample `/fonts/manifest` + `/fonts/<file>`). Fail-open: any
  * manifest/network/parse failure yields an empty face list so the sample still boots.
@@ -1032,10 +1063,7 @@ export async function loadSystemFontFaces(options = {}) {
       result.skipped.push({ index: i, family: entry.family.trim(), reason: 'fetch-failed' });
       continue;
     }
-    const rawWeight = Number(entry.weight);
-    const weight = Number.isFinite(rawWeight) && rawWeight >= 1 && rawWeight <= 1000 ? rawWeight : 400;
-    const style = entry.style === 'italic' || entry.style === 'oblique' ? entry.style : 'normal';
-    const faceIndex = Number.isInteger(entry.faceIndex) && entry.faceIndex >= 0 ? entry.faceIndex : 0;
+    const { weight, style, faceIndex } = normalizeSystemFontDescriptor(entry);
     result.faces.push({ family: entry.family.trim(), bytes, weight, style, faceIndex });
   }
   result.files = fileCache.size;
@@ -1047,10 +1075,77 @@ export async function loadSystemFontFaces(options = {}) {
  * collections for installed Windows families). The assembly's shaper already opened the face
  * for metrics; a skipped host registration resolves (never rejects) so boot stays ready and
  * canvas glyph rasterization falls back to the host-installed family name.
+ *
+ * Weight/style: the assembly's `platform.loadFont(family, bytes)` contract carries no
+ * weight/style, so descriptors are resolved here from (a) an explicit third argument
+ * (`loadFont(family, bytes, { weight, style, faceIndex })` or a bare weight/style), or
+ * (b) the system faces bound via `createResilientFontLoader(env, faces)` — matched by
+ * family + the exact shared `bytes` object first (variable-font files such as
+ * `bahnschrift.ttf` register once per declared weight, in manifest order), then by family
+ * + byte length. A resolved descriptor is passed to the `FontFace` constructor so a
+ * `900 48px Bahnschrift` / `700 12px "Cascadia Code"` stack rasterizes the matching face
+ * instead of synthetic-bold 400; hosts that reject the descriptor argument fall back to
+ * the legacy two-argument construction. `faceIndex` never reaches `FontFace` (browsers
+ * reject collections, which skip below); it only routes the shaper's metric opening.
+ * Calls with no resolvable descriptor keep the legacy `{ family }` result shape.
  */
-export function createResilientFontLoader(env) {
+export function createResilientFontLoader(env, systemFaces) {
   const scope = isObjectLike(env) ? env : {};
-  return async function loadFontResilient(family, bytes) {
+  const boundFaces = Array.isArray(systemFaces) ? systemFaces.filter((face) => isObjectLike(face)) : [];
+  // Per (family, bytes-identity) FIFO queues of bound face descriptors, in manifest
+  // order, plus a per-family FIFO as a fallback for copied byte buffers.
+  const byIdentity = new Map();
+  const byFamily = new Map();
+  for (const face of boundFaces) {
+    if (typeof face.family !== 'string' || face.family === '') continue;
+    const descriptor = normalizeSystemFontDescriptor(face);
+    const familyFaces = byFamily.get(face.family);
+    if (familyFaces) familyFaces.push({ face, descriptor });
+    else byFamily.set(face.family, [{ face, descriptor }]);
+    if (face.bytes !== undefined && face.bytes !== null) {
+      let perFamily = byIdentity.get(face.family);
+      if (!perFamily) {
+        perFamily = new Map();
+        byIdentity.set(face.family, perFamily);
+      }
+      const queue = perFamily.get(face.bytes);
+      if (queue) queue.push(descriptor);
+      else perFamily.set(face.bytes, [descriptor]);
+    }
+  }
+  function resolveDescriptor(family, bytes, view, explicit) {
+    if (explicit !== undefined && explicit !== null) {
+      if (typeof explicit === 'number' || typeof explicit === 'string') {
+        return normalizeSystemFontDescriptor(
+          typeof explicit === 'number' ? { weight: explicit } : { style: explicit },
+        );
+      }
+      if (isObjectLike(explicit)) return normalizeSystemFontDescriptor(explicit);
+    }
+    const perFamily = byIdentity.get(family);
+    if (perFamily) {
+      for (const key of [bytes, view]) {
+        const queue = perFamily.get(key);
+        if (queue && queue.length > 0) return queue.shift();
+      }
+    }
+    const familyQueue = byFamily.get(family);
+    if (familyQueue) {
+      const index = familyQueue.findIndex((entry) => {
+        const entryBytes = entry.face.bytes;
+        const entryLength = entryBytes && typeof entryBytes.byteLength === 'number'
+          ? entryBytes.byteLength
+          : (ArrayBuffer.isView(entryBytes) ? entryBytes.byteLength : null);
+        return entryLength !== null && entryLength === view.byteLength;
+      });
+      if (index !== -1) {
+        const [entry] = familyQueue.splice(index, 1);
+        return entry.descriptor;
+      }
+    }
+    return null;
+  }
+  return async function loadFontResilient(family, bytes, faceDescriptor) {
     if (typeof family !== 'string' || family.length === 0) return { family, skipped: true, reason: 'invalid-family' };
     let view = null;
     if (bytes instanceof Uint8Array) view = bytes;
@@ -1058,20 +1153,31 @@ export function createResilientFontLoader(env) {
     else if (ArrayBuffer.isView(bytes)) view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (!view || view.byteLength === 0) return { family, skipped: true, reason: 'invalid-bytes' };
     // TrueType collection (ttcf) magic: browsers reject collections in FontFace; the system
-    // family is already installed for rasterization.
+    // family is already installed for rasterization. The collection's faceIndex routing
+    // (e.g. msyh.ttc faces 0/1) stays shaper-side for metrics.
     if (view.byteLength >= 4 && view[0] === 0x74 && view[1] === 0x74 && view[2] === 0x63 && view[3] === 0x66) {
       return { family, skipped: true, reason: 'font-collection' };
     }
+    const descriptor = resolveDescriptor(family, bytes, view, faceDescriptor);
     try {
       const FontFaceCtor = scope.FontFace;
       const fonts = scope.realDocument && scope.realDocument.fonts;
       if (typeof FontFaceCtor !== 'function' || !fonts || typeof fonts.add !== 'function') {
         return { family, skipped: true, reason: 'fontface-unavailable' };
       }
-      const face = new FontFaceCtor(family, view);
+      let face = null;
+      if (descriptor) {
+        try {
+          face = new FontFaceCtor(family, view, systemFontFaceDescriptors(descriptor));
+        } catch {
+          face = new FontFaceCtor(family, view);
+        }
+      } else {
+        face = new FontFaceCtor(family, view);
+      }
       if (face && typeof face.load === 'function') await face.load();
       fonts.add(face);
-      return { family };
+      return descriptor ? { family, weight: descriptor.weight, style: descriptor.style } : { family };
     } catch (err) {
       return { family, skipped: true, reason: errorMessageOf(err) };
     }
@@ -2189,7 +2295,7 @@ export async function bootSampleInPage(options = {}) {
         appliedSystemFaces = true;
       }
       if (appliedSystemFaces && typeof bootOptions.loadFont !== 'function') {
-        bootOptions.loadFont = createResilientFontLoader(env);
+        bootOptions.loadFont = createResilientFontLoader(env, systemFonts.faces);
       }
     }
     const bootInput = {
