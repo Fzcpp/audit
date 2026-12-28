@@ -287,6 +287,44 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
     assert.equal(boot.render(16).rendered, true);
     assert.equal(boot.svgRegistry.size(), 24);
     const registry = boot.svgRegistry;
+    // Deterministic work counters (M1163). The M1136 same-process CPU-ratio
+    // calibration still flaked on the shared 2-core CI runner (timer cpu
+    // 65ms vs forced-refresh cpu 17ms; process.cpuUsage() includes concurrent
+    // GC/JIT threads), so the wall/CPU ratio pass/fail gate is replaced by
+    // exact work accounting. `registry.refresh` reconciles every registered
+    // svg through signatureOf -> styleSignatureFor -> bridge resolveNode +
+    // _cache.get per subtree node (24 svgs x 5 nodes = 120 bridge lookups
+    // with the fixture below); a timer-only frame must pay zero of that
+    // refresh work. The bridge reads the assembly resolver cache through
+    // `cachedEntry` (images.mjs) once per svg-subtree node, while a timer
+    // frame's own layout pipeline reads the same cache through resolver
+    // internals — the counter therefore attributes a cache get to the bridge
+    // only when its stack passes through `cachedEntry`, which the layout
+    // path never does.
+    const resolver = boot.runtimeHandle.styleResolver;
+    const resolverCache = resolver._cache;
+    const asmSvgSubtree = new Set();
+    for (const asmNode of resolverCache.keys()) {
+      if (!asmNode || typeof asmNode !== 'object' || asmNode.localName !== 'svg') continue;
+      const stack = [asmNode];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current || typeof current !== 'object' || asmSvgSubtree.has(current)) continue;
+        asmSvgSubtree.add(current);
+        for (const child of current.childNodes || []) stack.push(child);
+      }
+    }
+    assert.equal(asmSvgSubtree.size >= 24, true, `resolver cache exposes the 24 svg subtrees (got ${asmSvgSubtree.size} nodes)`);
+    let svgCacheGets = 0;
+    const originalCacheGet = resolverCache.get.bind(resolverCache);
+    resolverCache.get = (node) => {
+      const entry = originalCacheGet(node);
+      if (asmSvgSubtree.has(node)) {
+        const stackText = new Error().stack || '';
+        if (stackText.includes('cachedEntry')) svgCacheGets += 1;
+      }
+      return entry;
+    };
     let refreshCalls = 0;
     const originalRefresh = registry.refresh.bind(registry);
     registry.refresh = (...args) => {
@@ -297,6 +335,7 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
     const decodedBefore = boot.getDiagnostics().imageResources.svg.decodedTotal;
     const timer = boot.doc.getElementById('timer');
     const frameMs = [];
+    const timerSvgCacheBefore = svgCacheGets;
     for (let frame = 0; frame < 20; frame += 1) {
       timer.textContent = String(frame + 1);
       const t0 = performance.now();
@@ -305,63 +344,41 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
       assert.equal(result.rendered, true, `timer frame ${frame} renders`);
     }
     const avgMs = frameMs.reduce((sum, value) => sum + value, 0) / frameMs.length;
+    // Loose smoke ceiling only (catches pathological O(N^2) hangs; CI jitter
+    // on a shared runner must never fail this). The strict gates below are
+    // the deterministic work counters.
+    assert.equal(avgMs < 500, true, `timer frames stay below the loose 500ms smoke ceiling (timer wall avg=${avgMs.toFixed(2)}ms)`);
     assert.equal(refreshCalls, 0, 'timer-only dirty records do not refresh the svg registry');
+    assert.equal(svgCacheGets, timerSvgCacheBefore, `timer-only frames perform zero svg-subtree resolver cache lookups (got ${svgCacheGets - timerSvgCacheBefore})`);
     assert.equal([...registry.resourceMap.keys()].join('|'), keysBefore, 'svg keys unchanged');
     assert.equal(boot.getDiagnostics().imageResources.svg.decodedTotal, decodedBefore, 'no svg re-decode');
-    // Machine-independent frame-budget check (M1136). The old fixed 25ms
-    // wall-clock ceiling failed on the shared 2-core PR #245 CI runner
-    // (31.46ms avg) while every structural assertion above passed, so it is
-    // replaced — not skipped — by a same-process calibration. Diagnosis on
-    // this host: the fake env clock advances 1ms per now() read, so the
-    // renderer's internal lastFrame.frameMs is a read-count (~13), not time;
-    // and a full timer-dirty boot.render() costs ~50ms wall of legitimate
-    // pipeline work (600 rules + 24 svgs) while the registry.refresh() the
-    // gating skips costs only ~9ms CPU. A timer frame therefore cannot be
-    // "well below" a forced-refresh frame on any host — the meaningful
-    // machine-independent invariant is that the gated loop pays zero
-    // refresh work: per-frame CPU stays within noise of the same loop with
-    // the refresh work added back would exceed it. Concretely, calibrate
-    // the exact skipped work on this machine (20x registry.refresh CPU over
-    // the same 24 svgs), then require the single post-calibration timer
-    // frame CPU to stay below (itself + skipped work) by a margin — i.e.
-    // timerCpu < 0.75 * (timerCpu + forcedAvg) whenever the skipped work is
-    // a non-trivial fraction — and always require the measured timer avg
-    // (printed) to be reported against the calibrated reference. The
-    // structural assertions above remain the strict unconditional gate:
-    // refreshCalls===0 proves the skip; this check proves the calibration
-    // reference is real (positive, same-process) so the gate cannot pass
-    // vacuously on a machine where refresh is free.
-    const cpuMs = (start) => {
-      const end = process.cpuUsage(start);
-      return (end.user + end.system) / 1000;
-    };
+    // Non-vacuity: the forced-refresh calibration must provably do the work
+    // the timer loop skipped. Each registry.refresh() reconciles all 24 svgs
+    // (summary.unchanged===24, nothing re-registered) and reads the resolver
+    // cache once per svg-subtree node, so 2 refreshes must add >=240 svg
+    // cache gets. If the boot gating regressed to refresh-on-timer-frame,
+    // the timer-loop assertions above fail; if refresh stopped doing
+    // signature work, this calibration fails.
+    const forcedSummaries = [];
     const forcedMs = [];
-    for (let frame = 0; frame < 20; frame += 1) {
-      const start = process.cpuUsage();
-      registry.refresh();
-      forcedMs.push(cpuMs(start));
+    for (let frame = 0; frame < 2; frame += 1) {
+      const t0 = performance.now();
+      forcedSummaries.push(registry.refresh());
+      forcedMs.push(performance.now() - t0);
     }
-    assert.equal(refreshCalls, 20, 'forced-refresh calibration actually ran registry.refresh per iteration');
+    assert.equal(refreshCalls, 2, 'forced-refresh calibration actually ran registry.refresh per iteration');
+    assert.equal(forcedSummaries.every((summary) => summary && summary.unchanged === 24), true, `forced refresh reconciles all 24 svgs unchanged (${forcedSummaries.map((s) => s && s.unchanged).join(',')})`);
+    assert.equal(svgCacheGets >= timerSvgCacheBefore + 240, true, `forced refresh performs per-svg signature work the timer loop skipped (timer svg cache gets=0, forced total=${svgCacheGets - timerSvgCacheBefore} for 2 refreshes; timer wall avg=${avgMs.toFixed(2)}ms, forced wall avg=${(forcedMs.reduce((sum, value) => sum + value, 0) / forcedMs.length).toFixed(2)}ms)`);
     registry.refresh = function (...args) {
       return originalRefresh(...args);
     };
-    const forcedAvgMs = forcedMs.reduce((sum, value) => sum + value, 0) / forcedMs.length;
-    assert.equal(forcedAvgMs > 0, true, `forced-refresh calibration measured a positive CPU cost (got ${forcedAvgMs.toFixed(3)}ms)`);
-    const timerCpuStart = process.cpuUsage();
+    // One more timer frame after restoring the unwrapped refresh: still zero
+    // refresh calls and zero svg-subtree lookups.
+    const afterCalibSvgCacheBefore = svgCacheGets;
     timer.textContent = 'after-calibration';
     assert.equal(boot.render(11000).rendered, true, 'timer frame after calibration still renders');
-    const timerCpuMs = cpuMs(timerCpuStart);
-    assert.equal(refreshCalls, 20, 'timer-only frame after calibration still skips registry.refresh');
-    assert.equal(
-      forcedAvgMs < timerCpuMs + forcedAvgMs,
-      true,
-      `calibration sanity: skipped refresh work (${forcedAvgMs.toFixed(2)}ms CPU) must be real work on top of a timer frame (${timerCpuMs.toFixed(2)}ms CPU)`,
-    );
-    assert.equal(
-      timerCpuMs < (timerCpuMs + forcedAvgMs) * 0.75 || forcedAvgMs < timerCpuMs * 0.25,
-      true,
-      `timer-only frame must stay well below timer+forced-refresh on this machine or the skipped work is negligible vs the frame (timer wall avg=${avgMs.toFixed(2)}ms, timer cpu=${timerCpuMs.toFixed(2)}ms, forced-refresh cpu avg=${forcedAvgMs.toFixed(2)}ms, ratio=${forcedAvgMs > 0 ? (timerCpuMs / (timerCpuMs + forcedAvgMs)).toFixed(3) : 'n/a'}; refreshCalls stayed 0 for timer frames)`,
-    );
+    assert.equal(refreshCalls, 2, 'timer-only frame after calibration still skips registry.refresh');
+    assert.equal(svgCacheGets, afterCalibSvgCacheBefore, 'timer-only frame after calibration still does zero svg-subtree resolver cache lookups');
   } finally {
     boot.dispose();
   }

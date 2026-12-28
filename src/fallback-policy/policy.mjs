@@ -26,6 +26,60 @@ export const POLICY_STATE = Object.freeze({
 
 const { CLOSED, OPEN, HALF_OPEN } = POLICY_STATE;
 
+function safeGet(obj, key) {
+  try {
+    if (obj === null || obj === undefined) return undefined;
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeDescribe(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function reasonCodeRangeError(value) {
+  return new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${safeDescribe(value)}`);
+}
+
+function assertMetricsSink(sink) {
+  const fail = () => {
+    throw new TypeError('FallbackPolicy: metricsSink must be a function or an object sink');
+  };
+  let tag;
+  try {
+    tag = Object.prototype.toString.call(sink);
+  } catch {
+    fail();
+  }
+  if (tag !== '[object Object]') fail();
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(sink);
+  } catch {
+    fail();
+  }
+  const isPlain = proto === null || proto === Object.prototype;
+  const hasMethod = ['record', 'push', 'increment', 'recordFallback']
+    .some((name) => typeof safeGet(sink, name) === 'function');
+  const hasCoreMethod = ['record', 'increment', 'recordFallback']
+    .some((name) => typeof safeGet(sink, name) === 'function');
+  const isMetricsShaped = safeGet(sink, 'tierCounts') !== undefined
+    || safeGet(sink, 'fallbackCounts') !== undefined
+    || typeof safeGet(sink, 'snapshot') === 'function';
+  if (isPlain) {
+    if (!hasMethod && !isMetricsShaped) fail();
+  } else if (!hasCoreMethod && !isMetricsShaped) {
+    fail();
+  }
+}
+
 const REASON_CODE_BY_ALIAS = (() => {
   const map = new Map();
   for (const key of FALLBACK_REASON_KEYS) {
@@ -74,12 +128,16 @@ function normalizeTier(value) {
 }
 
 function lookupReasonCode(value) {
-  if (Number.isInteger(value) && value >= 0 && value < FALLBACK_REASON_COUNT) return value;
+  if (typeof value === 'number') {
+    if (Number.isInteger(value) && value >= 0 && value < FALLBACK_REASON_COUNT) return value === 0 ? 0 : value;
+    return null;
+  }
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (trimmed !== '' && /^\d+$/.test(trimmed)) {
       const num = Number(trimmed);
-      if (Number.isInteger(num) && num >= 0 && num < FALLBACK_REASON_COUNT) return num;
+      if (Number.isSafeInteger(num) && num >= 0 && num < FALLBACK_REASON_COUNT) return num;
+      return null;
     }
     if (REASON_CODE_BY_ALIAS.has(trimmed)) return REASON_CODE_BY_ALIAS.get(trimmed);
     if (REASON_CODE_BY_ALIAS.has(trimmed.toLowerCase())) return REASON_CODE_BY_ALIAS.get(trimmed.toLowerCase());
@@ -88,30 +146,43 @@ function lookupReasonCode(value) {
 }
 
 function resolveExplicitReasonCode(result) {
-  if (result.reasonCode !== undefined && result.reasonCode !== null) {
-    if (typeof result.reasonCode === 'string' && result.reasonCode.trim() !== '' && /^\d+$/.test(result.reasonCode.trim())) {
-      const num = Number(result.reasonCode.trim());
-      if (Number.isInteger(num) && num >= 0 && num < FALLBACK_REASON_COUNT) return num;
-      throw new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(result.reasonCode)}`);
-    }
-    if (typeof result.reasonCode === 'number') {
-      const code = lookupReasonCode(result.reasonCode);
+  const rawReasonCode = safeGet(result, 'reasonCode');
+  if (rawReasonCode !== undefined && rawReasonCode !== null) {
+    if (typeof rawReasonCode === 'number') {
+      const code = lookupReasonCode(rawReasonCode);
       if (code !== null) return code;
-      throw new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(result.reasonCode)}`);
+      throw reasonCodeRangeError(rawReasonCode);
     }
-    if (typeof result.reasonCode === 'string' && /^[+-]?\d/.test(result.reasonCode.trim())) {
-      throw new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(result.reasonCode)}`);
+    if (typeof rawReasonCode === 'string') {
+      const trimmed = rawReasonCode.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isSafeInteger(num) && num >= 0 && num < FALLBACK_REASON_COUNT) return num;
+        throw reasonCodeRangeError(rawReasonCode);
+      }
+      if (/^[+-]?\d/.test(trimmed)
+        || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
+        || trimmed === 'Infinity' || trimmed === '-Infinity' || trimmed === '+Infinity') {
+        throw reasonCodeRangeError(rawReasonCode);
+      }
+      const named = lookupReasonCode(rawReasonCode);
+      if (named !== null) return named;
+    } else {
+      throw reasonCodeRangeError(rawReasonCode);
     }
-    const named = lookupReasonCode(result.reasonCode);
-    if (named !== null) return named;
   }
-  const fromReason = lookupReasonCode(result.reason);
+  const fromReason = lookupReasonCode(safeGet(result, 'reason'));
   if (fromReason !== null) return fromReason;
   return null;
 }
 
 function isThenable(value) {
-  return Boolean(value && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function');
+  if (!value || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  try {
+    return typeof value.then === 'function';
+  } catch {
+    return false;
+  }
 }
 
 function createInstanceState(instanceId, baseCooldownMs) {
@@ -216,6 +287,9 @@ export class FallbackPolicy {
     if (metricsSink !== null && typeof metricsSink !== 'function' && (typeof metricsSink !== 'object' || metricsSink === null)) {
       throw new TypeError('FallbackPolicy: metricsSink must be a function or an object sink');
     }
+    if (metricsSink !== null && typeof metricsSink !== 'function') {
+      assertMetricsSink(metricsSink);
+    }
     this.metricsSink = metricsSink;
 
     this._instances = new Map();
@@ -236,9 +310,14 @@ export class FallbackPolicy {
   }
 
   _now() {
-    const now = this.clock();
+    let now;
+    try {
+      now = this.clock();
+    } catch {
+      throw new TypeError('FallbackPolicy: clock must return a finite number, got a throwing clock');
+    }
     if (typeof now !== 'number' || !Number.isFinite(now)) {
-      throw new TypeError(`FallbackPolicy: clock must return a finite number, got ${String(now)}`);
+      throw new TypeError(`FallbackPolicy: clock must return a finite number, got ${safeDescribe(now)}`);
     }
     return now;
   }
@@ -435,12 +514,24 @@ export class FallbackPolicy {
   }
 
   _normalizeOutcome(result, bypassed, state) {
-    const explicitReason = resolveExplicitReasonCode(result);
-    let tier = normalizeTier(result.tier);
+    const src = result !== null && typeof result === 'object' ? result : {};
+    const rawTier = safeGet(src, 'tier');
+    const action = safeGet(src, 'action');
+    const pinnedL3 = safeGet(src, 'pinnedL3');
+    const blocked = safeGet(src, 'blocked');
+    const ok = safeGet(src, 'ok');
+    const success = safeGet(src, 'success');
+    const failed = safeGet(src, 'failed');
+    const degraded = safeGet(src, 'degraded');
+    const reason = safeGet(src, 'reason');
+    const changedFlag = safeGet(src, 'changed');
+
+    const explicitReason = resolveExplicitReasonCode(src);
+    let tier = normalizeTier(rawTier);
     if (tier === null) {
-      if (result.action === 'bypass-l3' || result.pinnedL3 === true || result.blocked === true) tier = 3;
+      if (action === 'bypass-l3' || pinnedL3 === true || blocked === true) tier = 3;
       else if (explicitReason !== null) tier = TARGET_TIER_BY_REASON[explicitReason];
-      else if (result.ok === false || result.success === false || result.failed === true || result.degraded === true) tier = 2;
+      else if (ok === false || success === false || failed === true || degraded === true) tier = 2;
       else tier = 1;
     }
     let reasonCode;
@@ -454,31 +545,31 @@ export class FallbackPolicy {
     } else {
       reasonCode = tier === 2 ? FALLBACK_REASON_CODES.L1_ADMISSION_FAIL : FALLBACK_REASON_CODES.OK;
     }
-    const reason = typeof result.reason === 'string' && result.reason.length > 0
-      ? result.reason
+    const reasonText = typeof reason === 'string' && reason.length > 0
+      ? reason
       : (tier === 1 ? 'ok' : FALLBACK_REASON_KEYS[reasonCode]);
     const isBlockedBypass = Boolean(
       bypassed
-      || result.blocked === true
-      || result.action === 'bypass-l3'
-      || (reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN && result.pinnedL3 === true)
+      || blocked === true
+      || action === 'bypass-l3'
+      || (reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN && pinnedL3 === true)
       || (reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN && Boolean(state && state.phase === OPEN)),
     );
     const isL2Failure = tier === 2 && (
       reasonCode !== FALLBACK_REASON_CODES.OK
-      || result.degraded === true
-      || result.ok === false
-      || result.success === false
-      || result.failed === true
+      || degraded === true
+      || ok === false
+      || success === false
+      || failed === true
     );
     const isFailure = Boolean(
       tier === 3
       || isL2Failure
-      || result.ok === false
-      || result.success === false
-      || result.failed === true
+      || ok === false
+      || success === false
+      || failed === true
     );
-    return { tier, reasonCode, reason, isBlockedBypass, isL2Failure, isFailure, changed: Boolean(result.changed) };
+    return { tier, reasonCode, reason: reasonText, isBlockedBypass, isL2Failure, isFailure, changed: Boolean(changedFlag) };
   }
 
   classifyResult(instanceId, result) {
@@ -607,7 +698,7 @@ export class FallbackPolicy {
     if (state.phase === CLOSED) {
       const l3InWindow = this._countWindowL3(state, now);
       const externalCircuit = reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN && (
-        result.blocked === true || result.pinnedL3 === true || result.tier === 3 || result.tier === '3'
+        safeGet(result, 'blocked') === true || safeGet(result, 'pinnedL3') === true || safeGet(result, 'tier') === 3 || safeGet(result, 'tier') === '3'
       );
       if (externalCircuit || (!isBlockedBypass && tier === 3 && l3InWindow > this.maxL3PerWindow)) {
         this._enterOpen(state, now, reason, reasonCode, false);
@@ -634,7 +725,7 @@ export class FallbackPolicy {
       tier,
       reason,
       reasonCode,
-      changed: Boolean(result.changed),
+      changed: Boolean(safeGet(result, 'changed')),
       action: phase === OPEN ? 'bypass-l3' : 'allow',
       pinned: phase === OPEN,
       pinnedL3: phase === OPEN,
@@ -808,7 +899,7 @@ export class FallbackPolicy {
         throw err;
       }
       if (isThenable(l3Out)) {
-        return l3Out.then((value) => this._finishBypassL3(instanceId, value, directive));
+        return Promise.resolve(l3Out).then((value) => this._finishBypassL3(instanceId, value, directive));
       }
       return this._finishBypassL3(instanceId, l3Out, directive);
     }
@@ -825,7 +916,7 @@ export class FallbackPolicy {
     try {
       const out = attemptFn(attemptCtx);
       if (isThenable(out)) {
-        return out.then(
+        return Promise.resolve(out).then(
           (value) => {
             this._classifyAttemptReturn(instanceId, value, probeInfo);
             return value;
@@ -863,23 +954,36 @@ export class FallbackPolicy {
     this._classify(instanceId, input, true);
     if (value !== null && typeof value === 'object') {
       const effectivePolicyState = this._instances.get(instanceId)?.phase || OPEN;
-      if (Object.isFrozen(value)) {
-        return {
-          ...value,
-          action: 'bypass-l3',
-          pinned: true,
-          pinnedL3: true,
-          policyState: effectivePolicyState,
-        };
+      let frozen = false;
+      try {
+        frozen = Object.isFrozen(value);
+      } catch {
+        frozen = false;
       }
-      const view = Array.isArray(value) ? value.slice() : { ...value };
-      Object.defineProperties(view, {
-        action: { value: 'bypass-l3', enumerable: false, configurable: true, writable: true },
-        pinned: { value: true, enumerable: false, configurable: true, writable: true },
-        pinnedL3: { value: true, enumerable: false, configurable: true, writable: true },
-        policyState: { value: effectivePolicyState, enumerable: false, configurable: true, writable: true },
-      });
-      return view;
+      if (frozen) {
+        try {
+          return {
+            ...value,
+            action: 'bypass-l3',
+            pinned: true,
+            pinnedL3: true,
+            policyState: effectivePolicyState,
+          };
+        } catch {
+        }
+      } else {
+        try {
+          const view = Array.isArray(value) ? value.slice() : { ...value };
+          Object.defineProperties(view, {
+            action: { value: 'bypass-l3', enumerable: false, configurable: true, writable: true },
+            pinned: { value: true, enumerable: false, configurable: true, writable: true },
+            pinnedL3: { value: true, enumerable: false, configurable: true, writable: true },
+            policyState: { value: effectivePolicyState, enumerable: false, configurable: true, writable: true },
+          });
+          return view;
+        } catch {
+        }
+      }
     }
     return {
       action: 'bypass-l3',
@@ -893,29 +997,48 @@ export class FallbackPolicy {
   }
 
   _recoverAttemptError(instanceId, err, l3Fn, probeInfo = null) {
-    const message = err && err.message ? String(err.message) : String(err);
-    const explicit = err && typeof err === 'object' ? lookupReasonCode(err.reasonCode) : null;
+    const isErrObj = err !== null && (typeof err === 'object' || typeof err === 'function');
+    const rawMessage = isErrObj ? safeGet(err, 'message') : undefined;
+    let message;
+    try {
+      message = rawMessage ? String(rawMessage) : String(err);
+    } catch {
+      message = '[unprintable error]';
+    }
+    const explicit = isErrObj ? lookupReasonCode(safeGet(err, 'reasonCode')) : null;
     const reasonCode = explicit !== null && explicit !== 0 ? explicit : FALLBACK_REASON_CODES.OTHER;
 
-    if (err && typeof err === 'object' && (err.tier === 3 || err.l3Executed === true || err.l3FallbackExecuted === true)) {
-      const already = err.result && typeof err.result === 'object'
-        ? err.result
+    if (isErrObj && (safeGet(err, 'tier') === 3 || safeGet(err, 'l3Executed') === true || safeGet(err, 'l3FallbackExecuted') === true)) {
+      const errResult = safeGet(err, 'result');
+      const already = errResult && typeof errResult === 'object'
+        ? errResult
         : { tier: 3, reason: 'attempt-error', reasonCode, error: message };
       this._classify(instanceId, already, false, probeInfo);
-      return err.result !== undefined ? err.result : already;
+      return errResult !== undefined ? errResult : already;
     }
 
     const ctx = { instanceId, action: 'fallback-l3', reason: 'attempt-error', reasonCode, error: message, pinned: false };
     const accountL3 = (value) => {
       const base = value !== null && typeof value === 'object' ? value : {};
-      const l3Code = lookupReasonCode(base.reasonCode);
+      const baseReasonCode = safeGet(base, 'reasonCode');
+      const baseReason = safeGet(base, 'reason');
+      const l3Code = lookupReasonCode(baseReasonCode);
       const synth = {
-        ...base,
         tier: 3,
-        reason: typeof base.reason === 'string' && base.reason ? base.reason : 'attempt-error',
+        reason: typeof baseReason === 'string' && baseReason ? baseReason : 'attempt-error',
         reasonCode: l3Code !== null && l3Code !== 0 ? l3Code : reasonCode,
         error: message,
       };
+      if (value !== null && typeof value === 'object') {
+        try {
+          Object.assign(synth, base);
+          synth.tier = 3;
+          synth.reasonCode = l3Code !== null && l3Code !== 0 ? l3Code : reasonCode;
+          synth.error = message;
+        } catch {
+        }
+      }
+      if (typeof baseReason === 'string' && baseReason) synth.reason = baseReason;
       this._classify(instanceId, synth, false, probeInfo);
       return value !== undefined ? value : synth;
     };
@@ -930,7 +1053,7 @@ export class FallbackPolicy {
     } catch (l3Err) {
       return onL3Error(l3Err);
     }
-    if (isThenable(l3Out)) return l3Out.then(accountL3, onL3Error);
+    if (isThenable(l3Out)) return Promise.resolve(l3Out).then(accountL3, onL3Error);
     return accountL3(l3Out);
   }
 

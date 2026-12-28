@@ -75,6 +75,39 @@ function describeValue(value) {
   }
 }
 
+// Read `options.inputKind` exactly once, through its OWN descriptor instead of a
+// `[[Get]]` walk, and never let host accessors leak their own error type:
+//  - A throwing getter, a Proxy whose get/getOwnPropertyDescriptor traps throw,
+//    or a revoked Proxy must surface as the contract TypeError below, not the
+//    host's raw error (whose type/message are arbitrary).
+//  - Only an *own* `inputKind` counts: an inherited or polluted-prototype value
+//    (e.g. `Object.create({ inputKind: 'mask' })`, or a stray
+//    `Object.prototype.inputKind`) must not silently choose the semantics of
+//    `1` (LAYOUT as mask vs FIELD as level). Declaring `inputKind: 'mask'`
+//    means *this options object* says so.
+//  - Non-object options (including functions, whose typeof is 'function') carry
+//    no declaration. The null-prototype *value* graph is irrelevant here; a
+//    null-prototype *options* object with an own `inputKind` still works.
+// The descriptor `get`/`value` is evaluated exactly once into `inputKind`, so a
+// flip-flop getter cannot remap the value between the check and the conversion.
+function readInputKind(options, fnName) {
+  let inputKind;
+  try {
+    if (options !== null && typeof options === 'object') {
+      const descriptor = Object.getOwnPropertyDescriptor(options, 'inputKind');
+      if (descriptor !== undefined) {
+        inputKind = 'get' in descriptor ? descriptor.get.call(options) : descriptor.value;
+      }
+    }
+  } catch {
+    throw new TypeError(`${fnName}: options.inputKind must be explicitly "mask" or "level" (never inferred from value)`);
+  }
+  if (inputKind !== 'mask' && inputKind !== 'level') {
+    throw new TypeError(`${fnName}: options.inputKind must be explicitly "mask" or "level" (never inferred from value)`);
+  }
+  return inputKind;
+}
+
 function assertMask(mask, label = 'mask') {
   // Use arithmetic range check via isMask, never `mask & ~7`, because JS bitwise
   // operators coerce to int32 and silently truncate multiples of 2**32 (e.g. 2**32 -> 0).
@@ -122,12 +155,10 @@ export function schedulerMaskToLevel(mask) {
 
 // Force the caller to declare inputKind ('mask' or 'level'); returns canonical DIRTY_MASK.
 export function normalizeDirtyToMask(input, options) {
-  // Read inputKind exactly once: a getter that flips between calls must not silently
-  // remap the value (1 is LAYOUT as mask but FIELD as level).
-  const inputKind = options && typeof options === 'object' ? options.inputKind : undefined;
-  if (inputKind !== 'mask' && inputKind !== 'level') {
-    throw new TypeError('normalizeDirtyToMask: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
-  }
+  // Read the own inputKind exactly once (see readInputKind): a getter that flips
+  // between calls must not silently remap the value (1 is LAYOUT as mask but
+  // FIELD as level), and a hostile options object must not leak host errors.
+  const inputKind = readInputKind(options, 'normalizeDirtyToMask');
   if (inputKind === 'mask') {
     return assertMask(input, 'normalizeDirtyToMask(inputKind="mask")');
   }
@@ -136,10 +167,7 @@ export function normalizeDirtyToMask(input, options) {
 
 // Convenience counterpart: normalize a declared input to a DIRTY_LEVEL for LayoutScheduler.
 export function normalizeDirtyToLevel(input, options) {
-  const inputKind = options && typeof options === 'object' ? options.inputKind : undefined;
-  if (inputKind !== 'mask' && inputKind !== 'level') {
-    throw new TypeError('normalizeDirtyToLevel: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
-  }
+  const inputKind = readInputKind(options, 'normalizeDirtyToLevel');
   if (inputKind === 'level') {
     return assertLevel(input, 'normalizeDirtyToLevel(inputKind="level")');
   }

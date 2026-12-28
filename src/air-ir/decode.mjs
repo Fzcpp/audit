@@ -1,6 +1,6 @@
 import { toByteView } from './strings.mjs';
 import { parseHeader, parseDirectory, decodeSectionBytes, kindName } from './sections.mjs';
-import { AirFormatError, airError, AIR_ERROR_CODES } from './errors.mjs';
+import { AirFormatError, airError, AIR_ERROR_CODES, isAirFormatError, toAirError as canonicalToAirError } from './errors.mjs';
 
 function errorDetail(err) {
   try {
@@ -15,27 +15,13 @@ function errorDetail(err) {
 }
 
 function toAirError(err) {
+  // Delegate to the canonical errors.mjs normalizer so a codeless genuine
+  // AirFormatError (e.g. Object.create(AirFormatError.prototype) thrown by a
+  // hostile getter) gets the same BAD_VALUE default here as everywhere
+  // else; a foreign value — or a frozen/hostile error whose code cannot be
+  // assigned — becomes a fresh BAD_INPUT AirFormatError.
   try {
-    if (err instanceof AirFormatError) {
-      // Mirror errors.mjs toAirError: a genuine AirFormatError always carries a
-      // code. A codeless instance (e.g. Object.create(AirFormatError.prototype)
-      // thrown by a hostile getter) defaults to BAD_VALUE; if the code cannot
-      // be assigned (frozen/hostile object, module strict mode) fall back to a
-      // fresh BAD_INPUT error so no codeless error escapes decodeAirPackage.
-      let code;
-      try {
-        code = err.code;
-      } catch {
-        return airError(AIR_ERROR_CODES.BAD_INPUT, `air package bytes: ${errorDetail(err)}`);
-      }
-      if (code !== undefined) return err;
-      try {
-        err.code = AIR_ERROR_CODES.BAD_VALUE;
-        return err;
-      } catch {
-        return airError(AIR_ERROR_CODES.BAD_INPUT, `air package bytes: ${errorDetail(err)}`);
-      }
-    }
+    if (isAirFormatError(err)) return canonicalToAirError(err);
   } catch {
     // Hostile thrown value (revoked proxy, throwing getPrototypeOf) — normalize below.
   }
@@ -84,6 +70,24 @@ function safeKindName(kind) {
   }
 }
 
+function isUint8View(value) {
+  try {
+    return ArrayBuffer.isView(value)
+      && Object.prototype.toString.call(value) === '[object Uint8Array]'
+      && value.BYTES_PER_ELEMENT === 1;
+  } catch {
+    return false;
+  }
+}
+
+function copyUint8View(view) {
+  try {
+    return Uint8Array.prototype.slice.call(view);
+  } catch {
+    return new Uint8Array(view);
+  }
+}
+
 export function decodeAirPackage(bytes) {
   const { u8, header, sections } = parsePackage(bytes);
 
@@ -103,8 +107,8 @@ export function decodeAirPackage(bytes) {
     // RESOURCES blob is a live subarray view of the snapshot (sections.mjs
     // decodeResources) — copy it so mutating a returned value cannot poison
     // later getSection calls. Plain Uint8Array here, so .slice() is safe.
-    if (entry.kind === 9 && value && typeof value === 'object' && value.blob instanceof Uint8Array) {
-      value = { ...value, blob: Uint8Array.prototype.slice.call(value.blob) };
+    if (entry.kind === 9 && value && typeof value === 'object' && isUint8View(value.blob)) {
+      value = { ...value, blob: copyUint8View(value.blob) };
     }
     return {
       kind: entry.kind,

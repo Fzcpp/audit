@@ -57,16 +57,99 @@ const W3C_STORE = Symbol('audit.domBridge.w3cListeners');
 let globalListenerSeq = 0;
 let activeDispatchDepth = 0;
 
+// ---------------------------------------------------------------------------
+// Hostile-input guards (M1155 invariant hardening). Public entry points must
+// never leak a foreign TypeError/Error thrown by attacker-controlled getters,
+// revoked proxies, frozen/sealed hosts, or throwing toString/Symbol.toPrimitive
+// coercions: every such read degrades to a fail-closed default (no-op
+// registration / property treated as absent) instead of throwing. Error-type
+// consistency: the only intentional throw from this module remains
+// dispatchEventW3C's TypeError for a primitive/null target and the rethrow of
+// the first listener exception after dispatch completes.
+// Coerce a listener/event `type` exactly once. Returns null (fail-closed:
+// callers make the operation a no-op) for Symbols — WebIDL DOMString
+// conversion rejects them — and for objects whose coercion throws. All other
+// values keep the historical String(value) behaviour (numbers, BigInt, and
+// objects with a working toString all keep working).
+function toEventType(value) {
+  if (typeof value === 'symbol') return null;
+  try {
+    return String(value);
+  } catch {
+    return null;
+  }
+}
+
+function safeGet(obj, key, fallback) {
+  try {
+    return obj[key];
+  } catch {
+    return fallback;
+  }
+}
+
+function safeHasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+function safeOwnDescriptor(obj, key) {
+  try {
+    return Object.getOwnPropertyDescriptor(obj, key);
+  } catch {
+    return undefined;
+  }
+}
+
+function isMapLike(value) {
+  try {
+    return value instanceof Map;
+  } catch {
+    return false;
+  }
+}
+
+function isSetLike(value) {
+  try {
+    return value instanceof Set;
+  } catch {
+    return false;
+  }
+}
+
+function safeArrayFrom(value) {
+  try {
+    return Array.from(value || []);
+  } catch {
+    return [];
+  }
+}
+
+function tryMarkRemoved(record) {
+  if (record && typeof record === 'object') {
+    try {
+      record.removed = true;
+    } catch { /* frozen/hostile record: collection removal still proceeds */ }
+  }
+}
+
+function markCollectionRemoved(col) {
+  for (const raw of safeArrayFrom(col)) tryMarkRemoved(raw);
+}
+
 function normalizeOptions(options) {
   if (typeof options === 'boolean') {
     return { capture: options, once: false, passive: false, signal: null };
   }
   if (options && typeof options === 'object') {
     return {
-      capture: !!options.capture,
-      once: !!options.once,
-      passive: !!options.passive,
-      signal: options.signal || null,
+      capture: !!safeGet(options, 'capture', false),
+      once: !!safeGet(options, 'once', false),
+      passive: !!safeGet(options, 'passive', false),
+      signal: safeGet(options, 'signal', null) || null,
     };
   }
   return { capture: false, once: false, passive: false, signal: null };
@@ -75,7 +158,7 @@ function normalizeOptions(options) {
 function isValidCallback(callback) {
   if (callback == null) return false;
   if (typeof callback === 'function') return true;
-  return typeof callback === 'object' && typeof callback.handleEvent === 'function';
+  return typeof callback === 'object' && typeof safeGet(callback, 'handleEvent', null) === 'function';
 }
 
 // Unified store resolution shared by add / remove / removeSpecificRecord (signal abort) /
@@ -84,31 +167,35 @@ function isValidCallback(callback) {
 //   target._handlers (Map or plain object), target[W3C_STORE] (Map).
 function resolveStore(target, create) {
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
-  if (target._listeners instanceof Map) return { kind: 'map', map: target._listeners, keyProp: null };
-  if (target.listeners instanceof Map) return { kind: 'map', map: target.listeners, keyProp: null };
-  if (target._handlers instanceof Map) return { kind: 'map', map: target._handlers, keyProp: null };
-  if (target[W3C_STORE] instanceof Map) return { kind: 'map', map: target[W3C_STORE], keyProp: null };
-  if (target._listeners && typeof target._listeners === 'object') {
-    return { kind: 'object', map: target._listeners, keyProp: '_listeners' };
+  const listeners = safeGet(target, '_listeners', undefined);
+  if (isMapLike(listeners)) return { kind: 'map', map: listeners, keyProp: null };
+  const listenersProp = safeGet(target, 'listeners', undefined);
+  if (isMapLike(listenersProp)) return { kind: 'map', map: listenersProp, keyProp: null };
+  const handlers = safeGet(target, '_handlers', undefined);
+  if (isMapLike(handlers)) return { kind: 'map', map: handlers, keyProp: null };
+  const w3cStore = safeGet(target, W3C_STORE, undefined);
+  if (isMapLike(w3cStore)) return { kind: 'map', map: w3cStore, keyProp: null };
+  if (listeners && typeof listeners === 'object') {
+    return { kind: 'object', map: listeners, keyProp: '_listeners' };
   }
-  if (target.listeners && typeof target.listeners === 'object') {
-    return { kind: 'object', map: target.listeners, keyProp: 'listeners' };
+  if (listenersProp && typeof listenersProp === 'object') {
+    return { kind: 'object', map: listenersProp, keyProp: 'listeners' };
   }
-  if (target._handlers && typeof target._handlers === 'object') {
-    return { kind: 'object', map: target._handlers, keyProp: '_handlers' };
+  if (handlers && typeof handlers === 'object') {
+    return { kind: 'object', map: handlers, keyProp: '_handlers' };
   }
   if (create) {
     const m = new Map();
-    if (target._listeners === undefined || target._listeners === null) {
+    if (listeners === undefined || listeners === null) {
       try {
         Object.defineProperty(target, '_listeners', { value: m, writable: true, configurable: true, enumerable: true });
         return { kind: 'map', map: m, keyProp: null };
       } catch {
-        target[W3C_STORE] = m;
+        try { target[W3C_STORE] = m; } catch { return null; }
         return { kind: 'map', map: m, keyProp: null };
       }
     }
-    target[W3C_STORE] = m;
+    try { target[W3C_STORE] = m; } catch { return null; }
     return { kind: 'map', map: m, keyProp: null };
   }
   return null;
@@ -128,44 +215,73 @@ function getRawCollection(target, type, create) {
   const s = resolveStore(target, create);
   if (!s) return null;
   if (s.kind === 'map') {
-    let entry = s.map.get(type);
+    let entry;
+    try {
+      entry = s.map.get(type);
+    } catch {
+      return null;
+    }
     if (!entry && create) {
       entry = new Set();
-      s.map.set(type, entry);
+      try {
+        s.map.set(type, entry);
+      } catch {
+        return null;
+      }
     }
     return entry || null;
   }
   // Own-property reads only: '__proto__'/'constructor' types must not resolve
   // to inherited Object.prototype members (which silently swallowed records).
-  let entry = Object.prototype.hasOwnProperty.call(s.map, type) ? s.map[type] : undefined;
+  let entry = safeHasOwn(s.map, type) ? safeGet(s.map, type, undefined) : undefined;
   if (!entry && create) {
     entry = [];
-    Object.defineProperty(s.map, type, {
-      value: entry,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    try {
+      Object.defineProperty(s.map, type, {
+        value: entry,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {
+      return null;
+    }
   }
   return entry || null;
 }
 
 function pushToCollection(col, item) {
   if (!col) return;
-  if (col instanceof Set) { col.add(item); return; }
-  if (Array.isArray(col)) { col.push(item); return; }
-  if (typeof col.add === 'function') { col.add(item); return; }
+  if (isSetLike(col)) {
+    try { col.add(item); } catch { /* hostile collection */ }
+    return;
+  }
+  if (Array.isArray(col)) {
+    try { col.push(item); } catch { /* frozen array */ }
+    return;
+  }
+  const add = safeGet(col, 'add', null);
+  if (typeof add === 'function') {
+    try { add.call(col, item); } catch { /* hostile collection */ }
+  }
 }
 
 function deleteFromCollection(col, raw) {
   if (!col) return;
-  if (col instanceof Set || (typeof col.delete === 'function' && typeof col !== 'string')) {
-    col.delete(raw);
+  if (isSetLike(col)) {
+    try { col.delete(raw); } catch { /* hostile collection */ }
+    return;
+  }
+  const del = typeof col !== 'string' ? safeGet(col, 'delete', null) : null;
+  if (typeof del === 'function') {
+    try { del.call(col, raw); } catch { /* hostile collection */ }
     return;
   }
   if (Array.isArray(col)) {
     const idx = col.indexOf(raw);
-    if (idx !== -1) col.splice(idx, 1);
+    if (idx !== -1) {
+      try { col.splice(idx, 1); } catch { /* frozen array */ }
+    }
   }
 }
 
@@ -178,14 +294,16 @@ function normalizeRecordEntry(raw) {
     return { handler: raw, capture: false, once: false, passive: false, external: true };
   }
   if (raw && typeof raw === 'object') {
+    const handler = safeGet(raw, 'handler', undefined);
+    const seq = safeGet(raw, '__w3cAddedSeq', undefined);
     return {
       record: raw,
-      handler: raw.handler !== undefined ? raw.handler : (raw.callback !== undefined ? raw.callback : raw.listener),
-      capture: !!raw.capture,
-      once: !!raw.once,
-      passive: !!raw.passive,
-      removed: raw.removed === true,
-      addedSeq: raw.__w3cAddedSeq !== undefined ? raw.__w3cAddedSeq : 0,
+      handler: handler !== undefined ? handler : (safeGet(raw, 'callback', undefined) !== undefined ? safeGet(raw, 'callback', undefined) : safeGet(raw, 'listener', undefined)),
+      capture: !!safeGet(raw, 'capture', false),
+      once: !!safeGet(raw, 'once', false),
+      passive: !!safeGet(raw, 'passive', false),
+      removed: safeGet(raw, 'removed', false) === true,
+      addedSeq: typeof seq === 'number' ? seq : 0,
       external: false,
     };
   }
@@ -198,8 +316,8 @@ function entriesOfType(target, type) {
 
 function iterableToArray(store) {
   if (!store) return [];
-  if (store instanceof Set || Array.isArray(store)) return Array.from(store);
-  if (typeof store !== 'string' && typeof store[Symbol.iterator] === 'function') return Array.from(store);
+  if (isSetLike(store) || Array.isArray(store)) return safeArrayFrom(store);
+  if (typeof store !== 'string' && typeof safeGet(store, Symbol.iterator, null) === 'function') return safeArrayFrom(store);
   return [store];
 }
 
@@ -219,10 +337,20 @@ const ON_HANDLER_RECORDS = new WeakMap(); // node -> Map<propName, { record, han
 const ON_ACCESSOR_FLAG = Symbol('audit.w3cOnAccessor');
 
 function getOnRegistry(node, create) {
-  let m = ON_HANDLER_RECORDS.get(node);
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return undefined;
+  let m;
+  try {
+    m = ON_HANDLER_RECORDS.get(node);
+  } catch {
+    return undefined;
+  }
   if (!m && create) {
     m = new Map();
-    ON_HANDLER_RECORDS.set(node, m);
+    try {
+      ON_HANDLER_RECORDS.set(node, m);
+    } catch {
+      return undefined;
+    }
   }
   return m;
 }
@@ -251,6 +379,7 @@ function installOnAccessor(node, propName) {
 
 function applyOnHandlerValue(node, propName, value) {
   const reg = getOnRegistry(node, true);
+  if (!reg) return;
   const type = propName.slice(2);
   let entry = reg.get(propName);
   if (!entry) {
@@ -268,8 +397,8 @@ function applyOnHandlerValue(node, propName, value) {
     return;
   }
   entry.handler = cb;
-  if (entry.record && !entry.record.removed) {
-    entry.record.handler = cb; // keep original list position
+  if (entry.record && safeGet(entry.record, 'removed', false) !== true) {
+    try { entry.record.handler = cb; } catch { /* frozen record */ }
     return;
   }
   // Previously null/removed: append as a new listener at current position.
@@ -288,9 +417,11 @@ function applyOnHandlerValue(node, propName, value) {
 }
 
 export function setOnEventHandler(target, type, callback) {
-  if (!target) return;
-  const propName = 'on' + String(type);
-  ensureOnHandlerSynced(target, String(type));
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  const typeStr = toEventType(type);
+  if (typeStr === null) return;
+  const propName = 'on' + typeStr;
+  ensureOnHandlerSynced(target, typeStr);
   applyOnHandlerValue(target, propName, callback);
 }
 
@@ -300,16 +431,16 @@ function ensureOnHandlerSynced(node, type) {
   const reg = getOnRegistry(node, false);
   if (reg && reg.has(propName)) {
     // Already backed by our accessor (or managed record).
-    const desc = Object.getOwnPropertyDescriptor(node, propName);
+    const desc = safeOwnDescriptor(node, propName);
     if (desc && typeof desc.get === 'function') return;
   }
   let value = undefined;
-  const ownDesc = Object.getOwnPropertyDescriptor(node, propName);
+  const ownDesc = safeOwnDescriptor(node, propName);
   if (ownDesc) {
     if (typeof ownDesc.get === 'function' && ownDesc[ON_ACCESSOR_FLAG]) return;
     value = 'value' in ownDesc ? ownDesc.value : undefined;
   } else {
-    value = node[propName];
+    value = safeGet(node, propName, undefined);
   }
   const cb = isValidCallback(value) ? value : null;
   const entry = { record: null, handler: cb };
@@ -327,25 +458,29 @@ function ensureOnHandlerSynced(node, type) {
     insertListenerRecord(node, type, record);
     entry.record = record;
   }
-  getOnRegistry(node, true).set(propName, entry);
+  const reg2 = getOnRegistry(node, true);
+  if (!reg2) return;
+  reg2.set(propName, entry);
   installOnAccessor(node, propName);
 }
 
 export function addEventListenerW3C(target, type, callback, options) {
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
   if (!isValidCallback(callback)) return;
+  const typeStr = toEventType(type);
+  if (typeStr === null || typeStr === '') return;
   const opts = normalizeOptions(options);
-  if (opts.signal && opts.signal.aborted) return;
+  if (opts.signal && safeGet(opts.signal, 'aborted', false) === true) return;
 
   // Sync pre-existing `target['on'+type]` assignment BEFORE appending this listener,
   // so `el.onclick = fn1; el.addEventListener('click', fn2)` runs fn1 then fn2, while
   // `el.addEventListener('click', fn2); el.onclick = fn1` runs fn2 then fn1.
-  ensureOnHandlerSynced(target, String(type));
+  ensureOnHandlerSynced(target, typeStr);
 
-  const records = getRawCollection(target, type, true);
+  const records = getRawCollection(target, typeStr, true);
   if (!records) return;
 
-  for (const raw of Array.from(records)) {
+  for (const raw of safeArrayFrom(records)) {
     const r = normalizeRecordEntry(raw);
     if (!r || r.removed) continue;
     if (r.handler === callback && r.capture === opts.capture) {
@@ -362,13 +497,14 @@ export function addEventListenerW3C(target, type, callback, options) {
     removed: false,
     __w3cAddedSeq: ++globalListenerSeq,
   };
-  insertListenerRecord(target, type, record);
+  insertListenerRecord(target, typeStr, record);
 
-  if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+  const signalAdd = opts.signal ? safeGet(opts.signal, 'addEventListener', null) : null;
+  if (opts.signal && typeof signalAdd === 'function') {
     try {
-      opts.signal.addEventListener('abort', () => {
+      signalAdd.call(opts.signal, 'abort', () => {
         record.removed = true;
-        removeSpecificRecord(target, type, record);
+        removeSpecificRecord(target, typeStr, record);
       }, { once: true });
     } catch {
       // Signal without DOM EventTarget support: ignore.
@@ -378,7 +514,7 @@ export function addEventListenerW3C(target, type, callback, options) {
 
 function removeSpecificRecord(target, type, record) {
   if (!target) return;
-  if (record && typeof record === 'object') record.removed = true;
+  tryMarkRemoved(record);
   deleteFromCollection(getRawCollection(target, type, false), record);
   // Clean any on* bookkeeping pointing at this record.
   const reg = getOnRegistry(target, false);
@@ -391,15 +527,17 @@ function removeSpecificRecord(target, type, record) {
 
 export function removeEventListenerW3C(target, type, callback, options) {
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  const typeStr = toEventType(type);
+  if (typeStr === null) return;
   const opts = normalizeOptions(options);
-  const col = getRawCollection(target, type, false);
+  const col = getRawCollection(target, typeStr, false);
   if (!col) return;
-  for (const raw of Array.from(col)) {
+  for (const raw of safeArrayFrom(col)) {
     const r = normalizeRecordEntry(raw);
     if (!r || r.removed) continue;
     if (r.handler === callback && r.capture === opts.capture) {
-      if (r.record) r.record.removed = true;
-      if (typeof raw === 'object' && raw !== null) raw.removed = true;
+      if (r.record) tryMarkRemoved(r.record);
+      if (typeof raw === 'object' && raw !== null) tryMarkRemoved(raw);
       deleteFromCollection(col, raw);
       // Clear record reference in on* registry if this was the on* listener being removed
       // via explicit removeEventListener(type, el.onclick). Per DOM spec removeEventListener
@@ -407,7 +545,7 @@ export function removeEventListenerW3C(target, type, callback, options) {
       const reg = getOnRegistry(target, false);
       if (reg) {
         for (const [pn, entry] of reg) {
-          if (pn === 'on' + type && entry && entry.record === raw) entry.record = null;
+          if (pn === 'on' + typeStr && entry && entry.record === raw) entry.record = null;
         }
       }
       break;
@@ -416,32 +554,37 @@ export function removeEventListenerW3C(target, type, callback, options) {
 }
 
 export function removeAllListenersW3C(target, type) {
-  if (!target) return;
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  const typeStr = type === undefined ? undefined : toEventType(type);
+  if (type !== undefined && typeStr === null) return;
   const s = resolveStore(target, false);
   if (!s) return;
   if (s.kind === 'map') {
-    if (type !== undefined) {
-      const col = s.map.get(type);
-      if (col) for (const raw of Array.from(col)) if (raw && typeof raw === 'object') raw.removed = true;
-      s.map.delete(type);
+    if (typeStr !== undefined) {
+      let col = null;
+      try { col = s.map.get(typeStr); } catch { col = null; }
+      markCollectionRemoved(col);
+      try { s.map.delete(typeStr); } catch { /* hostile store */ }
     } else {
-      for (const col of s.map.values()) for (const raw of Array.from(col || [])) if (raw && typeof raw === 'object') raw.removed = true;
-      s.map.clear();
+      let cols = [];
+      try { cols = safeArrayFrom(s.map.values()); } catch { cols = []; }
+      for (const col of cols) markCollectionRemoved(col);
+      try { s.map.clear(); } catch { /* hostile store */ }
     }
   } else {
-    const types = type !== undefined ? [type] : Object.keys(s.map);
+    const types = typeStr !== undefined ? [typeStr] : safeArrayFrom(safeGet(s, 'map', null) ? Object.keys(s.map) : []);
     for (const t of types) {
       // Own-property reads only (same rule as getRawCollection): inherited
       // collections belong to the store's prototype, not to this target.
-      const col = Object.prototype.hasOwnProperty.call(s.map, t) ? s.map[t] : undefined;
-      if (col) for (const raw of Array.from(col || [])) if (raw && typeof raw === 'object') raw.removed = true;
-      delete s.map[t];
+      const col = safeHasOwn(s.map, t) ? safeGet(s.map, t, undefined) : undefined;
+      markCollectionRemoved(col);
+      try { delete s.map[t]; } catch { /* frozen store */ }
     }
   }
   const reg = getOnRegistry(target, false);
   if (reg) {
     for (const [pn, entry] of reg) {
-      if (type === undefined || pn === 'on' + type) {
+      if (typeStr === undefined || pn === 'on' + typeStr) {
         if (entry) entry.record = null;
       }
     }
@@ -450,7 +593,7 @@ export function removeAllListenersW3C(target, type) {
 
 function defineField(obj, key, value) {
   try {
-    const ownDesc = Object.getOwnPropertyDescriptor(obj, key);
+    const ownDesc = safeOwnDescriptor(obj, key);
     if (ownDesc && ownDesc.writable) {
       obj[key] = value;
       return true;
@@ -469,12 +612,44 @@ function defineField(obj, key, value) {
 
 function parentOf(node) {
   if (!node) return null;
-  return node.parentElement || node.parentNode || null;
+  const parentElement = safeGet(node, 'parentElement', null);
+  if (parentElement) return parentElement;
+  const parentNode = safeGet(node, 'parentNode', null);
+  return parentNode || null;
+}
+
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeFilterNonNull(arr) {
+  const list = [];
+  let len = 0;
+  try {
+    len = arr.length;
+  } catch {
+    return list;
+  }
+  if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return list;
+  for (let i = 0; i < len; i += 1) {
+    let item;
+    try {
+      item = arr[i];
+    } catch {
+      continue;
+    }
+    if (item != null) list.push(item);
+  }
+  return list;
 }
 
 export function computeEventPath(target, pathNodes) {
-  if (Array.isArray(pathNodes)) {
-    const list = pathNodes.filter((n) => n != null);
+  if (safeIsArray(pathNodes)) {
+    const list = safeFilterNonNull(pathNodes);
     if (list.length === 0) return [target];
     const idx = list.lastIndexOf(target);
     if (idx !== -1) return list.slice(0, idx + 1);
@@ -482,7 +657,8 @@ export function computeEventPath(target, pathNodes) {
   }
   const chain = [target];
   let cur = parentOf(target);
-  const seen = new Set([target]);
+  const seen = new Set();
+  try { seen.add(target); } catch { /* unhashable target */ }
   while (cur && !seen.has(cur)) {
     seen.add(cur);
     chain.push(cur);
@@ -497,13 +673,15 @@ function readRecordMeta(raw) {
     return { handler: raw, capture: false, once: false, passive: false, removed: false, addedSeq: 0, raw };
   }
   if (raw && typeof raw === 'object') {
+    const handler = safeGet(raw, 'handler', undefined);
+    const seq = safeGet(raw, '__w3cAddedSeq', undefined);
     return {
-      handler: raw.handler !== undefined ? raw.handler : (raw.callback !== undefined ? raw.callback : raw.listener),
-      capture: !!raw.capture,
-      once: !!raw.once,
-      passive: !!raw.passive,
-      removed: raw.removed === true,
-      addedSeq: raw.__w3cAddedSeq !== undefined ? raw.__w3cAddedSeq : 0,
+      handler: handler !== undefined ? handler : (safeGet(raw, 'callback', undefined) !== undefined ? safeGet(raw, 'callback', undefined) : safeGet(raw, 'listener', undefined)),
+      capture: !!safeGet(raw, 'capture', false),
+      once: !!safeGet(raw, 'once', false),
+      passive: !!safeGet(raw, 'passive', false),
+      removed: safeGet(raw, 'removed', false) === true,
+      addedSeq: typeof seq === 'number' && Number.isFinite(seq) ? seq : 0,
       raw,
     };
   }
@@ -512,28 +690,33 @@ function readRecordMeta(raw) {
 
 function removeRecordByRef(node, type, raw) {
   if (!node) return;
-  if (raw && typeof raw === 'object') {
-    try { raw.removed = true; } catch { /* ignore */ }
-  }
+  tryMarkRemoved(raw);
   removeSpecificRecord(node, type, raw);
 }
 
 function isStillRegistered(node, type, raw) {
   if (!node) return false;
-  if (raw && typeof raw === 'object' && raw.removed === true) return false;
+  if (raw && typeof raw === 'object' && safeGet(raw, 'removed', false) === true) return false;
   const store = storeForType(node, type);
   if (!store) return false;
-  if (store instanceof Set) return store.has(raw);
-  if (Array.isArray(store)) return store.indexOf(raw) !== -1;
-  if (typeof store.has === 'function') return store.has(raw);
+  if (isSetLike(store)) {
+    try { return store.has(raw); } catch { return false; }
+  }
+  if (Array.isArray(store)) {
+    try { return store.indexOf(raw) !== -1; } catch { return false; }
+  }
+  const has = safeGet(store, 'has', null);
+  if (typeof has === 'function') {
+    try { return !!has.call(store, raw); } catch { return false; }
+  }
   return store === raw;
 }
 
 function invokeListener(callback, currentTarget, event) {
   if (typeof callback === 'function') {
     callback.call(currentTarget, event);
-  } else if (callback && typeof callback.handleEvent === 'function') {
-    callback.handleEvent.call(callback, event);
+  } else if (callback && typeof safeGet(callback, 'handleEvent', null) === 'function') {
+    safeGet(callback, 'handleEvent').call(callback, event);
   }
 }
 
@@ -541,8 +724,11 @@ export function dispatchEventW3C(target, event, pathNodes) {
   if (target == null || (typeof target !== 'object' && typeof target !== 'function')) {
     throw new TypeError('dispatchEventW3C: target must be an object');
   }
-  const evt = event !== null && typeof event === 'object' ? event : { type: String(event || '') };
-  const type = evt.type !== undefined && evt.type !== null ? String(evt.type) : '';
+  const evt = event !== null && (typeof event === 'object' || typeof event === 'function')
+    ? event
+    : { type: toEventType(event || '') || '' };
+  const rawType = safeGet(evt, 'type', undefined);
+  const type = rawType !== undefined && rawType !== null ? (toEventType(rawType) || '') : '';
   if (!type) return true;
 
   const path = computeEventPath(target, pathNodes);
@@ -553,14 +739,14 @@ export function dispatchEventW3C(target, event, pathNodes) {
     if (node != null) ensureOnHandlerSynced(node, type);
   }
   // path is [root, ..., target] (target is always last).
-  const bubbles = evt.bubbles !== false;
-  const cancelable = evt.cancelable === true;
+  const bubbles = safeGet(evt, 'bubbles', undefined) !== false;
+  const cancelable = safeGet(evt, 'cancelable', undefined) === true;
 
   // Local propagation state per dispatch invocation (never leaked across dispatches).
   const state = {
     propagationStopped: false,
     immediateStopped: false,
-    defaultPrevented: !!evt.defaultPrevented,
+    defaultPrevented: !!safeGet(evt, 'defaultPrevented', false),
     passiveDepth: 0,
     active: true,
     firstListenerError: null,
@@ -571,14 +757,13 @@ export function dispatchEventW3C(target, event, pathNodes) {
   const savedDescriptors = new Map();
   const saveOwn = (key) => {
     if (!savedDescriptors.has(key)) {
-      savedDescriptors.set(key, Object.getOwnPropertyDescriptor(evt, key) || null);
+      savedDescriptors.set(key, safeOwnDescriptor(evt, key) || null);
     }
   };
 
-  const prevTarget = (() => { try { return evt.target; } catch { return undefined; } })();
   const savedMethods = new Map();
   for (const name of ['stopPropagation', 'stopImmediatePropagation', 'preventDefault', 'composedPath']) {
-    savedMethods.set(name, evt[name]);
+    savedMethods.set(name, safeGet(evt, name, undefined));
     saveOwn(name);
   }
 
@@ -663,7 +848,7 @@ export function dispatchEventW3C(target, event, pathNodes) {
       if (meta.addedSeq > nodeStartSeq) continue;
 
       // Liveness check for external stores or records removed earlier in this loop.
-      if (raw && typeof raw === 'object' && raw.removed === true) continue;
+      if (raw && typeof raw === 'object' && safeGet(raw, 'removed', false) === true) continue;
       if (!isStillRegistered(node, type, raw)) continue;
 
       if (meta.once) {
@@ -753,10 +938,10 @@ export function dispatchEventW3C(target, event, pathNodes) {
     defineField(evt, 'currentTarget', null);
     defineField(evt, 'eventPhase', EVENT_NONE);
     defineField(evt, 'cancelBubble', false);
-    if ('propagationStopped' in evt) {
+    if (safeOwnDescriptor(evt, 'propagationStopped')) {
       try { evt.propagationStopped = false; } catch { /* read-only */ }
     }
-    if ('immediatePropagationStopped' in evt) {
+    if (safeOwnDescriptor(evt, 'immediatePropagationStopped')) {
       try { evt.immediatePropagationStopped = false; } catch { /* read-only */ }
     }
   }
@@ -767,8 +952,9 @@ export function dispatchEventW3C(target, event, pathNodes) {
 // Create a minimal pure-JS event-target node wired to addEventListenerW3C / dispatchEventW3C.
 // Useful for pure Node tests and adapter harnesses.
 export function createEventTargetNode(tagName = 'div', options = {}) {
+  const safeTag = toEventType(tagName);
   const node = {
-    tagName: String(tagName).toUpperCase(),
+    tagName: (safeTag === null ? 'DIV' : safeTag).toUpperCase(),
     nodeType: 1,
     parentElement: null,
     parentNode: null,
@@ -780,11 +966,14 @@ export function createEventTargetNode(tagName = 'div', options = {}) {
     removeEventListener(type, callback, opts) { removeEventListenerW3C(this, type, callback, opts); },
     dispatchEvent(event, pathNodes) { return dispatchEventW3C(this, event, pathNodes); },
   };
-  if (options.parent) {
-    node.parentElement = options.parent;
-    node.parentNode = options.parent;
-    if (!Array.isArray(options.parent._children)) options.parent._children = [];
-    options.parent._children.push(node);
+  const parent = options && typeof options === 'object' ? safeGet(options, 'parent', null) : null;
+  if (parent) {
+    node.parentElement = parent;
+    node.parentNode = parent;
+    try {
+      if (!Array.isArray(parent._children)) parent._children = [];
+      parent._children.push(node);
+    } catch { /* frozen parent: linkage above still holds */ }
   }
   return node;
 }

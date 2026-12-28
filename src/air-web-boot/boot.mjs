@@ -386,7 +386,7 @@ import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
-import { collectRootNodeIds, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
+import { collectRootNodeIds, evidenceBelowPrefixCount, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, rootProppedBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -4166,9 +4166,48 @@ export function createAirGameBoot(input = {}) {
             if (!aligned) return null;
           }
         }
-        const rootPrefix = rootBackgroundPrefixCount(items, rootIds);
-        const veil = fullViewportVeilCount(items, rootIds, instances);
-        const prefix = rootPrefix + veil;
+        let prefix = rootBackgroundPrefixCount(items, rootIds)
+          + fullViewportVeilCount(items, rootIds, instances);
+        if (prefix <= 0) {
+          // M1164: the same foreign-id shape planPresentSplit repairs for
+          // whole-plan draws (clash: plan roots 811/867 vs boot doc roots)
+          // only earns a buffered-segment split when the evidence run is
+          // followed by a translucent full-viewport veil — the clash
+          // [root bg][root bg][vignette] shape. The veil's packed alpha is
+          // read at the run's end INSIDE the buffered space: a run that
+          // extends to/past the buffered boundary leaves no in-segment veil
+          // to distinguish it from ordinary leading UI (M971 sheep shape),
+          // so the legacy drain-before-plan fallback stands there.
+          // Only a genuine segmented-runtime draw may earn this split: its
+          // segment view carries the segment's backdropBlurs mirror (segment
+          // 0 always closes at a backdrop run). Hand-made cumulative shapes
+          // without backdrop evidence keep the legacy fallback (M971).
+          const hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
+            || (packedArg && Array.isArray(packedArg.backdropBlurs) && packedArg.backdropBlurs.length > 0);
+          if (!hasBackdropEvidence) return null;
+          const propped = rootProppedBackgroundPrefixCount(items, instances);
+          if (propped <= 0 || propped >= buffered) return null;
+          const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
+          if (hasKnownIds) {
+            const next = items[propped];
+            if (!next || typeof next !== 'object') return null;
+            if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') return null;
+            if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') return null;
+            const firstRect = Array.isArray(items[0]?.rect) ? items[0].rect : null;
+            if (!firstRect || firstRect.length < 4 || !(firstRect[2] > 0) || !(firstRect[3] > 0)) return null;
+            const viewport = firstRect;
+            // Translucent check via the packed alpha slot (offset 19), same
+            // evidence planPresentSplit uses for the whole-plan shape.
+            const base = propped * INSTANCE_STRIDE_FLOATS;
+            const nextAlpha = instances && base + 19 < instances.length
+              ? Number(instances[base + 19])
+              : (Array.isArray(next.color) && typeof next.color[3] === 'number' ? next.color[3] : 1);
+            if (!Number.isFinite(nextAlpha) || nextAlpha <= 0 || nextAlpha >= 1) return null;
+            const rect = Array.isArray(next.rect) ? next.rect : null;
+            if (!rect || rect[0] !== viewport[0] || rect[1] !== viewport[1] || rect[2] < viewport[2] || rect[3] < viewport[3]) return null;
+          }
+          prefix = propped;
+        }
         if (prefix <= 0 || prefix > buffered) return null;
         return { prefix, total: buffered };
       } catch {
@@ -4254,8 +4293,7 @@ export function createAirGameBoot(input = {}) {
         if (!instances) return null;
         const buffered = leadingBufferedCount(planArg);
         if (buffered <= 0) return null;
-        const prefix = rootBackgroundPrefixCount(items, rootIds)
-          + fullViewportVeilCount(items, rootIds, instances);
+        const prefix = evidenceBelowPrefixCount(items, instances, rootIds);
         // M1066: with a verified cumulative lead from this tick's segment 0,
         // draw only the packed range [start..buffered) not yet emitted. The
         // slice end is `buffered` (never items.length when buffered < total),
@@ -4354,8 +4392,7 @@ export function createAirGameBoot(input = {}) {
           const buffered = leadingBufferedCount(planArg);
           const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
           if (buffered > 0 && instances) {
-            const prefix = rootBackgroundPrefixCount(planArg.items, rootIds)
-              + fullViewportVeilCount(planArg.items, rootIds, instances);
+            const prefix = evidenceBelowPrefixCount(planArg.items, instances, rootIds);
             if (buffered <= prefix) return { drawCalls: 0, instanceCount: 0 };
             if (buffered < planArg.items.length || prefix > 0) {
               const view = sliceDrawPlanView(planArg, packedArg, prefix, buffered);
@@ -6168,6 +6205,18 @@ export function createAirGameBoot(input = {}) {
           try {
             const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
             backdropCount = collectBackdropBlurItems(planLike).length;
+            // M1164: post-draw ctx.plan may be the segment DRAW VIEW whose
+            // items already exclude backdrop-blur items while the full-plan
+            // `backdropBlurs` mirror still carries them; collectBackdropBlurItems
+            // prefers items and reads 0 there, so also count the mirror.
+            if (backdropCount === 0) {
+              const mirrors = [planLike, ctx];
+              for (const src of mirrors) {
+                if (src && Array.isArray(src.backdropBlurs)) {
+                  backdropCount = Math.max(backdropCount, collectBackdropBlurItems(src.backdropBlurs).length);
+                }
+              }
+            }
           } catch {
             backdropCount = 0;
           }
@@ -6218,6 +6267,21 @@ export function createAirGameBoot(input = {}) {
         try {
           const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
           backdropCount = collectBackdropBlurItems(planLike).length;
+          // M1164: break the circular snapshot gate. The first snapshot()
+          // probe carries the FULL plan, whose `items` may already be the
+          // draw view (backdrop items excluded) while the plan's
+          // `backdropBlurs` mirror still proves backdrop work exists.
+          // collectBackdropBlurItems prefers items and reads 0 there, so
+          // mirror evidence must forward too — otherwise segmentation never
+          // engages and ctx.backdropItems never materialises.
+          if (backdropCount === 0) {
+            const mirrors = [planLike, ctx];
+            for (const src of mirrors) {
+              if (src && Array.isArray(src.backdropBlurs)) {
+                backdropCount = Math.max(backdropCount, collectBackdropBlurItems(src.backdropBlurs).length);
+              }
+            }
+          }
           const segmentItems = ctx && typeof ctx === 'object' && Array.isArray(ctx.backdropItems)
             ? ctx.backdropItems.length
             : 0;

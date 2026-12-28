@@ -193,6 +193,20 @@ test('invariant H9: hostile views/proxies around bytes become BAD_INPUT', () => 
   assertBadInput(() => toByteView(proxyU8));
 });
 
+test('invariant H10: cross-realm typed-array views normalize without global instanceof', () => {
+  const ctx = vm.createContext({});
+  const foreignU8 = vm.runInContext('(()=>{ const b=new Uint8Array([65,66]); return b; })()', ctx);
+  assert.equal(foreignU8 instanceof Uint8Array, false, 'fixture must be a foreign-realm view');
+  assert.equal(decodeUtf8(foreignU8), 'AB');
+  assert.deepEqual([...toByteView(foreignU8)], [65, 66]);
+  const foreignU16 = vm.runInContext('(()=>{ const b=new Uint16Array([0x4241]); return b; })()', ctx);
+  assert.equal(decodeUtf8(foreignU16), 'AB');
+  // Tag spoofs and plain objects with a faked Uint8Array tag stay BAD_INPUT.
+  const fake = { BYTES_PER_ELEMENT: 1, byteLength: 1, length: 1 };
+  Object.defineProperty(fake, Symbol.toStringTag, { value: 'Uint8Array' });
+  assertBadInput(() => toByteView(fake));
+});
+
 test('regression: valid inputs still round-trip exactly', () => {
   assert.equal(decodeUtf8(encodeUtf8('Hello')), 'Hello');
   assert.equal(decodeUtf8(encodeUtf8('中文测试😀')), '中文测试😀');

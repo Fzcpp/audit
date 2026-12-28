@@ -63,42 +63,91 @@ export const DEFAULT_ATLAS_PAGE_SIZE = 1024;
 const MAX_SIZE_BUCKET = 0x3fffffff;
 
 export function quantizeSizeBucketPx(sizePx, quantum = 0.5) {
-  const value = Number(sizePx);
+  const value = safeNumber(sizePx);
   if (!Number.isFinite(value) || value <= 0) return 0;
-  const q = Number(quantum);
+  const q = safeNumber(quantum);
   const step = Number.isFinite(q) && q > 0 ? q : 0.5;
   return Math.max(1, Math.min(MAX_SIZE_BUCKET, Math.round(value / step)));
 }
 
 export function makeGlyphAtlasKey(fontKeyId, codePoint, sizeBucketPx = 0, subkey = '') {
-  return `${String(fontKeyId)}|${Number(codePoint)}|${Number(sizeBucketPx)}|${String(subkey)}`;
+  const cpValue = safeNumber(codePoint);
+  const cpSegment = Number.isFinite(cpValue)
+    ? String(cpValue === 0 ? 0 : cpValue)
+    : escapeKeySegment(safeString(codePoint));
+  const bucketValue = safeNumber(sizeBucketPx);
+  const bucketSegment = Number.isFinite(bucketValue) ? String(bucketValue === 0 ? 0 : bucketValue) : '0';
+  return `${escapeKeySegment(safeString(fontKeyId))}|${cpSegment}|${bucketSegment}|${escapeKeySegment(normalizeSubkey(subkey))}`;
 }
 
 export function glyphAtlasBatchKey(atlasPage, options = {}) {
-  const page = requireNonNegativeInt(atlasPage, 'atlasPage');
-  if (page > 0xffff) throw new RangeError(`atlasPage must fit texBinding[0..15] (0..65535), got ${page}`);
-  return packBatchKey({
-    programKind: options.programKind !== undefined ? options.programKind : PROGRAM_KIND.TEX_B,
-    samplerMode: options.samplerMode !== undefined ? options.samplerMode : SAMPLER_MODE.TEXTURE_2D,
-    targetId: options.targetId !== undefined ? options.targetId : 0,
-    blendState: options.blendState !== undefined ? options.blendState : 0,
-    scissorId: options.scissorId !== undefined ? options.scissorId : 0,
-    fragVariant: options.fragVariant !== undefined ? options.fragVariant : 0,
-    clipSetId: options.clipSetId !== undefined ? options.clipSetId : 0,
-    texBinding: page,
-    auxTexId: options.auxTexId !== undefined ? options.auxTexId : 0,
-  });
+  try {
+    const page = requireNonNegativeInt(atlasPage, 'atlasPage');
+    if (page > 0xffff) throw new RangeError(`atlasPage must fit texBinding[0..15] (0..65535), got ${page}`);
+    return packBatchKey({
+      programKind: options.programKind !== undefined ? options.programKind : PROGRAM_KIND.TEX_B,
+      samplerMode: options.samplerMode !== undefined ? options.samplerMode : SAMPLER_MODE.TEXTURE_2D,
+      targetId: options.targetId !== undefined ? options.targetId : 0,
+      blendState: options.blendState !== undefined ? options.blendState : 0,
+      scissorId: options.scissorId !== undefined ? options.scissorId : 0,
+      fragVariant: options.fragVariant !== undefined ? options.fragVariant : 0,
+      clipSetId: options.clipSetId !== undefined ? options.clipSetId : 0,
+      texBinding: page,
+      auxTexId: options.auxTexId !== undefined ? options.auxTexId : 0,
+    });
+  } catch (err) {
+    throw guardedInputError(err, 'glyphAtlasBatchKey');
+  }
 }
 
 function requireNonNegativeInt(value, label) {
   if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${value}`);
+    throw new RangeError(`${label}: expected non-negative integer, got ${formatForError(value)}`);
   }
   return value;
 }
 
 function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function safeString(value, fallback = '') {
+  try { return String(value); } catch { return fallback; }
+}
+
+function safeNumber(value) {
+  try { return Number(value); } catch { return NaN; }
+}
+
+function formatForError(value) {
+  try { return String(value); } catch { return typeof value; }
+}
+
+function normalizeBucket(value) {
+  const n = safeNumber(value);
+  return Number.isFinite(n) ? (n === 0 ? 0 : n) : 0;
+}
+
+function normalizeSubkey(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return '';
+}
+
+function escapeKeySegment(text) {
+  return text.replace(/%/g, '%25').replace(/\|/g, '%7C');
+}
+
+function unescapeKeySegment(segment) {
+  return segment.replace(/%7C/g, '|').replace(/%25/g, '%');
+}
+
+function guardedInputError(err, label) {
+  if (err instanceof RangeError || err instanceof TypeError) return err;
+  let detail;
+  try { detail = err && err.message ? err.message : String(err); } catch { detail = 'unreadable input'; }
+  return new TypeError(`${label}: unreadable input (${detail})`);
 }
 
 const REPLACEMENT_CODE_POINT = 0xfffd;
@@ -228,15 +277,16 @@ function applyUvPartsToRecord(record, parts, defaultTexWidth, defaultTexHeight) 
   if (parts.texMode !== undefined && Number.isFinite(Number(parts.texMode))) record.texMode = Number(parts.texMode);
   if (parts.texSubFlags !== undefined && Number.isFinite(Number(parts.texSubFlags))) record.texSubFlags = Number(parts.texSubFlags);
   if (parts.tintable !== undefined) record.tintable = Boolean(parts.tintable);
-  if (parts.cx0 !== undefined) record.cx0 = Number(parts.cx0);
-  if (parts.cy0 !== undefined) record.cy0 = Number(parts.cy0);
-  if (parts.cx1 !== undefined) record.cx1 = Number(parts.cx1);
-  if (parts.cy1 !== undefined) record.cy1 = Number(parts.cy1);
+  const cxKeys = ['cx0', 'cy0', 'cx1', 'cy1'];
+  const cxRaw = [parts.cx0, parts.cy0, parts.cx1, parts.cy1];
+  for (let i = 0; i < 4; i += 1) {
+    if (cxRaw[i] !== undefined && Number.isFinite(safeNumber(cxRaw[i]))) record[cxKeys[i]] = safeNumber(cxRaw[i]);
+  }
   if (parts.clamp && typeof parts.clamp.length === 'number' && parts.clamp.length >= 4) {
-    record.cx0 = Number(parts.clamp[0]);
-    record.cy0 = Number(parts.clamp[1]);
-    record.cx1 = Number(parts.clamp[2]);
-    record.cy1 = Number(parts.clamp[3]);
+    for (let i = 0; i < 4; i += 1) {
+      const n = safeNumber(parts.clamp[i]);
+      if (Number.isFinite(n)) record[cxKeys[i]] = n;
+    }
   }
 }
 
@@ -251,6 +301,7 @@ export class GlyphAtlasTable {
     this.maxPages = options.maxPages !== undefined
       ? requireNonNegativeInt(options.maxPages, 'maxPages')
       : (options.maxAtlasPages !== undefined ? requireNonNegativeInt(options.maxAtlasPages, 'maxAtlasPages') : 0x10000);
+    this.maxPages = Math.min(this.maxPages, 0x10000);
     this.atlasPageSize = finiteOr(Number(options.atlasPageSize !== undefined ? options.atlasPageSize : options.pageSize), DEFAULT_ATLAS_PAGE_SIZE);
     this.atlasWidth = finiteOr(Number(options.atlasWidth !== undefined ? options.atlasWidth : options.texWidth), this.atlasPageSize);
     this.atlasHeight = finiteOr(Number(options.atlasHeight !== undefined ? options.atlasHeight : options.texHeight), this.atlasPageSize);
@@ -288,7 +339,7 @@ export class GlyphAtlasTable {
   }
 
   get records() {
-    return this._records;
+    return this._records.slice();
   }
 
   get epoch() {
@@ -327,7 +378,7 @@ export class GlyphAtlasTable {
   }
 
   _bucketOfValue(v) {
-    return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    return normalizeBucket(v);
   }
 
   _parseLookupArgs(a, b, c, d) {
@@ -336,18 +387,18 @@ export class GlyphAtlasTable {
       let cp = a.codePoint !== undefined ? a.codePoint : (a.cp !== undefined ? a.cp : (a.ch !== undefined ? a.ch : a.glyphId));
       const hasGlyphKeyOnly = a.glyphKey !== undefined && a.codePoint === undefined && a.cp === undefined && a.ch === undefined && a.glyphId === undefined;
       const keyCp = hasGlyphKeyOnly ? a.glyphKey : normalizeCodePointOrKey(cp);
-      const bucket = a.sizeBucketPx !== undefined ? a.sizeBucketPx : (a.sizeBucket !== undefined ? a.sizeBucket : (a.fontSizePx !== undefined ? this.sizeBucketOf(a.fontSizePx) : this._bucketOfValue(b)));
-      const subkey = a.subkey !== undefined ? a.subkey : (a.variantKey || '');
-      return [fk, keyCp, bucket || 0, subkey, a.atlasPage];
+      const bucket = a.sizeBucketPx !== undefined ? normalizeBucket(a.sizeBucketPx) : (a.sizeBucket !== undefined ? normalizeBucket(a.sizeBucket) : (a.fontSizePx !== undefined ? this.sizeBucketOf(a.fontSizePx) : this._bucketOfValue(b)));
+      const subkey = a.subkey !== undefined ? normalizeSubkey(a.subkey) : normalizeSubkey(a.variantKey || '');
+      return [fk, keyCp, bucket, subkey, a.atlasPage];
     }
     if (b === undefined && (typeof a === 'number' || typeof a === 'string')) {
       const cp = normalizeCodePointOrKey(a);
-      return [this.defaultFontKeyId, cp, this._bucketOfValue(c), typeof d === 'string' ? d : '', undefined];
+      return [this.defaultFontKeyId, cp, this._bucketOfValue(c), normalizeSubkey(d), undefined];
     }
     const fk = a !== undefined ? a : this.defaultFontKeyId;
     const keyCp = normalizeCodePointOrKey(b);
     const bucket = this._bucketOfValue(c);
-    const subkey = typeof d === 'string' ? d : '';
+    const subkey = normalizeSubkey(d);
     return [fk, keyCp, bucket, subkey, undefined];
   }
 
@@ -491,6 +542,10 @@ export class GlyphAtlasTable {
   }
 
   pageCount(atlasPage) {
+    if (atlasPage === undefined || atlasPage === null) {
+      throw new RangeError('atlasPage: expected non-negative integer, got undefined');
+    }
+    requireNonNegativeInt(atlasPage, 'atlasPage');
     return this._pageCounts.get(atlasPage) || 0;
   }
 
@@ -518,12 +573,13 @@ export class GlyphAtlasTable {
         rawCp = input.codePoint !== undefined ? input.codePoint : parsed.cp;
         if (input.fontKeyId === undefined) fk = parsed.fk;
         if (input.sizeBucketPx === undefined) bucket = parsed.bucket;
+        if (input.subkey === undefined && parsed.subkey !== '') subkey = parsed.subkey;
       }
       if (rawCp === undefined) rawCp = input.codePoint !== undefined ? input.codePoint : (input.cp !== undefined ? input.cp : (input.ch !== undefined ? input.ch : (input.glyphId !== undefined && input.glyphKey === undefined ? input.glyphId : undefined)));
       if (input.sizeBucketPx !== undefined) bucket = input.sizeBucketPx;
       else if (input.sizeBucket !== undefined) bucket = input.sizeBucket;
       else if (bucket === 0 && input.fontSizePx !== undefined) bucket = this.sizeBucketOf(input.fontSizePx);
-      subkey = input.subkey !== undefined ? input.subkey : (input.variantKey || '');
+      subkey = input.subkey !== undefined ? normalizeSubkey(input.subkey) : (input.variantKey !== undefined ? normalizeSubkey(input.variantKey || '') : subkey);
       explicitPage = input.atlasPage !== undefined ? input.atlasPage : (input.page !== undefined && Number.isInteger(input.page) ? input.page : undefined);
       pageLimit = input.pageLimit !== undefined ? input.pageLimit : input.maxOnPage;
       parts = extractUvParts(input);
@@ -535,8 +591,8 @@ export class GlyphAtlasTable {
       if (input.codePoint !== undefined || input.cp !== undefined || input.ch !== undefined) {
         rawCp = input.codePoint !== undefined ? input.codePoint : (input.cp !== undefined ? input.cp : input.ch);
       }
-      bucket = input.sizeBucketPx !== undefined ? input.sizeBucketPx : (typeof c === 'number' ? c : (input.fontSizePx !== undefined ? this.sizeBucketOf(input.fontSizePx) : 0));
-      subkey = input.subkey !== undefined ? input.subkey : (typeof c === 'string' ? c : '');
+      bucket = input.sizeBucketPx !== undefined ? input.sizeBucketPx : (c != null ? normalizeBucket(c) : (input.fontSizePx !== undefined ? this.sizeBucketOf(input.fontSizePx) : 0));
+      subkey = input.subkey !== undefined ? normalizeSubkey(input.subkey) : normalizeSubkey(c);
       glyphKey = input.glyphKey;
       explicitPage = input.atlasPage !== undefined ? input.atlasPage : (input.page !== undefined && Number.isInteger(input.page) ? input.page : undefined);
       pageLimit = input.pageLimit !== undefined ? input.pageLimit : input.maxOnPage;
@@ -548,22 +604,23 @@ export class GlyphAtlasTable {
       if (c != null && typeof c === 'object') {
         parts = extractUvParts(c);
         if (d != null && typeof d === 'object') parts = Object.assign(parts, extractUvParts(d));
-        bucket = parts.sizeBucketPx !== undefined ? parts.sizeBucketPx : 0;
+        bucket = parts.sizeBucketPx !== undefined ? parts.sizeBucketPx : (parts.sizeBucket !== undefined ? parts.sizeBucket : 0);
+        if (d !== undefined && (d == null || typeof d !== 'object')) subkey = normalizeSubkey(d);
       } else {
-        bucket = typeof c === 'number' ? c : 0;
+        bucket = c != null ? normalizeBucket(c) : 0;
         parts = d != null && typeof d === 'object' ? extractUvParts(d) : {};
         if (e != null && typeof e === 'object') parts = Object.assign(parts, extractUvParts(e));
-        if (typeof d === 'string') subkey = d;
+        if (d !== undefined && (d == null || typeof d !== 'object')) subkey = normalizeSubkey(d);
       }
-      if (parts.subkey !== undefined) subkey = parts.subkey;
+      if (parts.subkey !== undefined) subkey = normalizeSubkey(parts.subkey);
       if (parts.fontKeyId !== undefined) fk = parts.fontKeyId;
       glyphKey = d && typeof d === 'object' ? d.glyphKey : (e && typeof e === 'object' ? e.glyphKey : undefined);
       explicitPage = d && typeof d === 'object' && d.atlasPage !== undefined ? d.atlasPage : (e && typeof e === 'object' ? e.atlasPage : undefined);
       pageLimit = d && typeof d === 'object' ? d.pageLimit : (e && typeof e === 'object' ? e.pageLimit : undefined);
     }
 
-    bucket = Number(bucket) || 0;
-    subkey = subkey || '';
+    bucket = normalizeBucket(bucket);
+    subkey = normalizeSubkey(subkey);
     const keyCp = glyphKey !== undefined && glyphKey !== null && (rawCp === undefined || typeof normalizeCodePointOrKey(rawCp) === 'string')
       ? glyphKey
       : normalizeCodePointOrKey(rawCp);
@@ -681,7 +738,7 @@ export class GlyphAtlasTable {
   }
 
   _incrementPage(page) {
-    this._pageCounts.set(page, this.pageCount(page) + 1);
+    this._pageCounts.set(page, (this._pageCounts.get(page) || 0) + 1);
   }
 
   registerOrLookup(a, b, c, d) {
@@ -794,25 +851,38 @@ export class GlyphAtlasTable {
   registerBatch(entries) {
     const out = [];
     if (!entries) return out;
-    const list = typeof entries !== 'string' && typeof entries[Symbol.iterator] === 'function' ? entries : Object.values(entries);
+    if (typeof entries === 'string' || typeof entries === 'number' || typeof entries === 'boolean' || typeof entries === 'bigint' || typeof entries === 'symbol') return out;
+    let list;
+    try {
+      list = typeof entries[Symbol.iterator] === 'function' ? entries : Object.values(entries);
+    } catch (err) {
+      throw guardedInputError(err, 'registerBatch');
+    }
     for (const item of list) {
+      if (item == null) continue;
+      let r;
       if (Array.isArray(item)) {
-        const r = this.register(item[0], item[1], item[2], item[3]);
-        out.push(r.record);
+        r = this.register(item[0], item[1], item[2], item[3]);
+      } else if (typeof item === 'object' || typeof item === 'number' || typeof item === 'string') {
+        r = this.register(item);
       } else {
-        const r = this.register(item);
-        out.push(r.record);
+        continue;
       }
+      out.push(r.record);
     }
     return out;
   }
 
   _parseKeyString(key) {
-    const parts = String(key).split('|');
+    const parts = safeString(key).split('|');
+    const fkPart = parts.length >= 1 ? unescapeKeySegment(parts[0]) : '';
+    const cpPart = parts.length >= 2 ? unescapeKeySegment(parts[1]) : '';
+    const cpNumber = safeNumber(cpPart);
     return {
-      fk: parts.length >= 3 && /^-?\d+(\.\d+)?$/.test(parts[0]) ? Number(parts[0]) : parts[0],
-      cp: parts.length >= 2 ? Number(parts[1]) : 0,
-      bucket: parts.length >= 3 ? Number(parts[2]) : 0,
+      fk: parts.length >= 3 && /^-?\d+(\.\d+)?$/.test(fkPart) ? Number(fkPart) : fkPart,
+      cp: Number.isFinite(cpNumber) ? cpNumber : (parts.length >= 2 ? cpPart : 0),
+      bucket: parts.length >= 3 ? normalizeBucket(unescapeKeySegment(parts[2])) : 0,
+      subkey: parts.length >= 4 ? normalizeSubkey(unescapeKeySegment(parts.slice(3).join('|'))) : '',
     };
   }
 

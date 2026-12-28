@@ -13,10 +13,40 @@ function f32(value) {
   return Math.fround(value);
 }
 
+function toPlusZero(value) {
+  return value === 0 ? 0 : value;
+}
+
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString/[Symbol.toPrimitive] can throw
+// anything. The caller's contract error must win, never the host error.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function assertFiniteNumber(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+    throw new TypeError(`${label}: expected finite number, got ${describeValue(value)}`);
   }
+  return toPlusZero(value);
+}
+
+// fround a finite double for f32 storage. A finite double above the f32 range
+// rounds to +/-Infinity; the stored-offset contract (pinned by
+// test/runtime/recheck-m204.test.mjs) rejects it with the same
+// `${label}: expected finite number` TypeError the pre-check produces, never
+// a stored Infinity. -0 canonicalizes to +0 so stored offsets and guard
+// epochs compare/serialize identically.
+function storeF32(value, label) {
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) {
+    throw new TypeError(`${label}: expected finite number, got ${describeValue(rounded)}`);
+  }
+  return toPlusZero(rounded);
 }
 
 function readRectFields(record) {
@@ -68,13 +98,9 @@ export function absoluteRect(handle) {
 }
 
 export function setOffset(handle, x, y) {
-  assertFiniteNumber(x, 'setOffset.x');
-  assertFiniteNumber(y, 'setOffset.y');
+  const nextX = storeF32(assertFiniteNumber(x, 'setOffset.x'), 'setOffset.x');
+  const nextY = storeF32(assertFiniteNumber(y, 'setOffset.y'), 'setOffset.y');
   const record = resolveHandleRecord(handle);
-  const nextX = f32(x);
-  const nextY = f32(y);
-  assertFiniteNumber(nextX, 'setOffset.x');
-  assertFiniteNumber(nextY, 'setOffset.y');
   const changed = record.g0.offsetX !== nextX || record.g0.offsetY !== nextY;
   record.g0.offsetX = nextX;
   record.g0.offsetY = nextY;
@@ -87,15 +113,32 @@ export function getOffset(handle) {
   return { x: record.g0.offsetX, y: record.g0.offsetY };
 }
 
+// Snapshot the two guard numbers exactly once each. A throwing getter, a
+// throwing Proxy trap, or a revoked Proxy must surface as the contract
+// TypeError below, not the host's raw error; a flip-flop getter must not
+// remap a value between the finite check and the store.
+function readGuardNumbers(guard, fnName) {
+  let rawMetricsRev;
+  let rawRootPx;
+  try {
+    rawMetricsRev = guard.metricsRev;
+    rawRootPx = guard.rootPx;
+  } catch {
+    throw new TypeError(`${fnName}: guard must be an object with metricsRev and rootPx`);
+  }
+  const metricsRev = assertFiniteNumber(rawMetricsRev, `${fnName}.metricsRev`);
+  const rootPx = assertFiniteNumber(rawRootPx, `${fnName}.rootPx`);
+  return { metricsRev, rootPx };
+}
+
 export function setG0Guard(handle, guard) {
   if (!guard || typeof guard !== 'object') {
     throw new TypeError('setG0Guard: guard must be an object with metricsRev and rootPx');
   }
-  assertFiniteNumber(guard.metricsRev, 'setG0Guard.metricsRev');
-  assertFiniteNumber(guard.rootPx, 'setG0Guard.rootPx');
+  const { metricsRev, rootPx } = readGuardNumbers(guard, 'setG0Guard');
   const record = resolveHandleRecord(handle);
-  record.g0.metricsRev = guard.metricsRev;
-  record.g0.rootPx = guard.rootPx;
+  record.g0.metricsRev = metricsRev;
+  record.g0.rootPx = rootPx;
   record.g0.valid = true;
   return { metricsRev: record.g0.metricsRev, rootPx: record.g0.rootPx, valid: true };
 }
@@ -103,54 +146,138 @@ export function setG0Guard(handle, guard) {
 export function invalidateG0(handle) {
   const record = resolveHandleRecord(handle);
   record.g0.valid = false;
-  return record.g0;
+  // Return a snapshot, not the live g0 record: mutating the result must not
+  // resurrect or reconfigure the stored baseline behind the caller's back.
+  const g0 = record.g0;
+  return {
+    offsetX: g0.offsetX,
+    offsetY: g0.offsetY,
+    metricsRev: g0.metricsRev,
+    rootPx: g0.rootPx,
+    valid: g0.valid,
+  };
 }
 
-function g0StateOf(target) {
-  if (!target || typeof target !== 'object') return null;
-  if (target.store) {
+// Read a guard/state field once. Any host failure (throwing getter, throwing
+// Proxy trap, revoked Proxy) becomes { ok: false } so the total predicates
+// below fail closed instead of leaking the host error.
+function tryReadField(object, key) {
+  try {
+    return { ok: true, value: object[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function isGuardObject(value) {
+  return value !== null && typeof value === 'object';
+}
+
+function isFiniteGuardNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+// Snapshot every guard field exactly once. Returns null when the guard is not
+// an object or any read throws; flag/numeric validity is judged by the
+// caller on the snapshot. -0 canonicalizes to +0.
+function snapshotGuard(guard) {
+  if (!isGuardObject(guard)) return null;
+  const widthChanged = tryReadField(guard, 'widthChanged');
+  const advancesChanged = tryReadField(guard, 'advancesChanged');
+  const metricsRev = tryReadField(guard, 'metricsRev');
+  const rootPx = tryReadField(guard, 'rootPx');
+  if (!widthChanged.ok || !advancesChanged.ok || !metricsRev.ok || !rootPx.ok) return null;
+  return {
+    widthChanged: widthChanged.value,
+    advancesChanged: advancesChanged.value,
+    metricsRev: toPlusZero(metricsRev.value),
+    rootPx: toPlusZero(rootPx.value),
+  };
+}
+
+// True when the guard is well-formed and reports no width/advance change.
+function guardWellFormed(snapshot) {
+  return snapshot !== null
+    && isFiniteGuardNumber(snapshot.metricsRev)
+    && isFiniteGuardNumber(snapshot.rootPx)
+    && snapshot.widthChanged === false
+    && snapshot.advancesChanged === false;
+}
+
+// Resolve the G0 baseline for `target` without ever throwing: a handle goes
+// through resolveHandleRecord (invalid/stale handles and hostile `store`
+// accessors fail closed to null); a plain state object is accepted on its
+// metricsRev/rootPx/valid shape as before. Fields are read once each.
+function g0StateSnapshot(target) {
+  if (!isGuardObject(target)) return null;
+  const store = tryReadField(target, 'store');
+  if (!store.ok) return null;
+  if (store.value) {
+    let g0;
     try {
-      return resolveHandleRecord(target).g0;
+      g0 = resolveHandleRecord(target).g0;
     } catch {
       return null;
     }
+    return snapshotState(g0);
   }
-  if ('metricsRev' in target || 'rootPx' in target || 'valid' in target) return target;
-  return null;
+  const metricsRev = tryReadField(target, 'metricsRev');
+  const rootPx = tryReadField(target, 'rootPx');
+  const valid = tryReadField(target, 'valid');
+  if (!metricsRev.ok && !rootPx.ok && !valid.ok) return null;
+  if (!metricsRev.ok || !rootPx.ok || !valid.ok) return null;
+  return {
+    metricsRev: toPlusZero(metricsRev.value),
+    rootPx: toPlusZero(rootPx.value),
+    valid: valid.value,
+  };
+}
+
+function snapshotState(state) {
+  if (!isGuardObject(state)) return null;
+  const metricsRev = tryReadField(state, 'metricsRev');
+  const rootPx = tryReadField(state, 'rootPx');
+  const valid = tryReadField(state, 'valid');
+  if (!metricsRev.ok || !rootPx.ok || !valid.ok) return null;
+  return {
+    metricsRev: toPlusZero(metricsRev.value),
+    rootPx: toPlusZero(rootPx.value),
+    valid: valid.value,
+  };
 }
 
 export function canUseG0(target, guard) {
-  if (!guard || typeof guard !== 'object') return false;
-  if (guard.widthChanged !== false || guard.advancesChanged !== false) return false;
-  if (typeof guard.metricsRev !== 'number' || !Number.isFinite(guard.metricsRev)) return false;
-  if (typeof guard.rootPx !== 'number' || !Number.isFinite(guard.rootPx)) return false;
-  const state = g0StateOf(target);
+  const guardSnapshot = snapshotGuard(guard);
+  if (!guardWellFormed(guardSnapshot)) return false;
+  const state = g0StateSnapshot(target);
   if (!state) return false;
   if (state.valid === false) return false;
-  if (state.metricsRev !== guard.metricsRev) return false;
-  if (state.rootPx !== guard.rootPx) return false;
+  if (state.metricsRev !== guardSnapshot.metricsRev) return false;
+  if (state.rootPx !== guardSnapshot.rootPx) return false;
   return true;
 }
 
 export function g0MissReason(handle, guard) {
+  // A usable guard must agree with the handle baseline. Check that first so a
+  // matching handle reports no miss (null) exactly as canUseG0 does; the
+  // guard-invalid / width-changed / epoch reasons below only classify actual
+  // misses, preserving their established precedence.
   if (canUseG0(handle, guard)) return null;
-  if (!guard || typeof guard !== 'object'
-    || guard.widthChanged === undefined || guard.advancesChanged === undefined
-    || typeof guard.metricsRev !== 'number' || !Number.isFinite(guard.metricsRev)
-    || typeof guard.rootPx !== 'number' || !Number.isFinite(guard.rootPx)) {
+  const guardSnapshot = snapshotGuard(guard);
+  if (!guardSnapshot || !isFiniteGuardNumber(guardSnapshot.metricsRev) || !isFiniteGuardNumber(guardSnapshot.rootPx)
+    || guardSnapshot.widthChanged === undefined || guardSnapshot.advancesChanged === undefined) {
     return 'g0-guard-invalid';
   }
-  if (guard.widthChanged !== false || guard.advancesChanged !== false) {
+  if (guardSnapshot.widthChanged !== false || guardSnapshot.advancesChanged !== false) {
     return 'g0-width-or-advance-changed';
   }
-  let state = null;
-  try {
-    state = resolveHandleRecord(handle).g0;
-  } catch {
-    return 'g0-invalid-handle';
-  }
+  // From here the guard is well-formed. The miss reason is only defined for
+  // real instance handles (plain state objects match above or fail as
+  // invalid handles rather than a global-epoch change they cannot prove).
+  const state = g0StateSnapshot(handle);
+  if (!state) return 'g0-invalid-handle';
   if (state.valid === false) return 'g0-invalid';
-  if (state.metricsRev !== guard.metricsRev || state.rootPx !== guard.rootPx) {
+  if (state.metricsRev !== guardSnapshot.metricsRev || state.rootPx !== guardSnapshot.rootPx) {
     return 'g0-global-epoch-changed';
   }
   return 'g0-guard-miss';
@@ -164,8 +291,8 @@ export function resolveG0Route(handle, guard) {
 }
 
 export function hitTest(instances, x, y) {
-  assertFiniteNumber(x, 'hitTest.x');
-  assertFiniteNumber(y, 'hitTest.y');
+  const pointX = assertFiniteNumber(x, 'hitTest.x');
+  const pointY = assertFiniteNumber(y, 'hitTest.y');
   if (instances == null || typeof instances === 'string' || typeof instances[Symbol.iterator] !== 'function') {
     throw new TypeError('hitTest: instances must be an iterable of instance handles');
   }
@@ -189,7 +316,7 @@ export function hitTest(instances, x, y) {
     const visibleField = record.template.visibleFlagField;
     if (visibleField && record.views.u16[visibleField.index] === 0) continue;
     const rect = absoluteRect(handle);
-    if (x >= rect.x0 && x <= rect.x1 && y >= rect.y0 && y <= rect.y1) {
+    if (pointX >= rect.x0 && pointX <= rect.x1 && pointY >= rect.y0 && pointY <= rect.y1) {
       return handle;
     }
   }

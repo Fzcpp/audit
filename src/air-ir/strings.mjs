@@ -1,4 +1,4 @@
-import { airError, AIR_ERROR_CODES } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, isAirFormatError, toAirError } from './errors.mjs';
 
 function safeLabelText(label) {
   if (typeof label === 'string') return label;
@@ -35,6 +35,37 @@ function isRealBufferLike(bytes, tag) {
   try {
     new DataView(bytes);
     return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Realm-proof byte-source checks. `instanceof Uint8Array` resolves the
+// mutable global constructor: it fails for cross-realm views (node:vm) and
+// throws for proxies whose prototype trap throws a foreign error (which is
+// then mistaken for a plain bad input). Instead: ArrayBuffer.isView is the
+// realm-agnostic view test, and an intrinsic tag plus BYTES_PER_ELEMENT
+// discriminates a genuine Uint8Array from other views and spoofs.
+function stringTag(bytes) {
+  try {
+    return Object.prototype.toString.call(bytes);
+  } catch (_) {
+    return '';
+  }
+}
+
+function isView(bytes) {
+  try {
+    return ArrayBuffer.isView(bytes);
+  } catch (_) {
+    return false;
+  }
+}
+
+function isUint8ArrayView(bytes) {
+  if (!isView(bytes)) return false;
+  try {
+    return stringTag(bytes) === '[object Uint8Array]' && bytes.BYTES_PER_ELEMENT === 1;
   } catch (_) {
     return false;
   }
@@ -77,38 +108,45 @@ function makeByteView(buffer, byteOffset, byteLength) {
 
 export function toByteView(bytes, label = 'bytes') {
   try {
-    if (bytes instanceof Uint8Array) {
+    if (isUint8ArrayView(bytes)) {
+      // Fast path for genuine Uint8Array (any realm): return the view
+      // itself unless its buffer is detached. Reading .buffer is caught
+      // below; a hostile subclass getter that throws is normalized there.
       if (isDetachedBuffer(bytes.buffer)) {
         throw badInputError(label, bytes);
       }
       return bytes;
     }
-    if (bytes instanceof ArrayBuffer) {
+    const tag = stringTag(bytes);
+    if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
+      if (!isRealBufferLike(bytes, tag)) throw badInputError(label, bytes);
       const view = makeByteView(bytes, 0, undefined);
       if (!view) throw badInputError(label, bytes);
       return view;
     }
-    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(bytes)) {
+    if (isView(bytes)) {
+      // Any other typed-array view or DataView (incl. cross-realm): re-view
+      // the covered byte range over the same buffer. Invalid
+      // offsets/lengths from hostile accessors land in the catch below.
       let view;
       try {
         view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       } catch (_) {
         throw badInputError(label, bytes);
       }
-      if (isDetachedBuffer(bytes.buffer)) {
+      if (isDetachedBuffer(view.buffer)) {
         throw badInputError(label, bytes);
       }
       return view;
     }
-    const tag = bufferTag(bytes);
-    if (isRealBufferLike(bytes, tag)) {
-      const view = makeByteView(bytes, 0, undefined);
-      if (!view) throw badInputError(label, bytes);
-      return view;
-    }
     throw badInputError(label, bytes);
   } catch (err) {
-    if (err && err.code === AIR_ERROR_CODES.BAD_INPUT) throw err;
+    // A genuine AirFormatError raised by hostile accessors (e.g. a .buffer
+    // getter throwing a codeless instance) passes through canonically
+    // coded (errors.mjs toAirError BAD_VALUE default); anything else is a
+    // plain bad input. Checked directly on the thrown value — probing the
+    // input's prototype chain here could itself re-throw the foreign error.
+    if (isAirFormatError(err)) throw toAirError(err);
     throw badInputError(label, bytes);
   }
 }

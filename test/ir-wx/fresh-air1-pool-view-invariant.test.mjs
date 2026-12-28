@@ -21,24 +21,35 @@ function twoPoolContainer() {
 
 test('fresh: mutated container.sections swap cannot cross-read the other pool (position/index invariant)', () => {
   const cont = openContainer(new Uint8Array(twoPoolContainer().slice()));
-  const tmp = cont.sections[0];
-  cont.sections[0] = cont.sections[1];
-  cont.sections[1] = tmp;
+  // IrContainer.sections is frozen (M1107), so build the swapped view as a
+  // NEW unfrozen array on a prototype-preserving shallow clone instead of
+  // mutating the frozen original in place.
+  const swapped = [...cont.sections];
+  const tmp = swapped[0];
+  swapped[0] = swapped[1];
+  swapped[1] = tmp;
+  // IrContainer methods (viewU8 etc.) live on the prototype, so spread alone
+  // would lose them; Object.create + assign keeps prototype and own fields.
+  const swappedCont = Object.assign(Object.create(Object.getPrototypeOf(cont)), cont, { sections: swapped });
+  assert.equal(Object.isFrozen(swappedCont.sections), false, 'fixture array must be mutable to model a hostile swap');
 
   assert.throws(
-    () => openAir1StringPoolReader(cont, { sectionIndex: 0 }),
+    () => openAir1StringPoolReader(swappedCont, { sectionIndex: 0 }),
     (err) => err instanceof Error && /does not match its position/.test(err.message),
     'sectionIndex=0 on swapped sections must refuse, not silently read pool-B',
   );
   assert.throws(
-    () => openAir1StringPoolReader(cont, { sectionIndex: 1 }),
+    () => openAir1StringPoolReader(swappedCont, { sectionIndex: 1 }),
     /does not match its position/,
   );
   assert.throws(
-    () => listAir1StringPoolSections(cont),
+    () => listAir1StringPoolSections(swappedCont),
     (err) => /does not match its position/.test(err.message),
     'listing swapped sections must refuse instead of reporting crossed indices',
   );
+  // The frozen original is untouched and still opens both pools correctly.
+  assert.equal(openAir1StringPoolReader(cont, { sectionIndex: 0 }).materializeString(0), 'pool-A');
+  assert.equal(openAir1StringPoolReader(cont, { sectionIndex: 1 }).materializeString(0), 'pool-B-longer');
 });
 
 test('fresh: unmutated two-pool container still opens each section by index and refuses ambiguity without one', () => {

@@ -22,69 +22,149 @@ export const MAX_INSTANCE_BUFFER_BYTES = 256 * 1024 * 1024;
 // without cross-stride collisions and culling slots never moves other slots' bytes.
 export const DEFAULT_SLOT_SPAN = 256;
 
-export function resolveSlotSpan(maxStride, opts = {}) {
-  const span = opts.slotSpan !== undefined ? opts.slotSpan : Math.max(DEFAULT_SLOT_SPAN, maxStride);
-  if (!Number.isInteger(span) || span < STRIDE_ALIGNMENT || span % STRIDE_ALIGNMENT !== 0) {
-    throw new RangeError(`slotSpan: expected integer >= ${STRIDE_ALIGNMENT} and ${STRIDE_ALIGNMENT}-byte aligned, got ${String(span)}`);
+// Error-text formatting and hostile-input guards for the public contract: values are
+// never stringified into an error message without a guard, and property reads that
+// throw (throwing getters/proxies/Symbol.toPrimitive) fail closed as TypeError instead
+// of leaking the raw error type. -0 is normalized to +0 so ids/offsets are canonical.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
   }
-  if (span < maxStride) throw new RangeError(`slotSpan: ${span} is smaller than stride ${maxStride}`);
-  return span;
+}
+
+function failClosedTypeError(err, label) {
+  if (err instanceof TypeError || err instanceof RangeError) return err;
+  const detail = err && err.message ? err.message : (err === undefined ? 'undefined' : describeValue(err));
+  return new TypeError(`${label}: unreadable value (${detail})`);
+}
+
+function normalizeZero(value) {
+  return value === 0 ? 0 : value;
+}
+
+function readOptsValue(opts, key, label) {
+  if (opts === undefined || opts === null) return undefined;
+  try {
+    return opts[key];
+  } catch (err) {
+    throw failClosedTypeError(err, label);
+  }
+}
+
+function requireOptsObject(opts, label) {
+  if (opts === undefined) return {};
+  if (opts === null || typeof opts !== 'object') throw new TypeError(`${label}: opts must be an object`);
+  return opts;
+}
+
+export function resolveSlotSpan(maxStride, opts = {}) {
+  const options = requireOptsObject(opts, 'resolveSlotSpan');
+  const requested = readOptsValue(options, 'slotSpan', 'resolveSlotSpan: opts.slotSpan');
+  let span;
+  if (requested !== undefined) {
+    span = requested;
+  } else {
+    try {
+      span = Math.max(DEFAULT_SLOT_SPAN, maxStride);
+    } catch (err) {
+      throw failClosedTypeError(err, 'resolveSlotSpan: maxStride');
+    }
+  }
+  if (typeof span !== 'number' || !Number.isInteger(span) || span < STRIDE_ALIGNMENT || span % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`slotSpan: expected integer >= ${STRIDE_ALIGNMENT} and ${STRIDE_ALIGNMENT}-byte aligned, got ${describeValue(span)}`);
+  }
+  if (typeof maxStride !== 'number' || !Number.isInteger(maxStride) || maxStride < 0) {
+    throw new RangeError(`slotSpan: invalid maxStride ${describeValue(maxStride)}`);
+  }
+  if (span < maxStride) throw new RangeError(`slotSpan: ${span} is smaller than stride ${describeValue(maxStride)}`);
+  return normalizeZero(span);
 }
 
 const DRAW_KINDS = new Set(['instanced', 'single', 'canvas', 'live']);
 
 function requireU32(value, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new RangeError(`${label}: expected u32 integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected u32 integer, got ${describeValue(value)}`);
   }
-  return value;
+  return normalizeZero(value);
+}
+
+function requireByteBase(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new RangeError(`${label}: expected non-negative integer byte base, got ${describeValue(value)}`);
+  }
+  return normalizeZero(value);
 }
 
 function isArrayLikeSequence(value) {
-  return Boolean(value) && typeof value === 'object' && typeof value.length === 'number'
-    && (Array.isArray(value) || ArrayBuffer.isView(value));
+  try {
+    return Boolean(value) && typeof value === 'object' && typeof value.length === 'number'
+      && (Array.isArray(value) || ArrayBuffer.isView(value));
+  } catch (err) {
+    throw failClosedTypeError(err, 'sequence.length');
+  }
 }
 
 export function validateStride(stride, opts = {}) {
-  const maxStride = opts.maxStride !== undefined ? opts.maxStride : MAX_INSTANCE_STRIDE;
+  const options = requireOptsObject(opts, 'validateStride');
   if (typeof stride !== 'number' || !Number.isInteger(stride) || stride < STRIDE_ALIGNMENT) {
-    throw new RangeError(`stride: expected integer >= ${STRIDE_ALIGNMENT}, got ${String(stride)}`);
+    throw new RangeError(`stride: expected integer >= ${STRIDE_ALIGNMENT}, got ${describeValue(stride)}`);
   }
   if (stride % STRIDE_ALIGNMENT !== 0) {
     throw new RangeError(`stride: ${stride} is not ${STRIDE_ALIGNMENT}-byte aligned`);
   }
-  if (!Number.isInteger(maxStride) || maxStride < STRIDE_ALIGNMENT) {
-    throw new RangeError(`stride: invalid maxStride ${String(maxStride)}`);
+  const configuredMax = readOptsValue(options, 'maxStride', 'validateStride: opts.maxStride');
+  const maxStride = configuredMax !== undefined ? configuredMax : MAX_INSTANCE_STRIDE;
+  if (typeof maxStride !== 'number' || !Number.isInteger(maxStride) || maxStride < STRIDE_ALIGNMENT) {
+    throw new RangeError(`stride: invalid maxStride ${describeValue(maxStride)}`);
   }
-  if (stride > maxStride) throw new RangeError(`stride: ${stride} exceeds limit ${maxStride}`);
-  return stride;
+  if (stride > maxStride) throw new RangeError(`stride: ${stride} exceeds limit ${describeValue(maxStride)}`);
+  return normalizeZero(stride);
 }
 
 export function resolveInstanceStride(programFamily, opts = {}) {
-  const kind = normalizeProgramKind(programFamily);
+  const options = requireOptsObject(opts, 'resolveInstanceStride');
+  let kind;
+  try {
+    kind = normalizeProgramKind(programFamily);
+  } catch (err) {
+    throw failClosedTypeError(err, 'resolveInstanceStride: programFamily');
+  }
   let stride;
-  if (kind === 0 || kind === 3) stride = opts.vecStride !== undefined ? opts.vecStride : VEC_STRIDE;
-  else if (kind === 1 || kind === 2) stride = opts.texStride !== undefined ? opts.texStride : TEX_STRIDE;
-  else if (opts.reservedStride !== undefined) stride = opts.reservedStride;
-  else throw new RangeError(`resolveInstanceStride: no stride configured for programKind ${kind}`);
-  return validateStride(stride, opts);
+  if (kind === 0 || kind === 3) {
+    const vecStride = readOptsValue(options, 'vecStride', 'resolveInstanceStride: opts.vecStride');
+    stride = vecStride !== undefined ? vecStride : VEC_STRIDE;
+  } else if (kind === 1 || kind === 2) {
+    const texStride = readOptsValue(options, 'texStride', 'resolveInstanceStride: opts.texStride');
+    stride = texStride !== undefined ? texStride : TEX_STRIDE;
+  } else {
+    const reservedStride = readOptsValue(options, 'reservedStride', 'resolveInstanceStride: opts.reservedStride');
+    if (reservedStride === undefined) {
+      throw new RangeError(`resolveInstanceStride: no stride configured for programKind ${kind}`);
+    }
+    stride = reservedStride;
+  }
+  return validateStride(stride, options);
 }
 
 function maxBufferBytesOf(opts) {
-  const maxBytes = opts.maxBufferBytes !== undefined ? opts.maxBufferBytes : MAX_INSTANCE_BUFFER_BYTES;
-  if (!Number.isInteger(maxBytes) || maxBytes < STRIDE_ALIGNMENT) {
-    throw new RangeError(`buffer limit: invalid maxBufferBytes ${String(maxBytes)}`);
+  const configured = readOptsValue(opts, 'maxBufferBytes', 'opts.maxBufferBytes');
+  const maxBytes = configured !== undefined ? configured : MAX_INSTANCE_BUFFER_BYTES;
+  if (typeof maxBytes !== 'number' || !Number.isInteger(maxBytes) || maxBytes < STRIDE_ALIGNMENT) {
+    throw new RangeError(`buffer limit: invalid maxBufferBytes ${describeValue(maxBytes)}`);
   }
-  return maxBytes;
+  return normalizeZero(maxBytes);
 }
 
 function validateBufferRange(byteOffset, byteLength, opts, label) {
   const maxBytes = maxBufferBytesOf(opts);
-  if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % STRIDE_ALIGNMENT !== 0) {
-    throw new RangeError(`${label}: byte offset must be ${STRIDE_ALIGNMENT}-byte aligned non-negative integer, got ${String(byteOffset)}`);
+  if (typeof byteOffset !== 'number' || !Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`${label}: byte offset must be ${STRIDE_ALIGNMENT}-byte aligned non-negative integer, got ${describeValue(byteOffset)}`);
   }
-  if (!Number.isInteger(byteLength) || byteLength < 0) {
-    throw new RangeError(`${label}: byte length must be non-negative integer, got ${String(byteLength)}`);
+  if (typeof byteLength !== 'number' || !Number.isInteger(byteLength) || byteLength < 0) {
+    throw new RangeError(`${label}: byte length must be non-negative integer, got ${describeValue(byteLength)}`);
   }
   if (!Number.isSafeInteger(byteOffset + byteLength)) {
     throw new RangeError(`${label}: byte range overflows safe integer range`);
@@ -92,96 +172,164 @@ function validateBufferRange(byteOffset, byteLength, opts, label) {
   if (byteOffset + byteLength > maxBytes) {
     throw new RangeError(`${label}: range [${byteOffset}, ${byteOffset + byteLength}) exceeds buffer limit ${maxBytes}`);
   }
-  return byteOffset;
+  return normalizeZero(byteOffset);
 }
 
 // Pool-region-relative helper: poolRegionByteBase + slotIndexInRegion * stride.
 export function computePoolSlotByteOffset(poolRegionByteBase, slotIndexInRegion, stride, opts = {}) {
+  const options = requireOptsObject(opts, 'computePoolSlotByteOffset');
   const base = requireU32(poolRegionByteBase, 'poolRegionByteBase');
   if (base % STRIDE_ALIGNMENT !== 0) throw new RangeError(`poolRegionByteBase: ${base} is not ${STRIDE_ALIGNMENT}-byte aligned`);
   const index = requireU32(slotIndexInRegion, 'slotIndexInRegion');
-  const strideBytes = validateStride(stride, opts);
+  const strideBytes = validateStride(stride, options);
   const byteOffset = base + index * strideBytes;
-  validateBufferRange(byteOffset, strideBytes, opts, `pool slot ${index}`);
-  return byteOffset;
+  validateBufferRange(byteOffset, strideBytes, options, `pool slot ${index}`);
+  return normalizeZero(byteOffset);
 }
 
 // Legacy name: slotIndexInRegion is indexed inside the given pool region (base defaults 0).
 export function computeFixedSlotByteOffset(slotIndexInRegion, stride, opts = {}) {
-  const base = opts.poolRegionByteBase !== undefined ? opts.poolRegionByteBase
-    : (opts.regionBase !== undefined ? opts.regionBase
-      : (opts.baseByteOffset !== undefined ? opts.baseByteOffset : 0));
-  return computePoolSlotByteOffset(base, slotIndexInRegion, stride, opts);
+  const options = requireOptsObject(opts, 'computeFixedSlotByteOffset');
+  let base = readOptsValue(options, 'poolRegionByteBase', 'computeFixedSlotByteOffset: opts.poolRegionByteBase');
+  if (base === undefined) base = readOptsValue(options, 'regionBase', 'computeFixedSlotByteOffset: opts.regionBase');
+  if (base === undefined) base = readOptsValue(options, 'baseByteOffset', 'computeFixedSlotByteOffset: opts.baseByteOffset');
+  if (base === undefined) base = 0;
+  return computePoolSlotByteOffset(base, slotIndexInRegion, stride, options);
 }
 
 export function computePackedByteOffset(instanceOffset, stride, opts = {}) {
+  const options = requireOptsObject(opts, 'computePackedByteOffset');
   const index = requireU32(instanceOffset, 'instanceOffset');
-  const strideBytes = validateStride(stride, opts);
-  const base = opts.byteStart !== undefined ? opts.byteStart
-    : (opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset
-      : (opts.baseByteOffset !== undefined ? opts.baseByteOffset : 0));
-  if (!Number.isInteger(base) || base < 0 || base % STRIDE_ALIGNMENT !== 0) {
-    throw new RangeError(`computePackedByteOffset: byteStart must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
+  const strideBytes = validateStride(stride, options);
+  let base = readOptsValue(options, 'byteStart', 'computePackedByteOffset: opts.byteStart');
+  if (base === undefined) base = readOptsValue(options, 'packedBaseByteOffset', 'computePackedByteOffset: opts.packedBaseByteOffset');
+  if (base === undefined) base = readOptsValue(options, 'baseByteOffset', 'computePackedByteOffset: opts.baseByteOffset');
+  if (base === undefined) base = 0;
+  if (typeof base !== 'number' || !Number.isInteger(base) || base < 0 || base % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`computePackedByteOffset: byteStart must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer, got ${describeValue(base)}`);
   }
-  const byteOffset = base + index * strideBytes;
-  validateBufferRange(byteOffset, strideBytes, opts, `packed instance ${index}`);
-  return byteOffset;
+  const byteOffset = normalizeZero(base) + index * strideBytes;
+  validateBufferRange(byteOffset, strideBytes, options, `packed instance ${index}`);
+  return normalizeZero(byteOffset);
 }
 
 function resolveCommandStride(cmd, ci, opts) {
-  if (typeof opts.strideResolver === 'function') {
-    return validateStride(opts.strideResolver(cmd, ci), opts);
+  const resolver = readOptsValue(opts, 'strideResolver', 'buildOrderIb: opts.strideResolver');
+  if (typeof resolver === 'function') {
+    let resolved;
+    try {
+      resolved = resolver(cmd, ci);
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: strideResolver for command[${ci}]`);
+    }
+    return validateStride(resolved, opts);
   }
-  if (opts.stride !== undefined) return validateStride(opts.stride, opts);
-  const family = cmd.programFamily !== undefined
-    ? cmd.programFamily
-    : (cmd.batchKey && cmd.batchKey.programFamily !== undefined
-      ? cmd.batchKey.programFamily
-      : (cmd.batchKey && cmd.batchKey.programKind));
+  const configured = readOptsValue(opts, 'stride', 'buildOrderIb: opts.stride');
+  if (configured !== undefined) return validateStride(configured, opts);
+  let family = readOptsValue(cmd, 'programFamily', `buildOrderIb: command[${ci}].programFamily`);
+  if (family === undefined) {
+    const batchKey = readOptsValue(cmd, 'batchKey', `buildOrderIb: command[${ci}].batchKey`);
+    if (batchKey) {
+      const batchFamily = readOptsValue(batchKey, 'programFamily', `buildOrderIb: command[${ci}].batchKey.programFamily`);
+      family = batchFamily !== undefined
+        ? batchFamily
+        : readOptsValue(batchKey, 'programKind', `buildOrderIb: command[${ci}].batchKey.programKind`);
+    } else {
+      family = batchKey;
+    }
+  }
   if (family === undefined) throw new TypeError(`buildOrderIb: command[${ci}] missing programFamily`);
   return resolveInstanceStride(family, opts);
 }
 
 export function buildOrderIb(plan, opts = {}) {
-  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.commands)) {
-    throw new TypeError('buildOrderIb: plan must have a commands array');
+  const options = requireOptsObject(opts, 'buildOrderIb');
+  if (!plan || typeof plan !== 'object') throw new TypeError('buildOrderIb: plan must have a commands array');
+  let commands;
+  try {
+    commands = plan.commands;
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildOrderIb: plan.commands');
   }
-  if (opts === null || typeof opts !== 'object') throw new TypeError('buildOrderIb: opts must be an object');
+  if (!Array.isArray(commands)) throw new TypeError('buildOrderIb: plan must have a commands array');
 
   const records = [];
   const seenSlots = new Map();
   let totalInstances = 0;
 
-  for (let ci = 0; ci < plan.commands.length; ci += 1) {
-    const cmd = plan.commands[ci];
+  for (let ci = 0; ci < commands.length; ci += 1) {
+    let cmd;
+    try {
+      cmd = commands[ci];
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}]`);
+    }
     if (!cmd || typeof cmd !== 'object') throw new TypeError(`buildOrderIb: command[${ci}] must be an object`);
-    if (cmd.kind === 'barrier') continue;
-    if (!DRAW_KINDS.has(cmd.kind)) throw new RangeError(`buildOrderIb: unsupported command kind ${String(cmd.kind)}`);
-    const indices = cmd.instanceIndices;
+    let kind;
+    try {
+      kind = cmd.kind;
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}].kind`);
+    }
+    if (kind === 'barrier') continue;
+    if (!DRAW_KINDS.has(kind)) throw new RangeError(`buildOrderIb: unsupported command kind ${describeValue(kind)}`);
+    let indices;
+    try {
+      indices = cmd.instanceIndices;
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}].instanceIndices`);
+    }
     if (!isArrayLikeSequence(indices)) {
       throw new TypeError(`buildOrderIb: command[${ci}].instanceIndices must be an array or Uint32Array`);
     }
-    if (cmd.count !== undefined && cmd.count !== indices.length) {
-      throw new RangeError(`buildOrderIb: command[${ci}] count ${cmd.count} != instanceIndices.length ${indices.length}`);
+    let count;
+    try {
+      count = cmd.count;
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}].count`);
+    }
+    if (count !== undefined && count !== indices.length) {
+      throw new RangeError(`buildOrderIb: command[${ci}] count ${describeValue(count)} != instanceIndices.length ${indices.length}`);
     }
     if (indices.length === 0) throw new RangeError(`buildOrderIb: command[${ci}] has no instances`);
-    const stride = resolveCommandStride(cmd, ci, opts);
+    const stride = resolveCommandStride(cmd, ci, options);
     const slots = new Array(indices.length);
     for (let j = 0; j < indices.length; j += 1) {
-      const slotId = requireU32(indices[j], `command[${ci}].instanceIndices[${j}]`);
+      let rawSlot;
+      try {
+        rawSlot = indices[j];
+      } catch (err) {
+        throw failClosedTypeError(err, `buildOrderIb: command[${ci}].instanceIndices[${j}]`);
+      }
+      const slotId = requireU32(rawSlot, `command[${ci}].instanceIndices[${j}]`);
       if (seenSlots.has(slotId)) {
         throw new RangeError(`buildOrderIb: duplicate slotId ${slotId} in command[${seenSlots.get(slotId)}] and command[${ci}]`);
       }
       seenSlots.set(slotId, ci);
       slots[j] = slotId;
     }
+    let programFamily;
+    let batchKeyWords;
+    try {
+      const cmdFamily = cmd.programFamily;
+      const batchKey = cmd.batchKey;
+      programFamily = cmdFamily !== undefined ? cmdFamily : (batchKey ? batchKey.programFamily : null);
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}].programFamily`);
+    }
+    try {
+      const rawWords = cmd.batchKeyWords;
+      batchKeyWords = Array.isArray(rawWords) ? rawWords.slice(0, 3) : null;
+    } catch (err) {
+      throw failClosedTypeError(err, `buildOrderIb: command[${ci}].batchKeyWords`);
+    }
     records.push({
       commandIndex: ci,
-      kind: cmd.kind,
+      kind,
       slots,
       stride,
-      programFamily: cmd.programFamily !== undefined ? cmd.programFamily : (cmd.batchKey ? cmd.batchKey.programFamily : null),
-      batchKeyWords: Array.isArray(cmd.batchKeyWords) ? cmd.batchKeyWords.slice(0, 3) : null,
+      programFamily,
+      batchKeyWords,
     });
     totalInstances += slots.length;
   }
@@ -194,21 +342,32 @@ export function buildOrderIb(plan, opts = {}) {
   }
   const strides = Array.from(new Set(records.map((record) => record.stride))).sort((a, b) => b - a);
   const maxStride = strides.length > 0 ? strides[0] : 0;
-  const slotSpan = resolveSlotSpan(maxStride, opts);
-  const poolBase = opts.baseByteOffset !== undefined ? opts.baseByteOffset : 0;
-  if (!Number.isInteger(poolBase) || poolBase < 0 || poolBase % STRIDE_ALIGNMENT !== 0) {
-    throw new RangeError(`buildOrderIb: baseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
+  const slotSpan = resolveSlotSpan(maxStride, options);
+  const configuredPoolBase = readOptsValue(options, 'baseByteOffset', 'buildOrderIb: opts.baseByteOffset');
+  const poolBase = normalizeZero(configuredPoolBase !== undefined ? configuredPoolBase : 0);
+  if (typeof poolBase !== 'number' || !Number.isInteger(poolBase) || poolBase < 0 || poolBase % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`buildOrderIb: baseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer, got ${describeValue(poolBase)}`);
   }
-  const indexResolver = opts.poolSlotIndexResolver;
+  const indexResolver = readOptsValue(options, 'poolSlotIndexResolver', 'buildOrderIb: opts.poolSlotIndexResolver');
   const poolIndexFor = (slotId) => {
     if (typeof indexResolver === 'function') {
-      return requireU32(indexResolver(slotId), `poolSlotIndexResolver(${slotId})`);
+      let mapped;
+      try {
+        mapped = indexResolver(slotId);
+      } catch (err) {
+        throw failClosedTypeError(err, `buildOrderIb: poolSlotIndexResolver(${slotId})`);
+      }
+      return requireU32(mapped, `poolSlotIndexResolver(${slotId})`);
     }
     if (indexResolver && typeof indexResolver === 'object') {
-      const mapped = indexResolver instanceof Map
-        ? (indexResolver.has(slotId) ? indexResolver.get(slotId) : slotId)
-        : (indexResolver[slotId] !== undefined ? indexResolver[slotId] : slotId);
-      return requireU32(mapped, `poolSlotIndexResolver[${slotId}]`);
+      try {
+        const mapped = indexResolver instanceof Map
+          ? (indexResolver.has(slotId) ? indexResolver.get(slotId) : slotId)
+          : (indexResolver[slotId] !== undefined ? indexResolver[slotId] : slotId);
+        return requireU32(mapped, `poolSlotIndexResolver[${slotId}]`);
+      } catch (err) {
+        throw failClosedTypeError(err, `buildOrderIb: poolSlotIndexResolver[${slotId}]`);
+      }
     }
     return slotId;
   };
@@ -218,7 +377,7 @@ export function buildOrderIb(plan, opts = {}) {
   for (const slot of uniqueSlots) {
     const poolIndex = poolIndexFor(slot);
     const byteOffset = poolBase + poolIndex * slotSpan;
-    validateBufferRange(byteOffset, slotSpan, opts, `pool slot ${slot}`);
+    validateBufferRange(byteOffset, slotSpan, options, `pool slot ${slot}`);
     poolSlot.set(slot, {
       slotByteOffsetInPool: byteOffset,
       slotIndexInPool: poolIndex,
@@ -248,9 +407,10 @@ export function buildOrderIb(plan, opts = {}) {
   }];
 
   // Packed GPU buffer: runs laid out sequentially in plan order with non-overlapping byteStart.
-  const packedBase = opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset : 0;
-  if (!Number.isInteger(packedBase) || packedBase < 0 || packedBase % STRIDE_ALIGNMENT !== 0) {
-    throw new RangeError(`buildOrderIb: packedBaseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
+  const configuredPackedBase = readOptsValue(options, 'packedBaseByteOffset', 'buildOrderIb: opts.packedBaseByteOffset');
+  const packedBase = normalizeZero(configuredPackedBase !== undefined ? configuredPackedBase : 0);
+  if (typeof packedBase !== 'number' || !Number.isInteger(packedBase) || packedBase < 0 || packedBase % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`buildOrderIb: packedBaseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer, got ${describeValue(packedBase)}`);
   }
   const runs = [];
   const orderSlots = new Array(totalInstances);
@@ -260,7 +420,7 @@ export function buildOrderIb(plan, opts = {}) {
   let packedCursor = packedBase;
   for (const record of records) {
     const byteLength = record.slots.length * record.stride;
-    validateBufferRange(packedCursor, byteLength, opts, `packed run for command ${record.commandIndex}`);
+    validateBufferRange(packedCursor, byteLength, options, `packed run for command ${record.commandIndex}`);
     const run = {
       commandIndex: record.commandIndex,
       kind: record.kind,
@@ -309,34 +469,58 @@ export function buildOrderIb(plan, opts = {}) {
 
 function normalizeSequenceForDiff(value, label) {
   if (value === undefined || value === null) return [];
-  if (!isArrayLikeSequence(value)) throw new TypeError(`${label}: expected array or typed array`);
+  let ok;
+  try {
+    ok = isArrayLikeSequence(value);
+  } catch (err) {
+    throw failClosedTypeError(err, label);
+  }
+  if (!ok) throw new TypeError(`${label}: expected array or typed array`);
   return value;
 }
 
 export function diffOrderIndex(prev, next, opts = {}) {
   const a = normalizeSequenceForDiff(prev, 'diffOrderIndex(prev)');
   const b = normalizeSequenceForDiff(next, 'diffOrderIndex(next)');
-  const lenA = a.length;
-  const lenB = b.length;
+  let lenA;
+  let lenB;
+  try {
+    lenA = a.length;
+    lenB = b.length;
+  } catch (err) {
+    throw failClosedTypeError(err, 'diffOrderIndex: length');
+  }
   const maxLen = Math.max(lenA, lenB);
   const ranges = [];
   let openStart = -1;
   for (let i = 0; i < maxLen; i += 1) {
     const hasA = i < lenA;
     const hasB = i < lenB;
+    let va;
+    let vb;
     if (hasA) {
-      const va = a[i];
-      if (typeof va !== 'number' || !Number.isInteger(va) || va < 0 || va > 0xffffffff) {
-        throw new RangeError(`diffOrderIndex(prev)[${i}]: expected u32 integer, got ${String(va)}`);
+      try {
+        va = a[i];
+      } catch (err) {
+        throw failClosedTypeError(err, `diffOrderIndex(prev)[${i}]`);
       }
+      if (typeof va !== 'number' || !Number.isInteger(va) || va < 0 || va > 0xffffffff) {
+        throw new RangeError(`diffOrderIndex(prev)[${i}]: expected u32 integer, got ${describeValue(va)}`);
+      }
+      va = normalizeZero(va);
     }
     if (hasB) {
-      const vb = b[i];
-      if (typeof vb !== 'number' || !Number.isInteger(vb) || vb < 0 || vb > 0xffffffff) {
-        throw new RangeError(`diffOrderIndex(next)[${i}]: expected u32 integer, got ${String(vb)}`);
+      try {
+        vb = b[i];
+      } catch (err) {
+        throw failClosedTypeError(err, `diffOrderIndex(next)[${i}]`);
       }
+      if (typeof vb !== 'number' || !Number.isInteger(vb) || vb < 0 || vb > 0xffffffff) {
+        throw new RangeError(`diffOrderIndex(next)[${i}]: expected u32 integer, got ${describeValue(vb)}`);
+      }
+      vb = normalizeZero(vb);
     }
-    const changed = !hasA || !hasB || a[i] !== b[i];
+    const changed = !hasA || !hasB || va !== vb;
     if (changed) {
       if (openStart === -1) openStart = i;
     } else if (openStart !== -1) {
@@ -357,28 +541,46 @@ export function diffOrderIndex(prev, next, opts = {}) {
       byteEnd: maxLen * 4,
     });
   }
-  if (opts && opts.bytesOnly === true) {
+  let bytesOnly;
+  try {
+    bytesOnly = opts && typeof opts === 'object' ? opts.bytesOnly : undefined;
+  } catch (err) {
+    throw failClosedTypeError(err, 'diffOrderIndex: opts.bytesOnly');
+  }
+  if (bytesOnly === true) {
     return ranges.map((range) => ({ start: range.byteStart, end: range.byteEnd }));
   }
   return ranges;
 }
 
 function isIbLike(value) {
-  return Boolean(value) && typeof value === 'object'
-    && value.slotRange instanceof Map
-    && value.slotToPack instanceof Map
-    && Array.isArray(value.runs);
+  try {
+    return Boolean(value) && typeof value === 'object'
+      && value.slotRange instanceof Map
+      && value.slotToPack instanceof Map
+      && Array.isArray(value.runs);
+  } catch {
+    return false;
+  }
 }
 
 function isRangeTupleLike(value) {
-  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return false;
-  return value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number';
+  try {
+    if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return false;
+    return value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number';
+  } catch {
+    return false;
+  }
 }
 
 function isRangeObjectLike(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)
-    && (value.start !== undefined || value.end !== undefined || value.startByte !== undefined
-      || value.byteOffset !== undefined || value.offset !== undefined);
+  try {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)
+      && (value.start !== undefined || value.end !== undefined || value.startByte !== undefined
+        || value.byteOffset !== undefined || value.offset !== undefined);
+  } catch {
+    return false;
+  }
 }
 
 function isRangeLike(value) {
@@ -388,125 +590,159 @@ function isRangeLike(value) {
 function parseRange(raw, label) {
   let start;
   let end;
-  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    if (raw.length < 2) throw new RangeError(`${label}: range tuple must be [start, end]`);
-    start = raw[0];
-    end = raw[1];
-  } else if (raw && typeof raw === 'object') {
-    if (raw.start !== undefined || raw.end !== undefined) {
-      start = raw.start;
-      end = raw.end;
-    } else if (raw.startByte !== undefined || raw.endByte !== undefined) {
-      start = raw.startByte;
-      end = raw.endByte;
-    } else if (raw.byteOffset !== undefined || raw.byteLength !== undefined) {
-      start = raw.byteOffset;
-      end = raw.byteOffset + raw.byteLength;
-    } else if (raw.offset !== undefined || raw.length !== undefined) {
-      start = raw.offset;
-      end = raw.offset + raw.length;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 2) throw new RangeError(`${label}: range tuple must be [start, end]`);
+      start = raw[0];
+      end = raw[1];
+    } else if (raw && typeof raw === 'object') {
+      if (raw.start !== undefined || raw.end !== undefined) {
+        start = raw.start;
+        end = raw.end;
+      } else if (raw.startByte !== undefined || raw.endByte !== undefined) {
+        start = raw.startByte;
+        end = raw.endByte;
+      } else if (raw.byteOffset !== undefined || raw.byteLength !== undefined) {
+        start = raw.byteOffset;
+        end = raw.byteOffset + raw.byteLength;
+      } else if (raw.offset !== undefined || raw.length !== undefined) {
+        start = raw.offset;
+        end = raw.offset + raw.length;
+      }
     }
+  } catch (err) {
+    throw failClosedTypeError(err, label);
   }
   if (typeof start !== 'number' || typeof end !== 'number') {
     throw new TypeError(`${label}: expected numeric [start, end] byte range`);
   }
   if (!Number.isInteger(start) || !Number.isInteger(end)) {
-    throw new RangeError(`${label}: byte range bounds must be integers, got [${start}, ${end}]`);
+    throw new RangeError(`${label}: byte range bounds must be integers, got [${describeValue(start)}, ${describeValue(end)}]`);
   }
   if (start < 0 || end < start) throw new RangeError(`${label}: invalid range [${start}, ${end})`);
-  return [start, end];
+  return [normalizeZero(start), normalizeZero(end)];
 }
 
 function normalizeRangesList(input, label) {
   if (input === undefined || input === null) return [];
-  if (isRangeLike(input)) return [input];
-  if (Array.isArray(input) || (typeof input === 'object' && typeof input[Symbol.iterator] === 'function')) {
-    return Array.from(input);
+  try {
+    if (isRangeLike(input)) return [input];
+    if (Array.isArray(input) || (typeof input === 'object' && typeof input[Symbol.iterator] === 'function')) {
+      return Array.from(input);
+    }
+    if (typeof input === 'object') return [input];
+  } catch (err) {
+    throw failClosedTypeError(err, label);
   }
-  if (typeof input === 'object') return [input];
   throw new TypeError(`${label}: expected range or iterable of ranges`);
 }
 
 function parseDirtyEntries(dirtyRanges, opts) {
-  if (dirtyRanges === undefined || dirtyRanges === null) return [];
-  const entries = [];
-  const pushEntry = (slotIdRaw, rangesInput, entryPoolBase) => {
-    const slotId = requireU32(slotIdRaw, 'dirtyRanges.slotId');
-    entries.push({
-      slotId,
-      ranges: normalizeRangesList(rangesInput, `dirtyRanges[slot ${slotId}]`),
-      poolByteOffset: entryPoolBase,
-    });
-  };
+  try {
+    if (dirtyRanges === undefined || dirtyRanges === null) return [];
+    const entries = [];
+    const pushEntry = (slotIdRaw, rangesInput, entryPoolBase) => {
+      const slotId = requireU32(slotIdRaw, 'dirtyRanges.slotId');
+      entries.push({
+        slotId,
+        ranges: normalizeRangesList(rangesInput, `dirtyRanges[slot ${slotId}]`),
+        poolByteOffset: entryPoolBase,
+      });
+    };
 
-  const forcedSlot = opts.slotId !== undefined ? opts.slotId : opts.slot;
-  if (forcedSlot !== undefined) {
-    pushEntry(forcedSlot, dirtyRanges, opts.entryPoolByteOffset);
-    return entries;
-  }
-  if (dirtyRanges instanceof Map) {
-    for (const [slotId, ranges] of dirtyRanges) pushEntry(slotId, ranges);
-    return entries;
-  }
-  if (dirtyRanges && typeof dirtyRanges === 'object' && !Array.isArray(dirtyRanges)
-    && !ArrayBuffer.isView(dirtyRanges) && typeof dirtyRanges[Symbol.iterator] !== 'function') {
-    const singleSlot = dirtyRanges.slotId !== undefined ? dirtyRanges.slotId : dirtyRanges.slot;
-    if (singleSlot !== undefined) {
-      let rangesInput;
-      if (dirtyRanges.ranges !== undefined) rangesInput = dirtyRanges.ranges;
-      else if (dirtyRanges.dirtyRanges !== undefined) rangesInput = dirtyRanges.dirtyRanges;
-      else if (dirtyRanges.range !== undefined) rangesInput = dirtyRanges.range;
-      else if (dirtyRanges.dirtyRange !== undefined) rangesInput = dirtyRanges.dirtyRange;
-      else if (isRangeLike(dirtyRanges)) rangesInput = [dirtyRanges];
-      else rangesInput = [];
-      pushEntry(singleSlot, rangesInput, dirtyRanges.poolByteOffset);
+    const forcedSlot = opts.slotId !== undefined ? opts.slotId : opts.slot;
+    if (forcedSlot !== undefined) {
+      pushEntry(forcedSlot, dirtyRanges, opts.entryPoolByteOffset);
       return entries;
     }
-    for (const key of Object.keys(dirtyRanges)) {
-      const slotId = Number(key);
-      if (!Number.isInteger(slotId)) throw new TypeError(`dirtyRanges: expected slotId key, got ${key}`);
-      pushEntry(slotId, dirtyRanges[key]);
+    if (dirtyRanges instanceof Map) {
+      for (const [slotId, ranges] of dirtyRanges) pushEntry(slotId, ranges);
+      return entries;
     }
-    return entries;
-  }
-  if (Array.isArray(dirtyRanges) || (dirtyRanges && typeof dirtyRanges[Symbol.iterator] === 'function')) {
-    for (const item of dirtyRanges) {
-      if (Array.isArray(item)) {
-        if (item.length === 3 && typeof item[0] === 'number' && typeof item[1] === 'number' && typeof item[2] === 'number') {
-          pushEntry(item[0], [[item[1], item[2]]]);
-        } else if (item.length === 2 && typeof item[0] === 'number' && !isRangeTupleLike(item)) {
-          pushEntry(item[0], item[1]);
-        } else {
-          throw new TypeError('dirtyRanges: array entries must be [slotId, start, end], [slotId, ranges] or {slotId, ...}');
-        }
-      } else if (item && typeof item === 'object') {
-        const slotId = item.slotId !== undefined ? item.slotId : item.slot;
-        if (slotId === undefined) throw new TypeError('dirtyRanges: entry requires slotId');
+    if (dirtyRanges && typeof dirtyRanges === 'object' && !Array.isArray(dirtyRanges)
+      && !ArrayBuffer.isView(dirtyRanges) && typeof dirtyRanges[Symbol.iterator] !== 'function') {
+      const singleSlot = dirtyRanges.slotId !== undefined ? dirtyRanges.slotId : dirtyRanges.slot;
+      if (singleSlot !== undefined) {
         let rangesInput;
-        if (item.ranges !== undefined) rangesInput = item.ranges;
-        else if (item.dirtyRanges !== undefined) rangesInput = item.dirtyRanges;
-        else if (item.range !== undefined) rangesInput = item.range;
-        else if (item.dirtyRange !== undefined) rangesInput = item.dirtyRange;
-        else if (isRangeLike(item)) rangesInput = [item];
+        if (dirtyRanges.ranges !== undefined) rangesInput = dirtyRanges.ranges;
+        else if (dirtyRanges.dirtyRanges !== undefined) rangesInput = dirtyRanges.dirtyRanges;
+        else if (dirtyRanges.range !== undefined) rangesInput = dirtyRanges.range;
+        else if (dirtyRanges.dirtyRange !== undefined) rangesInput = dirtyRanges.dirtyRange;
+        else if (isRangeLike(dirtyRanges)) rangesInput = [dirtyRanges];
         else rangesInput = [];
-        pushEntry(slotId, rangesInput, item.poolByteOffset);
-      } else {
-        throw new TypeError('dirtyRanges: unsupported entry');
+        pushEntry(singleSlot, rangesInput, dirtyRanges.poolByteOffset);
+        return entries;
       }
+      for (const key of Object.keys(dirtyRanges)) {
+        const slotId = Number(key);
+        if (!Number.isInteger(slotId)) throw new TypeError(`dirtyRanges: expected slotId key, got ${key}`);
+        pushEntry(slotId, dirtyRanges[key]);
+      }
+      return entries;
     }
-    return entries;
+    if (Array.isArray(dirtyRanges) || (dirtyRanges && typeof dirtyRanges[Symbol.iterator] === 'function')) {
+      for (const item of dirtyRanges) {
+        if (Array.isArray(item)) {
+          if (item.length === 3 && typeof item[0] === 'number' && typeof item[1] === 'number' && typeof item[2] === 'number') {
+            pushEntry(item[0], [[item[1], item[2]]]);
+          } else if (item.length === 2 && typeof item[0] === 'number' && !isRangeTupleLike(item)) {
+            pushEntry(item[0], item[1]);
+          } else {
+            throw new TypeError('dirtyRanges: array entries must be [slotId, start, end], [slotId, ranges] or {slotId, ...}');
+          }
+        } else if (item && typeof item === 'object') {
+          const slotId = item.slotId !== undefined ? item.slotId : item.slot;
+          if (slotId === undefined) throw new TypeError('dirtyRanges: entry requires slotId');
+          let rangesInput;
+          if (item.ranges !== undefined) rangesInput = item.ranges;
+          else if (item.dirtyRanges !== undefined) rangesInput = item.dirtyRanges;
+          else if (item.range !== undefined) rangesInput = item.range;
+          else if (item.dirtyRange !== undefined) rangesInput = item.dirtyRange;
+          else if (isRangeLike(item)) rangesInput = [item];
+          else rangesInput = [];
+          pushEntry(slotId, rangesInput, item.poolByteOffset);
+        } else {
+          throw new TypeError('dirtyRanges: unsupported entry');
+        }
+      }
+      return entries;
+    }
+    throw new TypeError('buildPackedSubmissions: dirtyRanges must be iterable, Map, or entry objects');
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildPackedSubmissions: dirtyRanges');
   }
-  throw new TypeError('buildPackedSubmissions: dirtyRanges must be iterable, Map, or entry objects');
 }
 
 function findRunForPackIndex(ib, packIndex, slotId) {
-  for (const run of ib.runs) {
+  let runs;
+  try {
+    runs = ib.runs;
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildPackedSubmissions: ib.runs');
+  }
+  for (let i = 0; i < runs.length; i += 1) {
+    let run;
+    try {
+      run = runs[i];
+    } catch (err) {
+      throw failClosedTypeError(err, `buildPackedSubmissions: ib.runs[${i}]`);
+    }
     if (!run || typeof run !== 'object') continue;
-    const count = run.count;
-    if (typeof count !== 'number' || typeof run.firstInstance !== 'number') continue;
-    if (packIndex >= run.firstInstance && packIndex < run.firstInstance + count) {
-      const runStride = run.runStride !== undefined ? run.runStride : run.stride;
-      if (typeof run.byteStart !== 'number' || typeof runStride !== 'number') {
+    let count;
+    let firstInstance;
+    let runStride;
+    let byteStart;
+    try {
+      count = run.count;
+      firstInstance = run.firstInstance;
+      runStride = run.runStride !== undefined ? run.runStride : run.stride;
+      byteStart = run.byteStart;
+    } catch (err) {
+      throw failClosedTypeError(err, `buildPackedSubmissions: run for slot ${slotId}`);
+    }
+    if (typeof count !== 'number' || typeof firstInstance !== 'number') continue;
+    if (packIndex >= firstInstance && packIndex < firstInstance + count) {
+      if (typeof byteStart !== 'number' || typeof runStride !== 'number') {
         throw new TypeError(`buildPackedSubmissions: run for slot ${slotId} missing byteStart/runStride`);
       }
       return { run, runStride };
@@ -517,12 +753,20 @@ function findRunForPackIndex(ib, packIndex, slotId) {
 
 function resolveRelativeRange(start, end, meta, opts, entry) {
   const { stride, slotByteOffsetInPool } = meta;
-  const coordinateSpace = opts.coordinateSpace !== undefined ? opts.coordinateSpace : 'auto';
-  if (coordinateSpace !== 'auto' && coordinateSpace !== 'instance' && coordinateSpace !== 'pool') {
-    throw new RangeError(`buildPackedSubmissions: invalid coordinateSpace ${String(opts.coordinateSpace)}`);
+  let coordinateSpace;
+  let entryPoolBase;
+  let optsPoolBase;
+  try {
+    coordinateSpace = opts.coordinateSpace !== undefined ? opts.coordinateSpace : 'auto';
+    entryPoolBase = entry.poolByteOffset;
+    optsPoolBase = opts.poolByteOffset;
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildPackedSubmissions: coordinateSpace/poolByteOffset');
   }
-  const explicitBase = entry.poolByteOffset !== undefined ? entry.poolByteOffset
-    : (opts.poolByteOffset !== undefined ? opts.poolByteOffset : undefined);
+  if (coordinateSpace !== 'auto' && coordinateSpace !== 'instance' && coordinateSpace !== 'pool') {
+    throw new RangeError(`buildPackedSubmissions: invalid coordinateSpace ${describeValue(coordinateSpace)}`);
+  }
+  const explicitBase = entryPoolBase !== undefined ? entryPoolBase : optsPoolBase;
   const tryBase = (base) => {
     if (!Number.isInteger(base) || base < 0) return null;
     const rs = start - base;
@@ -537,8 +781,8 @@ function resolveRelativeRange(start, end, meta, opts, entry) {
     relEnd = end;
   } else if (coordinateSpace === 'pool') {
     const bases = [];
-    if (entry.poolByteOffset !== undefined) bases.push(entry.poolByteOffset);
-    if (opts.poolByteOffset !== undefined && !bases.includes(opts.poolByteOffset)) bases.push(opts.poolByteOffset);
+    if (entryPoolBase !== undefined) bases.push(entryPoolBase);
+    if (optsPoolBase !== undefined && !bases.includes(optsPoolBase)) bases.push(optsPoolBase);
     if (!bases.includes(slotByteOffsetInPool)) bases.push(slotByteOffsetInPool);
     let chosen = null;
     for (const base of bases) {
@@ -591,19 +835,50 @@ function resolveRelativeRange(start, end, meta, opts, entry) {
 }
 
 export function buildPackedSubmissions(ib, dirtyRanges, opts = {}) {
+  const options = requireOptsObject(opts, 'buildPackedSubmissions');
   if (!isIbLike(ib)) throw new TypeError('buildPackedSubmissions: expected an order IB from buildOrderIb');
-  if (opts === null || typeof opts !== 'object') throw new TypeError('buildPackedSubmissions: opts must be an object');
-  const entries = parseDirtyEntries(dirtyRanges, opts);
+  let entries;
+  try {
+    entries = parseDirtyEntries(dirtyRanges, options);
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildPackedSubmissions: dirtyRanges');
+  }
   if (entries.length === 0) return [];
 
+  let packedByteLength;
+  try {
+    packedByteLength = ib.packedByteLength;
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildPackedSubmissions: ib.packedByteLength');
+  }
   const mapped = [];
   for (const entry of entries) {
-    const tuple = ib.slotRange.get(entry.slotId);
+    let tuple;
+    try {
+      tuple = ib.slotRange.get(entry.slotId);
+    } catch (err) {
+      throw failClosedTypeError(err, `buildPackedSubmissions: slotRange(${entry.slotId})`);
+    }
     if (!tuple) throw new RangeError(`buildPackedSubmissions: unknown slotId ${entry.slotId}`);
-    const packIndex = requireU32(tuple[0], 'slotRange.packIndex');
-    const slotByteOffsetInPool = requireU32(tuple[1], 'slotRange.slotByteOffsetInPool');
-    const stride = validateStride(tuple[2], opts);
-    const toPack = ib.slotToPack.get(entry.slotId);
+    let rawPackIndex;
+    let rawPoolOffset;
+    let rawStride;
+    try {
+      rawPackIndex = tuple[0];
+      rawPoolOffset = tuple[1];
+      rawStride = tuple[2];
+    } catch (err) {
+      throw failClosedTypeError(err, `buildPackedSubmissions: slotRange tuple for slot ${entry.slotId}`);
+    }
+    const packIndex = requireU32(rawPackIndex, 'slotRange.packIndex');
+    const slotByteOffsetInPool = requireU32(rawPoolOffset, 'slotRange.slotByteOffsetInPool');
+    const stride = validateStride(rawStride, options);
+    let toPack;
+    try {
+      toPack = ib.slotToPack.get(entry.slotId);
+    } catch (err) {
+      throw failClosedTypeError(err, `buildPackedSubmissions: slotToPack(${entry.slotId})`);
+    }
     if (toPack !== undefined && toPack !== packIndex) {
       throw new RangeError(`buildPackedSubmissions: slotToPack mismatch for slot ${entry.slotId}`);
     }
@@ -616,10 +891,10 @@ export function buildPackedSubmissions(ib, dirtyRanges, opts = {}) {
     for (let i = 0; i < entry.ranges.length; i += 1) {
       const [rawStart, rawEnd] = parseRange(entry.ranges[i], `dirtyRanges[slot ${entry.slotId}][${i}]`);
       if (rawEnd === rawStart) continue;
-      const [relStart, relEnd] = resolveRelativeRange(rawStart, rawEnd, meta, opts, entry);
+      const [relStart, relEnd] = resolveRelativeRange(rawStart, rawEnd, meta, options, entry);
       const start = packedSlotBase + relStart;
       const end = packedSlotBase + relEnd;
-      if (end > maxBufferBytesOf(opts) || (typeof ib.packedByteLength === 'number' && end > ib.packedByteLength)) {
+      if (end > maxBufferBytesOf(options) || (typeof packedByteLength === 'number' && end > packedByteLength)) {
         throw new RangeError(`buildPackedSubmissions: mapped range [${start}, ${end}) exceeds packed buffer length`);
       }
       mapped.push([start, end]);
@@ -640,9 +915,11 @@ export function buildPackedSubmissions(ib, dirtyRanges, opts = {}) {
 // with packed (not fixed-pool) byte addresses.
 export function buildFieldSubmissions(first, dirtyRanges, opts = {}) {
   if (isIbLike(first)) return buildPackedSubmissions(first, dirtyRanges, opts);
-  if (opts === null || typeof opts !== 'object') throw new TypeError('buildFieldSubmissions: opts must be an object');
+  const options = requireOptsObject(opts, 'buildFieldSubmissions');
+  const readOpt = (key, label) => readOptsValue(options, key, label);
 
-  let slotId = opts.slotId !== undefined ? requireU32(opts.slotId, 'opts.slotId') : null;
+  const configuredSlot = readOpt('slotId', 'buildFieldSubmissions: opts.slotId');
+  let slotId = configuredSlot !== undefined ? requireU32(configuredSlot, 'opts.slotId') : null;
   let packedIndex;
   let poolOffset;
   let stride;
@@ -651,30 +928,65 @@ export function buildFieldSubmissions(first, dirtyRanges, opts = {}) {
   if (typeof first === 'number') {
     const legacySlot = requireU32(first, 'instanceSlot');
     if (slotId === null) slotId = legacySlot;
-    stride = validateStride(opts.stride, opts);
+    stride = validateStride(readOpt('stride', 'buildFieldSubmissions: opts.stride'), options);
     packedIndex = legacySlot;
     firstInstance = 0;
-    poolOffset = computeFixedSlotByteOffset(legacySlot, stride, opts);
-    packedBase = opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset : 0;
+    poolOffset = computeFixedSlotByteOffset(legacySlot, stride, options);
+    const configuredBase = readOpt('packedBaseByteOffset', 'buildFieldSubmissions: opts.packedBaseByteOffset');
+    packedBase = configuredBase !== undefined ? requireByteBase(configuredBase, 'opts.packedBaseByteOffset') : 0;
   } else if (Array.isArray(first) || ArrayBuffer.isView(first)) {
-    if (first.length < 3) throw new RangeError('buildFieldSubmissions: instanceSlot tuple must be [instanceOffset, slotByteOffsetInPool, stride]');
-    packedIndex = requireU32(first[0], 'instanceSlot[0]');
-    poolOffset = requireU32(first[1], 'instanceSlot[1]');
-    stride = validateStride(first[2], opts);
+    let tupleLength;
+    try {
+      tupleLength = first.length;
+    } catch (err) {
+      throw failClosedTypeError(err, 'buildFieldSubmissions: instanceSlot.length');
+    }
+    if (tupleLength < 3) throw new RangeError('buildFieldSubmissions: instanceSlot tuple must be [instanceOffset, slotByteOffsetInPool, stride]');
+    let rawPack;
+    let rawPool;
+    let rawStride;
+    try {
+      rawPack = first[0];
+      rawPool = first[1];
+      rawStride = first[2];
+    } catch (err) {
+      throw failClosedTypeError(err, 'buildFieldSubmissions: instanceSlot tuple');
+    }
+    packedIndex = requireU32(rawPack, 'instanceSlot[0]');
+    poolOffset = requireU32(rawPool, 'instanceSlot[1]');
+    stride = validateStride(rawStride, options);
     firstInstance = 0;
-    packedBase = opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset : 0;
+    const configuredBase = readOpt('packedBaseByteOffset', 'buildFieldSubmissions: opts.packedBaseByteOffset');
+    packedBase = configuredBase !== undefined ? requireByteBase(configuredBase, 'opts.packedBaseByteOffset') : 0;
     if (slotId === null) slotId = 0;
   } else if (first && typeof first === 'object') {
-    packedIndex = requireU32(first.packIndex !== undefined ? first.packIndex
-      : (first.instanceOffset !== undefined ? first.instanceOffset : 0), 'instanceSlot.instanceOffset');
-    poolOffset = requireU32(first.slotByteOffsetInPool !== undefined ? first.slotByteOffsetInPool
-      : (first.floatByteOffset !== undefined ? first.floatByteOffset : 0), 'instanceSlot.slotByteOffsetInPool');
-    stride = validateStride(first.stride, opts);
-    firstInstance = first.firstInstance !== undefined ? requireU32(first.firstInstance, 'instanceSlot.firstInstance') : 0;
+    let rawPack;
+    let rawPool;
+    let rawStride;
+    let rawFirst;
+    let rawByteStart;
+    let rawSlotId;
+    try {
+      rawPack = first.packIndex !== undefined ? first.packIndex
+        : (first.instanceOffset !== undefined ? first.instanceOffset : 0);
+      rawPool = first.slotByteOffsetInPool !== undefined ? first.slotByteOffsetInPool
+        : (first.floatByteOffset !== undefined ? first.floatByteOffset : 0);
+      rawStride = first.stride;
+      rawFirst = first.firstInstance;
+      rawByteStart = first.byteStart;
+      rawSlotId = first.slotId;
+    } catch (err) {
+      throw failClosedTypeError(err, 'buildFieldSubmissions: instanceSlot descriptor');
+    }
+    packedIndex = requireU32(rawPack, 'instanceSlot.instanceOffset');
+    poolOffset = requireU32(rawPool, 'instanceSlot.slotByteOffsetInPool');
+    stride = validateStride(rawStride, options);
+    firstInstance = rawFirst !== undefined ? requireU32(rawFirst, 'instanceSlot.firstInstance') : 0;
     if (packedIndex < firstInstance) throw new RangeError('buildFieldSubmissions: instanceOffset < firstInstance');
-    packedBase = first.byteStart !== undefined ? requireU32(first.byteStart, 'instanceSlot.byteStart')
-      : (opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset : 0);
-    if (slotId === null) slotId = first.slotId !== undefined ? requireU32(first.slotId, 'instanceSlot.slotId') : 0;
+    const configuredBase = readOpt('packedBaseByteOffset', 'buildFieldSubmissions: opts.packedBaseByteOffset');
+    packedBase = rawByteStart !== undefined ? requireU32(rawByteStart, 'instanceSlot.byteStart')
+      : (configuredBase !== undefined ? requireByteBase(configuredBase, 'opts.packedBaseByteOffset') : 0);
+    if (slotId === null) slotId = rawSlotId !== undefined ? requireU32(rawSlotId, 'instanceSlot.slotId') : 0;
   } else {
     throw new TypeError('buildFieldSubmissions: instanceSlot must be an order IB, tuple, descriptor object or numeric slot');
   }
@@ -700,7 +1012,12 @@ export function buildFieldSubmissions(first, dirtyRanges, opts = {}) {
     runs: [run],
     packedByteLength: packedBase + count * stride,
   };
-  const innerOpts = { ...opts };
+  let innerOpts;
+  try {
+    innerOpts = { ...options };
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildFieldSubmissions: opts');
+  }
   if (innerOpts.slotId === undefined) innerOpts.slotId = syntheticSlot;
   const merged = buildPackedSubmissions(ib, dirtyRanges, innerOpts);
   return merged.map((submission) => ({

@@ -27,6 +27,38 @@ const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 const LEASE_BRAND = Symbol('lk2-pool.treeKeyLease');
 
+function describeValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'bigint') return `${value}n`;
+    if (typeof value === 'symbol') return value.toString();
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number') return Object.is(value, -0) ? '-0' : String(value);
+    if (typeof value === 'boolean') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function readProp(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function readPropOrThrow(obj, key, label) {
+  try {
+    return obj[key];
+  } catch (cause) {
+    throw new TypeError(`${label}: failed to read property ${String(key)}`, { cause });
+  }
+}
+
 function makeLease(slotIndex, treeKey, generation, ownerId, pool) {
   const lease = { slotIndex, treeKey, generation, ownerId };
   Object.defineProperty(lease, LEASE_BRAND, { value: pool, enumerable: false });
@@ -35,7 +67,7 @@ function makeLease(slotIndex, treeKey, generation, ownerId, pool) {
 
 function brandedPoolOf(arg) {
   if (!isObjectArg(arg)) return undefined;
-  return arg[LEASE_BRAND];
+  return readProp(arg, LEASE_BRAND);
 }
 
 export class PoolExhaustedError extends Error {
@@ -53,7 +85,7 @@ export class StaleLeaseError extends Error {
     super(message);
     this.name = 'StaleLeaseError';
     this.code = info.code || 'STALE_LEASE';
-    if (info.slotIndex !== undefined) this.slotIndex = info.slotIndex;
+    if (info.slotIndex !== undefined) this.slotIndex = info.slotIndex === 0 ? 0 : info.slotIndex;
     if (info.generation !== undefined) this.generation = info.generation;
     if (info.expectedGeneration !== undefined) this.expectedGeneration = info.expectedGeneration;
   }
@@ -66,29 +98,73 @@ function isValidOwnerId(ownerId) {
 
 function assertOwnerId(ownerId, label) {
   if (!isValidOwnerId(ownerId)) {
-    throw new TypeError(`${label}: ownerId must be a non-empty string or a non-negative safe integer, got ${String(ownerId)}`);
+    throw new TypeError(`${label}: ownerId must be a non-empty string or a non-negative safe integer, got ${describeValue(ownerId)}`);
   }
-  return ownerId;
+  return ownerId === 0 ? 0 : ownerId;
 }
 
 function assertPositiveInt(value, label, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isInteger(value) || value < 1 || value > max) {
-    throw new RangeError(`${label}: expected integer in [1, ${max}], got ${value}`);
+    throw new RangeError(`${label}: expected integer in [1, ${max}], got ${describeValue(value)}`);
   }
   return value;
+}
+
+function assertSafeGeneration(generation, label) {
+  if (!Number.isSafeInteger(generation) || generation < 1) {
+    throw new RangeError(`${label}: generation must be a positive safe integer, got ${describeValue(generation)}`);
+  }
+  return generation;
+}
+
+function readOptionsField(options, key, label) {
+  try {
+    return options[key];
+  } catch (cause) {
+    throw new TypeError(`${label}: failed to read option ${String(key)}`, { cause });
+  }
 }
 
 function normalizeStringList(value, label) {
   if (value === undefined || value === null) return [];
   if (typeof value === 'string') return [value];
-  if (value instanceof Set) value = Array.from(value);
-  if (!Array.isArray(value)) throw new TypeError(`${label}: expected string, array or Set of strings`);
+  let items;
+  if (value instanceof Set) {
+    try {
+      items = Array.from(value);
+    } catch (cause) {
+      throw new TypeError(`${label}: failed to read Set entries`, { cause });
+    }
+  } else if (Array.isArray(value)) {
+    let length;
+    try {
+      length = value.length;
+    } catch (cause) {
+      throw new TypeError(`${label}: failed to read length`, { cause });
+    }
+    items = [];
+    for (let i = 0; i < length; i += 1) {
+      let entry;
+      try {
+        entry = value[i];
+      } catch (cause) {
+        throw new TypeError(`${label}[${i}]: failed to read entry`, { cause });
+      }
+      if (typeof entry !== 'string' || entry.length === 0) {
+        throw new TypeError(`${label}[${i}]: expected non-empty string`);
+      }
+      items.push(entry);
+    }
+    return items;
+  } else {
+    throw new TypeError(`${label}: expected string, array or Set of strings`);
+  }
   const out = [];
-  for (let i = 0; i < value.length; i += 1) {
-    if (typeof value[i] !== 'string' || value[i].length === 0) {
+  for (let i = 0; i < items.length; i += 1) {
+    if (typeof items[i] !== 'string' || items[i].length === 0) {
       throw new TypeError(`${label}[${i}]: expected non-empty string`);
     }
-    out.push(value[i]);
+    out.push(items[i]);
   }
   return out;
 }
@@ -104,13 +180,40 @@ function normalizeForbiddenPrefixes(value) {
 function normalizeAcquireOptions(options, defaultPin) {
   if (options === undefined || options === null) return { pin: defaultPin === true };
   if (typeof options === 'boolean') return { pin: options };
-  if (typeof options !== 'object' || Object.prototype.toString.call(options) !== '[object Object]') {
+  let tag;
+  try {
+    tag = Object.prototype.toString.call(options);
+  } catch (cause) {
+    throw new TypeError('acquire options must be an object or boolean', { cause });
+  }
+  if (typeof options !== 'object' || Array.isArray(options) || tag !== '[object Object]') {
     throw new TypeError('acquire options must be an object or boolean');
   }
+  const pinValue = readOptionsField(options, 'pin', 'acquire options');
+  const signalValue = readOptionsField(options, 'signal', 'acquire options');
   return {
-    pin: options.pin !== undefined ? Boolean(options.pin) : defaultPin === true,
-    signal: options.signal,
+    pin: pinValue !== undefined ? pinValue === true : defaultPin === true,
+    signal: signalValue,
   };
+}
+
+function describeSignalAbort(signal) {
+  try {
+    return signal.aborted === true;
+  } catch (cause) {
+    throw new TypeError('acquire options.signal: failed to read aborted', { cause });
+  }
+}
+
+function usableSignal(signal) {
+  if (signal === null || (typeof signal !== 'object' && typeof signal !== 'function')) return null;
+  let add;
+  try {
+    add = signal.addEventListener;
+  } catch (cause) {
+    throw new TypeError('acquire options.signal: failed to read addEventListener', { cause });
+  }
+  return typeof add === 'function' ? signal : null;
 }
 
 function isObjectArg(arg) {
@@ -118,18 +221,29 @@ function isObjectArg(arg) {
 }
 
 function slotIndexOf(arg) {
-  if (isObjectArg(arg)) return arg.slotIndex;
+  if (isObjectArg(arg)) return readPropOrThrow(arg, 'slotIndex', 'lease');
   return arg;
 }
 
 function generationOf(arg, fallback) {
-  if (isObjectArg(arg)) return arg.generation;
+  if (isObjectArg(arg)) return readPropOrThrow(arg, 'generation', 'lease');
   return fallback;
 }
 
 function ownerOf(arg, fallback) {
-  if (isObjectArg(arg)) return arg.ownerId;
+  if (isObjectArg(arg)) return readPropOrThrow(arg, 'ownerId', 'lease');
   return fallback;
+}
+
+function resolveLeaseArgs(arg, generationArg, ownerIdArg, label) {
+  if (isObjectArg(arg)) {
+    return {
+      slotIndex: readPropOrThrow(arg, 'slotIndex', label),
+      generation: readPropOrThrow(arg, 'generation', label),
+      ownerId: readPropOrThrow(arg, 'ownerId', label),
+    };
+  }
+  return { slotIndex: arg, generation: generationArg, ownerId: ownerIdArg };
 }
 
 function assertNoDualFormArgs(arg, argCount, label) {
@@ -138,48 +252,62 @@ function assertNoDualFormArgs(arg, argCount, label) {
   }
 }
 
-function assertLeasePool(arg, pool, label) {
+function assertLeasePool(arg, pool, label, resolvedSlotIndex, resolvedGeneration) {
   const branded = brandedPoolOf(arg);
   if (branded !== undefined && branded !== pool) {
+    const slotIndex = resolvedSlotIndex !== undefined ? resolvedSlotIndex : readProp(arg, 'slotIndex');
+    const generation = resolvedGeneration !== undefined ? resolvedGeneration : readProp(arg, 'generation');
     throw new StaleLeaseError(`${label}: lease was minted by a different TreeKeyPool instance`, {
-      slotIndex: arg.slotIndex, generation: arg.generation,
+      slotIndex, generation,
     });
   }
 }
 
 export class TreeKeyPool {
   constructor(options = {}) {
-    if (
-      options === null
-      || typeof options !== 'object'
-      || Object.prototype.toString.call(options) !== '[object Object]'
-    ) {
+    let optionsIsPlain = false;
+    if (options !== null && typeof options === 'object') {
+      try {
+        optionsIsPlain = Object.prototype.toString.call(options) === '[object Object]';
+      } catch (cause) {
+        throw new TypeError('createTreeKeyPool: options must be an object', { cause });
+      }
+    }
+    if (!optionsIsPlain) {
       throw new TypeError('createTreeKeyPool: options must be an object');
     }
-    const prefix = options.prefix === undefined ? DEFAULT_L2_POOL_PREFIX : options.prefix;
+    const prefixOpt = readOptionsField(options, 'prefix', 'createTreeKeyPool');
+    const prefix = prefixOpt === undefined ? DEFAULT_L2_POOL_PREFIX : prefixOpt;
     if (typeof prefix !== 'string' || prefix.length === 0) {
       throw new TypeError('createTreeKeyPool: prefix must be a non-empty string');
     }
-    const maxSize = options.maxSize === undefined ? MAX_TREE_KEY_POOL_SIZE : options.maxSize;
+    const maxSizeOpt = readOptionsField(options, 'maxSize', 'createTreeKeyPool');
+    const maxSize = maxSizeOpt === undefined ? MAX_TREE_KEY_POOL_SIZE : maxSizeOpt;
     assertPositiveInt(maxSize, 'maxSize', MAX_TREE_KEY_POOL_SIZE);
-    const size = options.size === undefined ? DEFAULT_L2_POOL_SIZE : options.size;
+    const sizeOpt = readOptionsField(options, 'size', 'createTreeKeyPool');
+    const size = sizeOpt === undefined ? DEFAULT_L2_POOL_SIZE : sizeOpt;
     assertPositiveInt(size, 'size', maxSize);
 
-    const maxKeyBytes = options.maxKeyBytes !== undefined
-      ? options.maxKeyBytes
-      : (options.maxTreeKeyBytes === undefined ? DEFAULT_MAX_TREE_KEY_BYTES : options.maxTreeKeyBytes);
+    const maxKeyBytesOpt = readOptionsField(options, 'maxKeyBytes', 'createTreeKeyPool');
+    const maxTreeKeyBytesOpt = readOptionsField(options, 'maxTreeKeyBytes', 'createTreeKeyPool');
+    const maxKeyBytes = maxKeyBytesOpt !== undefined
+      ? maxKeyBytesOpt
+      : (maxTreeKeyBytesOpt === undefined ? DEFAULT_MAX_TREE_KEY_BYTES : maxTreeKeyBytesOpt);
     assertPositiveInt(maxKeyBytes, 'maxKeyBytes');
 
-    const policy = options.policy !== undefined
-      ? options.policy
-      : (options.fullPolicy !== undefined ? options.fullPolicy : (options.strategy !== undefined ? options.strategy : POOL_POLICIES.WAIT_QUEUE));
+    const policyOpt = readOptionsField(options, 'policy', 'createTreeKeyPool');
+    const fullPolicyOpt = readOptionsField(options, 'fullPolicy', 'createTreeKeyPool');
+    const strategyOpt = readOptionsField(options, 'strategy', 'createTreeKeyPool');
+    const policy = policyOpt !== undefined
+      ? policyOpt
+      : (fullPolicyOpt !== undefined ? fullPolicyOpt : (strategyOpt !== undefined ? strategyOpt : POOL_POLICIES.WAIT_QUEUE));
     if (!VALID_POLICIES.has(policy)) {
-      throw new RangeError(`createTreeKeyPool: policy must be one of ${Array.from(VALID_POLICIES).join(', ')}, got ${String(policy)}`);
+      throw new RangeError(`createTreeKeyPool: policy must be one of ${Array.from(VALID_POLICIES).join(', ')}, got ${describeValue(policy)}`);
     }
-    this._throwOnStale = options.throwOnStale === true;
+    this._throwOnStale = readOptionsField(options, 'throwOnStale', 'createTreeKeyPool') === true;
 
-    const forbiddenPrefixes = normalizeForbiddenPrefixes(options.forbiddenPrefixes);
-    const reservedList = normalizeStringList(options.reservedKeys, 'reservedKeys');
+    const forbiddenPrefixes = normalizeForbiddenPrefixes(readOptionsField(options, 'forbiddenPrefixes', 'createTreeKeyPool'));
+    const reservedList = normalizeStringList(readOptionsField(options, 'reservedKeys', 'createTreeKeyPool'), 'reservedKeys');
     const reservedSet = new Set(reservedList);
     for (const key of reservedSet) {
       if (key.length === 0) throw new TypeError('reservedKeys: entries must be non-empty strings');
@@ -319,9 +447,9 @@ export class TreeKeyPool {
   }
 
   acquire(ownerId, options) {
-    assertOwnerId(ownerId, 'acquire');
+    const normalizedOwnerId = assertOwnerId(ownerId, 'acquire');
     const opts = normalizeAcquireOptions(options, false);
-    if (opts.signal && typeof opts.signal.addEventListener === 'function' && opts.signal.aborted) {
+    if (usableSignal(opts.signal) !== null && describeSignalAbort(opts.signal)) {
       throw abortError();
     }
     if (this._waiters.length > 0) {
@@ -336,11 +464,11 @@ export class TreeKeyPool {
     }
     const free = this._findFreeSlot();
     if (free !== null) {
-      return this._assign(free, ownerId, opts.pin);
+      return this._assign(free, normalizedOwnerId, opts.pin);
     }
     if (this._policy === POOL_POLICIES.EVICT_LRU) {
       const candidate = this._pickLruCandidate();
-      if (candidate !== null) return this._evictAndAssign(candidate, ownerId, opts.pin);
+      if (candidate !== null) return this._evictAndAssign(candidate, normalizedOwnerId, opts.pin);
     }
     this._stats.queueHits += 1;
     throw new PoolExhaustedError(
@@ -350,15 +478,15 @@ export class TreeKeyPool {
   }
 
   acquireAsync(ownerId, options) {
-    assertOwnerId(ownerId, 'acquireAsync');
+    const normalizedOwnerId = assertOwnerId(ownerId, 'acquireAsync');
     const opts = normalizeAcquireOptions(options, false);
-    const signal = opts.signal;
-    if (signal && typeof signal.addEventListener === 'function' && signal.aborted) {
+    const signal = usableSignal(opts.signal);
+    if (signal !== null && describeSignalAbort(signal)) {
       return Promise.reject(abortError());
     }
     if (this._waiters.length === 0) {
       try {
-        return Promise.resolve(this.acquire(ownerId, opts));
+        return Promise.resolve(this.acquire(normalizedOwnerId, { pin: opts.pin }));
       } catch (error) {
         if (!(error instanceof PoolExhaustedError)) return Promise.reject(error);
         if (this._policy === POOL_POLICIES.REJECT) return Promise.reject(error);
@@ -373,11 +501,11 @@ export class TreeKeyPool {
     }
     return new Promise((resolve, reject) => {
       const waiter = {
-        ownerId,
+        ownerId: normalizedOwnerId,
         pin: opts.pin,
         resolve,
         reject,
-        signal: signal && typeof signal.addEventListener === 'function' ? signal : null,
+        signal,
         onAbort: null,
       };
       if (waiter.signal) {
@@ -386,7 +514,12 @@ export class TreeKeyPool {
           if (idx !== -1) this._waiters.splice(idx, 1);
           reject(abortError());
         };
-        waiter.signal.addEventListener('abort', waiter.onAbort, { once: true });
+        try {
+          waiter.signal.addEventListener('abort', waiter.onAbort, { once: true });
+        } catch {
+          waiter.onAbort = null;
+          waiter.signal = null;
+        }
       }
       this._waiters.push(waiter);
     });
@@ -398,7 +531,9 @@ export class TreeKeyPool {
       const free = this._findFreeSlot();
       if (free !== null) {
         const waiter = this._waiters.shift();
-        if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
+        if (waiter.signal && waiter.onAbort) {
+          try { waiter.signal.removeEventListener('abort', waiter.onAbort); } catch { /* best-effort detach */ }
+        }
         lease = this._assign(free, waiter.ownerId, waiter.pin);
         waiter.resolve(lease);
         continue;
@@ -407,7 +542,9 @@ export class TreeKeyPool {
         const candidate = this._pickLruCandidate();
         if (candidate !== null) {
           const waiter = this._waiters.shift();
-          if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
+          if (waiter.signal && waiter.onAbort) {
+            try { waiter.signal.removeEventListener('abort', waiter.onAbort); } catch { /* best-effort detach */ }
+          }
           lease = this._evictAndAssign(candidate, waiter.ownerId, waiter.pin);
           waiter.resolve(lease);
           continue;
@@ -430,14 +567,12 @@ export class TreeKeyPool {
   release(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'release');
     assertLeasePool(slotIndexOrLease, this, 'release');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const ownerId = ownerOf(slotIndexOrLease, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'release');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const ownerId = assertOwnerId(resolved.ownerId, 'release');
     assertSlotIndex(slotIndex, this._size, 'release');
-    if (!Number.isSafeInteger(generation) || generation < 1) {
-      throw new RangeError(`release: generation must be a positive integer, got ${generation}`);
-    }
-    assertOwnerId(ownerId, 'release');
+    assertSafeGeneration(generation, 'release');
 
     const slot = this._slots[slotIndex];
     if (slot.state !== 'leased' || slot.generation !== generation || slot.ownerId !== ownerId) {
@@ -456,10 +591,13 @@ export class TreeKeyPool {
   checkLease(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'checkLease');
     assertLeasePool(slotIndexOrLease, this, 'checkLease');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const ownerId = ownerOf(slotIndexOrLease, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'checkLease');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const ownerId = resolved.ownerId;
     assertSlotIndex(slotIndex, this._size, 'checkLease');
+    if (generation !== undefined) assertSafeGeneration(generation, 'checkLease');
+    if (ownerId !== undefined) assertOwnerId(ownerId, 'checkLease');
     const slot = this._slots[slotIndex];
     if (slot.state === 'leased' && slot.generation === generation && (ownerId === undefined || slot.ownerId === ownerId)) {
       return { ok: true, status: LEASE_STATUS.OK, slotIndex, treeKey: slot.key, generation };
@@ -491,11 +629,10 @@ export class TreeKeyPool {
   touch(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'touch');
     assertLeasePool(slotIndexOrLease, this, 'touch');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const status = isObjectArg(slotIndexOrLease)
-      ? this.checkLease(slotIndexOrLease)
-      : this.checkLease(slotIndexOrLease, generationArg, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'touch');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const status = this._checkResolved(slotIndex, generation, resolved.ownerId, 'touch');
     if (!status.ok) return status;
     this._touchSlot(this._slots[slotIndex]);
     return { ok: true, status: LEASE_STATUS.OK, slotIndex, treeKey: status.treeKey, generation };
@@ -504,11 +641,10 @@ export class TreeKeyPool {
   assertLease(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'assertLease');
     assertLeasePool(slotIndexOrLease, this, 'assertLease');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const status = isObjectArg(slotIndexOrLease)
-      ? this.checkLease(slotIndexOrLease)
-      : this.checkLease(slotIndexOrLease, generationArg, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'assertLease');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const status = this._checkResolved(slotIndex, generation, resolved.ownerId, 'assertLease');
     if (status.ok) return status;
     if (status.status === LEASE_STATUS.EVICTED) {
       throw new StaleLeaseError(`lease on slot ${slotIndex} generation ${generation} was evicted`, {
@@ -520,14 +656,47 @@ export class TreeKeyPool {
     });
   }
 
+  _checkResolved(slotIndex, generation, ownerId, label) {
+    assertSlotIndex(slotIndex, this._size, label);
+    if (generation !== undefined) assertSafeGeneration(generation, label);
+    if (ownerId !== undefined) assertOwnerId(ownerId, label);
+    const slot = this._slots[slotIndex];
+    if (slot.state === 'leased' && slot.generation === generation && (ownerId === undefined || slot.ownerId === ownerId) && generation !== undefined) {
+      return { ok: true, status: LEASE_STATUS.OK, slotIndex, treeKey: slot.key, generation };
+    }
+    const evicted = this._evicted.get(`${slotIndex}:${generation}`);
+    if (evicted && (ownerId === undefined || evicted.ownerId === ownerId)) {
+      return {
+        ok: false,
+        status: LEASE_STATUS.EVICTED,
+        reason: 'evicted',
+        code: 'EVICTED',
+        slotIndex,
+        treeKey: slot.key,
+        generation,
+        evictedAtTick: evicted.evictedAtTick,
+      };
+    }
+    return {
+      ok: false,
+      status: LEASE_STATUS.STALE_LEASE,
+      reason: 'stale-lease',
+      code: 'STALE_LEASE',
+      slotIndex,
+      treeKey: slot.key,
+      generation,
+    };
+  }
+
   pin(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'pin');
     assertLeasePool(slotIndexOrLease, this, 'pin');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const ownerId = ownerOf(slotIndexOrLease, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'pin');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const ownerId = assertOwnerId(resolved.ownerId, 'pin');
     assertSlotIndex(slotIndex, this._size, 'pin');
-    assertOwnerId(ownerId, 'pin');
+    assertSafeGeneration(generation, 'pin');
     const slot = this._slots[slotIndex];
     if (slot.state !== 'leased' || slot.generation !== generation || slot.ownerId !== ownerId) {
       throw new StaleLeaseError(`pin: stale lease for slot ${slotIndex} generation ${generation}`, { slotIndex, generation });
@@ -540,11 +709,12 @@ export class TreeKeyPool {
   unpin(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'unpin');
     assertLeasePool(slotIndexOrLease, this, 'unpin');
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const ownerId = ownerOf(slotIndexOrLease, ownerIdArg);
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'unpin');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const ownerId = assertOwnerId(resolved.ownerId, 'unpin');
     assertSlotIndex(slotIndex, this._size, 'unpin');
-    assertOwnerId(ownerId, 'unpin');
+    assertSafeGeneration(generation, 'unpin');
     const slot = this._slots[slotIndex];
     if (slot.state !== 'leased' || slot.generation !== generation || slot.ownerId !== ownerId) {
       throw new StaleLeaseError(`unpin: stale lease for slot ${slotIndex} generation ${generation}`, { slotIndex, generation });
@@ -557,14 +727,15 @@ export class TreeKeyPool {
 
   isPinned(slotIndexOrLease, generationArg, ownerIdArg) {
     assertNoDualFormArgs(slotIndexOrLease, arguments.length, 'isPinned');
-    if (brandedPoolOf(slotIndexOrLease) !== undefined && brandedPoolOf(slotIndexOrLease) !== this) return false;
-    const slotIndex = slotIndexOf(slotIndexOrLease);
-    const generation = generationOf(slotIndexOrLease, generationArg);
-    const ownerId = ownerOf(slotIndexOrLease, ownerIdArg);
-    if (ownerId !== undefined && slotIndexOrLease !== null && typeof slotIndexOrLease === 'object') {
-      assertOwnerId(ownerId, 'isPinned');
-    }
+    const branded = brandedPoolOf(slotIndexOrLease);
+    if (branded !== undefined && branded !== this) return false;
+    const resolved = resolveLeaseArgs(slotIndexOrLease, generationArg, ownerIdArg, 'isPinned');
+    const slotIndex = resolved.slotIndex === 0 ? 0 : resolved.slotIndex;
+    const generation = resolved.generation;
+    const ownerId = resolved.ownerId;
     assertSlotIndex(slotIndex, this._size, 'isPinned');
+    if (generation !== undefined) assertSafeGeneration(generation, 'isPinned');
+    if (ownerId !== undefined) assertOwnerId(ownerId, 'isPinned');
     const slot = this._slots[slotIndex];
     if (generation !== undefined && slot.generation !== generation) return false;
     if (ownerId !== undefined && slot.ownerId !== ownerId) return false;
@@ -572,8 +743,8 @@ export class TreeKeyPool {
   }
 
   inspectSlot(slotIndex) {
-    assertSlotIndex(slotIndex, this._size, 'inspectSlot');
-    const slot = this._slots[slotIndex];
+    assertSlotIndex(slotIndex === 0 ? 0 : slotIndex, this._size, 'inspectSlot');
+    const slot = this._slots[slotIndex === 0 ? 0 : slotIndex];
     return {
       slotIndex: slot.slotIndex,
       treeKey: slot.key,
@@ -611,7 +782,7 @@ export class TreeKeyPool {
 
 function assertSlotIndex(slotIndex, size, label) {
   if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= size) {
-    throw new RangeError(`${label}: slotIndex must be an integer in [0, ${size - 1}], got ${slotIndex}`);
+    throw new RangeError(`${label}: slotIndex must be an integer in [0, ${size - 1}], got ${describeValue(slotIndex)}`);
   }
 }
 

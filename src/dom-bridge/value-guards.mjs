@@ -17,8 +17,41 @@
 // never calls node.markDirty (routes effects through ctx hooks or dirty lists), and
 // classifies layout impact from an explicit resolved CSS property dependency table
 // (layoutProps set / exact prop mapping / candidate rule matching), never LAYOUT_CLASSES.
+//
+// removeAttributeGuarded result contract (all branches, incl. class):
+// - landed removal: changed:true + applied:true + reason:'changed' +
+//   value:undefined (non-enumerable extras via makeResult), oldValue preserved.
+// - removal that could not land (frozen/non-configurable storage survived
+//   the best-effort delete): changed:false / dirty:'none' / applied:false /
+//   reason:'not-applied', and no observer/native hooks fire for it (M1130-22/23).
+// - attribute absent before the call: changed:false + reason:'absent' only —
+//   the reason-only unchangedResult shape carries no applied key on any branch.
 
-export const DEFAULT_LAYOUT_PROPS = Object.freeze(new Set([
+function makeGuardedPropSet(values) {
+  // Object.freeze() on a Set does not seal the Set protocol (add/delete/clear
+  // still mutate the backing store), so the exported default tables were
+  // writable through the global handle. Return a frozen, read-only facade
+  // that keeps instanceof Set / .has / iteration / .size working for every
+  // existing consumer while rejecting mutation with a TypeError.
+  const backing = new Set(values);
+  const fail = () => { throw new TypeError('DEFAULT prop tables are immutable'); };
+  const facade = new Proxy(backing, {
+    get(target, prop) {
+      if (prop === 'add' || prop === 'delete' || prop === 'clear') return fail;
+      // Receiver must stay the backing Set: Set.prototype brand-checks the
+      // receiver, so passing the Proxy (receiver) throws on .size/.has etc.
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+  });
+  Object.freeze(facade);
+  return facade;
+}
+
+export const DEFAULT_LAYOUT_PROPS = makeGuardedPropSet([
   'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'padding', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
   'margin', 'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
@@ -42,16 +75,16 @@ export const DEFAULT_LAYOUT_PROPS = Object.freeze(new Set([
   'verticalAlign', 'direction', 'writingMode', 'tabSize',
   'wordBreak', 'overflowWrap', 'wordWrap', 'hyphens', 'lineClamp', 'webkitLineClamp', 'WebkitLineClamp',
   'maxLines', 'containerType', 'containerName',
-]));
+]);
 
-export const DEFAULT_INHERITED_PROPS = Object.freeze(new Set([
+export const DEFAULT_INHERITED_PROPS = makeGuardedPropSet([
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
   'fontStretch', 'fontVariant', 'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
   'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign', 'textTransform',
   'textIndent', 'whiteSpace', 'direction', 'visibility', 'cursor', 'pointerEvents',
   'listStyle', 'listStyleType', 'borderCollapse', 'borderSpacing', 'tabSize',
   'hyphens', 'textWrap', 'webkitTextFillColor', 'WebkitTextFillColor',
-]));
+]);
 
 export const DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES = Object.freeze({
   class: Object.freeze({ kind: 'class', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
@@ -101,8 +134,115 @@ function asciiLowerChar(ch) {
   return ch.toLowerCase();
 }
 
+// WebIDL-style DOMString conversion for names: Symbols are rejected with
+// TypeError (String(symbol) would otherwise fabricate 'Symbol(...)' keys),
+// and a throwing @@toPrimitive/toString is rethrown as a TypeError that
+// keeps the original message (M189-ATTR-03 pins /ts-boom/ visibility).
+function toDomStringName(value, what = 'name') {
+  if (typeof value === 'symbol') {
+    throw new TypeError(`DOMString conversion: ${what} must not be a Symbol`);
+  }
+  try {
+    return String(value);
+  } catch (err) {
+    throw new TypeError(`DOMString conversion: ${what} failed: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
+// Lenient variant for classification metadata: unconvertible entries are
+// skipped (null) instead of aborting the whole classification.
+function tryString(value) {
+  if (typeof value === 'symbol') return null;
+  try {
+    return String(value);
+  } catch {
+    return null;
+  }
+}
+
+function ctxField(ctx, key) {
+  if (!ctx || (typeof ctx !== 'object' && typeof ctx !== 'function')) return undefined;
+  try {
+    return ctx[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function tryReadField(obj, key) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+// Host/ctx hooks (markDirty, recordMutation, invalidateComputed, img loaders)
+// must never abort a write that already landed or vetoes the guard result
+// (M148: never throw after the value landed). Hook failures degrade to a
+// no-op; the attribute/class state written by the guard itself stands.
+function safeHook(fn) {
+  try {
+    return fn();
+  } catch {
+    return undefined;
+  }
+}
+
+function bumpAttrsRev(node) {
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return;
+  try {
+    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+  } catch {
+    // Frozen/hostile node: the attr write itself already landed.
+  }
+}
+
+// Snapshot a caller-owned list before iterating so a hook/getter that mutates
+// the source mid-classification cannot skip or replay entries.
+function toArraySnapshot(value) {
+  if (value == null) return [];
+  let isArr = false;
+  try {
+    isArr = Array.isArray(value);
+  } catch {
+    return [];
+  }
+  if (isArr) {
+    try {
+      return value.slice();
+    } catch {
+      return [];
+    }
+  }
+  let iterFn;
+  try {
+    iterFn = value[Symbol.iterator];
+  } catch {
+    return [];
+  }
+  if (typeof iterFn !== 'function') return [];
+  const out = [];
+  try {
+    for (const v of value) out.push(v);
+  } catch {
+    // Keep whatever was collected before the iterable blew up.
+  }
+  return out;
+}
+
+function objectKeysSafe(obj) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return [];
+  try {
+    return Object.keys(obj);
+  } catch {
+    return [];
+  }
+}
+
 function asciiLower(value) {
-  const s = String(value);
+  const s = toDomStringName(value, 'attribute name');
   return ASCII_UPPER_TEST_RE.test(s) ? s.replace(ASCII_UPPER_RE, asciiLowerChar) : s;
 }
 
@@ -115,7 +255,7 @@ function datasetKebabToUpper(_m, ch) {
 }
 
 export function kebabToCamel(name) {
-  const s = String(name);
+  const s = toDomStringName(name, 'property name');
   if (s.startsWith('--')) return s;
   let out = '';
   let upper = false;
@@ -143,29 +283,32 @@ export function kebabToCamel(name) {
 }
 
 export function camelToKebab(name) {
-  const s = String(name);
+  const s = toDomStringName(name, 'property name');
   if (s.startsWith('--')) return s;
   return s.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
 }
 
 export function stylePropKey(name) {
-  const s = String(name);
+  const s = toDomStringName(name, 'property name');
   return s.startsWith('--') ? s : kebabToCamel(s);
 }
 
 export function normalizeAttrName(node, name) {
-  const s = String(name);
-  const tag = node && typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
-  const isSvg = tag === 'svg' || !!(node && node._namespace === 'http://www.w3.org/2000/svg') || !!(node && node.namespaceURI === 'http://www.w3.org/2000/svg');
+  const s = toDomStringName(name, 'attribute name');
+  const tag = node && typeof tryReadField(node, 'tagName') === 'string' ? tryReadField(node, 'tagName').toLowerCase() : '';
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const isSvg = tag === 'svg' || tryReadField(node, '_namespace') === svgNs || tryReadField(node, 'namespaceURI') === svgNs;
   return isSvg ? s : asciiLower(s);
 }
 
 function isHtmlDocumentNode(node) {
   if (!node) return true;
-  const tag = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+  const tagName = tryReadField(node, 'tagName');
+  const tag = typeof tagName === 'string' ? tagName.toLowerCase() : '';
   if (tag === 'svg') return false;
-  if (node.namespaceURI && node.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false;
-  if (node._namespace === 'http://www.w3.org/2000/svg') return false;
+  const ns = tryReadField(node, 'namespaceURI');
+  if (ns && ns !== 'http://www.w3.org/1999/xhtml') return false;
+  if (tryReadField(node, '_namespace') === 'http://www.w3.org/2000/svg') return false;
   return true;
 }
 
@@ -173,15 +316,33 @@ export function attrKeyFor(node, name) {
   if (typeof name === 'symbol') {
     throw new TypeError('attribute name must not be a Symbol');
   }
-  return isHtmlDocumentNode(node) ? asciiLower(name) : String(name);
+  const s = toDomStringName(name, 'attribute name');
+  // asciiLower already converted via toDomStringName; pass the string through.
+  return isHtmlDocumentNode(node) ? asciiLower(s) : s;
 }
 
 function getAttrs(node) {
-  if (!node) return null;
-  if (!node.attrs || typeof node.attrs !== 'object') {
-    node.attrs = {};
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+  let attrs;
+  try {
+    attrs = node.attrs;
+  } catch {
+    attrs = undefined;
   }
-  return node.attrs;
+  if (!attrs || typeof attrs !== 'object') {
+    try {
+      node.attrs = {};
+    } catch {
+      return null;
+    }
+    try {
+      attrs = node.attrs;
+    } catch {
+      return null;
+    }
+    if (!attrs || typeof attrs !== 'object') return null;
+  }
+  return attrs;
 }
 
 // Plain assignment `attrs['__proto__'] = v` invokes the inherited setter and
@@ -191,52 +352,112 @@ function getAttrs(node) {
 // record channel); only '__proto__' needs the defineProperty path because
 // the inherited setter would swallow the write.
 export function setOwnAttr(attrs, key, value) {
-  if (key === '__proto__') {
-    Object.defineProperty(attrs, key, {
+  // Fail closed with the module's established TypeError contract instead of
+  // Reflect.set's bare "called on non-object" / silent primitive drops.
+  if (!attrs || (typeof attrs !== 'object' && typeof attrs !== 'function')) {
+    throw new TypeError('setOwnAttr: attrs must be an object');
+  }
+  if (typeof key === 'symbol') {
+    throw new TypeError('attribute name must not be a Symbol');
+  }
+  const k = toDomStringName(key, 'attribute name');
+  if (k === '__proto__') {
+    Object.defineProperty(attrs, k, {
       value,
       writable: true,
       enumerable: true,
       configurable: true,
     });
   } else {
-    Reflect.set(attrs, key, value);
+    Reflect.set(attrs, k, value);
   }
   return attrs;
 }
 
 export function toGuardedString(value, what = 'attribute value') {
-  if (typeof value === 'symbol') {
-    throw new TypeError(`DOMString conversion: ${what} must not be a Symbol`);
-  }
-  return String(value);
+  // Hostile conversions (throwing @@toPrimitive/toString) surface as
+  // TypeError with the original message preserved (M189-ATTR-03 pins
+  // /ts-boom/); the write aborts before anything lands.
+  return toDomStringName(value, what);
 }
 
 export function hasOwnAttr(node, key) {
-  if (!node || !node.attrs) return false;
-  return Object.prototype.hasOwnProperty.call(node.attrs, key);
+  if (!node) return false;
+  const attrs = tryReadField(node, 'attrs');
+  if (!attrs || (typeof attrs !== 'object' && typeof attrs !== 'function')) return false;
+  if (typeof key === 'symbol') return false;
+  const k = tryString(key);
+  if (k === null) return false;
+  return Object.prototype.hasOwnProperty.call(attrs, k);
 }
 
 function readAttrRaw(node, key) {
   if (key === 'id') {
-    if (node && node._id !== undefined && node._id !== null && node._id !== '') return String(node._id);
+    const idVal = tryReadField(node, '_id');
+    if (idVal !== undefined && idVal !== null && idVal !== '') {
+      const s = tryString(idVal);
+      if (s !== null) return s;
+    }
   }
   if (!hasOwnAttr(node, key)) return undefined;
-  return node.attrs[key];
+  const attrs = tryReadField(node, 'attrs');
+  if (!attrs) return undefined;
+  try {
+    return attrs[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function currentClassSet(node) {
-  if (node && node._classes instanceof Set) return new Set(node._classes);
-  if (node && node._classes && typeof node._classes[Symbol.iterator] === 'function') {
-    return new Set(Array.from(node._classes, (x) => String(x)));
+  // Hostile _classes (throwing @@iterator / Symbol access, Proxy has traps)
+  // degrade to an empty view instead of aborting the read.
+  let classes;
+  try {
+    classes = node ? node._classes : undefined;
+  } catch {
+    classes = undefined;
   }
-  if (node && typeof node.className === 'string' && node.className !== '') {
-    return new Set(parseClassTokens(node.className));
+  if (classes instanceof Set) {
+    try {
+      return new Set(classes);
+    } catch {
+      return new Set();
+    }
+  }
+  if (classes) {
+    let iterFn;
+    try {
+      iterFn = classes[Symbol.iterator];
+    } catch {
+      iterFn = undefined;
+    }
+    if (typeof iterFn === 'function') {
+      const out = new Set();
+      try {
+        for (const x of classes) {
+          const s = tryString(x);
+          if (s !== null) out.add(s);
+        }
+        return out;
+      } catch {
+        return out;
+      }
+    }
+  }
+  const className = tryReadField(node, 'className');
+  if (typeof className === 'string' && className !== '') {
+    return new Set(parseClassTokens(className));
   }
   return new Set();
 }
 
 export function parseClassTokens(value) {
-  const parts = String(value == null ? '' : value).split(HTML_SPACE_RUN_RE);
+  // Hostile conversions are contained: an unconvertible class string reads
+  // as "no tokens" rather than aborting classification (WebIDL entry points
+  // still reject hostile values via toGuardedString before reaching here).
+  const str = value == null ? '' : tryString(value);
+  const parts = (str === null ? '' : str).split(HTML_SPACE_RUN_RE);
   const tokens = [];
   const seen = new Set();
   for (let i = 0; i < parts.length; i += 1) {
@@ -258,12 +479,32 @@ function hasClassAttrStorage(node) {
 
 function writeClassAttrStorage(node, raw) {
   if (!hasClassAttrStorage(node)) return;
-  node._classAttr = raw === undefined ? undefined : String(raw);
+  const s = raw === undefined ? undefined : tryString(raw);
+  try {
+    node._classAttr = s === null ? undefined : s;
+  } catch {
+    // Frozen/hostile host storage: _classes already carries the token view.
+  }
 }
 
 function hasClassAttrValue(node) {
-  if (hasClassAttrStorage(node) && node._classAttr !== undefined && node._classAttr !== null) return true;
-  if (node && node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class') && node.attrs.class !== undefined && node.attrs.class !== null) return true;
+  if (hasClassAttrStorage(node)) {
+    const raw = tryReadField(node, '_classAttr');
+    if (raw !== undefined && raw !== null) return true;
+  }
+  const attrs = tryReadField(node, 'attrs');
+  if (attrs && (typeof attrs === 'object' || typeof attrs === 'function')) {
+    let has = false;
+    try {
+      has = Object.prototype.hasOwnProperty.call(attrs, 'class');
+    } catch {
+      has = false;
+    }
+    if (has) {
+      const v = tryReadField(attrs, 'class');
+      if (v !== undefined && v !== null) return true;
+    }
+  }
   return false;
 }
 
@@ -296,20 +537,45 @@ function normalizeEpoch(value) {
 }
 
 function isLayoutPropKey(propKey, ctx) {
-  const custom = ctx && ctx.layoutProps;
-  if (custom instanceof Set) return custom.has(propKey) || custom.has(camelToKebab(propKey));
-  if (Array.isArray(custom)) return custom.includes(propKey) || custom.includes(camelToKebab(propKey));
+  const custom = ctxField(ctx, 'layoutProps');
+  if (custom instanceof Set) {
+    try {
+      return custom.has(propKey) || custom.has(camelToKebab(propKey));
+    } catch {
+      return DEFAULT_LAYOUT_PROPS.has(propKey);
+    }
+  }
+  if (Array.isArray(custom)) {
+    // Snapshot + per-entry containment: hostile entries / throwing getters
+    // are skipped instead of aborting classification.
+    const kebab = camelToKebab(propKey);
+    const snap = toArraySnapshot(custom);
+    for (const entry of snap) {
+      const s = tryString(entry);
+      if (s === propKey || s === kebab) return true;
+    }
+    return false;
+  }
   return DEFAULT_LAYOUT_PROPS.has(propKey);
 }
 
 function classifyProp(prop, ctx) {
-  const propKey = stylePropKey(String(prop));
-  const layoutProps = ctx && ctx.layoutProps instanceof Set ? ctx.layoutProps : null;
+  const propStr = tryString(prop);
+  if (propStr === null) return null;
+  const propKey = stylePropKey(propStr);
+  const layoutPropsField = ctxField(ctx, 'layoutProps');
+  const layoutProps = layoutPropsField instanceof Set ? layoutPropsField : null;
   if (propKey.startsWith('--')) {
-    const inheritedSet = ctx && ctx.inheritedProps instanceof Set ? ctx.inheritedProps : DEFAULT_INHERITED_PROPS;
+    const inheritedField = ctxField(ctx, 'inheritedProps');
+    const inheritedSet = inheritedField instanceof Set ? inheritedField : DEFAULT_INHERITED_PROPS;
     let consumerLayout = false;
-    if (ctx && typeof ctx.cssVarConsumerLayout === 'function') {
-      consumerLayout = !!ctx.cssVarConsumerLayout(propKey, undefined);
+    const consumerFn = ctxField(ctx, 'cssVarConsumerLayout');
+    if (typeof consumerFn === 'function') {
+      try {
+        consumerLayout = !!consumerFn(propKey, undefined);
+      } catch {
+        consumerLayout = true;
+      }
     } else if (layoutProps) {
       consumerLayout = true;
     } else {
@@ -325,8 +591,14 @@ function classifyProp(prop, ctx) {
     };
   }
   const layout = isLayoutPropKey(propKey, ctx);
-  const inheritedSet = ctx && ctx.inheritedProps instanceof Set ? ctx.inheritedProps : DEFAULT_INHERITED_PROPS;
-  const inherited = inheritedSet.has(propKey);
+  const inheritedField = ctxField(ctx, 'inheritedProps');
+  const inheritedSet = inheritedField instanceof Set ? inheritedField : DEFAULT_INHERITED_PROPS;
+  let inherited = false;
+  try {
+    inherited = inheritedSet.has(propKey);
+  } catch {
+    inherited = false;
+  }
   return {
     prop: propKey,
     dirty: layout ? 'layout' : (inherited ? 'style' : 'paint'),
@@ -345,8 +617,30 @@ function mergeClassifications(list, ctx) {
   let hasVar = false;
   const props = [];
   const layoutPropNames = [];
-  for (const item of list) {
-    const c = typeof item === 'string' ? classifyProp(item, ctx) : item;
+  // Snapshot first (mutation-during-iteration containment), skip
+  // null/undefined/sparse holes and unconvertible entries, and normalize
+  // pre-classified objects: anything without a readable string .prop is
+  // skipped instead of crashing on c.prop.
+  for (const item of toArraySnapshot(list)) {
+    if (item == null) continue;
+    let c;
+    if (typeof item === 'string') {
+      c = classifyProp(item, ctx);
+    } else if (typeof item === 'object' || typeof item === 'function') {
+      const rawProp = tryReadField(item, 'prop');
+      const propStr = rawProp == null ? null : tryString(rawProp);
+      if (propStr === null) continue;
+      c = {
+        prop: propStr,
+        dirty: tryReadField(item, 'dirty'),
+        layout: tryReadField(item, 'layout') === true,
+        inherited: tryReadField(item, 'inherited') === true,
+        customVar: tryReadField(item, 'customVar') === true,
+      };
+    } else {
+      c = classifyProp(item, ctx);
+    }
+    if (!c || typeof c.prop !== 'string') continue;
     props.push(c.prop);
     if (c.layout) {
       layout = true;
@@ -372,12 +666,15 @@ function normalizeAttrDep(raw, ctx) {
     return mergeClassifications(raw, ctx);
   }
   if (typeof raw === 'object') {
-    if (raw.props || raw.layoutProps || raw.dirty) {
-      const props = Array.isArray(raw.props) ? raw.props.slice() : [];
-      const explicitLayout = Array.isArray(raw.layoutProps) ? raw.layoutProps : [];
+    const rawProps = tryReadField(raw, 'props');
+    const rawLayout = tryReadField(raw, 'layoutProps');
+    const rawDirty = tryReadField(raw, 'dirty');
+    if (rawProps || rawLayout || rawDirty) {
+      const props = Array.isArray(rawProps) ? toArraySnapshot(rawProps).filter((p) => tryString(p) !== null) : [];
+      const explicitLayout = Array.isArray(rawLayout) ? toArraySnapshot(rawLayout).filter((p) => tryString(p) !== null) : [];
       for (const p of explicitLayout) if (!props.includes(p)) props.push(p);
-      const merged = mergeClassifications(props.length ? props : (raw.dirty ? [raw.dirty === 'layout' ? 'width' : 'color'] : []), ctx);
-      if (Array.isArray(raw.layoutProps) && raw.layoutProps.length === 0 && raw.dirty !== 'layout' && merged.layout && props.length === 0) {
+      const merged = mergeClassifications(props.length ? props : (rawDirty ? [rawDirty === 'layout' ? 'width' : 'color'] : []), ctx);
+      if (Array.isArray(rawLayout) && rawLayout.length === 0 && rawDirty !== 'layout' && merged.layout && props.length === 0) {
         merged.dirty = 'style';
         merged.layout = false;
       }
@@ -406,13 +703,35 @@ function builtinAttrKind(key) {
 }
 
 function lookupAttrDependency(key, ctx, node) {
-  const depSource = ctx && (ctx.attrDependencies || ctx.attributeDependencies);
-  if (depSource && typeof depSource.get === 'function' && depSource.has(key)) {
-    const custom = normalizeAttrDep(depSource.get(key), ctx);
+  // Hostile ctx (throwing getters / throwing get/has) degrades to the
+  // builtin table instead of aborting a write that already landed.
+  const depSource = ctxField(ctx, 'attrDependencies') || ctxField(ctx, 'attributeDependencies');
+  let hasGet = false;
+  try {
+    hasGet = !!(depSource && typeof depSource.get === 'function' && depSource.has(key));
+  } catch {
+    hasGet = false;
+  }
+  if (hasGet) {
+    let rawCustom;
+    try {
+      rawCustom = depSource.get(key);
+    } catch {
+      rawCustom = undefined;
+    }
+    const custom = normalizeAttrDep(rawCustom, ctx);
     if (custom) return custom;
-  } else if (depSource && typeof depSource === 'object' && Object.prototype.hasOwnProperty.call(depSource, key)) {
-    const custom = normalizeAttrDep(depSource[key], ctx);
-    if (custom) return custom;
+  } else if (depSource && typeof depSource === 'object') {
+    let hasOwn = false;
+    try {
+      hasOwn = Object.prototype.hasOwnProperty.call(depSource, key);
+    } catch {
+      hasOwn = false;
+    }
+    if (hasOwn) {
+      const custom = normalizeAttrDep(tryReadField(depSource, key), ctx);
+      if (custom) return custom;
+    }
   }
   const builtin = Object.prototype.hasOwnProperty.call(DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES, key)
     ? DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key]
@@ -434,64 +753,96 @@ function lookupAttrDependency(key, ctx, node) {
 }
 
 function candidateRulesFor(ctx, key, kind) {
-  const lookup = ctx && (ctx.candidateRules || ctx.candidateRulesByAttr);
+  const lookup = ctxField(ctx, 'candidateRules') || ctxField(ctx, 'candidateRulesByAttr');
   if (!lookup) return null;
   if (typeof lookup === 'function') {
-    return lookup(key, kind) || [];
+    let out;
+    try {
+      out = lookup(key, kind);
+    } catch {
+      return [];
+    }
+    return out || [];
   }
   if (lookup instanceof Map) {
-    return lookup.get(key) || [];
+    try {
+      return lookup.get(key) || [];
+    } catch {
+      return [];
+    }
   }
   if (typeof lookup === 'object') {
-    return lookup[key] || [];
+    const v = tryReadField(lookup, key);
+    return v || [];
   }
   return [];
 }
 
 function ruleAffectsLayout(rule, ctx) {
   if (!rule || typeof rule !== 'object') return true;
-  if (rule.layout === true || rule.ruleLayoutMask === true) return true;
-  if (rule.layout === false && !rule.style) return false;
-  const styleObj = rule.style || rule.styles || null;
+  if (tryReadField(rule, 'layout') === true || tryReadField(rule, 'ruleLayoutMask') === true) return true;
+  const ruleStyle = tryReadField(rule, 'style');
+  if (tryReadField(rule, 'layout') === false && !ruleStyle) return false;
+  const styleObj = ruleStyle || tryReadField(rule, 'styles') || null;
   if (!styleObj) return true;
-  for (const prop of Object.keys(styleObj)) {
+  for (const prop of objectKeysSafe(styleObj)) {
     const c = classifyProp(prop, ctx);
-    if (c.layout) return true;
+    if (c && c.layout) return true;
   }
   return false;
 }
 
 function matchesSelectorDirect(node, selector, ctx, changedKeys) {
-  if (ctx && typeof ctx.matches === 'function') {
-    try { return !!ctx.matches(node, selector, changedKeys); } catch { return true; }
+  // Throwing `matches` getters degrade exactly like throwing hooks: the
+  // conservative match (true) instead of escaping classification.
+  const ctxMatches = ctxField(ctx, 'matches');
+  if (typeof ctxMatches === 'function') {
+    try { return !!ctxMatches(node, selector, changedKeys); } catch { return true; }
   }
-  if (node && typeof node.matches === 'function') {
-    try { return !!node.matches.call(node, selector); } catch { return true; }
+  const nodeMatches = tryReadField(node, 'matches');
+  if (typeof nodeMatches === 'function') {
+    try { return !!nodeMatches.call(node, selector); } catch { return true; }
   }
   return conservativeSelectorMatch(node, selector, changedKeys);
 }
 
 function withTemporaryNodeState(node, override, fn) {
-  if (!override) return fn();
-  const savedClasses = node._classes;
-  const savedAttrs = node.attrs;
-  const savedId = node._id;
+  if (!override || !node) return fn();
+  // Hostile node getters / frozen shells: the save/modify/restore cycle is
+  // best-effort. A throwing read or write degrades to matching against the
+  // live node state instead of escaping classification.
+  const savedClasses = tryReadField(node, '_classes');
+  const savedAttrs = tryReadField(node, 'attrs');
+  const savedId = tryReadField(node, '_id');
   try {
-    if (override.classes) node._classes = new Set(override.classes);
-    if (override.attrs) node.attrs = override.attrs;
-    if (override.id !== undefined) node._id = override.id;
+    const classes = tryReadField(override, 'classes');
+    if (classes) {
+      try { node._classes = new Set(classes); } catch { /* frozen node */ }
+    }
+    const snapAttrs = tryReadField(override, 'attrs');
+    if (snapAttrs) {
+      try { node.attrs = snapAttrs; } catch { /* frozen node */ }
+    }
+    const snapId = tryReadField(override, 'id');
+    if (snapId !== undefined) {
+      try { node._id = snapId; } catch { /* frozen node */ }
+    }
     return fn();
   } finally {
-    node._classes = savedClasses;
-    node.attrs = savedAttrs;
-    node._id = savedId;
+    try { node._classes = savedClasses; } catch { /* frozen node */ }
+    try { node.attrs = savedAttrs; } catch { /* frozen node */ }
+    try { node._id = savedId; } catch { /* frozen node */ }
   }
 }
 
 function ruleMatchesWithSnapshot(node, rule, ctx, changedKeys, snapshot) {
   if (!rule || typeof rule !== 'object') return true;
-  if (!rule.selector) return true;
-  const selector = String(rule.selector);
+  const rawSelector = tryReadField(rule, 'selector');
+  if (!rawSelector) return true;
+  // An unconvertible selector (throwing @@toPrimitive/toString, Symbol)
+  // matches conservatively, mirroring matchesSelectorDirect's hook catch.
+  const selector = tryString(rawSelector);
+  if (selector === null) return true;
   return withTemporaryNodeState(node, snapshot, () => matchesSelectorDirect(node, selector, ctx, changedKeys));
 }
 
@@ -500,9 +851,11 @@ function ruleMatches(node, rule, ctx, changedKeys) {
 }
 
 function conservativeSelectorMatch(node, selector, changedKeys) {
-  const changedSet = new Set((changedKeys || []).map((k) => String(k)));
-  const parts = selector.split(/[\s>]+/).filter(Boolean);
-  const subject = parts.length ? parts[parts.length - 1] : selector;
+  const changedSet = new Set(toArraySnapshot(changedKeys || []).map((k) => tryString(k) ?? k)
+    .filter((k) => typeof k === 'string'));
+  const sel = tryString(selector) ?? '';
+  const parts = sel.split(/[\s>]+/).filter(Boolean);
+  const subject = parts.length ? parts[parts.length - 1] : sel;
   const subjectClasses = [];
   const subjectIdMatch = subject.match(/#([A-Za-z0-9_-]+)/);
   const re = /\.([A-Za-z0-9_-]+)/g;
@@ -521,7 +874,8 @@ function conservativeSelectorMatch(node, selector, changedKeys) {
   if (!subjectTouchesChangedClass) {
     return true;
   }
-  if (subjectIdMatch && node && (node._id || node.id) !== subjectIdMatch[1] && !changedSet.has('#' + subjectIdMatch[1]) && !changedSet.has('id')) {
+  const nodeId = tryString(tryReadField(node, '_id') || tryReadField(node, 'id'));
+  if (subjectIdMatch && node && nodeId !== subjectIdMatch[1] && !changedSet.has('#' + subjectIdMatch[1]) && !changedSet.has('id')) {
     return false;
   }
   for (const cls of subjectClasses) {
@@ -534,8 +888,17 @@ function conservativeSelectorMatch(node, selector, changedKeys) {
 
 function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKeyList, beforeSnapshot) {
   const rules = candidateRulesFor(ctx, key, kind);
-  const attrReferenced = ctx && (ctx.cssReferencedAttrs instanceof Set ? ctx.cssReferencedAttrs.has(key)
-    : (Array.isArray(ctx && ctx.cssReferencedAttrs) ? ctx.cssReferencedAttrs.includes(key) : false));
+  // A throwing cssReferencedAttrs getter degrades to "not referenced" via
+  // ctxField containment, so it cannot abort a write that already landed
+  // (setAttributeGuarded) or escape classifyAttributeChange.
+  const cssReferencedAttrs = ctxField(ctx, 'cssReferencedAttrs');
+  let attrReferenced = false;
+  try {
+    attrReferenced = !!(cssReferencedAttrs && (cssReferencedAttrs instanceof Set ? cssReferencedAttrs.has(key)
+      : (Array.isArray(cssReferencedAttrs) ? cssReferencedAttrs.includes(key) : false)));
+  } catch {
+    attrReferenced = false;
+  }
   if (!rules && !attrReferenced) {
     if (baseImpact.layout && baseImpact.kind !== 'intrinsic' && baseImpact.kind !== 'display' && baseImpact.kind !== 'style') {
       return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: baseImpact.kind || kind };
@@ -558,16 +921,21 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
   let paint = false;
   const layoutPropNames = new Set();
 
-  for (const rule of rules || []) {
+  for (const rule of toArraySnapshot(rules || [])) {
     const affectsLayout = ruleAffectsLayout(rule, ctx);
     const beforeMatch = beforeSnapshot ? matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) : false;
     const afterMatch = ruleMatches(node, rule, ctx, changedKeyList);
     if (beforeMatch || afterMatch) {
       if (affectsLayout) {
         layout = true;
-        if (rule.style) {
-          for (const p of Object.keys(rule.style)) {
-            if (classifyProp(p, ctx).layout) layoutPropNames.add(stylePropKey(p));
+        const ruleStyle = tryReadField(rule, 'style');
+        if (ruleStyle) {
+          for (const p of objectKeysSafe(ruleStyle)) {
+            const c = classifyProp(p, ctx);
+            if (c && c.layout) {
+              const pk = tryString(stylePropKey(p));
+              if (pk !== null) layoutPropNames.add(pk);
+            }
           }
         }
       } else {
@@ -594,23 +962,32 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
 }
 
 function matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) {
-  if (!rule || !rule.selector) return false;
-  if (beforeSnapshot && beforeSnapshot.matchedByRule) {
-    const cached = beforeSnapshot.matchedByRule.get(rule);
+  if (!rule || !tryReadField(rule, 'selector')) return false;
+  const matchedByRule = beforeSnapshot ? tryReadField(beforeSnapshot, 'matchedByRule') : undefined;
+  if (matchedByRule) {
+    let cached;
+    try {
+      cached = matchedByRule instanceof Map ? matchedByRule.get(rule) : tryReadField(matchedByRule, rule);
+    } catch {
+      cached = undefined;
+    }
     if (typeof cached === 'boolean') return cached;
   }
-  if (beforeSnapshot && typeof beforeSnapshot.matchesRule === 'function') {
-    try { return !!beforeSnapshot.matchesRule(rule, kind, changedKeyList); } catch { return true; }
+  const snapshotMatcher = beforeSnapshot ? tryReadField(beforeSnapshot, 'matchesRule') : undefined;
+  if (typeof snapshotMatcher === 'function') {
+    try { return !!snapshotMatcher.call(beforeSnapshot, rule, kind, changedKeyList); } catch { return true; }
   }
-  if (beforeSnapshot && (beforeSnapshot.classes || beforeSnapshot.attrs)) {
-    return ruleMatchesWithSnapshot(node, rule, beforeSnapshot.ctx || null, changedKeyList, beforeSnapshot);
+  if (beforeSnapshot && (tryReadField(beforeSnapshot, 'classes') || tryReadField(beforeSnapshot, 'attrs'))) {
+    return ruleMatchesWithSnapshot(node, rule, tryReadField(beforeSnapshot, 'ctx') || null, changedKeyList, beforeSnapshot);
   }
   return ruleMatches(node, rule, {}, changedKeyList);
 }
 
 function conservativeMatchWithState(selector, snapshot, kind, changedKeyList) {
-  const parts = String(selector).split(/[\s>]+/).filter(Boolean);
-  const subject = parts.length ? parts[parts.length - 1] : String(selector);
+  const selStr = tryString(selector);
+  if (selStr === null) return true;
+  const parts = selStr.split(/[\s>]+/).filter(Boolean);
+  const subject = parts.length ? parts[parts.length - 1] : selStr;
   const subjectClasses = [];
   const re = /\.([A-Za-z0-9_-]+)/g;
   let m = re.exec(subject);
@@ -618,11 +995,17 @@ function conservativeMatchWithState(selector, snapshot, kind, changedKeyList) {
     subjectClasses.push(m[1]);
     m = re.exec(subject);
   }
-  const oldClasses = snapshot.classes || new Set();
-  const oldAttrs = snapshot.attrs || {};
+  const rawOldClasses = snapshot ? tryReadField(snapshot, 'classes') : undefined;
+  let oldClasses = rawOldClasses;
+  if (oldClasses && typeof oldClasses.has !== 'function') {
+    oldClasses = new Set(toArraySnapshot(oldClasses).map((c) => tryString(c)).filter((c) => c !== null));
+  }
+  if (!oldClasses || typeof oldClasses.has !== 'function') oldClasses = new Set();
+  const oldAttrs = (snapshot ? tryReadField(snapshot, 'attrs') : undefined) || {};
   const changedClasses = new Set();
-  for (const k of changedKeyList || []) {
-    const s = String(k);
+  for (const k of toArraySnapshot(changedKeyList || [])) {
+    const s = tryString(k);
+    if (s === null) continue;
     if (s.startsWith('.')) changedClasses.add(s.slice(1));
     else if (!s.startsWith('[') && !s.startsWith('@')) changedClasses.add(s);
   }
@@ -632,15 +1015,21 @@ function conservativeMatchWithState(selector, snapshot, kind, changedKeyList) {
       if (!oldClasses.has(cls)) return false;
     }
     const idMatch = subject.match(/#([A-Za-z0-9_-]+)/);
-    if (idMatch && snapshot.id !== idMatch[1]) return false;
+    if (idMatch && tryString(snapshot ? tryReadField(snapshot, 'id') : undefined) !== idMatch[1]) return false;
     const attrRe = /\[([^\]=~|^*\s]+)(?:[~|^$*]?=("[^"]*"|'[^']*'|[^\]]+))?\]/g;
     let am = attrRe.exec(subject);
     while (am) {
       const attrName = am[1].toLowerCase();
-      if (!(attrName in oldAttrs)) return false;
+      let present = false;
+      try {
+        present = attrName in oldAttrs;
+      } catch {
+        present = false;
+      }
+      if (!present) return false;
       if (am[2]) {
         const expected = am[2].replace(/^['"]|['"]$/g, '');
-        if (String(oldAttrs[attrName]) !== expected) return false;
+        if (tryString(tryReadField(oldAttrs, attrName)) !== expected) return false;
       }
       am = attrRe.exec(subject);
     }
@@ -654,16 +1043,33 @@ function conservativeMatchWithState(selector, snapshot, kind, changedKeyList) {
 
 function snapshotBefore(node, key, kind, ctx) {
   if (kind !== 'class' && kind !== 'data' && kind !== 'aria' && kind !== 'selector' && kind !== 'state' && kind !== 'interaction') return null;
+  let attrsCopy = {};
+  const attrs = tryReadField(node, 'attrs');
+  if (attrs && (typeof attrs === 'object' || typeof attrs === 'function')) {
+    try {
+      attrsCopy = { ...attrs };
+    } catch {
+      attrsCopy = {};
+      for (const ak of objectKeysSafe(attrs)) {
+        const v = tryReadField(attrs, ak);
+        if (v !== undefined) attrsCopy[ak] = v;
+      }
+    }
+  }
+  const idRaw = tryReadField(node, '_id');
   return {
     classes: currentClassSet(node),
-    attrs: node && node.attrs ? { ...node.attrs } : {},
-    id: node ? (node._id || '') : '',
+    attrs: attrsCopy,
+    id: idRaw ? tryString(idRaw) || '' : '',
     matchedByRule: null,
     ctx: ctx || null,
   };
 }
 
 export function classifyCssProperties(props, ctx = {}) {
+  // A lone string is a single-prop shorthand, not a char list; non-iterable
+  // inputs classify as empty instead of throwing TypeError.
+  if (typeof props === 'string') return mergeClassifications([props], ctx);
   return mergeClassifications(props || [], ctx);
 }
 
@@ -682,13 +1088,26 @@ function mergeDirtyLevel(a, b) {
 }
 
 function styleValuesBag(node, create = true) {
-  if (!node) return null;
-  if (!node.style) {
-    if (!create) return null;
-    node.style = { node, _values: Object.create(null) };
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+  let style;
+  try {
+    style = node.style;
+  } catch {
+    return null;
   }
-  if (node.style._values && typeof node.style._values === 'object') {
-    return node.style._values;
+  if (!style) {
+    if (!create) return null;
+    try {
+      node.style = { node, _values: Object.create(null) };
+    } catch {
+      return null;
+    }
+    style = tryReadField(node, 'style');
+    if (!style) return null;
+  }
+  const values = tryReadField(style, '_values');
+  if (values && (typeof values === 'object' || typeof values === 'function')) {
+    return values;
   }
   return null;
 }
@@ -696,25 +1115,50 @@ function styleValuesBag(node, create = true) {
 function syncInlineStyleValues(node, nextValuesObj) {
   const bag = styleValuesBag(node, true);
   if (bag) {
-    for (const k of Object.keys(bag)) delete bag[k];
-    for (const k of Object.keys(nextValuesObj)) bag[k] = nextValuesObj[k];
-  } else if (node.style) {
-    for (const k of Object.keys(nextValuesObj)) node.style[k] = nextValuesObj[k];
+    for (const k of objectKeysSafe(bag)) {
+      try {
+        delete bag[k];
+      } catch { /* hostile bag: best-effort clear */ }
+    }
+    for (const k of objectKeysSafe(nextValuesObj)) {
+      try {
+        bag[k] = nextValuesObj[k];
+      } catch { /* hostile bag: best-effort sync */ }
+    }
+  } else {
+    const styleObj = tryReadField(node, 'style');
+    if (styleObj) {
+      for (const k of objectKeysSafe(nextValuesObj)) {
+        try {
+          styleObj[k] = nextValuesObj[k];
+        } catch { /* hostile style object: best-effort sync */ }
+      }
+    }
   }
   let bgFlag = false;
-  if (nextValuesObj.backgroundImage !== undefined) bgFlag = String(nextValuesObj.backgroundImage).indexOf('url(') !== -1;
-  else if (nextValuesObj.background !== undefined) bgFlag = String(nextValuesObj.background).indexOf('url(') !== -1;
-  node._inlineBackground = bgFlag;
+  const bgImg = tryReadField(nextValuesObj, 'backgroundImage');
+  const bg = bgImg !== undefined ? bgImg : tryReadField(nextValuesObj, 'background');
+  if (bg !== undefined) {
+    const s = tryString(bg);
+    bgFlag = s !== null && s.indexOf('url(') !== -1;
+  }
+  try {
+    node._inlineBackground = bgFlag;
+  } catch { /* frozen node: flag write is best-effort */ }
   return nextValuesObj;
 }
 
 function inlineStyleImpact(prevValues, nextValues, ctx) {
   const changedProps = [];
-  for (const k of Object.keys(nextValues)) {
-    if (!(k in prevValues) || String(prevValues[k]) !== String(nextValues[k])) changedProps.push(k);
+  const nextKeys = objectKeysSafe(nextValues);
+  const prevKeys = objectKeysSafe(prevValues);
+  for (const k of nextKeys) {
+    const nextVal = tryString(tryReadField(nextValues, k));
+    const prevVal = tryString(tryReadField(prevValues, k));
+    if (!(k in (prevValues || {})) || prevVal !== nextVal) changedProps.push(k);
   }
-  for (const k of Object.keys(prevValues)) {
-    if (!(k in nextValues)) changedProps.push(k);
+  for (const k of prevKeys) {
+    if (!(k in (nextValues || {}))) changedProps.push(k);
   }
   if (changedProps.length === 0) {
     return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [] };
@@ -809,8 +1253,11 @@ function syncDisabledIdlProperty(node) {
 
 function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   const attrs = getAttrs(node);
+  if (!attrs) return;
   if (key === 'id') {
-    node._id = strValue;
+    try {
+      node._id = strValue;
+    } catch { /* frozen node: _id stays at its prior value */ }
     return;
   }
   if (key === 'class') {
@@ -820,160 +1267,347 @@ function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   if (key === 'style') {
     const parsed = parseInlineStyleObject(strValue);
     setOwnAttr(attrs, 'style', strValue);
-    if (shouldUseNativeMethods(node, ctx) && node.style && typeof node.style.setProperty === 'function') {
+    const styleObj = tryReadField(node, 'style');
+    const setPropertyFn = styleObj ? tryReadField(styleObj, 'setProperty') : undefined;
+    if (shouldUseNativeMethods(node, ctx) && styleObj && typeof setPropertyFn === 'function') {
       const prevBag = styleValuesBag(node, false) || {};
-      const allKeys = new Set([...Object.keys(prevBag), ...Object.keys(parsed)]);
+      const allKeys = new Set([...objectKeysSafe(prevBag), ...objectKeysSafe(parsed)]);
+      const removePropertyFn = tryReadField(styleObj, 'removeProperty');
       let nativePushed = false;
       for (const k of allKeys) {
         const cssName = k.startsWith('--') ? k : camelToKebab(k);
         if (!(k in parsed)) {
-          const prevVal = prevBag[k];
-          if (prevVal !== undefined) {
-            node.style.removeProperty(cssName);
+          const prevVal = tryReadField(prevBag, k);
+          if (prevVal !== undefined && typeof removePropertyFn === 'function') {
+            safeHook(() => removePropertyFn.call(styleObj, cssName));
             nativePushed = true;
           }
-        } else if (String(prevBag[k]) !== String(parsed[k])) {
-          node.style.setProperty(cssName, String(parsed[k]));
+        } else if (tryString(tryReadField(prevBag, k)) !== tryString(tryReadField(parsed, k))) {
+          safeHook(() => setPropertyFn.call(styleObj, cssName, String(parsed[k])));
           nativePushed = true;
         }
       }
-      node._lastStyleRecordsPushedNatively = nativePushed;
+      try {
+        node._lastStyleRecordsPushedNatively = nativePushed;
+      } catch { /* frozen node */ }
       return;
     }
-    node._lastStyleRecordsPushedNatively = false;
+    try {
+      node._lastStyleRecordsPushedNatively = false;
+    } catch { /* frozen node */ }
     syncInlineStyleValues(node, parsed);
     return;
   }
   if (key === 'hidden') {
-    node._hidden = true;
+    try {
+      node._hidden = true;
+    } catch { /* frozen node */ }
     setOwnAttr(attrs, 'hidden', strValue);
     return;
   }
   setOwnAttr(attrs, key, strValue);
   if (key === 'disabled') {
-    if (isBooleanAttr) node._disabledAttr = true;
+    if (isBooleanAttr) {
+      try {
+        node._disabledAttr = true;
+      } catch { /* frozen node */ }
+    }
     syncDisabledIdlProperty(node);
   }
 }
 
 function applyClassesDirect(node, tokens) {
-  if (node && node._classes instanceof Set) {
-    node._classes.clear();
-    for (const t of tokens) node._classes.add(t);
-  } else {
-    node._classes = new Set(tokens);
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return;
+  const current = tryReadField(node, '_classes');
+  if (current instanceof Set) {
+    try {
+      current.clear();
+      for (const t of tokens) current.add(t);
+      return;
+    } catch {
+      // Fall through to wholesale replacement below.
+    }
   }
+  try {
+    node._classes = new Set(tokens);
+  } catch { /* frozen node: token view cannot be replaced */ }
+}
+
+// P2-4 honesty re-read: `changed` on a removal result means the entry is
+// actually gone. On a frozen bag/node the best-effort delete silently
+// survives, and a result claiming `changed:true` would mislead host-storage
+// and mutation-observer consumers into believing a mutation landed.
+//
+// Landability probe for the class-removal honesty gate (M1130 class arm).
+// True when the removal write can move every raw storage the entry lives
+// in: a live _classes Set clears in place even when frozen (freeze does
+// not seal the Set protocol), a live attrs bag deletes its class key, a
+// live node takes _classAttr=undefined, and the native ClassList.value
+// path is left to applyClassChange (its own write is the landed effect).
+// False only when a raw survivor is already certain: a non-configurable
+// own attrs.class, or an entry whose every storage write is frozen out.
+function classRemovalCanLand(node, prevSet) {
+  // Every storage the class entry can live in, probed INDEPENDENTLY:
+  // the removal lands iff each storage that currently HOLDS class state
+  // can move. (A single stuck storage that holds nothing is harmless —
+  // e.g. a frozen attrs bag without a class key, or a frozen node whose
+  // _classAttr is already undefined and whose token Set clears in place.)
+  const isFrozenSafe = (o) => {
+    try {
+      return !!(Object.isFrozen && Object.isFrozen(o));
+    } catch {
+      return false;
+    }
+  };
+  // 1) attrs.class present and undeletable.
+  const attrs = tryReadField(node, 'attrs');
+  if (attrs && (typeof attrs === 'object' || typeof attrs === 'function') && hasOwnAttr(node, 'class')) {
+    let ownDesc;
+    try {
+      ownDesc = Object.getOwnPropertyDescriptor(attrs, 'class');
+    } catch {
+      ownDesc = undefined;
+    }
+    if (ownDesc && !ownDesc.configurable) return false;
+    if (isFrozenSafe(attrs)) return false;
+  }
+  // 2) Raw _classAttr present and unwritable (accessor/data descriptor or
+  //    frozen shell). An accessor WITHOUT a setter is unwritable for our
+  //    purposes; a data descriptor needs writable:true. When the node is
+  //    frozen the assignment is a no-op in sloppy hosts and swallowed by
+  //    writeClassAttrStorage's try/catch in strict ones — either way the
+  //    raw value would survive.
+  if (hasClassAttrStorage(node)) {
+    const rawVal = tryReadField(node, '_classAttr');
+    if (rawVal !== undefined && rawVal !== null && tryString(rawVal) !== '') {
+      let ownDesc;
+      try {
+        ownDesc = Object.getOwnPropertyDescriptor(node, '_classAttr');
+      } catch {
+        ownDesc = undefined;
+      }
+      if (ownDesc) {
+        if ('value' in ownDesc && !ownDesc.writable) return false;
+        if ('get' in ownDesc && typeof ownDesc.set !== 'function') return false;
+      }
+      if (isFrozenSafe(node)) return false;
+    }
+  }
+  // 3) Token view present but neither clearable in place nor replaceable.
+  if (prevSet.size > 0) {
+    const liveClasses = tryReadField(node, '_classes');
+    if (!(liveClasses instanceof Set)) {
+      let ownDesc;
+      try {
+        ownDesc = Object.getOwnPropertyDescriptor(node, '_classes');
+      } catch {
+        ownDesc = undefined;
+      }
+      const replaceable = !!(ownDesc && 'value' in ownDesc && ownDesc.writable) || !isFrozenSafe(node);
+      if (!replaceable) return false;
+    }
+  }
+  return true;
+}
+
+function attrEntryGoneAfterRemove(node, key) {
+  if (key === 'class') {
+    return currentClassSet(node).size === 0 && !hasClassAttrValue(node);
+  }
+  if (key === 'style') {
+    if (hasOwnAttr(node, 'style')) return false;
+    const bag = styleValuesBag(node, false);
+    return !bag || objectKeysSafe(bag).length === 0;
+  }
+  if (key === 'id') {
+    const idVal = tryString(tryReadField(node, '_id'));
+    return !(idVal !== null && idVal !== '') && !hasOwnAttr(node, 'id');
+  }
+  if (hasOwnAttr(node, key)) return false;
+  if (key === 'tabindex' && hasOwnAttr(node, 'tabIndex')) return false;
+  return true;
 }
 
 function applyRemoveAttrValue(node, key) {
   const attrs = getAttrs(node);
+  if (!attrs) return;
   if (key === 'id') {
-    node._id = '';
-    if (attrs.id !== undefined) delete attrs.id;
+    try {
+      node._id = '';
+    } catch { /* frozen node */ }
+    if (tryReadField(attrs, 'id') !== undefined) {
+      try {
+        delete attrs.id;
+      } catch { /* non-configurable entry */ }
+    }
   } else if (key === 'class') {
     applyClassesDirect(node, []);
   } else if (key === 'style') {
     const bag = styleValuesBag(node, false);
-    if (bag) for (const k of Object.keys(bag)) delete bag[k];
-    delete attrs.style;
-    node._inlineBackground = false;
+    if (bag) {
+      for (const k of objectKeysSafe(bag)) {
+        try {
+          delete bag[k];
+        } catch { /* hostile bag */ }
+      }
+    }
+    try {
+      delete attrs.style;
+    } catch { /* non-configurable entry */ }
+    try {
+      node._inlineBackground = false;
+    } catch { /* frozen node */ }
   } else if (key === 'hidden') {
-    delete attrs.hidden;
-    node._hidden = false;
+    try {
+      delete attrs.hidden;
+    } catch { /* non-configurable entry */ }
+    try {
+      node._hidden = false;
+    } catch { /* frozen node */ }
   } else {
-    if (Object.prototype.hasOwnProperty.call(attrs, key)) delete attrs[key];
+    let has = false;
+    try {
+      has = Object.prototype.hasOwnProperty.call(attrs, key);
+    } catch {
+      has = false;
+    }
+    if (has) {
+      try {
+        delete attrs[key];
+      } catch { /* non-configurable entry */ }
+    }
     if (key === 'tabindex') {
-      delete attrs.tabIndex;
+      try {
+        delete attrs.tabIndex;
+      } catch { /* non-configurable entry */ }
     }
     if (key === 'disabled') {
-      delete node._disabledAttr;
-      const tag = String(node.tagName || '').toLowerCase();
-      const ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+      try {
+        delete node._disabledAttr;
+      } catch { /* frozen node */ }
+      const tagName = tryString(tryReadField(node, 'tagName'));
+      const tag = (tagName || '').toLowerCase();
+      let ownDesc;
+      try {
+        ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+      } catch {
+        ownDesc = undefined;
+      }
       if (ownDesc && ownDesc.configurable && !DISABLED_IDL_TAGS.has(tag) && 'value' in ownDesc) {
-        delete node.disabled;
+        try {
+          delete node.disabled;
+        } catch { /* frozen node */ }
       }
     }
   }
 }
 
 function invokeObserverHooks(node, key, dirtyInfo, ctx, removed) {
-  if (ctx && typeof ctx.recordMutation === 'function') {
-    if (key === 'class') {
-      ctx.recordMutation(node, {
-        attribute: key,
-        dirty: dirtyInfo.dirty,
-        removed: !!removed,
-        oldValue: dirtyInfo.oldValue !== undefined ? dirtyInfo.oldValue : null,
-      });
-    } else {
-      ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
-    }
+  // All host hooks are safeHook'd: a throwing markDirty/recordMutation/
+  // invalidateComputed must not abort a write that already landed (M148).
+  const recordMutation = ctxField(ctx, 'recordMutation');
+  if (typeof recordMutation === 'function') {
+    safeHook(() => {
+      if (key === 'class') {
+        recordMutation(node, {
+          attribute: key,
+          dirty: dirtyInfo.dirty,
+          removed: !!removed,
+          oldValue: dirtyInfo.oldValue !== undefined ? dirtyInfo.oldValue : null,
+        });
+      } else {
+        recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+      }
+    });
   }
   const dirty = dirtyInfo.dirty;
+  const invalidate = tryReadField(node, 'invalidateComputed');
   if (dirty === 'none') {
     // Even when dirty classification is 'none' (no layout/paint dirty needed), attribute
     // values changed and may match CSS attribute selectors ([data-mode=...]) — drop this
     // node's _computed lazily via official invalidateComputed (does not mark layout dirty).
-    if (node && dirty !== 'layout' && typeof node.invalidateComputed === 'function') {
-      node.invalidateComputed();
+    if (node && dirty !== 'layout' && typeof invalidate === 'function') {
+      safeHook(() => invalidate.call(node));
     }
-    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+    bumpAttrsRev(node);
     return;
   }
-  if (ctx && typeof ctx.markDirty === 'function') {
+  const markDirtyHook = ctxField(ctx, 'markDirty');
+  if (typeof markDirtyHook === 'function') {
     // Custom markDirty hook supplied: also ensure _computed is invalidated on real UINodes.
-    if (typeof node.invalidateComputed === 'function' && dirty !== 'paint') node.invalidateComputed();
-    ctx.markDirty(node, dirty, { attr: key });
-    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+    if (typeof invalidate === 'function' && dirty !== 'paint') safeHook(() => invalidate.call(node));
+    safeHook(() => markDirtyHook(node, dirty, { attr: key }));
+    bumpAttrsRev(node);
     return;
   }
   // No custom ctx.markDirty: invalidate computed cache & mark real node via its own method
   // (which also pushes official style mutation records into tree.js observer).
   if (dirty === 'layout') {
-    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    if (typeof invalidate === 'function') safeHook(() => invalidate.call(node));
     pushDirtyChannel(ctx, 'layoutDirty', node, 'layout');
   } else if (dirty === 'style') {
-    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    if (typeof invalidate === 'function') safeHook(() => invalidate.call(node));
     pushDirtyChannel(ctx, 'styleDirty', node, 'style');
   } else if (dirty === 'paint') {
     pushDirtyChannel(ctx, 'paintDirty', node, 'paint');
   }
-  node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+  bumpAttrsRev(node);
 }
 
 function pushDirtyChannel(ctx, listName, node, kind) {
   let handledByCtx = false;
   if (ctx) {
-    const list = ctx[listName];
+    const list = ctxField(ctx, listName);
     if (Array.isArray(list)) {
-      list.push({ node, kind });
+      safeHook(() => list.push({ node, kind }));
       handledByCtx = true;
-    } else if (list && typeof list.add === 'function') {
-      list.add(node);
+    } else if (list && typeof tryReadField(list, 'add') === 'function') {
+      safeHook(() => list.add(node));
       handledByCtx = true;
     }
-    if (typeof ctx.onDirty === 'function') {
-      ctx.onDirty(node, kind);
+    const onDirty = ctxField(ctx, 'onDirty');
+    if (typeof onDirty === 'function') {
+      safeHook(() => onDirty(node, kind));
       handledByCtx = true;
     }
   }
   // P1-2 fallback: when no ctx dirty hook/channel handled it, mark the real node dirty
   // directly so node.dirty and TREE_MUTATION_RECORDS reflect the mutation (tree.js markDirty).
-  if (!handledByCtx && node && typeof node.markDirty === 'function') {
-    node.markDirty(kind === 'layout' ? 'layout' : (kind === 'style' ? 'style' : 'paint'));
+  if (!handledByCtx && node) {
+    const nodeMarkDirty = tryReadField(node, 'markDirty');
+    if (typeof nodeMarkDirty === 'function') {
+      safeHook(() => nodeMarkDirty.call(node, kind === 'layout' ? 'layout' : (kind === 'style' ? 'style' : 'paint')));
+    }
   }
 }
 
 function shouldUseNativeMethods(node, ctx) {
-  if (ctx && ctx.useNativeDomMethods === false) return false;
-  if (ctx && ctx.deferDomEffectsToBridge === true) return false;
-  return !!(node && node._classes instanceof Set && typeof node.invalidateComputed === 'function' && node.classList);
+  if (ctxField(ctx, 'useNativeDomMethods') === false) return false;
+  if (ctxField(ctx, 'deferDomEffectsToBridge') === true) return false;
+  if (!node) return false;
+  const classes = tryReadField(node, '_classes');
+  const invalidate = tryReadField(node, 'invalidateComputed');
+  const classList = tryReadField(node, 'classList');
+  return !!(classes instanceof Set && typeof invalidate === 'function' && classList);
 }
 
 function notifyVarEdge(ctx, key, oldVal, newVal) {
-  if (ctx && typeof ctx.noteCssVarUsage === 'function') {
-    ctx.noteCssVarUsage(key, newVal === undefined ? '' : newVal);
+  const fn = ctxField(ctx, 'noteCssVarUsage');
+  if (typeof fn === 'function') {
+    safeHook(() => fn(key, newVal === undefined ? '' : newVal));
   }
+}
+
+// Successful-removal extras shared by every removeAttributeGuarded branch
+// (generic / style / class): applied:true + reason:'changed' + value:undefined
+// (+ the old class value for the class branch). The absent-attribute early
+// return keeps its reason-only shape on every branch; applied/reason/value
+// extras only describe an attempted removal that landed or did not.
+function withRemovalExtras(result, name, oldValue) {
+  for (const [k, v] of [['applied', true], ['reason', 'changed'], ['value', undefined], ['name', name], ['oldValue', oldValue]]) {
+    Object.defineProperty(result, k, { value: v, writable: true, configurable: true, enumerable: false });
+  }
+  return result;
 }
 
 function makeResult(core, extra) {
@@ -1031,7 +1665,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     });
   }
 
-  const hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  const hadKey = key === 'id' ? (!!tryReadField(node, '_id') || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   const prevVal = readAttrRaw(node, key);
   if (hadKey && String(prevVal) === strValue) {
     // Chrome queues an attributes mutation record for same-value setAttribute: write the
@@ -1047,16 +1681,19 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
   if (key === 'style') {
     const nextValues = Object.assign(Object.create(null), styleValuesBag(node, false) || {});
     const impact = inlineStyleImpact(prevInlineStyle, nextValues, ctx);
-    if (impact.dirty !== 'none' && !node._lastStyleRecordsPushedNatively) {
+    if (impact.dirty !== 'none' && !tryReadField(node, '_lastStyleRecordsPushedNatively')) {
       invokeObserverHooks(node, key, impact, ctx, false);
       // Ensure computed cache is dropped and dirty flags set on real nodes even if a custom
       // ctx.markDirty hook only records telemetry without touching node:
-      if (ctx && typeof ctx.markDirty === 'function') {
-        if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+      if (typeof ctxField(ctx, 'markDirty') === 'function') {
+        const inv = tryReadField(node, 'invalidateComputed');
+        if (typeof inv === 'function') safeHook(() => inv.call(node));
       }
     }
-    const nativePushed = !!node._lastStyleRecordsPushedNatively;
-    delete node._lastStyleRecordsPushedNatively;
+    const nativePushed = !!tryReadField(node, '_lastStyleRecordsPushedNatively');
+    try {
+      delete node._lastStyleRecordsPushedNatively;
+    } catch { /* frozen node */ }
     return makeResult(
       { changed: true, dirty: impact.dirty, reloaded: false },
       {
@@ -1066,7 +1703,8 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     );
   }
 
-  if (key === 'src' && String(node.tagName || '').toUpperCase() === 'IMG') {
+  const tagNameForSrc = tryString(tryReadField(node, 'tagName'));
+  if (key === 'src' && (tagNameForSrc || '').toUpperCase() === 'IMG') {
     return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: true, previousValue: hadKey ? String(prevVal) : undefined, beforeSnapshot });
   }
 
@@ -1078,7 +1716,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
   return makeResult(
     { changed: true, dirty: impact.dirty, reloaded: false },
     {
-      oldValue: hadKey ? String(prevVal) : null,
+      oldValue: hadKey ? (tryString(prevVal) ?? null) : null,
       value: strValue,
       name: key,
       cssProps: impact.props,
@@ -1094,15 +1732,27 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   const beforeClasses = currentClassSet(node);
   const beforeClassString = beforeClasses.size > 0 ? Array.from(beforeClasses).join(' ') : null;
   const removedRules = [];
-  if (ctx && ctx.classRules && typeof ctx.classRules === 'object') {
+  const classRulesSource = ctxField(ctx, 'classRules');
+  if (classRulesSource && typeof classRulesSource === 'object') {
     for (const cls of removed) {
-      const list = ctx.classRules[cls];
-      if (Array.isArray(list)) for (const r of list) removedRules.push({ cls, rule: r });
+      const list = tryReadField(classRulesSource, cls);
+      if (Array.isArray(list)) {
+        for (const r of toArraySnapshot(list)) removedRules.push({ cls, rule: r });
+      }
     }
   }
 
   let nativeClassRecordsPushed = false;
-  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function' && 'value' in Object(node.classList)) {
+  const nodeClassList = tryReadField(node, 'classList');
+  let hasNativeClassList = false;
+  if (nodeClassList) {
+    try {
+      hasNativeClassList = typeof nodeClassList.add === 'function' && typeof nodeClassList.remove === 'function' && 'value' in Object(nodeClassList);
+    } catch {
+      hasNativeClassList = false;
+    }
+  }
+  if (shouldUseNativeMethods(node, ctx) && hasNativeClassList) {
     // Single native classList.value assignment runs notePseudoClassChange,
     // clearRuleCandidateCache, recordStyleMutation (exactly 1 TreeMutationObserver record),
     // markDirty and invalidateSelectorCache once with no intermediate remove/add state.
@@ -1110,7 +1760,11 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
     // nextToken contains any JS whitespace (\u00A0, \v, \u2003 etc. would be split/dropped).
     const hasUnsafeToken = nextTokens.some((t) => JS_SPACE_RE.test(t));
     if (!hasUnsafeToken) {
-      node.classList.value = nextTokens.join(' ');
+      try {
+        nodeClassList.value = nextTokens.join(' ');
+      } catch {
+        applyClassesDirect(node, nextTokens);
+      }
     } else {
       // Stage prevSet + unsafe added tokens in _classes and pass safe next tokens so host
       // computes `changed` containing every real added/removed token verbatim, then write
@@ -1119,38 +1773,77 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
       for (const t of nextTokens) if (!JS_SPACE_RE.test(t)) nextSafeTokens.push(t);
       const prevPlusUnsafeAdded = new Set(beforeClasses);
       for (const t of added) if (JS_SPACE_RE.test(t)) prevPlusUnsafeAdded.add(t);
-      node._classes = prevPlusUnsafeAdded;
-      node.classList.value = nextSafeTokens.join(' ');
+      try {
+        node._classes = prevPlusUnsafeAdded;
+      } catch { /* frozen node: staging skipped, exact write below still runs */ }
+      try {
+        nodeClassList.value = nextSafeTokens.join(' ');
+      } catch { /* hostile host value setter: exact write below still runs */ }
       applyClassesDirect(node, nextTokens);
-      if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+      const inv = tryReadField(node, 'invalidateComputed');
+      if (typeof inv === 'function') safeHook(() => inv.call(node));
     }
     nativeClassRecordsPushed = true;
   } else {
     applyClassesDirect(node, nextTokens);
   }
-  if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
+  {
+    const attrsNow = tryReadField(node, 'attrs');
+    if (attrsNow && hasOwnAttr(node, 'class')) {
+      try {
+        delete attrsNow.class;
+      } catch { /* non-configurable entry */ }
+    }
+  }
 
   let dirty = 'none';
   const layoutPropsFound = new Set();
   const candidateProps = [];
-  if (ctx && typeof ctx.classifyClasses === 'function') {
-    const custom = ctx.classifyClasses(node, { added, removed, classes: nextTokens.slice(), previousClasses: Array.from(beforeClasses) });
+  const classifyClassesFn = ctxField(ctx, 'classifyClasses');
+  if (typeof classifyClassesFn === 'function') {
+    let custom;
+    try {
+      custom = classifyClassesFn(node, { added: added.slice(), removed: removed.slice(), classes: nextTokens.slice(), previousClasses: Array.from(beforeClasses) });
+    } catch {
+      custom = undefined;
+    }
     if (custom) {
       if (typeof custom === 'string') dirty = custom;
-      else if (custom.dirty) dirty = custom.dirty;
-      if (Array.isArray(custom.layoutProps)) for (const p of custom.layoutProps) layoutPropsFound.add(p);
+      else if (tryReadField(custom, 'dirty')) dirty = tryReadField(custom, 'dirty');
+      const customLayout = tryReadField(custom, 'layoutProps');
+      if (Array.isArray(customLayout)) {
+        for (const p of toArraySnapshot(customLayout)) {
+          const ps = tryString(p);
+          if (ps !== null) layoutPropsFound.add(ps);
+        }
+      }
     }
+    if (dirty === 'none') dirty = 'style';
   } else {
-    const lookup = ctx && (ctx.candidateRulesByClass || ctx.candidateRules);
+    const lookup = ctxField(ctx, 'candidateRulesByClass') || ctxField(ctx, 'candidateRules');
     const getClassRules = (cls) => {
-      if (lookup instanceof Map) return lookup.get(cls) || lookup.get('.' + cls) || [];
-      if (typeof lookup === 'function') return lookup(cls, 'class') || [];
-      if (lookup && typeof lookup === 'object' && Array.isArray(lookup[cls])) return lookup[cls];
-      if (lookup && typeof lookup === 'object' && Array.isArray(lookup['.' + cls])) return lookup['.' + cls];
+      try {
+        if (lookup instanceof Map) return lookup.get(cls) || lookup.get('.' + cls) || [];
+      } catch {
+        return [];
+      }
+      if (typeof lookup === 'function') {
+        try {
+          return lookup(cls, 'class') || [];
+        } catch {
+          return [];
+        }
+      }
+      const direct = tryReadField(lookup, cls);
+      if (Array.isArray(direct)) return direct;
+      const dotted = tryReadField(lookup, '.' + cls);
+      if (Array.isArray(dotted)) return dotted;
       return null;
     };
-    const allRulesAvailable = !!(ctx && ctx.candidateRules instanceof Map) || !!(ctx && typeof ctx.candidateRules === 'function')
-      || !!(ctx && (ctx.candidateRulesByClass instanceof Map || (ctx.candidateRulesByClass && typeof ctx.candidateRulesByClass === 'object')))
+    const rulesByAttrField = ctxField(ctx, 'candidateRules');
+    const rulesByClassField = ctxField(ctx, 'candidateRulesByClass');
+    const allRulesAvailable = rulesByAttrField instanceof Map || typeof rulesByAttrField === 'function'
+      || rulesByClassField instanceof Map || (rulesByClassField && typeof rulesByClassField === 'object')
       || !!(lookup && typeof lookup === 'object');
 
     if (allRulesAvailable) {
@@ -1165,26 +1858,42 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
           // Do NOT filter by subject-only position: a class on this node (e.g. .panel) can
           // also complete an ancestor compound for `.panel .active` on this node, and
           // descendant rules with this node as subject also matter via selector matching.
-          const beforeMatch = matchesBeforeSnapshot(node, rule, { classes: beforeClasses, attrs: node.attrs || {}, id: node._id || '', ctx }, [cls], 'class');
+          const beforeAttrs = tryReadField(node, 'attrs') || {};
+          const beforeId = tryString(tryReadField(node, '_id')) || '';
+          const beforeMatch = matchesBeforeSnapshot(node, rule, { classes: beforeClasses, attrs: beforeAttrs, id: beforeId, ctx }, [cls], 'class');
           const afterMatch = ruleMatches(node, rule, ctx, added.map((c) => '.' + c));
           if (!beforeMatch && !afterMatch) continue;
+          const ruleStyle = tryReadField(rule, 'style');
           if (ruleAffectsLayout(rule, ctx)) {
             dirty = mergeDirtyLevel(dirty, 'layout');
-            if (rule.style) {
-              for (const p of Object.keys(rule.style)) {
-                if (classifyProp(p, ctx).layout) layoutPropsFound.add(stylePropKey(p));
+            if (ruleStyle) {
+              for (const p of objectKeysSafe(ruleStyle)) {
+                const c = classifyProp(p, ctx);
+                if (c && c.layout) layoutPropsFound.add(stylePropKey(p));
               }
             }
           } else {
             dirty = mergeDirtyLevel(dirty, 'style');
           }
-          if (rule.style) for (const p of Object.keys(rule.style)) candidateProps.push(stylePropKey(p));
+          if (ruleStyle) {
+            for (const p of toArraySnapshot(Object.keys(ruleStyle))) {
+              const pk = tryString(stylePropKey(p));
+              if (pk !== null) candidateProps.push(pk);
+            }
+          }
         }
       }
-    } else if (ctx && ctx.layoutClasses instanceof Set) {
+    } else if (ctxField(ctx, 'layoutClasses') instanceof Set) {
       dirty = 'style';
+      const layoutClassesSet = ctxField(ctx, 'layoutClasses');
       for (const c of [...added, ...removed]) {
-        if (ctx.layoutClasses.has(c)) dirty = 'layout';
+        let hit = false;
+        try {
+          hit = layoutClassesSet.has(c);
+        } catch {
+          hit = false;
+        }
+        if (hit) dirty = 'layout';
       }
     } else {
       // P2: when no rule index is injected, a real class change must conservatively
@@ -1214,11 +1923,17 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   } else if (dirty !== 'none' && nativeClassRecordsPushed) {
     // Native ClassList already invalidated computed & recorded style mutations; ensure
     // dirty flags are set (for pure-paint class rules ClassList only marks layout when matched).
-    if (node.dirty) node.dirty.paint = true;
+    const dirtyObj = tryReadField(node, 'dirty');
+    if (dirtyObj) {
+      try {
+        dirtyObj.paint = true;
+      } catch { /* frozen dirty bag */ }
+    }
   } else {
-    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
-    if (ctx && typeof ctx.recordMutation === 'function') {
-      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed }, oldValue: beforeClassString });
+    bumpAttrsRev(node);
+    const recFn = ctxField(ctx, 'recordMutation');
+    if (typeof recFn === 'function') {
+      safeHook(() => recFn(node, { attribute: 'class', dirty: 'none', classChange: { added: added.slice(), removed: removed.slice() }, oldValue: beforeClassString }));
     }
   }
 
@@ -1245,16 +1960,70 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
       if (prevSet.size === 0 && !hasClassAttrValue(node)) {
         return unchangedResult('absent');
       }
+      // P2-4 (class arm): the removal write is best-effort. The honesty
+      // re-read must precede class observer/native effects, but not by
+      // pre-clearing the token set: on the native path the ONE host
+      // ClassList.value='' write is the landed mutation that emits the
+      // MO/layout records and drops _computed (review-r2 native gate
+      // expects removeAttribute('class') === one native value write).
+      // So probe landability first on RAW storage only (frozen node /
+      // frozen _classAttr / frozen attrs bag / non-configurable
+      // attrs.class): those are exactly the surviving-entry variants —
+      // a frozen _classes Set still clears in place (Object.freeze does
+      // not seal the Set protocol), and a live attrs bag deletes. Only
+      // when raw storage cannot move AND tokens/raw state say an entry
+      // would survive do we short-circuit before any hook; otherwise
+      // the normal applyClassChange write runs (native value write or
+      // direct clear), then the post-write honesty re-read guards any
+      // residual survivor (e.g. a hostile classList.value setter).
+      const prevClassString = prevSet.size > 0 ? Array.from(prevSet).join(' ') : null;
+      if (!classRemovalCanLand(node, prevSet) && !attrEntryGoneAfterRemove(node, 'class')) {
+        return makeResult(
+          { changed: false, dirty: 'none', reloaded: false },
+          {
+            oldValue: prevClassString,
+            value: undefined,
+            name: 'class',
+            cssProps: [],
+            layoutProps: [],
+            applied: false,
+            reason: 'not-applied',
+            added: [],
+            removed: [],
+            classes: Array.from(currentClassSet(node)),
+          },
+        );
+      }
       const res = applyClassChange(node, [], new Set(), { added: [], removed: Array.from(prevSet) }, ctx);
       writeClassAttrStorage(node, undefined);
-      return res;
+      if (!attrEntryGoneAfterRemove(node, 'class')) {
+        // Residual survivor (hostile setter/bag left state behind): the
+        // write already ran, but the result must not claim a landed
+        // removal the caller can immediately observe did not happen.
+        return makeResult(
+          { changed: false, dirty: 'none', reloaded: false },
+          {
+            oldValue: prevClassString,
+            value: undefined,
+            name: 'class',
+            cssProps: [],
+            layoutProps: [],
+            applied: false,
+            reason: 'not-applied',
+            added: [],
+            removed: [],
+            classes: Array.from(currentClassSet(node)),
+          },
+        );
+      }
+      return withRemovalExtras(res, 'class', prevClassString);
     });
   }
 
-  let hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  let hadKey = key === 'id' ? (!!tryReadField(node, '_id') || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   if (key === 'style' && !hadKey) {
     const bag = styleValuesBag(node, false);
-    if (bag && Object.keys(bag).length > 0) hadKey = true;
+    if (bag && objectKeysSafe(bag).length > 0) hadKey = true;
   }
   if (!hadKey) {
     return unchangedResult('absent');
@@ -1264,65 +2033,102 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
   const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr')), ctx);
   const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
   applyRemoveAttrValue(node, key);
+  // The entry may have survived a best-effort delete (frozen bag/node,
+  // non-configurable own property). Report honestly (P2-4): applied === false
+  // (dirty:'none', no observer/img hooks) instead of a phantom changed:true.
+  const applied = attrEntryGoneAfterRemove(node, key);
 
   if (key === 'style') {
+    if (!applied) {
+      return makeResult(
+        { changed: false, dirty: 'none', reloaded: false },
+        { oldValue: prevVal !== undefined ? (tryString(prevVal) ?? null) : null, value: undefined, name: key, cssProps: [], layoutProps: [], applied: false, reason: 'not-applied' },
+      );
+    }
     const impact = inlineStyleImpact(prevInlineStyle, {}, ctx);
     const nativeBag = styleValuesBag(node, false);
-    const usedNativeRemoval = shouldUseNativeMethods(node, ctx) && node.style && typeof node.style.removeProperty === 'function';
+    const styleObjForRemoval = tryReadField(node, 'style');
+    const removePropertyFn = styleObjForRemoval ? tryReadField(styleObjForRemoval, 'removeProperty') : undefined;
+    const usedNativeRemoval = shouldUseNativeMethods(node, ctx) && !!styleObjForRemoval && typeof removePropertyFn === 'function';
     if (usedNativeRemoval) {
-      for (const k of Object.keys(prevInlineStyle)) {
+      for (const k of objectKeysSafe(prevInlineStyle)) {
         const cssName = k.startsWith('--') ? k : camelToKebab(k);
-        node.style.removeProperty(cssName);
+        safeHook(() => removePropertyFn.call(styleObjForRemoval, cssName));
       }
       // Ensure bag is empty even if native Style proxy had extra keys:
-      if (nativeBag) for (const k of Object.keys(nativeBag)) delete nativeBag[k];
-      node._computed = null;
-      node.dirty = node.dirty || { layout: true, paint: true };
-      node.dirty.paint = true;
+      if (nativeBag) {
+        for (const k of objectKeysSafe(nativeBag)) {
+          try {
+            delete nativeBag[k];
+          } catch { /* hostile bag */ }
+        }
+      }
+      try {
+        node._computed = null;
+      } catch { /* frozen node */ }
+      try {
+        if (!tryReadField(node, 'dirty')) node.dirty = { layout: true, paint: true };
+        const d = tryReadField(node, 'dirty');
+        if (d) d.paint = true;
+      } catch { /* frozen node / dirty bag */ }
     } else {
       invokeObserverHooks(node, key, impact.dirty === 'none' ? Object.assign({}, impact, { dirty: 'layout' }) : impact, ctx, true);
     }
     // Guarantee computed invalidation so layoutStyleOf falls back to CSS rules (not old inline width).
-    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    const invFn = tryReadField(node, 'invalidateComputed');
+    if (typeof invFn === 'function') safeHook(() => invFn.call(node));
     const outDirty = impact.dirty === 'none' ? 'layout' : impact.dirty;
-    if (node.dirty && usedNativeRemoval) {
-      node.dirty.layout = true;
-      if (typeof node.markDirtyAggregate === 'function') node.markDirtyAggregate('layout');
+    if (tryReadField(node, 'dirty') && usedNativeRemoval) {
+      try {
+        node.dirty.layout = true;
+      } catch { /* frozen dirty bag */ }
+      const agg = tryReadField(node, 'markDirtyAggregate');
+      if (typeof agg === 'function') safeHook(() => agg.call(node, 'layout'));
     }
     return makeResult(
       { changed: true, dirty: outDirty, reloaded: false },
       {
-        oldValue: prevVal !== undefined ? String(prevVal) : null,
+        oldValue: prevVal !== undefined ? (tryString(prevVal) ?? null) : null,
+        value: undefined,
         name: key,
         cssProps: impact.props,
         layoutProps: impact.layoutProps,
+        applied,
         nativeRecordsPushed: usedNativeRemoval,
       },
     );
   }
 
+  if (!applied) {
+    return makeResult(
+      { changed: false, dirty: 'none', reloaded: false },
+      { oldValue: prevVal !== undefined ? (tryString(prevVal) ?? null) : null, value: undefined, name: key, cssProps: [], layoutProps: [], applied: false, reason: 'not-applied' },
+    );
+  }
   const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr'));
   const baseImpact = lookupAttrDependency(key, ctx, node);
   const impact = resolveSelectorAwareImpact(key, { ...baseImpact, kind }, kind, node, ctx, [key], beforeSnapshot);
 
   invokeObserverHooks(node, key, impact, ctx, true);
 
-  if (key === 'src' && String(node.tagName || '').toUpperCase() === 'IMG') {
-    if (ctx && typeof ctx.resetImgReadback === 'function') {
-      ctx.resetImgReadback(node);
-    }
-    if (ctx && typeof ctx.startImgLoad === 'function') {
-      ctx.startImgLoad(node, '', false);
-    }
+  const tagNameForRemove = tryString(tryReadField(node, 'tagName'));
+  if (key === 'src' && (tagNameForRemove || '').toUpperCase() === 'IMG') {
+    const resetFn = ctxField(ctx, 'resetImgReadback');
+    if (typeof resetFn === 'function') safeHook(() => resetFn(node));
+    const startFn = ctxField(ctx, 'startImgLoad');
+    if (typeof startFn === 'function') safeHook(() => startFn(node, '', false));
   }
 
   return makeResult(
     { changed: true, dirty: impact.dirty, reloaded: false },
     {
-      oldValue: prevVal !== undefined ? String(prevVal) : null,
+      oldValue: prevVal !== undefined ? (tryString(prevVal) ?? null) : null,
+      value: undefined,
       name: key,
       cssProps: impact.props,
       layoutProps: impact.layoutProps,
+      applied: true,
+      reason: 'changed',
     },
   );
 }
@@ -1331,32 +2137,36 @@ export function setSrcGuarded(node, value, ctx = {}) {
   if (!node) throw new TypeError('setSrcGuarded: node is required');
   const strValue = value == null ? '' : toGuardedString(value, 'src value');
   const hadKey = hasOwnAttr(node, 'src');
-  const prevRaw = hadKey ? node.attrs.src : undefined;
-  const isImg = String(node.tagName || '').toUpperCase() === 'IMG';
-  return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: false, previousValue: hadKey ? String(prevRaw) : undefined, hadKey });
+  const prevRaw = hadKey ? readAttrRaw(node, 'src') : undefined;
+  return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: false, previousValue: hadKey ? (tryString(prevRaw) ?? undefined) : undefined, hadKey });
 }
 
 function setSrcGuardedInternal(node, strValue, ctx, opts) {
   const hadKey = opts.alreadyApplied ? opts.previousValue !== undefined : !!opts.hadKey;
-  const prevValue = opts.alreadyApplied ? opts.previousValue : (hasOwnAttr(node, 'src') ? String(node.attrs.src) : undefined);
-  const isImg = String(node.tagName || '').toUpperCase() === 'IMG';
-  const policy = (ctx && ctx.srcReloadPolicy) || (ctx && ctx.policy) || 'skip-same';
+  const prevValue = opts.alreadyApplied ? opts.previousValue : (hasOwnAttr(node, 'src') ? (tryString(readAttrRaw(node, 'src')) ?? undefined) : undefined);
+  const tagNameForSrc = tryString(tryReadField(node, 'tagName'));
+  const isImg = (tagNameForSrc || '').toUpperCase() === 'IMG';
+  const policy = ctxField(ctx, 'srcReloadPolicy') || ctxField(ctx, 'policy') || 'skip-same';
 
-  const compareRaw = ctx && ctx.rawSrcCompare === true;
-  const sameValue = prevValue !== undefined && (compareRaw ? prevValue === strValue : prevValue === strValue);
+  const compareRaw = ctxField(ctx, 'rawSrcCompare') === true;
+  const sameValue = prevValue !== undefined && prevValue === strValue;
 
   const attrs = getAttrs(node);
-  if (!opts.alreadyApplied) {
+  if (!opts.alreadyApplied && attrs) {
     setOwnAttr(attrs, 'src', strValue);
   }
 
   if (sameValue) {
-    if (isImg && ctx && typeof ctx.reconcileLoad === 'function') {
-      const didReload = !!ctx.reconcileLoad(node, strValue, { force: false, changed: false });
+    const reconcileFn = ctxField(ctx, 'reconcileLoad');
+    if (isImg && typeof reconcileFn === 'function') {
+      // A throwing reconcile hook means "no reload observed", not a failed write.
+      let didReload = false;
+      safeHook(() => { didReload = !!reconcileFn(node, strValue, { force: false, changed: false }); });
       return makeResult({ changed: false, dirty: 'none', reloaded: didReload }, { src: strValue, reason: 'same-value' });
     }
-    if (isImg && policy === 'chrome-explicit-reload' && ctx && ctx.explicit !== false && ctx && typeof ctx.startImgLoad === 'function') {
-      ctx.startImgLoad(node, strValue, true);
+    const startFn = ctxField(ctx, 'startImgLoad');
+    if (isImg && policy === 'chrome-explicit-reload' && ctxField(ctx, 'explicit') !== false && typeof startFn === 'function') {
+      safeHook(() => startFn(node, strValue, true));
       return makeResult({ changed: false, dirty: 'none', reloaded: true }, { src: strValue, reason: 'same-value-policy-reload' });
     }
     return makeResult({ changed: false, dirty: 'none', reloaded: false }, { src: strValue, reason: 'same-value' });
@@ -1364,33 +2174,45 @@ function setSrcGuardedInternal(node, strValue, ctx, opts) {
 
   let reloaded = false;
   if (isImg) {
-    if (ctx && typeof ctx.startImgLoad === 'function') {
-      ctx.startImgLoad(node, strValue, ctx.forceImgLoad !== false);
+    // Loader hooks are safeHook'd: a throwing loader must not veto the
+    // already-landed src write or its layout dirty (M148).
+    const ctxStart = ctxField(ctx, 'startImgLoad');
+    const ctxLoad = ctxField(ctx, 'loadImage');
+    const nodeStart = tryReadField(node, 'startImgLoad');
+    const nodeLoad = tryReadField(node, 'loadImage');
+    if (typeof ctxStart === 'function') {
+      safeHook(() => ctxStart(node, strValue, ctxField(ctx, 'forceImgLoad') !== false));
       reloaded = true;
-    } else if (ctx && typeof ctx.loadImage === 'function') {
-      ctx.loadImage(node, strValue);
+    } else if (typeof ctxLoad === 'function') {
+      safeHook(() => ctxLoad(node, strValue));
       reloaded = true;
-    } else if (typeof node.startImgLoad === 'function') {
-      node.startImgLoad(strValue);
+    } else if (typeof nodeStart === 'function') {
+      safeHook(() => nodeStart.call(node, strValue));
       reloaded = true;
-    } else if (typeof node.loadImage === 'function') {
-      node.loadImage(strValue);
+    } else if (typeof nodeLoad === 'function') {
+      safeHook(() => nodeLoad.call(node, strValue));
       reloaded = true;
-    } else if (ctx && ctx.deferImgLoad === true) {
+    } else if (ctxField(ctx, 'deferImgLoad') === true) {
       // Explicit deferred mount-commit loading (05 §4.7/§5.2.3): mark pending so mount step loads once.
-      node._imgSrcLoadPending = true;
+      try {
+        node._imgSrcLoadPending = true;
+      } catch { /* frozen node */ }
       reloaded = false;
     } else {
       // Bridge records that the image source/load must run (mount commit or host loader).
-      node._imgSrcLoadPending = true;
+      try {
+        node._imgSrcLoadPending = true;
+      } catch { /* frozen node */ }
       reloaded = true;
     }
   }
-  if (ctx && typeof ctx.recordMutation === 'function') {
-    ctx.recordMutation(node, { attribute: 'src', dirty: 'layout', removed: false });
+  const recordFn = ctxField(ctx, 'recordMutation');
+  if (typeof recordFn === 'function') {
+    safeHook(() => recordFn(node, { attribute: 'src', dirty: 'layout', removed: false }));
   }
-  if (ctx && typeof ctx.markDirty === 'function') {
-    ctx.markDirty(node, 'layout', { attr: 'src' });
+  const markDirtyFn = ctxField(ctx, 'markDirty');
+  if (typeof markDirtyFn === 'function') {
+    safeHook(() => markDirtyFn(node, 'layout', { attr: 'src' }));
   } else {
     pushDirtyChannel(ctx, 'layoutDirty', node, 'layout');
   }
@@ -1428,7 +2250,14 @@ function tryDefineDatasetAccessor(node, proxy) {
 
 export function installDataset(node, ctx = {}) {
   if (!node) throw new TypeError('installDataset: node is required');
-  const proxy = createDataset(node, Object.assign({}, ctx, { install: false, forceNew: !!ctx.forceNew }));
+  const baseCtx = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
+  let forceNew = false;
+  try {
+    forceNew = !!baseCtx.forceNew;
+  } catch {
+    forceNew = false;
+  }
+  const proxy = createDataset(node, Object.assign({}, baseCtx, { install: false, forceNew }));
   // Non-extensible host node: the returned standalone proxy still works;
   // only the `node.dataset` shadowing install is skipped.
   tryDefineDatasetAccessor(node, proxy);
@@ -1437,52 +2266,109 @@ export function installDataset(node, ctx = {}) {
 
 export function createDataset(node, ctx = {}) {
   if (!node) throw new TypeError('createDataset: node is required');
-  const shouldInstall = ctx.install !== false;
-  if (node._datasetProxy && !ctx.forceNew) {
-    if (shouldInstall) tryDefineDatasetAccessor(node, node._datasetProxy);
-    return node._datasetProxy;
+  const safeCtx = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
+  const shouldInstall = ctxField(safeCtx, 'install') !== false;
+  const cachedProxy = tryReadField(node, '_datasetProxy');
+  if (cachedProxy && !ctxField(safeCtx, 'forceNew')) {
+    if (shouldInstall) tryDefineDatasetAccessor(node, cachedProxy);
+    return cachedProxy;
   }
 
-  const datasetPropToSuffix = (prop) => String(prop).replace(DATASET_UPPER_RE, datasetUpperToKebab);
-  const suffixToDatasetProp = (suffix) => String(suffix).replace(DATASET_KEBAB_LOWER_RE, datasetKebabToUpper);
-  const toAttrKey = (prop) => attrKeyFor(node, 'data-' + datasetPropToSuffix(prop));
-  const isValidDatasetName = (prop) => !/-[a-z]/.test(String(prop));
+  const datasetPropToSuffix = (prop) => {
+    const s = tryString(prop);
+    return s === null ? '' : s.replace(DATASET_UPPER_RE, datasetUpperToKebab);
+  };
+  const suffixToDatasetProp = (suffix) => {
+    const s = tryString(suffix);
+    return s === null ? '' : s.replace(DATASET_KEBAB_LOWER_RE, datasetKebabToUpper);
+  };
+  // Hostile trap *keys* (objects whose @@toPrimitive/toString throws): the
+  // engine coerces keys before traps fire, but Reflect.defineProperty traps
+  // receive the raw key object — so a trap must never convert or format it
+  // unguarded, or the raw Error escapes the trap (P2-3). A key that does
+  // not convert reads as the empty suffix (absent) and fails closed on write.
+  const datasetKeyToString = (prop) => (typeof prop === 'string' ? prop : tryString(prop));
+  const safeAttrKeyFor = (prop) => {
+    const s = datasetKeyToString(prop);
+    if (s === null) return null;
+    try {
+      return attrKeyFor(node, 'data-' + s.replace(DATASET_UPPER_RE, datasetUpperToKebab));
+    } catch {
+      return null;
+    }
+  };
+  const isValidDatasetName = (prop) => {
+    const s = datasetKeyToString(prop);
+    return s !== null && !/-[a-z]/.test(s);
+  };
 
   const target = Object.create(null);
   Object.defineProperty(target, Symbol.toStringTag, { value: 'DOMStringMap', enumerable: false, configurable: true });
 
+  // Reads are fail-soft: a hostile attrs store (throwing getter/Proxy)
+  // reads as "absent" instead of throwing from a trap.
+  const readDatasetValue = (key) => {
+    if (!hasOwnAttr(node, key)) return undefined;
+    const attrs = tryReadField(node, 'attrs');
+    if (!attrs) return undefined;
+    const raw = tryReadField(attrs, key);
+    if (raw === undefined) return undefined;
+    return tryString(raw) ?? undefined;
+  };
+
   const proxy = new Proxy(target, {
     get(_t, prop) {
-      if (typeof prop === 'symbol') return target[prop];
-      if (!isValidDatasetName(prop)) return undefined;
-      const key = toAttrKey(prop);
-      if (hasOwnAttr(node, key) && node.attrs[key] !== undefined) {
-        return String(node.attrs[key]);
+      if (typeof prop === 'symbol') {
+        try {
+          return target[prop];
+        } catch {
+          return undefined;
+        }
       }
-      return undefined;
+      if (!isValidDatasetName(prop)) return undefined;
+      const attrKey = safeAttrKeyFor(prop);
+      return attrKey === null ? undefined : readDatasetValue(attrKey);
     },
     set(_t, prop, value) {
       if (typeof prop === 'symbol') return false;
       const strValue = toGuardedString(value, 'dataset value');
-      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
-      setAttributeGuarded(node, toAttrKey(prop), strValue, ctx);
+      if (!isValidDatasetName(prop)) {
+        const shown = datasetKeyToString(prop) ?? '<unconvertible>';
+        throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${shown}' is not a valid property name because it contains a hyphen ('-').`);
+      }
+      const attrKey = safeAttrKeyFor(prop);
+      if (attrKey !== null) setAttributeGuarded(node, attrKey, strValue, safeCtx);
       return true;
     },
     deleteProperty(_t, prop) {
       if (typeof prop === 'symbol') return true;
       if (!isValidDatasetName(prop)) return true;
-      removeAttributeGuarded(node, toAttrKey(prop), ctx);
+      const attrKey = safeAttrKeyFor(prop);
+      if (attrKey !== null) safeHook(() => removeAttributeGuarded(node, attrKey, safeCtx));
       return true;
     },
     has(_t, prop) {
       if (typeof prop !== 'string' || !isValidDatasetName(prop)) return false;
-      return hasOwnAttr(node, toAttrKey(prop));
+      const attrKey = safeAttrKeyFor(prop);
+      return attrKey !== null && hasOwnAttr(node, attrKey);
     },
     ownKeys() {
-      if (!node.attrs) return [];
+      const attrs = tryReadField(node, 'attrs');
+      if (!attrs || (typeof attrs !== 'object' && typeof attrs !== 'function')) return [];
+      let rawKeys;
+      try {
+        rawKeys = Object.keys(attrs);
+      } catch {
+        return [];
+      }
       const out = [];
-      for (const rawKey of Object.keys(node.attrs)) {
-        const key = attrKeyFor(node, rawKey);
+      for (const rawKey of toArraySnapshot(rawKeys)) {
+        let key;
+        try {
+          key = attrKeyFor(node, rawKey);
+        } catch {
+          continue;
+        }
         if (key.startsWith('data-') && key.length >= 5) {
           const camel = suffixToDatasetProp(key.slice(5));
           if (isValidDatasetName(camel)) out.push(camel);
@@ -1492,10 +2378,12 @@ export function createDataset(node, ctx = {}) {
     },
     getOwnPropertyDescriptor(_t, prop) {
       if (typeof prop !== 'string' || !isValidDatasetName(prop)) return undefined;
-      const key = toAttrKey(prop);
-      if (!hasOwnAttr(node, key)) return undefined;
+      const attrKey = safeAttrKeyFor(prop);
+      if (attrKey === null) return undefined;
+      const value = readDatasetValue(attrKey);
+      if (value === undefined) return undefined;
       return {
-        value: String(node.attrs[key]),
+        value,
         writable: true,
         enumerable: true,
         configurable: true,
@@ -1505,9 +2393,13 @@ export function createDataset(node, ctx = {}) {
       if (typeof prop === 'symbol') return Reflect.defineProperty(target, prop, descriptor);
       const hasValue = !!(descriptor && 'value' in descriptor);
       const strValue = hasValue ? toGuardedString(descriptor.value, 'dataset value') : undefined;
-      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
+      if (!isValidDatasetName(prop)) {
+        const shown = datasetKeyToString(prop) ?? '<unconvertible>';
+        throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${shown}' is not a valid property name because it contains a hyphen ('-').`);
+      }
       if (hasValue) {
-        setAttributeGuarded(node, toAttrKey(prop), strValue, ctx);
+        const attrKey = safeAttrKeyFor(prop);
+        if (attrKey !== null) setAttributeGuarded(node, attrKey, strValue, safeCtx);
       }
       return true;
     },
@@ -1560,7 +2452,27 @@ function orderedSetEquals(a, b) {
   return true;
 }
 
+function toUnsignedLongIndex(index) {
+  // WebIDL unsigned long: ToNumber (Symbol/BigInt/hostile valueOf throw
+  // TypeError; strings like '2' convert), then modulo 2^32. NaN/Infinity
+  // become 0; negatives wrap (item(-1) -> 2^32-1 -> null past the end).
+  // Number(symbol) throws natively; Number(bigint) silently coerces, so
+  // BigInt needs an explicit guard to match the WebIDL rejection.
+  if (typeof index === 'bigint') {
+    throw new TypeError('DOMTokenList.item: index must not be a BigInt');
+  }
+  let num;
+  try {
+    num = Number(index);
+  } catch (err) {
+    throw new TypeError(`DOMTokenList.item: index conversion failed: ${err && err.message ? err.message : String(err)}`);
+  }
+  return num >>> 0;
+}
+
 export function createGuardedClassList(node, ctx = {}) {
+  if (!node) throw new TypeError('createGuardedClassList: node is required');
+  const safeCtx = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
   const guard = (nextSetFn) => runClassRecordScope(node, () => {
     const prevSet = currentClassSet(node);
     const nextSet = nextSetFn(new Set(prevSet));
@@ -1569,7 +2481,7 @@ export function createGuardedClassList(node, ctx = {}) {
       // attribute even when the token set is unchanged (when the attribute exists or the
       // token set is non-empty) — Chrome queues a record even for an unchanged raw value.
       if (hasClassAttrStorage(node)) {
-        const curRaw = node._classAttr;
+        const curRaw = tryReadField(node, '_classAttr');
         if (curRaw !== undefined || nextSet.size > 0) {
           writeClassAttrStorage(node, Array.from(nextSet).join(' '));
         }
@@ -1581,7 +2493,7 @@ export function createGuardedClassList(node, ctx = {}) {
     for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
     for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
     const nextTokens = Array.from(nextSet);
-    const res = applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
+    const res = applyClassChange(node, nextTokens, nextSet, { added, removed }, safeCtx);
     if (hasClassAttrStorage(node)) writeClassAttrStorage(node, nextTokens.join(' '));
     return res;
   });
@@ -1593,7 +2505,7 @@ export function createGuardedClassList(node, ctx = {}) {
     return tokens;
   };
 
-  return {
+  const list = {
     add() {
       const tokens = convertTokens(arguments);
       return guard((set) => {
@@ -1613,9 +2525,11 @@ export function createGuardedClassList(node, ctx = {}) {
       validateTokenArg(cls);
       const cur = currentClassSet(node);
       const has = cur.has(cls);
+      // WebIDL optional boolean: only `undefined` means "flip"; every other
+      // value (null, 0, '', 'false', objects) is ToBoolean-coerced.
       const on = force === undefined ? !has : !!force;
       if (on === has) return on;
-      if (on) this.add(cls); else this.remove(cls);
+      if (on) list.add(cls); else list.remove(cls);
       return on;
     },
     replace(oldName, newName) {
@@ -1639,37 +2553,66 @@ export function createGuardedClassList(node, ctx = {}) {
     },
     contains(name) { return currentClassSet(node).has(toGuardedString(name, 'token')); },
     item(index) {
-      const ui = Number(index) >>> 0;
+      const ui = toUnsignedLongIndex(index);
       return Array.from(currentClassSet(node))[ui] ?? null;
     },
     get length() { return currentClassSet(node).size; },
     get value() { return Array.from(currentClassSet(node)).join(' '); },
     set value(v) {
-      const str = v == null ? '' : toGuardedString(v, 'classList.value');
-      setAttributeGuarded(node, 'class', str, ctx);
+      // Chrome's DOMTokenList value setter is a DOMString conversion: null
+      // becomes 'null', undefined becomes 'undefined' (no null special-case).
+      const str = toGuardedString(v, 'classList.value');
+      setAttributeGuarded(node, 'class', str, safeCtx);
     },
     toString() { return this.value; },
     [Symbol.iterator]() { return currentClassSet(node)[Symbol.iterator](); },
   };
+  return list;
 }
 
 export function applyAttributeDiff(node, targetAttrs, ctx = {}) {
-  const target = targetAttrs || {};
+  if (!node) throw new TypeError('applyAttributeDiff: node is required');
+  const target = targetAttrs && (typeof targetAttrs === 'object' || typeof targetAttrs === 'function') ? targetAttrs : {};
+  const safeCtx = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
+  // Snapshot the target ONCE (keys + values): a getter/Proxy that mutates
+  // the target mid-diff cannot skip entries, replay keys, or change a
+  // value between the hasOwn check and the write. '__proto__' / 'constructor'
+  // keys land as own attrs entries via setOwnAttr and never pollute.
+  const targetValues = new Map();
+  for (const k of objectKeysSafe(target)) {
+    targetValues.set(k, tryReadField(target, k));
+  }
   const results = [];
-  const keys = new Set(Object.keys(node && node.attrs ? node.attrs : {}));
-  if (node && node._id) keys.add('id');
-  if (node && node._classes && node._classes.size) keys.add('class');
-  for (const k of Object.keys(target)) keys.add(k);
+  const keys = new Set();
+  const curAttrs = tryReadField(node, 'attrs');
+  if (curAttrs && (typeof curAttrs === 'object' || typeof curAttrs === 'function')) {
+    let curKeys = [];
+    try {
+      curKeys = Object.keys(curAttrs);
+    } catch {
+      curKeys = [];
+    }
+    for (const k of toArraySnapshot(curKeys)) keys.add(k);
+  }
+  if (tryReadField(node, '_id')) keys.add('id');
+  const curClasses = tryReadField(node, '_classes');
+  let hasClasses = false;
+  try {
+    hasClasses = !!(curClasses && curClasses.size);
+  } catch {
+    hasClasses = false;
+  }
+  if (hasClasses) keys.add('class');
+  for (const k of targetValues.keys()) keys.add(k);
   const normalizedTarget = new Map();
   for (const k of keys) {
     normalizedTarget.set(attrKeyFor(node, k), k);
   }
   for (const [normKey, origKey] of normalizedTarget) {
-    const hasNew = Object.prototype.hasOwnProperty.call(target, origKey);
-    if (hasNew) {
-      results.push(setAttributeGuarded(node, normKey, target[origKey], ctx));
+    if (targetValues.has(origKey)) {
+      results.push(setAttributeGuarded(node, normKey, targetValues.get(origKey), safeCtx));
     } else {
-      results.push(removeAttributeGuarded(node, normKey, ctx));
+      results.push(removeAttributeGuarded(node, normKey, safeCtx));
     }
   }
   return results;

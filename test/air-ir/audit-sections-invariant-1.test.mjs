@@ -94,8 +94,10 @@ test('invariant: kindName never throws for hostile kinds and still names known k
   assert.doesNotThrow(() => kindName(Symbol('k')));
   assert.match(kindName(Symbol('k')), /^UNKNOWN\(Symbol\(k\)\)$/);
   assert.doesNotThrow(() => kindName(hostileValue()));
-  assert.equal(kindName(hostileValue()), 'UNKNOWN((unprintable value))');
-  assert.equal(kindName(Object.create(null)), 'UNKNOWN((unprintable value))');
+  // Hostile coercion falls back to the intrinsic tag (identical rule in
+  // decode.mjs safeKindName); only a revoked proxy defeats both.
+  assert.equal(kindName(hostileValue()), 'UNKNOWN([object Object])');
+  assert.equal(kindName(Object.create(null)), 'UNKNOWN([object Object])');
 });
 
 test('invariant: encodeSection/decodeSectionBytes reject unknown kinds as AirFormatError', () => {

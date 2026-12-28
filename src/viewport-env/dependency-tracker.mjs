@@ -65,16 +65,158 @@ function hasOwn(obj, key) {
   return obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+const SCAN_MAX_DEPTH = 32;
+
+function safeGet(obj, key) {
+  try {
+    return obj == null ? undefined : obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function strictGet(obj, key, method) {
+  try {
+    return obj == null ? undefined : obj[key];
+  } catch {
+    throw new TypeError(`${method}: unable to read ${key}`);
+  }
+}
+
+function strictEntries(obj, method) {
+  try {
+    return Object.entries(obj);
+  } catch {
+    throw new TypeError(`${method}: unable to read entries`);
+  }
+}
+
+function strictValues(obj, method) {
+  try {
+    return Object.values(obj);
+  } catch {
+    throw new TypeError(`${method}: unable to read values`);
+  }
+}
+
+function safeString(value) {
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
+function safeDescribe(value) {
+  try {
+    return typeof value === 'string' ? value : String(value);
+  } catch {
+    return '(unprintable)';
+  }
+}
+
+function assertValidId(id, method, label) {
+  const valid = (typeof id === 'string' && id.length > 0)
+    || (typeof id === 'number' && Number.isFinite(id));
+  if (!valid) {
+    if (id === undefined || id === null) {
+      throw new TypeError(`${method}: ${label} is required`);
+    }
+    throw new TypeError(`${method}: ${label} must be a non-empty string or a finite number`);
+  }
+}
+
+function coerceEnvMaskValue(value) {
+  if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function sanitizeEnvNested(value, depth, seen) {
+  if (value === null || typeof value !== 'object' || depth > 4) return value;
+  if (seen.has(value)) return {};
+  let isArray = false;
+  try {
+    isArray = Array.isArray(value);
+  } catch {
+    return value;
+  }
+  if (isArray) {
+    seen.add(value);
+    const out = [];
+    let items;
+    try {
+      items = Array.from(value);
+    } catch {
+      return [];
+    }
+    for (const item of items) out.push(sanitizeEnvNested(item, depth + 1, seen));
+    return out;
+  }
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return value;
+  }
+  if (proto !== Object.prototype && proto !== null) return value;
+  seen.add(value);
+  const out = Object.create(null);
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch {
+    return out;
+  }
+  for (const key of keys) {
+    const item = safeGet(value, key);
+    if (item === undefined) continue;
+    out[key] = sanitizeEnvNested(item, depth + 1, seen);
+  }
+  return out;
+}
+
+function sanitizeEnvOptions(input) {
+  if (!input || (typeof input !== 'object' && typeof input !== 'function')) return {};
+  const seen = new Set();
+  seen.add(input);
+  const out = Object.create(null);
+  let keys;
+  try {
+    keys = Object.keys(input);
+  } catch {
+    return out;
+  }
+  for (const key of keys) {
+    const value = safeGet(input, key);
+    if (value === undefined) continue;
+    out[key] = sanitizeEnvNested(value, 1, seen);
+  }
+  return out;
+}
+
 function normalizeQueryList(mediaQueries) {
   if (mediaQueries === null || mediaQueries === undefined) return [];
-  const source = typeof mediaQueries === 'string' ? [mediaQueries] : Array.from(mediaQueries);
+  let source;
+  try {
+    source = typeof mediaQueries === 'string' ? [mediaQueries] : Array.from(mediaQueries);
+  } catch {
+    throw new TypeError('registerTemplate: unable to read mediaQueries');
+  }
   const out = [];
   const seen = new Set();
   for (const item of source) {
     if (item === null || item === undefined) continue;
-    const text = typeof item === 'string'
-      ? item
-      : String(item.query ?? item.media ?? item.condition ?? '');
+    let text;
+    try {
+      text = typeof item === 'string'
+        ? item
+        : String(safeGet(item, 'query') ?? safeGet(item, 'media') ?? safeGet(item, 'condition') ?? '');
+    } catch {
+      continue;
+    }
     const trimmed = text.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
@@ -85,9 +227,11 @@ function normalizeQueryList(mediaQueries) {
 
 function collectFeatureQueries(options) {
   const list = [];
-  if (options.mediaQuery) list.push(options.mediaQuery);
-  if (options.features && typeof options.features === 'object' && !Array.isArray(options.features)) {
-    for (const [key, value] of Object.entries(options.features)) {
+  const mediaQuery = strictGet(options, 'mediaQuery', 'registerTemplate');
+  if (mediaQuery) list.push(mediaQuery);
+  const features = strictGet(options, 'features', 'registerTemplate');
+  if (features && typeof features === 'object' && !Array.isArray(features)) {
+    for (const [key, value] of strictEntries(features, 'registerTemplate')) {
       if (value === undefined || value === null || value === false) continue;
       if (typeof value === 'string') {
         list.push(value.includes('(') ? value : `(${key}: ${value})`);
@@ -100,8 +244,8 @@ function collectFeatureQueries(options) {
 }
 
 function normalizeEnvInput(envOrOptions) {
-  if (envOrOptions && envOrOptions.__isEnvState) return envOrOptions;
-  return createEnvState(envOrOptions || {});
+  if (envOrOptions && safeGet(envOrOptions, '__isEnvState')) return envOrOptions;
+  return createEnvState(sanitizeEnvOptions(envOrOptions));
 }
 
 const SAFE_AREA_VALUE_PATTERNS = Object.freeze({
@@ -111,27 +255,28 @@ const SAFE_AREA_VALUE_PATTERNS = Object.freeze({
   left: /safe[-_]?area[-_]?inset[-_]?left/i,
 });
 
-function scanObjectForSafeArea(obj, mask) {
-  if (!obj || typeof obj !== 'object') return mask;
-  for (const [key, value] of Object.entries(obj)) {
+function scanObjectForSafeArea(obj, mask, depth = 0, seen = new Set()) {
+  if (!obj || typeof obj !== 'object' || depth > SCAN_MAX_DEPTH || seen.has(obj)) return mask;
+  seen.add(obj);
+  for (const [key, value] of strictEntries(obj, 'registerTemplate')) {
     if (value === undefined || value === null || value === false) continue;
     if (value === true) {
       mask |= SAFE_AREA_MASK;
       continue;
     }
     if (value && typeof value === 'object') {
-      for (const sub of Object.values(value)) {
+      for (const sub of strictValues(value, 'registerTemplate')) {
         if (typeof sub === 'string') {
           for (const edge of SAFE_AREA_EDGES) {
             if (SAFE_AREA_VALUE_PATTERNS[edge].test(sub)) mask |= SAFE_AREA_EDGE_BITS[edge];
           }
         } else if (sub && typeof sub === 'object') {
-          mask = scanObjectForSafeArea(sub, mask);
+          mask = scanObjectForSafeArea(sub, mask, depth + 1, seen);
         }
       }
       continue;
     }
-    const haystack = `${String(key)}\n${String(value)}`;
+    const haystack = `${safeString(key)}\n${safeString(value)}`;
     for (const edge of SAFE_AREA_EDGES) {
       if (SAFE_AREA_VALUE_PATTERNS[edge].test(haystack)) mask |= SAFE_AREA_EDGE_BITS[edge];
     }
@@ -160,17 +305,30 @@ const LENGTH_UNIT_PATTERNS = Object.freeze({
   maxViewport: /(?:^|[^A-Za-z0-9_-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:vmax|svmax|lvmax|dvmax)(?![A-Za-z0-9_-])/i,
 });
 
-function collectDeclarationStrings(input, out) {
+function collectDeclarationStrings(input, out, depth = 0, seen = new Set()) {
   if (input === null || input === undefined) return out;
   if (typeof input === 'string') { out.push(input); return out; }
-  if (typeof input !== 'object') return out;
-  if (Array.isArray(input)) {
-    for (const item of input) collectDeclarationStrings(item, out);
+  if (typeof input !== 'object' || depth > SCAN_MAX_DEPTH || seen.has(input)) return out;
+  seen.add(input);
+  let isArray = false;
+  try {
+    isArray = Array.isArray(input);
+  } catch {
     return out;
   }
-  for (const value of Object.values(input)) {
+  if (isArray) {
+    let items;
+    try {
+      items = Array.from(input);
+    } catch {
+      throw new TypeError('registerTemplate: unable to read declarations');
+    }
+    for (const item of items) collectDeclarationStrings(item, out, depth + 1, seen);
+    return out;
+  }
+  for (const value of strictValues(input, 'registerTemplate')) {
     if (typeof value === 'string') out.push(value);
-    else if (value && typeof value === 'object') collectDeclarationStrings(value, out);
+    else if (value && typeof value === 'object') collectDeclarationStrings(value, out, depth + 1, seen);
   }
   return out;
 }
@@ -258,17 +416,41 @@ function makePublicRecord(entry, envState) {
 
 function describeInstanceDeps(spec) {
   let dims = null;
-  let allViewport = spec.dependsOnViewport !== false;
-  if (spec.dependsOnWidth === true || spec.dependsOnW === true) {
+  const dependsOnViewportRaw = strictGet(spec, 'dependsOnViewport', 'registerInstance');
+  let allViewport = dependsOnViewportRaw !== false;
+  let isW = false;
+  let isH = false;
+  try {
+    isW = strictGet(spec, 'dependsOnWidth', 'registerInstance') === true
+      || strictGet(spec, 'dependsOnW', 'registerInstance') === true;
+    isH = strictGet(spec, 'dependsOnHeight', 'registerInstance') === true
+      || strictGet(spec, 'dependsOnH', 'registerInstance') === true;
+  } catch (err) {
+    if (err instanceof TypeError) throw err;
+    throw new TypeError('registerInstance: unable to read instance dependencies');
+  }
+  if (isW) {
     dims = ['width'];
     allViewport = false;
-  } else if (spec.dependsOnHeight === true || spec.dependsOnH === true) {
+  } else if (isH) {
     dims = ['height'];
     allViewport = false;
   }
-  const list = spec.viewportDependencies || spec.dims;
-  if (Array.isArray(list) || list instanceof Set) {
-    const arr = Array.from(list);
+  const list = strictGet(spec, 'viewportDependencies', 'registerInstance')
+    || strictGet(spec, 'dims', 'registerInstance');
+  let isList = false;
+  try {
+    isList = Array.isArray(list) || list instanceof Set;
+  } catch (err) {
+    throw new TypeError('registerInstance: unable to read viewportDependencies');
+  }
+  if (isList) {
+    let arr;
+    try {
+      arr = Array.from(list);
+    } catch {
+      throw new TypeError('registerInstance: unable to read viewportDependencies');
+    }
     dims = [];
     if (arr.includes('w') || arr.includes('width')) dims.push('width');
     if (arr.includes('h') || arr.includes('height')) dims.push('height');
@@ -277,20 +459,23 @@ function describeInstanceDeps(spec) {
   return {
     dims,
     allViewport,
-    dependsOnViewport: spec.dependsOnViewport !== undefined ? Boolean(spec.dependsOnViewport) : undefined,
+    dependsOnViewport: dependsOnViewportRaw !== undefined ? Boolean(dependsOnViewportRaw) : undefined,
   };
 }
 
 export class EnvDependencyRegistry {
   constructor(options = {}) {
-    const opts = options || {};
-    this.envState = normalizeEnvInput(opts.envState || opts.env || opts.initialEnv || opts);
+    const opts = options && (typeof options === 'object' || typeof options === 'function') ? options : {};
+    const envInput = safeGet(opts, 'envState') || safeGet(opts, 'env')
+      || safeGet(opts, 'initialEnv') || opts;
+    this.envState = normalizeEnvInput(envInput);
     this.templates = new Map();
     this.instances = new Map();
     this._templateInstances = new Map();
     this.scheduler = null;
     this.schedulerBinding = null;
-    this.onEnvChange = typeof opts.onEnvChange === 'function' ? opts.onEnvChange : null;
+    const onEnvChange = safeGet(opts, 'onEnvChange');
+    this.onEnvChange = typeof onEnvChange === 'function' ? onEnvChange : null;
     this.lastResult = null;
     this._bitIndex = new Map();
     for (const bit of ENV_BIT_LIST) this._bitIndex.set(bit, new Set());
@@ -339,35 +524,45 @@ export class EnvDependencyRegistry {
   }
 
   registerTemplate(templateId, options = {}) {
-    if (templateId === undefined || templateId === null) {
-      throw new TypeError('registerTemplate: templateId is required');
-    }
+    assertValidId(templateId, 'registerTemplate', 'templateId');
     const opts = options || {};
     const mediaQueries = normalizeQueryList([
       ...collectFeatureQueries(opts),
-      ...normalizeQueryList(opts.mediaQueries !== undefined ? opts.mediaQueries : opts.media),
+      ...normalizeQueryList(strictGet(opts, 'mediaQueries', 'registerTemplate') !== undefined
+        ? strictGet(opts, 'mediaQueries', 'registerTemplate')
+        : strictGet(opts, 'media', 'registerTemplate')),
     ]);
-    const usesRootPx = Boolean(opts.usesRootPx ?? opts.dependsOnRootPx ?? false);
-    const usesDpr = Boolean(opts.usesDpr ?? opts.dependsOnDpr ?? false);
-    const usesSafeArea = opts.usesSafeArea !== undefined ? Boolean(opts.usesSafeArea)
-      : opts.dependsOnSafeArea !== undefined ? Boolean(opts.dependsOnSafeArea)
-      : null;
+    const usesRootPx = Boolean(strictGet(opts, 'usesRootPx', 'registerTemplate')
+      ?? strictGet(opts, 'dependsOnRootPx', 'registerTemplate') ?? false);
+    const usesDpr = Boolean(strictGet(opts, 'usesDpr', 'registerTemplate')
+      ?? strictGet(opts, 'dependsOnDpr', 'registerTemplate') ?? false);
+    const usesSafeAreaRaw = strictGet(opts, 'usesSafeArea', 'registerTemplate');
+    const usesSafeArea = usesSafeAreaRaw !== undefined ? Boolean(usesSafeAreaRaw)
+      : strictGet(opts, 'dependsOnSafeArea', 'registerTemplate') !== undefined
+        ? Boolean(strictGet(opts, 'dependsOnSafeArea', 'registerTemplate'))
+        : null;
     const safeAreaLayoutMask = (() => {
       let mask = 0;
       const candidates = [
-        opts.safeAreaValues,
-        opts.envValues,
-        opts.values,
-        opts.declarations,
-        opts.style,
-        opts.styles,
+        strictGet(opts, 'safeAreaValues', 'registerTemplate'),
+        strictGet(opts, 'envValues', 'registerTemplate'),
+        strictGet(opts, 'values', 'registerTemplate'),
+        strictGet(opts, 'declarations', 'registerTemplate'),
+        strictGet(opts, 'style', 'registerTemplate'),
+        strictGet(opts, 'styles', 'registerTemplate'),
       ];
       for (const candidate of candidates) {
-        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        let isCandidate = false;
+        try {
+          isCandidate = Boolean(candidate && typeof candidate === 'object' && !Array.isArray(candidate));
+        } catch {
+          isCandidate = false;
+        }
+        if (isCandidate) {
           mask |= safeAreaMaskFromValues(candidate);
         }
       }
-      for (const text of [opts.cssText, opts.css]) {
+      for (const text of [strictGet(opts, 'cssText', 'registerTemplate'), strictGet(opts, 'css', 'registerTemplate')]) {
         if (typeof text === 'string') {
           for (const edge of SAFE_AREA_EDGES) {
             if (SAFE_AREA_VALUE_PATTERNS[edge].test(text)) mask |= SAFE_AREA_EDGE_BITS[edge];
@@ -375,19 +570,26 @@ export class EnvDependencyRegistry {
         }
       }
       if (usesSafeArea === true) mask |= SAFE_AREA_MASK;
-      if (opts.usesSafeAreaInsetTop === true || opts.dependsOnSafeAreaInsetTop === true) mask |= ENV_SAFE_AREA_INSET_TOP;
-      if (opts.usesSafeAreaInsetRight === true || opts.dependsOnSafeAreaInsetRight === true) mask |= ENV_SAFE_AREA_INSET_RIGHT;
-      if (opts.usesSafeAreaInsetBottom === true || opts.dependsOnSafeAreaInsetBottom === true) mask |= ENV_SAFE_AREA_INSET_BOTTOM;
-      if (opts.usesSafeAreaInsetLeft === true || opts.dependsOnSafeAreaInsetLeft === true) mask |= ENV_SAFE_AREA_INSET_LEFT;
+      if (strictGet(opts, 'usesSafeAreaInsetTop', 'registerTemplate') === true || strictGet(opts, 'dependsOnSafeAreaInsetTop', 'registerTemplate') === true) mask |= ENV_SAFE_AREA_INSET_TOP;
+      if (strictGet(opts, 'usesSafeAreaInsetRight', 'registerTemplate') === true || strictGet(opts, 'dependsOnSafeAreaInsetRight', 'registerTemplate') === true) mask |= ENV_SAFE_AREA_INSET_RIGHT;
+      if (strictGet(opts, 'usesSafeAreaInsetBottom', 'registerTemplate') === true || strictGet(opts, 'dependsOnSafeAreaInsetBottom', 'registerTemplate') === true) mask |= ENV_SAFE_AREA_INSET_BOTTOM;
+      if (strictGet(opts, 'usesSafeAreaInsetLeft', 'registerTemplate') === true || strictGet(opts, 'dependsOnSafeAreaInsetLeft', 'registerTemplate') === true) mask |= ENV_SAFE_AREA_INSET_LEFT;
       return mask;
     })();
 
     const declarationLayoutMask = (() => {
       const strings = [];
-      for (const candidate of [opts.declarations, opts.style, opts.styles, opts.safeAreaValues, opts.envValues, opts.values]) {
+      for (const candidate of [
+        strictGet(opts, 'declarations', 'registerTemplate'),
+        strictGet(opts, 'style', 'registerTemplate'),
+        strictGet(opts, 'styles', 'registerTemplate'),
+        strictGet(opts, 'safeAreaValues', 'registerTemplate'),
+        strictGet(opts, 'envValues', 'registerTemplate'),
+        strictGet(opts, 'values', 'registerTemplate'),
+      ]) {
         collectDeclarationStrings(candidate, strings);
       }
-      for (const text of [opts.cssText, opts.css]) {
+      for (const text of [strictGet(opts, 'cssText', 'registerTemplate'), strictGet(opts, 'css', 'registerTemplate')]) {
         if (typeof text === 'string') strings.push(text);
       }
       return layoutMaskFromDeclarationStrings(strings);
@@ -395,14 +597,15 @@ export class EnvDependencyRegistry {
 
     const extraMask = (() => {
       let mask = 0;
-      if (opts.envMask !== undefined && Number.isFinite(Number(opts.envMask))) mask |= Number(opts.envMask);
-      if (opts.usesWidth === true || opts.dependsOnWidth === true) mask |= ENV_W;
-      if (opts.usesHeight === true || opts.dependsOnHeight === true) mask |= ENV_H;
-      if (opts.usesViewport === true || opts.dependsOnViewport === true) mask |= (ENV_W | ENV_H);
-      if (opts.usesHover === true || opts.dependsOnHover === true) mask |= ENV_HOVER;
-      if (opts.usesPointer === true || opts.dependsOnPointer === true) mask |= ENV_POINTER;
-      if (opts.usesAspectRatio === true || opts.dependsOnAspectRatio === true) mask |= ENV_ASPECT;
-      if (opts.usesOrientation === true || opts.dependsOnOrientation === true) mask |= ENV_ORIENTATION;
+      const envMaskRaw = strictGet(opts, 'envMask', 'registerTemplate');
+      if (envMaskRaw !== undefined) mask |= coerceEnvMaskValue(envMaskRaw);
+      if (strictGet(opts, 'usesWidth', 'registerTemplate') === true || strictGet(opts, 'dependsOnWidth', 'registerTemplate') === true) mask |= ENV_W;
+      if (strictGet(opts, 'usesHeight', 'registerTemplate') === true || strictGet(opts, 'dependsOnHeight', 'registerTemplate') === true) mask |= ENV_H;
+      if (strictGet(opts, 'usesViewport', 'registerTemplate') === true || strictGet(opts, 'dependsOnViewport', 'registerTemplate') === true) mask |= (ENV_W | ENV_H);
+      if (strictGet(opts, 'usesHover', 'registerTemplate') === true || strictGet(opts, 'dependsOnHover', 'registerTemplate') === true) mask |= ENV_HOVER;
+      if (strictGet(opts, 'usesPointer', 'registerTemplate') === true || strictGet(opts, 'dependsOnPointer', 'registerTemplate') === true) mask |= ENV_POINTER;
+      if (strictGet(opts, 'usesAspectRatio', 'registerTemplate') === true || strictGet(opts, 'dependsOnAspectRatio', 'registerTemplate') === true) mask |= ENV_ASPECT;
+      if (strictGet(opts, 'usesOrientation', 'registerTemplate') === true || strictGet(opts, 'dependsOnOrientation', 'registerTemplate') === true) mask |= ENV_ORIENTATION;
       mask |= declarationLayoutMask;
       return mask;
     })();
@@ -474,18 +677,30 @@ export class EnvDependencyRegistry {
   }
 
   registerInstance(instanceOrSpec, maybeOptions = {}) {
-    const spec = instanceOrSpec !== null && typeof instanceOrSpec === 'object'
-      ? instanceOrSpec
-      : Object.assign({}, maybeOptions, { instanceId: instanceOrSpec });
-    const instanceId = spec.instanceId ?? spec.id ?? spec.handle;
-    if (instanceId === undefined || instanceId === null) {
-      throw new TypeError('registerInstance: instanceId is required');
+    const isObjectSpec = instanceOrSpec !== null
+      && (typeof instanceOrSpec === 'object' || typeof instanceOrSpec === 'function');
+    let spec;
+    if (isObjectSpec) {
+      spec = instanceOrSpec;
+    } else {
+      const merged = Object.create(null);
+      const base = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
+      for (const [key, value] of strictEntries(base, 'registerInstance')) {
+        merged[key] = value;
+      }
+      merged.instanceId = instanceOrSpec;
+      spec = merged;
     }
-    const templateId = spec.templateId;
+    const instanceId = strictGet(spec, 'instanceId', 'registerInstance')
+      ?? strictGet(spec, 'id', 'registerInstance')
+      ?? strictGet(spec, 'handle', 'registerInstance');
+    assertValidId(instanceId, 'registerInstance', 'instanceId');
+    const templateId = strictGet(spec, 'templateId', 'registerInstance');
     if (!this.templates.has(templateId)) {
-      throw new Error(`registerInstance: unknown templateId ${String(templateId)}`);
+      throw new Error(`registerInstance: unknown templateId ${safeDescribe(templateId)}`);
     }
     const deps = describeInstanceDeps(spec);
+    const target = strictGet(spec, 'target', 'registerInstance') ?? instanceId;
     const previous = this.instances.get(instanceId);
     if (previous && previous.templateId !== templateId) {
       this._removeInstanceFromTemplateIndex(previous);
@@ -493,7 +708,7 @@ export class EnvDependencyRegistry {
     const info = {
       instanceId,
       templateId,
-      target: spec.target ?? instanceId,
+      target,
       dependsOnViewport: deps.dependsOnViewport,
       dims: deps.dims,
       allViewport: deps.allViewport,
@@ -530,17 +745,35 @@ export class EnvDependencyRegistry {
 
   _applyInstanceDependenciesToScheduler(info) {
     const scheduler = this.scheduler;
-    if (!scheduler || !scheduler.records || typeof scheduler.records.get !== 'function') return;
-    const record = scheduler.records.get(info.instanceId);
+    if (!scheduler) return;
+    let records;
+    let getFn;
+    try {
+      records = scheduler.records;
+      getFn = records && records.get;
+    } catch {
+      return;
+    }
+    if (!records || typeof getFn !== 'function') return;
+    let record;
+    try {
+      record = records.get(info.instanceId);
+    } catch {
+      return;
+    }
     if (!record) return;
     const entry = this.templates.get(info.templateId);
     if (!entry) return;
-    record.dependsOnRootPx = entry.usesRootPx || (entry.envMask & ENV_ROOT_PX) !== 0;
-    if (record.dependsOnRootPx) record.rootPx = this.envState.rootPx;
-    if (info.dependsOnViewport !== undefined) {
-      record.dependsOnViewport = info.dependsOnViewport;
-    } else {
-      record.dependsOnViewport = (entry.envMask & VP_GEOM_MASK) !== 0;
+    try {
+      record.dependsOnRootPx = entry.usesRootPx || (entry.envMask & ENV_ROOT_PX) !== 0;
+      if (record.dependsOnRootPx) record.rootPx = this.envState.rootPx;
+      if (info.dependsOnViewport !== undefined) {
+        record.dependsOnViewport = info.dependsOnViewport;
+      } else {
+        record.dependsOnViewport = (entry.envMask & VP_GEOM_MASK) !== 0;
+      }
+    } catch {
+      return;
     }
   }
 
@@ -570,12 +803,17 @@ export class EnvDependencyRegistry {
     const env = this.envState;
     if (!partial || typeof partial !== 'object') return;
 
-    const vpPatch = {};
-    if (partial.viewport && typeof partial.viewport === 'object') {
-      Object.assign(vpPatch, partial.viewport);
+    const vpPatch = Object.create(null);
+    const viewportNested = strictGet(partial, 'viewport', 'applyEnvChange');
+    if (viewportNested && typeof viewportNested === 'object') {
+      for (const [key, value] of strictEntries(viewportNested, 'applyEnvChange')) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (value !== undefined) vpPatch[key] = value;
+      }
     }
     for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer', 'aspectRatio', 'aspect-ratio', ...FLAT_INSET_KEYS]) {
-      if (partial[key] !== undefined) vpPatch[key] = partial[key];
+      const value = strictGet(partial, key, 'applyEnvChange');
+      if (value !== undefined) vpPatch[key] = value;
     }
     // Fold the inset patch into the same setViewport call as the geometry:
     // a `safeArea`-keyed rect must derive against the PATCHED window size,
@@ -583,31 +821,41 @@ export class EnvDependencyRegistry {
     // {top,right,bottom,left} map is read as inset distances). Precedence:
     // top-level keys win over viewport-nested keys, safeAreaInsets wins over
     // the safeArea rect form.
-    if (partial.viewport && typeof partial.viewport === 'object') {
-      if (partial.viewport.safeArea !== undefined || partial.viewport['safe-area'] !== undefined) {
-        vpPatch.safeArea = partial.viewport.safeArea ?? partial.viewport['safe-area'];
+    if (viewportNested && typeof viewportNested === 'object') {
+      const nestedSafeArea = strictGet(viewportNested, 'safeArea', 'applyEnvChange');
+      const nestedSafeAreaKebab = strictGet(viewportNested, 'safe-area', 'applyEnvChange');
+      if (nestedSafeArea !== undefined || nestedSafeAreaKebab !== undefined) {
+        vpPatch.safeArea = nestedSafeArea ?? nestedSafeAreaKebab;
       }
-      if (partial.viewport.safeAreaInsets !== undefined) {
+      const nestedInsets = strictGet(viewportNested, 'safeAreaInsets', 'applyEnvChange');
+      if (nestedInsets !== undefined) {
         delete vpPatch.safeArea;
-        vpPatch.safeAreaInsets = partial.viewport.safeAreaInsets;
+        vpPatch.safeAreaInsets = nestedInsets;
       }
     }
-    if (partial.safeArea !== undefined || partial['safe-area'] !== undefined) {
+    const topSafeArea = strictGet(partial, 'safeArea', 'applyEnvChange');
+    const topSafeAreaKebab = strictGet(partial, 'safe-area', 'applyEnvChange');
+    if (topSafeArea !== undefined || topSafeAreaKebab !== undefined) {
       delete vpPatch.safeAreaInsets;
-      vpPatch.safeArea = partial.safeArea ?? partial['safe-area'];
+      vpPatch.safeArea = topSafeArea ?? topSafeAreaKebab;
     }
-    if (partial.safeAreaInsets !== undefined) {
+    const topInsets = strictGet(partial, 'safeAreaInsets', 'applyEnvChange');
+    if (topInsets !== undefined) {
       delete vpPatch.safeArea;
-      vpPatch.safeAreaInsets = partial.safeAreaInsets;
+      vpPatch.safeAreaInsets = topInsets;
     }
     if (Object.keys(vpPatch).length > 0) env.setViewport(vpPatch);
 
-    if (partial.feature !== undefined || partial.name !== undefined) {
-      const fname = partial.feature !== undefined ? partial.feature : partial.name;
-      if (partial.value !== undefined) env.setFeature(fname, partial.value);
+    const featureNameRaw = strictGet(partial, 'feature', 'applyEnvChange');
+    const nameRaw = strictGet(partial, 'name', 'applyEnvChange');
+    if (featureNameRaw !== undefined || nameRaw !== undefined) {
+      const fname = featureNameRaw !== undefined ? featureNameRaw : nameRaw;
+      const value = strictGet(partial, 'value', 'applyEnvChange');
+      if (value !== undefined) env.setFeature(fname, value);
     }
-    if (partial.features && typeof partial.features === 'object') {
-      for (const [key, value] of Object.entries(partial.features)) {
+    const featuresMap = strictGet(partial, 'features', 'applyEnvChange');
+    if (featuresMap && typeof featuresMap === 'object') {
+      for (const [key, value] of strictEntries(featuresMap, 'applyEnvChange')) {
         if (value !== undefined) env.setFeature(key, value);
       }
     }
@@ -619,7 +867,14 @@ export class EnvDependencyRegistry {
       'aspectRatio', 'aspect-ratio',
       ...FLAT_INSET_KEYS,
     ]);
-    for (const [key, value] of Object.entries(partial)) {
+    let entries;
+    try {
+      entries = Object.entries(partial);
+    } catch {
+      throw new TypeError('applyEnvChange: unable to read patch');
+    }
+    for (const [key, value] of entries) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
       if (handled.has(key) || value === undefined) continue;
       env.setFeature(key, value);
     }
@@ -630,6 +885,9 @@ export class EnvDependencyRegistry {
   }
 
   setRootPx(px) {
+    if (typeof px !== 'number' || !Number.isFinite(px)) {
+      throw new TypeError('setRootPx: expected finite number');
+    }
     return this.applyEnvChange({ rootPx: px });
   }
 
@@ -646,6 +904,10 @@ export class EnvDependencyRegistry {
   }
 
   applyEnvChange(nextEnvPartial = {}, options = {}) {
+    if (nextEnvPartial !== undefined && nextEnvPartial !== null
+      && typeof nextEnvPartial !== 'object' && typeof nextEnvPartial !== 'function') {
+      throw new TypeError('applyEnvChange: expected an object patch');
+    }
     const opts = options && typeof options === 'object' ? options : {};
     const prevSnapshot = this.envState.snapshot();
     const envCapture = typeof this.envState._captureState === 'function'
@@ -653,12 +915,13 @@ export class EnvDependencyRegistry {
       : null;
 
     try {
-    this._applyPartialToEnv(nextEnvPartial);
+      this._applyPartialToEnv(nextEnvPartial);
     } catch (error) {
       if (envCapture && typeof this.envState._restoreState === 'function') {
         this.envState._restoreState(envCapture);
       }
-      throw error;
+      if (error instanceof TypeError || error instanceof RangeError) throw error;
+      throw new TypeError('applyEnvChange: invalid patch');
     }
     const nextSnapshot = this.envState.snapshot();
     const changedEnvBits = this._computeChangedBits(prevSnapshot, nextSnapshot);
@@ -759,7 +1022,13 @@ export class EnvDependencyRegistry {
     if (schedulerResult !== undefined) result.schedulerResult = schedulerResult;
 
     this.lastResult = result;
-    if (changedEnvBits !== 0 && this.onEnvChange) this.onEnvChange(result, this.envState);
+    if (changedEnvBits !== 0 && this.onEnvChange) {
+      try {
+        this.onEnvChange(result, this.envState);
+      } catch (callbackError) {
+        throw new TypeError('applyEnvChange: onEnvChange callback threw', { cause: callbackError });
+      }
+    }
     return result;
   }
 
@@ -843,7 +1112,12 @@ export class EnvDependencyRegistry {
 
     const insetChanged = (changedEnvBits & SAFE_AREA_MASK) !== 0;
 
-    const hasSetViewport = typeof scheduler.setViewport === 'function';
+    let hasSetViewport = false;
+    try {
+      hasSetViewport = typeof scheduler.setViewport === 'function';
+    } catch {
+      hasSetViewport = false;
+    }
     const schedulerEnvChanged = prevEnv.width !== nextEnv.width
       || prevEnv.height !== nextEnv.height
       || prevEnv.dpr !== nextEnv.dpr
@@ -852,17 +1126,34 @@ export class EnvDependencyRegistry {
 
     if (hasSetViewport && schedulerEnvChanged) {
       const managed = [];
-      if (scheduler.records && typeof scheduler.records.entries === 'function') {
-        for (const [id, record] of scheduler.records.entries()) {
-          if (!record || record.templateId === undefined) continue;
-          const entry = this.templates.get(record.templateId);
+      let records = null;
+      let entriesFn = null;
+      try {
+        records = scheduler.records;
+        entriesFn = records && records.entries;
+      } catch {
+        records = null;
+        entriesFn = null;
+      }
+      if (records && typeof entriesFn === 'function') {
+        let entries;
+        try {
+          entries = Array.from(records.entries());
+        } catch {
+          entries = [];
+        }
+        for (const pair of entries) {
+          const id = Array.isArray(pair) ? pair[0] : undefined;
+          const record = Array.isArray(pair) ? pair[1] : undefined;
+          if (!record || safeGet(record, 'templateId') === undefined) continue;
+          const entry = this.templates.get(safeGet(record, 'templateId'));
           if (!entry) continue;
           managed.push({
             record,
-            dependsOnViewport: record.dependsOnViewport,
-            dependsOnRootPx: record.dependsOnRootPx,
-            viewportDependencies: record.viewportDependencies,
-            cbFollowsViewport: record.cbFollowsViewport,
+            dependsOnViewport: safeGet(record, 'dependsOnViewport'),
+            dependsOnRootPx: safeGet(record, 'dependsOnRootPx'),
+            viewportDependencies: safeGet(record, 'viewportDependencies'),
+            cbFollowsViewport: safeGet(record, 'cbFollowsViewport'),
           });
           let isAffected = affectedSet.has(entry.templateId);
           if (isAffected) {
@@ -871,27 +1162,55 @@ export class EnvDependencyRegistry {
               isAffected = false;
             }
           }
-          const savedViewportDeps = record.viewportDependencies;
-          const followsCb = record.cbFollowsViewport === true
-            || (savedViewportDeps && (savedViewportDeps.has('cbW') || savedViewportDeps.has('cbH')));
-          record.dependsOnViewport = isAffected;
-          record.dependsOnRootPx = isAffected && (entry.envMask & ENV_ROOT_PX) !== 0;
-          record.cbFollowsViewport = followsCb ? true : false;
-          record.viewportDependencies = followsCb ? savedViewportDeps : null;
+          const savedViewportDeps = safeGet(record, 'viewportDependencies');
+          let followsCb = false;
+          try {
+            followsCb = safeGet(record, 'cbFollowsViewport') === true
+              || (savedViewportDeps != null
+                && typeof safeGet(savedViewportDeps, 'has') === 'function'
+                && (savedViewportDeps.has('cbW') || savedViewportDeps.has('cbH')));
+          } catch {
+            followsCb = false;
+          }
+          try {
+            record.dependsOnViewport = isAffected;
+            record.dependsOnRootPx = isAffected && (entry.envMask & ENV_ROOT_PX) !== 0;
+            record.cbFollowsViewport = followsCb ? true : false;
+            record.viewportDependencies = followsCb ? savedViewportDeps : null;
+          } catch {
+            // Read-only record: skip mutation, keep the saved snapshot restore best-effort.
+          }
           void id;
         }
       }
 
       let schedulerResult;
       try {
-        const vpOptions = Object.assign({ dpr: nextEnv.dpr, invalidateAll: false }, opts.schedulerOptions || {});
-        schedulerResult = scheduler.setViewport(nextEnv.width, nextEnv.height, nextEnv.rootPx, vpOptions);
+        let schedulerOptions = null;
+        try {
+          schedulerOptions = safeGet(opts, 'schedulerOptions');
+        } catch {
+          schedulerOptions = null;
+        }
+        const vpOptions = Object.assign(
+          Object.create(null),
+          { dpr: nextEnv.dpr, invalidateAll: false },
+          schedulerOptions && typeof schedulerOptions === 'object' ? schedulerOptions : {},
+        );
+        let setViewportFn;
+        try {
+          setViewportFn = scheduler.setViewport;
+        } catch {
+          setViewportFn = null;
+        }
+        if (typeof setViewportFn !== 'function') throw new TypeError('applyEnvChange: scheduler setViewport unavailable');
+        schedulerResult = setViewportFn.call(scheduler, nextEnv.width, nextEnv.height, nextEnv.rootPx, vpOptions);
       } finally {
         for (const saved of managed) {
-          saved.record.dependsOnViewport = saved.dependsOnViewport;
-          saved.record.dependsOnRootPx = saved.dependsOnRootPx;
-          saved.record.viewportDependencies = saved.viewportDependencies;
-          saved.record.cbFollowsViewport = saved.cbFollowsViewport;
+          try { saved.record.dependsOnViewport = saved.dependsOnViewport; } catch { /* best-effort restore */ }
+          try { saved.record.dependsOnRootPx = saved.dependsOnRootPx; } catch { /* best-effort restore */ }
+          try { saved.record.viewportDependencies = saved.viewportDependencies; } catch { /* best-effort restore */ }
+          try { saved.record.cbFollowsViewport = saved.cbFollowsViewport; } catch { /* best-effort restore */ }
         }
       }
 
@@ -900,18 +1219,42 @@ export class EnvDependencyRegistry {
       // no record was dirtied. Safe-area-dependent records must still be
       // marked dirty explicitly (same dirty semantics as a layout change).
       if (insetChanged && affectedSet.size > 0) {
-        const markDirty = typeof scheduler.markDirty === 'function'
-          ? (id) => scheduler.markDirty(id, 'layout')
-          : null;
+        let markDirty = null;
+        try {
+          const markDirtyFn = scheduler.markDirty;
+          if (typeof markDirtyFn === 'function') {
+            markDirty = (instanceId) => markDirtyFn.call(scheduler, instanceId, 'layout');
+          }
+        } catch {
+          markDirty = null;
+        }
         for (const info of this.instances.values()) {
           if (!affectedSet.has(info.templateId)) continue;
           const entry = this.templates.get(info.templateId);
           if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
           if (markDirty) {
             try { markDirty(info.instanceId); } catch { /* unknown instance: skip */ }
-          } else if (typeof scheduler.invalidateG0 === 'function') {
-            const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : scheduler.records?.get(info.instanceId);
-            if (record) scheduler.invalidateG0(record.instanceId ?? record);
+          } else {
+            let invalidateFn = null;
+            try {
+              invalidateFn = scheduler.invalidateG0;
+            } catch {
+              invalidateFn = null;
+            }
+            if (typeof invalidateFn === 'function') {
+              let record = null;
+              try {
+                const getInstanceFn = scheduler.getInstance;
+                record = typeof getInstanceFn === 'function'
+                  ? getInstanceFn.call(scheduler, info.instanceId)
+                  : scheduler.records?.get(info.instanceId);
+              } catch {
+                record = null;
+              }
+              if (record) {
+                try { invalidateFn.call(scheduler, safeGet(record, 'instanceId') ?? record); } catch { /* skip */ }
+              }
+            }
           }
         }
       }
@@ -919,13 +1262,32 @@ export class EnvDependencyRegistry {
       return schedulerResult;
     }
 
-    if (schedulerEnvChanged && typeof scheduler.invalidateG0 === 'function') {
+    let hasInvalidate = false;
+    try {
+      hasInvalidate = typeof scheduler.invalidateG0 === 'function';
+    } catch {
+      hasInvalidate = false;
+    }
+    if (schedulerEnvChanged && hasInvalidate) {
       for (const info of this.instances.values()) {
         if (!affectedSet.has(info.templateId)) continue;
         const entry = this.templates.get(info.templateId);
         if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
-        const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : scheduler.records?.get(info.instanceId);
-        if (record && record.g0) scheduler.invalidateG0(record);
+        let record = null;
+        try {
+          const getInstanceFn = scheduler.getInstance;
+          record = typeof getInstanceFn === 'function'
+            ? getInstanceFn.call(scheduler, info.instanceId)
+            : scheduler.records?.get(info.instanceId);
+        } catch {
+          record = null;
+        }
+        if (record && safeGet(record, 'g0')) {
+          try {
+            const invalidateFn = scheduler.invalidateG0;
+            if (typeof invalidateFn === 'function') invalidateFn.call(scheduler, record);
+          } catch { /* skip */ }
+        }
       }
       return { changed: true, mode: 'invalidateG0' };
     }
@@ -934,43 +1296,81 @@ export class EnvDependencyRegistry {
   }
 
   bindLayoutScheduler(scheduler, options = {}) {
-    if (!scheduler || (typeof scheduler.setViewport !== 'function' && typeof scheduler.invalidateG0 !== 'function')) {
+    let hasSetViewport = false;
+    let hasInvalidate = false;
+    try {
+      hasSetViewport = Boolean(scheduler && typeof scheduler.setViewport === 'function');
+      hasInvalidate = Boolean(scheduler && typeof scheduler.invalidateG0 === 'function');
+    } catch {
       throw new TypeError('bindLayoutScheduler: scheduler must provide setViewport or invalidateG0');
     }
-    this.scheduler = scheduler;
-    for (const info of this.instances.values()) {
-      this._applyInstanceDependenciesToScheduler(info);
+    if (!scheduler || (!hasSetViewport && !hasInvalidate)) {
+      throw new TypeError('bindLayoutScheduler: scheduler must provide setViewport or invalidateG0');
     }
-
     const opts = options && typeof options === 'object' ? options : {};
-    if (opts.syncFromScheduler !== false && scheduler.viewport && scheduler.viewport.initialized) {
-      this.applyEnvChange({
-        width: scheduler.viewport.width,
-        height: scheduler.viewport.height,
-        dpr: scheduler.viewport.dpr,
-        rootPx: scheduler.viewport.rootPx,
-      }, { schedulerOptions: { invalidateAll: false } });
+    const syncFromScheduler = safeGet(opts, 'syncFromScheduler');
+    let shouldSync = false;
+    let syncPatch = null;
+    if (syncFromScheduler !== false) {
+      try {
+        const viewport = scheduler.viewport;
+        if (viewport && viewport.initialized) {
+          shouldSync = true;
+          syncPatch = {
+            width: viewport.width,
+            height: viewport.height,
+            dpr: viewport.dpr,
+            rootPx: viewport.rootPx,
+          };
+        }
+      } catch {
+        shouldSync = false;
+        syncPatch = null;
+      }
     }
+    // Bind is atomic w.r.t. the scheduler/binding pair: the scheduler is
+    // assigned before the sync so sync forwarding reaches it, and any
+    // failure below restores the previous pair before rethrowing. (The
+    // sync's env commit itself follows applyEnvChange semantics.)
+    const previousScheduler = this.scheduler;
+    const previousBinding = this.schedulerBinding;
+    this.scheduler = scheduler;
+    try {
+      for (const info of this.instances.values()) {
+        this._applyInstanceDependenciesToScheduler(info);
+      }
+      if (shouldSync && syncPatch) {
+        this.applyEnvChange(syncPatch, { schedulerOptions: { invalidateAll: false } });
+      }
 
-    const binding = {
-      scheduler,
-      registry: this,
-      applyEnvChange: (partial, callOpts) => this.applyEnvChange(partial, callOpts),
-      setViewport: (w, h, rootPx, callOpts) => {
-        if (w && typeof w === 'object') return this.applyEnvChange(w, h || {});
-        const partial = { width: w, height: h };
-        if (rootPx !== undefined) partial.rootPx = rootPx;
-        return this.applyEnvChange(partial, callOpts || {});
-      },
-      setRootPx: (px) => this.applyEnvChange({ rootPx: px }),
-      getActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
-      suggestActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
-      unbind: () => {
-        if (this.scheduler === scheduler) this.scheduler = null;
-      },
-    };
-    this.schedulerBinding = binding;
-    return binding;
+      const binding = {
+        scheduler,
+        registry: this,
+        applyEnvChange: (partial, callOpts) => this.applyEnvChange(partial, callOpts),
+        setViewport: (w, h, rootPx, callOpts) => {
+          if (w !== null && (typeof w === 'object' || typeof w === 'function')) return this.applyEnvChange(w, h || {});
+          if (typeof w === 'symbol' || typeof w === 'bigint') {
+            throw new TypeError('applyEnvChange: expected an object patch');
+          }
+          const partial = { width: w, height: h };
+          if (rootPx !== undefined) partial.rootPx = rootPx;
+          return this.applyEnvChange(partial, callOpts || {});
+        },
+        setRootPx: (px) => this.setRootPx(px),
+        getActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
+        suggestActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
+        unbind: () => {
+          if (this.scheduler === scheduler) this.scheduler = null;
+          if (this.schedulerBinding === binding) this.schedulerBinding = null;
+        },
+      };
+      this.schedulerBinding = binding;
+      return binding;
+    } catch (error) {
+      this.scheduler = previousScheduler;
+      this.schedulerBinding = previousBinding;
+      throw error;
+    }
   }
 
   getActions() {

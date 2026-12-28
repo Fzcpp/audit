@@ -532,10 +532,29 @@ export function planCumulativeTailRange(planArg, rootIds, verifiedLead = 0) {
   if (buffered <= 0) return null;
   const items = planArg.items;
   const instances = planArg.instances;
-  const belowPrefix = rootBackgroundPrefixCount(items, rootIds)
-    + fullViewportVeilCount(items, rootIds, instances);
+  const belowPrefix = evidenceBelowPrefixCount(items, instances, rootIds);
   const lead = Number.isInteger(verifiedLead) && verifiedLead > 0 ? verifiedLead : 0;
   const rawStart = Math.max(Math.min(belowPrefix, buffered), lead);
   const start = Math.max(0, Math.min(buffered, rawStart));
   return { start, end: buffered, buffered };
+}
+
+/**
+ * Evidence prefix for a cumulative segment whose `items` are the DRAW VIEW
+ * (backdrop-blur items already excluded by `createDrawRenderPlan`) while its
+ * packed instances still lead with the plan's root-propagated backgrounds.
+ * `rootBackgroundPrefixCount`/`fullViewportVeilCount` key off nodeIds; for
+ * clash-shaped pages the boot's root ids come from a different parse than
+ * the plan's (live ids 811/867 vs boot 2/4), so the id-matched prefix reads
+ * 0 and the boot must fall back to `rootProppedBackgroundPrefixCount` —
+ * consecutive leading full-viewport opaque/zero-alpha paint layers —
+ * before a later segment is allowed to emit anything. Returns 0 when there
+ * is no such evidence run (role-less stubs keep the legacy behaviour).
+ */
+export function evidenceBelowPrefixCount(items, instances, rootIds) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const idPrefix = rootBackgroundPrefixCount(items, rootIds)
+    + fullViewportVeilCount(items, rootIds, instances);
+  if (idPrefix > 0) return idPrefix;
+  return rootProppedBackgroundPrefixCount(items, instances);
 }

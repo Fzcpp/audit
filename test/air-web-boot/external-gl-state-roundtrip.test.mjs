@@ -649,20 +649,26 @@ test('non-vacuity (child-process source mutation): disabling external restore tu
   delete cleanBaseEnv.NODE_TEST_WORKER_ID;
   delete cleanBaseEnv.NODE_OPTIONS;
   const childEnv = { ...cleanBaseEnv, M1077_MUTATE_LEGACY_SNAPSHOT: '1', M1077_CHILD_PROBE: '1' };
-  const run = spawnSync(process.execPath, [
-    '--test',
-    '--test-name-pattern=ThreeLike multi-frame round-trip',
-    HERE,
-  ], { env: childEnv, encoding: 'utf8', timeout: 60000 });
+  const childArgs = ['--test', '--test-reporter=tap', '--test-name-pattern=ThreeLike multi-frame round-trip', HERE];
+  const run = spawnSync(process.execPath, childArgs, { env: childEnv, encoding: 'utf8', timeout: 60000 });
   assert.notEqual(run.status, 0, `child with legacy snapshot restore must fail (exit=${run.status})\n${run.stdout}\n${run.stderr}`);
-  assert.match(`${run.stdout}\n${run.stderr}`, /AssertionError \[ERR_ASSERTION\]: frame \d+: live GL viewport at game draw is \[0,0,1000,900\]/, 'mutated child must fail specifically on the 1000x900 viewport assertion');
+  // Version-proof semantic check (Node 20 TAP/YAML differs from Node 24): the
+  // mutated child must fail on the multi-frame viewport assertion itself, not
+  // on a loader/syntax error. Match the stable assertion message text and the
+  // expected/actual viewport values, never TAP indentation or YAML quoting.
+  const childOutput = `${run.stdout ?? ''}\n${run.stderr ?? ''}`;
+  assert.doesNotMatch(childOutput, /ERR_MODULE_NOT_FOUND|SyntaxError|Cannot find module/, `mutated child must fail on the viewport assertion, not a loader/syntax error\n${childOutput}`);
+  assert.match(childOutput, /live GL viewport at game draw is \[0,0,1000,900\]/, 'mutated child must fail specifically on the 1000x900 viewport assertion');
+  assert.match(childOutput, /1000/, 'mutated child output must show the expected 1000-wide viewport');
+  assert.match(childOutput, /900/, 'mutated child output must show the expected 900-high viewport');
+  // Actual values appear as JSON ('[0,0,1,1]'), a multi-line "+1,+1" diff, or
+  // a YAML actual block depending on Node version; strip whitespace and diff
+  // markers so none of those layouts can hide the 1x1 actual.
+  const compactOutput = childOutput.replace(/[\s+\-]/g, '');
+  assert.match(compactOutput, /(\[0,0,1,1|0:01:02:13:1|actual:0011)/, 'mutated child output must show the actual 1x1 squeezed viewport');
 
   // Positive control: same child invocation WITHOUT the mutation passes.
   const cleanEnv = { ...cleanBaseEnv, M1077_CHILD_PROBE: '1' };
-  const cleanRun = spawnSync(process.execPath, [
-    '--test',
-    '--test-name-pattern=ThreeLike multi-frame round-trip',
-    HERE,
-  ], { env: cleanEnv, encoding: 'utf8', timeout: 60000 });
+  const cleanRun = spawnSync(process.execPath, childArgs, { env: cleanEnv, encoding: 'utf8', timeout: 60000 });
   assert.equal(cleanRun.status, 0, `clean child must pass\n${cleanRun.stdout}\n${cleanRun.stderr}`);
 });

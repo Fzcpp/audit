@@ -72,22 +72,53 @@ const IDENT_RE = /^[A-Za-z_$][\w$-]*$/;
 // silently engage a component whose slots can never apply. Reject it at validation.
 const ENGINE_SLOT_TYPES = Object.freeze(['text', 'progress', 'state', 'visibility']);
 const RESERVED_COMPONENT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+// Errors this module throws itself carry this marker (and are never exposed
+// to callers), so validateOptInConfig can rethrow its own domain errors
+// verbatim while converting every foreign error object into the generic
+// 'opt-in config read failed' TypeError. A caller could in principle forge
+// the marker on its own error object; that needs no exotic case — a thrown
+// lookalike then simply propagates with its own message, which is exactly
+// what an uncaught getter throw would do anyway. No security claim: this
+// only keeps foreign getter/proxy errors from passing as API errors.
+const VALIDATION_ERROR = Symbol('opt-in-validation-error');
+
+function validationError(kind, message) {
+  const err = kind === 'range' ? new RangeError(message)
+    : kind === 'type' ? new TypeError(message)
+      : new Error(message);
+  Object.defineProperty(err, VALIDATION_ERROR, { value: true });
+  return err;
+}
 // Provenance for configs actually produced by validateOptInConfig in this module instance.
 // A hand-forged deep-frozen lookalike with the same shape is NOT in this set and is
 // re-validated, so it cannot bypass the game whitelist or slot-type checks.
 const VALIDATED_CONFIGS = new WeakSet();
 
 export function deepFreeze(value, seen = new WeakSet()) {
+  if (!(seen instanceof WeakSet)) {
+    throw new TypeError('deepFreeze: seen must be a WeakSet');
+  }
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
   if (seen.has(value)) return value;
   seen.add(value);
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     throw new TypeError('deepFreeze: typed arrays and ArrayBuffer views are not supported in opt-in configs');
   }
-  for (const key of Reflect.ownKeys(value)) {
-    deepFreeze(value[key], seen);
+  const target = unwrapProxyTarget(value);
+  const effective = target === null ? value : target;
+  for (const key of Reflect.ownKeys(effective)) {
+    const desc = Object.getOwnPropertyDescriptor(effective, key);
+    if (desc && 'value' in desc) deepFreeze(desc.value, seen);
   }
-  return Object.freeze(value);
+  return Object.freeze(effective);
+}
+
+const PROXY_TARGET = new WeakMap();
+
+function unwrapProxyTarget(value) {
+  if (value === null || typeof value !== 'object') return null;
+  if (!PROXY_TARGET.has(value)) return null;
+  return PROXY_TARGET.get(value);
 }
 
 function isPlainObject(value) {
@@ -98,48 +129,146 @@ function isPlainObject(value) {
 
 function assertPlainObject(value, label) {
   if (!isPlainObject(value)) {
-    throw new TypeError(`${label} must be a plain object`);
+    throw validationError('type', `${label} must be a plain object`);
   }
 }
 
 function assertNonEmptyString(value, label) {
   if (typeof value !== 'string' || value.trim() === '' || value !== value.trim()) {
-    throw new TypeError(`${label} must be a non-empty trimmed string`);
+    throw validationError('type', `${label} must be a non-empty trimmed string`);
   }
   return value;
 }
 
 function assertBoolean(value, label) {
   if (typeof value !== 'boolean') {
-    throw new TypeError(`${label} must be a boolean`);
+    throw validationError('type', `${label} must be a boolean`);
   }
   return value;
 }
 
 function assertPositiveFinite(value, label, allowZero = false) {
   if (typeof value !== 'number' || !Number.isFinite(value) || (allowZero ? value < 0 : value <= 0)) {
-    throw new RangeError(`${label} must be a finite number ${allowZero ? '>=' : '>'} 0`);
+    throw validationError('range', `${label} must be a finite number ${allowZero ? '>=' : '>'} 0`);
   }
-  return value;
+  return value === 0 ? 0 : value;
+}
+
+function describeValueForError(value) {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' && Object.is(value, -0)) return '-0';
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'symbol') return value.toString();
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  return typeof value;
+}
+
+function assertU32Integer(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw validationError('range', `${label} must be a u32 integer`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function assertArrayIndex(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw validationError('range', `${label} must be a non-negative integer <= ${0xffffffff}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function normalizeZero(value) {
+  return typeof value === 'number' && value === 0 ? 0 : value;
+}
+
+function wrapValue(value, identity) {
+  if (value === null || typeof value !== 'object') return value;
+  let wrappable;
+  try {
+    // isPlainObject samples the prototype, which a hostile Proxy can make
+    // throw. Fail closed: never let a foreign trap error escape raw.
+    wrappable = Array.isArray(value) || isPlainObject(value);
+  } catch {
+    throw validationError('type', 'opt-in config read failed');
+  }
+  if (!wrappable) return value;
+  const seen = identity || new WeakMap();
+  if (seen.has(value)) return seen.get(value);
+  const cache = new Map();
+  let proxy;
+  proxy = new Proxy(value, {
+    get(target, key) {
+      const desc = Object.getOwnPropertyDescriptor(target, key);
+      if (cache.has(key)) return cache.get(key);
+      let inner;
+      try {
+        inner = Reflect.get(target, key, target);
+      } catch {
+        throw validationError('type', `opt-in config read failed for key '${String(key)}'`);
+      }
+      // A non-configurable accessor may return any value, so return the
+      // wrapped memo like every other path: the get trap samples the getter
+      // once and the whole tree sees that one value. A non-configurable,
+      // non-writable data property must return its exact value, so the
+      // original object is served (and memoized) un-wrapped there.
+      if (desc && !desc.configurable && 'value' in desc && !desc.writable) {
+        cache.set(key, inner);
+        return inner;
+      }
+      const wrapped = wrapValue(inner, seen);
+      cache.set(key, wrapped);
+      return wrapped;
+    },
+  });
+  seen.set(value, proxy);
+  PROXY_TARGET.set(proxy, value);
+  return proxy;
+}
+
+function throwLabelledTypeError(cause) {
+  const err = new TypeError('opt-in config read failed');
+  err.cause = cause;
+  throw err;
+}
+
+function isValidationError(err) {
+  // Only errors this module minted (and tagged) pass through verbatim.
+  // Foreign errors — including TypeErrors from getters or proxy traps —
+  // are converted to the generic read-failed TypeError by the caller.
+  try {
+    return err !== null && err !== undefined && err[VALIDATION_ERROR] === true;
+  } catch {
+    return false;
+  }
 }
 
 function assertAllowedKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key)) {
-      throw new Error(`${label} has unknown key '${key}'`);
+      throw validationError('error', `${label} has unknown key '${key}'`);
     }
+  }
+}
+
+function assertMapU32Values(map, mapLabel) {
+  for (const key of Object.keys(map)) {
+    const val = map[key];
+    if (typeof val === 'number') assertU32Integer(val, `${mapLabel}.${key}`);
   }
 }
 
 function normalizeAllowedGames(allowedGames) {
   const list = allowedGames === undefined || allowedGames === null ? KNOWN_GAME_IDS : allowedGames;
   if (!Array.isArray(list) || list.length === 0) {
-    throw new TypeError('allowedGames must be a non-empty array of game ids');
+    throw validationError('type', 'allowedGames must be a non-empty array of game ids');
   }
   const out = new Set();
   for (let i = 0; i < list.length; i += 1) {
-    assertNonEmptyString(list[i], `allowedGames[${i}]`);
-    out.add(list[i]);
+    // Sample each element once: a flipping element getter must not smuggle
+    // a different id into the set than the one that was validated.
+    const gameId = assertNonEmptyString(list[i], `allowedGames[${i}]`);
+    out.add(gameId);
   }
   return out;
 }
@@ -156,25 +285,25 @@ function validateSlotSpec(raw, index, labelPrefix) {
 
   if (raw.type !== undefined) {
     if (!ENGINE_SLOT_TYPES.includes(raw.type)) {
-      throw new Error(`${label}.type must be one of ${ENGINE_SLOT_TYPES.join('|')}, got '${String(raw.type)}'`);
+      throw validationError('error', `${label}.type must be one of ${ENGINE_SLOT_TYPES.join('|')}, got '${describeValueForError(raw.type)}'`);
     }
   }
   if (raw.domKind !== undefined) {
     if (!WRITE_KINDS.includes(raw.domKind)) {
-      throw new Error(`${label}.domKind must be one of ${WRITE_KINDS.join('|')}, got '${String(raw.domKind)}'`);
+      throw validationError('error', `${label}.domKind must be one of ${WRITE_KINDS.join('|')}, got '${describeValueForError(raw.domKind)}'`);
     }
   }
   if (raw.type === 'text' && raw.domKind !== undefined && raw.domKind !== 'text') {
-    throw new Error(`${label}.domKind must be 'text' for a text slot`);
+    throw validationError('error', `${label}.domKind must be 'text' for a text slot`);
   }
   if (raw.type === 'visibility' && raw.domKind !== undefined && raw.domKind !== 'visibility' && raw.domKind !== 'attr' && raw.domKind !== 'class') {
-    throw new Error(`${label}.domKind '${raw.domKind}' is incompatible with visibility slot`);
+    throw validationError('error', `${label}.domKind '${raw.domKind}' is incompatible with visibility slot`);
   }
   if (raw.type === 'progress' && raw.domKind !== undefined && raw.domKind !== 'progress' && raw.domKind !== 'style' && raw.domKind !== 'attr') {
-    throw new Error(`${label}.domKind '${raw.domKind}' is incompatible with progress slot`);
+    throw validationError('error', `${label}.domKind '${raw.domKind}' is incompatible with progress slot`);
   }
   if (raw.type === 'state' && raw.domKind !== undefined && raw.domKind !== 'state' && raw.domKind !== 'class' && raw.domKind !== 'attr') {
-    throw new Error(`${label}.domKind '${raw.domKind}' is incompatible with state slot`);
+    throw validationError('error', `${label}.domKind '${raw.domKind}' is incompatible with state slot`);
   }
 
   if (raw.attrName !== undefined) assertNonEmptyString(raw.attrName, `${label}.attrName`);
@@ -187,54 +316,64 @@ function validateSlotSpec(raw, index, labelPrefix) {
     }
   }
   if (raw.domKind === 'attr' && raw.attrName === undefined && raw.property === undefined) {
-    throw new Error(`${label}: domKind 'attr' requires attrName or property`);
+    throw validationError('error', `${label}: domKind 'attr' requires attrName or property`);
   }
   if (raw.domKind === 'style' && raw.prop === undefined && raw.property === undefined) {
-    throw new Error(`${label}: domKind 'style' requires prop or property`);
+    throw validationError('error', `${label}: domKind 'style' requires prop or property`);
   }
   if (raw.domKind === 'innerHTML' || raw.domKind === 'scroll') {
-    throw new Error(`${label}: domKind '${raw.domKind}' is not a slot kind`);
+    throw validationError('error', `${label}: domKind '${raw.domKind}' is not a slot kind`);
   }
 
-  if (raw.index !== undefined && (!Number.isInteger(raw.index) || raw.index < 0)) {
-    throw new RangeError(`${label}.index must be a non-negative integer`);
-  }
+  const slotIndex = raw.index === undefined ? undefined : assertArrayIndex(raw.index, `${label}.index`);
   if (raw.fixedWidth !== undefined) assertBoolean(raw.fixedWidth, `${label}.fixedWidth`);
   if (raw.width !== undefined) assertPositiveFinite(raw.width, `${label}.width`);
-  if (raw.stateMap !== undefined || raw.valueMap !== undefined) {
-    const mapLabel = raw.stateMap !== undefined ? `${label}.stateMap` : `${label}.valueMap`;
-    const map = raw.stateMap !== undefined ? raw.stateMap : raw.valueMap;
+  // Both maps get the full check when present: plain object, scalar values
+  // (non-negative integer / string / boolean), and the u32 bound. The
+  // normalized-copy loop below re-reads each map through the memoizing
+  // wrapper, so the values it copies are the values validated here.
+  for (const mapKey of ['stateMap', 'valueMap']) {
+    if (raw[mapKey] === undefined) continue;
+    const mapLabel = `${label}.${mapKey}`;
+    const map = raw[mapKey];
     assertPlainObject(map, mapLabel);
     for (const key of Object.keys(map)) {
       const val = map[key];
       const ok = typeof val === 'number' && Number.isInteger(val) && val >= 0
         || typeof val === 'string'
         || typeof val === 'boolean';
-      if (!ok) throw new TypeError(`${mapLabel}.${key} must be a non-negative integer, string or boolean`);
+      if (!ok) throw validationError('type', `${mapLabel}.${key} must be a non-negative integer, string or boolean`);
+      if (typeof val === 'number') assertU32Integer(val, `${mapLabel}.${key}`);
     }
   }
-  if (raw.min !== undefined) assertPositiveFinite(raw.min, `${label}.min`, true);
-  if (raw.max !== undefined) assertPositiveFinite(raw.max, `${label}.max`, true);
-  if (raw.min !== undefined && raw.max !== undefined && raw.max < raw.min) {
-    throw new RangeError(`${label}.max must be >= min`);
-  }
-  if (raw.type === 'state' || raw.stateMap !== undefined || raw.valueMap !== undefined) {
-    const map = raw.stateMap || raw.valueMap;
-    if (map) {
-      for (const key of Object.keys(map)) {
-        const val = map[key];
-        if (typeof val === 'number' && (!Number.isInteger(val) || val < 0 || val > 0xffffffff)) {
-          throw new RangeError(`${label} stateMap values must be u32 integers`);
-        }
-      }
-    }
+  const minValue = raw.min === undefined ? undefined : assertPositiveFinite(raw.min, `${label}.min`, true);
+  const maxValue = raw.max === undefined ? undefined : assertPositiveFinite(raw.max, `${label}.max`, true);
+  if (minValue !== undefined && maxValue !== undefined && maxValue < minValue) {
+    throw validationError('range', `${label}.max must be >= min`);
   }
 
   const normalized = { name: raw.name };
   for (const key of SLOT_SPEC_KEYS) {
     if (key === 'name' || raw[key] === undefined) continue;
-    // Copy caller-owned nested maps so validation never freezes the caller's objects.
-    normalized[key] = (key === 'stateMap' || key === 'valueMap') ? { ...raw[key] } : raw[key];
+    if (key === 'stateMap' || key === 'valueMap') {
+      const copied = {};
+      for (const mapKey of Object.keys(raw[key])) {
+        const desc = Object.getOwnPropertyDescriptor(raw[key], mapKey);
+        if (desc && 'value' in desc) copied[mapKey] = normalizeZero(desc.value);
+        else if (desc && typeof desc.get === 'function') {
+          copied[mapKey] = normalizeZero(raw[key][mapKey]);
+        }
+      }
+      normalized[key] = copied;
+    } else if (key === 'index') {
+      normalized[key] = slotIndex;
+    } else if (key === 'min') {
+      normalized[key] = minValue;
+    } else if (key === 'max') {
+      normalized[key] = maxValue;
+    } else {
+      normalized[key] = normalizeZero(raw[key]);
+    }
   }
   return deepFreeze(normalized);
 }
@@ -244,30 +383,30 @@ function validateComponentEntry(raw, label) {
   assertAllowedKeys(raw, COMPONENT_KEYS, label);
   assertNonEmptyString(raw.templateId, `${label}.templateId`);
   if (!OPT_IN_MODES.includes(raw.mode)) {
-    throw new Error(`${label}.mode must be one of ${OPT_IN_MODES.join('|')}, got '${String(raw.mode)}'`);
+    throw validationError('error', `${label}.mode must be one of ${OPT_IN_MODES.join('|')}, got '${describeValueForError(raw.mode)}'`);
   }
   if (!Array.isArray(raw.slots)) {
-    throw new TypeError(`${label}.slots must be an array`);
+    throw validationError('type', `${label}.slots must be an array`);
   }
   const slots = [];
   const seenNames = new Set();
   for (let i = 0; i < raw.slots.length; i += 1) {
     const spec = validateSlotSpec(raw.slots[i], i, label);
     if (seenNames.has(spec.name)) {
-      throw new Error(`${label}.slots has duplicate slot name '${spec.name}'`);
+      throw validationError('error', `${label}.slots has duplicate slot name '${spec.name}'`);
     }
     seenNames.add(spec.name);
     slots.push(spec);
   }
   if (raw.mode === 'ir' && slots.length === 0) {
-    throw new Error(`${label}.slots must not be empty when mode is 'ir'`);
+    throw validationError('error', `${label}.slots must not be empty when mode is 'ir'`);
   }
 
   if (raw.l1Allowed !== undefined) assertBoolean(raw.l1Allowed, `${label}.l1Allowed`);
   if (raw.fallbackEnabled !== undefined) assertBoolean(raw.fallbackEnabled, `${label}.fallbackEnabled`);
   if (raw.knownTemplates !== undefined) {
     if (!Array.isArray(raw.knownTemplates) && !isPlainObject(raw.knownTemplates)) {
-      throw new TypeError(`${label}.knownTemplates must be an array or plain object`);
+      throw validationError('type', `${label}.knownTemplates must be an array or plain object`);
     }
   }
   if (raw.fragmentSlotName !== undefined) assertNonEmptyString(raw.fragmentSlotName, `${label}.fragmentSlotName`);
@@ -281,12 +420,31 @@ function validateComponentEntry(raw, label) {
   if (raw.fallbackEnabled !== undefined) out.fallbackEnabled = raw.fallbackEnabled;
   if (raw.knownTemplates !== undefined) {
     // Deep-copy caller-owned template descriptors so validation never freezes them.
+    // Only the top item level is shallow-copied (authority behavior pinned by
+    // existing tests: nested sub-objects pass through by reference). A
+    // self-cycle at that copied level is broken by dropping the back-edge,
+    // so the snapshot never freezes the caller's cyclic item in place.
+    const copyKnownItem = (item) => {
+      if (!isPlainObject(item)) return item;
+      const original = unwrapProxyTarget(item) ?? item;
+      const copy = {};
+      for (const key of Object.keys(item)) {
+        const desc = Object.getOwnPropertyDescriptor(item, key);
+        if (desc && 'value' in desc) {
+          if (desc.value !== item && desc.value !== original) copy[key] = desc.value;
+        } else if (desc && typeof desc.get === 'function') {
+          const v = item[key];
+          if (v !== item && v !== original) copy[key] = v;
+        }
+      }
+      return copy;
+    };
     out.knownTemplates = Array.isArray(raw.knownTemplates)
-      ? raw.knownTemplates.map((item) => (isPlainObject(item) ? { ...item } : item))
+      ? raw.knownTemplates.map((item) => copyKnownItem(item))
       : Object.fromEntries(
         Object.keys(raw.knownTemplates).map((key) => [
           key,
-          isPlainObject(raw.knownTemplates[key]) ? { ...raw.knownTemplates[key] } : raw.knownTemplates[key],
+          copyKnownItem(raw.knownTemplates[key]),
         ]),
       );
   }
@@ -297,15 +455,14 @@ function validateComponentEntry(raw, label) {
 function validateBudget(raw) {
   assertPlainObject(raw, 'budget');
   assertAllowedKeys(raw, BUDGET_KEYS, 'budget');
-  if (raw.maxL3PerWindow !== undefined && (!Number.isInteger(raw.maxL3PerWindow) || raw.maxL3PerWindow < 0)) {
-    throw new RangeError('budget.maxL3PerWindow must be a non-negative integer');
-  }
-  if (raw.l3WindowMs !== undefined) assertPositiveFinite(raw.l3WindowMs, 'budget.l3WindowMs');
-  if (raw.windowMs !== undefined) assertPositiveFinite(raw.windowMs, 'budget.windowMs');
-  if (raw.pinDurationMs !== undefined) assertPositiveFinite(raw.pinDurationMs, 'budget.pinDurationMs');
-  if (raw.maxFrameMs !== undefined) assertPositiveFinite(raw.maxFrameMs, 'budget.maxFrameMs');
-  if (raw.maxWallToSettledMs !== undefined) assertPositiveFinite(raw.maxWallToSettledMs, 'budget.maxWallToSettledMs');
-  return deepFreeze({ ...raw });
+  const out = {};
+  if (raw.maxL3PerWindow !== undefined) out.maxL3PerWindow = assertU32Integer(raw.maxL3PerWindow, 'budget.maxL3PerWindow');
+  if (raw.l3WindowMs !== undefined) out.l3WindowMs = assertPositiveFinite(raw.l3WindowMs, 'budget.l3WindowMs');
+  if (raw.windowMs !== undefined) out.windowMs = assertPositiveFinite(raw.windowMs, 'budget.windowMs');
+  if (raw.pinDurationMs !== undefined) out.pinDurationMs = assertPositiveFinite(raw.pinDurationMs, 'budget.pinDurationMs');
+  if (raw.maxFrameMs !== undefined) out.maxFrameMs = assertPositiveFinite(raw.maxFrameMs, 'budget.maxFrameMs');
+  if (raw.maxWallToSettledMs !== undefined) out.maxWallToSettledMs = assertPositiveFinite(raw.maxWallToSettledMs, 'budget.maxWallToSettledMs');
+  return deepFreeze(out);
 }
 
 function looksLikeComponentEntry(value) {
@@ -326,23 +483,23 @@ function normalizeRawShape(config, allowedGamesSet) {
     });
   }
   if (!isPlainObject(config)) {
-    throw new TypeError('opt-in config must be a plain object');
+    throw validationError('type', 'opt-in config must be a plain object');
   }
 
   if (config.version !== undefined && config.schemaVersion !== undefined && config.version !== config.schemaVersion) {
-    throw new Error(`opt-in config version '${String(config.version)}' disagrees with schemaVersion '${String(config.schemaVersion)}'`);
+    throw validationError('error', `opt-in config version '${describeValueForError(config.version)}' disagrees with schemaVersion '${describeValueForError(config.schemaVersion)}'`);
   }
   let version = OPT_IN_SCHEMA_VERSION;
   if (config.version !== undefined) version = config.version;
   else if (config.schemaVersion !== undefined) version = config.schemaVersion;
   if (version !== OPT_IN_SCHEMA_VERSION) {
-    throw new RangeError(`opt-in config version must be ${OPT_IN_SCHEMA_VERSION}, got ${String(version)}`);
+    throw validationError('range', `opt-in config version must be ${OPT_IN_SCHEMA_VERSION}, got ${describeValueForError(version)}`);
   }
 
   if (config.enabled !== undefined) assertBoolean(config.enabled, 'enabled');
   if (config.optInEnabled !== undefined) assertBoolean(config.optInEnabled, 'optInEnabled');
   if (config.enabled !== undefined && config.optInEnabled !== undefined && config.enabled !== config.optInEnabled) {
-    throw new Error(`opt-in config enabled '${String(config.enabled)}' disagrees with optInEnabled '${String(config.optInEnabled)}'`);
+    throw validationError('error', `opt-in config enabled '${describeValueForError(config.enabled)}' disagrees with optInEnabled '${describeValueForError(config.optInEnabled)}'`);
   }
   let enabled = false;
   if (config.enabled !== undefined) enabled = config.enabled;
@@ -351,18 +508,18 @@ function normalizeRawShape(config, allowedGamesSet) {
   if (config.gameId !== undefined) {
     assertNonEmptyString(config.gameId, 'gameId');
     if (!allowedGamesSet.has(config.gameId)) {
-      throw new Error(`unknown game id '${config.gameId}'`);
+      throw validationError('error', `unknown game id '${config.gameId}'`);
     }
   }
 
   let enabledGames = [];
   if (config.enabledGames !== undefined) {
-    if (!Array.isArray(config.enabledGames)) throw new TypeError('enabledGames must be an array of game ids');
+    if (!Array.isArray(config.enabledGames)) throw validationError('type', 'enabledGames must be an array of game ids');
     const seen = new Set();
     for (let i = 0; i < config.enabledGames.length; i += 1) {
       const gameId = assertNonEmptyString(config.enabledGames[i], `enabledGames[${i}]`);
       if (!allowedGamesSet.has(gameId)) {
-        throw new Error(`enabledGames[${i}] unknown game id '${gameId}'`);
+        throw validationError('error', `enabledGames[${i}] unknown game id '${gameId}'`);
       }
       if (!seen.has(gameId)) {
         seen.add(gameId);
@@ -372,7 +529,7 @@ function normalizeRawShape(config, allowedGamesSet) {
   } else if (config.gameId !== undefined) {
     assertNonEmptyString(config.gameId, 'gameId');
     if (!allowedGamesSet.has(config.gameId)) {
-      throw new Error(`unknown game id '${config.gameId}'`);
+      throw validationError('error', `unknown game id '${config.gameId}'`);
     }
     enabledGames = [config.gameId];
   }
@@ -383,15 +540,15 @@ function normalizeRawShape(config, allowedGamesSet) {
     for (const key of Object.keys(config.components)) {
       assertNonEmptyString(key, 'componentKey');
       if (RESERVED_COMPONENT_KEYS.has(key)) {
-        throw new Error(`components key '${key}' is reserved and cannot be a component entry`);
+        throw validationError('error', `components key '${key}' is reserved and cannot be a component entry`);
       }
       if (!IDENT_RE.test(key)) {
-        throw new Error(`components key '${key}' is not a valid component identifier`);
+        throw validationError('error', `components key '${key}' is not a valid component identifier`);
       }
       const label = `components['${key}']`;
       const raw = config.components[key];
       if (key === 'enabled' && looksLikeComponentEntry(raw)) {
-        throw new Error(`${label}: reserved key 'enabled' cannot be a component entry`);
+        throw validationError('error', `${label}: reserved key 'enabled' cannot be a component entry`);
       }
       if (raw === false || raw === 'off' || (isPlainObject(raw) && raw.mode === 'off' && raw.templateId === undefined && (raw.slots === undefined || raw.slots.length === 0))) {
         components[key] = deepFreeze({ templateId: '__disabled__', slots: [], mode: 'off' });
@@ -429,26 +586,42 @@ const OPTIONS_KEYS = Object.freeze(['allowedGames']);
 
 function assertOptionsKeys(options, fnName) {
   if (!isPlainObject(options)) {
-    throw new TypeError(`${fnName}: options must be a plain object`);
+    throw validationError('type', `${fnName}: options must be a plain object`);
   }
   for (const key of Object.keys(options)) {
     if (!OPTIONS_KEYS.includes(key)) {
-      throw new TypeError(`${fnName}: options has unknown key '${key}'`);
+      throw validationError('type', `${fnName}: options has unknown key '${key}'`);
     }
   }
 }
 
 export function validateOptInConfig(config, options = {}) {
-  assertOptionsKeys(options, 'validateOptInConfig');
-  const opts = options;
-  const allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
-  if (config !== undefined) {
-    assertPlainObject(config, 'opt-in config');
-    if (!looksLikeConfigRoot(config)) {
-      throw new Error('opt-in config has unknown root keys or invalid structure');
+  // Options and the config root are wrapped before any raw sampling, so
+  // throwing getters and proxy traps on either surface surface as the
+  // generic read-failed TypeError instead of leaking a foreign error.
+  // Errors this module minted (tagged) pass through verbatim.
+  let opts;
+  let allowedGamesSet;
+  let wrapped;
+  try {
+    opts = wrapValue(options);
+    assertOptionsKeys(opts, 'validateOptInConfig');
+    allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
+    wrapped = config === undefined ? undefined : wrapValue(config);
+    if (wrapped !== undefined) {
+      assertPlainObject(wrapped, 'opt-in config');
+      looksLikeConfigRoot(wrapped);
     }
+  } catch (err) {
+    if (isValidationError(err)) throw err;
+    throwLabelledTypeError(err);
   }
-  return normalizeRawShape(config, allowedGamesSet);
+  try {
+    return normalizeRawShape(wrapped, allowedGamesSet);
+  } catch (err) {
+    if (isValidationError(err)) throw err;
+    throwLabelledTypeError(err);
+  }
 }
 
 const ROOT_KEYS = Object.freeze([
@@ -470,7 +643,7 @@ const ROOT_KEYS = Object.freeze([
 function looksLikeConfigRoot(config) {
   for (const key of Object.keys(config)) {
     if (!ROOT_KEYS.includes(key)) {
-      throw new Error(`opt-in config has unknown root key '${key}' (wrap component entries under components: { ... })`);
+      throw validationError('error', `opt-in config has unknown root key '${key}' (wrap component entries under components: { ... })`);
     }
   }
   return true;
@@ -640,7 +813,7 @@ function isValidForgedBudget(budget) {
   for (const key of Reflect.ownKeys(budget)) {
     if (!BUDGET_KEYS.includes(key)) return false;
   }
-  if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0)) return false;
+  if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0 || budget.maxL3PerWindow > 0xffffffff)) return false;
   for (const key of ['l3WindowMs', 'windowMs', 'pinDurationMs', 'maxFrameMs', 'maxWallToSettledMs']) {
     if (budget[key] !== undefined && (typeof budget[key] !== 'number' || !Number.isFinite(budget[key]) || budget[key] <= 0)) return false;
   }
@@ -734,7 +907,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
       }
       if (slot.target !== undefined && slot.target !== 'host' && slot.target !== 'root'
         && (typeof slot.target !== 'string' || slot.target.trim() === '' || slot.target !== slot.target.trim())) return false;
-      if (slot.index !== undefined && (!Number.isInteger(slot.index) || slot.index < 0)) return false;
+      if (slot.index !== undefined && (!Number.isInteger(slot.index) || slot.index < 0 || slot.index > 0xffffffff)) return false;
       if (slot.fixedWidth !== undefined && typeof slot.fixedWidth !== 'boolean') return false;
       if (slot.width !== undefined && (typeof slot.width !== 'number' || !Number.isFinite(slot.width) || slot.width <= 0)) return false;
       for (const key of ['stateMap', 'valueMap']) {

@@ -7,6 +7,7 @@ import {
   AIR_ERROR_CODES,
   decodeAirPackage,
   encodeAirPackage,
+  kindName as kindNameForTest,
 } from '../../src/air-ir/index.mjs';
 
 function samplePackage() {
@@ -118,7 +119,14 @@ test('invariant: kindName never throws for hostile kinds', () => {
   const symPrim = {};
   symPrim[Symbol.toPrimitive] = () => { throw new Error('symprim boom'); };
   assert.equal(dec.kindName(symPrim), 'UNKNOWN([object Object])');
-  assert.equal(dec.kindName(revokedLike()), 'UNKNOWN(object)');
+  // Canonical safe-string rule (sections.mjs safeDescribe): intrinsic tag
+  // when String() throws, unprintable only when the tag also throws.
+  assert.equal(dec.kindName(revokedLike()), 'UNKNOWN((unprintable value))');
+  assert.equal(kindNameForTest(revokedLike()), 'UNKNOWN((unprintable value))');
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  assert.equal(dec.kindName(revoked.proxy), 'UNKNOWN((unprintable value))');
+  assert.equal(kindNameForTest(revoked.proxy), 'UNKNOWN((unprintable value))');
 });
 
 test('invariant: hasSection/getSection accept hostile kinds without throwing', () => {
@@ -302,9 +310,13 @@ test('invariant: codeless AirFormatError passthrough gets a default code', () =>
   });
   let err1 = null;
   try { decodeAirPackage(hostile); } catch (e) { err1 = e; }
+  // The proxy's prototype trap only fires on instanceof/getPrototypeOf, none
+  // of which byte normalization performs, so the fake never surfaces here:
+  // the proxy is not a view and normalizes to a fresh BAD_INPUT. The
+  // codeless passthrough itself is exercised below via the .buffer getter.
   assert.ok(err1 instanceof AirFormatError, `expected AirFormatError, got ${err1 && err1.constructor.name}`);
-  assert.equal(err1, fake);
-  assert.equal(err1.code, AIR_ERROR_CODES.BAD_VALUE);
+  assert.notEqual(err1, fake);
+  assert.equal(err1.code, AIR_ERROR_CODES.BAD_INPUT);
   // Frozen fake: assigning the default code throws (module strict mode), so
   // decode falls back to a fresh coded AirFormatError.
   const frozen = Object.freeze(Object.assign(Object.create(AirFormatError.prototype), { message: 'frozen fake' }));
@@ -314,6 +326,18 @@ test('invariant: codeless AirFormatError passthrough gets a default code', () =>
   const err2 = assertAirError(() => decodeAirPackage(hostileFrozen), AIR_ERROR_CODES.BAD_INPUT);
   assert.notEqual(err2, frozen);
   assert.equal(err2.name, 'AirFormatError');
+  // A codeless AirFormatError thrown by an evil .buffer getter is the same
+  // passthrough: bytes normalization must surface it (coded BAD_VALUE),
+  // not replace it with a fresh BAD_INPUT.
+  class EvilBuffer extends Uint8Array {
+    get buffer() { throw fake; }
+  }
+  const evil = new EvilBuffer(pkg.length);
+  evil.set(pkg);
+  let err3 = null;
+  try { decodeAirPackage(evil); } catch (e) { err3 = e; }
+  assert.equal(err3, fake);
+  assert.equal(err3.code, AIR_ERROR_CODES.BAD_VALUE);
 });
 
 test('invariant: RESOURCES blob mutation does not poison later getSection calls', () => {

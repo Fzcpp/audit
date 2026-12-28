@@ -110,31 +110,57 @@ export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
   }),
 });
 
+function safeDescribeValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value.slice(0, 64));
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    return typeof value;
+  } catch {
+    return typeof value;
+  }
+}
+
+function safeLength(value) {
+  try {
+    const len = value.length;
+    return typeof len === 'number' ? len : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function isArrayLikeSequence(value) {
-  return Boolean(value) && typeof value === 'object' && typeof value.length === 'number'
-    && (Array.isArray(value) || ArrayBuffer.isView(value));
+  try {
+    if (!value || typeof value !== 'object') return false;
+    const len = value.length;
+    if (typeof len !== 'number') return false;
+    return Array.isArray(value) || ArrayBuffer.isView(value);
+  } catch {
+    return false;
+  }
 }
 
 export function requireNonNegativeInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${String(value)}`);
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+    throw new RangeError(`${label}: expected non-negative integer, got ${safeDescribeValue(value)}`);
   }
-  return value;
+  return value === 0 ? 0 : value;
 }
 
 export function requirePositiveInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${label}: expected positive integer, got ${String(value)}`);
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0 || value > Number.MAX_SAFE_INTEGER) {
+    throw new RangeError(`${label}: expected positive integer, got ${safeDescribeValue(value)}`);
   }
   return value;
 }
 
 export function requireFiniteNumber(value, label) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) {
-    throw new RangeError(`${label}: expected finite number, got ${String(value)}`);
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`${label}: expected finite number, got ${safeDescribeValue(value)}`);
   }
-  return n;
+  return value === 0 ? 0 : value;
 }
 
 function cleanF32(value, label) {
@@ -149,33 +175,90 @@ function cleanF32(value, label) {
 // ('tex-b' when spec.primKind is glyph/text/image) > options.defaultProgramFamily > 'vec-a'.
 // primKind texture inference precedes the bridge constructor default ('vec-a') so passing only
 // { primKind: 'glyph' } selects tex-b instead of being overridden by the default vec-a family.
+function requireSpecObject(spec, label) {
+  if (spec === undefined || spec === null) return {};
+  if (typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new TypeError(`${label}: expected an object or null/undefined, got ${safeDescribeValue(spec)}`);
+  }
+  return spec;
+}
+
+function requireOptionsObject(options, label) {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError(`${label}: expected an options object, got ${safeDescribeValue(options)}`);
+  }
+  return options;
+}
+
+function readSpecField(obj, key, label) {
+  try {
+    return obj[key];
+  } catch {
+    throw new RangeError(`${label}: failed to read field ${key}`);
+  }
+}
+
+function specBatchFields(s, label) {
+  let batchFields;
+  try {
+    batchFields = s.batchKeyFields;
+  } catch {
+    throw new RangeError(`${label}: failed to read field batchKeyFields`);
+  }
+  if (batchFields === undefined || batchFields === null) return {};
+  if (typeof batchFields !== 'object') return {};
+  return batchFields;
+}
+
 export function resolveSpecProgramFamilyInput(spec, options = {}) {
-  const s = spec || {};
-  const batchFields = s.batchKeyFields && typeof s.batchKeyFields === 'object' ? s.batchKeyFields : {};
+  const s = requireSpecObject(spec, 'spec');
+  const opts = requireOptionsObject(options, 'options');
+  const batchFields = specBatchFields(s, 'spec');
   let raw;
-  if (s.programFamily !== undefined && s.programFamily !== null) raw = s.programFamily;
-  else if (s.programKind !== undefined && s.programKind !== null) raw = s.programKind;
-  else if (batchFields.programFamily !== undefined && batchFields.programFamily !== null) raw = batchFields.programFamily;
-  else if (batchFields.programKind !== undefined && batchFields.programKind !== null) raw = batchFields.programKind;
-  else if (options.programFamily !== undefined && options.programFamily !== null) raw = options.programFamily;
-  else if (s.primKind === 'glyph' || s.primKind === 'image' || s.primKind === 'text') raw = 'tex-b';
-  else if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) raw = options.defaultProgramFamily;
-  else raw = 'vec-a';
-  return programFamilyName(normalizeProgramKind(raw));
+  try {
+    if (s.programFamily !== undefined && s.programFamily !== null) raw = s.programFamily;
+    else if (s.programKind !== undefined && s.programKind !== null) raw = s.programKind;
+    else if (batchFields.programFamily !== undefined && batchFields.programFamily !== null) raw = batchFields.programFamily;
+    else if (batchFields.programKind !== undefined && batchFields.programKind !== null) raw = batchFields.programKind;
+    else if (opts.programFamily !== undefined && opts.programFamily !== null) raw = opts.programFamily;
+    else if (s.primKind === 'glyph' || s.primKind === 'image' || s.primKind === 'text') raw = 'tex-b';
+    else if (opts.defaultProgramFamily !== undefined && opts.defaultProgramFamily !== null) raw = opts.defaultProgramFamily;
+    else raw = 'vec-a';
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new RangeError(`spec/options: failed to read program family (${safeDescribeValue(raw)})`);
+  }
+  try {
+    return programFamilyName(normalizeProgramKind(raw));
+  } catch (err) {
+    if (err instanceof RangeError) throw err;
+    throw new RangeError(`programFamily: unsupported value ${safeDescribeValue(raw)}`);
+  }
 }
 
 export function resolveInstanceFamily(programFamily) {
-  const kind = normalizeProgramKind(programFamily === undefined || programFamily === null ? 'vec-a' : programFamily);
+  let kind;
+  try {
+    kind = normalizeProgramKind(programFamily === undefined || programFamily === null ? 'vec-a' : programFamily);
+  } catch (err) {
+    if (err instanceof RangeError) throw err;
+    throw new RangeError(`programFamily: unsupported value ${safeDescribeValue(programFamily)}`);
+  }
   return kind === 0 || kind === 3 ? 'vec' : 'tex';
 }
 
 export function resolveSpecEntryStride(spec, options = {}) {
-  const familyInput = resolveSpecProgramFamilyInput(spec, options);
-  if (spec && spec.stride !== undefined && spec.stride !== null) {
-    return requirePositiveInt(spec.stride, 'spec.stride');
+  const s = requireSpecObject(spec, 'spec');
+  const opts = requireOptionsObject(options, 'options');
+  const familyInput = resolveSpecProgramFamilyInput(s, opts);
+  const specStride = readSpecField(s, 'stride', 'spec');
+  if (specStride !== undefined && specStride !== null) {
+    return requirePositiveInt(specStride, 'spec.stride');
   }
-  if (options.stride !== undefined && options.stride !== null) {
-    return requirePositiveInt(options.stride, 'options.stride');
+  const optStride = readSpecField(opts, 'stride', 'options');
+  if (optStride !== undefined && optStride !== null) {
+    return requirePositiveInt(optStride, 'options.stride');
   }
   return resolveInstanceStride(familyInput);
 }
@@ -185,35 +268,70 @@ export function defaultBlendModeForFamily(programFamily) {
   return family === 'tex' ? BLEND_MODE.PREMULT_OVER : BLEND_MODE.STRAIGHT_ALPHA;
 }
 
+function canonicalBlendModeName(value) {
+  if (typeof value === 'number') {
+    return normalizeBlendState(requireNonNegativeInt(value, 'blendMode')) === 0 ? BLEND_MODE.STRAIGHT_ALPHA
+      : normalizeBlendState(value) === 1 ? BLEND_MODE.PREMULT_ACCUMULATE
+        : normalizeBlendState(value) === 2 ? BLEND_MODE.PREMULT_OVER : BLEND_MODE.NONE;
+  }
+  if (typeof value === 'string') {
+    const state = normalizeBlendState(value);
+    return state === 0 ? BLEND_MODE.STRAIGHT_ALPHA
+      : state === 1 ? BLEND_MODE.PREMULT_ACCUMULATE
+        : state === 2 ? BLEND_MODE.PREMULT_OVER : BLEND_MODE.NONE;
+  }
+  if (value && typeof value === 'object') {
+    const state = normalizeBlendState(value);
+    return state === 0 ? BLEND_MODE.STRAIGHT_ALPHA
+      : state === 1 ? BLEND_MODE.PREMULT_ACCUMULATE
+        : state === 2 ? BLEND_MODE.PREMULT_OVER : BLEND_MODE.NONE;
+  }
+  throw new RangeError(`blendMode: unsupported value ${safeDescribeValue(value)}`);
+}
+
 export function resolveSpecBlendMode(spec, options = {}) {
-  const s = spec || {};
-  const batchFields = s.batchKeyFields && typeof s.batchKeyFields === 'object' ? s.batchKeyFields : {};
-  if (s.blendMode !== undefined && s.blendMode !== null) return s.blendMode;
-  if (s.blendState !== undefined && s.blendState !== null) return normalizeBlendState(s.blendState);
-  if (batchFields.blendMode !== undefined && batchFields.blendMode !== null) return batchFields.blendMode;
-  if (batchFields.blendState !== undefined && batchFields.blendState !== null) return normalizeBlendState(batchFields.blendState);
+  if (spec === undefined || spec === null) throw new TypeError('spec: expected an object, got null/undefined');
+  const s = requireSpecObject(spec, 'spec');
+  requireOptionsObject(options, 'options');
+  const batchFields = specBatchFields(s, 'spec');
+  try {
+    if (s.blendMode !== undefined && s.blendMode !== null) return canonicalBlendModeName(s.blendMode);
+    if (s.blendState !== undefined && s.blendState !== null) return normalizeBlendState(s.blendState);
+    if (batchFields.blendMode !== undefined && batchFields.blendMode !== null) return canonicalBlendModeName(batchFields.blendMode);
+    if (batchFields.blendState !== undefined && batchFields.blendState !== null) return normalizeBlendState(batchFields.blendState);
+  } catch (err) {
+    if (err instanceof RangeError) throw err;
+    throw new RangeError(`blendMode: unsupported value ${safeDescribeValue(undefined)}`);
+  }
   const familyInput = resolveSpecProgramFamilyInput(s, options);
   return defaultBlendModeForFamily(familyInput);
 }
 
 // Parses spec.insets into [left, top, right, bottom] matching packRingInstance / normalizeInsets.
 export function normalizeInsetsValue(insets, fallback = [0, 0, 0, 0]) {
-  if (insets === undefined || insets === null) return fallback.slice();
+  if (insets === undefined || insets === null) {
+    const fb = Array.isArray(fallback) ? fallback : [0, 0, 0, 0];
+    return fb.slice(0, 4);
+  }
   if (typeof insets === 'number') {
-    requireFiniteNumber(insets, 'insets');
-    return [insets, insets, insets, insets];
+    const v = requireFiniteNumber(insets, 'insets');
+    return [v, v, v, v];
   }
   if (isArrayLikeSequence(insets)) {
-    if (insets.length !== 4) throw new RangeError('insets array must be [left, top, right, bottom]');
+    if (safeLength(insets) !== 4) throw new RangeError('insets array must be [left, top, right, bottom]');
     return Array.from(insets, (v) => requireFiniteNumber(v, 'insets'));
   }
   if (typeof insets === 'object') {
-    return [
-      requireFiniteNumber(insets.left || 0, 'insets.left'),
-      requireFiniteNumber(insets.top || 0, 'insets.top'),
-      requireFiniteNumber(insets.right || 0, 'insets.right'),
-      requireFiniteNumber(insets.bottom || 0, 'insets.bottom'),
-    ];
+    const field = (key) => {
+      let v;
+      try { v = insets[key]; } catch { throw new RangeError(`insets.${key}: failed to read field`); }
+      if (v === undefined || v === null) return 0;
+      return requireFiniteNumber(v, `insets.${key}`);
+    };
+    return [field('left'), field('top'), field('right'), field('bottom')];
+  }
+  if (typeof insets === 'bigint') {
+    throw new RangeError(`insets: expected finite number, got ${safeDescribeValue(insets)}`);
   }
   throw new TypeError('insets must be a number, [left, top, right, bottom] or {left, top, right, bottom}');
 }
@@ -221,15 +339,18 @@ export function normalizeInsetsValue(insets, fallback = [0, 0, 0, 0]) {
 // Computes ring geometry patches matching prototypes/batch/instance-layout.mjs packFillInstance /
 // packRingInstance / packGradientInstance field-for-field (offsets and formulas).
 export function computeVecGeometryFields(spec, primMode) {
-  const rawRadii = spec.radii !== undefined ? spec.radii
-    : (spec.borderRadius !== undefined ? spec.borderRadius : 0);
+  const s = requireSpecObject(spec, 'spec');
+  const mode = requireNonNegativeInt(primMode, 'primMode');
+  if (mode > 15) throw new RangeError(`primMode: expected 0..15, got ${mode}`);
+  const rawRadii = readSpecField(s, 'radii', 'spec') !== undefined ? readSpecField(s, 'radii', 'spec')
+    : (readSpecField(s, 'borderRadius', 'spec') !== undefined ? readSpecField(s, 'borderRadius', 'spec') : 0);
   const radiiInput = rawRadii === null ? 0 : rawRadii;
   const flat = packRadiiFlat(radiiInput); // [r0x,r0y (TL), r1x,r1y (TR), r2x,r2y (BR), r3x,r3y (BL)]
   const r01 = [flat[0], flat[1], flat[2], flat[3]];
   const r23 = [flat[4], flat[5], flat[6], flat[7]];
 
-  const isRing = primMode === 1 || primMode === 3;
-  const insets = isRing ? normalizeInsetsValue(spec.insets) : [0, 0, 0, 0];
+  const isRing = mode === 1 || mode === 3;
+  const insets = isRing ? normalizeInsetsValue(readSpecField(s, 'insets', 'spec')) : [0, 0, 0, 0];
   const [left, top, right, bottom] = insets;
 
   let hr01 = [0, 0, 0, 0];
@@ -248,48 +369,80 @@ export function computeVecGeometryFields(spec, primMode) {
     holeOffset = [(left - right) / 2, (top - bottom) / 2];
   }
 
-  const covPow = spec.covPow !== undefined && spec.covPow !== null
-    ? requireFiniteNumber(spec.covPow, 'spec.covPow')
+  const covPowRaw = readSpecField(s, 'covPow', 'spec');
+  const covPow = covPowRaw !== undefined && covPowRaw !== null
+    ? requireFiniteNumber(covPowRaw, 'spec.covPow')
     : 1;
-  const paramRow = spec.paramRow !== undefined && spec.paramRow !== null
-    ? requireNonNegativeInt(spec.paramRow, 'spec.paramRow')
+  const paramRowRaw = readSpecField(s, 'paramRow', 'spec');
+  const paramRow = paramRowRaw !== undefined && paramRowRaw !== null
+    ? requireNonNegativeInt(paramRowRaw, 'spec.paramRow')
     : 0;
 
   return { r01, r23, insets, hr01, hr23, holeOffset, covPow, paramRow };
 }
 
 export function resolvePrimMode(spec = {}) {
-  if (spec.primMode !== undefined && spec.primMode !== null) {
-    const mode = requireNonNegativeInt(spec.primMode, 'spec.primMode');
+  const s = requireSpecObject(spec, 'spec');
+  let primModeValue;
+  let primKindValue;
+  let primitiveKindValue;
+  try {
+    primModeValue = s.primMode;
+    primKindValue = s.primKind;
+    primitiveKindValue = s.primitiveKind;
+  } catch {
+    throw new RangeError('spec.primMode: failed to read prim mode fields');
+  }
+  if (primModeValue !== undefined && primModeValue !== null) {
+    const mode = requireNonNegativeInt(primModeValue, 'spec.primMode');
     if (mode > 15) throw new RangeError(`spec.primMode: expected 0..15, got ${mode}`);
     return mode;
   }
-  const kind = spec.primKind !== undefined ? spec.primKind : spec.primitiveKind;
+  const kind = primKindValue !== undefined ? primKindValue : primitiveKindValue;
   if (kind === undefined || kind === null) return 0;
   if (typeof kind === 'number') {
     const mode = requireNonNegativeInt(kind, 'spec.primKind');
     if (mode > 15) throw new RangeError(`spec.primKind: expected 0..15, got ${mode}`);
     return mode;
   }
-  const key = String(kind).trim();
+  if (typeof kind !== 'string') {
+    throw new RangeError(`spec.primKind: unsupported primitive kind ${safeDescribeValue(kind)}`);
+  }
+  const key = kind.trim();
   if (Object.prototype.hasOwnProperty.call(PRIM_KIND_TO_MODE, key)) return PRIM_KIND_TO_MODE[key];
   const lower = key.toLowerCase();
   if (Object.prototype.hasOwnProperty.call(PRIM_KIND_TO_MODE, lower)) return PRIM_KIND_TO_MODE[lower];
-  throw new RangeError(`spec.primKind: unsupported primitive kind ${String(kind)}`);
+  throw new RangeError(`spec.primKind: unsupported primitive kind ${safeDescribeValue(kind)}`);
+}
+
+function requireVec4(value, label) {
+  if (typeof value === 'string' || !isArrayLikeSequence(value)) {
+    throw new TypeError(`${label} must be a [x, y, z, w] numeric array`);
+  }
+  if (safeLength(value) !== 4) {
+    throw new RangeError(`${label}: expected exactly 4 values, got ${safeDescribeValue(safeLength(value))}`);
+  }
+  return Array.from(value, (v, idx) => requireFiniteNumber(v, `${label}[${idx}]`));
 }
 
 function normalizeUvRectValue(spec) {
-  if (spec.uvRect !== undefined && spec.uvRect !== null) return Array.from(spec.uvRect);
-  if (spec.uv !== undefined && spec.uv !== null) {
-    if (isArrayLikeSequence(spec.uv)) return Array.from(spec.uv);
-    if (typeof spec.uv === 'object') {
-      return [
-        spec.uv.u0 !== undefined ? spec.uv.u0 : spec.uv.x,
-        spec.uv.v0 !== undefined ? spec.uv.v0 : spec.uv.y,
-        spec.uv.spanU !== undefined ? spec.uv.spanU : spec.uv.w,
-        spec.uv.spanV !== undefined ? spec.uv.spanV : spec.uv.h,
-      ];
+  const uvRect = readSpecField(spec, 'uvRect', 'spec');
+  if (uvRect !== undefined && uvRect !== null) return requireVec4(uvRect, 'spec.uvRect');
+  const uv = readSpecField(spec, 'uv', 'spec');
+  if (uv !== undefined && uv !== null) {
+    if (isArrayLikeSequence(uv)) return requireVec4(uv, 'spec.uv');
+    if (typeof uv === 'object') {
+      const pick = (a, b) => {
+        let v;
+        try { v = uv[a]; } catch { throw new RangeError(`spec.uv.${a}: failed to read field`); }
+        if (v !== undefined) return v;
+        try { v = uv[b]; } catch { throw new RangeError(`spec.uv.${b}: failed to read field`); }
+        return v;
+      };
+      const raw = [pick('u0', 'x'), pick('v0', 'y'), pick('spanU', 'w'), pick('spanV', 'h')];
+      return raw.map((v, idx) => requireFiniteNumber(v, `spec.uv[${idx}]`));
     }
+    throw new TypeError('spec.uv must be [u0, v0, spanU, spanV] or {u0, v0, spanU, spanV}');
   }
   return [0, 0, 1, 1];
 }
@@ -298,46 +451,107 @@ function normalizeUvRectValue(spec) {
 // texel = clamp(v_uv * u_texSize, v_clamp.xy, v_clamp.zw), where for source rect [x, y, w, h] in texels:
 // [min(x+0.5, x+w-0.5), min(y+0.5, y+h-0.5), max(x+w-0.5, x+0.5), max(y+h-0.5, y+0.5)].
 export function computeTexelClampValues(u0, v0, spanU, spanV, texWidth, texHeight) {
-  const cx0 = u0 * texWidth;
-  const cy0 = v0 * texHeight;
-  const cx1 = (u0 + spanU) * texWidth;
-  const cy1 = (v0 + spanV) * texHeight;
+  const U0 = requireFiniteNumber(u0, 'u0');
+  const V0 = requireFiniteNumber(v0, 'v0');
+  const SU = requireFiniteNumber(spanU, 'spanU');
+  const SV = requireFiniteNumber(spanV, 'spanV');
+  const TW = requireFiniteNumber(texWidth, 'texWidth');
+  const TH = requireFiniteNumber(texHeight, 'texHeight');
+  const cx0 = U0 * TW;
+  const cy0 = V0 * TH;
+  const cx1 = (U0 + SU) * TW;
+  const cy1 = (V0 + SV) * TH;
   return [
-    Math.min(cx0 + 0.5, cx1 - 0.5),
-    Math.min(cy0 + 0.5, cy1 - 0.5),
-    Math.max(cx1 - 0.5, cx0 + 0.5),
-    Math.max(cy1 - 0.5, cy0 + 0.5),
+    requireFiniteNumber(Math.min(cx0 + 0.5, cx1 - 0.5), 'clamp[0]'),
+    requireFiniteNumber(Math.min(cy0 + 0.5, cy1 - 0.5), 'clamp[1]'),
+    requireFiniteNumber(Math.max(cx1 - 0.5, cx0 + 0.5), 'clamp[2]'),
+    requireFiniteNumber(Math.max(cy1 - 0.5, cy0 + 0.5), 'clamp[3]'),
   ];
 }
 
 export function resolveTexClampValues(spec, uvRect) {
-  if (spec.clamp !== undefined && spec.clamp !== null) {
-    if (isArrayLikeSequence(spec.clamp) && spec.clamp.length >= 4) return Array.from(spec.clamp).slice(0, 4);
-    if (typeof spec.clamp === 'object') {
-      return [spec.clamp.cx0 ?? spec.clamp.minX ?? 0, spec.clamp.cy0 ?? spec.clamp.minY ?? 0,
-        spec.clamp.cx1 ?? spec.clamp.maxX ?? 1, spec.clamp.cy1 ?? spec.clamp.maxY ?? 1];
+  const s = requireSpecObject(spec, 'spec');
+  const uv = requireVec4(uvRect, 'uvRect');
+  const clamp = readSpecField(s, 'clamp', 'spec');
+  if (clamp !== undefined && clamp !== null) {
+    if (isArrayLikeSequence(clamp)) {
+      if (safeLength(clamp) < 4) throw new RangeError('spec.clamp must be [cx0, cy0, cx1, cy1]');
+      return Array.from(clamp).slice(0, 4).map((v, idx) => requireFiniteNumber(v, `spec.clamp[${idx}]`));
+    }
+    if (typeof clamp === 'object') {
+      const pick = (keys, fallback, idx) => {
+        for (const k of keys) {
+          let v;
+          try { v = clamp[k]; } catch { throw new RangeError(`spec.clamp.${k}: failed to read field`); }
+          if (v !== undefined && v !== null) return requireFiniteNumber(v, `spec.clamp[${idx}]`);
+        }
+        return fallback;
+      };
+      return [
+        pick(['cx0', 'minX'], 0, 0),
+        pick(['cy0', 'minY'], 0, 1),
+        pick(['cx1', 'maxX'], 1, 2),
+        pick(['cy1', 'maxY'], 1, 3),
+      ];
     }
     throw new TypeError('spec.clamp must be [cx0, cy0, cx1, cy1]');
   }
-  const texSize = spec.texSize;
-  const texW = spec.texWidth !== undefined ? Number(spec.texWidth) : (texSize && isArrayLikeSequence(texSize) ? Number(texSize[0]) : (texSize && texSize.width !== undefined ? Number(texSize.width) : undefined));
-  const texH = spec.texHeight !== undefined ? Number(spec.texHeight) : (texSize && isArrayLikeSequence(texSize) ? Number(texSize[1]) : (texSize && texSize.height !== undefined ? Number(texSize.height) : undefined));
-  if (texW !== undefined && texH !== undefined && texW > 0 && texH > 0) {
-    return computeTexelClampValues(uvRect[0], uvRect[1], uvRect[2], uvRect[3], texW, texH);
+  const texSize = readSpecField(s, 'texSize', 'spec');
+  const texWidthField = readSpecField(s, 'texWidth', 'spec');
+  const texHeightField = readSpecField(s, 'texHeight', 'spec');
+  let texW;
+  let texH;
+  if (texWidthField !== undefined) {
+    texW = requireFiniteNumber(texWidthField, 'texWidth');
+    if (texW <= 0) throw new RangeError(`texWidth: expected positive finite number, got ${safeDescribeValue(texWidthField)}`);
+  } else if (texSize !== undefined && texSize !== null) {
+    if (isArrayLikeSequence(texSize)) {
+      if (safeLength(texSize) < 2) throw new RangeError('texSize array must be [width, height]');
+      texW = requireFiniteNumber(texSize[0], 'texSize[0]');
+      if (texW <= 0) throw new RangeError(`texSize[0]: expected positive finite number, got ${safeDescribeValue(texSize[0])}`);
+    } else if (typeof texSize === 'object' && texSize.width !== undefined) {
+      texW = requireFiniteNumber(readSpecField(texSize, 'width', 'texSize'), 'texSize.width');
+      if (texW <= 0) throw new RangeError(`texSize.width: expected positive finite number, got ${safeDescribeValue(texW)}`);
+    }
+  }
+  if (texHeightField !== undefined) {
+    texH = requireFiniteNumber(texHeightField, 'texHeight');
+    if (texH <= 0) throw new RangeError(`texHeight: expected positive finite number, got ${safeDescribeValue(texHeightField)}`);
+  } else if (texSize !== undefined && texSize !== null) {
+    if (isArrayLikeSequence(texSize)) {
+      if (safeLength(texSize) < 2) throw new RangeError('texSize array must be [width, height]');
+      texH = requireFiniteNumber(texSize[1], 'texSize[1]');
+      if (texH <= 0) throw new RangeError(`texSize[1]: expected positive finite number, got ${safeDescribeValue(texSize[1])}`);
+    } else if (typeof texSize === 'object' && texSize.height !== undefined) {
+      texH = requireFiniteNumber(readSpecField(texSize, 'height', 'texSize'), 'texSize.height');
+      if (texH <= 0) throw new RangeError(`texSize.height: expected positive finite number, got ${safeDescribeValue(texH)}`);
+    }
+  }
+  if (texW !== undefined && texH !== undefined) {
+    return computeTexelClampValues(uv[0], uv[1], uv[2], uv[3], texW, texH);
+  }
+  if (texW !== undefined || texH !== undefined) {
+    throw new RangeError('texSize: both texWidth and texHeight are required when either is present');
   }
   // No texSize given: permissive texel range that never collapses sampling onto texel (0, 0).
   return [-1000000, -1000000, 1000000, 1000000];
 }
 
 function soaLengthHint(soa) {
-  const candidates = [soa.nodeKeys, soa.keys, soa.nodeIds, soa.boxIds, soa.x, soa.w];
-  for (const col of candidates) {
-    if (isArrayLikeSequence(col)) return col.length;
+  const read = (key) => {
+    try { return soa[key]; } catch { throw new RangeError(`soa.${key}: failed to read column`); }
+  };
+  for (const key of ['nodeKeys', 'keys', 'nodeIds', 'boxIds', 'x', 'w']) {
+    const col = read(key);
+    if (isArrayLikeSequence(col)) return safeLength(col) || 0;
   }
-  if (isArrayLikeSequence(soa.boxRect)) return Math.floor(soa.boxRect.length / 4);
-  if (isArrayLikeSequence(soa.raw)) {
-    const stride = soa.stride !== undefined ? requirePositiveInt(soa.stride, 'soa.stride') : DEFAULT_KERNEL_SOA_STRIDE;
-    return Math.floor(soa.raw.length / stride);
+  const boxRect = read('boxRect');
+  if (isArrayLikeSequence(boxRect)) return Math.floor((safeLength(boxRect) || 0) / 4);
+  const raw = read('raw');
+  if (isArrayLikeSequence(raw)) {
+    const strideField = read('stride');
+    const stride = strideField !== undefined ? requirePositiveInt(strideField, 'soa.stride') : DEFAULT_KERNEL_SOA_STRIDE;
+    return Math.floor((safeLength(raw) || 0) / stride);
   }
   return 0;
 }
@@ -346,40 +560,104 @@ export function unwrapBoxesSoA(source) {
   if (!source || typeof source !== 'object') {
     throw new TypeError('boxesSoA source must be an object (SoA columns or { boxesSoA } session result)');
   }
-  if (source.boxesSoA !== undefined && source.boxesSoA !== null) return source.boxesSoA;
-  if (source.soa !== undefined && source.soa !== null && typeof source.soa === 'object'
-    && (source.soa.x !== undefined || source.soa.boxRect !== undefined || source.soa.raw !== undefined)) {
-    return source.soa;
+  let boxed;
+  let nested;
+  try {
+    boxed = source.boxesSoA;
+    nested = source.soa;
+  } catch {
+    throw new RangeError('boxesSoA source: failed to read boxesSoA/soa fields');
+  }
+  if (boxed !== undefined && boxed !== null) return boxed;
+  if (nested !== undefined && nested !== null && typeof nested === 'object') {
+    let has;
+    try {
+      has = nested.x !== undefined || nested.boxRect !== undefined || nested.raw !== undefined;
+    } catch {
+      throw new RangeError('boxesSoA source: failed to read nested soa fields');
+    }
+    if (has) return nested;
   }
   return source;
 }
 
+function requireSoaIndex(i, boxCount, label) {
+  if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i >= boxCount) {
+    throw new RangeError(`${label}: expected integer index in [0, ${boxCount}), got ${safeDescribeValue(i)}`);
+  }
+  return i === 0 ? 0 : i;
+}
+
+function validateColumnsMap(rawColumns, stride) {
+  if (rawColumns === undefined || rawColumns === null) return {};
+  if (typeof rawColumns !== 'object' || Array.isArray(rawColumns)) {
+    throw new TypeError(`columns: expected an object mapping column names to indices, got ${safeDescribeValue(rawColumns)}`);
+  }
+  const out = {};
+  for (const key of Object.keys(rawColumns)) {
+    let v;
+    try { v = rawColumns[key]; } catch { throw new RangeError(`columns.${key}: failed to read column index`); }
+    if (v === undefined) continue;
+    const idx = requireNonNegativeInt(v, `columns.${key}`);
+    if (idx >= stride) throw new RangeError(`columns.${key}: expected column index < stride ${stride}, got ${idx}`);
+    out[key] = idx;
+  }
+  return out;
+}
+
 export function readKernelSoa(source, options = {}) {
+  const opts = requireOptionsObject(options, 'options');
   const soa = unwrapBoxesSoA(source);
-  const hasExplicitColumns = Boolean(options.columns || soa.columns);
-  const rawColumns = options.columns || soa.columns || {};
+  if (!soa || typeof soa !== 'object') {
+    throw new TypeError('boxesSoA source must be an object (SoA columns or { boxesSoA } session result)');
+  }
+  const readSoa = (key) => {
+    try { return soa[key]; } catch { throw new RangeError(`soa.${key}: failed to read column`); }
+  };
+  const optColumns = (() => {
+    try { return opts.columns; } catch { throw new RangeError('options.columns: failed to read columns'); }
+  })();
+  const soaColumns = readSoa('columns');
+  const hasExplicitColumns = Boolean(optColumns || soaColumns);
+  const rawColumnsInput = optColumns || soaColumns || {};
+  const strideField = readSoa('stride');
+  const stride = strideField !== undefined
+    ? requirePositiveInt(strideField, 'soa.stride')
+    : DEFAULT_KERNEL_SOA_STRIDE;
+  const rawColumns = hasExplicitColumns
+    ? validateColumnsMap(rawColumnsInput, stride)
+    : {};
   // When caller supplies a custom column map, only use its declared column indices (never leak
   // default stride-12 indices into a custom layout); without custom columns use kernel defaults.
-  const columns = hasExplicitColumns ? { ...rawColumns } : { ...DEFAULT_KERNEL_SOA_COLUMNS };
+  const columns = hasExplicitColumns ? rawColumns : { ...DEFAULT_KERNEL_SOA_COLUMNS };
   const flagsColumn = rawColumns.flags !== undefined ? rawColumns.flags
     : (rawColumns.boxFlags !== undefined ? rawColumns.boxFlags : (hasExplicitColumns ? undefined : 10));
-  const stride = soa.stride !== undefined
-    ? requirePositiveInt(soa.stride, 'soa.stride')
-    : DEFAULT_KERNEL_SOA_STRIDE;
-  const boxCountRaw = soa.boxCount !== undefined ? soa.boxCount : soaLengthHint(soa);
+  const boxCountField = readSoa('boxCount');
+  const boxCountRaw = boxCountField !== undefined ? boxCountField : soaLengthHint(soa);
   const boxCount = requireNonNegativeInt(boxCountRaw, 'soa.boxCount');
 
-  const raw = isArrayLikeSequence(soa.rawFloat32) ? soa.rawFloat32 : (isArrayLikeSequence(soa.raw) ? soa.raw : null);
-  const boxRect = isArrayLikeSequence(soa.boxRect) ? soa.boxRect : null;
-  const boxContent = isArrayLikeSequence(soa.boxContent) ? soa.boxContent : null;
+  const rawFloat32 = readSoa('rawFloat32');
+  const rawField = readSoa('raw');
+  const raw = isArrayLikeSequence(rawFloat32) ? rawFloat32 : (isArrayLikeSequence(rawField) ? rawField : null);
+  const boxRectField = readSoa('boxRect');
+  const boxRect = isArrayLikeSequence(boxRectField) ? boxRectField : null;
+  const boxContentField = readSoa('boxContent');
+  const boxContent = isArrayLikeSequence(boxContentField) ? boxContentField : null;
 
   const columnReader = (name, vec4Array, vec4Index, fallbackValue = 0, explicitColIndex) => {
-    const direct = soa[name];
-    if (isArrayLikeSequence(direct)) {
-      if (direct.length < boxCount) {
-        throw new RangeError(`readKernelSoa: column ${name} length ${direct.length} < boxCount ${boxCount}`);
+    const direct = readSoa(name === 'flags' ? 'boxFlags' in soa ? 'flags' : 'flags' : name);
+    const directCol = name === 'flags' ? (() => {
+      const f = readSoa('flags');
+      if (isArrayLikeSequence(f)) return f;
+      const bf = readSoa('boxFlags');
+      return isArrayLikeSequence(bf) ? bf : undefined;
+    })() : direct;
+    if (isArrayLikeSequence(directCol)) {
+      const len = safeLength(directCol) || 0;
+      if (len < boxCount) {
+        throw new RangeError(`readKernelSoa: column ${name} length ${len} < boxCount ${boxCount}`);
       }
-      return (i) => direct[i];
+      return (i) => directCol[i];
     }
     if (vec4Array && vec4Array.length >= boxCount * 4) {
       return (i) => vec4Array[i * 4 + vec4Index];
@@ -391,13 +669,17 @@ export function readKernelSoa(source, options = {}) {
     return () => fallbackValue;
   };
 
-  const nodeKeysCol = isArrayLikeSequence(soa.nodeKeys) ? soa.nodeKeys
-    : (isArrayLikeSequence(soa.keys) ? soa.keys : null);
-  if (nodeKeysCol && nodeKeysCol.length < boxCount) {
-    throw new RangeError(`readKernelSoa: column nodeKeys length ${nodeKeysCol.length} < boxCount ${boxCount}`);
+  const nodeKeysField = readSoa('nodeKeys');
+  const keysField = readSoa('keys');
+  const nodeKeysCol = isArrayLikeSequence(nodeKeysField) ? nodeKeysField
+    : (isArrayLikeSequence(keysField) ? keysField : null);
+  if (nodeKeysCol && (safeLength(nodeKeysCol) || 0) < boxCount) {
+    throw new RangeError(`readKernelSoa: column nodeKeys length ${safeLength(nodeKeysCol)} < boxCount ${boxCount}`);
   }
-  const nodeIdsCol = isArrayLikeSequence(soa.nodeIds) ? soa.nodeIds
-    : (isArrayLikeSequence(soa.boxIds) ? soa.boxIds : null);
+  const nodeIdsField = readSoa('nodeIds');
+  const boxIdsField = readSoa('boxIds');
+  const nodeIdsCol = isArrayLikeSequence(nodeIdsField) ? nodeIdsField
+    : (isArrayLikeSequence(boxIdsField) ? boxIdsField : null);
 
   const x = columnReader('x', boxRect, 0);
   const y = columnReader('y', boxRect, 1);
@@ -421,7 +703,12 @@ export function readKernelSoa(source, options = {}) {
     nodeKeys[i] = nodeKeysCol ? nodeKeysCol[i] : nodeIds[i];
   }
 
-  const reader = (fn) => (i) => requireFiniteNumber(fn(i), 'boxesSoA value');
+  const reader = (fn) => (i) => {
+    const idx = requireSoaIndex(i, boxCount, 'i');
+    let v;
+    try { v = fn(idx); } catch { throw new RangeError('boxesSoA value: failed to read column value'); }
+    return requireFiniteNumber(v, 'boxesSoA value');
+  };
   return {
     boxCount,
     stride,
@@ -437,8 +724,24 @@ export function readKernelSoa(source, options = {}) {
     contentW: reader(contentW),
     contentH: reader(contentH),
     baselineY: reader(baselineY),
-    flags: (i) => Number(flags(i)) >>> 0,
-    lineCount: (i) => Number(lineCount(i)) >>> 0,
+    flags: (i) => {
+      const idx = requireSoaIndex(i, boxCount, 'i');
+      let v;
+      try { v = flags(idx); } catch { throw new RangeError('boxesSoA value: failed to read flags'); }
+      if (typeof v !== 'number') {
+        throw new RangeError(`boxesSoA value: expected finite number, got ${safeDescribeValue(v)}`);
+      }
+      return Number(v) >>> 0;
+    },
+    lineCount: (i) => {
+      const idx = requireSoaIndex(i, boxCount, 'i');
+      let v;
+      try { v = lineCount(idx); } catch { throw new RangeError('boxesSoA value: failed to read lineCount'); }
+      if (typeof v !== 'number') {
+        throw new RangeError(`boxesSoA value: expected finite number, got ${safeDescribeValue(v)}`);
+      }
+      return Number(v) >>> 0;
+    },
   };
 }
 
@@ -447,19 +750,38 @@ function normalizeSpecObject(rawSpec) {
   return rawSpec;
 }
 
+function safeStringKey(key) {
+  if (typeof key === 'string') return key;
+  if (typeof key === 'number') return String(key);
+  return null;
+}
+
 function readMappingEntry(mapping, key) {
   if (mapping == null) return undefined;
   if (typeof mapping === 'function') return normalizeSpecObject(mapping(key));
   if (mapping instanceof Map) {
     if (mapping.has(key)) return normalizeSpecObject(mapping.get(key));
-    if (typeof key !== 'string' && mapping.has(String(key))) return normalizeSpecObject(mapping.get(String(key)));
+    if (typeof key !== 'string') {
+      const sk = safeStringKey(key);
+      if (sk !== null && mapping.has(sk)) return normalizeSpecObject(mapping.get(sk));
+    }
     return undefined;
   }
   if (Array.isArray(mapping)) return undefined;
   if (typeof mapping === 'object') {
-    if (Object.prototype.hasOwnProperty.call(mapping, key)) return normalizeSpecObject(mapping[key]);
-    const strKey = String(key);
-    if (Object.prototype.hasOwnProperty.call(mapping, strKey)) return normalizeSpecObject(mapping[strKey]);
+    try {
+      if (Object.prototype.hasOwnProperty.call(mapping, key)) return normalizeSpecObject(mapping[key]);
+    } catch {
+      throw new RangeError(`mapping: failed to read entry for key ${safeDescribeValue(key)}`);
+    }
+    const strKey = safeStringKey(key);
+    if (strKey !== null && strKey !== key) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(mapping, strKey)) return normalizeSpecObject(mapping[strKey]);
+      } catch {
+        throw new RangeError(`mapping: failed to read entry for key ${safeDescribeValue(key)}`);
+      }
+    }
     return undefined;
   }
   throw new TypeError('mapping must be a plain object, Map, array of { nodeKey, ... }, or resolver function');
@@ -469,12 +791,19 @@ function normalizeMappingContainer(mapping) {
   if (!Array.isArray(mapping)) return mapping;
   const out = new Map();
   for (let i = 0; i < mapping.length; i += 1) {
-    const entry = mapping[i];
-    if (!entry || typeof entry !== 'object') {
-      throw new TypeError(`mapping[${i}] must be an object with nodeKey/key`);
+    let entry;
+    let key;
+    try {
+      entry = mapping[i];
+      if (!entry || typeof entry !== 'object') {
+        throw new TypeError(`mapping[${i}] must be an object with nodeKey/key`);
+      }
+      key = entry.nodeKey !== undefined ? entry.nodeKey
+        : (entry.key !== undefined ? entry.key : entry.externalKey);
+    } catch (err) {
+      if (err instanceof TypeError) throw err;
+      throw new RangeError(`mapping[${i}]: failed to read nodeKey/key`);
     }
-    const key = entry.nodeKey !== undefined ? entry.nodeKey
-      : (entry.key !== undefined ? entry.key : entry.externalKey);
     if (key === undefined || key === null) {
       throw new TypeError(`mapping[${i}] is missing nodeKey/key`);
     }
@@ -486,16 +815,73 @@ function normalizeMappingContainer(mapping) {
 function explicitSlotOf(spec) {
   if (!spec || typeof spec !== 'object') return undefined;
   for (const k of ['instanceSlot', 'slotIndexInPool', 'slotIndex', 'slot']) {
-    if (spec[k] !== undefined && spec[k] !== null) return spec[k];
+    let v;
+    try { v = spec[k]; } catch { throw new RangeError(`spec.${k}: failed to read explicit slot`); }
+    if (v !== undefined && v !== null) return v;
   }
   return undefined;
 }
 
 function lookupNodeSpec(mapping, nodeKey, nodeId) {
   let spec = readMappingEntry(mapping, nodeKey);
-  if (spec === undefined) spec = readMappingEntry(mapping, String(nodeKey));
+  if (spec === undefined) {
+    const sk = safeStringKey(nodeKey);
+    if (sk !== null && sk !== nodeKey) spec = readMappingEntry(mapping, sk);
+  }
   if (spec === undefined && nodeId !== undefined) spec = readMappingEntry(mapping, nodeId);
   return spec;
+}
+
+function validateNormalizedSoa(soa) {
+  const fail = () => { throw new TypeError('options.normalizedSoa: expected a readKernelSoa result with boxCount, nodeKeys, nodeIds and column readers'); };
+  if (!soa || typeof soa !== 'object') fail();
+  let boxCount;
+  let nodeKeys;
+  let nodeIds;
+  let readers;
+  try {
+    boxCount = soa.boxCount;
+    nodeKeys = soa.nodeKeys;
+    nodeIds = soa.nodeIds;
+    readers = [soa.x, soa.y, soa.w, soa.h, soa.contentX, soa.contentY, soa.contentW, soa.contentH, soa.baselineY, soa.flags, soa.lineCount];
+  } catch {
+    fail();
+  }
+  if (!Number.isInteger(boxCount) || boxCount < 0) fail();
+  if (!Array.isArray(nodeKeys) || nodeKeys.length < boxCount) fail();
+  if (!Array.isArray(nodeIds) || nodeIds.length < boxCount) fail();
+  for (const r of readers) if (typeof r !== 'function') fail();
+  return soa;
+}
+
+function resolveCapacitySlots(options, label) {
+  const cap = options.capacitySlots;
+  const poolCap = options.poolSlotCapacity;
+  const hasCap = cap !== undefined && cap !== null;
+  const hasPool = poolCap !== undefined && poolCap !== null;
+  if (hasCap && hasPool) {
+    const a = requirePositiveInt(cap, 'capacitySlots');
+    const b = requirePositiveInt(poolCap, 'poolSlotCapacity');
+    if (a !== b) throw new RangeError(`capacitySlots (${a}) and poolSlotCapacity (${b}) disagree`);
+    return a;
+  }
+  if (hasCap) return requirePositiveInt(cap, 'capacitySlots');
+  if (hasPool) return requirePositiveInt(poolCap, 'poolSlotCapacity');
+  return null;
+}
+
+function cloneSpecShallow(spec) {
+  if (!spec || typeof spec !== 'object') return spec;
+  const out = {};
+  for (const key of Object.keys(spec)) {
+    Object.defineProperty(out, key, {
+      value: spec[key],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
 }
 
 // Resolves SoA boxes to unique pool slot indices and unique slotIds.
@@ -506,17 +892,36 @@ function lookupNodeSpec(mapping, nodeKey, nodeId) {
 // - Conflicting claims are deterministically reassigned to a free slot in [0, capacitySlots) and
 //   recorded in slotReassignments; when no slot is free below capacitySlots, entry.overflow = true.
 export function resolveSoaMapping(source, mappingInput, options = {}) {
-  const soa = options.normalizedSoa || readKernelSoa(source, options);
+  const opts = requireOptionsObject(options, 'options');
+  let normalizedSoa;
+  try { normalizedSoa = opts.normalizedSoa; } catch { throw new RangeError('options.normalizedSoa: failed to read normalizedSoa'); }
+  const soa = normalizedSoa
+    ? validateNormalizedSoa(normalizedSoa)
+    : readKernelSoa(source, opts);
   const mapping = normalizeMappingContainer(mappingInput);
-  const defaultSpec = options.defaultSpec && typeof options.defaultSpec === 'object' ? options.defaultSpec : {};
-  const mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : mapping == null;
-  const slotCache = options.slotCache instanceof Map ? options.slotCache : null;
-  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
-    ? requirePositiveInt(options.capacitySlots, 'capacitySlots')
-    : (options.poolSlotCapacity !== undefined && options.poolSlotCapacity !== null
-      ? requirePositiveInt(options.poolSlotCapacity, 'poolSlotCapacity')
-      : null);
-  const firstSlotIndex = options.firstSlotIndex !== undefined ? requireNonNegativeInt(options.firstSlotIndex, 'firstSlotIndex') : 0;
+  let defaultSpecRaw;
+  let mapUnmappedRaw;
+  let slotCacheRaw;
+  try {
+    defaultSpecRaw = opts.defaultSpec;
+    mapUnmappedRaw = opts.mapUnmapped;
+    slotCacheRaw = opts.slotCache;
+  } catch {
+    throw new RangeError('options: failed to read defaultSpec/mapUnmapped/slotCache');
+  }
+  const defaultSpec = defaultSpecRaw && typeof defaultSpecRaw === 'object' && !Array.isArray(defaultSpecRaw) ? defaultSpecRaw : {};
+  const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : mapping == null;
+  let slotCache = null;
+  if (slotCacheRaw !== undefined && slotCacheRaw !== null) {
+    if (!(slotCacheRaw instanceof Map)) {
+      throw new TypeError(`options.slotCache: expected a Map, got ${safeDescribeValue(slotCacheRaw)}`);
+    }
+    slotCache = slotCacheRaw;
+  }
+  const capacitySlots = resolveCapacitySlots(opts, 'options');
+  let firstSlotIndexRaw;
+  try { firstSlotIndexRaw = opts.firstSlotIndex; } catch { throw new RangeError('options.firstSlotIndex: failed to read firstSlotIndex'); }
+  const firstSlotIndex = firstSlotIndexRaw !== undefined ? requireNonNegativeInt(firstSlotIndexRaw, 'firstSlotIndex') : 0;
 
   const preEntries = [];
   const reservedSlots = new Set();
@@ -535,7 +940,14 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
         throw new TypeError(`mapping spec for key ${String(nodeKey)} must be an object, slot number, or false`);
       }
     }
-    const mergedSpec = Object.keys(defaultSpec).length > 0 ? { ...defaultSpec, ...(spec || {}) } : (spec || {});
+    let mergedSpec;
+    try {
+      mergedSpec = Object.keys(defaultSpec).length > 0
+        ? { ...cloneSpecShallow(defaultSpec), ...cloneSpecShallow(spec || {}) }
+        : cloneSpecShallow(spec || {});
+    } catch {
+      throw new RangeError(`mapping spec for key ${safeDescribeValue(nodeKey)}: failed to clone spec`);
+    }
     const rawExplicit = explicitSlotOf(mergedSpec);
     let explicitSlot;
     if (rawExplicit !== undefined) {
@@ -585,7 +997,18 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
 
     const key = pre.nodeKey;
     const hadExplicit = pre.rawExplicit !== undefined;
-    const cached = slotCache && slotCache.has(key) ? slotCache.get(key) : undefined;
+    let cached;
+    if (slotCache) {
+      try {
+        cached = slotCache.has(key) ? slotCache.get(key) : undefined;
+      } catch {
+        cached = undefined;
+      }
+      if (cached !== undefined && !inBounds(cached) && Number.isInteger(cached) && cached >= 0 && capacitySlots !== null && cached >= capacitySlots) {
+        cached = undefined;
+      }
+      if (cached !== undefined && !(Number.isInteger(cached) && cached >= 0)) cached = undefined;
+    }
     const preferCached = !hadExplicit && inBounds(cached)
       && !claimedPoolSlots.has(cached)
       && !reservedSlots.has(cached)
@@ -617,7 +1040,9 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
     }
     claimedPoolSlots.set(chosen, pre.claimKey);
     claimedByPre.set(pre, chosen);
-    if (slotCache && !cachedSlotsUsedByCache.has(chosen) && !slotCache.has(key)) slotCache.set(key, chosen);
+    if (slotCache && !cachedSlotsUsedByCache.has(chosen)) {
+      try { if (!slotCache.has(key)) slotCache.set(key, chosen); } catch { /* cache write is best-effort */ }
+    }
     cachedSlotsUsedByCache.add(chosen);
   }
 
@@ -653,7 +1078,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
     }
     if (slotCache && !slotCacheWritten.has(pre.nodeKey)) {
       slotCacheWritten.add(pre.nodeKey);
-      slotCache.set(pre.nodeKey, slotIndexInPool);
+      try { slotCache.set(pre.nodeKey, slotIndexInPool); } catch { /* cache write is best-effort */ }
     }
     claimedSlotIds.set(slotId, pre.claimKey);
     resolved.push({
@@ -681,59 +1106,81 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
 }
 
 function pushF32Patch(patches, byteOffset, values, stride, label) {
-  requireNonNegativeInt(byteOffset, `${label}.byteOffset`);
-  if (byteOffset % 4 !== 0) throw new RangeError(`${label}.byteOffset must be 4-byte aligned, got ${byteOffset}`);
-  if (!isArrayLikeSequence(values) || values.length === 0) {
+  const off = requireNonNegativeInt(byteOffset, `${label}.byteOffset`);
+  if (off % 4 !== 0) throw new RangeError(`${label}.byteOffset must be 4-byte aligned, got ${off}`);
+  if (!isArrayLikeSequence(values) || (safeLength(values) || 0) === 0) {
     throw new TypeError(`${label}.values must be a non-empty numeric array`);
   }
-  const byteLength = values.length * 4;
-  if (byteOffset + byteLength > stride) {
-    throw new RangeError(`${label}: patch [${byteOffset}, ${byteOffset + byteLength}) exceeds instance stride ${stride}`);
+  const count = safeLength(values);
+  const byteLength = count * 4;
+  if (off + byteLength > stride) {
+    throw new RangeError(`${label}: patch [${off}, ${off + byteLength}) exceeds instance stride ${stride}`);
   }
-  const f32Values = new Array(values.length);
-  for (let j = 0; j < values.length; j += 1) f32Values[j] = cleanF32(values[j], `${label}.values[${j}]`);
-  patches.push({ byteOffset, values: f32Values });
+  const f32Values = new Array(count);
+  for (let j = 0; j < count; j += 1) f32Values[j] = cleanF32(values[j], `${label}.values[${j}]`);
+  patches.push({ byteOffset: off, values: f32Values });
+}
+
+function soaReader(soa, i) {
+  const read = (name) => {
+    let fn;
+    try { fn = soa[name]; } catch { throw new RangeError(`soa.${name}: failed to read column reader`); }
+    if (typeof fn !== 'function') throw new TypeError(`soa.${name}: expected a reader function`);
+    let v;
+    try { v = fn(i); } catch { throw new RangeError(`soa.${name}: failed to read value at index ${i}`); }
+    return v;
+  };
+  return read;
 }
 
 function soaSourceValue(sourceName, soa, i) {
+  const read = soaReader(soa, i);
   switch (sourceName) {
-    case 'x': return soa.x(i);
-    case 'y': return soa.y(i);
-    case 'w': return soa.w(i);
-    case 'h': return soa.h(i);
-    case 'contentX': return soa.contentX(i);
-    case 'contentY': return soa.contentY(i);
-    case 'contentW': return soa.contentW(i);
-    case 'contentH': return soa.contentH(i);
-    case 'baselineY': return soa.baselineY(i);
-    case 'lineCount': return soa.lineCount(i);
+    case 'x': return read('x');
+    case 'y': return read('y');
+    case 'w': return read('w');
+    case 'h': return read('h');
+    case 'contentX': return read('contentX');
+    case 'contentY': return read('contentY');
+    case 'contentW': return read('contentW');
+    case 'contentH': return read('contentH');
+    case 'baselineY': return read('baselineY');
+    case 'lineCount': return read('lineCount');
     case 'flags':
-    case 'boxFlags': return soa.flags(i);
-    case 'nodeId': return soa.nodeIds[i];
+    case 'boxFlags': return read('flags');
+    case 'nodeId': {
+      let ids;
+      try { ids = soa.nodeIds; } catch { throw new RangeError('soa.nodeIds: failed to read nodeIds'); }
+      if (!Array.isArray(ids) && !isArrayLikeSequence(ids)) {
+        throw new TypeError('soa.nodeIds: expected an array of node ids');
+      }
+      return ids[i];
+    }
     case 'rect': {
-      const x = soa.x(i);
-      const y = soa.y(i);
-      const w = soa.w(i);
-      const h = soa.h(i);
+      const x = read('x');
+      const y = read('y');
+      const w = read('w');
+      const h = read('h');
       return [x, y, x + w, y + h];
     }
     case 'content': {
-      const cx = soa.contentX(i);
-      const cy = soa.contentY(i);
-      return [cx, cy, cx + soa.contentW(i), cy + soa.contentH(i)];
+      const cx = read('contentX');
+      const cy = read('contentY');
+      return [cx, cy, cx + read('contentW'), cy + read('contentH')];
     }
-    case 'rectXYWH': return [soa.x(i), soa.y(i), soa.w(i), soa.h(i)];
-    case 'contentXYWH': return [soa.contentX(i), soa.contentY(i), soa.contentW(i), soa.contentH(i)];
-    case 'rectX1': return soa.x(i) + soa.w(i);
-    case 'rectY1': return soa.y(i) + soa.h(i);
-    case 'contentX1': return soa.contentX(i) + soa.contentW(i);
-    case 'contentY1': return soa.contentY(i) + soa.contentH(i);
+    case 'rectXYWH': return [read('x'), read('y'), read('w'), read('h')];
+    case 'contentXYWH': return [read('contentX'), read('contentY'), read('contentW'), read('contentH')];
+    case 'rectX1': return read('x') + read('w');
+    case 'rectY1': return read('y') + read('h');
+    case 'contentX1': return read('contentX') + read('contentW');
+    case 'contentY1': return read('contentY') + read('contentH');
     default:
-      throw new RangeError(`unknown SoA field source '${String(sourceName)}'`);
+      throw new RangeError(`unknown SoA field source '${safeDescribeValue(sourceName)}'`);
   }
 }
 
 function buildContentPatches(patches, contentCfg, contentByteOffsetAlias, soa, i, stride) {
+  const read = soaReader(soa, i);
   let cfg = contentCfg;
   if (cfg === undefined || cfg === null) {
     if (contentByteOffsetAlias === undefined || contentByteOffsetAlias === null) return;
@@ -742,88 +1189,151 @@ function buildContentPatches(patches, contentCfg, contentByteOffsetAlias, soa, i
     cfg = { byteOffset: cfg };
   }
   if (typeof cfg !== 'object') throw new TypeError('spec.content must be a byte offset number or an object');
-
-  const byteOffset = cfg.byteOffset !== undefined ? cfg.byteOffset : cfg.offset;
-  if (byteOffset !== undefined && byteOffset !== null && cfg.enabled !== false) {
-    const cx = soa.contentX(i);
-    const cy = soa.contentY(i);
-    const cw = soa.contentW(i);
-    const ch = soa.contentH(i);
-    const values = cfg.layout === 'xywh' ? [cx, cy, cw, ch] : [cx, cy, cx + cw, cy + ch];
+  const field = (key) => {
+    try { return cfg[key]; } catch { throw new RangeError(`spec.content.${key}: failed to read field`); }
+  };
+  const byteOffset = field('byteOffset') !== undefined ? field('byteOffset') : field('offset');
+  if (byteOffset !== undefined && byteOffset !== null && field('enabled') !== false) {
+    const cx = read('contentX');
+    const cy = read('contentY');
+    const cw = read('contentW');
+    const ch = read('contentH');
+    const values = field('layout') === 'xywh' ? [cx, cy, cw, ch] : [cx, cy, cx + cw, cy + ch];
     pushF32Patch(patches, byteOffset, values, stride, 'content rect');
   }
-  if (cfg.baselineByteOffset !== undefined && cfg.baselineByteOffset !== null) {
-    pushF32Patch(patches, cfg.baselineByteOffset, [soa.baselineY(i)], stride, 'content.baselineY');
+  const baselineOff = field('baselineByteOffset');
+  if (baselineOff !== undefined && baselineOff !== null) {
+    pushF32Patch(patches, baselineOff, [read('baselineY')], stride, 'content.baselineY');
   }
-  if (cfg.lineCountByteOffset !== undefined && cfg.lineCountByteOffset !== null) {
-    pushF32Patch(patches, cfg.lineCountByteOffset, [soa.lineCount(i)], stride, 'content.lineCount');
+  const lineCountOff = field('lineCountByteOffset');
+  if (lineCountOff !== undefined && lineCountOff !== null) {
+    pushF32Patch(patches, lineCountOff, [read('lineCount')], stride, 'content.lineCount');
   }
-  if (cfg.contentWByteOffset !== undefined && cfg.contentWByteOffset !== null) {
-    pushF32Patch(patches, cfg.contentWByteOffset, [soa.contentW(i)], stride, 'content.contentW');
+  const contentWOff = field('contentWByteOffset');
+  if (contentWOff !== undefined && contentWOff !== null) {
+    pushF32Patch(patches, contentWOff, [read('contentW')], stride, 'content.contentW');
   }
-  if (cfg.contentHByteOffset !== undefined && cfg.contentHByteOffset !== null) {
-    pushF32Patch(patches, cfg.contentHByteOffset, [soa.contentH(i)], stride, 'content.contentH');
+  const contentHOff = field('contentHByteOffset');
+  if (contentHOff !== undefined && contentHOff !== null) {
+    pushF32Patch(patches, contentHOff, [read('contentH')], stride, 'content.contentH');
   }
 }
 
+function finiteOrDefault(value, label, fallback) {
+  if (value === undefined) return fallback;
+  return requireFiniteNumber(value, label);
+}
+
+function boxCountOfSoa(soa) {
+  let bc;
+  try { bc = soa.boxCount; } catch { throw new RangeError('soa.boxCount: failed to read boxCount'); }
+  if (typeof bc !== 'number' || !Number.isInteger(bc) || bc < 0) {
+    throw new TypeError(`soa.boxCount: expected a non-negative integer boxCount, got ${safeDescribeValue(bc)}`);
+  }
+  return bc;
+}
+
 export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
-  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  if (!soa || typeof soa !== 'object') throw new TypeError('soa: expected a readKernelSoa result');
+  if (spec === null) throw new TypeError('spec: expected an object or undefined, got null');
+  const s = requireSpecObject(spec, 'spec');
+  const opts = requireOptionsObject(options, 'options');
+  const boxCount = boxCountOfSoa(soa);
+  const idx = requireSoaIndex(i, boxCount, 'i');
+  const read = soaReader(soa, idx);
+  const familyInput = resolveSpecProgramFamilyInput(s, opts);
   const programFamily = typeof familyInput === 'number'
     ? (resolveInstanceFamily(familyInput) === 'vec' ? (familyInput === 3 ? 'vec-filter-a' : 'vec-a') : (familyInput === 2 ? 'clip-text-b' : 'tex-b'))
     : familyInput;
   const family = resolveInstanceFamily(familyInput);
-  const stride = options.stride !== undefined
-    ? requirePositiveInt(options.stride, 'stride')
-    : (spec.stride !== undefined ? requirePositiveInt(spec.stride, 'spec.stride') : resolveInstanceStride(programFamily));
+  const optStride = readSpecField(opts, 'stride', 'options');
+  const specStride = readSpecField(s, 'stride', 'spec');
+  const stride = optStride !== undefined
+    ? requirePositiveInt(optStride, 'stride')
+    : (specStride !== undefined ? requirePositiveInt(specStride, 'spec.stride') : resolveInstanceStride(programFamily));
   const familyOffsets = family === 'vec' ? INSTANCE_FIELD_BYTE_OFFSETS.vec : INSTANCE_FIELD_BYTE_OFFSETS.tex;
   const patches = [];
   let texAuxUvDefaultPending = false;
 
-  const hasExplicitOrigin = spec.originX !== undefined || spec.originY !== undefined
-    || spec.translateX !== undefined || spec.translateY !== undefined;
-  const localMode = spec.localRect === true || (hasExplicitOrigin && spec.localRect !== false && spec.screenSpace !== true);
-  const tx = localMode ? requireFiniteNumber(spec.originX !== undefined ? spec.originX : (spec.translateX || 0), 'spec.originX') : 0;
-  const ty = localMode ? requireFiniteNumber(spec.originY !== undefined ? spec.originY : (spec.translateY || 0), 'spec.originY') : 0;
+  const originX = readSpecField(s, 'originX', 'spec');
+  const originY = readSpecField(s, 'originY', 'spec');
+  const translateX = readSpecField(s, 'translateX', 'spec');
+  const translateY = readSpecField(s, 'translateY', 'spec');
+  const hasExplicitOrigin = originX !== undefined || originY !== undefined
+    || translateX !== undefined || translateY !== undefined;
+  const localRect = readSpecField(s, 'localRect', 'spec');
+  const screenSpace = readSpecField(s, 'screenSpace', 'spec');
+  const localMode = localRect === true || (hasExplicitOrigin && localRect !== false && screenSpace !== true);
+  const pickOrigin = (primary, fallback, label) => {
+    if (primary !== undefined) return requireFiniteNumber(primary, label);
+    if (fallback !== undefined) return requireFiniteNumber(fallback, label);
+    return 0;
+  };
+  const tx = localMode ? pickOrigin(originX, translateX, 'spec.originX') : 0;
+  const ty = localMode ? pickOrigin(originY, translateY, 'spec.originY') : 0;
 
-  const x = soa.x(i);
-  const y = soa.y(i);
-  const w = soa.w(i);
-  const h = soa.h(i);
-  const dx = spec.rectOffsetX !== undefined ? requireFiniteNumber(spec.rectOffsetX, 'spec.rectOffsetX') : 0;
-  const dy = spec.rectOffsetY !== undefined ? requireFiniteNumber(spec.rectOffsetY, 'spec.rectOffsetY') : 0;
-  const dw = spec.rectWidthDelta !== undefined ? requireFiniteNumber(spec.rectWidthDelta, 'spec.rectWidthDelta') : 0;
-  const dh = spec.rectHeightDelta !== undefined ? requireFiniteNumber(spec.rectHeightDelta, 'spec.rectHeightDelta') : 0;
+  const xRaw = read('x');
+  const yRaw = read('y');
+  const wRaw = read('w');
+  const hRaw = read('h');
+  const x = requireFiniteNumber(xRaw, 'soa.x');
+  const y = requireFiniteNumber(yRaw, 'soa.y');
+  const w = requireFiniteNumber(wRaw, 'soa.w');
+  const h = requireFiniteNumber(hRaw, 'soa.h');
+  const dx = finiteOrDefault(readSpecField(s, 'rectOffsetX', 'spec'), 'spec.rectOffsetX', 0);
+  const dy = finiteOrDefault(readSpecField(s, 'rectOffsetY', 'spec'), 'spec.rectOffsetY', 0);
+  const dw = finiteOrDefault(readSpecField(s, 'rectWidthDelta', 'spec'), 'spec.rectWidthDelta', 0);
+  const dh = finiteOrDefault(readSpecField(s, 'rectHeightDelta', 'spec'), 'spec.rectHeightDelta', 0);
 
   const x0 = x + dx - tx;
   const y0 = y + dy - ty;
-  const rectValues = spec.rectLayout === 'xywh'
+  const rectLayout = readSpecField(s, 'rectLayout', 'spec');
+  const rectValues = rectLayout === 'xywh'
     ? [x0, y0, w + dw, h + dh]
     : [x0, y0, x0 + w + dw, y0 + h + dh];
-  if (spec.writeRect !== false) {
+  if (readSpecField(s, 'writeRect', 'spec') !== false) {
     pushF32Patch(patches, familyOffsets.rect, rectValues, stride, 'rect');
   }
 
-  if (spec.writeMatrix !== false) {
-    const matLinear = spec.matrixLinear !== undefined ? spec.matrixLinear : [1, 0, 0, 1];
+  if (readSpecField(s, 'writeMatrix', 'spec') !== false) {
+    const matRaw = readSpecField(s, 'matrixLinear', 'spec');
+    let matLinear = [1, 0, 0, 1];
+    if (matRaw !== undefined) {
+      if (typeof matRaw === 'string' || !isArrayLikeSequence(matRaw)) {
+        throw new TypeError('spec.matrixLinear must be a numeric array');
+      }
+      matLinear = Array.from(matRaw, (v, vi) => requireFiniteNumber(v, `spec.matrixLinear[${vi}]`));
+    }
     pushF32Patch(patches, familyOffsets.matLinear, matLinear, stride, 'matrixLinear');
   }
-  if (spec.writeTranslation !== false) {
+  if (readSpecField(s, 'writeTranslation', 'spec') !== false) {
     pushF32Patch(patches, familyOffsets.matT, [tx, ty], stride, 'translation');
   }
 
   if (family === 'vec') {
-    const primMode = resolvePrimMode(spec);
-    const geom = computeVecGeometryFields(spec, primMode);
-    if (spec.writeOpacity !== false) {
-      pushF32Patch(patches, familyOffsets.opacity, [spec.opacity !== undefined ? spec.opacity : 1], stride, 'opacity');
+    const primMode = resolvePrimMode(s);
+    const geom = computeVecGeometryFields(s, primMode);
+    if (readSpecField(s, 'writeOpacity', 'spec') !== false) {
+      const opRaw = readSpecField(s, 'opacity', 'spec');
+      const opacity = opRaw !== undefined ? requireFiniteNumber(opRaw, 'spec.opacity') : 1;
+      pushF32Patch(patches, familyOffsets.opacity, [opacity], stride, 'opacity');
     }
-    if (spec.writePrimParam !== false) {
-      const subFlags = spec.subFlags !== undefined ? requireNonNegativeInt(spec.subFlags, 'spec.subFlags') : 0;
+    if (readSpecField(s, 'writePrimParam', 'spec') !== false) {
+      const sfRaw = readSpecField(s, 'subFlags', 'spec');
+      const subFlags = sfRaw !== undefined ? requireNonNegativeInt(sfRaw, 'spec.subFlags') : 0;
       pushF32Patch(patches, familyOffsets.primParam, [primMode + subFlags * 256], stride, 'primParam');
     }
-    if (spec.writeColor !== false) {
-      const color = spec.colorRgba !== undefined ? spec.colorRgba : (spec.color !== undefined ? spec.color : [1, 1, 1, 1]);
-      pushF32Patch(patches, familyOffsets.color, normalizeColorValue(color, 'spec.color'), stride, 'color');
+    if (readSpecField(s, 'writeColor', 'spec') !== false) {
+      const cr = readSpecField(s, 'colorRgba', 'spec');
+      const c = readSpecField(s, 'color', 'spec');
+      const color = cr !== undefined ? cr : (c !== undefined ? c : [1, 1, 1, 1]);
+      let normalized;
+      try { normalized = normalizeColorValue(color, 'spec.color'); }
+      catch (err) {
+        if (err instanceof RangeError || err instanceof TypeError) throw err;
+        throw new RangeError('spec.color: failed to normalize color');
+      }
+      pushF32Patch(patches, familyOffsets.color, normalized, stride, 'color');
     }
     // Always write radii, insets, inner-hole radii and hole/cov/param vec4 so switching between
     // fill/ring/gradient or dropping radii/insets zeroes stale fields and marks them dirty.
@@ -836,70 +1346,109 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
       geom.holeOffset[0], geom.holeOffset[1], geom.covPow, geom.paramRow,
     ], stride, 'holeCovParam');
   } else {
-    const uvRect = normalizeUvRectValue(spec);
-    if (spec.uvRect !== undefined || spec.uv !== undefined || spec.writeUvRect !== false) {
+    const uvRect = normalizeUvRectValue(s);
+    if (readSpecField(s, 'uvRect', 'spec') !== undefined || readSpecField(s, 'uv', 'spec') !== undefined || readSpecField(s, 'writeUvRect', 'spec') !== false) {
       pushF32Patch(patches, familyOffsets.uvRect, uvRect, stride, 'uvRect');
     }
-    if (spec.clamp !== undefined || spec.writeClamp !== false) {
-      pushF32Patch(patches, familyOffsets.clamp, resolveTexClampValues(spec, uvRect), stride, 'clamp');
+    if (readSpecField(s, 'clamp', 'spec') !== undefined || readSpecField(s, 'writeClamp', 'spec') !== false) {
+      pushF32Patch(patches, familyOffsets.clamp, resolveTexClampValues(s, uvRect), stride, 'clamp');
     }
-    if (spec.writeOpacity !== false) {
-      pushF32Patch(patches, familyOffsets.opacity, [spec.opacity !== undefined ? spec.opacity : 1], stride, 'opacity');
+    if (readSpecField(s, 'writeOpacity', 'spec') !== false) {
+      const opRaw = readSpecField(s, 'opacity', 'spec');
+      const opacity = opRaw !== undefined ? requireFiniteNumber(opRaw, 'spec.opacity') : 1;
+      pushF32Patch(patches, familyOffsets.opacity, [opacity], stride, 'opacity');
     }
-    if (spec.colorRgba !== undefined || spec.color !== undefined || spec.writeColor !== false) {
-      const color = spec.colorRgba !== undefined ? spec.colorRgba : (spec.color !== undefined ? spec.color : [1, 1, 1, 1]);
-      pushF32Patch(patches, familyOffsets.tint, normalizeColorValue(color, 'spec.color'), stride, 'tint');
+    const crField = readSpecField(s, 'colorRgba', 'spec');
+    const cField = readSpecField(s, 'color', 'spec');
+    if (crField !== undefined || cField !== undefined || readSpecField(s, 'writeColor', 'spec') !== false) {
+      const color = crField !== undefined ? crField : (cField !== undefined ? cField : [1, 1, 1, 1]);
+      let normalized;
+      try { normalized = normalizeColorValue(color, 'spec.color'); }
+      catch (err) {
+        if (err instanceof RangeError || err instanceof TypeError) throw err;
+        throw new RangeError('spec.color: failed to normalize color');
+      }
+      pushF32Patch(patches, familyOffsets.tint, normalized, stride, 'tint');
     }
-    if (spec.writePrimParam !== false) {
-      const texMode = spec.texMode !== undefined ? requireNonNegativeInt(spec.texMode, 'spec.texMode') : 0;
-      const subFlags = spec.texSubFlags !== undefined ? requireNonNegativeInt(spec.texSubFlags, 'spec.texSubFlags')
-        : (spec.subFlags !== undefined ? requireNonNegativeInt(spec.subFlags, 'spec.subFlags') : 0);
+    if (readSpecField(s, 'writePrimParam', 'spec') !== false) {
+      const tmRaw = readSpecField(s, 'texMode', 'spec');
+      const texMode = tmRaw !== undefined ? requireNonNegativeInt(tmRaw, 'spec.texMode') : 0;
+      const tsRaw = readSpecField(s, 'texSubFlags', 'spec');
+      const sfRaw = readSpecField(s, 'subFlags', 'spec');
+      const subFlags = tsRaw !== undefined ? requireNonNegativeInt(tsRaw, 'spec.texSubFlags')
+        : (sfRaw !== undefined ? requireNonNegativeInt(sfRaw, 'spec.subFlags') : 0);
       pushF32Patch(patches, familyOffsets.texModeParam, [texMode + subFlags * 256], stride, 'texModeParam');
     }
-    if (spec.texLayer !== undefined || spec.atlasPage !== undefined || spec.writeParam !== false) {
-      pushF32Patch(patches, familyOffsets.texLayer, [spec.texLayer !== undefined ? spec.texLayer : (spec.atlasPage !== undefined ? spec.atlasPage : 0)], stride, 'texLayer');
+    const texLayerRaw = readSpecField(s, 'texLayer', 'spec');
+    const atlasRaw = readSpecField(s, 'atlasPage', 'spec');
+    if (texLayerRaw !== undefined || atlasRaw !== undefined || readSpecField(s, 'writeParam', 'spec') !== false) {
+      const layerRaw = texLayerRaw !== undefined ? texLayerRaw : (atlasRaw !== undefined ? atlasRaw : 0);
+      const layerLabel = texLayerRaw !== undefined ? 'spec.texLayer' : 'spec.atlasPage';
+      pushF32Patch(patches, familyOffsets.texLayer, [requireFiniteNumber(layerRaw, layerLabel)], stride, 'texLayer');
     }
-    if (spec.filterParamRow !== undefined || spec.writeParam !== false) {
-      pushF32Patch(patches, familyOffsets.filterParamRow, [spec.filterParamRow !== undefined ? spec.filterParamRow : -1], stride, 'filterParamRow');
+    const filterRaw = readSpecField(s, 'filterParamRow', 'spec');
+    if (filterRaw !== undefined || readSpecField(s, 'writeParam', 'spec') !== false) {
+      const fv = filterRaw !== undefined ? requireFiniteNumber(filterRaw, 'spec.filterParamRow') : -1;
+      pushF32Patch(patches, familyOffsets.filterParamRow, [fv], stride, 'filterParamRow');
     }
-    if (spec.auxU !== undefined || spec.auxV !== undefined || spec.writeParam !== false) {
-      pushF32Patch(patches, familyOffsets.auxU, [spec.auxU !== undefined ? spec.auxU : 0], stride, 'auxU');
-      pushF32Patch(patches, familyOffsets.auxV, [spec.auxV !== undefined ? spec.auxV : 0], stride, 'auxV');
+    const auxURaw = readSpecField(s, 'auxU', 'spec');
+    const auxVRaw = readSpecField(s, 'auxV', 'spec');
+    if (auxURaw !== undefined || auxVRaw !== undefined || readSpecField(s, 'writeParam', 'spec') !== false) {
+      pushF32Patch(patches, familyOffsets.auxU, [auxURaw !== undefined ? requireFiniteNumber(auxURaw, 'spec.auxU') : 0], stride, 'auxU');
+      pushF32Patch(patches, familyOffsets.auxV, [auxVRaw !== undefined ? requireFiniteNumber(auxVRaw, 'spec.auxV') : 0], stride, 'auxV');
     }
-    if (spec.auxUv !== undefined && spec.auxUv !== null) {
-      pushF32Patch(patches, familyOffsets.auxUv, spec.auxUv, stride, 'auxUv');
-    } else if (spec.writeAuxUv !== false) {
-      // Deferred until after content/extra fields so an explicit field patch targeting
-      // AUX_UV is never clobbered (and never double-dirtied).
+    const auxUvRaw = readSpecField(s, 'auxUv', 'spec');
+    if (auxUvRaw !== undefined && auxUvRaw !== null) {
+      if (typeof auxUvRaw === 'string' || !isArrayLikeSequence(auxUvRaw)) {
+        throw new TypeError('spec.auxUv must be a numeric array');
+      }
+      pushF32Patch(patches, familyOffsets.auxUv, Array.from(auxUvRaw, (v, vi) => requireFiniteNumber(v, `spec.auxUv[${vi}]`)), stride, 'auxUv');
+    } else if (readSpecField(s, 'writeAuxUv', 'spec') !== false) {
       texAuxUvDefaultPending = true;
     }
   }
 
+  const contentField = readSpecField(s, 'content', 'spec');
+  const contentOffsetField = readSpecField(s, 'contentOffset', 'spec');
+  const contentByteOffsetField = readSpecField(s, 'contentByteOffset', 'spec');
   buildContentPatches(
     patches,
-    spec.content,
-    spec.contentOffset !== undefined ? spec.contentOffset : spec.contentByteOffset,
+    contentField,
+    contentOffsetField !== undefined ? contentOffsetField : contentByteOffsetField,
     soa,
-    i,
+    idx,
     stride,
   );
-  if (spec.baselineByteOffset !== undefined && spec.baselineByteOffset !== null) {
-    pushF32Patch(patches, spec.baselineByteOffset, [soa.baselineY(i)], stride, 'baselineByteOffset');
+  const baselineOff = readSpecField(s, 'baselineByteOffset', 'spec');
+  if (baselineOff !== undefined && baselineOff !== null) {
+    pushF32Patch(patches, baselineOff, [read('baselineY')], stride, 'baselineByteOffset');
   }
-  if (spec.lineCountByteOffset !== undefined && spec.lineCountByteOffset !== null) {
-    pushF32Patch(patches, spec.lineCountByteOffset, [soa.lineCount(i)], stride, 'lineCountByteOffset');
+  const lineCountOff = readSpecField(s, 'lineCountByteOffset', 'spec');
+  if (lineCountOff !== undefined && lineCountOff !== null) {
+    pushF32Patch(patches, lineCountOff, [read('lineCount')], stride, 'lineCountByteOffset');
   }
 
   const extra = [];
-  if (Array.isArray(spec.contentFields)) extra.push(...spec.contentFields);
-  if (Array.isArray(spec.fields)) extra.push(...spec.fields);
+  for (const key of ['contentFields', 'fields']) {
+    const list = readSpecField(s, key, 'spec');
+    if (list === undefined || list === null) continue;
+    if (!Array.isArray(list)) throw new TypeError(`spec.${key} must be an array`);
+    extra.push(...list);
+  }
   for (let k = 0; k < extra.length; k += 1) {
     const f = extra[k];
     if (!f || typeof f !== 'object') throw new TypeError(`fields[${k}] must be an object`);
-    const sourceName = f.source !== undefined ? f.source : (f.column !== undefined ? f.column : f.name);
-    const val = soaSourceValue(sourceName, soa, i);
+    let sourceName;
+    let byteOffset;
+    try {
+      sourceName = f.source !== undefined ? f.source : (f.column !== undefined ? f.column : f.name);
+      byteOffset = f.byteOffset !== undefined ? f.byteOffset : f.offset;
+    } catch {
+      throw new RangeError(`fields[${k}]: failed to read field descriptor`);
+    }
+    const val = soaSourceValue(sourceName, soa, idx);
     const values = isArrayLikeSequence(val) ? Array.from(val) : [val];
-    pushF32Patch(patches, f.byteOffset !== undefined ? f.byteOffset : f.offset, values, stride, `fields[${k}]`);
+    pushF32Patch(patches, byteOffset, values, stride, `fields[${k}]`);
   }
 
   if (texAuxUvDefaultPending) {
@@ -952,19 +1501,47 @@ function sumRangeBytes(ranges) {
 }
 
 export function buildPoolByteRangesFromSlotRanges(bySlotRanges, options = {}) {
-  const slotSpan = requirePositiveInt(options.slotSpan !== undefined ? options.slotSpan : DEFAULT_SLOT_SPAN, 'slotSpan');
-  const poolByteOffset = options.poolByteOffset !== undefined
-    ? requireNonNegativeInt(options.poolByteOffset, 'poolByteOffset')
+  const opts = requireOptionsObject(options, 'options');
+  if (!(bySlotRanges instanceof Map)) {
+    throw new TypeError(`bySlotRanges: expected a Map of slot -> ranges, got ${safeDescribeValue(bySlotRanges)}`);
+  }
+  const slotSpanField = readSpecField(opts, 'slotSpan', 'options');
+  const slotSpan = requirePositiveInt(slotSpanField !== undefined ? slotSpanField : DEFAULT_SLOT_SPAN, 'slotSpan');
+  const poolOffsetField = readSpecField(opts, 'poolByteOffset', 'options');
+  const poolByteOffset = poolOffsetField !== undefined
+    ? requireNonNegativeInt(poolOffsetField, 'poolByteOffset')
     : 0;
-  const mergeGapBytes = options.mergeGapBytes !== undefined
-    ? requireNonNegativeInt(options.mergeGapBytes, 'mergeGapBytes')
+  const mergeGapField = readSpecField(opts, 'mergeGapBytes', 'options');
+  const mergeGapBytes = mergeGapField !== undefined
+    ? requireNonNegativeInt(mergeGapField, 'mergeGapBytes')
     : 0;
-  const alignBytes = options.alignBytes !== undefined ? requirePositiveInt(options.alignBytes, 'alignBytes') : 4;
+  const alignField = readSpecField(opts, 'alignBytes', 'options');
+  const alignBytes = requirePositiveInt(alignField !== undefined ? alignField : 4, 'alignBytes');
 
   const absolute = [];
   for (const [slot, ranges] of bySlotRanges) {
-    const base = poolByteOffset + slot * slotSpan;
-    for (const [s, e] of ranges) {
+    const slotIdx = requireNonNegativeInt(slot, 'slot');
+    if (ranges === undefined || ranges === null) {
+      throw new TypeError(`bySlotRanges[${slotIdx}]: expected an iterable of [start, end] ranges`);
+    }
+    if (!Array.isArray(ranges) && !(ranges && typeof ranges[Symbol.iterator] === 'function')) {
+      throw new TypeError(`bySlotRanges[${slotIdx}]: expected an iterable of [start, end] ranges`);
+    }
+    let rangeList;
+    try {
+      rangeList = Array.from(ranges);
+    } catch {
+      throw new TypeError(`bySlotRanges[${slotIdx}]: expected an iterable of [start, end] ranges`);
+    }
+    const base = poolByteOffset + slotIdx * slotSpan;
+    for (let ri = 0; ri < rangeList.length; ri += 1) {
+      const range = rangeList[ri];
+      if (!Array.isArray(range) || range.length !== 2) {
+        throw new TypeError(`bySlotRanges[${slotIdx}][${ri}]: expected a [start, end] pair`);
+      }
+      const s = requireNonNegativeInt(range[0], 'range.start');
+      const e = requireNonNegativeInt(range[1], 'range.end');
+      if (e < s) throw new RangeError(`bySlotRanges[${slotIdx}][${ri}]: end ${e} is before start ${s}`);
       if (e > s) absolute.push([base + s, base + e]);
     }
   }
@@ -983,50 +1560,72 @@ export function buildPoolByteRangesFromSlotRanges(bySlotRanges, options = {}) {
 // resolveInstanceStride(programFamily). Pool slot span defaults to DEFAULT_SLOT_SPAN (256B).
 // slotSpan must be 4-byte aligned and >= every written entry's stride; entries never get truncated.
 export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
-  if (options === null || typeof options !== 'object') {
-    throw new TypeError('writeSoaBoxesToInstancePool: options must be an object');
-  }
-  const slotSpan = options.slotSpan !== undefined
-    ? requirePositiveInt(options.slotSpan, 'slotSpan')
+  const opts = requireOptionsObject(options, 'writeSoaBoxesToInstancePool options');
+  const slotSpanField = readSpecField(opts, 'slotSpan', 'options');
+  const slotSpan = slotSpanField !== undefined
+    ? requirePositiveInt(slotSpanField, 'slotSpan')
     : DEFAULT_SLOT_SPAN;
   if (slotSpan % 4 !== 0) throw new RangeError(`slotSpan must be 4-byte aligned, got ${slotSpan}`);
 
+  const overflowPolicyField = readSpecField(opts, 'overflowPolicy', 'options');
+  const overflowPolicy = overflowPolicyField === undefined ? 'count' : overflowPolicyField;
+  if (overflowPolicy !== 'count' && overflowPolicy !== 'grow') {
+    throw new RangeError(`overflowPolicy must be 'count' or 'grow', got ${safeDescribeValue(overflowPolicyField)}`);
+  }
+  const capacityField = readSpecField(opts, 'capacitySlots', 'options');
+  const poolCapacityField = readSpecField(opts, 'poolSlotCapacity', 'options');
+  const declaredCapacity = resolveCapacitySlots({
+    capacitySlots: capacityField,
+    poolSlotCapacity: poolCapacityField,
+  }, 'options');
+
   const resolved = resolveSoaMapping(boxesSoA, mapping, {
-    ...options,
-    capacitySlots: options.overflowPolicy === 'grow' ? null : options.capacitySlots,
+    ...opts,
+    capacitySlots: overflowPolicy === 'grow' ? null : declaredCapacity,
   });
   const { soa, entries, unmappedCount } = resolved;
 
-  const poolByteOffset = options.poolByteOffset !== undefined
-    ? requireNonNegativeInt(options.poolByteOffset, 'poolByteOffset')
-    : (options.baseByteOffset !== undefined ? requireNonNegativeInt(options.baseByteOffset, 'baseByteOffset') : 0);
+  const poolOffsetField = readSpecField(opts, 'poolByteOffset', 'options');
+  const baseOffsetField = readSpecField(opts, 'baseByteOffset', 'options');
+  const poolByteOffset = poolOffsetField !== undefined
+    ? requireNonNegativeInt(poolOffsetField, 'poolByteOffset')
+    : (baseOffsetField !== undefined ? requireNonNegativeInt(baseOffsetField, 'baseByteOffset') : 0);
 
-  let poolF32 = options.poolF32 || null;
+  let poolF32 = readSpecField(opts, 'poolF32', 'options') || null;
   if (poolF32 !== null && !(poolF32 instanceof Float32Array)) {
     throw new TypeError('options.poolF32 must be a Float32Array');
   }
-  if (!poolF32 && options.poolBytes) {
-    const pb = options.poolBytes;
-    if (!ArrayBuffer.isView(pb)) throw new TypeError('options.poolBytes must be a typed array view');
-    poolF32 = new Float32Array(pb.buffer, pb.byteOffset, Math.floor(pb.byteLength / 4));
+  const poolBytesField = readSpecField(opts, 'poolBytes', 'options');
+  if (!poolF32 && poolBytesField) {
+    const pb = poolBytesField;
+    if (!ArrayBuffer.isView(pb) && !(pb instanceof ArrayBuffer)) {
+      throw new TypeError('options.poolBytes must be a typed array view or ArrayBuffer');
+    }
+    const byteOffset = pb instanceof ArrayBuffer ? 0 : pb.byteOffset;
+    const byteLength = pb instanceof ArrayBuffer ? pb.byteLength : pb.byteLength;
+    const buffer = pb instanceof ArrayBuffer ? pb : pb.buffer;
+    if (byteOffset % 4 !== 0) {
+      throw new RangeError(`options.poolBytes: byteOffset ${byteOffset} must be 4-byte aligned for Float32Array view`);
+    }
+    try {
+      poolF32 = new Float32Array(buffer, byteOffset, Math.floor(byteLength / 4));
+    } catch {
+      throw new RangeError('options.poolBytes: failed to create Float32Array view (misaligned or out-of-bounds)');
+    }
+    if (pb instanceof ArrayBuffer || pb instanceof DataView) {
+    }
   }
 
-  let capacitySlots = options.capacitySlots !== undefined
-    ? requirePositiveInt(options.capacitySlots, 'capacitySlots')
-    : (options.poolSlotCapacity !== undefined ? requirePositiveInt(options.poolSlotCapacity, 'poolSlotCapacity') : null);
+  let capacitySlots = declaredCapacity;
   if (poolF32 && capacitySlots === null) {
     capacitySlots = Math.floor((poolF32.length * 4) / slotSpan);
   }
   if (capacitySlots === null) capacitySlots = 64;
 
-  const maxMergeGapBytes = options.maxMergeGapBytes !== undefined
-    ? requireNonNegativeInt(options.maxMergeGapBytes, 'maxMergeGapBytes')
+  const maxMergeGapField = readSpecField(opts, 'maxMergeGapBytes', 'options');
+  const maxMergeGapBytes = maxMergeGapField !== undefined
+    ? requireNonNegativeInt(maxMergeGapField, 'maxMergeGapBytes')
     : 0;
-
-  const overflowPolicy = options.overflowPolicy || 'count';
-  if (overflowPolicy !== 'count' && overflowPolicy !== 'grow') {
-    throw new RangeError(`overflowPolicy must be 'count' or 'grow', got ${String(overflowPolicy)}`);
-  }
 
   let requiredCapacity = capacitySlots;
   for (const entry of entries) {
@@ -1065,9 +1664,9 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
       continue;
     }
 
-    const entryStride = resolveSpecEntryStride(entry.spec, options);
+    const entryStride = resolveSpecEntryStride(entry.spec, opts);
     if (entryStride > slotSpan) {
-      throw new RangeError(`slotSpan ${slotSpan} is smaller than instance stride ${entryStride} for nodeKey ${String(entry.nodeKey)}; increase slotSpan or reduce stride`);
+      throw new RangeError(`slotSpan ${slotSpan} is smaller than instance stride ${entryStride} for nodeKey ${safeDescribeValue(entry.nodeKey)}; increase slotSpan or reduce stride`);
     }
     if (defaultStride === null) defaultStride = entryStride;
     else if (defaultStride !== entryStride) defaultStride = -1;
@@ -1076,7 +1675,15 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
     slotToNodeKey.set(slot, entry.nodeKey);
     slotMap.set(entry.nodeKey, slot);
 
-    const patches = computeSoaFieldPatches(soa, entry.soaIndex, entry.spec, { stride: entryStride, defaultProgramFamily: options.defaultProgramFamily, programFamily: options.programFamily });
+    let defaultFamily;
+    let optFamily;
+    try {
+      defaultFamily = opts.defaultProgramFamily;
+      optFamily = opts.programFamily;
+    } catch {
+      throw new RangeError('options: failed to read programFamily/defaultProgramFamily');
+    }
+    const patches = computeSoaFieldPatches(soa, entry.soaIndex, entry.spec, { stride: entryStride, defaultProgramFamily: defaultFamily, programFamily: optFamily });
     const slotByteBase = slot * slotSpan;
     let slotDirty = perSlotDirty.get(slot) || null;
     let slotChangedNow = false;
@@ -1114,11 +1721,13 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   }
 
   const dirtyRangesBySlot = mergeSlotDirtyIntervals(perSlotDirty, maxMergeGapBytes);
+  const mergeGapField = readSpecField(opts, 'mergeGapBytes', 'options');
+  const alignField = readSpecField(opts, 'alignBytes', 'options');
   const poolByteRanges = buildPoolByteRangesFromSlotRanges(dirtyRangesBySlot, {
     slotSpan,
     poolByteOffset,
-    mergeGapBytes: options.mergeGapBytes !== undefined ? options.mergeGapBytes : 0,
-    alignBytes: options.alignBytes !== undefined ? options.alignBytes : 4,
+    mergeGapBytes: mergeGapField !== undefined ? mergeGapField : 0,
+    alignBytes: alignField !== undefined ? alignField : 4,
   });
 
   let dirtyBytes = 0;
@@ -1133,9 +1742,10 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
     .filter((s) => Number.isInteger(s) && s >= 0);
   const overflowKeys = allOverflowEntries.map((e) => e.nodeKey);
 
-  const resolvedStride = options.stride !== undefined
-    ? requirePositiveInt(options.stride, 'options.stride')
-    : (defaultStride !== null && defaultStride > 0 ? defaultStride : resolveInstanceStride(resolveSpecProgramFamilyInput({}, options)));
+  const resolvedOptStride = readSpecField(opts, 'stride', 'options');
+  const resolvedStride = resolvedOptStride !== undefined
+    ? requirePositiveInt(resolvedOptStride, 'options.stride')
+    : (defaultStride !== null && defaultStride > 0 ? defaultStride : resolveInstanceStride(resolveSpecProgramFamilyInput({}, opts)));
 
   return {
     poolF32,

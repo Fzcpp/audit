@@ -15,7 +15,7 @@ import {
   TEXT_SLOT_RECORD_BYTES,
   AirFormatError,
 } from '../air-contracts/abi.mjs';
-import { airError, AIR_ERROR_CODES } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, isAirFormatError } from './errors.mjs';
 import { toByteView, encodeUtf8, decodeUtf8, encodeStrings, decodeStrings } from './strings.mjs';
 
 export const LAYOUT_INIT_RECORD_BYTES = 16;
@@ -38,7 +38,16 @@ function safeDescribe(value) {
   try {
     return String(value);
   } catch {
-    return '(unprintable value)';
+    // Hostile coercion (throwing toString/valueOf/Symbol.toPrimitive, or a
+    // null-prototype object with no conversion at all): the intrinsic tag
+    // still names well-behaved objects. Only an object whose tag also
+    // throws (revoked proxy, hostile Symbol.toStringTag) is genuinely
+    // unprintable.
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '(unprintable value)';
+    }
   }
 }
 
@@ -128,7 +137,7 @@ function viewOf(bytes, label) {
   try {
     return toByteView(bytes, label);
   } catch (err) {
-    if (err instanceof AirFormatError) throw err;
+    if (isAirFormatError(err)) throw err;
     throw airError(AIR_ERROR_CODES.BAD_INPUT, `${label} could not be read: ${safeErrorMessage(err)}`);
   }
 }
@@ -363,7 +372,7 @@ export function encodeResources(input) {
   try {
     blob = blobRaw === undefined || blobRaw === null ? new Uint8Array(0) : toByteView(blobRaw, 'resources blob');
   } catch (err) {
-    if (err instanceof AirFormatError) throw err;
+    if (isAirFormatError(err)) throw err;
     throw airError(AIR_ERROR_CODES.BAD_INPUT, `resources blob could not be read: ${safeErrorMessage(err)}`);
   }
   const count = descriptors.length;
