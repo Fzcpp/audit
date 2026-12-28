@@ -2516,9 +2516,13 @@ test('M1468 Rust typed_style_v2 cross-check: emitted word indices and semantics 
   // The Rust decoder reads layout words 0..85 and never reads paint/ref/reserved words for layout;
   // reserved 120..127 must be zero and every emitted record satisfies that.
   assert.ok(/pub fn style_from_typed_words/.test(STYLE_RS_TEXT));
-  const decoderStart = STYLE_RS_TEXT.indexOf('pub fn style_from_typed_words');
-  const decoderEnd = STYLE_RS_TEXT.indexOf('\n}\n', decoderStart);
-  assert.ok(decoderStart > 0 && decoderEnd > decoderStart);
+  // M-PHASE-C：解码主体拆到 typed_style_builder，style_from_typed_words 为其薄封装；
+  // 跨两函数截取，保持全部字段/token 覆盖断言强度不变。
+  const builderStart = STYLE_RS_TEXT.indexOf('fn typed_style_builder');
+  const styleFnStart = STYLE_RS_TEXT.indexOf('pub fn style_from_typed_words');
+  const decoderStart = builderStart > 0 && styleFnStart > builderStart ? builderStart : styleFnStart;
+  const decoderEnd = STYLE_RS_TEXT.indexOf('\n}\n', styleFnStart);
+  assert.ok(decoderStart > 0 && styleFnStart > 0 && decoderEnd > styleFnStart);
   const decoderBody = STYLE_RS_TEXT.slice(decoderStart, decoderEnd);
   for (const token of [
     'TYPED_STYLE_WORD_SCHEMA_REV',

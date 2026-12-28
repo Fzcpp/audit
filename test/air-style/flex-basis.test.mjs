@@ -11,6 +11,7 @@ import {
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import '../air-layout/wasm-default.mjs';
 import { STYLE_STRIDE_U32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
