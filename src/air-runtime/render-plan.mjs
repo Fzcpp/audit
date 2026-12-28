@@ -147,15 +147,22 @@
  *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
  *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
  *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
- *   - `textOverflow` (M850): normalized keyword `'clip' | 'ellipsis' | null` from the plain style fields
- *     `textOverflow` / `text-overflow` (the 80-word StyleRecord has no slot). When the layout box handed
- *     to `layoutOf` flags `ellipsis` (M740/M790: a nowrap line already truncated by the layout measurer)
- *     and the effective style does not allow soft wrapping, glyph emission keeps only the longest glyph
- *     prefix ending at the layout content right edge (`contentW` channel, else the box right edge, also
- *     bounded by the active clip) and reuses the first dropped glyph's atlas UVs/page for a trailing
- *     U+2026 quad; if even the ellipsis glyph does not fit, the run paints nothing. Truncated glyph
- *     items and their `textRuns` mirror carry the truncated text plus `ellipsis: true`. Without a
- *     flagged layout box the run paints in full (legacy path); multi-run text nodes ellipsize per run.
+ *   - `textOverflow` (M850/M1439): normalized keyword `'clip' | 'ellipsis' | null` from the plain style
+ *     fields `textOverflow` / `text-overflow` (the 80-word StyleRecord has no slot). When the layout box
+ *     handed to `layoutOf` flags `ellipsis` (M740/M790: a nowrap line already truncated by the layout
+ *     measurer) and the effective style does not allow soft wrapping, glyph emission keeps only the
+ *     longest glyph prefix whose PEN advance plus the U+2026 advance fits the layout content right edge
+ *     (`contentW` channel, else the box right edge, also bounded by the active clip). Pen positions come
+ *     from consecutive glyph cell x differences, so the per-glyph cell bearing padding never counts as
+ *     advance; the layout's own `ellipsisText` prefix wins when it is a literal prefix of the run. The
+ *     trailing ellipsis quad is the genuine U+2026 glyph (atlas UVs/page/color + pen advance) resolved
+ *     per font style once per plan by shaping a synthetic `'……'` text node through the text provider
+ *     (same pattern as pseudo content; the runtime provider rasterizes U+2026 into the atlas on
+ *     demand). A U+2026 glyph already present in the run is reused (never a second one), and
+ *     codePoint-less provider quads fall back to the legacy first-overflowing-glyph UV proxy. If even
+ *     the ellipsis glyph does not fit, the run paints nothing. Truncated glyph items and their
+ *     `textRuns` mirror carry the truncated text plus `ellipsis: true`. Without a flagged layout box
+ *     the run paints in full (legacy path); multi-run text nodes ellipsize per run.
  *   - `textDecoration` (M850): normalized record `{ lines, style, color, thickness, offset }` parsed from
  *     the `text-decoration` shorthand or the `textDecorationLine` / `textDecorationStyle` /
  *     `textDecorationColor` / `textDecorationThickness` / `textUnderlineOffset` longhands (plain style
@@ -1861,6 +1868,11 @@ export function backdropBlurFromFilterChain(chain) {
 }
 
 const ELLIPSIS_CHAR = '…';
+const ELLIPSIS_CODE_POINT = 0x2026;
+const ELLIPSIS_PROBE_TEXT = `${ELLIPSIS_CHAR}${ELLIPSIS_CHAR}`;
+// M1439: negative synthetic node id for the per-plan U+2026 provider probe, so it can never collide
+// with a real node id.
+const ELLIPSIS_PROBE_NODE_ID = -123456789;
 const TEXT_DECORATION_LINES = Object.freeze(['underline', 'overline', 'line-through', 'blink']);
 const TEXT_DECORATION_STYLES = Object.freeze(['solid', 'double', 'dotted', 'dashed', 'wavy']);
 // `text-overflow` keyword extraction (M850), mirroring air-layout M740/M790: accepts a bare keyword
@@ -6007,14 +6019,16 @@ function scaledTextShadows(layers, opacity) {
 
 const TEXT_PAINT_EPS = 0.01;
 
-// M850: full layout-box metrics for one node (rect already normalized by getLayoutRect, plus
-// the content-width channel and the M740 ellipsis flag), read from the raw `layoutOf` result.
+// M850/M1439: full layout-box metrics for one node (rect already normalized by getLayoutRect, plus
+// the content-width channel, the M740 ellipsis flag and the M740 layout-chosen ellipsisText), read
+// from the raw `layoutOf` result. `ellipsisText` is only consulted for ellipsis boxes.
 function normalizeLayoutBoxMetrics(raw) {
   const rect = normalizeRect(raw);
   if (!rect) return null;
   let contentW = null;
   let contentX = null;
   let ellipsis = false;
+  let ellipsisText = null;
   try {
     if (raw && typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
       if (raw.contentW !== undefined) {
@@ -6026,70 +6040,204 @@ function normalizeLayoutBoxMetrics(raw) {
         if (Number.isFinite(value)) contentX = value;
       }
       ellipsis = raw.ellipsis === true;
+      if (ellipsis || typeof raw.ellipsisText === 'string') {
+        if (typeof raw.ellipsisText === 'string') {
+          ellipsisText = raw.ellipsisText;
+        } else if (raw.lines && raw.lines[0] && typeof raw.lines[0].text === 'string') {
+          ellipsisText = raw.lines[0].text;
+        }
+      }
     }
   } catch (_e) {
     contentW = null;
     contentX = null;
     ellipsis = false;
+    ellipsisText = null;
   }
-  return { rect, contentW, contentX, ellipsis };
+  return { rect, contentW, contentX, ellipsis, ellipsisText };
 }
 
-// M850: cut one normalized run's glyphs at a layout-space right edge (the ellipsized layout
-// line's content right edge), mirroring M740's fit rule: the painted text is the longest
-// prefix whose width PLUS the ellipsis advance fits the edge. The ellipsis advance/Raster
-// proxy is the first overflowing glyph's quad (render-plan owns no glyph rasterizer, so a
-// dedicated U+2026 atlas entry is a runtime/air-font follow-up); the appended U+2026 quad
-// reuses that glyph's UVs/page/color at the prefix end. When even the ellipsis alone does
-// not fit, nothing paints. Untruncated runs pass through by reference.
-function truncateRunGlyphs(run, rightEdge) {
+// M850/M1439: cut one normalized run's glyphs at a layout-space right edge (the ellipsized layout
+// line's content right edge), mirroring M740's fit rule: the painted text is the longest prefix whose
+// PEN width plus the U+2026 advance fits the edge. Pen positions come from consecutive glyph cell x
+// differences, so the uniform per-glyph cell bearing padding (cell width = advance + 2*padding) never
+// counts as advance and the fit matches layout's measured prefix. The trailing quad is the real
+// U+2026 glyph resolved by `resolveEllipsis` (atlas UVs/page/color + pen advance measured from a
+// synthetic "……" provider probe or from a U+2026 already in the run); when no real glyph is available
+// (codePoint-less provider quads) the first cell-overflowing glyph is reused as a legacy UV proxy.
+// `ellipsisText` (the layout-chosen M740 ellipsis text) pins the prefix when it is a literal prefix of
+// the run. A run already ending in U+2026 keeps its glyphs (never a second ellipsis). When even the
+// ellipsis alone does not fit, nothing paints. Untruncated runs pass through by reference.
+function truncateRunGlyphs(run, rightEdge, resolveEllipsis, ellipsisText) {
   if (!run || !Array.isArray(run.glyphs) || run.glyphs.length === 0 || !Number.isFinite(rightEdge)) {
     return { run, truncated: false };
   }
+  const glyphs = run.glyphs;
+  const chars = Array.from(typeof run.text === 'string' ? run.text : '');
+  const anchor = glyphs[0].rect.x;
+  const penOriginX = run.rect && Number.isFinite(run.rect.x) ? run.rect.x : anchor;
+  const penOriginY = run.rect && Number.isFinite(run.rect.y) ? run.rect.y : glyphs[0].rect.y;
+  // Pen advance of the first `count` glyphs relative to glyph 0's cell: consecutive cell x
+  // differences cancel the uniform cell bearing (penOffsetX = -padding), so this equals the layout
+  // pen position. For the full run the last cell edge is the only available estimate.
+  const penRight = (count) => {
+    if (count <= 0) return 0;
+    if (count < glyphs.length) return glyphs[count].rect.x - anchor;
+    const last = glyphs[glyphs.length - 1];
+    return last.rect.x + last.rect.w - anchor;
+  };
+  let ellipsisResolved = false;
+  let ellipsisInfo = null;
+  const getEllipsis = () => {
+    if (!ellipsisResolved) {
+      ellipsisResolved = true;
+      try {
+        ellipsisInfo = typeof resolveEllipsis === 'function' ? resolveEllipsis() : null;
+      } catch (_ellipsisError) {
+        ellipsisInfo = null;
+      }
+    }
+    return ellipsisInfo;
+  };
+  const ellipsisDescriptor = () => {
+    const info = getEllipsis();
+    if (!info || typeof info !== 'object') return null;
+    let descriptor = null;
+    if (info.alreadyPresent === true && info.glyph && info.glyph.rect) {
+      const g = info.glyph;
+      const index = Number.isInteger(info.index) ? info.index : -1;
+      descriptor = {
+        uvs: g.uvs,
+        textureRef: g.textureRef,
+        color: g.color,
+        textFillColor: g.textFillColor,
+        textStroke: g.textStroke,
+        rect: {
+          x: g.rect.x - (penOriginX + (index >= 0 ? penRight(index) : 0)),
+          y: g.rect.y - penOriginY,
+          w: g.rect.w,
+          h: g.rect.h,
+        },
+        advance: info.advance,
+      };
+    } else if (info.rect && typeof info.rect === 'object') {
+      descriptor = info;
+    }
+    if (!descriptor || !descriptor.rect) return null;
+    const uvsOk = Array.isArray(descriptor.uvs) && descriptor.uvs.length === 4
+      && descriptor.uvs.every((v) => Number.isFinite(v));
+    const pageOk = typeof descriptor.textureRef === 'number' && Number.isFinite(descriptor.textureRef)
+      && descriptor.textureRef >= 0;
+    const advanceOk = typeof descriptor.advance === 'number' && Number.isFinite(descriptor.advance)
+      && descriptor.advance > 0;
+    if (!uvsOk || !pageOk || !advanceOk || !(descriptor.rect.w > 0) || !(descriptor.rect.h > 0)) return null;
+    return descriptor;
+  };
+
+  // Provider already shaped an ellipsized line: keep the run's real glyphs by reference when the
+  // U+2026 glyph ends within the edge (text ending in a literal ellipsis that still overflows falls
+  // through to normal truncation below).
+  if (glyphCodePointOf(glyphs[glyphs.length - 1]) === ELLIPSIS_CODE_POINT) {
+    const info = getEllipsis();
+    const existingAdvance = info && typeof info.advance === 'number' && Number.isFinite(info.advance) && info.advance > 0
+      ? info.advance
+      : null;
+    if (existingAdvance === null) return { run, truncated: true };
+    const penEnd = penOriginX + penRight(glyphs.length - 1) + existingAdvance;
+    if (penEnd <= rightEdge + TEXT_PAINT_EPS) return { run, truncated: true };
+  }
+
+  // Pen-based overflow: the first glyph whose pen right passes the edge (cell bearing padding is not
+  // advance, so a cell that pokes past the edge by its trailing padding does not truncate early).
   let overflowIndex = -1;
-  for (let i = 0; i < run.glyphs.length; i++) {
-    const glyph = run.glyphs[i];
-    if (glyph.rect.x + glyph.rect.w > rightEdge + TEXT_PAINT_EPS) {
+  for (let i = 0; i < glyphs.length; i += 1) {
+    if (penOriginX + penRight(i + 1) > rightEdge + TEXT_PAINT_EPS) {
       overflowIndex = i;
       break;
     }
   }
   if (overflowIndex < 0) return { run, truncated: false };
-  const chars = Array.from(typeof run.text === 'string' ? run.text : '');
-  const ellipsisGlyph = run.glyphs[overflowIndex];
-  const ellipsisAdvance = ellipsisGlyph.rect.w;
-  let prefixCount = overflowIndex;
-  const prefixEndOf = (count) => (count === 0
-    ? run.glyphs[0].rect.x
-    : run.glyphs[count - 1].rect.x + run.glyphs[count - 1].rect.w);
-  while (prefixCount > 0 && prefixEndOf(prefixCount) + ellipsisAdvance > rightEdge + TEXT_PAINT_EPS) {
-    prefixCount -= 1;
+
+  const descriptor = ellipsisDescriptor();
+  let ellipsisAdvance = descriptor ? descriptor.advance : 0;
+  let legacyGlyph = null;
+  if (!descriptor) {
+    // Legacy UV proxy when the provider exposes no glyph code points: first glyph whose padded cell
+    // passes the edge (the M850 stub-provider contract).
+    let legacyIndex = -1;
+    for (let i = 0; i < glyphs.length; i += 1) {
+      const rect = glyphs[i].rect;
+      if (rect.x + rect.w > rightEdge + TEXT_PAINT_EPS) {
+        legacyIndex = i;
+        break;
+      }
+    }
+    if (legacyIndex < 0) legacyIndex = overflowIndex;
+    legacyGlyph = glyphs[legacyIndex] || glyphs[glyphs.length - 1];
+    ellipsisAdvance = legacyGlyph.rect.w;
   }
-  const prefixEnd = prefixEndOf(prefixCount);
-  const fits = prefixEnd + ellipsisAdvance <= rightEdge + TEXT_PAINT_EPS;
-  if (!fits) {
+  const fitsWith = (count) => penOriginX + penRight(count) + ellipsisAdvance <= rightEdge + TEXT_PAINT_EPS;
+  if (!fitsWith(0)) {
     return { run: { ...run, glyphs: [], text: '', glyphCount: 0 }, truncated: true };
   }
-  const glyphs = [...run.glyphs.slice(0, prefixCount), {
-    rect: {
-      x: prefixEnd,
-      y: ellipsisGlyph.rect.y,
-      w: ellipsisAdvance,
-      h: ellipsisGlyph.rect.h,
-    },
-    uvs: ellipsisGlyph.uvs,
-    textureRef: ellipsisGlyph.textureRef,
-    color: ellipsisGlyph.color,
-    textFillColor: ellipsisGlyph.textFillColor,
-    textStroke: ellipsisGlyph.textStroke,
-    textDecoration: undefined,
-  }];
+  let prefixCount = 0;
+  for (let k = 1; k <= glyphs.length; k += 1) {
+    if (!fitsWith(k)) break;
+    prefixCount = k;
+  }
+  // Layout's own ellipsisText (M740) pins the painted prefix when it is a literal prefix of this run.
+  if (typeof ellipsisText === 'string' && ellipsisText.length > 0) {
+    const layoutChars = Array.from(ellipsisText);
+    if (layoutChars[layoutChars.length - 1] === ELLIPSIS_CHAR) {
+      const layoutPrefix = layoutChars.slice(0, -1);
+      let matches = layoutPrefix.length <= glyphs.length;
+      for (let i = 0; matches && i < layoutPrefix.length; i += 1) {
+        if (chars[i] !== layoutPrefix[i]) matches = false;
+      }
+      if (matches && fitsWith(layoutPrefix.length)) prefixCount = layoutPrefix.length;
+    }
+  }
+  const ellipsisX = anchor + penRight(prefixCount);
+  let appended;
+  if (descriptor) {
+    appended = {
+      rect: {
+        x: ellipsisX,
+        y: Number.isFinite(descriptor.rect.y) ? penOriginY + descriptor.rect.y : glyphs[0].rect.y,
+        w: descriptor.rect.w,
+        h: descriptor.rect.h,
+      },
+      uvs: descriptor.uvs,
+      textureRef: descriptor.textureRef,
+      color: descriptor.color,
+      textFillColor: descriptor.textFillColor,
+      textStroke: descriptor.textStroke,
+      textDecoration: undefined,
+      codePoint: ELLIPSIS_CODE_POINT,
+    };
+  } else {
+    appended = {
+      rect: {
+        x: ellipsisX,
+        y: legacyGlyph.rect.y,
+        w: legacyGlyph.rect.w,
+        h: legacyGlyph.rect.h,
+      },
+      uvs: legacyGlyph.uvs,
+      textureRef: legacyGlyph.textureRef,
+      color: legacyGlyph.color,
+      textFillColor: legacyGlyph.textFillColor,
+      textStroke: legacyGlyph.textStroke,
+      textDecoration: undefined,
+    };
+  }
+  const outGlyphs = [...glyphs.slice(0, prefixCount), appended];
   return {
     run: {
       ...run,
-      glyphs,
+      glyphs: outGlyphs,
       text: chars.slice(0, prefixCount).join('') + ELLIPSIS_CHAR,
-      glyphCount: glyphs.length,
+      glyphCount: outGlyphs.length,
     },
     truncated: true,
   };
@@ -6349,6 +6497,16 @@ function normalizeGlyph(raw) {
   let uvs = uvRaw !== null ? normalizeUv(uvRaw) : null;
   if (!uvs && raw.u0 !== undefined) uvs = normalizeUv([raw.u0, raw.v0, raw.u1, raw.v1]);
   const textureRef = firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]);
+  // M1439: preserve the glyph's code point (M514 quads carry non-enumerable `codePoint`, legacy
+  // records may use `cp` / `char` / `charCode`) so paint can recognize a real U+2026 glyph.
+  const rawCodePoint = raw.codePoint !== undefined ? raw.codePoint : raw.cp;
+  const codePoint = typeof rawCodePoint === 'number' && Number.isFinite(rawCodePoint)
+    ? rawCodePoint
+    : (typeof rawCodePoint === 'string' && rawCodePoint.length > 0 && Number.isFinite(Number(rawCodePoint))
+      ? Number(rawCodePoint)
+      : undefined);
+  const char = typeof raw.char === 'string' && raw.char.length > 0 ? raw.char : undefined;
+  const charCode = typeof raw.charCode === 'number' && Number.isFinite(raw.charCode) ? raw.charCode : undefined;
   return {
     rect,
     uvs,
@@ -6361,6 +6519,9 @@ function normalizeGlyph(raw) {
     textDecoration: textDecorationSourceValue(raw),
     // M871: declared selected flag (undefined when the glyph declares nothing).
     selection: selectionFlagOf(raw),
+    ...(codePoint !== undefined ? { codePoint } : null),
+    ...(char !== undefined ? { char } : null),
+    ...(charCode !== undefined ? { charCode } : null),
   };
 }
 
@@ -6448,6 +6609,8 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
         uvs: explicitUvs,
         textureRef: pageRef,
         color: g.color,
+        ...(cp !== undefined ? { codePoint: cp } : null),
+        ...(typeof g.char === 'string' && g.char.length > 0 ? { char: g.char } : null),
         ...(glyphFlag !== undefined ? { selected: glyphFlag } : null),
       });
       if (!normalized) continue;
@@ -7114,6 +7277,7 @@ export function buildRenderPlan(input = {}) {
   const layoutCache = new Map();
   const layoutRawCache = new Map();
   const layoutMetricsCache = new Map();
+  const ellipsisGlyphMemo = new Map();
   const boxExtrasCache = new Map();
   const backgroundLayersCache = new Map();
   const pseudoBackgroundLayersCache = new Map();
@@ -7419,6 +7583,117 @@ export function buildRenderPlan(input = {}) {
     } catch (_layoutError) {
       return null;
     }
+  }
+
+  // M1439: style signature for the per-plan U+2026 probe memo (font face + size + tracking).
+  function ellipsisFontSignature(style) {
+    const s = style && typeof style === 'object' ? style : {};
+    let family = '';
+    if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) {
+      family = s.fontFamilyList.filter((name) => typeof name === 'string').join(',');
+    } else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss !== '') {
+      family = s.fontFamilyCss;
+    } else if (typeof s.fontFamily === 'string') {
+      family = s.fontFamily;
+    }
+    const size = Number.isFinite(Number(s.fontSize)) ? Number(s.fontSize) : '';
+    const weight = Number.isFinite(Number(s.fontWeight)) ? Number(s.fontWeight) : '';
+    const fontStyle = typeof s.fontStyle === 'string' ? s.fontStyle : '';
+    const spacing = Number.isFinite(Number(s.letterSpacing)) ? Number(s.letterSpacing) : 0;
+    return `${family}|${size}|${weight}|${fontStyle}|${spacing}`;
+  }
+
+  // M1439: shape a synthetic "……" text node through the text provider (same parentless nodeType:3
+  // pattern emitPseudoContent uses) to get the real U+2026 atlas cell: UVs/page/shape from the first
+  // ellipsis quad and the pen advance from the two ellipsis pen positions (bearing offsets cancel and
+  // letter-spacing between the two ellipsis glyphs is included exactly like layout's measure).
+  // Memoized per font style per plan (null cached too, so a stub provider without code points is
+  // probed once and the legacy UV-proxy fallback stays in effect).
+  function probeEllipsisGlyph(providerFn, providerCtx, style) {
+    const key = ellipsisFontSignature(style);
+    if (ellipsisGlyphMemo.has(key)) return ellipsisGlyphMemo.get(key);
+    let descriptor = null;
+    try {
+      if (typeof providerFn === 'function' && providerCtx && typeof providerCtx === 'object') {
+        const synthetic = {
+          nodeId: ELLIPSIS_PROBE_NODE_ID,
+          nodeType: 3,
+          tagName: '#TEXT',
+          textContent: ELLIPSIS_PROBE_TEXT,
+          childNodes: [],
+        };
+        const rect = providerCtx.rect && typeof providerCtx.rect === 'object' ? providerCtx.rect : null;
+        const probeCtx = { ...providerCtx, node: synthetic };
+        const raw = providerFn(synthetic, probeCtx);
+        if (raw !== null && raw !== undefined) {
+          const probeRuns = normalizeTextRuns(synthetic, raw, rect);
+          const probeGlyphs = [];
+          for (const probeRun of probeRuns) {
+            if (probeRun && Array.isArray(probeRun.glyphs)) {
+              for (const glyph of probeRun.glyphs) probeGlyphs.push(glyph);
+            }
+          }
+          if (probeGlyphs.length >= 2) {
+            const first = probeGlyphs[0];
+            const second = probeGlyphs[1];
+            const advance = second.rect.x - first.rect.x;
+            const uvsOk = Array.isArray(first.uvs) && first.uvs.length === 4
+              && first.uvs.every((v) => Number.isFinite(v));
+            const pageOk = typeof first.textureRef === 'number' && Number.isFinite(first.textureRef)
+              && first.textureRef >= 0;
+            if (glyphCodePointOf(first) === ELLIPSIS_CODE_POINT && uvsOk && pageOk
+              && Number.isFinite(advance) && advance > 0
+              && first.rect.w > 0 && first.rect.h > 0) {
+              const originX = rect && Number.isFinite(rect.x) ? rect.x : 0;
+              const originY = rect && Number.isFinite(rect.y) ? rect.y : 0;
+              descriptor = {
+                uvs: first.uvs,
+                textureRef: first.textureRef,
+                color: first.color,
+                textFillColor: first.textFillColor,
+                textStroke: first.textStroke,
+                rect: {
+                  x: first.rect.x - originX,
+                  y: first.rect.y - originY,
+                  w: first.rect.w,
+                  h: first.rect.h,
+                },
+                advance,
+              };
+            }
+          }
+        }
+      }
+    } catch (_ellipsisProbeError) {
+      descriptor = null;
+    }
+    ellipsisGlyphMemo.set(key, descriptor);
+    return descriptor;
+  }
+
+  // M1439: resolve the U+2026 glyph for one truncated run. A U+2026 already present in the run
+  // (prefer the last one — the provider already shaped an ellipsized line) is returned as
+  // `{ glyph, advance, alreadyPresent: true }`; otherwise the memoized "……" probe descriptor (or
+  // null when the provider exposes no U+2026 quad).
+  function resolveEllipsisGlyph(run, providerFn, providerCtx, style) {
+    const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : null;
+    if (glyphs) {
+      for (let i = glyphs.length - 1; i >= 0; i -= 1) {
+        const glyph = glyphs[i];
+        if (glyphCodePointOf(glyph) !== ELLIPSIS_CODE_POINT) continue;
+        let advance = null;
+        if (i + 1 < glyphs.length) {
+          const delta = glyphs[i + 1].rect.x - glyph.rect.x;
+          if (Number.isFinite(delta) && delta > 0) advance = delta;
+        }
+        if (advance === null) {
+          const probe = probeEllipsisGlyph(providerFn, providerCtx, style);
+          advance = probe ? probe.advance : null;
+        }
+        return { glyph, advance, alreadyPresent: true, index: i };
+      }
+    }
+    return probeEllipsisGlyph(providerFn, providerCtx, style);
   }
 
   // M850: emit the BOX bars for one run's text decoration after its glyphs. Bars paint in
@@ -9341,8 +9616,16 @@ export function buildRenderPlan(input = {}) {
         return edge;
       })()
       : null;
+    const ellipsisText = ellipsisEdge !== null && layoutMetrics ? layoutMetrics.ellipsisText : null;
     for (const rawRun of runs) {
-      const cut = ellipsisEdge !== null ? truncateRunGlyphs(rawRun, ellipsisEdge) : { run: rawRun, truncated: false };
+      const cut = ellipsisEdge !== null
+        ? truncateRunGlyphs(
+          rawRun,
+          ellipsisEdge,
+          () => resolveEllipsisGlyph(rawRun, provider, providerCtx, effectiveStyle),
+          ellipsisText,
+        )
+        : { run: rawRun, truncated: false };
       const run = cut.run;
       const runRectScreen = toScreenRect(run.rect, viewport);
       if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;

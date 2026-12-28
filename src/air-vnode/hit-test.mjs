@@ -33,6 +33,15 @@ import {
   AUX_NONE, DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32,
   STYLE_U32, VISIBILITY, readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/index.mjs';
+import {
+  applyCssTransformMatrix,
+  composeCssTransformMatrix,
+  invertCssTransformMatrix,
+  isIdentityCssTransformMatrix,
+  normalizeCssTransformMatrix,
+  readCssStyleTransform,
+  transformCssRectAabb,
+} from '../air-contracts/transform-parse.mjs';
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const DET_EPS = 1e-12;
@@ -435,398 +444,55 @@ function safeStyleOf(node) {
   }
 }
 
-// ---- 2D transform（与 air-input/transform.mjs 同口径的本地子集）----
-function cleanZero(v) { return v === 0 ? 0 : v; }
-function mulSix(m1, m2) {
-  return [
-    cleanZero(m1[0] * m2[0] + m1[2] * m2[1]),
-    cleanZero(m1[1] * m2[0] + m1[3] * m2[1]),
-    cleanZero(m1[0] * m2[2] + m1[2] * m2[3]),
-    cleanZero(m1[1] * m2[2] + m1[3] * m2[3]),
-    cleanZero(m1[0] * m2[4] + m1[2] * m2[5] + m1[4]),
-    cleanZero(m1[1] * m2[4] + m1[3] * m2[5] + m1[5]),
-  ];
-}
-const ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?$/i;
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|vw|vh|%)?$/i;
-function parseAngleDeg(raw) {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  if (typeof raw !== 'string') return null;
-  const m = ANGLE_RE.exec(raw.trim());
-  if (!m) return null;
-  const v = Number(m[1]);
-  if (!Number.isFinite(v)) return null;
-  const unit = (m[2] || 'deg').toLowerCase();
-  if (unit === 'deg') return v;
-  if (unit === 'rad') return (v * 180) / Math.PI;
-  if (unit === 'grad') return v * 0.9;
-  if (unit === 'turn') return v * 360;
-  return null;
-}
-function parseLengthPx(raw, axis, box) {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  if (typeof raw !== 'string') return null;
-  const m = LENGTH_RE.exec(raw.trim());
-  if (!m) return null;
-  const v = Number(m[1]);
-  if (!Number.isFinite(v)) return null;
-  const unit = (m[2] || 'px').toLowerCase();
-  if (unit === 'px') return v;
-  if (unit === '%') {
-    const base = axis === 'y' ? (box ? box.height : 0) : (box ? box.width : 0);
-    return (v * (Number.isFinite(base) ? base : 0)) / 100;
-  }
-  if (unit === 'em' || unit === 'rem') return v * 16;
-  return null;
-}
-function parseScaleFactor(raw) {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  if (s === '') return null;
-  if (s.endsWith('%')) {
-    const n = Number(s.slice(0, -1));
-    return Number.isFinite(n) ? n / 100 : null;
-  }
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
-}
-function transformFnMatrix(fn, args, box) {
-  if (fn === 'translate' || fn === 'translatex' || fn === 'translatey') {
-    if (fn === 'translate' ? (args.length < 1 || args.length > 2) : args.length !== 1) return null;
-    const txRaw = fn === 'translatey' ? 0 : args[0];
-    const tyRaw = fn === 'translate' ? (args.length > 1 ? args[1] : 0) : (fn === 'translatey' ? args[0] : 0);
-    const tx = parseLengthPx(txRaw, 'x', box);
-    const ty = parseLengthPx(tyRaw, 'y', box);
-    if (tx === null || ty === null) return null;
-    return [1, 0, 0, 1, tx, ty];
-  }
-  if (fn === 'scale' || fn === 'scalex' || fn === 'scaley') {
-    if (fn === 'scale' ? (args.length < 1 || args.length > 2) : args.length !== 1) return null;
-    const sx = parseScaleFactor(fn === 'scaley' ? 1 : args[0]);
-    const sy = parseScaleFactor(fn === 'scalex' ? 1 : (args.length > 1 ? args[1] : args[0]));
-    if (sx === null || sy === null) return null;
-    return [sx, 0, 0, sy, 0, 0];
-  }
-  if (fn === 'rotate') {
-    if (args.length !== 1) return null;
-    const deg = parseAngleDeg(args[0]);
-    if (deg === null) return null;
-    const rad = (deg * Math.PI) / 180;
-    const cos = Math.cos(rad); const sin = Math.sin(rad);
-    return [cos, sin, -sin, cos, 0, 0];
-  }
-  if (fn === 'skew' || fn === 'skewx' || fn === 'skewy') {
-    if (fn === 'skew' ? (args.length < 1 || args.length > 2) : args.length !== 1) return null;
-    let ax = 0; let ay = 0;
-    if (fn === 'skew') {
-      ax = parseAngleDeg(args[0]);
-      ay = args.length > 1 ? parseAngleDeg(args[1]) : 0;
-    } else if (fn === 'skewx') {
-      ax = parseAngleDeg(args[0]);
-    } else {
-      ay = parseAngleDeg(args[0]);
-    }
-    if (ax === null || ay === null) return null;
-    return [1, Math.tan((ay * Math.PI) / 180), Math.tan((ax * Math.PI) / 180), 1, 0, 0];
-  }
-  if (fn === 'matrix') {
-    if (args.length !== 6) return null;
-    const nums = args.map((a) => (typeof a === 'number' ? a : Number(String(a).trim())));
-    if (nums.some((n) => !Number.isFinite(n))) return null;
-    return nums.map(cleanZero);
-  }
-  return null;
-}
-function parseTransformString(text, box) {
-  const s = String(text).trim();
-  if (s === '' || s.toLowerCase() === 'none') return null;
-  let combined = IDENTITY.slice();
-  let pos = 0;
-  let consumed = 0;
-  while (pos < s.length) {
-    while (pos < s.length && /[\s,]/.test(s[pos])) pos += 1;
-    if (pos >= s.length) break;
-    const m = /^([a-zA-Z]+)\s*\(/.exec(s.slice(pos));
-    if (!m) return null;
-    const fn = m[1].toLowerCase();
-    const open = pos + m[0].length;
-    let depth = 1;
-    let i = open;
-    while (i < s.length && depth > 0) {
-      if (s[i] === '(') depth += 1;
-      else if (s[i] === ')') depth -= 1;
-      i += 1;
-    }
-    if (depth !== 0) return null;
-    const argsRaw = s.slice(open, i - 1);
-    pos = i;
-    consumed += 1;
-    if (argsRaw.includes('(') || argsRaw.includes(')')) return null;
-    const args = argsRaw.split(/[\s,]+/).filter((a) => a !== '');
-    const fm = transformFnMatrix(fn, args, box);
-    if (!fm) return null;
-    combined = mulSix(combined, fm);
-  }
-  if (consumed === 0) return null;
-  return combined.map((v) => (Math.abs(v) < 1e-12 ? 0 : cleanZero(v)));
-}
-function normalizeMatrix(raw, box) {
-  if (raw === null || raw === undefined) return null;
-  try {
-    if (typeof raw === 'string') return parseTransformString(raw, box);
-    if (Array.isArray(raw) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(raw))) {
-      if (raw.length !== 6) return null;
-      const out = [];
-      for (let i = 0; i < 6; i += 1) {
-        const n = finiteNum(safeGet(raw, i));
-        if (n === null) return null;
-        out.push(cleanZero(n));
-      }
-      return out;
-    }
-    if (typeof raw === 'object') {
-      if (safeGet(raw, 'matrix') !== undefined && raw.matrix !== raw) {
-        return normalizeMatrix(safeGet(raw, 'matrix'), box);
-      }
-      const pick = (a, b) => {
-        const va = safeGet(raw, a);
-        const vb = safeGet(raw, b);
-        return va !== undefined ? va : vb;
-      };
-      const vals = [
-        pick('a', 0), pick('b', 1), pick('c', 2), pick('d', 3),
-        pick('tx', 'e'), pick('ty', 'f'),
-      ];
-      // tx/ty 以键名 e/f 索引 4/5 的优先级：对象键优先、索引兜底。
-      if (vals[4] === undefined && safeGet(raw, 4) !== undefined) vals[4] = safeGet(raw, 4);
-      if (vals[5] === undefined && safeGet(raw, 5) !== undefined) vals[5] = safeGet(raw, 5);
-      const out = [];
-      for (const v of vals) {
-        const n = finiteNum(v);
-        if (n === null) return null;
-        out.push(cleanZero(n));
-      }
-      return out;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-function isIdentityMatrix(m) {
-  return !!m && m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
-}
-function invertMatrix(m) {
-  if (!m) return null;
-  const [a, b, c, d, tx, ty] = m;
-  const det = a * d - b * c;
-  if (!Number.isFinite(det) || Math.abs(det) <= DET_EPS) return null;
-  const out = [
-    d / det, -b / det, -c / det, a / det,
-    (c * ty - d * tx) / det, (b * tx - a * ty) / det,
-  ];
-  if (out.some((v) => !Number.isFinite(v))) return null;
-  return out.map(cleanZero);
-}
-function applyMatrix(m, x, y) {
+// ---- 2D transform（唯一语法与矩阵实现在 air-contracts/transform-parse.mjs）----
+function boxTransformOptions(box) {
+  if (!box || typeof box !== 'object') return {};
   return {
-    x: cleanZero(m[0] * x + m[2] * y + m[4]),
-    y: cleanZero(m[1] * x + m[3] * y + m[5]),
+    percentBaseWidth: safeGet(box, 'width'),
+    percentBaseHeight: safeGet(box, 'height'),
   };
 }
-function resolveOrigin(raw, box) {
-  const width = box ? box.width : 0;
-  const height = box ? box.height : 0;
-  const center = { x: cleanZero(width / 2), y: cleanZero(height / 2) };
-  if (raw === null || raw === undefined) return center;
-  let xRaw;
-  let yRaw;
-  if (Array.isArray(raw) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(raw))) {
-    if (raw.length === 0) return center;
-    xRaw = safeGet(raw, 0);
-    yRaw = raw.length > 1 ? safeGet(raw, 1) : undefined;
-  } else if (typeof raw === 'string') {
-    const tokens = raw.trim().split(/[\s,]+/).filter((t) => t !== '');
-    if (tokens.length === 0) return center;
-    if (tokens.length === 1) {
-      xRaw = tokens[0];
-    } else {
-      const isH = (t) => t === 'left' || t === 'right';
-      const isV = (t) => t === 'top' || t === 'bottom';
-      const first = tokens[0].toLowerCase();
-      const second = tokens[1].toLowerCase();
-      if ((isV(first) && !isV(second)) || (isH(second) && !isH(first))) {
-        xRaw = tokens[1]; yRaw = tokens[0];
-      } else {
-        xRaw = tokens[0]; yRaw = tokens[1];
-      }
-    }
-  } else if (typeof raw === 'object') {
-    if (safeGet(raw, 'x') === undefined && safeGet(raw, 'y') === undefined) return center;
-    xRaw = safeGet(raw, 'x');
-    yRaw = safeGet(raw, 'y');
-  } else {
-    return center;
-  }
-  if (yRaw === undefined && typeof xRaw === 'string') {
-    const t = xRaw.trim().toLowerCase();
-    if (t === 'top' || t === 'bottom') { yRaw = xRaw; xRaw = undefined; }
-  }
-  const parseToken = (token, axis) => {
-    if (typeof token === 'number') return Number.isFinite(token) ? token : null;
-    if (typeof token !== 'string') return null;
-    const t = token.trim().toLowerCase();
-    if (t === 'center') return axis === 'x' ? width / 2 : height / 2;
-    if (axis === 'x' && t === 'left') return 0;
-    if (axis === 'x' && t === 'right') return width;
-    if (axis === 'y' && t === 'top') return 0;
-    if (axis === 'y' && t === 'bottom') return height;
-    const m = LENGTH_RE.exec(t);
-    if (!m) return null;
-    const v = Number(m[1]);
-    if (!Number.isFinite(v)) return null;
-    const unit = (m[2] || 'px').toLowerCase();
-    if (unit === 'px') return v;
-    if (unit === '%') return axis === 'x' ? (v * width) / 100 : (v * height) / 100;
-    return null;
-  };
-  const rx = xRaw === undefined ? null : parseToken(xRaw, 'x');
-  const ry = yRaw === undefined ? null : parseToken(yRaw, 'y');
-  return {
-    x: cleanZero(rx === null ? width / 2 : rx),
-    y: cleanZero(ry === null ? height / 2 : ry),
-  };
-}
+
 function composeMatrix(matrix, originRaw, box) {
   if (!matrix || !box) return null;
-  const o = resolveOrigin(originRaw === undefined ? null : originRaw, box);
-  const cx = box.x + o.x;
-  const cy = box.y + o.y;
-  const [a, b, c, d, tx, ty] = matrix;
-  return [
-    a, b, c, d,
-    cleanZero(tx + cx - a * cx - c * cy),
-    cleanZero(ty + cy - b * cx - d * cy),
-  ];
+  return composeCssTransformMatrix(matrix, originRaw, box);
 }
+
 function rectAabb(rect, matrix) {
   const r = normalizeRect(rect);
   if (!r) return null;
   if (!matrix) return { x: r.x, y: r.y, width: r.width, height: r.height };
-  const pts = [
-    applyMatrix(matrix, r.x, r.y),
-    applyMatrix(matrix, r.x + r.width, r.y),
-    applyMatrix(matrix, r.x, r.y + r.height),
-    applyMatrix(matrix, r.x + r.width, r.y + r.height),
-  ];
-  const xs = pts.map((p) => p.x);
-  const ys = pts.map((p) => p.y);
-  const minX = Math.min(...xs); const maxX = Math.max(...xs);
-  const minY = Math.min(...ys); const maxY = Math.max(...ys);
-  return {
-    x: cleanZero(minX), y: cleanZero(minY),
-    width: cleanZero(maxX - minX), height: cleanZero(maxY - minY),
-  };
+  return transformCssRectAabb(r, matrix);
 }
-function lookupSideTable(table, ref) {
-  if (table === undefined || table === null) return undefined;
-  try {
-    if (typeof table === 'function') return table(ref);
-    if (Array.isArray(table) || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(table))) {
-      return safeGet(table, ref);
-    }
-    if (typeof safeGet(table, 'get') === 'function') return table.get(ref);
-    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-function resolveMatrixRef(sideTables, ref, box) {
-  if (ref === null || ref === undefined) return null;
-  try {
-    let value;
-    if (typeof ref === 'object') {
-      value = ref;
-    } else if (typeof ref === 'number') {
-      if (!Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
-      if (!sideTables || typeof sideTables !== 'object') return null;
-      value = lookupSideTable(safeGet(sideTables, 'transform'), ref);
-      if (value === undefined || value === null) value = lookupSideTable(safeGet(sideTables, 'transforms'), ref);
-    } else {
-      return null;
-    }
-    if (value === undefined || value === null) return null;
-    return normalizeMatrix(value, box);
-  } catch {
-    return null;
-  }
-}
-function readOriginField(style) {
-  if (!style || typeof style !== 'object') return undefined;
-  const usable = (v) => v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
-  try {
-    const direct = safeGet(style, 'transformOrigin');
-    if (usable(direct)) return direct;
-  } catch { /* hostile getter ignored */ }
-  try {
-    const kebab = safeGet(style, 'transform-origin');
-    if (usable(kebab)) return kebab;
-  } catch { /* ignore */ }
-  try {
-    const extras = safeGet(style, 'boxExtras');
-    if (extras && typeof extras === 'object') {
-      const eo = safeGet(extras, 'transformOrigin');
-      if (usable(eo)) return eo;
-    }
-  } catch { /* ignore */ }
-  return undefined;
-}
-/** 返回 { matrix(文档坐标), inverse } 或 null（无变换/恒等/非法/奇异）。 */
+
+/** Returns { matrix (box-space), inverse } or null (no transform / identity / invalid / singular inverse). */
 function readElementTransform(style, sideTables, box) {
   if (!style || typeof style !== 'object' || !box) return null;
-  let matrix = null;
+  let info;
   try {
-    if (isRecordLike(style)) {
-      const ref = readU32(style, STYLE_U32.TRANSFORM_REF);
-      if (ref !== null && ref !== 0 && ref !== AUX_NONE) {
-        matrix = resolveMatrixRef(sideTables, ref, box);
-      }
-      if (!matrix) {
-        const own = safeGet(style, 'transform');
-        if (own !== undefined && own !== null) {
-          matrix = typeof own === 'number' ? resolveMatrixRef(sideTables, own, box) : normalizeMatrix(own, box);
-        }
-      }
-      if (!matrix) {
-        const ownRef = safeGet(style, 'transformRef');
-        if (ownRef !== undefined && ownRef !== null) matrix = resolveMatrixRef(sideTables, ownRef, box);
-      }
-    } else {
-      const own = safeGet(style, 'transform');
-      if (own !== undefined && own !== null) {
-        matrix = typeof own === 'number' ? resolveMatrixRef(sideTables, own, box) : normalizeMatrix(own, box);
-      }
-      if (!matrix) {
-        const ownRef = safeGet(style, 'transformRef');
-        if (ownRef !== undefined && ownRef !== null) matrix = resolveMatrixRef(sideTables, ownRef, box);
-      }
-    }
+    info = readCssStyleTransform(style, sideTables, boxTransformOptions(box));
   } catch {
     return null;
   }
-  if (!matrix || isIdentityMatrix(matrix)) return null;
+  if (!info || !info.matrix || isIdentityCssTransformMatrix(info.matrix)) return null;
   try {
-    const composed = composeMatrix(matrix, readOriginField(style), box);
+    const composed = composeCssTransformMatrix(info.matrix, info.origin, box);
     if (!composed) return null;
-    // 与桥 safeTransform 同口径：矩阵存在但奇异（如 scale(0)）时仍返回
-    // { matrix, inverse: null }——节点自身不可命中，但裁剪等仍走变换分支。
-    return { matrix: composed, inverse: invertMatrix(composed) };
+    return { matrix: composed, inverse: invertCssTransformMatrix(composed) };
   } catch {
     return null;
   }
 }
+
+/**
+ * Parse a CSS transform value (string, matrix array/object, or {matrix,pctW,pctH} record)
+ * into the local 6-element matrix used by elementFromPoint hit testing (same canonical
+ * parser as air-input). Exposed for parser parity tests.
+ */
+export function parseHitTestTransformMatrix(raw, box) {
+  return normalizeCssTransformMatrix(raw, boxTransformOptions(box));
+}
+
 function resolveSideTables(doc) {
   try {
     const attached = safeGet(doc, '_transformSideTables');
@@ -1000,7 +666,7 @@ export function collectHitElementsAtPoint(doc, x, y) {
         return false;
       }
       if (!transform.inverse) return false;
-      const local = applyMatrix(transform.inverse, x, y);
+      const local = applyCssTransformMatrix(transform.inverse, x, y);
       for (const b of boxes) if (rectContains(b, local.x, local.y)) return true;
       return false;
     }
