@@ -10691,15 +10691,38 @@ export function collectFilterItems(planOrItems) {
  * (`LAYER_QUAD` role `'filter'`) are excluded the same way (`plan.filters` keeps full-plan indices), so
  * `air-render` never draws a filter composite quad; plans with neither are returned unchanged.
  * M1474: CSS group-isolation boundary markers (`group-open` / `group-close`, mirrored in
- * `plan.groups` with full-plan item indices) are excluded the same way.
+ * `plan.groups` with full-plan item indices) are excluded the same way. Optional
+ * `options.excludeGroupContent === true` additionally excludes items inside every
+ * `plan.groups` `[itemStart, itemEnd)` range (and their mirrors) when the composite hook
+ * paints group content into its group FBOs itself (`ownsGroupContent`); absent, group
+ * content stays in the draw view for hooks without a group executor.
  */
-export function createDrawRenderPlan(plan) {
+export function createDrawRenderPlan(plan, options = undefined) {
   if (!plan || typeof plan !== 'object') return plan;
   const items = Array.isArray(plan.items) ? plan.items : [];
   const isCompositeMarker = (item) => isBackdropBlurRenderItem(item) || isFilterRenderItem(item) || isGroupRenderItem(item);
+  // M1474 group-FBO ownership: when the composite hook executes group
+  // boundaries itself (`excludeGroupContent`), items inside any `plan.groups`
+  // `[itemStart, itemEnd)` range are excluded from the renderer draw view so
+  // group content is painted once — into the group FBO by `applyGroups(ctx)`.
+  // Default (option absent) keeps the historical draw view byte-identical.
+  const excludeGroupContent = Boolean(options && typeof options === 'object' && options.excludeGroupContent === true);
+  let excludedGroupIndices = null;
+  if (excludeGroupContent && Array.isArray(plan.groups) && plan.groups.length > 0) {
+    for (const group of plan.groups) {
+      if (!group || typeof group !== 'object') continue;
+      const start = Number.isInteger(group.itemStart) ? Math.max(0, group.itemStart) : null;
+      const end = Number.isInteger(group.itemEnd) ? Math.min(items.length, group.itemEnd) : null;
+      if (start === null || end === null || end <= start) continue;
+      if (excludedGroupIndices === null) excludedGroupIndices = new Set();
+      for (let i = start; i < end; i += 1) excludedGroupIndices.add(i);
+    }
+  }
+  const isExcludedItem = (item, index) => isCompositeMarker(item)
+    || (excludedGroupIndices !== null && excludedGroupIndices.has(index));
   let excludedCount = 0;
   for (let i = 0; i < items.length; i++) {
-    if (isCompositeMarker(items[i])) excludedCount += 1;
+    if (isExcludedItem(items[i], i)) excludedCount += 1;
   }
   if (excludedCount === 0) return plan;
   const indexMap = new Int32Array(items.length).fill(-1);
@@ -10707,7 +10730,7 @@ export function createDrawRenderPlan(plan) {
   const pageSet = new Set();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (isCompositeMarker(item)) continue;
+    if (isExcludedItem(item, i)) continue;
     indexMap[i] = drawItems.length;
     drawItems.push(item);
     pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -10715,32 +10738,31 @@ export function createDrawRenderPlan(plan) {
   const remap = (index) => (Number.isInteger(index) && index >= 0 && index < indexMap.length && indexMap[index] >= 0
     ? indexMap[index]
     : index);
-  const boxes = Array.isArray(plan.boxes)
-    ? plan.boxes.map((box) => (box && Number.isInteger(box.itemIndex) ? { ...box, itemIndex: remap(box.itemIndex) } : box))
-    : plan.boxes;
-  const textRuns = Array.isArray(plan.textRuns)
-    ? plan.textRuns.map((run) => (run && Number.isInteger(run.instanceIndex) ? { ...run, instanceIndex: remap(run.instanceIndex) } : run))
-    : plan.textRuns;
+  const remapEntry = (entry, key) => {
+    if (!entry || !Number.isInteger(entry[key])) return entry;
+    if (excludedGroupIndices !== null && excludedGroupIndices.has(entry[key])) return null;
+    return { ...entry, [key]: remap(entry[key]) };
+  };
+  const remapList = (list, key) => (Array.isArray(list)
+    ? list.map((entry) => remapEntry(entry, key)).filter((entry) => entry !== null)
+    : list);
+  const boxes = remapList(plan.boxes, 'itemIndex');
+  const textRuns = remapList(plan.textRuns, 'instanceIndex');
   // M850: decoration bar indices remap like textRuns so a draw view never points at a
   // dropped backdrop-blur slot.
-  const textDecorations = Array.isArray(plan.textDecorations)
-    ? plan.textDecorations.map((entry) => (entry && Number.isInteger(entry.itemIndex) ? { ...entry, itemIndex: remap(entry.itemIndex) } : entry))
-    : plan.textDecorations;
+  const textDecorations = remapList(plan.textDecorations, 'itemIndex');
   // M871: selection highlight indices remap the same way.
-  const selectionHighlights = Array.isArray(plan.selectionHighlights)
-    ? plan.selectionHighlights.map((entry) => (entry && Number.isInteger(entry.itemIndex) ? { ...entry, itemIndex: remap(entry.itemIndex) } : entry))
-    : plan.selectionHighlights;
-  const images = Array.isArray(plan.images)
-    ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
-    : plan.images;
+  const selectionHighlights = remapList(plan.selectionHighlights, 'itemIndex');
+  const images = remapList(plan.images, 'itemIndex');
   const backgroundLayers = Array.isArray(plan.backgroundLayers)
     ? plan.backgroundLayers.map((entry) => {
       if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
-      return {
-        ...entry,
-        layers: entry.layers.map((layer) => (layer && Number.isInteger(layer.itemIndex) ? { ...layer, itemIndex: remap(layer.itemIndex) } : layer)),
-      };
-    })
+      const layers = entry.layers
+        .map((layer) => remapEntry(layer, 'itemIndex'))
+        .filter((layer) => layer !== null);
+      if (entry.layers.length > 0 && layers.length === 0) return null;
+      return { ...entry, layers };
+    }).filter((entry) => entry !== null)
     : plan.backgroundLayers;
   return {
     ...plan,

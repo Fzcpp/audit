@@ -4511,6 +4511,12 @@ export function createAirGameBoot(input = {}) {
       return withViewportProxyBypassed(() => drawPlanWithBootSceneInner.call(this, planArg, packedArg, ctxArg));
     };
     const drawPlanWithBootSceneInner = function drawPlanWithBootSceneInner(planArg, packedArg, ctxArg) {
+      if (ctxArg && typeof ctxArg === 'object' && ctxArg.target && typeof ctxArg.target === 'object') {
+        // M1474 group-FBO offscreen content draw: pass straight through to the
+        // original renderer drawPlan (no scene-pass split, game drain or
+        // per-frame diagnostics mutation for the auxiliary FBO pass).
+        return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+      }
       if (presentSuspended !== 0 || !activeSceneFrame) {
         try {
           splitDiagnostics.branch = 'present-suspended';
@@ -6653,7 +6659,57 @@ export function createAirGameBoot(input = {}) {
     // composite.snapshot resolved at call time. Boot always passes this
     // hook, so both flags are true unless a wrapper strips them; the
     // counters/result types below are the live per-frame evidence.
+    // M1474: group-FBO execution hook. Default (no user composite) forwards
+    // to the boot-owned pipeline's applyGroups(ctx); an explicit user
+    // composite with its own applyGroups/compositeGroups wins verbatim, and
+    // one without fails closed for executable groups (mirroring the runtime's
+    // no-executor contract).
+    const groupExecutable = (group) => Boolean(group && typeof group === 'object'
+      && ((typeof group.mixBlendMode === 'string' && group.mixBlendMode !== 'normal')
+        || (typeof group.blendMode === 'string' && group.blendMode !== 'normal')
+        || (typeof group.opacity === 'number' && Number.isFinite(group.opacity) && group.opacity < 1)));
+    const applyGroupsHook = (ctx, options) => {
+      boot.lastComposite = ctx || null;
+      if (userComposite) {
+        if (typeof userComposite.applyGroups === 'function') return userComposite.applyGroups(ctx, options);
+        if (typeof userComposite.compositeGroups === 'function') return userComposite.compositeGroups(ctx, options);
+        const groups = ctx && Array.isArray(ctx.groups) ? ctx.groups : [];
+        const executable = groups.filter(groupExecutable);
+        if (executable.length === 0) return undefined;
+        const first = executable[0];
+        const mode = typeof first.mixBlendMode === 'string'
+          ? first.mixBlendMode
+          : (typeof first.blendMode === 'string' ? first.blendMode : 'normal');
+        const opacity = typeof first.opacity === 'number' && Number.isFinite(first.opacity) ? first.opacity : 1;
+        const error = makeBootContractError(
+          'mix-blend-mode',
+          `plan group requires group-FBO execution (mix-blend-mode '${mode}', group opacity ${opacity}) but composite hook exposes neither applyGroups(ctx) nor compositeGroups(ctx)`,
+          `blend=${mode}, opacity=${opacity}`,
+          null,
+        );
+        error.errors[0].nodeId = typeof first.nodeId === 'number' && first.nodeId >= 0 ? first.nodeId : null;
+        throw error;
+      }
+      const pipeline = ensureBootCompositePipeline();
+      if (!pipeline || typeof pipeline.applyGroups !== 'function') {
+        throw makeBootContractError(
+          'group',
+          'group composite requires the shared WebGL2 context to create the composite pipeline',
+          null,
+          null,
+        );
+      }
+      const targetCtx = ctx && typeof ctx === 'object' ? { ...ctx } : {};
+      if (!targetCtx.renderer && handle && handle.renderer) targetCtx.renderer = handle.renderer;
+      if (!targetCtx.textures && handle && handle.textureManager && typeof handle.textureManager.getTexture === 'function') {
+        targetCtx.textures = (page) => handle.textureManager.getTexture(page);
+      }
+      return pipeline.applyGroups(targetCtx, options);
+    };
     const compositeHook = {
+      applyGroups: applyGroupsHook,
+      compositeGroups: applyGroupsHook,
+      ownsGroupContent: !userComposite || userComposite.ownsGroupContent === true,
       composite(ctx) {
         stats.compositeCalls += 1;
         backdropGates.compositeHookCallCount = stats.compositeCalls;

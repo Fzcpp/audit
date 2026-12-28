@@ -43,6 +43,9 @@
  *     bounds, item range) expose `groups` on every composite/snapshot ctx and are executed through the
  *     hook's optional `applyGroups(ctx)` (alias `compositeGroups(ctx)`); executable groups (non-normal
  *     blend or opacity < 1) fail closed with `RenderContractError` when the hook has no group executor;
+ *     a hook that also declares `ownsGroupContent: true` paints group content itself, so the renderer
+ *     draw view excludes items inside `plan.groups` ranges (no flat double draw) and the group ctx also
+ *     carries `renderer` + `textures` for the group-FBO content pass;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
@@ -615,7 +618,7 @@ function optionalMs(value) {
 // indices) and the composite ctx carries it. Without this exclusion a
 // filter item packed into a segment draw throws TEXTURE_MISSING in
 // air-render (LAYER_QUAD is a textured kind with no textureRef).
-export function planBackdropDrawSegments(plan) {
+export function planBackdropDrawSegments(plan, options = undefined) {
   if (!plan || typeof plan !== 'object' || !Array.isArray(plan.items)) return null;
   const items = plan.items;
   let backdropCount = 0;
@@ -623,6 +626,21 @@ export function planBackdropDrawSegments(plan) {
     if (isBackdropBlurRenderItem(items[i])) backdropCount += 1;
   }
   if (backdropCount === 0) return null;
+  // M1474 group-FBO ownership: when the composite hook executes group content
+  // itself (`excludeGroupContent`), items inside `plan.groups` ranges are not
+  // draw items (mirroring createDrawRenderPlan's exclusion) — the segment
+  // view still carries them in the composite ctx via plan.groups.
+  let excludedGroupIndices = null;
+  if (options && typeof options === 'object' && options.excludeGroupContent === true && Array.isArray(plan.groups)) {
+    for (const group of plan.groups) {
+      if (!group || typeof group !== 'object') continue;
+      const start = Number.isInteger(group.itemStart) ? Math.max(0, group.itemStart) : null;
+      const end = Number.isInteger(group.itemEnd) ? Math.min(items.length, group.itemEnd) : null;
+      if (start === null || end === null || end <= start) continue;
+      if (excludedGroupIndices === null) excludedGroupIndices = new Set();
+      for (let k = start; k < end; k += 1) excludedGroupIndices.add(k);
+    }
+  }
   const segments = [];
   let current = { drawItems: [], backdropItems: [], filterItems: [] };
   let inBackdropRun = false;
@@ -645,6 +663,10 @@ export function planBackdropDrawSegments(plan) {
       // items — never draw items and never a segment boundary. The group
       // descriptor mirror (`plan.groups`, full-plan indices) rides every
       // segment's composite ctx through `compositeCtx.groups`.
+      continue;
+    }
+    if (excludedGroupIndices !== null && excludedGroupIndices.has(i)) {
+      // Group content is drawn into its group FBO by applyGroups(ctx).
       continue;
     }
     if (inBackdropRun) {
@@ -4264,6 +4286,13 @@ export function createAirRuntime(deps) {
         frameSideTables,
       );
       const basePackOptions = deps.packOptions || {};
+      // M1474: group-FBO ownership. A composite hook that exposes
+      // applyGroups/compositeGroups AND declares ownsGroupContent === true
+      // paints group content into its group FBOs itself; the renderer draw
+      // view then excludes items inside `plan.groups` ranges (no flat double
+      // draw). Hooks without the flag keep the historical draw view.
+      const hookGroupExecutor = Boolean(composite && (typeof composite.applyGroups === 'function' || typeof composite.compositeGroups === 'function'));
+      const hookOwnsGroupContent = hookGroupExecutor && composite.ownsGroupContent === true;
       let plan;
       let drawPlan;
       let packed;
@@ -4310,7 +4339,10 @@ export function createAirRuntime(deps) {
         // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
         // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
         // keep the full plan for the composite hook.
-        drawPlan = createDrawRenderPlan(plan);
+        const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : [];
+        drawPlan = hookOwnsGroupContent && planGroupsForDraw.length > 0
+          ? createDrawRenderPlan(plan, { excludeGroupContent: true })
+          : createDrawRenderPlan(plan);
         packed = packRenderPlan(plan, basePackOptions);
         drawPacked = packed;
         if (drawPlan !== plan) {
@@ -4365,10 +4397,21 @@ export function createAirRuntime(deps) {
       // range) on every composite/snapshot ctx when the plan has groups.
       const planGroups = Array.isArray(plan.groups) ? plan.groups : [];
       const compositeCtx = { viewport, plan, packed, timestamp };
-      if (planGroups.length > 0) compositeCtx.groups = planGroups;
+      if (planGroups.length > 0) {
+        compositeCtx.groups = planGroups;
+        // M1474: group-FBO execution inputs. `applyGroups(ctx)` consumes the
+        // group descriptors plus the frame's plan/packed instances; the
+        // renderer + texture bindings let the hook redraw group content into
+        // the group's FBO on the same GL context (no second context).
+        if (renderer) compositeCtx.renderer = renderer;
+        compositeCtx.textures = resolveTextureBindings(uploadStats);
+      }
       let drawSegments = null;
       if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
-        drawSegments = planBackdropDrawSegments(plan);
+        drawSegments = planBackdropDrawSegments(
+          plan,
+          hookOwnsGroupContent && planGroups.length > 0 ? { excludeGroupContent: true } : undefined,
+        );
       }
       phase = 'draw';
       const drawT0 = readNow();
