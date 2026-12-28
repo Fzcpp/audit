@@ -27,6 +27,15 @@
  * Ticking uses a 16ms setTimeout poll (unref'd where supported) so wx/host
  * environments without rAF still progress; environments without setTimeout
  * fall back to a single queueMicrotask step.
+ *
+ * Invariants (M1125 hardening): `animate()` and all controller methods never
+ * throw for hostile inputs — throwing getters/proxies, Symbol values,
+ * Symbol.toPrimitive-throwing objects, BigInt timing fields, NaN/Infinity
+ * offsets/values, frozen elements, and hostile style declarations degrade
+ * to documented fallbacks (duration 0, iterations 1, rate 1, reading 0)
+ * instead of propagating. `effect.keyframes`/`getTiming()` always return
+ * fresh copies, and `getComputedTiming().activeDuration` is null (not
+ * Infinity) when the product overflows.
  */
 import { toCamelStyleProp } from './helpers.mjs';
 import { VEvent } from './events.mjs';
@@ -35,13 +44,36 @@ const NON_STYLE_KEYS = new Set(['offset', 'easing', 'composite', 'delay', 'endOf
 const FILL_MODES = new Set(['none', 'forwards', 'backwards', 'both']);
 const DIRECTIONS = new Set(['normal', 'reverse', 'alternate', 'alternate-reverse']);
 
+// ---- hardening helpers: animate() must never throw for ordinary input ----
+function safeGet(obj, key) {
+  try { return obj == null ? undefined : obj[key]; } catch { return undefined; }
+}
+function safeString(v) {
+  try { return typeof v === 'symbol' ? '' : String(v); } catch { return ''; }
+}
+function safeNumber(v) {
+  try { return typeof v === 'symbol' ? NaN : Number(v); } catch { return NaN; }
+}
+function entriesSafe(obj) {
+  // Per-key reads: one throwing getter must not discard sibling properties.
+  return keysSafe(obj).map((k) => [k, safeGet(obj, k)]);
+}
+function keysSafe(obj) {
+  try { return Object.keys(obj); } catch { return []; }
+}
+
 function parseTimeMs(value, fallback) {
   if (value === undefined || value === null) return fallback;
+  if (typeof value === 'bigint') {
+    const bn = safeNumber(value);
+    return Number.isFinite(bn) ? bn : fallback;
+  }
   if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
-  const m = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(ms|s)\s*$/.exec(String(value));
+  const m = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(ms|s)\s*$/.exec(safeString(value));
   if (!m) return fallback;
   const n = Number(m[1]);
-  return m[2] === 's' ? n * 1000 : n;
+  const ms = m[2] === 's' ? n * 1000 : n;
+  return Number.isFinite(ms) ? ms : fallback;
 }
 
 function normalizeTiming(options) {
@@ -50,29 +82,37 @@ function normalizeTiming(options) {
   else if (options && typeof options === 'object') opts = options;
   // KeyframeAnimationOptions.playbackRate（M901-fix）：animate 的初始速率，
   // 负值从终点反向播放、0 冻结在起点语义；非法/缺省回退 1。
-  const optRate = Number(opts.playbackRate);
-  const playbackRate = opts.playbackRate !== undefined && Number.isFinite(optRate) ? optRate : 1;
-  const duration = Math.max(0, parseTimeMs(opts.duration, 0));
-  const delay = parseTimeMs(opts.delay, 0);
-  let iterations = opts.iterations === undefined ? 1 : opts.iterations;
-  if (iterations === 'Infinity') iterations = Infinity;
+  const rawRate = safeGet(opts, 'playbackRate');
+  const optRate = safeNumber(rawRate);
+  const playbackRate = rawRate !== undefined && Number.isFinite(optRate) ? optRate : 1;
+  const duration = Math.max(0, parseTimeMs(safeGet(opts, 'duration'), 0));
+  const delay = parseTimeMs(safeGet(opts, 'delay'), 0);
+  const rawIterations = safeGet(opts, 'iterations');
+  let iterations;
+  if (rawIterations === undefined) iterations = 1;
+  else if (rawIterations === 'Infinity' || rawIterations === Infinity) iterations = Infinity;
   else {
-    const n = Number(iterations);
-    iterations = Number.isFinite(n) && n > 0 ? n : (iterations === Infinity ? Infinity : 1);
-    if (opts.iterations === Infinity) iterations = Infinity;
+    const n = safeNumber(rawIterations);
+    iterations = Number.isFinite(n) && n > 0 ? n : 1;
   }
-  const direction = DIRECTIONS.has(opts.direction) ? opts.direction : 'normal';
-  const fill = FILL_MODES.has(opts.fill) ? opts.fill : 'none';
+  const rawDirection = safeGet(opts, 'direction');
+  const direction = DIRECTIONS.has(rawDirection) ? rawDirection : 'normal';
+  const rawFill = safeGet(opts, 'fill');
+  const fill = FILL_MODES.has(rawFill) ? rawFill : 'none';
+  const rawEasing = safeGet(opts, 'easing');
+  const rawComposite = safeGet(opts, 'composite');
+  const iterStartRaw = safeGet(opts, 'iterationStart');
+  const iterStartNum = safeNumber(iterStartRaw);
   return {
     duration,
     delay,
-    endDelay: Math.max(0, parseTimeMs(opts.endDelay, 0)),
+    endDelay: Math.max(0, parseTimeMs(safeGet(opts, 'endDelay'), 0)),
     iterations,
-    iterationStart: (() => { const n = Number(opts.iterationStart); return Number.isFinite(n) && n > 0 ? n : 0; })(),
+    iterationStart: Number.isFinite(iterStartNum) && iterStartNum > 0 ? iterStartNum : 0,
     direction,
-    easing: typeof opts.easing === 'string' && opts.easing ? opts.easing : 'linear',
+    easing: typeof rawEasing === 'string' && rawEasing ? rawEasing : 'linear',
     fill,
-    composite: typeof opts.composite === 'string' && opts.composite ? opts.composite : 'replace',
+    composite: typeof rawComposite === 'string' && rawComposite ? rawComposite : 'replace',
     playbackRate,
   };
 }
@@ -80,18 +120,46 @@ function normalizeTiming(options) {
 function normalizeKeyframes(keyframes) {
   if (keyframes === null || keyframes === undefined) return [];
   let frames = [];
-  if (Array.isArray(keyframes)) {
-    frames = keyframes.filter((k) => k && typeof k === 'object');
+  let isArrayInput = false;
+  try { isArrayInput = Array.isArray(keyframes); } catch { isArrayInput = false; }
+  if (isArrayInput) {
+    try {
+      const len = keyframes.length;
+      const count = typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
+      for (let i = 0; i < count; i++) {
+        let k;
+        try { k = keyframes[i]; } catch { continue; }
+        if (k && typeof k === 'object') frames.push(k);
+      }
+    } catch { frames = []; }
   } else if (typeof keyframes === 'object') {
     // PropertyIndexedKeyframes: { transform: [...], opacity: [...], offset: [...] }
-    const keys = Object.keys(keyframes).filter((k) => !NON_STYLE_KEYS.has(k) && typeof keyframes[k] !== 'string' && keyframes[k] !== null && typeof keyframes[k] === 'object' && typeof keyframes[k].length === 'number');
-    if (keys.length && keys.every((k) => Array.isArray(keyframes[k]))) {
-      const count = Math.max(...keys.map((k) => keyframes[k].length), 0);
+    const keys = keysSafe(keyframes).filter((k) => {
+      if (NON_STYLE_KEYS.has(k)) return false;
+      const v = safeGet(keyframes, k);
+      if (typeof v === 'string' || v === null || typeof v !== 'object') return false;
+      const len = safeGet(v, 'length');
+      return typeof len === 'number';
+    });
+    const allArrays = keys.length > 0 && keys.every((k) => {
+      const v = safeGet(keyframes, k);
+      try { return Array.isArray(v); } catch { return false; }
+    });
+    if (allArrays) {
+      let count = 0;
+      for (const k of keys) {
+        const v = safeGet(keyframes, k);
+        const len = safeGet(v, 'length');
+        if (typeof len === 'number' && Number.isFinite(len) && len > count) count = Math.floor(len);
+      }
+      const offsetArr = safeGet(keyframes, 'offset');
+      let offsetIsArray = false;
+      try { offsetIsArray = Array.isArray(offsetArr); } catch { offsetIsArray = false; }
       frames = [];
       for (let i = 0; i < count; i++) {
         const frame = {};
-        for (const k of keys) frame[k] = keyframes[k][i];
-        if (Array.isArray(keyframes.offset)) frame.offset = keyframes.offset[i];
+        for (const k of keys) frame[k] = safeGet(safeGet(keyframes, k), i);
+        if (offsetIsArray) frame.offset = safeGet(offsetArr, i);
         frames.push(frame);
       }
     } else {
@@ -100,16 +168,17 @@ function normalizeKeyframes(keyframes) {
   }
   return frames.map((frame) => {
     const out = {};
-    for (const [k, v] of Object.entries(frame)) {
+    for (const [k, v] of entriesSafe(frame)) {
       if (k === 'offset') {
-        const n = Number(v);
+        const n = safeNumber(v);
         out.offset = Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : undefined;
       } else if (k === 'easing' || k === 'composite') {
-        out[k] = v;
-      } else if (v === null || v === undefined) {
-        // skip null-valued properties
+        out[k] = typeof v === 'string' ? v : safeString(v);
+      } else if (v === null || v === undefined || typeof v === 'symbol') {
+      } else if (typeof v === 'number') {
+        out[k] = Number.isFinite(v) ? String(v) : '';
       } else {
-        out[k] = typeof v === 'number' ? String(v) : String(v).trim();
+        out[k] = safeString(v).trim();
       }
     }
     return out;
@@ -186,19 +255,45 @@ function interpolateValue(a, b, t) {
 export class VKeyframeEffect {
   constructor(target, keyframes, timing) {
     this.target = target;
-    this._keyframes = keyframes;
-    this._timing = timing;
+    // Defensive (M1125 P2-1): Array.isArray on a revoked proxy throws, so
+    // guard the whole normalization — hostile keyframes degrade to [].
+    try { this._keyframes = Array.isArray(keyframes) ? keyframes : []; }
+    catch { this._keyframes = []; }
+    try { this._timing = timing && typeof timing === 'object' ? timing : normalizeTiming({}); }
+    catch { this._timing = normalizeTiming({}); }
   }
-  get keyframes() { return this._keyframes.map((k) => ({ ...k })); }
-  getTiming() { return { ...this._timing }; }
+  get keyframes() {
+    try { return this._keyframes.map((k) => (k && typeof k === 'object' ? { ...k } : {})); }
+    catch { return []; }
+  }
+  getTiming() {
+    try { return { ...this._timing }; } catch { return normalizeTiming({}); }
+  }
   getComputedTiming() {
-    const endTime = this._timing.duration * this._timing.iterations + this._timing.delay + this._timing.endDelay;
+    const timing = this._timing && typeof this._timing === 'object' ? this._timing : {};
+    const dur = safeNumber(safeGet(timing, 'duration'));
+    const iters = safeGet(timing, 'iterations');
+    const activeRaw = dur * (typeof iters === 'number' ? iters : safeNumber(iters));
+    const endTime = activeRaw + safeNumber(safeGet(timing, 'delay')) + safeNumber(safeGet(timing, 'endDelay'));
+    let localTime = null;
+    let progress = null;
+    try {
+      localTime = this._animation ? this._animation.currentTime : null;
+    } catch { localTime = null; }
+    try {
+      progress = this._animation ? this._animation._computedProgress() : null;
+    } catch { progress = null; }
+    // Defensive (M1125 P2-2): never spread/enumerate the raw caller timing
+    // (hostile ownKeys/getters throw) — build via per-key safe reads so a
+    // throwing field degrades alone and siblings survive.
+    const base = {};
+    for (const [k, v] of entriesSafe(timing)) base[k] = v;
     return {
-      ...this._timing,
+      ...base,
       endTime: Number.isFinite(endTime) ? endTime : null,
-      activeDuration: this._timing.duration * this._timing.iterations,
-      localTime: this._animation ? this._animation.currentTime : null,
-      progress: this._animation ? this._animation._computedProgress() : null,
+      activeDuration: Number.isFinite(activeRaw) ? activeRaw : null,
+      localTime: localTime === undefined ? null : localTime,
+      progress: progress === undefined ? null : progress,
     };
   }
 }
@@ -207,7 +302,7 @@ export class VAnimation {
   constructor(element, keyframes, options) {
     this._target = element;
     this.target = element;
-    this._doc = element && element.ownerDocument ? element.ownerDocument : null;
+    this._doc = safeGet(element, 'ownerDocument') || null;
     this._keyframes = normalizeKeyframes(keyframes);
     assignOffsets(this._keyframes);
     this._timing = normalizeTiming(options);
@@ -236,35 +331,56 @@ export class VAnimation {
   // ---- clock / registry ----
   _now() {
     const doc = this._doc;
-    if (doc && typeof doc._animationNow === 'function') {
-      const v = Number(doc._animationNow());
-      if (Number.isFinite(v)) return v;
-    }
+    try {
+      const fn = doc ? safeGet(doc, '_animationNow') : null;
+      if (typeof fn === 'function') {
+        const v = safeNumber(fn.call(doc));
+        if (Number.isFinite(v)) return v;
+      }
+    } catch { /* fall through to Date.now */ }
     return Date.now();
   }
   _targetDoc() {
     const el = this._target;
-    return el && el.ownerDocument ? el.ownerDocument : this._doc;
+    const od = safeGet(el, 'ownerDocument');
+    return od || this._doc;
   }
   _register() {
     const el = this._target;
-    if (el && typeof el === 'object') {
-      if (!Array.isArray(el._animations)) el._animations = [];
-      if (!el._animations.includes(this)) el._animations.push(this);
+    if (el && (typeof el === 'object' || typeof el === 'function')) {
+      try {
+        let list = safeGet(el, '_animations');
+        if (!Array.isArray(list)) {
+          try { el._animations = []; list = el._animations; } catch { list = null; }
+        }
+        if (Array.isArray(list) && !list.includes(this)) list.push(this);
+      } catch { /* frozen/hostile element: doc registry still tracks */ }
     }
     const doc = this._targetDoc();
     this._doc = doc;
-    if (doc && typeof doc._registerAnimation === 'function') doc._registerAnimation(this);
+    try {
+      const fn = doc ? safeGet(doc, '_registerAnimation') : null;
+      if (typeof fn === 'function') fn.call(doc, this);
+    } catch { /* registration failure must not break animate() */ }
   }
   _unregister() {
     const el = this._target;
-    if (el && Array.isArray(el._animations)) {
-      const i = el._animations.indexOf(this);
-      if (i >= 0) el._animations.splice(i, 1);
-    }
+    try {
+      const list = safeGet(el, '_animations');
+      if (Array.isArray(list)) {
+        const i = list.indexOf(this);
+        if (i >= 0) list.splice(i, 1);
+      }
+    } catch { /* ignore */ }
     const doc = this._targetDoc();
-    if (doc && typeof doc._unregisterAnimation === 'function') doc._unregisterAnimation(this);
-    else if (this._doc && typeof this._doc._unregisterAnimation === 'function') this._doc._unregisterAnimation(this);
+    try {
+      const fn = doc ? safeGet(doc, '_unregisterAnimation') : null;
+      if (typeof fn === 'function') fn.call(doc, this);
+      else if (this._doc) {
+        const fn2 = safeGet(this._doc, '_unregisterAnimation');
+        if (typeof fn2 === 'function') fn2.call(this._doc, this);
+      }
+    } catch { /* ignore */ }
   }
   _makeFinishedPromise() {
     let resolve; let reject;
@@ -285,7 +401,7 @@ export class VAnimation {
   }
   set currentTime(v) {
     if (v === null || v === undefined) { this.pause(); return; }
-    const n = Number(v);
+    const n = safeNumber(v);
     if (!Number.isFinite(n)) return;
     if (this.playState === 'idle') return;
     this._seek(n);
@@ -298,7 +414,7 @@ export class VAnimation {
     return this._startStamp - 0;
   }
   set startTime(v) {
-    const n = Number(v);
+    const n = safeNumber(v);
     if (!Number.isFinite(n)) return;
     if (this._hold !== null) this._hold = 0;
     this._startStamp = n;
@@ -353,13 +469,16 @@ export class VAnimation {
   // ---- style application ----
   _style() {
     const el = this._target;
-    return el && el.style && typeof el.style.setProperty === 'function' ? el.style : null;
+    const style = safeGet(el, 'style');
+    if (!style) return null;
+    const setFn = safeGet(style, 'setProperty');
+    return typeof setFn === 'function' ? style : null;
   }
   _propTracks() {
     if (this._tracks) return this._tracks;
     const tracks = new Map();
     for (const frame of this._keyframes) {
-      for (const [rawKey, value] of Object.entries(frame)) {
+      for (const [rawKey, value] of entriesSafe(frame)) {
         if (NON_STYLE_KEYS.has(rawKey)) continue;
         const prop = toCamelStyleProp(rawKey);
         if (!tracks.has(prop)) tracks.set(prop, []);
@@ -374,8 +493,18 @@ export class VAnimation {
     if (this._saved.has(prop)) return;
     const style = this._style();
     if (!style) return;
-    const value = typeof style.getPropertyValue === 'function' ? style.getPropertyValue(prop) : '';
-    const priority = typeof style.getPropertyPriority === 'function' ? style.getPropertyPriority(prop) : '';
+    let value = '';
+    let priority = '';
+    try {
+      const gv = safeGet(style, 'getPropertyValue');
+      if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
+    } catch { value = ''; }
+    try {
+      const gp = safeGet(style, 'getPropertyPriority');
+      if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
+    } catch { priority = ''; }
+    if (typeof value !== 'string') value = safeString(value);
+    if (typeof priority !== 'string') priority = safeString(priority);
     this._saved.set(prop, { had: value !== '', value, priority });
   }
   _applyProgress(progress) {
@@ -384,6 +513,7 @@ export class VAnimation {
     for (const [prop, track] of this._propTracks()) {
       this._saveBase(prop);
       let value;
+      if (!track.length) continue;
       if (progress <= track[0].offset) value = track[0].value;
       else if (progress >= track[track.length - 1].offset) value = track[track.length - 1].value;
       else {
@@ -394,7 +524,7 @@ export class VAnimation {
         const local = span > 0 ? (progress - a.offset) / span : 0;
         value = interpolateValue(a.value, b.value, local);
       }
-      style.setProperty(prop, value);
+      try { style.setProperty(prop, value); } catch { /* hostile style must not break playback */ }
     }
     this._applied = true;
   }
@@ -402,32 +532,41 @@ export class VAnimation {
     const style = this._style();
     if (!style || !this._applied) return;
     for (const [prop, saved] of this._saved) {
-      if (saved.had) style.setProperty(prop, saved.value, saved.priority);
-      else if (typeof style.removeProperty === 'function') style.removeProperty(prop);
+      try {
+        if (saved.had) style.setProperty(prop, saved.value, saved.priority);
+        else {
+          const rp = safeGet(style, 'removeProperty');
+          if (typeof rp === 'function') rp.call(style, prop);
+        }
+      } catch { /* ignore per-prop restore failure */ }
     }
     this._applied = false;
   }
   // ---- events ----
   addEventListener(type, listener) {
     if (typeof listener !== 'function' || !type) return;
-    const key = String(type);
+    if (typeof type === 'symbol') return;
+    const key = safeString(type);
+    if (!key) return;
     if (!this._listeners.has(key)) this._listeners.set(key, []);
     this._listeners.get(key).push(listener);
   }
   removeEventListener(type, listener) {
-    const list = this._listeners.get(String(type));
+    if (typeof type === 'symbol') return;
+    const list = this._listeners.get(safeString(type));
     if (!list) return;
     const i = list.indexOf(listener);
     if (i >= 0) list.splice(i, 1);
   }
   dispatchEvent(event) {
-    if (!event || typeof event.type !== 'string') return true;
-    this._fire(event.type, event, false);
-    return !(event.cancelable && event.defaultPrevented);
+    const type = event ? safeGet(event, 'type') : undefined;
+    if (typeof type !== 'string' || !type) return true;
+    this._fire(type, event, false);
+    return !(safeGet(event, 'cancelable') && safeGet(event, 'defaultPrevented'));
   }
   _fire(type, event, callHandler) {
     const ev = event || new VEvent(type);
-    ev.target = ev.target || this;
+    try { if (!safeGet(ev, 'target')) ev.target = this; } catch { /* frozen event */ }
     if (callHandler) {
       const handler = type === 'finish' ? this.onfinish : type === 'cancel' ? this.oncancel : type === 'remove' ? this.onremove : null;
       if (typeof handler === 'function') {
@@ -515,7 +654,7 @@ export class VAnimation {
     if (!(ct === null && this._rate < 0)) this._tick();
   }
   updatePlaybackRate(rate) {
-    const n = Number(rate);
+    const n = safeNumber(rate);
     if (!Number.isFinite(n)) return;
     const ct = this.currentTime;
     this._rate = n;
@@ -532,8 +671,17 @@ export class VAnimation {
     const style = this._style();
     if (style) {
       for (const prop of this._saved.keys()) {
-        const value = style.getPropertyValue(prop);
-        this._saved.set(prop, { had: value !== '', value, priority: style.getPropertyPriority(prop) });
+        let value = '';
+        let priority = '';
+        try {
+          const gv = safeGet(style, 'getPropertyValue');
+          if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
+        } catch { value = ''; }
+        try {
+          const gp = safeGet(style, 'getPropertyPriority');
+          if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
+        } catch { priority = ''; }
+        this._saved.set(prop, { had: value !== '', value, priority });
       }
     }
     this._applied = true;
@@ -617,6 +765,6 @@ export const Animation = VAnimation;
 
 /** Create and start an animation on an element (Element.animate body). */
 export function createVAnimation(element, keyframes, options) {
-  if (!element || typeof element !== 'object') throw new TypeError('animate requires an element target');
+  if (!element || (typeof element !== 'object' && typeof element !== 'function')) throw new TypeError('animate requires an element target');
   return new VAnimation(element, keyframes, options);
 }

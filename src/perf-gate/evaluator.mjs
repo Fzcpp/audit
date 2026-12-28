@@ -283,6 +283,14 @@ function statsSamplesProblem(stats, ctx) {
   return null;
 }
 
+function allFiniteNonNegative(samplesArr, len) {
+  for (let i = 0; i < len; i += 1) {
+    const sv = safeGet(samplesArr, i);
+    if (sv === READ_FAILED || typeof sv !== 'number' || !Number.isFinite(sv) || sv < 0) return false;
+  }
+  return true;
+}
+
 function statsConsistencyProblem(stats, ctx) {
   if (!isPlainObject(stats)) return null;
   let samplesArr;
@@ -299,10 +307,13 @@ function statsConsistencyProblem(stats, ctx) {
     len = safeArrayLength(samplesArr);
   }
   if (len < 0) return 'stats.samples 长度无法读取';
+  if (!allFiniteNonNegative(samplesArr, len)) return null;
   const sorted = [];
   for (let i = 0; i < len; i += 1) sorted.push(safeGet(samplesArr, i));
   const sortedCopy = sorted.slice().sort((a, b) => a - b);
-  const sum = sortedCopy.reduce((acc, v) => acc + v, 0);
+  let sum = 0;
+  for (const v of sortedCopy) sum += v;
+  if (!Number.isFinite(sum)) return 'stats.samples 求和溢出为非有限值（拒绝采信标量统计）';
   const computed = new Map();
   computed.set('sum', sum);
   if (len > 0) {
@@ -457,7 +468,8 @@ function resolveCandidates(report, candidates) {
       }
       if (wrappedValue !== undefined) {
         const sourcePath = safeGet(out, 'sourcePath');
-        return { found: true, value: wrappedValue, sourcePath: sourcePath === READ_FAILED ? null : (sourcePath || null), unreadable: sawUnreadable };
+        const safeSourcePath = sourcePath === READ_FAILED || typeof sourcePath !== 'string' ? null : sourcePath;
+        return { found: true, value: wrappedValue, sourcePath: safeSourcePath, unreadable: sawUnreadable };
       }
       continue;
     }
@@ -781,29 +793,62 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
     },
     (x) => {
       const segments = ownProp(x, 'segments');
-      const segList = Array.isArray(segments)
-        ? segments.map((seg, i) => ({ seg, path: `segments[${i}]` }))
-        : (isPlainObject(segments) ? Object.entries(segments).map(([k, seg]) => ({ seg, path: `segments.${k}` })) : []);
+      const segList = safeIsArray(segments)
+        ? (() => {
+          const len = safeArrayLength(segments);
+          if (len < 0) return [];
+          const out = [];
+          for (let i = 0; i < len; i += 1) out.push({ seg: safeGet(segments, i), path: `segments[${i}]` });
+          return out;
+        })()
+        : (isPlainObject(segments) ? (() => {
+          let entries;
+          try {
+            entries = Object.entries(segments);
+          } catch {
+            return [];
+          }
+          return entries.map(([k, seg]) => ({ seg, path: `segments.${k}` }));
+        })() : []);
       for (const { seg, path } of segList) {
-        if (!isScrollSegmentContainer(seg)) continue;
+        if (seg === READ_FAILED) return READ_FAILED;
+        let segScroll;
+        try {
+          segScroll = isScrollSegmentContainer(seg);
+        } catch {
+          return READ_FAILED;
+        }
+        if (!segScroll) continue;
+        const metricsObj = ownProp(seg, 'metrics');
+        if (metricsObj === READ_FAILED) return READ_FAILED;
         const sub = findScenarioEntryByNames(ownProp(seg, 'scenarios') ?? ownProp(seg, 'scenes') ?? ownProp(seg, 'byBackdrop'), sceneKeys);
         if (sub) {
-          const v = objDraw(ownProp(sub, 'metrics') ?? sub, `${path}.${ownProp(sub, 'id') ?? ownProp(sub, 'segment') ?? shortKey}`);
+          const subMetrics = ownProp(sub, 'metrics');
+          if (subMetrics === READ_FAILED) return READ_FAILED;
+          const safeId = ownProp(sub, 'id') ?? ownProp(sub, 'segment') ?? shortKey;
+          const safeSubBase = typeof safeId === 'string' ? safeId : shortKey;
+          const v = objDraw(subMetrics ?? sub, `${path}.${safeSubBase}`);
           if (v) return v;
         }
-        const modeText = JSON.stringify(['backdropMode', 'backdrop', 'id', 'segment', 'tag', 'name', 'label'].map((k) => ownProp(seg, k) ?? ''));
+        const modeText = JSON.stringify(['backdropMode', 'backdrop', 'id', 'segment', 'tag', 'name', 'label'].map((k) => {
+          const v = ownProp(seg, k);
+          return typeof v === 'string' ? v : '';
+        }));
         const matchesMode = modeKey === 'live'
           ? /live|realtime|实时/i.test(modeText) && !/prebake|prebaked|预烘/i.test(modeText)
           : /prebake|prebaked|预烘/i.test(modeText);
         if (matchesMode) {
-          const v = objDraw(ownProp(seg, 'metrics') ?? seg, `${path}.metrics`);
+          const v = objDraw(metricsObj ?? seg, `${path}.metrics`);
           if (v) return v;
         }
       }
       const entry = findInScenarioCollection(ownProp(x, 'scenarios'), sceneKeys) ?? findInScenarioCollection(ownProp(x, 'scenes'), sceneKeys);
       if (entry) {
-        const id = ownProp(entry, 'id') ?? ownProp(entry, 'segment') ?? ownProp(entry, 'name') ?? shortKey;
-        return objDraw(ownProp(entry, 'metrics') ?? entry, `scenarios.${id}`);
+        const entryMetrics = ownProp(entry, 'metrics');
+        if (entryMetrics === READ_FAILED) return READ_FAILED;
+        const rawId = ownProp(entry, 'id') ?? ownProp(entry, 'segment') ?? ownProp(entry, 'name') ?? shortKey;
+        const safeId = typeof rawId === 'string' ? rawId : shortKey;
+        return objDraw(entryMetrics ?? entry, `scenarios.${safeId}`);
       }
       return undefined;
     },
@@ -1616,36 +1661,56 @@ function firstDefinedNumber(list) {
   return null;
 }
 
+function renderSafeGet(obj, key) {
+  const v = safeGet(obj, key);
+  return v === READ_FAILED ? undefined : v;
+}
+
+function snapshotGateArray(arr) {
+  if (!safeIsArray(arr)) return [];
+  const len = safeArrayLength(arr);
+  if (len < 0) return [];
+  const out = [];
+  for (let i = 0; i < len; i += 1) out.push(safeGet(arr, i));
+  return out;
+}
+
 export function renderSummaryMarkdown(report, gates, summary) {
   const r = isPlainObject(report) ? report : {};
-  const gatesFromArg = safeIsArray(gates) ? gates : null;
-  const gatesFromReport = safeIsArray(ownProp(r, 'gates')) ? ownProp(r, 'gates') : [];
-  const resolvedGates = gatesFromArg ?? gatesFromReport;
-  const reportedSummary = ownProp(r, 'summary');
-  const resolvedSummary = isPlainObject(summary)
-    ? summary
-    : (isPlainObject(reportedSummary) ? reportedSummary : r);
+  const gatesRaw = safeIsArray(gates) ? gates : ownProp(r, 'gates');
+  const resolvedGates = snapshotGateArray(gatesRaw);
+  const reportedSummaryRaw = ownProp(r, 'summary');
+  const reportedSummary = isPlainObject(reportedSummaryRaw) ? reportedSummaryRaw : null;
+  const resolvedSummary = isPlainObject(summary) ? summary : (reportedSummary ?? r);
   const lines = [];
   const milestoneRaw = ownProp(r, 'milestone');
   const milestone = milestoneRaw === READ_FAILED || milestoneRaw === undefined || milestoneRaw === null || milestoneRaw === '' ? 'M1' : milestoneRaw;
   lines.push(`## ${toSafeString(milestone)} 运行指标与硬门裁决汇总`);
   lines.push('');
-  lines.push(`- 总体结论：**${resolvedSummary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
-  if (resolvedSummary.partial) {
-    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(resolvedSummary.gateSubsetPass)}`);
+  lines.push(`- 总体结论：**${renderSafeGet(resolvedSummary, 'overallPass') ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
+  if (renderSafeGet(resolvedSummary, 'partial')) {
+    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(renderSafeGet(resolvedSummary, 'gateSubsetPass'))}`);
   }
-  lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(resolvedSummary.passedCount)}，fail=${toSafeString(resolvedSummary.failedCount)}，not-measured=${toSafeString(resolvedSummary.notMeasuredCount)}，notApplicable=${toSafeString(resolvedSummary.notApplicableCount)}（其中 missing=${toSafeString(resolvedSummary.missingCount)}）`);
-  lines.push(`- 窗口状态：windowValid=${toSafeString(resolvedSummary.windowValid)}，exclusiveWindow=${toSafeString(resolvedSummary.exclusiveWindow)}，windowEvidenceSource=${toSafeString(resolvedSummary.windowEvidenceSource)}`);
+  lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(renderSafeGet(resolvedSummary, 'passedCount'))}，fail=${toSafeString(renderSafeGet(resolvedSummary, 'failedCount'))}，not-measured=${toSafeString(renderSafeGet(resolvedSummary, 'notMeasuredCount'))}，notApplicable=${toSafeString(renderSafeGet(resolvedSummary, 'notApplicableCount'))}（其中 missing=${toSafeString(renderSafeGet(resolvedSummary, 'missingCount'))}）`);
+  lines.push(`- 窗口状态：windowValid=${toSafeString(renderSafeGet(resolvedSummary, 'windowValid'))}，exclusiveWindow=${toSafeString(renderSafeGet(resolvedSummary, 'exclusiveWindow'))}，windowEvidenceSource=${toSafeString(renderSafeGet(resolvedSummary, 'windowEvidenceSource'))}`);
   lines.push('');
   lines.push('| 序号 | 门 ID | 检查项 | 阈值 | 实测值 | 状态 | 原因说明 |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- |');
   resolvedGates.forEach((g, idx) => {
-    const gate = isPlainObject(g) ? g : {};
-    const measuredText = (gate.measured === null || gate.measured === undefined
+    if (g === READ_FAILED || !isPlainObject(g)) {
+      lines.push(`| ${idx + 1} | \`[unreadable]\` |  |  | — |  |  |`);
+      return;
+    }
+    const gateId = renderSafeGet(g, 'gateId');
+    const labelText = renderSafeGet(g, 'label') || gateId;
+    const measuredRaw = renderSafeGet(g, 'measured');
+    const measuredText = (measuredRaw === null || measuredRaw === undefined
       ? '—'
-      : formatValue(gate.measured)).replace(/\|/g, '\\|');
-    const msg = toSafeString(gate.message || gate.reason || '').replace(/\|/g, '\\|');
-    lines.push(`| ${idx + 1} | \`${toSafeString(gate.gateId)}\` | ${toSafeString(gate.label || gate.gateId)} | ${toSafeString(gate.threshold)} | ${measuredText} | ${toSafeString(gate.status)} | ${msg} |`);
+      : formatValue(measuredRaw)).replace(/\|/g, '\\|');
+    const reasonText = renderSafeGet(g, 'reason');
+    const messageText = renderSafeGet(g, 'message');
+    const msg = toSafeString(messageText || reasonText || '').replace(/\|/g, '\\|');
+    lines.push(`| ${idx + 1} | \`${toSafeString(gateId)}\` | ${toSafeString(labelText)} | ${toSafeString(renderSafeGet(g, 'threshold'))} | ${measuredText} | ${toSafeString(renderSafeGet(g, 'status'))} | ${msg} |`);
   });
   lines.push('');
   return lines.join('\n');

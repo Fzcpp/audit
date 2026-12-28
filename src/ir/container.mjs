@@ -8,6 +8,12 @@ import {
 } from './bytes.mjs';
 
 export const MAGIC = 'AIR1';
+// Plain Uint8Array, like LK2_MAGIC_BYTES/LKO2_MAGIC_BYTES in sibling modules.
+// A genuine typed array cannot be made read-only (index writes cannot be
+// intercepted, and .buffer/.subarray expose the live store), while a Proxy
+// facade would break ArrayBuffer.isView/structuredClone and buildContainer's
+// view acceptance. Internal callers use the MAGIC string, so mutating this
+// export cannot corrupt containers built or opened by this module.
 export const MAGIC_BYTES = Uint8Array.of(0x41, 0x49, 0x52, 0x31);
 export const FORMAT_VERSION = 1;
 export const FIXED_HEADER_SIZE = 28;
@@ -39,8 +45,15 @@ const STRING_POOL_HEADER_SIZE = 12;
 const POOL_CHUNK = 8192;
 
 export function align4(value) {
-  if (!Number.isInteger(value) || value < 0) throw new RangeError(`align4: expected non-negative integer, got ${value}`);
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`align4: expected safe integer, got ${value}`);
   return Math.ceil(value / 4) * 4;
+}
+
+function assertIntArray(a, m, l) {
+  for (let i = 0; i < a.length; i += 1) {
+    const v = a[i];
+    if (!Number.isInteger(v) || v < 0 || v > m) throw new RangeError(`${l}[${i}]=${v}`);
+  }
 }
 
 function u16(value, label) {
@@ -195,8 +208,12 @@ export class IrContainer {
     this.schemaHash = header.schemaHash;
     this.engineHash = header.engineHash;
     this.fontProfileHash = header.fontProfileHash;
-    this.sectionCount = sections.length;
-    this.sections = sections;
+    if (!Array.isArray(sections)) throw new TypeError('sections must be an array');
+    this.sections = Object.freeze(sections.map((s, i) => {
+      if (!s || typeof s !== 'object') throw new TypeError(`section[${i}] must be an object`);
+      return Object.freeze({ ...s, index: s.index === undefined ? i : s.index });
+    }));
+    this.sectionCount = this.sections.length;
   }
 
   section(index) {
@@ -357,14 +374,16 @@ export function createStringPool(offsetsOrPool, maybeUnits) {
   if (!offsetsInput || typeof offsetsInput.length !== 'number' || !unitsInput || typeof unitsInput.length !== 'number') {
     throw new TypeError('createStringPool: expected { offsets, units } or (offsets, units)');
   }
-  const offsets = offsetsInput instanceof Uint32Array ? offsetsInput : Uint32Array.from(offsetsInput);
-  const units = unitsInput instanceof Uint16Array ? unitsInput : Uint16Array.from(unitsInput);
+  if (!(offsetsInput instanceof Uint32Array)) assertIntArray(offsetsInput, 0xffffffff, 'offsets');
+  if (!(unitsInput instanceof Uint16Array)) assertIntArray(unitsInput, 0xffff, 'units');
+  const offsets = offsetsInput instanceof Uint32Array ? offsetsInput.slice() : Uint32Array.from(offsetsInput);
+  const units = unitsInput instanceof Uint16Array ? unitsInput.slice() : Uint16Array.from(unitsInput);
   if (offsets.length < 1) throw new RangeError('createStringPool: offsets must contain at least one entry');
   let prev = 0;
   for (let i = 0; i < offsets.length; i += 1) {
     const value = offsets[i];
     if (!Number.isInteger(value) || value < prev || value > units.length) {
-      throw new RangeError(`createStringPool: invalid offsets[${i}] = ${value}`);
+      throw new RangeError(`invalid offsets[${i}] = ${value}`);
     }
     prev = value;
   }
@@ -380,7 +399,7 @@ export function getString(pool, idx) {
   }
   const start = offsets[idx];
   const end = offsets[idx + 1];
-  if (start > end || end > units.length) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > units.length) {
     throw new RangeError(`getString: corrupt offsets [${start}, ${end}) for units.length=${units.length}`);
   }
   if (start === end) return '';
@@ -444,6 +463,8 @@ export function decodeStringPool(source, byteOffset = 0) {
 }
 
 export function buildStringsSection(strings, sectionType, flags = 0) {
+  u16(sectionType, 'sectionType');
+  u16(flags, 'flags');
   const pool = buildStringPool(strings);
   const data = encodeStringPool(pool);
   return {

@@ -211,7 +211,7 @@ async function bootWithAssembly(envGl, assembly, hooks) {
   return boot;
 }
 
-test('m989 real renderer: game drain observes pre-AIR GL state, and post-drain state is rewound for the suffix', async () => {
+test('m989/m1077 real renderer: game drain observes external pre-AIR GL state, and tick returns with post-game external state (never AIR VAO)', async () => {
   const gl = extendGameGL(createMockGL2());
   const fx = {
     vao: gl.createVertexArray(),
@@ -238,8 +238,10 @@ test('m989 real renderer: game drain observes pre-AIR GL state, and post-drain s
         type: 'drawArraysInstanced', mode: g.TRIANGLE_STRIP, first: 0, count: 4, instances: 1,
         vao: s.boundVao, vaoAttribs: [],
       });
-      g.bindVertexArray(gl.createVertexArray());
-      g.useProgram(gl.createProgram());
+      seen.gameVao = gl.createVertexArray();
+      seen.gameProg = gl.createProgram();
+      g.bindVertexArray(seen.gameVao);
+      g.useProgram(seen.gameProg);
       g.viewport(0, 0, 640, 360);
       seen.ts = ts;
     },
@@ -258,9 +260,14 @@ test('m989 real renderer: game drain observes pre-AIR GL state, and post-drain s
     assert.deepEqual(seen.atDrainEntry, expected, 'game callback finds exact pre-AIR state (not AIR VAO/state)');
     assert.notEqual(seen.boundVaoAtEntry, hooks.renderer.vao, 'AIR instance VAO is not ambient-bound at drain entry');
     assert.equal(hooks.gameDraws, 1);
-    // After the tick, endFrame restored the snapshot taken at beginFrame.
-    assert.deepEqual(gameStateSnapshot(gl), expected, 'post-tick state equals the pre-AIR snapshot');
+    // M1077: after the tick, GL is returned to external ownership with the
+    // game's own post-drain state (matching Three.js's JS cache), never AIR's
+    // instance VAO and never the stale 1x1 boot viewport.
+    const post = gameStateSnapshot(gl);
+    assert.deepEqual(post.viewport, [0, 0, 640, 360], 'post-tick viewport matches what the game set');
+    assert.deepEqual(post, { ...entry, vao: seen.gameVao, program: seen.gameProg, viewport: [0, 0, 640, 360] }, 'post-tick state equals the game post-drain external state');
     assert.notEqual(gl.state.boundVao, hooks.renderer.vao, 'AIR VAO not left bound after the tick');
+    assert.notDeepEqual(gl.state.viewport, [0, 0, 1, 1], 'post-tick viewport is never the stale 1x1 snapshot');
   } finally {
     boot.dispose();
   }

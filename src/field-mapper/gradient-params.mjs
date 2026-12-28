@@ -52,8 +52,26 @@ function angleDegToDir(angleDeg) {
 }
 
 export function gradientLineLengthFor(boxW, boxH, dir) {
-  const len = Math.abs(boxW * dir[0]) + Math.abs(boxH * dir[1]);
+  const width = toFiniteNumber(boxW, 'gradientLineLengthFor boxW');
+  const height = toFiniteNumber(boxH, 'gradientLineLengthFor boxH');
+  if (!dir || typeof dir.length !== 'number' || dir.length < 2) {
+    throw new TypeError('gradientLineLengthFor: dir must be a [dx, dy] array');
+  }
+  const dx = toFiniteNumber(dir[0], 'gradientLineLengthFor dir[0]');
+  const dy = toFiniteNumber(dir[1], 'gradientLineLengthFor dir[1]');
+  const len = Math.abs(width * dx) + Math.abs(height * dy);
+  if (!Number.isFinite(len)) {
+    throw new RangeError(`gradientLineLengthFor: gradient line length overflows finite range (boxW=${width}, boxH=${height}, dir=[${dx}, ${dy}])`);
+  }
   return len;
+}
+
+function validatedMaxStops(value, label) {
+  if (value === undefined || value === null) return null;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(`${label}: maxStops must be a non-negative integer, got ${String(value)}`);
+  }
+  return value;
 }
 
 function parseDirectionPhrase(text) {
@@ -310,7 +328,7 @@ export function parseLinearGradient(css, ctx) {
     }
   }
 
-  const maxStops = ctx && ctx.maxStops !== undefined ? ctx.maxStops : null;
+  const maxStops = validatedMaxStops(ctx ? ctx.maxStops : undefined, label);
   if (stopParts.length < 2) {
     throw new RangeError(`${label}: expected at least 2 color stops, got ${stopParts.length}`);
   }
@@ -337,7 +355,7 @@ export function parseLinearGradient(css, ctx) {
       ? positionTokens.map((tok) => parseStopPositionToken(tok, `${label}.stops[${stopIndex}]`))
       : [{ posKind: 'none', posPercent: null, posPxValue: null, posRaw: null }];
     for (const pos of positions) {
-      entries.push({ color, colorRaw: colorToken, needsCurrentColor, ...pos });
+      entries.push({ color: color ? color.slice() : null, colorRaw: colorToken, needsCurrentColor, ...pos });
     }
   });
 
@@ -363,7 +381,7 @@ export function parseLinearGradient(css, ctx) {
     });
   });
 
-  return {
+  return Object.freeze({
     type: fn.name,
     repeating,
     angleDeg,
@@ -371,11 +389,14 @@ export function parseLinearGradient(css, ctx) {
     angleRad: (angleDeg * Math.PI) / 180,
     direction,
     isCorner,
-    cornerVector,
-    stops,
+    cornerVector: cornerVector ? Object.freeze(cornerVector.slice()) : null,
+    stops: Object.freeze(stops),
     stopCount: stops.length,
-    _entries: entries,
-  };
+    _entries: Object.freeze(entries.map((entry) => Object.freeze({
+      ...entry,
+      color: entry.color ? Object.freeze(entry.color.slice()) : null,
+    }))),
+  });
 }
 
 function normalizeBoxInput(boxLike, label = 'gradient box') {
@@ -451,7 +472,7 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     resolveCalc: ctx.resolveCalc,
   };
 
-  const entries = parsed._entries || parsed.stops.map((s) => ({
+  const rawEntries = parsed._entries || parsed.stops.map((s) => ({
     color: s.color,
     colorRaw: s.colorRaw,
     needsCurrentColor: s.needsCurrentColor,
@@ -462,6 +483,10 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     posPxValue: s.posPx,
     posRaw: s.posRaw !== undefined ? s.posRaw : null,
   }));
+  const entries = rawEntries.map((entry) => ({
+    ...entry,
+    color: entry.color ? entry.color.slice() : null,
+  }));
 
   const resolvedColors = entries.map((entry, index) => {
     if (entry.color && !entry.needsCurrentColor) return entry.color;
@@ -469,7 +494,12 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
     if (colorResolverFn) {
       let custom;
       for (let depth = 0; depth < 4; depth += 1) {
-        const out = colorResolverFn(token, { index, stop: entry, currentColor, gradient: parsed });
+        const out = colorResolverFn(token, {
+          index,
+          stop: Object.freeze({ ...entry, color: entry.color ? Object.freeze(entry.color.slice()) : null }),
+          currentColor,
+          gradient: parsed,
+        });
         if (out === undefined || out === null) break;
         if ((typeof out === 'string' && out.trim().toLowerCase() === 'currentcolor')) {
           if (currentColor !== undefined && currentColor !== null) {
@@ -501,7 +531,8 @@ function buildGradientSpecFromParsed(parsed, prevColorResolver, options = {}) {
   const normPositions = hasPx ? resolveNormalizedPositions(resolvedEntries, len) : resolveNormalizedPositions(resolvedEntries, 1);
   const pixelPositions = resolvePixelPositions(resolvedEntries, normPositions, len);
 
-  const maxStops = opts.maxStops !== undefined ? opts.maxStops : MAX_GRADIENT_STOPS;
+  const requestedMaxStops = validatedMaxStops(opts.maxStops, 'linear-gradient');
+  const maxStops = requestedMaxStops !== null ? requestedMaxStops : MAX_GRADIENT_STOPS;
   if (resolvedColors.length < 2 || resolvedColors.length > maxStops || maxStops > MAX_GRADIENT_STOPS) {
     throw new RangeError(`linear-gradient: encoded stop count must be 2..${MAX_GRADIENT_STOPS}, got ${resolvedColors.length}`);
   }
@@ -586,6 +617,9 @@ export function normalizeParamRow(row, label = 'paramRow') {
 }
 
 export function hashGradientRow(row) {
+  if (!row || (typeof row.length !== 'number') || row.length !== PARAM_ROW_FLOATS) {
+    throw new RangeError(`row: expected ${PARAM_ROW_FLOATS}-slot numeric array`);
+  }
   let hash = 0x811c9dc5;
   for (let i = 0; i < PARAM_ROW_FLOATS; i += 1) {
     const word = canonicalF32Bits(row[i], `row[${i}]`);
@@ -620,6 +654,10 @@ function sameRowBits(a, b) {
  * - `rowCount` and `build().rowCount` report the number of currently occupied entries (active rows),
  *   matching ParamTableBuilder.build().rowCount in prototypes/batch/param-table.mjs, while `capacity`
  *   is returned alongside for fixed-height texture upload.
+ * - `textureData` / `this.data` is the live backing store (shared by design for zero-copy upload);
+ *   `build().data` and `getRow()` return independent copies. `rowSubarray()` returns a live view
+ *   into the backing store, so writes through it are visible in `build()` output until the next
+ *   `intern()`/`release()` on that row replaces or clears it.
  */
 export class GradientParamTable {
   constructor(capacityOrOptions = 64, maybeOptions = {}) {
@@ -810,6 +848,9 @@ export class GradientParamTable {
   }
 
   rowHash(rowIndex) {
+    if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= this.capacity) {
+      throw new RangeError(`GradientParamTable.rowHash: row index ${rowIndex} out of range [0, ${this.capacity})`);
+    }
     const row = this._rows[rowIndex];
     if (!row) throw new RangeError(`GradientParamTable.rowHash: row ${rowIndex} is not allocated`);
     return hashGradientRow(row);

@@ -141,6 +141,40 @@ export function multiplyAffine2D(m, n) {
   ];
 }
 
+function invertAffine2D(m) {
+  const [a, b, c, d, tx, ty] = m;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const invDet = 1 / det;
+  return [
+    d * invDet,
+    -b * invDet,
+    -c * invDet,
+    a * invDet,
+    (c * ty - d * tx) * invDet,
+    (b * tx - a * ty) * invDet,
+  ];
+}
+
+function transformRectAABB(rect, matrix) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const px = rect.x + u * rect.width;
+    const py = rect.y + v * rect.height;
+    const qx = matrix[0] * px + matrix[2] * py + matrix[4];
+    const qy = matrix[1] * px + matrix[3] * py + matrix[5];
+    if (qx < minX) minX = qx;
+    if (qx > maxX) maxX = qx;
+    if (qy < minY) minY = qy;
+    if (qy > maxY) maxY = qy;
+  }
+  if (![minX, minY, maxX, maxY].every(Number.isFinite)) return null;
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
 const SUPPORTED_BLEND_ALIASES = Object.freeze(Object.assign(Object.create(null), {
   'premult-over': 'premult-over',
   premultiplied: 'premult-over',
@@ -435,6 +469,363 @@ export function normalizeBlendHook(gl, blend) {
   return Object.freeze({ factors: Object.freeze(resolved), equation, equationAlpha });
 }
 
+// M1045: max width/height (per axis, total extent) of auto-derived group
+// layer bounds. Absurd shadow/filter geometry (Infinity/NaN/huge values)
+// collapses to zero reach below, and finite-but-enormous reach clamps each
+// axis to at most GROUP_LAYER_MAX_DIMENSION (and to fboPool max dims in
+// beginGroup) while keeping the content rect inside, so a declared huge
+// shadow cannot force an over-limit FBO acquire. 16384 matches the common
+// WebGL2 MAX_TEXTURE_SIZE floor and stays a power of two.
+export const GROUP_LAYER_MAX_DIMENSION = 16384;
+
+function finiteOrZero(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseCssPxLength(token) {
+  if (typeof token === 'number') return Number.isFinite(token) ? token : null;
+  if (typeof token !== 'string') return null;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(?:px)?$/i.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+// M1045: one shadow's paint outset beyond its source rect. Outer box/text
+// shadows spread by `abs(spread)` plus `blur/2*3` (= 3 * sigma for the
+// usual sigma = blur/2 convention); drop-shadow()/blur() filters reach
+// `3 * sigma` with sigma = blur/2, matching filter-exec's blur reach.
+// Non-finite geometry reads as zero so a hostile declaration cannot poison
+// the union bounds with NaN/Infinity.
+export function shadowOutsetFor({ offsetX = 0, offsetY = 0, blur = 0, spread = 0 } = {}) {
+  const dx = finiteOrZero(offsetX);
+  const dy = finiteOrZero(offsetY);
+  const b = Math.max(0, finiteOrZero(blur));
+  const reach = (3 * b) / 2 + Math.abs(finiteOrZero(spread)) + Math.hypot(dx, dy);
+  return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
+}
+
+export function filterBlurOutset(blur) {
+  const b = Math.max(0, finiteOrZero(blur));
+  const reach = (3 * b) / 2;
+  return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
+}
+
+// Parse one CSS shadow value (`offsetX offsetY [blur [spread]] [color]` in
+// any order) or a structured `{ offsetX|dx|x, offsetY|dy|y, blur|blurRadius,
+// spread }` object. Returns null when the geometry is unreadable instead
+// of throwing: outset derivation must fail safe, never fail the group.
+export function parseShadowOutsetInput(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
+    const offsetX = value.offsetX !== undefined ? value.offsetX : (value.dx !== undefined ? value.dx : value.x);
+    const offsetY = value.offsetY !== undefined ? value.offsetY : (value.dy !== undefined ? value.dy : value.y);
+    const blur = value.blur !== undefined ? value.blur : value.blurRadius;
+    const spread = value.spread !== undefined ? value.spread : 0;
+    const parsed = {
+      offsetX: parseCssPxLength(offsetX),
+      offsetY: parseCssPxLength(offsetY),
+      blur: parseCssPxLength(blur),
+      spread: parseCssPxLength(spread),
+    };
+    if (parsed.offsetX === null || parsed.offsetY === null) return null;
+    return {
+      offsetX: parsed.offsetX,
+      offsetY: parsed.offsetY,
+      blur: parsed.blur === null ? 0 : Math.max(0, parsed.blur),
+      spread: parsed.spread === null ? 0 : parsed.spread,
+    };
+  }
+  if (typeof value !== 'string') return null;
+  const lengths = [];
+  for (const token of splitTopLevelWhitespace(value)) {
+    if (token === '' || token.includes('(') || token.includes(')')) continue;
+    const n = parseCssPxLength(token);
+    if (n !== null) lengths.push(n);
+  }
+  if (lengths.length < 2) return null;
+  return {
+    offsetX: lengths[0],
+    offsetY: lengths[1],
+    blur: lengths.length > 2 ? Math.max(0, lengths[2]) : 0,
+    spread: lengths.length > 3 ? lengths[3] : 0,
+  };
+}
+
+// M1045: outset for one CSS shadow declaration (or a single shadow object).
+// `boxShadow: true` treats `inset` as zero outset: inset shadows paint inside
+// the element border box by CSS. Text-shadow and drop-shadow() have no inset.
+// Comma-separated lists are split outside parentheses and reduced by max
+// reach so `rgb(a, b, c)` commas never split a shadow and a later shadow's
+// offset never becomes an earlier shadow's spread.
+export function parseShadowOutset(value, { boxShadow = false } = {}) {
+  if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) return 0;
+  if (typeof value !== 'string') {
+    const parsed = parseShadowOutsetInput(value);
+    return parsed ? shadowOutsetFor(parsed) : 0;
+  }
+  let best = 0;
+  for (const part of splitTopLevelCommas(value)) {
+    if (boxShadow && hasInsetKeyword(part)) continue;
+    const parsed = parseShadowOutsetInput(part);
+    if (parsed) best = Math.max(best, shadowOutsetFor(parsed));
+  }
+  return best;
+}
+
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function splitTopLevelWhitespace(text) {
+  const tokens = [];
+  let start = -1;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (start < 0) start = i;
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (depth === 0 && /\s/.test(ch)) {
+      if (start >= 0) {
+        tokens.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) tokens.push(text.slice(start));
+  return tokens;
+}
+
+function hasInsetKeyword(part) {
+  return splitTopLevelWhitespace(part).some((token) => token.toLowerCase() === 'inset');
+}
+
+// Paren- and quote-aware CSS filter function splitter (same scanning rules as
+// `tokenizeFunctions` in filters.mjs) so `drop-shadow(rgba(...) 0 10px 30px)`
+// yields the complete inner argument instead of stopping at the color's `)`.
+function tokenizeFilterFunctions(source) {
+  const tokens = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && /[a-zA-Z0-9_-]/.test(source[i])) i += 1;
+    if (i === nameStart) {
+      i += 1;
+      continue;
+    }
+    const name = source.slice(nameStart, i);
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n || source[i] !== '(') continue;
+    i += 1;
+    const argsStart = i;
+    let depth = 1;
+    let quote = null;
+    while (i < n && depth > 0) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      i += 1;
+    }
+    if (depth !== 0) break;
+    tokens.push({ name: name.toLowerCase(), value: source.slice(argsStart, i).trim() });
+    i += 1;
+  }
+  return tokens;
+}
+
+// M1045: union child rects with their shadow/filter outsets. Children are
+// page-space `{ bounds|rect|x/y/width/height|[x,y,w,h], boxShadow,
+// textShadow, filter }` entries (`drop-shadow(...)` / `blur(...)` parsed
+// from filter strings or `{ functions: [{ name: 'drop-shadow', value }] }`
+// descriptors). Unreadable children/shadows contribute only their base
+// rect; the union is floored/ceiled to integers and clamped to
+// GROUP_LAYER_MAX_DIMENSION per axis (anchored at the content origin) so
+// absurd geometry degrades to a large-but-acquirable layer instead of
+// NaN/Infinity sizes. Empty/all-unreadable input yields null.
+export function computeGroupPaintBounds(contentRect, children = []) {
+  const base = normalizePaintRect(contentRect);
+  if (!base) return null;
+  let x0 = base.x;
+  let y0 = base.y;
+  let x1 = base.x + base.width;
+  let y1 = base.y + base.height;
+  const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
+  for (const child of list) {
+    const rect = normalizePaintRect(child);
+    if (!rect) continue;
+    const grow = (g) => {
+      if (!Number.isFinite(g) || g <= 0) return;
+      x0 = Math.min(x0, rect.x - g);
+      y0 = Math.min(y0, rect.y - g);
+      x1 = Math.max(x1, rect.x + rect.width + g);
+      y1 = Math.max(y1, rect.y + rect.height + g);
+    };
+    try {
+      grow(parseShadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }));
+      grow(parseShadowOutset(safeField(child, 'textShadow')));
+      for (const outset of filterOutsetsFor(child)) grow(outset);
+    } catch {
+      // Hostile child descriptors contribute only the base rects.
+    }
+    x0 = Math.min(x0, rect.x);
+    y0 = Math.min(y0, rect.y);
+    x1 = Math.max(x1, rect.x + rect.width);
+    y1 = Math.max(y1, rect.y + rect.height);
+  }
+  if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
+  const max = GROUP_LAYER_MAX_DIMENSION;
+  const fitAxis = (lo, hi, bLo, bSize) => {
+    // Anchor the capped window on the content midpoint so a huge symmetric
+    // reach splits the leftover budget between both sides instead of pinning
+    // the window to `contentEdge - cap` with a 0px right/bottom margin
+    // (M1045 P2-3). A directional reach still wins whenever it fits: the
+    // window is clamped back so content stays inside and both edges track
+    // the desired paint bounds as far as the cap allows.
+    const mid = bLo + bSize / 2;
+    let start = Math.floor(Math.max(lo, mid - max / 2));
+    let end = Math.ceil(Math.min(hi, mid + max / 2));
+    if (end - start > max) start = end - max;
+    if (!(end > start)) end = start + 1;
+    return [start, end];
+  };
+  const [ix0, ix1] = fitAxis(x0, x1, base.x, base.width);
+  const [iy0, iy1] = fitAxis(y0, y1, base.y, base.height);
+  if (!(ix1 > ix0 && iy1 > iy0)) return null;
+  return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+}
+
+function safeField(obj, key) {
+  try {
+    return obj && typeof obj === 'object' ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizePaintRect(value) {
+  if (value === null || value === undefined) return null;
+  let raw;
+  try {
+    raw = safeField(value, 'bounds');
+    if (raw === undefined || raw === null) raw = safeField(value, 'rect');
+    if (raw === undefined || raw === null) raw = value;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const [x, y, w, h] = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
+      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      return { x, y, width: w, height: h };
+    }
+    if (raw && typeof raw === 'object') {
+      const x = Number(raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : 0));
+      const y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : 0));
+      const w = Number(raw.width !== undefined ? raw.width : raw.w);
+      const h = Number(raw.height !== undefined ? raw.height : raw.h);
+      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      return { x, y, width: w, height: h };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function filterOutsetsFor(child) {
+  const outsets = [];
+  const filter = safeField(child, 'filter');
+  if (filter === null || filter === undefined) return outsets;
+  const walk = (fn) => {
+    if (!fn || typeof fn !== 'object') return;
+    let name;
+    try {
+      name = fn.name;
+    } catch {
+      return;
+    }
+    if (typeof name !== 'string') return;
+    const key = name.trim().toLowerCase();
+    if (key === 'blur') {
+      const b = parseCssPxLength(safeField(fn, 'value'));
+      if (b !== null) outsets.push(filterBlurOutset(b));
+    } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
+      const reach = parseShadowOutset(safeField(fn, 'value'));
+      if (reach > 0) outsets.push(reach);
+    }
+  };
+  if (typeof filter === 'string') {
+    for (const fn of tokenizeFilterFunctions(filter)) {
+      walk(fn);
+    }
+    return outsets;
+  }
+  if (typeof filter === 'object') {
+    const fns = safeField(filter, 'functions');
+    if (Array.isArray(fns)) {
+      for (const fn of fns) walk(fn);
+    }
+    const shadows = safeField(filter, 'shadows');
+    if (Array.isArray(shadows)) {
+      for (const shadow of shadows) {
+        const reach = parseShadowOutset(shadow);
+        if (reach > 0) outsets.push(reach);
+      }
+    }
+    const blurPx = safeField(filter, 'blurPx');
+    if (blurPx !== undefined && blurPx !== null) {
+      const b = parseCssPxLength(blurPx);
+      if (b !== null && b > 0 && !(Array.isArray(fns) && fns.some((fn) => fn && typeof fn === 'object' && String(safeField(fn, 'name') || '').trim().toLowerCase() === 'blur'))) {
+        outsets.push(filterBlurOutset(b));
+      }
+    }
+  }
+  return outsets;
+}
+
 function normalizeClipPath(clipPath, width, height) {
   if (clipPath === undefined || clipPath === null) return null;
   if (typeof clipPath === 'object' && !Array.isArray(clipPath) && !ArrayBuffer.isView(clipPath)) {
@@ -632,6 +1023,36 @@ function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, qua
     const size = quadSizePx || [0, 0];
     gl.uniform2f(quadLoc, size[0] || 0, size[1] || 0);
   }
+}
+
+// M1045: enforce clipRect at composite time via the parent target's GL scissor
+// (`entry.clipScissor` is precomputed in parent framebuffer window coords using
+// the exact `win` mapping of GROUP_LAYER_VERTEX for `entry.parentViewport`).
+// Intersects with an already-active caller scissor instead of widening it.
+// endGroup restores the caller's scissor box + enable bit via savedState.
+function applyCompositeScissor(gl, entry) {
+  const box = entry.clipScissor;
+  if (!box) {
+    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+    return;
+  }
+  let x0 = box[0];
+  let y0 = box[1];
+  let x1 = box[0] + box[2];
+  let y1 = box[1] + box[3];
+  if (entry.parentScissorEnabled && entry.parentScissorBox) {
+    const ps = entry.parentScissorBox;
+    x0 = Math.max(x0, ps[0]);
+    y0 = Math.max(y0, ps[1]);
+    x1 = Math.min(x1, ps[0] + ps[2]);
+    y1 = Math.min(y1, ps[1] + ps[3]);
+  }
+  const sx = Math.floor(x0);
+  const sy = Math.floor(y0);
+  const sw = Math.max(0, Math.ceil(x1) - sx);
+  const sh = Math.max(0, Math.ceil(y1) - sy);
+  callIf(gl, 'scissor', sx, sy, sw, sh);
+  callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
 }
 
 function interiorBlendFactors(gl, premultiplied) {
@@ -993,6 +1414,13 @@ export function createLayerCompositor(options = {}) {
     // extent-local, and `layerQuadMatrix` anchors them at the extent origin.
     // Content placement (placementRect) above stays on the content rect.
     const quadMatrix = layerQuadMatrix(layerRect, entry.localMatrix);
+    // Content-origin matrix: maps content-local shader coords (localPos) to
+    // parent page = localMatrix * (rect + localPos). Exposed for hosts/custom
+    // programs that composite in their own draw loop; the built-in blend path
+    // does NOT upload it to the shared u_matrix (the vertex stage needs
+    // quadMatrix — see drawCompositeQuad, P2-1 r4). It equals quadMatrix
+    // byte-identically when contentOffsetPx is [0, 0].
+    const contentMatrix = layerQuadMatrix(rect, entry.localMatrix);
     const layerSize = entry.quadSizePx ? entry.quadSizePx.slice() : [rect.width, rect.height];
     const params = {
       groupId: entry.groupId,
@@ -1008,6 +1436,7 @@ export function createLayerCompositor(options = {}) {
       matrix: entry.matrix.slice(),
       localMatrix: entry.localMatrix.slice(),
       quadMatrix: quadMatrix.slice(),
+      contentMatrix: contentMatrix.slice(),
       matrix3: quadMatrix.slice(),
       layerSize: layerSize.slice(),
       frameSize: entry.frameSize.slice(),
@@ -1026,6 +1455,8 @@ export function createLayerCompositor(options = {}) {
       quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
       radii: entry.radii || [0, 0, 0, 0],
       clipPath: entry.clipPath || null,
+      clipRect: entry.clipRect ? { ...entry.clipRect } : null,
+      ...(entry.clipScissor ? { clipScissor: entry.clipScissor.slice() } : {}),
       stencil: entry.stencil || null,
       blendHook: entry.blendHook || null,
       blendId: entry.blendId,
@@ -1089,9 +1520,19 @@ export function createLayerCompositor(options = {}) {
         throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) requires copyTexSubImage2D or blitFramebuffer for the backdrop snapshot`);
       }
       const placement = transformRectBounds(entry.rect, entry.localMatrix);
+      // Snapshot the drawn quad's placed footprint (layerRect under
+      // localMatrix), not only the content box, so halo pixels outside the
+      // border-box blend against the backdrop actually beneath them
+      // instead of clamped edge texels (P2-2). For non-expanded groups
+      // layerRect == rect and this is byte-identical to placement.
+      const quadPlacement = transformRectBounds(entry.layerRect || entry.rect, entry.localMatrix);
+      const footX0 = Math.min(placement.x, quadPlacement.x);
+      const footY0 = Math.min(placement.y, quadPlacement.y);
+      const footX1 = Math.max(placement.x + placement.width, quadPlacement.x + quadPlacement.width);
+      const footY1 = Math.max(placement.y + placement.height, quadPlacement.y + quadPlacement.height);
       const boundsRect = [
-        Math.floor(placement.x), Math.floor(placement.y),
-        Math.max(1, Math.ceil(placement.width)), Math.max(1, Math.ceil(placement.height)),
+        Math.floor(footX0), Math.floor(footY0),
+        Math.max(1, Math.ceil(footX1) - Math.floor(footX0)), Math.max(1, Math.ceil(footY1) - Math.floor(footY0)),
       ];
       // Intersect the placement with the parent attachment before snapshotting:
       // rotated/scaled/partially offscreen placements would otherwise hand
@@ -1222,7 +1663,7 @@ export function createLayerCompositor(options = {}) {
         const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
         callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
         callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
-        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+        applyCompositeScissor(gl, entry);
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
@@ -1251,11 +1692,27 @@ export function createLayerCompositor(options = {}) {
         }
         const matLoc = uniformLocation(program, 'u_matrix');
         if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
+          // One u_matrix serves both stages in blur.mjs: the vertex stage maps
+          // the window-local quad vertex (windowPos) through it, and the blend
+          // fragment maps content-local localPos = windowPos - offset through
+          // the same matrix. Uploading the content-anchored matrix (whose
+          // fragment page is correct) shifts the drawn quad by +offset, so the
+          // vertex stage must win: upload quadMatrix (correct footprint) and
+          // let the fragment re-add the offset to its page (u_backdropPageShift
+          // = localMatrix_linear * contentOffsetPx, see upload below). For
+          // programs without that uniform (custom/mocked) the legacy
+          // quadMatrix-only behaviour applies (P2-1 r4).
           gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+        }
+        const shiftLoc = uniformLocation(program, 'u_backdropPageShift');
+        if (shiftLoc !== null && shiftLoc !== undefined && typeof gl.uniform2f === 'function') {
+          const off = entry.contentOffsetPx || [0, 0];
+          const lm = entry.localMatrix;
+          gl.uniform2f(shiftLoc, lm[0] * off[0] + lm[2] * off[1], lm[1] * off[0] + lm[3] * off[1]);
         }
         const sizeLoc = uniformLocation(program, 'u_layerSizePx');
         if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
-          gl.uniform2f(sizeLoc, layerSize[0], layerSize[1]);
+          gl.uniform2f(sizeLoc, params.contentWidth, params.contentHeight);
         }
         const layerSizeLoc = uniformLocation(program, 'u_layerSize');
         if (layerSizeLoc !== null && layerSizeLoc !== undefined && typeof gl.uniform2f === 'function') {
@@ -1303,7 +1760,7 @@ export function createLayerCompositor(options = {}) {
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
     callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
     callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
-    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+    applyCompositeScissor(gl, entry);
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
@@ -1360,7 +1817,10 @@ export function createLayerCompositor(options = {}) {
     }
     const sizePxLoc = uniformLocation(program, 'u_layerSizePx');
     if (sizePxLoc !== null && sizePxLoc !== undefined && typeof gl.uniform2f === 'function') {
-      gl.uniform2f(sizePxLoc, layerSize[0], layerSize[1]);
+      // Fragment SDF box is content-local (windowPos - u_contentOffsetPx), so
+      // u_layerSizePx must be the content size; u_quadSizePx (uploaded below)
+      // carries the expanded window size (filter-exec.mjs convention, P2-1).
+      gl.uniform2f(sizePxLoc, params.contentWidth, params.contentHeight);
     }
     uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
 
@@ -1439,7 +1899,13 @@ export function createLayerCompositor(options = {}) {
     // is metadata today (the offscreen capture already isolates by
     // construction); it is surfaced on params/stack snapshots so hosts can
     // assert the boundary held.
-    const groupFilter = normalizeGroupFilter(opts.filter);
+    let rawGroupFilter;
+    try {
+      rawGroupFilter = opts.filter;
+    } catch {
+      rawGroupFilter = undefined;
+    }
+    const groupFilter = normalizeGroupFilter(rawGroupFilter);
     const isolated = Boolean(opts.isolated) || groupFilter !== null;
     const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
@@ -1508,6 +1974,153 @@ export function createLayerCompositor(options = {}) {
       quadSizePx = [extentRect.width, extentRect.height];
     }
 
+    // M1045: auto-expanded layer bounds. Callers that did not pass an
+    // explicit `extent` may declare child paint outsets (`opts.children`
+    // with boxShadow/textShadow/filter drop-shadow()/blur(), or the
+    // group's own `opts.filter` blur/drop-shadow) so the layer FBO covers
+    // the full halo instead of hard-clipping at the parent border-box.
+    // `opts.clipRect` (ancestor overflow / element clip) is a page-space rect in
+    // the parent target (same space as `placementRect` = localMatrix * rect and
+    // `backdropRect`). For backing-store sizing it is mapped into local capture
+    // space via inv(localMatrix) so `layerRect` stays a local-space capture window
+    // (matching `layerQuadMatrix(layerRect, localMatrix)`), and is also enforced
+    // at composite time via `entry.clipScissor` (GL scissor in parent-target
+    // window coords). A clip that fails to intersect the placed content fails
+    // closed before any acquire.
+    // Explicit `extent` always wins for layer sizing. Huge finite outsets
+    // are capped to `GROUP_LAYER_MAX_DIMENSION` and to `fboPool` max dims
+    // (when known) per axis, anchored at the content origin so the layer
+    // request never exceeds pool limits. Unreadable `opts.filter` /
+    // `opts.children` degrade to legacy sizing; malformed / hostile
+    // `opts.clipRect` fails closed with RangeError (never silently unclipped).
+    let paintBounds = layerRect;
+    let clipRectBounds = null;
+    let clipLocalBounds = null;
+    {
+      let childList;
+      try {
+        childList = opts.children;
+      } catch {
+        childList = undefined;
+      }
+      const optFilter = rawGroupFilter;
+      let sawSources = false;
+      if (childList !== undefined && childList !== null) sawSources = true;
+      // The group's own filter counts even when normalizeGroupFilter
+      // collapses a drop-shadow-only chain to `null` (no colour step):
+      // the shadow geometry still paints past the border-box.
+      if (optFilter !== undefined && optFilter !== null) {
+        if (filterOutsetsFor({ filter: optFilter }).length > 0) sawSources = true;
+      }
+      if (groupFilter !== null && groupFilter.blurPx > 0) sawSources = true;
+      if (Array.isArray(groupFilter && groupFilter.functions)
+        && groupFilter.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))) sawSources = true;
+
+      let rawClip;
+      try {
+        rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
+      } catch {
+        throw new RangeError('beginGroup: clipRect must be a finite [x, y, width, height] rect (unreadable clipRect)');
+      }
+      if (rawClip !== undefined && rawClip !== null) {
+        sawSources = true;
+        const clip = normalizePaintRect(rawClip);
+        if (!clip) {
+          throw new RangeError('beginGroup: clipRect must be a finite [x, y, width, height] rect');
+        }
+        clipRectBounds = {
+          x: Math.floor(clip.x), y: Math.floor(clip.y),
+          width: Math.ceil(clip.width), height: Math.ceil(clip.height),
+        };
+        if (clipRectBounds.width <= 0 || clipRectBounds.height <= 0) {
+          throw new RangeError('beginGroup: clipRect width/height must be > 0');
+        }
+      }
+      if (clipRectBounds) {
+        const placedContent = transformRectAABB(rect, localMatrix);
+        if (placedContent) {
+          const pcx0 = Math.max(clipRectBounds.x, placedContent.x);
+          const pcy0 = Math.max(clipRectBounds.y, placedContent.y);
+          const pcx1 = Math.min(clipRectBounds.x + clipRectBounds.width, placedContent.x + placedContent.width);
+          const pcy1 = Math.min(clipRectBounds.y + clipRectBounds.height, placedContent.y + placedContent.height);
+          if (!(pcx1 > pcx0 && pcy1 > pcy0)) {
+            throw new RangeError(
+              `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}]`,
+            );
+          }
+        }
+        const invLocal = invertAffine2D(localMatrix);
+        const localClip = invLocal ? transformRectAABB(clipRectBounds, invLocal) : null;
+        if (localClip) {
+          const lx0 = Math.floor(localClip.x);
+          const ly0 = Math.floor(localClip.y);
+          clipLocalBounds = {
+            x: lx0,
+            y: ly0,
+            width: Math.max(1, Math.ceil(localClip.x + localClip.width) - lx0),
+            height: Math.max(1, Math.ceil(localClip.y + localClip.height) - ly0),
+          };
+        }
+      }
+      if (sawSources && !hasExtent && !hasContentOffset) {
+        const children = [];
+        if (Array.isArray(childList)) children.push(...childList);
+        else if (childList !== undefined && childList !== null) children.push(childList);
+        if (groupFilter !== null || (optFilter !== undefined && optFilter !== null)) {
+          children.push({ bounds: [rect.x, rect.y, rect.width, rect.height], filter: optFilter });
+        }
+        const expanded = computeGroupPaintBounds(
+          { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          children,
+        ) || { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+
+        const poolMaxW = Number(fboPool.maxWidth);
+        const poolMaxH = Number(fboPool.maxHeight);
+        const maxW = Math.max(1, Math.floor(Math.min(
+          GROUP_LAYER_MAX_DIMENSION,
+          Number.isFinite(poolMaxW) && poolMaxW > 0 ? poolMaxW : GROUP_LAYER_MAX_DIMENSION,
+        )));
+        const maxH = Math.max(1, Math.floor(Math.min(
+          GROUP_LAYER_MAX_DIMENSION,
+          Number.isFinite(poolMaxH) && poolMaxH > 0 ? poolMaxH : GROUP_LAYER_MAX_DIMENSION,
+        )));
+        const fitWindow = (lo, hi, rLo, rSize, cap) => {
+          // Same midpoint-anchored cap as computeGroupPaintBounds' fitAxis
+          // (M1045 P2-3): clip the desired window to `cap` around the content
+          // midpoint so leftover budget splits across both sides instead of
+          // pinning the window to `contentEdge - cap` with 0px right/bottom.
+          const mid = rLo + rSize / 2;
+          let start = Math.floor(Math.max(lo, mid - cap / 2));
+          let end = Math.ceil(Math.min(hi, mid + cap / 2));
+          if (end - start > cap) start = end - cap;
+          if (!(end > start)) end = start + 1;
+          return [start, end];
+        };
+        const [wx0, wx1] = fitWindow(expanded.x, expanded.x + expanded.width, rect.x, rect.width, maxW);
+        const [wy0, wy1] = fitWindow(expanded.y, expanded.y + expanded.height, rect.y, rect.height, maxH);
+        let target = wx1 > wx0 && wy1 > wy0
+          ? { x: wx0, y: wy0, width: wx1 - wx0, height: wy1 - wy0 }
+          : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+
+        if (clipLocalBounds) {
+          const ix0 = Math.max(target.x, clipLocalBounds.x);
+          const iy0 = Math.max(target.y, clipLocalBounds.y);
+          const ix1 = Math.min(target.x + target.width, clipLocalBounds.x + clipLocalBounds.width);
+          const iy1 = Math.min(target.y + target.height, clipLocalBounds.y + clipLocalBounds.height);
+          target = { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+        }
+        paintBounds = target;
+      }
+      const differs = !hasExtent && !hasContentOffset
+        && (paintBounds.x !== rect.x || paintBounds.y !== rect.y
+          || paintBounds.width !== rect.width || paintBounds.height !== rect.height);
+      if (differs && paintBounds.width > 0 && paintBounds.height > 0) {
+        layerRect = { x: paintBounds.x, y: paintBounds.y, width: paintBounds.width, height: paintBounds.height };
+        contentOffsetPx = [rect.x - layerRect.x, rect.y - layerRect.y];
+        quadSizePx = [layerRect.width, layerRect.height];
+      }
+    }
+
     // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
     // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
     // With an extended quad the negative offset anchors on the EXTENT origin so
@@ -1516,6 +2129,16 @@ export function createLayerCompositor(options = {}) {
     const coordOffX = layerRect.x === 0 ? 0 : -layerRect.x;
     const coordOffY = layerRect.y + layerRect.height;
     const layerViewport = [coordOffX, coordOffY - frameH, frameW, frameH];
+
+    let clipScissor = null;
+    if (clipRectBounds) {
+      const wx0 = parentViewport[0] + clipRectBounds.x;
+      const wy1 = parentViewport[1] + parentViewport[3] - clipRectBounds.y;
+      const wy0 = parentViewport[1] + parentViewport[3] - (clipRectBounds.y + clipRectBounds.height);
+      const sx = Math.floor(wx0);
+      const sy = Math.floor(wy0);
+      clipScissor = [sx, sy, Math.max(0, Math.ceil(wx0 + clipRectBounds.width) - sx), Math.max(0, Math.ceil(wy1) - sy)];
+    }
 
     const savedState = snapshotState(gl);
     let fboHandle = null;
@@ -1543,6 +2166,10 @@ export function createLayerCompositor(options = {}) {
         localMatrix,
         bounds: opts.bounds !== undefined ? opts.bounds : null,
         extent: hasExtent ? opts.extent : null,
+        clipRect: clipRectBounds ? { ...clipRectBounds } : null,
+        clipScissor,
+        parentScissorBox: savedState.scissorBox ? savedState.scissorBox.slice() : null,
+        parentScissorEnabled: savedState.caps.SCISSOR_TEST === true,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
         contentOffsetPx,
@@ -1744,6 +2371,7 @@ export function createLayerCompositor(options = {}) {
       layerRect: entry.layerRect ? { ...entry.layerRect } : { ...entry.rect },
       contentOffsetPx: entry.contentOffsetPx ? entry.contentOffsetPx.slice() : [0, 0],
       quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
+      clipRect: entry.clipRect ? { ...entry.clipRect } : null,
       slotId: entry.slotId,
       parentGroupId: entry.parentGroupId,
       isolated: Boolean(entry.isolated),

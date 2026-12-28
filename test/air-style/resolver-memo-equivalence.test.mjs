@@ -46,22 +46,53 @@ button::after { content: ""; display: block; flex-basis: 10%; margin-left: auto;
 @media (prefers-reduced-motion: reduce) { .lives span { transition: none; } }
 `;
 
+// Standalone-checkout corpus (M1136): in the standalone Fzcpp/audit repo there is
+// no sibling games/ checkout, so resolveGamesRoot() fails and loadRealGameCss()
+// would otherwise fall back to the two small strings above, yielding only ~46
+// compiled rules and tripping the >=200 rich-rule-set assert in test (a). The
+// generated rules below are appended ONLY when the real game CSS file is missing
+// (per-game fallback above stays untouched when real CSS exists), so the memo
+// equivalence corpus stays rich in CI exactly as it is locally. Selectors are
+// deliberately varied (classes, ids, combinators, pseudo-classes/elements,
+// attribute selectors, media queries) so matcher/memo paths stay exercised.
+function fallbackExtraRules(prefix) {
+  const rules = [];
+  for (let i = 0; i < 90; i += 1) {
+    rules.push(`.${prefix}-g${i} { color: rgb(${i % 256}, ${(i * 3) % 256}, ${(i * 7) % 256}); margin: ${i % 13}px; padding: ${i % 7}px; }`);
+    rules.push(`.${prefix}-g${i} > span { font-size: ${10 + (i % 20)}px; flex-basis: ${10 + (i % 80)}%; }`);
+    rules.push(`#${prefix}-id${i} .${prefix}-g${i} { background-color: rgba(${i % 255}, 128, 64, 0.5); }`);
+  }
+  for (let i = 0; i < 24; i += 1) {
+    rules.push(`.${prefix}-g${i}:nth-child(${i % 5 + 1}n+1) { margin-left: ${i}px; }`);
+    rules.push(`.${prefix}-g${i}::before { content: "g${i}"; display: block; }`);
+    rules.push(`[data-kind="${prefix}${i}"] { opacity: 0.${i % 10}; }`);
+    rules.push(`@media (min-width: ${600 + i * 20}px) { .${prefix}-g${i} { width: ${20 + i}vw; } }`);
+    rules.push(`@media (max-width: ${500 + i * 15}px) { .${prefix}-g${i} { flex-grow: ${1 + (i % 3)}; } }`);
+  }
+  return rules.join('\n');
+}
+const FALLBACK_EXTRA_BRICK_CSS = fallbackExtraRules('fb');
+const FALLBACK_EXTRA_FRUIT_CSS = fallbackExtraRules('ff');
+
 function loadRealGameCss() {
   const out = {};
   let root = null;
   try { root = resolveGamesRoot(null, { requiredGames: ['brick-breaker', 'fruit-ninja'] }); } catch { root = null; }
   for (const [key, game] of [['brick', 'brick-breaker'], ['fruit', 'fruit-ninja']]) {
     let css = key === 'brick' ? FALLBACK_BRICK_CSS : FALLBACK_FRUIT_CSS;
+    let foundRealCss = false;
     if (root) {
       for (const rel of ['styles.css', 'site/styles.css']) {
         const file = path.join(root, game, rel);
         if (existsSync(file)) {
           const text = readFileSync(file, 'utf8').replace(/\r\n?/g, '\n');
-          if (text.trim()) css = text;
+          if (text.trim()) { css = text; foundRealCss = true; }
           break;
         }
       }
     }
+    // Real-game CSS path untouched: enrichment applies only on the fallback.
+    if (!foundRealCss) css += key === 'brick' ? FALLBACK_EXTRA_BRICK_CSS : FALLBACK_EXTRA_FRUIT_CSS;
     out[key] = css;
   }
   return out;

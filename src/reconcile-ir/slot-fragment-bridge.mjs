@@ -41,6 +41,53 @@ function normalizeHtml(value) {
   return String(value).replace(/\r\n?/g, '\n');
 }
 
+// Hostile-input coercion: strings pass through, null/undefined become '', and
+// every other primitive is coerced with String(). Objects, symbols, bigints,
+// functions and throwing getters never reach String() (which would invoke
+// attacker-controlled toString/valueOf/Symbol.toPrimitive and can throw a
+// foreign error out of the bridge). Such values degrade to '' so callers get
+// the documented fallback classification instead of an uncaught throw.
+function safeHtmlText(value) {
+  if (value === undefined || value === null) return '';
+  const t = typeof value;
+  if (t === 'string') return value;
+  if (t === 'number' || t === 'boolean') return String(value);
+  return '';
+}
+
+// Read `obj[key]` once, treating a throwing getter / revoked proxy as
+// "absent" (undefined). Keeps hostile accessors from crashing the bridge
+// while preserving the normal fast path byte-for-byte.
+function safeGet(obj, key) {
+  if (obj === null || obj === undefined) return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeHasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+// templateId / fragmentSlotName passthrough: keep null/undefined as null,
+// keep genuine strings verbatim, and coerce other primitives with String().
+// Objects/functions/symbols/bigints are not stringified (attacker toString
+// must never run here) and degrade to null, which also keeps the result
+// JSON-serializable and free of caller object aliasing.
+function safeIdValue(value) {
+  if (value === undefined || value === null) return null;
+  const t = typeof value;
+  if (t === 'string') return value;
+  if (t === 'number' || t === 'boolean') return String(value);
+  return null;
+}
+
 function enc(value) {
   const s = String(value == null ? '' : value);
   return `${s.length}:${s}|`;
@@ -72,6 +119,13 @@ function classSetKey(value) {
 
 function stripJsWhitespaceAndControls(value) {
   return String(value).replace(/[\u0000-\u0020]+/g, '');
+}
+
+function safeStringify(value) {
+  const t = typeof value;
+  if (t === 'string') return value;
+  if (t === 'number' || t === 'boolean') return String(value);
+  return '';
 }
 
 // HTML5 named character references needed for URL/scheme safety plus common markup entities.
@@ -400,11 +454,25 @@ function inspectHtml(html) {
 }
 
 function containsFragmentSlot(planNode) {
-  if (!planNode) return false;
-  if (planNode.type === 'fragment-slot') return true;
-  const children = Array.isArray(planNode.children) ? planNode.children : [];
-  for (const child of children) {
-    if (containsFragmentSlot(child)) return true;
+  // Iterative walk with a visited set: a cyclic or extremely deep plan tree
+  // (caller-supplied "parsed template") must not overflow the call stack.
+  // Anything beyond the fragment-depth envelope reads as "contains a
+  // fragment slot" so the caller takes the safe fallback path.
+  const seen = new Set();
+  const stack = [planNode];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (node.type === 'fragment-slot') return true;
+    let children;
+    try {
+      children = Array.isArray(node.children) ? node.children : [];
+    } catch {
+      return true;
+    }
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
   }
   return false;
 }
@@ -489,20 +557,34 @@ function collectPlanNodeSlotValues(planNode, concreteNode, out, rawStyleOf) {
 // Extract normalized skeleton + slot values from concrete HTML.
 // options.template (optional): parsed template or template source used to separate static vs dynamic classes.
 export function extractFragmentSkeleton(input, options = {}) {
-  const html = normalizeHtml(input);
-  const inspected = options && options._inspected ? options._inspected : inspectHtml(html);
+  // Hostile input (throwing toString/valueOf, Symbol, BigInt, object) must
+  // not crash extraction: only strings and number/boolean primitives are
+  // stringified; everything else degrades to '' (empty-document skeleton).
+  const html = normalizeHtml(safeHtmlText(input));
+  const opts = options && typeof options === 'object' ? options : {};
+  let inspected = null;
+  const injected = safeGet(opts, '_inspected');
+  if (injected && safeGet(injected, 'tree') && Array.isArray(safeGet(injected, 'tree') && safeGet(safeGet(injected, 'tree'), 'children')) && Array.isArray(safeGet(injected, 'tokens'))) {
+    inspected = injected;
+  } else {
+    inspected = inspectHtml(html);
+  }
   const root = inspected.tree;
   const tokens = inspected.tokens;
 
   let planRoot = null;
-  if (options && options.template) {
+  const templateOpt = safeGet(opts, 'template');
+  if (templateOpt) {
     try {
-      const tpl = options.template && options.template.isParsedTemplate === true
-        ? options.template
-        : (options.template && options.template.type === 'root' && Array.isArray(options.template.children)
-          ? { root: options.template }
-          : parseTemplate(options.template));
-      if (tpl && tpl.root && !containsFragmentSlot(tpl.root)) planRoot = tpl.root;
+      const isParsed = safeGet(templateOpt, 'isParsedTemplate') === true;
+      const isRoot = !isParsed && safeGet(templateOpt, 'type') === 'root' && Array.isArray(safeGet(templateOpt, 'children'));
+      const tpl = isParsed
+        ? templateOpt
+        : (isRoot
+          ? { root: templateOpt }
+          : parseTemplate(templateOpt));
+      const tplRoot = tpl ? safeGet(tpl, 'root') : null;
+      if (tplRoot && !containsFragmentSlot(tplRoot)) planRoot = tplRoot;
     } catch {
       planRoot = null;
     }
@@ -714,13 +796,18 @@ export function skeletonKeyOf(input, options) {
 // knownTemplates normalization
 
 function looksLikeSingleTemplateObject(obj) {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-  if (obj.isParsedTemplate === true) return true;
+  if (!obj || typeof obj !== 'object') return false;
+  try {
+    if (Array.isArray(obj)) return false;
+  } catch {
+    return false;
+  }
+  if (safeGet(obj, 'isParsedTemplate') === true) return true;
   const fields = [
     'html', 'template', 'source', 'skeletonKey', 'shapeKey', 'componentShapeKey',
     'tagShapeKey', 'itemTemplate', 'templateId', 'fragments',
   ];
-  return fields.some((f) => Object.prototype.hasOwnProperty.call(obj, f));
+  return fields.some((f) => safeHasOwn(obj, f));
 }
 
 function safeParseTemplate(source, fragments) {
@@ -757,25 +844,71 @@ function itemRootOf(parsed) {
 function normalizeKnownTemplates(knownTemplates) {
   const rawEntries = [];
   if (!knownTemplates) return [];
-  if (Array.isArray(knownTemplates)) {
-    for (const item of knownTemplates) rawEntries.push({ key: null, value: item });
-  } else if (knownTemplates instanceof Map) {
-    for (const [key, value] of knownTemplates.entries()) rawEntries.push({ key, value });
-  } else if (isObject(knownTemplates)) {
-    if (looksLikeSingleTemplateObject(knownTemplates)) {
-      rawEntries.push({ key: null, value: knownTemplates });
+  // Hostile containers (throwing ownKeys/get traps, revoked proxies, a Map
+  // subclass whose entries() throws) degrade to "no known templates" rather
+  // than crashing the classification; one bad entry never sinks the rest.
+  try {
+    if (Array.isArray(knownTemplates)) {
+      for (let idx = 0; idx < knownTemplates.length; idx += 1) {
+        let item;
+        try {
+          item = knownTemplates[idx];
+        } catch {
+          continue;
+        }
+        rawEntries.push({ key: null, value: item });
+      }
+    } else if (knownTemplates instanceof Map) {
+      try {
+        for (const [key, value] of knownTemplates.entries()) rawEntries.push({ key, value });
+      } catch {
+        return [];
+      }
+    } else if (isObject(knownTemplates)) {
+      if (looksLikeSingleTemplateObject(knownTemplates)) {
+        rawEntries.push({ key: null, value: knownTemplates });
+      } else {
+        let keys;
+        try {
+          keys = Object.keys(knownTemplates);
+        } catch {
+          return [];
+        }
+        for (const key of keys) {
+          let value;
+          try {
+            value = knownTemplates[key];
+          } catch {
+            continue;
+          }
+          rawEntries.push({ key, value });
+        }
+      }
     } else {
-      for (const key of Object.keys(knownTemplates)) rawEntries.push({ key, value: knownTemplates[key] });
+      return [];
     }
-  } else {
+  } catch {
     return [];
   }
 
   const out = [];
   for (const { key, value } of rawEntries) {
     if (value === null || value === undefined) continue;
+    // A single hostile entry (throwing getter, hostile Map key) is skipped;
+    // well-formed sibling entries still register.
+    try {
+      const entry = normalizeKnownTemplateEntry(key, value);
+      if (entry) out.push(entry);
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
+function normalizeKnownTemplateEntry(key, value) {
     const entry = {
-      templateId: key != null ? String(key) : null,
+      templateId: key != null ? safeIdValue(key) : null,
       skeletonKey: null,
       componentShapeKey: null,
       tagShapeKey: null,
@@ -796,29 +929,50 @@ function normalizeKnownTemplates(knownTemplates) {
     if (typeof value === 'string') {
       entry.sourceHtml = normalizeHtml(value);
     } else if (isObject(value)) {
-      if (value.templateId !== undefined && value.templateId !== null) entry.templateId = String(value.templateId);
-      if (typeof value.skeletonKey === 'string' && value.skeletonKey) entry.skeletonKey = value.skeletonKey;
-      if (typeof value.componentShapeKey === 'string' && value.componentShapeKey) entry.componentShapeKey = value.componentShapeKey;
-      if (typeof value.tagShapeKey === 'string' && value.tagShapeKey) entry.tagShapeKey = value.tagShapeKey;
-      if (typeof value.shapeKey === 'string' && value.shapeKey) entry.shapeKey = value.shapeKey;
-      if (value.fragments !== undefined) entry.fragments = value.fragments;
-      if (value.key !== undefined) entry.key = value.key;
-      if (value.keyField !== undefined) entry.keyField = value.keyField;
-      if (Array.isArray(value.slots)) entry.slots = value.slots;
-
-      if (value.isParsedTemplate === true) {
-        entry.parsed = value;
-        entry.sourceHtml = typeof value.source === 'string' ? value.source : null;
-      } else {
-        const rawSource = value.html !== undefined
-          ? value.html
-          : (value.template !== undefined ? value.template : (typeof value.source === 'string' ? value.source : undefined));
-        if (typeof rawSource === 'string') entry.sourceHtml = normalizeHtml(rawSource);
-        if (value.parsed && value.parsed.isParsedTemplate === true) entry.parsed = value.parsed;
+      // Every field read goes through safeGet exactly once: a throwing
+      // getter degrades that one field to absent instead of crashing.
+      const rawTemplateId = safeGet(value, 'templateId');
+      if (rawTemplateId !== undefined && rawTemplateId !== null) entry.templateId = safeIdValue(rawTemplateId);
+      const skeletonKey = safeGet(value, 'skeletonKey');
+      if (typeof skeletonKey === 'string' && skeletonKey) entry.skeletonKey = skeletonKey;
+      const componentShapeKey = safeGet(value, 'componentShapeKey');
+      if (typeof componentShapeKey === 'string' && componentShapeKey) entry.componentShapeKey = componentShapeKey;
+      const tagShapeKey = safeGet(value, 'tagShapeKey');
+      if (typeof tagShapeKey === 'string' && tagShapeKey) entry.tagShapeKey = tagShapeKey;
+      const shapeKey = safeGet(value, 'shapeKey');
+      if (typeof shapeKey === 'string' && shapeKey) entry.shapeKey = shapeKey;
+      const fragments = safeGet(value, 'fragments');
+      if (fragments !== undefined) entry.fragments = fragments;
+      const keyFieldValue = safeGet(value, 'key');
+      if (keyFieldValue !== undefined) entry.key = keyFieldValue;
+      const keyField = safeGet(value, 'keyField');
+      if (keyField !== undefined) entry.keyField = keyField;
+      const slots = safeGet(value, 'slots');
+      try {
+        if (Array.isArray(slots)) entry.slots = slots;
+      } catch {
+        entry.slots = null;
       }
 
-      if (value.itemTemplate !== undefined && value.itemTemplate !== null) {
-        entry.itemTemplateRaw = value.itemTemplate;
+      if (safeGet(value, 'isParsedTemplate') === true) {
+        entry.parsed = value;
+        const source = safeGet(value, 'source');
+        entry.sourceHtml = typeof source === 'string' ? source : null;
+      } else {
+        const htmlField = safeGet(value, 'html');
+        const templateField = htmlField !== undefined ? htmlField : safeGet(value, 'template');
+        const sourceField = safeGet(value, 'source');
+        const rawSource = htmlField !== undefined
+          ? htmlField
+          : (templateField !== undefined ? templateField : (typeof sourceField === 'string' ? sourceField : undefined));
+        if (typeof rawSource === 'string') entry.sourceHtml = normalizeHtml(rawSource);
+        const parsedField = safeGet(value, 'parsed');
+        if (parsedField && safeGet(parsedField, 'isParsedTemplate') === true) entry.parsed = parsedField;
+      }
+
+      const itemTemplate = safeGet(value, 'itemTemplate');
+      if (itemTemplate !== undefined && itemTemplate !== null) {
+        entry.itemTemplateRaw = itemTemplate;
       }
     }
 
@@ -827,10 +981,16 @@ function normalizeKnownTemplates(knownTemplates) {
     }
 
     if (entry.parsed) {
-      entry.componentShapeKey = entry.componentShapeKey || entry.parsed.componentShapeKey;
-      entry.tagShapeKey = entry.tagShapeKey || entry.parsed.tagShapeKey;
-      entry.shapeKey = entry.shapeKey || entry.parsed.shapeKey;
-      entry.containerParsed = Object.keys(entry.parsed.fragments || {}).length > 0 ? entry.parsed : null;
+      entry.componentShapeKey = entry.componentShapeKey || safeGet(entry.parsed, 'componentShapeKey');
+      entry.tagShapeKey = entry.tagShapeKey || safeGet(entry.parsed, 'tagShapeKey');
+      entry.shapeKey = entry.shapeKey || safeGet(entry.parsed, 'shapeKey');
+      let fragmentCount = 0;
+      try {
+        fragmentCount = Object.keys(safeGet(entry.parsed, 'fragments') || {}).length;
+      } catch {
+        fragmentCount = 0;
+      }
+      entry.containerParsed = fragmentCount > 0 ? entry.parsed : null;
     }
 
     // Item template candidates: explicit itemTemplate, or a single-root non-fragment template.
@@ -847,11 +1007,14 @@ function normalizeKnownTemplates(knownTemplates) {
     }
 
     if (itemCandidateSource !== null) {
-      const itemParsed = itemCandidateSource && itemCandidateSource.isParsedTemplate === true
+      const itemHtml = typeof itemCandidateSource === 'object' && itemCandidateSource !== null
+        ? safeGet(itemCandidateSource, 'html')
+        : undefined;
+      const itemParsed = itemCandidateSource && safeGet(itemCandidateSource, 'isParsedTemplate') === true
         ? itemCandidateSource
-        : (typeof itemCandidateSource === 'object' && itemCandidateSource.html
-          ? safeParseTemplate(itemCandidateSource.html)
-          : safeParseTemplate(String(itemCandidateSource)));
+        : (itemHtml
+          ? safeParseTemplate(itemHtml)
+          : safeParseTemplate(safeStringify(itemCandidateSource)));
       if (itemParsed && itemParsed.fastEligible) {
         const ir = itemRootOf(itemParsed);
         if (ir && !containsFragmentSlot(ir)) {
@@ -861,9 +1024,7 @@ function normalizeKnownTemplates(knownTemplates) {
       }
     }
 
-    out.push(entry);
-  }
-  return out;
+    return entry;
 }
 
 function templateMatchesSkeleton(info, entries) {
@@ -905,27 +1066,62 @@ function findSkeletonTemplatePlan(info, entries) {
 }
 
 function skeletonSignatureOfPlan(rootPlan) {
-  if (!rootPlan || !Array.isArray(rootPlan.children)) return null;
-  const visitKids = (kids) => {
+  if (!rootPlan) return null;
+  let rootKids;
+  try {
+    rootKids = Array.isArray(rootPlan.children) ? rootPlan.children : null;
+  } catch {
+    return null;
+  }
+  if (!rootKids) return null;
+  // Iterative post-order walk with cycle/depth guards: a cyclic or deeper-
+  // than-cap plan tree yields null (no signature match), never a stack
+  // overflow. Ancestor tracking (not a global seen set) keeps shared
+  // sibling subtrees — normal for a DAG-shaped plan — working as before.
+  const visitKids = (kids, depth, ancestors) => {
+    if (depth > MAX_FRAGMENT_DEPTH) return null;
+    let list;
+    try {
+      list = Array.isArray(kids) ? kids : [];
+    } catch {
+      return null;
+    }
     const parts = [];
-    for (const child of kids || []) {
-      if (!child || child.type === 'fragment-slot') return null;
-      if (child.type === 'text') {
+    for (const child of list) {
+      if (!child || typeof child !== 'object') return null;
+      if (ancestors.has(child)) return null;
+      let type;
+      try { type = child.type; } catch { return null; }
+      if (type === 'fragment-slot') return null;
+      if (type === 'text') {
         parts.push('T()');
-      } else if (child.type === 'element') {
-        const names = (child.attrs || []).map((a) => a.name);
-        if (child.classParts) names.push('class');
-        if (child.styleParts) names.push('style');
-        names.sort(codeUnitCompare);
-        const sub = visitKids(child.children);
+      } else if (type === 'element') {
+        ancestors.add(child);
+        let names;
+        let sub;
+        try {
+          names = (child.attrs || []).map((a) => a && a.name);
+          if (child.classParts) names.push('class');
+          if (child.styleParts) names.push('style');
+          names.sort(codeUnitCompare);
+          sub = visitKids(child.children, depth + 1, ancestors);
+        } catch {
+          ancestors.delete(child);
+          return null;
+        }
+        ancestors.delete(child);
         if (!sub) return null;
         parts.push(`E(${enc(child.tag)}${encList(names)}${encList([])}${sub.join('')})`);
       }
     }
     return parts;
   };
-  const parts = visitKids(rootPlan.children);
-  return parts ? `R(${parts.join('')})` : null;
+  try {
+    const parts = visitKids(rootKids, 0, new Set());
+    return parts ? `R(${parts.join('')})` : null;
+  } catch {
+    return null;
+  }
 }
 
 function placeholderTextForTag(tag) {
@@ -1590,12 +1786,19 @@ function makeKeyedResult(templateId, fragmentSlotName, newInfo, template, oldTre
 // Public classifier & bridge factory
 
 function resolvePlanReconcile(args, options) {
-  if (typeof args.planReconcile === 'function') return args.planReconcile;
-  if (typeof args.reconcileFn === 'function') return args.reconcileFn;
-  if (typeof args.planner === 'function') return args.planner;
-  if (args.deps && typeof args.deps.planReconcile === 'function') return args.deps.planReconcile;
-  if (options && typeof options.planReconcile === 'function') return options.planReconcile;
-  if (options && options.deps && typeof options.deps.planReconcile === 'function') return options.deps.planReconcile;
+  // Throwing getters / revoked proxies on any of these slots mean "absent",
+  // never a crash: fall through to the next candidate / the default planner.
+  const candidates = [
+    safeGet(args, 'planReconcile'),
+    safeGet(args, 'reconcileFn'),
+    safeGet(args, 'planner'),
+    safeGet(safeGet(args, 'deps'), 'planReconcile'),
+    safeGet(options, 'planReconcile'),
+    safeGet(safeGet(options, 'deps'), 'planReconcile'),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'function') return candidate;
+  }
   return defaultPlanReconcile;
 }
 
@@ -1603,14 +1806,16 @@ export function classifyFragmentUpdate(args, options = {}) {
   if (!isObject(args)) {
     throw new TypeError('classifyFragmentUpdate: expected an options object');
   }
-  const {
-    templateId = null,
-    fragmentSlotName = null,
-    knownTemplates = null,
-  } = args;
-  const newHtml = normalizeHtml(args.newHtml);
-  const hasOldHtml = typeof args.oldHtml === 'string';
-  const oldHtml = hasOldHtml ? normalizeHtml(args.oldHtml) : null;
+  // Snapshot every public field exactly once through safeGet: a throwing
+  // getter, a revoked proxy, or a getter that mutates between reads must
+  // never crash the bridge or make one call observe two different values.
+  const templateId = safeIdValue(safeGet(args, 'templateId') ?? null);
+  const fragmentSlotName = safeIdValue(safeGet(args, 'fragmentSlotName') ?? null);
+  const knownTemplates = safeGet(args, 'knownTemplates') ?? null;
+  const newHtml = normalizeHtml(safeHtmlText(safeGet(args, 'newHtml')));
+  const rawOldHtml = safeGet(args, 'oldHtml');
+  const hasOldHtml = typeof rawOldHtml === 'string' || typeof rawOldHtml === 'number' || typeof rawOldHtml === 'boolean';
+  const oldHtml = hasOldHtml ? normalizeHtml(safeHtmlText(rawOldHtml)) : null;
 
   if (hasOldHtml && oldHtml === newHtml) {
     return {
@@ -1721,16 +1926,21 @@ export function classifyFragmentUpdate(args, options = {}) {
   }
 
   // Skeleton differs from oldHtml: keyed reconcile when registered child/fragment templates cover the fragment.
-  const keyed = tryKeyedReconcile({
-    templateId,
-    fragmentSlotName,
-    newHtml,
-    oldHtml,
-    newInfo,
-    entries,
-    planReconcileFn,
-    reconcileOptions: options && options.reconcileOptions,
-  });
+  let keyed = null;
+  try {
+    keyed = tryKeyedReconcile({
+      templateId,
+      fragmentSlotName,
+      newHtml,
+      oldHtml,
+      newInfo,
+      entries,
+      planReconcileFn,
+      reconcileOptions: safeGet(options, 'reconcileOptions'),
+    });
+  } catch {
+    keyed = null;
+  }
   if (keyed) return keyed;
 
   const hasComplex = newInfo.tags.some((t) => COMPLEX_UNREGISTERED_TAGS.has(t));
@@ -1742,12 +1952,29 @@ export function classifyFragmentUpdate(args, options = {}) {
 }
 
 export function createSlotFragmentBridge(options = {}) {
-  const boundPlanReconcile = options && typeof options.planReconcile === 'function'
-    ? options.planReconcile
-    : defaultPlanReconcile;
+  // A throwing options getter means "no injection", never a factory crash.
+  const injected = safeGet(options, 'planReconcile');
+  const boundPlanReconcile = typeof injected === 'function' ? injected : defaultPlanReconcile;
   return {
     classifyFragmentUpdate(input) {
-      return classifyFragmentUpdate({ ...(input || {}), planReconcile: boundPlanReconcile });
+      // Never spread caller input (ownKeys/get traps, revoked proxies,
+      // throwing getters): snapshot the documented fields once, exactly
+      // like classifyFragmentUpdate itself, and let the non-object-input
+      // TypeError contract propagate unchanged for null/string input.
+      if (!isObject(input)) {
+        return classifyFragmentUpdate(input);
+      }
+      const snapshot = {
+        templateId: safeGet(input, 'templateId'),
+        fragmentSlotName: safeGet(input, 'fragmentSlotName'),
+        knownTemplates: safeGet(input, 'knownTemplates'),
+        newHtml: safeGet(input, 'newHtml'),
+        oldHtml: safeGet(input, 'oldHtml'),
+        reconcileFn: safeGet(input, 'reconcileFn'),
+        planner: safeGet(input, 'planner'),
+        deps: safeGet(input, 'deps'),
+      };
+      return classifyFragmentUpdate({ ...snapshot, planReconcile: boundPlanReconcile });
     },
     extractFragmentSkeleton,
     extractSkeleton,

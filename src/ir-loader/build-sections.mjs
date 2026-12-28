@@ -72,6 +72,31 @@ function toTypedBlock(value, Ctor, label) {
   if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
     throw new TypeError(`${label}: expected array or TypedArray`);
   }
+  if (ArrayBuffer.isView(value) && !(value instanceof Ctor)) {
+    const src = value;
+    const out = new Ctor(src.length);
+    for (let i = 0; i < src.length; i += 1) {
+      const v = src[i];
+      if (typeof v !== 'number' || Number.isNaN(v)) {
+        throw new TypeError(`${label}[${i}]: expected non-NaN number, got ${v}`);
+      }
+      if (Ctor === Float32Array) {
+        if (!Number.isFinite(v) || !Number.isFinite(Math.fround(v))) {
+          throw new RangeError(Number.isFinite(v)
+            ? `${label}[${i}]: float32 value overflows float32 (${v})`
+            : `${label}[${i}]: expected finite number, got ${v}`);
+        }
+      } else {
+        const min = 0;
+        const max = Ctor === Uint32Array ? 0xffffffff : Ctor === Uint16Array ? 0xffff : 0xff;
+        if (!Number.isInteger(v) || v < min || v > max) {
+          throw new RangeError(`${label}[${i}]: integer out of range [${min}, ${max}], got ${v}`);
+        }
+      }
+      out[i] = v;
+    }
+    return out;
+  }
   const out = new Ctor(value.length);
   for (let i = 0; i < value.length; i += 1) {
     const v = value[i];
@@ -79,9 +104,19 @@ function toTypedBlock(value, Ctor, label) {
       throw new TypeError(`${label}[${i}]: expected non-NaN number, got ${v}`);
     }
     if (Ctor === Float32Array) {
+      if (!Number.isFinite(v)) {
+        throw new RangeError(`${label}[${i}]: expected finite number, got ${v}`);
+      }
+      // A finite double-range value that overflows float32 to Infinity must be
+      // rejected here too: the same input through a Float32Array view is
+      // already Infinity and rejected by core/def-18, so the plain-array form
+      // must not silently manufacture a non-finite stored default.
+      if (!Number.isFinite(Math.fround(v))) {
+        throw new RangeError(`${label}[${i}]: float32 value overflows float32 (${v})`);
+      }
       out[i] = v;
     } else {
-      const min = Ctor === Uint32Array ? 0 : Ctor === Uint16Array ? 0 : 0;
+      const min = 0;
       const max = Ctor === Uint32Array ? 0xffffffff : Ctor === Uint16Array ? 0xffff : 0xff;
       if (!Number.isInteger(v) || v < min || v > max) {
         throw new RangeError(`${label}[${i}]: integer out of range [${min}, ${max}], got ${v}`);
@@ -127,7 +162,7 @@ function concatBlocks(Ctor, chunks) {
   const out = new Ctor(total);
   let offset = 0;
   for (const chunk of chunks) {
-    out.set(chunk, offset);
+    out.set(chunk instanceof Ctor ? chunk : Array.from(chunk), offset);
     offset += chunk.length;
   }
   return out;
@@ -175,6 +210,20 @@ function normalizeListInput(value, label) {
   throw new TypeError(`${label}: expected array, Map, or stateId->ops object`);
 }
 
+function normalizeSlotList(value, label) {
+  if (value === undefined || value === null) return [];
+  if (Array.isArray(value)) return value.slice();
+  if (value instanceof Map) return Array.from(value.values());
+  if (typeof value === 'object' && typeof value[Symbol.iterator] === 'function') return Array.from(value);
+  throw new TypeError(`${label}: expected array or iterable of slots`);
+}
+
+function assertTemplateRangeInBounds(range, total, label) {
+  if (range.start > total || range.count > total - range.start) {
+    throw new RangeError(`${label} range [${range.start}, ${range.start + range.count}) exceeds count ${total}`);
+  }
+}
+
 function normalizeSlotRecord(slot, index, internString) {
   const label = `slot[${index}]`;
   const src = typeof slot === 'string' ? { name: slot } : slot;
@@ -186,22 +235,22 @@ function normalizeSlotRecord(slot, index, internString) {
 
   const explicitNameIdx = src.nameStringIdx !== undefined ? src.nameStringIdx : src.nameStrIdx;
   const nameStringIdx = explicitNameIdx !== undefined
-    ? assertU32(explicitNameIdx, `${label}.nameStringIdx`)
-    : internString(src.name === undefined ? '' : src.name);
+    ? assertU32(explicitNameIdx === null ? 0 : explicitNameIdx, `${label}.nameStringIdx`)
+    : internString(src.name === undefined || src.name === null ? '' : src.name);
 
-  const targetType = normalizeTargetTypeCode(src.targetType === undefined ? 'f32' : src.targetType);
+  const targetType = normalizeTargetTypeCode(src.targetType === undefined || src.targetType === null ? 'f32' : src.targetType);
   if (targetType === null || TARGET_TYPE_BYTES[targetType] === undefined) {
     throw new Error(`${label}: unsupported targetType '${String(src.targetType)}' (expected 'f32'|'u32'|'u16'|'u8')`);
   }
   const bpe = TARGET_TYPE_BYTES[targetType];
   const rawOffset = src.byteOffset !== undefined ? src.byteOffset
     : src.fieldByteOffset !== undefined ? src.fieldByteOffset : src.fieldByteOffsetInInstanceBlock;
-  const fieldByteOffset = assertU32(rawOffset === undefined ? 0 : rawOffset, `${label}.byteOffset`);
+  const fieldByteOffset = assertU32(rawOffset === undefined || rawOffset === null ? 0 : rawOffset, `${label}.byteOffset`);
   if (fieldByteOffset % bpe !== 0) {
     throw new RangeError(`${label}.byteOffset ${fieldByteOffset} is not ${bpe}-byte aligned for targetType`);
   }
 
-  let slotFlags = assertU32(src.slotFlags !== undefined ? src.slotFlags : src.flags !== undefined ? src.flags : 0, `${label}.slotFlags`);
+  let slotFlags = assertU32(src.slotFlags !== undefined && src.slotFlags !== null ? src.slotFlags : src.flags !== undefined && src.flags !== null ? src.flags : 0, `${label}.slotFlags`);
   if (src.intrinsicWidthIsolation !== undefined) {
     if (src.intrinsicWidthIsolation) slotFlags |= 0x01;
     else slotFlags &= ~0x01;
@@ -211,7 +260,7 @@ function normalizeSlotRecord(slot, index, internString) {
   }
 
   const ownerNodeLocalIndex = toU32(src.ownerNodeLocalIndex, `${label}.ownerNodeLocalIndex`);
-  const capacity = src.capacity === undefined ? 1 : assertU32(src.capacity, `${label}.capacity`);
+  const capacity = src.capacity === undefined || src.capacity === null ? 1 : assertU32(src.capacity, `${label}.capacity`);
   const param0 = toU32(src.param0, `${label}.param0`);
   const param1 = toU32(src.param1, `${label}.param1`);
   const param2 = toU32(src.param2, `${label}.param2`);
@@ -259,9 +308,14 @@ function normalizeDrawPlanRecord(item, index) {
 
 function normalizeEnvBind(input) {
   if (input === undefined || input === null) return null;
-  if (ArrayBuffer.isView(input) && !(input instanceof Uint8Array)) {
+  if (ArrayBuffer.isView(input)) {
     if (input.byteLength % ENV_BIND_STRIDE !== 0) throw new Error('envBind: byteLength must be multiple of 32');
-    return new Uint32Array(new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice().buffer);
+    const bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
+    return new Uint32Array(bytes.buffer);
+  }
+  if (input instanceof ArrayBuffer) {
+    if (input.byteLength % ENV_BIND_STRIDE !== 0) throw new Error('envBind: byteLength must be multiple of 32');
+    return new Uint32Array(input.slice(0));
   }
   if (!Array.isArray(input)) throw new TypeError('envBind: expected array of 8-u32 rows');
   const rows = input.map((row, i) => {
@@ -302,7 +356,9 @@ function readTemplateRange(t, key, byteLength, bpe, label) {
 export function buildTemplatePackage(input = {}, options = {}) {
   if (!input || typeof input !== 'object') throw new TypeError('buildTemplatePackage: input must be an object');
 
-  const validate = options.validate !== false && input.validate !== false;
+  const opts = options === null || options === undefined ? {} : options;
+  if (typeof opts !== 'object') throw new TypeError('buildTemplatePackage: options must be an object');
+  const validate = opts.validate !== false && input.validate !== false;
   const formatVersion = input.formatVersion === undefined ? FORMAT_VERSION : input.formatVersion;
   const containerFlags = input.flags === undefined ? 0 : input.flags;
   const schemaHash = input.schemaHash === undefined ? EXPECTED_SCHEMA_HASH : input.schemaHash;
@@ -329,8 +385,9 @@ export function buildTemplatePackage(input = {}, options = {}) {
 
   const strings = [];
   const stringMap = new Map();
-  if (logical.strings !== undefined) {
-    if (!Array.isArray(logical.strings) && typeof logical.strings[Symbol.iterator] !== 'function') {
+  if (logical.strings !== undefined && logical.strings !== null) {
+    if (typeof logical.strings === 'string'
+      || (!Array.isArray(logical.strings) && typeof logical.strings[Symbol.iterator] !== 'function')) {
       throw new TypeError('buildTemplatePackage: strings must be an array or iterable of strings');
     }
     for (const s of logical.strings) {
@@ -350,18 +407,29 @@ export function buildTemplatePackage(input = {}, options = {}) {
     return idx;
   };
 
-  const rawTemplates = logical.templates === undefined ? [] : normalizeListInput(logical.templates, 'templates');
+  const rawTemplates = logical.templates === undefined || logical.templates === null
+    ? [] : normalizeListInput(logical.templates, 'templates');
   const templateCount = rawTemplates.length;
 
   // 槽位池（全局或按模板嵌套拼接）
   const slotTableRows = [];
   const slotExtRows = [];
   const templateSlotRanges = [];
-  const hasNestedSlots = rawTemplates.some((t) => t && t.slots !== undefined);
+  const hasNestedSlots = rawTemplates.some((t) => t && t.slots !== undefined && t.slots !== null);
   if (hasNestedSlots) {
+    if (logical.slots !== undefined && logical.slots !== null && normalizeSlotList(logical.slots, 'slots').length > 0) {
+      throw new Error('buildTemplatePackage: use either per-template slots or top-level slots, not both');
+    }
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const list = t.slots === undefined || t.slots === null ? [] : Array.from(t.slots);
+      const list = normalizeSlotList(t.slots, `templates[${ti}].slots`);
+      const explicitSlotCount = t.slotCount !== undefined && t.slotCount !== null
+        || t.firstSlotIndex !== undefined && t.firstSlotIndex !== null
+        || t.slotStart !== undefined && t.slotStart !== null;
+      if (explicitSlotCount && t.slotCount !== undefined && t.slotCount !== null
+        && assertU32(t.slotCount, `templates[${ti}].slotCount`) !== list.length) {
+        throw new RangeError(`templates[${ti}].slotCount ${t.slotCount} does not match nested slots length ${list.length}`);
+      }
       const firstSlotIndex = slotTableRows.length;
       for (const slot of list) {
         const encoded = normalizeSlotRecord(slot, slotTableRows.length, internString);
@@ -371,7 +439,7 @@ export function buildTemplatePackage(input = {}, options = {}) {
       templateSlotRanges.push({ firstSlotIndex, slotCount: slotTableRows.length - firstSlotIndex });
     }
   } else {
-    const globalSlots = logical.slots === undefined ? [] : Array.from(logical.slots);
+    const globalSlots = normalizeSlotList(logical.slots, 'slots');
     const allEncoded = globalSlots.map((slot, i) => normalizeSlotRecord(slot, i, internString));
     for (const e of allEncoded) {
       slotTableRows.push(e.row);
@@ -380,11 +448,12 @@ export function buildTemplatePackage(input = {}, options = {}) {
     let cursor = 0;
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const slotCount = t.slotCount === undefined
+      const slotCount = t.slotCount === undefined || t.slotCount === null
         ? (templateCount === 1 ? allEncoded.length : 0)
         : assertU32(t.slotCount, `templates[${ti}].slotCount`);
-      const firstSlotIndex = t.firstSlotIndex !== undefined ? assertU32(t.firstSlotIndex, `templates[${ti}].firstSlotIndex`)
-        : t.slotStart !== undefined ? assertU32(t.slotStart, `templates[${ti}].slotStart`) : cursor;
+      const firstSlotIndex = t.firstSlotIndex !== undefined && t.firstSlotIndex !== null ? assertU32(t.firstSlotIndex, `templates[${ti}].firstSlotIndex`)
+        : t.slotStart !== undefined && t.slotStart !== null ? assertU32(t.slotStart, `templates[${ti}].slotStart`) : cursor;
+      assertTemplateRangeInBounds({ start: firstSlotIndex, count: slotCount }, allEncoded.length, `templates[${ti}].slot`);
       cursor = firstSlotIndex + slotCount;
       templateSlotRanges.push({ firstSlotIndex, slotCount });
     }
@@ -395,7 +464,7 @@ export function buildTemplatePackage(input = {}, options = {}) {
   const stateMetaRows = [];
   const templateStateRanges = [];
   const opsWriter = new ByteWriter(Math.max(256, 64 * STATE_PATCH_OP_STRIDE));
-  const hasNestedStates = rawTemplates.some((t) => t && (t.states !== undefined || t.statePatches !== undefined));
+  const hasNestedStates = rawTemplates.some((t) => t && ((t.states !== undefined && t.states !== null) || (t.statePatches !== undefined && t.statePatches !== null)));
 
   const appendState = (spec, index) => {
     const label = `statePatch[${index}]`;
@@ -424,24 +493,39 @@ export function buildTemplatePackage(input = {}, options = {}) {
   };
 
   if (hasNestedStates) {
+    const globalNested = logical.statePatches !== undefined && logical.statePatches !== null
+      ? normalizeListInput(logical.statePatches, 'statePatches')
+      : logical.states !== undefined && logical.states !== null
+        ? normalizeListInput(logical.states, 'statePatches') : [];
+    if (globalNested.length > 0) {
+      throw new Error('buildTemplatePackage: use either per-template states/statePatches or top-level states/statePatches, not both');
+    }
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const list = t.statePatches !== undefined ? normalizeListInput(t.statePatches, `templates[${ti}].statePatches`)
-        : t.states !== undefined ? normalizeListInput(t.states, `templates[${ti}].states`) : [];
+      const list = t.statePatches !== undefined && t.statePatches !== null ? normalizeListInput(t.statePatches, `templates[${ti}].statePatches`)
+        : t.states !== undefined && t.states !== null ? normalizeListInput(t.states, `templates[${ti}].states`) : [];
+      const explicitStateCount = t.statePatchCount !== undefined && t.statePatchCount !== null
+        ? assertU32(t.statePatchCount, `templates[${ti}].statePatchCount`)
+        : t.stateCount !== undefined && t.stateCount !== null
+          ? assertU32(t.stateCount, `templates[${ti}].stateCount`) : undefined;
+      if (explicitStateCount !== undefined && explicitStateCount !== list.length) {
+        throw new RangeError(`templates[${ti}] statePatchCount ${explicitStateCount} does not match nested states length ${list.length}`);
+      }
       const statePatchStart = stateDirRows.length;
       for (const s of list) appendState(s, stateDirRows.length);
       templateStateRanges.push({ statePatchStart, statePatchCount: stateDirRows.length - statePatchStart });
     }
   } else {
-    const globalStates = normalizeListInput(logical.statePatches !== undefined ? logical.statePatches : logical.states, 'statePatches');
+    const globalStates = normalizeListInput(logical.statePatches !== undefined && logical.statePatches !== null ? logical.statePatches : logical.states, 'statePatches');
     for (const s of globalStates) appendState(s, stateDirRows.length);
     let cursor = 0;
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const statePatchCount = t.statePatchCount !== undefined ? assertU32(t.statePatchCount, `templates[${ti}].statePatchCount`)
-        : t.stateCount !== undefined ? assertU32(t.stateCount, `templates[${ti}].stateCount`)
+      const statePatchCount = t.statePatchCount !== undefined && t.statePatchCount !== null ? assertU32(t.statePatchCount, `templates[${ti}].statePatchCount`)
+        : t.stateCount !== undefined && t.stateCount !== null ? assertU32(t.stateCount, `templates[${ti}].stateCount`)
           : (templateCount === 1 ? globalStates.length : 0);
-      const statePatchStart = t.statePatchStart !== undefined ? assertU32(t.statePatchStart, `templates[${ti}].statePatchStart`) : cursor;
+      const statePatchStart = t.statePatchStart !== undefined && t.statePatchStart !== null ? assertU32(t.statePatchStart, `templates[${ti}].statePatchStart`) : cursor;
+      assertTemplateRangeInBounds({ start: statePatchStart, count: statePatchCount }, globalStates.length, `templates[${ti}].statePatch`);
       cursor = statePatchStart + statePatchCount;
       templateStateRanges.push({ statePatchStart, statePatchCount });
     }
@@ -514,30 +598,46 @@ export function buildTemplatePackage(input = {}, options = {}) {
   // 可选 SEC_NODES（全局或按模板 t.nodes 展平）
   let nodesU32 = null;
   const templateNodeRanges = [];
-  if (logical.nodes !== undefined) {
+  if (logical.nodes !== undefined && logical.nodes !== null) {
+    if (rawTemplates.some((t) => t && t.nodes !== undefined && t.nodes !== null)) {
+      throw new Error('buildTemplatePackage: use either per-template nodes or top-level nodes, not both');
+    }
     const nodeList = normalizeListInput(logical.nodes, 'nodes');
     nodesU32 = new Uint32Array(nodeList.length * NODE_U32_FIELDS);
     nodeList.forEach((node, i) => nodesU32.set(normalizeNodeRecord(node, i), i * NODE_U32_FIELDS));
     let cursor = 0;
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const nodeCount = t.nodeCount !== undefined ? assertU32(t.nodeCount, `templates[${ti}].nodeCount`)
+      const nodeCount = t.nodeCount !== undefined && t.nodeCount !== null ? assertU32(t.nodeCount, `templates[${ti}].nodeCount`)
         : templateCount === 1 ? nodeList.length : 0;
-      const firstNodeIndex = t.firstNodeIndex !== undefined ? assertU32(t.firstNodeIndex, `templates[${ti}].firstNodeIndex`) : cursor;
+      const firstNodeIndex = t.firstNodeIndex !== undefined && t.firstNodeIndex !== null ? assertU32(t.firstNodeIndex, `templates[${ti}].firstNodeIndex`) : cursor;
+      assertTemplateRangeInBounds({ start: firstNodeIndex, count: nodeCount }, nodeList.length, `templates[${ti}].node`);
       cursor = firstNodeIndex + nodeCount;
       templateNodeRanges.push({ firstNodeIndex, nodeCount });
     }
-  } else if (rawTemplates.some((t) => t && Array.isArray(t.nodes))) {
+  } else if (rawTemplates.some((t) => t && (Array.isArray(t.nodes) || t.nodes instanceof Set || (t.nodes && typeof t.nodes === 'object' && typeof t.nodes[Symbol.iterator] === 'function' && typeof t.nodes !== 'string')))) {
     const nodeList = [];
     for (let ti = 0; ti < templateCount; ti += 1) {
       const t = rawTemplates[ti] || {};
-      const list = Array.isArray(t.nodes) ? t.nodes : [];
+      let list = [];
+      if (t.nodes !== undefined && t.nodes !== null) {
+        if (Array.isArray(t.nodes)) list = t.nodes;
+        else if (typeof t.nodes === 'object' && typeof t.nodes[Symbol.iterator] === 'function') list = Array.from(t.nodes);
+        else throw new TypeError(`templates[${ti}].nodes: expected array or iterable of nodes`);
+      }
+      const explicitNodeCount = t.nodeCount !== undefined && t.nodeCount !== null
+        ? assertU32(t.nodeCount, `templates[${ti}].nodeCount`) : undefined;
+      if (explicitNodeCount !== undefined && explicitNodeCount !== list.length) {
+        throw new RangeError(`templates[${ti}].nodeCount ${explicitNodeCount} does not match nested nodes length ${list.length}`);
+      }
       const firstNodeIndex = nodeList.length;
       nodeList.push(...list);
       templateNodeRanges.push({ firstNodeIndex, nodeCount: nodeList.length - firstNodeIndex });
     }
     nodesU32 = new Uint32Array(nodeList.length * NODE_U32_FIELDS);
     nodeList.forEach((node, i) => nodesU32.set(normalizeNodeRecord(node, i), i * NODE_U32_FIELDS));
+  } else if (rawTemplates.some((t) => t && t.nodes !== undefined && t.nodes !== null)) {
+    throw new TypeError('buildTemplatePackage: per-template nodes must be an array or iterable of nodes');
   }
 
   const templateU32 = new Uint32Array(templateCount * TEMPLATE_U32_FIELDS);
@@ -548,31 +648,49 @@ export function buildTemplatePackage(input = {}, options = {}) {
 
   for (let ti = 0; ti < templateCount; ti += 1) {
     const t = rawTemplates[ti];
-    if (!t || typeof t !== 'object') throw new TypeError(`templates[${ti}]: template must be an object`);
+    if (!t || typeof t !== 'object' || Array.isArray(t) || ArrayBuffer.isView(t)) throw new TypeError(`templates[${ti}]: template must be an object`);
     const label = `templates[${ti}]`;
 
     const explicitTemplateId = t.templateId;
-    const templateIdIsDefault = explicitTemplateId === undefined;
+    const templateIdIsDefault = explicitTemplateId === undefined || explicitTemplateId === null;
     const templateId = typeof explicitTemplateId === 'string' ? internString(explicitTemplateId)
       : templateIdIsDefault ? ti : assertU32(explicitTemplateId, `${label}.templateId`);
 
-    const templateSourceStrIdx = t.templateSourceStrIdx !== undefined ? assertU32(t.templateSourceStrIdx, `${label}.templateSourceStrIdx`)
-      : t.templateSourceId !== undefined ? internString(t.templateSourceId) : internString('');
-    const variantKeyStrIdx = t.variantKeyStrIdx !== undefined ? assertU32(t.variantKeyStrIdx, `${label}.variantKeyStrIdx`)
+    const templateSourceStrIdx = t.templateSourceStrIdx !== undefined && t.templateSourceStrIdx !== null ? assertU32(t.templateSourceStrIdx, `${label}.templateSourceStrIdx`)
+      : t.templateSourceId !== undefined && t.templateSourceId !== null ? internString(t.templateSourceId) : internString('');
+    const variantKeyStrIdx = t.variantKeyStrIdx !== undefined && t.variantKeyStrIdx !== null ? assertU32(t.variantKeyStrIdx, `${label}.variantKeyStrIdx`)
       : typeof t.variantKey === 'string' ? internString(t.variantKey)
-        : t.variantKey !== undefined && typeof t.variantKey === 'number' ? assertU32(t.variantKey, `${label}.variantKeyStrIdx`) : U32_NONE;
-    const variantOfTemplateId = t.variantOfTemplateId !== undefined ? assertU32(t.variantOfTemplateId, `${label}.variantOfTemplateId`)
-      : t.variantOf !== undefined ? assertU32(t.variantOf, `${label}.variantOf`) : U32_NONE;
+        : t.variantKey !== undefined && t.variantKey !== null && typeof t.variantKey === 'number' ? assertU32(t.variantKey, `${label}.variantKeyStrIdx`) : U32_NONE;
+    const variantOfTemplateId = t.variantOfTemplateId !== undefined && t.variantOfTemplateId !== null ? assertU32(t.variantOfTemplateId, `${label}.variantOfTemplateId`)
+      : t.variantOf !== undefined && t.variantOf !== null ? assertU32(t.variantOf, `${label}.variantOf`) : U32_NONE;
+    if (variantOfTemplateId !== U32_NONE && variantOfTemplateId >= templateCount) {
+      throw new RangeError(`${label}.variantOfTemplateId ${variantOfTemplateId} out of range [0, ${templateCount})`);
+    }
+    if (t.variantKey !== undefined && t.variantKey !== null && typeof t.variantKey !== 'string' && typeof t.variantKey !== 'number'
+      && !(t.variantKeyStrIdx !== undefined && t.variantKeyStrIdx !== null)) {
+      throw new TypeError(`${label}.variantKey: expected string or number, got ${typeof t.variantKey}`);
+    }
     const isVariantRow = variantKeyStrIdx !== U32_NONE || variantOfTemplateId !== U32_NONE;
+
+    if (validate) {
+      if (templateSourceStrIdx >= strings.length) {
+        throw new RangeError(`${label}.templateSourceStrIdx ${templateSourceStrIdx} out of range [0, ${strings.length})`);
+      }
+      if (variantKeyStrIdx !== U32_NONE && variantKeyStrIdx >= strings.length) {
+        throw new RangeError(`${label}.variantKeyStrIdx ${variantKeyStrIdx} out of range [0, ${strings.length})`);
+      }
+    }
 
     let templateKeyU32;
     let templateKeyIsDefault = false;
-    if (t.templateKeyU32 !== undefined) {
+    if (t.templateKeyU32 !== undefined && t.templateKeyU32 !== null) {
       templateKeyU32 = assertU32(t.templateKeyU32, `${label}.templateKeyU32`);
     } else if (typeof t.templateKey === 'number') {
       templateKeyU32 = assertU32(t.templateKey, `${label}.templateKeyU32`);
     } else if (typeof t.templateKey === 'string') {
       templateKeyU32 = assertU32(fnv1a32Text(t.templateKey), `${label}.templateKeyU32`);
+    } else if (t.templateKey !== undefined && t.templateKey !== null) {
+      templateKeyU32 = assertU32(t.templateKey, `${label}.templateKeyU32`);
     } else if (isVariantRow) {
       templateKeyU32 = assertU32(fnv1a32Text(`${templateId}#${variantKeyStrIdx === U32_NONE ? '' : variantKeyStrIdx}#${variantOfTemplateId === U32_NONE ? '' : variantOfTemplateId}:${ti}`), `${label}.templateKeyU32`);
       templateKeyIsDefault = true;
@@ -603,9 +721,9 @@ export function buildTemplatePackage(input = {}, options = {}) {
       nodeCount = templateNodeRanges[ti].nodeCount;
       firstNodeIndex = templateNodeRanges[ti].firstNodeIndex;
     } else {
-      nodeCount = t.nodeCount !== undefined ? assertU32(t.nodeCount, `${label}.nodeCount`) : 0;
-      firstNodeIndex = t.firstNodeIndex !== undefined ? assertU32(t.firstNodeIndex, `${label}.firstNodeIndex`)
-        : t.nodeStart !== undefined ? assertU32(t.nodeStart, `${label}.nodeStart`) : nodeCursor;
+      nodeCount = t.nodeCount !== undefined && t.nodeCount !== null ? assertU32(t.nodeCount, `${label}.nodeCount`) : 0;
+      firstNodeIndex = t.firstNodeIndex !== undefined && t.firstNodeIndex !== null ? assertU32(t.firstNodeIndex, `${label}.firstNodeIndex`)
+        : t.nodeStart !== undefined && t.nodeStart !== null ? assertU32(t.nodeStart, `${label}.nodeStart`) : nodeCursor;
       nodeCursor = firstNodeIndex + nodeCount;
     }
 

@@ -223,10 +223,74 @@ const VIEW_BYTES = Object.freeze({
   visible: 2,
 });
 
+function safeDescribeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return typeof value;
+    }
+  }
+}
+
+function safeReadIndex(source, index) {
+  try {
+    return source[index];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeIsArrayView(value) {
+  try {
+    return Array.isArray(value) || ArrayBuffer.isView(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeFiniteEntry(value, label) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new RangeError(`${label}: expected a finite number, got ${value}`);
+    return value;
+  }
+  if (typeof value === 'string') return toFiniteNumber(value, label);
+  throw new TypeError(`${label}: expected a finite number, got ${typeof value}`);
+}
+
+function readFixedNumericArray(source, length, label) {
+  const out = new Array(length);
+  for (let i = 0; i < length; i += 1) {
+    out[i] = safeFiniteEntry(safeReadIndex(source, i), `${label}[${i}]`);
+  }
+  return out;
+}
+
+function readOriginPair(source, label) {
+  return [
+    safeFiniteEntry(safeReadIndex(source, 0), `${label}[0]`),
+    safeFiniteEntry(safeReadIndex(source, 1), `${label}[1]`),
+  ];
+}
+
+function originPairOrNull(source, label) {
+  if (!safeIsArrayView(source)) return null;
+  let length;
+  try {
+    length = source.length;
+  } catch {
+    throw new RangeError(`${label} must be a 2-element array`);
+  }
+  if (length !== 2) return null;
+  return readOriginPair(source, label);
+}
+
 export function viewBytesPerElement(viewKind, overrideBytesPerElement) {
   if (overrideBytesPerElement !== undefined) {
     if (overrideBytesPerElement !== 1 && overrideBytesPerElement !== 2 && overrideBytesPerElement !== 4) {
-      throw new RangeError(`bytesPerElement must be 1, 2 or 4, got ${overrideBytesPerElement}`);
+      throw new RangeError(`bytesPerElement must be 1, 2 or 4, got ${safeDescribeValue(overrideBytesPerElement)}`);
     }
     return overrideBytesPerElement;
   }
@@ -234,24 +298,36 @@ export function viewBytesPerElement(viewKind, overrideBytesPerElement) {
     if (viewKind === 1 || viewKind === 2 || viewKind === 4) return viewKind;
     throw new RangeError(`byteOffsetToViewIndex: numeric viewKind must be 1, 2 or 4, got ${viewKind}`);
   }
-  if (typeof viewKind === 'function' && typeof viewKind.BYTES_PER_ELEMENT === 'number') {
-    return viewKind.BYTES_PER_ELEMENT;
+  if (typeof viewKind === 'function') {
+    let bpe;
+    try {
+      bpe = viewKind.BYTES_PER_ELEMENT;
+    } catch {
+      throw new RangeError('byteOffsetToViewIndex: unsupported viewKind (throwing BYTES_PER_ELEMENT getter)');
+    }
+    if (typeof bpe === 'number' && (bpe === 1 || bpe === 2 || bpe === 4)) return bpe;
+    throw new RangeError(`byteOffsetToViewIndex: unsupported viewKind ${safeDescribeValue(viewKind)}`);
   }
-  if (viewKind && ArrayBuffer.isView(viewKind)) return viewKind.BYTES_PER_ELEMENT;
+  if (viewKind && ArrayBuffer.isView(viewKind)) {
+    const bpe = viewKind.BYTES_PER_ELEMENT;
+    if (bpe === 1 || bpe === 2 || bpe === 4) return bpe;
+    if (typeof bpe === 'number' && Number.isFinite(bpe) && bpe > 0) return bpe;
+    throw new RangeError(`byteOffsetToViewIndex: unsupported viewKind ${safeDescribeValue(viewKind)}`);
+  }
   if (typeof viewKind === 'string') {
     const key = viewKind.trim().toLowerCase();
-    if (key in VIEW_BYTES) return VIEW_BYTES[key];
+    if (Object.prototype.hasOwnProperty.call(VIEW_BYTES, key)) return VIEW_BYTES[key];
   }
-  throw new RangeError(`byteOffsetToViewIndex: unsupported viewKind ${String(viewKind)}`);
+  throw new RangeError(`byteOffsetToViewIndex: unsupported viewKind ${safeDescribeValue(viewKind)}`);
 }
 
 export function byteOffsetToViewIndex(byteOffset, viewKind, bytesPerElement) {
   if (!Number.isInteger(byteOffset) || byteOffset < 0) {
-    throw new RangeError(`byteOffsetToViewIndex: byteOffset must be a non-negative integer, got ${byteOffset}`);
+    throw new RangeError(`byteOffsetToViewIndex: byteOffset must be a non-negative integer, got ${safeDescribeValue(byteOffset)}`);
   }
   const bpe = viewBytesPerElement(viewKind, bytesPerElement);
   if (byteOffset % bpe !== 0) {
-    throw new RangeError(`byteOffsetToViewIndex: byteOffset ${byteOffset} is not ${bpe}-byte aligned for viewKind ${String(viewKind)}`);
+    throw new RangeError(`byteOffsetToViewIndex: byteOffset ${byteOffset} is not ${bpe}-byte aligned for viewKind ${safeDescribeValue(viewKind)}`);
   }
   return byteOffset / bpe;
 }
@@ -279,8 +355,8 @@ function maskToClassInfo(mask) {
 }
 
 export function dirtyClassStringToMask(value) {
-  if (typeof value === 'number' && Number.isInteger(value)) {
-    if (value < 0 || (value & ~DIRTY_CLASS_ALL) !== 0) throw new RangeError(`invalid dirtyClass mask ${value}`);
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0 || (value & ~DIRTY_CLASS_ALL) !== 0) throw new RangeError(`invalid dirtyClass mask ${value}`);
     return value;
   }
   if (typeof value !== 'string') throw new TypeError(`dirtyClass must be string or mask number, got ${typeof value}`);
@@ -447,10 +523,16 @@ function angleTokenToRadians(token, ctx, label) {
 function parseTransformMatrix(raw, ctx) {
   const context = ctx || {};
   const label = context.label || 'transform';
-  if (raw && typeof raw === 'object' && Array.isArray(raw.matrix)) {
-    const m = raw.matrix.map((v) => toFiniteNumber(v, label));
-    if (m.length !== 6) throw new RangeError(`${label}: matrix must have 6 numbers`);
-    return m;
+  if (raw && typeof raw === 'object' && safeIsArrayView(safeReadIndex(raw, 'matrix'))) {
+    const matrix = safeReadIndex(raw, 'matrix');
+    let len;
+    try {
+      len = matrix.length;
+    } catch {
+      throw new RangeError(`${label}: matrix must have 6 numbers`);
+    }
+    if (len !== 6) throw new RangeError(`${label}: matrix must have 6 numbers, got ${len}`);
+    return readFixedNumericArray(matrix, 6, label);
   }
   const text = normalizeNewlines(String(raw === undefined || raw === null ? '' : raw)).trim();
   if (!text || text.toLowerCase() === 'none') return [1, 0, 0, 1, 0, 0];
@@ -540,15 +622,17 @@ function parseTransformMatrix(raw, ctx) {
 function transformTransformValue(raw, ctx) {
   const context = ctx || {};
   const m = parseTransformMatrix(raw, context);
-  let ox = context.originX !== undefined ? context.originX : 0;
-  let oy = context.originY !== undefined ? context.originY : 0;
-  if (context.origin && typeof context.origin === 'object' && context.origin.length === 2) {
-    ox = toFiniteNumber(context.origin[0], 'origin[0]');
-    oy = toFiniteNumber(context.origin[1], 'origin[1]');
+  let ox = context.originX !== undefined ? safeFiniteEntry(context.originX, 'originX') : 0;
+  let oy = context.originY !== undefined ? safeFiniteEntry(context.originY, 'originY') : 0;
+  const origin = originPairOrNull(context.origin, 'origin');
+  if (origin) {
+    ox = origin[0];
+    oy = origin[1];
   }
-  if (context.layoutOrigin && context.layoutOrigin.length === 2) {
-    ox += context.layoutOrigin[0];
-    oy += context.layoutOrigin[1];
+  const layoutOrigin = originPairOrNull(context.layoutOrigin, 'layoutOrigin');
+  if (layoutOrigin) {
+    ox += layoutOrigin[0];
+    oy += layoutOrigin[1];
   }
   const [m0, m1, m2, m3, m4, m5] = m;
   const cx = m4 + ox - m0 * ox - m2 * oy;
@@ -570,9 +654,9 @@ function parseCornerRadiiPairs(raw, ctx) {
     throw new RangeError(`radius array must have 4 entries [TL, TR, BR, BL], got ${raw.length}`);
   }
   if (typeof raw === 'number' || Array.isArray(raw)) {
-    const values = typeof raw === 'number' ? [raw, raw, raw, raw] : raw;
+    const values = typeof raw === 'number' ? [raw, raw, raw, raw] : readFixedNumericArray(raw, 4, 'radius');
     return values.map((v, i) => {
-      const n = toFiniteNumber(v, `radius[${i}]`);
+      const n = typeof raw === 'number' ? safeFiniteEntry(v, `radius[${i}]`) : v;
       if (n < 0) throw new RangeError(`radius must be >= 0, got ${n}`);
       return [n, n];
     });
@@ -603,17 +687,61 @@ function parseCornerRadiiPairs(raw, ctx) {
   return keys.map((key) => [resolveAxis(h[key], boxW, 'X'), resolveAxis(v[key], boxH, 'Y')]);
 }
 
+function insetEntry(value, label) {
+  if (value === undefined) return 0;
+  return safeFiniteEntry(value, label);
+}
+
 function computeHoleRadii(pairs, insets) {
-  const ins = insets || {};
-  const l = typeof ins.left === 'number' ? ins.left : (Array.isArray(ins) ? ins[0] : 0);
-  const t = typeof ins.top === 'number' ? ins.top : (Array.isArray(ins) ? ins[1] : 0);
-  const r = typeof ins.right === 'number' ? ins.right : (Array.isArray(ins) ? ins[2] : 0);
-  const b = typeof ins.bottom === 'number' ? ins.bottom : (Array.isArray(ins) ? ins[3] : 0);
+  if (!Array.isArray(pairs) || pairs.length !== 4) {
+    throw new RangeError(`computeHoleRadii: pairs must have 4 entries [TL, TR, BR, BL], got ${Array.isArray(pairs) ? pairs.length : typeof pairs}`);
+  }
+  const cleanPairs = pairs.map((pair, i) => {
+    if (!safeIsArrayView(pair)) throw new TypeError(`computeHoleRadii: pairs[${i}] must be a [x, y] pair`);
+    let len;
+    try {
+      len = pair.length;
+    } catch {
+      throw new TypeError(`computeHoleRadii: pairs[${i}] must be a [x, y] pair`);
+    }
+    if (len !== 2) throw new RangeError(`computeHoleRadii: pairs[${i}] must have 2 entries, got ${len}`);
+    const x = safeFiniteEntry(safeReadIndex(pair, 0), `pairs[${i}][0]`);
+    const y = safeFiniteEntry(safeReadIndex(pair, 1), `pairs[${i}][1]`);
+    if (x < 0) throw new RangeError(`computeHoleRadii: pairs[${i}][0] must be >= 0, got ${x}`);
+    if (y < 0) throw new RangeError(`computeHoleRadii: pairs[${i}][1] must be >= 0, got ${y}`);
+    return [x, y];
+  });
+  const ins = insets === null || insets === undefined ? {} : insets;
+  let l;
+  let t;
+  let r;
+  let b;
+  if (safeIsArrayView(ins)) {
+    let len;
+    try {
+      len = ins.length;
+    } catch {
+      len = 0;
+    }
+    l = len > 0 ? insetEntry(safeReadIndex(ins, 0), 'insets.left') : 0;
+    t = len > 1 ? insetEntry(safeReadIndex(ins, 1), 'insets.top') : 0;
+    r = len > 2 ? insetEntry(safeReadIndex(ins, 2), 'insets.right') : 0;
+    b = len > 3 ? insetEntry(safeReadIndex(ins, 3), 'insets.bottom') : 0;
+  } else {
+    l = insetEntry(safeReadIndex(ins, 'left'), 'insets.left');
+    t = insetEntry(safeReadIndex(ins, 'top'), 'insets.top');
+    r = insetEntry(safeReadIndex(ins, 'right'), 'insets.right');
+    b = insetEntry(safeReadIndex(ins, 'bottom'), 'insets.bottom');
+  }
+  if (l < 0) throw new RangeError(`insets.left must be >= 0, got ${l}`);
+  if (t < 0) throw new RangeError(`insets.top must be >= 0, got ${t}`);
+  if (r < 0) throw new RangeError(`insets.right must be >= 0, got ${r}`);
+  if (b < 0) throw new RangeError(`insets.bottom must be >= 0, got ${b}`);
   return [
-    [Math.max(0, pairs[0][0] - l), Math.max(0, pairs[0][1] - t)],
-    [Math.max(0, pairs[1][0] - r), Math.max(0, pairs[1][1] - t)],
-    [Math.max(0, pairs[2][0] - r), Math.max(0, pairs[2][1] - b)],
-    [Math.max(0, pairs[3][0] - l), Math.max(0, pairs[3][1] - b)],
+    [Math.max(0, cleanPairs[0][0] - l), Math.max(0, cleanPairs[0][1] - t)],
+    [Math.max(0, cleanPairs[1][0] - r), Math.max(0, cleanPairs[1][1] - t)],
+    [Math.max(0, cleanPairs[2][0] - r), Math.max(0, cleanPairs[2][1] - b)],
+    [Math.max(0, cleanPairs[3][0] - l), Math.max(0, cleanPairs[3][1] - b)],
   ];
 }
 
@@ -625,15 +753,38 @@ function radiusTransform(raw, ctx) {
   ];
 }
 
+function validateContextRadii(radii) {
+  if (!Array.isArray(radii) || radii.length !== 4) {
+    throw new RangeError(`borderRadiusFields: ctx.radii must have 4 entries, got ${Array.isArray(radii) ? radii.length : typeof radii}`);
+  }
+  return radii.map((pair, i) => {
+    if (!safeIsArrayView(pair)) throw new TypeError(`borderRadiusFields: ctx.radii[${i}] must be a [x, y] pair`);
+    let len;
+    try {
+      len = pair.length;
+    } catch {
+      throw new TypeError(`borderRadiusFields: ctx.radii[${i}] must be a [x, y] pair`);
+    }
+    if (len !== 2) throw new RangeError(`borderRadiusFields: ctx.radii[${i}] must have 2 entries, got ${len}`);
+    const x = safeFiniteEntry(safeReadIndex(pair, 0), `radii[${i}][0]`);
+    const y = safeFiniteEntry(safeReadIndex(pair, 1), `radii[${i}][1]`);
+    if (x < 0) throw new RangeError(`radii[${i}][0] must be >= 0, got ${x}`);
+    if (y < 0) throw new RangeError(`radii[${i}][1] must be >= 0, got ${y}`);
+    return [x, y];
+  });
+}
+
 function borderRadiusFields(raw, ctx, onlyCornerIndex) {
   const context = ctx || {};
+  if (onlyCornerIndex !== undefined && (!Number.isInteger(onlyCornerIndex) || onlyCornerIndex < 0 || onlyCornerIndex > 3)) {
+    throw new RangeError(`borderRadiusFields: onlyCornerIndex must be 0..3, got ${safeDescribeValue(onlyCornerIndex)}`);
+  }
   let pairs;
   if (onlyCornerIndex !== undefined) {
     const single = parseCornerRadiiPairs(raw, context)[0];
-    const base = Array.isArray(context.radii) && context.radii.length === 4 && Array.isArray(context.radii[0])
-      ? context.radii.map((p) => [Number(p[0]), Number(p[1])])
-      : [[0, 0], [0, 0], [0, 0], [0, 0]];
-    base[onlyCornerIndex] = single;
+    const hasRadii = context.radii !== undefined && context.radii !== null;
+    const base = hasRadii ? validateContextRadii(context.radii) : [[0, 0], [0, 0], [0, 0], [0, 0]];
+    base[onlyCornerIndex] = [single[0], single[1]];
     pairs = base;
   } else {
     pairs = parseCornerRadiiPairs(raw, context);
@@ -658,7 +809,7 @@ function borderRadiusFields(raw, ctx, onlyCornerIndex) {
 
 function visibilityTransform(raw) {
   if (typeof raw === 'boolean') return raw ? 1 : 0;
-  if (raw === 0 || raw === 1) return raw;
+  if (typeof raw === 'number' && (raw === 0 || raw === 1)) return raw === 0 ? 0 : 1;
   if (typeof raw !== 'string') throw new TypeError(`visibility: expected 'visible'|'hidden' or boolean, got ${typeof raw}`);
   const key = normalizeNewlines(raw).trim().toLowerCase();
   if (key === 'visible') return 1;
@@ -670,11 +821,16 @@ function visibilityTransform(raw) {
 // bias so z = -1 sorts below z = 0 (z=-1 -> 0x7fffffff, z=0 -> 0x80000000) with no uint32 wrap.
 export const Z_INDEX_BIAS = 0x80000000;
 
+function finiteNumberArg(value, label) {
+  if (typeof value === 'number' || typeof value === 'string') return toFiniteNumber(value, label);
+  throw new TypeError(`${label}: expected number or numeric string, got ${typeof value}`);
+}
+
 export function encodeZIndex(z, bias = Z_INDEX_BIAS) {
-  const n = typeof z === 'string' ? toFiniteNumber(z.trim(), 'z-index') : toFiniteNumber(z, 'z-index');
+  const n = finiteNumberArg(typeof z === 'string' ? z.trim() : z, 'z-index');
   if (!Number.isInteger(n)) throw new RangeError(`z-index: expected integer, got ${n}`);
-  const b = typeof bias === 'string' ? toFiniteNumber(bias, 'zIndexBias') : bias;
-  if (!Number.isInteger(b) || b < 0) throw new RangeError(`zIndexBias must be a non-negative integer, got ${bias}`);
+  const b = finiteNumberArg(typeof bias === 'string' ? bias.trim() : bias, 'zIndexBias');
+  if (!Number.isInteger(b) || b < 0 || b > 0xffffffff) throw new RangeError(`zIndexBias must be a non-negative integer in u32 range, got ${safeDescribeValue(bias)}`);
   const encoded = n + b;
   if (!Number.isInteger(encoded) || encoded < 0 || encoded > 0xffffffff) {
     throw new RangeError(`z-index: encoded value ${encoded} out of u32 range`);
@@ -685,23 +841,23 @@ export function encodeZIndex(z, bias = Z_INDEX_BIAS) {
 export function decodeZIndex(encoded, bias = Z_INDEX_BIAS) {
   const value = typeof encoded === 'string' ? toFiniteNumber(encoded.trim(), 'decodeZIndex') : encoded;
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new RangeError(`decodeZIndex: expected u32 integer, got ${encoded}`);
+    throw new RangeError(`decodeZIndex: expected u32 integer, got ${safeDescribeValue(encoded)}`);
   }
   const b = typeof bias === 'string' ? toFiniteNumber(bias.trim(), 'zIndexBias') : bias;
   if (!Number.isInteger(b) || b < 0 || b > 0xffffffff) {
-    throw new RangeError(`zIndexBias must be a non-negative integer in u32 range, got ${bias}`);
+    throw new RangeError(`zIndexBias must be a non-negative integer in u32 range, got ${safeDescribeValue(bias)}`);
   }
   return value - b;
 }
 
 export function encodePrimParam(primMode, subFlags = 0) {
-  if (!Number.isInteger(primMode) || primMode < 0 || primMode > 15) throw new RangeError(`primMode out of range 0..15: ${primMode}`);
-  if (!Number.isInteger(subFlags) || subFlags < 0 || subFlags > 255) throw new RangeError(`subFlags out of range 0..255: ${subFlags}`);
+  if (!Number.isInteger(primMode) || primMode < 0 || primMode > 15) throw new RangeError(`primMode out of range 0..15: ${safeDescribeValue(primMode)}`);
+  if (!Number.isInteger(subFlags) || subFlags < 0 || subFlags > 255) throw new RangeError(`subFlags out of range 0..255: ${safeDescribeValue(subFlags)}`);
   return primMode + subFlags * 256;
 }
 
 export function decodePrimParam(primParam) {
-  if (typeof primParam !== 'number' || !Number.isFinite(primParam)) throw new RangeError(`primParam must be finite: ${primParam}`);
+  if (typeof primParam !== 'number' || !Number.isFinite(primParam)) throw new RangeError(`primParam must be finite: ${safeDescribeValue(primParam)}`);
   if (!Number.isInteger(primParam) || primParam < 0 || primParam > 15 + 255 * 256) {
     throw new RangeError(`primParam must be an integer in encodable range [0, ${15 + 255 * 256}], got ${primParam}`);
   }
@@ -1168,15 +1324,17 @@ function parseAngleRadians(token, label, ctx) {
 
 function matrixToSlotValues(m, ctx) {
   const context = ctx || {};
-  let ox = context.originX !== undefined ? context.originX : 0;
-  let oy = context.originY !== undefined ? context.originY : 0;
-  if (Array.isArray(context.origin) && context.origin.length === 2) {
-    ox = toFiniteNumber(context.origin[0], 'origin[0]');
-    oy = toFiniteNumber(context.origin[1], 'origin[1]');
+  let ox = context.originX !== undefined ? safeFiniteEntry(context.originX, 'originX') : 0;
+  let oy = context.originY !== undefined ? safeFiniteEntry(context.originY, 'originY') : 0;
+  const origin = originPairOrNull(context.origin, 'origin');
+  if (origin) {
+    ox = origin[0];
+    oy = origin[1];
   }
-  if (Array.isArray(context.layoutOrigin) && context.layoutOrigin.length === 2) {
-    ox += context.layoutOrigin[0];
-    oy += context.layoutOrigin[1];
+  const layoutOrigin = originPairOrNull(context.layoutOrigin, 'layoutOrigin');
+  if (layoutOrigin) {
+    ox += layoutOrigin[0];
+    oy += layoutOrigin[1];
   }
   const [m0, m1, m2, m3, m4, m5] = m;
   const clean = (v) => (Object.is(v, -0) || Math.abs(v) < 1e-15 ? 0 : v);
@@ -1222,8 +1380,15 @@ function independentTransformMatrix(prop, raw, ctx) {
     const sy = tokens.length === 2 ? scaleFactorValue(tokens[1], context, label) : sx;
     m = [sx, 0, 0, sy, 0, 0];
   }
-  if (context.baseMatrix && Array.isArray(context.baseMatrix) && context.baseMatrix.length === 6) {
-    const a = context.baseMatrix;
+  if (context.baseMatrix && safeIsArrayView(context.baseMatrix)) {
+    let baseLen;
+    try {
+      baseLen = context.baseMatrix.length;
+    } catch {
+      baseLen = -1;
+    }
+    if (baseLen !== 6) throw new RangeError(`${label}: baseMatrix must have 6 numbers, got ${baseLen}`);
+    const a = readFixedNumericArray(context.baseMatrix, 6, 'baseMatrix');
     const b = m;
     m = [
       a[0] * b[0] + a[2] * b[1],
@@ -1418,7 +1583,7 @@ for (const prop of ['font-size', 'line-height', 'letter-spacing', 'word-spacing'
         return parseLengthPx(raw, ctx, { label: prop, allowNegative: false });
       }
       if ((prop === 'letter-spacing' || prop === 'word-spacing') && lower === 'normal') return 0;
-      if (prop === 'font-size' && typeof lower === 'string' && lower in FONT_SIZE_KEYWORDS) return FONT_SIZE_KEYWORDS[lower];
+      if (prop === 'font-size' && typeof lower === 'string' && Object.prototype.hasOwnProperty.call(FONT_SIZE_KEYWORDS, lower)) return FONT_SIZE_KEYWORDS[lower];
       return parseLengthPx(raw, ctx, { label: prop, allowNegative: prop !== 'font-size' });
     },
   }));
@@ -1453,16 +1618,24 @@ for (const { desc, aliases } of lastByKebab.values()) {
   }
   const compact = desc.property.replace(/^-/, '');
   const compactCamel = compact.replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase());
-  if (compactCamel !== desc.property && !(compactCamel in CSS_TO_FIELD)) {
+  if (compactCamel !== desc.property && !Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, compactCamel)) {
     Object.defineProperty(CSS_TO_FIELD, compactCamel, { value: desc, enumerable: false, writable: false, configurable: false });
   }
   for (const alias of aliases) {
-    if (!(alias in CSS_TO_FIELD)) Object.defineProperty(CSS_TO_FIELD, alias, { value: desc, enumerable: false, writable: false, configurable: false });
+    if (!Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, alias)) Object.defineProperty(CSS_TO_FIELD, alias, { value: desc, enumerable: false, writable: false, configurable: false });
   }
 }
 Object.freeze(CSS_TO_FIELD);
 
 export function getCssFieldDescriptor(property) {
+  try {
+    return getCssFieldDescriptorInner(property);
+  } catch {
+    return undefined;
+  }
+}
+
+function getCssFieldDescriptorInner(property) {
   if (typeof property !== 'string') return undefined;
   const trimmed = property.trim();
   if (trimmed.startsWith('--')) return undefined;
@@ -1481,9 +1654,15 @@ export function getCssFieldDescriptor(property) {
 function parseRawAffineMatrix(raw, ctx) {
   const context = ctx || {};
   if (raw === undefined || raw === null) return [1, 0, 0, 1, 0, 0];
-  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    if (raw.length !== 6) throw new RangeError(`transform matrix array must have 6 numbers, got ${raw.length}`);
-    return Array.from(raw, (v, i) => toFiniteNumber(v, `matrix[${i}]`));
+  if (safeIsArrayView(raw)) {
+    let len;
+    try {
+      len = raw.length;
+    } catch {
+      throw new RangeError('transform matrix array must have 6 numbers, got unreadable length');
+    }
+    if (len !== 6) throw new RangeError(`transform matrix array must have 6 numbers, got ${len}`);
+    return readFixedNumericArray(raw, 6, 'matrix');
   }
   return parseTransformMatrix(raw, context);
 }
@@ -1497,8 +1676,16 @@ export function computeComposedTransformSlots(transformRaw, originRaw, ctx) {
   let m;
   if (transformInput !== undefined && transformInput !== null) {
     m = parseRawAffineMatrix(transformInput, context);
-  } else if (Array.isArray(context.baseMatrix) && context.baseMatrix.length === 6) {
-    m = context.baseMatrix.slice();
+  } else if (context.baseMatrix !== undefined && context.baseMatrix !== null) {
+    if (!safeIsArrayView(context.baseMatrix)) throw new TypeError('baseMatrix must be a 6-number array');
+    let baseLen;
+    try {
+      baseLen = context.baseMatrix.length;
+    } catch {
+      throw new RangeError('baseMatrix must have 6 numbers, got unreadable length');
+    }
+    if (baseLen !== 6) throw new RangeError(`baseMatrix must have 6 numbers, got ${baseLen}`);
+    m = readFixedNumericArray(context.baseMatrix, 6, 'baseMatrix');
   } else {
     m = [1, 0, 0, 1, 0, 0];
   }
@@ -1506,31 +1693,46 @@ export function computeComposedTransformSlots(transformRaw, originRaw, ctx) {
   let ox = 0;
   let oy = 0;
   if (originRaw !== undefined && originRaw !== null) {
-    if (Array.isArray(originRaw) || ArrayBuffer.isView(originRaw)) {
-      if (originRaw.length !== 2) throw new RangeError('transform-origin array must be [ox, oy]');
-      ox = toFiniteNumber(originRaw[0], 'origin[0]');
-      oy = toFiniteNumber(originRaw[1], 'origin[1]');
+    if (safeIsArrayView(originRaw)) {
+      let len;
+      try {
+        len = originRaw.length;
+      } catch {
+        throw new RangeError('transform-origin array must be [ox, oy]');
+      }
+      if (len !== 2) throw new RangeError('transform-origin array must be [ox, oy]');
+      [ox, oy] = readOriginPair(originRaw, 'origin');
     } else {
       [ox, oy] = parseTransformOriginPair(String(originRaw), context);
     }
   } else if (context.transformOrigin !== undefined && context.transformOrigin !== null) {
-    if (Array.isArray(context.transformOrigin) || ArrayBuffer.isView(context.transformOrigin)) {
-      ox = toFiniteNumber(context.transformOrigin[0], 'transformOrigin[0]');
-      oy = toFiniteNumber(context.transformOrigin[1], 'transformOrigin[1]');
+    if (safeIsArrayView(context.transformOrigin)) {
+      let len;
+      try {
+        len = context.transformOrigin.length;
+      } catch {
+        throw new RangeError('transformOrigin must be a 2-element array');
+      }
+      if (len !== 2) throw new RangeError('transformOrigin array must be [ox, oy]');
+      [ox, oy] = readOriginPair(context.transformOrigin, 'transformOrigin');
     } else {
       [ox, oy] = parseTransformOriginPair(context.transformOrigin, context);
     }
-  } else if (Array.isArray(context.origin) && context.origin.length === 2) {
-    ox = toFiniteNumber(context.origin[0], 'origin[0]');
-    oy = toFiniteNumber(context.origin[1], 'origin[1]');
   } else {
-    ox = context.originX !== undefined ? toFiniteNumber(context.originX, 'originX') : 0;
-    oy = context.originY !== undefined ? toFiniteNumber(context.originY, 'originY') : 0;
+    const origin = originPairOrNull(context.origin, 'origin');
+    if (origin) {
+      ox = origin[0];
+      oy = origin[1];
+    } else {
+      ox = context.originX !== undefined ? safeFiniteEntry(context.originX, 'originX') : 0;
+      oy = context.originY !== undefined ? safeFiniteEntry(context.originY, 'originY') : 0;
+    }
   }
 
-  if (Array.isArray(context.layoutOrigin) && context.layoutOrigin.length === 2) {
-    ox += context.layoutOrigin[0];
-    oy += context.layoutOrigin[1];
+  const layoutOrigin = originPairOrNull(context.layoutOrigin, 'layoutOrigin');
+  if (layoutOrigin) {
+    ox += layoutOrigin[0];
+    oy += layoutOrigin[1];
   }
 
   const [m0, m1, m2, m3, m4, m5] = m;

@@ -83,38 +83,70 @@ function styleNameToKebab(camelName) {
   const kebab = camelToKebab(s);
   return /^(?:webkit|moz|ms|o)[A-Z]/.test(s) ? `-${kebab}` : kebab;
 }
+/** CSS escape 消费终点（CSS Syntax L3 §4.3.7）：反斜杠 + 1-6 位十六进制
+ * （其后至多一个空白，CRLF 算一个）为一个转义；反斜杠 + 换行是行连续
+ * （产出空）；其余反斜杠 + 单字符（含串尾孤反斜杠）为一个转义。返回转义
+ * 在串中占据的区间终点下标。既有各扫描器的「反斜杠后一字」近似会把
+ * `\72l` 误切（`l` 本应留在转义外与 `r` 合成标识符），统一走这里。 */
+function consumeCssEscapeEnd(s, i) {
+  if (i + 1 >= s.length) return i + 1;
+  const next = s[i + 1];
+  if (next === '\r') return s[i + 2] === '\n' ? i + 3 : i + 2;
+  if (next === '\n' || next === '\f') return i + 2;
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = i + 1;
+    let count = 0;
+    while (j < s.length && count < 6 && /[0-9a-fA-F]/.test(s[j])) { j += 1; count += 1; }
+    if (j < s.length) {
+      if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+      else if (' \t\n\r\f'.includes(s[j])) j += 1;
+    }
+    return j;
+  }
+  return i + 2;
+}
 /** 剥离 CSS 注释（`/* … *\/`）；引号内、转义与未闭合注释按 CSS 词法处理：
- * 引号内注释字面量保留，未闭合注释吞至串尾（CSSOM 解析容错）。 */
+ * 引号内注释字面量保留，未闭合注释吞至串尾（CSSOM 解析容错）。注释在
+ * 标识符中间出现时（如 `u/**\/rl`）按 CSS 词法整段消失、两侧粘连（注释
+ * 不是空白分隔符），在此删除而不写入空格，避免把 `url()` 拆坏后漏过
+ * 下游按标识符扫描的消毒器；declaration 边界处两侧本有空白，粘连同样
+ * 不影响切分（既有 `/* warm *\/ red` 用例：注释两侧空白仍在）。 */
 function stripCssComments(text) {
   let out = '';
   let quote = null;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { out += c + text[i + 1]; i++; continue; }
-    if (quote) { out += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; out += c; continue; }
+    if (c === '\\') {
+      const end = consumeCssEscapeEnd(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (quote) { out += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; out += c; i++; continue; }
     if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2);
       if (end < 0) break;
-      out += ' ';
-      i = end + 1;
+      i = end + 2;
       continue;
     }
     out += c;
+    i++;
   }
   return out;
 }
 /** 顶层 `:` 索引（括号/引号内不算）；无则 -1。 */
 function indexOfTopLevelColon(text) {
   let depth = 0; let quote = null;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { i++; continue; }
-    if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')' && depth > 0) depth--;
-    else if (c === ':' && depth === 0) return i;
+    if (c === '\\') { i = consumeCssEscapeEnd(text, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
+    if (c === '(') { depth++; i++; continue; }
+    if (c === ')' && depth > 0) { depth--; i++; continue; }
+    if (c === ':' && depth === 0) return i;
+    i++;
   }
   return -1;
 }
@@ -123,12 +155,13 @@ function splitTrailingImportant(value) {
   const s = String(value == null ? '' : value);
   let quote = null;
   let lastBang = -1;
-  for (let i = 0; i < s.length; i++) {
+  for (let i = 0; i < s.length;) {
     const c = s[i];
-    if (c === '\\' && i + 1 < s.length) { i++; continue; }
-    if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '\\') { i = consumeCssEscapeEnd(s, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
     if (c === '!') lastBang = i;
+    i++;
   }
   if (lastBang >= 0 && /^\s*important\s*$/i.test(s.slice(lastBang + 1))) {
     return { value: s.slice(0, lastBang).trim(), priority: 'important' };
@@ -139,15 +172,21 @@ function splitTrailingImportant(value) {
 function splitTopLevelSemicolons(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')' && depth > 0) depth--;
-    if (c === ';' && depth === 0) { out.push(cur); cur = ''; continue; }
+    if (c === '\\') {
+      const end = consumeCssEscapeEnd(text, i);
+      cur += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
+    if (c === '(') { depth++; cur += c; i++; continue; }
+    if (c === ')' && depth > 0) { depth--; cur += c; i++; continue; }
+    if (c === ';' && depth === 0) { out.push(cur); cur = ''; i++; continue; }
     cur += c;
+    i++;
   }
   out.push(cur);
   return out;
@@ -225,18 +264,20 @@ function serializeEntries(entries) {
 function splitTopLevelWhitespace(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '\\') { const end = consumeCssEscapeEnd(text, i); cur += text.slice(i, end); i = end; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
     if (depth === 0 && (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f')) {
       if (cur) { out.push(cur); cur = ''; }
+      i++;
       continue;
     }
     cur += c;
+    i++;
   }
   if (cur) out.push(cur);
   return out;
@@ -300,14 +341,15 @@ function splitTopLevelSlash(text) {
   const s = String(text == null ? '' : text);
   const cuts = [];
   let depth = 0; let quote = null;
-  for (let i = 0; i < s.length; i++) {
+  for (let i = 0; i < s.length;) {
     const c = s[i];
-    if (c === '\\' && i + 1 < s.length) { i++; continue; }
-    if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '\\') { i = consumeCssEscapeEnd(s, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
     else if (c === '/' && depth === 0) cuts.push(i);
+    i++;
   }
   if (cuts.length === 0) return null;
   if (cuts.length > 1) return 'invalid';
@@ -394,15 +436,16 @@ const BG_LENGTH_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[a-
 function splitTopLevelCommas(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '\\') { const end = consumeCssEscapeEnd(text, i); cur += text.slice(i, end); i = end; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
-    if (c === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+    if (c === ',' && depth === 0) { out.push(cur); cur = ''; i++; continue; }
     cur += c;
+    i++;
   }
   out.push(cur);
   return out;

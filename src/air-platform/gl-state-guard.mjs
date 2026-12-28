@@ -22,6 +22,8 @@
  * （name='GlStateRestoreError'、code='GL_STATE_RESTORE_ERRORS'、errors=[{name,param,error}]），
  * `stats.restoreErrors` 按失败项累计。WebGL2RenderingContext 没有 setParameter，本模块不依赖任何非标准接口。
  * 传 `snapshotKeys: []` / `false` 可关闭快照。
+ * 构造期校验 `options` 与 `snapshotKeys`（类型错误直接抛 TypeError，不静默降级）；
+ * `beforeUiPass` 返回的快照数组与条目被冻结，`afterUiPass` 只接受数组快照或无参（弹栈）。
  */
 
 export const SNAPSHOT_PARAMS = Object.freeze([
@@ -90,23 +92,111 @@ const BLEND_FACTOR_NAMES = Object.freeze([
 
 const BLEND_FACTOR_SET = new Set(BLEND_FACTOR_NAMES);
 
+function hasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+function safeGet(obj, key) {
+  try {
+    return obj ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readRequiredOption(options, key) {
+  try {
+    return options[key];
+  } catch (err) {
+    const wrapped = new TypeError(`createGlStateGuard requires options.${key} to be readable`);
+    wrapped.cause = err;
+    throw wrapped;
+  }
+}
+
 function glConst(gl, name) {
-  const onGl = gl ? gl[name] : undefined;
-  return onGl !== undefined ? onGl : GL_CONSTANT_VALUES[name];
+  if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
+    return hasOwn(GL_CONSTANT_VALUES, name) ? GL_CONSTANT_VALUES[name] : undefined;
+  }
+  const known = hasOwn(GL_CONSTANT_VALUES, name);
+  let onGl;
+  let readOk = false;
+  try {
+    onGl = gl ? gl[name] : undefined;
+    readOk = true;
+  } catch {
+    onGl = undefined;
+  }
+  if (readOk && onGl !== undefined) {
+    if (known) return onGl;
+    try {
+      let obj = gl;
+      while (obj && obj !== Object.prototype) {
+        if (hasOwn(obj, name)) return onGl;
+        obj = Object.getPrototypeOf(obj);
+      }
+    } catch {
+      // fall through to the built-in table
+    }
+    return undefined;
+  }
+  return known ? GL_CONSTANT_VALUES[name] : undefined;
 }
 
 function copySnapshotValue(value) {
-  if (Array.isArray(value)) return value.slice();
+  if (Array.isArray(value)) {
+    try {
+      const copy = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) copy[i] = value[i];
+      return copy;
+    } catch {
+      return value.slice();
+    }
+  }
   if (ArrayBuffer.isView(value)) return Array.prototype.slice.call(value);
   return value;
 }
 
+function freezeSnapshotList(saved) {
+  for (const entry of saved) {
+    if (entry && typeof entry === 'object') {
+      const value = entry.value;
+      if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+        try {
+          Object.freeze(value);
+        } catch {
+          // detached / non-extensible views are left as-is
+        }
+      } else if (value && typeof value === 'object') {
+        try {
+          Object.freeze(value);
+        } catch {
+          // frozen or exotic objects are left as-is
+        }
+      }
+      Object.freeze(entry);
+    }
+  }
+  return Object.freeze(saved);
+}
+
+function finiteDim(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const floored = Math.floor(value);
+  return floored > 0 ? floored : 0;
+}
+
 function resolveDim(gl, explicit, glField, canvasField) {
-  if (typeof explicit === 'number' && Number.isFinite(explicit)) return explicit;
-  const fromGl = gl ? gl[glField] : undefined;
-  if (typeof fromGl === 'number' && Number.isFinite(fromGl)) return fromGl;
-  const fromCanvas = gl && gl.canvas ? gl.canvas[canvasField] : undefined;
-  if (typeof fromCanvas === 'number' && Number.isFinite(fromCanvas)) return fromCanvas;
+  const fromExplicit = finiteDim(explicit);
+  if (fromExplicit !== null) return fromExplicit;
+  const fromGl = finiteDim(safeGet(gl, glField));
+  if (fromGl !== null) return fromGl;
+  const fromCanvas = finiteDim(safeGet(safeGet(gl, 'canvas'), canvasField));
+  if (fromCanvas !== null) return fromCanvas;
   return 0;
 }
 
@@ -121,24 +211,28 @@ function resolveDim(gl, explicit, glField, canvasField) {
  * @param {() => number} [options.now] 计时时钟注入（默认 Date.now）
  */
 export function createGlStateGuard(options = {}) {
-  if (!options || typeof options !== 'object') {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('createGlStateGuard requires an options object');
   }
-  const gl = options.gl;
+  const gl = readRequiredOption(options, 'gl');
   if (!gl || typeof gl !== 'object') {
     throw new TypeError('createGlStateGuard requires options.gl');
   }
 
-  const stencilFlag = options.disableStencil !== undefined ? !!options.disableStencil : options.stencil !== false;
-  const clock = typeof options.now === 'function' ? options.now : () => Date.now();
+  const disableStencilRaw = readRequiredOption(options, 'disableStencil');
+  const stencilRaw = readRequiredOption(options, 'stencil');
+  const stencilFlag = disableStencilRaw !== undefined ? !!disableStencilRaw : stencilRaw !== false;
+  const nowRaw = readRequiredOption(options, 'now');
+  const clock = typeof nowRaw === 'function' ? nowRaw : () => Date.now();
 
+  const snapshotKeysRaw = readRequiredOption(options, 'snapshotKeys');
   let snapshotEntries;
-  if (options.snapshotKeys === false || options.snapshotKeys === null) {
-    snapshotEntries = null;
-  } else if (Array.isArray(options.snapshotKeys)) {
-    snapshotEntries = options.snapshotKeys.slice();
+  if (snapshotKeysRaw === false || snapshotKeysRaw === null || snapshotKeysRaw === undefined) {
+    snapshotEntries = snapshotKeysRaw === undefined ? SNAPSHOT_PARAMS.slice() : null;
+  } else if (Array.isArray(snapshotKeysRaw)) {
+    snapshotEntries = snapshotKeysRaw.slice();
   } else {
-    snapshotEntries = SNAPSHOT_PARAMS.slice();
+    throw new TypeError('createGlStateGuard requires options.snapshotKeys to be an array, false, or null');
   }
 
   const stats = {
@@ -170,7 +264,7 @@ export function createGlStateGuard(options = {}) {
   }
 
   function captureSnapshot() {
-    if (!snapshotEntries) return [];
+    if (!snapshotEntries) return freezeSnapshotList([]);
     const resolvedList = [];
     const seen = new Set();
     let needsBlendGroup = false;
@@ -189,21 +283,22 @@ export function createGlStateGuard(options = {}) {
         resolvedList.push(resolved);
       }
     }
+    const getParameter = safeGet(gl, 'getParameter');
     const saved = [];
     for (const resolved of resolvedList) {
-      if (typeof gl.getParameter !== 'function') {
+      if (typeof getParameter !== 'function') {
         stats.snapshotErrors += 1;
         continue;
       }
       try {
-        const value = gl.getParameter(resolved.param);
+        const value = getParameter.call(gl, resolved.param);
         saved.push({ name: resolved.name, param: resolved.param, value: copySnapshotValue(value) });
       } catch (err) {
         stats.snapshotErrors += 1;
       }
     }
     stats.snapshotCaptures += 1;
-    return saved;
+    return freezeSnapshotList(saved);
   }
 
   function restoreEntry(entry) {
@@ -254,14 +349,48 @@ export function createGlStateGuard(options = {}) {
   function restoreSnapshot(saved) {
     stats.snapshotRestores += 1;
     const errors = [];
+    let length = 0;
+    try {
+      length = saved.length;
+    } catch (error) {
+      errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
+    }
+    if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
+    length = Math.floor(length);
+    const records = [];
+    for (let i = 0; i < length; i += 1) {
+      try {
+        records.push({ entry: saved[i], error: null });
+      } catch (error) {
+        records.push({ entry: null, error });
+      }
+    }
     const blendSaved = new Map();
-    for (const entry of saved) {
-      if (BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+    for (const record of records) {
+      if (record.error) continue;
+      try {
+        const { entry } = record;
+        if (entry && BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+      } catch (error) {
+        if (!record.error) record.error = error;
+      }
     }
     let blendRestored = false;
-    for (let i = saved.length - 1; i >= 0; i -= 1) {
-      const entry = saved[i];
-      if (BLEND_FACTOR_SET.has(entry.name)) {
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const record = records[i];
+      if (record.error) {
+        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: record.error });
+        continue;
+      }
+      const { entry } = record;
+      let name;
+      try {
+        name = entry ? entry.name : undefined;
+      } catch (error) {
+        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
+        continue;
+      }
+      if (BLEND_FACTOR_SET.has(name)) {
         if (blendRestored) continue;
         blendRestored = true;
         try {
@@ -274,7 +403,13 @@ export function createGlStateGuard(options = {}) {
       try {
         restoreEntry(entry);
       } catch (error) {
-        errors.push({ name: entry.name, param: entry.param, error });
+        let param = null;
+        try {
+          param = entry ? entry.param : null;
+        } catch {
+          param = null;
+        }
+        errors.push({ name: typeof name === 'string' ? name : 'SNAPSHOT_ENTRY', param, error });
       }
     }
     if (errors.length > 0) {
@@ -291,8 +426,8 @@ export function createGlStateGuard(options = {}) {
   }
 
   function applyUiState() {
-    const width = resolveDim(gl, options.width, 'drawingBufferWidth', 'width');
-    const height = resolveDim(gl, options.height, 'drawingBufferHeight', 'height');
+    const width = resolveDim(gl, safeGet(options, 'width'), 'drawingBufferWidth', 'width');
+    const height = resolveDim(gl, safeGet(options, 'height'), 'drawingBufferHeight', 'height');
     gl.viewport(0, 0, width, height);
     gl.disable(glConst(gl, 'DEPTH_TEST'));
     gl.disable(glConst(gl, 'CULL_FACE'));
@@ -315,18 +450,36 @@ export function createGlStateGuard(options = {}) {
     stats.beforeCount += 1;
     const saved = captureSnapshot();
     stack.push(saved);
-    applyUiState();
+    try {
+      applyUiState();
+    } catch (err) {
+      // Apply failed partway: drop this snapshot from the stack so isActive()
+      // does not report a pass that never fully entered, then best-effort
+      // restore the pre-pass state so the operations that already ran do not
+      // leak UI state into the session, and propagate the apply error.
+      const idx = stack.lastIndexOf(saved);
+      if (idx >= 0) stack.splice(idx, 1);
+      try {
+        restoreSnapshot(saved);
+      } catch {
+        // 恢复失败不掩盖原始 apply 异常；失败项已计入 stats.restoreErrors
+      }
+      throw err;
+    }
     return saved;
   }
 
   function afterUiPass(savedArg) {
     stats.afterCount += 1;
-    let saved = savedArg;
-    if (Array.isArray(saved)) {
-      const idx = stack.lastIndexOf(saved);
-      if (idx >= 0) stack.splice(idx, 1);
-    } else {
+    let saved;
+    if (arguments.length === 0 || savedArg === undefined) {
       saved = stack.pop() || [];
+    } else if (Array.isArray(savedArg)) {
+      const idx = stack.lastIndexOf(savedArg);
+      if (idx >= 0) stack.splice(idx, 1);
+      saved = savedArg;
+    } else {
+      throw new TypeError('GlStateGuard.afterUiPass requires a snapshot array or no argument');
     }
     restoreSnapshot(saved);
     return saved;
@@ -342,18 +495,39 @@ export function createGlStateGuard(options = {}) {
     if (typeof callback !== 'function') {
       throw new TypeError('GlStateGuard.runUiPass requires a callback function');
     }
-    const start = clock();
+    let start = 0;
+    try {
+      start = clock();
+    } catch {
+      start = 0;
+    }
     const saved = beforeUiPass();
     stats.uiPassCount += 1;
     let result;
     let callbackError = null;
+    let hasCallbackError = false;
     try {
       result = callback(gl);
     } catch (err) {
       callbackError = err;
+      hasCallbackError = true;
     }
-    recordTiming(Math.max(0, clock() - start));
-    if (callbackError) {
+    let elapsed = 0;
+    try {
+      elapsed = clock() - start;
+    } catch {
+      elapsed = 0;
+    }
+    if (typeof elapsed === 'number' && Number.isFinite(elapsed)) {
+      recordTiming(Math.max(0, elapsed));
+    } else {
+      try {
+        recordTiming(0);
+      } catch {
+        // timing bookkeeping never blocks restore or the callback result
+      }
+    }
+    if (hasCallbackError) {
       stats.failures += 1;
       try {
         afterUiPass(saved);
@@ -366,8 +540,25 @@ export function createGlStateGuard(options = {}) {
     return result;
   }
 
+  const STAT_KEYS = Object.freeze([
+    'uiPassCount',
+    'beforeCount',
+    'afterCount',
+    'snapshotCaptures',
+    'snapshotRestores',
+    'snapshotErrors',
+    'restoreErrors',
+    'failures',
+    'lastRunMs',
+    'totalRunMs',
+    'maxRunMs',
+  ]);
+
   function getStats() {
-    return { ...stats, activeDepth: stack.length };
+    const snapshot = {};
+    for (const key of STAT_KEYS) snapshot[key] = stats[key];
+    snapshot.activeDepth = stack.length;
+    return snapshot;
   }
 
   function resetStats() {

@@ -868,6 +868,14 @@ export class WebGL2InstancedRenderer {
     this._disposed = false;
     this._stateReadyThisFrame = false;
     this._savedState = null;
+    this._externalGlState = null;
+    // M1077 P1-1: monotonic stamp recording snapshot recency. _startFrame
+    // stamps _savedState; captureExternalGlState/_snapshotExternalGlState
+    // stamp _externalGlState. _restoreContextState prefers the NEWER of the
+    // two, so a persistent external mirror that boot has stopped refreshing
+    // (canvas2d auto-flip, stand-alone renderer use) can never resurrect
+    // stale viewport/blend/caps over the current frame's entry state.
+    this._glSnapshotSeq = 0;
     // M989: set once a stand-alone drawPlan opened the implicit frame via
     // _startFrame. Such frames restore per drawPlan call (see drawPlan);
     // an explicit beginFrame frame clears it and restores only at endFrame
@@ -1099,6 +1107,7 @@ export class WebGL2InstancedRenderer {
     this.lastFrame = this._lastFrameView;
     this._resetFrameState(this._frameIndex);
     this._savedState = this._snapshotContextState();
+    if (this._savedState) this._savedState._seq = ++this._glSnapshotSeq;
   }
 
   _staticContextCaps() {
@@ -1321,9 +1330,98 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  _snapshotExternalGlState(glOverride) {
+    const snap = this._snapshotContextState();
+    const targetGl = glOverride || this.gl;
+    if (!snap || !snap.valid) {
+      // M1077 P1-1: always re-read the current VAO on every invalid
+      // capture so a previous valid mirror cannot freeze the first-recorded
+      // VAO forever. A valid mirror is replaced by the fresh invalid
+      // marker only outside an open frame: while a frame is open the mirror
+      // may hold the only record of the external VAO bound at frame entry,
+      // and clobbering it with an unreadable marker would lose it.
+      if (targetGl && !this._inFrame) {
+        let vao;
+        if (typeof targetGl.getParameter === 'function') {
+          const vaoEnum = targetGl.VERTEX_ARRAY_BINDING !== undefined ? targetGl.VERTEX_ARRAY_BINDING : GL.VERTEX_ARRAY_BINDING;
+          try { vao = targetGl.getParameter(vaoEnum); } catch (_err) { vao = undefined; }
+        }
+        this._externalGlState = { valid: false, vao: vao !== undefined ? vao : null, _seq: ++this._glSnapshotSeq };
+      }
+      return this._externalGlState;
+    }
+    if (!this._externalGlState && !snap.framebuffer && snap.viewport && snap.viewport[0] === 0 && snap.viewport[1] === 0
+      && snap.viewport[2] === 1 && snap.viewport[3] === 1) {
+      const bw = Number(targetGl.drawingBufferWidth);
+      const bh = Number(targetGl.drawingBufferHeight);
+      if (Number.isFinite(bw) && Number.isFinite(bh) && bw > 0 && bh > 0 && (bw > 1 || bh > 1)) {
+        snap.viewport = [0, 0, Math.round(bw), Math.round(bh)];
+      }
+    }
+    snap._seq = ++this._glSnapshotSeq;
+    this._externalGlState = snap;
+    return snap;
+  }
+
+  captureExternalGlState(snapshot) {
+    try {
+      if (snapshot && snapshot.valid) {
+        snapshot._seq = ++this._glSnapshotSeq;
+        this._externalGlState = snapshot;
+        return true;
+      }
+      return Boolean(this._snapshotExternalGlState(this.gl));
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  restoreExternalGlState() {
+    try {
+      const saved = this._externalGlState || this._snapshotExternalGlState(this.gl);
+      if (!saved) return this.restoreRendererContextState();
+      if (saved.valid) {
+        this._applyContextState(saved);
+      } else if (typeof this.gl.bindVertexArray === 'function') {
+        this.gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
+      }
+      if (saved.valid || saved.vao !== undefined) {
+        this._vaoBoundThisFrame = false;
+        this._stateReadyThisFrame = false;
+        this._frameProgram = UNKNOWN;
+        this._frameTexture = UNKNOWN;
+        this._frameGradTexture = UNKNOWN;
+        this._frameClipTexture = UNKNOWN;
+        this._samplersProgram = UNKNOWN;
+        this._uniformsDirty = true;
+        this._foreignDirty = true;
+        this._scissorOn = false;
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   _restoreContextState() {
     const gl = this.gl;
-    const saved = this._savedState;
+    // M1077 P1-1: prefer the NEWER snapshot. The persistent external mirror
+    // is refreshed by boot only while webgl2-3d shared-GL handoff is active;
+    // once refreshing stops (canvas2d auto-flip, stand-alone renderer use)
+    // the per-frame _savedState captured at _startFrame is fresher and must
+    // win. In the webgl2-3d boot flow the post-drain capture always stamps
+    // after _startFrame, so boot behavior is unchanged.
+    const externalState = (this._externalGlState && this._externalGlState.valid) ? this._externalGlState : null;
+    let saved = this._savedState;
+    if (externalState) {
+      if (!saved || !saved.valid) {
+        saved = externalState;
+      } else {
+        const savedSeq = typeof saved._seq === 'number' ? saved._seq : -1;
+        const externalSeq = typeof externalState._seq === 'number' ? externalState._seq : -1;
+        if (externalSeq > savedSeq) saved = externalState;
+      }
+    }
     this._savedState = null;
     if (!saved || !saved.valid) {
       if (this._vaoBoundThisFrame) {

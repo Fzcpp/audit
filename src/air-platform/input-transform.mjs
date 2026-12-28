@@ -15,6 +15,17 @@
  *   转发给 onInput 消费者，不转发原始 touch*（浏览器的规范触摸流是 pointer*）；
  *   touch* 归一化仍保留给直接调用方，多指 changedTouches 可用
  *   expandTouchChangedTouches 逐指展开，pointerId 经 TOUCH_POINTER_ID_OFFSET 偏移。
+ * - 公开面不变量（加固，valid-input 行为不变）：本模块永不抛错——任何
+ *   字段读取都 fail-closed 为缺失值（扔出异常的 getter、抛错的 Proxy
+ *   trap、`now()` 抛错/返回不可用值均按未提供处理），非法/未知输入
+ *   统一映射为 null（normalizePointerLike）/ []（expandTouchChangedTouches）；
+ *   touch 列表 length 必须是安全整数（负数、小数、NaN/Infinity、BigInt
+ *   或超大值均按缺失处理），迭代上限钳制，列表元素逐项快照后构造全新
+ *   纯对象（从不回写/复用输入对象）。有限数值中的 -0 一律规范为 +0
+ *   （坐标/时间戳/按键/pointerId/identifier/wheel 增量），下游按
+ *   Object.is 或 Map key 比对时不被 -0 击穿。touch identifier 必须是
+ *   安全整数，派生 pointerId 仍落在 OFFSET 独立区间且不与合法
+ *   pointerId 映射冲突；负 identifier 不产生负数 pointerId。
  */
 
 export const SUPPORTED_INPUT_TYPES = Object.freeze([
@@ -72,32 +83,70 @@ const TOUCH_SET = new Set(TOUCH_INPUT_TYPES);
 const POINTER_SET = new Set(POINTER_INPUT_TYPES);
 const MOUSE_SET = new Set(MOUSE_INPUT_TYPES);
 
+// Real TouchLists hold at most a handful of active touches; cap iteration so a
+// hostile length (e.g. 2**31) cannot turn one event into a hang / OOM.
+const MAX_TOUCH_ITEMS = 64;
+
+function safeGet(obj, key) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function isObjectLike(value) {
+  return value !== null && typeof value === 'object';
+}
+
+// Canonicalize -0 -> +0; pass every other finite number through unchanged.
+function canonZero(value) {
+  return value === 0 ? 0 : value;
+}
+
 function finiteOr(value, fallback) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return typeof value === 'number' && Number.isFinite(value) ? canonZero(value) : fallback;
 }
 
-function pickTouch(rawEv) {
-  const changed = rawEv.changedTouches;
-  if (changed && typeof changed === 'object' && typeof changed.length === 'number' && changed.length > 0) {
-    return changed[0];
-  }
-  const touches = rawEv.touches;
-  if (touches && typeof touches === 'object' && typeof touches.length === 'number' && touches.length > 0) {
-    return touches[0];
-  }
-  return null;
-}
-
+// Snapshot of a TouchList-like: entry objects still to be read via safeGet.
+// Returns null when the list itself is unusable (absent, throwing length,
+// non-integer/unsafe/negative length); [] when usable-but-empty.
 function touchList(rawEv, key) {
-  const list = rawEv[key];
-  if (!list || typeof list !== 'object' || typeof list.length !== 'number') return null;
-  if (list.length === 0) return [];
+  const list = safeGet(rawEv, key);
+  if (!isObjectLike(list)) return null;
+  const len = safeGet(list, 'length');
+  if (typeof len !== 'number' || !Number.isSafeInteger(len) || len < 0) return null;
+  if (len === 0) return [];
   const out = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const t = list[i];
-    if (t && typeof t === 'object') out.push(t);
+  const limit = Math.min(len, MAX_TOUCH_ITEMS);
+  for (let i = 0; i < limit; i += 1) {
+    const t = safeGet(list, i);
+    if (isObjectLike(t)) out.push(t);
   }
   return out;
+}
+
+// First usable touch entry (changedTouches preferred, then touches), read
+// once and returned as the raw entry for safeGet-based field reads.
+function pickTouch(rawEv) {
+  const changed = safeGet(rawEv, 'changedTouches');
+  if (isObjectLike(changed)) {
+    const len = safeGet(changed, 'length');
+    if (typeof len === 'number' && Number.isSafeInteger(len) && len > 0) {
+      const first = safeGet(changed, 0);
+      if (isObjectLike(first)) return first;
+    }
+  }
+  const touches = safeGet(rawEv, 'touches');
+  if (isObjectLike(touches)) {
+    const len = safeGet(touches, 'length');
+    if (typeof len === 'number' && Number.isSafeInteger(len) && len > 0) {
+      const first = safeGet(touches, 0);
+      if (isObjectLike(first)) return first;
+    }
+  }
+  return null;
 }
 
 function defaultButtonsFor(type, button) {
@@ -118,11 +167,18 @@ function defaultButtonsFor(type, button) {
 }
 
 function resolveTimestamp(rawEv, now) {
-  if (typeof rawEv.timeStamp === 'number' && Number.isFinite(rawEv.timeStamp)) {
-    return rawEv.timeStamp;
+  const ts = safeGet(rawEv, 'timeStamp');
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    return canonZero(ts);
   }
   if (typeof now === 'function') {
-    return finiteOr(now(), 0);
+    let v;
+    try {
+      v = now();
+    } catch {
+      return 0;
+    }
+    return finiteOr(v, 0);
   }
   return finiteOr(now, 0);
 }
@@ -130,10 +186,34 @@ function resolveTimestamp(rawEv, now) {
 function resolvePointerType(rawEv, type, isTouch) {
   if (isTouch) return 'touch';
   if (POINTER_SET.has(type)) {
-    return typeof rawEv.pointerType === 'string' && rawEv.pointerType ? rawEv.pointerType : 'mouse';
+    const pt = safeGet(rawEv, 'pointerType');
+    return typeof pt === 'string' && pt ? pt : 'mouse';
   }
   if (MOUSE_SET.has(type)) return 'mouse';
   return null;
+}
+
+// Valid touch identifier: non-negative safe integer. Anything else (negative,
+// fractional, NaN/Infinity, BigInt, Symbol, boxed Number) is dropped so the
+// derived pointerId stays in the offset interval and cannot collide.
+function validTouchIdentifier(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? canonZero(value)
+    : undefined;
+}
+
+function mapTouchItem(t, left, top) {
+  const cx = finiteOr(safeGet(t, 'clientX'), 0);
+  const cy = finiteOr(safeGet(t, 'clientY'), 0);
+  const item = {
+    clientX: cx,
+    clientY: cy,
+    x: canonZero(cx - left),
+    y: canonZero(cy - top),
+  };
+  const ident = validTouchIdentifier(safeGet(t, 'identifier'));
+  if (ident !== undefined) item.identifier = ident;
+  return item;
 }
 
 /**
@@ -143,14 +223,15 @@ function resolvePointerType(rawEv, type, isTouch) {
  * @returns {object|null} HostInputEvent 或 null（未知/非法事件）
  */
 export function normalizePointerLike(rawEv, options = {}) {
-  if (!rawEv || typeof rawEv !== 'object') return null;
-  const type = rawEv.type;
+  if (!isObjectLike(rawEv)) return null;
+  const type = safeGet(rawEv, 'type');
   if (typeof type !== 'string' || !SUPPORTED_SET.has(type)) return null;
 
-  const opts = options && typeof options === 'object' ? options : {};
-  const rect = opts.canvasRect && typeof opts.canvasRect === 'object' ? opts.canvasRect : {};
-  const left = finiteOr(rect.left, 0);
-  const top = finiteOr(rect.top, 0);
+  const opts = isObjectLike(options) ? options : {};
+  const rawRect = safeGet(opts, 'canvasRect');
+  const rect = isObjectLike(rawRect) ? rawRect : null;
+  const left = rect ? finiteOr(safeGet(rect, 'left'), 0) : 0;
+  const top = rect ? finiteOr(safeGet(rect, 'top'), 0) : 0;
 
   const isKey = KEYBOARD_SET.has(type);
   const isTouch = TOUCH_SET.has(type);
@@ -159,77 +240,60 @@ export function normalizePointerLike(rawEv, options = {}) {
   let x = 0;
   let y = 0;
   if (!isKey) {
-    x = finiteOr(source.clientX, 0) - left;
-    y = finiteOr(source.clientY, 0) - top;
+    x = canonZero(finiteOr(safeGet(source, 'clientX'), 0) - left);
+    y = canonZero(finiteOr(safeGet(source, 'clientY'), 0) - top);
   }
 
-  const button = finiteOr(source.button, finiteOr(rawEv.button, 0));
-  const buttons = finiteOr(source.buttons, finiteOr(rawEv.buttons, defaultButtonsFor(type, button)));
+  const button = finiteOr(safeGet(source, 'button'), finiteOr(safeGet(rawEv, 'button'), 0));
+  const buttons = finiteOr(safeGet(source, 'buttons'), finiteOr(safeGet(rawEv, 'buttons'), defaultButtonsFor(type, button)));
 
   const out = { type, x, y, button, buttons };
 
   if (isKey) {
-    out.key = typeof rawEv.key === 'string' ? rawEv.key : '';
-    out.code = typeof rawEv.code === 'string' ? rawEv.code : '';
+    const k = safeGet(rawEv, 'key');
+    const c = safeGet(rawEv, 'code');
+    out.key = typeof k === 'string' ? k : '';
+    out.code = typeof c === 'string' ? c : '';
   }
   if (type === 'wheel') {
-    out.deltaX = finiteOr(rawEv.deltaX, 0);
-    out.deltaY = finiteOr(rawEv.deltaY, 0);
-    out.deltaMode = finiteOr(rawEv.deltaMode, 0);
+    out.deltaX = finiteOr(safeGet(rawEv, 'deltaX'), 0);
+    out.deltaY = finiteOr(safeGet(rawEv, 'deltaY'), 0);
+    out.deltaMode = finiteOr(safeGet(rawEv, 'deltaMode'), 0);
   }
 
-  out.ctrlKey = !!rawEv.ctrlKey;
-  out.shiftKey = !!rawEv.shiftKey;
-  out.altKey = !!rawEv.altKey;
-  out.metaKey = !!rawEv.metaKey;
+  out.ctrlKey = !!safeGet(rawEv, 'ctrlKey');
+  out.shiftKey = !!safeGet(rawEv, 'shiftKey');
+  out.altKey = !!safeGet(rawEv, 'altKey');
+  out.metaKey = !!safeGet(rawEv, 'metaKey');
 
   const pointerType = resolvePointerType(rawEv, type, isTouch);
   if (pointerType !== null) out.pointerType = pointerType;
 
   if (POINTER_SET.has(type)) {
-    if (typeof rawEv.pointerId === 'number' && Number.isFinite(rawEv.pointerId)) {
-      out.pointerId = rawEv.pointerId;
+    const pid = safeGet(rawEv, 'pointerId');
+    if (typeof pid === 'number' && Number.isFinite(pid)) {
+      out.pointerId = canonZero(pid);
     }
-    if (typeof rawEv.isPrimary === 'boolean') {
-      out.isPrimary = rawEv.isPrimary;
+    const primary = safeGet(rawEv, 'isPrimary');
+    if (typeof primary === 'boolean') {
+      out.isPrimary = primary;
     }
   } else if (isTouch) {
-    if (typeof source.identifier === 'number' && Number.isFinite(source.identifier)) {
-      out.pointerId = TOUCH_POINTER_ID_OFFSET + source.identifier;
+    const ident = validTouchIdentifier(safeGet(source, 'identifier'));
+    if (ident !== undefined) {
+      out.pointerId = TOUCH_POINTER_ID_OFFSET + ident;
     }
     const touches = touchList(rawEv, 'touches');
     if (touches !== null) {
-      out.touches = touches.map((t) => {
-        const item = {
-          clientX: finiteOr(t.clientX, 0),
-          clientY: finiteOr(t.clientY, 0),
-          x: finiteOr(t.clientX, 0) - left,
-          y: finiteOr(t.clientY, 0) - top,
-        };
-        if (typeof t.identifier === 'number' && Number.isFinite(t.identifier)) {
-          item.identifier = t.identifier;
-        }
-        return item;
-      });
+      out.touches = touches.map((t) => mapTouchItem(t, left, top));
     }
     const changedTouches = touchList(rawEv, 'changedTouches');
     if (changedTouches !== null) {
-      out.changedTouches = changedTouches.map((t) => {
-        const item = {
-          clientX: finiteOr(t.clientX, 0),
-          clientY: finiteOr(t.clientY, 0),
-          x: finiteOr(t.clientX, 0) - left,
-          y: finiteOr(t.clientY, 0) - top,
-        };
-        if (typeof t.identifier === 'number' && Number.isFinite(t.identifier)) {
-          item.identifier = t.identifier;
-        }
-        return item;
-      });
+      out.changedTouches = changedTouches.map((t) => mapTouchItem(t, left, top));
     }
   }
 
-  out.timeStamp = resolveTimestamp(rawEv, opts.now);
+  out.timeStamp = resolveTimestamp(rawEv, safeGet(opts, 'now'));
   return out;
 }
 
@@ -246,31 +310,34 @@ export function normalizePointerLike(rawEv, options = {}) {
  * @returns {object[]} 归一化 HostInputEvent 数组
  */
 export function expandTouchChangedTouches(rawEv, options = {}) {
-  if (!rawEv || typeof rawEv !== 'object') return [];
-  const type = rawEv.type;
+  if (!isObjectLike(rawEv)) return [];
+  const type = safeGet(rawEv, 'type');
   if (typeof type !== 'string' || !SUPPORTED_SET.has(type)) return [];
   if (!TOUCH_SET.has(type)) {
     const out = normalizePointerLike(rawEv, options);
     return out ? [out] : [];
   }
-  const changed = rawEv.changedTouches;
-  if (changed && typeof changed === 'object' && typeof changed.length === 'number' && changed.length > 0) {
+  // Snapshot the changed-touch entries once (touchList fails closed to null
+  // on an unusable list); each entry is then re-read via safeGet inside
+  // normalizePointerLike, so a list mutated mid-expansion cannot inject
+  // entries beyond the snapshot nor make the loop hang.
+  const changed = touchList(rawEv, 'changedTouches');
+  if (changed !== null && changed.length > 0) {
     const out = [];
-    for (let i = 0; i < changed.length; i += 1) {
-      const t = changed[i];
-      if (!t || typeof t !== 'object') continue;
-      const single = {
-        type,
-        changedTouches: [t],
-        touches: rawEv.touches,
-        button: rawEv.button,
-        buttons: rawEv.buttons,
-        ctrlKey: rawEv.ctrlKey,
-        shiftKey: rawEv.shiftKey,
-        altKey: rawEv.altKey,
-        metaKey: rawEv.metaKey,
-        timeStamp: rawEv.timeStamp,
-      };
+    const touchesSnap = safeGet(rawEv, 'touches');
+    const base = {
+      type,
+      touches: touchesSnap,
+      button: safeGet(rawEv, 'button'),
+      buttons: safeGet(rawEv, 'buttons'),
+      ctrlKey: safeGet(rawEv, 'ctrlKey'),
+      shiftKey: safeGet(rawEv, 'shiftKey'),
+      altKey: safeGet(rawEv, 'altKey'),
+      metaKey: safeGet(rawEv, 'metaKey'),
+      timeStamp: safeGet(rawEv, 'timeStamp'),
+    };
+    for (const t of changed) {
+      const single = { ...base, changedTouches: [t] };
       const normalized = normalizePointerLike(single, options);
       if (normalized) out.push(normalized);
     }

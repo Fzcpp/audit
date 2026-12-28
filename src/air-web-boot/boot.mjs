@@ -857,7 +857,7 @@ export function createAirGameBoot(input = {}) {
   // callbacks twice in one tick.
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
-  let sharedGlState = { attempted: false, gl: null, error: null };
+  let sharedGlState = { attempted: false, gl: null, error: null, externalGl: null };
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
   // and the viewport-proxy markers. Null until webgl2-3d mode + shared GL.
@@ -2401,6 +2401,77 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  function supportsExternalGlHandoff(renderer) {
+    return isSharedExternalGlActive()
+      && renderer
+      && typeof renderer.captureExternalGlState === 'function'
+      && typeof renderer.restoreExternalGlState === 'function';
+  }
+
+  function isSharedExternalGlActive() {
+    return resolvedMode === 'webgl2-3d' && Boolean(sharedGlState && sharedGlState.gl);
+  }
+
+  function externalSnapshotWithInitialDefault(gl, snap) {
+    if (snap && snap.valid && snap.viewport) {
+      const v = snap.viewport;
+      const fbo = snap.framebuffer !== undefined ? snap.framebuffer : null;
+      if (fbo === null && v[0] === 0 && v[1] === 0 && v[2] === 1 && v[3] === 1) {
+        const bw = Number(gl.drawingBufferWidth);
+        const bh = Number(gl.drawingBufferHeight);
+        if (Number.isFinite(bw) && Number.isFinite(bh) && bw > 0 && bh > 0 && (bw > 1 || bh > 1)) {
+          return {
+            ...snap,
+            viewport: [0, 0, Math.round(bw), Math.round(bh)],
+            caps: snap.caps ? { ...snap.caps } : snap.caps,
+            textures: snap.textures ? { ...snap.textures } : snap.textures,
+          };
+        }
+      }
+    }
+    return snap;
+  }
+
+  let externalGlInitialDefaultDone = false;
+
+  function snapshotSharedExternalGl(renderer, allowInitialViewportDefault) {
+    const gl = sharedGlState && sharedGlState.gl;
+    if (!gl || typeof renderer._snapshotContextState !== 'function') return null;
+    try {
+      let snap = renderer._snapshotContextState();
+      if (snap && snap.valid && allowInitialViewportDefault && !externalGlInitialDefaultDone) {
+        externalGlInitialDefaultDone = true;
+        snap = externalSnapshotWithInitialDefault(gl, snap);
+      }
+      if (snap) {
+        sharedGlState.externalGl = snap;
+        try { renderer.captureExternalGlState(snap); } catch { /* renderer mirror best-effort */ }
+      }
+      return sharedGlState.externalGl;
+    } catch {
+      return sharedGlState.externalGl;
+    }
+  }
+
+  function restoreSharedExternalGl(renderer) {
+    return withViewportProxyBypassed(() => {
+      try {
+        return renderer.restoreExternalGlState() === true;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  function captureAndRestoreSharedExternalGlAfterDrain(renderer, completedNormally) {
+    if (completedNormally || !sharedGlState.externalGl) {
+      snapshotSharedExternalGl(renderer, false);
+    } else if (renderer && typeof renderer.captureExternalGlState === 'function') {
+      try { renderer.captureExternalGlState(sharedGlState.externalGl); } catch { /* ignore */ }
+    }
+    return restoreSharedExternalGl(renderer);
+  }
+
   function resetRendererFrameCaches(renderer) {
     if (!renderer || typeof renderer !== 'object') return false;
     try {
@@ -3904,6 +3975,7 @@ export function createAirGameBoot(input = {}) {
       const merged = { ...frameInput };
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
+      if (supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
       return original.call(this, merged);
     };
     renderer.beginFrame = wrapped;
@@ -3920,7 +3992,9 @@ export function createAirGameBoot(input = {}) {
     if (rendererHookRecord.originalEndFrame) {
       const originalEndFrame = rendererHookRecord.originalEndFrame;
       const wrappedEndFrame = function endFrameWithLetterboxBypass(...args) {
-        return withViewportProxyBypassed(() => originalEndFrame.apply(this, args));
+        const out = withViewportProxyBypassed(() => originalEndFrame.apply(this, args));
+        if (!disposed && supportsExternalGlHandoff(renderer)) restoreSharedExternalGl(renderer);
+        return out;
       };
       try {
         renderer.endFrame = wrappedEndFrame;
@@ -3989,28 +4063,58 @@ export function createAirGameBoot(input = {}) {
     // Cache reset mirrors the canvas2d present isolation because the game
     // pass binds its own program/VAO/uniforms on the shared context.
     function drainGameAtSplitPoint(timestamp) {
-      // M989: bracket the game drain with a native-GL restore on the shared
-      // context. Before: AIR's prefix drawPlan left its instance VAO/state
-      // bound; rewind to the pre-AIR snapshot so the game's Three.js pass
-      // never observes AIR's VAO (loc 1..10 divisor 1) as current. After:
-      // the game pass rebound its own VAO/program/textures; rewind again so
-      // the AIR suffix drawPlan starts from the exact pre-AIR state. Errors
-      // from the drain itself are recorded exactly as before.
-      if (!disposed) restoreRendererContextState(renderer);
+      // On clean return, capture FRESH externalGlState from native GL (what
+      // the game's caches now expect). If a callback threw (thrown directly,
+      // reported via drainResult.errors, host callback error log, or frame-
+      // queue error counter), keep pre-drain externalGlState and roll back to
+      // it so partial throw-time state is not persisted as the new baseline.
+      // Either way AIR's frame caches are invalidated so the suffix re-binds
+      // AIR's VAO/state.
+      const externalActive = supportsExternalGlHandoff(renderer);
+      const webhostErrors = (boot && boot.webhost && Array.isArray(boot.webhost.errors)) ? boot.webhost.errors : null;
+      const webhostErrorsBefore = webhostErrors ? webhostErrors.length : -1;
+      let frameQueueErrorsBefore = -1;
+      if (gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
+        try {
+          const qStats = gameFrameQueue.getStats();
+          if (qStats && typeof qStats.callbackErrors === 'number') frameQueueErrorsBefore = qStats.callbackErrors;
+        } catch { /* optional stats */ }
+      }
+      let drainCompletedNormally = true;
+      if (!disposed && externalActive) {
+        if (!restoreSharedExternalGl(renderer)) restoreRendererContextState(renderer);
+      } else if (!disposed) {
+        restoreRendererContextState(renderer);
+      }
       try {
         if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
-          activeFrameDrain.drain(timestamp);
+          const drainResult = activeFrameDrain.drain(timestamp);
+          if (drainResult && typeof drainResult.errors === 'number' && drainResult.errors > 0) drainCompletedNormally = false;
         }
       } catch (err) {
+        drainCompletedNormally = false;
         presentError = err;
         stats.presentErrors += 1;
       } finally {
+        if (webhostErrors && webhostErrors.length > webhostErrorsBefore) drainCompletedNormally = false;
+        if (frameQueueErrorsBefore >= 0 && gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
+          try {
+            const qStats = gameFrameQueue.getStats();
+            if (qStats && typeof qStats.callbackErrors === 'number' && qStats.callbackErrors > frameQueueErrorsBefore) {
+              drainCompletedNormally = false;
+            }
+          } catch { /* optional stats */ }
+        }
         // M810 r2 (P2-1): a callback that disposed the boot already restored
         // the renderer hooks and disposed the handle synchronously; touching
         // the renderer's frame-cache reset here would run boot machinery on
         // the torn-down renderer. Skip it once disposed.
         if (!disposed) {
-          restoreRendererContextState(renderer);
+          if (externalActive && supportsExternalGlHandoff(renderer)) {
+            captureAndRestoreSharedExternalGlAfterDrain(renderer, drainCompletedNormally);
+          } else {
+            restoreRendererContextState(renderer);
+          }
           resetRendererFrameCaches(renderer);
         }
       }

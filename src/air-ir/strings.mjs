@@ -1,17 +1,121 @@
 import { airError, AIR_ERROR_CODES } from './errors.mjs';
 
-export function toByteView(bytes, label = 'bytes') {
-  if (bytes instanceof Uint8Array) return bytes;
-  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
-  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+function safeLabelText(label) {
+  if (typeof label === 'string') return label;
+  return 'bytes';
+}
+
+function describeType(value) {
+  try {
+    return typeof value;
+  } catch (_) {
+    return 'object';
   }
-  throw airError(AIR_ERROR_CODES.BAD_INPUT, `${label} must be a Uint8Array, ArrayBuffer, or typed-array view`);
+}
+
+function safeValueText(value) {
+  const t = typeof value;
+  if (t === 'string') return value;
+  if (t === 'number' || t === 'bigint' || t === 'boolean') return String(value);
+  if (value === null) return 'null';
+  if (t === 'undefined') return 'undefined';
+  return t;
+}
+
+function bufferTag(bytes) {
+  try {
+    return Object.prototype.toString.call(bytes);
+  } catch (_) {
+    return '';
+  }
+}
+
+function isRealBufferLike(bytes, tag) {
+  if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+  try {
+    new DataView(bytes);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function badInputError(label, value) {
+  const text = safeLabelText(label);
+  let detail = '';
+  try {
+    const t = describeType(value);
+    if (t === 'string') detail = ', got string';
+    else if (t === 'number' || t === 'boolean' || t === 'undefined') detail = `, got ${t} ${safeValueText(value)}`;
+    else detail = `, got ${t}`;
+  } catch (_) {
+    detail = ', got object';
+  }
+  return airError(AIR_ERROR_CODES.BAD_INPUT, `${text} must be a Uint8Array, ArrayBuffer, or typed-array view${detail}`);
+}
+
+function isDetachedBuffer(buffer) {
+  try {
+    if (buffer === null || typeof buffer !== 'object') return true;
+    const d = buffer.detached;
+    if (typeof d === 'boolean') return d;
+    const probe = new Uint8Array(buffer);
+    return probe.byteLength === 0 && buffer.byteLength === 0;
+  } catch (_) {
+    return true;
+  }
+}
+
+function makeByteView(buffer, byteOffset, byteLength) {
+  if (isDetachedBuffer(buffer)) return null;
+  try {
+    return new Uint8Array(buffer, byteOffset, byteLength);
+  } catch (_) {
+    return null;
+  }
+}
+
+export function toByteView(bytes, label = 'bytes') {
+  try {
+    if (bytes instanceof Uint8Array) {
+      if (isDetachedBuffer(bytes.buffer)) {
+        throw badInputError(label, bytes);
+      }
+      return bytes;
+    }
+    if (bytes instanceof ArrayBuffer) {
+      const view = makeByteView(bytes, 0, undefined);
+      if (!view) throw badInputError(label, bytes);
+      return view;
+    }
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(bytes)) {
+      let view;
+      try {
+        view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      } catch (_) {
+        throw badInputError(label, bytes);
+      }
+      if (isDetachedBuffer(bytes.buffer)) {
+        throw badInputError(label, bytes);
+      }
+      return view;
+    }
+    const tag = bufferTag(bytes);
+    if (isRealBufferLike(bytes, tag)) {
+      const view = makeByteView(bytes, 0, undefined);
+      if (!view) throw badInputError(label, bytes);
+      return view;
+    }
+    throw badInputError(label, bytes);
+  } catch (err) {
+    if (err && err.code === AIR_ERROR_CODES.BAD_INPUT) throw err;
+    throw badInputError(label, bytes);
+  }
 }
 
 export function encodeUtf8(str) {
   if (typeof str !== 'string') {
-    throw airError(AIR_ERROR_CODES.BAD_INPUT, `encodeUtf8 expects a string, got ${typeof str}`);
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, `encodeUtf8 expects a string, got ${describeType(str)}`);
   }
   const out = [];
   for (let i = 0; i < str.length; i++) {
@@ -52,11 +156,28 @@ export function encodeUtf8(str) {
 
 export function decodeUtf8(bytes, start = 0, end = undefined) {
   const u8 = toByteView(bytes, 'utf8 bytes');
-  const s = start === undefined ? 0 : start;
-  const e = end === undefined ? u8.byteLength : end;
-  if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e < s || e > u8.byteLength) {
-    throw airError(AIR_ERROR_CODES.OUT_OF_BOUNDS, `utf8 range [${s}, ${e}) out of bounds for ${u8.byteLength} bytes`, s);
+  const sRaw = start === undefined ? 0 : start;
+  const eRaw = end === undefined ? u8.byteLength : end;
+  const sIsInt = Number.isInteger(sRaw);
+  const eIsInt = Number.isInteger(eRaw);
+  if (sRaw === null) {
+    throw airError(AIR_ERROR_CODES.OUT_OF_BOUNDS, `utf8 start null out of bounds for ${u8.byteLength} bytes`, 0);
   }
+  if (eRaw === null) {
+    const sSafe = sIsInt && sRaw >= 0 ? (sRaw === 0 ? 0 : sRaw) : 0;
+    throw airError(AIR_ERROR_CODES.OUT_OF_BOUNDS, `utf8 range [${sSafe}, null) out of bounds for ${u8.byteLength} bytes`, sSafe);
+  }
+  if (!sIsInt || sRaw < 0 || sRaw > u8.byteLength) {
+    const sText = sIsInt ? String(sRaw) : safeValueText(sRaw);
+    const sOff = sIsInt && sRaw >= 0 ? (sRaw === 0 ? 0 : sRaw) : 0;
+    throw airError(AIR_ERROR_CODES.OUT_OF_BOUNDS, `utf8 start ${sText} out of bounds for ${u8.byteLength} bytes`, sOff);
+  }
+  const s = sRaw === 0 ? 0 : sRaw;
+  if (!eIsInt || eRaw < s || eRaw > u8.byteLength) {
+    const eText = eIsInt ? String(eRaw) : safeValueText(eRaw);
+    throw airError(AIR_ERROR_CODES.OUT_OF_BOUNDS, `utf8 range [${s}, ${eText}) out of bounds for ${u8.byteLength} bytes`, s);
+  }
+  const e = eRaw === 0 ? 0 : eRaw;
   const parts = [];
   let i = s;
   while (i < e) {
@@ -103,16 +224,37 @@ function readU32(dv, offset) {
 }
 
 export function encodeStrings(strings) {
-  if (!Array.isArray(strings)) {
+  let isArr;
+  try {
+    isArr = Array.isArray(strings);
+  } catch (_) {
     throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeStrings expects an array of strings');
   }
-  const encoded = strings.map((s, idx) => {
-    if (typeof s !== 'string') {
-      throw airError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] must be a string, got ${typeof s}`);
+  if (!isArr) {
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeStrings expects an array of strings');
+  }
+  let count;
+  try {
+    count = strings.length;
+  } catch (_) {
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeStrings expects an array of strings');
+  }
+  if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) {
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeStrings expects an array of strings');
+  }
+  const encoded = new Array(count);
+  for (let idx = 0; idx < count; idx++) {
+    let s;
+    try {
+      s = strings[idx];
+    } catch (_) {
+      throw airError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] must be a string, got object`);
     }
-    return encodeUtf8(s);
-  });
-  const count = encoded.length;
+    if (typeof s !== 'string') {
+      throw airError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] must be a string, got ${describeType(s)}`);
+    }
+    encoded[idx] = encodeUtf8(s);
+  }
   const headerBytes = (count + 2) * 4;
   let total = headerBytes;
   for (const b of encoded) total += b.byteLength;

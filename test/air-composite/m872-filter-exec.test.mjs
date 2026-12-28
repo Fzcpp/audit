@@ -338,7 +338,7 @@ test('m872: group-layer uploads filter uniforms on both composite paths + isolat
   assert.equal(draw.uniforms.u_filterAlpha, 0.6);
   assert.deepEqual(draw.uniforms.u_contentOffsetPx, [10, 10]);
   assert.deepEqual(draw.uniforms.u_quadSizePx, [130, 90]);
-  assert.deepEqual(draw.uniforms.u_layerSizePx, [130, 90]);
+  assert.deepEqual(draw.uniforms.u_layerSizePx, [100, 60]);
   assert.deepEqual(env.errors, []);
   assert.equal(comp.getStats().filteredGroups, 1);
   assert.equal(pool.getStats().inUse, 0);

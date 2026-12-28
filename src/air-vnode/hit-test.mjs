@@ -5,7 +5,12 @@
  * 空间：视口 CSS px，即 clientX/clientY 空间），样式经节点 `styleRecord`
  * （优先）或行内 `style` 读取；宿主在 boot 时挂上的布局提供者同样生效。
  * 本文件不访问任何宿主全局标识符，全部读取失败按「无盒/无样式」隔离，
- * 绝不抛错穿透（敌对 getter、抛错 provider、病态矩形均按未命中处理）。
+ * 绝不抛错穿透（敌对 getter、抛错 provider、病态矩形均按未命中处理）；
+ * 遍历先对每节点 `childNodes` 做全长快照（兄弟广度不封顶：长列表的
+ * 第 257 个之后仍是正常命中），环靠祖先链集合（onPath）断环，同一节点经
+ * 不同父上下文出现时逐上下文重新判定（继承语义要求如此），最终命中按
+ * 元素去重；超过 MAX_CHAIN_DEPTH（256）的深链在该深度停止下行（防御性
+ * 上限，真实 UI 嵌套远小于此；不会把上限内的正常命中改成未命中）。
  *
  * 语义与 air-input 的 hitTestDocument 对齐（同一套层叠键、裁剪与变换口径，
  * 使文档命中查询与桥的真实点击命中一致）：
@@ -38,23 +43,40 @@ const FLEX_GRID_DISPLAYS = new Set(['flex', 'inline-flex', 'grid', 'inline-grid'
 const CLIP_OVERFLOW_VALUES = new Set(['hidden', 'clip', 'scroll', 'auto']);
 const POSITION_NAMES = ['static', 'relative', 'absolute', 'fixed', 'sticky'];
 const NEVER_RENDERED_TAGS = new Set(['script', 'style', 'head', 'meta', 'link', 'title', 'base']);
+// 深链深度上限：远低于引擎栈深（防御性），但足以覆盖真实 UI 嵌套；
+// MAX_VISITED（100 万）对应的最坏按键数组拷贝开销仍受此限制约束。
+const MAX_CHAIN_DEPTH = 256;
 
 // ---- 安全读取小工具（敌对对象上一律降级，绝不抛）----
 function safeGet(obj, key) {
   try { return obj ? obj[key] : undefined; } catch { return undefined; }
 }
 function finiteNum(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value === 'string') {
-    const t = value.trim();
-    if (t === '') return null;
-    const n = Number(t);
-    return Number.isFinite(n) ? n : null;
+  try {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'string') {
+      const t = value.trim();
+      if (t === '') return null;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : null;
+    }
+  } catch {
+    return null;
   }
   return null;
 }
+function safeLowerString(value) {
+  // 仅接受原生字符串；敌对值（抛错 toString / valueOf / Symbol.toPrimitive）的
+  // 强制转换一律降级为 null，绝不穿透。
+  if (typeof value !== 'string') return null;
+  try {
+    return value.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+}
 function lowerStr(value) {
-  return typeof value === 'string' ? value.trim().toLowerCase() : null;
+  return safeLowerString(value);
 }
 function nodeTypeOf(node) {
   const t = safeGet(node, 'nodeType');
@@ -89,9 +111,11 @@ function normalizeRect(raw) {
     const width = rawW !== null ? rawW : (left !== null && right !== null ? right - left : null);
     const height = rawH !== null ? rawH : (top !== null && bottom !== null ? bottom - top : null);
     if (width === null || height === null || width < 0 || height < 0) return null;
+    // 派生差值/原点可能溢出为 Infinity（如 left=-1e308、right=1e308）：病态矩形按未命中。
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
     const x = left !== null ? left : (rawX !== null ? rawX : (right !== null ? right - width : null));
     const y = top !== null ? top : (rawY !== null ? rawY : (bottom !== null ? bottom - height : null));
-    if (x === null || y === null) return null;
+    if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     return { x, y, width, height };
   } catch {
     return null;
@@ -305,20 +329,22 @@ function readStyleInfo(style) {
         info.displayContents = rawDisplay === DISPLAY.CONTENTS;
         info.isFlexGridContainer = rawDisplay === DISPLAY.FLEX || rawDisplay === DISPLAY.INLINE_FLEX
           || rawDisplay === DISPLAY.GRID || rawDisplay === DISPLAY.INLINE_GRID;
-      } else {
-        const d = lowerStr(String(rawDisplay)) || '';
+      } else if (typeof rawDisplay === 'string') {
+        const d = lowerStr(rawDisplay) || '';
         info.displayNone = d === 'none';
         info.displayContents = d === 'contents';
         info.isFlexGridContainer = FLEX_GRID_DISPLAYS.has(d);
       }
+      // 敌对非字符串 display（抛错 toString / Symbol）：已声明但无可读值；
+      // displayNone/displayContents 保持 false（按可命中处理，见文件头隔离约定）。
     }
     // visibility 三态：未声明为 null（继承）；显式 hidden/collapse/visible 定值。
     const rawVis = styleField(style, 'visibility', 'visibility');
     if (rawVis !== undefined && rawVis !== null) {
       if (typeof rawVis === 'number') {
         info.visibilityState = (rawVis === VISIBILITY.HIDDEN || rawVis === VISIBILITY.COLLAPSE) ? 'hidden' : 'visible';
-      } else {
-        const v = lowerStr(String(rawVis));
+      } else if (typeof rawVis === 'string') {
+        const v = lowerStr(rawVis);
         if (v === 'hidden' || v === 'collapse') info.visibilityState = 'hidden';
         else if (v === 'visible') info.visibilityState = 'visible';
       }
@@ -328,11 +354,12 @@ function readStyleInfo(style) {
     if (rawPe !== undefined && rawPe !== null) {
       if (typeof rawPe === 'number') {
         info.pointerState = rawPe === POINTER_EVENTS.NONE ? 'none' : 'auto';
-      } else {
-        const v = lowerStr(String(rawPe));
+      } else if (typeof rawPe === 'string') {
+        const v = lowerStr(rawPe);
         if (v === 'none') info.pointerState = 'none';
         else if (v) info.pointerState = 'auto';
       }
+      // 敌对非字符串 pointer-events 同理降级为未声明（null，继承祖先）。
     }
     const rawZ = styleField(style, 'zIndex', 'z-index');
     info.zIndex = parseZIndex(rawZ);
@@ -340,7 +367,7 @@ function readStyleInfo(style) {
     if (rawPos !== undefined && rawPos !== null) {
       info.positionStr = typeof rawPos === 'number'
         ? (POSITION_NAMES[rawPos] || null)
-        : lowerStr(String(rawPos));
+        : (typeof rawPos === 'string' ? lowerStr(rawPos) : null);
     }
     const ownDisplayStr = typeof rawDisplay === 'string' ? (lowerStr(rawDisplay) || '') : '';
     const isFlexGridItem = safeGet(style, 'isFlexItem') === true
@@ -356,7 +383,8 @@ function readStyleInfo(style) {
       if (typeof v === 'number') {
         return v === OVERFLOW.HIDDEN || v === OVERFLOW.CLIP || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO;
       }
-      return CLIP_OVERFLOW_VALUES.has(lowerStr(String(v)) || '');
+      if (typeof v !== 'string') return false;
+      return CLIP_OVERFLOW_VALUES.has(lowerStr(v) || '');
     };
     info.overflowClipX = axisClips('overflowX', 'overflow-x');
     info.overflowClipY = axisClips('overflowY', 'overflow-y');
@@ -364,7 +392,8 @@ function readStyleInfo(style) {
     let forms = info.effectiveZ !== 0;
     const opacity = parseOpacity(styleField(style, 'opacity', 'opacity'));
     if (opacity !== null && opacity < 1) forms = true;
-    if (lowerStr(String(styleField(style, 'isolation', 'isolation') ?? '')) === 'isolate') forms = true;
+    const rawIsolation = styleField(style, 'isolation', 'isolation');
+    if (typeof rawIsolation === 'string' && lowerStr(rawIsolation) === 'isolate') forms = true;
     const rawTransform = styleField(style, 'transform', 'transform');
     if (rawTransform !== undefined && rawTransform !== null) {
       if (typeof rawTransform === 'string') {
@@ -959,7 +988,10 @@ export function collectHitElementsAtPoint(doc, x, y) {
       return box ? [box] : null;
     }
 
-    const state = { visited: 0, order: 0, candidates: [] };
+    const state = {
+      visited: 0, order: 0, candidates: [],
+      onPath: new Set(),
+    };
 
     function pointInBoxes(boxes, transform) {
       if (!boxes || !boxes.length) return false;
@@ -977,10 +1009,32 @@ export function collectHitElementsAtPoint(doc, x, y) {
       let children = null;
       try { children = node.childNodes; } catch { return; }
       if (!Array.isArray(children)) return;
-      for (let i = 0; i < children.length; i += 1) {
-        let child = null;
-        try { child = children[i]; } catch { continue; }
-        visit(child, ctx, depth + 1);
+      // 快照：遍历期间的 mutation（自适应布局回写/敌对 getter）不得改变本轮
+      // 已开始的子节点迭代。兄弟广度不设深度式封顶——第 257 个之后的兄弟
+      // 同样是合法命中；总量由 MAX_VISITED 预算兜底。
+      let snapshot;
+      try {
+        const len = children.length;
+        if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return;
+        const n = Math.floor(len);
+        if (n === 0) return;
+        snapshot = new Array(n);
+        let count = 0;
+        for (let i = 0; i < n; i += 1) {
+          try {
+            const child = children[i];
+            if (child !== null && child !== undefined && typeof child === 'object') {
+              snapshot[count] = child;
+              count += 1;
+            }
+          } catch { /* 稀疏/敌对索引跳过该槽 */ }
+        }
+        snapshot.length = count;
+      } catch {
+        return;
+      }
+      for (let i = 0; i < snapshot.length; i += 1) {
+        visit(snapshot[i], ctx, depth + 1);
       }
     }
 
@@ -1007,10 +1061,23 @@ export function collectHitElementsAtPoint(doc, x, y) {
 
     function visit(node, ctx, depth) {
       if (!node || typeof node !== 'object') return;
-      if (depth > MAX_DEPTH) return;
+      if (depth > MAX_DEPTH || depth > MAX_CHAIN_DEPTH) return;
       state.visited += 1;
       if (state.visited > MAX_VISITED) return;
-      const nt = nodeTypeOf(node);
+      // 环防护仅用 onPath（祖先链）：自引用/互引在回到祖先时断环，不靠
+      // MAX_VISITED 预算空转。共享节点（同一节点挂在多个父下）必须按每个
+      // 父上下文重新判定——全局去重会把 auto 父下的合法命中被先访的
+      // none/hidden/clip 父上下文吞掉；重复候选在最终收集时按元素去重。
+      if (state.onPath.has(node)) return;
+      state.onPath.add(node);
+      try {
+        visitNode(node, ctx, depth, nodeTypeOf(node));
+      } finally {
+        state.onPath.delete(node);
+      }
+    }
+
+    function visitNode(node, ctx, depth, nt) {
       if (nt === 9 || nt === 11) {
         visitChildren(node, ctx, depth);
         return;
