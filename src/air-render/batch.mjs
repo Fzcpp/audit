@@ -513,28 +513,6 @@ export class GradientTableBuilder {
     return this._data;
   }
 
-  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
-  shapeAt(slot) {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
-    const shape = this._shapes[slot];
-    if (!shape) return null;
-    if (shape.type === 'polygon') {
-      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
-    }
-    if (shape.type === 'inset') {
-      return {
-        type: 'inset',
-        rect: shape.rect.slice(),
-        round: {
-          horizontal: shape.round.horizontal.slice(),
-          vertical: shape.round.vertical.slice(),
-        },
-      };
-    }
-    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
-    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
-  }
-
   reset() {
     this._map.clear();
     this._stopCount = 0;
@@ -4807,7 +4785,6 @@ export class ClipShapeTableBuilder {
     this._width = clipTableWidthTexelsForMaxPoints(this._capacityPoints);
     this._data = new Float32Array(this._capacityRows * this._width * 4);
     this._map = new Map();
-    this._shapes = [];
     this._shapeCount = 0;
     this.version = 1;
     this._descriptor = {
@@ -4839,34 +4816,11 @@ export class ClipShapeTableBuilder {
     return this._data;
   }
 
-  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
-  shapeAt(slot) {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
-    const shape = this._shapes[slot];
-    if (!shape) return null;
-    if (shape.type === 'polygon') {
-      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
-    }
-    if (shape.type === 'inset') {
-      return {
-        type: 'inset',
-        rect: shape.rect.slice(),
-        round: {
-          horizontal: shape.round.horizontal.slice(),
-          vertical: shape.round.vertical.slice(),
-        },
-      };
-    }
-    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
-    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
-  }
-
   reset() {
     // Grow-only width/rows: keep `_width`, `_capacityPoints` and
     // `_capacityRows` so a frame with smaller polygons reuses the grown row
     // stride (and the same GL texture) instead of shrinking every frame.
     this._map.clear();
-    this._shapes = [];
     this._shapeCount = 0;
     this.version += 1;
     this._sync();
@@ -4988,7 +4942,6 @@ export class ClipShapeTableBuilder {
       data[rowBase + 6] = normalized.radiusX;
       data[rowBase + 7] = normalized.radiusY;
     }
-    this._shapes[slot] = normalized;
     this._shapeCount += 1;
     this._map.set(key, slot);
     this.version += 1;
@@ -5575,70 +5528,6 @@ function isPlainObjectItem(item) {
   return item !== null && typeof item === 'object' && !ArrayBuffer.isView(item) && !Array.isArray(item);
 }
 
-// Read a normalized clip shape back out of a clip table descriptor/owner at
-// `slot` (fail-closed: unknown/out-of-range slot returns null).
-export function readClipShapeFromTable(table, slot) {
-  if (!table || !Number.isInteger(slot) || slot < 0) return null;
-  const norm = normalizeClipTableInput(table);
-  if (!norm) return null;
-  if (norm.owner && typeof norm.owner.shapeAt === 'function') {
-    const shape = norm.owner.shapeAt(slot);
-    if (shape) return shape;
-  }
-  if (!norm.isData || !norm.data) return null;
-  if (slot >= norm.height) return null;
-  const width = norm.width;
-  const data = norm.data;
-  const rowBase = slot * width * 4;
-  if (rowBase + 4 > data.length) return null;
-  const kind = Math.round(data[rowBase]);
-  const fillRuleValue = Math.round(data[rowBase + 1]);
-  const pointCount = Math.round(data[rowBase + 2]);
-  if (kind === CLIP_SHAPE_KIND.POLYGON) {
-    if (pointCount < 3) return null;
-    const points = [];
-    for (let i = 0; i < pointCount; i += 1) {
-      const base = rowBase + (1 + i * 2) * 4;
-      if (base + 1 >= data.length) return null;
-      points.push([data[base], data[base + 1]]);
-    }
-    return {
-      type: 'polygon',
-      fillRule: fillRuleValue === CLIP_FILL_RULE.EVENODD ? 'evenodd' : 'nonzero',
-      points,
-    };
-  }
-  if (kind === CLIP_SHAPE_KIND.INSET) {
-    if (rowBase + 16 > data.length) return null;
-    return {
-      type: 'inset',
-      rect: [data[rowBase + 4], data[rowBase + 5], data[rowBase + 6], data[rowBase + 7]],
-      round: {
-        horizontal: [data[rowBase + 8], data[rowBase + 9], data[rowBase + 10], data[rowBase + 11]],
-        vertical: [data[rowBase + 12], data[rowBase + 13], data[rowBase + 14], data[rowBase + 15]],
-      },
-    };
-  }
-  if (kind === CLIP_SHAPE_KIND.CIRCLE) {
-    if (rowBase + 8 > data.length) return null;
-    return {
-      type: 'circle',
-      center: [data[rowBase + 4], data[rowBase + 5]],
-      radius: data[rowBase + 6],
-    };
-  }
-  if (kind === CLIP_SHAPE_KIND.ELLIPSE) {
-    if (rowBase + 8 > data.length) return null;
-    return {
-      type: 'ellipse',
-      center: [data[rowBase + 4], data[rowBase + 5]],
-      radiusX: data[rowBase + 6],
-      radiusY: data[rowBase + 7],
-    };
-  }
-  return null;
-}
-
 export class RenderBatcher {
   constructor(options = {}) {
     const initialCap = nextPowerOfTwo(Math.max(1, Math.floor(finiteOr(options.initialCapacity, 256))));
@@ -5662,28 +5551,6 @@ export class RenderBatcher {
 
   get data() {
     return this._data;
-  }
-
-  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
-  shapeAt(slot) {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
-    const shape = this._shapes[slot];
-    if (!shape) return null;
-    if (shape.type === 'polygon') {
-      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
-    }
-    if (shape.type === 'inset') {
-      return {
-        type: 'inset',
-        rect: shape.rect.slice(),
-        round: {
-          horizontal: shape.round.horizontal.slice(),
-          vertical: shape.round.vertical.slice(),
-        },
-      };
-    }
-    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
-    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
   }
 
   get capacityInstances() {
