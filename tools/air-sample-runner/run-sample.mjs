@@ -43,10 +43,36 @@
  *     frozen-driver lattice resync needs a browser-boot hook and is a
  *     documented limitation, see step-clock.mjs) / `preset` (storage seeded
  *     before navigation + before game scripts). Step failures never throw the run: they
- *     are recorded per-step and surfaced as the additive `report.steps` /
- *     `report.checkpoints` / `report.stepsPass` fields (`null` when no steps were
- *     requested). `report.pass` keeps its capture-health meaning unchanged — step health
- *     lives exclusively in `stepsPass`.
+ *     are recorded per-step and surfaced as `report.steps` / `report.checkpoints` /
+ *     `report.stepsPass` fields (`stepsPass` is `null` when no steps ran).
+ *     M1412 strict hard gate: `report.pass` is true IFF every hard gate holds — the
+ *     existing readiness/script/diagnostics/runtime/zeroDom/console gates are
+ *     reason/failure-free, `report.screenshot.present === true` with non-empty bytes
+ *     and `screenshot.errors` empty/absent (a canvas-toDataURL rescue after CDP
+ *     errors never passes), `screenshot.settleStable !== false` (a failed stage settle
+ *     records an error; `null` is tolerated only when no error was recorded, e.g. a
+ *     non-stage canvas page whose settle never ran), any requested scripted steps
+ *     pass (`stepsPass === true`, `steps.timedOut !== true`, no failed/asserting
+ *     step, checkpoint metrics present), and — when golden pixel flags are
+ *     supplied — the pixel gate passes (`report.pixel.pass === true`). Eval steps
+ *     whose result is an object with `ok: false` are recorded as failed assertion
+ *     steps; screenshot checkpoint steps require `metrics.present === true` and no
+ *     capture errors.
+ * Optional golden pixel gate (M1412): repeatable `--checkpoint-golden
+ * <checkpointName>=<pngPath>` and optional `--golden <png>` compare each named
+ * checkpoint PNG (from `report.checkpoints[].path` or
+ * `<outDir>/checkpoints/<name>.png`) and/or the final screenshot against the
+ * reference PNG with `computeVisualDiff` (diffRatio at tolerance 0 plus a fixed
+ * tolerance-24 ratio and meanAbsDiff), recording `report.pixel = { tolerance,
+ * pass, checkpoints: [{ name, path, golden, diffRatio, tol24Ratio,
+ * diffRatioPct, meanAbsDiff, pass, missing? }], final? }`. `--pixel-tol
+ * <number>` (default 24) is the maximum allowed diff percentage
+ * (`diffRatio * 100 <= pixelTol`). Every requested checkpoint golden must
+ * exist and its checkpoint screenshot must exist in the run results (otherwise
+ * `missing: true`, `pixel.pass = false`, `report.pass = false`). When no golden
+ * flag is supplied `report.pixel` is omitted and the pixel gate never blocks
+ * non-golden diagnostic runs; golden CI/gate callers pass
+ * `--checkpoint-golden` (and/or `--golden`).
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
  * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--cdp-timeout-ms/--min-frames` are refused
@@ -82,6 +108,7 @@
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *     [--steps-file <steps.json>|--steps-json <json>] [--steps-timeout-ms <ms>]
  *     [--step-screenshot-settle-ms <ms>]
+ *     [--checkpoint-golden <name>=<png>]... [--golden <png>] [--pixel-tol <number>]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -99,6 +126,7 @@ import {
   STEP_SCREENSHOT_SETTLE_MAX_MS as IMPORTED_STEP_SCREENSHOT_SETTLE_MAX_MS,
 } from './screenshot.mjs';
 import { resolveCdpWebSocketCtor } from './ws-client.mjs';
+import { computeVisualDiff } from '../air-visual-diff/diff.mjs';
 import {
   resolveAdvancePlan,
   STEP_ADVANCE_EXPRESSION,
@@ -438,6 +466,283 @@ export function checkpointPathForName(outDir, name) {
   return target;
 }
 
+// ---------------------------------------------------------------------------
+// M1412: golden pixel gate options + evaluation
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_PIXEL_TOLERANCE = 24;
+export const PIXEL_TOL24_TOLERANCE = 24;
+
+/** Parse `--pixel-tol <number>` (finite >= 0; max allowed diffRatio percentage). */
+export function parsePixelTolArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`--pixel-tol must be a finite non-negative number, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/** Parse one `--checkpoint-golden <checkpointName>=<pngPath>` argument. */
+export function parseCheckpointGoldenArg(raw) {
+  const text = typeof raw === 'string' ? raw : '';
+  const eq = text.indexOf('=');
+  if (eq <= 0) {
+    throw new Error(`--checkpoint-golden must be <checkpointName>=<pngPath>, got ${JSON.stringify(raw)}`);
+  }
+  const name = text.slice(0, eq).trim();
+  const golden = text.slice(eq + 1).trim();
+  const clean = sanitizeCheckpointName(name);
+  if (clean === null) {
+    throw new Error(`--checkpoint-golden checkpoint name must match ${CHECKPOINT_NAME_PATTERN}, got ${JSON.stringify(name)}`);
+  }
+  if (!golden) {
+    throw new Error(`--checkpoint-golden golden PNG path missing in ${JSON.stringify(raw)}`);
+  }
+  return { name: clean, golden };
+}
+
+/**
+ * Normalize programmatic / CLI checkpoint golden options into
+ * `{ checkpoints: [{ name, golden }], problems: [] }`. Accepts an array of
+ * `{ name, golden }` objects, "name=path" strings, or a plain `{ name: path }`
+ * map; duplicate/invalid entries are reported in `problems` (callers fail
+ * closed) instead of throwing. Never throws.
+ */
+export function normalizeCheckpointGoldens(raw) {
+  const checkpoints = [];
+  const problems = [];
+  if (raw === undefined || raw === null) return { checkpoints, problems };
+  const entries = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) entries.push(item);
+  } else if (isObjectLike(raw)) {
+    for (const key of Object.keys(raw)) entries.push({ name: key, golden: raw[key] });
+  } else {
+    problems.push(`checkpointGoldens must be an array or object, got ${typeof raw}`);
+    return { checkpoints, problems };
+  }
+  const seen = new Set();
+  for (const item of entries) {
+    let name = null;
+    let golden = null;
+    if (typeof item === 'string') {
+      const eq = item.indexOf('=');
+      if (eq <= 0) {
+        problems.push(`invalid checkpoint golden entry ${JSON.stringify(item)} (expected name=path)`);
+        continue;
+      }
+      name = item.slice(0, eq).trim();
+      golden = item.slice(eq + 1).trim();
+    } else if (isObjectLike(item)) {
+      name = typeof item.name === 'string' ? item.name.trim() : null;
+      golden = typeof item.golden === 'string' ? item.golden.trim() : null;
+    } else {
+      problems.push('invalid checkpoint golden entry');
+      continue;
+    }
+    const clean = sanitizeCheckpointName(name);
+    if (clean === null) {
+      problems.push(`invalid checkpoint golden name ${JSON.stringify(name)}`);
+      continue;
+    }
+    if (!golden) {
+      problems.push(`checkpoint golden path missing for ${clean}`);
+      continue;
+    }
+    if (seen.has(clean)) {
+      problems.push(`duplicate checkpoint golden name ${clean}`);
+      continue;
+    }
+    seen.add(clean);
+    checkpoints.push({ name: clean, golden });
+  }
+  return { checkpoints, problems };
+}
+
+function readFileBytesSafe(readFileSync, filePath) {
+  try {
+    const data = readFileSync(filePath);
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function diffAgainstGolden(goldenBytes, actualBytes) {
+  const zero = computeVisualDiff(goldenBytes, actualBytes, { tolerance: 0 });
+  const tol24 = computeVisualDiff(goldenBytes, actualBytes, { tolerance: PIXEL_TOL24_TOLERANCE });
+  const diffRatio = typeof zero.diffRatio === 'number' && Number.isFinite(zero.diffRatio) ? zero.diffRatio : null;
+  const tol24Ratio = typeof tol24.diffRatio === 'number' && Number.isFinite(tol24.diffRatio) ? tol24.diffRatio : null;
+  const meanAbsDiff = typeof zero.meanAbsDiff === 'number' && Number.isFinite(zero.meanAbsDiff) ? zero.meanAbsDiff : null;
+  return {
+    diffRatio,
+    tol24Ratio,
+    diffRatioPct: diffRatio === null ? null : Math.round(diffRatio * 10000) / 100,
+    meanAbsDiff,
+  };
+}
+
+function shapePixelEntryFailure(base, extra) {
+  return {
+    ...base,
+    diffRatio: null,
+    tol24Ratio: null,
+    diffRatioPct: null,
+    meanAbsDiff: null,
+    pass: false,
+    ...extra,
+  };
+}
+
+function compareBytesToGolden({ base, actualBytes, actualMissing, goldenRaw, tolerance, readFileSync }) {
+  const goldenPath = path.resolve(goldenRaw);
+  if (actualMissing || !(actualBytes instanceof Uint8Array) || actualBytes.byteLength === 0) {
+    const label = base && base.name === 'final' ? 'final screenshot' : 'checkpoint screenshot';
+    return shapePixelEntryFailure({ ...base, golden: goldenPath }, { missing: true, error: `${label} missing from run results` });
+  }
+  const goldenBytes = readFileBytesSafe(readFileSync, goldenPath);
+  if (!goldenBytes || goldenBytes.byteLength === 0) {
+    return shapePixelEntryFailure({ ...base, golden: goldenPath }, { goldenMissing: true, error: `golden PNG missing or unreadable: ${goldenPath}` });
+  }
+  let diff;
+  try {
+    diff = diffAgainstGolden(goldenBytes, actualBytes);
+  } catch (err) {
+    return shapePixelEntryFailure({ ...base, golden: goldenPath }, { error: `visual diff failed: ${err && err.message ? err.message : String(err)}` });
+  }
+  const pass = typeof diff.diffRatio === 'number' && diff.diffRatio * 100 <= tolerance;
+  return {
+    ...base,
+    golden: goldenPath,
+    ...diff,
+    pass,
+  };
+}
+
+/**
+ * M1412 golden pixel gate. Evaluates each requested checkpoint golden (and
+ * the optional final `--golden`) against the run results with
+ * `computeVisualDiff`:
+ *   - checkpoint screenshot path resolves from the matching
+ *     `checkpoints[]` entry `.path`, else `<outDir>/checkpoints/<name>.png`;
+ *     the checkpoint name must exist in the run's checkpoint results AND the
+ *     PNG must be readable, otherwise `missing: true`, `pass: false`;
+ *   - the golden PNG must exist/readable/decodable, otherwise `pass: false`
+ *     (`goldenMissing: true` when unreadable);
+ *   - `diffRatio` is computed at tolerance 0 (any differing pixel),
+ *     `tol24Ratio` at the fixed tolerance 24, `diffRatioPct = diffRatio*100`
+ *     (2 decimals), `meanAbsDiff` from the tolerance-0 diff;
+ *   - `pass` iff `diffRatio * 100 <= tolerance` (tolerance defaults to
+ *     `DEFAULT_PIXEL_TOLERANCE` 24).
+ * Returns `null` when neither checkpoint goldens nor a final golden are
+ * requested (non-golden diagnostic runs are never blocked by pixel). Never
+ * throws. `input`: `{ checkpoints, checkpointGoldens, goldenPath, golden,
+ * screenshotBytes, screenshotPath, outDir, tolerance, readFileSync }`.
+ */
+export function evaluateSamplePixelGate(input = {}) {
+  const src = isObjectLike(input) ? input : {};
+  const readFileSync = typeof src.readFileSync === 'function' ? src.readFileSync : fs.readFileSync;
+  const normalized = normalizeCheckpointGoldens(src.checkpointGoldens);
+  const rawGoldenInput = src.goldenPath !== undefined ? src.goldenPath : src.golden;
+  let goldenPath = null;
+  const problems = [...normalized.problems];
+  if (rawGoldenInput !== undefined && rawGoldenInput !== null) {
+    if (typeof rawGoldenInput !== 'string' || rawGoldenInput.trim() === '') {
+      problems.push(`golden path must be a non-blank string, got ${JSON.stringify(rawGoldenInput)}`);
+    } else {
+      goldenPath = rawGoldenInput.trim();
+    }
+  }
+  const rawTol = src.tolerance;
+  let tolerance = DEFAULT_PIXEL_TOLERANCE;
+  if (rawTol !== undefined && rawTol !== null) {
+    const n = Number(rawTol);
+    if (!Number.isFinite(n) || n < 0 || typeof rawTol === 'boolean') {
+      problems.push(`pixel tolerance must be a finite non-negative number, got ${JSON.stringify(rawTol)}`);
+    } else {
+      tolerance = n;
+    }
+  }
+  const rawCheckpointInput = src.checkpointGoldens;
+  const hadCheckpointInput = rawCheckpointInput !== undefined && rawCheckpointInput !== null
+    && !(Array.isArray(rawCheckpointInput) && rawCheckpointInput.length === 0)
+    && !(isObjectLike(rawCheckpointInput) && !Array.isArray(rawCheckpointInput) && Object.keys(rawCheckpointInput).length === 0);
+  const requested = hadCheckpointInput || (rawGoldenInput !== undefined && rawGoldenInput !== null);
+  if (!requested) return null;
+
+  const checkpoints = Array.isArray(src.checkpoints) ? src.checkpoints : [];
+  const outDir = typeof src.outDir === 'string' && src.outDir.length > 0 ? src.outDir : null;
+  const entries = [];
+  for (const req of normalized.checkpoints) {
+    const record = checkpoints.find((cp) => isObjectLike(cp) && cp.name === req.name) || null;
+    let targetPath = record && typeof record.path === 'string' && record.path.trim() !== ''
+      ? path.resolve(record.path)
+      : null;
+    if (targetPath === null && outDir !== null) targetPath = checkpointPathForName(outDir, req.name);
+    const base = { name: req.name, path: targetPath };
+    if (!record) {
+      entries.push(shapePixelEntryFailure({ ...base, golden: path.resolve(req.golden) }, { missing: true, error: `checkpoint "${req.name}" missing from run results` }));
+      continue;
+    }
+    const actualBytes = targetPath ? readFileBytesSafe(readFileSync, targetPath) : null;
+    entries.push(compareBytesToGolden({
+      base,
+      actualBytes,
+      actualMissing: targetPath === null || !actualBytes || actualBytes.byteLength === 0,
+      goldenRaw: req.golden,
+      tolerance,
+      readFileSync,
+    }));
+  }
+  // Malformed checkpoint golden entries fail closed as explicit failing entries.
+  for (const problem of normalized.problems) {
+    entries.push(shapePixelEntryFailure(
+      { name: null, path: null, golden: null },
+      { error: problem },
+    ));
+  }
+  let finalEntry;
+  if (goldenPath !== null) {
+    const actualBytes = src.screenshotBytes instanceof Uint8Array && src.screenshotBytes.byteLength > 0
+      ? src.screenshotBytes
+      : null;
+    finalEntry = compareBytesToGolden({
+      base: {
+        name: 'final',
+        path: typeof src.screenshotPath === 'string' && src.screenshotPath.length > 0 ? path.resolve(src.screenshotPath) : null,
+      },
+      actualBytes,
+      actualMissing: actualBytes === null,
+      goldenRaw: goldenPath,
+      tolerance,
+      readFileSync,
+    });
+  } else if (rawGoldenInput !== undefined && rawGoldenInput !== null) {
+    finalEntry = shapePixelEntryFailure(
+      { name: 'final', path: null, golden: null },
+      { error: policyProblemsMessage(problems) },
+    );
+  }
+  const allPass = problems.length === 0
+    && entries.every((e) => e.pass === true)
+    && (finalEntry === undefined || finalEntry.pass === true);
+  const pixel = {
+    tolerance,
+    pass: allPass,
+    checkpoints: entries,
+  };
+  if (finalEntry !== undefined) pixel.final = finalEntry;
+  if (problems.length > 0) pixel.errors = [...problems];
+  return pixel;
+}
+
+function policyProblemsMessage(problems) {
+  return Array.isArray(problems) && problems.length > 0 ? problems.join('; ') : 'invalid golden configuration';
+}
+
 const VALID_STEP_TYPES = new Set(['wait', 'click', 'pointer', 'key', 'wheel', 'screenshot', 'eval', 'preset', 'advance']);
 const POINTER_STEP_ACTIONS = new Set(['down', 'move', 'up', 'cancel']);
 const KEY_STEP_ACTIONS = new Set(['down', 'up', 'press']);
@@ -752,6 +1057,14 @@ export function shapeStepResult(entry = {}) {
   if (typeof e.loopPaused === 'boolean') out.loopPaused = e.loopPaused;
   if (typeof e.loopRestarted === 'boolean') out.loopRestarted = e.loopRestarted;
   if (typeof e.driverResynced === 'boolean') out.driverResynced = e.driverResynced;
+  // M1412 additive: explicit assertion verdict fields (when a caller records
+  // them) so buildSampleReport's hard gate can fail an ok:true step whose
+  // assertion failed.
+  if (typeof e.assertionPass === 'boolean') out.assertionPass = e.assertionPass;
+  if (typeof e.assertFailed === 'boolean') out.assertFailed = e.assertFailed;
+  if (isObjectLike(e.assertion) && typeof e.assertion.pass === 'boolean') {
+    out.assertion = { pass: e.assertion.pass };
+  }
   return out;
 }
 
@@ -782,6 +1095,31 @@ export function shapeCheckpoint(entry = {}) {
       present: metrics.present === true,
     },
   };
+}
+
+/**
+ * M1412 strict step verdict: returns a short failure reason string when a
+ * shaped step must count as failed for the hard gate, else null. A step is
+ * failed when `ok !== true`, when an eval step's JSON result is an object
+ * carrying `ok: false` (the eval-assertion result convention — e.g.
+ * suite-gate expectEval expressions returning `{ok:false,...}`), or when the
+ * step carries an explicit failing assertion verdict.
+ */
+function stepHardGateFailure(step) {
+  if (!isObjectLike(step) || step.ok !== true) return 'step failed';
+  if (!VALID_STEP_TYPES.has(step.type)) return `unsupported step type ${JSON.stringify(step.type === undefined ? null : step.type)}`;
+  if (step.type === 'eval' && typeof step.result === 'string') {
+    try {
+      const parsed = JSON.parse(step.result);
+      if (isObjectLike(parsed) && parsed.ok === false) return 'eval assertion failed (result ok=false)';
+    } catch {
+      // Plain string results are not assertion objects.
+    }
+  }
+  if (isObjectLike(step.assertion) && step.assertion.pass === false) return 'assertion failed';
+  if (step.assertionPass === false) return 'assertion failed';
+  if (step.assertFailed === true) return 'assertion failed';
+  return null;
 }
 
 function requirePositiveIntArg(arg, raw) {
@@ -971,6 +1309,27 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--steps-json': options.stepsJson = next(); break;
       case '--steps-timeout-ms': options.stepsTimeoutMs = requirePositiveIntArg(arg, next()); break;
       case '--step-screenshot-settle-ms': options.stepScreenshotSettleMs = parseStepScreenshotSettleMsArg(next()); break;
+      // M1412: golden pixel gate (repeatable checkpoint goldens, optional final
+      // golden, pixel tolerance percentage default 24). Malformed values refuse
+      // as usage errors (exit 2) rather than silently skipping the gate.
+      case '--checkpoint-golden': {
+        const parsed = parseCheckpointGoldenArg(next());
+        if (!Array.isArray(options.checkpointGoldens)) options.checkpointGoldens = [];
+        if (options.checkpointGoldens.some((g) => g.name === parsed.name)) {
+          throw new Error(`duplicate --checkpoint-golden checkpoint name ${JSON.stringify(parsed.name)}`);
+        }
+        options.checkpointGoldens.push(parsed);
+        break;
+      }
+      case '--golden': {
+        const value = next();
+        if (typeof value !== 'string' || value.trim() === '') {
+          throw new Error(`--golden must be a non-blank PNG path, got ${JSON.stringify(value)}`);
+        }
+        options.goldenPath = value;
+        break;
+      }
+      case '--pixel-tol': options.pixelTol = parsePixelTolArg(next()); break;
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -1020,7 +1379,10 @@ export function formatSampleHelp() {
     '  --steps-json <json>      Scripted steps as an inline JSON array (M921; alternative to --steps-file)',
     '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000; per-step waits clamp to [0,120000])',
     '  --step-screenshot-settle-ms <ms> Wall settle before step screenshot checkpoints, fast path only (M978; default: 50; per-step settleMs overrides, bounded [0,10000])',
-    '                           Step health is reported additively as report.steps / report.checkpoints / report.stepsPass (null when no steps ran); report.pass still reflects capture health only',
+    '  --checkpoint-golden <name>=<png> Repeatable golden PNG for a named screenshot checkpoint (M1412; report.pixel checkpoints; every requested golden + checkpoint must exist)',
+    '  --golden <png>           Golden PNG for the final screenshot (M1412; report.pixel.final)',
+    '  --pixel-tol <number>     Max allowed diff percentage (diffRatio*100) for golden comparisons (M1412; default: 24)',
+    '                           Strict hard gate: report.pass requires capture health, empty screenshot.errors, settleStable !== false, stepsPass === true when steps ran (steps.timedOut false, no failed/asserting step, checkpoint metrics present) and report.pixel.pass === true when golden flags are supplied; report.pixel is omitted otherwise',
     '                           eval steps: document = game virtual document, bare getComputedStyle = game virtual getComputedStyle, window = host (use bare getComputedStyle(el) or gameWindow.getComputedStyle(el) for virtual elements)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
@@ -1633,13 +1995,23 @@ export function shapeDiagnosticsSummary(sample) {
  * values. `captured`: `{ gameId, baseUrl, sample, probe, consoleMessages, pageErrors,
  * screenshotBytes, chromePath, chromeVersion, timedOut, runnerError }`.
  *
- * Fail-closed: failed game scripts (`diagnostics.scripts.failed > 0`), boot diagnostics errors
- * (`diagnostics.errors` non-empty), a `sample.error` while `ready === true`, accumulated
- * post-boot runtime errors (`sample.runtimeErrors` / `runtimeErrorCount` / `webhostErrorCount`),
- * CDP console/page errors, or missing diagnostics all fail the report even if frames rendered.
+ * Fail-closed (M1412 strict hard gate): failed game scripts
+ * (`diagnostics.scripts.failed > 0`), boot diagnostics errors
+ * (`diagnostics.errors` non-empty), a `sample.error` while `ready === true`,
+ * accumulated post-boot runtime errors (`sample.runtimeErrors` /
+ * `runtimeErrorCount` / `webhostErrorCount`), CDP console/page errors, or
+ * missing diagnostics all fail the report even if frames rendered. Additional
+ * hard gates: non-empty `screenshot.errors` (capture/settle/frame-wait/CDP
+ * timeouts and errors, including a canvas fallback rescue), missing/empty
+ * screenshot bytes, `screenshot.settleStable === false` (`null` tolerated only
+ * with no recorded errors), any requested scripted-steps failure/timeout/
+ * assertion failure/checkpoint metrics gap, and — when golden pixel flags are
+ * supplied — `pixel.pass !== true`. `report.pixel` is omitted when no golden
+ * flags were supplied.
  */
 export function buildSampleReport(captured = {}, options = {}) {
   const cap = isObjectLike(captured) ? captured : {};
+  const opts = isObjectLike(options) ? options : {};
   const reasons = [];
   const failures = [];
 
@@ -1803,8 +2175,98 @@ export function buildSampleReport(captured = {}, options = {}) {
     failures.push('screenshot');
   }
 
+  // M1412 strict hard gate: any screenshot capture / settle / frame-wait /
+  // CDP timeout or error recorded on the screenshot evidence fails the report
+  // even when bytes were returned (e.g. a canvas-toDataURL rescue after CDP
+  // errors, or a settle timeout followed by a best-effort capture). An absent
+  // settle (`settleStable === null`, no errors recorded) is tolerated for
+  // legitimate non-stage canvas pages; `settleStable === false` always fails.
+  if (screenshotErrors.length > 0) {
+    reasons.push(`screenshot capture recorded errors: ${screenshotErrors.length} (${screenshotErrors[0].slice(0, 240)})`);
+    failures.push('screenshot-errors');
+  }
+  if (screenshot.settleStable === false) {
+    reasons.push('screenshot stage settle failed (settleStable=false)');
+    failures.push('screenshot-settle');
+  }
+
+  const checkpoints = Array.isArray(cap.checkpoints) ? cap.checkpoints.map((c) => shapeCheckpoint(c)) : null;
+  if (Array.isArray(checkpoints)) {
+    const badMetrics = checkpoints.filter((cp) => !cp || !cp.metrics || cp.metrics.present !== true);
+    if (badMetrics.length > 0) {
+      reasons.push(`checkpoint metrics missing (metrics.present !== true): ${badMetrics.map((cp) => (cp && cp.name) || '?').join(', ').slice(0, 240)}`);
+      failures.push('checkpoint-metrics');
+    }
+  }
+
+  // M1412 strict steps gate: whenever steps were requested (count > 0 or a
+  // non-empty list), stepsPass must be true, steps.timedOut false, and no
+  // step may have failed (including an eval step whose JSON result is an
+  // object with ok:false — the assertion result convention — or a step
+  // carrying a failing assertion verdict).
+  const stepsList = (() => {
+    const src = Array.isArray(cap.steps) ? cap.steps : null;
+    const count = typeof opts.stepsCount === 'number' && Number.isFinite(opts.stepsCount)
+      ? Math.trunc(opts.stepsCount)
+      : (src ? src.length : 0);
+    if (src === null && count === 0) return null;
+    const list = (src || []).map((entry) => shapeStepResult(entry));
+    const timedOut = cap.stepsTimedOut === true;
+    const failedCount = list.filter((s) => stepHardGateFailure(s) !== null).length;
+    const pass = count > 0 && list.length === count && !timedOut && failedCount === 0;
+    return { list, count, pass, timedOut };
+  })();
+  const stepsPass = stepsList === null || stepsList.count === 0 ? null : stepsList.pass;
+  if (stepsList !== null && (stepsList.count > 0 || stepsList.list.length > 0)) {
+    if (stepsList.timedOut === true) {
+      reasons.push('scripted steps timed out (steps.timedOut=true)');
+      failures.push('steps-timeout');
+    }
+    const failedSteps = stepsList.list.filter((s) => stepHardGateFailure(s) !== null);
+    const countMismatch = stepsList.list.length !== stepsList.count || stepsList.count <= 0;
+    if (stepsList.pass !== true || stepsPass === false || failedSteps.length > 0 || countMismatch) {
+      const first = failedSteps[0] || null;
+      const failDesc = first
+        ? `step ${first.index} (${first.type}) ${stepHardGateFailure(first)}${first.error ? `: ${first.error}` : ''}`
+        : (countMismatch
+          ? `recorded ${stepsList.list.length} of ${stepsList.count} requested step(s)`
+          : 'stepsPass !== true');
+      reasons.push(`scripted steps failed: ${failedSteps.length || 1} failing (${String(failDesc).slice(0, 240)})`);
+      failures.push('steps-failed');
+    }
+  }
+
+  // M1412 golden pixel gate: only active when --checkpoint-golden / --golden
+  // were supplied; omitted (null) for non-golden diagnostic runs.
+  const pixelGate = evaluateSamplePixelGate({
+    checkpoints,
+    checkpointGoldens: opts.checkpointGoldens !== undefined ? opts.checkpointGoldens : cap.checkpointGoldens,
+    goldenPath: opts.goldenPath !== undefined
+      ? opts.goldenPath
+      : (opts.golden !== undefined ? opts.golden : cap.goldenPath),
+    screenshotBytes,
+    screenshotPath: typeof opts.screenshotPath === 'string' ? opts.screenshotPath : null,
+    outDir: typeof opts.outDir === 'string' ? opts.outDir : (typeof cap.outDir === 'string' ? cap.outDir : null),
+    tolerance: opts.pixelTol !== undefined
+      ? opts.pixelTol
+      : (opts.pixelTolerance !== undefined ? opts.pixelTolerance : cap.pixelTol),
+  });
+  if (pixelGate && pixelGate.pass !== true) {
+    const failedEntries = [...pixelGate.checkpoints, ...(pixelGate.final ? [pixelGate.final] : [])]
+      .filter((e) => e && e.pass !== true);
+    const entryDetails = failedEntries.map((e) => {
+      const label = e.name === null || e.name === undefined ? 'checkpoint' : e.name;
+      if (e.missing === true) return `${label}: missing`;
+      if (e.error) return `${label}: ${e.error}`;
+      return `${label}: diffRatioPct ${e.diffRatioPct}% > tolerance ${pixelGate.tolerance}%`;
+    }).slice(0, 4).join('; ');
+    const topErrors = Array.isArray(pixelGate.errors) && pixelGate.errors.length > 0 ? pixelGate.errors.join('; ') : '';
+    const detail = [entryDetails, topErrors].filter(Boolean).join('; ') || 'pixel gate failed';
+    reasons.push(`pixel gate failed (tolerance ${pixelGate.tolerance}%): ${detail.slice(0, 400)}`);
+    failures.push('pixel');
+  }
+
   const pass = reasons.length === 0 && failures.length === 0;
-  const opts = isObjectLike(options) ? options : {};
   // M812 round-2 (review P2-2/P2-3): `runnerConfig` is the *effective* config,
   // not the bare CLI request. Page-reported values win when the sample carries
   // them (the runner page / browser-boot resolve page-side opt-outs the CLI
@@ -1907,33 +2369,18 @@ export function buildSampleReport(captured = {}, options = {}) {
       // load no longer fails closed mid-poll on that value alone.
       cdpTimeoutMs: resolveCdpTimeoutMs(opts),
     },
-    // M921: scripted-steps evidence (additive). `steps` records every
-    // executed step (preset steps pre-navigation are pre-marked `ok:true`
-    // detail 'seeded-before-navigation'); `stepsPass` is `true` only when
-    // steps were requested and every step succeeded — `null` when no steps
-    // ran, `false` when any failed. `pass` above deliberately ignores
-    // steps so old consumers never break.
-    steps: (() => {
-      const src = Array.isArray(cap.steps) ? cap.steps : null;
-      const count = typeof options.stepsCount === 'number' && Number.isFinite(options.stepsCount)
-        ? Math.trunc(options.stepsCount)
-        : (src ? src.length : 0);
-      if (src === null && count === 0) return null;
-      const list = (src || []).map((entry) => shapeStepResult(entry));
-      const stepsPass = count > 0 && list.length === count && list.every((s) => s.ok === true);
-      return { list, count, pass: stepsPass, timedOut: cap.stepsTimedOut === true };
-    })(),
-    stepsPass: (() => {
-      const list = Array.isArray(cap.steps) ? cap.steps : null;
-      const count = typeof options.stepsCount === 'number' && Number.isFinite(options.stepsCount)
-        ? Math.trunc(options.stepsCount)
-        : (list ? list.length : 0);
-      if (count === 0) return null;
-      if (cap.stepsTimedOut === true) return false;
-      if (list === null || list.length !== count) return false;
-      return list.every((s) => s && s.ok === true);
-    })(),
-    checkpoints: Array.isArray(cap.checkpoints) ? cap.checkpoints.map((c) => shapeCheckpoint(c)) : null,
+    // M1412: strict steps evidence. `steps` records every executed step
+    // (preset steps pre-navigation are pre-marked `ok:true` detail
+    // 'seeded-before-navigation'); `stepsPass` is `true` only when steps were
+    // requested and every step succeeded with no timeout — `null` when no
+    // steps ran. `pass` above now hard-gates on stepsPass when steps ran.
+    steps: stepsList,
+    stepsPass,
+    checkpoints,
+    // M1412: golden pixel gate evidence (omitted when no golden flags were
+    // supplied; `report.pixel.pass === true` is required inside `pass` when
+    // present).
+    ...(pixelGate ? { pixel: pixelGate } : {}),
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
         renderScale: typeof sample.qualityPin.renderScale === 'number' && Number.isFinite(sample.qualityPin.renderScale)
@@ -2600,9 +3047,21 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           shotError = err;
         }
         const bytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
+        const shotErrors = shot && Array.isArray(shot.errors) ? shot.errors.map((e) => String(e)) : [];
         if (bytes === null) {
-          const detail = shotError ? String(shotError.message || shotError) : ((shot && shot.errors && shot.errors[0]) || 'empty capture');
+          const detail = shotError ? String(shotError.message || shotError) : (shotErrors[0] || 'empty capture');
           finishStep(index, 'screenshot', false, { error: `checkpoint capture failed: ${detail}`, elapsedMs: elapsed() });
+          continue;
+        }
+        // M1412 strict hard gate: a checkpoint capture that recorded any error
+        // (settle/frame-wait/capture timeout, retry error, fallback rescue) is
+        // a failed step even when bytes came back.
+        if (shotErrors.length > 0) {
+          finishStep(index, 'screenshot', false, {
+            error: `checkpoint capture recorded errors: ${shotErrors[0].slice(0, 400)}`,
+            checkpointName: step.name,
+            elapsedMs: elapsed(),
+          });
           continue;
         }
         let metrics = null;
@@ -2612,7 +3071,17 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         } catch {
           metrics = null;
         }
-        if (metrics === null || metrics.present !== true) metrics = { present: false };
+        // M1412 strict hard gate: a checkpoint without a live __airSample
+        // metrics snapshot (metrics.present !== true) is a failed step and
+        // never yields a fabricated checkpoint record.
+        if (metrics === null || metrics.present !== true) {
+          finishStep(index, 'screenshot', false, {
+            error: `checkpoint metrics unavailable (metrics.present !== true): ${step.name}`,
+            checkpointName: step.name,
+            elapsedMs: elapsed(),
+          });
+          continue;
+        }
         // M978: effective fast-settle wall ms for this checkpoint (per-step
         // settleMs wins over the runner-wide flag/default).
         const effectiveStepSettleMs = step.settleMs !== null && step.settleMs !== undefined
@@ -2685,6 +3154,19 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         const value = evalRes && evalRes.result ? evalRes.result.value : null;
         if (value && typeof value === 'object' && value.__airEvalError === true) {
           finishStep(index, 'eval', false, { error: String(value.error || 'page exception').slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        // M1412 strict hard gate: an eval step returning an assertion object
+        // with `ok: false` is a failed assertion step (never ok:true).
+        if (isObjectLike(value) && value.ok === false) {
+          const assertionDetail = typeof value.error === 'string' && value.error.length > 0
+            ? `: ${value.error.slice(0, 400)}`
+            : '';
+          finishStep(index, 'eval', false, {
+            error: `eval assertion failed${assertionDetail}`,
+            result: boundStepEvalResult(value),
+            elapsedMs: elapsed(),
+          });
           continue;
         }
         finishStep(index, 'eval', true, { result: boundStepEvalResult(value), elapsedMs: elapsed() });
@@ -3297,6 +3779,7 @@ export async function runSample(options = {}, deps = {}) {
       ? { storagePreset }
       : {}),
     outDir: outPaths.outDir,
+    screenshotPath: outPaths.screenshotPath,
   };
 
   const writeOutputs = (report, screenshotBytes) => {
@@ -3472,6 +3955,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         stepsPass: result.report.stepsPass,
         steps: result.report.steps,
         checkpoints: result.report.checkpoints,
+        pixel: result.report.pixel ?? null,
         screenshot: result.report.screenshot,
         failedChecks: result.report.failedChecks,
         reasons: result.report.reasons.slice(0, 10),

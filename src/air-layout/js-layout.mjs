@@ -2473,6 +2473,241 @@ function measureTextItem(env, item, maxWidth) {
   return measureText(env, item.node, maxWidth, item.S || undefined);
 }
 
+// ---------------------------------------------------------------------------
+// M1404: partial-line text run splitting.
+// A text run starting on a line that already holds inline content (inline
+// siblings or any earlier item) and overflowing the remaining width must break
+// inside the run: line 1 fills the remaining width and continuation lines wrap
+// at the full container width. The host measurer accepts only one maxWidth per
+// call, so the run is split at its first soft-wrap boundary (delegated to the
+// host's own probe at the remaining width, or the fallback tokenizer for hosts
+// that ignore maxWidth) and the remainder is measured at the container width.
+// The resulting line frames are emitted as one multi-line box with x offsets
+// stripped so finishLine settles left/center/right alignment per row exactly
+// like an existing multi-line text run.
+// ---------------------------------------------------------------------------
+
+function preservesNewlinesWhiteSpace(ws) {
+  if (typeof ws === 'string') {
+    const s = normalizeWhiteSpaceName(ws);
+    return s === 'pre' || s === 'pre-wrap' || s === 'prewrap' || s === 'pre-line' || s === 'preline' || s === 'break-spaces';
+  }
+  return ws === WHITE_SPACE.PRE || ws === WHITE_SPACE.PRE_WRAP
+    || ws === WHITE_SPACE.PRE_LINE || ws === WHITE_SPACE.BREAK_SPACES;
+}
+
+function firstHardNewline(text) {
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.charCodeAt(i);
+    if (cp === 10) return { start: i, end: i + 1 };
+    if (cp === 13) return { start: i, end: text.charCodeAt(i + 1) === 10 ? i + 2 : i + 1 };
+  }
+  return null;
+}
+
+function measureTextString(env, text, style, record, maxWidth) {
+  const softWrap = allowsSoftWrap(safeGet(style, 'whiteSpace'));
+  const align = safeGet(style, 'textAlign');
+  const alignSensitive = align === TEXT_ALIGN.CENTER || align === TEXT_ALIGN.RIGHT || align === TEXT_ALIGN.END
+    || (typeof align === 'string' && /^(center|right|end)$/i.test(align.trim()));
+  const bounded = Number.isFinite(maxWidth) && maxWidth >= 0;
+  const runMaxWidth = bounded && (softWrap || alignSensitive) ? maxWidth : undefined;
+  let measured = measureRunRaw(env, text, style, record, runMaxWidth);
+  if (bounded && maxWidth > 0 && softWrap
+    && measured.lines.length <= 1 && measured.width > maxWidth + LAYOUT_EPS) {
+    const baseH = measured.height > 0 ? measured.height : estimateLineHeight(style);
+    measured = wrapFallbackText(env, text, style, record, maxWidth, baseH);
+  }
+  return measured;
+}
+
+function hostSplitTextRun(env, text, style, record, probe, remainingWidth, nl) {
+  if (!probe || !Array.isArray(probe.lines) || probe.lines.length <= 1) return null;
+  const fragWidth = Math.max(0, finiteOr(probe.lines[0].w, 0));
+  // An unbreakable first unit wider than the remaining space (long word)
+  // moves to the next line whole in CSS; never overflow a partial line with it.
+  if (!(fragWidth > LAYOUT_EPS) || fragWidth > remainingWidth + LAYOUT_EPS) return null;
+  const maxK = nl ? nl.start : text.length;
+  if (maxK <= 0) return null;
+  const cache = new Map();
+  const probePrefix = (k) => {
+    let entry = cache.get(k);
+    if (entry !== undefined) return entry;
+    const m = k > 0 ? measureRunRaw(env, text.slice(0, k), style, record, null) : null;
+    if (!m || m.lines.length > 1) entry = null;
+    else entry = { m, w: Math.max(0, finiteOr(m.lines.length ? m.lines[0].w : m.width, 0)) };
+    cache.set(k, entry);
+    return entry;
+  };
+  let lo = 1;
+  let hi = maxK;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const entry = probePrefix(mid);
+    if (entry == null) return null;
+    if (entry.w <= fragWidth + 0.01) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  if (best <= 0) return null;
+  const chosen = probePrefix(best);
+  if (!chosen) return null;
+  const matchTol = Math.max(0.01, fragWidth * 1e-3);
+  if (Math.abs(chosen.w - fragWidth) > matchTol) return null;
+  const prefixText = text.slice(0, best);
+  if (!isPreservingWhiteSpace(safeGet(style, 'whiteSpace')) && prefixText.trim() === '') return null;
+  let remStart = best;
+  if (nl && best >= nl.start) remStart = nl.end;
+  if (remStart >= text.length) return null;
+  return { prefixText, remainderText: text.slice(remStart), fragMeasured: chosen.m };
+}
+
+function fallbackSplitTextRun(env, text, style, record, remainingWidth, nl) {
+  const ws = safeGet(style, 'whiteSpace');
+  const preserveSpaces = isPreservingWhiteSpace(ws);
+  const segmentEnd = nl ? nl.start : text.length;
+  if (segmentEnd <= 0) return null;
+  const rawSeg = text.slice(0, segmentEnd);
+  let tokens = rawSeg;
+  let offsets = null;
+  if (!preserveSpaces) {
+    // Collapse collapsible whitespace with the same set wrapFallbackText uses.
+    const chars = [];
+    const map = [0];
+    let i = 0;
+    while (i < rawSeg.length) {
+      const ch = rawSeg[i];
+      if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || ch === '\n' || ch === '\r') {
+        i += 1;
+        while (i < rawSeg.length) {
+          const c2 = rawSeg[i];
+          if (c2 === ' ' || c2 === '\t' || c2 === '\f' || c2 === '\v' || c2 === '\n' || c2 === '\r') i += 1;
+          else break;
+        }
+        chars.push(' ');
+        map.push(i);
+      } else {
+        chars.push(ch);
+        i += 1;
+        map.push(i);
+      }
+    }
+    tokens = chars.join('');
+    offsets = map;
+  }
+  const units = fallbackTokenizeLine(tokens);
+  if (!units.length) return null;
+  const boundarySet = new Set();
+  let cursor = 0;
+  for (let ui = 0; ui < units.length; ui++) {
+    const u = units[ui];
+    if (u.space) {
+      while (cursor < tokens.length && (tokens[cursor] === ' ' || tokens[cursor] === '\t')) cursor += 1;
+      if (preserveSpaces) boundarySet.add(offsets ? offsets[cursor] : cursor);
+      continue;
+    }
+    if (tokens.startsWith(u.text, cursor)) {
+      cursor += u.text.length;
+    } else {
+      const at = tokens.indexOf(u.text, cursor);
+      if (at < 0) return null;
+      cursor = at + u.text.length;
+    }
+    boundarySet.add(offsets ? offsets[cursor] : cursor);
+  }
+  const candidates = [];
+  for (const off of Array.from(boundarySet).sort((a, b) => a - b)) {
+    if (off <= 0 || off > segmentEnd) continue;
+    if (!preserveSpaces && text.slice(0, off).trim() === '') continue;
+    candidates.push(off);
+  }
+  if (!candidates.length) return null;
+  const cache = new Map();
+  const widthAt = (idx) => {
+    let entry = cache.get(idx);
+    if (entry !== undefined) return entry;
+    const m = measureRunRaw(env, text.slice(0, candidates[idx]), style, record, null);
+    entry = { m, w: Math.max(0, finiteOr(m.lines.length ? m.lines[0].w : m.width, 0)) };
+    cache.set(idx, entry);
+    return entry;
+  };
+  let lo = 0;
+  let hi = candidates.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const entry = widthAt(mid);
+    if (entry.w <= remainingWidth + LAYOUT_EPS) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  if (best < 0) return null;
+  const chosen = widthAt(best);
+  if (!(chosen.w > LAYOUT_EPS)) return null;
+  const chosenOff = candidates[best];
+  const prefixText = text.slice(0, chosenOff);
+  let remStart = chosenOff;
+  if (nl && chosenOff >= nl.start) remStart = nl.end;
+  if (remStart >= text.length) return null;
+  return { prefixText, remainderText: text.slice(remStart), fragMeasured: chosen.m };
+}
+
+function combineSplitTextLines(style, fragMeasured, restMeasured) {
+  const fallbackH = estimateLineHeight(style);
+  const source = [];
+  const fragLines = fragMeasured && Array.isArray(fragMeasured.lines) ? fragMeasured.lines : [];
+  const restLines = restMeasured && Array.isArray(restMeasured.lines) ? restMeasured.lines : [];
+  for (let i = 0; i < fragLines.length; i++) source.push(fragLines[i]);
+  for (let i = 0; i < restLines.length; i++) source.push(restLines[i]);
+  if (!source.length) return null;
+  const lines = [];
+  let y = 0;
+  let maxW = 0;
+  for (let i = 0; i < source.length; i++) {
+    const l = source[i];
+    const h = l && l.h > 0 ? l.h : (lines.length ? lines[lines.length - 1].h : fallbackH);
+    const w = Math.max(0, finiteOr(l ? l.w : 0, 0));
+    lines.push({ x: 0, y, w, h });
+    if (w > maxW) maxW = w;
+    y += h;
+  }
+  return { width: maxW, height: y, lines };
+}
+
+function splitTextRunAtPartialLine(env, item, style, record, remainingWidth, containerWidth) {
+  const text = getNodeText(item.node);
+  if (typeof text !== 'string' || text.length === 0) return null;
+  if (!allowsSoftWrap(safeGet(style, 'whiteSpace'))) return null;
+  const nl = preservesNewlinesWhiteSpace(safeGet(style, 'whiteSpace')) ? firstHardNewline(text) : null;
+  const probe = measureRunRaw(env, text, style, record, remainingWidth);
+  let split = hostSplitTextRun(env, text, style, record, probe, remainingWidth, nl);
+  if (!split) split = fallbackSplitTextRun(env, text, style, record, remainingWidth, nl);
+  if (!split) return null;
+  const restMeasured = measureTextString(env, split.remainderText, style, record, containerWidth);
+  const combined = combineSplitTextLines(style, split.fragMeasured, restMeasured);
+  if (!combined || combined.lines.length < 2) return null;
+  return combined;
+}
+
+function refitSplitTextBox(box) {
+  if (!box || !box.lines || box.lines.length < 2) return;
+  let minX = Infinity;
+  let maxRight = -Infinity;
+  for (let i = 0; i < box.lines.length; i++) {
+    const l = box.lines[i];
+    if (l.x < minX) minX = l.x;
+    const right = l.x + l.w;
+    if (right > maxRight) maxRight = right;
+  }
+  if (!(minX < Infinity) || !(maxRight > -Infinity)) return;
+  const dx = minX - box.x;
+  box.x = minX;
+  box.contentX += dx;
+  if (box.paddingBox) box.paddingBox[0] += dx;
+  box.w = Math.max(0, maxRight - minX);
+  box.contentW = box.w;
+  if (box.paddingBox) box.paddingBox[2] = box.w;
+  if (typeof box.scrollRight === 'number') box.scrollRight = maxRight;
+  if (typeof box.innerScrollRight === 'number') box.innerScrollRight = maxRight;
+}
+
 // M605: text min-content = widest unbreakable piece at soft-wrap
 // opportunities (CSS Sizing §2). Reuses the fallback tokenizer (words,
 // CJK characters) and the host measurer per piece; nowrap/pre text never
@@ -3717,7 +3952,32 @@ function layoutInlineRun(env, items, ctx) {
       && !allowsSoftWrap(safeGet(item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null), 'whiteSpace'))
       && measured.lines.length <= 1
       && textOverflowAllowsEllipsis(env, item.node, item.S || null, ctx.blockNode || null);
-    if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate) {
+    // M1404: a soft-wrappable text run that does not fit the remaining width
+    // fills the partial line via intra-run breaking before any child-boundary
+    // wrap is considered. justify keeps the legacy whole-run wrap: its line
+    // frames are already stretched by the host and per-glyph redistribution
+    // inside a split run is not representable on the current line frames.
+    let splitTextRun = false;
+    if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate
+      && item.kind === 'text' && !item.collapsed && alignMode !== 'justify'
+      && containerWidth != null && Number.isFinite(containerWidth) && cursorX > LAYOUT_EPS) {
+      const remainingWidth = containerWidth - cursorX;
+      if (remainingWidth > LAYOUT_EPS) {
+        const splitStyle = item.S || textStyleSnapshot(env, item.node, null);
+        if (allowsSoftWrap(safeGet(splitStyle, 'whiteSpace'))) {
+          const splitMeasured = splitTextRunAtPartialLine(
+            env, item, splitStyle, env.getStyle(item.node), remainingWidth, containerWidth);
+          if (splitMeasured) {
+            measured = splitMeasured;
+            outerW = splitMeasured.width;
+            const splitFirst = splitMeasured.lines.length ? splitMeasured.lines[0] : null;
+            wrapW = splitFirst ? Math.max(0, splitFirst.x + splitFirst.w) : outerW;
+            splitTextRun = true;
+          }
+        }
+      }
+    }
+    if (!splitTextRun && inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate) {
       finishLine();
       itemBaseY = lineBottom;
       cursorX = 0;
@@ -3749,6 +4009,7 @@ function layoutInlineRun(env, items, ctx) {
         ? Math.max(0, ctx.width - startCursorX)
         : null;
       const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail, item.S || null, ctx.blockNode || null);
+      if (splitTextRun) refitSplitTextBox(box);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);

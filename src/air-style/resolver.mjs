@@ -301,6 +301,7 @@ import { beginSafeAreaPass, endSafeAreaPass, getSafeAreaInsets } from '../viewpo
 import {
   compareSpecificity,
   getAttribute,
+  getClassName,
   isElementNode,
   matchPseudoElementSelector,
   matchSelector,
@@ -3561,7 +3562,43 @@ function mapAttrCheckVisitor(v, k) {
   }
 }
 
-function nodeMatchesInputs(node, snap) {
+function styleMatchesSnapInput(node, snap) {
+  const style = node.style;
+  if (typeof style === 'string') {
+    if (snap.styleStr !== style) return false;
+  } else if (style && typeof style === 'object') {
+    if (snap.styleStr !== null) return false;
+    if (snap.cssText !== (typeof style.cssText === 'string' ? style.cssText : null)) return false;
+    const keys = snap.styleKeys || [];
+    const vals = snap.styleVals || [];
+    const imps = snap.styleImps || [];
+    let i = 0;
+    for (const k in style) {
+      if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
+      if (k === 'cssText' || k === 'length' || k === 'node') continue;
+      const raw = style[k];
+      if (raw === null || raw === undefined || typeof raw === 'function') continue;
+      if (k === '_values') {
+        if (!snap.hasBag || !bagSnapMatches(raw, snap.bag)) return false;
+        continue;
+      }
+      if (typeof raw === 'object') {
+        if (raw.value === undefined || raw.value === null) continue;
+        if (i >= keys.length || keys[i] !== k || vals[i] !== raw.value || imps[i] !== (raw.important === true)) return false;
+      } else {
+        if (i >= keys.length || keys[i] !== k || vals[i] !== raw || imps[i] !== false) return false;
+      }
+      i += 1;
+    }
+    if (i !== keys.length) return false;
+  } else {
+    if (snap.styleKeys && snap.styleKeys.length > 0) return false;
+    if (snap.hasBag || snap.cssText !== null) return false;
+  }
+  return true;
+}
+
+function nodeMatchesBaseInputs(node, snap) {
   if (!snap || !node || typeof node !== 'object') return false;
   try {
     if (node.tagName !== snap.tag || node.className !== snap.cls) return false;
@@ -3571,38 +3608,7 @@ function nodeMatchesInputs(node, snap) {
     const pEl = isElementNode(node.parentNode) ? node.parentNode : null;
     if (pEl !== snap.parentEl) return false;
 
-    const style = node.style;
-    if (typeof style === 'string') {
-      if (snap.styleStr !== style) return false;
-    } else if (style && typeof style === 'object') {
-      if (snap.styleStr !== null) return false;
-      if (snap.cssText !== (typeof style.cssText === 'string' ? style.cssText : null)) return false;
-      const keys = snap.styleKeys || [];
-      const vals = snap.styleVals || [];
-      const imps = snap.styleImps || [];
-      let i = 0;
-      for (const k in style) {
-        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
-        if (k === 'cssText' || k === 'length' || k === 'node') continue;
-        const raw = style[k];
-        if (raw === null || raw === undefined || typeof raw === 'function') continue;
-        if (k === '_values') {
-          if (!snap.hasBag || !bagSnapMatches(raw, snap.bag)) return false;
-          continue;
-        }
-        if (typeof raw === 'object') {
-          if (raw.value === undefined || raw.value === null) continue;
-          if (i >= keys.length || keys[i] !== k || vals[i] !== raw.value || imps[i] !== (raw.important === true)) return false;
-        } else {
-          if (i >= keys.length || keys[i] !== k || vals[i] !== raw || imps[i] !== false) return false;
-        }
-        i += 1;
-      }
-      if (i !== keys.length) return false;
-    } else {
-      if (snap.styleKeys && snap.styleKeys.length > 0) return false;
-      if (snap.hasBag || snap.cssText !== null) return false;
-    }
+    if (!styleMatchesSnapInput(node, snap)) return false;
 
     const attrs = node.attributes;
     if (snap.attrMapSize >= 0) {
@@ -3656,10 +3662,689 @@ function nodeMatchesInputs(node, snap) {
 
     const kids = Array.isArray(node.childNodes) ? node.childNodes.length : -1;
     if (kids !== snap.kidsLen) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function nodeMatchesInputs(node, snap) {
+  if (!snap || !node || typeof node !== 'object') return false;
+  try {
+    if (!nodeMatchesBaseInputs(node, snap)) return false;
     return nodeMatchesSuffix(node, snap);
   } catch {
     return false;
   }
+}
+
+function nodeKidsSourceMatches(node, snap) {
+  if (snap.kidsSrc === 'childNodes') {
+    return Array.isArray(node.childNodes) && node.childNodes.length === snap.kidsLen;
+  }
+  if (snap.kidsSrc === 'childNodesAL') {
+    return isArrayLikeKids(node.childNodes) && node.childNodes.length === snap.childNodesLenAL;
+  }
+  if (snap.kidsSrc === 'children') {
+    return !isArrayLikeKids(node.childNodes)
+      && isArrayLikeKids(node.children)
+      && node.children.length === snap.kidsChildrenLen;
+  }
+  return snap.kidsSrc === 'none';
+}
+
+function nodeMatchesMemoSnap(node, snap, sibSnap, needsSiblingCheck) {
+  if (!snap || !node || typeof node !== 'object') return false;
+  try {
+    if (!nodeMatchesBaseInputs(node, snap)) return false;
+    if (!nodeKidsSourceMatches(node, snap)) return false;
+    if (needsSiblingCheck !== false
+      && ((snap.prevSibs !== null && snap.prevSibs !== undefined)
+        || (snap.nextSibs !== null && snap.nextSibs !== undefined))) {
+      if (!sibSnap) return false;
+      if (snap.prevSibs !== null && snap.prevSibs !== undefined && !sibSnap.prev) return false;
+      if (snap.nextSibs !== null && snap.nextSibs !== undefined && !sibSnap.next) return false;
+      if (!fastSiblingContextMatches(node, sibSnap)) return false;
+    }
+    if (snap.descFp !== null && snap.descFp !== undefined) {
+      const desc = captureDescendantFingerprint(node);
+      if (desc === null || desc.length !== snap.descFp.length) return false;
+      for (let i = 0; i < desc.length; i++) if (desc[i] !== snap.descFp[i]) return false;
+    }
+    if (snap.textFp !== null && snap.textFp !== undefined) {
+      if (textChildFingerprint(node) !== snap.textFp) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function captureLightFastSnap(node) {
+  try {
+    const cls = typeof node.className === 'string' ? node.className : '';
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    const rawId = node.id;
+    let idPart = '';
+    if (rawId !== null && typeof rawId === 'object') idPart = '?';
+    else if (rawId !== undefined && rawId !== null) idPart = String(rawId);
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    const attrs = node.attributes;
+    let attrKind = 0;
+    let attrPairs = null;
+    if (attrs && typeof attrs === 'object') {
+      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+        attrKind = 1;
+        const pairs = [];
+        attrs.forEach((v, k) => {
+          if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          pairs.push(`${k}=${v}`);
+        });
+        attrPairs = pairs;
+      } else {
+        attrKind = 2;
+        const parts = [];
+        for (const k in attrs) {
+          if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+          const v = attrs[k];
+          if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+          parts.push(`${k}=${v}`);
+        }
+        parts.sort();
+        attrPairs = parts;
+      }
+    }
+    const style = node.style;
+    let styleKind = 0;
+    let styleStr = null;
+    let styleEntries = null;
+    if (typeof style === 'string') {
+      styleKind = 1;
+      styleStr = style;
+    } else if (style && typeof style === 'object') {
+      styleKind = 2;
+      const parts = [];
+      if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
+      for (const k in style) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
+        if (k === 'cssText' || k === 'length' || k === 'node') continue;
+        const raw = style[k];
+        if (raw === null || raw === undefined || typeof raw === 'function') continue;
+        if (k === '_values' && raw && typeof raw === 'object') {
+          const bag = captureBagSnap(raw);
+          if (bag) for (let i = 0; i < bag.keys.length; i++) parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
+          continue;
+        }
+        if (typeof raw === 'object') {
+          if (raw.value === undefined || raw.value === null) continue;
+          parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
+        } else {
+          parts.push(`${k}=${raw}`);
+        }
+      }
+      parts.sort();
+      styleEntries = parts;
+    }
+    return { tag, idPart, cls, flags, attrKind, attrPairs, styleKind, styleStr, styleEntries };
+  } catch {
+    return null;
+  }
+}
+
+function lightFastSnapMatches(node, snap) {
+  if (!snap) return false;
+  try {
+    const cls = typeof node.className === 'string' ? node.className : '';
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    if (cls !== snap.cls || tag !== snap.tag) return false;
+    const rawId = node.id;
+    let idPart = '';
+    if (rawId !== null && typeof rawId === 'object') idPart = '?';
+    else if (rawId !== undefined && rawId !== null) idPart = String(rawId);
+    if (idPart !== snap.idPart) return false;
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    if (flags !== snap.flags) return false;
+    const attrs = node.attributes;
+    if (snap.attrKind === 0) {
+      if (attrs && typeof attrs === 'object') {
+        if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+          if (typeof attrs.size === 'number' && attrs.size > 0) {
+            let found = false;
+            attrs.forEach((v) => {
+              if (found) return;
+              if (v === null || typeof v === 'object' || typeof v === 'function') return;
+              found = true;
+            });
+            if (found) return false;
+          }
+        } else {
+          for (const k in attrs) {
+            if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+            const v = attrs[k];
+            if (v === null || typeof v === 'object' || typeof v === 'function') continue;
+            return false;
+          }
+        }
+      }
+    } else if (snap.attrKind === 1) {
+      if (!attrs || typeof attrs !== 'object') return false;
+      if (!(typeof attrs.forEach === 'function' && typeof attrs.get === 'function')) return false;
+      const pairs = snap.attrPairs || [];
+      let i = 0;
+      let ok = true;
+      attrs.forEach((v, k) => {
+        if (!ok) return;
+        if (v === null || typeof v === 'object' || typeof v === 'function') return;
+        if (i >= pairs.length || `${k}=${v}` !== pairs[i]) { ok = false; return; }
+        i += 1;
+      });
+      if (!ok || i !== pairs.length) return false;
+    } else {
+      if (!attrs || typeof attrs !== 'object') return false;
+      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') return false;
+      const parts = [];
+      for (const k in attrs) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+        const v = attrs[k];
+        if (v === null || typeof v === 'object' || typeof v === 'function') continue;
+        parts.push(`${k}=${v}`);
+      }
+      parts.sort();
+      const pairs = snap.attrPairs || [];
+      if (parts.length !== pairs.length) return false;
+      for (let i = 0; i < parts.length; i++) if (parts[i] !== pairs[i]) return false;
+    }
+    const style = node.style;
+    if (snap.styleKind === 0) {
+      return style === null || style === undefined;
+    }
+    if (snap.styleKind === 1) {
+      return typeof style === 'string' && style === snap.styleStr;
+    }
+    if (!style || typeof style !== 'object') return false;
+    if (typeof style === 'string') return false;
+    const parts = [];
+    if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
+    for (const k in style) {
+      if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
+      if (k === 'cssText' || k === 'length' || k === 'node') continue;
+      const raw = style[k];
+      if (raw === null || raw === undefined || typeof raw === 'function') continue;
+      if (k === '_values' && raw && typeof raw === 'object') {
+        const bag = captureBagSnap(raw);
+        if (bag) for (let i = 0; i < bag.keys.length; i++) parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
+        continue;
+      }
+      if (typeof raw === 'object') {
+        if (raw.value === undefined || raw.value === null) continue;
+        parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
+      } else {
+        parts.push(`${k}=${raw}`);
+      }
+    }
+    parts.sort();
+    const entries = snap.styleEntries || [];
+    if (parts.length !== entries.length) return false;
+    for (let i = 0; i < parts.length; i++) if (parts[i] !== entries[i]) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function captureSiblingFastList(node, after) {
+  const out = [];
+  try {
+    const parent = node.parentNode;
+    if (!parent || typeof parent !== 'object') return out;
+    const kids = kidListOf(parent);
+    if (!kids) return out;
+    const len = Math.min(kids.length, 1000000);
+    let idx = -1;
+    for (let i = 0; i < len; i++) {
+      if (kids[i] === node) { idx = i; break; }
+    }
+    if (idx < 0) return out;
+    if (after) {
+      for (let i = idx + 1; i < len; i++) {
+        if (!isElementNode(kids[i])) continue;
+        const light = captureLightFastSnap(kids[i]);
+        if (!light) return null;
+        out.push({ ref: kids[i], light });
+      }
+    } else {
+      for (let i = 0; i < idx; i++) {
+        if (!isElementNode(kids[i])) continue;
+        const light = captureLightFastSnap(kids[i]);
+        if (!light) return null;
+        out.push({ ref: kids[i], light });
+      }
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
+
+function captureMemoSiblingSnaps(chain, entries, sibNeeds) {
+  const out = new Array(chain.length);
+  for (let i = 0; i < chain.length; i++) {
+    if (sibNeeds && sibNeeds[i] === false) {
+      out[i] = null;
+      continue;
+    }
+    const entry = entries[i];
+    const snap = entry && entry.inputSnap;
+    if (!snap) return null;
+    const wantsPrev = snap.prevSibs !== null && snap.prevSibs !== undefined;
+    const wantsNext = snap.nextSibs !== null && snap.nextSibs !== undefined;
+    if (!wantsPrev && !wantsNext) { out[i] = null; continue; }
+    let prev = null;
+    let next = null;
+    if (wantsPrev) {
+      prev = captureSiblingFastList(chain[i], false);
+      if (prev === null) return null;
+    }
+    if (wantsNext) {
+      next = captureSiblingFastList(chain[i], true);
+      if (next === null) return null;
+    }
+    out[i] = { prev, next };
+  }
+  return out;
+}
+
+function fastSiblingContextMatches(node, sibSnap) {
+  try {
+    const wantsPrev = sibSnap.prev !== null && sibSnap.prev !== undefined;
+    const wantsNext = sibSnap.next !== null && sibSnap.next !== undefined;
+    if (!wantsPrev && !wantsNext) return true;
+    const parent = node.parentNode;
+    const kids = parent && typeof parent === 'object' ? kidListOf(parent) : null;
+    let idx = -1;
+    if (kids) {
+      const len = Math.min(kids.length, 1000000);
+      for (let i = 0; i < len; i++) if (kids[i] === node) { idx = i; break; }
+    }
+    if (wantsPrev) {
+      const want = sibSnap.prev;
+      if (idx < 0) {
+        if (want.length !== 0) return false;
+      } else {
+        let p = 0;
+        for (let i = 0; i < idx; i++) {
+          const c = kids[i];
+          if (!isElementNode(c)) continue;
+          if (p >= want.length || want[p].ref !== c || !lightFastSnapMatches(c, want[p].light)) return false;
+          p += 1;
+        }
+        if (p !== want.length) return false;
+      }
+    }
+    if (wantsNext) {
+      const want = sibSnap.next;
+      if (idx < 0) {
+        if (want.length !== 0) return false;
+      } else {
+        const len = Math.min(kids.length, 1000000);
+        let n = 0;
+        for (let i = idx + 1; i < len; i++) {
+          const c = kids[i];
+          if (!isElementNode(c)) continue;
+          if (n >= want.length || want[n].ref !== c || !lightFastSnapMatches(c, want[n].light)) return false;
+          n += 1;
+        }
+        if (n !== want.length) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function splitClassTokens(raw) {
+  if (typeof raw !== 'string' || raw === '') return [];
+  const out = [];
+  for (const part of raw.split(/[\t\n\f\r ]+/)) if (part) out.push(part);
+  return out;
+}
+
+const SIBLING_STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child',
+  'first-of-type', 'last-of-type', 'only-of-type',
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type',
+]);
+
+function compoundHasSiblingStructural(simples) {
+  if (!Array.isArray(simples)) return false;
+  for (const s of simples) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.kind === 'pseudo') {
+      if (SIBLING_STRUCTURAL_PSEUDOS.has(s.name)) return true;
+      if (Array.isArray(s.selectors)) {
+        for (const inner of s.selectors) {
+          if (inner && Array.isArray(inner.parts)) {
+            for (const part of inner.parts) if (compoundHasSiblingStructural(part && part.simples)) return true;
+          } else if (inner && Array.isArray(inner.simples)) {
+            if (compoundHasSiblingStructural(inner.simples)) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function nodeNeedsSiblingMemoCheck(summary, node) {
+  if (!summary || summary.siblingAlways) return true;
+  const filters = summary.siblingFilters;
+  if (!filters || filters.length === 0) return false;
+  for (let i = 0; i < filters.length; i++) {
+    if (subjectFilterMatchesNode(filters[i], node)) return true;
+  }
+  return false;
+}
+
+function buildInvalidationSummary(rules, pseudoRules) {
+  const summary = {
+    narrowable: true,
+    classAnc: new Map(),
+    idAnc: new Map(),
+    attrAnc: new Map(),
+    classAttrAnc: new Set(),
+    idAttrAnc: new Set(),
+    siblingFilters: [],
+    siblingAlways: false,
+    groupCount: 0,
+  };
+  const addToMap = (map, key, group) => {
+    let set = map.get(key);
+    if (!set) {
+      set = new Set();
+      map.set(key, set);
+    }
+    set.add(group);
+  };
+  const collectSimpleTokens = (simples, acc) => {
+    if (!Array.isArray(simples)) { summary.narrowable = false; return; }
+    for (const s of simples) {
+      if (!s || typeof s !== 'object') { summary.narrowable = false; continue; }
+      if (s.kind === 'class') acc.classes.add(s.name);
+      else if (s.kind === 'id') acc.ids.add(s.name);
+      else if (s.kind === 'attr') acc.attrs.add(String(s.name).toLowerCase());
+      else if (s.kind === 'pseudo') {
+        if (s.name === 'has') summary.narrowable = false;
+        if (Array.isArray(s.of)) summary.narrowable = false;
+        if (Array.isArray(s.selectors)) {
+          for (const inner of s.selectors) {
+            if (inner && Array.isArray(inner.parts)) {
+              for (const part of inner.parts) collectSimpleTokens(part && part.simples, acc);
+            } else if (inner && Array.isArray(inner.simples)) {
+              collectSimpleTokens(inner.simples, acc);
+            } else {
+              summary.narrowable = false;
+            }
+          }
+        }
+      } else if (s.kind !== 'type' && s.kind !== 'universal') {
+        summary.narrowable = false;
+      }
+    }
+  };
+  const buildSubjectFilter = (simples) => {
+    let tag = null;
+    const classes = [];
+    const ids = [];
+    if (!Array.isArray(simples)) return null;
+    for (const s of simples) {
+      if (!s || typeof s !== 'object') continue;
+      if (s.kind === 'type' && typeof s.name === 'string') {
+        if (tag === null) tag = s.name.toUpperCase();
+      } else if (s.kind === 'class' && typeof s.name === 'string') {
+        classes.push(s.name);
+      } else if (s.kind === 'id' && typeof s.name === 'string') {
+        ids.push(s.name);
+      }
+    }
+    if (tag === null && classes.length === 0 && ids.length === 0) return null;
+    return { tag, classes, ids };
+  };
+  const scanList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const rule of list) {
+      const sels = rule && rule.ast && Array.isArray(rule.ast.selectors) ? rule.ast.selectors : null;
+      if (!sels) { summary.narrowable = false; continue; }
+      for (const cx of sels) {
+        if (!cx || !Array.isArray(cx.parts) || !Array.isArray(cx.combinators)) {
+          summary.narrowable = false;
+          continue;
+        }
+        const parts = cx.parts;
+        const combs = cx.combinators;
+        if (parts.length === 0 || combs.length !== parts.length - 1) {
+          summary.narrowable = false;
+          continue;
+        }
+        const group = {
+          filter: buildSubjectFilter(parts[parts.length - 1] && parts[parts.length - 1].simples),
+          pseudoElement: cx.pseudoElement || null,
+        };
+        summary.groupCount += 1;
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          let siblingDep = false;
+          if (i > 0 && (combs[i - 1] === '+' || combs[i - 1] === '~')) siblingDep = true;
+          if (!siblingDep && compoundHasSiblingStructural(part && part.simples)) siblingDep = true;
+          if (siblingDep) {
+            const filter = buildSubjectFilter(part && part.simples);
+            if (!filter) summary.siblingAlways = true;
+            else summary.siblingFilters.push(filter);
+          }
+        }
+        for (let i = 0; i < parts.length - 1; i++) {
+          const comb = combs[i];
+          if (comb === ' ' || comb === '>') {
+            const acc = { classes: new Set(), ids: new Set(), attrs: new Set() };
+            collectSimpleTokens(parts[i] && parts[i].simples, acc);
+            for (const c of acc.classes) addToMap(summary.classAnc, c, group);
+            for (const id of acc.ids) addToMap(summary.idAnc, id, group);
+            for (const attr of acc.attrs) {
+              addToMap(summary.attrAnc, attr, group);
+              if (attr === 'class') summary.classAttrAnc.add(group);
+              else if (attr === 'id') summary.idAttrAnc.add(group);
+            }
+          } else if (comb !== '+' && comb !== '~') {
+            summary.narrowable = false;
+          }
+        }
+      }
+    }
+  };
+  scanList(rules);
+  scanList(pseudoRules);
+  if (!summary.narrowable) summary.siblingAlways = true;
+  return summary;
+}
+
+function subjectFilterMatchesNode(filter, node) {
+  if (!filter) return true;
+  if (filter.tag !== null) {
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    if (tag.toUpperCase() !== filter.tag) return false;
+  }
+  if (filter.classes.length > 0) {
+    const cls = getClassName(node);
+    if (!cls) return false;
+    const tokens = splitClassTokens(cls);
+    for (let i = 0; i < filter.classes.length; i++) {
+      if (!tokens.includes(filter.classes[i])) return false;
+    }
+  }
+  if (filter.ids.length > 0) {
+    let idVal = '';
+    if (typeof node.id === 'string' && node.id) idVal = node.id;
+    else {
+      const attrId = getAttribute(node, 'id');
+      idVal = attrId === null ? '' : attrId;
+    }
+    for (let i = 0; i < filter.ids.length; i++) {
+      if (idVal !== filter.ids[i]) return false;
+    }
+  }
+  return true;
+}
+
+function snapshotAttrPairs(snap) {
+  const out = new Map();
+  if (!snap) return out;
+  if (Array.isArray(snap.attrMapKeys)) {
+    for (let i = 0; i < snap.attrMapKeys.length; i++) out.set(String(snap.attrMapKeys[i]).toLowerCase(), snap.attrMapVals[i]);
+    return out;
+  }
+  if (Array.isArray(snap.attrKeys)) {
+    for (let i = 0; i < snap.attrKeys.length; i++) out.set(String(snap.attrKeys[i]).toLowerCase(), snap.attrVals[i]);
+    return out;
+  }
+  return out;
+}
+
+function liveAttrPairs(node) {
+  const out = new Map();
+  const attrs = node.attributes;
+  if (!attrs || typeof attrs !== 'object') return out;
+  if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+    attrs.forEach((v, k) => {
+      if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+      out.set(String(k).toLowerCase(), v);
+    });
+    return out;
+  }
+  for (const k in attrs) {
+    if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+    out.set(String(k).toLowerCase(), v);
+  }
+  return out;
+}
+
+function classifyDirtyNodeChange(node, snap, needSiblingSnap, needDescSnap, needEmptySnap) {
+  const fallback = {
+    fullFallback: true,
+    classChanged: false,
+    changedClassTokens: null,
+    idChanged: false,
+    oldId: '',
+    newId: '',
+    changedAttrs: null,
+    styleChanged: false,
+  };
+  if (!snap || !node || typeof node !== 'object') return fallback;
+  try {
+    if (node.tagName !== snap.tag) return fallback;
+    const pEl = isElementNode(node.parentNode) ? node.parentNode : null;
+    if (pEl !== snap.parentEl) return fallback;
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    if (flags !== snap.flags) return fallback;
+    const kidsLen = Array.isArray(node.childNodes) ? node.childNodes.length : -1;
+    if (kidsLen !== snap.kidsLen) return fallback;
+    if (!nodeKidsSourceMatches(node, snap)) return fallback;
+    if (snap.pseudoArr) {
+      const ps = node._pseudo;
+      if (!ps || typeof ps.has !== 'function' || ps.size !== snap.pseudoArr.length) return fallback;
+      for (let i = 0; i < snap.pseudoArr.length; i++) if (!ps.has(snap.pseudoArr[i])) return fallback;
+    } else if (node._pseudo && typeof node._pseudo.size === 'number' && node._pseudo.size > 0) {
+      return fallback;
+    }
+    if ((snap.prevSibs !== null && snap.prevSibs !== undefined)
+      || (snap.nextSibs !== null && snap.nextSibs !== undefined)
+      || (snap.descFp !== null && snap.descFp !== undefined)
+      || (snap.textFp !== null && snap.textFp !== undefined)) {
+      if (!nodeMatchesSuffix(node, snap)) return fallback;
+    }
+    const styleSame = styleMatchesSnapInput(node, snap);
+    const oldAttrs = snapshotAttrPairs(snap);
+    const newAttrs = liveAttrPairs(node);
+    const changedAttrs = new Set();
+    for (const [k, v] of oldAttrs) {
+      if (!newAttrs.has(k) || newAttrs.get(k) !== v) changedAttrs.add(k);
+    }
+    for (const k of newAttrs.keys()) {
+      if (!oldAttrs.has(k)) changedAttrs.add(k);
+    }
+    let oldClassRaw;
+    if (oldAttrs.has('class')) oldClassRaw = String(oldAttrs.get('class'));
+    else oldClassRaw = typeof snap.cls === 'string' ? snap.cls : '';
+    let newClassRaw;
+    if (newAttrs.has('class')) newClassRaw = String(newAttrs.get('class'));
+    else if (typeof node.className === 'string') newClassRaw = node.className;
+    else {
+      const viaList = getClassName(node);
+      if (viaList) return fallback;
+      newClassRaw = '';
+    }
+    const classChanged = oldClassRaw !== newClassRaw;
+    const changedClassTokens = [];
+    if (classChanged) {
+      const oldTokens = splitClassTokens(oldClassRaw);
+      const newTokens = splitClassTokens(newClassRaw);
+      const oldSet = new Set(oldTokens);
+      const newSet = new Set(newTokens);
+      for (const t of oldSet) if (!newSet.has(t)) changedClassTokens.push(t);
+      for (const t of newSet) if (!oldSet.has(t)) changedClassTokens.push(t);
+    }
+    if (snap.idObj) return fallback;
+    let oldId;
+    if (typeof snap.id === 'string' && snap.id) oldId = snap.id;
+    else if (oldAttrs.has('id')) oldId = String(oldAttrs.get('id'));
+    else oldId = '';
+    if (node.id !== null && node.id !== undefined && typeof node.id === 'object') return fallback;
+    let newId;
+    if (typeof node.id === 'string' && node.id) newId = node.id;
+    else if (newAttrs.has('id')) newId = String(newAttrs.get('id'));
+    else newId = '';
+    const idChanged = oldId !== newId;
+    return {
+      fullFallback: false,
+      classChanged,
+      changedClassTokens,
+      idChanged,
+      oldId,
+      newId,
+      changedAttrs,
+      styleChanged: !styleSame,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function collectAffectedGroups(summary, change) {
+  const affected = new Set();
+  if (change.changedClassTokens && change.changedClassTokens.length > 0) {
+    for (const token of change.changedClassTokens) {
+      const groups = summary.classAnc.get(token);
+      if (groups) for (const g of groups) affected.add(g);
+    }
+  }
+  if (change.classChanged) {
+    for (const g of summary.classAttrAnc) affected.add(g);
+  }
+  if (change.idChanged) {
+    const oldGroups = summary.idAnc.get(change.oldId);
+    if (oldGroups) for (const g of oldGroups) affected.add(g);
+    const newGroups = summary.idAnc.get(change.newId);
+    if (newGroups) for (const g of newGroups) affected.add(g);
+    for (const g of summary.idAttrAnc) affected.add(g);
+  }
+  if (change.changedAttrs && change.changedAttrs.size > 0) {
+    for (const name of change.changedAttrs) {
+      const groups = summary.attrAnc.get(name);
+      if (groups) for (const g of groups) affected.add(g);
+    }
+  }
+  return affected;
 }
 
 function nodePseudoKeyFast(pseudoStates, node, ctx) {
@@ -4826,7 +5511,19 @@ export class StyleResolver {
     this._passDepth = 0;
     this._queryCtx = null;
     this._queryCtxBusy = false;
-    this.stats = { recomputedCount: 0, cacheHitCount: 0 };
+    this._invalSummary = buildInvalidationSummary([], []);
+    this._resolveNodeMemo = new Map();
+    this._resolveNodeVersion = 0;
+    this.stats = {
+      recomputedCount: 0,
+      cacheHitCount: 0,
+      invalidationNarrowedCount: 0,
+      invalidationFallbackCount: 0,
+      invalidationAffectedTargetsCount: 0,
+      resolveNodeCalls: 0,
+      resolveNodeMemoHits: 0,
+      resolveNodeMemoMisses: 0,
+    };
   }
 
   /**
@@ -4938,6 +5635,7 @@ export class StyleResolver {
       if (!pe || this._pseudoElemDepMasks.has(pe)) continue;
       this._pseudoElemDepMasks.set(pe, pseudoDepPlanMask(parsed, pseudoParsed, pe));
     }
+    this._invalSummary = buildInvalidationSummary(parsed, pseudoParsed);
     this._cache.clear();
     this._pseudoCache.clear();
     this._tables = createSideTables();
@@ -5407,6 +6105,12 @@ export class StyleResolver {
   resetStats() {
     this.stats.recomputedCount = 0;
     this.stats.cacheHitCount = 0;
+    this.stats.invalidationNarrowedCount = 0;
+    this.stats.invalidationFallbackCount = 0;
+    this.stats.invalidationAffectedTargetsCount = 0;
+    this.stats.resolveNodeCalls = 0;
+    this.stats.resolveNodeMemoHits = 0;
+    this.stats.resolveNodeMemoMisses = 0;
     return this;
   }
 
@@ -5474,6 +6178,12 @@ export class StyleResolver {
     this._contextMemo.clear();
     this._preparedMemo = new WeakMap();
     this._negPseudoMemo.clear();
+    this._resetResolveNodeMemo();
+  }
+
+  _resetResolveNodeMemo() {
+    this._resolveNodeVersion += 1;
+    if (this._resolveNodeMemo && this._resolveNodeMemo.size > 0) this._resolveNodeMemo.clear();
   }
 
   _createCallContext(options) {
@@ -5668,7 +6378,7 @@ export class StyleResolver {
     this._enterPass();
     const acq = this._acquireQueryContext(options);
     try {
-      return this._resolveNodeEntry(node, acq.ctx);
+      return this._resolveNodeEntryMemo(node, acq.ctx);
     } finally {
       this._releaseQueryContext(acq.ctx, acq.pooled);
       this._leavePass();
@@ -5737,6 +6447,7 @@ export class StyleResolver {
   resolveTree(root, options = {}) {
     this._enterPass();
     try {
+      this._resetResolveNodeMemo();
       const prepared = this._prepareContext(options);
       const styles = new Map();
       this._styles = styles;
@@ -5772,8 +6483,7 @@ export class StyleResolver {
     }
   }
 
-  _resolveNodeEntry(node, ctx) {
-    if (!node || typeof node !== 'object') return null;
+  _elementChain(node) {
     const chain = [];
     let cur = node;
     let guard = 0;
@@ -5793,8 +6503,97 @@ export class StyleResolver {
       }
     }
     chain.reverse();
+    return { chain, target: chain.length > 0 ? chain[chain.length - 1] : null };
+  }
+
+  _resolveNodeEntry(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
+    const { chain } = this._elementChain(node);
     let entry = null;
     for (let i = 0; i < chain.length; i++) entry = this._resolveElementInternal(chain[i], entry, ctx);
+    return entry;
+  }
+
+  _validateResolveMemo(target, memo, ctx) {
+    const { chain } = this._elementChain(target);
+    const count = chain.length;
+    if (count === 0 || count !== memo.chainNodes.length) return null;
+    const chainNodes = memo.chainNodes;
+    for (let i = 0; i < count; i++) if (chainNodes[i] !== chain[i]) return null;
+    const entries = memo.entries;
+    for (let i = 0; i < count; i++) {
+      const n = chainNodes[i];
+      const entry = this._cache.get(n);
+      if (!entry || entry !== entries[i] || entry.dirty || entry.contextKey !== ctx.contextKey) return null;
+      const expectedParent = i > 0 ? entries[i - 1].inheritedFingerprint : '';
+      if (entry.parentFingerprint !== expectedParent) return null;
+      const snap = entry.inputSnap;
+      const needsSibling = memo.sibNeeds ? memo.sibNeeds[i] : true;
+      if (!snap || !nodeMatchesMemoSnap(n, snap, memo.sibSnaps ? memo.sibSnaps[i] : undefined, needsSibling)) return null;
+      const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, n, ctx);
+      if (pseudoKey !== entry.pseudoKey) return null;
+      if (this._elemPseudoDepMask) {
+        const depPseudoKey = this._depPseudoKey(n, null, ctx);
+        if (depPseudoKey === null || depPseudoKey !== entry.depPseudoKey) return null;
+      }
+    }
+    return entries;
+  }
+
+  _resolveNodeEntryMemo(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
+    const { chain, target } = this._elementChain(node);
+    if (!target) return null;
+    const memo = this._resolveNodeMemo.get(target);
+    if (memo && memo.version === this._resolveNodeVersion && memo.contextKey === ctx.contextKey) {
+      const entries = this._validateResolveMemo(target, memo, ctx);
+      if (entries) {
+        const count = entries.length;
+        for (let i = 0; i < count; i++) {
+          const e = entries[i];
+          if (ctx.styles) ctx.styles.set(memo.chainNodes[i], e.record);
+        }
+        ctx.counters.cacheHits += count;
+        this.stats.cacheHitCount += count;
+        this.stats.resolveNodeMemoHits += 1;
+        return entries[count - 1];
+      }
+    }
+    this.stats.resolveNodeMemoMisses += 1;
+    let entry = null;
+    const entries = new Array(chain.length);
+    for (let i = 0; i < chain.length; i++) {
+      entry = this._resolveElementInternal(chain[i], entry, ctx);
+      entries[i] = entry;
+    }
+    if (entry) {
+      const sibNeeds = new Array(chain.length);
+      for (let i = 0; i < chain.length; i++) {
+        sibNeeds[i] = nodeNeedsSiblingMemoCheck(this._invalSummary, chain[i]);
+      }
+      const sibSnaps = captureMemoSiblingSnaps(chain, entries, sibNeeds);
+      let canMemo = sibSnaps !== null;
+      if (canMemo) {
+        for (let i = 0; i < chain.length; i++) {
+          const e = this._cache.get(chain[i]);
+          if (!e || e.dirty || e !== entries[i] || !e.inputSnap) {
+            canMemo = false;
+            break;
+          }
+        }
+      }
+      if (canMemo) {
+        if (this._resolveNodeMemo.size >= 8192) this._resolveNodeMemo.clear();
+        this._resolveNodeMemo.set(target, {
+          version: this._resolveNodeVersion,
+          contextKey: ctx.contextKey,
+          chainNodes: chain,
+          entries,
+          sibSnaps,
+          sibNeeds,
+        });
+      }
+    }
     return entry;
   }
 
@@ -5811,7 +6610,8 @@ export class StyleResolver {
     this._enterPass();
     const acq = this._acquireQueryContext(options);
     try {
-      const entry = this._resolveNodeEntry(node, acq.ctx);
+      this.stats.resolveNodeCalls += 1;
+      const entry = this._resolveNodeEntryMemo(node, acq.ctx);
       return entry ? entry.record : null;
     } finally {
       this._releaseQueryContext(acq.ctx, acq.pooled);
@@ -5855,7 +6655,7 @@ export class StyleResolver {
     const acq = this._acquireQueryContext(options);
     try {
       const ctx = acq.ctx;
-      const elementEntry = this._resolveNodeEntry(node, ctx);
+      const elementEntry = this._resolveNodeEntryMemo(node, ctx);
       if (!elementEntry) return null;
       const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
       const depPseudoKey = this._depPseudoKey(node, wanted, ctx);
@@ -5985,6 +6785,12 @@ export class StyleResolver {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
         ctx.styles.set(node, cached.record);
+        if (ctx.passThrough && ctx.passThrough.has(node)) {
+          const passKids = Array.isArray(node.childNodes) ? node.childNodes : [];
+          for (let k = 0; k < passKids.length; k++) {
+            if (isElementNode(passKids[k])) this._traverseDirty(passKids[k], cached, ctx);
+          }
+        }
         return cached;
       }
       this.invalidate(node);
@@ -6007,9 +6813,23 @@ export class StyleResolver {
    * `{ node, mask }` record:
    *   - mask strictly `DIRTY.STYLE` (inline style write only): recompute the
    *     node, and descendants only when the inherited fingerprint changed;
+   *   - CLASS / ATTR (optionally combined with STYLE) masks: consult the
+   *     stylesheet dependency summary built in `setRules`. When the node's
+   *     changed class tokens / id / attributes can only affect descendants
+   *     through ancestor-capable selector compounds, only descendants whose
+   *     subject compound could match those selectors are marked dirty; when
+   *     no selector depends on the changed token/attribute the subtree is
+   *     skipped and inheritance still propagates via `inheritedFingerprint`.
+   *     Complex/unknown selector features (`:has()`, `:nth-child(... of S)`),
+   *     structural changes, pseudo-state flags, style-attribute cascades and
+   *     forwarded parent dirty records fall back to the safe full-subtree
+   *     invalidation;
    *   - any other mask / plain VNode: invalidate the node and its subtree
-   *     (class/attr/child/pseudo changes can affect selector matching).
-   * Untouched subtrees remain cache hits.
+   *     (child/pseudo/text changes can affect selector matching).
+   * Untouched subtrees remain cache hits. `stats.invalidationNarrowedCount`,
+   * `stats.invalidationFallbackCount` and
+   * `stats.invalidationAffectedTargetsCount` report which path each dirty
+   * record took (additive, non-breaking counters).
    *
    * @param {Array<object>|object} dirtyNodes
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
@@ -6038,9 +6858,40 @@ export class StyleResolver {
       ruleMediaMemo: this._ruleMediaMemo,
       mediaObjMemo: this._mediaObjMemo,
       pseudoKeyMap: null,
+      passThrough: null,
     };
     const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
+    if (list.length > 0) this._resetResolveNodeMemo();
     const starts = new Set();
+    const explicitTargets = new Set();
+    const passThrough = new Set();
+    const markEntryDirty = (n) => {
+      let changed = false;
+      const e = this._cache.get(n);
+      if (e && !e.dirty) {
+        e.dirty = true;
+        changed = true;
+      }
+      const pseudoMap = this._pseudoCache.get(n);
+      if (pseudoMap) {
+        for (const pseudoEntry of pseudoMap.values()) {
+          if (!pseudoEntry.dirty) {
+            pseudoEntry.dirty = true;
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    };
+    const addPassThroughAncestors = (n) => {
+      let p = n ? n.parentNode : null;
+      let guard = 0;
+      while (p && typeof p === 'object' && guard < 100000) {
+        if (isElementNode(p)) passThrough.add(p);
+        p = p.parentNode;
+        guard += 1;
+      }
+    };
     for (const item of list) {
       let node;
       let mask = null;
@@ -6052,13 +6903,23 @@ export class StyleResolver {
       }
       if (!node) continue;
       const styleOnly = mask !== null && mask !== 0 && (mask & ~DIRTY.STYLE) === 0;
+      const narrowEligible = !styleOnly && mask !== null && mask !== 0
+        && (mask & ~(DIRTY.CLASS | DIRTY.ATTR | DIRTY.STYLE)) === 0
+        && (mask & (DIRTY.CLASS | DIRTY.ATTR)) !== 0;
       if (styleOnly) {
-        const e = this._cache.get(node);
-        if (e) e.dirty = true;
-        const pseudoMap = this._pseudoCache.get(node);
-        if (pseudoMap) for (const pseudoEntry of pseudoMap.values()) pseudoEntry.dirty = true;
+        markEntryDirty(node);
+      } else if (narrowEligible) {
+        const outcome = this._narrowDirtyNode(node, ctx, explicitTargets, passThrough, markEntryDirty, addPassThroughAncestors);
+        if (outcome.ok) {
+          this.stats.invalidationNarrowedCount += 1;
+          this.stats.invalidationAffectedTargetsCount += outcome.targetsMarked;
+        } else {
+          this.invalidate(node);
+          this.stats.invalidationFallbackCount += 1;
+        }
       } else {
         this.invalidate(node);
+        this.stats.invalidationFallbackCount += 1;
       }
       let start = node;
       let p = node.parentNode;
@@ -6087,6 +6948,7 @@ export class StyleResolver {
       }
       starts.add(start);
     }
+    if (passThrough.size > 0) ctx.passThrough = passThrough;
     const startList = Array.from(starts);
     const ordered = [];
     for (const s of startList) {
@@ -6116,6 +6978,63 @@ export class StyleResolver {
       cacheHitCount: ctx.counters.cacheHits,
       recomputedNodes: ctx.counters.recomputedNodes,
     };
+  }
+
+  _narrowDirtyNode(node, ctx, explicitTargets, passThrough, markEntryDirty, addPassThroughAncestors) {
+    const summary = this._invalSummary;
+    if (!summary || !summary.narrowable) return { ok: false, targetsMarked: 0 };
+    if (!isElementNode(node)) return { ok: false, targetsMarked: 0 };
+    const cached = this._cache.get(node);
+    if (!cached || cached.dirty) return { ok: false, targetsMarked: 0 };
+    const snap = cached.inputSnap;
+    if (!snap) return { ok: false, targetsMarked: 0 };
+    const change = classifyDirtyNodeChange(node, snap, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
+    if (!change || change.fullFallback) return { ok: false, targetsMarked: 0 };
+    if (!change.classChanged && !change.idChanged
+      && change.changedAttrs.size === 0 && !change.styleChanged) {
+      return { ok: false, targetsMarked: 0 };
+    }
+    const affected = collectAffectedGroups(summary, change);
+    const targets = [];
+    if (affected.size > 0) {
+      const groups = Array.from(affected);
+      try {
+        const stack = [];
+        const rootKids = Array.isArray(node.childNodes) ? node.childNodes : [];
+        for (let i = rootKids.length - 1; i >= 0; i--) {
+          if (isElementNode(rootKids[i])) stack.push(rootKids[i]);
+        }
+        let guard = 0;
+        while (stack.length > 0) {
+          if (guard >= 200000) return { ok: false, targetsMarked: 0 };
+          guard += 1;
+          const d = stack.pop();
+          let matched = false;
+          for (let g = 0; g < groups.length; g++) {
+            if (subjectFilterMatchesNode(groups[g].filter, d)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) targets.push(d);
+          const kids = Array.isArray(d.childNodes) ? d.childNodes : [];
+          for (let i = kids.length - 1; i >= 0; i--) {
+            if (isElementNode(kids[i])) stack.push(kids[i]);
+          }
+        }
+      } catch {
+        return { ok: false, targetsMarked: 0 };
+      }
+    }
+    markEntryDirty(node);
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (t === node) continue;
+      explicitTargets.add(t);
+      markEntryDirty(t);
+      addPassThroughAncestors(t);
+    }
+    return { ok: true, targetsMarked: targets.length };
   }
 }
 

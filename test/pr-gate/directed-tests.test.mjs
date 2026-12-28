@@ -65,6 +65,53 @@ test('多模块映射：多个子目录改动合并排序后一次定向执行',
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
+test('内核映射：kernel/** 映射到 test/kernel（真实会话测试，非 smoke 兜底）【代码实证】', () => {
+  const result = resolveDirectedTests({ changedFiles: ['kernel/session.mjs'] });
+  assert.deepEqual(result.mapped, ['kernel']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'session.test.mjs'))));
+});
+
+test('crate 映射：crates/audit-layout-kernel/** 映射到 test/kernel + test/air-layout（Rust 改动不再只跑 smoke）【代码实证】', () => {
+  const result = resolveDirectedTests({
+    changedFiles: ['crates/audit-layout-kernel/src/layout/flex.rs'],
+  });
+  assert.deepEqual(result.mapped, ['air-layout', 'kernel']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'session.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-layout', 'flex.test.mjs'))));
+  assert.ok(result.testFiles.every((f) => existsSync(f)));
+});
+
+test('crate 映射：crates/audit-font-shaper/** 映射到 test/font-shaper-rs【代码实证】', () => {
+  const result = resolveDirectedTests({
+    changedFiles: ['crates/audit-font-shaper/src/shaper.rs'],
+  });
+  assert.deepEqual(result.mapped, ['font-shaper-rs']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.ok(result.testFiles.length > 0);
+});
+
+test('crate 双形态归一化：audit/ 前缀的 crates 路径与根相对写法得到同一映射【代码实证】', () => {
+  const a = resolveDirectedTests({ changedFiles: ['audit/crates/audit-layout-kernel/src/lib.rs'] });
+  const b = resolveDirectedTests({ changedFiles: ['crates/audit-layout-kernel/src/lib.rs'] });
+  assert.deepEqual(a.mapped, b.mapped);
+  assert.deepEqual(a.testFiles, b.testFiles);
+  assert.equal(a.fallback, false);
+});
+
+test('工具映射纯 Node 安全前提：tools/air-gate 与 tools/air-sample-runner 映射到同名测试集（fake CDP，不启动真实 Chrome）【代码实证】', () => {
+  const gate = resolveDirectedTests({ changedFiles: ['tools/air-gate/index.mjs'] });
+  assert.deepEqual(gate.mapped, ['air-gate']);
+  assert.equal(gate.fallback, false);
+  const runner = resolveDirectedTests({ changedFiles: ['tools/air-sample-runner/run-sample.mjs'] });
+  assert.deepEqual(runner.mapped, ['air-sample-runner']);
+  assert.equal(runner.fallback, false);
+});
+
 test('兜底文件存在性前提：仓库 smoke 测试文件真实落盘（兜底不是空承诺）', () => {
   assert.equal(existsSync(join(auditRoot, 'test', 'smoke.test.mjs')), true);
 });

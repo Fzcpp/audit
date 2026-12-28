@@ -121,6 +121,18 @@ function createStepsFakeCdp(options = {}) {
             };
             return { result: { value: JSON.stringify(metrics) } };
           }
+          // M1412: step screenshot captures use the fast stage-settle probe;
+          // answer like real Chrome with a parseable stable result.
+          if (expr.includes('stageBacking')) {
+            return {
+              result: {
+                value: JSON.stringify({
+                  ok: true, stable: true, polls: 1,
+                  stageBacking: { width: 800, height: 600, canvasId: 'stage' },
+                }),
+              },
+            };
+          }
           // M978: eval steps stage the user expression then run the wrapper;
           // the fake resolves the wrapper by replaying the staged expr
           // through the responder (responder may also be keyed on the
@@ -662,7 +674,7 @@ test('m921: invalid step entries record ok:false in place; later steps still run
 // Report shaping: additive stepsPass / steps / checkpoints
 // ---------------------------------------------------------------------------
 
-test('m921: buildSampleReport carries steps/stepsPass/checkpoints additively; pass still gates on capture health', () => {
+test('m921: buildSampleReport carries steps/stepsPass/checkpoints; M1412 steps hard-gate report.pass', () => {
   const base = {
     gameId: 'brick-breaker',
     baseUrl: 'http://127.0.0.1:0',
@@ -691,19 +703,28 @@ test('m921: buildSampleReport carries steps/stepsPass/checkpoints additively; pa
   assert.equal(withSteps.steps.pass, true);
   assert.deepEqual(withSteps.checkpoints, []);
 
-  // A failed step flips stepsPass but NOT pass (capture health unchanged).
+  // M1412 strict hard gate: a failed step flips stepsPass AND report.pass
+  // (previously only stepsPass flipped while pass stayed lenient-green).
   const failedSteps = [
     shapeStepResult({ index: 0, type: 'click', ok: false, error: 'element not found', elapsedMs: 1 }),
   ];
   const withFail = buildSampleReport({ ...base, steps: failedSteps }, { minFrames: 3, stepsCount: 1 });
-  assert.equal(withFail.pass, true);
+  assert.equal(withFail.pass, false);
+  assert.equal(withFail.ok, false);
   assert.equal(withFail.stepsPass, false);
+  assert.equal(withFail.steps.pass, false);
   assert.equal(withFail.steps.list[0].error, 'element not found');
+  assert.ok(withFail.failedChecks.includes('steps-failed'));
+  assert.ok(withFail.reasons.some((r) => /scripted steps failed/.test(r)));
 
-  // Count mismatch (steps requested but none recorded) -> stepsPass false.
+  // Count mismatch (steps requested but none recorded) -> stepsPass false and
+  // report.pass false with explicit reason code.
   const missing = buildSampleReport({ ...base, steps: null }, { minFrames: 3, stepsCount: 2 });
   assert.equal(missing.stepsPass, false);
   assert.equal(missing.steps.count, 2);
+  assert.equal(missing.pass, false);
+  assert.ok(missing.failedChecks.includes('steps-failed'));
+  assert.ok(missing.reasons.some((r) => /recorded 0 of 2 requested step/.test(r)));
 
   // Checkpoints shape: metrics bounded, absent values null.
   const shaped = shapeCheckpoint({
@@ -817,6 +838,16 @@ test('m921: captureSampleInChrome executes steps after ready and before the fina
             || expr === STEP_SELECTOR_EXPRESSION
             || expr === STEP_METRICS_EXPRESSION)) {
           return send(method, params, sessionId);
+        }
+        if (method === 'Runtime.evaluate' && expr.includes('stageBacking')) {
+          return {
+            result: {
+              value: JSON.stringify({
+                ok: true, stable: true, polls: 1,
+                stageBacking: { width: 800, height: 600, canvasId: 'stage' },
+              }),
+            },
+          };
         }
         if (method === 'Page.captureScreenshot') {
           return send(method, params, sessionId);

@@ -109,7 +109,17 @@
  * queued and the retry relayouts. Diagnostics fields stay unchanged: render-only frames increment `frameCount`
  * (never `layoutCount`), leave `layoutMs: null`, and still rebuild counts and publish. `getStats()` adds
  * `renderOnlyFrames`, `renderOnlyRequests` and `renderOnlyDirty` (pending), and `renderFrame` results carry
- * `renderOnly: boolean`.
+ * `renderOnly: boolean`. Clean render-only plan reuse (M1400): a render-only frame whose style/layout/text
+ * dirty state is clean, with no queued dirty records, no time-dependent animation/transition sampling, no
+ * per-frame paint providers or pseudo descriptors, unchanged text/layout/measure provider identities
+ * (plus explicit provider version tokens) and unchanged viewport, sticky paint displacements, side-table
+ * and resource-map signatures, reuses the cached render plan and packed buffers instead of calling
+ * `buildRenderPlan` again. Replacing deps.fontEngine / layoutEngine / textLayout / measureText / textRunsProvider
+ * rebinds the runtime providers, invalidates the cache and forces a rebuild. A resource map carrying an
+ * svgResourceOf / getSvgResource resolver never reuses the cache (its registry can change behind the map).
+ * Any dirty flag, text-content change (promoted before the frame gate), input signature change or
+ * provider-backed input falls back to the normal rebuild, so HUD text/class edits never serve a stale
+ * plan. `getStats()` adds `planBuilds` (plan build count) and `planReuses` (cached-plan frame count).
  *
  * Layout box query (M547): `runtime.getLayoutBox(node)` and `runtime.layoutBoxes()` (also returned on the
  * `init({ root })` result as `getLayoutBox` / `layoutBoxes`) expose normalized `{ x, y, w, h, contentW }` boxes
@@ -349,6 +359,191 @@ function normalizeViewportInput(raw) {
     scrollY: finiteOr(v.scrollY, 0),
     dpr: finiteOr(v.dpr, 1),
   };
+}
+
+// M1400: bounded deterministic signature for plan inputs that can change between frames
+// without a dirty record (resource maps, side tables). Returns a stable string, or null
+// when the value cannot be fingerprinted safely; callers treat null as changed and rebuild
+// instead of reusing a cached plan.
+function fingerprintPlanValue(value, depth = 0, trail = null) {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'string') return `s${value.length}:${value}`;
+  if (kind === 'number') return `n:${Number.isNaN(value) ? 'NaN' : String(value)}`;
+  if (kind === 'boolean') return value ? 'b:1' : 'b:0';
+  if (kind === 'undefined') return 'u';
+  if (kind === 'bigint') return `i:${String(value)}`;
+  if (kind !== 'object') return null;
+  if (depth > 6) return null;
+  const seen = trail === null ? new Set() : trail;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  let out = null;
+  try {
+    if (Array.isArray(value) || (ArrayBuffer.isView(value) && typeof value.length === 'number')) {
+      if (value.length > 256) return null;
+      const parts = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const piece = fingerprintPlanValue(value[i], depth + 1, seen);
+        if (piece === null) return null;
+        parts.push(piece);
+      }
+      out = `a[${parts.join(',')}]`;
+    } else if (value instanceof Map) {
+      if (value.size > 256) return null;
+      const parts = [];
+      for (const [key, item] of value) {
+        const keyPiece = fingerprintPlanValue(key, depth + 1, seen);
+        const itemPiece = fingerprintPlanValue(item, depth + 1, seen);
+        if (keyPiece === null || itemPiece === null) return null;
+        parts.push(`${keyPiece}=>${itemPiece}`);
+      }
+      parts.sort();
+      out = `m{${parts.join(',')}}`;
+    } else {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return null;
+      const keys = Object.keys(value);
+      if (keys.length > 256) return null;
+      keys.sort();
+      const parts = [];
+      for (const key of keys) {
+        const piece = fingerprintPlanValue(value[key], depth + 1, seen);
+        if (piece === null) return null;
+        parts.push(`${key.length}:${key}=${piece}`);
+      }
+      out = `o{${parts.join(',')}}`;
+    }
+  } catch (_fingerprintError) {
+    out = null;
+  } finally {
+    seen.delete(value);
+  }
+  return out;
+}
+
+// M1400: signature over the resource-map fields `normalizeResource` consumes. In-place
+// entry swaps (page/uv) change the signature so a clean render-only frame rebuilds instead
+// of reusing a plan with stale image/svg quads. Host payloads beside those fields are
+// ignored; entries that cannot be fingerprinted return null (caller rebuilds).
+function resourceSignatureOf(resourceMap) {
+  if (resourceMap === null || resourceMap === undefined) return 'none';
+  if (typeof resourceMap !== 'object' && typeof resourceMap !== 'function') return 'primitive';
+  const parts = [];
+  const addEntry = (key, raw) => {
+    let signature = null;
+    if (raw === null || raw === undefined) {
+      signature = 'null';
+    } else if (typeof raw === 'number' || typeof raw === 'string' || typeof raw === 'boolean') {
+      signature = fingerprintPlanValue(raw);
+    } else if (typeof raw === 'object') {
+      const textureRef = raw.textureRef !== undefined ? raw.textureRef
+        : (raw.page !== undefined ? raw.page
+          : (raw.atlasPage !== undefined ? raw.atlasPage
+            : (raw.texPage !== undefined ? raw.texPage
+              : (raw.texture !== undefined ? raw.texture : null))));
+      const src = raw.src !== undefined ? raw.src
+        : (raw.href !== undefined ? raw.href : (typeof key === 'string' ? key : null));
+      const page = raw.page !== undefined ? raw.page : (typeof textureRef === 'number' ? textureRef : 0);
+      const uv = raw.uvRect !== undefined ? raw.uvRect : (raw.uvs !== undefined ? raw.uvs : (raw.uv !== undefined ? raw.uv : null));
+      const fields = [
+        ['textureRef', textureRef],
+        ['page', page],
+        ['src', src],
+        ['uv', uv],
+        ['width', raw.width],
+        ['height', raw.height],
+        ['naturalWidth', raw.naturalWidth],
+        ['naturalHeight', raw.naturalHeight],
+      ];
+      const fieldParts = [];
+      for (const [name, value] of fields) {
+        if (value === undefined) {
+          fieldParts.push(`${name}:u`);
+          continue;
+        }
+        const piece = fingerprintPlanValue(value, 1, new Set([raw]));
+        if (piece === null) return false;
+        fieldParts.push(`${name}:${piece}`);
+      }
+      signature = `r{${fieldParts.join(',')}}`;
+    } else {
+      return false;
+    }
+    if (signature === null) return false;
+    const text = String(key);
+    parts.push(`${text.length}:${text}=${signature}`);
+    return true;
+  };
+  try {
+    if (resourceMap instanceof Map) {
+      for (const [key, raw] of resourceMap) {
+        if (!addEntry(key, raw)) return null;
+      }
+    } else if (Array.isArray(resourceMap) || (ArrayBuffer.isView(resourceMap) && typeof resourceMap.length === 'number')) {
+      for (let i = 0; i < resourceMap.length; i += 1) {
+        if (!addEntry(i, resourceMap[i])) return null;
+      }
+    } else {
+      const bySrc = resourceMap.bySrc && typeof resourceMap.bySrc === 'object' ? resourceMap.bySrc : null;
+      if (bySrc) {
+        const byKeys = Object.keys(bySrc).sort();
+        for (const key of byKeys) {
+          if (!addEntry(`bySrc:${key}`, bySrc[key])) return null;
+        }
+      }
+      const keys = Object.keys(resourceMap).sort();
+      for (const key of keys) {
+        if (key === 'svgResourceOf' || key === 'getSvgResource') continue;
+        const raw = resourceMap[key];
+        if (typeof raw === 'function') continue;
+        if (!addEntry(key, raw)) return null;
+      }
+    }
+  } catch (_resourceSignatureError) {
+    return null;
+  }
+  parts.sort();
+  return `res{${parts.join(';')}}`;
+}
+
+function sideTablesSignatureOf(tables) {
+  if (tables === null || tables === undefined) return 'none';
+  if (typeof tables !== 'object') return 'primitive';
+  return fingerprintPlanValue(tables, 0, new Set());
+}
+
+// M1400 review fix (P1-2): render-plan resolves inline SVG quads through a
+// `resourceMap.svgResourceOf(node)` / `getSvgResource` bridge whose backing registry can
+// change behind the same map object without changing the normalized resource fields.
+// Any such bridge disables clean-plan reuse, so a render-only frame always rebuilds.
+function hasSvgResourceResolver(resourceMap) {
+  if (!resourceMap || typeof resourceMap !== 'object') return false;
+  try {
+    if (typeof resourceMap.svgResourceOf === 'function') return true;
+    if (typeof resourceMap.getSvgResource === 'function') return true;
+  } catch (_svgResolverError) {
+    return true;
+  }
+  return false;
+}
+
+// M1400: shallow-copy a cached render plan for a frame that reuses it, giving every
+// top-level mirror array a fresh identity so consumers never alias a previous frame.
+function cloneCachedPlanForFrame(base) {
+  const clone = { ...base };
+  if (Array.isArray(base.items)) clone.items = base.items.slice();
+  if (Array.isArray(base.boxes)) clone.boxes = base.boxes.slice();
+  if (Array.isArray(base.textRuns)) clone.textRuns = base.textRuns.slice();
+  if (Array.isArray(base.images)) clone.images = base.images.slice();
+  if (Array.isArray(base.backdropBlurs)) clone.backdropBlurs = base.backdropBlurs.slice();
+  if (Array.isArray(base.filters)) clone.filters = base.filters.slice();
+  if (Array.isArray(base.backgroundLayers)) clone.backgroundLayers = base.backgroundLayers.slice();
+  if (Array.isArray(base.textDecorations)) clone.textDecorations = base.textDecorations.slice();
+  if (Array.isArray(base.selectionHighlights)) clone.selectionHighlights = base.selectionHighlights.slice();
+  if (Array.isArray(base.backgroundClipText)) clone.backgroundClipText = base.backgroundClipText.slice();
+  if (Array.isArray(base.texturePages)) clone.texturePages = base.texturePages.slice();
+  return clone;
 }
 
 function optionalMs(value) {
@@ -2101,16 +2296,11 @@ export function createAirRuntime(deps) {
     return frames;
   }
 
-  const layoutEngine = deps.layoutEngine;
   const gradientTableBuilder = createGradientTableBuilder();
+  let layoutEngine = null;
   let layoutTreeFn = null;
-  if (layoutEngine && typeof layoutEngine.layoutTree === 'function') layoutTreeFn = (root, ctx) => layoutEngine.layoutTree(root, ctx);
-  else if (typeof deps.layoutTree === 'function') layoutTreeFn = deps.layoutTree;
-  if (!layoutTreeFn) {
-    throw new TypeError('createAirRuntime: deps.layoutEngine.layoutTree is required');
-  }
   const renderer = deps.renderer && typeof deps.renderer === 'object' ? deps.renderer : null;
-  const fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
+  let fontEngine = null;
   const textureManager = deps.textureManager && typeof deps.textureManager === 'object' ? deps.textureManager : null;
   const composite = deps.composite && typeof deps.composite === 'object' ? deps.composite : null;
   const compositePresentFn = composite && typeof composite.composite === 'function'
@@ -2145,11 +2335,6 @@ export function createAirRuntime(deps) {
   }
 
   let measureTextRaw = null;
-  if (fontEngine && typeof fontEngine.measureText === 'function') {
-    measureTextRaw = (text, style, extra) => fontEngine.measureText(text, style, extra);
-  } else if (typeof deps.measureText === 'function') {
-    measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
-  }
 
   // Adapts the layout engine's `measureTextRun({ text, style, record })` hook to the injected text measure.
   function measureTextRunAdapted(input) {
@@ -2558,24 +2743,102 @@ export function createAirRuntime(deps) {
   }
 
   let textRunsProvider = null;
-  if (typeof deps.textRunsProvider === 'function') {
-    textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
-  } else if (fontEngine) {
-    const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
-      || fontEngine.layoutTextOptions === true
-      || fontEngine.layoutTextMode === 'options');
-    for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
-      if (typeof fontEngine[name] === 'function') {
-        const method = fontEngine[name];
-        const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
-        textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
-        break;
+
+  // M1400 review fix (P1-1): text/layout/measure providers are rebound when their deps
+  // identity (or explicit provider version token) changes between frames, so a rebuilt
+  // plan consumes the replacement provider instead of a reference captured at creation.
+  function bindProviderInputs(options = {}) {
+    const nextLayoutEngine = deps.layoutEngine;
+    let nextLayoutTreeFn = null;
+    if (nextLayoutEngine && typeof nextLayoutEngine.layoutTree === 'function') {
+      const engine = nextLayoutEngine;
+      nextLayoutTreeFn = (rootNode, ctx) => engine.layoutTree(rootNode, ctx);
+    } else if (typeof deps.layoutTree === 'function') {
+      nextLayoutTreeFn = deps.layoutTree;
+    }
+    if (nextLayoutTreeFn) {
+      layoutEngine = nextLayoutEngine;
+      layoutTreeFn = nextLayoutTreeFn;
+    } else if (!options.preserveLayoutTree) {
+      throw new TypeError('createAirRuntime: deps.layoutEngine.layoutTree is required');
+    }
+    fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
+    measureTextRaw = null;
+    if (fontEngine && typeof fontEngine.measureText === 'function') {
+      const engine = fontEngine;
+      measureTextRaw = (text, style, extra) => engine.measureText(text, style, extra);
+    } else if (typeof deps.measureText === 'function') {
+      measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
+    }
+    textRunsProvider = null;
+    if (typeof deps.textRunsProvider === 'function') {
+      textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
+    } else if (fontEngine) {
+      const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
+        || fontEngine.layoutTextOptions === true
+        || fontEngine.layoutTextMode === 'options');
+      for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
+        if (typeof fontEngine[name] === 'function') {
+          const method = fontEngine[name];
+          const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
+          textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
+          break;
+        }
       }
     }
+    if (!textRunsProvider && measureTextRaw) {
+      textRunsProvider = measureTextProvider(measureTextRaw);
+    }
   }
-  if (!textRunsProvider && measureTextRaw) {
-    textRunsProvider = measureTextProvider(measureTextRaw);
+
+  function providerVersionToken(provider) {
+    if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return '';
+    const parts = [];
+    try {
+      for (const key of ['version', 'revision', 'generation']) {
+        const raw = provider[key];
+        if (typeof raw === 'number' && Number.isFinite(raw)) parts.push(`${key}:${raw}`);
+        else if (typeof raw === 'string' && raw.length <= 64) parts.push(`${key}:${raw}`);
+      }
+    } catch (_providerVersionError) {
+      return 'opaque';
+    }
+    return parts.join(',');
   }
+
+  function snapshotProviderInputs() {
+    return {
+      layoutEngine: deps.layoutEngine,
+      layoutTree: deps.layoutTree,
+      fontEngine: deps.fontEngine,
+      measureText: deps.measureText,
+      textLayout: deps.textLayout,
+      textRunsProvider: deps.textRunsProvider,
+      layoutEngineVersion: providerVersionToken(deps.layoutEngine),
+      fontEngineVersion: providerVersionToken(deps.fontEngine),
+      measureTextVersion: providerVersionToken(deps.measureText),
+      textLayoutVersion: providerVersionToken(deps.textLayout),
+      textRunsProviderVersion: providerVersionToken(deps.textRunsProvider),
+    };
+  }
+
+  function providerInputsMatch(snapshot, current) {
+    if (!snapshot || !current) return false;
+    return snapshot.layoutEngine === current.layoutEngine
+      && snapshot.layoutTree === current.layoutTree
+      && snapshot.fontEngine === current.fontEngine
+      && snapshot.measureText === current.measureText
+      && snapshot.textLayout === current.textLayout
+      && snapshot.textRunsProvider === current.textRunsProvider
+      && snapshot.layoutEngineVersion === current.layoutEngineVersion
+      && snapshot.fontEngineVersion === current.fontEngineVersion
+      && snapshot.measureTextVersion === current.measureTextVersion
+      && snapshot.textLayoutVersion === current.textLayoutVersion
+      && snapshot.textRunsProviderVersion === current.textRunsProviderVersion;
+  }
+
+  bindProviderInputs();
+  let providerInputSnapshot = snapshotProviderInputs();
 
   const diagnostics = createDiagnosticsCollector({
     publish: typeof deps.publishDiagnostics === 'function' ? deps.publishDiagnostics : null,
@@ -2599,6 +2862,8 @@ export function createAirRuntime(deps) {
   let textContentSnapshot = new WeakMap();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let layoutMap = null;
+  const layoutOfFromDeps = typeof deps.layoutOf === 'function';
+  let layoutOfExternal = layoutOfFromDeps;
   // M874: adopted sticky side-band (node -> normalized meta) from the latest
   // layout pass, plus the host scroll feed. `stickyScrollOffsets` holds the
   // last `setScrollOffsets` payload (global or per-node); `stickyModelSnapshot`
@@ -2614,6 +2879,22 @@ export function createAirRuntime(deps) {
   let lastPacked = null;
   let drawPackScratch = null;
   let lastViewport = null;
+  // M1400: clean render-only plan cache. A render-only frame whose style/layout/text/dirty
+  // state is clean and whose remaining plan inputs (viewport, sticky displacements, side
+  // tables, resource map) are unchanged reuses the last built plan instead of rebuilding it.
+  // Any dirty flag, text change, provider-driven input, time-dependent sampling or input
+  // signature change falls back to a full rebuild.
+  let cachedPlan = null;
+  let cachedDrawPlan = null;
+  let cachedFullPacked = null;
+  let cachedDrawPacked = null;
+  let cachedViewport = null;
+  let cachedStickyDisplacements = null;
+  let cachedSideTablesSignature = null;
+  let cachedResourceSignature = null;
+  let cachedProviderSnapshot = null;
+  let planBuilds = 0;
+  let planReuses = 0;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
   // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
   let frameClipViewport = null;
@@ -2867,9 +3148,97 @@ export function createAirRuntime(deps) {
     }
   }
 
+  function viewportMatchesCached(viewport) {
+    const cached = cachedViewport;
+    if (!cached) return false;
+    return cached.width === viewport.width
+      && cached.height === viewport.height
+      && cached.dpr === viewport.dpr
+      && cached.scrollX === viewport.scrollX
+      && cached.scrollY === viewport.scrollY;
+  }
+
+  function stickyDisplacementsMatch(current, cached) {
+    if (!current && !cached) return true;
+    if (!current || !cached || current.size !== cached.size) return false;
+    for (const [node, displacement] of current) {
+      const previous = cached.get(node);
+      if (!previous || previous.dx !== displacement.dx || previous.dy !== displacement.dy) return false;
+    }
+    return true;
+  }
+
+  function cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, sideTables) {
+    cachedPlan = plan;
+    cachedDrawPlan = drawPlan;
+    cachedFullPacked = packed;
+    cachedDrawPacked = drawPacked;
+    cachedViewport = {
+      width: viewport.width,
+      height: viewport.height,
+      dpr: viewport.dpr,
+      scrollX: viewport.scrollX,
+      scrollY: viewport.scrollY,
+    };
+    cachedStickyDisplacements = stickyDisplacements ? new Map(stickyDisplacements) : null;
+    cachedSideTablesSignature = sideTablesSignatureOf(sideTables) ?? 'opaque';
+    cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
+    cachedProviderSnapshot = providerInputSnapshot;
+  }
+
+  function clearCachedPlan() {
+    cachedPlan = null;
+    cachedDrawPlan = null;
+    cachedFullPacked = null;
+    cachedDrawPacked = null;
+    cachedViewport = null;
+    cachedStickyDisplacements = null;
+    cachedSideTablesSignature = null;
+    cachedResourceSignature = null;
+    cachedProviderSnapshot = null;
+  }
+
+  // M1400: a render-only frame reuses the cached plan only when every plan input is
+  // provably unchanged since the cache was written. `renderOnlyFrame` already requires
+  // style/layout dirty flags to be clear and no dirty records; text-content changes are
+  // promoted to style/layout dirty before that gate, so a HUD label edit can never land
+  // here. Time-dependent sampling, per-frame paint providers, pseudo descriptors and
+  // caller-owned pack targets keep the rebuild path because their output can change
+  // without a dirty record.
+  function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables) {
+    if (!renderOnlyFrame || keyframeRebuildPending) return false;
+    if (!cachedPlan || !cachedDrawPlan || !cachedFullPacked || !cachedDrawPacked) return false;
+    if (layoutOfExternal) return false;
+    if (transitionRegistry !== null || animState.active) return false;
+    if (cachedPlan[AIR_PLAN_ANIMATION_META] || cachedPlan[AIR_PLAN_TRANSITION_META]) return false;
+    if (boxExtrasProvider || backgroundLayersProvider || pseudoBackgroundLayersProvider) return false;
+    if (typeof deps.pseudoBoxExtrasOf === 'function') return false;
+    if (deps.pseudoElements !== undefined && deps.pseudoElements !== null) return false;
+    const packOptions = deps.packOptions;
+    if (packOptions && (packOptions.target instanceof Float32Array || typeof packOptions.writeInstance === 'function')) return false;
+    if (!providerInputsMatch(cachedProviderSnapshot, providerInputSnapshot)) return false;
+    if (hasSvgResourceResolver(deps.resourceMap)) return false;
+    if (!viewportMatchesCached(viewport)) return false;
+    if (!stickyDisplacementsMatch(stickyDisplacements, cachedStickyDisplacements)) return false;
+    const sideSignature = sideTablesSignatureOf(sideTables);
+    if (sideSignature === null || sideSignature !== cachedSideTablesSignature) return false;
+    const resourceSignature = resourceSignatureOf(deps.resourceMap);
+    if (resourceSignature === null || resourceSignature !== cachedResourceSignature) return false;
+    return true;
+  }
+
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
+    const nextProviderInputs = snapshotProviderInputs();
+    if (!providerInputsMatch(providerInputSnapshot, nextProviderInputs)) {
+      // M1400 review fix (P1-1): a replaced text/layout/measure provider invalidates any
+      // cached plan and forces a rebuild that consumes the new bindings.
+      providerInputSnapshot = nextProviderInputs;
+      bindProviderInputs({ preserveLayoutTree: true });
+      clearCachedPlan();
+      renderOnlyDirty = true;
+    }
     const frameTextEntries = scanTextContents();
     promoteChangedTextNodes(frameTextEntries);
     if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
@@ -2967,9 +3336,12 @@ export function createAirRuntime(deps) {
           if (source) {
             layoutOfFn = source.layoutOf;
             layoutMap = source.map;
+            layoutOfExternal = false;
           } else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') {
-            layoutOfFn = (node) => layoutEngine.layoutOf(node);
+            const layoutEngineForLookup = layoutEngine;
+            layoutOfFn = (node) => layoutEngineForLookup.layoutOf(node);
             layoutMap = null;
+            layoutOfExternal = true;
           }
         }
         // M745: keep this pass's pseudo boxes for clip resolution in
@@ -3005,6 +3377,7 @@ export function createAirRuntime(deps) {
       frameTracking.originMs = animOriginMs;
       frameTracking.elapsedMs = planTimeMs !== null ? planTimeMs - animOriginMs : 0;
       frameTracking.runningCount = 0;
+      const keyframeRebuildPending = animState.forceNextRebuild === true;
       animState.forceNextRebuild = false;
       // M874: sticky paint displacements for this frame. Paint-only: the base
       // layoutOfFn / adopted boxes stay unscrolled; only the layoutOf handed
@@ -3020,53 +3393,80 @@ export function createAirRuntime(deps) {
       if (stickyDisplacements && stickyDisplacements.size > 0) stickyFramesApplied += 1;
       const paintLayoutOf = stickyPaintLayoutOf(stickyDisplacements);
       const buildT0 = readNow();
-      const plan = buildRenderPlan({
-        root,
-        styleOf,
-        layoutOf: (node) => (paintLayoutOf ? paintLayoutOf(node) : null),
-        textRunsProvider: textRunsProvider || undefined,
-        resourceMap: deps.resourceMap,
-        sideTables: currentSideTables(),
-        boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
-        backgroundLayersOf: backgroundLayersProvider ? readBackgroundLayers : undefined,
-        pseudoBackgroundLayersOf: pseudoBackgroundLayersProvider ? readPseudoBackgroundLayers : undefined,
-        rootFontSize: deps.rootFontSize,
-        maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
-        pseudoElements: deps.pseudoElements,
-        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? readPseudoBoxExtras : undefined,
-        keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
-        animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
-        animationStartMs: deps.animationStartMs,
-        animationStyleOf: animationStyleProvider || undefined,
-        animationPauseEntryOf: trackAnimations
-          ? (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle)
-          : undefined,
-        transitionRegistry: transitionRegistry || undefined,
-        transitionTimeMs: planTimeMs !== null ? planTimeMs : undefined,
-        transitionStartMs: deps.transitionStartMs,
-        transitionStyleOf: transitionStyleProvider || undefined,
+      // Side-table providers are evaluated once per frame (frame cache) before the
+      // reuse decision so per-frame provider contracts hold on both frame paths.
+      const frameSideTables = currentSideTables();
+      const reuseCachedPlan = canReuseCachedPlan(
+        renderOnlyFrame,
+        keyframeRebuildPending,
         viewport,
-        gradTableBuilder: gradientTableBuilder,
-      });
-      // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
-      // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
-      // keep the full plan for the composite hook.
-      const drawPlan = createDrawRenderPlan(plan);
+        stickyDisplacements,
+        frameSideTables,
+      );
       const basePackOptions = deps.packOptions || {};
-      const packed = packRenderPlan(plan, basePackOptions);
-      let drawPacked = packed;
-      if (drawPlan !== plan) {
-        // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
-        // draw view into the same buffer would overwrite the full instances starting at index 0.
-        let drawPackOptions = basePackOptions;
-        if (basePackOptions.target instanceof Float32Array) {
-          const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
-          if (!drawPackScratch || drawPackScratch.length < needed) {
-            drawPackScratch = new Float32Array(needed);
+      let plan;
+      let drawPlan;
+      let packed;
+      let drawPacked;
+      if (reuseCachedPlan) {
+        // M1400: clean render-only frame; reuse the cached plan and packed buffers.
+        plan = cloneCachedPlanForFrame(cachedPlan);
+        drawPlan = cachedDrawPlan === cachedPlan
+          ? plan
+          : cloneCachedPlanForFrame(cachedDrawPlan);
+        packed = cachedFullPacked;
+        drawPacked = cachedDrawPacked;
+        planReuses += 1;
+      } else {
+        planBuilds += 1;
+        plan = buildRenderPlan({
+          root,
+          styleOf,
+          layoutOf: (node) => (paintLayoutOf ? paintLayoutOf(node) : null),
+          textRunsProvider: textRunsProvider || undefined,
+          resourceMap: deps.resourceMap,
+          sideTables: frameSideTables,
+          boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
+          backgroundLayersOf: backgroundLayersProvider ? readBackgroundLayers : undefined,
+          pseudoBackgroundLayersOf: pseudoBackgroundLayersProvider ? readPseudoBackgroundLayers : undefined,
+          rootFontSize: deps.rootFontSize,
+          maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
+          pseudoElements: deps.pseudoElements,
+          pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? readPseudoBoxExtras : undefined,
+          keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
+          animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
+          animationStartMs: deps.animationStartMs,
+          animationStyleOf: animationStyleProvider || undefined,
+          animationPauseEntryOf: trackAnimations
+            ? (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle)
+            : undefined,
+          transitionRegistry: transitionRegistry || undefined,
+          transitionTimeMs: planTimeMs !== null ? planTimeMs : undefined,
+          transitionStartMs: deps.transitionStartMs,
+          transitionStyleOf: transitionStyleProvider || undefined,
+          viewport,
+          gradTableBuilder: gradientTableBuilder,
+        });
+        // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
+        // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
+        // keep the full plan for the composite hook.
+        drawPlan = createDrawRenderPlan(plan);
+        packed = packRenderPlan(plan, basePackOptions);
+        drawPacked = packed;
+        if (drawPlan !== plan) {
+          // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
+          // draw view into the same buffer would overwrite the full instances starting at index 0.
+          let drawPackOptions = basePackOptions;
+          if (basePackOptions.target instanceof Float32Array) {
+            const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
+            if (!drawPackScratch || drawPackScratch.length < needed) {
+              drawPackScratch = new Float32Array(needed);
+            }
+            drawPackOptions = { ...basePackOptions, target: drawPackScratch };
           }
-          drawPackOptions = { ...basePackOptions, target: drawPackScratch };
+          drawPacked = packRenderPlan(drawPlan, drawPackOptions);
         }
-        drawPacked = packRenderPlan(drawPlan, drawPackOptions);
+        cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, frameSideTables);
       }
       const buildMs = elapsed(buildT0);
 
@@ -3429,6 +3829,7 @@ export function createAirRuntime(deps) {
         drawMs,
       };
     } catch (error) {
+      clearCachedPlan();
       fullResolve = fullResolve || frameState.fullResolve;
       styleDirty = true;
       layoutDirty = true;
@@ -3470,6 +3871,8 @@ export function createAirRuntime(deps) {
       renderOnlyDirty,
       renderOnlyRequests,
       renderOnlyFrames,
+      planBuilds,
+      planReuses,
       stickyScrollRequests,
       stickyFramesApplied,
       stickyDisplacedNodes: stickyModelSnapshot ? stickyModelSnapshot.size : 0,
@@ -3511,6 +3914,8 @@ export function createAirRuntime(deps) {
     styleDirty = false;
     layoutDirty = false;
     renderOnlyDirty = false;
+    clearCachedPlan();
+    layoutOfExternal = layoutOfFromDeps;
     dirtyNodes.clear();
     textContentSnapshot = new WeakMap();
     // M874: clear sticky side-band / scroll feed on unmount so a re-init

@@ -584,7 +584,8 @@ test('m738 report: stage evidence + screenshot stageBacking/settle + qualityPin 
   assert.equal(report.screenshot.settleStable, true);
   assert.equal(report.screenshot.settlePolls, 3);
 
-  // Unstable settle is recorded but never fails the report (recorded-only).
+  // M1412 strict hard gate: unstable settle + recorded settle error fails the
+  // report with explicit reason codes (previously recorded-only lenient pass).
   const unstableReport = buildSampleReport({
     gameId: 'boxhead',
     baseUrl: 'http://127.0.0.1:0',
@@ -598,8 +599,12 @@ test('m738 report: stage evidence + screenshot stageBacking/settle + qualityPin 
     consoleMessages: [],
     pageErrors: [],
   });
-  assert.equal(unstableReport.pass, true);
+  assert.equal(unstableReport.pass, false);
   assert.equal(unstableReport.screenshot.settleStable, false);
+  assert.ok(unstableReport.failedChecks.includes('screenshot-errors'));
+  assert.ok(unstableReport.failedChecks.includes('screenshot-settle'));
+  assert.ok(unstableReport.reasons.some((r) => /screenshot capture recorded errors/.test(r)));
+  assert.ok(unstableReport.reasons.some((r) => /stage settle failed \(settleStable=false\)/.test(r)));
   assert.deepEqual(unstableReport.qualityPin, { renderScale: null, autoQuality: null });
   assert.equal(unstableReport.runnerConfig.pinRenderScale, null);
 });
