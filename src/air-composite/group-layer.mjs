@@ -1,5 +1,7 @@
 import { createCompositePrograms, MAX_MASK_POINTS, normalizeRadii, shaderSources } from './blur.mjs';
 import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
+import { parseShadowList } from '../air-style/values.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -469,14 +471,18 @@ export function normalizeBlendHook(gl, blend) {
   return Object.freeze({ factors: Object.freeze(resolved), equation, equationAlpha });
 }
 
-// M1045: max width/height (per axis, total extent) of auto-derived group
-// layer bounds. Absurd shadow/filter geometry (Infinity/NaN/huge values)
-// collapses to zero reach below, and finite-but-enormous reach clamps each
-// axis to at most GROUP_LAYER_MAX_DIMENSION (and to fboPool max dims in
-// beginGroup) while keeping the content rect inside, so a declared huge
-// shadow cannot force an over-limit FBO acquire. 16384 matches the common
-// WebGL2 MAX_TEXTURE_SIZE floor and stays a power of two.
+// M1045/M1477: domain ceiling for group-layer FBO extents (per axis).
+// 16384 matches the common WebGL2 MAX_TEXTURE_SIZE floor and stays a power
+// of two. Blueprint §4.3 exact-size discipline: `beginGroup` computes the
+// exact desired paint rect (content/draw rect + shadow/filter outsets) and
+// fails closed with `RenderContractError` (code FBO_EXTENT_EXCEEDS_LIMIT)
+// BEFORE any FBO acquire when the required device-pixel extent exceeds the
+// effective limit min(GROUP_LAYER_MAX_DIMENSION, fboPool max dims, gl
+// MAX_TEXTURE_SIZE) on either axis — it never silently truncates the window.
+// The exported pure-geometry `computeGroupPaintBounds` helper retains its
+// legacy M1045 cap for standalone callers.
 export const GROUP_LAYER_MAX_DIMENSION = 16384;
+export const GROUP_LAYER_EXTENT_ERROR_CODE = 'FBO_EXTENT_EXCEEDS_LIMIT';
 
 function finiteOrZero(value) {
   const n = Number(value);
@@ -512,10 +518,40 @@ export function filterBlurOutset(blur) {
   return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
 
+// M1461: parse a CSS shadow declaration string through air-style's canonical
+// `parseShadowList` owner (CSS Backgrounds 3 / Text Decoration 3 `<shadow>`
+// grammar: 2-4 lengths, optional color and `inset` in any order, comma-separated
+// layer lists preserved front-to-back). Returns the canonical layer list, or
+// null for invalid/empty/`none` declarations. Never throws.
+function parseShadowStringLayers(text) {
+  try {
+    const parsed = parseShadowList(text);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Adapt one canonical `parseShadowList` layer record
+// (`{ offsetX, offsetY, blur, spread, color, inset }`) to the group-layer
+// geometry record `{ offsetX, offsetY, blur, spread }` (blur clamped to >= 0,
+// matching the legacy parser). Color/inset are not part of the outset contract.
+function shadowGeometryFromCanonicalLayer(layer) {
+  return {
+    offsetX: finiteOrZero(layer.offsetX),
+    offsetY: finiteOrZero(layer.offsetY),
+    blur: Math.max(0, finiteOrZero(layer.blur)),
+    spread: finiteOrZero(layer.spread),
+  };
+}
+
 // Parse one CSS shadow value (`offsetX offsetY [blur [spread]] [color]` in
-// any order) or a structured `{ offsetX|dx|x, offsetY|dy|y, blur|blurRadius,
-// spread }` object. Returns null when the geometry is unreadable instead
-// of throwing: outset derivation must fail safe, never fail the group.
+// any CSS-legal order) or a structured `{ offsetX|dx|x, offsetY|dy|y,
+// blur|blurRadius, spread }` object / render-plan tuple. Returns null when the
+// geometry is unreadable instead of throwing: outset derivation must fail
+// safe, never fail the group. CSS strings delegate to the canonical air-style
+// `parseShadowList` grammar; multi-layer CSS lists return null here (lists go
+// through `parseShadowOutset`).
 export function parseShadowOutsetInput(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
@@ -556,100 +592,32 @@ export function parseShadowOutsetInput(value) {
     };
   }
   if (typeof value !== 'string') return null;
-  const lengths = [];
-  for (const token of splitTopLevelWhitespace(value)) {
-    if (token === '' || token.includes('(') || token.includes(')')) continue;
-    const n = parseCssPxLength(token);
-    if (n !== null) lengths.push(n);
-  }
-  if (lengths.length < 2) return null;
-  return {
-    offsetX: lengths[0],
-    offsetY: lengths[1],
-    blur: lengths.length > 2 ? Math.max(0, lengths[2]) : 0,
-    spread: lengths.length > 3 ? lengths[3] : 0,
-  };
+  const layers = parseShadowStringLayers(value);
+  if (!layers || layers.length !== 1) return null;
+  return shadowGeometryFromCanonicalLayer(layers[0]);
 }
 
 // M1045: outset for one CSS shadow declaration (or a single shadow object).
 // `boxShadow: true` treats `inset` as zero outset: inset shadows paint inside
 // the element border box by CSS. Text-shadow and drop-shadow() have no inset.
-// Comma-separated lists are split outside parentheses and reduced by max
-// reach so `rgb(a, b, c)` commas never split a shadow and a later shadow's
-// offset never becomes an earlier shadow's spread.
+// M1461: CSS strings (including comma-separated lists) parse through the
+// canonical air-style `parseShadowList`; each non-inset layer contributes its
+// outset and the list reduces by max reach.
 export function parseShadowOutset(value, { boxShadow = false } = {}) {
   if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) return 0;
   if (typeof value !== 'string') {
     const parsed = parseShadowOutsetInput(value);
     return parsed ? shadowOutsetFor(parsed) : 0;
   }
+  const layers = parseShadowStringLayers(value);
+  if (!layers) return 0;
   let best = 0;
-  for (const part of splitTopLevelCommas(value)) {
-    if (boxShadow && hasInsetKeyword(part)) continue;
-    const parsed = parseShadowOutsetInput(part);
-    if (parsed) best = Math.max(best, shadowOutsetFor(parsed));
+  for (const layer of layers) {
+    if (boxShadow && layer.inset === true) continue;
+    const reach = shadowOutsetFor(shadowGeometryFromCanonicalLayer(layer));
+    if (reach > best) best = reach;
   }
   return best;
-}
-
-function splitTopLevelCommas(text) {
-  const parts = [];
-  let start = 0;
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '(') depth += 1;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-function splitTopLevelWhitespace(text) {
-  const tokens = [];
-  let start = -1;
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (start < 0) start = i;
-      quote = ch;
-      continue;
-    }
-    if (ch === '(') depth += 1;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    if (depth === 0 && /\s/.test(ch)) {
-      if (start >= 0) {
-        tokens.push(text.slice(start, i));
-        start = -1;
-      }
-    } else if (start < 0) {
-      start = i;
-    }
-  }
-  if (start >= 0) tokens.push(text.slice(start));
-  return tokens;
-}
-
-function hasInsetKeyword(part) {
-  return splitTopLevelWhitespace(part).some((token) => token.toLowerCase() === 'inset');
 }
 
 // Paren- and quote-aware CSS filter function splitter (same scanning rules as
@@ -697,16 +665,17 @@ function tokenizeFilterFunctions(source) {
   return tokens;
 }
 
-// M1045: union child rects with their shadow/filter outsets. Children are
-// page-space `{ bounds|rect|x/y/width/height|[x,y,w,h], boxShadow,
+// M1045/M1477: union child rects with their shadow/filter outsets. Children
+// are page-space `{ bounds|rect|x/y/width/height|[x,y,w,h], boxShadow,
 // textShadow, filter }` entries (`drop-shadow(...)` / `blur(...)` parsed
 // from filter strings or `{ functions: [{ name: 'drop-shadow', value }] }`
 // descriptors). Unreadable children/shadows contribute only their base
-// rect; the union is floored/ceiled to integers and clamped to
-// GROUP_LAYER_MAX_DIMENSION per axis (anchored at the content origin) so
-// absurd geometry degrades to a large-but-acquirable layer instead of
-// NaN/Infinity sizes. Empty/all-unreadable input yields null.
-export function computeGroupPaintBounds(contentRect, children = []) {
+// rect; non-finite geometry reads as zero reach (finiteOrZero), the union is
+// floored/ceiled to integers and returned UNCLAMPED — `beginGroup` compares
+// this exact desired rect against the effective device/pool limit and fails
+// closed with RenderContractError instead of truncating the painted window
+// (blueprint §4.3). Empty/all-unreadable input yields null.
+function computeDesiredGroupPaintBounds(contentRect, children = []) {
   const base = normalizePaintRect(contentRect);
   if (!base) return null;
   let x0 = base.x;
@@ -737,14 +706,27 @@ export function computeGroupPaintBounds(contentRect, children = []) {
     y1 = Math.max(y1, rect.y + rect.height);
   }
   if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
+  const ix0 = Math.floor(x0);
+  const iy0 = Math.floor(y0);
+  const ix1 = Math.ceil(x1);
+  const iy1 = Math.ceil(y1);
+  if (!(ix1 > ix0 && iy1 > iy0)) return null;
+  return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+}
+
+// M1045 pure-geometry helper retained for standalone callers/tests: same
+// union as `computeDesiredGroupPaintBounds`, capped to
+// GROUP_LAYER_MAX_DIMENSION per axis with a midpoint-anchored window so a
+// huge symmetric reach splits the leftover budget between both sides. The
+// rendering path (`beginGroup`) does NOT use this cap: it throws
+// RenderContractError(FBO_EXTENT_EXCEEDS_LIMIT) on overflow instead.
+export function computeGroupPaintBounds(contentRect, children = []) {
+  const base = normalizePaintRect(contentRect);
+  if (!base) return null;
+  const desired = computeDesiredGroupPaintBounds(contentRect, children);
+  if (!desired) return null;
   const max = GROUP_LAYER_MAX_DIMENSION;
   const fitAxis = (lo, hi, bLo, bSize) => {
-    // Anchor the capped window on the content midpoint so a huge symmetric
-    // reach splits the leftover budget between both sides instead of pinning
-    // the window to `contentEdge - cap` with a 0px right/bottom margin
-    // (M1045 P2-3). A directional reach still wins whenever it fits: the
-    // window is clamped back so content stays inside and both edges track
-    // the desired paint bounds as far as the cap allows.
     const mid = bLo + bSize / 2;
     let start = Math.floor(Math.max(lo, mid - max / 2));
     let end = Math.ceil(Math.min(hi, mid + max / 2));
@@ -752,10 +734,99 @@ export function computeGroupPaintBounds(contentRect, children = []) {
     if (!(end > start)) end = start + 1;
     return [start, end];
   };
-  const [ix0, ix1] = fitAxis(x0, x1, base.x, base.width);
-  const [iy0, iy1] = fitAxis(y0, y1, base.y, base.height);
+  const [ix0, ix1] = fitAxis(desired.x, desired.x + desired.width, base.x, base.width);
+  const [iy0, iy1] = fitAxis(desired.y, desired.y + desired.height, base.y, base.height);
   if (!(ix1 > ix0 && iy1 > iy0)) return null;
   return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+}
+
+function resolveLayerDpr(value, label = 'dpr') {
+  let raw;
+  try {
+    raw = value;
+  } catch {
+    throw new RangeError(`beginGroup: ${label} must be a positive finite number, got unreadable value`);
+  }
+  if (raw === undefined || raw === null) return 1;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new RangeError(`beginGroup: ${label} must be a positive finite number, got ${String(raw)}`);
+  }
+  return n;
+}
+
+function effectiveLayerLimits(gl, fboPool) {
+  let maxWidth = GROUP_LAYER_MAX_DIMENSION;
+  let maxHeight = GROUP_LAYER_MAX_DIMENSION;
+  const poolMaxW = Number(safeField(fboPool, 'maxWidth'));
+  const poolMaxH = Number(safeField(fboPool, 'maxHeight'));
+  if (Number.isFinite(poolMaxW) && poolMaxW > 0) maxWidth = Math.min(maxWidth, poolMaxW);
+  if (Number.isFinite(poolMaxH) && poolMaxH > 0) maxHeight = Math.min(maxHeight, poolMaxH);
+  const glMax = Number(safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE')));
+  if (Number.isFinite(glMax) && glMax > 0) {
+    maxWidth = Math.min(maxWidth, glMax);
+    maxHeight = Math.min(maxHeight, glMax);
+  }
+  return {
+    maxWidth: Math.max(1, Math.floor(maxWidth)),
+    maxHeight: Math.max(1, Math.floor(maxHeight)),
+  };
+}
+
+function fboExtentExceedsLimitError({ requiredWidth, requiredHeight, maxWidth, maxHeight, contentRect }) {
+  const rect = contentRect && typeof contentRect === 'object'
+    ? Object.freeze({
+      x: Number(contentRect.x), y: Number(contentRect.y),
+      width: Number(contentRect.width), height: Number(contentRect.height),
+    })
+    : Object.freeze({ x: 0, y: 0, width: Number(requiredWidth), height: Number(requiredHeight) });
+  const error = new RenderContractError([{
+    index: null,
+    nodeId: null,
+    field: 'group.layerExtent',
+    reason: `${GROUP_LAYER_EXTENT_ERROR_CODE}: required layer FBO extent ${requiredWidth}x${requiredHeight} exceeds effective limit ${maxWidth}x${maxHeight}`,
+    valueSummary: `${requiredWidth}x${requiredHeight}`,
+  }], 1);
+  error.code = GROUP_LAYER_EXTENT_ERROR_CODE;
+  error.contractCode = 'RENDER_CONTRACT_INVALID';
+  error.requiredWidth = requiredWidth;
+  error.requiredHeight = requiredHeight;
+  error.maxWidth = maxWidth;
+  error.maxHeight = maxHeight;
+  error.contentRect = rect;
+  error.context = Object.freeze({
+    requiredWidth,
+    requiredHeight,
+    maxWidth,
+    maxHeight,
+    contentRect: rect,
+  });
+  return error;
+}
+
+// Blueprint §4.3 exact content-size discipline: the acquired layer FBO must
+// cover contentW=ceil(R.w*dpr) x contentH=ceil(R.h*dpr) device pixels. When
+// that exceeds the effective limit on either axis the group fails fast with
+// RenderContractError BEFORE any pool acquire (never silently truncate the
+// window and draw a clipped shadow/blur halo).
+function assertLayerExtentWithinLimit(layerRect, dpr, limits) {
+  const contentW = Math.ceil(layerRect.width * dpr);
+  const contentH = Math.ceil(layerRect.height * dpr);
+  if (!Number.isFinite(contentW) || !Number.isFinite(contentH) || contentW <= 0 || contentH <= 0) {
+    throw new RangeError(
+      `beginGroup: layer extent must be finite and positive, got ${String(layerRect.width)}x${String(layerRect.height)} at dpr ${String(dpr)}`,
+    );
+  }
+  if (contentW > limits.maxWidth || contentH > limits.maxHeight) {
+    throw fboExtentExceedsLimitError({
+      requiredWidth: contentW,
+      requiredHeight: contentH,
+      maxWidth: limits.maxWidth,
+      maxHeight: limits.maxHeight,
+      contentRect: layerRect,
+    });
+  }
+  return { contentW, contentH };
 }
 
 function safeField(obj, key) {
@@ -883,7 +954,9 @@ function shadowListOutset(value, { boxShadow = false } = {}) {
 // exposes it as `params.clipPath`, but the shipped group fragment
 // (`GROUP_LAYER_FRAGMENT` in blur.mjs) declares no `u_mask*` uniforms and
 // performs no point-in-polygon test — that path exists only in
-// `BACKDROP_COMPOSITE_FRAGMENT`. Polygon masking on the default composite
+// `BACKDROP_COMPOSITE_FRAGMENT`, whose polygon vertices live in an RGBA32F
+// data texture with a MAX_MASK_POINTS = 4096 domain ceiling (M1476; no
+// 64-slot uniform array). Polygon masking on the default composite
 // path is therefore deferred/record-only: a polygon-clipped group
 // composites as a border-box rounded-rect quad unless the host consumes
 // `params.clipPath` via a custom `options.program` or renderer hook
@@ -906,14 +979,16 @@ function normalizeClipPath(clipPath, width, height) {
       if (rawPoints.length < 3) {
         throw new RangeError(`beginGroup: clipPath polygon needs at least 3 points, got ${rawPoints.length}`);
       }
-      // M1262 r1 (P2-1): same fail-closed bound as the sibling mask shader
-      // (`normalizeBackdropMask` / MAX_MASK_POINTS in blur.mjs). The built-in
-      // group fragment does not consume polygon points yet (record-only on
-      // the default path, see the drawCompositeQuad contract note), but a
-      // custom consumer forwarding them to the 64-slot mask shader must
-      // fail closed here instead of truncating/clamping silently.
+      // M1262 r1 (P2-1) / M1476: same fail-closed bound as the sibling mask
+      // shader (`normalizeBackdropMask` / MAX_MASK_POINTS in blur.mjs), which
+      // is texture-backed with a 4096-point domain ceiling (no 64-slot
+      // uniform array). The built-in group fragment does not consume polygon
+      // points yet (record-only on the default path, see the
+      // drawCompositeQuad contract note), but a custom consumer forwarding
+      // them to the mask shader must fail closed here instead of
+      // truncating/clamping silently.
       if (rawPoints.length > MAX_MASK_POINTS) {
-        throw new RangeError(`beginGroup: clipPath polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
+        throw new RangeError(`beginGroup: clipPath polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point mask domain ceiling`);
       }
       if (clipPath.fillRule !== undefined && clipPath.fillRule !== null
         && clipPath.fillRule !== 'evenodd' && clipPath.fillRule !== 'nonzero') {
@@ -1303,6 +1378,49 @@ function clearSnapshotTarget(gl, framebuffer) {
   callIf(gl, 'bindFramebuffer', drawTarget, prevDraw);
 }
 
+// M1477 (blueprint §4.3): clear only the bucket padding strips of a freshly
+// acquired group FBO — the right strip [contentW, bucketW) x [0, bucketH)
+// and the top strip [0, contentW) x [contentH, bucketH) in bottom-up GL
+// texel coordinates — to transparent black. Used when `opts.clear === false`
+// so the content region keeps caller intent while padding can never leak
+// stale pool pixels. Restores the caller's clear color, scissor box and
+// scissor enable bit.
+function clearLayerPadding(gl, { width, height, contentW, contentH, depthStencil, savedState }) {
+  const bucketW = Math.max(0, Math.floor(Number(width)));
+  const bucketH = Math.max(0, Math.floor(Number(height)));
+  const cw = Math.min(bucketW, Math.max(0, Math.floor(Number(contentW))));
+  const ch = Math.min(bucketH, Math.max(0, Math.floor(Number(contentH))));
+  const padRight = bucketW - cw;
+  const padTop = bucketH - ch;
+  if (!(padRight > 0 || padTop > 0)) return false;
+  const prevClearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const prevClear = prevClearRaw && prevClearRaw.length >= 4
+    ? [Number(prevClearRaw[0]), Number(prevClearRaw[1]), Number(prevClearRaw[2]), Number(prevClearRaw[3])]
+    : null;
+  const mask = enumOf(gl, 'COLOR_BUFFER_BIT')
+    | (depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0);
+  callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
+  if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
+  if (padRight > 0) {
+    callIf(gl, 'scissor', cw, 0, padRight, bucketH);
+    callIf(gl, 'clear', mask);
+  }
+  if (padTop > 0) {
+    callIf(gl, 'scissor', 0, ch, cw, padTop);
+    callIf(gl, 'clear', mask);
+  }
+  if (prevClear && typeof gl.clearColor === 'function') {
+    gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+  }
+  const scissorWasEnabled = savedState && savedState.caps ? savedState.caps.SCISSOR_TEST === true : false;
+  if (scissorWasEnabled) callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
+  else callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+  if (savedState && savedState.scissorBox) {
+    callIf(gl, 'scissor', savedState.scissorBox[0], savedState.scissorBox[1], savedState.scissorBox[2], savedState.scissorBox[3]);
+  }
+  return true;
+}
+
 function interiorBlendFactors(gl, premultiplied) {
   if (premultiplied) {
     return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
@@ -1491,6 +1609,10 @@ export function createLayerCompositor(options = {}) {
     ? options.viewport.slice(0, 4)
     : null;
   const clampToViewport = options.clampToViewport !== false;
+  const defaultDpr = options.dpr === undefined || options.dpr === null ? 1 : Number(options.dpr);
+  if (!Number.isFinite(defaultDpr) || defaultDpr <= 0) {
+    throw new RangeError(`createLayerCompositor: dpr must be a positive finite number, got ${String(options.dpr)}`);
+  }
 
   const stack = [];
   const handleEntries = new WeakMap();
@@ -1644,7 +1766,20 @@ export function createLayerCompositor(options = {}) {
     // the sampled uv spans the whole attachment; content-local coordinates in
     // the shader come from subtracting `contentOffsetPx` (u_contentOffsetPx).
     const layerRect = entry.layerRect || rect;
-    const uvRect = [0, 0, layerRect.width / entry.fboHandle.width, layerRect.height / entry.fboHandle.height];
+    // M1477 (blueprint §4.3): explicit contentRect UV mapping. The pooled
+    // attachment is a 32px bucket (bucketW x bucketH) while the rendered
+    // content occupies exactly [0, contentW) x [0, contentH) bottom-up
+    // texels, so [0, 1] maps onto [0, contentW/allocW] x [0, contentH/allocH].
+    // Bucket padding never enters the UV rect; content pixels map 1:1.
+    const entryDpr = Number.isFinite(entry.dpr) && entry.dpr > 0 ? entry.dpr : 1;
+    const contentW = Number.isFinite(entry.contentW) && entry.contentW > 0
+      ? entry.contentW
+      : Math.ceil(layerRect.width * entryDpr);
+    const contentH = Number.isFinite(entry.contentH) && entry.contentH > 0
+      ? entry.contentH
+      : Math.ceil(layerRect.height * entryDpr);
+    const contentRect = [0, 0, contentW / entry.fboHandle.width, contentH / entry.fboHandle.height];
+    const uvRect = contentRect.slice();
     // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
     // - Each group's layer is rasterized in page coordinates inside `rect` (layer FBO).
     // - The composite draws a unit quad whose layer-local pixels (top-left origin, y down) are
@@ -1678,6 +1813,10 @@ export function createLayerCompositor(options = {}) {
       layerHeight: entry.fboHandle.height,
       contentWidth: rect.width,
       contentHeight: rect.height,
+      contentW,
+      contentH,
+      contentRect: contentRect.slice(),
+      dpr: entryDpr,
       uvRect,
       opacity: entry.opacity,
       alpha: entry.opacity,
@@ -1731,6 +1870,13 @@ export function createLayerCompositor(options = {}) {
     }
 
     const { drawViewport, uvRect, quadMatrix, layerSize } = params;
+    const parentDpr = Number.isFinite(entry.parentDpr) && entry.parentDpr > 0 ? entry.parentDpr : 1;
+    // M1477: when compositing into a dpr-scaled parent layer FBO the GL
+    // viewport is the device-scaled parent viewport; the uploaded u_viewport
+    // stays the logical parent viewport (NDC is resolution-independent).
+    const deviceDrawViewport = parentDpr === 1
+      ? drawViewport
+      : [drawViewport[0] * parentDpr, drawViewport[1] * parentDpr, drawViewport[2] * parentDpr, drawViewport[3] * parentDpr];
     const blendId = entry.blendId || 0;
     const wantsShaderBlend = blendId > 0 && !entry.blendHook
       && !(renderer && (typeof renderer.compositeLayer === 'function' || typeof renderer.compositeGroup === 'function'))
@@ -1913,7 +2059,7 @@ export function createLayerCompositor(options = {}) {
         const program = resolveProgram();
         const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
         callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
-        callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
+        callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
         applyCompositeScissor(gl, entry);
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
@@ -2024,7 +2170,7 @@ export function createLayerCompositor(options = {}) {
 
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
     callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
-    callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
+    callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
     applyCompositeScissor(gl, entry);
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
@@ -2122,6 +2268,18 @@ export function createLayerCompositor(options = {}) {
     } catch {
       throw new RangeError(`beginGroup: opacity must be finite, got ${String(opacityRaw)}`);
     }
+
+    // M1477 (blueprint §4.3): per-group dpr override over the compositor
+    // default. Layer FBO content size is exact device pixels
+    // contentW=ceil(R.w*dpr), contentH=ceil(R.h*dpr). Non-finite/non-positive
+    // dpr fails closed before any acquire.
+    let dprRaw;
+    try {
+      dprRaw = opts.dpr !== undefined && opts.dpr !== null ? opts.dpr : defaultDpr;
+    } catch {
+      throw new RangeError('beginGroup: dpr must be a positive finite number, got unreadable value');
+    }
+    const dpr = resolveLayerDpr(dprRaw);
 
     const rawBlendMode = opts.blendMode !== undefined && opts.blendMode !== null && !(typeof opts.blendMode === 'string' && opts.blendMode.trim() === '') ? opts.blendMode : opts.mixBlendMode;
     const blendHook = normalizeBlendHook(gl, opts.blend);
@@ -2289,12 +2447,15 @@ export function createLayerCompositor(options = {}) {
     // at composite time via `entry.clipScissor` (GL scissor in parent-target
     // window coords). A clip that fails to intersect the placed content fails
     // closed before any acquire.
-    // Explicit `extent` always wins for layer sizing. Huge finite outsets
-    // are capped to `GROUP_LAYER_MAX_DIMENSION` and to `fboPool` max dims
-    // (when known) per axis, anchored at the content origin so the layer
-    // request never exceeds pool limits. Unreadable `opts.filter` /
-    // `opts.children` degrade to legacy sizing; malformed / hostile
-    // `opts.clipRect` fails closed with RangeError (never silently unclipped).
+    // Explicit `extent` always wins for layer sizing. M1477 (blueprint §4.3):
+    // the exact desired paint rect (content box + outsets) is computed
+    // WITHOUT clamping and intersected with `opts.clipRect`; the resulting
+    // layer rect is then checked against the effective device/pool limit and
+    // fails closed with RenderContractError(FBO_EXTENT_EXCEEDS_LIMIT) before
+    // any acquire instead of silently truncating the halo to a window.
+    // Unreadable `opts.filter` / `opts.children` degrade to legacy sizing;
+    // malformed / hostile `opts.clipRect` fails closed with RangeError
+    // (never silently unclipped).
     let paintBounds = layerRect;
     let clipRectBounds = null;
     let clipLocalBounds = null;
@@ -2390,39 +2551,14 @@ export function createLayerCompositor(options = {}) {
             filter: topBackdropFilter,
           });
         }
-        const expanded = computeGroupPaintBounds(
+        // M1477: exact desired paint rect (unclamped) — overflow is rejected
+        // before acquire by assertLayerExtentWithinLimit below, never capped
+        // to a clipped window here.
+        const desired = computeDesiredGroupPaintBounds(
           { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
           children,
         ) || { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-
-        const poolMaxW = Number(fboPool.maxWidth);
-        const poolMaxH = Number(fboPool.maxHeight);
-        const maxW = Math.max(1, Math.floor(Math.min(
-          GROUP_LAYER_MAX_DIMENSION,
-          Number.isFinite(poolMaxW) && poolMaxW > 0 ? poolMaxW : GROUP_LAYER_MAX_DIMENSION,
-        )));
-        const maxH = Math.max(1, Math.floor(Math.min(
-          GROUP_LAYER_MAX_DIMENSION,
-          Number.isFinite(poolMaxH) && poolMaxH > 0 ? poolMaxH : GROUP_LAYER_MAX_DIMENSION,
-        )));
-        const fitWindow = (lo, hi, rLo, rSize, cap) => {
-          // Same midpoint-anchored cap as computeGroupPaintBounds' fitAxis
-          // (M1045 P2-3): clip the desired window to `cap` around the content
-          // midpoint so leftover budget splits across both sides instead of
-          // pinning the window to `contentEdge - cap` with 0px right/bottom.
-          const mid = rLo + rSize / 2;
-          let start = Math.floor(Math.max(lo, mid - cap / 2));
-          let end = Math.ceil(Math.min(hi, mid + cap / 2));
-          if (end - start > cap) start = end - cap;
-          if (!(end > start)) end = start + 1;
-          return [start, end];
-        };
-        const [wx0, wx1] = fitWindow(expanded.x, expanded.x + expanded.width, rect.x, rect.width, maxW);
-        const [wy0, wy1] = fitWindow(expanded.y, expanded.y + expanded.height, rect.y, rect.height, maxH);
-        let target = wx1 > wx0 && wy1 > wy0
-          ? { x: wx0, y: wy0, width: wx1 - wx0, height: wy1 - wy0 }
-          : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-
+        let target = desired;
         if (clipLocalBounds) {
           const ix0 = Math.max(target.x, clipLocalBounds.x);
           const iy0 = Math.max(target.y, clipLocalBounds.y);
@@ -2450,26 +2586,53 @@ export function createLayerCompositor(options = {}) {
     const coordOffX = layerRect.x === 0 ? 0 : -layerRect.x;
     const coordOffY = layerRect.y + layerRect.height;
     const layerViewport = [coordOffX, coordOffY - frameH, frameW, frameH];
+    // M1477: gl.viewport is scaled by the group's dpr so page-space CSS
+    // coordinates rasterize into the exact device-pixel content region
+    // contentW x contentH (identity at dpr=1, preserving legacy behavior).
+    const layerDeviceViewport = [
+      layerViewport[0] * dpr,
+      layerViewport[1] * dpr,
+      layerViewport[2] * dpr,
+      layerViewport[3] * dpr,
+    ];
 
     let clipScissor = null;
     if (clipRectBounds) {
-      const wx0 = parentViewport[0] + clipRectBounds.x;
-      const wy1 = parentViewport[1] + parentViewport[3] - clipRectBounds.y;
-      const wy0 = parentViewport[1] + parentViewport[3] - (clipRectBounds.y + clipRectBounds.height);
+      const parentDpr = parentEntry ? parentEntry.dpr : 1;
+      const wx0 = (parentViewport[0] + clipRectBounds.x) * parentDpr;
+      const wy1 = (parentViewport[1] + parentViewport[3] - clipRectBounds.y) * parentDpr;
+      const wy0 = (parentViewport[1] + parentViewport[3] - (clipRectBounds.y + clipRectBounds.height)) * parentDpr;
       const sx = Math.floor(wx0);
       const sy = Math.floor(wy0);
-      clipScissor = [sx, sy, Math.max(0, Math.ceil(wx0 + clipRectBounds.width) - sx), Math.max(0, Math.ceil(wy1) - sy)];
+      clipScissor = [
+        sx,
+        sy,
+        Math.max(0, Math.ceil(wx0 + clipRectBounds.width * parentDpr) - sx),
+        Math.max(0, Math.ceil(wy1) - sy),
+      ];
     }
 
     const clipPathRecord = normalizeClipPath(opts.clipPath, rect.width, rect.height);
+    // M1477 (blueprint §4.3): effective device/pool limit and exact content
+    // size contentW=ceil(R.w*dpr) x contentH=ceil(R.h*dpr). Fail-closed
+    // BEFORE snapshotState/acquire so an over-limit group leaves caller GL
+    // state intact and never touches the pool.
+    const layerLimits = effectiveLayerLimits(gl, fboPool);
+    const { contentW, contentH } = assertLayerExtentWithinLimit(layerRect, dpr, layerLimits);
     const savedState = snapshotState(gl);
     let fboHandle = null;
     let entry = null;
     let pushed = false;
     try {
+      // M1477: lease carries the exact device-pixel content size explicitly
+      // (contentW/contentH passed additively alongside width/height; the pool
+      // only reads width/height/needDepth). UV sampling uses contentRect
+      // mapped from contentW/contentH — bucket padding never enters UVs.
       fboHandle = fboPool.acquire({
-        width: layerRect.width,
-        height: layerRect.height,
+        width: contentW,
+        height: contentH,
+        contentW,
+        contentH,
         needDepth: opts.needDepth !== undefined && opts.needDepth !== null ? Boolean(opts.needDepth) : true,
       });
       acquireCount += 1;
@@ -2496,6 +2659,11 @@ export function createLayerCompositor(options = {}) {
         layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
         contentOffsetPx,
         quadSizePx,
+        dpr,
+        contentW,
+        contentH,
+        contentRect: [0, 0, contentW / fboHandle.width, contentH / fboHandle.height],
+        parentDpr: parentEntry ? parentEntry.dpr : 1,
         frameSize: [frameW, frameH],
         layerViewport,
         coordOffX,
@@ -2532,6 +2700,7 @@ export function createLayerCompositor(options = {}) {
         backdropTexture: null,
         closed: false,
         cleared: false,
+        paddingCleared: false,
         savedState,
         userData: opts.userData,
       };
@@ -2539,7 +2708,7 @@ export function createLayerCompositor(options = {}) {
       handleEntries.set(entry, entry);
 
       callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), fboHandle.framebuffer);
-      callIf(gl, 'viewport', layerViewport[0], layerViewport[1], layerViewport[2], layerViewport[3]);
+      callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
 
       if (opts.clear !== false) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
@@ -2553,6 +2722,24 @@ export function createLayerCompositor(options = {}) {
           enumOf(gl, 'COLOR_BUFFER_BIT') | (fboHandle.depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0),
         );
         entry.cleared = true;
+        entry.paddingCleared = true;
+      } else {
+        // M1477 (blueprint §4.3): padding mandatory clear. The pool never
+        // clears on acquire (clearOnAcquire defaults false), so a recycled
+        // bucket keeps stale pixels in the [contentW, bucketW) x
+        // [contentH, bucketH) padding strips. Even when the caller opts out
+        // of clearing the content region (`clear: false`), the padding is
+        // cleared to transparent black under scissor so linear edge sampling
+        // can never bleed stale pool pixels into the composite.
+        clearLayerPadding(gl, {
+          width: fboHandle.width,
+          height: fboHandle.height,
+          contentW,
+          contentH,
+          depthStencil: Boolean(fboHandle.depthStencil),
+          savedState,
+        });
+        entry.paddingCleared = true;
       }
 
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));

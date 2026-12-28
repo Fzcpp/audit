@@ -35,12 +35,27 @@ test('M173: --post-process-only argument parsing requires both the raw JSON path
   assert.equal(ok.outDir, path.resolve('some-out'));
 });
 
-test('M173: buildMarkdownReport window claims follow the results data (local run must not claim Tencent remote)', () => {
+test('M173: buildMarkdownReport window claims follow the results data (committed local run renders local; synthetic remote clone renders Tencent remote; local run must not claim Tencent remote)', () => {
   const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
-  const remoteMd = buildMarkdownReport(structuredClone(committed));
-  assert.ok(remoteMd.includes('腾讯云 Linux'), 'committed remote results still render the remote window claim');
+  // The refreshed committed results were recorded on the local Windows host with the local
+  // slot lock scope; the window claim must follow those committed provenance fields.
+  assert.equal(committed.environment.platform, 'win32', 'committed results were recorded on local Windows');
+  assert.equal(String(committed.slot.lockScope).includes('local'), true, 'committed results used the local slot lock scope');
+  const committedMd = buildMarkdownReport(structuredClone(committed));
+  assert.ok(committedMd.includes('本地非独占参考窗'), 'committed local results render the local window claim');
+  assert.equal(committedMd.includes('腾讯云'), false, 'committed local results must not claim a Tencent remote window');
   const onDiskMd = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
-  assert.equal(remoteMd, onDiskMd, 'committed remote results render LF-normalized byte-identical to the on-disk report (content and line order unchanged)');
+  assert.equal(committedMd, onDiskMd, 'committed results render LF-normalized byte-identical to the on-disk report (content and line order unchanged)');
+
+  // Synthetic Tencent Linux provenance clone: the renderer must switch to the remote claim from data.
+  const remote = structuredClone(committed);
+  remote.windowDeclaration = '腾讯云 Linux（audit-tencent，Ubuntu 24.04）非独占参考窗实测；非正式达标窗。';
+  remote.slot = { ...remote.slot, lockScope: 'remote-audit-tencent-browser-lock' };
+  remote.environment = { ...remote.environment, platform: 'linux', remoteLinux: true };
+  const remoteMd = buildMarkdownReport(remote);
+  assert.ok(remoteMd.includes('腾讯云 Linux'), 'synthetic remote provenance renders the remote window claim');
+  assert.ok(remoteMd.includes('远端临时进程互斥锁'), 'synthetic remote provenance renders the remote mutex isolation line');
+  assert.equal(remoteMd.includes('本地非独占参考窗'), false, 'remote provenance must not be labelled as a local window');
 
   const local = structuredClone(committed);
   local.windowDeclaration = '本地 Windows 非独占参考窗实测（本机 .team/slots 槽位）；非正式达标窗。';
@@ -73,7 +88,7 @@ test('M173-R1 P2-2: buildMarkdownReport names deep missing paths instead of leak
     ['realAir1.1.clashRoyaleAir1 missing', (r) => { delete r.realAir1['1'].clashRoyaleAir1; }, /realAir1\.1\.clashRoyaleAir1/],
     ['realAir1.2.m0aCompiledAir1 missing', (r) => { delete r.realAir1['1'].m0aCompiledAir1; }, /realAir1\.1\.m0aCompiledAir1/],
     ['coldMountRepeats.1 missing', (r) => { delete r.coldMountRepeats['1']; }, /coldMountRepeats\.1/],
-    ['remote cleanup.slotRelease missing', (r) => { delete r.cleanup.slotRelease; }, /cleanup\.slotRelease/],
+    ['cleanup.slotRelease missing (committed local results still require it)', (r) => { delete r.cleanup.slotRelease; }, /cleanup\.slotRelease/],
   ];
   for (const [label, mutate, pattern] of cases) {
     const results = structuredClone(committed);

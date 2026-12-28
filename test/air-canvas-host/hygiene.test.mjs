@@ -67,9 +67,14 @@ test('air-canvas-host src modules have zero node: imports, bare DOM globals, eva
 
     for (const m of raw.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
       const spec = m[1];
+      // M1464: canvas-backend.mjs converges CSS color parsing (incl.
+      // parseShadowColorAlpha) onto the canonical air-style/values.mjs
+      // parseColor; that single import is explicitly allowed. Every other
+      // cross-layer import stays banned.
       const allowed =
         spec.startsWith('./') ||
-        spec.startsWith('../air-contracts/');
+        spec.startsWith('../air-contracts/') ||
+        spec === '../air-style/values.mjs';
       assert.ok(allowed, `${file} has disallowed import "${spec}"`);
     }
   }

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
 import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
 import {
@@ -80,7 +81,7 @@ test('M795 G1 explicit unmatched quad selectors never borrow the primary page; e
   assert.equal(page({ entryId: rB.entryId, texturePage: 7 }), 7, 'explicit texturePage wins');
   const overridden = presenter.buildQuadInstance({ rect: [0, 0, 5, 5], entryId: rB.entryId, useTexIdAsPage: true, aParams: [4, 9, -1, 0] });
   assert.equal(overridden[21], 9, 'aParams override still wins over the resolved page');
-  assert.equal(overridden.length, 40);
+  assert.equal(overridden.length, INSTANCE_STRIDE_FLOATS);
 });
 
 test('M795 G2 legacy draw({ handle }) resolves selector-shaped handles to their owning entry info', () => {

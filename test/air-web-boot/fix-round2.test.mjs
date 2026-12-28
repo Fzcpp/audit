@@ -313,6 +313,139 @@ test('P1-1 single-tree resolver reads node._pseudo and stamps styleRecord direct
 });
 
 // ---------------------------------------------------------------------------
+// M1497: focus/hover paint dirty survives synchronous geometry reads
+// ---------------------------------------------------------------------------
+
+function boxesWithSize(boxes, width, height) {
+  return boxes
+    .filter((box) => box && box.rect && Math.round(box.rect[2]) === width && Math.round(box.rect[3]) === height)
+    .sort((a, b) => a.rect[0] - b.rect[0]);
+}
+
+test('M1497 press-focus paints blue on the next render and click-to-click focus switching repaints both buttons', async () => {
+  const html = [
+    '<html><head><style>',
+    '#btnA{position:absolute;left:0px;top:0px;width:100px;height:40px;background-color:#ff0000}',
+    '#btnB{position:absolute;left:200px;top:0px;width:100px;height:40px;background-color:#ff0000}',
+    '#btnA:focus{background-color:#0000ff}',
+    '#btnB:focus{background-color:#0000ff}',
+    '</style></head><body><button id="btnA">A</button><button id="btnB">B</button></body></html>',
+  ].join('');
+  const { boot, envBundle, gl } = createRealBoot({ html });
+  try {
+    await boot.init();
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    let buttons = boxesWithSize(paintBoxes(boot), 100, 40);
+    assert.equal(buttons.length, 2, 'both buttons emitted background boxes');
+    assertRgba(buttons[0].color, [1, 0, 0, 1], 'btnA initial background');
+    assertRgba(buttons[1].color, [1, 0, 0, 1], 'btnB initial background');
+
+    const btnA = boot.doc.getElementById('btnA');
+    const btnB = boot.doc.getElementById('btnB');
+    const rectA = btnA.getBoundingClientRect();
+    const rectB = btnB.getBoundingClientRect();
+    assert.equal(rectA.x, 0);
+    assert.equal(rectB.x, 200);
+
+    dispatchClick(envBundle, rectA.x + rectA.width / 2, rectA.y + rectA.height / 2, 1, 20);
+    assert.equal(btnA._pseudo.has('focus'), true, 'clicking btnA focuses it');
+    const focusA = boot.render(32);
+    assert.equal(focusA.rendered, true, 'focus change paints on the next render');
+    buttons = boxesWithSize(paintBoxes(boot), 100, 40);
+    assertRgba(buttons[0].color, [0, 0, 1, 1], 'btnA focused background is blue');
+    assertRgba(buttons[1].color, [1, 0, 0, 1], 'btnB stays red');
+
+    const statsAfterFocusA = boot.runtimeHandle.getStats();
+    const drawsAfterFocusA = gl.callsOf('drawArraysInstanced').length;
+    const idleAfterA = boot.render(48);
+    assert.equal(idleAfterA.rendered, false, 'clean render after the focus paint skips');
+    assert.equal(idleAfterA.assembly.reason, 'clean');
+    assert.equal(gl.callsOf('drawArraysInstanced').length, drawsAfterFocusA, 'idle render after focus paint issues no draw');
+    const statsAfterIdleA = boot.runtimeHandle.getStats();
+    assert.equal(statsAfterIdleA.planBuilds, statsAfterFocusA.planBuilds, 'idle render after focus paint builds no plan');
+    assert.equal(statsAfterIdleA.layoutCount, statsAfterFocusA.layoutCount, 'idle render after focus paint runs no layout');
+
+    dispatchClick(envBundle, rectB.x + rectB.width / 2, rectB.y + rectB.height / 2, 2, 60);
+    assert.equal(btnA._pseudo.has('focus'), false, 'clicking btnB blurs btnA');
+    assert.equal(btnB._pseudo.has('focus'), true, 'clicking btnB focuses it');
+    const focusB = boot.render(64);
+    assert.equal(focusB.rendered, true, 'focus switch paints on the next render');
+    buttons = boxesWithSize(paintBoxes(boot), 100, 40);
+    assertRgba(buttons[0].color, [1, 0, 0, 1], 'btnA returns to red when focus moves to btnB');
+    assertRgba(buttons[1].color, [0, 0, 1, 1], 'btnB focused background is blue');
+
+    const statsAfterFocusB = boot.runtimeHandle.getStats();
+    const drawsAfterFocusB = gl.callsOf('drawArraysInstanced').length;
+    const idleAfterB = boot.render(80);
+    assert.equal(idleAfterB.rendered, false, 'clean render after the focus switch skips');
+    assert.equal(idleAfterB.assembly.reason, 'clean');
+    assert.equal(gl.callsOf('drawArraysInstanced').length, drawsAfterFocusB, 'idle render after the focus switch issues no draw');
+    const statsAfterIdleB = boot.runtimeHandle.getStats();
+    assert.equal(statsAfterIdleB.planBuilds, statsAfterFocusB.planBuilds, 'idle render after the focus switch builds no plan');
+    assert.equal(statsAfterIdleB.layoutCount, statsAfterFocusB.layoutCount, 'idle render after the focus switch runs no layout');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M1497 synchronous getBoundingClientRect/getComputedStyle reads between pointerdown and render keep the focus paint pending', async () => {
+  const html = [
+    '<html><head><style>',
+    '#btn{width:100px;height:40px;background-color:#ff0000}',
+    '#btn:focus{background-color:#0000ff}',
+    '#probe{width:10px;height:10px;background-color:#222222}',
+    '</style></head><body><button id="btn">Start</button><div id="probe"></div></body></html>',
+  ].join('');
+  const { boot, envBundle, gl } = createRealBoot({ html });
+  try {
+    await boot.init();
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    const btn = boot.doc.getElementById('btn');
+    const probe = boot.doc.getElementById('probe');
+    const rect = btn.getBoundingClientRect();
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+
+    envBundle.screenCanvas.dispatch('pointerdown', {
+      clientX: cx, clientY: cy, button: 0, buttons: 1, pointerId: 2, pointerType: 'mouse', timeStamp: 40,
+    });
+    assert.equal(btn._pseudo.has('focus'), true, 'pointerdown focuses the button');
+
+    // Reads between pointerdown and render(): getComputedStyle resolves the focused style,
+    // and a mutated node's getBoundingClientRect triggers the synchronous dirty geometry
+    // flush. Neither read may consume the pending focus paint.
+    assert.equal(boot.window.getComputedStyle(btn).backgroundColor, 'rgb(0, 0, 255)', 'computed style sees the focus color');
+
+    const flushesBefore = boot.layout.getStats().geometryFlushes;
+    probe.style.width = '30px';
+    const probeRect = probe.getBoundingClientRect();
+    assert.equal(probeRect.width, 30, 'dirty rect read flushed layout synchronously');
+    assert.ok(boot.layout.getStats().geometryFlushes > flushesBefore, 'geometry flush ran during the read');
+    assert.equal(boot.doc.hasPendingDirty(), false, 'the synchronous read drained the live dirty records');
+    assert.equal(boot.window.getComputedStyle(btn).backgroundColor, 'rgb(0, 0, 255)');
+
+    envBundle.screenCanvas.dispatch('pointerup', {
+      clientX: cx, clientY: cy, button: 0, buttons: 0, pointerId: 2, pointerType: 'mouse', timeStamp: 44,
+    });
+    const drawsBefore = gl.callsOf('drawArraysInstanced').length;
+    const third = boot.render(48);
+    assert.equal(third.rendered, true, 'focus paint frame is not skipped after synchronous geometry reads');
+    assert.ok(gl.callsOf('drawArraysInstanced').length > drawsBefore, 'the focus paint frame draws');
+    const focusBox = boxWithSize(paintBoxes(boot), 100, 40);
+    assert.ok(focusBox, 'focused button box emitted');
+    assertRgba(focusBox.color, [0, 0, 1, 1], 'focus paint color survives intermediate synchronous reads');
+
+    const idle = boot.render(64);
+    assert.equal(idle.rendered, false, 'clean render after the focus paint skips');
+    assert.equal(idle.assembly.reason, 'clean');
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // P1-2: layout feedback resize invalidation and viewport forwarding
 // ---------------------------------------------------------------------------
 

@@ -1,0 +1,2183 @@
+/**
+ * StyleRecord v2 emitter: resolver v1 output → 128 u32 words + typed side tables.
+ *
+ * Blueprint: `docs/ARCHITECTURE-NO-COMPROMISE.md` §3.2 / §3.2.1 / §7.3 Phase B
+ * (migration rule 1: build the v2 golden from the current resolver output and
+ * gate on "v2 decoded back to a JS object equals the v1 golden field by
+ * field").
+ *
+ * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
+ * host globals, no DOM access, no host encoding globals.
+ * It imports the read-only contracts (`style-record-v2.mjs`,
+ * `style-side-tables.mjs`, `style-contract.mjs`) and the single parser module
+ * (`values.mjs`) — never `resolver.mjs` (no circular import: the resolver
+ * calls into this module, passing the resolved snapshot).
+ *
+ * What is emitted (all numeric — zero strings anywhere in words/side tables):
+ *   - Words 0..85 (`STYLE_V2_WORD`): layout fields mapped from the frozen
+ *     80-word legacy record (`STYLE_U32`) plus the structured side getters
+ *     (`getMarginAuto` → margin unit tag 7 `auto`; `getFlexBasis` → flexBasis
+ *     length slot; `getGridStyle` alignment words 69..72). `encodeStyleRecordV2`
+ *     validates every field; `buildStyleRecordV2WithSideRefs` packs the ids.
+ *   - Words 89..106 (Rust `TYPED_STYLE_WORD_*` paint/font f32 payloads): the
+ *     legacy record's background/color/border-color RGBA, border-radius px,
+ *     letter-spacing and font-weight f32 values, exactly as specified in
+ *     `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`. Rust's
+ *     `style_from_typed_words` ignores the paint/font region for layout but
+ *     declares these word indices/types; every emitted payload is a finite
+ *     IEEE-754 f32 bit pattern (Rust rejects NaN/±Inf layout payloads and any
+ *     non-zero reserved word 120..127). Words 86..88, 107 are paint/font
+ *     *enum* words with no keyword table in `typed_style_v2` / no JS enum in
+ *     `STYLE_V2_ENUM`; they stay 0 in rev 0 and the parity manifest lists
+ *     those legacy fields as explicitly unrepresented.
+ *   - Words 108..119 (`SIDE_TABLE_REF_WORD`): 1-based u32 ids into the 12
+ *     typed side tables (`style-side-tables.mjs`), 0 = none.
+ *   - Words 120..127: reserved-zero, never written.
+ *
+ * Side tables built via `addSideRow` (deduplicated, canonical 1-based ids):
+ *   gradients, shadows, transforms, clipShapes, filters, backdropFilters,
+ *   backgroundLayers, gridTracks, animations, textExtras, tableStyles, images.
+ * Name-like data (image URLs, font families, keyframe names, transition
+ * property names, grid line names) is interned to 1-based u32 ids in a
+ * per-side-tables-container interner (kept outside the emitted artifacts).
+ *
+ * Math lengths (`calc()/min()/max()/clamp()`): the legacy record already folds
+ * resolvable math into numeric px slots; remaining symbolic calc() lengths in
+ * typed side rows (clip radii/coordinates, gradient stops, grid tracks,
+ * transform-origin, table border-spacing, background size/position) are
+ * evaluated once at this emission boundary against the resolve context
+ * (font size / root font size / viewport). Symbolic percentage calc() that
+ * cannot be evaluated without a containing block is rejected with a
+ * RangeError instead of emitting a string or a hidden `__airMathLengths` key.
+ *
+ * rev-0 single-ref-word contract limits (surfaced as explicit RangeErrors, never
+ * silent drops): the merged contract has ONE ref word per table
+ * (`SIDE_TABLE_REF_WORD`), so a record can reference exactly one shadows row
+ * and one gridTracks row. A node carrying both box-shadow and text-shadow, or
+ * both `grid-template-columns` and `grid-template-rows`, needs two rows of the
+ * same table and is rejected. `flex-basis: content`, animation entries without
+ * a keyframes name (validator requires a non-zero `keyframesRef`), and
+ * `clip-path` edge+offset positions (`right 10px`) have no rev-0 encoding and
+ * are likewise rejected. `decodeStyleRecordV2Fields` decodes back a pure
+ * numeric, string-free field view from the 128 words + decoded side tables.
+ */
+
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import {
+  SIDE_TABLE_KIND,
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_ANGLE_UNIT,
+  SIDE_V2_ANIMATION_DIRECTION,
+  SIDE_V2_ANIMATION_ENTRY_KIND,
+  SIDE_V2_BG_ATTACHMENT,
+  SIDE_V2_BG_CLIP,
+  SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_BG_ORIGIN,
+  SIDE_V2_BG_REPEAT,
+  SIDE_V2_BG_SIZE_KIND,
+  SIDE_V2_BORDER_COLLAPSE,
+  SIDE_V2_CAPTION_SIDE,
+  SIDE_V2_CLIP_KIND,
+  SIDE_V2_CLIP_RADIUS_KEYWORD,
+  SIDE_V2_EASING_KEYWORD,
+  SIDE_V2_EASING_KIND,
+  SIDE_V2_EMPTY_CELLS,
+  SIDE_V2_FILL_MODE,
+  SIDE_V2_FILL_RULE,
+  SIDE_V2_FILTER_KIND,
+  SIDE_V2_FONT_STYLE,
+  SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
+  SIDE_V2_GRADIENT_KIND,
+  SIDE_V2_GRADIENT_SHAPE,
+  SIDE_V2_GRADIENT_SIZE,
+  SIDE_V2_GRID_AXIS,
+  SIDE_V2_GRID_REPEAT_KIND,
+  SIDE_V2_GRID_TRACK_KIND,
+  SIDE_V2_ITERATION_KIND,
+  SIDE_V2_OBJECT_FIT,
+  SIDE_V2_OVERFLOW_WRAP,
+  SIDE_V2_PLAY_STATE,
+  SIDE_V2_POSITION_KEYWORD,
+  SIDE_V2_SHADOW_TARGET,
+  SIDE_V2_STEPS_POSITION,
+  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_UNIT,
+  SIDE_V2_WORD_BREAK,
+  addSideRow,
+  buildStyleRecordV2WithSideRefs,
+  createSideTables,
+} from '../air-contracts/style-side-tables.mjs';
+import {
+  AUX_NONE,
+  STYLE_U32,
+  UNIT,
+  readStyleF32,
+  readStyleI32,
+  readStyleU32,
+} from '../air-contracts/style-contract.mjs';
+import {
+  evaluateCalc,
+  parseBackgroundPosition,
+  parseBackgroundSize,
+  parseLength,
+  parseObjectPosition,
+  splitTopLevel,
+  splitValueTokens,
+} from './values.mjs';
+
+/**
+ * Rust `typed_style_v2` paint/font word indices (`TYPED_STYLE_WORD_*` in
+ * `crates/audit-layout-kernel/src/style.rs`). The JS layout encoder never
+ * exposes these; the emitter layers the finite f32 paint payload words
+ * (89..106) onto the layout record exactly at the Rust constant indices.
+ * Enum words 86..88 and 107 have no keyword table in the merged contract.
+ */
+export const STYLE_V2_PAINT_WORD = Object.freeze({
+  BORDER_STYLE: 86,
+  VISIBILITY: 87,
+  POINTER_EVENTS: 88,
+  BACKGROUND_COLOR_R: 89,
+  BACKGROUND_COLOR_G: 90,
+  BACKGROUND_COLOR_B: 91,
+  BACKGROUND_COLOR_A: 92,
+  COLOR_R: 93,
+  COLOR_G: 94,
+  COLOR_B: 95,
+  COLOR_A: 96,
+  BORDER_COLOR_R: 97,
+  BORDER_COLOR_G: 98,
+  BORDER_COLOR_B: 99,
+  BORDER_COLOR_A: 100,
+  BORDER_RADIUS_TOP_LEFT: 101,
+  BORDER_RADIUS_TOP_RIGHT: 102,
+  BORDER_RADIUS_BOTTOM_RIGHT: 103,
+  BORDER_RADIUS_BOTTOM_LEFT: 104,
+  LETTER_SPACING: 105,
+  FONT_WEIGHT: 106,
+  TEXT_TRANSFORM: 107,
+});
+
+/** Reserved-zero word range (Rust `TYPED_STYLE_WORD_RESERVED_0..7`). */
+export const STYLE_V2_RESERVED_WORDS = Object.freeze([120, 121, 122, 123, 124, 125, 126, 127]);
+
+const OWN = Object.prototype.hasOwnProperty;
+
+// ---------------------------------------------------------------------------
+// Numeric helpers
+// ---------------------------------------------------------------------------
+
+const scratchF32 = new Float32Array(1);
+const scratchU32 = new Uint32Array(scratchF32.buffer);
+
+function f32Bits(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`style-record-v2-emit: ${label} must be a finite number`);
+  }
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) {
+    throw new RangeError(`style-record-v2-emit: ${label} value ${value} overflows f32`);
+  }
+  scratchF32[0] = rounded === 0 ? 0 : rounded;
+  return scratchU32[0];
+}
+
+function f32FromBits(bits) {
+  scratchU32[0] = bits >>> 0;
+  return scratchF32[0];
+}
+
+function finiteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`style-record-v2-emit: ${label} must be a finite number`);
+  }
+  return value;
+}
+
+function clamp01(value, label) {
+  const n = finiteNumber(value, label);
+  if (n <= 0) return 0;
+  if (n >= 1) return 1;
+  return n;
+}
+
+function colorArray(color, label) {
+  if (!color || typeof color !== 'object') {
+    throw new TypeError(`style-record-v2-emit: ${label} must be an { r, g, b, a } color`);
+  }
+  return [
+    clamp01(color.r, `${label}.r`),
+    clamp01(color.g, `${label}.g`),
+    clamp01(color.b, `${label}.b`),
+    clamp01(color.a === undefined ? 1 : color.a, `${label}.a`),
+  ];
+}
+
+function colorArrayFromTuple(tuple, label) {
+  if (!Array.isArray(tuple) || tuple.length !== 4) {
+    throw new TypeError(`style-record-v2-emit: ${label} must be an [r, g, b, a] color tuple`);
+  }
+  return [
+    clamp01(tuple[0], `${label}[0]`),
+    clamp01(tuple[1], `${label}[1]`),
+    clamp01(tuple[2], `${label}[2]`),
+    clamp01(tuple[3], `${label}[3]`),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Side-table interners (per side-tables container, outside emitted artifacts)
+// ---------------------------------------------------------------------------
+
+const TABLES_STATE = new WeakMap();
+
+function tablesState(tables) {
+  let state = TABLES_STATE.get(tables);
+  if (state === undefined) {
+    state = {
+      resources: new Map(),
+      fontFamilies: new Map(),
+      keyframes: new Map(),
+      properties: new Map(),
+      gridLineNames: new Map(),
+    };
+    TABLES_STATE.set(tables, state);
+  }
+  return state;
+}
+
+/**
+ * Return the live string→u32 interner attached to a side-tables container
+ * (`createSideTables()`). Ids start at 1; 0 means none. The interner is
+ * external to the emitted records and side tables (which carry ids only).
+ *
+ * @param {object} tables side-tables container
+ * @returns {{resources:Map<string,number>, fontFamilies:Map<string,number>, keyframes:Map<string,number>, properties:Map<string,number>, gridLineNames:Map<string,number>}}
+ */
+export function getStyleRecordV2Interner(tables) {
+  if (!tables || typeof tables !== 'object') {
+    throw new TypeError('getStyleRecordV2Interner: tables must be a side-tables container');
+  }
+  return tablesState(tables);
+}
+
+function internId(map, value, label) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError(`style-record-v2-emit: ${label} must be a non-empty string`);
+  }
+  const existing = map.get(value);
+  if (existing !== undefined) return existing;
+  const id = map.size + 1;
+  map.set(value, id);
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// Emit context
+// ---------------------------------------------------------------------------
+
+function normalizeViewport(viewport) {
+  const width = viewport && typeof viewport.width === 'number' && Number.isFinite(viewport.width) && viewport.width >= 0 ? viewport.width : 0;
+  const height = viewport && typeof viewport.height === 'number' && Number.isFinite(viewport.height) && viewport.height >= 0 ? viewport.height : 0;
+  return { width, height };
+}
+
+/**
+ * Create an emission context: the shared side-tables container plus the
+ * resolve viewport / symbolic clip reference box.
+ *
+ * @param {{tables?:object, viewport?:{width:number,height:number}, refBox?:{x:number,y:number,w:number,h:number}}} [options]
+ * @returns {{tables:object, viewport:{width:number,height:number}, refBox:{x:number,y:number,w:number,h:number}}}
+ */
+export function createStyleRecordV2EmitContext(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const tables = opts.tables === undefined || opts.tables === null ? createSideTables() : opts.tables;
+  const viewport = normalizeViewport(opts.viewport);
+  const box = opts.refBox && typeof opts.refBox === 'object' ? opts.refBox : null;
+  const refBox = box
+    ? {
+      x: finiteNumber(box.x === undefined ? 0 : box.x, 'refBox.x'),
+      y: finiteNumber(box.y === undefined ? 0 : box.y, 'refBox.y'),
+      w: finiteNumber(box.w, 'refBox.w'),
+      h: finiteNumber(box.h, 'refBox.h'),
+    }
+    : {
+      x: 0,
+      y: 0,
+      w: viewport.width > 0 ? viewport.width : 1,
+      h: viewport.height > 0 ? viewport.height : 1,
+    };
+  if (!(refBox.w > 0) || !(refBox.h > 0)) {
+    throw new RangeError('createStyleRecordV2EmitContext: refBox.w and refBox.h must be > 0');
+  }
+  return { tables, viewport, refBox };
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 80-word record enum tables (mirror style-contract.mjs numeric codes)
+// ---------------------------------------------------------------------------
+
+const LEGACY_DISPLAY = Object.freeze([
+  'none', 'block', 'inline', 'inline-block', 'flex', 'inline-flex', 'grid', 'inline-grid',
+  'contents', 'table', 'inline-table', 'table-row-group', 'table-header-group',
+  'table-footer-group', 'table-row', 'table-cell', 'table-column-group', 'table-column',
+  'table-caption',
+]);
+const LEGACY_POSITION = Object.freeze(['static', 'relative', 'absolute', 'fixed', 'sticky']);
+const LEGACY_BOX_SIZING = Object.freeze(['content-box', 'border-box']);
+const LEGACY_OVERFLOW = Object.freeze(['visible', 'hidden', 'scroll', 'auto', 'clip']);
+const LEGACY_FLEX_DIRECTION = Object.freeze(['row', 'row-reverse', 'column', 'column-reverse']);
+const LEGACY_FLEX_WRAP = Object.freeze(['nowrap', 'wrap', 'wrap-reverse']);
+const LEGACY_ALIGN = Object.freeze(['stretch', 'flex-start', 'flex-end', 'center', 'baseline', 'start', 'end', 'normal']);
+const LEGACY_JUSTIFY = Object.freeze(['flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly', 'normal']);
+const LEGACY_TEXT_ALIGN = Object.freeze(['left', 'center', 'right', 'justify', 'start', 'end']);
+const LEGACY_WHITE_SPACE = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line']);
+
+function legacyEnumName(table, code, label) {
+  const name = table[code];
+  if (name === undefined) {
+    throw new RangeError(`style-record-v2-emit: legacy ${label} code ${code} is out of range`);
+  }
+  return name;
+}
+
+const LEGACY_LENGTH_SLOTS = Object.freeze([
+  Object.freeze({ field: 'left', unitSlot: STYLE_U32.LEFT_U, allowAuto: true }),
+  Object.freeze({ field: 'top', unitSlot: STYLE_U32.TOP_U, allowAuto: true }),
+  Object.freeze({ field: 'right', unitSlot: STYLE_U32.RIGHT_U, allowAuto: true }),
+  Object.freeze({ field: 'bottom', unitSlot: STYLE_U32.BOTTOM_U, allowAuto: true }),
+  Object.freeze({ field: 'width', unitSlot: STYLE_U32.WIDTH_U, allowAuto: true }),
+  Object.freeze({ field: 'height', unitSlot: STYLE_U32.HEIGHT_U, allowAuto: true }),
+  Object.freeze({ field: 'minWidth', unitSlot: STYLE_U32.MIN_W_U, allowAuto: true }),
+  Object.freeze({ field: 'maxWidth', unitSlot: STYLE_U32.MAX_W_U, allowAuto: false }),
+  Object.freeze({ field: 'minHeight', unitSlot: STYLE_U32.MIN_H_U, allowAuto: true }),
+  Object.freeze({ field: 'maxHeight', unitSlot: STYLE_U32.MAX_H_U, allowAuto: false }),
+]);
+
+function legacyLengthToFieldInput(record, slot, allowAuto, label) {
+  const unit = readStyleU32(record, slot);
+  const value = readStyleF32(record, slot + 1);
+  switch (unit) {
+    case UNIT.PX: return finiteNumber(value, label);
+    case UNIT.PCT: return { value: finiteNumber(value, label), unit: '%' };
+    case UNIT.AUTO:
+      if (!allowAuto) throw new RangeError(`style-record-v2-emit: ${label}: auto unit is not representable on this slot`);
+      return 'auto';
+    case UNIT.EM: return { value: finiteNumber(value, label), unit: 'em' };
+    case UNIT.REM: return { value: finiteNumber(value, label), unit: 'rem' };
+    case UNIT.VW: return { value: finiteNumber(value, label), unit: 'vw' };
+    case UNIT.VH: return { value: finiteNumber(value, label), unit: 'vh' };
+    case UNIT.NONE: return 'none';
+    default:
+      throw new RangeError(`style-record-v2-emit: ${label}: unknown legacy unit code ${unit}`);
+  }
+}
+
+const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
+const MARGIN_SLOTS = Object.freeze([
+  Object.freeze({ field: 'marginTop', slot: STYLE_U32.MT, side: 'top' }),
+  Object.freeze({ field: 'marginRight', slot: STYLE_U32.MR, side: 'right' }),
+  Object.freeze({ field: 'marginBottom', slot: STYLE_U32.MB, side: 'bottom' }),
+  Object.freeze({ field: 'marginLeft', slot: STYLE_U32.ML, side: 'left' }),
+]);
+
+function optionalEnumKeyword(enumTable, keyword, label) {
+  if (keyword === undefined || keyword === null) return undefined;
+  if (typeof keyword !== 'string' || !OWN.call(enumTable, keyword)) {
+    throw new RangeError(`style-record-v2-emit: ${label} keyword "${String(keyword)}" has no rev-0 enum code`);
+  }
+  return keyword;
+}
+
+// ---------------------------------------------------------------------------
+// Side-row primitives
+// ---------------------------------------------------------------------------
+
+function unsetLength() {
+  return { value: 0, unit: SIDE_V2_UNIT.unset };
+}
+
+function lengthFromUnitEnum(value, unit) {
+  switch (unit) {
+    case 'px': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.px };
+    case '%': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.percent };
+    case 'em': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.em };
+    case 'rem': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.rem };
+    case 'vw': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.vw };
+    case 'vh': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.vh };
+    default:
+      throw new RangeError(`style-record-v2-emit: length unit "${String(unit)}" has no rev-0 unit code`);
+  }
+}
+
+function calcContext(resolved, ctx) {
+  const fontSize = typeof resolved.fontSize === 'number' && Number.isFinite(resolved.fontSize) ? resolved.fontSize : 16;
+  const rootFontSize = typeof resolved.rootFontSize === 'number' && Number.isFinite(resolved.rootFontSize) ? resolved.rootFontSize : 16;
+  return {
+    parentFontSize: fontSize,
+    rootFontSize,
+    viewport: ctx.viewport,
+    percentBase: ctx.viewport.width || 0,
+  };
+}
+
+function resolveUnresolvedCalc(expression, resolved, ctx, label) {
+  if (typeof expression !== 'string') {
+    throw new RangeError(`style-record-v2-emit: ${label} calc expression missing`);
+  }
+  if (/%/.test(expression)) {
+    throw new RangeError(`style-record-v2-emit: ${label} percentage calc() has no rev-0 numeric slot (${expression})`);
+  }
+  const result = evaluateCalc(expression, calcContext(resolved, ctx));
+  if (!result || result.unit !== 'px' || !Number.isFinite(result.value)) {
+    throw new RangeError(`style-record-v2-emit: ${label} calc() could not be resolved to px (${expression})`);
+  }
+  return result.value;
+}
+
+/** Parse one CSS length token (px/%/em/rem/vw/vh/calc) into a typed length row. */
+function lengthFromCssToken(token, resolved, ctx, label) {
+  const parsed = parseLength(token);
+  if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} token "${String(token)}" is not a length`);
+  if (parsed.unit === 'calc') {
+    return { value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+  }
+  if (parsed.unit === 'auto' || parsed.unit === 'none' || parsed.unit === 'ch') {
+    throw new RangeError(`style-record-v2-emit: ${label} unit "${parsed.unit}" has no rev-0 length code`);
+  }
+  return lengthFromUnitEnum(parsed.value, parsed.unit);
+}
+
+function lengthFromClipToken(token, resolved, ctx, label) {
+  if (!token || typeof token !== 'object' || token.type !== 'length') {
+    throw new TypeError(`style-record-v2-emit: ${label} must be a clip length token`);
+  }
+  if (token.unit === 'calc') {
+    return { value: resolveUnresolvedCalc(token.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+  }
+  return lengthFromUnitEnum(token.value, token.unit);
+}
+
+function unsetAxis() {
+  return { kind: 0, keyword: 0, unit: 0, value: 0 };
+}
+
+function unsetRadius() {
+  return { kind: 0, keyword: 0, unit: 0, value: 0 };
+}
+
+function radiusFromItem(item, resolved, ctx, label) {
+  if (!item) return unsetRadius();
+  if (item.type === 'keyword') {
+    const codes = {
+      'closest-side': SIDE_V2_CLIP_RADIUS_KEYWORD.closestSide,
+      'farthest-side': SIDE_V2_CLIP_RADIUS_KEYWORD.farthestSide,
+      'closest-corner': SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner,
+      'farthest-corner': SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner,
+    };
+    const code = codes[item.value];
+    if (code === undefined) throw new RangeError(`style-record-v2-emit: ${label} unknown radius keyword "${item.value}"`);
+    return { kind: 2, keyword: code, unit: 0, value: 0 };
+  }
+  if (item.type === 'length') {
+    const len = lengthFromClipToken(item, resolved, ctx, label);
+    if (len.value < 0) throw new RangeError(`style-record-v2-emit: ${label} radius must be non-negative`);
+    return { kind: 1, keyword: 0, unit: len.unit, value: len.value };
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} unsupported radius token type "${String(item.type)}"`);
+}
+
+const POSITION_KEYWORDS = Object.freeze({
+  left: SIDE_V2_POSITION_KEYWORD.left,
+  right: SIDE_V2_POSITION_KEYWORD.right,
+  top: SIDE_V2_POSITION_KEYWORD.top,
+  bottom: SIDE_V2_POSITION_KEYWORD.bottom,
+  center: SIDE_V2_POSITION_KEYWORD.center,
+});
+
+function axisFromClipPosition(item, resolved, ctx, label) {
+  if (!item) return unsetAxis();
+  if (item.type === 'keyword') {
+    const code = POSITION_KEYWORDS[item.value];
+    if (code === undefined) throw new RangeError(`style-record-v2-emit: ${label} unknown position keyword "${item.value}"`);
+    return { kind: 1, keyword: code, unit: 0, value: 0 };
+  }
+  if (item.type === 'length') {
+    const len = lengthFromClipToken(item, resolved, ctx, label);
+    return { kind: 2, keyword: 0, unit: len.unit, value: len.value };
+  }
+  if (item.type === 'offset') {
+    throw new RangeError(`style-record-v2-emit: ${label} edge+offset position has no rev-0 axisPosition encoding`);
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} unsupported position token type "${String(item.type)}"`);
+}
+
+// ---------------------------------------------------------------------------
+// Gradients
+// ---------------------------------------------------------------------------
+
+function percentLength(value, label) {
+  return { value: finiteNumber(value, label), unit: SIDE_V2_UNIT.percent };
+}
+
+function gradientCenterAxisLength(token, resolved, ctx, label) {
+  const lower = String(token).trim().toLowerCase();
+  if (lower === 'left' || lower === 'top') return percentLength(0, label);
+  if (lower === 'right' || lower === 'bottom') return percentLength(100, label);
+  if (lower === 'center') return percentLength(50, label);
+  const parsed = parseLength(token);
+  if (!parsed) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position token "${String(token)}" is invalid`);
+  }
+  if (parsed.unit === 'calc') {
+    return { value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+  }
+  return lengthFromUnitEnum(parsed.value, parsed.unit);
+}
+
+function gradientCenterFromTokens(tokens, resolved, ctx, label) {
+  if (tokens.length === 0) {
+    return { x: percentLength(50, label), y: percentLength(50, label) };
+  }
+  if (tokens.length > 2) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position has ${tokens.length} tokens (expected 1-2)`);
+  }
+  // The single canonical CSS <position> parser (values.mjs) resolves the
+  // horizontal/vertical axis order for 1-2 keyword/length tokens, including
+  // vertical-first forms such as "top right" -> "right top", "top center" ->
+  // "center top" and lone vertical keywords ("top" -> "center top").
+  const canonical = parseObjectPosition(tokens.join(' '));
+  if (canonical === null) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position "${tokens.join(' ')}" is invalid`);
+  }
+  const parts = splitValueTokens(canonical);
+  if (parts.length !== 2) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position "${tokens.join(' ')}" did not normalize to two axes`);
+  }
+  return {
+    x: gradientCenterAxisLength(parts[0], resolved, ctx, label),
+    y: gradientCenterAxisLength(parts[1], resolved, ctx, label),
+  };
+}
+
+function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
+  const label = `${kindType} gradient descriptor`;
+  const result = {
+    center: { x: percentLength(50, label), y: percentLength(50, label) },
+    shape: 0,
+    sizeKind: SIDE_V2_GRADIENT_SIZE.unset,
+    sizeX: unsetLength(),
+    sizeY: unsetLength(),
+  };
+  if (descriptor === null || descriptor === undefined) {
+    if (kindType === 'radial') {
+      result.shape = SIDE_V2_GRADIENT_SHAPE.ellipse;
+      result.sizeKind = SIDE_V2_GRADIENT_SIZE.farthestCorner;
+    }
+    return result;
+  }
+  if (typeof descriptor !== 'string' || !descriptor.trim()) {
+    throw new RangeError(`style-record-v2-emit: ${label} must be a non-empty string or null`);
+  }
+  const tokens = splitValueTokens(descriptor.trim().toLowerCase());
+  let before = tokens;
+  let after = [];
+  const atIndex = tokens.indexOf('at');
+  if (atIndex !== -1) {
+    before = tokens.slice(0, atIndex);
+    after = tokens.slice(atIndex + 1);
+  } else if (kindType === 'conic') {
+    throw new RangeError(`style-record-v2-emit: conic gradient descriptor must be "at <position>" or null`);
+  }
+  result.center = gradientCenterFromTokens(after, resolved, ctx, label);
+  if (kindType === 'conic') {
+    if (before.length > 0) throw new RangeError('style-record-v2-emit: conic gradient descriptor has unexpected tokens before "at"');
+    return result;
+  }
+  let shape = null;
+  let sizeKind = SIDE_V2_GRADIENT_SIZE.unset;
+  const explicit = [];
+  const explicitIsPercent = [];
+  for (const token of before) {
+    const low = token.toLowerCase();
+    if (low === 'circle') { shape = SIDE_V2_GRADIENT_SHAPE.circle; continue; }
+    if (low === 'ellipse') { shape = SIDE_V2_GRADIENT_SHAPE.ellipse; continue; }
+    if (low === 'closest-side') { sizeKind = SIDE_V2_GRADIENT_SIZE.closestSide; continue; }
+    if (low === 'farthest-side') { sizeKind = SIDE_V2_GRADIENT_SIZE.farthestSide; continue; }
+    if (low === 'closest-corner') { sizeKind = SIDE_V2_GRADIENT_SIZE.closestCorner; continue; }
+    if (low === 'farthest-corner') { sizeKind = SIDE_V2_GRADIENT_SIZE.farthestCorner; continue; }
+    const parsed = parseLength(token);
+    if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} unknown token "${token}"`);
+    if (parsed.unit === 'calc') {
+      explicit.push({ value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px });
+      explicitIsPercent.push(false);
+    } else {
+      explicit.push(lengthFromUnitEnum(parsed.value, parsed.unit));
+      explicitIsPercent.push(parsed.unit === '%');
+    }
+  }
+  if (explicit.length > 2) throw new RangeError(`style-record-v2-emit: ${label} has more than 2 explicit sizes`);
+  if (shape === null) {
+    // CSS Images 3 §3.2.1: with <ending-shape> omitted, a single <length>
+    // size implies a circle; a single percentage or two sizes imply ellipse.
+    shape = explicit.length === 1 && explicitIsPercent[0] === false
+      ? SIDE_V2_GRADIENT_SHAPE.circle
+      : SIDE_V2_GRADIENT_SHAPE.ellipse;
+  }
+  result.shape = shape;
+  if (explicit.length > 0) {
+    result.sizeKind = SIDE_V2_GRADIENT_SIZE.explicit;
+    result.sizeX = explicit[0];
+    result.sizeY = explicit.length === 2 ? explicit[1] : unsetLength();
+  } else if (sizeKind === SIDE_V2_GRADIENT_SIZE.unset) {
+    sizeKind = SIDE_V2_GRADIENT_SIZE.farthestCorner;
+    result.sizeKind = sizeKind;
+  } else {
+    result.sizeKind = sizeKind;
+  }
+  return result;
+}
+
+function gradientStopOffset(stop, resolved, ctx, label) {
+  if (typeof stop.position === 'number' && Number.isFinite(stop.position)) {
+    return { value: stop.position * 100, unit: SIDE_V2_UNIT.percent };
+  }
+  if (stop.position !== null && stop.position !== undefined) {
+    throw new RangeError(`style-record-v2-emit: ${label} stop position must be a number or null`);
+  }
+  if (stop.length && typeof stop.length === 'object') {
+    const len = stop.length;
+    if (len.unit === 'calc') {
+      return { value: resolveUnresolvedCalc(len.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+    }
+    if (len.unit === 'ch') {
+      throw new RangeError(`style-record-v2-emit: ${label} stop length unit "ch" has no rev-0 length code`);
+    }
+    return lengthFromUnitEnum(len.value, len.unit);
+  }
+  return unsetLength();
+}
+
+function gradientRowFromParsed(gradient, resolved, ctx) {
+  if (!gradient || typeof gradient !== 'object') {
+    throw new TypeError('style-record-v2-emit: gradient must be a parsed gradient object');
+  }
+  const type = gradient.type;
+  const repeating = gradient.repeating === true;
+  let kind;
+  if (type === 'linear') kind = repeating ? SIDE_V2_GRADIENT_KIND.repeatingLinear : SIDE_V2_GRADIENT_KIND.linear;
+  else if (type === 'radial') kind = repeating ? SIDE_V2_GRADIENT_KIND.repeatingRadial : SIDE_V2_GRADIENT_KIND.radial;
+  else if (type === 'conic') kind = repeating ? SIDE_V2_GRADIENT_KIND.repeatingConic : SIDE_V2_GRADIENT_KIND.conic;
+  else throw new RangeError(`style-record-v2-emit: gradient type "${String(type)}" has no rev-0 kind`);
+
+  let angle = { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset };
+  if (gradient.angle !== null && gradient.angle !== undefined) {
+    if (typeof gradient.angle !== 'number' || !Number.isFinite(gradient.angle)) {
+      throw new RangeError('style-record-v2-emit: gradient angle must be a finite number');
+    }
+    angle = { value: gradient.angle, unit: SIDE_V2_ANGLE_UNIT.deg };
+  }
+  let center = { x: unsetLength(), y: unsetLength() };
+  let shape = SIDE_V2_GRADIENT_SHAPE.unset;
+  let sizeKind = SIDE_V2_GRADIENT_SIZE.unset;
+  let sizeX = unsetLength();
+  let sizeY = unsetLength();
+  if (type === 'linear') {
+    if (gradient.descriptor !== undefined && gradient.descriptor !== null) {
+      throw new RangeError('style-record-v2-emit: linear gradient carries an unexpected descriptor');
+    }
+  } else {
+    const parsed = parseGradientDescriptor(gradient.descriptor, type, resolved, ctx);
+    center = parsed.center;
+    shape = parsed.shape;
+    sizeKind = parsed.sizeKind;
+    sizeX = parsed.sizeX;
+    sizeY = parsed.sizeY;
+  }
+  if (!Array.isArray(gradient.stops) || gradient.stops.length === 0) {
+    throw new RangeError('style-record-v2-emit: gradient must carry at least one stop');
+  }
+  const stops = gradient.stops.map((stop, index) => ({
+    offset: gradientStopOffset(stop, resolved, ctx, `gradient stop ${index}`),
+    color: colorArray(stop.color, `gradient stop ${index} color`),
+  }));
+  return {
+    kind,
+    angle,
+    center,
+    end: { x: unsetLength(), y: unsetLength() },
+    shape,
+    sizeKind,
+    sizeX,
+    sizeY,
+    stops,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Shadows / transforms / clip-shapes / filters
+// ---------------------------------------------------------------------------
+
+function shadowLayerRow(layer, label) {
+  if (!layer || typeof layer !== 'object') {
+    throw new TypeError(`style-record-v2-emit: ${label} must be a shadow layer object`);
+  }
+  return {
+    offsetX: finiteNumber(layer.offsetX, `${label}.offsetX`),
+    offsetY: finiteNumber(layer.offsetY, `${label}.offsetY`),
+    blur: finiteNumber(layer.blur, `${label}.blur`),
+    spread: finiteNumber(layer.spread, `${label}.spread`),
+    color: colorArray(layer.color, `${label}.color`),
+    inset: layer.inset === true,
+  };
+}
+
+function shadowsRowFromLayers(target, layers, label) {
+  if (!Array.isArray(layers) || layers.length === 0) {
+    throw new RangeError(`style-record-v2-emit: ${label} must contain at least one layer`);
+  }
+  return {
+    target,
+    layers: layers.map((layer, index) => shadowLayerRow(layer, `${label}[${index}]`)),
+  };
+}
+
+function transformRowFromResolved(resolved, boxExtras, ctx) {
+  const record = resolved.transformRecord;
+  const origin = boxExtras && boxExtras.transformOrigin ? boxExtras.transformOrigin : null;
+  if (record === null && origin === null) return null;
+  let matrix;
+  let translatePercentX = 0;
+  let translatePercentY = 0;
+  if (record !== null && record !== undefined) {
+    if (Array.isArray(record) || ArrayBuffer.isView(record)) {
+      if (record.length !== 6) throw new RangeError('style-record-v2-emit: transform matrix must hold 6 values');
+      matrix = Array.from(record, (v, i) => finiteNumber(v, `transform.matrix[${i}]`));
+    } else {
+      const m = record.matrix;
+      if (!Array.isArray(m) || m.length !== 6) {
+        throw new RangeError('style-record-v2-emit: transform record.matrix must hold 6 values');
+      }
+      matrix = m.map((v, i) => finiteNumber(v, `transform.matrix[${i}]`));
+      const pctW = Array.isArray(record.pctW) ? record.pctW : [0, 0];
+      const pctH = Array.isArray(record.pctH) ? record.pctH : [0, 0];
+      const wx = finiteNumber(pctW[0] || 0, 'transform.pctW[0]');
+      const wy = finiteNumber(pctW[1] || 0, 'transform.pctW[1]');
+      const hx = finiteNumber(pctH[0] || 0, 'transform.pctH[0]');
+      const hy = finiteNumber(pctH[1] || 0, 'transform.pctH[1]');
+      if (wy !== 0 || hx !== 0) {
+        throw new RangeError('style-record-v2-emit: rotated/sheared percentage translate has no rev-0 transform row encoding');
+      }
+      translatePercentX = wx;
+      translatePercentY = hy;
+    }
+  } else {
+    matrix = [1, 0, 0, 1, 0, 0];
+  }
+  let originX = unsetLength();
+  let originY = unsetLength();
+  let originZ = unsetLength();
+  if (origin !== null) {
+    originX = lengthFromCssToken(origin.x, resolved, ctx, 'transformOrigin.x');
+    originY = lengthFromCssToken(origin.y, resolved, ctx, 'transformOrigin.y');
+    if (origin.z !== null && origin.z !== undefined) {
+      originZ = lengthFromCssToken(origin.z, resolved, ctx, 'transformOrigin.z');
+    }
+  }
+  return {
+    matrix,
+    originX,
+    originY,
+    originZ,
+    translatePercentX,
+    translatePercentY,
+    perspective: unsetLength(),
+  };
+}
+
+function clipShapeRowFromPath(shape, resolved, ctx) {
+  const refBox = ctx.refBox;
+  const row = {
+    kind: SIDE_V2_CLIP_KIND.polygon,
+    fillRule: SIDE_V2_FILL_RULE.unset,
+    points: [],
+    insetTop: unsetLength(),
+    insetRight: unsetLength(),
+    insetBottom: unsetLength(),
+    insetLeft: unsetLength(),
+    roundHorizontal: [],
+    roundVertical: [],
+    radius: unsetRadius(),
+    radiusX: unsetRadius(),
+    radiusY: unsetRadius(),
+    positionX: unsetAxis(),
+    positionY: unsetAxis(),
+    refBoxX: finiteNumber(refBox.x, 'refBox.x'),
+    refBoxY: finiteNumber(refBox.y, 'refBox.y'),
+    refBoxW: finiteNumber(refBox.w, 'refBox.w'),
+    refBoxH: finiteNumber(refBox.h, 'refBox.h'),
+  };
+  const type = shape.type;
+  if (type === 'polygon') {
+    row.kind = SIDE_V2_CLIP_KIND.polygon;
+    row.fillRule = shape.fillRule === 'evenodd' ? SIDE_V2_FILL_RULE.evenodd : SIDE_V2_FILL_RULE.nonzero;
+    if (!Array.isArray(shape.points)) throw new TypeError('style-record-v2-emit: polygon clipPath requires a points array');
+    row.points = shape.points.map((point, index) => ({
+      x: lengthFromClipToken(point.x, resolved, ctx, `clipPath.points[${index}].x`),
+      y: lengthFromClipToken(point.y, resolved, ctx, `clipPath.points[${index}].y`),
+    }));
+    return row;
+  }
+  if (type === 'inset') {
+    row.kind = SIDE_V2_CLIP_KIND.inset;
+    row.insetTop = lengthFromClipToken(shape.top, resolved, ctx, 'clipPath.top');
+    row.insetRight = lengthFromClipToken(shape.right, resolved, ctx, 'clipPath.right');
+    row.insetBottom = lengthFromClipToken(shape.bottom, resolved, ctx, 'clipPath.bottom');
+    row.insetLeft = lengthFromClipToken(shape.left, resolved, ctx, 'clipPath.left');
+    if (shape.round !== null && shape.round !== undefined) {
+      const horizontal = shape.round.horizontal;
+      if (!Array.isArray(horizontal) || horizontal.length !== 4) {
+        throw new TypeError('style-record-v2-emit: inset round.horizontal must hold 4 radii');
+      }
+      row.roundHorizontal = horizontal.map((item, i) => {
+        const len = lengthFromClipToken(item, resolved, ctx, `clipPath.round.horizontal[${i}]`);
+        if (len.value < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
+        return len;
+      });
+      if (shape.round.vertical === null || shape.round.vertical === undefined) {
+        row.roundVertical = [];
+      } else {
+        const vertical = shape.round.vertical;
+        if (!Array.isArray(vertical) || vertical.length !== 4) {
+          throw new TypeError('style-record-v2-emit: inset round.vertical must hold 4 radii');
+        }
+        row.roundVertical = vertical.map((item, i) => {
+          const len = lengthFromClipToken(item, resolved, ctx, `clipPath.round.vertical[${i}]`);
+          if (len.value < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
+          return len;
+        });
+      }
+    }
+    return row;
+  }
+  if (type === 'circle') {
+    row.kind = SIDE_V2_CLIP_KIND.circle;
+    row.radius = radiusFromItem(shape.radius, resolved, ctx, 'clipPath.radius');
+    row.positionX = axisFromClipPosition(shape.position && shape.position.x, resolved, ctx, 'clipPath.position.x');
+    row.positionY = axisFromClipPosition(shape.position && shape.position.y, resolved, ctx, 'clipPath.position.y');
+    return row;
+  }
+  if (type === 'ellipse') {
+    row.kind = SIDE_V2_CLIP_KIND.ellipse;
+    row.radiusX = radiusFromItem(shape.radiusX, resolved, ctx, 'clipPath.radiusX');
+    row.radiusY = radiusFromItem(shape.radiusY, resolved, ctx, 'clipPath.radiusY');
+    row.positionX = axisFromClipPosition(shape.position && shape.position.x, resolved, ctx, 'clipPath.position.x');
+    row.positionY = axisFromClipPosition(shape.position && shape.position.y, resolved, ctx, 'clipPath.position.y');
+    return row;
+  }
+  throw new RangeError(`style-record-v2-emit: clipPath type "${String(type)}" has no rev-0 clip kind`);
+}
+
+const FILTER_KIND_BY_TYPE = Object.freeze({
+  blur: SIDE_V2_FILTER_KIND.blur,
+  brightness: SIDE_V2_FILTER_KIND.brightness,
+  contrast: SIDE_V2_FILTER_KIND.contrast,
+  grayscale: SIDE_V2_FILTER_KIND.grayscale,
+  invert: SIDE_V2_FILTER_KIND.invert,
+  opacity: SIDE_V2_FILTER_KIND.opacity,
+  saturate: SIDE_V2_FILTER_KIND.saturate,
+  sepia: SIDE_V2_FILTER_KIND.sepia,
+  'hue-rotate': SIDE_V2_FILTER_KIND.hueRotate,
+  url: SIDE_V2_FILTER_KIND.url,
+  'drop-shadow': SIDE_V2_FILTER_KIND.dropShadow,
+});
+
+function filterRowFromChain(chain, state, label) {
+  if (!Array.isArray(chain) || chain.length === 0) return null;
+  const steps = chain.map((step, index) => {
+    const stepLabel = `${label}[${index}]`;
+    if (!step || typeof step !== 'object') throw new TypeError(`style-record-v2-emit: ${stepLabel} must be a filter step object`);
+    const kind = FILTER_KIND_BY_TYPE[step.type];
+    if (kind === undefined) throw new RangeError(`style-record-v2-emit: ${stepLabel} filter type "${String(step.type)}" has no rev-0 kind`);
+    const row = {
+      kind,
+      value: 0,
+      resourceId: 0,
+      shadowRef: 0,
+      offsetX: 0,
+      offsetY: 0,
+      blur: 0,
+      color: [0, 0, 0, 0],
+    };
+    if (step.type === 'url') {
+      row.resourceId = internId(state.resources, step.url, `${stepLabel}.url`);
+      return row;
+    }
+    if (step.type === 'drop-shadow') {
+      row.offsetX = finiteNumber(step.offsetX, `${stepLabel}.offsetX`);
+      row.offsetY = finiteNumber(step.offsetY, `${stepLabel}.offsetY`);
+      row.blur = finiteNumber(step.blur, `${stepLabel}.blur`);
+      if (row.blur < 0) throw new RangeError(`style-record-v2-emit: ${stepLabel}.blur must be non-negative`);
+      row.color = colorArray(step.color, `${stepLabel}.color`);
+      return row;
+    }
+    row.value = finiteNumber(step.value, `${stepLabel}.value`);
+    return row;
+  });
+  return { steps };
+}
+
+// ---------------------------------------------------------------------------
+// Background layers
+// ---------------------------------------------------------------------------
+
+function splitCssList(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parts = splitTopLevel(raw.trim(), ',').map((part) => part.trim());
+  if (parts.length === 0 || parts.some((part) => part === '')) return null;
+  return parts;
+}
+
+function backgroundSizeLayer(text, resolved, ctx, label) {
+  if (text === 'cover') return { sizeKind: SIDE_V2_BG_SIZE_KIND.cover, sizeX: unsetLength(), sizeY: unsetLength() };
+  if (text === 'contain') return { sizeKind: SIDE_V2_BG_SIZE_KIND.contain, sizeX: unsetLength(), sizeY: unsetLength() };
+  if (text === 'auto') return { sizeKind: SIDE_V2_BG_SIZE_KIND.auto, sizeX: unsetLength(), sizeY: unsetLength() };
+  const tokens = splitValueTokens(text);
+  if (tokens.length < 1 || tokens.length > 2) throw new RangeError(`style-record-v2-emit: ${label} background-size "${text}" is invalid`);
+  const sizeToken = (token, axis) => {
+    if (String(token).toLowerCase() === 'auto') return { value: 0, unit: SIDE_V2_UNIT.autoKeyword };
+    return lengthFromCssToken(token, resolved, ctx, `${label} background-size.${axis}`);
+  };
+  return {
+    sizeKind: SIDE_V2_BG_SIZE_KIND.explicit,
+    sizeX: sizeToken(tokens[0], 'x'),
+    sizeY: tokens.length === 2 ? sizeToken(tokens[1], 'y') : { value: 0, unit: SIDE_V2_UNIT.autoKeyword },
+  };
+}
+
+function backgroundPositionAxis(token, resolved, ctx, label) {
+  const low = String(token).trim().toLowerCase();
+  if (OWN.call(POSITION_KEYWORDS, low)) {
+    return { kind: 1, keyword: POSITION_KEYWORDS[low], unit: 0, value: 0 };
+  }
+  const len = lengthFromCssToken(token, resolved, ctx, label);
+  return { kind: 2, keyword: 0, unit: len.unit, value: len.value };
+}
+
+function backgroundPositionLayer(text, resolved, ctx, label) {
+  const tokens = splitValueTokens(text);
+  if (tokens.length === 0) throw new RangeError(`style-record-v2-emit: ${label} background-position is empty`);
+  if (tokens.length <= 2) {
+    const xToken = tokens[0];
+    const yToken = tokens.length === 2 ? tokens[1] : 'center';
+    return {
+      positionX: backgroundPositionAxis(xToken, resolved, ctx, `${label} background-position.x`),
+      positionY: backgroundPositionAxis(yToken, resolved, ctx, `${label} background-position.y`),
+    };
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} 3/4-value background-position has no rev-0 axisPosition encoding ("${text}")`);
+}
+
+const BG_REPEAT_CODE = Object.freeze({
+  repeat: SIDE_V2_BG_REPEAT.repeat,
+  'no-repeat': SIDE_V2_BG_REPEAT.noRepeat,
+  space: SIDE_V2_BG_REPEAT.space,
+  round: SIDE_V2_BG_REPEAT.round,
+});
+
+function backgroundRepeatLayer(text, label) {
+  const tokens = String(text).trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 1) {
+    const t = tokens[0];
+    if (t === 'repeat-x') return { repeatX: SIDE_V2_BG_REPEAT.repeat, repeatY: SIDE_V2_BG_REPEAT.noRepeat };
+    if (t === 'repeat-y') return { repeatX: SIDE_V2_BG_REPEAT.noRepeat, repeatY: SIDE_V2_BG_REPEAT.repeat };
+    const code = BG_REPEAT_CODE[t];
+    if (code === undefined) throw new RangeError(`style-record-v2-emit: ${label} background-repeat "${text}" is invalid`);
+    return { repeatX: code, repeatY: code };
+  }
+  if (tokens.length === 2) {
+    const x = BG_REPEAT_CODE[tokens[0]];
+    const y = BG_REPEAT_CODE[tokens[1]];
+    if (x === undefined || y === undefined) throw new RangeError(`style-record-v2-emit: ${label} background-repeat "${text}" is invalid`);
+    return { repeatX: x, repeatY: y };
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} background-repeat "${text}" is invalid`);
+}
+
+const BG_CLIP_CODE = Object.freeze({
+  'border-box': SIDE_V2_BG_CLIP.borderBox,
+  'padding-box': SIDE_V2_BG_CLIP.paddingBox,
+  'content-box': SIDE_V2_BG_CLIP.contentBox,
+  text: SIDE_V2_BG_CLIP.text,
+});
+
+const BG_ORIGIN_CODE = Object.freeze({
+  'border-box': SIDE_V2_BG_ORIGIN.borderBox,
+  'padding-box': SIDE_V2_BG_ORIGIN.paddingBox,
+  'content-box': SIDE_V2_BG_ORIGIN.contentBox,
+});
+
+const BG_ATTACHMENT_CODE = Object.freeze({
+  scroll: SIDE_V2_BG_ATTACHMENT.scroll,
+  fixed: SIDE_V2_BG_ATTACHMENT.fixed,
+  local: SIDE_V2_BG_ATTACHMENT.local,
+});
+
+function backgroundKeywordList(raw, codeMap, fallback, label) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parts = splitTopLevel(raw.trim(), ',').map((p) => p.trim().toLowerCase());
+  if (parts.some((p) => !OWN.call(codeMap, p))) {
+    throw new RangeError(`style-record-v2-emit: ${label} keyword list "${raw}" has no rev-0 code`);
+  }
+  return parts.map((p) => (codeMap ? codeMap[p] : fallback));
+}
+
+function normalizeBackgroundSizeLayers(resolved) {
+  const raw = resolved.background ? resolved.background.size : null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  if (raw.trim().toLowerCase() === 'initial' || raw.trim().toLowerCase() === 'unset') return null;
+  const canonical = parseBackgroundSize(raw);
+  if (canonical === null) return null;
+  return splitCssList(canonical);
+}
+
+function normalizeBackgroundPositionLayers(resolved) {
+  const raw = resolved.background ? resolved.background.position : null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'initial' || lower === 'unset') return null;
+  const canonical = parseBackgroundPosition(raw);
+  if (canonical === null) return null;
+  return splitCssList(canonical);
+}
+
+function layerValue(list, index, fallback) {
+  if (!list || list.length === 0) return fallback;
+  return list[index % list.length];
+}
+
+function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds, ctx) {
+  if (!Array.isArray(layers) || layers.length === 0) return { rowId: 0, gradientIds: [], imageIds: [] };
+  const boxExtras = resolved.boxExtras;
+  const sizeList = normalizeBackgroundSizeLayers(resolved);
+  const positionList = normalizeBackgroundPositionLayers(resolved);
+  const repeatList = splitCssList(resolved.background && typeof resolved.background.repeat === 'string' ? resolved.background.repeat : '');
+  const clipRawList = splitCssList(resolved.background && typeof resolved.background.clip === 'string' ? resolved.background.clip : '');
+  const originList = splitCssList(resolved.background && typeof resolved.background.origin === 'string' ? resolved.background.origin : '');
+  const attachmentList = splitCssList(resolved.background && typeof resolved.background.attachment === 'string' ? resolved.background.attachment : '');
+  const boxClipFallback = boxExtras && typeof boxExtras.backgroundClip === 'string' ? boxExtras.backgroundClip : 'border-box';
+
+  const gradientIds = [];
+  const imageIds = [];
+  const rowLayers = layers.map((layer, index) => {
+    const layerLabel = `backgroundLayers[${index}]`;
+    if (!layer || typeof layer !== 'object') {
+      throw new TypeError(`style-record-v2-emit: ${layerLabel} must be an object`);
+    }
+    let kind;
+    let gradientRef = 0;
+    let imageRef = 0;
+    if (layer.type === 'gradient') {
+      kind = SIDE_V2_BG_LAYER_KIND.gradient;
+      const gradientRow = gradientRowFromParsed(layer.gradient, resolved, ctx);
+      gradientRef = addSideRow(tables, 'gradients', gradientRow);
+      gradientIds.push(gradientRef);
+    } else if (layer.type === 'url') {
+      kind = SIDE_V2_BG_LAYER_KIND.image;
+      let id = layerImageIds[index] || 0;
+      if (id === 0) {
+        const row = {
+          resourceId: internId(state.resources, layer.url, `${layerLabel}.url`),
+          intrinsicWidth: 0,
+          intrinsicHeight: 0,
+          objectFit: SIDE_V2_OBJECT_FIT.unset,
+          objectPositionX: unsetAxis(),
+          objectPositionY: unsetAxis(),
+        };
+        id = addSideRow(tables, 'images', row);
+        layerImageIds[index] = id;
+      }
+      imageRef = id;
+    } else {
+      throw new RangeError(`style-record-v2-emit: ${layerLabel} layer type "${String(layer.type)}" has no rev-0 bg layer kind`);
+    }
+    const sizeText = sizeList ? sizeList[index % sizeList.length] : 'auto';
+    const size = backgroundSizeLayer(sizeText, resolved, ctx, layerLabel);
+    const positionText = positionList ? positionList[index % positionList.length] : '0% 0%';
+    const position = backgroundPositionLayer(positionText, resolved, ctx, layerLabel);
+    const repeatText = repeatList ? repeatList[index % repeatList.length] : 'repeat';
+    const repeat = backgroundRepeatLayer(repeatText, layerLabel);
+    const clipText = clipRawList ? clipRawList[index % clipRawList.length] : boxClipFallback;
+    const clipLow = String(clipText).trim().toLowerCase();
+    const clipCode = OWN.call(BG_CLIP_CODE, clipLow) ? BG_CLIP_CODE[clipLow] : BG_CLIP_CODE[boxClipFallback];
+    if (clipCode === undefined) throw new RangeError(`style-record-v2-emit: ${layerLabel} background-clip "${clipText}" has no rev-0 code`);
+    const originText = originList ? originList[index % originList.length] : 'padding-box';
+    const originLow = String(originText).trim().toLowerCase();
+    if (!OWN.call(BG_ORIGIN_CODE, originLow)) throw new RangeError(`style-record-v2-emit: ${layerLabel} background-origin "${originText}" has no rev-0 code`);
+    const attachmentText = attachmentList ? attachmentList[index % attachmentList.length] : 'scroll';
+    const attachmentLow = String(attachmentText).trim().toLowerCase();
+    if (!OWN.call(BG_ATTACHMENT_CODE, attachmentLow)) throw new RangeError(`style-record-v2-emit: ${layerLabel} background-attachment "${attachmentText}" has no rev-0 code`);
+    return {
+      kind,
+      color: [0, 0, 0, 0],
+      gradientRef,
+      imageRef,
+      sizeKind: size.sizeKind,
+      sizeX: size.sizeX,
+      sizeY: size.sizeY,
+      positionX: position.positionX,
+      positionY: position.positionY,
+      repeatX: repeat.repeatX,
+      repeatY: repeat.repeatY,
+      clip: clipCode,
+      origin: BG_ORIGIN_CODE[originLow],
+      attachment: BG_ATTACHMENT_CODE[attachmentLow],
+    };
+  });
+  const rowId = addSideRow(tables, 'backgroundLayers', { layers: rowLayers });
+  return { rowId, gradientIds, imageIds };
+}
+
+// ---------------------------------------------------------------------------
+// Grid tracks
+// ---------------------------------------------------------------------------
+
+function trackLengthValue(track, resolved, ctx, label) {
+  if (track.unit === 'calc') {
+    if (typeof track.expression !== 'string') throw new RangeError(`style-record-v2-emit: ${label} calc track lacks expression`);
+    return { value: resolveUnresolvedCalc(track.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+  }
+  if (track.unit === 'ch') throw new RangeError(`style-record-v2-emit: ${label} track unit "ch" has no rev-0 length code`);
+  return lengthFromUnitEnum(track.value, track.unit);
+}
+
+function trackNodeFromGolden(track, resolved, ctx, state, label) {
+  if (!track || typeof track !== 'object') throw new TypeError(`style-record-v2-emit: ${label} must be a track object`);
+  const node = {
+    kind: SIDE_V2_GRID_TRACK_KIND.auto,
+    unit: 0,
+    value: 0,
+    countKind: 0,
+    count: 0,
+    min: null,
+    max: null,
+    fitValue: null,
+    tracks: [],
+    nameIds: [],
+  };
+  switch (track.type) {
+    case 'auto': node.kind = SIDE_V2_GRID_TRACK_KIND.auto; return node;
+    case 'min-content': node.kind = SIDE_V2_GRID_TRACK_KIND.minContent; return node;
+    case 'max-content': node.kind = SIDE_V2_GRID_TRACK_KIND.maxContent; return node;
+    case 'length': {
+      node.kind = SIDE_V2_GRID_TRACK_KIND.length;
+      const len = trackLengthValue(track, resolved, ctx, label);
+      if (len.value < 0) throw new RangeError(`style-record-v2-emit: ${label} length track must be non-negative`);
+      if (len.unit === SIDE_V2_UNIT.unset) throw new RangeError(`style-record-v2-emit: ${label} length track needs a unit`);
+      node.unit = len.unit;
+      node.value = len.value;
+      return node;
+    }
+    case 'fr': {
+      const value = finiteNumber(track.value, `${label}.value`);
+      if (value < 0) throw new RangeError(`style-record-v2-emit: ${label} fr track must be non-negative`);
+      node.kind = SIDE_V2_GRID_TRACK_KIND.fr;
+      node.value = value;
+      return node;
+    }
+    case 'minmax': {
+      node.kind = SIDE_V2_GRID_TRACK_KIND.minmax;
+      node.min = trackNodeFromGolden(track.min, resolved, ctx, state, `${label}.min`);
+      node.max = trackNodeFromGolden(track.max, resolved, ctx, state, `${label}.max`);
+      return node;
+    }
+    case 'fit-content': {
+      node.kind = SIDE_V2_GRID_TRACK_KIND.fitContent;
+      node.fitValue = trackNodeFromGolden(track.value, resolved, ctx, state, `${label}.fitValue`);
+      if (node.fitValue.kind !== SIDE_V2_GRID_TRACK_KIND.length) {
+        throw new RangeError(`style-record-v2-emit: ${label}.fitValue must be a length track`);
+      }
+      return node;
+    }
+    case 'repeat': {
+      node.kind = SIDE_V2_GRID_TRACK_KIND.repeat;
+      if (typeof track.count === 'number') {
+        if (!Number.isInteger(track.count) || track.count < 1) throw new RangeError(`style-record-v2-emit: ${label}.count must be an integer >= 1`);
+        node.countKind = SIDE_V2_GRID_REPEAT_KIND.integer;
+        node.count = track.count;
+      } else if (track.count === 'auto-fill') {
+        node.countKind = SIDE_V2_GRID_REPEAT_KIND.autoFill;
+        node.count = 0;
+      } else if (track.count === 'auto-fit') {
+        node.countKind = SIDE_V2_GRID_REPEAT_KIND.autoFit;
+        node.count = 0;
+      } else {
+        throw new RangeError(`style-record-v2-emit: ${label}.count "${String(track.count)}" has no rev-0 repeat kind`);
+      }
+      if (!Array.isArray(track.tracks) || track.tracks.length === 0) {
+        throw new RangeError(`style-record-v2-emit: ${label}.tracks must be non-empty for repeat`);
+      }
+      node.tracks = track.tracks.map((child, i) => trackNodeFromGolden(child, resolved, ctx, state, `${label}.tracks[${i}]`));
+      return node;
+    }
+    case 'line-names': {
+      node.kind = SIDE_V2_GRID_TRACK_KIND.lineNames;
+      if (!Array.isArray(track.names) || track.names.length === 0) {
+        throw new RangeError(`style-record-v2-emit: ${label}.names must be non-empty for line-names`);
+      }
+      node.nameIds = track.names.map((name) => internId(state.gridLineNames, name, `${label}.names`));
+      return node;
+    }
+    default:
+      throw new RangeError(`style-record-v2-emit: ${label} track type "${String(track.type)}" has no rev-0 track kind`);
+  }
+}
+
+function gridTracksRowFromStyle(gridStyle, resolved, ctx, state) {
+  if (!gridStyle) return null;
+  const columns = Array.isArray(gridStyle.templateColumns) ? gridStyle.templateColumns : [];
+  const rows = Array.isArray(gridStyle.templateRows) ? gridStyle.templateRows : [];
+  if (columns.length > 0 && rows.length > 0) {
+    throw new RangeError('style-record-v2-emit: gridTracks ref word 115 addresses one row; a node with both template columns and template rows has no rev-0 encoding');
+  }
+  if (columns.length > 0) {
+    return { axis: SIDE_V2_GRID_AXIS.columns, tracks: columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`)) };
+  }
+  if (rows.length > 0) {
+    return { axis: SIDE_V2_GRID_AXIS.rows, tracks: rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`)) };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Animations / transitions
+// ---------------------------------------------------------------------------
+
+const EASING_KEYWORD_BY_TOKEN = Object.freeze({
+  linear: SIDE_V2_EASING_KEYWORD.linear,
+  ease: SIDE_V2_EASING_KEYWORD.ease,
+  'ease-in': SIDE_V2_EASING_KEYWORD.easeIn,
+  'ease-out': SIDE_V2_EASING_KEYWORD.easeOut,
+  'ease-in-out': SIDE_V2_EASING_KEYWORD.easeInOut,
+  'step-start': SIDE_V2_EASING_KEYWORD.stepStart,
+  'step-end': SIDE_V2_EASING_KEYWORD.stepEnd,
+});
+
+const STEPS_POSITION_BY_TOKEN = Object.freeze({
+  'jump-start': SIDE_V2_STEPS_POSITION.jumpStart,
+  'jump-end': SIDE_V2_STEPS_POSITION.jumpEnd,
+  'jump-none': SIDE_V2_STEPS_POSITION.jumpNone,
+  'jump-both': SIDE_V2_STEPS_POSITION.jumpBoth,
+  start: SIDE_V2_STEPS_POSITION.start,
+  end: SIDE_V2_STEPS_POSITION.end,
+});
+
+const DIRECTIONS = Object.freeze({
+  normal: SIDE_V2_ANIMATION_DIRECTION.normal,
+  reverse: SIDE_V2_ANIMATION_DIRECTION.reverse,
+  alternate: SIDE_V2_ANIMATION_DIRECTION.alternate,
+  'alternate-reverse': SIDE_V2_ANIMATION_DIRECTION.alternateReverse,
+});
+
+const FILL_MODES = Object.freeze({
+  none: SIDE_V2_FILL_MODE.none,
+  forwards: SIDE_V2_FILL_MODE.forwards,
+  backwards: SIDE_V2_FILL_MODE.backwards,
+  both: SIDE_V2_FILL_MODE.both,
+});
+
+const PLAY_STATES = Object.freeze({
+  running: SIDE_V2_PLAY_STATE.running,
+  paused: SIDE_V2_PLAY_STATE.paused,
+});
+
+function easingRow(timingFunction) {
+  if (typeof timingFunction !== 'string' || !timingFunction.trim()) {
+    throw new TypeError('style-record-v2-emit: easing timing function must be a string');
+  }
+  const token = timingFunction.trim();
+  const low = token.toLowerCase();
+  const base = {
+    easingKind: SIDE_V2_EASING_KIND.unset,
+    easingKeyword: 0,
+    bezierX1: 0,
+    bezierY1: 0,
+    bezierX2: 0,
+    bezierY2: 0,
+    stepsCount: 0,
+    stepsPosition: 0,
+    easingStops: [],
+  };
+  if (OWN.call(EASING_KEYWORD_BY_TOKEN, low)) {
+    base.easingKind = SIDE_V2_EASING_KIND.keyword;
+    base.easingKeyword = EASING_KEYWORD_BY_TOKEN[low];
+    return base;
+  }
+  if (low.startsWith('cubic-bezier(') && low.endsWith(')')) {
+    const parts = token.slice(token.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length !== 4) throw new RangeError(`style-record-v2-emit: cubic-bezier("${token}") needs 4 numbers`);
+    const nums = parts.map((p) => {
+      const n = Number(p);
+      if (!Number.isFinite(n)) throw new RangeError(`style-record-v2-emit: cubic-bezier("${token}") has non-numeric argument`);
+      return n;
+    });
+    if (nums[0] < 0 || nums[0] > 1 || nums[2] < 0 || nums[2] > 1) {
+      throw new RangeError(`style-record-v2-emit: cubic-bezier("${token}") x arguments must be in [0, 1]`);
+    }
+    base.easingKind = SIDE_V2_EASING_KIND.cubicBezier;
+    base.bezierX1 = nums[0];
+    base.bezierY1 = nums[1];
+    base.bezierX2 = nums[2];
+    base.bezierY2 = nums[3];
+    return base;
+  }
+  if (low.startsWith('steps(') && low.endsWith(')')) {
+    const parts = token.slice(token.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length < 1 || parts.length > 2) throw new RangeError(`style-record-v2-emit: steps("${token}") is invalid`);
+    const count = Number(parts[0]);
+    if (!Number.isInteger(count) || count < 1) throw new RangeError(`style-record-v2-emit: steps("${token}") count must be an integer >= 1`);
+    const posToken = parts.length === 2 ? parts[1].toLowerCase() : 'end';
+    const posCode = STEPS_POSITION_BY_TOKEN[posToken];
+    if (posCode === undefined) throw new RangeError(`style-record-v2-emit: steps("${token}") position "${posToken}" has no rev-0 code`);
+    if (posCode === SIDE_V2_STEPS_POSITION.jumpNone && count < 2) {
+      throw new RangeError(`style-record-v2-emit: steps("${token}") jump-none requires count >= 2`);
+    }
+    base.easingKind = SIDE_V2_EASING_KIND.steps;
+    base.stepsCount = count;
+    base.stepsPosition = posCode;
+    return base;
+  }
+  throw new RangeError(`style-record-v2-emit: easing "${token}" has no rev-0 encoding`);
+}
+
+function animationEntryFromGolden(rec, state, label) {
+  if (rec.name === null || rec.name === undefined) {
+    throw new RangeError(`style-record-v2-emit: ${label} animation entry with no keyframes name has no rev-0 encoding (keyframesRef must be non-zero)`);
+  }
+  const easing = easingRow(rec.timingFunction);
+  const direction = DIRECTIONS[String(rec.direction).toLowerCase()];
+  const fillMode = FILL_MODES[String(rec.fillMode).toLowerCase()];
+  const playState = PLAY_STATES[String(rec.playState).toLowerCase()];
+  if (direction === undefined || fillMode === undefined || playState === undefined) {
+    throw new RangeError(`style-record-v2-emit: ${label} animation keyword has no rev-0 code`);
+  }
+  const inverse = rec.iterationCount === 'infinite';
+  const iterationCount = inverse ? 0 : finiteNumber(Number(rec.iterationCount), `${label}.iterationCount`);
+  if (!inverse && !(iterationCount > 0)) {
+    throw new RangeError(`style-record-v2-emit: ${label}.iterationCount must be positive or infinite`);
+  }
+  return {
+    entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.animation,
+    keyframesRef: internId(state.keyframes, rec.name, `${label}.name`),
+    propertyId: 0,
+    duration: finiteNumber(Number(rec.duration), `${label}.duration`),
+    delay: finiteNumber(Number(rec.delay), `${label}.delay`),
+    easingKind: easing.easingKind,
+    easingKeyword: easing.easingKeyword,
+    bezierX1: easing.bezierX1,
+    bezierY1: easing.bezierY1,
+    bezierX2: easing.bezierX2,
+    bezierY2: easing.bezierY2,
+    stepsCount: easing.stepsCount,
+    stepsPosition: easing.stepsPosition,
+    iterationKind: inverse ? SIDE_V2_ITERATION_KIND.infinite : SIDE_V2_ITERATION_KIND.finite,
+    iterationCount,
+    direction,
+    fillMode,
+    playState,
+    easingStops: easing.easingStops,
+  };
+}
+
+function transitionEntryFromGolden(rec, state, label) {
+  const easing = easingRow(rec.timingFunction);
+  if (easing.easingKind === SIDE_V2_EASING_KIND.steps) {
+    throw new RangeError(`style-record-v2-emit: ${label} transition steps() easing has no rev-0 encoding (transition stepsCount must be 0)`);
+  }
+  return {
+    entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.transition,
+    keyframesRef: 0,
+    propertyId: internId(state.properties, String(rec.property), `${label}.property`),
+    duration: finiteNumber(Number(rec.duration), `${label}.duration`),
+    delay: finiteNumber(Number(rec.delay), `${label}.delay`),
+    easingKind: easing.easingKind,
+    easingKeyword: easing.easingKeyword,
+    bezierX1: easing.bezierX1,
+    bezierY1: easing.bezierY1,
+    bezierX2: easing.bezierX2,
+    bezierY2: easing.bezierY2,
+    stepsCount: 0,
+    stepsPosition: 0,
+    iterationKind: SIDE_V2_ITERATION_KIND.unset,
+    iterationCount: 0,
+    direction: SIDE_V2_ANIMATION_DIRECTION.unset,
+    fillMode: SIDE_V2_FILL_MODE.unset,
+    playState: SIDE_V2_PLAY_STATE.unset,
+    easingStops: [],
+  };
+}
+
+function animationsRowFromStyle(animationStyle, state) {
+  if (!animationStyle) return null;
+  const entries = [];
+  if (animationStyle.animations !== null && animationStyle.animations !== undefined) {
+    const list = Array.isArray(animationStyle.animations) ? animationStyle.animations : [animationStyle.animations];
+    list.forEach((rec, i) => entries.push(animationEntryFromGolden(rec, state, `animations[${i}]`)));
+  }
+  if (animationStyle.transitions !== null && animationStyle.transitions !== undefined) {
+    const list = Array.isArray(animationStyle.transitions) ? animationStyle.transitions : [animationStyle.transitions];
+    list.forEach((rec, i) => entries.push(transitionEntryFromGolden(rec, state, `transitions[${i}]`)));
+  }
+  if (entries.length === 0) return null;
+  return { entries };
+}
+
+// ---------------------------------------------------------------------------
+// Text extras / table styles / images
+// ---------------------------------------------------------------------------
+
+const FONT_VARIANT_NUMERIC_BIT_BY_KEYWORD = Object.freeze({
+  normal: SIDE_V2_FONT_VARIANT_NUMERIC_BITS.normal,
+  'lining-nums': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.liningNums,
+  'oldstyle-nums': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.oldstyleNums,
+  'proportional-nums': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.proportionalNums,
+  'tabular-nums': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.tabularNums,
+  'diagonal-fractions': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.diagonalFractions,
+  'stacked-fractions': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.stackedFractions,
+  ordinal: SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal,
+  'slashed-zero': SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero,
+});
+
+function fontVariantNumericMask(keywords, label) {
+  if (!Array.isArray(keywords) || keywords.length === 0) return 0;
+  let mask = 0;
+  for (const keyword of keywords) {
+    const bit = FONT_VARIANT_NUMERIC_BIT_BY_KEYWORD[keyword];
+    if (bit === undefined) throw new RangeError(`style-record-v2-emit: ${label} keyword "${String(keyword)}" has no rev-0 mask bit`);
+    mask |= bit;
+  }
+  return mask >>> 0;
+}
+
+const FONT_STYLE_CODE = Object.freeze({
+  normal: SIDE_V2_FONT_STYLE.normal,
+  italic: SIDE_V2_FONT_STYLE.italic,
+  oblique: SIDE_V2_FONT_STYLE.oblique,
+});
+
+const WORD_BREAK_CODE = Object.freeze({
+  normal: SIDE_V2_WORD_BREAK.normal,
+  'break-all': SIDE_V2_WORD_BREAK.breakAll,
+  'keep-all': SIDE_V2_WORD_BREAK.keepAll,
+  'break-word': SIDE_V2_WORD_BREAK.breakWord,
+});
+
+const OVERFLOW_WRAP_CODE = Object.freeze({
+  normal: SIDE_V2_OVERFLOW_WRAP.normal,
+  'break-word': SIDE_V2_OVERFLOW_WRAP.breakWord,
+  anywhere: SIDE_V2_OVERFLOW_WRAP.anywhere,
+});
+
+function whiteSpaceCode(keyword, label) {
+  const code = STYLE_V2_ENUM.whiteSpace[keyword];
+  if (code === undefined) throw new RangeError(`style-record-v2-emit: ${label} white-space keyword "${String(keyword)}" has no rev-0 code`);
+  return code;
+}
+
+function textExtrasRowFromResolved(resolved, state, fallbackWhiteSpace) {
+  const boxExtras = resolved.boxExtras;
+  if (boxExtras === null && (resolved.fontFamily === null || resolved.fontFamily === undefined)) return null;
+  const extras = boxExtras || {};
+  const stroke = extras.textStroke && typeof extras.textStroke === 'object' ? extras.textStroke : null;
+  const fill = Array.isArray(extras.textFillColor) ? extras.textFillColor : null;
+  const fvn = Array.isArray(extras.fontVariantNumeric) ? extras.fontVariantNumeric : ['normal'];
+  const fontStyleKeyword = typeof extras.fontStyle === 'string' ? extras.fontStyle : 'normal';
+  const fontStyle = FONT_STYLE_CODE[fontStyleKeyword];
+  if (fontStyle === undefined) throw new RangeError(`style-record-v2-emit: font-style "${fontStyleKeyword}" has no rev-0 code`);
+  const wsKeyword = typeof extras.whiteSpace === 'string' ? extras.whiteSpace : fallbackWhiteSpace;
+  const wbKeyword = typeof extras.wordBreak === 'string' ? extras.wordBreak : 'normal';
+  const owKeyword = typeof extras.overflowWrap === 'string' ? extras.overflowWrap : 'normal';
+  const wb = WORD_BREAK_CODE[wbKeyword];
+  const ow = OVERFLOW_WRAP_CODE[owKeyword];
+  if (wb === undefined) throw new RangeError(`style-record-v2-emit: word-break "${wbKeyword}" has no rev-0 code`);
+  if (ow === undefined) throw new RangeError(`style-record-v2-emit: overflow-wrap "${owKeyword}" has no rev-0 code`);
+  return {
+    hasTextStroke: stroke !== null,
+    textStrokeWidth: stroke !== null ? nonNegativeNumber(stroke.width, 'textStroke.width') : 0,
+    textStrokeColor: stroke !== null ? colorArray(stroke.color, 'textStroke.color') : [0, 0, 0, 0],
+    hasTextFillColor: fill !== null,
+    textFillColor: fill !== null ? colorArrayFromTuple(fill, 'textFillColor') : [0, 0, 0, 0],
+    fontVariantNumericMask: fontVariantNumericMask(fvn, 'fontVariantNumeric'),
+    fontFamilyId: resolved.fontFamily !== null && resolved.fontFamily !== undefined
+      ? internId(state.fontFamilies, resolved.fontFamily, 'fontFamily')
+      : 0,
+    fontStyle,
+    whiteSpace: whiteSpaceCode(wsKeyword, 'textExtras.whiteSpace'),
+    wordBreak: wb,
+    overflowWrap: ow,
+  };
+}
+
+function nonNegativeNumber(value, label) {
+  const n = finiteNumber(value, label);
+  if (n < 0) throw new RangeError(`style-record-v2-emit: ${label} must be non-negative`);
+  return n;
+}
+
+const TABLE_LAYOUT_CODE = Object.freeze({
+  auto: SIDE_V2_TABLE_LAYOUT.auto,
+  fixed: SIDE_V2_TABLE_LAYOUT.fixed,
+});
+const BORDER_COLLAPSE_CODE = Object.freeze({
+  separate: SIDE_V2_BORDER_COLLAPSE.separate,
+  collapse: SIDE_V2_BORDER_COLLAPSE.collapse,
+});
+const CAPTION_SIDE_CODE = Object.freeze({
+  top: SIDE_V2_CAPTION_SIDE.top,
+  bottom: SIDE_V2_CAPTION_SIDE.bottom,
+});
+const EMPTY_CELLS_CODE = Object.freeze({
+  show: SIDE_V2_EMPTY_CELLS.show,
+  hide: SIDE_V2_EMPTY_CELLS.hide,
+});
+
+function tableStylesRowFromStyle(tableStyle, resolved, ctx) {
+  if (!tableStyle) return null;
+  const tableLayout = TABLE_LAYOUT_CODE[tableStyle.tableLayout];
+  const borderCollapse = BORDER_COLLAPSE_CODE[tableStyle.borderCollapse];
+  const captionSide = CAPTION_SIDE_CODE[tableStyle.captionSide];
+  const emptyCells = EMPTY_CELLS_CODE[tableStyle.emptyCells];
+  if (tableLayout === undefined) throw new RangeError(`style-record-v2-emit: table-layout "${String(tableStyle.tableLayout)}" has no rev-0 code`);
+  if (borderCollapse === undefined) throw new RangeError(`style-record-v2-emit: border-collapse "${String(tableStyle.borderCollapse)}" has no rev-0 code`);
+  if (captionSide === undefined) throw new RangeError(`style-record-v2-emit: caption-side "${String(tableStyle.captionSide)}" has no rev-0 code (rev-0 enum is top/bottom)`);
+  if (emptyCells === undefined) throw new RangeError(`style-record-v2-emit: empty-cells "${String(tableStyle.emptyCells)}" has no rev-0 code`);
+  const spacingText = typeof tableStyle.borderSpacing === 'string' ? tableStyle.borderSpacing.trim() : '';
+  const tokens = spacingText ? splitValueTokens(spacingText) : [];
+  if (tokens.length < 1 || tokens.length > 2) {
+    throw new RangeError(`style-record-v2-emit: border-spacing "${String(tableStyle.borderSpacing)}" must hold 1-2 lengths`);
+  }
+  const x = lengthFromCssToken(tokens[0], resolved, ctx, 'borderSpacing.x');
+  if (x.unit === SIDE_V2_UNIT.percent || x.value < 0) {
+    throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent`);
+  }
+  let y = unsetLength();
+  if (tokens.length === 2) {
+    y = lengthFromCssToken(tokens[1], resolved, ctx, 'borderSpacing.y');
+    if (y.unit === SIDE_V2_UNIT.percent || y.value < 0) {
+      throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent`);
+    }
+  }
+  return {
+    tableLayout,
+    borderCollapse,
+    borderSpacingX: x,
+    borderSpacingY: y,
+    borderSpacingCount: tokens.length,
+    captionSide,
+    emptyCells,
+  };
+}
+
+const OBJECT_FIT_CODE = Object.freeze({
+  fill: SIDE_V2_OBJECT_FIT.fill,
+  contain: SIDE_V2_OBJECT_FIT.contain,
+  cover: SIDE_V2_OBJECT_FIT.cover,
+  none: SIDE_V2_OBJECT_FIT.none,
+  'scale-down': SIDE_V2_OBJECT_FIT.scaleDown,
+});
+
+function objectFitCode(keyword) {
+  const code = OBJECT_FIT_CODE[keyword];
+  if (code === undefined) throw new RangeError(`style-record-v2-emit: object-fit "${String(keyword)}" has no rev-0 code`);
+  return code;
+}
+
+function objectPositionAxes(text, resolved, ctx) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return { x: unsetAxis(), y: unsetAxis() };
+  }
+  const tokens = splitValueTokens(text.trim().toLowerCase());
+  if (tokens.length !== 2) {
+    throw new RangeError(`style-record-v2-emit: object-position "${text}" must normalize to 2 tokens`);
+  }
+  return {
+    x: backgroundPositionAxis(tokens[0], resolved, ctx, 'objectPosition.x'),
+    y: backgroundPositionAxis(tokens[1], resolved, ctx, 'objectPosition.y'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layout field builder (words 0..85 inputs for encodeStyleRecordV2)
+// ---------------------------------------------------------------------------
+
+function flexBasisToFieldInput(flexBasis) {
+  if (flexBasis === null || flexBasis === undefined) return undefined;
+  if (typeof flexBasis === 'number') return finiteNumber(flexBasis, 'flexBasis');
+  if (typeof flexBasis === 'string') {
+    if (flexBasis === 'auto') return 'auto';
+    throw new RangeError(`style-record-v2-emit: flex-basis "${flexBasis}" has no rev-0 length encoding`);
+  }
+  if (typeof flexBasis === 'object') {
+    if (flexBasis.unit === 'calc') {
+      throw new RangeError('style-record-v2-emit: unresolved calc() flex-basis has no rev-0 length encoding');
+    }
+    if (flexBasis.unit === 'px') return finiteNumber(flexBasis.value, 'flexBasis');
+    if (flexBasis.unit === '%') return { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: '%' };
+    if (['em', 'rem', 'vw', 'vh'].includes(flexBasis.unit)) {
+      return { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: flexBasis.unit };
+    }
+    throw new RangeError(`style-record-v2-emit: flex-basis unit "${String(flexBasis.unit)}" has no rev-0 encoding`);
+  }
+  throw new TypeError('style-record-v2-emit: unsupported flexBasis value');
+}
+
+function buildLayoutFields(resolved) {
+  const record = resolved.record;
+  const fields = {};
+  const u32 = (slot) => readStyleU32(record, slot);
+  const f32 = (slot) => readStyleF32(record, slot);
+  const i32 = (slot) => readStyleI32(record, slot);
+
+  const display = legacyEnumName(LEGACY_DISPLAY, u32(STYLE_U32.DISPLAY), 'display');
+  if (!OWN.call(STYLE_V2_ENUM.display, display)) {
+    throw new RangeError(`style-record-v2-emit: display "${display}" has no StyleRecord v2 rev-0 enum code`);
+  }
+  fields.display = display;
+
+  const position = legacyEnumName(LEGACY_POSITION, u32(STYLE_U32.POSITION), 'position');
+  fields.position = optionalEnumKeyword(STYLE_V2_ENUM.position, position, 'position');
+
+  const boxSizing = legacyEnumName(LEGACY_BOX_SIZING, u32(STYLE_U32.BOX_SIZING), 'box-sizing');
+  fields.boxSizing = optionalEnumKeyword(STYLE_V2_ENUM.boxSizing, boxSizing, 'boxSizing');
+
+  const overflowX = legacyEnumName(LEGACY_OVERFLOW, u32(STYLE_U32.OVERFLOW_X), 'overflow-x');
+  const overflowY = legacyEnumName(LEGACY_OVERFLOW, u32(STYLE_U32.OVERFLOW_Y), 'overflow-y');
+  fields.overflowX = optionalEnumKeyword(STYLE_V2_ENUM.overflow, overflowX, 'overflowX');
+  fields.overflowY = optionalEnumKeyword(STYLE_V2_ENUM.overflow, overflowY, 'overflowY');
+  if (overflowX === overflowY) fields.overflow = overflowX;
+
+  fields.flexDirection = optionalEnumKeyword(
+    STYLE_V2_ENUM.flexDirection,
+    legacyEnumName(LEGACY_FLEX_DIRECTION, u32(STYLE_U32.FLEX_DIR), 'flex-direction'),
+    'flexDirection',
+  );
+  fields.flexWrap = optionalEnumKeyword(
+    STYLE_V2_ENUM.flexWrap,
+    legacyEnumName(LEGACY_FLEX_WRAP, u32(STYLE_U32.FLEX_WRAP), 'flex-wrap'),
+    'flexWrap',
+  );
+  fields.alignItems = optionalEnumKeyword(
+    STYLE_V2_ENUM.alignment,
+    legacyEnumName(LEGACY_ALIGN, u32(STYLE_U32.ALIGN_ITEMS), 'align-items'),
+    'alignItems',
+  );
+  fields.justifyContent = optionalEnumKeyword(
+    STYLE_V2_ENUM.alignment,
+    legacyEnumName(LEGACY_JUSTIFY, u32(STYLE_U32.JUSTIFY), 'justify-content'),
+    'justifyContent',
+  );
+
+  const gridStyle = resolved.gridStyle;
+  if (gridStyle) {
+    fields.alignSelf = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.alignSelf).toLowerCase(), 'alignSelf');
+    fields.justifyItems = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.justifyItems).toLowerCase(), 'justifyItems');
+    fields.justifySelf = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.justifySelf).toLowerCase(), 'justifySelf');
+  }
+
+  const textAlign = legacyEnumName(LEGACY_TEXT_ALIGN, u32(STYLE_U32.TEXT_ALIGN), 'text-align');
+  fields.textAlign = optionalEnumKeyword(STYLE_V2_ENUM.textAlign, textAlign, 'textAlign');
+
+  const legacyWhiteSpace = legacyEnumName(LEGACY_WHITE_SPACE, u32(STYLE_U32.WHITE_SPACE), 'white-space');
+  const computedWhiteSpace = resolved.boxExtras && typeof resolved.boxExtras.whiteSpace === 'string'
+    ? resolved.boxExtras.whiteSpace
+    : legacyWhiteSpace;
+  fields.whiteSpace = optionalEnumKeyword(STYLE_V2_ENUM.whiteSpace, computedWhiteSpace, 'whiteSpace');
+
+  for (const slot of LEGACY_LENGTH_SLOTS) {
+    fields[slot.field] = legacyLengthToFieldInput(record, slot.unitSlot, slot.allowAuto, slot.field);
+  }
+
+  const marginAuto = resolved.marginAuto || NO_MARGIN_AUTO;
+  for (const margin of MARGIN_SLOTS) {
+    if (marginAuto[margin.side]) fields[margin.field] = 'auto';
+    else fields[margin.field] = finiteNumber(f32(margin.slot), margin.field);
+  }
+  fields.paddingTop = finiteNumber(f32(STYLE_U32.PT), 'paddingTop');
+  fields.paddingRight = finiteNumber(f32(STYLE_U32.PR), 'paddingRight');
+  fields.paddingBottom = finiteNumber(f32(STYLE_U32.PB), 'paddingBottom');
+  fields.paddingLeft = finiteNumber(f32(STYLE_U32.PL), 'paddingLeft');
+  fields.borderTopWidth = finiteNumber(f32(STYLE_U32.BT), 'borderTopWidth');
+  fields.borderRightWidth = finiteNumber(f32(STYLE_U32.BR), 'borderRightWidth');
+  fields.borderBottomWidth = finiteNumber(f32(STYLE_U32.BB), 'borderBottomWidth');
+  fields.borderLeftWidth = finiteNumber(f32(STYLE_U32.BL), 'borderLeftWidth');
+
+  fields.rowGap = finiteNumber(f32(STYLE_U32.GAP_Y), 'rowGap');
+  fields.columnGap = finiteNumber(f32(STYLE_U32.GAP_X), 'columnGap');
+  fields.flexGrow = finiteNumber(f32(STYLE_U32.FLEX_GROW), 'flexGrow');
+  fields.flexShrink = finiteNumber(f32(STYLE_U32.FLEX_SHRINK), 'flexShrink');
+  fields.fontSize = finiteNumber(f32(STYLE_U32.FONT_SIZE), 'fontSize');
+  fields.lineHeight = { unit: 'px', value: finiteNumber(f32(STYLE_U32.LINE_HEIGHT), 'lineHeight') };
+  fields.opacity = finiteNumber(f32(STYLE_U32.OPACITY), 'opacity');
+  fields.zIndex = i32(STYLE_U32.Z_INDEX);
+
+  const flexBasis = flexBasisToFieldInput(resolved.flexBasis);
+  if (flexBasis !== undefined) fields.flexBasis = flexBasis;
+
+  return { fields, computedWhiteSpace };
+}
+
+// ---------------------------------------------------------------------------
+// buildStyleRecordV2FromResolved
+// ---------------------------------------------------------------------------
+
+/**
+ * Build one StyleRecord v2 (Uint32Array(128)) + typed side-table rows from a
+ * resolver resolved snapshot.
+ *
+ * `resolved` shape (all values are the resolver's existing public/getter
+ * output; no strings are copied into the record):
+ *   {
+ *     record,            // legacy 80-word StyleRecord view (f32/u32/i32)
+ *     boxExtras,         // getBoxExtras(node) | null
+ *     gridStyle,         // getGridStyle(node) | null
+ *     tableStyle,        // getTableStyle(node) | null
+ *     flexBasis,         // getFlexBasis(node) | null
+ *     marginAuto,        // getMarginAuto(node) | null
+ *     animationStyle,    // getAnimationStyle(node) | null ({ animations, transitions })
+ *     backgroundLayers,  // getBackgroundLayers(node) | null (parsed layer array)
+ *     styleShadows,      // getStyleShadows(node) | null ({ boxShadow, textShadow, shadowRef })
+ *     transformRecord,   // resolver transform side-table record | null (TRANSFORM_REF handle)
+ *     gradient,          // resolver gradient side-table record | null (GRAD_REF handle)
+ *     image,             // resolver image url | null (BG_IMAGE_RES_ID handle)
+ *     fontFamily,        // resolver font-family string | null (FONT_FAMILY_STR_ID handle)
+ *     fontSize,          // computed font size px (calc context)
+ *     rootFontSize,      // root font size px (calc context)
+ *     background,        // optional { size, position, repeat, clip, origin, attachment } raw effective strings
+ *   }
+ *
+ * @param {object} resolved resolved snapshot
+ * @param {object} [context] from createStyleRecordV2EmitContext()
+ * @returns {Uint32Array} 128-word StyleRecord v2 (shared context tables mutated)
+ */
+export function buildStyleRecordV2FromResolved(resolved, context) {
+  if (!resolved || typeof resolved !== 'object') {
+    throw new TypeError('buildStyleRecordV2FromResolved: resolved snapshot must be an object');
+  }
+  if (!resolved.record || typeof resolved.record !== 'object') {
+    throw new TypeError('buildStyleRecordV2FromResolved: resolved.record must be a StyleRecord');
+  }
+  const ctx = context || createStyleRecordV2EmitContext({ viewport: resolved.viewport });
+  if (!ctx.tables || typeof ctx.tables !== 'object') {
+    throw new TypeError('buildStyleRecordV2FromResolved: context.tables must be a side-tables container');
+  }
+  const tables = ctx.tables;
+  const state = tablesState(tables);
+  const boxExtras = resolved.boxExtras === undefined ? null : resolved.boxExtras;
+  const refs = {};
+
+  const { fields, computedWhiteSpace } = buildLayoutFields(resolved);
+
+  // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
+  if (resolved.gradient !== null && resolved.gradient !== undefined) {
+    const row = gradientRowFromParsed(resolved.gradient, resolved, ctx);
+    refs.gradients = addSideRow(tables, 'gradients', row);
+  }
+
+  // shadows: one single-target row (box or text); both on one node is not representable.
+  const styleShadows = resolved.styleShadows || null;
+  const boxShadow = styleShadows && Array.isArray(styleShadows.boxShadow) ? styleShadows.boxShadow : [];
+  const textShadow = styleShadows && Array.isArray(styleShadows.textShadow) ? styleShadows.textShadow : [];
+  if (boxShadow.length > 0 && textShadow.length > 0) {
+    throw new RangeError('style-record-v2-emit: shadows ref word 109 addresses one target row; a node with both box-shadow and text-shadow has no rev-0 encoding');
+  }
+  if (boxShadow.length > 0) {
+    refs.shadows = addSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
+  } else if (textShadow.length > 0) {
+    refs.shadows = addSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
+  }
+
+  // transforms (word 110)
+  const transformRow = transformRowFromResolved(resolved, boxExtras, ctx);
+  if (transformRow !== null) refs.transforms = addSideRow(tables, 'transforms', transformRow);
+
+  // clipShapes (word 111)
+  if (boxExtras && boxExtras.clipPath !== null && boxExtras.clipPath !== undefined) {
+    const clipRow = clipShapeRowFromPath(boxExtras.clipPath, resolved, ctx);
+    refs.clipShapes = addSideRow(tables, 'clipShapes', clipRow);
+  }
+
+  // filters / backdropFilters (words 112, 113)
+  if (boxExtras && Array.isArray(boxExtras.filter) && boxExtras.filter.length > 0) {
+    const row = filterRowFromChain(boxExtras.filter, state, 'filter');
+    refs.filters = addSideRow(tables, 'filters', row);
+  }
+  if (boxExtras && Array.isArray(boxExtras.backdropFilter) && boxExtras.backdropFilter.length > 0) {
+    const row = filterRowFromChain(boxExtras.backdropFilter, state, 'backdropFilter');
+    refs.backdropFilters = addSideRow(tables, 'backdropFilters', row);
+  }
+
+  // images: single-url resource row + objectFit/objectPosition (word 119) and
+  // per-url layer rows for background-image url layers.
+  const layers = Array.isArray(resolved.backgroundLayers) && resolved.backgroundLayers.length > 0
+    ? resolved.backgroundLayers
+    : null;
+  const layerImageIds = layers ? new Array(layers.length).fill(0) : [];
+  const singleUrl = typeof resolved.image === 'string' ? resolved.image : null;
+  let imagesWordId = 0;
+  if (boxExtras !== null || singleUrl !== null) {
+    const fitCode = boxExtras !== null ? objectFitCode(boxExtras.objectFit) : SIDE_V2_OBJECT_FIT.unset;
+    const pos = boxExtras !== null ? objectPositionAxes(boxExtras.objectPosition, resolved, ctx) : { x: unsetAxis(), y: unsetAxis() };
+    const row = {
+      resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
+      intrinsicWidth: 0,
+      intrinsicHeight: 0,
+      objectFit: fitCode,
+      objectPositionX: pos.x,
+      objectPositionY: pos.y,
+    };
+    imagesWordId = addSideRow(tables, 'images', row);
+    if (singleUrl !== null && layers) {
+      for (let i = 0; i < layers.length; i += 1) {
+        if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
+      }
+    }
+  }
+
+  // backgroundLayers (word 114) — may intern gradients/images rows.
+  if (layers) {
+    const { rowId } = buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds, ctx);
+    if (rowId !== 0) refs.backgroundLayers = rowId;
+  }
+  if (imagesWordId !== 0) refs.images = imagesWordId;
+
+  // gridTracks (word 115)
+  const gridRow = gridTracksRowFromStyle(resolved.gridStyle, resolved, ctx, state);
+  if (gridRow !== null) refs.gridTracks = addSideRow(tables, 'gridTracks', gridRow);
+
+  // animations (word 116)
+  const animRow = animationsRowFromStyle(resolved.animationStyle, state);
+  if (animRow !== null) refs.animations = addSideRow(tables, 'animations', animRow);
+
+  // textExtras (word 117)
+  const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace);
+  if (textRow !== null) refs.textExtras = addSideRow(tables, 'textExtras', textRow);
+
+  // tableStyles (word 118)
+  const tableRow = tableStylesRowFromStyle(resolved.tableStyle, resolved, ctx);
+  if (tableRow !== null) refs.tableStyles = addSideRow(tables, 'tableStyles', tableRow);
+
+  const words = buildStyleRecordV2WithSideRefs(fields, refs);
+
+  // Paint/font f32 payload words (Rust typed_style_v2 words 89..106).
+  const record = resolved.record;
+  const paintF32 = (word, value, label) => {
+    words[word] = f32Bits(value, label);
+  };
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, readStyleF32(record, STYLE_U32.BG_COLOR_R), 'background-color.r');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G, readStyleF32(record, STYLE_U32.BG_COLOR_G), 'background-color.g');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B, readStyleF32(record, STYLE_U32.BG_COLOR_B), 'background-color.b');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A, readStyleF32(record, STYLE_U32.BG_COLOR_A), 'background-color.a');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_R, readStyleF32(record, STYLE_U32.COLOR_R), 'color.r');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_G, readStyleF32(record, STYLE_U32.COLOR_G), 'color.g');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_B, readStyleF32(record, STYLE_U32.COLOR_B), 'color.b');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_A, readStyleF32(record, STYLE_U32.COLOR_A), 'color.a');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_R, readStyleF32(record, STYLE_U32.BORDER_COLOR_R), 'border-color.r');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_G, readStyleF32(record, STYLE_U32.BORDER_COLOR_G), 'border-color.g');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_B, readStyleF32(record, STYLE_U32.BORDER_COLOR_B), 'border-color.b');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_A, readStyleF32(record, STYLE_U32.BORDER_COLOR_A), 'border-color.a');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT, readStyleF32(record, STYLE_U32.RADIUS_TL), 'border-top-left-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT, readStyleF32(record, STYLE_U32.RADIUS_TR), 'border-top-right-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT, readStyleF32(record, STYLE_U32.RADIUS_BR), 'border-bottom-right-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, readStyleF32(record, STYLE_U32.RADIUS_BL), 'border-bottom-left-radius');
+  paintF32(STYLE_V2_PAINT_WORD.LETTER_SPACING, readStyleF32(record, STYLE_U32.LETTER_SPACING), 'letter-spacing');
+  paintF32(STYLE_V2_PAINT_WORD.FONT_WEIGHT, readStyleF32(record, STYLE_U32.FONT_WEIGHT), 'font-weight');
+  // Enum paint words 86..88, 107 have no rev-0 code table; words 120..127 stay 0.
+
+  return words;
+}
+
+// ---------------------------------------------------------------------------
+// Resolver bridge
+// ---------------------------------------------------------------------------
+
+function resolveOptionsFrom(options) {
+  const out = {};
+  for (const key of ['viewport', 'env', 'media', 'pseudoStates']) {
+    if (options[key] !== undefined) out[key] = options[key];
+  }
+  return out;
+}
+
+function topmostNode(node) {
+  let root = node;
+  const seen = new Set();
+  while (root && typeof root === 'object' && root.parentNode && !seen.has(root)) {
+    seen.add(root);
+    root = root.parentNode;
+  }
+  return root;
+}
+
+/**
+ * Emit a StyleRecord v2 for a resolved node by reading the resolver's public
+ * getters (the same calls downstream layout/render make today) plus the
+ * resolver's interned side-table entries.
+ *
+ * options: `{ viewport, env, media, pseudoStates, pseudoElement?, context?,
+ * tables?, resolved? }`. Passing `context` from
+ * `createStyleRecordV2EmitContext()` shares side tables across nodes (row
+ * dedup + stable ids); without it a fresh context is created and only the
+ * returned 128-word record is meaningful.
+ *
+ * @param {object} resolver StyleResolver instance
+ * @param {object} node element node
+ * @param {object} [options]
+ * @returns {Uint32Array|null} 128-word record or null when the node is not resolved
+ */
+export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
+  if (!resolver || typeof resolver !== 'object') {
+    throw new TypeError('emitStyleRecordV2ForNode: resolver must be a StyleResolver');
+  }
+  if (!node || typeof node !== 'object') return null;
+  const opts = options && typeof options === 'object' ? options : {};
+  const pseudoElement = opts.pseudoElement;
+  const resolveOptions = resolveOptionsFrom(opts);
+  const root = topmostNode(node);
+  const tree = resolver.resolveTree(root, resolveOptions);
+  const sideTables = tree && tree.sideTables ? tree.sideTables : null;
+  const record = pseudoElement
+    ? resolver.resolvePseudo(node, pseudoElement, resolveOptions)
+    : (tree && tree.styles ? tree.styles.get(node) : null);
+  if (!record) return null;
+  const entry = typeof resolver._lookupSideEntry === 'function'
+    ? resolver._lookupSideEntry(node, pseudoElement)
+    : null;
+  const transformHandle = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
+  const gradientHandle = readStyleU32(record, STYLE_U32.GRAD_REF);
+  const imageHandle = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
+  const fontHandle = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
+  const background = entry && entry.effective && typeof entry.effective.get === 'function'
+    ? {
+      size: entry.effective.get('background-size') ?? null,
+      position: entry.effective.get('background-position') ?? null,
+      repeat: entry.effective.get('background-repeat') ?? null,
+      clip: entry.effective.get('background-clip') ?? null,
+      origin: entry.effective.get('background-origin') ?? null,
+      attachment: entry.effective.get('background-attachment') ?? null,
+    }
+    : null;
+  const resolved = {
+    record,
+    boxExtras: resolver.getBoxExtras(node, pseudoElement),
+    gridStyle: resolver.getGridStyle(node, pseudoElement),
+    tableStyle: resolver.getTableStyle(node, pseudoElement),
+    flexBasis: resolver.getFlexBasis(node, pseudoElement),
+    marginAuto: resolver.getMarginAuto(node, pseudoElement),
+    animationStyle: resolver.getAnimationStyle(node, pseudoElement),
+    backgroundLayers: resolver.getBackgroundLayers(node, pseudoElement),
+    styleShadows: resolver.getStyleShadows(node, pseudoElement),
+    transformRecord: transformHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.transforms)
+      ? (sideTables.transforms[transformHandle] ?? null)
+      : null,
+    gradient: gradientHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.gradients)
+      ? (sideTables.gradients[gradientHandle] ?? null)
+      : null,
+    image: imageHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.images)
+      ? (sideTables.images[imageHandle] ?? null)
+      : null,
+    fontFamily: fontHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.fontFamilies)
+      ? (sideTables.fontFamilies[fontHandle] ?? null)
+      : null,
+    fontSize: entry ? entry.fontSize : undefined,
+    rootFontSize: entry ? entry.rootFontSizeForChildren : undefined,
+    background,
+    viewport: opts.viewport,
+  };
+  const context = opts.context || createStyleRecordV2EmitContext({
+    tables: opts.tables,
+    viewport: opts.viewport,
+  });
+  return buildStyleRecordV2FromResolved(resolved, context);
+}
+
+// ---------------------------------------------------------------------------
+// Decode-back view (string-free)
+// ---------------------------------------------------------------------------
+
+const DECODE_LENGTH_FIELDS = Object.freeze({
+  width: 'WIDTH',
+  height: 'HEIGHT',
+  minWidth: 'MIN_WIDTH',
+  maxWidth: 'MAX_WIDTH',
+  minHeight: 'MIN_HEIGHT',
+  maxHeight: 'MAX_HEIGHT',
+  marginTop: 'MARGIN_TOP',
+  marginRight: 'MARGIN_RIGHT',
+  marginBottom: 'MARGIN_BOTTOM',
+  marginLeft: 'MARGIN_LEFT',
+  paddingTop: 'PADDING_TOP',
+  paddingRight: 'PADDING_RIGHT',
+  paddingBottom: 'PADDING_BOTTOM',
+  paddingLeft: 'PADDING_LEFT',
+  borderTopWidth: 'BORDER_TOP_WIDTH',
+  borderRightWidth: 'BORDER_RIGHT_WIDTH',
+  borderBottomWidth: 'BORDER_BOTTOM_WIDTH',
+  borderLeftWidth: 'BORDER_LEFT_WIDTH',
+  top: 'TOP',
+  right: 'RIGHT',
+  bottom: 'BOTTOM',
+  left: 'LEFT',
+  rowGap: 'ROW_GAP',
+  columnGap: 'COLUMN_GAP',
+  gap: 'GAP',
+  flexBasis: 'FLEX_BASIS',
+});
+
+const DECODE_ENUM_FIELDS = Object.freeze({
+  display: 'DISPLAY',
+  position: 'POSITION',
+  boxSizing: 'BOX_SIZING',
+  overflow: 'OVERFLOW',
+  overflowX: 'OVERFLOW_X',
+  overflowY: 'OVERFLOW_Y',
+  flexDirection: 'FLEX_DIRECTION',
+  flexWrap: 'FLEX_WRAP',
+  justifyContent: 'JUSTIFY_CONTENT',
+  alignItems: 'ALIGN_ITEMS',
+  alignSelf: 'ALIGN_SELF',
+  alignContent: 'ALIGN_CONTENT',
+  justifyItems: 'JUSTIFY_ITEMS',
+  justifySelf: 'JUSTIFY_SELF',
+  textAlign: 'TEXT_ALIGN',
+  whiteSpace: 'WHITE_SPACE',
+  verticalAlign: 'VERTICAL_ALIGN',
+});
+
+const DECODE_SCALAR_FIELDS = Object.freeze({
+  flexGrow: 'FLEX_GROW',
+  flexShrink: 'FLEX_SHRINK',
+  fontSize: 'FONT_SIZE',
+  opacity: 'OPACITY',
+});
+
+const SIDE_KIND_BY_WORD = Object.freeze(
+  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [SIDE_TABLE_REF_WORD[kind], kind])),
+);
+
+const DECODE_SIDE_FIELDS = Object.freeze({
+  gradients: 'gradient',
+  shadows: 'shadow',
+  transforms: 'transform',
+  clipShapes: 'clipShape',
+  filters: 'filter',
+  backdropFilters: 'backdropFilter',
+  backgroundLayers: 'backgroundLayers',
+  gridTracks: 'gridTracks',
+  animations: 'animations',
+  textExtras: 'textExtras',
+  tableStyles: 'tableStyles',
+  images: 'images',
+});
+
+/**
+ * Decode one 128-word StyleRecord v2 plus decoded side tables into a
+ * comparable, purely numeric/boolean JS view. The view contains ZERO string
+ * values: enum words come back as their numeric codes, lengths as `{ unit,
+ * value }` (unit = `STYLE_V2_UNIT` code, value = f32 read back from bits), and
+ * side-table references resolve to the decoded row objects (or null when the
+ * ref word is 0). A missing side table yields null rows.
+ *
+ * @param {Uint32Array} words 128-word StyleRecord v2
+ * @param {object} [sideTablesDecoded] container from decodeSideTablesV2 / createSideTables
+ * @returns {object} string-free field view
+ */
+export function decodeStyleRecordV2Fields(words, sideTablesDecoded) {
+  if (!(words instanceof Uint32Array) || words.length < 128) {
+    throw new TypeError('decodeStyleRecordV2Fields: words must be a Uint32Array of at least 128 words');
+  }
+  const w = (name) => words[STYLE_V2_WORD[name]];
+  const f = (word) => f32FromBits(words[word]);
+
+  const lengths = {};
+  for (const [field, prefix] of Object.entries(DECODE_LENGTH_FIELDS)) {
+    lengths[field] = {
+      unit: words[STYLE_V2_WORD[`${prefix}_UNIT`]],
+      value: f(STYLE_V2_WORD[`${prefix}_VALUE`]),
+    };
+  }
+  const enums = {};
+  for (const [field, wordName] of Object.entries(DECODE_ENUM_FIELDS)) {
+    enums[field] = w(wordName);
+  }
+  const scalars = {};
+  for (const [field, prefix] of Object.entries(DECODE_SCALAR_FIELDS)) {
+    scalars[field] = {
+      kind: words[STYLE_V2_WORD[`${prefix}_KIND`]],
+      value: f(STYLE_V2_WORD[`${prefix}_VALUE`]),
+    };
+  }
+  const order = {
+    kind: words[STYLE_V2_WORD.ORDER_KIND],
+    value: (words[STYLE_V2_WORD.ORDER_VALUE] | 0),
+  };
+  const aspectRatio = {
+    kind: words[STYLE_V2_WORD.ASPECT_RATIO_KIND],
+    value: f(STYLE_V2_WORD.ASPECT_RATIO_VALUE),
+  };
+  const lineHeight = {
+    kind: words[STYLE_V2_WORD.LINE_HEIGHT_KIND],
+    value: f(STYLE_V2_WORD.LINE_HEIGHT_VALUE),
+  };
+  const zIndex = {
+    kind: words[STYLE_V2_WORD.Z_INDEX_KIND],
+    value: (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0),
+  };
+
+  const paint = {
+    background: [f(89), f(90), f(91), f(92)],
+    color: [f(93), f(94), f(95), f(96)],
+    borderColor: [f(97), f(98), f(99), f(100)],
+    radiusTL: f(101),
+    radiusTR: f(102),
+    radiusBR: f(103),
+    radiusBL: f(104),
+    letterSpacing: f(105),
+    fontWeight: f(106),
+    borderStyleCode: words[STYLE_V2_PAINT_WORD.BORDER_STYLE],
+    visibilityCode: words[STYLE_V2_PAINT_WORD.VISIBILITY],
+    pointerEventsCode: words[STYLE_V2_PAINT_WORD.POINTER_EVENTS],
+    textTransformCode: words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM],
+  };
+
+  const sideRefs = {};
+  const side = {};
+  for (let word = 108; word <= 119; word += 1) {
+    const kind = SIDE_KIND_BY_WORD[word];
+    const id = words[word] >>> 0;
+    sideRefs[kind] = id;
+    let row = null;
+    if (id !== 0 && sideTablesDecoded && typeof sideTablesDecoded === 'object') {
+      const table = sideTablesDecoded[kind];
+      if (Array.isArray(table) && id <= table.length) row = table[id - 1];
+    }
+    side[DECODE_SIDE_FIELDS[kind]] = row;
+  }
+
+  return {
+    schemaRev: words[STYLE_V2_WORD.SCHEMA_REV],
+    lengths,
+    enums,
+    scalars,
+    order,
+    aspectRatio,
+    lineHeight,
+    zIndex,
+    paint,
+    sideRefs,
+    side,
+    reservedZero: STYLE_V2_RESERVED_WORDS.map((word) => words[word]),
+  };
+}
+

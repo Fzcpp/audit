@@ -1721,7 +1721,6 @@ const REMOTE_AUDIT_SUBSET_SEEDS = Object.freeze([
   'src/ir',
   'src/ir-loader',
   'src/lk2',
-  'src/contracts',
   'src/render-plan',
   'src/fragment-pipeline',
   'tools/css-state-compiler',

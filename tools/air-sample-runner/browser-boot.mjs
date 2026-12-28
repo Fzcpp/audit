@@ -49,6 +49,44 @@
  * and rAF callback timestamps all read the same advancing virtual timeline
  * (M928 fix targets 1–2). The `?min-game-age-ms=` runner query is read here
  * as a fallback when the page config carries no `minGameAgeMs`.
+ *
+ * M1485 frozen-clock post-steps parity: `advanceGameClockStep(boot,
+ * stepOverrideMs)` accepts an exact partial delta (the final 4ms remainder of
+ * a 900ms wait after 56 x 16ms steps), and `minGameAgeMs` is pumped with
+ * exact remaining-distance chunks so `gameAgeMs` lands on the target with
+ * 0ms overshoot (no lattice rounding, and no extra host rAF tick after the
+ * target is reached). The frozen readability loop no longer scrubs the boot
+ * clock to the NEXT lattice instant after a host frame: the clock stays at
+ * the just-presented frame timestamp, so a minFrames=1 frozen readiness ends
+ * with `boot.now() === seed` and a scripted click runs at the seed instant
+ * (matching the original capture; first pump step -> seed + 16 with dt 16ms).
+ * `window.__airSamplePauseFrozen()` re-stops a running boot loop if it was
+ * somehow restarted while the paused flag was set. When the resolved
+ * `pauseFrozenOnReady` flag is active (`options.pauseFrozenOnReady: true` or
+ * the `?pause-frozen-on-ready=1` runner query, emitted by buildRunnerUrl only
+ * for frozen step-bearing timeline runs) the readiness loop calls
+ * `boot.stop()` and sets `frozenLoopState.paused = true` BEFORE the
+ * presenting render / `sample.ready = true`, so no host rAF can tick the
+ * frozen clock during the runner's ready poll + DOM probe window; zero-step
+ * legacy frozen runs never set the flag. `window.__airSamplePauseFrozen()`
+ * is then idempotent (`alreadyPaused: true`) and
+ * `window.__airSampleResumeFrozen()` restarts the loop after the screenshot. When a frozen clock is
+ * pinned the page also exposes
+ * `window.__airSamplePauseFrozen()` / `__airSampleResumeFrozen()`,
+ * `window.__airSamplePumpFrozen(ms, options)` (exact 16ms + remainder chunks
+ * draining `boot.frameQueue` at each instant, microtask flush per step,
+ * `GAME_AGE_PUMP_BATCH`-frame batched macrotask yields),
+ * `window.__airSamplePresentFrozen()` (one presenting `boot.render` at the
+ * reached instant, mirroring the original final `__advanceVirtual(0)` flush)
+ * and `window.__airSampleFrozenState()` (`{ nowMs, paused, seedMs, driver }`).
+ * The Node runner uses these to pump scripted `wait` / click-settle /
+ * screenshot-settle steps and the post-steps `postStepsVirtualTarget` under
+ * the frozen driver instead of wall-sleeping, leaving the host loop paused
+ * through the final screenshot so host rAF ticks cannot drift the captured
+ * virtual instant. `planFrozenStepsTimeline` (pure, from step-clock.mjs) is
+ * re-exported here; its zero-step shape keeps `preStepsTarget ===
+ * postStepsTarget === seed + advanceMs` identical to the previous single
+ * readiness pump.
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -88,6 +126,27 @@
  */
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import {
+  planFrozenStepsTimeline,
+  frozenStepPumpMs,
+  frozenVirtualPumpDeltas,
+  STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS,
+  STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS,
+  STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS,
+} from './step-clock.mjs';
+
+// M1485: frozen steps timeline planner helpers are re-exported here so both
+// browser-boot consumers and tests can import the planner from either
+// browser-boot.mjs or run-sample.mjs (single implementation: pure
+// step-clock.mjs, zero node: imports).
+export {
+  planFrozenStepsTimeline,
+  frozenStepPumpMs,
+  frozenVirtualPumpDeltas,
+  STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS,
+  STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS,
+  STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS,
+};
 
 export const SAMPLE_BROWSER_BOOT_VERSION = 'air-sample-browser-boot/1';
 export const SHAPER_WASM_PATH = '/crates/audit-font-shaper/dist/audit_font_shaper.wasm';
@@ -212,6 +271,40 @@ export function resolveMinGameAgeMs(options, globals) {
     // Hostile location/search: fall through to the default.
   }
   return DEFAULT_MIN_GAME_AGE_MS;
+}
+
+const PAUSE_FROZEN_ON_READY_TRUE_VALUES = new Set(['1', 'true', 'on', 'yes']);
+const PAUSE_FROZEN_ON_READY_FALSE_VALUES = new Set(['0', 'false', 'off', 'no', '']);
+
+/**
+ * M1485 R3: resolve the `pause-frozen-on-ready` flag for one boot. Explicit
+ * valid boolean `options.pauseFrozenOnReady` wins; otherwise the runner-page
+ * `?pause-frozen-on-ready=1` query (read from the page globals, same fallback
+ * pattern as `resolveMinGameAgeMs` because the generated runner page config
+ * does not carry the key) enables it. `buildRunnerUrl` only emits the query
+ * for frozen step-bearing timeline runs, so zero-step legacy frozen runs
+ * never set it. Junk values and hostile globals resolve to `false`.
+ */
+export function resolvePauseFrozenOnReady(options, globals) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.pauseFrozenOnReady === true) return true;
+  if (opts.pauseFrozenOnReady === false) return false;
+  try {
+    const search = globals && globals.location && typeof globals.location.search === 'string'
+      ? globals.location.search
+      : '';
+    if (search) {
+      const raw = new URLSearchParams(search).get('pause-frozen-on-ready');
+      if (typeof raw === 'string') {
+        const value = raw.trim().toLowerCase();
+        if (PAUSE_FROZEN_ON_READY_TRUE_VALUES.has(value)) return true;
+        if (PAUSE_FROZEN_ON_READY_FALSE_VALUES.has(value)) return false;
+      }
+    }
+  } catch {
+    // Hostile location/search: fall through to false.
+  }
+  return false;
 }
 
 /**
@@ -425,13 +518,23 @@ export function createFrozenFrameDriver(options = {}) {
   // past the pumped instant so any host tick that fires on a yield continues
   // forward on the frozen lattice and never rewinds `boot.now()`. Boots
   // without a `frameQueue` (minimal fakes) fall back to `advanceOneFrame`.
-  function advanceGameClockStep(boot) {
+  //
+  // M1485: `stepOverrideMs` allows an exact partial delta (e.g. the 4ms
+  // remainder of a 900ms wait after 56 x 16ms steps) to advance the
+  // game-visible clock by exactly that delta instead of snapping up to the
+  // next full lattice instant. `frameIndex` still moves strictly past the
+  // reached instant (floor((stepInstant - seed) / stepMs) + 1) so a later
+  // host rAF tick presents at the next lattice instant strictly AFTER the
+  // partial pump and can never rewind `boot.now()`.
+  function advanceGameClockStep(boot, stepOverrideMs) {
     if (disposed) return null;
+    const override = typeof stepOverrideMs === 'number' && Number.isFinite(stepOverrideMs) && stepOverrideMs > 0
+      ? stepOverrideMs
+      : null;
+    const delta = override === null ? stepMs : override;
     const curNow = bootNowMs(boot, sharedClock);
     const nextScheduled = timestampForIndex(frameIndex);
-    const stepInstant = curNow !== null
-      ? Math.max(nextScheduled, curNow + stepMs)
-      : nextScheduled;
+    const stepInstant = curNow !== null ? curNow + delta : nextScheduled;
     syncSharedClock(stepInstant);
     if (boot && typeof boot.setVirtualTime === 'function') {
       try { boot.setVirtualTime(stepInstant); } catch { /* ignore */ }
@@ -476,6 +579,66 @@ export function createFrozenFrameDriver(options = {}) {
         nextTimestamp: timestampForIndex(frameIndex),
       };
     },
+  };
+}
+
+/**
+ * M1485: synchronous exact frozen-clock pump helper. Advances the
+ * game-visible clock by exactly `ms` using `driver.advanceGameClockStep` in
+ * `stepMs` chunks plus a shortened final remainder (900 -> 56 x 16 + 4),
+ * draining the game's rAF queue / virtual timers at every chunk instant
+ * without a host frame. The browser page hook
+ * (`window.__airSamplePumpFrozen`) uses the same chunking with microtask
+ * flushes and batched macrotask yields for real hosts; this export lets pure
+ * Node tests drive the exact same pump logic without a browser.
+ *
+ * Returns `{ ok, pumpedMs, pumpedFrames, virtualNowMs, ... }`; never throws
+ * on hostile `ms` (invalid values return `ok: false`).
+ */
+export function pumpFrozenVirtualClock(driver, boot, ms, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const total = typeof ms === 'number' ? ms : Number(ms);
+  if (!Number.isFinite(total) || total < 0 || total > FROZEN_CLOCK_MAX_MS) {
+    return { ok: false, error: 'invalid-ms', pumpedMs: 0, pumpedFrames: 0, virtualNowMs: null };
+  }
+  if (!driver || typeof driver.advanceGameClockStep !== 'function') {
+    return { ok: false, error: 'frozen-driver-unavailable', pumpedMs: 0, pumpedFrames: 0, virtualNowMs: null };
+  }
+  let stepMs = STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS;
+  if (typeof opts.stepMs === 'number' && Number.isFinite(opts.stepMs) && opts.stepMs > 0) {
+    stepMs = opts.stepMs;
+  } else if (typeof driver.getStats === 'function') {
+    const stats = driver.getStats();
+    if (stats && typeof stats.stepMs === 'number' && stats.stepMs > 0) stepMs = stats.stepMs;
+  }
+  let remaining = total;
+  let pumpedFrames = 0;
+  let lastInstant = null;
+  while (remaining > 1e-9) {
+    const delta = Math.min(stepMs, remaining);
+    const instant = driver.advanceGameClockStep(boot, delta);
+    if (instant === null) {
+      return {
+        ok: false,
+        error: 'frozen-driver-disposed',
+        pumpedMs: total - remaining,
+        pumpedFrames,
+        virtualNowMs: lastInstant !== null ? lastInstant : bootNowMs(boot, driver.clock),
+      };
+    }
+    lastInstant = instant;
+    remaining = Math.max(0, remaining - delta);
+    pumpedFrames += 1;
+    if (typeof opts.onFrame === 'function') {
+      try { opts.onFrame(instant, pumpedFrames); } catch { /* observer failures ignore */ }
+    }
+  }
+  const nowMs = bootNowMs(boot, driver.clock);
+  return {
+    ok: true,
+    pumpedMs: total,
+    pumpedFrames,
+    virtualNowMs: nowMs !== null ? nowMs : lastInstant,
   };
 }
 
@@ -1860,6 +2023,10 @@ export async function bootSampleInPage(options = {}) {
     minGameAgeMs: DEFAULT_MIN_GAME_AGE_MS,
     gameAgeMs: null,
     gameAgePumpedFrames: 0,
+    // M1485 R3: pause-frozen-on-ready request resolved for this boot and
+    // whether the frozen loop was actually stopped at readiness.
+    pauseFrozenOnReady: false,
+    frozenPausedOnReady: false,
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -2220,6 +2387,10 @@ export async function bootSampleInPage(options = {}) {
     // needed); recorded on the sample either way (0 = legacy readiness).
     const minGameAgeMs = resolveMinGameAgeMs(options, globals);
     sample.minGameAgeMs = minGameAgeMs;
+    // M1485 R3: pause-frozen-on-ready flag (only meaningful with a pinned
+    // frozen clock; resolved from explicit option or the runner query).
+    const pauseFrozenOnReady = frozenClockMs !== null && resolvePauseFrozenOnReady(options, globals);
+    sample.pauseFrozenOnReady = pauseFrozenOnReady;
     // M938 frozen clock wiring (M928 fix targets 1-2): in frozen mode a
     // shared controllable clock whose `now()` IS the current frozen instant
     // is forwarded as the boot's `options.clock` unless the caller already
@@ -2311,6 +2482,161 @@ export async function bootSampleInPage(options = {}) {
 
     boot = createBoot(bootInput);
     win.__airSampleBoot = boot;
+    // M1485: frozen-clock step/post-steps pump hook. Installed only when the
+    // boot pinned a frozen clock; when the driver is caller-owned
+    // (`frozenClockDriver: 'caller'`) or live, the hooks report
+    // `frozen-driver-unavailable` and callers fall back to their previous
+    // behavior. The Node CDP runner calls these to pause the host loop,
+    // pump exact virtual ms during scripted `wait`/click-settle steps and
+    // after the steps, present the pumped pose, then resume the host loop
+    // after the final screenshot.
+    const frozenLoopState = { paused: false };
+    function liveFrozenDriver() {
+      const driver = frozenDriverRef.current;
+      if (!driver) return null;
+      if (typeof driver.isDisposed === 'function' && driver.isDisposed()) return null;
+      return driver;
+    }
+    function installFrozenPumpHooks() {
+      if (typeof win !== 'object' && typeof win !== 'function') return;
+      win.__airSamplePauseFrozen = function () {
+        const driver = liveFrozenDriver();
+        if (!driver) return { ok: false, error: 'frozen-driver-unavailable' };
+        // M1485 P1-2 defensive re-pause: if the boot loop is somehow running
+        // again (e.g. boot.started === true) while our paused flag is still
+        // set, stop it again instead of returning a stale already-paused
+        // result that leaves a live host rAF registration drifting the clock.
+        const bootRunning = !!(boot && boot.started === true);
+        if (frozenLoopState.paused && !bootRunning) return { ok: true, paused: true, alreadyPaused: true };
+        let stopped = false;
+        try {
+          if (boot && typeof boot.stop === 'function') stopped = boot.stop() !== false;
+        } catch {
+          stopped = false;
+        }
+        frozenLoopState.paused = true;
+        return { ok: true, paused: true, stopped, alreadyPaused: false, wasRunning: bootRunning };
+      };
+      win.__airSampleResumeFrozen = function () {
+        const driver = liveFrozenDriver();
+        if (!driver) return { ok: false, error: 'frozen-driver-unavailable' };
+        if (!frozenLoopState.paused) return { ok: true, paused: false, alreadyRunning: true };
+        let started = false;
+        try {
+          if (boot && typeof boot.start === 'function' && boot.disposed !== true) {
+            const pendingStart = boot.start();
+            if (pendingStart && typeof pendingStart.catch === 'function') pendingStart.catch(() => {});
+            started = true;
+          }
+        } catch {
+          started = false;
+        }
+        frozenLoopState.paused = false;
+        return { ok: true, paused: false, started };
+      };
+      win.__airSampleFrozenState = function () {
+        const driver = liveFrozenDriver();
+        const nowMs = bootNowMs(boot, frozenClock);
+        return {
+          ok: true,
+          frozen: driver !== null,
+          paused: frozenLoopState.paused,
+          nowMs,
+          seedMs: frozenClockMs,
+          driver: driver && typeof driver.getStats === 'function' ? driver.getStats() : null,
+        };
+      };
+      win.__airSamplePresentFrozen = function () {
+        const driver = liveFrozenDriver();
+        if (!driver) return { ok: false, error: 'frozen-driver-unavailable' };
+        if (!boot || boot.disposed === true || typeof boot.render !== 'function') {
+          return { ok: false, error: 'boot-render-unavailable' };
+        }
+        const at = bootNowMs(boot, frozenClock);
+        try {
+          // Presentation tick at the reached instant: drains the pending game
+          // rAF registration once at the unchanged instant (mirrors the
+          // original final __advanceVirtual(0) flush) and updates the AIR
+          // overlay / canvas before the CDP screenshot.
+          const rendered = boot.render(at === null ? undefined : at);
+          return {
+            ok: true,
+            virtualNowMs: bootNowMs(boot, frozenClock),
+            rendered: !!(rendered && rendered.rendered === true),
+          };
+        } catch (err) {
+          return { ok: false, error: errorMessageOf(err) };
+        }
+      };
+      win.__airSamplePumpFrozen = async function (ms, options) {
+        const driver = liveFrozenDriver();
+        if (!driver) {
+          return { ok: false, error: 'frozen-driver-unavailable', pumpedMs: 0, pumpedFrames: 0, virtualNowMs: bootNowMs(boot, frozenClock) };
+        }
+        const opts = options && typeof options === 'object' ? options : {};
+        const targetMs = typeof ms === 'number' ? ms : Number(ms);
+        if (!Number.isFinite(targetMs) || targetMs < 0 || targetMs > FROZEN_CLOCK_MAX_MS) {
+          return { ok: false, error: 'invalid-ms', pumpedMs: 0, pumpedFrames: 0, virtualNowMs: bootNowMs(boot, frozenClock) };
+        }
+        let stepMs = typeof opts.stepMs === 'number' && Number.isFinite(opts.stepMs) && opts.stepMs > 0
+          ? opts.stepMs
+          : null;
+        if (stepMs === null && typeof driver.getStats === 'function') {
+          const stats = driver.getStats();
+          if (stats && typeof stats.stepMs === 'number' && stats.stepMs > 0) stepMs = stats.stepMs;
+        }
+        if (stepMs === null) stepMs = FROZEN_CLOCK_FRAME_STEP_MS;
+        const yieldBatch = Number.isInteger(opts.yieldBatch) && opts.yieldBatch >= 1
+          ? opts.yieldBatch
+          : GAME_AGE_PUMP_BATCH;
+        let remaining = targetMs;
+        let pumpedFrames = 0;
+        let yields = 0;
+        let lastInstant = bootNowMs(boot, frozenClock);
+        while (remaining > 1e-9) {
+          const delta = Math.min(stepMs, remaining);
+          const instant = driver.advanceGameClockStep(boot, delta);
+          if (instant === null) {
+            return {
+              ok: false,
+              error: 'frozen-driver-disposed',
+              pumpedMs: targetMs - remaining,
+              pumpedFrames,
+              yields,
+              virtualNowMs: lastInstant,
+            };
+          }
+          lastInstant = instant;
+          remaining = Math.max(0, remaining - delta);
+          pumpedFrames += 1;
+          // Flush microtasks queued by game callbacks before the next step.
+          await Promise.resolve();
+          // Batched 0ms macrotask yield (GAME_AGE_PUMP_BATCH frames) so host
+          // timers / CDP / observers can progress; the boot loop is paused by
+          // the caller so no host rAF tick can advance the frozen clock here.
+          if (pumpedFrames % yieldBatch === 0 && remaining > 1e-9) {
+            yields += 1;
+            await new Promise((resolve) => { setTimeout(resolve, 0); });
+          }
+        }
+        try {
+          if (typeof sample.refreshDiagnostics === 'function') sample.refreshDiagnostics();
+        } catch { /* best-effort diagnostics refresh */ }
+        try {
+          if (typeof driver.getStats === 'function') sample.frozenClockFrames = driver.getStats().frameIndex;
+        } catch { /* ignore */ }
+        const nowAfter = bootNowMs(boot, frozenClock);
+        return {
+          ok: true,
+          pumpedMs: targetMs,
+          pumpedFrames,
+          yields,
+          virtualNowMs: nowAfter !== null ? nowAfter : lastInstant,
+          paused: frozenLoopState.paused,
+        };
+      };
+    }
+    if (frozenClockMs !== null) installFrozenPumpHooks();
     await boot.init();
     // M816 round 2: in frozen mode the boot clock starts at the seed; scrub
     // it there explicitly so pre-start reads (init-time game code) and the
@@ -2368,23 +2694,48 @@ export async function bootSampleInPage(options = {}) {
           );
         }
         if (frozenDriver) {
-          // Pump one bounded batch of synthesized game ticks (+16ms each),
-          // then yield a macrotask so CDP polls, timers and the GPU command
-          // channel make progress. Each step moves `boot.now()` and the
-          // virtual `performance.now()` forward on the frozen lattice and
-          // drains `boot.frameQueue` at that exact timestamp (so game rAF
-          // callbacks and `THREE.Clock.getDelta()` see exact 16ms deltas).
-          for (let i = 0; i < GAME_AGE_PUMP_BATCH; i += 1) {
-            const instant = frozenDriver.advanceGameClockStep(boot);
+          // M1485 exact-horizon pump: advance the game clock by the exact
+          // remaining age in chunks of at most one driver step (`stepMs`,
+          // default 16ms) with a shortened final chunk for non-multiple
+          // targets (e.g. 1234 -> 77 x 16 + 2) so the reached age lands on
+          // minGameAgeMs exactly instead of rounding up to the next lattice
+          // point. At most GAME_AGE_PUMP_BATCH frames run before one
+          // macrotask yield (letting CDP polls, timers and the GPU command
+          // channel progress); each frame drains `boot.frameQueue` at its
+          // exact instant. The horizon is checked after EVERY frame, and
+          // once the reached age hits the target the outer loop breaks
+          // immediately without another yield, so a host rAF tick during a
+          // yield cannot push the clock past the target. Yields are also
+          // skipped when the remaining distance is within one batch (<=
+          // GAME_AGE_PUMP_BATCH * stepMs): the final stretch then runs
+          // synchronously and a host tick cannot cross the target.
+          const driverStats = typeof frozenDriver.getStats === 'function' ? frozenDriver.getStats() : null;
+          const stepSize = driverStats && typeof driverStats.stepMs === 'number' && driverStats.stepMs > 0
+            ? driverStats.stepMs
+            : FROZEN_CLOCK_FRAME_STEP_MS;
+          let remaining = ageMs === null ? minGameAgeMs : Math.max(0, minGameAgeMs - ageMs);
+          let pumpedThisRound = 0;
+          while (pumpedThisRound < GAME_AGE_PUMP_BATCH && remaining > 1e-9) {
+            const delta = Math.min(stepSize, remaining);
+            const instant = frozenDriver.advanceGameClockStep(boot, delta);
             if (instant === null) {
               throw sampleError(SAMPLE_ERROR_CODES.FRAME_TIMEOUT, 'timed out waiting for game age: frozen frame driver is disposed');
             }
             sample.gameAgePumpedFrames += 1;
+            pumpedThisRound += 1;
+            remaining = Math.max(0, remaining - delta);
             const batchAge = refreshGameAge();
-            if (batchAge !== null && batchAge >= minGameAgeMs) break;
+            if (batchAge !== null) {
+              remaining = Math.max(0, minGameAgeMs - batchAge);
+              if (batchAge >= minGameAgeMs) break;
+            }
           }
           refreshFrozenClockStats();
-          await new Promise((resolve) => { setTimeout(resolve, 0); });
+          const reachedAge = refreshGameAge();
+          if (reachedAge !== null && reachedAge >= minGameAgeMs) break;
+          if (remaining > stepSize * GAME_AGE_PUMP_BATCH) {
+            await new Promise((resolve) => { setTimeout(resolve, 0); });
+          }
           continue;
         }
         // Live mode / caller-driven loop: fall through to the host-frame
@@ -2397,16 +2748,43 @@ export async function bootSampleInPage(options = {}) {
         );
       }
       await new Promise((resolve) => { requestFrame(() => resolve()); });
-      // Keep the pinned game clock on the frozen sequence between frames:
-      // the next synthesized tick timestamp is the instant games presenting
-      // right now (and the screenshot settling on this frame) must read.
-      if (frozenDriver) {
-        frozenDriver.syncBootClock(boot);
-        refreshFrozenClockStats();
-      }
+      // M1485 P1-1: do NOT scrub the boot clock to the NEXT frozen lattice
+      // instant after a host frame. The just-presented frame already left
+      // `boot.now()` / the shared clock at its exact timestamp (`seed + n *
+      // stepMs`), so breaking the readiness loop here leaves the game-visible
+      // instant at the last PRESENTED frame (with minFrames=1: exactly the
+      // seed). This lets scripted steps start at seed like the original
+      // frozen capture (click @ seed) and lets the first frozen pump step
+      // advance seed -> seed + 16 with a 16ms game dt instead of skipping the
+      // scrubbed-to-next instant and delivering a doubled 32ms dt.
+      if (frozenDriver) refreshFrozenClockStats();
       refreshGameAge();
     }
     refreshGameAge();
+    // M1485 R3: stop the frozen boot frame loop the moment readiness is
+    // reached (BEFORE the presenting render and BEFORE `sample.ready = true`)
+    // when pause-frozen-on-ready is active. The Node runner polls
+    // `window.__airSample.ready` with a wall sleep and then probes the DOM
+    // before executeRunnerSteps pauses the loop; every host rAF firing in
+    // that window would advance the frozen clock by 16ms and shift the first
+    // click to seed + 16k. `boot.stop()` cancels the pending host rAF through
+    // the frozen driver (driver.pending === 0); `frozenLoopState.paused` is
+    // set so `window.__airSamplePauseFrozen()` is idempotent
+    // (`{ ok:true, paused:true, alreadyPaused:true }`) and
+    // `window.__airSampleResumeFrozen()` (called by captureSampleInChrome's
+    // finally after the screenshot) restarts the loop from the exact current
+    // frozen clock without jumping ahead.
+    if (pauseFrozenOnReady && frozenDriver) {
+      let stopped = false;
+      try {
+        if (boot && typeof boot.stop === 'function') stopped = boot.stop() !== false;
+      } catch {
+        stopped = false;
+      }
+      frozenLoopState.paused = true;
+      sample.frozenPausedOnReady = stopped;
+      refreshFrozenClockStats();
+    }
     // Present the pumped game state once at the reached age (flushes the
     // queued GL commands and draws the latest pose before `ready`).
     if (sample.gameAgePumpedFrames > 0 && boot && boot.disposed !== true && typeof boot.render === 'function') {

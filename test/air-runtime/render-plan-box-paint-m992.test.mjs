@@ -180,7 +180,7 @@ test('M992 percentage border-radius resolves against the box for every surface k
   closeArray(Array.from(packed.buffer.slice(off, off + 4)), [21, 21, 21, 21], 1e-6, 'packed aRadius');
 });
 
-test('M992 elliptical slash radius collapses through corner-overlap scaling', () => {
+test('M992 elliptical slash radius scales through corner-overlap scaling (rx/ry preserved)', () => {
   const node = el(1);
   const plan = buildRenderPlan({
     root: node,
@@ -189,8 +189,11 @@ test('M992 elliptical slash radius collapses through corner-overlap scaling', ()
     viewport: VP,
   });
   // Pairs TL(10,30) TR(20,40) BR(10,30) BL(20,40); side sums 30 (top/bottom)
-  // and 70 (right/left) -> f = 42/70 = 0.6; scalars = min(rx,ry)*f.
-  closeArray(plan.items[0].radius, [6, 12, 6, 12], 1e-6, 'slash elliptical');
+  // and 70 (right/left) -> f = 42/70 = 0.6 applied to all eight radii.
+  // M1492: item.radius holds horizontal rx [6,12,6,12]; item.radiusY holds
+  // vertical ry [18,24,18,24] (never collapsed to min(rx, ry)).
+  closeArray(plan.items[0].radius, [6, 12, 6, 12], 1e-6, 'slash elliptical rx');
+  closeArray(plan.items[0].radiusY, [18, 24, 18, 24], 1e-6, 'slash elliptical ry');
 });
 
 test('M992 large px pill clamps to the half-size pill radius', () => {
@@ -286,9 +289,12 @@ test('M992 normalizeStyle keeps the raw declaration without disturbing numeric r
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 50 }),
     viewport: VP,
   });
-  // TL 25% -> rx 25 (100) / ry 12.5 (50) -> scalar 12.5; TR 10; BR 0; BL 5.
+  // TL 25% -> rx 25 (100) / ry 12.5 (50); TR 10; BR 0; BL 5.
+  // M1492: item.radius now holds horizontal rx values and item.radiusY holds
+  // vertical ry values (ellipse kept, no min(rx, ry) scalar collapse).
   // Side sums: top 35<=100, right 10<=50, bottom 5<=100, left 17.5<=50 -> f=1.
-  closeArray(plan.items[0].radius, [12.5, 10, 0, 5], 1e-6, 'per-corner longhands');
+  closeArray(plan.items[0].radius, [25, 10, 0, 5], 1e-6, 'per-corner longhands rx');
+  closeArray(plan.items[0].radiusY, [12.5, 10, 0, 5], 1e-6, 'per-corner longhands ry');
   assert.ok(corners.radiusRaw !== null);
 });
 

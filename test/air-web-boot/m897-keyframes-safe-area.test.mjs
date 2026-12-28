@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { lookupPseudoBox } from '../../src/air-layout/js-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -71,8 +72,6 @@ function stubBoot({ bootOptions = {}, hostViewportInsets = null, env = null, htm
   return { boot, stub, envBundle, hostBundle };
 }
 
-const INSTANCE_STRIDE_FLOATS = 40;
-
 // Decode the instance pack the renderer actually drew from: the mock GL
 // records bufferSubData uploads against the ARRAY_BUFFER binding, whose
 // backing store is the pack buffer the draw fetched. Snapshot-copy the
@@ -103,7 +102,7 @@ function lastInstanceFloats(gl) {
     ? upload.data
     : new Uint8Array(upload.data.buffer, upload.data.byteOffset, upload.data.byteLength);
   const floats = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
-  assert.equal(floats.length, INSTANCE_STRIDE_FLOATS, 'one 40-float instance pack');
+  assert.equal(floats.length, INSTANCE_STRIDE_FLOATS, `one ${INSTANCE_STRIDE_FLOATS}-float instance pack`);
   return Array.from(floats);
 }
 

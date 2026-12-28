@@ -25,7 +25,7 @@ import assert from 'node:assert/strict';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { createMockGL2 } from './mock-gl.mjs';
 import { writeRenderInstance } from '../../src/air-render/batch.mjs';
-import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 
 // Extend the shared mock with the optional WebGL2 state M989 snapshots.
 // The mock file itself is shared by many suites and stays untouched here.
@@ -244,14 +244,20 @@ test('m989 _bindInstanceAttribOffsets binds instanceBuffer explicitly before ver
   assert.equal(binds[0][0], gl.ARRAY_BUFFER);
   assert.equal(binds[0][1], r.instanceBuffer, 'binds r.instanceBuffer, not the ambient foreign buffer');
   const pointers = gl.callsOf('vertexAttribPointer');
-  assert.equal(pointers.length, 10, 'all 10 instance attribs repointed');
+  assert.equal(pointers.length, INSTANCE_ATTRIBS.length, 'all 11 instance attribs repointed');
   const vaoRec = gl.state.vaos.get(r.vao);
   for (const [, size, , , stride] of pointers) {
     void size; void stride;
   }
-  for (let loc = 1; loc <= 10; loc += 1) {
+  const strideBytes = INSTANCE_STRIDE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+  for (let loc = 1; loc <= INSTANCE_ATTRIBS.length; loc += 1) {
+    const spec = INSTANCE_ATTRIBS.find((a) => a.location === loc);
     assert.equal(vaoRec.attribs.get(loc).buffer, r.instanceBuffer, `loc ${loc} captured instanceBuffer`);
-    assert.equal(vaoRec.attribs.get(loc).offset, 3 * 160 + (loc - 1) * 16 + 0, `loc ${loc} offset = first*stride + attrib offset`);
+    assert.equal(
+      vaoRec.attribs.get(loc).offset,
+      3 * strideBytes + spec.offsetFloats * Float32Array.BYTES_PER_ELEMENT,
+      `loc ${loc} offset = first*stride + attrib offset`,
+    );
   }
 });
 

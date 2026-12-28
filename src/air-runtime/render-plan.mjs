@@ -97,6 +97,29 @@
  *     `BACKDROP_BLUR` items (indices remapped, `plan.filters` kept at full-plan indices), so `air-render`
  *     never draws a filter composite quad; `packRenderPlan` maps one packed directly like any texture kind.
  *     `isFilterRenderItem(item)` / `collectFilterItems(planOrItems)` mirror the backdrop-blur helpers.
+ *   - CSS `mix-blend-mode` / `isolation` group isolation (M1474, blueprint §4.1–4.2): normalized style
+ *     fields `mixBlendMode` (default `'normal'`, lowercased keyword from plain style fields, kebab/camel
+ *     forms, box extras, or the resolver effective map folded into extras by the runtime) and `isolation`
+ *     (`'auto'` | `'isolate'`). Elements with a non-normal blend keyword or `isolation: isolate` emit a
+ *     `group-open` / `group-close` pair of `RENDER_KIND.LAYER_QUAD` marker items enclosing the element's
+ *     own paint and descendants, and one descriptor in `plan.groups`:
+ *     `{ groupId, nodeId, openItemIndex, closeItemIndex, itemStart, itemEnd, bounds, rect, radius, opacity,
+ *     blendMode, mixBlendMode, isolation, isolated }` (`itemStart`/`itemEnd` are the full-plan draw-item
+ *     range inside the markers; open/close items carry the same options plus `groupId` / `groupBoundary`).
+ *     `blendMode` / `mixBlendMode` carry the group-layer keyword (`normal` + the 15 CSS blend modes +
+ *     `plus-lighter`); unsupported keywords throw `RenderContractError` with the property name, node id
+ *     and value (fail-fast, never a silent `normal`). `createDrawRenderPlan` excludes the markers from
+ *     renderer draws (indices remapped, `plan.groups` kept at full-plan indices) and `isGroupRenderItem` /
+ *     `collectGroupItems` mirror the filter helpers. Opacity §4.2 rule: an element with `opacity < 1`
+ *     multiplies opacity into item colors only when neither it nor a descendant carries an isolation
+ *     trigger (`mix-blend-mode` != normal, `isolation: isolate`, paint-bearing `filter`, `backdrop-filter`);
+ *     otherwise it forms a group boundary whose `opacity` is applied once to the composited group result
+ *     and inner items keep their own alpha (element filter/backdrop at opacity 1 keep m851/M544 emission).
+ *     R1: the per-item suppression only applies when the boundary is actually emitted (`visible` with a
+ *     non-empty layout rect); invisible / zero-size / unlaid-out wrappers with painting descendants keep
+ *     the legacy `ctx.opacity * style.opacity` multiplication so their opacity is never dropped, and a
+ *     nested group under such an ungrouped opacity folds the incoming opacity into its own group opacity
+ *     once (content stays alpha 1 — never 0.5 content * 0.5 group).
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -542,6 +565,21 @@ import {
   resolveTransformPercentMatrix,
 } from '../air-style/resolver.mjs';
 import { buildFilterState } from '../air-composite/filters.mjs';
+import { classifyLayerBlendMode, LINEAR_BLEND_MODES } from '../air-composite/group-layer.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+
+// M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
+// keyword set is the 15 CSS Compositing and Blending Level 1 blend keywords
+// plus `plus-lighter` (group-layer fixed-function alias), each gated through
+// air-composite group-layer's `classifyLayerBlendMode` support verdict.
+// Unsupported keywords fail the plan build with a typed RenderContractError
+// (blueprint §4.5) instead of silently degrading to `normal`.
+const MIX_BLEND_GROUP_KEYWORDS = new Set(['normal', ...LINEAR_BLEND_MODES, 'plus-lighter']);
+export const GROUP_ROLE_OPEN = 'group-open';
+export const GROUP_ROLE_CLOSE = 'group-close';
+
+const MIX_BLEND_STYLE_KEYS = Object.freeze(['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
+const ISOLATION_STYLE_KEYS = Object.freeze(['isolation']);
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -567,6 +605,92 @@ export function createGlyphsUnavailableError(detail) {
   return error;
 }
 
+function readKeyedPaintField(source, keys) {
+  if (!source || typeof source !== 'object') return undefined;
+  for (let i = 0; i < keys.length; i++) {
+    try {
+      const value = source[keys[i]];
+      if (value !== undefined && value !== null) return value;
+    } catch (_keyedPaintReadError) { /* hostile getter: treat as absent */ }
+  }
+  return undefined;
+}
+
+function normalizeMixBlendModePaint(raw) {
+  if (raw === undefined || raw === null) return 'normal';
+  if (typeof raw !== 'string') return raw;
+  const token = raw.trim().toLowerCase();
+  return token === '' ? 'normal' : token;
+}
+
+function normalizeIsolationPaint(raw) {
+  if (raw === undefined || raw === null) return 'auto';
+  if (typeof raw !== 'string') return raw;
+  const token = raw.trim().toLowerCase();
+  return token === '' ? 'auto' : token;
+}
+
+/**
+ * Pure (M1474): whether a `mix-blend-mode` keyword is supported by the group
+ * execution path. CSS Compositing Level 1 keywords (plus `plus-lighter`) must
+ * also classify as supported through air-composite group-layer's
+ * `classifyLayerBlendMode` (the same table `beginGroup` enforces). Never throws.
+ */
+export function isSupportedMixBlendModeKeyword(keyword) {
+  if (typeof keyword !== 'string') return false;
+  const token = keyword.trim().toLowerCase();
+  if (!MIX_BLEND_GROUP_KEYWORDS.has(token)) return false;
+  try {
+    return classifyLayerBlendMode(token).supported === true;
+  } catch (_blendClassifyError) {
+    return false;
+  }
+}
+
+function describeContractValue(value) {
+  try {
+    if (typeof value === 'string') {
+      const trimmed = value.length > 64 ? `${value.slice(0, 64)}...` : value;
+      return JSON.stringify(trimmed);
+    }
+    const rendered = String(value);
+    return `${typeof value} ${rendered.length > 64 ? `${rendered.slice(0, 64)}...` : rendered}`;
+  } catch (_describeError) {
+    return 'unreadable';
+  }
+}
+
+function blendIsolationContractError(nodeId, field, value, reason) {
+  return new RenderContractError([{
+    index: null,
+    nodeId: nodeId === undefined || nodeId === null || nodeId < 0 ? null : nodeId,
+    field,
+    reason,
+    valueSummary: describeContractValue(value),
+  }], 0);
+}
+
+function resolveBlendIsolationForStyle(style, nodeId) {
+  const rawMix = style && style.mixBlendMode !== undefined ? style.mixBlendMode : 'normal';
+  const mixToken = typeof rawMix === 'string' ? rawMix.trim().toLowerCase() : rawMix;
+  const mixBlendMode = mixToken === '' ? 'normal' : mixToken;
+  if (!isSupportedMixBlendModeKeyword(mixBlendMode)) {
+    throw blendIsolationContractError(
+      nodeId,
+      'mix-blend-mode',
+      rawMix,
+      `unsupported mix-blend-mode keyword (group-layer classifyLayerBlendMode reports unsupported; supported: normal, ${LINEAR_BLEND_MODES.join(', ')}, plus-lighter)`,
+    );
+  }
+  const rawIsolation = style && style.isolation !== undefined ? style.isolation : 'auto';
+  const isolationToken = typeof rawIsolation === 'string' ? rawIsolation.trim().toLowerCase() : rawIsolation;
+  const isolation = isolationToken === '' ? 'auto' : isolationToken;
+  if (isolation !== 'auto' && isolation !== 'isolate') {
+    throw blendIsolationContractError(nodeId, 'isolation', rawIsolation, 'unsupported isolation keyword (supported: auto, isolate)');
+  }
+  return { mixBlendMode, isolation };
+}
+
 export const INSTANCE_FLAGS = Object.freeze({
   NONE: 0,
   OUTER_SHADOW: 1,
@@ -580,13 +704,36 @@ export const INSTANCE_FLAGS = Object.freeze({
   CLIP_PATH: 128,
 });
 
+// M1461: adapt one canonical air-style `parseShadowList` layer record
+// (`{ offsetX, offsetY, blur, spread, color: { r, g, b, a }, inset }`) to the
+// runtime shadow layer shape (`{ x, y, blur, spread, color: [r, g, b, a],
+// inset }`). Geometry is finitized with blur clamped >= 0 and color channels
+// clamped to 0..1, matching the legacy hand-written mapping.
+function canonicalShadowLayerToRuntimeLayer(layer) {
+  const c = layer && typeof layer.color === 'object' && layer.color !== null ? layer.color : null;
+  return {
+    x: finiteOr(layer ? layer.offsetX : 0, 0),
+    y: finiteOr(layer ? layer.offsetY : 0, 0),
+    blur: Math.max(0, finiteOr(layer ? layer.blur : 0, 0)),
+    spread: finiteOr(layer ? layer.spread : 0, 0),
+    color: [
+      clamp01(c ? Number(c.r) : 0),
+      clamp01(c ? Number(c.g) : 0),
+      clamp01(c ? Number(c.b) : 0),
+      clamp01(c ? Number(c.a) : 0),
+    ],
+    inset: !!(layer && layer.inset === true),
+  };
+}
+
 // CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
 // `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
-// air-style's shadow parser. The static normalizer has no layout context, so
-// only px lengths resolve (relative units reject the declaration), matching
-// the animated endpoint parser. Spread/inset reject the declaration (CSS
-// text-shadow has neither). Layered `{ x, y, blur, color }` output keeps the
-// blur radius intact for glyph items and the renderer repack.
+// air-style's canonical `parseShadowList` owner. The static normalizer has no
+// layout context, so only px lengths resolve (relative units reject the
+// declaration), matching the animated endpoint parser. Spread/inset reject
+// the declaration (CSS text-shadow has neither). Layered `{ x, y, blur,
+// color }` output keeps the blur radius intact for glyph items and the
+// renderer repack.
 function parseTextShadowCssString(raw) {
   const text = String(raw).trim();
   if (!text || text.toLowerCase() === 'none') return [];
@@ -605,12 +752,9 @@ function parseTextShadowCssString(raw) {
     const y = Number(layer.offsetY);
     const blur = Number(layer.blur);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || blur < 0) continue;
-    const c = layer.color;
-    const color = c && typeof c === 'object'
-      ? [clamp01(Number(c.r)), clamp01(Number(c.g)), clamp01(Number(c.b)), clamp01(Number(c.a))]
-      : null;
-    if (!color || !color.every(Number.isFinite) || !(color[3] > 0)) continue;
-    out.push({ x, y, blur, color });
+    const runtime = canonicalShadowLayerToRuntimeLayer(layer);
+    if (!runtime.color.every(Number.isFinite) || !(runtime.color[3] > 0)) continue;
+    out.push({ x: runtime.x, y: runtime.y, blur: runtime.blur, color: runtime.color });
   }
   return out;
 }
@@ -960,10 +1104,16 @@ function normalizeRadius(value) {
 // 1000px viewport lands as 500px), while plain resolved styles may still carry
 // the raw declaration (`borderRadius: '50%'`, slash-elliptical forms, per-corner
 // longhands). Corner radii are CSS-relative to the element's own border box
-// (horizontal % of width, vertical % of height); the item radius contract is
-// four scalar radii (one per corner, circle SDF in the shader), so elliptical
-// pairs collapse to their smaller axis after the CSS Backgrounds corner-overlap
-// scaling (no side's two adjacent radii may exceed the side length).
+// (horizontal % of width, vertical % of height).
+//
+// M1492: corner radii are ELLIPTICAL — each corner keeps its own (rx, ry).
+// The item carries `radius: [rxTL, rxTR, rxBR, rxBL]` (horizontal radii, the
+// legacy scalar field name so existing circle tests/mirrors stay unchanged)
+// and `radiusY: [ryTL, ryTR, ryBR, ryBL]` (vertical radii, omitted when equal
+// to `radius` so circular plans stay byte-identical). CSS Backgrounds global
+// corner-overlap scaling computes ONE factor f = min(side / adjacent-radius-
+// sum) over the four sides (horizontal sums vs width, vertical sums vs
+// height) and scales all eight radii by that same f — never min(rx, ry).
 function expandRadiusQuad(tokens) {
   if (!Array.isArray(tokens) || tokens.length === 0 || tokens.length > 4) return null;
   if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
@@ -1092,12 +1242,15 @@ function radiusRawFromStyleFields(fields) {
   return null;
 }
 
-function effectiveScalarRadii(pairs, boxWidth, boxHeight) {
+function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
   const w = Math.max(0, finiteOr(boxWidth, 0));
   const h = Math.max(0, finiteOr(boxHeight, 0));
-  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  if (!(w > 0) || !(h > 0)) return { radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0] };
   const [tl, tr, br, bl] = pairs;
   let f = 1;
+  // CSS global overlap factor: horizontal sides sum horizontal radii against
+  // width, vertical sides sum vertical radii against height; one f scales
+  // all eight radii uniformly.
   const sides = [
     [tl[0] + tr[0], w],
     [tr[1] + br[1], h],
@@ -1107,22 +1260,29 @@ function effectiveScalarRadii(pairs, boxWidth, boxHeight) {
   for (const [sum, side] of sides) {
     if (sum > side) f = Math.min(f, side / sum);
   }
-  return pairs.map(([rx, ry]) => Math.max(0, Math.min(rx * f, ry * f)));
+  return {
+    radius: pairs.map(([rx]) => Math.max(0, rx * f)),
+    radiusY: pairs.map(([, ry]) => Math.max(0, ry * f)),
+  };
 }
 
-// Effective scalar corner radii for one painted box: a raw declaration wins
-// (resolved against this box), otherwise the numeric slots are clamped by the
-// same corner-overlap rule so a viewport-resolved 500px slot on a 42px box (or
-// a genuine 100px pill) paints as the 21px pill radius the box allows.
-function resolveBoxRadius(style, rect, lengthCtx) {
-  if (!style) return ZERO4.slice();
+function sameRadii4(a, b) {
+  return Array.isArray(a) && Array.isArray(b)
+    && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+// M1492: full elliptical corner radii for one painted box (horizontal radius
+// + vertical radiusY). A raw declaration wins (resolved against this box),
+// otherwise the numeric slots get the same global corner-overlap scaling.
+function resolveBoxRadii(style, rect, lengthCtx) {
+  if (!style) return { radius: ZERO4.slice(), radiusY: ZERO4.slice() };
   const w = rect ? Math.max(0, finiteOr(rect.w, 0)) : 0;
   const h = rect ? Math.max(0, finiteOr(rect.h, 0)) : 0;
-  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  if (!(w > 0) || !(h > 0)) return { radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0] };
   const rawPairs = parseBorderRadiusRaw(style.radiusRaw, w, h, lengthCtx);
-  if (rawPairs) return effectiveScalarRadii(rawPairs, w, h);
+  if (rawPairs) return effectiveRadiiPair(rawPairs, w, h);
   const base = normalizeRadius(style.radius);
-  return effectiveScalarRadii(base.map((v) => [v, v]), w, h);
+  return effectiveRadiiPair(base.map((v) => [v, v]), w, h);
 }
 
 function matrixRecordCoeffs(raw) {
@@ -1195,6 +1355,10 @@ function defaultNormalizedStyle() {
     radius: [0, 0, 0, 0],
     radiusRaw: null,
     opacity: 1,
+    // M1474: CSS blend/isolation group fields (normal/auto defaults keep
+    // legacy plans group-free).
+    mixBlendMode: 'normal',
+    isolation: 'auto',
     zIndex: 0,
     display: DISPLAY.BLOCK,
     visibility: VISIBILITY.VISIBLE,
@@ -1334,10 +1498,14 @@ function normalizeStyleRecord(record, sideTables, extras) {
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BL), 0)),
     ],
     // M992: a raw border-radius declaration on the style/extras wins at paint
-    // time (resolved against the element box in resolveBoxRadius); the f32
+    // time (resolved against the element box in resolveBoxRadii); the f32
     // slots above only carry already-resolved px (viewport-based for `%`).
     radiusRaw: radiusRawFromStyleFields(extras),
     opacity: clamp01(f(STYLE_U32.OPACITY)),
+    // M1474: the packed StyleRecord has no slot for either property; both ride
+    // the extras record (runtime folds the resolver effective map into extras).
+    mixBlendMode: boxFields.mixBlendMode,
+    isolation: boxFields.isolation,
     zIndex: i32(STYLE_U32.Z_INDEX),
     display: u(STYLE_U32.DISPLAY),
     visibility: u(STYLE_U32.VISIBILITY),
@@ -3218,10 +3386,14 @@ function extractBackgroundColorDecl(decls) {
   return undefined;
 }
 
-// True when a box-shadow value carries a percentage in a length position (a bare
-// `10%` token or a `calc()/clamp()/min()/max()` length containing `%`). Percentages
-// inside color functions never reach here as length tokens: splitValueTokens keeps
-// the whole function as one token and parseColor owns those percents.
+// True when a box-shadow / text-shadow value carries a percentage in a length
+// position (a bare `10%` token or a `calc()/clamp()/min()/max()` length
+// containing `%`). Kept (M1461) as a spec guard around air-style
+// `parseShadowList`: its lengthCtx resolution accepts `%` lengths even though
+// CSS Backgrounds 3 / Text Decoration 3 forbid percentages in shadow <length>
+// slots, so the animated parser rejects them here. Uses the canonical
+// values.mjs tokenizer + parseLength; percentages inside color functions stay
+// one token and parseColor owns them.
 function shadowHasPercentageLength(text) {
   for (const layerText of splitTopLevel(text, ',')) {
     for (const tok of splitValueTokens(layerText.trim())) {
@@ -3275,14 +3447,7 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   // still interpolate, so only reject %-length tokens and %-bearing calc() expressions:
   // tokens that parse as lengths (`10%`, `calc(10% + 2px)`), never color functions.
   if (shadowHasPercentageLength(text)) return null;
-  return parsed.map((layer) => ({
-    x: finiteOr(layer.offsetX, 0),
-    y: finiteOr(layer.offsetY, 0),
-    blur: Math.max(0, finiteOr(layer.blur, 0)),
-    spread: finiteOr(layer.spread, 0),
-    color: [clamp01(layer.color.r), clamp01(layer.color.g), clamp01(layer.color.b), clamp01(layer.color.a)],
-    inset: layer.inset === true,
-  }));
+  return parsed.map((layer) => canonicalShadowLayerToRuntimeLayer(layer));
 }
 
 function mixAnimatedShadowLists(l0, l1, f, discreteFlip) {
@@ -4520,6 +4685,20 @@ function mergeBoxExtrasFields(explicit, extras) {
       selectionStyle = null;
     }
   }
+  // M1474: mix-blend-mode / isolation fields ride the same explicit > extras
+  // merge (the packed StyleRecord and strict BoxExtras record have no slot for
+  // either; runtime resolves them from the resolver effective map into extras
+  // and plain styles may declare them directly). Keywords are normalized to
+  // lowercase tokens here; unsupported tokens fail at visit with a typed
+  // RenderContractError carrying the node id.
+  let mixBlendModeRaw = explicit.mixBlendMode !== undefined ? explicit.mixBlendMode : undefined;
+  if (mixBlendModeRaw === undefined && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    mixBlendModeRaw = readKeyedPaintField(extras, MIX_BLEND_STYLE_KEYS);
+  }
+  let isolationRaw = explicit.isolation !== undefined ? explicit.isolation : undefined;
+  if (isolationRaw === undefined && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    isolationRaw = readKeyedPaintField(extras, ISOLATION_STYLE_KEYS);
+  }
   return {
     objectFit,
     objectPosition,
@@ -4529,6 +4708,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     clipBox,
     filter: Array.isArray(filter) ? filter : [],
     backdropFilter: Array.isArray(backdropFilter) ? backdropFilter : [],
+    mixBlendMode: normalizeMixBlendModePaint(mixBlendModeRaw),
+    isolation: normalizeIsolationPaint(isolationRaw),
     fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
     animation,
     transition,
@@ -4556,6 +4737,10 @@ function explicitBoxFieldsFromStyle(s) {
     clipBox: s.clipBox && typeof s.clipBox === 'object' && !Array.isArray(s.clipBox) ? cloneExtraValue(s.clipBox) : null,
     filter: Array.isArray(s.filter) ? normalizeFilterChain(s.filter) : null,
     backdropFilter: Array.isArray(s.backdropFilter) ? normalizeFilterChain(s.backdropFilter) : null,
+    // M1474: explicit mix-blend-mode / isolation declarations on plain styles
+    // (kebab/camel/snake forms); extras records supply them when absent here.
+    mixBlendMode: readKeyedPaintField(s, MIX_BLEND_STYLE_KEYS),
+    isolation: readKeyedPaintField(s, ISOLATION_STYLE_KEYS),
     fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
@@ -4749,6 +4934,8 @@ export function normalizeStyle(raw, sideTables, extras) {
     clipBox: boxFields.clipBox,
     filter: boxFields.filter,
     backdropFilter: boxFields.backdropFilter,
+    mixBlendMode: boxFields.mixBlendMode,
+    isolation: boxFields.isolation,
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
@@ -7189,6 +7376,17 @@ export function buildRenderPlan(input = {}) {
   const images = [];
   const backdropBlurs = [];
   const filters = [];
+  // M1474: CSS mix-blend-mode / isolation group boundaries. Every group emits
+  // an open/close pair of LAYER_QUAD marker items (excluded from renderer draws
+  // by createDrawRenderPlan, like filter/backdrop composite items) and one
+  // descriptor in this mirror carrying the group-FBO options (blendMode /
+  // mixBlendMode keyword, group opacity, isolated flag) plus the full-plan
+  // item range [itemStart, itemEnd).
+  const groups = [];
+  let nextGroupId = 0;
+  const elementFilterStateMemo = new WeakMap();
+  const opacityIsolationTriggerMemo = new WeakMap();
+  const subtreeIsolationTriggerMemo = new Map();
   const backgroundLayersMirror = [];
   const backgroundClipTextMirror = [];
   // M791: textGradient source for the element currently being visited. paintBoxSurface (element /
@@ -7879,6 +8077,12 @@ export function buildRenderPlan(input = {}) {
       opacity: clamp01(finiteOr(fields.opacity, 1)),
       extra: (fields.extra || ZERO4).slice(),
     };
+    // M1492: only elliptical boxes (ry differs from rx) gain radiusY, keeping
+    // circular plans byte-identical to the pre-ellipse item shape.
+    if (fields.radiusY !== undefined && fields.radiusY !== null) {
+      const ry = Array.from(fields.radiusY, (v) => Math.max(0, finiteOr(v, 0)));
+      if (!sameRadii4(item.radius, ry)) item.radiusY = ry;
+    }
     if (fields.text !== undefined) item.text = fields.text;
     if (fields.fontSize !== undefined) item.fontSize = fields.fontSize;
     if (fields.letterSpacing !== undefined) item.letterSpacing = fields.letterSpacing;
@@ -7898,7 +8102,8 @@ export function buildRenderPlan(input = {}) {
     // cloned like the symbolic clipPath so plans never alias provider records.
     if (fields.resolvedClipPath !== undefined && fields.resolvedClipPath !== null) {
       item.resolvedClipPath = cloneExtraValue(fields.resolvedClipPath);
-    } else if ((item.kind === RENDER_KIND.BACKDROP_BLUR || item.role === 'backdrop-blur' || item.role === 'filter')
+    } else if ((item.kind === RENDER_KIND.BACKDROP_BLUR || item.role === 'backdrop-blur' || item.role === 'filter'
+      || item.role === GROUP_ROLE_OPEN || item.role === GROUP_ROLE_CLOSE)
       && activeInheritedClip && activeInheritedClip.shape) {
       // M1415: composite items (backdrop-blur / filter) are consumed outside
       // the renderer's repack path, so they carry the nearest clipped
@@ -7908,6 +8113,15 @@ export function buildRenderPlan(input = {}) {
       item.resolvedClipPath = cloneExtraValue(activeInheritedClip.shape);
     }
     if (fields.clipBox !== undefined && fields.clipBox !== null) item.clipBox = cloneExtraValue(fields.clipBox);
+    // M1474: group boundary markers / group-FBO options.
+    if (fields.groupId !== undefined) item.groupId = exactInt(fields.groupId, 0);
+    if (fields.groupBoundary !== undefined) item.groupBoundary = fields.groupBoundary;
+    if (fields.mixBlendMode !== undefined) item.mixBlendMode = fields.mixBlendMode;
+    if (fields.blendMode !== undefined) item.blendMode = fields.blendMode;
+    if (fields.isolation !== undefined) item.isolation = fields.isolation;
+    if (fields.isolated !== undefined) item.isolated = Boolean(fields.isolated);
+    if (fields.itemStart !== undefined) item.itemStart = exactInt(fields.itemStart, 0);
+    if (fields.itemEnd !== undefined) item.itemEnd = exactInt(fields.itemEnd, 0);
     if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
       item.filter = normalizeFilterChain(fields.filter);
     }
@@ -8092,6 +8306,7 @@ export function buildRenderPlan(input = {}) {
       nodeId: opts.nodeId,
       rect: opts.screenRect,
       radius: opts.radius,
+      radiusY: opts.radiusY,
       color: firstColor,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -8116,16 +8331,21 @@ export function buildRenderPlan(input = {}) {
     const lengthUnresolved = entry.norm.lengthUnresolved;
     // M992: gradient layers share the element's box-relative radii (opts may
     // carry the paintBoxSurface resolution; standalone calls resolve here).
-    const layerRadius = Array.isArray(opts.radius) ? opts.radius : resolveBoxRadius(style, rect, {
-      parentFontSize: finiteOr(style.fontSize, 16),
-      rootFontSize,
-      viewport: { width: viewport.width, height: viewport.height },
-    });
+    const resolvedLayerRadii = Array.isArray(opts.radius)
+      ? { radius: opts.radius, radiusY: Array.isArray(opts.radiusY) ? opts.radiusY : opts.radius }
+      : resolveBoxRadii(style, rect, {
+        parentFontSize: finiteOr(style.fontSize, 16),
+        rootFontSize,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+    const layerRadius = resolvedLayerRadii.radius;
+    const layerRadiusY = resolvedLayerRadii.radiusY;
     const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
       nodeId,
       screenRect: screen,
       localRect: rect,
       radius: layerRadius,
+      radiusY: layerRadiusY,
       matrix: localMatrix,
       clipScreen,
       opacity,
@@ -8222,7 +8442,7 @@ export function buildRenderPlan(input = {}) {
     }
     const axis = gradientAxisAlignedKind(gradient.angle);
     if (axis === null) return fallback('angled-repeating');
-    if (layerRadius.some((value) => value > 0)) return fallback('rounded-corners');
+    if (layerRadius.some((value) => value > 0) || layerRadiusY.some((value) => value > 0)) return fallback('rounded-corners');
     const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
     const periodPx = period * axisLength;
     const phasePx = pFirst * axisLength;
@@ -8603,6 +8823,189 @@ export function buildRenderPlan(input = {}) {
     return negative.concat(zero, positive);
   }
 
+  // M1474: memoized element filter-state lookup shared by paintBoxSurface
+  // (filter item emission) and the visit-level group-isolation decision.
+  function elementFilterStateFor(style) {
+    if (!style || typeof style !== 'object') return null;
+    if (elementFilterStateMemo.has(style)) return elementFilterStateMemo.get(style);
+    const chain = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
+    let state = null;
+    if (chain !== null) {
+      try {
+        state = buildElementFilterState(chain);
+      } catch (_elementFilterStateError) {
+        state = null;
+      }
+    }
+    elementFilterStateMemo.set(style, state);
+    return state;
+  }
+
+  function boxRadiiOf(style, rect) {
+    return resolveBoxRadii(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
+  }
+
+  function boxRadiusOf(style, rect) {
+    return boxRadiiOf(style, rect).radius;
+  }
+
+  // M1474: CSS isolation-trigger list for the group-opacity rule (§4.2).
+  // `opacity < 1` may only bake into per-item colors when neither the element
+  // nor any descendant carries an isolation trigger; a single trigger requires
+  // a group FBO with the group opacity applied once to the composited group
+  // result (never per-descendant alpha multiplication, which squares/double-
+  // dims overlapping children and breaks blend backdrops):
+  //   - `mix-blend-mode` other than `normal` (element or descendant),
+  //   - `isolation: isolate` (element or descendant),
+  //   - a paint-bearing element `filter` chain (identity/unsupported-only
+  //     chains excluded, matching m851 filter item emission),
+  //   - `backdrop-filter` (style.backdropBlur > 0).
+  // Element-level filter/backdrop at opacity 1 keep their existing composite
+  // items (m851 contract); only opacity<1 promotes them to a group boundary.
+  function styleHasOpacityIsolationTrigger(style) {
+    if (!style || typeof style !== 'object') return false;
+    if (opacityIsolationTriggerMemo.has(style)) return opacityIsolationTriggerMemo.get(style);
+    let triggered = false;
+    const mixRaw = style.mixBlendMode;
+    const mix = typeof mixRaw === 'string' ? mixRaw.trim().toLowerCase() : 'normal';
+    if (mix !== '' && mix !== 'normal') triggered = true;
+    if (!triggered && typeof style.isolation === 'string' && style.isolation.trim().toLowerCase() === 'isolate') triggered = true;
+    if (!triggered && style.backdropBlur > 0) triggered = true;
+    if (!triggered && elementFilterStateFor(style) !== null) triggered = true;
+    opacityIsolationTriggerMemo.set(style, triggered);
+    return triggered;
+  }
+
+  function subtreeHasOpacityIsolationTrigger(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (subtreeIsolationTriggerMemo.has(node)) return subtreeIsolationTriggerMemo.get(node);
+    subtreeIsolationTriggerMemo.set(node, false);
+    let triggered = false;
+    const kids = childrenOf(node);
+    for (let i = 0; i < kids.length && !triggered; i++) {
+      const child = kids[i];
+      if (!child || typeof child !== 'object' || isTextNode(child)) continue;
+      if (styleHasOpacityIsolationTrigger(getStyle(child)) || subtreeHasOpacityIsolationTrigger(child)) triggered = true;
+    }
+    if (!triggered && pseudoInputActive) {
+      const buckets = pseudoBucketsFor(node);
+      if (buckets) {
+        for (const entry of [...buckets.before, ...buckets.after]) {
+          if (styleHasOpacityIsolationTrigger(pseudoStyleFor(entry))) {
+            triggered = true;
+            break;
+          }
+        }
+      }
+    }
+    subtreeIsolationTriggerMemo.set(node, triggered);
+    return triggered;
+  }
+
+  function openGroupBoundary(nodeId, style, rect, screen, clipScreen, localMatrix, groupOpacity, blend, iso, pseudoFields, styleExtras) {
+    const groupId = nextGroupId;
+    nextGroupId += 1;
+    const groupRadii = boxRadiiOf(style, rect);
+    const radius = groupRadii.radius;
+    const radiusY = groupRadii.radiusY;
+    const { filter: _groupFilterMeta, backdropFilter: _groupBackdropMeta, ...groupStyleExtras } = styleExtras || {};
+    const openIndex = emitItem({
+      kind: RENDER_KIND.LAYER_QUAD,
+      role: GROUP_ROLE_OPEN,
+      nodeId,
+      rect: screen,
+      radius,
+      radiusY,
+      color: [1, 1, 1, 1],
+      borderColor: TRANSPARENT,
+      borderWidth: 0,
+      matrix: localMatrix,
+      clipRect: clipScreen,
+      textureRef: null,
+      texOrAtlasPage: 0,
+      uvRect: DEFAULT_UV,
+      auxHandle: -1,
+      flags: 0,
+      opacity: groupOpacity,
+      extra: ZERO4,
+      bounds: screen,
+      groupId,
+      groupBoundary: 'open',
+      blendMode: blend,
+      mixBlendMode: blend,
+      isolation: iso,
+      isolated: true,
+      ...(pseudoFields || {}),
+      ...groupStyleExtras,
+    });
+    const descriptor = {
+      groupId,
+      nodeId,
+      openItemIndex: openIndex,
+      closeItemIndex: null,
+      itemStart: openIndex + 1,
+      itemEnd: null,
+      bounds: screen.slice(),
+      rect: screen.slice(),
+      radius: radius.slice(),
+      ...(sameRadii4(radius, radiusY) ? {} : { radiusY: radiusY.slice() }),
+      opacity: groupOpacity,
+      blendMode: blend,
+      mixBlendMode: blend,
+      isolation: iso,
+      isolated: true,
+      ...(pseudoFields || {}),
+    };
+    groups.push(descriptor);
+    return descriptor;
+  }
+
+  function closeGroupBoundary(descriptor, nodeId, style, rect, screen, clipScreen, localMatrix, groupOpacity, blend, iso, pseudoFields) {
+    if (!descriptor || descriptor.closeItemIndex !== null) return;
+    const groupRadii = boxRadiiOf(style, rect);
+    const radius = groupRadii.radius;
+    const radiusY = groupRadii.radiusY;
+    const closeIndex = emitItem({
+      kind: RENDER_KIND.LAYER_QUAD,
+      role: GROUP_ROLE_CLOSE,
+      nodeId,
+      rect: screen,
+      radius,
+      radiusY,
+      color: [1, 1, 1, 1],
+      borderColor: TRANSPARENT,
+      borderWidth: 0,
+      matrix: localMatrix,
+      clipRect: clipScreen,
+      textureRef: null,
+      texOrAtlasPage: 0,
+      uvRect: DEFAULT_UV,
+      auxHandle: -1,
+      flags: 0,
+      opacity: groupOpacity,
+      extra: ZERO4,
+      bounds: screen,
+      groupId: descriptor.groupId,
+      groupBoundary: 'close',
+      blendMode: blend,
+      mixBlendMode: blend,
+      isolation: iso,
+      isolated: true,
+      ...(pseudoFields || {}),
+    });
+    descriptor.closeItemIndex = closeIndex;
+    descriptor.itemEnd = closeIndex;
+    const openItem = items[descriptor.openItemIndex];
+    if (openItem) {
+      openItem.itemStart = descriptor.itemStart;
+      openItem.itemEnd = closeIndex;
+    }
+  }
+
   // Shared element / pseudo-element box paint: backdrop-blur first (it only reads the framebuffer painted
   // beneath the element; the element's own paint composites over the blurred backdrop), then shadows,
   // gradient / background-image / background+border box, inset shadows and the IMG image quad. `meta`
@@ -8620,11 +9023,13 @@ export function buildRenderPlan(input = {}) {
     // corner radii (shadow, background color/gradient/image, border,
     // backdrop-blur, filter) so no path sees the raw viewport-resolved f32
     // slots or a stale zero.
-    const boxRadius = resolveBoxRadius(style, rect, {
+    const boxRadii = resolveBoxRadii(style, rect, {
       parentFontSize: finiteOr(style.fontSize, 16),
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
+    const boxRadius = boxRadii.radius;
+    const boxRadiusY = boxRadii.radiusY;
     // CSS backdrop-filter order: the blur snapshot reads only what was painted
     // beneath this element (preceding siblings / ancestors / backdrop content),
     // so the BACKDROP_BLUR item is emitted BEFORE this element's own outer
@@ -8640,6 +9045,7 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
+        radiusY: boxRadiusY,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8655,7 +9061,11 @@ export function buildRenderPlan(input = {}) {
         bounds: screen,
         blur: blurPx,
         backdropBlur: blurPx,
-        backdrop: { blur: blurPx, radius: boxRadius.slice() },
+        backdrop: {
+          blur: blurPx,
+          radius: boxRadius.slice(),
+          ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
+        },
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
@@ -8665,6 +9075,7 @@ export function buildRenderPlan(input = {}) {
         bounds: screen.slice(),
         rect: screen.slice(),
         radius: boxRadius.slice(),
+        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         blur: blurPx,
         opacity,
         ...(pseudoFields || {}),
@@ -8716,6 +9127,7 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
+        radiusY: boxRadiusY,
         color: shadowColor,
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8824,6 +9236,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
+          radiusY: boxRadiusY,
           color: fill,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8843,6 +9256,7 @@ export function buildRenderPlan(input = {}) {
           role: 'background',
           rect: screen.slice(),
           radius: boxRadius.slice(),
+          ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
           color: fill.slice(),
           borderColor: TRANSPARENT.slice(),
           borderWidth: 0,
@@ -8870,6 +9284,7 @@ export function buildRenderPlan(input = {}) {
             singleAux,
             index: entry.index,
             radius: boxRadius,
+            radiusY: boxRadiusY,
           });
           mirrorLayers[entry.index] = result.mirror;
           continue;
@@ -8884,6 +9299,7 @@ export function buildRenderPlan(input = {}) {
             nodeId,
             rect: screen,
             radius: boxRadius,
+            radiusY: boxRadiusY,
             color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
@@ -8974,6 +9390,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
+          radiusY: boxRadiusY,
           color: firstColor,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8999,6 +9416,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
+          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9043,6 +9461,7 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
+        radiusY: boxRadiusY,
         color: fill,
         borderColor,
         borderWidth,
@@ -9064,6 +9483,7 @@ export function buildRenderPlan(input = {}) {
         role,
         rect: screen.slice(),
         radius: boxRadius.slice(),
+        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         color: fill.slice(),
         borderColor: borderColor.slice(),
         borderWidth,
@@ -9078,6 +9498,7 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
+        radiusY: boxRadiusY,
         color: TRANSPARENT,
         borderColor,
         borderWidth: style.borderWidth,
@@ -9099,6 +9520,7 @@ export function buildRenderPlan(input = {}) {
         role: 'border',
         rect: screen.slice(),
         radius: boxRadius.slice(),
+        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         color: TRANSPARENT.slice(),
         borderColor: borderColor.slice(),
         borderWidth: style.borderWidth,
@@ -9136,6 +9558,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: screen,
           radius: boxRadius,
+          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9204,6 +9627,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           rect: imageRectScreen,
           radius: boxRadius,
+          radiusY: boxRadiusY,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -9248,9 +9672,7 @@ export function buildRenderPlan(input = {}) {
     // pass captures the element subtree offscreen and applies the state;
     // `createDrawRenderPlan` excludes the item from renderer draws. Identity /
     // unsupported-only chains build no state and emit nothing.
-    const elementFilterState = Array.isArray(style.filter) && style.filter.length > 0
-      ? buildElementFilterState(style.filter)
-      : null;
+    const elementFilterState = elementFilterStateFor(style);
     if (elementFilterState) {
       const filterBlurPx = typeof elementFilterState.blurPx === 'number' && Number.isFinite(elementFilterState.blurPx)
         ? elementFilterState.blurPx
@@ -9262,6 +9684,7 @@ export function buildRenderPlan(input = {}) {
         nodeId,
         rect: screen,
         radius: boxRadius,
+        radiusY: boxRadiusY,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -9286,6 +9709,7 @@ export function buildRenderPlan(input = {}) {
         bounds: screen.slice(),
         rect: screen.slice(),
         radius: boxRadius.slice(),
+        ...(sameRadii4(boxRadius, boxRadiusY) ? {} : { radiusY: boxRadiusY.slice() }),
         blur: filterBlurPx,
         opacity,
         filterAlpha: elementFilterState.filterAlpha !== undefined ? elementFilterState.filterAlpha : elementFilterState.alpha,
@@ -9452,17 +9876,20 @@ export function buildRenderPlan(input = {}) {
     const fill = (gradAtContent || (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color)).slice();
     fill[3] = clamp01(fill[3] * opacity);
     // M992: the placeholder quad shares the pseudo box's resolved radii.
-    const pseudoPlaceholderRadius = resolveBoxRadius(style, rect, {
+    const pseudoPlaceholderRadii = resolveBoxRadii(style, rect, {
       parentFontSize: finiteOr(style.fontSize, 16),
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     });
+    const pseudoPlaceholderRadius = pseudoPlaceholderRadii.radius;
+    const pseudoPlaceholderRadiusY = pseudoPlaceholderRadii.radiusY;
     const index = emitItem({
       kind: RENDER_KIND.BOX,
       role: 'pseudo-content',
       nodeId,
       rect: screen,
       radius: pseudoPlaceholderRadius,
+      radiusY: pseudoPlaceholderRadiusY,
       color: fill,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -9487,6 +9914,7 @@ export function buildRenderPlan(input = {}) {
       role: 'pseudo-content',
       rect: screen.slice(),
       radius: pseudoPlaceholderRadius.slice(),
+      ...(sameRadii4(pseudoPlaceholderRadius, pseudoPlaceholderRadiusY) ? {} : { radiusY: pseudoPlaceholderRadiusY.slice() }),
       color: fill.slice(),
       borderColor: TRANSPARENT.slice(),
       borderWidth: 0,
@@ -9509,12 +9937,27 @@ export function buildRenderPlan(input = {}) {
     const rect = entry.layoutBox !== null ? entry.layoutBox : originRect;
     if (!rect || !(rect.w > 0) || !(rect.h > 0)) return;
     const meta = { pseudo: entry.pseudo };
-    const opacity = clamp01(ctx.opacity * style.opacity);
+    const pseudoFields = { pseudo: entry.pseudo };
+    const blendInfo = resolveBlendIsolationForStyle(style, nodeId);
+    const elementFilterState = elementFilterStateFor(style);
+    const ownBlendGroup = blendInfo.mixBlendMode !== 'normal' || blendInfo.isolation === 'isolate';
+    const ownIsolationTrigger = ownBlendGroup || elementFilterState !== null || style.backdropBlur > 0;
+    const formsGroup = ownBlendGroup || (style.opacity < 1 && ownIsolationTrigger);
+    // M1474 (§4.2): group-forming pseudo content composites through a group
+    // FBO (the boundary is always emitted here — early returns above already
+    // require the pseudo to be visible with a non-empty rect); all accumulated
+    // opacity (incoming ctx.opacity + pseudo style.opacity) applies once on
+    // the group descriptor and is not pre-multiplied into its paint items.
+    const opacity = formsGroup ? 1 : clamp01(ctx.opacity * style.opacity);
+    const groupOpacity = formsGroup ? clamp01(ctx.opacity * style.opacity) : opacity;
     const localMatrix = elementLocalTransform(originNode, style, rect, true).matrix;
     const styleExtras = extrasItemFields(style);
     const pseudoClipShape = resolvedClipShapeOf(style);
     const savedInheritedClip = activeInheritedClip;
     activeInheritedClip = clipChainFor(pseudoClipShape, nodeId, ctx.inheritedClip || null);
+    let groupDescriptor = null;
+    let groupScreen = null;
+    let groupClipScreen = null;
     try {
     let clipScreen = ctx.clipScreen;
     if (entry.clipRect !== null) {
@@ -9523,6 +9966,11 @@ export function buildRenderPlan(input = {}) {
     }
     const savedTextGradient = activeTextGradient;
     const screen = toScreenRect(rect, viewport);
+    if (formsGroup) {
+      groupScreen = screen;
+      groupClipScreen = clipScreen;
+      groupDescriptor = openGroupBoundary(nodeId, style, rect, screen, clipScreen, localMatrix, groupOpacity, blendInfo.mixBlendMode, blendInfo.isolation, pseudoFields, styleExtras);
+    }
     if (rectIntersectsClip(screen, clipScreen)) {
       paintBoxSurface(originNode, style, rect, screen, clipScreen, localMatrix, opacity, styleExtras, meta);
     } else if (style.backgroundClip === 'text') {
@@ -9537,6 +9985,9 @@ export function buildRenderPlan(input = {}) {
     // Pseudo gradient frame consumed by emitPseudoContent above; restore the origin frame.
     activeTextGradient = savedTextGradient;
     } finally {
+      if (groupDescriptor) {
+        closeGroupBoundary(groupDescriptor, nodeId, style, rect, groupScreen, groupClipScreen, localMatrix, groupOpacity, blendInfo.mixBlendMode, blendInfo.isolation, pseudoFields);
+      }
       activeInheritedClip = savedInheritedClip;
     }
   }
@@ -9769,6 +10220,8 @@ export function buildRenderPlan(input = {}) {
     const rawStyle = getRawStyle(node);
     const style = sampledStyleFor(getStyle(node), node, undefined);
     if (style.display === DISPLAY.NONE) return;
+    const nodeId = nodeIdOf(node);
+    const blendInfo = resolveBlendIsolationForStyle(style, nodeId);
     const rect = getLayoutRect(node);
     // M1242: a subtree excluded from layout (no box in the layout map — the
     // air-layout contract produces no LayoutBox under `display:none`) must
@@ -9795,16 +10248,47 @@ export function buildRenderPlan(input = {}) {
       && (!ctx.ancestorHasLayout || !!rect || isInlineLevel || subtreeHasLayoutBox(node));
     if (!boxChainIntact && ctx.ancestorHasLayout === true && ctx.boxChainIntact !== false) return;
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
-    const opacity = clamp01(ctx.opacity * style.opacity);
-    const nodeId = nodeIdOf(node);
+    const elementFilterState = elementFilterStateFor(style);
+    const ownBlendGroup = blendInfo.mixBlendMode !== 'normal' || blendInfo.isolation === 'isolate';
+    const ownIsolationTrigger = ownBlendGroup || elementFilterState !== null || style.backdropBlur > 0;
+    const opacityGroup = style.opacity < 1 && (ownIsolationTrigger || subtreeHasOpacityIsolationTrigger(node));
+    const formsGroup = ownBlendGroup || opacityGroup;
+    // M1474 R1: the opacity suppression below is only valid when a group
+    // boundary is actually emitted for this element. Invisible elements and
+    // zero-size / unlaid-out wrappers with painting descendants emit no
+    // boundary, so they keep the legacy per-item multiplication
+    // (`ctx.opacity * style.opacity`) — otherwise the element's own opacity
+    // would be silently dropped from overflowing / visibility: visible
+    // descendants. When the boundary IS emitted, all accumulated opacity
+    // (incoming ctx.opacity + this element's style.opacity) is applied ONCE
+    // at the group composite (`groupOpacity`) and the group content paints at
+    // full alpha, so child/item colors never pre-multiply the group alpha and
+    // a nested blend group under an ungrouped ancestor opacity never squares
+    // its alpha (0.5 content * 0.5 group).
+    const groupEmitted = formsGroup && visible && rect && rect.w > 0 && rect.h > 0;
+    const opacity = groupEmitted ? 1 : clamp01(ctx.opacity * style.opacity);
+    const groupOpacity = groupEmitted ? clamp01(ctx.opacity * style.opacity) : opacity;
     const ownResolvedClip = resolvedClipShapeOf(style);
     recordNodeAncestry(nodeId, ctx.parentNodeId, ownResolvedClip);
     const inheritedClip = clipChainFor(ownResolvedClip, nodeId, ctx.inheritedClip || null);
     const savedInheritedClip = activeInheritedClip;
     activeInheritedClip = inheritedClip;
+    let groupDescriptor = null;
+    let groupScreen = null;
+    let groupClipScreen = null;
+    let groupMatrix = IDENTITY_MATRIX;
     try {
     const { matrix: localMatrix, bakedShift } = elementLocalTransform(node, style, rect, false);
+    groupMatrix = localMatrix;
     const styleExtras = extrasItemFields(style);
+    // M1474: emit the group-open boundary before this element's own paint so
+    // the [itemStart, itemEnd) range covers own paint + backdrop + filter
+    // items + descendants; the matching close item is emitted in `finally`.
+    if (groupEmitted) {
+      groupScreen = toScreenRect(rect, viewport);
+      groupClipScreen = ctx.clipScreen;
+      groupDescriptor = openGroupBoundary(nodeId, style, rect, groupScreen, groupClipScreen, localMatrix, groupOpacity, blendInfo.mixBlendMode, blendInfo.isolation, null, styleExtras);
+    }
 
     const savedTextGradient = activeTextGradient;
     if (visible && rect && rect.w > 0 && rect.h > 0) {
@@ -9903,6 +10387,9 @@ export function buildRenderPlan(input = {}) {
     }
     activeTextGradient = savedTextGradient;
     } finally {
+      if (groupDescriptor) {
+        closeGroupBoundary(groupDescriptor, nodeId, style, rect, groupScreen, groupClipScreen, groupMatrix, groupOpacity, blendInfo.mixBlendMode, blendInfo.isolation, null);
+      }
       activeInheritedClip = savedInheritedClip;
     }
   }
@@ -9940,6 +10427,7 @@ export function buildRenderPlan(input = {}) {
     images,
     backdropBlurs,
     filters,
+    groups,
     backgroundLayers: backgroundLayersMirror,
     backgroundClipText: backgroundClipTextMirror,
     // M850: mirror of every text-decoration bar item ({ nodeId, itemIndex, line, style,
@@ -10013,6 +10501,11 @@ export function renderPlanItemToInstanceFields(item) {
   const radius = Array.isArray(item.radius) && item.radius.length >= 4
     ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radius[i]), 0)))
     : [0, 0, 0, 0];
+  // M1492: vertical ellipse radii travel in item.radiusY; absent means circle
+  // (ry mirrors rx), keeping legacy items unchanged.
+  const radiusY = Array.isArray(item.radiusY) && item.radiusY.length >= 4
+    ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radiusY[i]), 0)))
+    : radius.slice();
   const color = normalizeColor4(item.color, DEFAULT_COLOR);
   const borderColor = normalizeColor4(item.borderColor, TRANSPARENT);
   const extra = Array.isArray(item.extra) && item.extra.length >= 4
@@ -10096,6 +10589,7 @@ export function renderPlanItemToInstanceFields(item) {
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
     aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]],
     aRadius: radius,
+    aRadiusY: radiusY,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
     aExtra: packedExtra,
@@ -10132,6 +10626,39 @@ export function isFilterRenderItem(item) {
 }
 
 /**
+ * Pure (M1474): whether a plan item is a CSS group-isolation boundary marker
+ * (`group-open` / `group-close`). Group markers are composite-pass inputs like
+ * filter items and are excluded from renderer draw views.
+ */
+export function isGroupRenderItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  return item.role === GROUP_ROLE_OPEN || item.role === GROUP_ROLE_CLOSE
+    || item.groupBoundary === 'open' || item.groupBoundary === 'close';
+}
+
+/**
+ * Pure (M1474): collect the group descriptors of a plan (mirror `plan.groups`
+ * when present, else scan items for group boundary markers and pair them by
+ * groupId). Returns `[{ item, itemIndex }]` for item scans or the plan's group
+ * mirror entries unchanged.
+ */
+export function collectGroupItems(planOrItems) {
+  if (planOrItems && typeof planOrItems === 'object' && !Array.isArray(planOrItems) && Array.isArray(planOrItems.groups)) {
+    return planOrItems.groups;
+  }
+  const list = Array.isArray(planOrItems)
+    ? planOrItems
+    : (planOrItems && typeof planOrItems === 'object' && Array.isArray(planOrItems.items) ? planOrItems.items : null);
+  if (!list) return [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (isGroupRenderItem(item)) out.push({ item, itemIndex: i });
+  }
+  return out;
+}
+
+/**
  * Pure (M851): collect every element-`filter` composite item in a plan (or
  * items array) as `{ item, itemIndex }` entries, mirroring
  * air-composite `collectBackdropBlurItems`. Bare item records with a top-level
@@ -10163,13 +10690,16 @@ export function collectFilterItems(planOrItems) {
  * reference), keeping legacy draw inputs byte-compatible. M851: element-`filter` composite items
  * (`LAYER_QUAD` role `'filter'`) are excluded the same way (`plan.filters` keeps full-plan indices), so
  * `air-render` never draws a filter composite quad; plans with neither are returned unchanged.
+ * M1474: CSS group-isolation boundary markers (`group-open` / `group-close`, mirrored in
+ * `plan.groups` with full-plan item indices) are excluded the same way.
  */
 export function createDrawRenderPlan(plan) {
   if (!plan || typeof plan !== 'object') return plan;
   const items = Array.isArray(plan.items) ? plan.items : [];
+  const isCompositeMarker = (item) => isBackdropBlurRenderItem(item) || isFilterRenderItem(item) || isGroupRenderItem(item);
   let excludedCount = 0;
   for (let i = 0; i < items.length; i++) {
-    if (isBackdropBlurRenderItem(items[i]) || isFilterRenderItem(items[i])) excludedCount += 1;
+    if (isCompositeMarker(items[i])) excludedCount += 1;
   }
   if (excludedCount === 0) return plan;
   const indexMap = new Int32Array(items.length).fill(-1);
@@ -10177,7 +10707,7 @@ export function createDrawRenderPlan(plan) {
   const pageSet = new Set();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (isBackdropBlurRenderItem(item) || isFilterRenderItem(item)) continue;
+    if (isCompositeMarker(item)) continue;
     indexMap[i] = drawItems.length;
     drawItems.push(item);
     pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -10451,7 +10981,7 @@ function resolvePackClipInputs(items, ancestry) {
 }
 
 /**
- * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
+ * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (INSTANCE_STRIDE_FLOATS floats per item) using contract
  * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength, gradTable }`
  * plus `clipTable` (a ClipShapeTableBuilder descriptor) when the plan carries resolved clip-path geometry /
  * clip slots / tree clip ancestry. See the module header (Instance packing) for the M1420 clip contract.

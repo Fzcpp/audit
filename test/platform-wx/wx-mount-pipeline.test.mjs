@@ -1006,23 +1006,36 @@ test('M454 double mount fails closed; clock failures keep frameMs null/not-measu
   }
 });
 
-test('M454 engine-entry re-exports the pipeline API; real engine bundle stays ES2018/scan-clean and under its 1.7 MiB advisory line', () => {
+test('M1491 engine-entry AIR1 cutover: pipeline API is no longer re-exported; real bundle stays ES2018/scan-clean and under the 4 MiB subpackage budget', () => {
+  // Blueprint §6.5 retired export surface: the legacy mount pipeline module
+  // still exists on disk (deleted later in Phase E PR-G) and its own tests
+  // above import it directly, but engine-entry.mjs must not re-export it.
   for (const name of PIPELINE_EXPORT_NAMES) {
-    assert.ok(Object.prototype.hasOwnProperty.call(engineEntry, name), `engine-entry must re-export ${name}`);
-    assert.equal(engineEntry[name], mountPipelineModule[name], `engine-entry ${name} must be the pipeline binding`);
-    assert.equal(engineEntry.mountPipeline[name], mountPipelineModule[name], `mountPipeline namespace must expose ${name}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(engineEntry, name), false, `engine-entry must not re-export legacy ${name}`);
   }
-  assert.equal(engineEntry.mountPipeline.createWxMountPipeline, createWxMountPipeline);
-  assert.equal(typeof engineEntry.createWxMountPipeline, 'function');
+  assert.equal(Object.prototype.hasOwnProperty.call(engineEntry, 'mountPipeline'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(engineEntry, 'createWxMountPipeline'), false);
+  for (const name of ['createWxAirBoot', 'createWxEntry', 'createWxAirHost', 'createWxFontShaper', 'bootWxAuditEngine']) {
+    assert.equal(typeof engineEntry[name], 'function', `engine-entry must export AIR1 ${name}`);
+  }
 
   const entrySrc = fs.readFileSync(ENGINE_ENTRY_PATH, 'utf8');
-  assert.ok(entrySrc.includes("'../../src/platform/wx/wx-mount-pipeline.mjs'"), 'engine-entry must import the pipeline module');
-  assert.ok(entrySrc.includes('export * as mountPipeline'));
+  assert.equal(entrySrc.includes('wx-mount-pipeline.mjs'), false, 'engine-entry must not import the legacy pipeline module');
+  assert.equal(entrySrc.includes('export * as mountPipeline'), false);
   assert.equal(/\bfrom\s+['"]node:/.test(entrySrc), false, 'engine-entry must stay zero node: imports');
   assert.deepEqual(scanSourceText(entrySrc, 'tools/wx-build/engine-entry.mjs'), [], 'engine-entry must satisfy wx source scan');
 
   const bundle = bundleEngine({ cwd: AUDIT_ROOT, entry: ENGINE_ENTRY_REL, rootDir: AUDIT_ROOT });
   const modulePaths = bundle.modules.map((m) => m.path);
+  for (const rel of [
+    'src/platform/wx/wx-air-boot.mjs',
+    'src/platform/wx/wx-entry.mjs',
+    'src/platform/wx/wx-air-host.mjs',
+    'src/platform/wx/wx-air-font.mjs',
+    'src/air-assembly/assembly.mjs',
+  ]) {
+    assert.ok(modulePaths.includes(rel), `real engine bundle closure must include ${rel}`);
+  }
   for (const rel of [
     PIPELINE_REL,
     'src/platform/wx/wx-mount-renderer.mjs',
@@ -1032,32 +1045,27 @@ test('M454 engine-entry re-exports the pipeline API; real engine bundle stays ES
     'prototypes/mountir/template-compiler.mjs',
     'src/runtime/slots-update.mjs',
   ]) {
-    assert.ok(modulePaths.includes(rel), `real engine bundle closure must include ${rel}`);
+    assert.equal(modulePaths.includes(rel), false, `real engine bundle closure must not include legacy ${rel}`);
   }
-  // M472：按 M460 §5.3 分口径——此处只校验 engine bundle 自身（源 M460 §5.2 的
-  // 1.7 MiB 顾问线，1,782,579 B，fail-closed），不再把 bundle 体积直接对 4/3.8 MiB
-  // 主包限断言。主包总字节（3.8 MiB 警戒/4 MiB 硬限，package-gate.mjs:20-29）
-  // 在 wx-engine-bundle.test.mjs 的 M472 探针测试中以真实 build-wx 包的
-  // gateActual.mainBytes 校验；本任务不改 package-gate 阈值、不放宽任何硬门。
+  // Phase E M1491: the bundle is the audit-engine subpackage root game.js, so
+  // its budget is the 4 MiB subpackage hard limit (package-gate DEFAULT_LIMITS
+  // unchanged) while main stays launcher-only.
   assert.ok(
-    bundle.bytes < Math.floor(1.7 * 1024 * 1024),
-    `engine bundle ${bundle.bytes} B must stay under the M460 1.7 MiB (${Math.floor(1.7 * 1024 * 1024)} B) engine advisory line`,
+    bundle.bytes < 4 * 1024 * 1024,
+    `engine bundle ${bundle.bytes} B must stay under the 4 MiB subpackage hard limit`,
   );
   parseScriptKinds(bundle.code, 'real engine bundle');
-  assert.deepEqual(scanSourceText(bundle.code, 'shared/audit-engine.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
+  assert.deepEqual(scanSourceText(bundle.code, 'audit-engine/game.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
 
   const sandbox = { module: { exports: {} }, exports: {} };
-  vm.createContext(sandbox);
-  vm.runInContext(bundle.code, sandbox, { filename: 'shared/audit-engine.js' });
+  const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
+  vm.runInContext(bundle.code, ctx, { filename: 'audit-engine/game.js' });
   const ex = sandbox.module.exports;
   for (const name of PIPELINE_EXPORT_NAMES) {
-    assert.ok(Object.prototype.hasOwnProperty.call(ex, name), `bundle export missing: ${name}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(ex, name), false, `bundle must not export legacy ${name}`);
   }
-  assert.equal(typeof ex.createWxMountPipeline, 'function');
-  assert.equal(ex.createWxMountPipeline, ex.mountPipeline.createWxMountPipeline);
-  assert.equal(ex.WX_MOUNT_PIPELINE_SCHEMA_VERSION, WX_MOUNT_PIPELINE_SCHEMA_VERSION);
-  assert.equal(ex.WX_MOUNT_PIPELINE_EVIDENCE_LAYER, WX_MOUNT_PIPELINE_EVIDENCE_LAYER);
-  assert.equal(ex.WX_MOUNT_PIPELINE_LOG_PREFIX, WX_MOUNT_PIPELINE_LOG_PREFIX);
-  assert.equal(ex.WX_MOUNT_PIPELINE_ERROR_CODES.INVALID_CANVAS, CODES.INVALID_CANVAS);
-  assert.equal(typeof ex.WxMountPipelineError, 'function');
+  assert.equal(typeof ex.createWxAirBoot, 'function');
+  assert.equal(typeof ex.createWxEntry, 'function');
+  assert.equal(typeof ex.bootWxAuditEngine, 'function');
+  assert.equal(ex.WX_AIR_BOOT_SCHEMA_VERSION, 'audit-wx-air-boot/1');
 });

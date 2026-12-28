@@ -1,0 +1,724 @@
+/**
+ * WeChat AIR1 boot: Phase E wx entry on the SAME single-tree stack as Web.
+ *
+ * `createWxAirBoot(options?) -> Promise<controller>` composes only the merged
+ * shared stack (zero wx-only engine fork, zero node:* imports, no dynamic code
+ * evaluation — WeChat JSVM code-string ban):
+ *
+ *   - VirtualDocument (air-vnode): `options.doc` is adopted as the single live
+ *     tree (Phase A) or built once from `options.html` through the pure JS
+ *     `buildDocumentFromHtml` parser. `<style>` texts are collected from that
+ *     same document in order plus caller `options.cssTexts` and passed to the
+ *     runtime assembly (the assembly intentionally does not re-scan a caller
+ *     owned document for styles).
+ *   - AirHostPlatform: `createWxAirHost` (13-method contract) is the platform
+ *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
+ *     resize / font loading / image decoding / package reads all stay behind
+ *     that contract.
+ *   - Fonts: `createWxFontShaper` loads the canonical `audit_font_shaper.wasm`
+ *     profile through the wx loader, opens the supplied faces in the canonical
+ *     AirFontShaper and builds the canonical metrics provider. The same shaper
+ *     and provider are handed to the assembly (`shaper` + `metricsProvider`).
+ *     Without face bytes (`fontFaces` / `faces` / `fontBytes`) and without an
+ *     explicit `options.fontMetricsProvider` override the boot fails closed
+ *     with WX_AIR_BOOT_FONT_REQUIRED instead of falling back to guessed
+ *     size-based metrics.
+ *   - Runtime: `createAir1RuntimeAssembly({ doc, platform, shaper,
+ *     metricsProvider, cssTexts, ... })` runs style resolve -> layout ->
+ *     render plan -> WebGL2 draw on that single tree. Every frame is driven by
+ *     the controller (`renderFrame` / `step` / `start` / `stop`); `dispose`
+ *     tears down the input bridge, layout feedback, assembly, host and owned
+ *     shaper idempotently.
+ *   - Input: the shared air-input bridge is connected to `platform.onInput`
+ *     and hit-tests the live document through `runtime.getLayoutBox(node)`.
+ *   - Scripts: the assembly never executes `<script>` text. Game scripts run
+ *     only through the caller-supplied synchronous native callback
+ *     `options.runGameScripts({ window, document, platform })`; the boot never
+ *     compiles script strings itself.
+ *
+ * Evidence layer: L1-static-host-shim (pure Node mocks; not run on L3/L4).
+ */
+
+import { createWxAirHost } from './wx-air-host.mjs';
+import { createWxFontShaper } from './wx-air-font.mjs';
+import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
+import { collectStyleTexts } from '../../air-assembly/css-text.mjs';
+import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
+import { createAirInputBridge } from '../../air-input/bridge.mjs';
+import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
+
+export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
+export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
+
+export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
+  INVALID_OPTIONS: 'WX_AIR_BOOT_INVALID_OPTIONS',
+  WX_REQUIRED: 'WX_AIR_BOOT_WX_REQUIRED',
+  DOCUMENT_REQUIRED: 'WX_AIR_BOOT_DOCUMENT_REQUIRED',
+  FONT_REQUIRED: 'WX_AIR_BOOT_FONT_REQUIRED',
+  FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
+  ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
+  READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
+  RUN_SCRIPT_FAILED: 'WX_AIR_BOOT_RUN_SCRIPT_FAILED',
+  INPUT_FAILED: 'WX_AIR_BOOT_INPUT_FAILED',
+});
+
+export class WxAirBootError extends Error {
+  constructor(message, code, cause) {
+    super(message);
+    this.name = 'WxAirBootError';
+    this.code = code || 'WX_AIR_BOOT_ERROR';
+    this.errCode = this.code;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+const HOST_OPTION_KEYS = Object.freeze([
+  'screenCanvas',
+  'canvas',
+  'glAttributes',
+  'now',
+  'fetchImpl',
+  'glyphCanvasFactory',
+  'createDocumentShim',
+  'registeredFamily',
+  'fontRegistry',
+  'userDataPath',
+  'padding',
+  'color',
+  'metrics',
+  'includeAlphaData',
+  'reuseCanvas',
+]);
+
+const FONT_SHAPER_OPTION_KEYS = Object.freeze([
+  'byteHost',
+  'mode',
+  'imports',
+  'readBytes',
+  'fetch',
+  'allowByteFallback',
+  'expectedExports',
+  'host',
+  'wxWebAssembly',
+  'WXWebAssembly',
+  'hostKind',
+  'instantiateWxWasmFn',
+  'fontShaperOptions',
+]);
+
+const ASSEMBLY_OPTION_KEYS = Object.freeze([
+  'baseUrl',
+  'layoutOptions',
+  'resolverOptions',
+  'composite',
+  'compositeOptions',
+  'transitionRegistry',
+  'transitions',
+  'transitionStartMs',
+  'transitionStyleOf',
+  'getTransitionStyle',
+  'animationStyleOf',
+  'getAnimationStyle',
+  'animationStartMs',
+  'keyframesOf',
+  'getKeyframes',
+  'animationAutoPlay',
+  'resourceMap',
+  'images',
+  'svg',
+  'svgResources',
+  'svgResourceOf',
+  'getSvgResource',
+  'svgRegistry',
+  'decodeImage',
+  'externalTextures',
+  'maxTextureBytes',
+  'rendererOptions',
+  'env',
+  'publishDiagnostics',
+  'loadFont',
+  'rasterizeGlyph',
+  'rasterizeMissingGlyphs',
+  'fetchBytes',
+  'requestFrame',
+  'cancelFrame',
+  'now',
+  'scheduler',
+  'packOptions',
+  'bootPrewarmMs',
+  'atlas',
+  'atlasOptions',
+  'passThroughUnknownFamily',
+  'fontFamilies',
+  'fontFamily',
+  'defaultFontSizePx',
+  'defaultFontWeight',
+  'defaultFontStyle',
+  'faceIndex',
+  'fontBytes',
+]);
+
+const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
+  'clickThresholdPx',
+  'clickIntervalMs',
+  'compatMouse',
+  'viewportToDocument',
+  'getStyleOf',
+  'getSideTables',
+  'sideTables',
+  'boxExtrasOf',
+  'getBoxExtras',
+  'defaultScroll',
+  'onDefaultScroll',
+  'defaultScrollHook',
+  'touchScroll',
+  'preventScroll',
+]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value);
+}
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function isByteSource(value) {
+  return value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    || ArrayBuffer.isView(value);
+}
+
+function errorMessage(error) {
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string' && error.message.length > 0) return error.message;
+    if (typeof error.errMsg === 'string' && error.errMsg.length > 0) return error.errMsg;
+  }
+  return String(error);
+}
+
+function optionError(message) {
+  return new WxAirBootError(`createWxAirBoot: ${message}`, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS);
+}
+
+function normalizeCssTexts(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw optionError('options.cssTexts must be an array of CSS strings');
+  const out = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    if (typeof raw[i] !== 'string') {
+      throw optionError(`options.cssTexts[${i}] must be a string`);
+    }
+    out.push(raw[i]);
+  }
+  return out;
+}
+
+function normalizeFaceListFromMap(input, label) {
+  const out = [];
+  const entries = input instanceof Map ? Array.from(input.entries()) : Object.entries(input);
+  for (const [rawFamily, value] of entries) {
+    if (typeof rawFamily !== 'string' || rawFamily.trim().length === 0) {
+      throw optionError(`${label} family name must be a non-empty string`);
+    }
+    const family = rawFamily.trim();
+    if (isByteSource(value)) {
+      out.push({ family, bytes: value });
+    } else if (isPlainObject(value)) {
+      out.push({ family, ...value });
+    } else {
+      throw optionError(`${label}[${JSON.stringify(rawFamily)}] must be font bytes or a face descriptor object`);
+    }
+  }
+  return out;
+}
+
+function normalizeFontFaces(raw, label) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      if (!isPlainObject(raw[i])) {
+        throw optionError(`${label}[${i}] must be a face descriptor object`);
+      }
+      out.push({ ...raw[i] });
+    }
+    return out;
+  }
+  if (raw instanceof Map) return normalizeFaceListFromMap(raw, label);
+  if (isPlainObject(raw)) {
+    const descriptorKeys = ['bytes', 'fontBytes', 'data'];
+    const looksLikeSingle = descriptorKeys.some((key) => Object.prototype.hasOwnProperty.call(raw, key));
+    if (looksLikeSingle) return [{ ...raw }];
+    return normalizeFaceListFromMap(raw, label);
+  }
+  throw optionError(`${label} must be an array of face descriptors, a Map, or a family -> bytes map`);
+}
+
+function resolveMetricsProvider(options) {
+  const raw = options.fontMetricsProvider !== undefined
+    ? options.fontMetricsProvider
+    : options.metricsProvider;
+  if (raw === undefined || raw === null) return null;
+  if (!isObjectLike(raw)
+    || typeof raw.getAdvance !== 'function'
+    || typeof raw.getMetrics !== 'function') {
+    throw optionError('options.fontMetricsProvider must expose getAdvance() and getMetrics()');
+  }
+  return raw;
+}
+
+function positiveNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function buildHostOptions(options, wx) {
+  const hostOptions = { wx };
+  for (const key of HOST_OPTION_KEYS) {
+    if (options[key] !== undefined) hostOptions[key] = options[key];
+  }
+  return hostOptions;
+}
+
+function buildFontShaperOptions(options, wx, normalizedFaces, familyHint, sizePxHint) {
+  const shaperOptions = { wx };
+  const packagePath = options.fontWasmPackagePath !== undefined
+    ? options.fontWasmPackagePath
+    : options.packagePath;
+  if (packagePath !== undefined) shaperOptions.packagePath = packagePath;
+  const wasmBytes = options.fontWasmBytes !== undefined
+    ? options.fontWasmBytes
+    : options.wasmBytes;
+  if (wasmBytes !== undefined) shaperOptions.bytes = wasmBytes;
+  for (const key of FONT_SHAPER_OPTION_KEYS) {
+    if (options[key] !== undefined) shaperOptions[key] = options[key];
+  }
+  if (normalizedFaces.length > 0) shaperOptions.faces = normalizedFaces;
+  if (options.fontBytes !== undefined) shaperOptions.fontBytes = options.fontBytes;
+  if (options.fontFamily !== undefined) shaperOptions.family = options.fontFamily;
+  if (options.faceIndex !== undefined) shaperOptions.faceIndex = options.faceIndex;
+  if (options.weight !== undefined) shaperOptions.weight = options.weight;
+  if (options.style !== undefined) shaperOptions.style = options.style;
+  const defaults = {};
+  if (isPlainObject(options.fontDefaults)) {
+    for (const key of Object.keys(options.fontDefaults)) defaults[key] = options.fontDefaults[key];
+  }
+  if (familyHint && defaults.family === undefined) defaults.family = familyHint;
+  if (sizePxHint && defaults.sizePx === undefined) defaults.sizePx = sizePxHint;
+  if (Object.keys(defaults).length > 0) shaperOptions.defaults = defaults;
+  return shaperOptions;
+}
+
+/**
+ * Phase E wx AIR1 boot on the shared single-tree stack.
+ *
+ * @param {object} [options]
+ * @param {object} [options.wx] WeChat wx host object (defaults to globalThis.wx inside the call).
+ * @param {object} [options.screenCanvas] Main screen canvas (else wx.createCanvas() first call).
+ * @param {string} [options.html] HTML string parsed into a single VirtualDocument.
+ * @param {object} [options.doc] Prebuilt VirtualDocument adopted as the single live tree.
+ * @param {string[]} [options.cssTexts] Extra CSS strings appended after in-document <style> texts.
+ * @param {Function} [options.runGameScripts] Synchronous native callback ({ window, document, platform }).
+ * @param {Array|Map|object} [options.fontFaces] Face descriptors (or family -> bytes map).
+ * @param {object} [options.fontMetricsProvider] Deterministic metrics provider override.
+ * @param {string} [options.fontWasmPackagePath] wx package path of audit_font_shaper.wasm.
+ * @param {Uint8Array} [options.fontWasmBytes] Preloaded audit_font_shaper.wasm bytes.
+ * @returns {Promise<object>} boot controller
+ */
+export async function createWxAirBoot(options = {}) {
+  if (!isPlainObject(options)) {
+    throw new TypeError('createWxAirBoot: options must be a plain object');
+  }
+  const wx = options.wx !== undefined
+    ? options.wx
+    : (typeof globalThis !== 'undefined' && globalThis ? globalThis.wx : undefined);
+  if (!isObjectLike(wx)) {
+    throw new WxAirBootError(
+      'createWxAirBoot: options.wx (WeChat wx host object) is required',
+      WX_AIR_BOOT_ERROR_CODES.WX_REQUIRED,
+    );
+  }
+  if (options.runGameScripts !== undefined && typeof options.runGameScripts !== 'function') {
+    throw optionError('options.runGameScripts must be a function when provided');
+  }
+  if (options.html !== undefined && typeof options.html !== 'string') {
+    throw optionError('options.html must be a string');
+  }
+  const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
+  if (providedDoc !== null
+    && (typeof providedDoc !== 'object'
+      || !providedDoc.documentElement
+      || typeof providedDoc.documentElement !== 'object')) {
+    throw optionError('options.doc must be a VirtualDocument with a documentElement');
+  }
+  if (providedDoc === null && typeof options.html !== 'string') {
+    throw new WxAirBootError(
+      'createWxAirBoot: options.html (string) or options.doc (VirtualDocument) is required',
+      WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED,
+    );
+  }
+  const extraCssTexts = normalizeCssTexts(options.cssTexts);
+  const explicitMetricsProvider = resolveMetricsProvider(options);
+  const faceSource = options.fontFaces !== undefined ? options.fontFaces : options.faces;
+  const faceLabel = options.fontFaces !== undefined ? 'options.fontFaces' : 'options.faces';
+  const normalizedFaces = normalizeFontFaces(faceSource, faceLabel);
+  const hasFaceConfig = normalizedFaces.length > 0 || options.fontBytes !== undefined;
+  if (explicitMetricsProvider === null && !hasFaceConfig) {
+    throw new WxAirBootError(
+      'createWxAirBoot: font faces (options.fontFaces / options.faces / options.fontBytes) or options.fontMetricsProvider are required; guessed size-based font metrics are forbidden',
+      WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
+    );
+  }
+  if (options.viewport !== undefined && options.viewport !== null) {
+    const vp = options.viewport;
+    const valid = isPlainObject(vp)
+      && positiveNumber(vp.width) !== null
+      && positiveNumber(vp.height) !== null
+      && (vp.dpr === undefined || positiveNumber(vp.dpr) !== null);
+    if (!valid) {
+      throw optionError('options.viewport must be { width > 0, height > 0, dpr > 0 } when provided');
+    }
+  }
+
+  const host = createWxAirHost(buildHostOptions(options, wx));
+  let fontResult = null;
+  let assembly = null;
+  let layoutFeedback = null;
+  let inputBridge = null;
+
+  try {
+    // 1. Single VirtualDocument (Phase A): adopt caller doc or parse options.html once.
+    const doc = providedDoc !== null ? providedDoc : buildDocumentFromHtml(options.html);
+
+    // 2. Scripts: host-registered synchronous native callback only (never compile script text).
+    if (typeof options.runGameScripts === 'function') {
+      try {
+        options.runGameScripts({
+          window: options.window !== undefined ? options.window : null,
+          document: doc,
+          platform: host,
+        });
+      } catch (err) {
+        throw new WxAirBootError(
+          `createWxAirBoot: options.runGameScripts threw: ${errorMessage(err)}`,
+          WX_AIR_BOOT_ERROR_CODES.RUN_SCRIPT_FAILED,
+          err,
+        );
+      }
+    }
+
+    // 3. CSS: collect in-document <style> texts in order then caller cssTexts (same
+    //    ordering the assembly uses for html-built documents; options.doc skips its own scan).
+    const cssTexts = collectStyleTexts(doc, extraCssTexts);
+
+    // 4. Canonical wx font shaper + metrics provider.
+    const familyHint = typeof options.fontFamily === 'string' && options.fontFamily.trim().length > 0
+      ? options.fontFamily.trim()
+      : (normalizedFaces.length > 0 ? normalizedFaces[0].family : undefined);
+    const sizePxHint = positiveNumber(options.defaultFontSizePx) !== null
+      ? options.defaultFontSizePx
+      : (positiveNumber(options.fontSizePx) !== null ? options.fontSizePx : null);
+    const shaperOptions = buildFontShaperOptions(options, wx, normalizedFaces, familyHint, sizePxHint);
+    try {
+      fontResult = await createWxFontShaper(shaperOptions);
+    } catch (err) {
+      throw new WxAirBootError(
+        `createWxAirBoot: canonical wx font shaper initialization failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED,
+        err,
+      );
+    }
+    const shaper = fontResult.shaper;
+    const effectiveMetricsProvider = explicitMetricsProvider !== null
+      ? explicitMetricsProvider
+      : fontResult.fontMetricsProvider;
+
+    // 5. Runtime assembly on the single tree.
+    const assemblyOptions = {
+      doc,
+      platform: host,
+      cssTexts,
+      shaper,
+      metricsProvider: effectiveMetricsProvider,
+    };
+    for (const key of ASSEMBLY_OPTION_KEYS) {
+      if (options[key] !== undefined) assemblyOptions[key] = options[key];
+    }
+    if (normalizedFaces.length > 0) assemblyOptions.fontFaces = normalizedFaces;
+    // No pinned viewport by default: the assembly reads the live host viewport
+    // (wxAirHost.getViewport()) at creation and on every frame, so wx.onWindowResize
+    // adapts layout. An explicit options.viewport pins it only when the caller asks.
+    if (options.viewport !== undefined && options.viewport !== null) {
+      assemblyOptions.viewport = options.viewport;
+    }
+    try {
+      assembly = createAir1RuntimeAssembly(assemblyOptions);
+    } catch (err) {
+      throw new WxAirBootError(
+        `createWxAirBoot: runtime assembly creation failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.ASSEMBLY_FAILED,
+        err,
+      );
+    }
+
+    // 6. Font/resource registration settles before the boot resolves (fail closed).
+    let readyResult;
+    try {
+      readyResult = await assembly.ready;
+    } catch (err) {
+      throw new WxAirBootError(
+        `createWxAirBoot: runtime assembly ready failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.READY_FAILED,
+        err,
+      );
+    }
+    if (!readyResult || readyResult.ok !== true) {
+      const cause = readyResult && readyResult.error ? readyResult.error : null;
+      throw new WxAirBootError(
+        `createWxAirBoot: runtime assembly resources failed to load: ${cause ? errorMessage(cause) : 'unknown error'}`,
+        WX_AIR_BOOT_ERROR_CODES.READY_FAILED,
+        cause || undefined,
+      );
+    }
+
+    // 7. Layout feedback on the same document (DOM geometry + input hit testing).
+    layoutFeedback = createLayoutFeedback({
+      doc,
+      getViewport: () => host.getViewport(),
+    });
+    layoutFeedback.attach();
+    layoutFeedback.attachAssembly(assembly);
+
+    // 8. Shared air-input bridge over the single document, fed by platform.onInput.
+    const getLayoutOf = (node) => {
+      const runtimeHandle = assembly && assembly.runtime ? assembly.runtime : null;
+      if (runtimeHandle && typeof runtimeHandle.getLayoutBox === 'function') {
+        try {
+          const box = runtimeHandle.getLayoutBox(node);
+          if (box) return box;
+        } catch {
+          // Fall through to a caller-provided document layout provider.
+        }
+      }
+      const provider = doc && doc._layoutProvider ? doc._layoutProvider : null;
+      if (typeof provider === 'function') return provider(node);
+      if (provider && typeof provider.getRect === 'function') return provider.getRect(node);
+      return null;
+    };
+    const bridgeOptions = {
+      doc,
+      platform: host,
+      getViewport: () => host.getViewport(),
+      getLayoutOf,
+      now: () => host.now(),
+    };
+    for (const key of INPUT_BRIDGE_OPTION_KEYS) {
+      if (options[key] !== undefined) bridgeOptions[key] = options[key];
+    }
+    try {
+      inputBridge = createAirInputBridge(bridgeOptions);
+      if (options.connectInput !== false) inputBridge.connect();
+    } catch (err) {
+      throw new WxAirBootError(
+        `createWxAirBoot: input bridge wiring failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.INPUT_FAILED,
+        err,
+      );
+    }
+
+    // 9. Controller: frame driving, loop, stats and idempotent teardown.
+    let disposed = false;
+    let running = false;
+    let pendingFrameId = null;
+    let frameCount = 0;
+    let lastFrame = null;
+    let lastError = null;
+
+    function renderFrame(timestamp) {
+      if (disposed) return { rendered: false, reason: 'disposed' };
+      let result;
+      try {
+        result = assembly.renderFrame(timestamp);
+      } catch (err) {
+        lastError = err;
+        throw err;
+      }
+      frameCount += 1;
+      lastFrame = result;
+      return result;
+    }
+
+    function step(timestamp) {
+      if (disposed) return { rendered: false, reason: 'disposed' };
+      const ts = timestamp === undefined ? host.now() : timestamp;
+      return renderFrame(ts);
+    }
+
+    function onFrame(timestamp) {
+      pendingFrameId = null;
+      if (!running || disposed) return;
+      try {
+        renderFrame(timestamp);
+      } catch (err) {
+        lastError = err;
+        stop();
+        return;
+      }
+      if (running && !disposed) scheduleFrame();
+    }
+
+    function scheduleFrame() {
+      if (!running || disposed || pendingFrameId !== null) return false;
+      pendingFrameId = host.requestFrame(onFrame);
+      return true;
+    }
+
+    function start() {
+      if (disposed) return false;
+      if (running) return false;
+      running = true;
+      try {
+        scheduleFrame();
+      } catch (err) {
+        running = false;
+        lastError = err;
+        throw err;
+      }
+      return true;
+    }
+
+    function stop() {
+      const wasActive = running || pendingFrameId !== null;
+      running = false;
+      if (pendingFrameId !== null) {
+        const id = pendingFrameId;
+        pendingFrameId = null;
+        try {
+          host.cancelFrame(id);
+        } catch {
+          // Best-effort cancel.
+        }
+      }
+      return wasActive;
+    }
+
+    function dispose() {
+      if (disposed) return { disposed: true, alreadyDisposed: true };
+      disposed = true;
+      try { stop(); } catch { /* best-effort teardown */ }
+      try { inputBridge.dispose(); } catch { /* best-effort teardown */ }
+      try { layoutFeedback.detach(); } catch { /* best-effort teardown */ }
+      try { assembly.dispose(); } catch { /* best-effort teardown */ }
+      try { host.dispose(); } catch { /* best-effort teardown */ }
+      try {
+        if (shaper && typeof shaper.dispose === 'function') shaper.dispose();
+      } catch {
+        // Best-effort teardown.
+      }
+      return { disposed: true, alreadyDisposed: false };
+    }
+
+    function getStats() {
+      let assemblyStats = null;
+      try {
+        assemblyStats = typeof assembly.getStats === 'function' ? assembly.getStats() : null;
+      } catch {
+        assemblyStats = null;
+      }
+      let inputStats = null;
+      try {
+        const inputState = typeof inputBridge.getState === 'function' ? inputBridge.getState() : null;
+        inputStats = inputState && inputState.stats ? { ...inputState.stats } : null;
+      } catch {
+        inputStats = null;
+      }
+      let viewport = null;
+      try {
+        viewport = host.getViewport();
+      } catch {
+        viewport = null;
+      }
+      return {
+        schema: WX_AIR_BOOT_SCHEMA_VERSION,
+        evidenceLayer: WX_AIR_BOOT_EVIDENCE_LAYER,
+        disposed,
+        running,
+        frames: frameCount,
+        lastFrame,
+        lastError: lastError ? errorMessage(lastError) : null,
+        viewport,
+        font: {
+          profile: fontResult.profile,
+          path: fontResult.path,
+          mode: fontResult.mode,
+          hostKind: fontResult.hostKind,
+          hostSource: fontResult.hostSource,
+          usedByteFallback: fontResult.usedByteFallback,
+          exportCount: fontResult.exportCount,
+          openedFaces: Array.isArray(fontResult.openedFaces)
+            ? fontResult.openedFaces.map((entry) => ({ ...entry }))
+            : [],
+          metricsProviderOverridden: explicitMetricsProvider !== null,
+        },
+        assembly: assemblyStats,
+        input: inputStats,
+      };
+    }
+
+    const controller = {
+      schema: WX_AIR_BOOT_SCHEMA_VERSION,
+      evidenceLayer: WX_AIR_BOOT_EVIDENCE_LAYER,
+      doc,
+      platform: host,
+      host,
+      shaper,
+      fontMetricsProvider: effectiveMetricsProvider,
+      fontWasm: {
+        profile: fontResult.profile,
+        path: fontResult.path,
+        mode: fontResult.mode,
+        hostKind: fontResult.hostKind,
+        hostSource: fontResult.hostSource,
+        usedByteFallback: fontResult.usedByteFallback,
+        exportCount: fontResult.exportCount,
+        openedFaces: Array.isArray(fontResult.openedFaces)
+          ? fontResult.openedFaces.map((entry) => ({ ...entry }))
+          : [],
+      },
+      assembly,
+      runtime: assembly.runtime,
+      inputBridge,
+      layoutFeedback,
+      renderFrame,
+      step,
+      start,
+      stop,
+      dispose,
+      getStats,
+      getViewport: () => host.getViewport(),
+    };
+    Object.defineProperty(controller, 'stats', {
+      get: getStats,
+      enumerable: true,
+      configurable: false,
+    });
+    return controller;
+  } catch (err) {
+    if (inputBridge && typeof inputBridge.dispose === 'function') {
+      try { inputBridge.dispose(); } catch { /* best-effort cleanup */ }
+    }
+    if (layoutFeedback && typeof layoutFeedback.detach === 'function') {
+      try { layoutFeedback.detach(); } catch { /* best-effort cleanup */ }
+    }
+    if (assembly && typeof assembly.dispose === 'function') {
+      try { assembly.dispose(); } catch { /* best-effort cleanup */ }
+    }
+    if (fontResult && fontResult.shaper && typeof fontResult.shaper.dispose === 'function') {
+      try { fontResult.shaper.dispose(); } catch { /* best-effort cleanup */ }
+    }
+    try { host.dispose(); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
+}
+
+export default createWxAirBoot;

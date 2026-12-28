@@ -984,7 +984,7 @@ test('M1435 WebGL2InstancedRenderer + mock GL: non-solid flags/slots/uniforms/ve
   assert.ok(MAIN_FRAGMENT_SHADER.includes('const int OUTLINE_STYLE_GROOVE = 5;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('const int OUTLINE_STYLE_OUTSET = 8;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('int oStyle = int(vExtra.z + 0.5);'), 'style code read from vExtra.z');
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float arc = borderPerimeterS(vLocalPx, bOuter, rOuter);'),
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float arc = borderPerimeterS(vLocalPx, bOuter, rOuter, rOuterY);'),
     'dashed/dotted use outer-box arc length');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('borderDashCoverage(arc, ow, oStyle)'),
     'dashed/dotted reuse the M1391 dash mask');

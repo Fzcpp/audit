@@ -32,6 +32,11 @@ import {
   usageText,
   validateProbeFontOption,
 } from '../../tools/wx-build/build-wx.mjs';
+import {
+  AUDIT_WASM_PACKAGE_PATHS,
+  inspectWxPackageDir,
+  runPackageGate,
+} from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
@@ -309,7 +314,7 @@ test('M478 --probe-font conflicts with --font, rejects unknown variants and path
   });
 });
 
-test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, main ~1.810 MB, ~1.046 MB below host arial.ttf', () => {
+test('M478/M1491 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, tiny main launcher, ~1.046 MB below host arial.ttf', () => {
   withTempDir('audit-wx-probe-minimal-font-budget-', (tmp) => {
     const outAbs = path.join(tmp, 'out', 'cli-probe');
     const chunks = [];
@@ -337,17 +342,46 @@ test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package g
     const totalBytes = Number(m[2]);
     assert.ok(mainBytes > 0 && totalBytes > mainBytes);
     assert.ok(mainBytes < MAIN_PACKAGE_WARNING_BYTES, `probe-font package main ${mainBytes} B must stay under the 3.8 MiB warning line`);
-    // 实测口径（M525 glyph bbox 导出后：font shaper wasm 120,583 -> 166,380 B，+45,797 B
-    // （R1 的 GlyphId(0) 过滤再 +8 B）；M475 默认开启 engine bundle 空白压缩）：
-    // 双 wasm + 默认 minified engine bundle + 400 B 生成字体，main 约 1,810,515 B
-    // （约 1.81 MB）；同口径 host arial.ttf 臂同样被压缩，差值仍约 1.046 MB。
-    // 窗口围绕 1.81 MB 收紧，未压缩回归（约 2.33 MB）或 bundle 意外膨胀/缩水都会变红。
-    assert.ok(mainBytes > 1_800_000 && mainBytes < 1_825_000, `main ${mainBytes} B should sit around 1.810 MB`);
+    // M1491 Phase E canonical layout: the main package ships only the tiny
+    // launcher + game.json/project.config.json/marker + the 400 B probe font
+    // (measured main ≈ 18 KB); the shared engine bundle lives in the
+    // `audit-engine` subpackage and both wasm files in `audit-wasm`. The tight
+    // <200 KB bound catches any multi-MB engine bundle regressing into main.
+    assert.ok(mainBytes < 200_000, `probe-font package main ${mainBytes} B must stay tiny (<200 KB launcher-only main package)`);
     assert.equal(fs.readFileSync(path.join(outAbs, 'fonts', 'minimal.ttf')).byteLength, 400);
-    assert.ok(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')));
-    assert.ok(fs.existsSync(path.join(outAbs, 'audit_layout_kernel.wasm')));
-    assert.ok(fs.existsSync(path.join(outAbs, 'audit_font_shaper.wasm')));
     assert.ok(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8').includes('var FONT_PATH = "fonts/minimal.ttf";'));
+    assert.equal(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')), false, 'legacy shared/audit-engine.js must not exist');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit_layout_kernel.wasm')), false, 'wasm must not be staged in main');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit_font_shaper.wasm')), false, 'wasm must not be staged in main');
+    assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')), 'engine bundle must live in audit-engine subpackage');
+    const layoutBytes = fs.readFileSync(LAYOUT_WASM_PATH);
+    const fontBytes = fs.readFileSync(FONT_SHAPER_WASM_PATH);
+    for (const [logicalName, distBytes] of [['layout', layoutBytes], ['font', fontBytes]]) {
+      const canonical = AUDIT_WASM_PACKAGE_PATHS[logicalName];
+      const disk = fs.readFileSync(path.join(outAbs, canonical));
+      assert.equal(disk.byteLength, distBytes.byteLength, `${canonical} bytes must match dist`);
+      assert.equal(sha256(disk), sha256(distBytes), `${canonical} sha256 must match dist`);
+    }
+    // Independent directory inspection: gate PASS + per-package budgets green
+    // (main / audit-engine / audit-wasm all within their real limits).
+    const inspected = inspectWxPackageDir(outAbs);
+    const gate = runPackageGate({ dir: outAbs, requireAuditWasm: true });
+    assert.equal(gate.pass, true, JSON.stringify(gate.failures));
+    assert.equal(inspected.manifest.subpackageCount, 3);
+    const engineSub = gate.actual.allSubpackages.find((s) => s.root === 'audit-engine');
+    const wasmSub = gate.actual.allSubpackages.find((s) => s.root === 'audit-wasm');
+    const gameSub = gate.actual.allSubpackages.find((s) => s.root === 'games/audit-smoke');
+    for (const sub of [engineSub, wasmSub, gameSub]) {
+      assert.ok(sub, 'missing subpackage in gate accounting');
+      assert.equal(sub.pass, true, `subpackage ${sub.root} must fit its budget (${sub.bytes}/${sub.limitBytes})`);
+      assert.equal(sub.limitBytes, 4 * 1024 * 1024, 'subpackage limit must stay 4 MiB (never relaxed)');
+      assert.ok(sub.bytes <= sub.limitBytes);
+    }
+    assert.equal(engineSub.bytes, fs.statSync(path.join(outAbs, 'audit-engine', 'game.js')).size);
+    assert.ok(wasmSub.bytes >= layoutBytes.byteLength + fontBytes.byteLength);
+    assert.equal(gate.actual.mainBytes, mainBytes);
+    assert.equal(gate.actual.totalBytes, totalBytes);
+    assert.ok(gate.actual.mainBytes <= gate.limits.mainBytes);
 
     // 同口径 A/B：仅字体换成 1,045,956 B 的宿主 arial.ttf（与 M460/M472 探针 pack 同尺寸），
     // 其余输入相同（host 臂同样走 M475 默认 minify），差值应约等于字体字节差（±2 B 来自 FONT_PATH 字符串长度）。
@@ -363,11 +397,22 @@ test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package g
       engineEntry: 'tools/wx-build/engine-entry.mjs',
     });
     assert.equal(hostBuilt.gate.pass, true, `host-font package gate must pass: ${JSON.stringify(hostBuilt.gate.failures)}`);
+    assert.equal(hostBuilt.buildInfo.engineBundle.dest, 'audit-engine/game.js');
+    assert.deepEqual(
+      hostBuilt.buildInfo.wasmFiles.map((f) => f.packagePath),
+      [AUDIT_WASM_PACKAGE_PATHS.layout, AUDIT_WASM_PACKAGE_PATHS.font],
+    );
+    for (const entry of hostBuilt.buildInfo.wasmFiles) {
+      const disk = fs.readFileSync(path.join(hostBuilt.outDir, entry.packagePath));
+      assert.equal(disk.byteLength, entry.bytes);
+      assert.equal(sha256(disk), entry.sha256);
+    }
     const hostMain = hostBuilt.gate.actual.mainBytes;
     const saved = hostMain - mainBytes;
     assert.ok(
       saved > 1_000_000 && saved < 1_100_000,
       `generated probe font should save ~1.046 MB of main package bytes; measured ${saved} B (host ${hostMain} B vs probe ${mainBytes} B)`,
     );
+    assert.ok(hostMain < 2_000_000, `host arial main package ${hostMain} B must stay far below the 4 MiB limit`);
   });
 });

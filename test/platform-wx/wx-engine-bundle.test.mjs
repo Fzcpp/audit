@@ -1,22 +1,11 @@
-// M425：wx 共享引擎静态 bundle + 双 wasm / shared 资产接入 + 路径守卫 + fail-closed。
-// 纯 Node（L1-static-file-bytes-only）：覆盖模块图、ES2018 降级语义与残留语法、
-// 双 wasm 落位、shared/ 保留目标、plan 阶段 fail-closed、--force/marker 行为与
-// 既有 fail 级 package gate；不证明微信模拟器（L3）或真机（L4）结论。
-// M464：默认入口按 M460 场景 A 移除 3 组仅因 re-export 被拉入的模块
-// （font-shaper-rs/l1-bridge + sfnt-info、package-validator/validate-bundle、
-// runtime/air1-runtime-bridge），真实闭包 49→45 模块；闭包/降级/导出断言同步为
-// 裁剪后实测值，并锁定这些 export-only 模块与符号不得回流默认引擎 bundle。
-// M472：M460 §5 指出旧断言把 engine bundle 体积直接对 4/3.8 MiB 主包预算
-// 断言、口径错位。本文件只断言 engine bundle 自身的顾问阈值（<1.7 MiB，源
-// M460 §5.2），主包总字节预算（3.8 MiB 警戒/4 MiB 硬限，package-gate.mjs:20-29）
-// 改以真实 build-wx 探针包的 gateActual.mainBytes 校验，两口径分开；不改
-// package-gate 阈值、不放宽任何硬门。
-// M475：engine-bundle.mjs 集成确定性空白/注释压缩并默认开启（opt-out：
-// minifyWhitespace: false，关闭时输出与 M464 前逐字节一致）。本文件依赖字节/
-// 行数/降级计数的断言已逐项复核：45 模块、降级下限、1.7 MiB 顾问线、主包
-// 3.8 MiB/4 MiB 探针门与 vm 导出断言均未放宽（压缩后实测更小）；补充默认
-// 开启与增量字段断言；压缩器自身 token/AST/48 用例/vm 导出对拍与 fail-closed
-// 见 wx-engine-minify.test.mjs。
+// M425/M475/M1491: wx shared engine static bundle (Phase E AIR1 cutover).
+// Pure Node (L1-static-file-bytes-only): covers the ES2018/CJS downgrade
+// semantics, the Phase E engine bundle contract (AIR1 export surface, zero
+// legacy mountir chain, pure-barrel re-export pruning, cyclic late bindings,
+// module.exports + documented global slot attach), the canonical subpackage
+// layout built by build-wx (tiny main launcher, audit-engine/game.js bundle,
+// audit-wasm/ wasm subpackage), CLI/parse/usage, plan-time fail-closed guards
+// and fail-level package gate. No WeChat simulator / device claims.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,43 +18,64 @@ import { createHash } from 'node:crypto';
 import { parse as acornParse, tokenizer, tokTypes } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
 import { scanSourceText } from '../../tools/wx-ir-audit/check-wx-sources.mjs';
 import {
+  ENGINE_BUNDLE_GLOBAL_KEY,
   ENGINE_BUNDLE_PACKAGE_PATH,
   ENGINE_BUNDLE_SCHEMA_VERSION,
+  ENGINE_BUNDLE_SUBPACKAGE_ROOT,
   bundleEngine,
 } from '../../tools/wx-build/engine-bundle.mjs';
 import {
+  WX_BUILD_AIR_FONT_FAMILY,
+  WX_BUILD_AIR_TEMPLATE_PATH,
   WX_BUILD_ENGINE_BUNDLE_PATH,
+  WX_BUILD_ENGINE_GLOBAL_KEY,
+  WX_BUILD_ENGINE_SUBPACKAGE,
   WX_BUILD_KNOWN_GENERATED,
   WX_BUILD_MARKER_FILE,
+  WX_BUILD_WASM_SUBPACKAGE,
   WxBuildError,
+  buildMinimalAir1,
   buildWxPackage,
   parseBuildWxArgs,
+  planWxBuild,
   runCli,
   usageText,
   validateFontPath,
   validateWasmUrl,
 } from '../../tools/wx-build/build-wx.mjs';
+import {
+  AUDIT_WASM_PACKAGE_PATHS,
+  inspectWxPackageDir,
+  runPackageGate,
+} from '../../tools/wx-package-gate/package-gate.mjs';
+import {
+  WX_ENTRY_AUDIT_WASM_PATHS,
+  WX_ENTRY_ENGINE_GLOBAL_KEY,
+} from '../../src/platform/wx/wx-entry.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WASM_MAGIC = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const ENGINE_ENTRY_REL = 'tools/wx-build/engine-entry.mjs';
-// M472 预算口径（源 M460 §5；阈值真值见 tools/wx-package-gate/package-gate.mjs:9,20-29）：
-// - engine bundle 顾问线 1.7 MiB：M460 §5.2 建议（1.5 MiB 提示/1.7 MiB 警告），
-//   仅在本测试作 fail-closed 断言，不写入 package-gate（其阈值/D DEFAULT_* 未动）。
-// - 主包预算 3.8 MiB 警戒 / 4 MiB 硬限：package-gate 的 mainHeadroomWarningBytes
-//   与 limits.mainBytes；下文以真实 build-wx 探针包 gateActual.mainBytes 校验。
-// - 3.5 MiB 主包早告警线（M460 §5.2）：探针 main 约 3.38 MB < 3,670,016 B，
-//   已过 3.5 MiB 不应误报；当前仅作注释顾问线（非断言），package-gate 未新增该线。
 const MiB = 1024 * 1024;
-const ENGINE_BUNDLE_ADVISORY_BYTES = Math.floor(1.7 * MiB); // 1,782,579 B
-const MAIN_PACKAGE_WARNING_BYTES = Math.floor(3.8 * MiB); // 3,984,588 B，与 package-gate 一致
-const MAIN_PACKAGE_HARD_LIMIT_BYTES = 4 * MiB; // 4,194,304 B，与 package-gate 一致
+const SUBPACKAGE_LIMIT_BYTES = 4 * MiB;
+const MAIN_PACKAGE_HARD_LIMIT_BYTES = 4 * MiB;
+const MAIN_PACKAGE_WARNING_BYTES = Math.floor(3.8 * MiB);
+const ENGINE_SUBPACKAGE_TARGET_BYTES = Math.floor(3.85 * MiB);
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   try {
     return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+}
+
+async function withTempDirAsync(prefix, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  try {
+    return await fn(dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
@@ -101,8 +111,47 @@ function sha256(text) {
 function loadBundleInVm(code) {
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.createContext(sandbox);
-  vm.runInContext(code, sandbox, { filename: 'shared/audit-engine.js' });
+  vm.runInContext(code, sandbox, { filename: 'audit-engine/game.js' });
   return sandbox.module.exports;
+}
+
+// WeChat JSVM bans eval / new Function: vm codeGeneration strings:false makes
+// any string code-generation attempt throw EvalError and fail the test.
+function loadBundleInLockedVm(code, extraSandbox = {}) {
+  const sandbox = { module: { exports: {} }, exports: {}, ...extraSandbox };
+  const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
+  vm.runInContext(code, ctx, { filename: 'audit-engine/game.js' });
+  return { sandbox, ctx, exports: sandbox.module.exports };
+}
+
+function writeSimpleEngine(root) {
+  writeFiles(root, {
+    'engine/main.mjs': [
+      "import { value } from './dep.mjs';",
+      "export const label = (value ?? 'fallback') + (value?.tag ?? '');",
+      "export function read(obj) { return obj?.nested ?? 'none'; }",
+      '',
+    ].join('\n'),
+    'engine/dep.mjs': [
+      'export const value = null;',
+      '',
+    ].join('\n'),
+  });
+}
+
+function makeWasmPair(tmp) {
+  const dir = path.join(tmp, 'assets');
+  fs.mkdirSync(dir, { recursive: true });
+  const layout = path.join(dir, 'audit_layout_kernel.wasm');
+  const font = path.join(dir, 'audit_font_shaper.wasm');
+  // >= 50,001 B clears the package-gate audit wasm size floor (tiny stubs fail closed).
+  const layoutBytes = new Uint8Array(60000);
+  layoutBytes.set(WASM_MAGIC, 0);
+  const fontBytes = new Uint8Array(60001);
+  fontBytes.set(WASM_MAGIC, 0);
+  fs.writeFileSync(layout, layoutBytes);
+  fs.writeFileSync(font, fontBytes);
+  return { layout, font };
 }
 
 function writeSemanticFixture(root) {
@@ -188,39 +237,6 @@ function writeSemanticFixture(root) {
       '',
     ].join('\n'),
   });
-}
-
-function writeSimpleEngine(root) {
-  writeFiles(root, {
-    'engine/main.mjs': [
-      "import { value } from './dep.mjs';",
-      "export const label = (value ?? 'fallback') + (value?.tag ?? '');",
-      "export function read(obj) { return obj?.nested ?? 'none'; }",
-      '',
-    ].join('\n'),
-    'engine/dep.mjs': [
-      "export const value = null;",
-      '',
-    ].join('\n'),
-  });
-}
-
-function makeWasmPair(tmp) {
-  const dir = path.join(tmp, 'assets');
-  fs.mkdirSync(dir, { recursive: true });
-  const layout = path.join(dir, 'audit_layout_kernel.wasm');
-  const font = path.join(dir, 'audit_font_shaper.wasm');
-  fs.writeFileSync(layout, WASM_MAGIC);
-  fs.writeFileSync(font, Uint8Array.from([...WASM_MAGIC, 0x01]));
-  return { layout, font };
-}
-
-let realBundleCache = null;
-function getRealEngineBundle() {
-  if (!realBundleCache) {
-    realBundleCache = bundleEngine({ cwd: AUDIT_ROOT, entry: ENGINE_ENTRY_REL, rootDir: AUDIT_ROOT });
-  }
-  return realBundleCache;
 }
 
 test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is deterministic, ES2018-clean and semantically equivalent in a vm sandbox', () => {
@@ -331,147 +347,289 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
   });
 });
 
-test('M425 real engine bundle covers G3 down-level modules, parses as ES2018, passes wx source scan and loads with core exports in vm', () => {
+
+let realBundleCache = null;
+function getRealEngineBundle() {
+  if (!realBundleCache) {
+    realBundleCache = bundleEngine({
+      cwd: AUDIT_ROOT,
+      entry: ENGINE_ENTRY_REL,
+      rootDir: AUDIT_ROOT,
+      attachGlobalKey: ENGINE_BUNDLE_GLOBAL_KEY,
+    });
+  }
+  return realBundleCache;
+}
+
+test('M1491 bundle: pure barrel re-export pruning drops unused pure modules, keeps used names and non-barrel side effects', () => {
+  withTempDir('audit-wx-engine-prune-', (tmp) => {
+    writeFiles(tmp, {
+      'engine/used.mjs': 'export const usedValue = 41;\nexport function bump(x) { return x + 1; }\n',
+      'engine/unused.mjs': 'export const unusedValue = 99;\nexport const unusedExtra = 1;\n',
+      'engine/barrel.mjs': "export * from './used.mjs';\nexport * from './unused.mjs';\n",
+      'engine/named-barrel.mjs': "export { usedValue } from './used.mjs';\nexport { unusedValue as alias } from './unused.mjs';\n",
+      'engine/main.mjs': [
+        "import { usedValue, bump } from './barrel.mjs';",
+        "import { usedValue as namedValue } from './named-barrel.mjs';",
+        "export const total = bump(usedValue);",
+        'export const named = namedValue;',
+        '',
+      ].join('\n'),
+    });
+    const pruned = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
+    const paths = pruned.modules.map((m) => m.path);
+    assert.equal(paths.includes('engine/used.mjs'), true);
+    assert.equal(paths.includes('engine/unused.mjs'), false, 'pure module reachable only through unused barrel re-exports must be pruned');
+    assert.equal(paths.includes('engine/barrel.mjs'), true);
+    assert.equal(paths.includes('engine/named-barrel.mjs'), true);
+    assert.equal(pruned.loadedModuleCount, 5);
+    assert.equal(pruned.prunedModuleCount, 1);
+    assert.equal(pruned.moduleCount, 4);
+    const ex = loadBundleInVm(pruned.code);
+    assert.equal(ex.total, 42);
+    assert.equal(ex.named, 41);
+    assert.equal(Object.prototype.hasOwnProperty.call(ex, 'alias'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(ex, 'unusedValue'), false);
+
+    // Opt-out restores the full graph and deterministic output.
+    const full = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', pruneBarrelExports: false });
+    assert.equal(full.modules.some((m) => m.path === 'engine/unused.mjs'), true);
+    assert.equal(full.prunedModuleCount, 0);
+    assert.equal(full.moduleCount, 5);
+    assert.equal(loadBundleInVm(full.code).total, 42);
+
+    // A namespace import from a barrel needs every export -> nothing pruned.
+    writeFiles(tmp, {
+      'engine/ns-main.mjs': "import * as ns from './barrel.mjs';\nexport const seen = [ns.usedValue, ns.unusedValue];\n",
+    });
+    const ns = bundleEngine({ cwd: tmp, entry: 'engine/ns-main.mjs' });
+    assert.equal(ns.modules.some((m) => m.path === 'engine/unused.mjs'), true);
+    assert.deepEqual(Array.from(loadBundleInVm(ns.code).seen), [41, 99]);
+  });
+});
+
+test('M1491 bundle: cyclic ESM imports use late bindings (no TDZ snapshot at factory init)', () => {
+  withTempDir('audit-wx-engine-cycle-', (tmp) => {
+    writeFiles(tmp, {
+      'engine/a.mjs': [
+        "import { bValue, makeB } from './b.mjs';",
+        "export class A { static tag() { return 'A'; } }",
+        'export function fromA() { return bValue + ":" + makeB(); }',
+        '',
+      ].join('\n'),
+      'engine/b.mjs': [
+        "import { A } from './a.mjs';",
+        "export const bValue = 'B';",
+        "export function makeB() { return A.tag() + 'B'; }",
+        '',
+      ].join('\n'),
+      'engine/main.mjs': [
+        "import { fromA, A } from './a.mjs';",
+        'export const result = fromA();',
+        "export const tag = A.tag();",
+        '',
+      ].join('\n'),
+    });
+    const bundle = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
+    assertEs2018Clean(bundle.code, 'cyclic fixture bundle');
+    const ex = loadBundleInVm(bundle.code);
+    assert.equal(ex.result, 'B:AB');
+    assert.equal(ex.tag, 'A');
+  });
+});
+
+test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/GameGlobal; default output stays byte-identical', () => {
+  withTempDir('audit-wx-engine-global-', (tmp) => {
+    writeSimpleEngine(tmp);
+    const plain = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
+    const attached = bundleEngine({
+      cwd: tmp,
+      entry: 'engine/main.mjs',
+      attachGlobalKey: ENGINE_BUNDLE_GLOBAL_KEY,
+    });
+    assert.equal(plain.attachGlobalKey, null);
+    assert.equal(attached.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
+    assert.equal(plain.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), false);
+    assert.equal(attached.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), true);
+    assert.notEqual(attached.sha256, plain.sha256);
+    assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 'bad key' }), TypeError);
+    assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 42 }), TypeError);
+    assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', pruneBarrelExports: 'yes' }), TypeError);
+
+    const { sandbox, exports: ex } = loadBundleInLockedVm(attached.code);
+    assert.equal(ex.label, 'fallback');
+    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'global slot must reference the module export namespace');
+
+    // GameGlobal slot wins when present (WeChat game context).
+    const gameGlobal = {};
+    const withGG = loadBundleInLockedVm(attached.code, { GameGlobal: gameGlobal });
+    assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], withGG.exports);
+  });
+});
+
+test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
   assert.equal(bundle.entryRel, ENGINE_ENTRY_REL);
-  // M464：M460 场景 A 移除 3 组 export-only 模块后默认闭包 49→45，精确锁定防回流。
-  assert.equal(bundle.moduleCount, 45, `real engine closure must be 45 modules after M464 trim, got ${bundle.moduleCount}`);
-  assert.equal(bundle.sha256, sha256(bundle.code));
-  assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
-  // M475：默认输出已压缩空白/注释（minifyWhitespace: false 为未压缩 legacy 输出）；
-  // 原有模块数/降级下限/1.7 MiB 顾问线/vm 导出断言均按压缩后输出复核，未放宽。
   assert.equal(bundle.minified, true, 'bundleEngine must minify whitespace by default (M475)');
   assert.equal(bundle.minify.profile, 'whitespace');
-  assert.equal(bundle.minify.bytesBefore, bundle.unminifiedBytes);
   assert.equal(bundle.minify.bytesAfter, bundle.bytes);
-  assert.match(bundle.unminifiedSha256, /^[0-9a-f]{64}$/);
-  assert.notEqual(bundle.unminifiedSha256, bundle.sha256, 'minified sha must differ from the unminified sha');
-  assert.ok(
-    bundle.bytes < bundle.unminifiedBytes,
-    `minified bundle ${bundle.bytes} B must stay below its unminified ${bundle.unminifiedBytes} B form`,
-  );
-  assert.ok(bundle.minify.lineBreaksDropped > 0);
-  // M472：engine bundle 自身口径——只对 M460 §5.2 的 1.7 MiB 顾问线断言（fail-closed，
-  // 不放宽）；主包总字节预算在下方真实 build-wx 探针包上以 gateActual.mainBytes 校验，
-  // 不再把 bundle 体积直接对 4/3.8 MiB 主包限断言（旧口径见 M460 §5.3）。
-  assert.ok(
-    bundle.bytes < ENGINE_BUNDLE_ADVISORY_BYTES,
-    `real engine bundle ${bundle.bytes} B must stay under the M460 1.7 MiB (${ENGINE_BUNDLE_ADVISORY_BYTES} B) engine advisory line`,
-  );
+  assert.equal(bundle.message, undefined);
+  assert.equal(bundle.sha256, sha256(bundle.code));
+  assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
+  assert.ok(bundle.bytes < bundle.unminifiedBytes);
+  // Phase E closure after Phase B parity-only decoupling + FontAsset runtime:
+  // 92 loaded modules, 3 pure-barrel-only modules pruned, 89 bundled
+  // (+font-asset.mjs; -style-record-v2-emit / style-record-v2 / style-side-tables).
+  assert.equal(bundle.loadedModuleCount, 92);
+  assert.equal(bundle.prunedModuleCount, 3);
+  assert.equal(bundle.moduleCount, 89, `real engine closure must be 89 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
-  // M423 G3：必须覆盖至少 8 个含 ?? 模块与 1 个含 ?. 模块。
-  // M464：裁剪掉 l1-bridge、validate-bundle、air1-runtime-bridge 后，降级计数从
-  // ??107/?.6/catch85（含 ?? 模块 11、含 ?. 模块 3）变为 ??97/?.4/catch67
-  // （含 ?? 模块 8、含 ?. 模块 1）；下限同步为裁剪后实测值，ES2018 复解析与
-  // 残留 token 零容忍门保持不变。
-  assert.ok(bundle.downgrades.modulesWithNullishCoalescing >= 8, `modules with ?? = ${bundle.downgrades.modulesWithNullishCoalescing}`);
-  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 1, `modules with ?. = ${bundle.downgrades.modulesWithOptionalChaining}`);
-  assert.ok(bundle.downgrades.nullishCoalescing >= 97, `?? downgraded = ${bundle.downgrades.nullishCoalescing}`);
-  assert.ok(bundle.downgrades.optionalChaining >= 4, `?. downgraded = ${bundle.downgrades.optionalChaining}`);
+  // Budget: engine bundle is the audit-engine subpackage root game.js, so it
+  // must fit under the 4 MiB subpackage hard limit (and the M1491 3.85 MiB
+  // comfort target), while staying clearly above a stub (real AIR1 graph).
+  assert.ok(
+    bundle.bytes < ENGINE_SUBPACKAGE_TARGET_BYTES,
+    `engine bundle ${bundle.bytes} B must stay under the 3.85 MiB (${ENGINE_SUBPACKAGE_TARGET_BYTES} B) target`,
+  );
+  assert.ok(bundle.bytes < SUBPACKAGE_LIMIT_BYTES);
+  assert.ok(bundle.bytes > 2_000_000, 'engine bundle must carry the real AIR1 stack');
+
+  // Down-level counts stay in the expected range.
+  assert.ok(bundle.downgrades.nullishCoalescing >= 300, `?? downgraded = ${bundle.downgrades.nullishCoalescing}`);
+  assert.ok(bundle.downgrades.optionalChaining >= 20, `?. downgraded = ${bundle.downgrades.optionalChaining}`);
   assert.ok(bundle.downgrades.optionalCatchBinding > 0);
-  assert.ok(bundle.downgrades.bigintLiteral >= 2);
+  assert.ok(bundle.downgrades.modulesWithNullishCoalescing >= 30);
+  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 5);
 
   const byPath = new Map(bundle.modules.map((m) => [m.path, m]));
   for (const rel of [
-    'src/ir-loader/build-sections.mjs',
-    'src/ir/container.mjs',
-    'src/ir-loader/format.mjs',
-    'src/ir-loader/patch-codec.mjs',
-    'src/ir-loader/load-template.mjs',
-    'src/font-shaper-rs/index.mjs',
-    'src/text-l1/advance-cache.mjs',
-    'src/text-l1/pen-run.mjs',
+    'tools/wx-build/engine-entry.mjs',
+    'src/platform/wx/wx-air-boot.mjs',
+    'src/platform/wx/wx-entry.mjs',
+    'src/platform/wx/wx-air-host.mjs',
+    'src/platform/wx/wx-air-font.mjs',
+    'src/platform/wx/wx-wasm-loader.mjs',
+    'src/air-assembly/assembly.mjs',
+    'src/air-layout/js-layout.mjs',
+    'src/air-style/resolver.mjs',
+    'src/air-render/renderer.mjs',
+    'src/air-runtime/runtime.mjs',
+    'src/air-vnode/html-builder.mjs',
+    'src/air-input/bridge.mjs',
+    'src/air-font/font-shaper.mjs',
   ]) {
     assert.ok(byPath.has(rel), `real engine closure must include ${rel}`);
   }
-  // M464：仅因入口 re-export 被拉入的模块不得回到默认 bundle（测试仍可直接从 src/ 导入）。
   for (const rel of [
+    'kernel/session.mjs',
+    'src/font-shaper-rs/index.mjs',
     'src/font-shaper-rs/l1-bridge.mjs',
     'src/font-shaper-rs/sfnt-info.mjs',
-    'src/package-validator/validate-bundle.mjs',
+    'src/platform/wx/wx-mount-pipeline.mjs',
+    'src/platform/wx/wx-mount-renderer.mjs',
+    'src/platform/wx/wx-engine-boot.mjs',
+    'src/platform/wx/wx-engine-mount-timing.mjs',
+    'src/ir-wx/air1-pool-view.mjs',
+    'src/ir-loader/format.mjs',
+    'src/ir-loader/load-template.mjs',
+    'src/ir/container.mjs',
+    'prototypes/mountir/mountir.mjs',
+    'src/text-l1/pen-run.mjs',
     'src/runtime/air1-runtime-bridge.mjs',
+    'src/package-validator/validate-bundle.mjs',
+    // M1491 pure-barrel pruning: only reachable via unused air-contracts/gpu-uploader barrel names.
+    'src/air-contracts/validate.mjs',
+    'src/air-contracts/side-records.mjs',
+    'src/gpu-uploader/renderer-stats.mjs',
   ]) {
-    assert.ok(!byPath.has(rel), `M464: export-only module must stay out of the default engine closure: ${rel}`);
+    assert.equal(byPath.has(rel), false, `M1491 engine closure must not include ${rel}`);
   }
-  assert.ok(
-    byPath.get('src/ir-loader/build-sections.mjs').downgrades.optionalChaining > 0,
-    'src/ir-loader/build-sections.mjs must exercise ?. downgrade',
-  );
-  assert.ok(byPath.get('src/text-l1/pen-run.mjs').downgrades.nullishCoalescing > 0);
-  assert.ok(byPath.get('src/font-shaper-rs/index.mjs').downgrades.nullishCoalescing > 0);
 
   assertEs2018Clean(bundle.code, 'real engine bundle');
-  assert.deepEqual(scanSourceText(bundle.code, 'shared/audit-engine.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
+  assert.deepEqual(scanSourceText(bundle.code, 'audit-engine/game.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
+  for (const token of ['mountPipeline', 'wx-mount-pipeline', 'prototypes/mountir', 'OwnRustKernelMountController', 'font-shaper-rs', 'text-l1', 'kernel/session', 'ir-wx', 'ir-loader']) {
+    assert.equal(bundle.code.includes(token), false, `bundle must not contain legacy token ${token}`);
+  }
+  assert.equal(/\beval\s*\(/.test(bundle.code), false);
+  assert.equal(/new\s+Function\s*\(/.test(bundle.code), false);
+  assert.equal(bundle.code.includes('require("node:'), false);
 
-  const exportsObj = loadBundleInVm(bundle.code);
+  const { sandbox, exports: ex } = loadBundleInLockedVm(bundle.code);
+  assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex);
   for (const name of [
-    'createAuditKernelSessionSync',
-    'validateAuditWasmExports',
-    'loadFontShaper',
-    'openContainer',
-    'penRun',
-    'kernel',
-    'fontShaper',
+    'createWxEntry',
+    'createWxAirBoot',
+    'createWxAirHost',
+    'createWxFontShaper',
+    'createWxFontMetricsProvider',
     'bootWxAuditEngine',
-    'bootAuditEngine',
     'createWxAuditEngineBoot',
-    'withMountTiming',
-    'wrapMount',
-    'createWxMountPipeline',
+    'instantiateWxWasm',
+    'validateWasmExports',
+    'cleanPackageWasmPath',
+    'WASM_EXPORT_PROFILES',
+    'WX_AIR_BOOT_SCHEMA_VERSION',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'PROBE_LOG_PREFIX',
+    'WASM_URL_RE',
+    'wxAirBoot',
+    'wxAirHost',
+    'wxAirFont',
+    'wxWasmLoader',
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(ex, name), `bundle export missing: ${name}`);
+  }
+  for (const name of [
+    'createWxAirBoot',
+    'createWxAirHost',
+    'createWxFontShaper',
+    'bootWxAuditEngine',
+    'createWxAuditEngineBoot',
+    'createWxEntry',
+    'instantiateWxWasm',
+    'validateWasmExports',
+  ]) {
+    assert.equal(typeof ex[name], 'function', `bundle export ${name} must be callable`);
+  }
+  assert.equal(typeof ex.wxAirHost.createWxAirHost, 'function');
+  assert.equal(typeof ex.wxAirFont.createWxFontShaper, 'function');
+  assert.equal(typeof ex.wxWasmLoader.instantiateWxWasm, 'function');
+  assert.equal(ex.WX_AIR_BOOT_SCHEMA_VERSION, 'audit-wx-air-boot/1');
+  assert.equal(ex.PROBE_LOG_PREFIX, '[audit-wx-build]');
+  // Legacy export surface must be gone (blueprint 6.5 retired names).
+  for (const name of [
     'mountPipeline',
     'mountRenderer',
     'mountTiming',
+    'kernel',
+    'fontShaper',
+    'loader',
+    'textL1',
+    'ir',
+    'createWxMountPipeline',
+    'withMountTiming',
+    'wrapMount',
+    'createAuditKernelSessionSync',
+    'loadFontShaper',
+    'penRun',
+    'openContainer',
+    'validatePackage',
   ]) {
-    assert.ok(Object.prototype.hasOwnProperty.call(exportsObj, name), `bundle export missing: ${name}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(ex, name), false, `legacy export must be gone: ${name}`);
   }
-  assert.equal(typeof exportsObj.createAuditKernelSessionSync, 'function');
-  assert.equal(typeof exportsObj.loadFontShaper, 'function');
-  assert.equal(typeof exportsObj.openContainer, 'function');
-  assert.equal(typeof exportsObj.bootWxAuditEngine, 'function');
-  assert.equal(typeof exportsObj.bootAuditEngine, 'function');
-  assert.equal(typeof exportsObj.createWxAuditEngineBoot, 'function');
-  assert.equal(typeof exportsObj.withMountTiming, 'function');
-  assert.equal(typeof exportsObj.wrapMount, 'function');
-  assert.equal(typeof exportsObj.createWxMountPipeline, 'function');
-  assert.equal(
-    exportsObj.mountPipeline.createWxMountPipeline,
-    exportsObj.createWxMountPipeline,
-    'mountPipeline namespace must expose the runtime pipeline factory',
-  );
-  // M464：3 组 export-only 模块的命名空间与具名导出不得回流默认引擎 bundle。
-  for (const name of [
-    'fontShaperBridge',
-    'FontShaperBridgeError',
-    'buildTextBundleFromShaper',
-    'createFontMetricsResolver',
-    'createFontShaperAdvanceProvider',
-    'createFontShaperGlyphProvider',
-    'measureRun',
-    'validator',
-    'PackageValidationError',
-    'sha256Hex',
-    'validateAir1Bytes',
-    'validatePackageBundle',
-    'runtimeBridge',
-    'AIR1_BRIDGE_VERSION',
-    'adaptAir1TemplateForRuntime',
-    'buildRuntimeTemplatesFromAir1',
-    'materializeRuntimeStateOps',
-  ]) {
-    assert.ok(
-      !Object.prototype.hasOwnProperty.call(exportsObj, name),
-      `M464: export-only symbol must not be in the default bundle: ${name}`,
-    );
-  }
-  assert.equal(exportsObj.fontShaper.default, exportsObj.loadFontShaper, 'inner default exports must survive ESM->CJS rewrite');
-  const container = exportsObj.openContainer(buildMinimalAir1BytesForTest());
-  assert.equal(container.magic, 'AIR1');
+  // createWxEntry wrapper injects the canonical createWxAirBoot (AIR1 single track).
+  assert.throws(() => ex.createWxEntry(null), (e) => e && e.name === 'TypeError');
+  const entry = ex.createWxEntry({ wx: {}, subpackages: [{ name: 'x', root: 'games/x' }] });
+  assert.equal(typeof entry.bootGame, 'function');
+  assert.equal(typeof entry.loadSubpackage, 'function');
+  assert.throws(() => ex.createWxEntry({ wx: {}, subpackages: [{ name: 'x', root: 'games/x' }], createAirBoot: 'nope' }), (e) => e && e.name === 'TypeError');
 });
 
-test('M425 build: dual wasm + engine bundle land in the main package, pass the fail-level gate, and subpackage/launcher wire them', () => {
-  withTempDir('audit-wx-build-engine-', (tmp) => {
+test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wasm/*, template.html baked, gate PASS; main stays launcher-only', async () => {
+  await withTempDirAsync('audit-wx-build-engine-', async (tmp) => {
     writeSimpleEngine(tmp);
     const { layout, font } = makeWasmPair(tmp);
     const built = buildWxPackage({
@@ -486,91 +644,122 @@ test('M425 build: dual wasm + engine bundle land in the main package, pass the f
     assert.equal(built.gate.exitCode, 0);
     const outDir = built.outDir;
 
-    assert.deepEqual(built.buildInfo.assets.map((a) => a.kind), ['wasm', 'wasm']);
-    assert.deepEqual(built.buildInfo.assets.map((a) => a.dest), ['audit_layout_kernel.wasm', 'audit_font_shaper.wasm']);
-    assert.ok(fs.existsSync(path.join(outDir, 'audit_layout_kernel.wasm')));
-    assert.ok(fs.existsSync(path.join(outDir, 'audit_font_shaper.wasm')));
-    const engineAbs = path.join(outDir, 'shared', 'audit-engine.js');
-    assert.ok(fs.existsSync(engineAbs), 'shared/audit-engine.js must be written in the main package');
-    assert.equal(WX_BUILD_ENGINE_BUNDLE_PATH, 'shared/audit-engine.js');
-    assert.equal(ENGINE_BUNDLE_PACKAGE_PATH, 'shared/audit-engine.js');
-    assert.ok(WX_BUILD_KNOWN_GENERATED.includes('shared/audit-engine.js'));
-    assert.equal(built.buildInfo.engineBundle.dest, 'shared/audit-engine.js');
+    assert.deepEqual(built.buildInfo.subpackages, [
+      { name: 'audit-smoke', root: 'games/audit-smoke' },
+      { name: 'audit-engine', root: 'audit-engine' },
+      { name: 'audit-wasm', root: 'audit-wasm' },
+    ]);
+    assert.equal(WX_BUILD_ENGINE_BUNDLE_PATH, 'audit-engine/game.js');
+    assert.equal(ENGINE_BUNDLE_PACKAGE_PATH, 'audit-engine/game.js');
+    assert.equal(WX_BUILD_ENGINE_SUBPACKAGE.name, 'audit-engine');
+    assert.equal(WX_BUILD_WASM_SUBPACKAGE.name, 'audit-wasm');
+    assert.equal(ENGINE_BUNDLE_SUBPACKAGE_ROOT, 'audit-engine');
+    assert.equal(WX_BUILD_ENGINE_GLOBAL_KEY, ENGINE_BUNDLE_GLOBAL_KEY);
+    assert.equal(WX_ENTRY_ENGINE_GLOBAL_KEY, ENGINE_BUNDLE_GLOBAL_KEY);
+    assert.ok(WX_BUILD_KNOWN_GENERATED.includes('audit-engine'));
+    assert.ok(WX_BUILD_KNOWN_GENERATED.includes('audit-wasm'));
+    assert.ok(WX_BUILD_KNOWN_GENERATED.includes('shared'));
+
+    // Files land at canonical paths; nothing multi-MB / wasm lands in main.
+    const engineAbs = path.join(outDir, 'audit-engine', 'game.js');
+    assert.ok(fs.existsSync(engineAbs));
+    for (const rel of ['shared/audit-engine.js', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm']) {
+      assert.equal(fs.existsSync(path.join(outDir, rel)), false, `main package must not contain ${rel}`);
+    }
+    assert.equal(built.buildInfo.engineBundle.dest, 'audit-engine/game.js');
+    assert.deepEqual(built.buildInfo.engineBundle.subpackage, { name: 'audit-engine', root: 'audit-engine' });
+    assert.equal(built.buildInfo.engineBundle.globalKey, ENGINE_BUNDLE_GLOBAL_KEY);
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'game.js')), true);
+    assert.deepEqual(
+      built.buildInfo.wasmFiles.map((f) => f.packagePath),
+      [AUDIT_WASM_PACKAGE_PATHS.layout, AUDIT_WASM_PACKAGE_PATHS.font],
+    );
+    assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.layout);
+    assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.font);
+    for (const entry of built.buildInfo.wasmFiles) {
+      assert.equal(entry.auditWasm, true);
+      assert.equal(entry.packagePath.startsWith('audit-wasm/'), true);
+      assert.ok(fs.existsSync(path.join(outDir, entry.packagePath)));
+      assert.equal(fs.statSync(path.join(outDir, entry.packagePath)).size, entry.bytes);
+    }
+
     const engineCode = fs.readFileSync(engineAbs, 'utf8');
-    const recomputed = bundleEngine({ cwd: tmp, entry: path.join(tmp, 'engine', 'main.mjs') });
-    assert.equal(recomputed.minified, true, 'M475: build-wx engine bundle path uses the default-on minifier');
-    assert.equal(engineCode, recomputed.code, 'written bundle must equal the deterministic bundler output');
+    const recomputed = bundleEngine({
+      cwd: tmp,
+      entry: path.join(tmp, 'engine', 'main.mjs'),
+      attachGlobalKey: ENGINE_BUNDLE_GLOBAL_KEY,
+    });
+    assert.equal(recomputed.minified, true);
+    assert.equal(engineCode, recomputed.code);
     assert.equal(built.buildInfo.engineBundle.sha256, recomputed.sha256);
     assert.equal(built.buildInfo.engineBundle.bytes, Buffer.byteLength(engineCode, 'utf8'));
     assert.equal(built.buildInfo.engineBundle.sha256, sha256(engineCode));
-    assert.ok(built.buildInfo.files.includes('shared/audit-engine.js'));
-    assert.ok(built.buildInfo.files.includes('audit_layout_kernel.wasm'));
-    assert.ok(built.buildInfo.files.includes('audit_font_shaper.wasm'));
-    assert.ok(
-      built.gate.actual.mainBytes >= engineCode.length + WASM_MAGIC.byteLength + WASM_MAGIC.byteLength + 1,
-      'gate mainBytes must account for shared bundle + both root wasm files',
-    );
-    assertEs2018Clean(engineCode, 'built shared/audit-engine.js');
+    assert.ok(built.buildInfo.files.includes('audit-engine/game.js'));
+    assert.ok(engineCode.includes(ENGINE_BUNDLE_GLOBAL_KEY), 'bundle must attach the documented global slot');
+    assertEs2018Clean(engineCode, 'built audit-engine/game.js');
 
-    // 分包薄工厂：bundle 存在时在工厂内惰性 require 主包共享引擎并返回。
+    // Baked synthetic template.html shipped next to package.bin.
+    const templateAbs = path.join(outDir, 'games', 'audit-smoke', WX_BUILD_AIR_TEMPLATE_PATH);
+    assert.ok(fs.existsSync(templateAbs));
+    const templateText = fs.readFileSync(templateAbs, 'utf8');
+    assert.ok(templateText.includes(WX_BUILD_AIR_FONT_FAMILY));
+    assert.equal(built.buildInfo.air1[0].templateHtml.relPath, 'games/audit-smoke/template.html');
+    assert.equal(built.buildInfo.templateHtml.source, '(generated:synthetic)');
+
+    // Subpackage factory: lazy global-slot lookup, no cross-subpackage require.
     const subSrc = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'game.js'), 'utf8');
-    assert.ok(subSrc.includes("require('../../shared/audit-engine.js')"));
-    const requested = [];
-    const fakeEngine = { marker: 'shared-engine' };
-    const subSandbox = {
-      module: { exports: {} },
-      exports: {},
-      require(id) { requested.push(id); return fakeEngine; },
-    };
-    vm.createContext(subSandbox);
-    vm.runInContext(subSrc, subSandbox);
-    assert.deepEqual(requested, [], 'engine require must stay lazy inside the factory');
-    const started = subSandbox.module.exports();
-    assert.deepEqual(requested, ['../../shared/audit-engine.js']);
+    assert.equal(subSrc.includes('require('), false, 'subpackage factory must not require across subpackages');
+    assert.ok(subSrc.includes(ENGINE_BUNDLE_GLOBAL_KEY));
+    const subSandbox = { module: { exports: {} }, exports: {}, globalThis: null };
+    const subCtx = vm.createContext(subSandbox, { codeGeneration: { strings: false, wasm: true } });
+    vm.runInContext(subSrc, subCtx);
+    const factory = subSandbox.module.exports;
+    assert.equal(typeof factory, 'function');
+    const fakeEngine = { marker: 'shared-engine', createWxEntry: (opts) => ({ opts }) };
+    const started = factory({ engine: fakeEngine });
     assert.equal(started.gameId, 'audit-smoke');
+    assert.equal(started.root, 'games/audit-smoke');
     assert.equal(started.engine, fakeEngine);
+    // No wx host -> boot fails closed with a structured code (no throw at factory time).
+    let bootError = null;
+    try {
+      await started.boot({ fontPath: 'fonts/ui.ttf' });
+    } catch (e) {
+      bootError = e;
+    }
+    assert.ok(bootError && bootError.code === 'WX_WX_SUBPACKAGE_WX_UNAVAILABLE', 'expected WX_WX_SUBPACKAGE_WX_UNAVAILABLE, got ' + (bootError && bootError.code));
 
-    // 启动器：两份 wasm 都按主包根路径逐份 instantiate 并打印探针行。
+    // Launcher: subpackage load flow (no shared require) + ES5 + scan clean.
     const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
-    const air1 = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
-    const logs = [];
-    const instCalls = [];
-    const launcherSandbox = {
-      console: { log: (m) => logs.push(String(m)), error: (m) => logs.push(`ERR ${String(m)}`) },
-      module: { exports: {} },
-      exports: {},
-      wx: {
-        loadSubpackage(opts) { if (opts && typeof opts.success === 'function') opts.success({}); },
-        getFileSystemManager() {
-          return {
-            readFileSync(p) {
-              if (p === 'games/audit-smoke/package.bin') return new Uint8Array(air1);
-              throw new Error(`no such file ${p}`);
-            },
-          };
-        },
-        loadFont: () => null,
-        createCanvas: () => ({ getContext: () => null }),
-      },
-      WXWebAssembly: {
-        instantiate(p, imports) {
-          instCalls.push([p, imports]);
-          return { instance: { exports: { id: p } } };
-        },
-      },
-    };
-    vm.createContext(launcherSandbox);
-    assert.doesNotThrow(() => vm.runInContext(launcherSrc, launcherSandbox));
-    assert.deepEqual(instCalls.map(([p]) => p), ['audit_layout_kernel.wasm', 'audit_font_shaper.wasm']);
-    assert.ok(logs.some((l) => l.includes('probe wasm instantiate ok: audit_layout_kernel.wasm exports=id')));
-    assert.ok(logs.some((l) => l.includes('probe wasm instantiate ok: audit_font_shaper.wasm exports=id')));
+    assert.equal(launcherSrc.includes('require('), false, 'launcher must not require anything (engine via subpackage global slot)');
+    assert.equal(launcherSrc.includes('shared/audit-engine.js'), false);
+    assert.ok(launcherSrc.includes('audit-engine'));
+    assert.ok(launcherSrc.includes('audit-wasm'));
+    assert.ok(launcherSrc.includes(ENGINE_BUNDLE_GLOBAL_KEY));
+    assert.ok(launcherSrc.includes('bootWxAuditEngine'));
+    assert.ok(launcherSrc.includes('createWxEntry'));
+    assert.ok(!launcherSrc.includes('mountPipeline'));
+    assert.doesNotThrow(() => acornParse(launcherSrc, { ecmaVersion: 5, sourceType: 'script' }));
+    assert.deepEqual(scanSourceText(launcherSrc, 'game.js'), []);
+    const budgets = built.buildInfo.packageBudgets;
+    assert.ok(budgets.mainBytes < 200_000, `main ${budgets.mainBytes} B must stay tiny`);
+    const engineSub = budgets.subpackages.find((s) => s.root === 'audit-engine');
+    const wasmSub = budgets.subpackages.find((s) => s.root === 'audit-wasm');
+    assert.equal(engineSub.pass, true);
+    assert.equal(engineSub.bytes, Buffer.byteLength(engineCode, 'utf8'));
+    assert.equal(wasmSub.pass, true);
+    assert.ok(wasmSub.bytes >= 60000 + 60001);
+    assert.equal(budgets.mainLimitBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES);
+    assert.equal(budgets.mainWarningBytes, MAIN_PACKAGE_WARNING_BYTES);
   });
 });
 
-test('M425 CLI/parse: repeatable --wasm + --wasm-out pairing and --engine-entry/--engine-bundle aliases; usage documents M288 compatibility', () => {
+test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, usage documents subpackage layout', () => {
   withTempDir('audit-wx-build-cli-engine-', (tmp) => {
     writeSimpleEngine(tmp);
     const { layout, font } = makeWasmPair(tmp);
+    const templateHost = path.join(tmp, 'game.html');
+    fs.writeFileSync(templateHost, '<html><body><div id="x">CLI</div></body></html>');
     const single = parseBuildWxArgs(['--synthetic', '--wasm', 'h.wasm', '--wasm-out', 'k.wasm.br']);
     assert.equal(single.wasmSource, 'h.wasm', 'M288 single --wasm fields stay strings');
     assert.equal(single.wasmUrl, 'k.wasm.br');
@@ -581,22 +770,29 @@ test('M425 CLI/parse: repeatable --wasm + --wasm-out pairing and --engine-entry/
       '--wasm-out', 'native/layout.wasm',
       '--wasm-out', 'native/font.wasm',
       '--engine-entry', 'engine/main.mjs',
+      '--template-html', 'game.html',
     ]);
     assert.deepEqual(dual.wasmSources, [layout, font]);
     assert.deepEqual(dual.wasmUrls, ['native/layout.wasm', 'native/font.wasm']);
     assert.equal(dual.engineEntry, 'engine/main.mjs');
     assert.equal(dual.engineBundle, false);
+    assert.equal(dual.templateHtmlSource, 'game.html');
     assert.equal(parseBuildWxArgs(['--engine-bundle']).engineBundle, true);
     assert.equal(parseBuildWxArgs(['--engine-bundle=engine/main.mjs']).engineBundle, 'engine/main.mjs');
     assert.throws(() => parseBuildWxArgs(['--wasm', 'a.wasm', '--wasm', 'b.wasm', '--wasm-out', 'only.wasm']), /once per --wasm/);
     assert.throws(() => parseBuildWxArgs(['--engine-entry', 'a.mjs', '--engine-bundle']), /only one of --engine-entry and --engine-bundle/);
     assert.throws(() => parseBuildWxArgs(['--engine-entry', 'a.mjs', '--engine-entry', 'b.mjs']), /only once/);
+    assert.throws(() => parseBuildWxArgs(['--template-html', 'a.html', '--template-html', 'b.html']), /only once/);
 
     const usage = usageText();
+    assert.equal(usage.includes('shared/audit-engine.js'), false, 'usage must not document the retired shared/audit-engine.js path');
     assert.ok(usage.includes('--wasm may be REPEATED'), 'usage must document repeatable --wasm');
     assert.ok(usage.includes('single --wasm keeps the M288 semantics'));
-    assert.ok(usage.includes('shared/audit-engine.js'));
+    assert.ok(usage.includes('audit-engine/game.js'));
+    assert.ok(usage.includes('audit-wasm/audit_layout_kernel.wasm'));
+    assert.ok(usage.includes('__AUDIT_WX_AIR_ENGINE__'));
     assert.ok(usage.includes('--engine-entry'));
+    assert.ok(usage.includes('--template-html'));
     assert.ok(usage.includes('shared/**'));
 
     const chunks = [];
@@ -608,16 +804,18 @@ test('M425 CLI/parse: repeatable --wasm + --wasm-out pairing and --engine-entry/
       '--synthetic', '--game', 'audit-smoke', '--out', 'out/cli-dual',
       '--wasm', layout, '--wasm', font,
       '--engine-entry', 'engine/main.mjs',
+      '--template-html', 'game.html',
     ], { ...streams, cwd: tmp });
     assert.equal(code, 0, chunks.join(''));
     const joined = chunks.join('');
-    assert.match(joined, /engine bundle: shared\/audit-engine\.js \d+ B sha256=[0-9a-f]{64} modules=\d+/);
+    assert.match(joined, /engine bundle: audit-engine\/game\.js \d+ B sha256=[0-9a-f]{64} modules=\d+/);
     assert.match(joined, /PASS/);
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'shared', 'audit-engine.js')));
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit_layout_kernel.wasm')));
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit_font_shaper.wasm')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-engine', 'game.js')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_layout_kernel.wasm')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_font_shaper.wasm')));
+    assert.equal(fs.readFileSync(path.join(tmp, 'out', 'cli-dual', 'games', 'audit-smoke', 'template.html'), 'utf8'), '<html><body><div id="x">CLI</div></body></html>');
 
-    // CLI 用法错误 exit 2；缺失引擎入口 fail-closed exit 1 且不创建输出目录。
+    // CLI usage errors exit 2; missing engine entry fail-closed exit 1 with no output dir.
     assert.equal(runCli(['--synthetic', '--engine-entry', 'a.mjs', '--engine-bundle'], { ...streams, cwd: tmp }), 2);
     assert.equal(runCli(['--synthetic', '--wasm', layout, '--wasm', font, '--wasm-out', 'one.wasm'], { ...streams, cwd: tmp }), 2);
     const missingOut = path.join(tmp, 'out', 'missing-engine');
@@ -628,20 +826,34 @@ test('M425 CLI/parse: repeatable --wasm + --wasm-out pairing and --engine-entry/
   });
 });
 
-test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, missing/bad engine sources rejected in plan before cleaning old artifacts', () => {
+test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions, invalid engine/template sources rejected in plan before cleaning old artifacts', () => {
   withTempDir('audit-wx-build-engine-guard-', (tmp) => {
     writeSimpleEngine(tmp);
     const { layout, font } = makeWasmPair(tmp);
     const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
 
     assert.throws(() => validateWasmUrl('shared/audit-engine.js'), isCode('WX_BUILD_INVALID_WASM_URL'));
+    assert.throws(() => validateWasmUrl('audit-engine/game.js'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateWasmUrl('shared/kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateWasmUrl('SHARED/kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateWasmUrl('shared/../kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
+    assert.throws(() => validateWasmUrl('audit-wasm/other.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
+    assert.equal(validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'), 'audit-wasm/audit_layout_kernel.wasm');
+    assert.equal(validateWasmUrl('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
     assert.throws(() => validateFontPath('shared/audit-engine.js'), isCode('WX_BUILD_INVALID_FONT_PATH'));
     assert.throws(() => validateFontPath('shared/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
     assert.throws(() => validateFontPath('shared'), isCode('WX_BUILD_INVALID_FONT_PATH'));
     assert.throws(() => validateFontPath('SHARED/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+    assert.throws(() => validateFontPath('audit-engine/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+    assert.throws(() => validateFontPath('audit-wasm/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+    assert.throws(
+      () => planWxBuild({ cwd: tmp, synthetic: true, gameId: 'audit-engine' }),
+      isCode('WX_BUILD_INVALID_GAME_ID'),
+    );
+    assert.throws(
+      () => planWxBuild({ cwd: tmp, synthetic: true, gameId: 'audit-wasm' }),
+      isCode('WX_BUILD_INVALID_GAME_ID'),
+    );
 
     const outRel = 'out/keep';
     const outAbs = path.join(tmp, outRel);
@@ -655,7 +867,11 @@ test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, 
     });
     assert.equal(baseline.gate.pass, true);
     const snapshot = new Map();
-    for (const rel of ['game.js', 'game.json', 'project.config.json', WX_BUILD_MARKER_FILE, 'games/audit-smoke/package.bin', 'shared/audit-engine.js', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm']) {
+    for (const rel of [
+      'game.js', 'game.json', 'project.config.json', WX_BUILD_MARKER_FILE,
+      'games/audit-smoke/package.bin', 'games/audit-smoke/game.js', 'games/audit-smoke/template.html',
+      'audit-engine/game.js', 'audit-wasm/game.js', 'audit-wasm/audit_layout_kernel.wasm', 'audit-wasm/audit_font_shaper.wasm',
+    ]) {
       snapshot.set(rel, fs.readFileSync(path.join(outAbs, rel)));
     }
     const assertUnchanged = (label) => {
@@ -664,13 +880,13 @@ test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, 
       }
     };
 
-    // 负例夹具：缺失相对导入 / 非相对导入（node:）/ 动态 import / class field / 语法错误。
     writeFiles(tmp, {
       'bad/missing-import.mjs': "import { x } from './nope.mjs';\nexport const y = x;\n",
       'bad/bare-import.mjs': "import fs from 'node:fs';\nexport default fs;\n",
       'bad/dynamic-import.mjs': "export function load() { return import('./x.mjs'); }\n",
       'bad/class-field.mjs': 'export class Box { field = 1; }\n',
       'bad/syntax-error.mjs': 'export const = ;\n',
+      'templates/good.html': '<html><body><p>ok</p></body></html>',
     });
 
     const dupDir = path.join(tmp, 'assets2');
@@ -680,7 +896,7 @@ test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, 
 
     const cases = [
       [{ wasmSources: [layout], wasmUrls: ['shared/kernel.wasm'] }, 'WX_BUILD_INVALID_WASM_URL'],
-      [{ wasmSources: [layout], wasmUrls: ['shared/audit-engine.js'] }, 'WX_BUILD_INVALID_WASM_URL'],
+      [{ wasmSources: [layout], wasmUrls: ['audit-engine/game.js'] }, 'WX_BUILD_INVALID_WASM_URL'],
       [{ wasmUrl: 'shared/kernel.wasm' }, 'WX_BUILD_INVALID_WASM_URL'],
       [{ fontSource: font, fontPath: 'shared/audit-engine.js' }, 'WX_BUILD_INVALID_FONT_PATH'],
       [{ fontPath: 'shared/ui.ttf' }, 'WX_BUILD_INVALID_FONT_PATH'],
@@ -696,6 +912,10 @@ test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, 
       [{ engineEntry: 'bad/syntax-error.mjs' }, 'WX_BUILD_ENGINE_PARSE_ERROR'],
       [{ engineEntry: '' }, 'WX_BUILD_INVALID_ENGINE_ENTRY'],
       [{ engineEntry: 'engine/main.mjs', engineBundle: true }, 'WX_BUILD_INVALID_ENGINE_ENTRY'],
+      [{ templateHtml: '<html></html>', templateHtmlSource: 'templates/good.html' }, 'WX_BUILD_INVALID_TEMPLATE_HTML'],
+      [{ templateHtml: '   ' }, 'WX_BUILD_INVALID_TEMPLATE_HTML'],
+      [{ templateHtmlSource: '' }, 'WX_BUILD_INVALID_TEMPLATE_HTML'],
+      [{ templateHtmlSource: 'templates/missing.html' }, 'WX_BUILD_ASSET_NOT_FOUND'],
     ];
     for (const [extra, code] of cases) {
       assert.throws(
@@ -706,16 +926,21 @@ test('M425 guards/fail-closed: shared/** reserved, wasm pairing/dupes rejected, 
       assertUnchanged(code);
     }
 
-    // 全新目录的缺失引擎入口同样不留下任何半成品。
+    // Fresh directory failures leave no partial output.
     assert.throws(
       () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/fresh-bad', engineEntry: 'engine/nope.mjs' }),
       isCode('WX_BUILD_ENGINE_ENTRY_NOT_FOUND'),
     );
     assert.equal(fs.existsSync(path.join(tmp, 'out', 'fresh-bad')), false);
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/fresh-tpl', templateHtmlSource: 'templates/missing.html' }),
+      isCode('WX_BUILD_ASSET_NOT_FOUND'),
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'fresh-tpl')), false);
   });
 });
 
-test('M425 --force/marker: engine bundle respects unmarked-dir guard, preserves unknown files, and marked rebuild removes stale shared bundle', () => {
+test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, preserve unknown files, and marked rebuild removes stale audit-engine/audit-wasm', () => {
   withTempDir('audit-wx-build-engine-force-', (tmp) => {
     writeSimpleEngine(tmp);
     const outRel = 'out/reused';
@@ -727,39 +952,41 @@ test('M425 --force/marker: engine bundle respects unmarked-dir guard, preserves 
       () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, engineEntry: 'engine/main.mjs' }),
       (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_OUT_DIR',
     );
-    assert.equal(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')), false, 'refused non-empty dir must not receive engine bundle');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')), false, 'refused non-empty dir must not receive engine bundle');
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
 
     const forced = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, engineEntry: 'engine/main.mjs', force: true });
     assert.equal(forced.gate.pass, true);
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)));
-    assert.ok(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')));
+    assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
+    // Engine bundle intent auto-stages the canonical audit wasm into audit-wasm (M1460 policy).
+    const layoutDist = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), fs.readFileSync(layoutDist));
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
-    const firstEngine = fs.readFileSync(path.join(outAbs, 'shared', 'audit-engine.js'), 'utf8');
+    const firstEngine = fs.readFileSync(path.join(outAbs, 'audit-engine', 'game.js'), 'utf8');
     const marker = fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8');
 
-    // 已标记目录重建且不再带引擎 bundle：旧 shared/audit-engine.js 作为已知生成项清除，
-    // 未知文件保留，分包 game.js 回到无 require 的 M288 形态。
+    // Marked rebuild without engine bundle: stale audit-engine dir is cleared, unknown files kept.
     const noEngine = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel });
     assert.equal(noEngine.gate.pass, true);
     assert.equal(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke')), false);
-    assert.equal(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')), false, 'stale engine bundle must be cleared on rebuild');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-engine')), false, 'stale audit-engine subpackage must be cleared on rebuild');
     assert.equal(noEngine.buildInfo.engineBundle, undefined);
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
     assert.equal(fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8'), marker);
     const subSrc = fs.readFileSync(path.join(outAbs, 'games', 'second-game', 'game.js'), 'utf8');
-    assert.ok(!subSrc.includes('shared/audit-engine.js'), 'subpackage must not require engine bundle when none was built');
+    assert.ok(!subSrc.includes('audit-engine'), 'subpackage factory without engine must stay probe-only');
 
-    // 再次带 bundle 重建（标记目录直接放行，不要求 --force），新 bundle 重新写入。
+    // Rebuild with bundle into the marked dir writes the same deterministic bundle.
     const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, engineEntry: 'engine/main.mjs' });
     assert.equal(again.gate.pass, true);
-    assert.ok(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')));
-    assert.equal(fs.readFileSync(path.join(outAbs, 'shared', 'audit-engine.js'), 'utf8'), firstEngine);
+    assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
+    assert.equal(fs.readFileSync(path.join(outAbs, 'audit-engine', 'game.js'), 'utf8'), firstEngine);
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
   });
 });
 
-test('M425 package gate: an engine bundle pushing the main package over 4 MiB fails the existing gate with a non-zero exit code', () => {
+test('M1491 package gate: an oversized engine bundle fails the audit-engine subpackage budget with a non-zero exit code', () => {
   withTempDir('audit-wx-build-engine-big-', (tmp) => {
     const huge = `export const pad = "${'a'.repeat(4 * 1024 * 1024 + 8192)}";\n`;
     writeFiles(tmp, { 'engine/huge.mjs': huge });
@@ -775,21 +1002,16 @@ test('M425 package gate: an engine bundle pushing the main package over 4 MiB fa
     const output = chunks.join('');
     assert.equal(code, 1, output);
     assert.match(output, /package gate: FAIL/);
-    assert.match(output, /FAIL \[MAIN_PACKAGE_OVER_LIMIT\]/);
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'big-engine', 'shared', 'audit-engine.js')), 'gate runs after writing the bundle');
+    assert.match(output, /SUBPACKAGE_BUDGET_OVER_LIMIT/);
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'big-engine', 'audit-engine', 'game.js')), 'gate runs after writing the bundle');
   });
 });
 
-test('M472 budget scope: real build-wx probe package mainBytes stays under 3.8 MiB warning / 4 MiB hard limit while engine bundle carries its own 1.7 MiB advisory', () => {
-  // M460 §5.3：预算对象是主包总字节（engine + 双 wasm + 字体 + launcher），
-  // 不是 engine bundle 单文件。这里在临时目录以与 M460 CLI 探针同口径
-  // （--synthetic + 双 wasm 正式产物 + 1,045,956 B arial.ttf 探针字体 +
-  // --engine-bundle 默认入口）真实构建探针包，只读不写 out/、不依赖模拟器。
+test('M1491 budget scope: real probe package keeps main tiny + audit-engine under 4 MiB target, budgets unchanged', () => {
   withTempDir('audit-wx-budget-probe-', (tmp) => {
     const layoutWasm = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
     const fontWasm = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
     const probeFont = path.join(tmp, 'arial.ttf');
-    // 探针字体只决定合成主包的固定余量口径（与 M460 一致）；字节内容无关，只占尺寸。
     fs.writeFileSync(probeFont, Buffer.alloc(1045956));
     const outDir = path.join(tmp, 'out', 'budget-probe');
     const built = buildWxPackage({
@@ -803,33 +1025,40 @@ test('M472 budget scope: real build-wx probe package mainBytes stays under 3.8 M
     });
     assert.equal(built.gate.pass, true, `probe package gate must pass: ${JSON.stringify(built.gate.failures)}`);
     assert.equal(built.gate.exitCode, 0);
-
-    // 主包总字节口径：3.8 MiB 警戒（package-gate warningThresholds）与 4 MiB 硬限
-    // （limits.mainBytes）分开断言；同时与 gate 报告的阈值真值交叉核对相等。
     assert.equal(built.gate.limits.mainBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES, 'package-gate 4 MiB hard limit must stay unchanged');
     assert.equal(built.gate.warningThresholds.mainHeadroomWarningBytes, MAIN_PACKAGE_WARNING_BYTES, 'package-gate 3.8 MiB warning line must stay unchanged');
-    const mainBytes = built.gate.actual.mainBytes;
-    assert.equal(built.buildInfo.gateActual.mainBytes, mainBytes, 'buildInfo.gateActual must carry the same mainBytes as the gate result');
-    assert.ok(
-      mainBytes < MAIN_PACKAGE_WARNING_BYTES,
-      `probe main package ${mainBytes} B must stay under the 3.8 MiB (${MAIN_PACKAGE_WARNING_BYTES} B) warning line`,
-    );
-    assert.ok(
-      mainBytes < MAIN_PACKAGE_HARD_LIMIT_BYTES,
-      `probe main package ${mainBytes} B must stay under the 4 MiB (${MAIN_PACKAGE_HARD_LIMIT_BYTES} B) hard limit`,
-    );
     assert.deepEqual(built.gate.warnings, [], 'probe main package must not trip the 3.8 MiB headroom warning');
+    const mainBytes = built.gate.actual.mainBytes;
+    assert.equal(built.buildInfo.gateActual.mainBytes, mainBytes);
+    assert.ok(mainBytes < MAIN_PACKAGE_WARNING_BYTES);
+    assert.ok(mainBytes < MAIN_PACKAGE_HARD_LIMIT_BYTES);
+    // Main = tiny launcher + config/marker + 1,045,956 B probe font (~1.06 MB):
+    // the multi-MB engine bundle must NOT be counted in main anymore.
+    assert.ok(mainBytes < 1_300_000, `probe main ${mainBytes} B must stay around the 1 MB host font, not carry engine JS`);
+    assert.equal(fs.existsSync(path.join(outDir, 'shared', 'audit-engine.js')), false);
 
-    // engine bundle 文件口径：与直算 bundleEngine 逐字节一致，且只对 1.7 MiB 顾问线断言。
-    const engineFileBytes = fs.statSync(path.join(outDir, 'shared', 'audit-engine.js')).size;
-    assert.equal(getRealEngineBundle().minified, true, 'M475: default engine bundle used by build-wx is whitespace-minified');
-    assert.equal(engineFileBytes, built.buildInfo.engineBundle.bytes, 'written engine bundle must match buildInfo.engineBundle.bytes');
-    assert.equal(engineFileBytes, getRealEngineBundle().bytes, 'probe engine bundle must equal the directly bundled engine');
-    assert.ok(
-      engineFileBytes < ENGINE_BUNDLE_ADVISORY_BYTES,
-      `engine bundle ${engineFileBytes} B must stay under the M460 1.7 MiB (${ENGINE_BUNDLE_ADVISORY_BYTES} B) advisory line`,
+    const engineFileBytes = fs.statSync(path.join(outDir, 'audit-engine', 'game.js')).size;
+    const realBundle = getRealEngineBundle();
+    assert.equal(engineFileBytes, built.buildInfo.engineBundle.bytes);
+    assert.equal(engineFileBytes, realBundle.bytes, 'probe engine bundle must equal the directly bundled engine');
+    assert.equal(built.buildInfo.engineBundle.sha256, realBundle.sha256);
+    assert.ok(engineFileBytes < ENGINE_SUBPACKAGE_TARGET_BYTES, `engine subpackage bundle ${engineFileBytes} B must stay under the 3.85 MiB target`);
+    const engineSub = built.gate.actual.allSubpackages.find((s) => s.root === 'audit-engine');
+    const wasmSub = built.gate.actual.allSubpackages.find((s) => s.root === 'audit-wasm');
+    assert.equal(engineSub.limitBytes, SUBPACKAGE_LIMIT_BYTES);
+    assert.equal(engineSub.pass, true);
+    assert.equal(engineSub.bytes, engineFileBytes);
+    assert.equal(wasmSub.pass, true);
+    assert.equal(
+      wasmSub.bytes,
+      fs.statSync(layoutWasm).size + fs.statSync(fontWasm).size + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size,
     );
-    // 3.5 MiB 早告警顾问线（M460 §5.2，3,670,016 B）：当前 probe main 约 3.38 MB，
-    // 低于该线，故仅作注释顾问线、不设为断言（package-gate 未新增该线，本任务不改其代码）。
+    assert.ok(built.gate.actual.totalBytes < 30 * MiB);
+    // Independent re-inspection agrees with the manifest-full gate result.
+    const again = runPackageGate({ dir: outDir, wasmManifestEntries: built.buildInfo.wasmFiles });
+    assert.equal(again.pass, true, JSON.stringify(again.failures));
+    assert.equal(again.actual.mainBytes, mainBytes);
+    const inspected = inspectWxPackageDir(outDir);
+    assert.equal(inspected.manifest.subpackageCount, 3);
   });
 });

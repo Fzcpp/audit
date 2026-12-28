@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import {
   RENDER_PLAN_EXPORTS,
   buildRenderPlan,
@@ -415,7 +415,7 @@ test('M850 decoration items pack as BOX instances and remap in the draw view', (
   assert.equal(packed.instanceCount, plan.items.length);
   const barIndex = plan.items.findIndex((i) => i.role === 'text-decoration');
   assert.ok(barIndex >= 0);
-  const fields = packed.buffer.slice(barIndex * 40, barIndex * 40 + 40);
+  const fields = packed.buffer.slice(barIndex * INSTANCE_STRIDE_FLOATS, (barIndex + 1) * INSTANCE_STRIDE_FLOATS);
   // aPosSize = [x, y, w, h] of the bar; kind slot lives in aParams.
   assert.deepEqual([fields[0], fields[1], fields[2], fields[3]], [0, 18, 20, 1]);
 

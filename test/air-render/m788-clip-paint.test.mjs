@@ -22,8 +22,10 @@ import {
   MAIN_VERTEX_SHADER,
   CLIP_SHAPE_KIND,
   CLIP_TABLE_WIDTH,
+  DEFAULT_CLIP_POLYGON_CAPACITY,
   MAX_CLIP_POLYGON_POINTS,
   TEXTURE_UNIT_CLIP,
+  clipTableWidthTexelsForMaxPoints,
 } from '../../src/air-render/shaders.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
@@ -77,8 +79,13 @@ test('M788 flag seam: CLIP_PATH bit 7 joins the known mask', () => {
   }
   assert.equal(sanitizeInstanceFlags(CLIP | 0x800), CLIP); // M873: bit10 FORM_CONTROL now known; 0x800 unknown
   assert.equal(TEXTURE_UNIT_CLIP, 2);
-  assert.equal(MAX_CLIP_POLYGON_POINTS, 64);
-  assert.equal(CLIP_TABLE_WIDTH, 1 + 2 * MAX_CLIP_POLYGON_POINTS);
+  // M1473: MAX_CLIP_POLYGON_POINTS is the 4096-point domain ceiling (matching
+  // side-records.mjs / clip-path.mjs); CLIP_TABLE_WIDTH is the base width for
+  // the 64-point default capacity bucket.
+  assert.equal(MAX_CLIP_POLYGON_POINTS, 4096);
+  assert.equal(DEFAULT_CLIP_POLYGON_CAPACITY, 64);
+  assert.equal(CLIP_TABLE_WIDTH, 1 + 2 * DEFAULT_CLIP_POLYGON_CAPACITY);
+  assert.equal(CLIP_TABLE_WIDTH, clipTableWidthTexelsForMaxPoints(DEFAULT_CLIP_POLYGON_CAPACITY));
 });
 
 test('M788 normalize: polygon/inset/circle/ellipse shapes and fail-closed inputs', () => {
@@ -88,11 +95,25 @@ test('M788 normalize: polygon/inset/circle/ellipse shapes and fail-closed inputs
     points: [[10, 10], [110, 10], [60, 110]],
   });
   assert.equal(normalizeResolvedClipShape({ type: 'polygon', points: [[0, 0], [1, 1]] }), null, 'fewer than 3 points');
+  // M1473: no 64-point cap — 65-point (and larger) polygons normalize in full.
+  const sixtyFive = normalizeResolvedClipShape({
+    type: 'polygon',
+    points: Array.from({ length: 65 }, (_, i) => ({ x: i, y: i % 7 })),
+  });
+  assert.notEqual(sixtyFive, null, '65 points is legal (no 64-point cap)');
+  assert.equal(sixtyFive.points.length, 65, 'all 65 vertices preserved');
   const oversize = {
     type: 'polygon',
     points: Array.from({ length: MAX_CLIP_POLYGON_POINTS + 1 }, (_, i) => ({ x: i, y: 0 })),
   };
-  assert.equal(normalizeResolvedClipShape(oversize), null, 'over the shader bound fails closed');
+  assert.throws(
+    () => normalizeResolvedClipShape(oversize),
+    (err) => err instanceof RangeError
+      && err.code === 'CLIP_POLYGON_POINTS_EXCEEDED'
+      && err.limit === MAX_CLIP_POLYGON_POINTS
+      && err.pointCount === MAX_CLIP_POLYGON_POINTS + 1,
+    'over the domain ceiling fails fast with a structured error',
+  );
   assert.equal(normalizeResolvedClipShape({ type: 'bogus' }), null);
   assert.equal(normalizeResolvedClipShape(null), null);
   assert.equal(

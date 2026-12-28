@@ -1,6 +1,9 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 //! 计算样式 -> 数值。只认布局要用的那几类：长度、百分比、关键字。
 
+#[allow(dead_code)]
+pub(crate) mod font_asset;
+
 use serde_json::Value;
 
 #[inline]

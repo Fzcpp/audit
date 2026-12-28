@@ -50,7 +50,7 @@ test('M739 parseColor resolves color-mix(in srgb) broadly with CSS weights', () 
   );
 });
 
-test('M739 parseColor color-mix supports srgb-linear and nesting, rejects other spaces', () => {
+test('M739 parseColor color-mix supports srgb-linear and nesting, rejects unsupported spaces', () => {
   const linear = parseColor('color-mix(in srgb-linear, red, blue)');
   // linear-light midpoint of 1 and 0 is 0.5 -> gamma ~0.73536, twice the
   // naive gamma-space 0.5: proves the linear branch really linearises.
@@ -65,8 +65,10 @@ test('M739 parseColor color-mix supports srgb-linear and nesting, rejects other 
   const nestedGradient = parseGradient('linear-gradient(color-mix(in srgb, red, color-mix(in srgb, red, blue)), blue)');
   assert.ok(nestedGradient);
   closeColor(nestedGradient.stops[0].color, { r: 0.75, g: 0, b: 0.25, a: 1 });
-  // unsupported interpolation spaces / malformed mixes fail safe to null
-  assert.equal(parseColor('color-mix(in hsl, red, blue)'), null);
+  // M1502: hsl mix space is supported (red + blue in hsl = magenta); still
+  // unsupported interpolation spaces / malformed mixes fail safe to null.
+  closeColor(parseColor('color-mix(in hsl, red, blue)'), { r: 1, g: 0, b: 1, a: 1 });
+  assert.equal(parseColor('color-mix(in display-p3, red, blue)'), null);
   assert.equal(parseColor('color-mix(in srgb, red -50%, blue 50%)'), null);
   assert.equal(parseColor('color-mix(in srgb, red 0%, blue 0%)'), null);
   assert.equal(parseColor('color-mix(in srgb, red)'), null);
@@ -112,23 +114,30 @@ test('M739 resolver: color-mix survives cascade into color/bg/border slots; inva
     { selector: '.a', declarations: { color: 'color-mix(in srgb, red 40%, blue)', backgroundColor: 'red' } },
     { selector: '.a', declarations: { backgroundColor: 'color-mix(in srgb, lime 25%, blue)' } },
     { selector: '.b', declarations: { color: 'blue' } },
-    { selector: '.b', declarations: { color: 'color-mix(in hsl, red, blue)' } },
+    { selector: '.b', declarations: { color: 'color-mix(in display-p3, red, blue)' } },
     { selector: '.c', declarations: { border: '1px solid color-mix(in srgb, cyan 42%, #334466)' } },
+    { selector: '.d', declarations: { color: 'color-mix(in hsl, red, blue)' } },
   ]);
   const a = el('div', { className: 'a' });
   const b = el('div', { className: 'b' });
   const c = el('div', { className: 'c' });
-  const res = resolver.resolveTree(doc([a, b, c]), { viewport: VP });
+  const d = el('div', { className: 'd' });
+  const res = resolver.resolveTree(doc([a, b, c, d]), { viewport: VP });
   const recA = res.styles.get(a);
   closeNum(readStyleF32(recA, STYLE_U32.COLOR_R), 0.4);
   closeNum(readStyleF32(recA, STYLE_U32.COLOR_B), 0.6);
   closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_R), 0);
   closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_G), 0.25);
   closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_B), 0.75);
-  // invalid (hsl) mix declaration is ignored: the valid lower one wins
+  // invalid (display-p3) mix declaration is ignored: the valid lower one wins
   const recB = res.styles.get(b);
   closeNum(readStyleF32(recB, STYLE_U32.COLOR_B), 1);
   closeNum(readStyleF32(recB, STYLE_U32.COLOR_R), 0);
+  // M1502: a supported hsl mix declaration is retained in the color slot (magenta)
+  const recD = res.styles.get(d);
+  closeNum(readStyleF32(recD, STYLE_U32.COLOR_R), 1);
+  closeNum(readStyleF32(recD, STYLE_U32.COLOR_G), 0);
+  closeNum(readStyleF32(recD, STYLE_U32.COLOR_B), 1);
   // border shorthand color-mix reaches the border color slot
   const recC = res.styles.get(c);
   const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255 };

@@ -14,7 +14,9 @@
 //   also rejects rgb `none` channels, pinned below).
 // - Malformed forms keep the field-mapper throwing contract (RangeError):
 //   mixed comma/slash, multi-token alpha, wrong component counts, a bare
-//   (non-%) saturation/lightness, and non-srgb color() spaces.
+//   (non-%) saturation/lightness, and color() spaces field-mapper does not
+//   implement (M1467: air-style now accepts srgb-linear/display-p3 while
+//   field-mapper still throws for them — pinned below).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -127,15 +129,25 @@ test('M725 malformed hsl/color forms keep the throwing contract (no silent accep
     'hsl(120 100% 25% /)', // empty alpha
     'color(srgb 0.2 0.4)', // too few components
     'color(srgb 0.2 0.4 0.6 0.7)', // extra component without slash
-    'color(display-p3 0.2 0.4 0.6)', // wide-gamut space unsupported (both parsers)
-    'color(srgb-linear 0.2 0.4 0.6)', // unsupported space (both parsers)
+    'color(display-p3 0.2 0.4 0.6)', // wide-gamut space unsupported in field-mapper (M1467: air-style accepts)
+    'color(srgb-linear 0.2 0.4 0.6)', // unsupported in field-mapper (M1467: air-style accepts)
   ];
   for (const css of bad) {
     assert.throws(() => parseColor(css), RangeError, `field-mapper rejects ${css}`);
   }
-  // The wide-gamut rejections agree with air-style (null there).
-  assert.equal(parseAirStyleColor('color(display-p3 0.2 0.4 0.6)'), null);
-  assert.equal(parseAirStyleColor('color(srgb-linear 0.2 0.4 0.6)'), null);
+  // M1467: canonical air-style now parses both spaces (values.mjs is the
+  // owner); field-mapper keeps throwing above — the divergence is pinned
+  // here instead of the former "both reject" agreement.
+  assertRgbaClose(
+    (() => { const c = parseAirStyleColor('color(display-p3 0.2 0.4 0.6)'); return [c.r, c.g, c.b, c.a]; })(),
+    [0.10405649654580151, 0.40593247414535655, 0.6170019532400826, 1],
+    1e-6,
+  );
+  const linear = parseAirStyleColor('color(srgb-linear 0.2 0.4 0.6)');
+  assert.ok(linear, 'air-style parses color(srgb-linear 0.2 0.4 0.6)');
+  assert.ok(Math.abs(linear.r - 0.48452920448170694) <= 1e-9, `srgb-linear r: ${linear.r}`);
+  assert.ok(Math.abs(linear.g - 0.6651850846308363) <= 1e-9, `srgb-linear g: ${linear.g}`);
+  assert.ok(Math.abs(linear.b - 0.7977377330312598) <= 1e-9, `srgb-linear b: ${linear.b}`);
 });
 
 test('M725 hsl none and comma-alpha forms flow through linear-gradient stops', () => {

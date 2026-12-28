@@ -19,6 +19,10 @@
  *   时按 M520 的两种历史布局（旧 `[aux0, opacity, aux2, aux3]`、新规范槽位）解释，其余情况按上述规范槽位解释。
  *   `gradient` / `shadow` / `stops` 总是映射进规范槽位。
  * - M520 plan item 的 color 已乘过 opacity（`opacity` 另存于 item.opacity），plan item 形状下不再重复乘 opacity。
+ * - M1492 椭圆圆角：`aRadius` 写水平半径 `[rxTL, rxTR, rxBR, rxBL]`，`aRadiusY` 写垂直半径
+ *   `[ryTL, ryTR, ryBR, ryBL]`；输入支持拆分字段（`aRadius`/`aRadiusY` 或 `radius`/`radiusY`）与
+ *   8 长度交错数组 `[rxTL,ryTL, rxTR,ryTR, rxBR,ryBR, rxBL,ryBL]`。只给水平半径的圆角调用方
+ *   （rx == ry）自动镜像到 aRadiusY，保持既有圆角语义逐字节不变。
  * - 渐变 stops 满足 CSS Images §3.4.1：缺失位置在最近已指定邻居间均匀分布，位置单调不减钳制（不排序、不交换颜色）。
  * - 带 stops 且未给 stopBase 时，若有 GradientTableBuilder（RenderBatcher / groupInstances 内部自动提供）
  *   则 intern 进该表并把 stopBase 写入实例槽；`groupInstances` 返回 `gradTable`。
@@ -152,13 +156,12 @@
  *   也可用扁平 `outlineStyle`），或在填充 item 上携带 `outline` 对象（`{ width|
  *   outlineWidth, color|outlineColor, offset|outlineOffset, style }`，扁平 outlineWidths
  *   同理），renderer 的 repack（`planItemHasOutline`）与本模块的组合展开保证它落屏。
- * - 颜色函数（M700，M685 G11；M772 补命名色）：`parseColor` 接受
- *   hsl/hsla、hwb、lab/lch、oklab/oklch 与 color(srgb …)，与
- *   air-style/values.mjs 同口径（逗号与空格/斜杠形态、`none` 取初始值、
- *   Lab/OKLab 转 sRGB 并钳制）；畸形现代形态抛 RangeError，非颜色字符串仍抛
- *   TypeError。M772 起另接受全部 148 个 CSS 命名颜色（air-style
- *   NAMED_COLORS 的 47 个常用名是本表的子集且数值一致）；`currentColor` 仍抛 TypeError（裸 spec 无计算色可取，
- *   阴影归一化层按不透明黑降级，见 resolveShadowLayerColor）。
+ * - 颜色函数（M1446 收敛）：`parseColor` 的字符串解析委托 air-style/values.mjs
+ *   正典 `parseColor`（唯一事实源，含 color-mix 与命名色子集），仅保留
+ *   数组/`{r,g,b,a}` 入参透传与本层抛错契约（畸形颜色形态抛 RangeError、
+ *   非颜色输入抛 TypeError）；`currentColor` 在裸 spec 无计算色时仍抛
+ *   TypeError（显式传入第二参 currentColor 时按正典解析），阴影归一化层按
+ *   不透明黑降级（见 resolveShadowLayerColor）。
  * - 原生表单控件（M873，M836 G16/G23）：裸 spec 携带 `formControl` 声明
  *   `{ kind: 'range'|'checkbox'|'radio', fraction|checked|indeterminate|
  *   dotScale, accentColor|color, trackColor|baseColor, borderColor,
@@ -212,11 +215,15 @@ import {
   TEXTURE_UNIT_GRAD,
   TEXTURE_UNIT_CLIP,
   MAX_CLIP_POLYGON_POINTS,
+  DEFAULT_CLIP_POLYGON_CAPACITY,
   CLIP_SHAPE_KIND,
   CLIP_FILL_RULE,
+  CLIP_TABLE_LAYOUT,
   CLIP_TABLE_WIDTH,
+  clipTableWidthTexelsForMaxPoints,
   OUTLINE_STYLE,
 } from './shaders.mjs';
+import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 
 function attribOffset(name) {
   const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
@@ -307,69 +314,10 @@ function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
 }
 
-// M772: CSS named colors — the full CSS Color 4 keyword set (148 names,
-// 0..255 sRGB triplets). air-style/values.mjs NAMED_COLORS carries only a
-// 47-name common subset, so this table is a superset of it (every shared
-// name has identical values; verified by the m772 parity test against both
-// tables). air-render parseColor historically threw TypeError on bare
-// names, so a shadow layer written `color: 'red'` silently degraded to
-// opaque black in the normalizers below while the style resolver painted
-// red. parseColor now accepts the keyword set; `currentColor` stays
-// unsupported here (it needs the element's computed color, which a bare
-// spec does not carry) and still throws TypeError so callers keep their
-// degrade-to-black fallback.
-const NAMED_COLORS_255 = Object.freeze({
-  aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
-  aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
-  bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
-  blue: [0, 0, 255], blueviolet: [138, 43, 226], brown: [165, 42, 42],
-  burlywood: [222, 184, 135], cadetblue: [95, 158, 160], chartreuse: [127, 255, 0],
-  chocolate: [210, 105, 30], coral: [255, 127, 80], cornflowerblue: [100, 149, 237],
-  cornsilk: [255, 248, 220], crimson: [220, 20, 60], cyan: [0, 255, 255],
-  darkblue: [0, 0, 139], darkcyan: [0, 139, 139], darkgoldenrod: [184, 134, 11],
-  darkgray: [169, 169, 169], darkgreen: [0, 100, 0], darkgrey: [169, 169, 169],
-  darkkhaki: [189, 183, 107], darkmagenta: [139, 0, 139], darkolivegreen: [85, 107, 47],
-  darkorange: [255, 140, 0], darkorchid: [153, 50, 204], darkred: [139, 0, 0],
-  darksalmon: [233, 150, 122], darkseagreen: [143, 188, 143], darkslateblue: [72, 61, 139],
-  darkslategray: [47, 79, 79], darkslategrey: [47, 79, 79], darkturquoise: [0, 206, 209],
-  darkviolet: [148, 0, 211], deeppink: [255, 20, 147], deepskyblue: [0, 191, 255],
-  dimgray: [105, 105, 105], dimgrey: [105, 105, 105], dodgerblue: [30, 144, 255],
-  firebrick: [178, 34, 34], floralwhite: [255, 250, 240], forestgreen: [34, 139, 34],
-  fuchsia: [255, 0, 255], gainsboro: [220, 220, 220], ghostwhite: [248, 248, 255],
-  gold: [255, 215, 0], goldenrod: [218, 165, 32], gray: [128, 128, 128],
-  green: [0, 128, 0], greenyellow: [173, 255, 47], grey: [128, 128, 128],
-  honeydew: [240, 255, 240], hotpink: [255, 105, 180], indianred: [205, 92, 92],
-  indigo: [75, 0, 130], ivory: [255, 255, 240], khaki: [240, 230, 140],
-  lavender: [230, 230, 250], lavenderblush: [255, 240, 245], lawngreen: [124, 252, 0],
-  lemonchiffon: [255, 250, 205], lightblue: [173, 216, 230], lightcoral: [240, 128, 128],
-  lightcyan: [224, 255, 255], lightgoldenrodyellow: [250, 250, 210], lightgray: [211, 211, 211],
-  lightgreen: [144, 238, 144], lightgrey: [211, 211, 211], lightpink: [255, 182, 193],
-  lightsalmon: [255, 160, 122], lightseagreen: [32, 178, 170], lightskyblue: [135, 206, 250],
-  lightslategray: [119, 136, 153], lightslategrey: [119, 136, 153], lightsteelblue: [176, 196, 222],
-  lightyellow: [255, 255, 224], lime: [0, 255, 0], limegreen: [50, 205, 50],
-  linen: [250, 240, 230], magenta: [255, 0, 255], maroon: [128, 0, 0],
-  mediumaquamarine: [102, 205, 170], mediumblue: [0, 0, 205], mediumorchid: [186, 85, 211],
-  mediumpurple: [147, 112, 219], mediumseagreen: [60, 179, 113], mediumslateblue: [123, 104, 238],
-  mediumspringgreen: [0, 250, 154], mediumturquoise: [72, 209, 204], mediumvioletred: [199, 21, 133],
-  midnightblue: [25, 25, 112], mintcream: [245, 255, 250], mistyrose: [255, 228, 225],
-  moccasin: [255, 228, 181], navajowhite: [255, 222, 173], navy: [0, 0, 128],
-  oldlace: [253, 245, 230], olive: [128, 128, 0], olivedrab: [107, 142, 35],
-  orange: [255, 165, 0], orangered: [255, 69, 0], orchid: [218, 112, 214],
-  palegoldenrod: [238, 232, 170], palegreen: [152, 251, 152], paleturquoise: [175, 238, 238],
-  palevioletred: [219, 112, 147], papayawhip: [255, 239, 213], peachpuff: [255, 218, 185],
-  peru: [205, 133, 63], pink: [255, 192, 203], plum: [221, 160, 221],
-  powderblue: [176, 224, 230], purple: [128, 0, 128], rebeccapurple: [102, 51, 153],
-  red: [255, 0, 0], rosybrown: [188, 143, 143], royalblue: [65, 105, 225],
-  saddlebrown: [139, 69, 19], salmon: [250, 128, 114], sandybrown: [244, 164, 96],
-  seagreen: [46, 139, 87], seashell: [255, 245, 238], sienna: [160, 82, 45],
-  silver: [192, 192, 192], skyblue: [135, 206, 235], slateblue: [106, 90, 205],
-  slategray: [112, 128, 144], slategrey: [112, 128, 144], snow: [255, 250, 250],
-  springgreen: [0, 255, 127], steelblue: [70, 130, 180], tan: [210, 180, 140],
-  teal: [0, 128, 128], thistle: [216, 191, 216], tomato: [255, 99, 71],
-  turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
-  white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
-  yellowgreen: [154, 205, 50],
-});
+// M1446: string color parsing converges on the canonical owner
+// air-style/values.mjs parseColor (no ESM cycle: values.mjs never imports
+// this module). The wrapper below forwards strings verbatim and converts
+// {r,g,b,a} to the [r,g,b,a] array shape batch callers expect.
 
 // M772: shared shadow-layer color resolution for both normalizers. A CSS
 // `currentColor` token cannot be resolved without the element color, so it
@@ -388,243 +336,17 @@ function resolveShadowLayerColor(colorRaw) {
   }
 }
 
-// M700 (M685 G11 follow-up): hsl/hwb/lab/lch/oklab/oklch and color(srgb …)
-// mirror air-style/values.mjs parseColor. Comma and space/slash forms where
-// CSS defines them; `none` takes the initial value (0, alpha 1). Lab/LCH and
-// OKLab/OKLCH convert to sRGB with out-of-gamut channels clamped. These
-// helpers return null on malformed input so parseColor keeps its throwing
-// contract; they never throw themselves (except hostile getters, caught by
-// the caller wrapper below).
-const COLOR_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+// M1446: batch color contract over the canonical parser. Array / typed-array
+// and {r,g,b,a} inputs keep their historical passthrough (finite-checked,
+// clamped, alpha defaulting to 1). String inputs delegate to
+// air-style/values.mjs parseColor (which also handles `transparent`, the
+// 47-name NAMED_COLORS subset, and color-mix); a null canonical result keeps
+// the historical error split — strings shaped like a color function/hex
+// throw RangeError, everything else throws TypeError. `currentColor` is
+// forwarded as the canonical second argument when the caller supplies it.
+const COLOR_FUNCTION_SHAPE_RE = /^(?:#|rgba?\s*\(|hsla?\s*\(|hwb\s*\(|lab\s*\(|lch\s*\(|oklab\s*\(|oklch\s*\(|color\s*\(|color-mix\s*\()/i;
 
-function colorSplitFunctionalArgs(inner) {
-  const text = String(inner).trim();
-  if (!text) return null;
-  let rgbPart = text;
-  let alphaPart = null;
-  const slashIdx = text.indexOf('/');
-  if (slashIdx >= 0) {
-    rgbPart = text.slice(0, slashIdx).trim();
-    alphaPart = text.slice(slashIdx + 1).trim();
-    if (!alphaPart || alphaPart.includes('/')) return null;
-  }
-  let channels;
-  if (rgbPart.includes(',')) {
-    const parts = rgbPart.split(',').map((p) => p.trim());
-    if (parts.length === 4 && alphaPart === null) alphaPart = parts.pop();
-    channels = parts;
-  } else {
-    channels = rgbPart.split(/\s+/).filter(Boolean);
-  }
-  return { channels, alphaPart };
-}
-
-function colorAlphaValue(parsed) {
-  if (parsed.alphaPart === null) return 1;
-  const t = parsed.alphaPart.trim().toLowerCase();
-  if (t === 'none') return 1;
-  if (t.endsWith('%')) {
-    const numPart = t.slice(0, -1);
-    if (!COLOR_NUM_RE.test(numPart)) return null;
-    const n = Number(numPart);
-    return Number.isFinite(n) ? clamp01(n / 100) : null;
-  }
-  if (!COLOR_NUM_RE.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? clamp01(n) : null;
-}
-
-function colorScaledToken(token, percentScale, noneValue) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return noneValue;
-  if (t.endsWith('%')) {
-    const numPart = t.slice(0, -1);
-    if (!COLOR_NUM_RE.test(numPart)) return null;
-    const n = Number(numPart);
-    return Number.isFinite(n) ? (n / 100) * percentScale : null;
-  }
-  if (!COLOR_NUM_RE.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
-}
-
-function colorPercentToken(token) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return 0;
-  if (!t.endsWith('%')) return null;
-  const numPart = t.slice(0, -1);
-  if (!COLOR_NUM_RE.test(numPart)) return null;
-  const n = Number(numPart);
-  return Number.isFinite(n) ? n / 100 : null;
-}
-
-function colorHueToken(token) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return 0;
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/.exec(t);
-  if (!m) return null;
-  const v = Number(m[1]);
-  if (!Number.isFinite(v)) return null;
-  const unit = (m[2] || '').toLowerCase();
-  if (unit === '' || unit === 'deg') return v;
-  if (unit === 'turn') return v * 360;
-  if (unit === 'grad') return v * 0.9;
-  if (unit === 'rad') return (v * 180) / Math.PI;
-  return null;
-}
-
-function colorHue2rgb(p, q, t) {
-  let x = t;
-  if (x < 0) x += 1;
-  if (x > 1) x -= 1;
-  if (x < 1 / 6) return p + (q - p) * 6 * x;
-  if (x < 1 / 2) return q;
-  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
-  return p;
-}
-
-function colorHslToRgb(hDeg, s, l, a) {
-  const h = (((hDeg % 360) + 360) % 360) / 360;
-  if (s === 0) return [l, l, l, a];
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  return [colorHue2rgb(p, q, h + 1 / 3), colorHue2rgb(p, q, h), colorHue2rgb(p, q, h - 1 / 3), a];
-}
-
-function colorSrgbFromLinear(r, g, b, a) {
-  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
-  return [clamp01(enc(r)), clamp01(enc(g)), clamp01(enc(b)), clamp01(a)];
-}
-
-function colorSrgbFromOklab(l, aCh, bCh, alpha) {
-  const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
-  const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
-  const s3 = (l - 0.0894841775 * aCh - 1.291485548 * bCh) ** 3;
-  const r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-  const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-  const b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
-  return colorSrgbFromLinear(r, g, b, alpha);
-}
-
-function colorSrgbFromLab(l100, aCh, bCh, alpha) {
-  const fy = (l100 + 16) / 116;
-  const fx = fy + aCh / 500;
-  const fz = fy - bCh / 200;
-  const eps = 216 / 24389;
-  const kappa = 24389 / 27;
-  const xr = fx ** 3 > eps ? fx ** 3 : (116 * fx - 16) / kappa;
-  const yr = l100 > kappa * eps ? fy ** 3 : l100 / kappa;
-  const zr = fz ** 3 > eps ? fz ** 3 : (116 * fz - 16) / kappa;
-  const x = xr * 0.95047;
-  const y = yr;
-  const z = zr * 1.08883;
-  const r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
-  const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
-  const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
-  return colorSrgbFromLinear(r, g, b, alpha);
-}
-
-function parseModernColorFunction(s) {
-  let m = /^hsla?\((.*)\)$/i.exec(s);
-  if (m) {
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const h = colorHueToken(parsed.channels[0]);
-    const sv = colorPercentToken(parsed.channels[1]);
-    const lv = colorPercentToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (h === null || sv === null || lv === null || a === null) return null;
-    return colorHslToRgb(h, clamp01(sv), clamp01(lv), a);
-  }
-  m = /^hwb\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const h = colorHueToken(parsed.channels[0]);
-    const wRaw = colorPercentToken(parsed.channels[1]);
-    const bRaw = colorPercentToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (h === null || wRaw === null || bRaw === null || a === null) return null;
-    const w = clamp01(wRaw);
-    const b = clamp01(bRaw);
-    if (w + b >= 1) {
-      const gray = w / (w + b);
-      return [gray, gray, gray, a];
-    }
-    const pure = colorHslToRgb(h, 1, 0.5, 1);
-    const f = 1 - w - b;
-    return [pure[0] * f + w, pure[1] * f + w, pure[2] * f + w, a];
-  }
-  m = /^oklab\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 1, 0);
-    const ca = colorScaledToken(parsed.channels[1], 0.4, 0);
-    const cb = colorScaledToken(parsed.channels[2], 0.4, 0);
-    const a = colorAlphaValue(parsed);
-    if (l === null || ca === null || cb === null || a === null) return null;
-    return colorSrgbFromOklab(l, ca, cb, a);
-  }
-  m = /^oklch\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 1, 0);
-    const cRaw = colorScaledToken(parsed.channels[1], 0.4, 0);
-    const h = colorHueToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (l === null || cRaw === null || h === null || a === null) return null;
-    const c = Math.max(0, cRaw);
-    const rad = (h * Math.PI) / 180;
-    return colorSrgbFromOklab(l, c * Math.cos(rad), c * Math.sin(rad), a);
-  }
-  m = /^lab\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 100, 0);
-    const ca = colorScaledToken(parsed.channels[1], 125, 0);
-    const cb = colorScaledToken(parsed.channels[2], 125, 0);
-    const a = colorAlphaValue(parsed);
-    if (l === null || ca === null || cb === null || a === null) return null;
-    return colorSrgbFromLab(l, ca, cb, a);
-  }
-  m = /^lch\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 100, 0);
-    const cRaw = colorScaledToken(parsed.channels[1], 150, 0);
-    const h = colorHueToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (l === null || cRaw === null || h === null || a === null) return null;
-    const c = Math.max(0, cRaw);
-    const rad = (h * Math.PI) / 180;
-    return colorSrgbFromLab(l, c * Math.cos(rad), c * Math.sin(rad), a);
-  }
-  m = /^color\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 4) return null;
-    if (parsed.channels[0].trim().toLowerCase() !== 'srgb') return null;
-    const r = colorScaledToken(parsed.channels[1], 1, 0);
-    const g = colorScaledToken(parsed.channels[2], 1, 0);
-    const b = colorScaledToken(parsed.channels[3], 1, 0);
-    const a = colorAlphaValue(parsed);
-    if (r === null || g === null || b === null || a === null) return null;
-    return [clamp01(r), clamp01(g), clamp01(b), a];
-  }
-  return null;
-}
-
-export function parseColor(input) {
+export function parseColor(input, currentColor = null) {
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
     if (input.length < 3) throw new RangeError('parseColor: expected at least 3 components');
     return [
@@ -643,67 +365,9 @@ export function parseColor(input) {
     ];
   }
   if (typeof input === 'string') {
-    const s = input.trim().toLowerCase();
-    if (s === 'transparent') return [0, 0, 0, 0];
-    // M772: CSS named colors (see NAMED_COLORS_255). `currentcolor` has no
-    // resolvable value here and still throws TypeError below.
-    if (hasOwn(NAMED_COLORS_255, s)) {
-      const named = NAMED_COLORS_255[s];
-      return [named[0] / 255, named[1] / 255, named[2] / 255, 1];
-    }
-    if (s.startsWith('#')) {
-      const hex = s.slice(1);
-      if (hex.length === 3 || hex.length === 4) {
-        const r = parseInt(hex[0] + hex[0], 16) / 255;
-        const g = parseInt(hex[1] + hex[1], 16) / 255;
-        const b = parseInt(hex[2] + hex[2], 16) / 255;
-        const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
-        if ([r, g, b, a].some((v) => Number.isNaN(v))) throw new RangeError(`parseColor: invalid hex ${input}`);
-        return [r, g, b, a];
-      }
-      if (hex.length === 6 || hex.length === 8) {
-        const r = parseInt(hex.slice(0, 2), 16) / 255;
-        const g = parseInt(hex.slice(2, 4), 16) / 255;
-        const b = parseInt(hex.slice(4, 6), 16) / 255;
-        const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
-        if ([r, g, b, a].some((v) => Number.isNaN(v))) throw new RangeError(`parseColor: invalid hex ${input}`);
-        return [r, g, b, a];
-      }
-      throw new RangeError(`parseColor: invalid hex length ${input}`);
-    }
-    const m = s.match(/^rgba?\(([^)]+)\)$/);
-    if (m) {
-      const tokens = m[1].split(/[\s,/]+/).filter(Boolean);
-      if (tokens.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      // CSS Color 4: each channel scales by its own form, so mixed forms like
-      // rgb(255, 50%, 0) keep 255 on the 0..255 scale and 50% on the percent scale.
-      const channels = tokens.map((token) => {
-        const numeric = token.endsWith('%') ? token.slice(0, -1) : token;
-        const v = numeric === '' ? NaN : Number(numeric);
-        if (!Number.isFinite(v)) throw new RangeError(`parseColor: invalid functional color ${input}`);
-        return token.endsWith('%') ? v / 100 : v / 255;
-      });
-      let alpha = 1;
-      if (tokens.length > 3) {
-        const numeric = tokens[3].endsWith('%') ? tokens[3].slice(0, -1) : tokens[3];
-        const v = numeric === '' ? NaN : Number(numeric);
-        alpha = tokens[3].endsWith('%') ? v / 100 : v;
-      }
-      if (!Number.isFinite(alpha)) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      return [
-        clamp01(channels[0]),
-        clamp01(channels[1]),
-        clamp01(channels[2]),
-        clamp01(alpha),
-      ];
-    }
-    // M700: hsl/hwb/lab/lch/oklab/oklch/color(srgb …) with air-style parity.
-    // A malformed modern form throws RangeError like the rgb branch above;
-    // a non-color string falls through to the TypeError below.
-    if (/^(?:hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/.test(s)) {
-      let modern = null;
-      try { modern = parseModernColorFunction(s); } catch (_e) { modern = null; }
-      if (modern) return modern;
+    const parsed = parseCanonicalColor(input, currentColor);
+    if (parsed) return [parsed.r, parsed.g, parsed.b, parsed.a];
+    if (COLOR_FUNCTION_SHAPE_RE.test(input.trim())) {
       throw new RangeError(`parseColor: invalid functional color ${input}`);
     }
   }
@@ -1068,6 +732,26 @@ function normalizeRadii(raw) {
     ];
   }
   return [0, 0, 0, 0];
+}
+
+// M1492: horizontal + vertical elliptical corner radii. Accepted forms:
+// - split pair (rawX horizontal, rawY vertical): each through normalizeRadii;
+// - a single 8-length array/view in interleaved corner order
+//   [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL];
+// - horizontal-only input mirrors into the vertical slot (legacy circles).
+function normalizeRadiiPair(raw, rawY) {
+  if (raw !== undefined && raw !== null
+    && (Array.isArray(raw) || ArrayBuffer.isView(raw)) && raw.length >= 8) {
+    const interleavedX = [raw[0], raw[2], raw[4], raw[6]].map((v) => Math.max(0, finiteOr(v, 0)));
+    const interleavedY = [raw[1], raw[3], raw[5], raw[7]].map((v) => Math.max(0, finiteOr(v, 0)));
+    return {
+      x: interleavedX,
+      y: rawY !== undefined && rawY !== null ? normalizeRadii(rawY) : interleavedY,
+    };
+  }
+  const x = normalizeRadii(raw);
+  if (rawY !== undefined && rawY !== null) return { x, y: normalizeRadii(rawY) };
+  return { x, y: x.slice() };
 }
 
 export function isTexturedRenderKind(kind) {
@@ -1663,7 +1347,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     ? readVec4(mat2Raw, [0, 0, 0, 0])
     : [finiteOr(pick('tx'), txDefault), finiteOr(pick('ty'), tyDefault), ox, oy];
 
-  fields.aRadius = pick('aRadius') ? readVec4(pick('aRadius'), [0, 0, 0, 0]) : normalizeRadii(pick('radius') !== undefined ? pick('radius') : pick('radii'));
+  // M1492: horizontal radii -> aRadius, vertical radii -> aRadiusY. Circle
+  // callers that only pass radius/aRadius mirror horizontally into both slots.
+  const radiusRaw = pick('aRadius') !== undefined
+    ? pick('aRadius')
+    : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
+  const radiusYRaw = pick('aRadiusY') !== undefined
+    ? pick('aRadiusY')
+    : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
+  const radiiPair = normalizeRadiiPair(radiusRaw, radiusYRaw);
+  fields.aRadius = radiiPair.x;
+  fields.aRadiusY = radiiPair.y;
 
   if (pick('fromStyleFlags') === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
@@ -2169,6 +1863,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
           if (gradNorm.repeating) flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
           aColor = geom.color.slice();
           fields.aRadius = [stopBase, stopCount, geom.mode, 0];
+          // aRadius carries gradient stops here, never corner radii; keep
+          // aRadiusY zeroed so no stale elliptical radius leaks in.
+          fields.aRadiusY = [0, 0, 0, 0];
         }
       }
     }
@@ -3675,6 +3372,7 @@ export function expandPerSideBorderSpecs(spec) {
   }
   let rect = null;
   let radii = null;
+  let radiiY = null;
   try {
     const posSizeRaw = pick('aPosSize');
     const rectRaw = pick('rect');
@@ -3699,7 +3397,11 @@ export function expandPerSideBorderSpecs(spec) {
     }
     const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
       : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
-    radii = normalizeRadii(radiiRaw);
+    const radiiYRaw = pick('aRadiusY') !== undefined ? pick('aRadiusY')
+      : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
+    const radiiPair = normalizeRadiiPair(radiiRaw, radiiYRaw);
+    radii = radiiPair.x;
+    radiiY = radiiPair.y;
   } catch (_e) {
     return [spec];
   }
@@ -3729,10 +3431,10 @@ export function expandPerSideBorderSpecs(spec) {
   }
   if (!fill || typeof fill !== 'object') return [spec];
   const strips = [
-    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
-    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
-    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
+    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
+    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
+    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
   ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
   if (strips.length === 0) return [spec];
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
@@ -3785,6 +3487,8 @@ export function expandPerSideBorderSpecs(spec) {
     copy.aPosSize = stripPos;
     copy.radius = strip.radius.slice();
     copy.aRadius = strip.radius.slice();
+    copy.radiusY = strip.radiusY.slice();
+    copy.aRadiusY = strip.radiusY.slice();
     copy.color = paintColor.slice();
     copy.aColor = paintColor.slice();
     copy.extra = [0, 0, 0, 0];
@@ -3814,6 +3518,8 @@ export function expandPerSideBorderSpecs(spec) {
       fieldsCopy.aPosSize = stripPos.slice();
       fieldsCopy.radius = strip.radius.slice();
       fieldsCopy.aRadius = strip.radius.slice();
+      fieldsCopy.radiusY = strip.radiusY.slice();
+      fieldsCopy.aRadiusY = strip.radiusY.slice();
       fieldsCopy.color = paintColor.slice();
       fieldsCopy.aColor = paintColor.slice();
       fieldsCopy.extra = [0, 0, 0, 0];
@@ -4153,6 +3859,8 @@ export function expandGlyphTextShadowSpecs(spec) {
       }
       if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
       if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+      if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+      if (fieldsCopy.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
       if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
       if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
       // Outer copy.color (set below) must win the pick('aColor') race.
@@ -4166,6 +3874,8 @@ export function expandGlyphTextShadowSpecs(spec) {
       copy.aParams = p;
     }
     if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
+    if (copy.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
+    if (copy.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
@@ -4210,6 +3920,8 @@ function buildHollowStrokeCopy(spec) {
       sc.aParams = p;
     }
     if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
+    if (sc.aRadiusY !== undefined) sc.aRadiusY = [0, 0, 0, 0];
+    delete sc.radiusY;
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
       try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
@@ -4227,6 +3939,8 @@ function buildHollowStrokeCopy(spec) {
           fieldsCopy.aParams = p;
         }
         if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+        if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+        delete fieldsCopy.radiusY;
         sc.fields = fieldsCopy;
       }
     }
@@ -4827,19 +4541,42 @@ function emptyClipShape() {
   return { type: 'circle', center: EMPTY_CLIP_CENTER.slice(), radius: 0 };
 }
 
+// M1473: structured error code carried by the RangeError thrown when a
+// polygon clip-path exceeds the 3..MAX_CLIP_POLYGON_POINTS domain (the same
+// 4,096-point domain as air-contracts/side-records.mjs and
+// air-assembly/clip-path.mjs). Upstream contract validation rejects these
+// shapes before they reach the renderer; if one still arrives, packing,
+// interning and CPU coverage all fail fast with this code instead of
+// silently dropping to unclipped paint.
+export const CLIP_POLYGON_POINTS_EXCEEDED = 'CLIP_POLYGON_POINTS_EXCEEDED';
+
+function clipPolygonOverflowError(pointCount) {
+  const error = new RangeError(
+    `clip polygon has ${pointCount} points, exceeding the supported domain limit ${MAX_CLIP_POLYGON_POINTS}`,
+  );
+  error.code = CLIP_POLYGON_POINTS_EXCEEDED;
+  error.pointCount = pointCount;
+  error.limit = MAX_CLIP_POLYGON_POINTS;
+  return error;
+}
+
 // Normalize one resolved clip shape into the CPU reference form shared by
 // the table builder and clipShapeCoveragePx. Returns null for absent /
-// unsupported / non-finite / over-bound geometry (fail closed: callers
-// paint unclipped rather than from partial geometry). Valid degenerate
-// shapes (negative-size inset, zero radius) normalize to the empty shape
-// above instead of null (P2-2).
+// unsupported / non-finite geometry (fail closed: callers paint unclipped
+// rather than from partial geometry). Polygons with 3..MAX_CLIP_POLYGON_POINTS
+// (4096) vertices are always accepted in full (M1473: no 64-point cap);
+// polygons above the domain ceiling throw RangeError with code
+// CLIP_POLYGON_POINTS_EXCEEDED (fail fast, never silently unclipped). Valid
+// degenerate shapes (negative-size inset, zero radius) normalize to the empty
+// shape above instead of null (P2-2).
 export function normalizeResolvedClipShape(shape) {
   if (!shape || typeof shape !== 'object' || Array.isArray(shape) || ArrayBuffer.isView(shape)) return null;
   try {
     if (shape.type === 'polygon') {
       const rawPoints = shape.points;
       if (!Array.isArray(rawPoints) && !ArrayBuffer.isView(rawPoints)) return null;
-      if (rawPoints.length < 3 || rawPoints.length > MAX_CLIP_POLYGON_POINTS) return null;
+      if (rawPoints.length < 3) return null;
+      if (rawPoints.length > MAX_CLIP_POLYGON_POINTS) throw clipPolygonOverflowError(rawPoints.length);
       if (shape.fillRule !== undefined && shape.fillRule !== null
         && shape.fillRule !== 'evenodd' && shape.fillRule !== 'nonzero') return null;
       const points = [];
@@ -4942,6 +4679,7 @@ export function normalizeResolvedClipShape(shape) {
     }
     return null;
   } catch (_e) {
+    if (_e && _e.code === CLIP_POLYGON_POINTS_EXCEEDED) throw _e;
     return null;
   }
 }
@@ -5006,25 +4744,44 @@ export function clipShapeCoveragePx(shape, x, y) {
 // M1415: stable per-builder identity stamped (non-enumerable) on every
 // ClipShapeTableBuilder descriptor. Renderer GL-state caches key on this
 // token instead of the backing `_data` array reference, which is replaced
-// when the builder grows (16->32 rows) and is shared/mutated when one
-// builder is reused across draw slices.
+// when the builder grows (16->32 rows, or a wider polygon capacity bucket)
+// and is shared/mutated when one builder is reused across draw slices.
 const CLIP_TABLE_OWNER = Symbol('air-render.clipTableOwner');
 
+// M1473: dynamic clip polygon table. Layout (RGBA32F, NEAREST):
+// - row `slot` starts at float offset slot * width * 4;
+// - texel (0, slot) = [kind, fillRule, pointCount, 0] header texel;
+// - polygon vertex i lives at texel (1 + 2i, slot) = [x, y, 0, 0], with the
+//   paired texel (2 + 2i, slot) reserved and zeroed (same shader texelFetch
+//   column formula as before, so widened rows never change vertex columns);
+// - row width `width` = clipTableWidthTexelsForMaxPoints(maxPoints) =
+//   1 + 2 * capacityPoints where capacityPoints is the power-of-two bucket
+//   >= max(largest polygon in table, DEFAULT_CLIP_POLYGON_CAPACITY = 64),
+//   growing up to MAX_CLIP_POLYGON_POINTS = 4096 (widths 129, 257, 513, 1025,
+//   2049, 4097, 8193 texels).
+// The capacity bucket is grow-only: reset() keeps the grown width so a frame
+// with smaller polygons never reallocates a narrower table, and a polygon
+// needing a bigger bucket re-lays out every populated row to the new stride
+// and bumps `version` so the uploader refreshes the texture (allocating a
+// fresh immutable texture once the allocated width grows).
 export class ClipShapeTableBuilder {
   constructor(options = {}) {
     const initialRows = Math.max(1, Math.round(finiteOr(options.initialRows, 16)));
-    this._data = new Float32Array(nextPowerOfTwo(initialRows) * CLIP_TABLE_WIDTH * 4);
+    this._capacityRows = nextPowerOfTwo(initialRows);
+    this._capacityPoints = DEFAULT_CLIP_POLYGON_CAPACITY;
+    this._width = clipTableWidthTexelsForMaxPoints(this._capacityPoints);
+    this._data = new Float32Array(this._capacityRows * this._width * 4);
     this._map = new Map();
     this._shapeCount = 0;
     this.version = 1;
     this._descriptor = {
       data: this._data,
-      width: CLIP_TABLE_WIDTH,
+      width: this._width,
       height: 0,
       usedRows: 0,
       shapeCount: 0,
       version: this.version,
-      maxPolygonPoints: MAX_CLIP_POLYGON_POINTS,
+      maxPolygonPoints: this._capacityPoints,
     };
     Object.defineProperty(this._descriptor, CLIP_TABLE_OWNER, { value: this, enumerable: false });
   }
@@ -5034,7 +4791,12 @@ export class ClipShapeTableBuilder {
   }
 
   get capacityRows() {
-    return this._data.length / (CLIP_TABLE_WIDTH * 4);
+    return this._capacityRows;
+  }
+
+  // Current row-width capacity bucket in polygon points (grow-only).
+  get capacityPoints() {
+    return this._capacityPoints;
   }
 
   get data() {
@@ -5042,6 +4804,9 @@ export class ClipShapeTableBuilder {
   }
 
   reset() {
+    // Grow-only width/rows: keep `_width`, `_capacityPoints` and
+    // `_capacityRows` so a frame with smaller polygons reuses the grown row
+    // stride (and the same GL texture) instead of shrinking every frame.
     this._map.clear();
     this._shapeCount = 0;
     this.version += 1;
@@ -5052,11 +4817,12 @@ export class ClipShapeTableBuilder {
   _sync() {
     const d = this._descriptor;
     d.data = this._data;
-    d.width = CLIP_TABLE_WIDTH;
+    d.width = this._width;
     d.height = Math.max(1, this._shapeCount);
     d.usedRows = this._shapeCount;
     d.shapeCount = this._shapeCount;
     d.version = this.version;
+    d.maxPolygonPoints = this._capacityPoints;
   }
 
   _shapeKey(normalized) {
@@ -5072,24 +4838,53 @@ export class ClipShapeTableBuilder {
     return `e|${normalized.center[0]},${normalized.center[1]}|${normalized.radiusX},${normalized.radiusY}`;
   }
 
+  // Grow the row-width bucket to cover `pointCount` vertices and re-lay out
+  // every populated row from the old stride to the new one (texel columns
+  // 0..oldWidth-1 keep identical coordinates; the new columns stay zero).
+  _ensurePolygonCapacity(pointCount) {
+    const nextWidth = clipTableWidthTexelsForMaxPoints(pointCount);
+    if (nextWidth <= this._width) return;
+    const oldRowFloats = this._width * 4;
+    const newRowFloats = nextWidth * 4;
+    const nextData = new Float32Array(this._capacityRows * nextWidth * 4);
+    for (let row = 0; row < this._shapeCount; row += 1) {
+      const srcBase = row * oldRowFloats;
+      nextData.set(this._data.subarray(srcBase, srcBase + oldRowFloats), row * newRowFloats);
+    }
+    this._data = nextData;
+    this._width = nextWidth;
+    this._capacityPoints = Math.floor(
+      (nextWidth - CLIP_TABLE_LAYOUT.TEXELS_PER_HEADER) / CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT,
+    );
+    this.version += 1;
+  }
+
+  _ensureRowCapacity() {
+    if (this._shapeCount < this._capacityRows) return;
+    const nextCap = this._capacityRows * 2;
+    const nextData = new Float32Array(nextCap * this._width * 4);
+    nextData.set(this._data);
+    this._data = nextData;
+    this._capacityRows = nextCap;
+  }
+
   // Intern one resolved shape; returns its row slot, or -1 when the shape
-  // is absent / unsupported / over the polygon bound (fail closed).
+  // is absent / unsupported / non-finite (fail closed). Polygon shapes with
+  // 3..MAX_CLIP_POLYGON_POINTS vertices are always packed in full; polygons
+  // above the domain ceiling throw RangeError (CLIP_POLYGON_POINTS_EXCEEDED).
   addShape(shape) {
     const normalized = normalizeResolvedClipShape(shape);
     if (normalized === null) return -1;
     const key = this._shapeKey(normalized);
     const cached = this._map.get(key);
     if (cached !== undefined) return cached;
-    if (this._shapeCount >= this.capacityRows) {
-      const nextCap = this.capacityRows * 2;
-      const nextData = new Float32Array(nextCap * CLIP_TABLE_WIDTH * 4);
-      nextData.set(this._data);
-      this._data = nextData;
-    }
+    if (normalized.type === 'polygon') this._ensurePolygonCapacity(normalized.points.length);
+    this._ensureRowCapacity();
     const slot = this._shapeCount;
-    const rowBase = slot * CLIP_TABLE_WIDTH * 4;
+    const rowFloats = this._width * 4;
+    const rowBase = slot * rowFloats;
     const data = this._data;
-    data.fill(0, rowBase, rowBase + CLIP_TABLE_WIDTH * 4);
+    data.fill(0, rowBase, rowBase + rowFloats);
     if (normalized.type === 'polygon') {
       const points = normalized.points;
       data[rowBase] = CLIP_SHAPE_KIND.POLYGON;
@@ -5154,6 +4949,10 @@ export function normalizeClipTableInput(table) {
     resolved = resolved.build();
   }
   if (ArrayBuffer.isView(resolved)) {
+    // M1473: a raw Float32Array carries no row-width metadata, so it is
+    // decoded at the base CLIP_TABLE_WIDTH (64-point bucket); dynamic tables
+    // (including wider polygon rows) must pass the ClipShapeTableBuilder
+    // descriptor or `{ data, width, height }`.
     const floats = resolved instanceof Float32Array
       ? resolved
       : new Float32Array(resolved.buffer, resolved.byteOffset, resolved.length);
@@ -5249,6 +5048,252 @@ function restoreTableUnpackState(gl, saved) {
   }
 }
 
+// M1462: draw-time bind-once discipline for the grad/clip RGBA32F data
+// textures. AIR shares its WebGL2 context with Three.js game passes, so
+// external code can rebind units between passes; a pass-scoped cache is safe
+// only until a public boundary. beginTableDrawPass marks both table units
+// dirty (unverified); inside the pass bindTableDrawTexture binds each unit
+// only when its texture changes, never per batch. Every public boundary
+// (begin/end pass, explicit invalidation, or an upload helper borrowing a
+// table unit) drops or dirties the cache so the next draw re-establishes the
+// table explicitly — no gl.getParameter polling per draw.
+const tableDrawStates = new WeakMap();
+
+function tableDrawSlotOf(unit) {
+  if (unit === TEXTURE_UNIT_GRAD) return 0;
+  if (unit === TEXTURE_UNIT_CLIP) return 1;
+  return -1;
+}
+
+function tableDrawStateFor(gl) {
+  let state = tableDrawStates.get(gl);
+  if (!state) {
+    state = {
+      epoch: 0,
+      boundGrad: null,
+      boundClip: null,
+      dirtyGrad: true,
+      dirtyClip: true,
+      stats: {
+        passes: 0,
+        gradBinds: 0,
+        clipBinds: 0,
+        skippedBinds: 0,
+        invalidations: 0,
+        uploadInvalidations: 0,
+      },
+    };
+    tableDrawStates.set(gl, state);
+  }
+  return state;
+}
+
+function markTableDrawUnitDirty(gl, unit, fromUpload) {
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  const slot = tableDrawSlotOf(unit);
+  if (slot === 0) {
+    state.dirtyGrad = true;
+    state.boundGrad = null;
+  } else if (slot === 1) {
+    state.dirtyClip = true;
+    state.boundClip = null;
+  } else {
+    return;
+  }
+  if (fromUpload) state.stats.uploadInvalidations += 1;
+  else state.stats.invalidations += 1;
+}
+
+export function beginTableDrawPass(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw new TypeError('beginTableDrawPass: a WebGL2 context is required');
+  }
+  const state = tableDrawStateFor(gl);
+  state.epoch += 1;
+  state.boundGrad = null;
+  state.boundClip = null;
+  state.dirtyGrad = true;
+  state.dirtyClip = true;
+  state.stats.passes += 1;
+  return state.epoch;
+}
+
+export function endTableDrawPass(gl) {
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  state.epoch += 1;
+  state.boundGrad = null;
+  state.boundClip = null;
+  state.dirtyGrad = true;
+  state.dirtyClip = true;
+}
+
+export function invalidateTableDrawBindings(gl, unit) {
+  if (!gl || typeof gl !== 'object') return;
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  // Dirty units keep the current pass epoch: after the first explicit rebind
+  // the same pass token resumes bind-once instead of rebinding every batch.
+  if (unit === undefined || unit === null) {
+    state.boundGrad = null;
+    state.boundClip = null;
+    state.dirtyGrad = true;
+    state.dirtyClip = true;
+    state.stats.invalidations += 1;
+    return;
+  }
+  markTableDrawUnitDirty(gl, unit, false);
+}
+
+export function bindTableDrawTexture(gl, unit, texture, passToken) {
+  if (!gl || typeof gl.bindTexture !== 'function') return false;
+  const slot = tableDrawSlotOf(unit);
+  if (slot < 0) throw new RangeError(`bindTableDrawTexture: unsupported table unit ${String(unit)}`);
+  if (texture === undefined || texture === null) return false;
+  const state = tableDrawStateFor(gl);
+  const samePass = typeof passToken === 'number' && passToken > 0 && passToken === state.epoch;
+  if (!samePass) {
+    // Public entry boundary or stale pass token: physical units may have been
+    // rebound externally, so the cached binding cannot be trusted.
+    if (slot === 0) {
+      state.dirtyGrad = true;
+      state.boundGrad = null;
+    } else {
+      state.dirtyClip = true;
+      state.boundClip = null;
+    }
+  }
+  const dirty = slot === 0 ? state.dirtyGrad : state.dirtyClip;
+  const bound = slot === 0 ? state.boundGrad : state.boundClip;
+  if (!dirty && bound === texture) {
+    state.stats.skippedBinds += 1;
+    return false;
+  }
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  if (typeof gl.activeTexture === 'function') gl.activeTexture(texture0Enum + unit);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  if (slot === 0) {
+    state.dirtyGrad = false;
+    state.boundGrad = texture;
+    state.stats.gradBinds += 1;
+  } else {
+    state.dirtyClip = false;
+    state.boundClip = texture;
+    state.stats.clipBinds += 1;
+  }
+  return true;
+}
+
+export function bindDrawTableTextures(gl, tables = {}, passToken) {
+  const opts = tables && typeof tables === 'object' ? tables : {};
+  const grad = opts.grad !== undefined ? opts.grad : opts.gradTexture;
+  const clip = opts.clip !== undefined ? opts.clip : opts.clipTexture;
+  const wantGrad = opts.needGrad !== false && grad !== undefined && grad !== null;
+  const wantClip = opts.needClip !== false && clip !== undefined && clip !== null;
+  const gradBound = wantGrad ? bindTableDrawTexture(gl, TEXTURE_UNIT_GRAD, grad, passToken) : false;
+  const clipBound = wantClip ? bindTableDrawTexture(gl, TEXTURE_UNIT_CLIP, clip, passToken) : false;
+  return { gradBound, clipBound };
+}
+
+export function getTableDrawBindings(gl) {
+  const state = tableDrawStates.get(gl);
+  if (!state) {
+    return {
+      passEpoch: 0,
+      grad: { bound: null, dirty: true },
+      clip: { bound: null, dirty: true },
+      stats: {
+        passes: 0,
+        gradBinds: 0,
+        clipBinds: 0,
+        skippedBinds: 0,
+        invalidations: 0,
+        uploadInvalidations: 0,
+      },
+    };
+  }
+  return {
+    passEpoch: state.epoch,
+    grad: { bound: state.boundGrad, dirty: state.dirtyGrad },
+    clip: { bound: state.boundClip, dirty: state.dirtyClip },
+    stats: { ...state.stats },
+  };
+}
+
+function queryTableActiveTexture(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  try {
+    return gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+function queryTableTextureBinding(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  try {
+    return gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+// M1473: query MAX_TEXTURE_SIZE for the clip table allocation check. Returns
+// null when the context/mock cannot report a positive finite limit.
+function queryMaxTextureSize(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return null;
+  try {
+    const value = gl.getParameter(gl.MAX_TEXTURE_SIZE !== undefined ? gl.MAX_TEXTURE_SIZE : 0x0d33);
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M1462 upload-side borrow/restore: switch ACTIVE_TEXTURE only when it is not
+// already the table unit (restore once at the end), and release the borrowed
+// unit without rebinding a texture it already holds or one this call deleted.
+function borrowTableUnit(gl, unit) {
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  const targetUnit = texture0Enum + unit;
+  const prevActive = queryTableActiveTexture(gl);
+  let activeSwitched = false;
+  if (prevActive !== targetUnit && typeof gl.activeTexture === 'function') {
+    try {
+      gl.activeTexture(targetUnit);
+      activeSwitched = true;
+    } catch (_e) { /* best-effort: remain on the current unit */ }
+  }
+  const prevBinding = queryTableTextureBinding(gl);
+  return { texture0Enum, prevActive, activeSwitched, prevBinding };
+}
+
+function releaseTableUnit(gl, borrowed, unit, stateTexture, deletedTexture) {
+  const { texture0Enum, prevActive, activeSwitched, prevBinding } = borrowed;
+  // A non-empty borrowed binding is a foreign texture (host icon / shadow
+  // map): put it back exactly. An empty unit keeps the table texture bound
+  // (M788/M1415 empty-unit semantics). M1415: never restore a binding this
+  // call just deleted (height / capacity recreation saved the old table
+  // texture as prevBinding) and never rebind the texture still on the unit.
+  // M1462: any cached draw-time table binding is invalidated so the next
+  // draw re-establishes it explicitly.
+  if (typeof gl.bindTexture === 'function'
+    && prevBinding !== undefined && prevBinding !== null
+    && prevBinding !== deletedTexture
+    && prevBinding !== stateTexture) {
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+    } catch (_e) { /* best-effort restore */ }
+  }
+  if (activeSwitched && typeof gl.activeTexture === 'function') {
+    try {
+      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+    } catch (_e) { /* best-effort restore */ }
+  }
+  markTableDrawUnitDirty(gl, unit, true);
+}
+
 export function ensureClipTableGLTexture(gl, table, state) {
   const norm = normalizeClipTableInput(table);
   if (!norm) return { texture: null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
@@ -5256,53 +5301,84 @@ export function ensureClipTableGLTexture(gl, table, state) {
     return { texture: norm.texture || null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
   }
 
-  const allocW = nextPowerOfTwo(Math.max(2, norm.width));
+  // M1473: the row width is already bucketed (1 + 2 * capacityPoints texels)
+  // and sampled with texelFetch/NEAREST/CLAMP_TO_EDGE, so the immutable
+  // texture is allocated at the exact row width instead of rounding to a
+  // power of two (129 -> 129, not 256; 8193 -> 8193, not 16384).
+  const allocW = Math.max(2, norm.width);
   // M1415: allocate for the table's full backing capacity (the clip builder
   // pads rows to a power of two), not just the current height. Mid-frame
   // slice height changes (1->2->...) then refresh rows inside the SAME
   // texture instead of deleting/recreating it between slices; recreation
   // only happens when the backing capacity grows (e.g. 16->32 rows for 17
-  // shapes) or on first use.
+  // shapes, or a wider M1473 polygon bucket) or on first use.
   const capacityRows = Math.max(norm.height, Math.floor(norm.data.length / Math.max(1, norm.width * 4)));
   const allocH = nextPowerOfTwo(Math.max(1, capacityRows));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
+  const needUpload = needNewTexture
+    || norm.version === undefined
+    || state.uploadedVersion !== norm.version
+    || state.uploadedData !== norm.data
+    || state.uploadedWidth !== norm.width
+    || state.uploadedHeight !== norm.height;
+
+  // M1462: a current allocation with the uploaded signature already in place
+  // needs no GL traffic at all — no unit borrow, no getParameter round-trip,
+  // no redundant bindTexture/restore on the table unit.
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, uploaded: false, uploadBytes: 0, width: norm.width, height: norm.height };
+  }
 
   // M1312: borrow TEXTURE_UNIT_CLIP only for the upload. A foreign
   // ACTIVE_TEXTURE (e.g. Three's cached active unit) and whatever the
   // borrowed unit held must be back exactly as found — restoring only
   // ACTIVE_TEXTURE would still strand the table texture on the unit.
-  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
-  let prevActive;
-  let prevBinding;
-  let switched = false;
-  try {
-    prevActive = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
-      : undefined;
-  } catch (_) {
-    prevActive = undefined;
-  }
-  try {
-    gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
-    switched = true;
-    prevBinding = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
-      : undefined;
-  } catch (_) {
-    prevBinding = undefined;
-  }
+  // M1462: switch only when needed, bind only when the table is not already
+  // on the borrowed unit, and restore once in releaseTableUnit.
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_CLIP);
 
   let deletedTexture = null;
   let unpackSaved = [];
+  let uploadBytes = 0;
   try {
     unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
-      if (state.texture && typeof gl.deleteTexture === 'function') {
-        gl.deleteTexture(state.texture);
-        deletedTexture = state.texture;
+      // M1473: explicit resource-exhaustion handling. A 4096-point polygon
+      // row needs 8193 texels; when the context's MAX_TEXTURE_SIZE cannot
+      // hold the required allocation, fail fast with a structured RangeError
+      // instead of issuing an invalid texStorage2D that would leave draws
+      // sampling stale/empty data. Checked before deleting the previous
+      // texture so the old table stays intact and the call is retryable.
+      const maxTextureSize = queryMaxTextureSize(gl);
+      if (maxTextureSize !== null && (allocW > maxTextureSize || allocH > maxTextureSize)) {
+        const error = new RangeError(
+          `clip table texture ${allocW}x${allocH} exceeds MAX_TEXTURE_SIZE ${maxTextureSize} (row width ${norm.width} texels)`,
+        );
+        error.code = 'CLIP_TABLE_TEXTURE_TOO_LARGE';
+        error.allocatedWidth = allocW;
+        error.allocatedHeight = allocH;
+        error.maxTextureSize = maxTextureSize;
+        throw error;
       }
-      state.texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
+      }
+      // Drop the old handle and upload signature before allocating the
+      // replacement: a throwing createTexture/texStorage2D/texSubImage2D
+      // must leave a retryable state (never a stale handle or a signature
+      // that would skip re-uploading).
+      state.texture = null;
+      state.allocatedWidth = 0;
+      state.allocatedHeight = 0;
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(gl.TEXTURE_2D, created);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -5310,25 +5386,12 @@ export function ensureClipTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
-      // Fresh immutable storage has no rows yet: invalidate the uploaded
-      // signature so the upload below always runs (and a failed upload
-      // retries instead of trusting the deleted texture's signature).
-      state.uploadedVersion = undefined;
-      state.uploadedData = null;
-      state.uploadedWidth = 0;
-      state.uploadedHeight = 0;
-    } else {
+    } else if (borrowed.prevBinding !== state.texture) {
+      // Already bound on the borrowed unit: texSubImage2D refreshes it in
+      // place without a redundant bindTexture.
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
 
-    const needUpload = needNewTexture
-      || norm.version === undefined
-      || state.uploadedVersion !== norm.version
-      || state.uploadedData !== norm.data
-      || state.uploadedWidth !== norm.width
-      || state.uploadedHeight !== norm.height;
-
-    let uploadBytes = 0;
     if (needUpload) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
       uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
@@ -5346,26 +5409,11 @@ export function ensureClipTableGLTexture(gl, table, state) {
       height: norm.height,
     };
   } finally {
-    // A non-empty borrowed binding is a foreign texture (host icon /
-    // shadow map): put it back exactly. An empty unit stays bound to
-    // the table texture — renderer's _gradTextureFor/_clipTextureFor
-    // record the table as already-bound in their frame cache right
-    // after this call and _bind*Texture then skips its bind, so
-    // leaving it bound keeps that cache truthful.
-    // M1415: never restore a binding this call just deleted (height /
-    // capacity recreation saved the old table texture as prevBinding):
-    // leave the NEW table texture bound and let the renderer re-sync its
-    // frame cache instead of rebinding a deleted texture.
-    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
-      try {
-        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
-      } catch (_) { /* best-effort restore */ }
-    }
-    if (typeof gl.activeTexture === 'function') {
-      try {
-        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
-      } catch (_) { /* best-effort restore */ }
-    }
+    // M1312/M1415/M1462: restore the borrowed unit exactly (foreign binding
+    // back, empty unit stays on the table, never rebinding a deleted handle),
+    // restore ACTIVE_TEXTURE only when switched, and invalidate the draw-time
+    // binding cache for this unit.
+    releaseTableUnit(gl, borrowed, TEXTURE_UNIT_CLIP, state.texture, deletedTexture);
     restoreTableUnpackState(gl, unpackSaved);
   }
 }
@@ -5380,42 +5428,50 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   const allocW = nextPowerOfTwo(Math.max(2, norm.width));
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
+  const needUpload = needNewTexture
+    || norm.version === undefined
+    || state.uploadedVersion !== norm.version
+    || state.uploadedData !== norm.data
+    || state.uploadedWidth !== norm.width
+    || state.uploadedHeight !== norm.height;
+
+  // M1462: already allocated and uploaded — skip the unit borrow entirely
+  // (no getParameter/bind/restore traffic on the grad unit).
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, uploaded: false, uploadBytes: 0, width: norm.width, height: norm.height };
+  }
 
   // M1312: borrow TEXTURE_UNIT_GRAD only for the upload (see
   // ensureClipTableGLTexture): restore the borrowed unit's binding and
-  // ACTIVE_TEXTURE exactly, even when the upload throws.
-  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
-  let prevActive;
-  let prevBinding;
-  let switched = false;
-  try {
-    prevActive = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
-      : undefined;
-  } catch (_) {
-    prevActive = undefined;
-  }
-  try {
-    gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
-    switched = true;
-    prevBinding = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
-      : undefined;
-  } catch (_) {
-    prevBinding = undefined;
-  }
+  // ACTIVE_TEXTURE exactly, even when the upload throws. M1462: switch only
+  // when needed, bind only when the table is not already on the unit, and
+  // restore once in releaseTableUnit.
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_GRAD);
 
   let deletedTexture = null;
   let unpackSaved = [];
+  let uploadBytes = 0;
   try {
     unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
-      if (state.texture && typeof gl.deleteTexture === 'function') {
-        gl.deleteTexture(state.texture);
-        deletedTexture = state.texture;
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
       }
-      state.texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      // Drop the old handle and upload signature before allocating the
+      // replacement so a throwing createTexture/texStorage2D/texSubImage2D
+      // leaves a retryable state.
+      state.texture = null;
+      state.allocatedWidth = 0;
+      state.allocatedHeight = 0;
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(gl.TEXTURE_2D, created);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -5423,22 +5479,12 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
-      state.uploadedVersion = undefined;
-      state.uploadedData = null;
-      state.uploadedWidth = 0;
-      state.uploadedHeight = 0;
-    } else {
+    } else if (borrowed.prevBinding !== state.texture) {
+      // Already bound on the borrowed unit: refresh in place without a
+      // redundant bindTexture.
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
 
-    const needUpload = needNewTexture
-      || norm.version === undefined
-      || state.uploadedVersion !== norm.version
-      || state.uploadedData !== norm.data
-      || state.uploadedWidth !== norm.width
-      || state.uploadedHeight !== norm.height;
-
-    let uploadBytes = 0;
     if (needUpload) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
       uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
@@ -5456,24 +5502,11 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       height: norm.height,
     };
   } finally {
-    // A non-empty borrowed binding is a foreign texture (host icon /
-    // shadow map): put it back exactly. An empty unit stays bound to
-    // the table texture — renderer's _gradTextureFor/_clipTextureFor
-    // record the table as already-bound in their frame cache right
-    // after this call and _bind*Texture then skips its bind, so
-    // leaving it bound keeps that cache truthful.
-    // M1415: never restore a binding this call just deleted; the new
-    // table texture stays bound and the renderer re-syncs its frame cache.
-    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
-      try {
-        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
-      } catch (_) { /* best-effort restore */ }
-    }
-    if (typeof gl.activeTexture === 'function') {
-      try {
-        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
-      } catch (_) { /* best-effort restore */ }
-    }
+    // M1312/M1415/M1462: restore the borrowed unit exactly (foreign binding
+    // back, empty unit stays on the table, never rebinding a deleted handle),
+    // restore ACTIVE_TEXTURE only when switched, and invalidate the draw-time
+    // binding cache for this unit.
+    releaseTableUnit(gl, borrowed, TEXTURE_UNIT_GRAD, state.texture, deletedTexture);
     restoreTableUnpackState(gl, unpackSaved);
   }
 }
@@ -6022,7 +6055,7 @@ export function expandFormControlSpecs(spec) {
   const opacityRaw = pick('opacity');
   const opacityFactor = opacityRaw !== undefined ? clamp01(finiteOr(opacityRaw, 1)) : 1;
   const withOpacity = (c) => (c ? [c[0], c[1], c[2], c[3] * opacityFactor] : null);
-  const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius) => {
+  const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius, copyRadiusY) => {
     let copy = null;
     try { copy = stripFormControlDeclaration(spec); } catch (_e) { return null; }
     if (!copy || typeof copy !== 'object') return null;
@@ -6082,6 +6115,9 @@ export function expandFormControlSpecs(spec) {
         if (fieldsCopy.radius !== undefined) delete fieldsCopy.radius;
         if (fieldsCopy.radii !== undefined) delete fieldsCopy.radii;
         if (fieldsCopy.aRadius !== undefined) delete fieldsCopy.aRadius;
+        if (fieldsCopy.radiusY !== undefined) delete fieldsCopy.radiusY;
+        if (fieldsCopy.radiiY !== undefined) delete fieldsCopy.radiiY;
+        if (fieldsCopy.aRadiusY !== undefined) delete fieldsCopy.aRadiusY;
         if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
         if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
         if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
@@ -6113,6 +6149,14 @@ export function expandFormControlSpecs(spec) {
     copy.rect = copyRect.slice();
     if (copy.aPosSize !== undefined) copy.aPosSize = copyRect.slice();
     copy.radius = copyRadius.slice();
+    delete copy.aRadius;
+    delete copy.aRadiusY;
+    if (copyRadiusY && !(copyRadiusY[0] === copyRadius[0] && copyRadiusY[1] === copyRadius[1]
+      && copyRadiusY[2] === copyRadius[2] && copyRadiusY[3] === copyRadius[3])) {
+      copy.radiusY = copyRadiusY.slice();
+    } else {
+      delete copy.radiusY;
+    }
     copy.role = 'form-control';
     return copy;
   };
@@ -6148,7 +6192,44 @@ export function expandFormControlSpecs(spec) {
     } catch (_e) { /* degrade below */ }
     return [0, 0, 0, 0];
   };
+  const elementRadiusY = () => {
+    const rRaw = pick('radiusY') !== undefined ? pick('radiusY')
+      : (pick('aRadiusY') !== undefined ? pick('aRadiusY') : pick('radiiY'));
+    if (rRaw === undefined || rRaw === null) return null;
+    try {
+      if (Array.isArray(rRaw) || ArrayBuffer.isView(rRaw)) {
+        if (rRaw.length >= 8) {
+          return [1, 3, 5, 7].map((i) => Math.max(0, finiteOr(rRaw[i], 0)));
+        }
+        if (rRaw.length === 1) {
+          const v = Math.max(0, finiteOr(rRaw[0], 0));
+          return [v, v, v, v];
+        }
+        if (rRaw.length === 2) {
+          const a = Math.max(0, finiteOr(rRaw[0], 0));
+          const b = Math.max(0, finiteOr(rRaw[1], a));
+          return [a, b, a, b];
+        }
+        return [
+          Math.max(0, finiteOr(rRaw[0], 0)), Math.max(0, finiteOr(rRaw[1], 0)),
+          Math.max(0, finiteOr(rRaw[2], 0)), Math.max(0, finiteOr(rRaw[3], 0)),
+        ];
+      }
+      if (typeof rRaw === 'number') {
+        const v = Math.max(0, finiteOr(rRaw, 0));
+        return [v, v, v, v];
+      }
+      if (rRaw && typeof rRaw === 'object') {
+        return [
+          Math.max(0, finiteOr(rRaw.tl, 0)), Math.max(0, finiteOr(rRaw.tr, 0)),
+          Math.max(0, finiteOr(rRaw.br, 0)), Math.max(0, finiteOr(rRaw.bl, 0)),
+        ];
+      }
+    } catch (_e) { /* degrade below */ }
+    return null;
+  };
   const radius = elementRadius();
+  const radiusY = elementRadiusY() || radius.slice();
   const out = [];
   // Guard: a declaration whose `kind` string leaked onto the spec's own
   // `kind` field (some callers write {kind:'range', formControl:{...}})
@@ -6161,7 +6242,7 @@ export function expandFormControlSpecs(spec) {
     {
       const trackAccent = norm.disabled ? [0, 0, 0, 0] : (norm.accentColor || [0, 0, 0, 0]);
       const trackSlots = [0, norm.fraction, 0, 0];
-      const track = makeCopy(trackSlots, withOpacity(baseColor), withOpacity(trackAccent), rect, radius);
+      const track = makeCopy(trackSlots, withOpacity(baseColor), withOpacity(trackAccent), rect, radius, radiusY);
       if (track) out.push(track);
     }
     {
@@ -6183,7 +6264,7 @@ export function expandFormControlSpecs(spec) {
         const rv = Math.min(thumbRect[2], thumbRect[3]) / 2;
         thumbRadius = [rv, rv, rv, rv];
       }
-      const thumb = makeCopy([1, 0, 0, norm.borderWidth], withOpacity(thumbFill), withOpacity(thumbBorder), thumbRect, thumbRadius);
+      const thumb = makeCopy([1, 0, 0, norm.borderWidth], withOpacity(thumbFill), withOpacity(thumbBorder), thumbRect, thumbRadius, thumbRadius);
       if (thumb) out.push(thumb);
     }
     if (out.length) return out;
@@ -6194,12 +6275,12 @@ export function expandFormControlSpecs(spec) {
     const accentOn = checkedPaint && norm.accentColor;
     const fill = accentOn ? norm.accentColor : baseColor;
     const mark = norm.markColor || (accentOn ? [1, 1, 1, 1] : [0, 0, 0, 0]);
-    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(fill), withOpacity(mark), rect, radius);
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(fill), withOpacity(mark), rect, radius, radiusY);
     return copy ? [copy] : [spec];
   }
   if (norm.kind === 'radio') {
     const mark = norm.dotColor || norm.markColor || norm.accentColor || [0, 0, 0, 0];
-    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(baseColor), withOpacity(mark), rect, radius);
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(baseColor), withOpacity(mark), rect, radius, radiusY);
     return copy ? [copy] : [spec];
   }
   return [spec];

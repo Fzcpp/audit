@@ -150,11 +150,19 @@ test('M1006 edge keywords offset inward from the named edges', () => {
   assert.deepEqual(resolveBackgroundPositionPx('right bottom 5px', AREA, IMAGE), { x: 300, y: 155 });
   assert.deepEqual(resolveBackgroundPositionPx('left 10px top', AREA, IMAGE), { x: 10, y: 0 });
   assert.deepEqual(resolveBackgroundPositionPx('left top 15px', AREA, IMAGE), { x: 0, y: 15 });
-  // 2-value keyword+length = 3-value with the other axis centered.
-  // span x = 300, span y = 160: right 10px -> 290, center y -> 80.
-  assert.deepEqual(resolveBackgroundPositionPx('right 10px', AREA, IMAGE), { x: 290, y: 80 });
-  assert.deepEqual(resolveBackgroundPositionPx('top 10px', AREA, IMAGE), { x: 150, y: 10 });
-  assert.deepEqual(resolveBackgroundPositionPx('bottom 20px', AREA, IMAGE), { x: 150, y: 140 });
+  // M1456 (CSS Backgrounds 3 §2.6 two-value semantics, canonical
+  // values.mjs parseBackgroundPosition): "If two values are given, a
+  // <length-percentage> as the first value represents the horizontal
+  // position ... and as the second value represents the vertical position"
+  // and "a combination of keyword and length or percentage cannot" be
+  // reordered. `right 10px` is therefore x=right (span 300), y=10px —
+  // NOT the 3-value edge-offset reading. `top 10px` / `bottom 20px` start
+  // with a vertical keyword in the two-value form (invalid per the
+  // <bg-position> grammar, which requires a horizontal component first in
+  // the two-value alternative) and degrade to 0% 0%.
+  assert.deepEqual(resolveBackgroundPositionPx('right 10px', AREA, IMAGE), { x: 300, y: 10 });
+  assert.deepEqual(resolveBackgroundPositionPx('top 10px', AREA, IMAGE), { x: 0, y: 0 });
+  assert.deepEqual(resolveBackgroundPositionPx('bottom 20px', AREA, IMAGE), { x: 0, y: 0 });
   // Percentage offsets resolve against (area - image): right 10% -> 300 - 30.
   assert.deepEqual(resolveBackgroundPositionPx('right 10% bottom 0%', AREA, IMAGE), { x: 270, y: 160 });
   // Negative offsets push outward past the named edge.
@@ -177,12 +185,15 @@ test('M1006 invalid 1-4 value mixes degrade to 0% 0% (never NaN/throw)', () => {
   assert.deepEqual(resolveBackgroundPositionPx('top bottom', AREA, IMAGE), zero);
   // `center center` is the one valid two-center pair (50%/50%).
   assert.deepEqual(resolveBackgroundPositionPx('center center', AREA, IMAGE), { x: 150, y: 80 });
-  // Length-first keyword mixes: `10px top` and `50% left` are invalid CSS
-  // (a keyword+length pair cannot be reordered; only the 3-value edge form
-  // `left 10px` is legal) — both degrade to 0% 0%.
-  assert.deepEqual(resolveBackgroundPositionPx('10px top', AREA, IMAGE), zero);
+  // M1456 (CSS Backgrounds 3 §2.6 examples): `10px top` is a valid
+  // two-value pair (x=10px, y=top -> 10, 0); `10% center` is valid
+  // (x=10% of the 300px span = 30, y=center = 80). `50% left` is invalid
+  // ("center left is valid while 50% left is not"): a length/percentage
+  // horizontal value cannot be paired with a horizontal keyword in the
+  // vertical slot, so it degrades to 0% 0%.
+  assert.deepEqual(resolveBackgroundPositionPx('10px top', AREA, IMAGE), { x: 10, y: 0 });
   assert.deepEqual(resolveBackgroundPositionPx('50% left', AREA, IMAGE), zero);
-  assert.deepEqual(resolveBackgroundPositionPx('10% center', AREA, IMAGE), zero);
+  assert.deepEqual(resolveBackgroundPositionPx('10% center', AREA, IMAGE), { x: 30, y: 80 });
   // `left top 10px`: the offset attaches to `top` in the 3-value walk, so
   // this is x=left(0), y=top+10 legally? NO — CSS edge+offset pairs are
   // (edge, offset) sequentially; `left top 10px` parses as left(edge, no

@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { parse } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
 import { scanSourceText } from '../../tools/wx-ir-audit/check-wx-sources.mjs';
 import { buildMinimalTtf } from '../../tools/wx-build/minimal-font.mjs';
+import { ENGINE_BUNDLE_GLOBAL_KEY } from '../../tools/wx-build/engine-bundle.mjs';
 import {
   WX_BUILD_MARKER_FILE,
   WxBuildError,
@@ -117,6 +118,7 @@ function makeLauncherSandbox(src, opts = {}) {
     module: { exports: {} },
     exports: {},
     wx,
+    ...(opts.globals && typeof opts.globals === 'object' ? opts.globals : {}),
   };
   if (opts.require) {
     sandbox.require = (id) => {
@@ -767,7 +769,7 @@ test('M482 launcher main+subpackage fonts coexist: main FONT_PATH probe keeps it
   });
 });
 
-test('M482 engine-bundle launcher: boot ok -> loadSubpackage success -> subpackage loadFont; boot/subpackage failure never loads font', () => {
+test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 prewarm -> game subpackage success -> subpackage loadFont; failures never load font', () => {
   withTempDir('audit-wx-subpkg-font-engine-', (tmp) => {
     fs.mkdirSync(path.join(tmp, 'engine'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'engine', 'main.mjs'), 'export function bootWxAuditEngine() { return { ok: true }; }\n');
@@ -785,35 +787,38 @@ test('M482 engine-bundle launcher: boot ok -> loadSubpackage success -> subpacka
     const src = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
     assert.ok(src.includes('  var SUBPACKAGE_FONTS = {"audit-smoke":"games/audit-smoke/fonts/ui.ttf"};'));
     assertLauncherEs5AndScanned(src, 'M482 engine-bundle launcher');
+    // Phase E M1491: the AIR1 launcher loads audit-engine + audit-wasm subpackages
+    // and reaches the engine namespace through the documented global slot.
+    assert.ok(src.includes('"audit-engine"'));
+    assert.ok(src.includes('"audit-wasm"'));
+    assert.ok(src.includes(ENGINE_BUNDLE_GLOBAL_KEY));
+    assert.equal(src.includes('require('), false, 'AIR1 launcher no longer requires shared/audit-engine.js');
+    assert.equal(src.includes('shared/audit-engine.js'), false);
 
+    // Contract: audit-engine (auto-executed bundle -> global slot) and audit-wasm
+    // load BEFORE prewarm; bootWxAuditEngine only runs after both subpackages.
     const bootCalls = [];
+    const engine = {
+      bootWxAuditEngine(opts) {
+        bootCalls.push(opts);
+        return { ok: true };
+      },
+    };
     const sandbox = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'engine-sub-family',
-      require: (id) => {
-        assert.equal(id, './shared/audit-engine.js');
-        return {
-          bootWxAuditEngine(opts) {
-            bootCalls.push(opts);
-            return { ok: true };
-          },
-        };
-      },
+      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine },
     });
+    assert.deepEqual(sandbox.subpackageRequests.map((r) => r.name), ['audit-engine']);
+    assert.equal(bootCalls.length, 0, 'prewarm must wait for audit-engine + audit-wasm load success');
+    sandbox.trigger('audit-engine', 'success', {});
+    assert.deepEqual(sandbox.subpackageRequests.map((r) => r.name), ['audit-engine', 'audit-wasm']);
+    assert.equal(bootCalls.length, 0, 'prewarm must wait for audit-wasm load success');
+    sandbox.trigger('audit-wasm', 'success', {});
     assert.equal(bootCalls.length, 1);
     assert.equal(typeof bootCalls[0].log, 'function');
-    assert.deepEqual(sandbox.subpackageRequests.map((r) => r.name), ['audit-smoke']);
-    assert.deepEqual(sandbox.fontCalls, [], 'no subpackage font load before success');
-
-    const failSandbox = makeLauncherSandbox(src, {
-      air1Files: readAir1Map(outDir, ['audit-smoke']),
-      loadFontImpl: () => 'should-not-happen',
-      require: () => ({ bootWxAuditEngine: () => ({ ok: true }) }),
-    });
-    failSandbox.trigger('audit-smoke', 'fail', new Error('subpackage fail'));
-    assert.deepEqual(failSandbox.fontCalls, [], 'fail callback must not load the subpackage font');
-    assert.ok(failSandbox.logs.some((l) => l.includes('subpackage load failed: audit-smoke')));
-
+    assert.deepEqual(sandbox.subpackageRequests.map((r) => r.name), ['audit-engine', 'audit-wasm', 'audit-smoke']);
+    assert.deepEqual(sandbox.fontCalls, [], 'no subpackage font load before game subpackage success');
     sandbox.trigger('audit-smoke', 'success', {});
     assert.deepEqual(sandbox.fontCalls, [VALID_SUB_DEST]);
     const lines = sandbox.logs;
@@ -822,21 +827,41 @@ test('M482 engine-bundle launcher: boot ok -> loadSubpackage success -> subpacka
     assert.ok(idxLoaded >= 0 && idxSubFont > idxLoaded, `subpackage font probe must follow subpackage loaded: ${lines.join(' | ')}`);
     assert.ok(lines.some((l) => l.includes('probe loadFont skipped: no font asset in package')), 'main probe skipped line preserved in engine mode');
 
-    // Boot failure fail-closed: no loadSubpackage call, therefore no subpackage font call.
+    // Game subpackage fail callback never loads the subpackage font and logs the failure.
+    const failSandbox = makeLauncherSandbox(src, {
+      air1Files: readAir1Map(outDir, ['audit-smoke']),
+      loadFontImpl: () => 'should-not-happen',
+      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine },
+    });
+    failSandbox.trigger('audit-engine', 'success', {});
+    failSandbox.trigger('audit-wasm', 'success', {});
+    failSandbox.trigger('audit-smoke', 'fail', new Error('subpackage fail'));
+    assert.deepEqual(failSandbox.fontCalls, [], 'fail callback must not load the subpackage font');
+    assert.ok(failSandbox.logs.some((l) => l.includes('subpackage load failed: audit-smoke')));
+
+    // Prewarm failure fail-closed: game subpackages never load, therefore no subpackage font call.
+    const bootFailEngine = { bootWxAuditEngine: () => ({ ok: false }) };
     const bootFail = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'never',
-      require: () => ({ bootWxAuditEngine: () => ({ ok: false }) }),
+      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootFailEngine },
     });
-    assert.deepEqual(bootFail.subpackageRequests, [], 'failed boot must not load subpackages');
-    assert.deepEqual(bootFail.fontCalls, [], 'failed boot must not load the subpackage font');
+    bootFail.trigger('audit-engine', 'success', {});
+    bootFail.trigger('audit-wasm', 'success', {});
+    assert.deepEqual(bootFail.subpackageRequests.map((r) => r.name), ['audit-engine', 'audit-wasm'], 'failed prewarm must not load game subpackages');
+    assert.deepEqual(bootFail.fontCalls, [], 'failed prewarm must not load the subpackage font');
     assert.ok(!bootFail.logs.some((l) => l.includes('probe subpackage loadFont')));
+    assert.ok(bootFail.logs.some((l) => l.includes('boot prewarm failed')));
+
+    const bootThrowEngine = { bootWxAuditEngine: () => { throw new Error('boot boom'); } };
     const bootThrow = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'never',
-      require: () => ({ bootWxAuditEngine: () => { throw new Error('boot boom'); } }),
+      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootThrowEngine },
     });
-    assert.deepEqual(bootThrow.subpackageRequests, []);
+    bootThrow.trigger('audit-engine', 'success', {});
+    bootThrow.trigger('audit-wasm', 'success', {});
+    assert.deepEqual(bootThrow.subpackageRequests.map((r) => r.name), ['audit-engine', 'audit-wasm']);
     assert.deepEqual(bootThrow.fontCalls, []);
     assert.ok(bootThrow.logs.some((l) => l.includes('boot prewarm failed')));
   });

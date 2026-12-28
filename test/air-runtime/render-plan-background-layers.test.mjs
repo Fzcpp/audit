@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseBackgroundImageLayers, parseGradient } from '../../src/air-style/values.mjs';
-import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   INSTANCE_FLAGS,
   buildRenderPlan,
@@ -908,8 +908,8 @@ test('packRenderPlan packs multi-layer gradient items with their stop slots and 
   const plan = planWith(scene, node, { x: 0, y: 0, w: 800, h: 300 });
   const packed = packRenderPlan(plan);
   assert.equal(packed.instanceCount, 2);
-  assert.equal(packed.strideFloats, 40);
-  assert.equal(packed.buffer.length, 80);
+  assert.equal(packed.strideFloats, INSTANCE_STRIDE_FLOATS);
+  assert.equal(packed.buffer.length, 2 * INSTANCE_STRIDE_FLOATS);
   assert.equal(packed.gradTable, plan.gradTable);
   assert.equal(packed.gradTable.stopCount, 5);
 

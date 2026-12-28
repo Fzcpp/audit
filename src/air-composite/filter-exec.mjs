@@ -59,9 +59,10 @@
  * descriptor reports `supported: false` (including any `url()` function or
  * any other unsupported function name) is skipped with reason
  * `'unsupported-filter'` BEFORE any FBO work and never composited with its
- * surviving steps. One deliberate exception: `drop-shadow` is reported
- * unsupported by `filters.mjs` (`parseCssFilter` cannot execute it) but IS
- * executed here from its structured/CSS geometry, so a state whose only
+ * surviving steps. Canonical CSS parsing (M1454) now reports `drop-shadow` as
+ * supported and maps it to a structured shadow record; legacy structured seats
+ * (e.g. render-plan `buildElementFilterState`) may still carry
+ * `unsupported: ['drop-shadow']` beside shadow geometry, so a state whose only
  * unsupported entries are `drop-shadow` still runs (and still records
  * `unsupportedFilter` / `unsupported` on the item result). A colour chain
  * longer than `FILTER_MAX_OPS` (8 steps) is likewise skipped with reason
@@ -109,6 +110,7 @@ import {
   buildDualKawasePasses,
   normalizeRadii,
   normalizeTintColor,
+  shaderSources,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 import {
@@ -1302,8 +1304,13 @@ function resolveItemFilter(item, label) {
   if (source !== null) {
     const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'functions') : { ok: true, value: undefined };
     const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'steps') : { ok: true, value: undefined };
-    const state = (source && typeof source === 'object' && !Array.isArray(source)
-      && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value))
+    // M1454: a string `filter` seat is parsed through canonical buildFilterState
+    // so its functions (blur/drop-shadow records), alpha, blurPx and
+    // unsupported classification are all available to the pass, not just the
+    // colour steps resolved later by normalizeGroupFilter.
+    const state = (typeof source === 'string'
+      || (source && typeof source === 'object' && !Array.isArray(source)
+        && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value)))
       ? buildFilterState(source)
       : source;
     const stateFunctions = safeGetValue(state, 'functions');
@@ -1752,6 +1759,34 @@ function computeFilterRegion(item, context) {
   if (!radiusRes.ok) throw invalidItemFromGet(label, "item field 'radius'", radiusRes, item);
   const rawRadius = radiusRes.value !== undefined && radiusRes.value !== null ? radiusRes.value : 0;
   const radii = parseRadiiTarget(rawRadius, radiiRefW, radiiRefH, scale);
+  // M1492: vertical elliptical radii paired with horizontal `radii` (TRBL
+  // order). Absent / uniform vertical radii preserve the legacy circle shape
+  // and object fields byte-identically.
+  const radiusYRes = safeGetValue(item, 'radiusY');
+  if (!radiusYRes.ok) throw invalidItemFromGet(label, "item field 'radiusY'", radiusYRes, item);
+  let rawRadiusY = radiusYRes.value !== undefined && radiusYRes.value !== null ? radiusYRes.value : null;
+  if (rawRadiusY === null) {
+    const verticalRes = safeGetValue(item, 'verticalRadii');
+    if (!verticalRes.ok) throw invalidItemFromGet(label, "item field 'verticalRadii'", verticalRes, item);
+    if (verticalRes.value !== undefined && verticalRes.value !== null) rawRadiusY = verticalRes.value;
+  }
+  const parsedVerticalRadii = rawRadiusY !== null
+    ? parseRadiiTarget(rawRadiusY, radiiRefW, radiiRefH, scale)
+    : null;
+  const verticalRadii = parsedVerticalRadii !== null
+    && !parsedVerticalRadii.every((v, i) => v === radii[i])
+    ? parsedVerticalRadii.slice()
+    : null;
+  // Mask metadata in the blur.mjs inset shape (round.radii horizontal +
+  // round.verticalRadii vertical; content rect page px) so downstream mask
+  // consumers receive the same horizontal/vertical pairing.
+  const ellipticalMask = verticalRadii !== null
+    ? {
+      type: 'inset',
+      rect: [scaledContent[0], scaledContent[1], scaledContent[2], scaledContent[3]],
+      round: { radii: radii.slice(), verticalRadii: verticalRadii.slice() },
+    }
+    : null;
   const blurPx = blurCss * blurScale;
 
   const identityFilter = !skipped && filter.identity === true;
@@ -1767,6 +1802,8 @@ function computeFilterRegion(item, context) {
     rect: skipped ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
     radii: radii.slice(),
+    ...(verticalRadii ? { verticalRadii: verticalRadii.slice() } : {}),
+    ...(ellipticalMask ? { mask: ellipticalMask } : {}),
     blurCss,
     blurPx,
     blur: blurPx,
@@ -1845,6 +1882,8 @@ export function computeElementFilterRegion(item, options = {}) {
     clampedRect: geo.region.slice(),
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
+    ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
+    ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     blurCss: geo.blurCss,
@@ -1965,6 +2004,120 @@ function getIdentityItemProgram(gl) {
     if (fs) callIf(gl, 'deleteShader', fs);
   }
   IDENTITY_PROGRAM_CACHE.set(gl, program);
+  return program;
+}
+
+// M1492: elliptical element-filter mask program. blur.mjs's exported
+// GROUP_LAYER_FRAGMENT only carries the horizontal u_radius quad; this
+// in-file variant adds u_radiusY and the 4-corner elliptical rounded-box SDF
+// so filter output masks as an ellipse instead of a circle of rx. Circular
+// items keep using programs.groupLayer byte-identically.
+const ELLIPTICAL_GROUP_LAYER_SOURCES = (() => {
+  const base = shaderSources && typeof shaderSources.groupLayerFragment === 'string'
+    ? shaderSources.groupLayerFragment
+    : null;
+  const vertex = shaderSources && typeof shaderSources.groupLayerVertex === 'string'
+    ? shaderSources.groupLayerVertex
+    : null;
+  if (!base || !vertex) return null;
+  const radiusDecl = 'uniform vec4 u_radius;\n';
+  const cornerFn = `float cornerRadiusFor(vec2 localPos, vec2 size) {
+  float r = u_radius.x;
+  if (localPos.x > size.x - r && localPos.y < r) r = u_radius.y;
+  else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = u_radius.z;
+  else if (localPos.x <= r && localPos.y >= size.y - r) r = u_radius.w;
+  return r;
+}
+`;
+  const coverageBlock = `  float maxR = max(u_radius.x, max(u_radius.y, max(u_radius.z, u_radius.w)));
+  float coverage = 1.0;
+  if (maxR > 0.0 && size.x > 0.0 && size.y > 0.0) {
+    float r = cornerRadiusFor(localPos, size);
+    float d = roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
+    coverage = clamp(0.5 - d, 0.0, 1.0);
+  }
+`;
+  const cornerFnY = `vec2 cornerRadiiFor(vec2 localPos, vec2 size) {
+  vec2 r = vec2(u_radius.x, u_radiusY.x);
+  if (localPos.x > size.x - r.x && localPos.y < r.y) r = vec2(u_radius.y, u_radiusY.y);
+  else if (localPos.x > size.x - r.x && localPos.y >= size.y - r.y) r = vec2(u_radius.z, u_radiusY.z);
+  else if (localPos.x <= r.x && localPos.y >= size.y - r.y) r = vec2(u_radius.w, u_radiusY.w);
+  return r;
+}
+float sdEllipticalRoundedBox(vec2 p, vec2 b, vec2 rIn) {
+  vec2 r = max(rIn, vec2(0.0));
+  vec2 e = abs(p) - max(b, vec2(0.0));
+  vec2 q = e + r;
+  if (q.x > 0.0 && q.y > 0.0 && r.x > 0.0 && r.y > 0.0) {
+    float k0 = length(q / r);
+    float k1 = length(q / (r * r));
+    return k0 * (k0 - 1.0) / max(k1, 1.0e-6);
+  }
+  if (r.x <= 0.0 || r.y <= 0.0) {
+    return length(max(e, vec2(0.0))) + min(max(e.x, e.y), 0.0);
+  }
+  return max(e.x, e.y);
+}
+`;
+  const coverageBlockY = `  float maxRx = max(u_radius.x, max(u_radius.y, max(u_radius.z, u_radius.w)));
+  float maxRy = max(u_radiusY.x, max(u_radiusY.y, max(u_radiusY.z, u_radiusY.w)));
+  float coverage = 1.0;
+  if ((maxRx > 0.0 || maxRy > 0.0) && size.x > 0.0 && size.y > 0.0) {
+    vec2 r = cornerRadiiFor(localPos, size);
+    float d = sdEllipticalRoundedBox(localPos - size * 0.5, size * 0.5, r);
+    coverage = clamp(0.5 - d, 0.0, 1.0);
+  }
+`;
+  if (!base.includes(radiusDecl) || !base.includes(cornerFn) || !base.includes(coverageBlock)) {
+    return null;
+  }
+  let fragment = base.replace(radiusDecl, 'uniform vec4 u_radius;\nuniform vec4 u_radiusY;\n');
+  fragment = fragment.replace(cornerFn, cornerFnY);
+  fragment = fragment.replace(coverageBlock, coverageBlockY);
+  return { vertex, fragment };
+})();
+
+const ELLIPTICAL_GROUP_PROGRAM_CACHE = new WeakMap();
+
+function getEllipticalGroupLayerProgram(gl) {
+  if (!ELLIPTICAL_GROUP_LAYER_SOURCES) return null;
+  if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function'
+    || typeof gl.shaderSource !== 'function' || typeof gl.attachShader !== 'function') {
+    return null;
+  }
+  if (ELLIPTICAL_GROUP_PROGRAM_CACHE.has(gl)) return ELLIPTICAL_GROUP_PROGRAM_CACHE.get(gl);
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (typeof gl.getShaderParameter === 'function' && !gl.getShaderParameter(shader, enumOf(gl, 'COMPILE_STATUS'))) {
+      const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(shader) : '';
+      callIf(gl, 'deleteShader', shader);
+      throw new Error(`createElementFilterPass: elliptical group shader compile failed: ${String(log || '')}`);
+    }
+    return shader;
+  };
+  const program = gl.createProgram();
+  let vs = null;
+  let fs = null;
+  try {
+    vs = compile(enumOf(gl, 'VERTEX_SHADER'), ELLIPTICAL_GROUP_LAYER_SOURCES.vertex);
+    fs = compile(enumOf(gl, 'FRAGMENT_SHADER'), ELLIPTICAL_GROUP_LAYER_SOURCES.fragment);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (typeof gl.getProgramParameter === 'function' && !gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'))) {
+      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
+      throw new Error(`createElementFilterPass: elliptical group program link failed: ${String(log || '')}`);
+    }
+  } catch (err) {
+    callIf(gl, 'deleteProgram', program);
+    throw err;
+  } finally {
+    if (vs) callIf(gl, 'deleteShader', vs);
+    if (fs) callIf(gl, 'deleteShader', fs);
+  }
+  ELLIPTICAL_GROUP_PROGRAM_CACHE.set(gl, program);
   return program;
 }
 
@@ -2148,6 +2301,8 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     radius: geo.radius.slice(),
+    ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
+    ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     blurCss: geo.blurCss,
@@ -2499,6 +2654,8 @@ export function createElementFilterPass(options = {}) {
           region: geo.region.slice(),
           rect: geo.region.slice(),
           radius: geo.radius.slice(),
+          ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
+          ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
@@ -2971,6 +3128,8 @@ export function createElementFilterPass(options = {}) {
               baseOpts: {
                 region: region.slice(),
                 radius: geo.radius.slice(),
+                ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
+                ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
                 blurPx: geo.blurPx,
                 blurCss: geo.blurCss,
                 opacity: geo.opacity,
@@ -2991,7 +3150,11 @@ export function createElementFilterPass(options = {}) {
             itemPassCount += chained.passCount;
           }
 
-          const groupProgram = programs.groupLayer;
+          const ellipticalMask = Array.isArray(geo.verticalRadii)
+            && !geo.verticalRadii.every((v, i) => v === geo.radius[i]);
+          const groupProgram = ellipticalMask
+            ? (getEllipticalGroupLayerProgram(gl) || programs.groupLayer)
+            : programs.groupLayer;
           bindTarget();
           callIf(gl, 'enable', enumOf(gl, 'BLEND'));
           callIf(gl, 'useProgram', groupProgram);
@@ -3008,6 +3171,7 @@ export function createElementFilterPass(options = {}) {
           setU.f2(groupProgram, 'u_layerSize', geo.contentTarget[2], geo.contentTarget[3]);
           setU.f4(groupProgram, 'u_viewport', parentViewport);
           setU.f4(groupProgram, 'u_radius', geo.radius);
+          if (ellipticalMask) setU.f4(groupProgram, 'u_radiusY', geo.verticalRadii);
           setU.i1(groupProgram, 'u_blendId', 0);
           setU.i1(groupProgram, 'u_premult', 1);
           setU.i1(groupProgram, 'u_backdropPremult', 1);

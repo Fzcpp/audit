@@ -81,14 +81,14 @@ test('VAO setup configures quad at loc 0 (vec2, stride 0, divisor 0) and instanc
   assert.equal(quad.enabled, true);
   assert.equal(quad.buffer, r.quadBuffer);
 
-  assert.equal(INSTANCE_ATTRIBS.length, 10);
+  assert.equal(INSTANCE_ATTRIBS.length, 11);
   for (const spec of INSTANCE_ATTRIBS) {
     const a = vaoRec.attribs.get(spec.location);
     assert.ok(a && a.enabled, `attrib ${spec.name} enabled at location ${spec.location}`);
     assert.equal(a.size, spec.size, `${spec.name} size`);
     assert.equal(a.size, 4);
-    assert.equal(a.stride, INSTANCE_STRIDE_BYTES, `${spec.name} stride 160 bytes`);
-    assert.equal(a.stride, 160);
+    assert.equal(a.stride, INSTANCE_STRIDE_BYTES, `${spec.name} stride 176 bytes`);
+    assert.equal(a.stride, 176);
     assert.equal(a.offset, spec.offsetFloats * 4, `${spec.name} byte offset`);
     assert.equal(a.offset, spec.offsetFloats * Float32Array.BYTES_PER_ELEMENT);
     assert.equal(a.divisor, spec.divisor, `${spec.name} divisor 1`);

@@ -375,16 +375,31 @@ test('backdropBlur emits a BACKDROP_BLUR item BEFORE the element background/bord
     layoutOf: (n) => rects.get(n) || null,
     viewport: { width: 200, height: 200 },
   });
+  // M1474 (§4.2): backdrop-filter + opacity<1 is an isolation trigger, so the
+  // element composites through a group FBO: [group-open, backdrop, bg, child, group-close]
+  // with the 0.5 group opacity recorded once on the boundary and applied at
+  // group composite — inner items stay at full alpha/opacity.
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role, i.nodeId]), [
+    [RENDER_KIND.LAYER_QUAD, 'group-open', 1],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur', 1],
     [RENDER_KIND.BOX, 'background', 1],
     [RENDER_KIND.BOX, 'background', 2],
+    [RENDER_KIND.LAYER_QUAD, 'group-close', 1],
   ]);
-  const item = plan.items[0];
+  assert.equal(plan.groups.length, 1);
+  assert.equal(plan.groups[0].nodeId, 1);
+  assert.equal(plan.groups[0].opacity, 0.5);
+  assert.equal(plan.groups[0].mixBlendMode, 'normal');
+  assert.equal(plan.groups[0].isolated, true);
+  assert.equal(plan.groups[0].itemStart, 1);
+  assert.equal(plan.groups[0].itemEnd, 4);
+  assert.equal(plan.items[0].opacity, 0.5, 'group-open carries the group opacity');
+  assert.equal(plan.items[4].opacity, 0.5, 'group-close carries the group opacity');
+  const item = plan.items[1];
   assert.deepEqual(item.rect, [0, 0, 100, 100]);
   assert.deepEqual(item.radius, [6, 6, 6, 6]);
-  assert.deepEqual(item.color, [1, 1, 1, 0.5]);
-  assert.equal(item.opacity, 0.5);
+  assert.deepEqual(item.color, [1, 1, 1, 1], 'backdrop item is not pre-multiplied by group opacity');
+  assert.equal(item.opacity, 1);
   assert.deepEqual(item.extra, [8, 0, 0, 0]);
   assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
   assert.equal(item.backdropBlur, 8);
@@ -392,16 +407,16 @@ test('backdropBlur emits a BACKDROP_BLUR item BEFORE the element background/bord
   assert.deepEqual(item.bounds, [0, 0, 100, 100]);
   assert.deepEqual(item.backdrop, { blur: 8, radius: [6, 6, 6, 6] });
   assert.equal(item.textureRef, null);
-  assert.deepEqual(plan.boxes.map((b) => [b.role, b.itemIndex]), [['background', 1], ['background', 2]]);
+  assert.deepEqual(plan.boxes.map((b) => [b.role, b.itemIndex]), [['background', 2], ['background', 3]]);
   assert.equal(plan.backdropBlurs.length, 1);
   assert.deepEqual(plan.backdropBlurs[0], {
     nodeId: 1,
-    itemIndex: 0,
+    itemIndex: 1,
     bounds: [0, 0, 100, 100],
     rect: [0, 0, 100, 100],
     radius: [6, 6, 6, 6],
     blur: 8,
-    opacity: 0.5,
+    opacity: 1,
   });
 });
 
@@ -478,7 +493,7 @@ test('backdropBlur paint order follows zIndex stacking across siblings', () => {
   assert.deepEqual(plan.backdropBlurs.map((b) => [b.nodeId, b.blur, b.itemIndex]), [[11, 3, 0], [10, 2, 2]]);
 });
 
-test('backdropBlur reads from style contract records and scales with accumulated opacity', () => {
+test('backdropBlur reads from style contract records and groups opacity once with backdrop-filter isolation', () => {
   const rec = createStyleRecord();
   writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 6);
   writeStyleF32(rec, STYLE_U32.OPACITY, 0.5);
@@ -489,11 +504,23 @@ test('backdropBlur reads from style contract records and scales with accumulated
     layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
     viewport: { width: 100, height: 100 },
   });
-  assert.equal(plan.items.length, 1);
-  assert.equal(plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR);
-  assert.equal(plan.items[0].backdropBlur, 6);
+  // M1474 (§4.2): opacity<1 + backdrop-filter forms a group FBO; the group
+  // opacity 0.5 lives on the boundary items, the backdrop item stays full alpha.
+  assert.equal(plan.items.length, 3);
+  assert.equal(plan.items[0].kind, RENDER_KIND.LAYER_QUAD);
+  assert.equal(plan.items[0].role, 'group-open');
   assert.equal(plan.items[0].opacity, 0.5);
-  assert.deepEqual(plan.items[0].color, [1, 1, 1, 0.5]);
+  assert.equal(plan.items[2].kind, RENDER_KIND.LAYER_QUAD);
+  assert.equal(plan.items[2].role, 'group-close');
+  assert.equal(plan.items[2].opacity, 0.5);
+  assert.equal(plan.groups.length, 1);
+  assert.equal(plan.groups[0].nodeId, 9);
+  assert.equal(plan.groups[0].opacity, 0.5);
+  assert.equal(plan.groups[0].isolated, true);
+  assert.equal(plan.items[1].kind, RENDER_KIND.BACKDROP_BLUR);
+  assert.equal(plan.items[1].backdropBlur, 6);
+  assert.equal(plan.items[1].opacity, 1);
+  assert.deepEqual(plan.items[1].color, [1, 1, 1, 1]);
   assert.equal(normalizeStyle(rec).backdropBlur, 6);
   assert.equal(normalizeStyle({ backdropBlur: 7 }).backdropBlur, 7);
   assert.equal(normalizeStyle({ backdropBlur: -3 }).backdropBlur, 0);

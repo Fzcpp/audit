@@ -627,6 +627,19 @@ test('M252-R2 P2-1: new-runner results missing bootPrewarm fail closed in bundle
   assert.ok(tamperedChecks.some((c) => /dpr1\.bootPrewarmNoTargetComponentLevelPrewarm/.test(c.name) && c.pass === false));
 });
 
+// Pre-P2-2 legacy results carry only the raw measureText count: no
+// measureTextCallsDuringMountIRExcludingGlyphAtlasBake and no
+// glyphAtlasBakeMeasureTextCallsDuringMountIR on the cold-mount kernelPathEvidence.
+function stripLegacyMeasureTextBakeFields(results) {
+  const legacy = structuredClone(results);
+  for (const dpr of ['1', '2']) {
+    const kp = legacy.dprEvidence[dpr].coldMount.kernelPathEvidence;
+    delete kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake;
+    delete kp.glyphAtlasBakeMeasureTextCallsDuringMountIR;
+  }
+  return legacy;
+}
+
 test('M252-R2 P2-2: deferred glyph atlas updates probe counts; report shows measureText excluding one-time atlas bake with raw/bake note', () => {
   const prev = {
     window: globalThis.window,
@@ -686,10 +699,40 @@ test('M252-R2 P2-2: deferred glyph atlas updates probe counts; report shows meas
     assert.equal(kp.glyphAtlasBakeMeasureTextCallsDuringMountIR, page.glyphAtlasState.bakeMeasureTextCalls);
     assert.equal(kp.glyphAtlasBakedThisMount, true);
 
-    // Report: legacy committed results keep the old raw-only row byte-identical; new results show excluding-bake + raw/bake.
+    // Report: legacy fixture (raw-only measureText fields) keeps the old raw-only row
+    // byte-identical; current committed results render the excluding-bake + raw/bake row.
     const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
-    const legacyMd = buildMarkdownReport(structuredClone(committed));
-    assert.ok(legacyMd.includes('| 冷挂载 `measureText` / wasm 实例化增量 | 0 / 0 | 0 / 0 |'));
+    const legacyResults = stripLegacyMeasureTextBakeFields(committed);
+    const legacyKp1 = legacyResults.dprEvidence['1'].coldMount.kernelPathEvidence;
+    const legacyKp2 = legacyResults.dprEvidence['2'].coldMount.kernelPathEvidence;
+    assert.equal(legacyKp1.measureTextCallsDuringMountIRExcludingGlyphAtlasBake, undefined, 'legacy fixture has no excluding-bake measureText (DPR1)');
+    assert.equal(legacyKp2.measureTextCallsDuringMountIRExcludingGlyphAtlasBake, undefined, 'legacy fixture has no excluding-bake measureText (DPR2)');
+    assert.equal(legacyKp1.glyphAtlasBakeMeasureTextCallsDuringMountIR, undefined, 'legacy fixture has no atlas-bake measureText (DPR1)');
+    assert.equal(legacyKp2.glyphAtlasBakeMeasureTextCallsDuringMountIR, undefined, 'legacy fixture has no atlas-bake measureText (DPR2)');
+    assert.equal(typeof legacyKp1.measureTextCallsDuringMountIR, 'number');
+    assert.equal(typeof legacyKp2.measureTextCallsDuringMountIR, 'number');
+    const legacyMd = buildMarkdownReport(legacyResults);
+    assert.ok(legacyMd.includes(`| 冷挂载 \`measureText\` / wasm 实例化增量 | ${legacyKp1.measureTextCallsDuringMountIR} / ${legacyKp1.wasmInstantiateCallsDuringMountIR} | ${legacyKp2.measureTextCallsDuringMountIR} / ${legacyKp2.wasmInstantiateCallsDuringMountIR} |`), 'legacy report keeps the raw-only measureText row from the legacy fixture fields');
+    assert.equal(legacyMd.includes('冷挂载 `measureText`（排除一次性 glyph atlas bake'), false, 'legacy report must not inject the excluding-bake measureText row');
+
+    // Current committed results carry the excluding-bake fields: the renderer must show them
+    // with the committed raw/bake counts and match the on-disk report byte-for-byte.
+    const kp1 = committed.dprEvidence['1'].coldMount.kernelPathEvidence;
+    const kp2 = committed.dprEvidence['2'].coldMount.kernelPathEvidence;
+    assert.equal(kp1.measureTextCallsDuringMountIRExcludingGlyphAtlasBake, 0, 'committed DPR1 excluding-bake measureText');
+    assert.equal(kp1.glyphAtlasBakeMeasureTextCallsDuringMountIR, 11, 'committed DPR1 atlas-bake measureText');
+    assert.equal(kp1.measureTextCallsDuringMountIR, 11, 'committed DPR1 raw measureText');
+    assert.equal(kp2.measureTextCallsDuringMountIRExcludingGlyphAtlasBake, 0, 'committed DPR2 excluding-bake measureText');
+    assert.equal(kp2.glyphAtlasBakeMeasureTextCallsDuringMountIR, 11, 'committed DPR2 atlas-bake measureText');
+    assert.equal(kp2.measureTextCallsDuringMountIR, 11, 'committed DPR2 raw measureText');
+    const currentMd = buildMarkdownReport(structuredClone(committed));
+    const onDiskMd = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
+    assert.equal(currentMd, onDiskMd, 'committed results render byte-identical to the on-disk report');
+    assert.ok(
+      currentMd.includes(`| 冷挂载 \`measureText\`（排除一次性 glyph atlas bake；raw/bake 见括号）/ wasm 实例化增量 | ${kp1.measureTextCallsDuringMountIRExcludingGlyphAtlasBake}（raw=${kp1.measureTextCallsDuringMountIR}，其中一次性 glyph atlas bake=${kp1.glyphAtlasBakeMeasureTextCallsDuringMountIR}） / ${kp1.wasmInstantiateCallsDuringMountIR} | ${kp2.measureTextCallsDuringMountIRExcludingGlyphAtlasBake}（raw=${kp2.measureTextCallsDuringMountIR}，其中一次性 glyph atlas bake=${kp2.glyphAtlasBakeMeasureTextCallsDuringMountIR}） / ${kp2.wasmInstantiateCallsDuringMountIR} |`),
+      'committed report renders the excluding-bake measureText row with committed raw/bake values',
+    );
+    assert.notEqual(legacyMd, currentMd, 'excluding-bake measureText row is conditional on the committed fields');
     const withExcluding = structuredClone(committed);
     withExcluding.dprEvidence['1'].coldMount.kernelPathEvidence.measureTextCallsDuringMountIR = 95;
     withExcluding.dprEvidence['1'].coldMount.kernelPathEvidence.measureTextCallsDuringMountIRExcludingGlyphAtlasBake = 0;

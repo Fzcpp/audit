@@ -77,6 +77,12 @@
  */
 
 import {
+  cornerRadiusPair as canonicalCornerRadiusPair,
+  expandBorderRadiusValues,
+  pointInRoundedRect,
+  scaleCornerRadiiForOverlap,
+} from '../air-contracts/border-radius-geom.mjs';
+import {
   DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
   readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
@@ -233,67 +239,18 @@ function safeGetProp(obj, key) {
   }
 }
 
-// 解析 CSS 长度（px/无单位数字/%/em/rem）为相对 base 的像素值；负数与非法 token 返回 null。
-function radiusLengthPx(token, base, fontSize) {
-  if (typeof token === 'number') return Number.isFinite(token) && token >= 0 ? token : null;
-  if (typeof token !== 'string') return null;
-  const t = token.trim().toLowerCase();
-  if (t === '') return null;
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|em|rem)?$/.exec(t);
-  if (!m) return null;
-  const value = Number(m[1]);
-  if (!Number.isFinite(value) || value < 0) return null;
-  const unit = m[2] || 'px';
-  if (unit === 'px') return value;
-  if (unit === '%') return (value * base) / 100;
-  const fs = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
-  return value * fs;
-}
-
+// 圆角解析与缩放统一走 air-contracts/border-radius-geom.mjs 的规范实现
+// （TRBL 展开、`/` 椭圆角、`%` 基准与 CSS 全局重叠缩放只维护一份）；
+// 此处仅保留命中层既有语义：`em`/`rem` 同源于已读 fontSize，负数/非法
+// token 不猜测（规范模块返回 null / [0,0]，与此前本地解析等价）。
 // 把单个角的值（'10px'、'10px 20px'、数字等）解析为椭圆半径对 [rx, ry]。
 function cornerRadiusPair(raw, w, h, fontSize) {
-  if (raw === undefined || raw === null || raw === '') return [0, 0];
-  const tokens = String(raw).trim().split(/[\s/]+/).filter(Boolean);
-  if (tokens.length === 0) return [0, 0];
-  const rx = radiusLengthPx(tokens[0], w, fontSize);
-  if (rx === null) return [0, 0];
-  const ry = tokens.length > 1 ? radiusLengthPx(tokens[1], h, fontSize) : rx;
-  return [rx, ry === null ? rx : ry];
+  return canonicalCornerRadiusPair(raw, w, h, { fontSize });
 }
 
 // 解析 border-radius 简写（支持 `/` 斜杠椭圆角与 1~4 值 TRBL 展开），返回 [[rx,ry] x 4: TL,TR,BR,BL]。
 function parseRadiusShorthand(raw, w, h, fontSize) {
-  if (raw === undefined || raw === null || typeof raw === 'number') {
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-      return [[raw, raw], [raw, raw], [raw, raw], [raw, raw]];
-    }
-    return null;
-  }
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim();
-  if (text === '') return null;
-  const slashParts = text.split('/');
-  if (slashParts.length > 2) return null;
-  const hTokens = slashParts[0].trim().split(/\s+/).filter(Boolean);
-  if (hTokens.length < 1 || hTokens.length > 4) return null;
-  const expand = (list) => {
-    if (list.length === 1) return [list[0], list[0], list[0], list[0]];
-    if (list.length === 2) return [list[0], list[1], list[0], list[1]];
-    if (list.length === 3) return [list[0], list[1], list[2], list[1]];
-    return list;
-  };
-  const hx = expand(hTokens);
-  const vTokens = slashParts.length === 2 ? slashParts[1].trim().split(/\s+/).filter(Boolean) : hTokens;
-  if (vTokens.length < 1 || vTokens.length > 4) return null;
-  const vy = expand(vTokens);
-  const out = [];
-  for (let i = 0; i < 4; i += 1) {
-    const rx = radiusLengthPx(hx[i], w, fontSize);
-    const ry = radiusLengthPx(vy[i], h, fontSize);
-    if (rx === null || ry === null) return null;
-    out.push([rx, ry]);
-  }
-  return out;
+  return expandBorderRadiusValues(raw, { width: w, height: h, fontSize });
 }
 
 // 读取元素圆角（TL,TR,BR,BL 椭圆半径对），全零/未声明返回 null（走原矩形半开区间判定契约）。
@@ -335,57 +292,17 @@ function borderRadiiOf(style, extras, box) {
   return null;
 }
 
-// CSS Backgrounds 3 §5.1：相邻圆角之和超出边长时按比例 f 同步缩放全部半径。
+// CSS Backgrounds 3 §5.1：相邻圆角之和超出边长时按同一全局因子 f 同步
+// 缩放全部半径（规范实现见 border-radius-geom.mjs，禁止逐角钳制）。
 function normalizeRadiiForBox(pairs, w, h) {
-  let f = 1;
-  const ratios = [
-    w / (pairs[0][0] + pairs[1][0]),
-    w / (pairs[3][0] + pairs[2][0]),
-    h / (pairs[0][1] + pairs[3][1]),
-    h / (pairs[1][1] + pairs[2][1]),
-  ];
-  for (const r of ratios) {
-    if (Number.isFinite(r) && r < f) f = r;
-  }
-  if (!(f > 0) || f === Infinity) return pairs;
-  return f < 1 ? pairs.map(([rx, ry]) => [rx * f, ry * f]) : pairs;
+  return scaleCornerRadiiForOverlap(pairs, w, h) || pairs;
 }
 
-// 未变换局部坐标系下的圆角矩形包含判定（调用方已完成半开边界判定）：四角椭圆方程。
+// 未变换局部坐标系下的圆角矩形包含判定（调用方已完成半开边界判定）：
+// 四角椭圆方程统一在规范模块 pointInRoundedRect（默认半开边界，与
+// 调用方既有矩形契约一致）；退化角（rx/ry 为 0）按尖角处理不除零。
 function roundedLocalContains(box, radii, px, py) {
-  const x0 = box.x;
-  const y0 = box.y;
-  const x1 = box.x + box.width;
-  const y1 = box.y + box.height;
-  let rx = radii[0][0];
-  let ry = radii[0][1];
-  if (rx > 0 && ry > 0 && px < x0 + rx && py < y0 + ry) {
-    const dx = (px - (x0 + rx)) / rx;
-    const dy = (py - (y0 + ry)) / ry;
-    return dx * dx + dy * dy <= 1;
-  }
-  rx = radii[1][0];
-  ry = radii[1][1];
-  if (rx > 0 && ry > 0 && px > x1 - rx && py < y0 + ry) {
-    const dx = (px - (x1 - rx)) / rx;
-    const dy = (py - (y0 + ry)) / ry;
-    return dx * dx + dy * dy <= 1;
-  }
-  rx = radii[2][0];
-  ry = radii[2][1];
-  if (rx > 0 && ry > 0 && px > x1 - rx && py > y1 - ry) {
-    const dx = (px - (x1 - rx)) / rx;
-    const dy = (py - (y1 - ry)) / ry;
-    return dx * dx + dy * dy <= 1;
-  }
-  rx = radii[3][0];
-  ry = radii[3][1];
-  if (rx > 0 && ry > 0 && px < x0 + rx && py > y1 - ry) {
-    const dx = (px - (x0 + rx)) / rx;
-    const dy = (py - (y1 - ry)) / ry;
-    return dx * dx + dy * dy <= 1;
-  }
-  return true;
+  return pointInRoundedRect(px, py, box, radii);
 }
 
 function isStyleRecordLike(style) {

@@ -27,6 +27,35 @@
  * - `transform` serializes the resolved 2D matrix as `matrix(a, b, c, d, e,
  *   f)`, or `none` when unset. Values the frozen 2D matrix cannot represent
  *   (for example a perspective list) return the declared text verbatim.
+ * - Visual paint shorthands serialize from the live cascaded resolver
+ *   result (structured side-table data first, the cascaded declaration text
+ *   only as a fallback): `box-shadow` / `text-shadow` are `none` only with
+ *   zero layers, otherwise a comma-separated `inset? offsetXpx offsetYpx
+ *   [blurPx [spreadPx]] color` list (`inset` first, blur/spread omitted when
+ *   zero and no later length follows, color from the shared `fmtColor`
+ *   serializer; text-shadow has no spread/inset). `filter` /
+ *   `backdrop-filter` are `none` when empty, otherwise the parsed function
+ *   chain space-separated (`blur(4px)`, `brightness(1.2)`, `%` arguments
+ *   normalized to unitless, `hue-rotate` in `deg`, `drop-shadow(...)` with
+ *   resolved px and color). `clip-path` is `none` when unset, otherwise the
+ *   structured polygon/inset/circle/ellipse shape (fill-rule, `round`
+ *   radii and `at` positions preserved; lengths keep their authored unit
+ *   except em/rem/calc(), which resolve to px).
+ * - `border` / `border-top` / `border-right` / `border-bottom` /
+ *   `border-left` and `outline` compose `<width> <style> <color>` from the
+ *   cascaded longhands (`border` requires uniform sides; per-side values
+ *   join only when every side shares them). The `border-color` /
+ *   `border-width` / `border-style` shorthands apply CSS 4-value
+ *   replication (1→all, 2→vertical/horizontal, 3→top, horizontal, bottom,
+ *   4→each side) token-by-token so a multi-token list never leaks verbatim
+ *   onto a single side, and each shorthand re-derives from `collapse4` of
+ *   its per-side longhands. A side whose computed border style is `none`
+ *   or `hidden` computes `border-*-width` to `0px` (CSS 2.1 computed
+ *   border-width rule). `outline-width` resolves
+ *   thin/medium/thick to px (`outline-style: none|hidden` forces `0px`,
+ *   mirroring Chrome), `outline-color` uses the shared color serializer
+ *   (`invert`/`currentcolor` preserved), and `outline-offset` resolves to
+ *   px. These properties are part of the indexable property list.
  * - Lengths backed by resolver slots serialize in px (em, rem and calc()
  *   already resolve to px in the StyleRecord; vw and vh resolve against the
  *   live viewport). Percentages stay percentages for box lengths because no
@@ -66,10 +95,14 @@ import {
   parseTransitionShorthand,
   parseTransitionLonghands,
   parseColor,
+  parseClipPath,
+  parseFilterList,
   parseLength,
   parseFontStyle,
+  parseShadowList,
   resolveLength,
   resolveVars,
+  splitValueTokens,
   serializeAnimationShorthand,
   serializeTransitionShorthand,
 } from '../air-style/values.mjs';
@@ -204,6 +237,11 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'border-bottom-style',
   'border-left-style',
   'border-style',
+  'border',
+  'border-top',
+  'border-right',
+  'border-bottom',
+  'border-left',
   'border-top-color',
   'border-right-color',
   'border-bottom-color',
@@ -281,6 +319,10 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'writing-mode',
   'text-shadow',
   'box-shadow',
+  'outline',
+  'outline-width',
+  'outline-style',
+  'outline-offset',
   'font-variant-numeric',
   'text-stroke-width',
   'text-stroke-color',
@@ -332,6 +374,11 @@ const INITIAL_VALUES = Object.freeze({
   'border-bottom-style': 'none',
   'border-left-style': 'none',
   'border-style': 'none',
+  border: '',
+  'border-top': '',
+  'border-right': '',
+  'border-bottom': '',
+  'border-left': '',
   'border-top-left-radius': '0px',
   'border-top-right-radius': '0px',
   'border-bottom-right-radius': '0px',
@@ -399,6 +446,11 @@ const INITIAL_VALUES = Object.freeze({
   'writing-mode': 'horizontal-tb',
   'text-shadow': 'none',
   'box-shadow': 'none',
+  outline: '',
+  'outline-width': '0px',
+  'outline-style': 'none',
+  'outline-color': 'rgb(0, 0, 0)',
+  'outline-offset': '0px',
   'font-variant-numeric': 'normal',
   'text-stroke-width': '0px',
   'table-layout': 'auto',
@@ -430,6 +482,173 @@ function fmtPx(value) {
 
 function fmtSeconds(value) {
   return `${fmtNum(value)}s`;
+}
+
+const BORDER_STYLE_ONLY_KEYWORDS = new Set([
+  'none', 'hidden', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset',
+]);
+
+function shadowLayerToCss(layer, isBox) {
+  if (!layer || typeof layer !== 'object') return null;
+  const parts = [];
+  if (isBox && layer.inset) parts.push('inset');
+  parts.push(fmtPx(layer.offsetX === undefined ? 0 : layer.offsetX));
+  parts.push(fmtPx(layer.offsetY === undefined ? 0 : layer.offsetY));
+  const blur = Number(layer.blur === undefined ? 0 : layer.blur);
+  const spread = isBox ? Number(layer.spread === undefined ? 0 : layer.spread) : 0;
+  if (spread !== 0) {
+    parts.push(fmtPx(blur));
+    parts.push(fmtPx(spread));
+  } else if (blur !== 0) {
+    parts.push(fmtPx(blur));
+  }
+  parts.push(fmtColor(layer.color));
+  return parts.join(' ');
+}
+
+function shadowListToCss(layers, isBox) {
+  if (!Array.isArray(layers) || layers.length === 0) return 'none';
+  const parts = layers.map((layer) => shadowLayerToCss(layer, isBox)).filter((part) => part !== null);
+  return parts.length > 0 ? parts.join(', ') : 'none';
+}
+
+function filterFunctionToCss(fn) {
+  if (!fn || typeof fn !== 'object') return null;
+  const type = typeof fn.type === 'string' ? fn.type.toLowerCase() : '';
+  if (type === 'url') {
+    return typeof fn.url === 'string' && fn.url !== '' ? `url(${fn.url})` : null;
+  }
+  if (type === 'blur') return `blur(${fmtPx(fn.value === undefined ? 0 : fn.value)})`;
+  if (type === 'hue-rotate') return `hue-rotate(${fmtNum(fn.value === undefined ? 0 : fn.value)}deg)`;
+  if (type === 'drop-shadow') {
+    const parts = [
+      fmtPx(fn.offsetX === undefined ? 0 : fn.offsetX),
+      fmtPx(fn.offsetY === undefined ? 0 : fn.offsetY),
+    ];
+    const blur = Number(fn.blur === undefined ? 0 : fn.blur);
+    if (blur !== 0) parts.push(fmtPx(blur));
+    parts.push(fmtColor(fn.color));
+    return `drop-shadow(${parts.join(' ')})`;
+  }
+  if (type === 'brightness' || type === 'contrast' || type === 'grayscale'
+    || type === 'invert' || type === 'opacity' || type === 'saturate' || type === 'sepia') {
+    return `${type}(${fmtNum(fn.value === undefined ? 1 : fn.value)})`;
+  }
+  if (typeof fn.name === 'string') {
+    const args = Array.isArray(fn.args) ? fn.args.join(', ') : String(fn.value !== undefined ? fn.value : '');
+    return `${fn.name}(${args})`;
+  }
+  return null;
+}
+
+function filterListToCss(fns) {
+  if (!Array.isArray(fns) || fns.length === 0) return 'none';
+  const parts = fns.map(filterFunctionToCss).filter((part) => part !== null);
+  return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
+function clipLengthToCss(item, lengthCtx) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.type === 'keyword') {
+    return typeof item.value === 'string' ? item.value : null;
+  }
+  if (item.type === 'length') {
+    const unit = typeof item.unit === 'string' ? item.unit.toLowerCase() : 'px';
+    if (unit === 'calc' && typeof item.expression === 'string') {
+      const px = lengthCtx ? resolveLength({ value: 0, unit: 'calc', expression: item.expression }, lengthCtx) : null;
+      return px === null || px === undefined ? item.expression : fmtPx(px);
+    }
+    if (unit === 'em' || unit === 'rem' || unit === 'vw' || unit === 'vh' || unit === 'ch') {
+      const px = lengthCtx ? resolveLength({ value: item.value, unit }, lengthCtx) : null;
+      return px === null || px === undefined ? `${fmtNum(item.value)}${unit}` : fmtPx(px);
+    }
+    if (unit === '%' || unit === 'px') return `${fmtNum(item.value)}${unit}`;
+    return `${fmtNum(item.value)}${unit}`;
+  }
+  if (item.type === 'offset') {
+    const off = clipLengthToCss(item.offset, lengthCtx);
+    return off === null ? null : `${String(item.keyword)} ${off}`;
+  }
+  return null;
+}
+
+function clipPositionToCss(position, lengthCtx) {
+  if (!position || typeof position !== 'object') return null;
+  const xText = clipLengthToCss(position.x, lengthCtx);
+  const yText = clipLengthToCss(position.y, lengthCtx);
+  if (xText === null || yText === null) return null;
+  if (xText === 'center' && yText === 'center') return null;
+  return `${xText} ${yText}`;
+}
+
+function clipPathToCss(shape, lengthCtx) {
+  if (!shape || typeof shape !== 'object') return 'none';
+  if (shape.type === 'polygon') {
+    if (!Array.isArray(shape.points) || shape.points.length < 3) return 'none';
+    const points = [];
+    for (const point of shape.points) {
+      const xText = clipLengthToCss(point && point.x, lengthCtx);
+      const yText = clipLengthToCss(point && point.y, lengthCtx);
+      if (xText === null || yText === null) return 'none';
+      points.push(`${xText} ${yText}`);
+    }
+    const fillRule = typeof shape.fillRule === 'string' && shape.fillRule !== '' ? shape.fillRule : 'nonzero';
+    const head = fillRule === 'evenodd' ? 'evenodd, ' : '';
+    return `polygon(${head}${points.join(', ')})`;
+  }
+  if (shape.type === 'inset') {
+    const top = clipLengthToCss(shape.top, lengthCtx);
+    const right = clipLengthToCss(shape.right, lengthCtx);
+    const bottom = clipLengthToCss(shape.bottom, lengthCtx);
+    const left = clipLengthToCss(shape.left, lengthCtx);
+    if (top === null || right === null || bottom === null || left === null) return 'none';
+    let text = `inset(${collapse4([top, right, bottom, left])}`;
+    if (shape.round && typeof shape.round === 'object') {
+      const horizontal = Array.isArray(shape.round.horizontal)
+        ? shape.round.horizontal.map((item) => clipLengthToCss(item, lengthCtx))
+        : null;
+      const vertical = Array.isArray(shape.round.vertical)
+        ? shape.round.vertical.map((item) => clipLengthToCss(item, lengthCtx))
+        : null;
+      if (horizontal && horizontal.every((item) => item !== null)) {
+        let roundText = ` round ${collapse4(horizontal)}`;
+        if (vertical && vertical.every((item) => item !== null)) {
+          roundText += ` / ${collapse4(vertical)}`;
+        }
+        text += roundText;
+      }
+    }
+    return `${text})`;
+  }
+  if (shape.type === 'circle') {
+    const radius = clipLengthToCss(shape.radius, lengthCtx);
+    if (radius === null) return 'none';
+    const position = clipPositionToCss(shape.position, lengthCtx);
+    const parts = [];
+    if (radius !== 'closest-side' && radius !== '') parts.push(radius);
+    if (position !== null) parts.push(`at ${position}`);
+    return `circle(${parts.join(' ')})`;
+  }
+  if (shape.type === 'ellipse') {
+    const radiusX = clipLengthToCss(shape.radiusX, lengthCtx);
+    const radiusY = clipLengthToCss(shape.radiusY, lengthCtx);
+    if (radiusX === null || radiusY === null) return 'none';
+    const position = clipPositionToCss(shape.position, lengthCtx);
+    const parts = [];
+    if (!(radiusX === 'closest-side' && radiusY === 'closest-side')) {
+      parts.push(radiusX, radiusY);
+    }
+    if (position !== null) parts.push(`at ${position}`);
+    return `ellipse(${parts.join(' ')})`;
+  }
+  return 'none';
+}
+
+function borderSideToCss(width, style, color) {
+  const w = width === undefined || width === null || width === '' ? '0px' : String(width);
+  const s = style === undefined || style === null || style === '' ? 'none' : String(style).toLowerCase();
+  const c = color === undefined || color === null || color === '' ? 'rgba(0, 0, 0, 0)' : String(color);
+  return `${w} ${s} ${c}`;
 }
 
 function fmtColor(color) {
@@ -488,6 +707,82 @@ function normalizePropName(input) {
   kebab = kebab.replace(/^-webkit-/, '').replace(/^-moz-/, '').replace(/^-ms-/, '').replace(/^-o-/, '');
   if (kebab === 'word-wrap') return 'overflow-wrap';
   return kebab;
+}
+
+const OUTLINE_STYLE_KEYWORDS = new Set([
+  'auto', 'none', 'hidden', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset',
+]);
+
+function parseOutlineShorthandText(raw, currentColor) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  const lowText = text.toLowerCase();
+  if (lowText === 'none') return { width: '0px', style: 'none', color: fmtColor(currentColor) };
+  if (lowText === 'initial' || lowText === 'unset' || lowText === 'revert' || lowText === 'revert-layer' || lowText === 'inherit') return null;
+  let tokens;
+  try {
+    tokens = splitValueTokens(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 3) return null;
+  let width = null;
+  let style = null;
+  let color = null;
+  for (const tok of tokens) {
+    const low = String(tok).toLowerCase();
+    if (OUTLINE_STYLE_KEYWORDS.has(low)) {
+      if (style !== null) return null;
+      style = low;
+      continue;
+    }
+    if (low === 'thin' || low === 'medium' || low === 'thick') {
+      if (width !== null) return null;
+      width = low;
+      continue;
+    }
+    if (low === 'currentcolor' || low === 'invert' || low === 'auto') {
+      if (color !== null) return null;
+      color = tok;
+      continue;
+    }
+    const parsedColor = parseColor(tok, currentColor);
+    if (parsedColor) {
+      if (color !== null) return null;
+      color = tok;
+      continue;
+    }
+    const len = parseLength(tok);
+    if (len && len.unit !== 'auto' && len.unit !== 'none' && len.unit !== '%') {
+      if (width !== null) return null;
+      width = tok;
+      continue;
+    }
+    return null;
+  }
+  return {
+    width: width === null ? 'medium' : width,
+    style: style === null ? 'none' : style,
+    color: color === null ? 'currentcolor' : color,
+  };
+}
+
+function replicateFourValues(values) {
+  if (!Array.isArray(values) || values.length < 1 || values.length > 4) return undefined;
+  const [a, b, c, d] = values;
+  if (values.length === 1) return [a, a, a, a];
+  if (values.length === 2) return [a, b, a, b];
+  if (values.length === 3) return [a, b, c, b];
+  return [a, b, c, d];
+}
+
+function borderKeywordWidthPx(keyword) {
+  const low = String(keyword || '').toLowerCase();
+  if (low === 'thin') return '1px';
+  if (low === 'medium') return '3px';
+  if (low === 'thick') return '5px';
+  return null;
 }
 
 function collapse4(values) {
@@ -1229,14 +1524,79 @@ function buildSnapshotValues(input) {
     const override = colorCss(prop);
     if (override !== undefined) values[prop] = override;
   }
-  const borderColorOverride = colorCss('border-color');
-  if (borderColorOverride !== undefined) {
-    values['border-top-color'] = borderColorOverride;
-    values['border-right-color'] = borderColorOverride;
-    values['border-bottom-color'] = borderColorOverride;
-    values['border-left-color'] = borderColorOverride;
-    values['border-color'] = borderColorOverride;
+  const borderSides = ['top', 'right', 'bottom', 'left'];
+  for (const side of borderSides) {
+    const styleProp = `border-${side}-style`;
+    const styleRaw = effTrim(styleProp);
+    if (styleRaw !== undefined) {
+      const lowStyle = styleRaw.toLowerCase().trim();
+      if (BORDER_STYLE_ONLY_KEYWORDS.has(lowStyle)) {
+        values[styleProp] = lowStyle;
+      } else if (lowStyle !== 'inherit' && lowStyle !== 'initial' && lowStyle !== 'unset') {
+        values[styleProp] = styleRaw;
+      }
+    }
   }
+  const borderStyleRawAll = effTrim('border-style');
+  if (borderStyleRawAll !== undefined) {
+    const lowAll = borderStyleRawAll.toLowerCase().trim();
+    if (!BORDER_STYLE_ONLY_KEYWORDS.has(lowAll) && lowAll !== 'inherit' && lowAll !== 'initial' && lowAll !== 'unset') {
+      let styleTokens = null;
+      try {
+        styleTokens = splitValueTokens(borderStyleRawAll);
+      } catch {
+        styleTokens = null;
+      }
+      const replicatedStyles = styleTokens
+        ? replicateFourValues(styleTokens.map((tok) => String(tok).toLowerCase().trim()))
+        : undefined;
+      if (replicatedStyles && replicatedStyles.every((tok) => BORDER_STYLE_ONLY_KEYWORDS.has(tok))) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-style`) === undefined) {
+            values[`border-${side}-style`] = replicatedStyles[index];
+          }
+        });
+      }
+    }
+  }
+  values['border-style'] = collapse4([
+    values['border-top-style'],
+    values['border-right-style'],
+    values['border-bottom-style'],
+    values['border-left-style'],
+  ]);
+  const borderColorRawAll = effTrim('border-color');
+  if (borderColorRawAll !== undefined) {
+    const lowColorAll = borderColorRawAll.toLowerCase().trim();
+    if (lowColorAll !== 'inherit' && lowColorAll !== 'initial' && lowColorAll !== 'unset') {
+      let colorTokens = null;
+      try {
+        colorTokens = splitValueTokens(borderColorRawAll);
+      } catch {
+        colorTokens = null;
+      }
+      const replicatedColors = colorTokens
+        ? replicateFourValues(colorTokens.map((tok) => {
+          if (String(tok).toLowerCase().trim() === 'currentcolor') return fmtColor(color);
+          const parsedTok = parseColor(tok, color);
+          return parsedTok ? fmtColor(parsedTok) : null;
+        }))
+        : undefined;
+      if (replicatedColors && replicatedColors.every((tok) => tok !== null)) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-color`) === undefined) {
+            values[`border-${side}-color`] = replicatedColors[index];
+          }
+        });
+      }
+    }
+  }
+  values['border-color'] = collapse4([
+    values['border-top-color'],
+    values['border-right-color'],
+    values['border-bottom-color'],
+    values['border-left-color'],
+  ]);
 
   for (const prop of [
     'background-image',
@@ -1485,22 +1845,10 @@ function buildSnapshotValues(input) {
     if (extras.objectFit) values['object-fit'] = String(extras.objectFit);
     if (extras.objectPosition) values['object-position'] = String(extras.objectPosition);
     if (extras.filter && extras.filter.length > 0) {
-      values.filter = extras.filter.map((fn) => {
-        if (fn && typeof fn.name === 'string') {
-          const args = Array.isArray(fn.args) ? fn.args.join(', ') : String(fn.value !== undefined ? fn.value : '');
-          return `${fn.name}(${args})`;
-        }
-        return String(fn);
-      }).join(' ');
+      values.filter = filterListToCss(extras.filter);
     }
     if (extras.backdropFilter && extras.backdropFilter.length > 0) {
-      values['backdrop-filter'] = extras.backdropFilter.map((fn) => {
-        if (fn && typeof fn.name === 'string') {
-          const args = Array.isArray(fn.args) ? fn.args.join(', ') : String(fn.value !== undefined ? fn.value : '');
-          return `${fn.name}(${args})`;
-        }
-        return String(fn);
-      }).join(' ');
+      values['backdrop-filter'] = filterListToCss(extras.backdropFilter);
     }
     if (extras.fontVariantNumeric) {
       const fvn = extras.fontVariantNumeric;
@@ -1548,14 +1896,155 @@ function buildSnapshotValues(input) {
     values['text-stroke-color'] = fmtColor(entry.textStroke.color);
   }
 
-  const filterRaw = effTrim('filter');
-  if (filterRaw !== undefined) values.filter = filterRaw;
-  const backdropRaw = effTrim('backdrop-filter');
-  if (backdropRaw !== undefined && backdropRaw.toLowerCase() !== 'none') {
-    values['backdrop-filter'] = backdropRaw;
-  }
+  const visualLengthCtx = {
+    parentFontSize: fontSize,
+    rootFontSize,
+    viewport,
+    percentBase: viewport && viewport.width,
+  };
+  const visualFilterOpts = { currentColor: color, lengthCtx: visualLengthCtx };
+  const extrasNow = entry && entry.boxExtras && typeof entry.boxExtras === 'object' ? entry.boxExtras : null;
+  const pickShadowLayers = (isBox) => {
+    if (isBox && Array.isArray(entry && entry.boxShadow)) return entry.boxShadow;
+    if (!isBox && Array.isArray(entry && entry.textShadow)) return entry.textShadow;
+    if (extrasNow) {
+      const fromExtras = isBox ? extrasNow.boxShadow : extrasNow.textShadow;
+      if (Array.isArray(fromExtras)) return fromExtras;
+    }
+    return null;
+  };
+  const serializeShadowProp = (prop, isBox) => {
+    const layers = pickShadowLayers(isBox);
+    const raw = effTrim(prop);
+    const low = raw !== undefined ? raw.toLowerCase().trim() : '';
+    if (Array.isArray(layers)) {
+      if (layers.length === 0) {
+        if (raw !== undefined && low !== 'none' && low !== 'initial' && low !== 'unset' && low !== 'revert' && low !== 'revert-layer') {
+          const parsed = parseShadowList(raw, { currentColor: color, lengthCtx: visualLengthCtx });
+          if (parsed && parsed.length > 0) return shadowListToCss(parsed, isBox);
+        }
+        return 'none';
+      }
+      return shadowListToCss(layers, isBox);
+    }
+    if (raw === undefined) return 'none';
+    if (low === 'none' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') return 'none';
+    const parsed = parseShadowList(raw, { currentColor: color, lengthCtx: visualLengthCtx });
+    if (parsed) return shadowListToCss(parsed, isBox);
+    return raw;
+  };
+  values['box-shadow'] = serializeShadowProp('box-shadow', true);
+  values['text-shadow'] = serializeShadowProp('text-shadow', false);
+
+  const serializeFilterProp = (prop, extrasList) => {
+    const raw = effTrim(prop);
+    if (Array.isArray(extrasList) && extrasList.length > 0) {
+      return filterListToCss(extrasList);
+    }
+    if (raw === undefined) return 'none';
+    const low = raw.toLowerCase().trim();
+    if (low === 'none' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') return 'none';
+    const parsed = parseFilterList(raw, visualFilterOpts);
+    if (parsed) return filterListToCss(parsed);
+    return raw;
+  };
+  values.filter = serializeFilterProp('filter', extrasNow ? extrasNow.filter : null);
+  values['backdrop-filter'] = serializeFilterProp('backdrop-filter', extrasNow ? extrasNow.backdropFilter : null);
+
+  const clipShapeFromExtras = extrasNow && extrasNow.clipPath && typeof extrasNow.clipPath === 'object'
+    ? extrasNow.clipPath
+    : null;
   const clipPathRaw = effTrim('clip-path');
-  if (clipPathRaw !== undefined) values['clip-path'] = clipPathRaw;
+  if (clipShapeFromExtras) {
+    values['clip-path'] = clipPathToCss(clipShapeFromExtras, visualLengthCtx);
+  } else if (clipPathRaw !== undefined) {
+    const lowClip = clipPathRaw.toLowerCase().trim();
+    if (lowClip === 'none' || lowClip === 'initial' || lowClip === 'unset' || lowClip === 'revert' || lowClip === 'revert-layer') {
+      values['clip-path'] = 'none';
+    } else {
+      const parsedClip = parseClipPath(clipPathRaw);
+      values['clip-path'] = parsedClip ? clipPathToCss(parsedClip, visualLengthCtx) : clipPathRaw;
+    }
+  } else {
+    values['clip-path'] = 'none';
+  }
+
+  const outlineRaw = effTrim('outline');
+  const outlineFromShorthand = outlineRaw !== undefined ? parseOutlineShorthandText(outlineRaw, color) : null;
+  const outlineStyleRaw = effTrim('outline-style');
+  let outlineStyle;
+  if (outlineStyleRaw !== undefined) {
+    const lowStyle = outlineStyleRaw.toLowerCase().trim();
+    outlineStyle = BORDER_STYLE_ONLY_KEYWORDS.has(lowStyle) || lowStyle === 'auto' ? lowStyle : outlineStyleRaw;
+  } else if (outlineFromShorthand) {
+    outlineStyle = outlineFromShorthand.style;
+  } else {
+    outlineStyle = 'none';
+  }
+  values['outline-style'] = outlineStyle;
+  const outlineStyleIsNone = outlineStyle === 'none' || outlineStyle === 'hidden';
+  const outlineWidthRaw = effTrim('outline-width');
+  if (outlineStyleIsNone) {
+    values['outline-width'] = '0px';
+  } else if (outlineWidthRaw === undefined) {
+    if (outlineFromShorthand) {
+      const kwShortWidth = borderKeywordWidthPx(outlineFromShorthand.width);
+      if (kwShortWidth !== null) {
+        values['outline-width'] = kwShortWidth;
+      } else {
+        const shortLen = parseLength(outlineFromShorthand.width);
+        if (shortLen && outlineFromShorthand.width.toLowerCase().trim() !== 'medium') {
+          const pxShort = resolveLength(shortLen, visualLengthCtx);
+          values['outline-width'] = pxShort === null ? outlineFromShorthand.width : fmtPx(pxShort);
+        } else {
+          values['outline-width'] = '3px';
+        }
+      }
+    } else {
+      values['outline-width'] = '3px';
+    }
+  } else {
+    const kwWidth = borderKeywordWidthPx(outlineWidthRaw);
+    if (kwWidth !== null) {
+      values['outline-width'] = kwWidth;
+    } else {
+      const resolvedWidth = resolveDeclaredLengthPx('outline-width');
+      values['outline-width'] = resolvedWidth !== undefined ? resolvedWidth : outlineWidthRaw;
+    }
+  }
+  const outlineColorRaw = effTrim('outline-color');
+  const effectiveOutlineColorRaw = outlineColorRaw !== undefined
+    ? outlineColorRaw
+    : (outlineFromShorthand ? outlineFromShorthand.color : undefined);
+  if (effectiveOutlineColorRaw === undefined) {
+    values['outline-color'] = outlineStyleRaw !== undefined ? fmtColor(color) : 'rgb(0, 0, 0)';
+  } else {
+    const lowOutlineColor = effectiveOutlineColorRaw.toLowerCase().trim();
+    if (lowOutlineColor === 'invert' || lowOutlineColor === 'auto') {
+      values['outline-color'] = lowOutlineColor;
+    } else if (lowOutlineColor === 'currentcolor') {
+      values['outline-color'] = fmtColor(color);
+    } else if (lowOutlineColor === 'initial' || lowOutlineColor === 'unset' || lowOutlineColor === 'revert' || lowOutlineColor === 'revert-layer') {
+      values['outline-color'] = fmtColor(color);
+    } else {
+      const parsedOutlineColor = parseColor(effectiveOutlineColorRaw, color);
+      values['outline-color'] = parsedOutlineColor ? fmtColor(parsedOutlineColor) : effectiveOutlineColorRaw;
+    }
+  }
+  const outlineOffsetRaw = effTrim('outline-offset');
+  if (outlineOffsetRaw === undefined) {
+    values['outline-offset'] = '0px';
+  } else {
+    const resolvedOffset = resolveDeclaredLengthPx('outline-offset');
+    values['outline-offset'] = resolvedOffset !== undefined ? resolvedOffset : outlineOffsetRaw;
+  }
+  if (outlineRaw !== undefined && outlineRaw.toLowerCase().trim() === 'none') {
+    values['outline-style'] = 'none';
+    values['outline-width'] = '0px';
+  }
+  values.outline = outlineStyle === 'none' || outlineStyle === 'hidden'
+    ? ''
+    : `${values['outline-width']} ${outlineStyle} ${values['outline-color']}`;
   const objectFitRaw = effTrim('object-fit');
   if (objectFitRaw !== undefined) values['object-fit'] = objectFitRaw;
   const objectPositionRaw = effTrim('object-position');
@@ -1590,13 +2079,118 @@ function buildSnapshotValues(input) {
     if (resolved !== undefined) values[prop] = resolved;
   }
 
+  for (const side of borderSides) {
+    const widthProp = `border-${side}-width`;
+    const widthRaw = effTrim(widthProp);
+    if (widthRaw !== undefined) {
+      const kwSideWidth = borderKeywordWidthPx(widthRaw);
+      if (kwSideWidth !== null && values[widthProp] !== kwSideWidth) {
+        // Slot values already resolve thin/medium/thick; keep the explicit
+        // declaration authoritative when a side-table value disagrees.
+        const resolvedSideWidth = resolveDeclaredLengthPx(widthProp);
+        if (resolvedSideWidth !== undefined && resolvedSideWidth !== widthRaw.toLowerCase()) {
+          values[widthProp] = resolvedSideWidth;
+        } else if (kwSideWidth !== null) {
+          values[widthProp] = kwSideWidth;
+        }
+      }
+    }
+  }
+  const borderWidthRawAll = effTrim('border-width');
+  if (borderWidthRawAll !== undefined) {
+    const lowWidthAll = borderWidthRawAll.toLowerCase().trim();
+    if (lowWidthAll !== 'inherit' && lowWidthAll !== 'initial' && lowWidthAll !== 'unset') {
+      let widthTokens = null;
+      try {
+        widthTokens = splitValueTokens(borderWidthRawAll);
+      } catch {
+        widthTokens = null;
+      }
+      const replicatedWidths = widthTokens
+        ? replicateFourValues(widthTokens.map((tok) => {
+          const kwTok = borderKeywordWidthPx(tok);
+          if (kwTok !== null) return kwTok;
+          const lenTok = parseLength(tok);
+          if (!lenTok || lenTok.unit === '%' || lenTok.unit === 'auto' || lenTok.unit === 'none') return null;
+          const pxTok = resolveLength(lenTok, visualLengthCtx);
+          return pxTok === null ? null : fmtPx(pxTok);
+        }))
+        : undefined;
+      if (replicatedWidths && replicatedWidths.every((tok) => tok !== null)) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-width`) === undefined) {
+            values[`border-${side}-width`] = replicatedWidths[index];
+          }
+        });
+      }
+    }
+  }
+  // CSS 2.1 computed border-width: `border: none` (and any side whose
+  // style longhand was explicitly declared none/hidden) computes its
+  // width to 0px. A side that merely kept the initial `none` style while
+  // declaring only a width (e.g. `border-left-width: 2px` alone) keeps
+  // that width — the host's box-size consumers subtract declared border
+  // widths regardless of style, and Chrome's used-value path agrees.
+  const borderNoneAlone = (effTrim('border') || '').toLowerCase().trim() === 'none';
+  for (const side of borderSides) {
+    const sideStyle = String(values[`border-${side}-style`] || '').toLowerCase().trim();
+    const sideStyleDeclared = effTrim(`border-${side}-style`) !== undefined
+      || effTrim('border-style') !== undefined
+      || effTrim('border') !== undefined;
+    if ((sideStyle === 'none' || sideStyle === 'hidden') && (borderNoneAlone || sideStyleDeclared)) {
+      values[`border-${side}-width`] = '0px';
+    }
+  }
+  values['border-width'] = collapse4([
+    values['border-top-width'],
+    values['border-right-width'],
+    values['border-bottom-width'],
+    values['border-left-width'],
+  ]);
+  values['border-top'] = borderSideToCss(
+    values['border-top-width'],
+    values['border-top-style'],
+    values['border-top-color'],
+  );
+  values['border-right'] = borderSideToCss(
+    values['border-right-width'],
+    values['border-right-style'],
+    values['border-right-color'],
+  );
+  values['border-bottom'] = borderSideToCss(
+    values['border-bottom-width'],
+    values['border-bottom-style'],
+    values['border-bottom-color'],
+  );
+  values['border-left'] = borderSideToCss(
+    values['border-left-width'],
+    values['border-left-style'],
+    values['border-left-color'],
+  );
+  values.border = (
+    values['border-top-width'] === values['border-right-width']
+    && values['border-top-width'] === values['border-bottom-width']
+    && values['border-top-width'] === values['border-left-width']
+    && values['border-top-style'] === values['border-right-style']
+    && values['border-top-style'] === values['border-bottom-style']
+    && values['border-top-style'] === values['border-left-style']
+    && values['border-top-color'] === values['border-right-color']
+    && values['border-top-color'] === values['border-bottom-color']
+    && values['border-top-color'] === values['border-left-color']
+  ) ? values['border-top'] : '';
+
   for (const prop of COMPUTED_STYLE_PROPERTIES) {
     if (values[prop] === undefined) {
       values[prop] = INITIAL_VALUES[prop] !== undefined ? INITIAL_VALUES[prop] : '';
     }
   }
   if (values['border-color'] === undefined || values['border-color'] === '') {
-    values['border-color'] = values['border-top-color'] || '';
+    values['border-color'] = collapse4([
+      values['border-top-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-right-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-bottom-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-left-color'] || 'rgba(0, 0, 0, 0)',
+    ]);
   }
   if (values['border-style'] === undefined || values['border-style'] === '') {
     values['border-style'] = values['border-top-style'] || 'none';

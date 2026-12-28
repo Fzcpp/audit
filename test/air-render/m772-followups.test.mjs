@@ -46,11 +46,17 @@ test('M772 parseColor: CSS named colors resolve; currentColor and unknown names 
   closeArray(parseColor('transparent'), [0, 0, 0, 0], 1e-9, 'transparent keyword');
   assert.throws(() => parseColor('currentColor'), TypeError, 'currentColor has no resolvable value in a bare spec');
   assert.throws(() => parseColor('not-a-color'), TypeError, 'unknown bare names keep the TypeError contract');
+  // M1446: names outside the canonical air-style table (aliceblue, the
+  // grey spellings, ...) now throw TypeError — one source of truth wins.
+  assert.throws(() => parseColor('aliceblue'), TypeError, 'M1446: aliceblue outside canonical table throws');
+  assert.throws(() => parseColor('dimgrey'), TypeError, 'M1446: dimgrey outside canonical table throws');
+  assert.throws(() => parseColor('slategrey'), TypeError, 'M1446: slategrey outside canonical table throws');
 });
 
 test('M772 named-color parity: every name air-style knows resolves identically in air-render', () => {
-  // air-style NAMED_COLORS is a 47-name common subset; air-render carries the
-  // full 148-name CSS Color 4 set. Every shared name must agree exactly.
+  // M1446: the canonical air-style NAMED_COLORS is the single source of
+  // truth (a 47-name common subset incl. transparent); air-render delegates
+  // to it, so every name it knows must agree exactly.
   const shared = ['transparent', 'black', 'white', 'red', 'green', 'lime', 'blue', 'yellow',
     'cyan', 'aqua', 'magenta', 'fuchsia', 'gray', 'grey', 'silver', 'maroon', 'olive', 'teal',
     'navy', 'purple', 'orange', 'gold', 'pink', 'brown', 'indigo', 'violet', 'coral', 'tomato',
@@ -62,11 +68,8 @@ test('M772 named-color parity: every name air-style knows resolves identically i
     assert.ok(style, `air-style knows ${name}`);
     closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `parity ${name}`);
   }
-  // Names only the full CSS set carries still resolve here (air-style's
-  // table lacks the dim/slate grey spellings and most of the 148).
-  closeArray(parseColor('aliceblue'), [240 / 255, 248 / 255, 1, 1], 1e-9, 'aliceblue (air-render only)');
-  closeArray(parseColor('dimgrey'), [105 / 255, 105 / 255, 105 / 255, 1], 1e-9, 'dimgrey (air-render only)');
-  closeArray(parseColor('slategrey'), [112 / 255, 128 / 255, 144 / 255, 1], 1e-9, 'slategrey (air-render only)');
+  // M1446: the former air-render-only names now follow the canonical
+  // table exactly (null there -> TypeError here; see the test above).
 });
 
 test('M772 shadow normalizers: named colors paint their own color; currentColor degrades to opaque black', () => {

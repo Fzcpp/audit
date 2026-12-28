@@ -10,7 +10,7 @@ import {
 } from '../../src/air-canvas-host/index.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
 import { VirtualDocument } from '../../src/air-vnode/document.mjs';
-import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   GL,
   createMockGL,
@@ -284,14 +284,14 @@ test('P2-3 stale external texId with released manager entry never throws raw Err
   );
 });
 
-test('P2-4 buildQuadInstance normalizes partial aPosSize/instance options into a 40-float Float32Array', () => {
+test('P2-4 buildQuadInstance normalizes partial aPosSize/instance options into a 44-float Float32Array', () => {
   const gl = createMockGL();
   const presenter = createCanvasTexturePresenter({ gl });
   presenter.upload(createFakeHostCanvas(100, 50), { frameId: 1 });
 
   const onlyPos = presenter.buildQuadInstance({ aPosSize: [1, 2, 3, 4] });
   assert.ok(onlyPos instanceof Float32Array);
-  assert.equal(onlyPos.length, 40);
+  assert.equal(onlyPos.length, INSTANCE_STRIDE_FLOATS);
   assert.deepEqual(Array.from(onlyPos.slice(0, 4)), [1, 2, 3, 4]);
   assert.deepEqual(Array.from(onlyPos.slice(4, 8)), [1, 0, 0, 1], 'aMatLoc1 default');
   assert.deepEqual(Array.from(onlyPos.slice(16, 20)), [1, 1, 1, 1], 'aColor default');
@@ -303,7 +303,7 @@ test('P2-4 buildQuadInstance normalizes partial aPosSize/instance options into a
 
   const withEmptyInstance = presenter.buildQuadInstance({ aPosSize: [5, 6, 7, 8], instance: {} });
   assert.ok(withEmptyInstance instanceof Float32Array);
-  assert.equal(withEmptyInstance.length, 40);
+  assert.equal(withEmptyInstance.length, INSTANCE_STRIDE_FLOATS);
   assert.deepEqual(Array.from(withEmptyInstance.slice(0, 4)), [5, 6, 7, 8]);
 
   const partialFields = presenter.buildQuadInstance({
@@ -317,14 +317,14 @@ test('P2-4 buildQuadInstance normalizes partial aPosSize/instance options into a
 
   const instanceOnly = presenter.buildQuadInstance({ instance: { aPosSize: [9, 8, 7, 6], aParams: [RENDER_KIND.TEXTURE_QUAD, 3, -1, 16] } });
   assert.ok(instanceOnly instanceof Float32Array);
-  assert.equal(instanceOnly.length, 40);
+  assert.equal(instanceOnly.length, INSTANCE_STRIDE_FLOATS);
   assert.deepEqual(Array.from(instanceOnly.slice(0, 4)), [9, 8, 7, 6]);
   assert.deepEqual(Array.from(instanceOnly.slice(20, 24)), [RENDER_KIND.TEXTURE_QUAD, 3, -1, 16]);
 
-  // Existing overloads still return 40-float Float32Array.
-  assert.equal(presenter.buildQuadInstance([1, 2, 3, 4]).length, 40);
-  assert.equal(presenter.buildQuadInstance({ x: 1, y: 2, width: 3, height: 4 }).length, 40);
-  assert.equal(presenter.buildQuadInstance().length, 40);
+  // Existing overloads still return stride-length Float32Array.
+  assert.equal(presenter.buildQuadInstance([1, 2, 3, 4]).length, INSTANCE_STRIDE_FLOATS);
+  assert.equal(presenter.buildQuadInstance({ x: 1, y: 2, width: 3, height: 4 }).length, INSTANCE_STRIDE_FLOATS);
+  assert.equal(presenter.buildQuadInstance().length, INSTANCE_STRIDE_FLOATS);
 });
 
 test('P2-5 draw wraps drawFn, drawTextureQuad, compositeLayer and non-Error throws into DRAW_FAILED with cause and records error', () => {

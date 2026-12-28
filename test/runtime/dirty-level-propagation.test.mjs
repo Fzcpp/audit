@@ -10,10 +10,10 @@ import {
   createDirtyTracker,
 } from '../../src/runtime/dirty.mjs';
 import {
+  DIRTY_CLASS_MASK,
   DIRTY_LEVEL as CANONICAL_DIRTY_LEVEL,
-  DIRTY_MASK,
   levelToMask,
-} from '../../src/contracts/dirty.mjs';
+} from '../../src/air-contracts/vnode-contract.mjs';
 import {
   DIRTY_LEVEL as SCHEDULER_DIRTY_LEVEL,
   createLayoutScheduler,
@@ -91,10 +91,10 @@ test('exported dirty channels are distinct bit flags matching contracts DIRTY_MA
   assert.equal(DIRTY_LAYOUT & DIRTY_GEOM, 0);
   assert.equal(DIRTY_LAYOUT & DIRTY_FIELD, 0);
   assert.equal(DIRTY_GEOM & DIRTY_FIELD, 0);
-  assert.equal(DIRTY_MASK.LAYOUT, DIRTY_LAYOUT);
-  assert.equal(DIRTY_MASK.GEOM, DIRTY_GEOM);
-  assert.equal(DIRTY_MASK.FIELD, DIRTY_FIELD);
-  assert.equal(DIRTY_MASK.ALL, DIRTY_ALL);
+  assert.equal(DIRTY_CLASS_MASK.LAYOUT, DIRTY_LAYOUT);
+  assert.equal(DIRTY_CLASS_MASK.GEOM, DIRTY_GEOM);
+  assert.equal(DIRTY_CLASS_MASK.FIELD, DIRTY_FIELD);
+  assert.equal(DIRTY_CLASS_MASK.ALL, DIRTY_ALL);
   assert.equal(levelToMask(CANONICAL_DIRTY_LEVEL.CLEAN), 0);
   assert.equal(levelToMask(CANONICAL_DIRTY_LEVEL.FIELD), DIRTY_FIELD);
   assert.equal(levelToMask(CANONICAL_DIRTY_LEVEL.GEOM), DIRTY_GEOM);

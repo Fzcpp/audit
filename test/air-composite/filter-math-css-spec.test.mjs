@@ -283,14 +283,14 @@ test('M1028 amount parsing: % and bare numbers are interchangeable at every entr
   assert.equal(r.opacity, 0.5);
   assert.equal(r.supported, true);
 
-  // CSS parser rejects negative brightness/contrast/saturate (invalid value),
-  // while the direct API clamps them (generative robustness):
-  for (const bad of ['brightness(-1)', 'contrast(-1)', 'saturate(-1)']) {
-    assert.equal(parseCssFilter(bad).supported, false, `${bad} unsupported in CSS parser`);
+  // CSS Filter Effects 1 §6.1 forbids negative values for every
+  // <number-percentage> filter function (canonical parseFilterList rejects the
+  // whole chain), while the direct filterMatrixFor API clamps them:
+  for (const bad of ['brightness(-1)', 'contrast(-1)', 'saturate(-1)', 'grayscale(-0.5)', 'sepia(-1)', 'invert(-1)', 'opacity(-0.5)']) {
+    const parsed = parseCssFilter(bad);
+    assert.equal(parsed.supported, false, `${bad} unsupported in CSS parser`);
+    assert.ok(parsed.unsupported.includes(bad.slice(0, bad.indexOf('('))), `${bad} reported unsupported`);
   }
-  // ...and clamps negative unit amounts instead of rejecting:
-  assert.equal(parseCssFilter('grayscale(-0.5)').grayscale, 0);
-  assert.equal(parseCssFilter('grayscale(-0.5)').supported, true);
 });
 
 test('M1028 chain order: leftmost function applies first (stepwise, clamp after every step)', () => {

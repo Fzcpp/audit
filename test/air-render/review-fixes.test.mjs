@@ -1023,7 +1023,7 @@ test('P2-6 RenderBatcher copies typed-array views via subarray set without mutat
   assert.equal(res.instanceCount, 4);
   assert.equal(res.instances[0], 100);
   assert.equal(res.instances[3 * INSTANCE_STRIDE_FLOATS], 103);
-  assert.equal(sub.byteOffset, 3 * 160);
+  assert.equal(sub.byteOffset, 3 * INSTANCE_STRIDE_FLOATS * Float32Array.BYTES_PER_ELEMENT);
   assert.equal(backing[0], 0);
 });
 

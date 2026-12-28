@@ -1935,6 +1935,8 @@ export function createCanvasTexturePresenter(options = {}) {
     const color = Array.isArray(opts.color) || ArrayBuffer.isView(opts.color) ? opts.color : [1, 1, 1, opts.opacity !== undefined ? opts.opacity : 1];
     const clipRect = Array.isArray(opts.clipRect) || ArrayBuffer.isView(opts.clipRect) ? opts.clipRect : [-1, -1, -1, -1];
     const radius = Array.isArray(opts.radius) || ArrayBuffer.isView(opts.radius) ? opts.radius : [0, 0, 0, 0];
+    const radiusYRaw = opts.radiusY !== undefined ? opts.radiusY : opts.aRadiusY;
+    const radiusY = Array.isArray(radiusYRaw) || ArrayBuffer.isView(radiusYRaw) ? radiusYRaw : radius;
     const texId = opts.texId !== undefined ? opts.texId : (entry ? getLiveTexIdForEntry(entry, false) : null);
 
     return {
@@ -1942,6 +1944,7 @@ export function createCanvasTexturePresenter(options = {}) {
       aMatLoc1: [1, 0, 0, 1],
       aMatLoc2: [0, 0, 0, 0],
       aRadius: [radius[0] || 0, radius[1] || 0, radius[2] || 0, radius[3] || 0],
+      aRadiusY: [radiusY[0] || 0, radiusY[1] || 0, radiusY[2] || 0, radiusY[3] || 0],
       aColor: [color[0], color[1], color[2], color[3]],
       aParams: [
         opts.kind !== undefined ? opts.kind : RENDER_KIND.TEXTURE_QUAD,
@@ -1958,7 +1961,9 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function applyQuadFieldOverrides(fields, source) {
     if (!isObjectLike(source)) return;
-    for (const name of ['aPosSize', 'aMatLoc1', 'aMatLoc2', 'aRadius', 'aColor', 'aParams', 'aExtra', 'aBorderColor', 'aClipRect', 'aUVRect']) {
+    let radiusOverridden = false;
+    let radiusYExplicit = false;
+    for (const name of ['aPosSize', 'aMatLoc1', 'aMatLoc2', 'aRadius', 'aRadiusY', 'aColor', 'aParams', 'aExtra', 'aBorderColor', 'aClipRect', 'aUVRect']) {
       const v = source[name];
       if (Array.isArray(v) || ArrayBuffer.isView(v)) {
         const merged = fields[name].slice();
@@ -1966,7 +1971,14 @@ export function createCanvasTexturePresenter(options = {}) {
           if (v[i] !== undefined) merged[i] = v[i];
         }
         fields[name] = merged;
+        if (name === 'aRadius') radiusOverridden = true;
+        if (name === 'aRadiusY') radiusYExplicit = true;
       }
+    }
+    // M1492: an explicit aRadius override mirrors into aRadiusY unless the
+    // same source also supplies aRadiusY explicitly (then both apply cleanly).
+    if (radiusOverridden && !radiusYExplicit) {
+      fields.aRadiusY = fields.aRadius.slice();
     }
   }
 

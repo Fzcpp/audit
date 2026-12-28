@@ -46,17 +46,19 @@
  *   - `getTableStyle(node)` (M870): normalizes the resolver's `tableStyle`
  *     side record (M858 shape: `tableLayout` / `borderCollapse` /
  *     `borderSpacing` / `captionSide` / `emptyCells`) into the raw keyword
- *     object the air-layout `getTableStyle` hook consumes. A purpose-built
+ *     object the air-layout `getTableStyle` hook consumes. Keyword and
+ *     border-spacing grammar delegate to the canonical air-style/table-style.mjs
+ *     parsers (M1494); border-spacing tokens are emitted lowercased. A purpose-built
  *     `resolver.getTableStyle(node, { viewport })` accessor wins when
  *     present; otherwise the record is read from the cached side entry's
  *     `tableStyle` / `boxExtras` table fields (authored spelling
  *     `border-spacing` / `table-layout` tolerated on the side channel),
  *     resolving lazily through `resolveNode` when needed. Values outside
- *     the contract keyword sets / border-spacing grammar (CSS-wide
- *     keywords included) are dropped per field; an all-empty record yields
- *     `undefined` ("no declaration"). The hook is only exposed when the
- *     resolver can actually answer (accessor or side-entry lookup),
- *     keeping legacy hook shapes unchanged otherwise.
+ *     the canonical table-style grammar (CSS-wide keywords included) are
+ *     dropped per field; an all-empty record yields `undefined` ("no
+ *     declaration"). The hook is only exposed when the resolver can
+ *     actually answer (accessor or side-entry lookup), keeping legacy hook
+ *     shapes unchanged otherwise.
  *   - `getTableSpan(node)` (M870): derives `{ colSpan, rowSpan }` for table
  *     cells from the node's own `colSpan` / `rowSpan` IDL reflections
  *     (M856, themselves reflections of the `colspan` / `rowspan` content
@@ -161,12 +163,19 @@
  * omits the resolver-backed pseudo hooks entirely while still injecting `getMarginAuto`.
  *
  * Conversion limits (documented, fail-safe):
+ *   - Grid tracks are serialized back to canonical CSS track strings because air-layout's
+ *     `getGridStyle` consumes raw CSS declaration objects (structured `{ type }` track objects
+ *     are ignored by its parser). Units are validated through values.mjs `parseLength` and
+ *     numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
+ *     `values.mjs parseGridTrackList` emits (M1494).
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
  *     in the serialized track-list string only for line names; air-layout ignores line names and
  *     treats unknown line tokens as `auto`.
  *   - `calc()` tracks are evaluated with `evaluateCalc` (own font-size / root font-size / viewport)
  *     only when the expression contains no `%` (percentage base is the container content box,
  *     unavailable at serialization time); any `%` or unparsable expression degrades to `auto`.
+ *     `fit-content(<invalid>)` and malformed `minmax()` inputs also degrade to `auto` instead of
+ *     emitting unparsable CSS.
  *   - `StyleResolver#getGridStyle` alignment keywords outside air-layout's supported set (for
  *     example two-word `first baseline`) degrade to air-layout's fallback alignment.
  *
@@ -174,13 +183,25 @@
  */
 
 import {
+  OVERFLOW_WRAP_KEYWORDS as CANONICAL_OVERFLOW_WRAP_KEYWORDS,
+  WHITE_SPACE_KEYWORDS as CANONICAL_WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS as CANONICAL_WORD_BREAK_KEYWORDS,
   evaluateCalc,
   expandShorthand,
   isShorthand,
+  parseFontStyle,
   parseLength,
+  parseTextOverflow,
   resolveVars,
   shorthandLonghands,
 } from '../air-style/values.mjs';
+import {
+  parseBorderCollapse,
+  parseBorderSpacing,
+  parseCaptionSide,
+  parseEmptyCells,
+  parseTableLayout,
+} from '../air-style/table-style.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
@@ -199,7 +220,38 @@ function finite(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-const TRACK_UNITS = new Set(['px', '%', 'em', 'rem', 'vw', 'vh']);
+// Format a non-negative finite CSS number without exponent notation. The
+// canonical values.mjs `fr` grammar and air-layout's track parser accept only
+// plain decimal literals, so `String(1e-7)` ("1e-7") would fail to re-parse.
+function formatTrackNumber(value) {
+  if (!Number.isFinite(value) || value < 0) return null;
+  const normalized = value === 0 ? 0 : value;
+  const text = String(normalized);
+  if (!/[eE]/.test(text)) return text;
+  const match = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(text);
+  if (!match) return null;
+  const intPart = match[2];
+  const fraction = match[3] || '';
+  const exponent = Number(match[4]);
+  if (!Number.isFinite(exponent)) return null;
+  const digits = intPart + fraction;
+  const point = intPart.length + exponent;
+  let expanded;
+  if (point <= 0) expanded = `0.${'0'.repeat(-point)}${digits}`;
+  else if (point >= digits.length) expanded = `${digits}${'0'.repeat(point - digits.length)}`;
+  else expanded = `${digits.slice(0, point)}.${digits.slice(point)}`;
+  expanded = expanded.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return match[1] === '-' ? `-${expanded}` : expanded;
+}
+
+// Validate a track length unit through the canonical values.mjs `parseLength`
+// unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list.
+function canonicalTrackUnit(unit) {
+  if (typeof unit !== 'string') return null;
+  const lower = unit.toLowerCase();
+  const probe = parseLength(`1${lower}`);
+  return probe && probe.unit === lower ? lower : null;
+}
 
 function calcContextFor(context) {
   if (!context || typeof context !== 'object') return null;
@@ -227,18 +279,28 @@ function serializeLengthTrack(track, context) {
     if (!calc) return 'auto';
     const evaluated = evaluateCalc(expression, calc);
     if (!evaluated || !finite(evaluated.value)) return 'auto';
-    const value = Math.max(0, evaluated.value);
-    return `${value}px`;
+    const value = formatTrackNumber(Math.max(0, evaluated.value));
+    return value === null ? 'auto' : `${value}px`;
   }
-  const unit = TRACK_UNITS.has(track.unit) ? track.unit : 'px';
-  const value = Number(track.value);
-  if (!Number.isFinite(value) || value < 0) return 'auto';
+  const unit = canonicalTrackUnit(track.unit);
+  if (unit === null) return 'auto';
+  const value = formatTrackNumber(Number(track.value));
+  if (value === null) return 'auto';
   return `${value}${unit}`;
 }
 
+const SIMPLE_TRACK_TYPES = new Set(['length', 'fr', 'auto', 'min-content', 'max-content']);
+
 /**
  * Serialize one structured grid track (air-style values.mjs `parseGridTrackList` shape) back into
- * the CSS track syntax air-layout's `parseTrackList` accepts. Unknown shapes degrade to `auto`.
+ * canonical CSS track syntax for air-layout's `parseTrackList`. The string is transport only:
+ * air-layout's `getGridStyle` consumes raw CSS declaration objects and ignores structured track
+ * objects (`{ type, ... }`), so the serializer must emit syntax its parser understands. Output is
+ * canonical and lossless for every shape `parseGridTrackList` emits — units are validated through
+ * values.mjs `parseLength` and numbers are exponent-free — so parse -> serialize -> parse is the
+ * identity. Unknown shapes degrade to `auto`. `calc()` tracks keep the documented contract:
+ * evaluated to px when a calc context is available and the expression has no `%`, otherwise
+ * `auto` (air-layout's track parser cannot read `calc()`, and `%` calc bases are container-sized).
  *
  * @param {object} track
  * @param {object|null} [context] optional `{ getCalcContext() }` lazy calc evaluation context
@@ -250,30 +312,51 @@ export function serializeGridTrack(track, context = null) {
     case 'length':
       return serializeLengthTrack(track, context);
     case 'fr': {
-      const value = Number(track.value);
-      return Number.isFinite(value) && value >= 0 ? `${value}fr` : 'auto';
+      const value = formatTrackNumber(Number(track.value));
+      return value === null ? 'auto' : `${value}fr`;
     }
     case 'auto':
     case 'min-content':
     case 'max-content':
       return track.type;
     case 'minmax': {
+      // values.mjs parseSingleTrack rejects nested functions and a flex-factor
+      // minimum inside minmax(); keep malformed structured input from emitting
+      // unparsable CSS.
+      if (
+        !track.min || !track.max
+        || !SIMPLE_TRACK_TYPES.has(track.min.type)
+        || !SIMPLE_TRACK_TYPES.has(track.max.type)
+        || track.min.type === 'fr'
+      ) {
+        return 'auto';
+      }
       const min = serializeGridTrack(track.min, context);
       const max = serializeGridTrack(track.max, context);
+      if (!min || !max) return 'auto';
       return `minmax(${min}, ${max})`;
     }
-    case 'fit-content':
-      return `fit-content(${serializeGridTrack(track.value, context)})`;
+    case 'fit-content': {
+      const inner = track.value && typeof track.value === 'object' && track.value.type === 'length'
+        ? serializeLengthTrack(track.value, context)
+        : null;
+      return inner && inner !== 'auto' ? `fit-content(${inner})` : 'auto';
+    }
     case 'repeat': {
       let count = track.count;
-      if (count !== 'auto-fill' && count !== 'auto-fit') {
+      let countText;
+      if (count === 'auto-fill' || count === 'auto-fit') {
+        countText = count;
+      } else {
         count = Math.trunc(Number(track.count));
         if (!Number.isFinite(count) || count < 1) return 'auto';
+        countText = formatTrackNumber(count);
+        if (countText === null) return 'auto';
       }
       if (!Array.isArray(track.tracks) || track.tracks.length === 0) return 'auto';
       const body = track.tracks.map((inner) => serializeGridTrack(inner, context)).filter(Boolean).join(' ');
       if (!body) return 'auto';
-      return `repeat(${count}, ${body})`;
+      return `repeat(${countText}, ${body})`;
     }
     case 'line-names': {
       const names = Array.isArray(track.names)
@@ -469,15 +552,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return adaptPseudoContentForLayout(info);
   }
 
-  // M790: normalize a raw `text-overflow` value to the engine keyword.
-  // Mirrors air-layout's `normalizeTextOverflowValue` (trailing `!important`
-  // stripped) but returns `undefined` for "no declaration" so the engine
-  // keeps its default instead of caching a spurious `clip`.
+  // M790: normalize a raw `text-overflow` value to the engine keyword. The
+  // terminal string normalization delegates to canonical values.mjs
+  // `parseTextOverflow` (same case/whitespace/`!important` folding as the
+  // resolver and air-layout); its `null` ("no declaration") maps to
+  // `undefined` so the engine keeps its default instead of caching a spurious
+  // `clip`.
   function normalizeTextOverflow(raw) {
     if (raw === null || raw === undefined) return undefined;
     if (typeof raw === 'string') {
-      const v = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
-      return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : undefined);
+      const parsed = parseTextOverflow(raw);
+      return parsed === null ? undefined : parsed;
     }
     if (typeof raw === 'object') {
       let inner;
@@ -655,32 +740,39 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  // M870: table style side record (M858 shape). Keyword sets mirror the
-  // side-record contract (`CAPTION_SIDE_KEYWORDS` is the top|bottom subset
-  // there; the vnode grammar accepts the full CSS Tables 3 set, so the
-  // wider set is accepted here and normalized lowercase).
-  const TABLE_KEYWORDS = {
-    tableLayout: new Set(['auto', 'fixed']),
-    borderCollapse: new Set(['separate', 'collapse']),
-    captionSide: new Set(['top', 'bottom', 'left', 'right', 'block-start', 'block-end', 'inline', 'inline-start', 'inline-end']),
-    emptyCells: new Set(['show', 'hide']),
-  };
-  const TABLE_SPACING_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|vw|vh)?$/i;
+  // M870: table style side record (M858 shape). Keyword and border-spacing
+  // grammar delegate to the canonical air-style/table-style.mjs parsers (the
+  // same grammar the resolver applies before writing its side record); the
+  // trailing `!important` tolerance stays for hand-built side entries, and
+  // border-spacing tokens keep this adapter's lowercase normalization.
+  const TABLE_KEYWORD_PARSERS = Object.freeze({
+    tableLayout: parseTableLayout,
+    borderCollapse: parseBorderCollapse,
+    captionSide: parseCaptionSide,
+    emptyCells: parseEmptyCells,
+  });
+
+  function stripTrailingImportant(raw) {
+    if (typeof raw !== 'string') return null;
+    const stripped = raw.replace(/\s*!important\s*$/i, '');
+    return stripped.trim() === '' ? null : stripped;
+  }
 
   function normalizeTableKeyword(field, raw) {
-    if (typeof raw !== 'string') return undefined;
-    const value = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
-    return TABLE_KEYWORDS[field].has(value) ? value : undefined;
+    const value = stripTrailingImportant(raw);
+    if (value === null) return undefined;
+    const parser = TABLE_KEYWORD_PARSERS[field];
+    if (typeof parser !== 'function') return undefined;
+    const parsed = parser(value);
+    return parsed === null ? undefined : parsed;
   }
 
   function normalizeBorderSpacing(raw) {
-    if (typeof raw !== 'string') return undefined;
-    const tokens = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '').split(/\s+/).filter(Boolean);
-    if (tokens.length < 1 || tokens.length > 2) return undefined;
-    for (const token of tokens) {
-      if (!TABLE_SPACING_TOKEN_RE.test(token) || Number.parseFloat(token) < 0) return undefined;
-    }
-    return tokens.join(' ');
+    const value = stripTrailingImportant(raw);
+    if (value === null) return undefined;
+    const parsed = parseBorderSpacing(value);
+    if (parsed === null) return undefined;
+    return parsed.join(' ').toLowerCase();
   }
 
   function readTableField(record, camel, kebab) {
@@ -1206,25 +1298,20 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // own fontSize; computed slots pass through as px without re-scaling;
   // explicit 0 and negative spacing are preserved; missing/invalid
   // fields are omitted per field (never NaN).
-  const TEXT_ALIGN_BY_ENUM = new Map([
-    [TEXT_ALIGN.LEFT, 'left'],
-    [TEXT_ALIGN.CENTER, 'center'],
-    [TEXT_ALIGN.RIGHT, 'right'],
-    [TEXT_ALIGN.JUSTIFY, 'justify'],
-    [TEXT_ALIGN.START, 'start'],
-    [TEXT_ALIGN.END, 'end'],
-  ]);
-  const WHITE_SPACE_BY_ENUM = new Map([
-    [WHITE_SPACE.NORMAL, 'normal'],
-    [WHITE_SPACE.NOWRAP, 'nowrap'],
-    [WHITE_SPACE.PRE, 'pre'],
-    [WHITE_SPACE.PRE_WRAP, 'pre-wrap'],
-    [WHITE_SPACE.PRE_LINE, 'pre-line'],
-  ]);
-  const TEXT_ALIGN_KEYWORDS = new Set(['left', 'center', 'right', 'justify', 'start', 'end']);
-  const WHITE_SPACE_KEYWORDS = new Set(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
-  const WORD_BREAK_KEYWORDS = new Set(['normal', 'break-all', 'keep-all', 'break-word']);
-  const OVERFLOW_WRAP_KEYWORDS = new Set(['normal', 'break-word', 'anywhere']);
+  //
+  // M1494: enum -> keyword tables derive once from the frozen air-contracts
+  // enums (identical slot order to resolver.mjs's TEXT_ALIGN_MAP /
+  // WHITE_SPACE_MAP) and the keyword sets reuse the canonical side-record
+  // keyword arrays that resolver.mjs mirrors, so no local keyword copies drift.
+  const enumKeywordTable = (enumTable) => new Map(
+    Object.entries(enumTable).map(([name, value]) => [value, name.toLowerCase().replace(/_/g, '-')]),
+  );
+  const TEXT_ALIGN_BY_ENUM = enumKeywordTable(TEXT_ALIGN);
+  const WHITE_SPACE_BY_ENUM = enumKeywordTable(WHITE_SPACE);
+  const TEXT_ALIGN_KEYWORDS = new Set(TEXT_ALIGN_BY_ENUM.values());
+  const WHITE_SPACE_KEYWORDS = new Set(CANONICAL_WHITE_SPACE_KEYWORDS);
+  const WORD_BREAK_KEYWORDS = new Set(CANONICAL_WORD_BREAK_KEYWORDS);
+  const OVERFLOW_WRAP_KEYWORDS = new Set(CANONICAL_OVERFLOW_WRAP_KEYWORDS);
 
   function finiteOrUndefined(value) {
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -1370,13 +1457,21 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   const normalizeWordBreakKeyword = keywordNormalizer(WORD_BREAK_KEYWORDS);
   const normalizeOverflowWrapKeyword = keywordNormalizer(OVERFLOW_WRAP_KEYWORDS);
 
+  // M1494: base keyword/angle validation delegates to canonical values.mjs
+  // `parseFontStyle` (rejects bare angles like `10deg` exactly like the
+  // resolver). An explicit `oblique <angle>` keeps its angle text for the
+  // air-font descriptor consumers (locked by M1057 tests), while `parseFontStyle`
+  // itself normalizes the angle to `oblique`.
   function normalizeFontStyleKeyword(raw) {
     const keyword = cleanTextKeyword(raw);
     if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
     if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    if (keyword === 'normal' || keyword === 'italic' || keyword === 'oblique') return keyword;
-    if (/^oblique\s+[+-]?\d+(?:\.\d+)?\s*deg$/.test(keyword)) return keyword;
-    if (/^[+-]?\d+(?:\.\d+)?\s*deg$/.test(keyword)) return `oblique ${keyword}`;
+    const parsed = parseFontStyle(keyword);
+    if (parsed === 'normal' || parsed === 'italic') return parsed;
+    if (parsed === 'oblique') {
+      const angle = /^oblique\s+(.+)$/.exec(keyword);
+      return angle ? `oblique ${angle[1].replace(/\s+/g, ' ')}` : 'oblique';
+    }
     return undefined;
   }
 

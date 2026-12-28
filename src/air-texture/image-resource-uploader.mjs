@@ -86,9 +86,11 @@
 // TEXTURE_QUAD, which samples `texel`, multiplies by `vColor`, then runs
 // `toPremul(combined) = (rgb * a, a)` before blending (ONE,
 // ONE_MINUS_SRC_ALPHA), and air-render/batch.mjs never sets UV_FLIP_Y.
-// Default uploads are therefore UNPREMULTIPLIED and UNFLIPPED (the texture
-// manager pins UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off and
-// has no support for either flag).
+// Default uploads are therefore UNPREMULTIPLIED and UNFLIPPED (this uploader
+// always forwards `premultiplyAlpha:false, flipY:false` to createTexture, so
+// the manager's upload pin keeps UNPACK_PREMULTIPLY_ALPHA_WEBGL /
+// UNPACK_FLIP_Y_WEBGL off even though the manager can honor those flags for
+// direct native-source callers).
 //
 // Explicit `premultiplyAlpha: true` / `flipY: true` hints (`premultiply` /
 // `premultiplyAlpha` / `premultipliedAlpha`, `flipY` / `flipYWebGL`, using
@@ -117,6 +119,12 @@
 // host's pre-upload active unit) beforehand and restores them in `finally`
 // (reconciling the manager's unit-0 bind cache), so game Three.js uploads or
 // draws running right after never inherit AIR's flags or bindings.
+// M1463: the snapshot also covers UNPACK_ROW_LENGTH / UNPACK_IMAGE_HEIGHT /
+// UNPACK_COLORSPACE_CONVERSION_WEBGL when the context reports them, and the
+// live PIXEL_UNPACK_BUFFER_BINDING: a PBO left bound by external code is
+// unbound to null before any manager upload runs (CPU ArrayBufferView
+// uploads must never execute with a PBO bound) and the exact previous PBO
+// binding is restored in the same finally (success or throw).
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -297,8 +305,8 @@ function resolveBoolHint(decoded, names) {
 // IN-PROCESS (mirrors air-assembly texture-pipeline applyPixelTransforms).
 // This runs only on the pixel-data path: a native image source bypasses it
 // because texSubImage2D with a TexImageSource would double-transform if the
-// GL unpack flags flipped it (the manager pins both flags off, so a source
-// upload always lands unpremultiplied and unflipped).
+// GL unpack flags transformed it (this uploader forwards both flags false, so
+// the manager's pin keeps a source upload unpremultiplied and unflipped).
 function transformPixelData(data, width, height, premultiply, flipY) {
   if (!premultiply && !flipY) return data;
   if (!(data instanceof Uint8Array) && !(data instanceof Uint8ClampedArray)) return data;
@@ -337,9 +345,20 @@ const UPLOAD_GL_ENUM_DEFAULTS = Object.freeze({
   UNPACK_ALIGNMENT: 0x0cf5,
   UNPACK_SKIP_PIXELS: 0x0cf4,
   UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_ROW_LENGTH: 0x0cf2,
+  UNPACK_IMAGE_HEIGHT: 0x806e,
+  UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  PIXEL_UNPACK_BUFFER: 0x88ec,
+  PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
 });
+
+const UPLOAD_UNPACK_PNAMES = Object.freeze([
+  'UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'UNPACK_FLIP_Y_WEBGL',
+  'UNPACK_PREMULTIPLY_ALPHA_WEBGL', 'UNPACK_ALIGNMENT',
+  'UNPACK_ROW_LENGTH', 'UNPACK_IMAGE_HEIGHT', 'UNPACK_COLORSPACE_CONVERSION_WEBGL',
+]);
 
 function readPropSafe(obj, name) {
   try {
@@ -402,7 +421,7 @@ function captureUploadGLState(manager, fallbackGl) {
 
   const unpack = [];
   if (canQuery) {
-    for (const name of ['UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'UNPACK_FLIP_Y_WEBGL', 'UNPACK_PREMULTIPLY_ALPHA_WEBGL', 'UNPACK_ALIGNMENT']) {
+    for (const name of UPLOAD_UNPACK_PNAMES) {
       const pname = glEnumOf(gl, name);
       try {
         const value = getParameter.call(gl, pname);
@@ -411,6 +430,42 @@ function captureUploadGLState(manager, fallbackGl) {
         }
       } catch (_err) {
         // Skip unreadable unpack state rather than guessing a host value.
+      }
+    }
+  }
+
+  // M1463: a PIXEL_UNPACK_BUFFER left bound by external code would make any
+  // CPU texSubImage2D/texStorage2D with an ArrayBufferView misinterpret the
+  // bytes as a PBO offset (or throw). Unbind it for the upload bracket and
+  // restore the exact previous binding in restoreUploadGLState.
+  let pbo = null;
+  const bindBuffer = readPropSafe(gl, 'bindBuffer');
+  const pboEnum = readPropSafe(gl, 'PIXEL_UNPACK_BUFFER');
+  const pboBindingEnum = readPropSafe(gl, 'PIXEL_UNPACK_BUFFER_BINDING');
+  if (typeof bindBuffer === 'function'
+    && typeof pboEnum === 'number' && Number.isFinite(pboEnum)
+    && typeof pboBindingEnum === 'number' && Number.isFinite(pboBindingEnum)) {
+    let savedPbo;
+    let readablePbo = canQuery;
+    if (canQuery) {
+      try {
+        savedPbo = getParameter.call(gl, pboBindingEnum);
+      } catch (_err) {
+        readablePbo = false;
+      }
+    }
+    if (readablePbo && (savedPbo === null || savedPbo === 0)) {
+      pbo = { bindBuffer, pboEnum, unbound: false, handle: null };
+    } else {
+      const handle = readablePbo
+        && (typeof savedPbo === 'object' || typeof savedPbo === 'function' || typeof savedPbo === 'number')
+        ? savedPbo
+        : null;
+      try {
+        bindBuffer.call(gl, pboEnum, null);
+        pbo = { bindBuffer, pboEnum, unbound: true, handle };
+      } catch (_err) {
+        pbo = null;
       }
     }
   }
@@ -466,6 +521,7 @@ function captureUploadGLState(manager, fallbackGl) {
     savedActiveUnit,
     activeBinding,
     unit0Binding,
+    pbo,
     pixelStorei,
     bindTexture,
     activeTexture: canSwitch ? activeTexture : null,
@@ -583,6 +639,13 @@ function restoreUploadGLState(state) {
     if (typeof invalidateUnit0 === 'function') {
       try { invalidateUnit0.call(manager); } catch (_err) { /* best-effort */ }
     }
+  }
+
+  // M1463: restore the exact pre-upload PIXEL_UNPACK_BUFFER binding last.
+  if (state.pbo && state.pbo.unbound) {
+    try {
+      state.pbo.bindBuffer.call(gl, state.pbo.pboEnum, state.pbo.handle);
+    } catch (_err) { /* best-effort */ }
   }
 }
 

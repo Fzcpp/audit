@@ -141,7 +141,7 @@ test('m958: isIdentityFilterPlan/Descriptor accept all identity CSS chains and 4
     'saturate(0.999)',
     'invert(0.001)',
     'opacity(0.999)',
-    'blur(0.001)',
+    'blur(0.001px)',
     'hue-rotate(360deg)',
     'brightness(1) brightness(0.999)',
     'opacity(1) brightness(0.9999)',
