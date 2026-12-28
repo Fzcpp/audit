@@ -15,16 +15,33 @@ function rect(box) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
 
+// CSS2.1 §10.8.1 metrics at default StyleRecord line-height f32 19.2:
+// strut ascent = (lh-fs)/2 + 0.8*fs (fs16 -> 14.400000381469727, fs40 ->
+// 21.600000381469727); charMeasurer(10, 20) text line 20 at fs16 -> ascent
+// 14.8, descent 5.2. Empty display:inline boxes with no in-flow line boxes
+// use their content bottom edge as baseline (offset = declared height).
+const STRUT_LH = Math.fround(19.2);
+const STRUT_ASC_16 = (STRUT_LH - 16) / 2 + 16 * 0.8;
+const STRUT_DESC_16 = STRUT_LH - STRUT_ASC_16;
+const STRUT_ASC_40 = (STRUT_LH - 40) / 2 + 40 * 0.8;
+const TXT_ASC_16 = (20 - 16) / 2 + 16 * 0.8;
+const TXT_DESC_16 = 20 - TXT_ASC_16;
+
 test('M740 B1: empty sized inline span keeps declared size in a block line', () => {
   const a = el({ display: 'inline' }, [text('AA')]);
   const slash = el({ display: 'inline', width: 50, height: 10 });
   const b = el({ display: 'inline' }, [text('BB')]);
   const root = el({ width: 800, fontSize: 40 }, [a, slash, b]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(a)), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
-  assert.deepEqual(rect(res.nodes.get(b)), [70, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  // fs40 root strut ascent = (19.2 - 40)/2 + 0.8*40 = 21.600000381469727;
+  // inline text spans have inner line 20 (fs16) -> baseline offset 14.8;
+  // 10px empty slash baseline = bottom edge 10. Shared ascent 21.6, descent =
+  // max(strut -2.4, text 5.2) = 5.2 -> line box 26.800000381469726;
+  // a/b y = 21.6 - 14.8 = 6.800000381469726, slash y = 21.6 - 10 = 11.6...
+  assert.deepEqual(rect(res.nodes.get(a)), [0, STRUT_ASC_40 - TXT_ASC_16, 20, 20]);
+  assert.deepEqual(rect(res.nodes.get(slash)), [20, STRUT_ASC_40 - 10, 50, 10]);
+  assert.deepEqual(rect(res.nodes.get(b)), [70, STRUT_ASC_40 - TXT_ASC_16, 20, 20]);
+  assert.equal(res.nodes.get(root).h, STRUT_ASC_40 + TXT_DESC_16);
 });
 
 test('M740 B1: empty inline slash in flex-centred title row keeps size and centres cross-axis', () => {
@@ -54,9 +71,13 @@ test('M740 B1: relative inline slash sizes its absolute ::after containing block
     getPseudoStyle: (n, p) => (n === slash && p === '::after' ? pseudoStyle : null),
     getPseudoContent: () => '',
   });
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
+  // Same fs40 line as above: 10px empty slash baseline = bottom edge 10 ->
+  // slash y = strutAscent 21.6 - 10 = 11.6...; the absolute ::after resolves
+  // against the slash padding box (top inset 2) -> after.y = slash.y + 2.
+  const slashY = STRUT_ASC_40 - 10;
+  assert.deepEqual(rect(res.nodes.get(slash)), [20, slashY, 50, 10]);
   const after = res.pseudos.get(slash)?.get('::after');
-  assert.deepEqual(rect(after), [23, 2, 44, 6]);
+  assert.deepEqual(rect(after), [23, slashY + 2, 44, 6]);
 });
 
 test('M740 B1 control: absolute pseudo in a relative block host already resolved against the host', () => {
@@ -86,8 +107,13 @@ test('M740 B1: empty inline declared size participates in shrink-to-fit intrinsi
   const ib = el({ display: 'inline-block' }, [span]);
   const root = el({ width: 800 }, [ib]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(ib)), [0, 0, 50, 12]);
-  assert.deepEqual(rect(res.nodes.get(span)), [0, 0, 50, 12]);
+  // ib's inline run contains the 12px-high empty inline span: strut ascent
+  // 14.400000381469727, span baseline = content bottom edge 12 -> span y =
+  // 2.400000381469727; inner line height = strut 19.200000762939453. ib auto
+  // height = 19.200000762939453 and its baseline = that line's baseline
+  // 14.400000381469727 -> outer line y = 0, root.h = 19.200000762939453.
+  assert.deepEqual(rect(res.nodes.get(ib)), [0, 0, 50, STRUT_LH]);
+  assert.deepEqual(rect(res.nodes.get(span)), [0, STRUT_ASC_16 - 12, 50, 12]);
 });
 
 test('M740 B1: empty inline with only width advances siblings; only height grows the line', () => {
@@ -96,9 +122,14 @@ test('M740 B1: empty inline with only width advances siblings; only height grows
   const b = el({ display: 'inline' }, [text('BB')]);
   const root = el({ width: 800 }, [wide, tall, b]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(wide)), [0, 0, 50, 0]);
+  // Empty inline boxes: wide baseline = content bottom 0, tall baseline =
+  // content bottom 30; text span b baseline ascent 14.8 (h 20, desc 5.2);
+  // strut 14.4/4.8. Shared ascent = max(14.4, 0, 30, 14.8) = 30, descent =
+  // max(4.8, 0, 0, 5.2) = 5.2 -> line 35.2. wide.y = 30 - 0 = 30; tall.y =
+  // 30 - 30 = 0; b.y = 30 - 14.8 = 15.2; root.h = 30 + 5.2 = 35.2.
+  assert.deepEqual(rect(res.nodes.get(wide)), [0, 30, 50, 0]);
   assert.deepEqual(rect(res.nodes.get(tall)), [50, 0, 0, 30]);
-  assert.equal(res.nodes.get(root).h, 30);
+  assert.equal(res.nodes.get(root).h, 30 + TXT_DESC_16);
 });
 
 test('M740 B1: empty inline declared width honours box-sizing and min-width', () => {
@@ -128,8 +159,9 @@ test('M740 B1: tall empty inline joins the line box; declared baseline aligns it
     measureTextRun: charMeasurer(10, 20),
     getVerticalAlign: (n) => (n === t2.slash ? 'baseline' : null),
   });
-  // Line baseline = text bottom (20); the 10px-tall empty box bottom-aligns there.
-  assert.deepEqual(rect(r2.nodes.get(t2.slash)), [20, 10, 50, 10]);
+  // Shared line baseline = text ascent 14.8; the 10px empty inline box
+  // baseline = its content bottom edge -> y = 14.8 - 10 = 4.800000000000001.
+  assert.deepEqual(rect(r2.nodes.get(t2.slash)), [20, TXT_ASC_16 - 10, 50, 10]);
 });
 
 test('M740 B7: nowrap ellipsis truncates to the available width and flags the box', () => {

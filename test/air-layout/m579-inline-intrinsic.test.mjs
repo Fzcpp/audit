@@ -7,6 +7,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { layout, el, text, charMeasurer } from './helpers.mjs';
 
+// CSS2.1 §10.8.1 strut/text metrics at fs16: default StyleRecord line-height
+// f32 19.2 -> strut ascent (LH - 16)/2 + 0.8*16, descent LH - ascent;
+// charMeasurer(10, 20) text line 20 at fs16 -> ascent 14.8, descent 5.2.
+const STRUT_LH = Math.fround(19.2);
+const STRUT_ASC = (STRUT_LH - 16) / 2 + 16 * 0.8;
+const STRUT_DESC = STRUT_LH - STRUT_ASC;
+const TXT_ASC = (20 - 16) / 2 + 16 * 0.8;
+
 test('M579 F1: inline width does not inflate shrink-to-fit inline-block (px)', () => {
   const inner = el({ width: 50, height: 12 });
   const span = el({ display: 'inline', width: 999, height: 999 }, [inner]);
@@ -112,9 +120,16 @@ test('M579 F4: inline vertical margins do not affect line-box height or placemen
   const after = el({ display: 'inline-block', width: 10, height: 10 });
   const root = el({ width: 800 }, [span, after]);
   const res = layout(root);
-  assert.equal(res.nodes.get(root).h, 12);
-  assert.equal(res.nodes.get(span).y, 0);
-  assert.equal(res.nodes.get(after).y, 0);
+  // CSS2.1 §10.8.1 strut: default 16px/19.2 line -> strutAscent
+  // (19.2-16)/2 + 0.8*16 = 14.400000381469727, strutDescent 4.800000381469727.
+  // span (display:inline, 12px content, no text lines) baseline = inner last
+  // line/content bottom edge offset 12; after (10px inline-block) baseline =
+  // bottom margin edge 10. Shared ascent 14.400000381469727, descent
+  // max(4.800000381469727, 0) -> line box 19.200000762939453; span.y =
+  // 14.400000381469727 - 12 = 2.400000381469727; after.y = 14.4... - 10 = 4.4...
+  assert.equal(res.nodes.get(root).h, STRUT_LH);
+  assert.equal(res.nodes.get(span).y, STRUT_ASC - 12);
+  assert.equal(res.nodes.get(after).y, STRUT_ASC - 10);
 });
 
 test('M579 F4: inline vertical margins do not push only the inline box within a text run', () => {
@@ -125,8 +140,12 @@ test('M579 F4: inline vertical margins do not push only the inline box within a 
   const t2 = text('B');
   const root = el({ width: 800 }, [t1, span, t2]);
   const res = layout(root, { measureTextRun: m });
+  // Line has text 'A'/'B' (charMeasurer line 20 at fs16 -> ascent
+  // (20-16)/2 + 0.8*16 = 14.8, descent 5.2) and span (inline, 12px content ->
+  // baseline content bottom offset 12). Shared ascent 14.8, descent
+  // max(strut 4.8, text 5.2) = 5.2 -> line box 20; span.y = 14.8 - 12 = 2.8.
   assert.equal(res.nodes.get(root).h, 20);
-  assert.equal(res.nodes.get(span).y, 0);
+  assert.equal(res.nodes.get(span).y, TXT_ASC - 12);
 });
 
 test('M579 F4: inline vertical padding does not inflate box or line height; horizontal padding still offsets content', () => {
@@ -137,18 +156,26 @@ test('M579 F4: inline vertical padding does not inflate box or line height; hori
   const box = res.nodes.get(span);
   assert.equal(box.w, 60);
   assert.equal(box.h, 12);
-  assert.equal(box.contentY, 0);
+  assert.equal(box.contentY, STRUT_ASC - 12);
   assert.equal(box.contentH, 12);
   assert.equal(res.nodes.get(inner).x, 6);
-  assert.equal(res.nodes.get(inner).y, 0);
-  assert.equal(res.nodes.get(root).h, 12);
+  // span's baseline is its 12px content bottom edge; default 16/19.2 strut
+  // ascent 14.400000381469727 -> span.y = 2.400000381469727 (inner rides with
+  // the inline box content; vertical padding stays visual overflow), line box
+  // height = strut 19.200000762939453 (ascent 14.4 + descent 4.8).
+  assert.equal(res.nodes.get(inner).y, STRUT_ASC - 12);
+  assert.equal(res.nodes.get(root).h, STRUT_LH);
 });
 
 test('M579 F4 parity: inline-block vertical margins still affect the line box', () => {
   const ib = el({ display: 'inline-block', width: 30, height: 12, marginTop: 10, marginBottom: 5 });
   const root = el({ width: 800 }, [ib]);
   const res = layout(root);
-  assert.equal(res.nodes.get(root).h, 27);
+  // Margin box height = mt 10 + h 12 + mb 5 = 27; the empty inline-block's
+  // baseline is its bottom margin edge (ascent 27, descent 0). Default 16/19.2
+  // strut contributes descent 4.800000381469727 -> line box 27 + 4.8000003815
+  // = 31.800000381469727; border y = baseline 27 - (h 12 + mb 5) = 10.
+  assert.equal(res.nodes.get(root).h, 27 + STRUT_DESC);
   assert.equal(res.nodes.get(ib).y, 10);
 });
 
@@ -326,14 +353,23 @@ test('M579 R2: inline borderTop does not offset children or overlap following bl
   const sb = res.nodes.get(span);
   const ib = res.nodes.get(inner);
   const ab = res.nodes.get(after);
+  // Inner inline-block 50x20 (empty -> baseline bottom margin edge 20) inside
+  // span's inline run: inner line shared ascent 20 (vs default strut 14.4),
+  // descent max(strut 4.800000381469727, ib 0) -> line box 24.800000381469727.
+  // span inline box baseline = that last line's baseline 20; outer line:
+  // span ascent 20, descent 24.8 - 20 = 4.800000381469727; shared ascent 20,
+  // descent 4.800000381469727 -> line box 24.800000381469727; span.y = 0;
+  // following block after.y = 24.800000381469727; root.h = 24.8... + 30 =
+  // 54.800000381469727.
+  const ib20Line = 20 + STRUT_DESC;
   assert.equal(sb.y, 0);
-  assert.equal(sb.h, 20);
+  assert.equal(sb.h, ib20Line);
   assert.equal(sb.contentY, 0);
-  assert.equal(sb.contentH, 20);
+  assert.equal(sb.contentH, ib20Line);
   assert.equal(ib.y, 0);
-  assert.equal(ab.y, 20);
+  assert.equal(ab.y, ib20Line);
   assert.ok(ib.y + ib.h <= ab.y);
-  assert.equal(res.nodes.get(root).h, 50);
+  assert.equal(res.nodes.get(root).h, 30 + ib20Line);
 });
 
 test('M579 R2: wrapped line after inline borderTop does not overlap preceding line', () => {
@@ -362,13 +398,19 @@ test('M579 R2: inline borderTop/borderBottom and vertical padding stay visual ov
   const res = layout(root);
   const sb = res.nodes.get(span);
   const ib = res.nodes.get(inner);
+  // span (inline, 12px content, no text lines) baseline = content bottom edge
+  // offset 12; after (10px inline-block) baseline = bottom margin edge 10.
+  // Default 16/19.2 strut ascent 14.400000381469727 -> span.y = ib.y =
+  // 2.400000381469727, after.y = 4.400000381469727; line box = strut
+  // 19.200000762939453 (descent 4.8 below baseline 14.4). Border/padding stay
+  // visual overflow (sb.h 12).
   assert.equal(sb.w, 55);
   assert.equal(sb.h, 12);
-  assert.equal(sb.contentY, 0);
+  assert.equal(sb.contentY, STRUT_ASC - 12);
   assert.equal(sb.contentH, 12);
   assert.equal(ib.x, 5);
-  assert.equal(ib.y, 0);
+  assert.equal(ib.y, STRUT_ASC - 12);
   assert.equal(ib.w, 50);
-  assert.equal(res.nodes.get(after).y, 0);
-  assert.equal(res.nodes.get(root).h, 12);
+  assert.equal(res.nodes.get(after).y, STRUT_ASC - 10);
+  assert.equal(res.nodes.get(root).h, STRUT_LH);
 });

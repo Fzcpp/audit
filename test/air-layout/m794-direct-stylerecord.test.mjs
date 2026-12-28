@@ -35,13 +35,25 @@ function makeSlashTree() {
 
 const VP = { width: 800, height: 600 };
 
+// CSS2.1 §10.8.1 metrics for makeSlashTree (root fs40, default LINE_HEIGHT f32
+// 19.2): strut ascent (19.2 - 40)/2 + 0.8*40 = 21.600000381469727; inline text
+// spans have inner line 20 at fs16 -> baseline ascent 14.800000000000001,
+// descent 5.2; 10px empty slash baseline = content bottom edge 10.
+const STRUT_ASC_40 = (Math.fround(19.2) - 40) / 2 + 40 * 0.8;
+const TXT_ASC_16 = (20 - 16) / 2 + 16 * 0.8;
+const TXT_DESC_16 = 20 - TXT_ASC_16;
+const SLASH_Y = STRUT_ASC_40 - 10; // 21.6... - 10 = 11.600000381469727
+
 test('M794 F2: direct layoutTree({viewport}) reads node.record — empty inline slash keeps declared size', () => {
   const { root, a, slash, b } = makeSlashTree();
   const res = directLayoutTree(root, { viewport: VP, measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(a)), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
-  assert.deepEqual(rect(res.nodes.get(b)), [70, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  // Shared ascent = max(strut 21.6..., text 14.8) = 21.6...; text a/b y =
+  // 21.6... - 14.8 = 6.800000381469726; slash y = 21.6... - 10 = 11.6...;
+  // line box = 21.600000381469727 + max(strut -2.4, text 5.2) = 26.8...
+  assert.deepEqual(rect(res.nodes.get(a)), [0, STRUT_ASC_40 - TXT_ASC_16, 20, 20]);
+  assert.deepEqual(rect(res.nodes.get(slash)), [20, SLASH_Y, 50, 10]);
+  assert.deepEqual(rect(res.nodes.get(b)), [70, STRUT_ASC_40 - TXT_ASC_16, 20, 20]);
+  assert.equal(res.nodes.get(root).h, STRUT_ASC_40 + TXT_DESC_16);
 });
 
 test('M794: direct layoutTree({viewport}) reads node.styleRecord when present (boot-stamped shape)', () => {
@@ -53,7 +65,8 @@ test('M794: direct layoutTree({viewport}) reads node.styleRecord when present (b
   };
   walk(root);
   const res = directLayoutTree(root, { viewport: VP, measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
+  // Same slash line as above: fs40 strut ascent 21.6... -> slash y = 21.6 - 10.
+  assert.deepEqual(rect(res.nodes.get(slash)), [20, SLASH_Y, 50, 10]);
 });
 
 test('M794: styleOf is an alias for getStyleRecord (per-call); getStyleRecord wins when both given', () => {
@@ -82,11 +95,12 @@ test('M794: engine-level getStyleRecord/styleOf defaults via createJsLayout and 
   const { root, slash } = makeSlashTree();
   const engine = createJsLayout({ getStyleRecord: (n) => n.record || null });
   const r1 = engine.layoutTree(root, { viewport: VP, measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(r1.nodes.get(slash)), [20, 0, 50, 10]);
+  // fs40 strut ascent 21.6... - 10px slash bottom-edge baseline = 11.6...
+  assert.deepEqual(rect(r1.nodes.get(slash)), [20, SLASH_Y, 50, 10]);
 
   const engine2 = createLayoutEngine({ styleOf: (n) => n.record || null });
   const r2 = engine2.layoutTree(root, { viewport: VP, measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(r2.nodes.get(slash)), [20, 0, 50, 10]);
+  assert.deepEqual(rect(r2.nodes.get(slash)), [20, SLASH_Y, 50, 10]);
 
   // Per-call getter overrides the engine default.
   const zero = makeStyle({ display: 'inline', width: 9, height: 9 });
@@ -95,7 +109,8 @@ test('M794: engine-level getStyleRecord/styleOf defaults via createJsLayout and 
     measureTextRun: charMeasurer(10, 20),
     getStyleRecord: (n) => (n === slash ? zero : n.record || null),
   });
-  assert.deepEqual(rect(r3.nodes.get(slash)), [20, 0, 9, 9]);
+  // 9px empty inline baseline = content bottom 9 -> y = 21.6... - 9 = 12.6...
+  assert.deepEqual(rect(r3.nodes.get(slash)), [20, STRUT_ASC_40 - 9, 9, 9]);
 });
 
 test('M794: default path ignores non-StyleRecord candidates (string style, declaration-like) and falls back to defaults', () => {
@@ -143,8 +158,10 @@ test('M794: direct call with relative .title-slash sizes its absolute ::after co
     getPseudoStyle: (n, p) => (n === slash && p === '::after' ? pseudoStyle : null),
     getPseudoContent: () => '',
   });
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
-  assert.deepEqual(rect(res.pseudos.get(slash)?.get('::after')), [23, 2, 44, 6]);
+  // Same fs40 line: slash y = 21.6... - 10; absolute ::after resolves against
+  // the relative slash padding box with top inset 2 -> after.y = slashY + 2.
+  assert.deepEqual(rect(res.nodes.get(slash)), [20, SLASH_Y, 50, 10]);
+  assert.deepEqual(rect(res.pseudos.get(slash)?.get('::after')), [23, SLASH_Y + 2, 44, 6]);
 });
 
 test('M794: LAYOUT_SPEC documents the style-record channels', () => {

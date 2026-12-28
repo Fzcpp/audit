@@ -337,7 +337,7 @@ test('M996 packing: fill + strips via RenderBatcher / groupInstances / writeInst
   // Four-side non-uniform: 1 fill + 4 strips, stride untouched, all strips plain fills.
   const four = groupInstances([planSpec({ borderWidths: [1, 2, 3, 4] })]);
   assert.equal(four.count, 5);
-  assert.equal(INSTANCE_STRIDE_BYTES, 176);
+  assert.equal(INSTANCE_STRIDE_BYTES, 160);
   assert.equal(INSTANCE_STRIDE_FLOATS * Float32Array.BYTES_PER_ELEMENT, INSTANCE_STRIDE_BYTES);
   assert.deepEqual(
     [0, 1, 2, 3, 4].map((i) => inst(four.instances, i).extra[EXTRA_SLOTS.borderWidth]),
@@ -349,8 +349,8 @@ test('M996 packing: fill + strips via RenderBatcher / groupInstances / writeInst
   );
 });
 
-test('M996 shader contract: strip paint uses plain BOX fill branch, no new slot/flag (176B stride pinned)', () => {
-  assert.equal(INSTANCE_STRIDE_BYTES, 176);
+test('M996 shader contract: strip paint uses plain BOX fill branch, no new slot/flag (160B stride pinned)', () => {
+  assert.equal(INSTANCE_STRIDE_BYTES, 160);
   assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x7ff, 'no new flag bit claimed');
   assert.equal(EXTRA_SLOTS.borderWidth, 0, 'BOX border slot unchanged');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('combineFillAndBorder'));

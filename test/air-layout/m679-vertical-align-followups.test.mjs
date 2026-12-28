@@ -15,6 +15,15 @@ import {
   writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 
+// CSS2.1 §10.8.1 metrics for helpers at default fs16:
+// strut line-height f32 19.2 -> ascent (lh-fs)/2 + 0.8*fs = 14.400000381469727;
+// charMeasurer(10, 20) text line 20 at fs16 -> ascent 14.8, descent 5.2;
+// x-height fallback 0.5em = 8 -> middle target = baseline + 4.
+const TXT_ASC = (20 - 16) / 2 + 16 * 0.8;
+const X_HEIGHT = 16 * 0.5;
+const BASELINE_IB_Y = TXT_ASC - 10; // empty 10px inline-block bottom margin edge
+const MIDDLE_IB_Y = (TXT_ASC + X_HEIGHT / 2) - 5; // margin-box midpoint 5
+
 function lineWithTextAndIb(va, ibExtra = {}, runOpts = {}, ibSpec = {}) {
   const t = text('hi');
   const ib = el({ display: 'inline-block', width: 30, height: 10, ...ibSpec }, [], ibExtra);
@@ -34,14 +43,16 @@ function lineWithTextAndIb(va, ibExtra = {}, runOpts = {}, ibSpec = {}) {
 test('M679: empty verticalAlign string on node.style does not shadow the hook', () => {
   for (const empty of ['', '   ', '\t\n']) {
     const { ib, res } = lineWithTextAndIb('baseline', { style: { verticalAlign: empty } });
-    assert.equal(res.nodes.get(ib).y, 10, JSON.stringify(empty));
+    // hook baseline: shared baseline 14.8 - empty 10px box bottom edge = 4.8.
+    assert.equal(res.nodes.get(ib).y, BASELINE_IB_Y, JSON.stringify(empty));
   }
 });
 
 test('M679: non-string hook result still counts as undeclared even with empty style field', () => {
   for (const bad of [42, null, undefined, false]) {
     const { ib, res } = lineWithTextAndIb(bad, { style: { verticalAlign: '' } });
-    assert.equal(res.nodes.get(ib).y, 0, String(bad));
+    // undeclared uses implicit §10.8.1 baseline: 14.8 - 10 = 4.8.
+    assert.equal(res.nodes.get(ib).y, BASELINE_IB_Y, String(bad));
   }
 });
 
@@ -51,7 +62,8 @@ test('M679: whitespace verticalAlign on style record does not shadow node.style 
   const t = text('hi');
   const ib = el({ display: 'inline-block', width: 30, height: 10 }, [], { record: rec, style: { verticalAlign: 'middle' } });
   const res = layout(el({ width: 800 }, [t, ib]), { measureTextRun: charMeasurer(10, 20) });
-  assert.equal(res.nodes.get(ib).y, 5);
+  // middle: midpoint 5 aligns with baseline 14.8 + x-height/2 4 = 18.8 -> 13.8.
+  assert.equal(res.nodes.get(ib).y, MIDDLE_IB_Y);
 });
 
 test('M679: empty camelCase verticalAlign falls through to kebab-case field on the same object', () => {
@@ -65,7 +77,8 @@ test('M679: empty cssText vertical-align falls through to getPropertyValue', () 
     getPropertyValue: (p) => (p === 'vertical-align' ? 'middle' : ''),
   };
   const { ib, res } = lineWithTextAndIb(undefined, { style });
-  assert.equal(res.nodes.get(ib).y, 5);
+  // getPropertyValue -> middle: midpoint 5 -> 18.8 - 5 = 13.8.
+  assert.equal(res.nodes.get(ib).y, MIDDLE_IB_Y);
 });
 
 test('M679: empty cssText vertical-align with no getPropertyValue falls through to node field and hook', () => {
@@ -73,32 +86,37 @@ test('M679: empty cssText vertical-align with no getPropertyValue falls through 
   const viaNode = lineWithTextAndIb(undefined, { style: styleA, verticalAlign: 'bottom' });
   assert.equal(viaNode.res.nodes.get(viaNode.ib).y, 10);
   const viaHook = lineWithTextAndIb('baseline', { style: { cssText: 'vertical-align:' } });
-  assert.equal(viaHook.res.nodes.get(viaHook.ib).y, 10);
+  // hook baseline: 14.8 - 10 = 4.8 (bottom-aligning viaNode stays y=10 above).
+  assert.equal(viaHook.res.nodes.get(viaHook.ib).y, BASELINE_IB_Y);
 });
 
 test('M679: last non-empty cssText vertical-align declaration wins over earlier ones', () => {
   const { ib, res } = lineWithTextAndIb(undefined, {
     style: { cssText: 'vertical-align: bottom; color: red; vertical-align: middle' },
   });
-  assert.equal(res.nodes.get(ib).y, 5);
+  // Last valid declaration wins (middle): midpoint 5 -> 18.8 - 5 = 13.8.
+  assert.equal(res.nodes.get(ib).y, MIDDLE_IB_Y);
   const withInvalidTail = lineWithTextAndIb(undefined, {
     style: { cssText: 'vertical-align: middle; vertical-align:   ' },
   });
-  assert.equal(withInvalidTail.res.nodes.get(withInvalidTail.ib).y, 5);
+  assert.equal(withInvalidTail.res.nodes.get(withInvalidTail.ib).y, MIDDLE_IB_Y);
 });
 
 test('M679: string node.style declarations and pseudoVerticalAlign precedence', () => {
   const s1 = lineWithTextAndIb(undefined, { style: 'vertical-align: middle' });
-  assert.equal(s1.res.nodes.get(s1.ib).y, 5);
+  // middle: baseline 14.8 + x-height/2 4 = 18.8; midpoint 5 -> 13.8.
+  assert.equal(s1.res.nodes.get(s1.ib).y, MIDDLE_IB_Y);
   const s2 = lineWithTextAndIb(undefined, { style: 'color: blue; vertical-align: bottom !important;' });
+  // bottom: margin-box bottom aligns to line bottom 20 -> y = 20 - 10 = 10.
   assert.equal(s2.res.nodes.get(s2.ib).y, 10);
   const s3 = lineWithTextAndIb('top', { pseudoVerticalAlign: '', verticalAlign: 'middle' });
-  assert.equal(s3.res.nodes.get(s3.ib).y, 5);
+  assert.equal(s3.res.nodes.get(s3.ib).y, MIDDLE_IB_Y);
 });
 
 test('M679: hook values with !important suffix are stripped and normalized', () => {
   const m = lineWithTextAndIb('middle !important');
-  assert.equal(m.res.nodes.get(m.ib).y, 5);
+  // !important stripped -> middle: baseline 14.8 + 4 - midpoint 5 = 13.8.
+  assert.equal(m.res.nodes.get(m.ib).y, MIDDLE_IB_Y);
   const ib = el({ display: 'inline-block', width: 30, height: 10 });
   const res = layout(el({ width: 800 }, [text('hi'), ib]), {
     measureTextRun: charMeasurer(10, 20),
@@ -107,12 +125,14 @@ test('M679: hook values with !important suffix are stripped and normalized', () 
   assert.equal(res.nodes.get(ib).y, 10);
 });
 
-test('M679: undeclared vertical-align still keeps exact M605 top-aligned geometry', () => {
+test('M679: undeclared vertical-align uses the shared §10.8.1 baseline (not top-aligned)', () => {
   const t = text('hi');
   const ib = el({ display: 'inline-block', width: 30, height: 10 });
   const root = el({ width: 800 }, [t, ib]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20), getVerticalAlign: () => undefined });
-  assert.equal(res.nodes.get(ib).y, 0);
+  // Shared baseline = text ascent 14.8; 10px empty inline-block baseline =
+  // bottom margin edge -> y = 14.8 - 10 = 4.8; text y = 0; line h = 20.
+  assert.equal(res.nodes.get(ib).y, BASELINE_IB_Y);
   assert.equal(res.nodes.get(t).y, 0);
   assert.equal(res.nodes.get(root).h, 20);
 });
@@ -204,11 +224,14 @@ test('M679: pushed wrapped text lines keep non-overlapping order with vertical-a
   }
 });
 
-test('M679: middle alignment with bottom-only margin keeps M658 margin-box formula', () => {
+test('M679: middle alignment with bottom-only margin uses §10.8.1 baseline + x-height/2', () => {
   const { ib, res } = lineWithTextAndIb('middle', {}, {}, { marginBottom: 4, height: 10 });
-  assert.equal(res.nodes.get(ib).y, 3);
+  // Margin box top = y (mt 0), bottom = y + 10 + 4 -> provisional midpoint 7.
+  // Target = baseline 14.8 + x-height/2 4 = 18.8 -> dy = 11.8 -> y = 11.8;
+  // shifted margin-box midpoint = (11.8 + 25.8) / 2 = 18.8.
+  assert.equal(res.nodes.get(ib).y, (TXT_ASC + X_HEIGHT / 2) - 7);
   const box = res.nodes.get(ib);
-  assert.equal((box.y + (box.y + box.h + 4)) / 2, 10);
+  assert.equal((box.y + (box.y + box.h + 4)) / 2, TXT_ASC + X_HEIGHT / 2);
 });
 
 test('M679: pseudo-element verticalAlign descriptor and hook channels remain functional', () => {
@@ -222,8 +245,9 @@ test('M679: pseudo-element verticalAlign descriptor and hook channels remain fun
       : null),
   });
   const pseudoBox = resDesc.pseudos.get(origin).get('::before');
+  // middle 10px pseudo inline-block: midpoint 5 -> baseline 14.8 + 4 - 5 = 13.8.
   assert.equal(pseudoBox.h, 10);
-  assert.equal(pseudoBox.y, 5);
+  assert.equal(pseudoBox.y, MIDDLE_IB_Y);
 
   const origin2 = el({ display: 'block', width: 200 }, [text('hi')]);
   const resHook = layout(origin2, {
@@ -233,7 +257,7 @@ test('M679: pseudo-element verticalAlign descriptor and hook channels remain fun
     getPseudoContent: () => '"x"',
   });
   const pb2 = resHook.pseudos.get(origin2).get('::before');
-  assert.equal(pb2.y, 5);
+  assert.equal(pb2.y, MIDDLE_IB_Y);
 });
 
 test('M679: unknown display normalization stays BLOCK for non-typed u32 slots and typed slots coerce via Uint32Array', () => {

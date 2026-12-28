@@ -56,6 +56,15 @@ const SP = S16 * 0.28;
 const LOW = S16 * 0.5;
 const CJK = S16;
 const LH = Math.fround(19.2);
+// CSS2.1 §10.8.1 strut metrics for the default 16px / f32 19.2 StyleRecord:
+// strut ascent = (LH - 16)/2 + 0.8*16 = 14.400000381469727, descent
+// 4.800000381469727. A 20px empty inline-block baseline (bottom margin edge)
+// sets shared ascent 20, so its line box = 20 + strut descent =
+// 24.800000381469727; a lone 10px inline-block gets descent 4.8 from the
+// strut -> baseline y = 14.400000381469727 - 10 = 4.400000381469727.
+const STRUT_ASC_16 = (LH - 16) / 2 + 16 * 0.8;
+const STRUT_DESC_16 = LH - STRUT_ASC_16;
+const IB20_LINE = 20 + STRUT_DESC_16;
 const approx = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 const FS20 = { fontSize: 16, lineHeight: 20 };
 function runLen(s, sizePx = 16) {
@@ -204,11 +213,15 @@ test('inline: whitespace between inline siblings collapses to a single space ite
   const root = el({ width: 300 }, [a, ws1, ws2, b]);
   const measureTextRun = makeRealMeasurer();
   const res = layout(root, { measureTextRun });
+  // a/b (20x20 empty inline-blocks) baseline = bottom margin edge 20; the
+  // space text line (LH at fs16) ascent = STRUT_ASC_16 14.4...; shared ascent
+  // 20 -> space y = 20 - 14.400000381469727 = 5.599999618530273; line height =
+  // 20 + strut descent 4.800000381469727 = 24.800000381469727; a/b stay y 0.
   assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res, ws1), [20, 0, SP, LH]);
+  assert.deepEqual(rect(res, ws1), [20, 20 - STRUT_ASC_16, SP, LH]);
   assert.equal(res.nodes.has(ws2), false);
   assert.deepEqual(rect(res, b), [20 + SP, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.equal(res.nodes.get(root).h, IB20_LINE);
   // The real host measures the collapsed space plus flanked probes
   // ('X X' / 'X'); the surviving space box is the flanked advance.
   assert.ok(measureTextRun.calls.length >= 1, `space probes ${measureTextRun.calls.length}`);
@@ -224,8 +237,10 @@ test('inline: leading and trailing whitespace around a single inline sibling are
   const res = layout(root, { measureTextRun });
   assert.equal(res.nodes.has(lead), false);
   assert.equal(res.nodes.has(trail), false);
+  // Single 20px inline-block line: baseline 20 + strut descent 4.8000003815
+  // = 24.800000381469727 (default 16/19.2 line box includes the strut).
   assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.equal(res.nodes.get(root).h, IB20_LINE);
   assert.equal(measureTextRun.calls.length, 0);
 });
 
@@ -236,10 +251,14 @@ test('inline: whitespace between text and inline sibling is preserved as one spa
   const root = el({ width: 300 }, [t, ws, ib]);
   const measureTextRun = makeRealMeasurer();
   const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, t), [0, 0, runLen('foo'), LH]);
-  assert.deepEqual(rect(res, ws), [runLen('foo'), 0, SP, LH]);
+  // ib (20x20 empty inline-block) baseline = bottom margin edge 20; text 'foo'
+  // and space line (LH, fs16) ascent = STRUT_ASC_16 14.4... -> shared ascent
+  // 20, text/space y = 20 - 14.400000381469727 = 5.599999618530273; line box
+  // = 20 + strut descent 4.800000381469727 = IB20_LINE; ib y = 0.
+  assert.deepEqual(rect(res, t), [0, 20 - STRUT_ASC_16, runLen('foo'), LH]);
+  assert.deepEqual(rect(res, ws), [runLen('foo'), 20 - STRUT_ASC_16, SP, LH]);
   assert.deepEqual(rect(res, ib), [runLen('foo') + SP, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.equal(res.nodes.get(root).h, IB20_LINE);
 });
 
 test('block boundaries: whitespace adjacent to a block child is dropped and the inline run flushes', () => {
@@ -253,10 +272,14 @@ test('block boundaries: whitespace adjacent to a block child is dropped and the 
   const res = layout(root, { measureTextRun });
   assert.equal(res.nodes.has(ws1), false);
   assert.equal(res.nodes.has(ws2), false);
+  // Run 1 (a 20x20 inline-block) line height = 20 + strut descent 4.8... =
+  // IB20_LINE 24.8...; the 50x30 block then starts at 24.800000381469727 and
+  // ends at 54.800000381469727; run 2 (tail 20x20 inline-block) line height
+  // IB20_LINE pushes root to 54.8... + 24.8... = 79.60000076293945.
   assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res, blk), [0, 20, 50, 30]);
-  assert.deepEqual(rect(res, tail), [0, 50, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 70);
+  assert.deepEqual(rect(res, blk), [0, IB20_LINE, 50, 30]);
+  assert.deepEqual(rect(res, tail), [0, IB20_LINE + 30, 20, 20]);
+  assert.equal(res.nodes.get(root).h, IB20_LINE + 30 + IB20_LINE);
   assert.equal(measureTextRun.calls.length, 0);
 });
 
@@ -325,9 +348,12 @@ test('inline wrap: measureTextRun receives container content width and multi-lin
     { x: 0, y: 0, w: 100, h: 20 },
     { x: 0, y: 20, w: 80, h: 20 },
   ]);
-  // 80 + 30 > 100: the inline-block wraps below the text block.
+  // 80 + 30 > 100: the inline-block wraps below the two-line text block
+  // (text box 40 high). Its own line gets baseline 20 + strut descent
+  // 4.800000381469727 = IB20_LINE 24.800000381469727 -> root.h = 40 + IB20_LINE
+  // = 64.80000038146973; ib.y stays 40.
   assert.deepEqual(rect(res, ib), [0, 40, 30, 20]);
-  assert.equal(res.nodes.get(root).h, 60);
+  assert.equal(res.nodes.get(root).h, 40 + IB20_LINE);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].maxWidth, 100);
   assert.equal(calls[0].availableWidth, 100);
@@ -353,8 +379,12 @@ test('inline wrap: item after a multi-line text run continues on the last line w
   const root = el({ width: 100 }, [t, ib, ib2]);
   const res = layout(root, { measureTextRun });
   assert.deepEqual(rect(res, ib), [60, 20, 30, 10]);
-  assert.deepEqual(rect(res, ib2), [0, 40, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 50);
+  // ib2 wraps to a new line at y = 40 (multi-line text bottom). Line 2 holds
+  // only the 10px empty inline-block: strut ascent 14.400000381469727 >
+  // its ascent 10 -> dy = 4.400000381469727 -> y = 44.400000381469727; line
+  // box = strut LH 19.200000762939453 -> root.h = 40 + LH = 59.2...
+  assert.deepEqual(rect(res, ib2), [0, 40 + (STRUT_ASC_16 - 10), 20, 10]);
+  assert.equal(res.nodes.get(root).h, 40 + LH);
 });
 
 test('inline wrap: padded container passes content width as maxWidth', () => {
@@ -509,8 +539,11 @@ test('inline wrap after inline sibling: host multi-line lines 2..N anchor at con
     assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
   }
   assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 95, 40]);
-  assert.deepEqual(rect(res, tail), [0, 40, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 50);
+  // tail wraps below the 40px multi-line text box; lone 10px inline-block on
+  // line 2: strut ascent 14.400000381469727 - 10 = 4.400000381469727 ->
+  // tail.y = 44.400000381469727; line 2 = strut LH -> root.h = 40 + LH.
+  assert.deepEqual(rect(res, tail), [0, 40 + (STRUT_ASC_16 - 10), 20, 10]);
+  assert.equal(res.nodes.get(root).h, 40 + LH);
 });
 
 function rectsOverlap(a, b) {
@@ -585,8 +618,12 @@ test('tall inline-block: host multi-line wrapped lines start below the item and 
     assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], ibR), `line ${JSON.stringify(line)} must not overlap the inline-block`);
     assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
   }
-  assert.deepEqual(rect(res, tail), [0, 60, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 70);
+  // Text box h = 60 (line 2 pushed below the 40px tall inline-block). tail
+  // wraps to line 2 at y = 60: strut ascent 14.400000381469727 - 10 =
+  // 4.400000381469727 -> y = 64.400000381469727; line 2 = strut LH ->
+  // root.h = 60 + LH = 79.20000076293945.
+  assert.deepEqual(rect(res, tail), [0, 60 + (STRUT_ASC_16 - 10), 20, 10]);
+  assert.equal(res.nodes.get(root).h, 60 + LH);
 });
 
 test('fallback wrap: no measureTextRun uses the deterministic estimate and wraps', () => {
@@ -627,8 +664,11 @@ test('M1437 real metrics: collapsed space advance is 0.28em, not the 10px fake w
   const b = el({ display: 'inline-block', width: 20, height: 20 });
   const root = el({ width: 300 }, [a, ws, b]);
   const res = layout(root, { measureTextRun: m });
+  // Same line as the 20px inline-block case: shared ascent 20 (bottom margin
+  // edge), line 20 + strut descent 4.800000381469727 = IB20_LINE; space text
+  // line ascent STRUT_ASC_16 -> y = 20 - 14.400000381469727 = 5.5999996.
   assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res, ws), [20, 0, SP, LH]);
+  assert.deepEqual(rect(res, ws), [20, 20 - STRUT_ASC_16, SP, LH]);
   assert.deepEqual(rect(res, b), [20 + SP, 0, 20, 20]);
   assert.ok(!approx(SP, 10), 'space advance must differ from the uniform fake');
 });

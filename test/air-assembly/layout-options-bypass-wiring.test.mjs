@@ -29,6 +29,11 @@ import {
 } from '../../src/air-assembly/layout-options.mjs';
 
 const VP = { width: 400, height: 300 };
+// CSS2.1 §10.8.1 metrics for the resolver-default 16px / f32 19.2 line box:
+// measureTextRun height 20 at fs16 -> text baseline ascent (20-16)/2 + 0.8*16
+// = 14.8; strut ascent (Math.fround(19.2) - 16)/2 + 0.8*16 = 14.400000381469727.
+// An empty 10px inline-block baseline is its bottom margin edge (offset 10).
+const TEXT_ASC = (20 - 16) / 2 + 16 * 0.8;
 
 function findByClass(node, cls) {
   if (!node || typeof node !== 'object') return null;
@@ -221,8 +226,8 @@ test('M926 vertical-align hook forwards keywords and lengths/percentages, drops 
     assert.equal(hostile.getVerticalAlign(node, VP), undefined, `${JSON.stringify(raw)} yields no declaration`);
   }
   // Length/percentage declarations forward verbatim so the engine's
-  // normalizeVerticalAlignValue maps them to baseline (a declared length
-  // must not collapse to the undeclared zero-offset top alignment).
+  // normalizeVerticalAlignValue parses them into CSS2.1 §10.8.1 offsets
+  // (distinct from baseline alignment and from undeclared handling).
   for (const raw of ['2em', '10%', '-3px', '0', '0.5rem']) {
     const lengthForm = createResolverLayoutHooks({
       _lookupSideEntry: () => ({ effective: new Map([['vertical-align', raw]]) }),
@@ -231,7 +236,7 @@ test('M926 vertical-align hook forwards keywords and lengths/percentages, drops 
   }
 });
 
-test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bottom to the line baseline', () => {
+test('M926 vertical-align baseline reaches js-layout: inline-block bottom margin edge aligns to the text ascent baseline', () => {
   const { doc, resolver, hooks } = setup('<div class="wrap">hi<span class="ib"></span></div>', [
     decls({ selector: '.wrap', declarations: [['width', '800px']] }),
     decls({
@@ -244,10 +249,12 @@ test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bo
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  assert.equal(box.y, 10, 'explicit baseline: y = lineHeight(20) - boxHeight(10)');
+  // Shared line baseline = text ascent 14.8 (strut ascent 14.4);
+  // empty inline-block baseline = bottom margin edge (offset 10) -> y = 4.8.
+  assert.equal(box.y, TEXT_ASC - 10, 'explicit baseline: y = textAscent(14.8) - boxHeight(10)');
 });
 
-test('M926 vertical-align length declaration reaches js-layout as baseline (review r1 P2)', () => {
+test('M926 vertical-align non-zero length (2em) reaches js-layout as a 32px raise above baseline (review r1 P2)', () => {
   const { doc, resolver, hooks } = setup('<div class="wrap">hi<span class="ib"></span></div>', [
     decls({ selector: '.wrap', declarations: [['width', '800px']] }),
     decls({
@@ -261,7 +268,10 @@ test('M926 vertical-align length declaration reaches js-layout as baseline (revi
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  assert.equal(box.y, 10, 'engine maps the declared length to baseline: y = lineHeight(20) - boxHeight(10), not the undeclared y=0');
+  // CSS2.1 §10.8.1 <length>: 2em against the element's 16px font-size = 32px
+  // raise above the parent baseline 14.8; box bottom margin edge baseline
+  // offset 10 -> y = (14.8 - 32) - 10 = -27.2 (distinct from baseline y 4.8).
+  assert.equal(box.y, (TEXT_ASC - 2 * 16) - 10, 'length raise: y = (textAscent - 2em) - boxHeight');
 });
 
 // ---------------------------------------------------------------------------

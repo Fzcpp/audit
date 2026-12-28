@@ -342,9 +342,9 @@ test('M580 lifecycle: dispose stays idempotent after backdrop-skipping frames', 
   assert.throws(() => r.drawPlan({ instances: data, count: 1 }), /disposed/);
 });
 
-test('M580 byte-compat: stride constants match the 44-float / 176-byte contract for mixed-kind inputs', () => {
-  assert.equal(INSTANCE_STRIDE_FLOATS, 44);
-  assert.equal(INSTANCE_STRIDE_BYTES, 176);
+test('M580 byte-compat: stride constants unchanged for mixed-kind inputs', () => {
+  assert.equal(INSTANCE_STRIDE_FLOATS, 40);
+  assert.equal(INSTANCE_STRIDE_BYTES, 160);
   const res = groupInstances([
     { kind: RENDER_KIND.BOX, rect: [1, 2, 3, 4], color: [1, 0, 0, 1] },
   ], 1, {});

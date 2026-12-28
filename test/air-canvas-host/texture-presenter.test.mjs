@@ -8,7 +8,7 @@ import {
 } from '../../src/air-canvas-host/index.mjs';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   GL,
   createMockGL,
@@ -393,7 +393,7 @@ test('presenter buildQuadInstance and getUvTransform document top-left y-down co
 
   presenter.upload(createFakeHostCanvas(200, 100), { frameId: 1 });
   const instance = presenter.buildQuadInstance([10, 20, 200, 100]);
-  assert.equal(instance.length, INSTANCE_STRIDE_FLOATS);
+  assert.equal(instance.length, 40);
   assert.deepEqual(Array.from(instance.slice(0, 4)), [10, 20, 200, 100]);
   assert.equal(instance[20], RENDER_KIND.TEXTURE_QUAD);
   assert.equal(instance[23], 0, 'flags=0 (no UV_FLIP_Y) for flipY:false texture');

@@ -356,5 +356,5 @@ test('M598 byte-compat: splitBatches present and 0 on plain frames; stats shape 
   assert.equal(s.splitBatches, 0);
   assert.equal(end.splitBatches, 0);
   assert.deepEqual(Object.keys(end).sort(), Object.keys(s).sort());
-  assert.equal(INSTANCE_STRIDE_FLOATS, 44);
+  assert.equal(INSTANCE_STRIDE_FLOATS, 40);
 });

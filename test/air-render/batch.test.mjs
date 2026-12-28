@@ -78,10 +78,10 @@ test('without textures table, raw instances still split on texOrAtlasPage param 
   const raw = new Float32Array(4 * INSTANCE_STRIDE_FLOATS);
   const pOff = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
   for (let i = 0; i < 4; i += 1) raw[i * INSTANCE_STRIDE_FLOATS + pOff] = RENDER_KIND.TEXTURE_QUAD;
-  raw[0 * INSTANCE_STRIDE_FLOATS + pOff + 1] = 0;
-  raw[1 * INSTANCE_STRIDE_FLOATS + pOff + 1] = 0;
-  raw[2 * INSTANCE_STRIDE_FLOATS + pOff + 1] = 3;
-  raw[3 * INSTANCE_STRIDE_FLOATS + pOff + 1] = 3;
+  raw[0 * 40 + pOff + 1] = 0;
+  raw[1 * 40 + pOff + 1] = 0;
+  raw[2 * 40 + pOff + 1] = 3;
+  raw[3 * 40 + pOff + 1] = 3;
   const g = groupInstances(raw);
   assert.equal(g.drawCalls, 2);
   assert.equal(g.batches[0].count, 2);

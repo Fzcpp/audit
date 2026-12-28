@@ -341,8 +341,11 @@ test('M605 G3 regression: following inline-block stays on the line after text + 
   const parent = el({ position: 'relative', width: 300, height: 100 }, [t, abs, ib]);
   const root = el({ width: 400 }, [parent]);
   const res = layout(root, { measureTextRun: m });
+  // CSS2.1 §10.8.1: text 'hello' (fs16, line 20 -> ascent 14.8, descent 5.2)
+  // sets the line baseline at 14.8; the 10px empty inline-block baseline is
+  // its bottom margin edge -> y = 14.8 - 10 = 4.8 (block abs static y stays 20).
   assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [0, 20]);
-  assert.deepEqual([res.nodes.get(ib).x, res.nodes.get(ib).y], [runLen('hello'), 0]);
+  assert.deepEqual([res.nodes.get(ib).x, res.nodes.get(ib).y], [runLen('hello'), ((20 - 16) / 2 + 16 * 0.8) - 10]);
 });
 
 test('M605 G3 regression: following text stays on the line after text + anchored block abs + text', () => {
@@ -408,13 +411,17 @@ test('M605 guard: blockified inline flex/grid/abs sizing stays intact', () => {
   assert.equal(r3.nodes.get(abs).w, 90);
 });
 
-test('M605 guard: inline-block line placement stays top-aligned (no vertical-align slot in StyleRecord)', () => {
+test('M605 guard: undeclared vertical-align inline-block follows the shared §10.8.1 baseline', () => {
   const m = makeRealMeasurer();
   const t = text('hello', { fontSize: 16, lineHeight: 20 });
   const ib = el({ display: 'inline-block', width: 30, height: 10 });
   const root = el({ width: 800 }, [t, ib]);
   const res = layout(root, { measureTextRun: m });
-  assert.equal(res.nodes.get(ib).y, 0);
+  // No vertical-align slot declared -> M1505 implicit baseline alignment:
+  // text baseline ascent 14.8 (line 20, fs16); 10px empty inline-block
+  // baseline = bottom margin edge -> y = 14.8 - 10 = 4.8; line box =
+  // max(14.8) + max(5.2, strut 4.8) = 20.
+  assert.equal(res.nodes.get(ib).y, ((20 - 16) / 2 + 16 * 0.8) - 10);
   assert.equal(res.nodes.get(root).h, 20);
 });
 

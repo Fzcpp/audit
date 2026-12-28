@@ -246,7 +246,8 @@ test('WASM_MIGRATION_GAPS and LAYOUT_SPEC are exported and mention required ABI 
   assert.match(joined, /measureTextRun/);
   assert.match(joined, /clipRect/);
   assert.match(joined, /flex-basis/);
-  assert.equal(LAYOUT_SPEC.marginCollapse, false);
+  assert.equal(LAYOUT_SPEC.marginCollapse, 'adjacent-siblings-and-empty-block-chains');
+  assert.match(LAYOUT_SPEC.marginCollapseScope, /parent-child and root margin collapse not implemented/);
   assert.equal(LAYOUT_SPEC.layoutBox, 'border-box');
   assert.equal(LAYOUT_SPEC.source, 'js');
 });

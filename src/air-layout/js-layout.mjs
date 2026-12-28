@@ -40,8 +40,13 @@
  * - 根字号：`layoutTree(root, { ..., getRootFontSize?, rootFontSize? })`；与 air-style
  *   StyleResolver 集成时可传 `getRootFontSize: (n) => resolver.getRootFontSize(n, { viewport })`，
  *   或在布局根节点即根元素时由根节点计算后的 FONT_SIZE 自动取得（覆盖根 font-size 的 calc/rem 链）。
- * - **第一版不做 margin collapse**：块流中相邻兄弟的 margin-bottom + margin-top 直接相加，
- *   父子 margin 也不合并。
+ * - 垂直 margin 合并（M1505，CSS 2.1 §8.3.1 子集）：同一块格式化上下文中相邻块级兄弟
+ *   （含中间空块的 collapse-through 链）合并，合并值 = 正 margin 最大值 + 负 margin 最小值
+ *   （全正取最大、全负取最负、混合取「最大正值 + 最负负值」，如 20 与 -8 -> 12、-5 与 -8 -> -8）；
+ *   行内内容、`clear:left|right|both`（clearance）与 `float:left|right` 边界两侧不合并；
+ *   flex/grid 容器子项由 layoutFlex/layoutGrid 定位，margin 永不与兄弟或容器合并。
+ *   未实现父子/根元素 margin 合并：父盒 border/padding 与首末子项 margin 不合并，auto 高度
+ *   仍计入最后一个块级子项的 margin-bottom。
  * - 块流 width:auto 填满包含块内容宽；shrink-to-fit 只用 max-content 首选宽（不计算 min-content）。
  * - M579 内在尺寸与行内盒口径（CSS2 §10.3.1 / §9.4.2、CSS Sizing §2/§5.2）：非替换行内元素
  *   在行内格式化上下文中的 width/min-width/max-width 一律忽略（内在贡献与定位钳制都不生效，
@@ -64,12 +69,12 @@
  *   块流行内上下文里，两个行内兄弟之间的纯空白节点折叠为 1 个空格项（连续空白节点合并），
  *   位于行内 run 首尾或与块级子项相邻时丢弃，从而保留 `inline span + 空白 + inline span`
  *   之间的有意义间距而不产生多余行盒。
- * - M740 baseline alignment for tall inline items: an empty inline box with a
- *   definite declared width (see the empty-inline exception above) joining the
- *   line box at its declared height aligns to the line baseline (tallest text
- *   bottom, or first-item bottom when no text is present); undeclared
- *   `vertical-align` keeps the M658 zero offset, declared `baseline` aligns the
- *   empty box bottom edge to that baseline instead of the line top.
+ * - M740/M1505 baseline alignment for tall inline items: an empty inline box
+ *   with a definite declared width/height (see the empty-inline exception above)
+ *   has no in-flow line boxes, so its baseline is its content bottom edge (an
+ *   empty atomic inline uses the bottom margin edge). It joins the shared line
+ *   baseline (below) at that offset; undeclared and declared `baseline` both
+ *   use the M1505 baseline path instead of the pre-M1505 zero offset.
  * - 行内文本节点的换行由注入的 `measureTextRun({ text, style, record, maxWidth?, availableWidth? })`
  *   决定：回调返回 `{ width, height, lines?: [{x,y,w,h}] }`，`lines` 为相对文本节点盒子左上角的行框，
  *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。行内格式化时 `maxWidth` 与
@@ -135,13 +140,19 @@
  *   记录/节点 style 上的字符串字段（`verticalAlign` / `vertical-align`、cssText 或字符串 style 声明）时，仅影响
  *   块流行内运行（`layoutInlineRun`）中行内级元素（含 inline-block / inline-flex / inline-grid 降级盒）与
  *   文本项的行框对齐；flex/grid 项与出流盒忽略。空字符串/纯空白不遮蔽后续渠道（记录字段 -> style 字段 ->
- *   pseudo/node 字段 -> hook），全部为空或非字符串时视为未声明、偏移恒为 0（保持 M605 守卫）；
- *   `!important` 后缀统一剥除。显式声明 `baseline` 时行内项 margin-box 底边与行基线对齐，
- *   行基线取行内最高文本底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴当前行游标顶边
+ *   pseudo/node 字段 -> hook），全部为空或非字符串时视为未声明（M1505 起省略值按 `baseline` 处理，
+ *   非文本行内项不再顶对齐）；`!important` 后缀统一剥除。声明/省略 `baseline` 时行内项的内部基线
+ *   （原子行内盒按 CSS2 §10.8.1 取流内末行文本基线，inline-flex 取首个流内文本行，overflow 非 visible
+ *   或无流内行盒时取 margin-box 底边；非替换 inline 取内部末行基线）对齐到共享行基线（见下方 M1505
+ *   行盒 strut 条目）。`top` 贴当前行游标顶边
  *   （单行时即行顶；多行文本后的接续行对齐当前行游标），`bottom` 贴行底，`middle` 按 margin-box 中心与
  *   行中心对齐，`text-top` 贴该项所属行的文本顶边（多行文本折行前的项取首行、折行后的项取末行），
- *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
- *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
+ *   `text-bottom` 贴最高文本底边；`middle`（M1505）按 CSS2.1 §10.8.1 将 margin-box 中点对齐父基线 +
+ *   半 x-height（x-height 无宿主度量通道，回退 0.5em）；合法 `<length>`/`<percentage>`（px/em/rem/ex/ch/
+ *   vw/vh/vmin/vmax/绝对单位或裸 0；em 相对元素自身 font-size，% 相对元素自身 line-height）按 §10.8.1
+ *   相对父基线升高（正值）或降低（负值）该距离，`sub`/`super` 用确定性 UA 回退（相对父 font-size 下移
+ *   0.2em / 上移 0.34em）；`top` 对齐 margin-box 顶边与行顶；未知/非法字符串仍回退到已声明 baseline。
+ *   单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
  *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
  * - 表格布局（M868，继 M709 降级与 M823 调研）：`air-contracts` 的 `DISPLAY` 枚举
  *   table / inline-table / table-row-group / table-header-group / table-footer-group /
@@ -165,11 +176,20 @@
  *   简化口径：inline-table 暂按块级表格摆放（行内放置留后续）；cell margin 与
  *   row/col 的 padding/border 不参与表格几何；fixed 列宽提示按 border-box 列宽
  *   解释；colspan=0 按 1 处理；empty-cells 只影响绘制不影响几何。float / clear
- *   仍无 StyleRecord 槽位：引擎当前忽略 `float` / `clear` 字符串字段，浮动盒按
- *   正常流摆放（见 audit/out/m658-air-layout/report.md）。
- * - 行内基线对齐在嵌套 inline 容器内部递归生效（内层 `layoutInlineRun` 独立结算），外层行仅按
- *   子项 margin-box 高度参与父行对齐，不做基线穿透聚合（CSS2 §9.4.2 的基线继承需宿主度量提供文本基线
- *   偏移，当前 `measureTextRun` 无 baseline 字段，故以行框底边近似）。
+ *   仍无 StyleRecord 槽位：引擎当前忽略 `float` / `clear` 字符串字段的定位语义，浮动盒仍按
+ *   正常流摆放（见 audit/out/m658-air-layout/report.md）；M1505 起 `float:left|right` 与
+ *   `clear:left|right|both` 字符串字段仅作为垂直 margin 合并的分隔边界（不产生浮动/清除位移）。
+ * - 行内行盒 strut 与基线对齐（M1505，CSS 2.1 §10.8.1）：每个行盒以父块容器（嵌套 inline 容器用
+ *   该 inline 元素自身快照）的 font-size / line-height 建立零宽 strut，按 air-font 同一回退比例
+ *   （ascent=0.8em、descent=0.2em，半行距 (lineHeight-(ascent+descent))/2）计算 strutAscent/
+ *   strutDescent（`textLineBaselineOffset`）。行内文本与省略 `vertical-align`（或显式 `baseline`）
+ *   的 inline-block/inline-flex/inline-grid/inline-table 盒共享行基线对齐，行盒上下边界取 strut 与
+ *   各基线项 margin-box 的最大上伸/下伸之和（`lineTop = min(strutTop, itemTop)` 等价于以基线为锚取
+ *   maxAscent + maxDescent）；行游标按最终行盒高度推进。inline-block 基线取 overflow visible 时
+ *   流内最后一个文本行基线（inline-flex 取第一个流内文本行；无流内行盒或 overflow 非 visible 取
+ *   margin-box 底边）。显式 `top`/`middle`/`bottom`/`text-top`/`text-bottom` 保留既有公式；
+ *   嵌套 inline 容器在内层 `layoutInlineRun` 递归结算。`measureTextRun` 无 baseline 字段，故文本/strut
+ *   统一使用 0.8em 上伸部模型。
  * - grid（`options.getGridStyle(node)` 返回原始 CSS 声明对象，camelCase 与 kebab-case 键均可；
  *   注意与 air-style `StyleResolver#getGridStyle` 的结构化侧表 schema 不同，接线需适配器）：
  *   容器键：gridTemplateColumns / gridTemplateRows / gridTemplate 简写（`rows / columns`）/
@@ -330,12 +350,13 @@ export const LAYOUT_SPEC = Object.freeze({
   layoutBox: 'border-box',
   contentBox: 'content-box',
   boxSizingHonored: true,
-  marginCollapse: false,
+  marginCollapse: 'adjacent-siblings-and-empty-block-chains',
+  marginCollapseScope: 'CSS2 §8.3.1 subset: adjoining in-flow block siblings (including empty-block collapse-through chains) collapse to max(positive)+min(negative); separated by inline content, clear:left|right|both and float:left|right; flex/grid item margins never collapse; parent-child and root margin collapse not implemented (auto height still includes the last block child bottom margin)',
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
   displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-via-layoutTable (M868)', 'TABLE/INLINE_TABLE-via-layoutTable (M868)', 'orphan TABLE_ROW..TABLE_CAPTION-as-BLOCK fallback (M868)']),
   tableLayoutVia: 'options.getTableStyle|options.getTableSpan|style-record/node.style tableLayout|border-collapse|border-spacing|caption-side|empty-cells string fields (M868; M858 side-record keywords)',
   tableDisplayDegradation: 'M868: snapshots keep rawDisplay 9..18 while display normalizes to BLOCK; layoutElement dispatches raw TABLE/INLINE_TABLE table boxes to layoutTable, orphan row/group/cell/caption/col keep the M709 BLOCK degradation',
-  verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
+  verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (M1505: undeclared/baseline share the line strut baseline; middle=parent baseline+x-height/2; sub/super UA fallback -0.2em/+0.34em of parent font-size; <length>/<percentage> raise/lower per CSS2.1 §10.8.1; top/bottom/text-top/text-bottom explicit formulas)',
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-in-flow+meta(SCROLL-PHASE-DISPLACEMENT)']),
   stickyVia: 'M845 Phase A: sticky boxes lay out in flow at their static position (insets never shift LayoutBox.x/y; no scroll input to layoutTree); result.sticky is a side-band Map<node, meta> with the unfaded static border box, margin box, resolved px insets (null = auto/unresolved), clamp CB = parent content box, inset-resolution CB (parent content box, or the grid area for grid items), and the [start,end) record range of the subtree; displacement is computed at scroll/paint time by the scroll layer (M822 §5).',
   flexBasisVia: 'options.getFlexBasis',
@@ -3636,19 +3657,37 @@ function computeInlineItemBorderW(env, item, cbW) {
   return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
-const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
+const VERTICAL_ALIGN_KEYWORDS = new Set([
+  'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom', 'sub', 'super',
+]);
+const VERTICAL_ALIGN_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc|%)$/;
 
 function cleanVerticalAlignString(raw) {
   return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
 }
 
+// M1505 CSS2.1 §10.8.1 vertical-align token grammar: keywords plus <length> /
+// <percentage> values (bare unitless 0 is a valid length). Invalid strings
+// keep the legacy declared-baseline fallback.
+function parseVerticalAlignLengthToken(token) {
+  const m = VERTICAL_ALIGN_LENGTH_RE.exec(token);
+  if (m) {
+    const value = Number(m[1]);
+    if (Number.isFinite(value)) return { value, unit: m[2] };
+  }
+  if (/^[+-]?0+(?:\.0*)?$/.test(token)) return { value: 0, unit: 'px' };
+  return null;
+}
+
 function normalizeVerticalAlignValue(raw) {
-  // Undeclared (null) is distinct from a declared 'baseline': undeclared keeps
-  // the pre-M658 zero offset; only a declared non-empty string applies alignment, with
-  // unknown strings falling back to declared baseline (see header note).
+  // Undeclared (null) is distinct from a declared 'baseline': valid keywords
+  // and length/percentage tokens are preserved for §10.8.1 settlement; empty
+  // values mean undeclared and unknown strings fall back to baseline.
   const s = cleanVerticalAlignString(raw).toLowerCase();
   if (!s) return null;
-  return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
+  if (VERTICAL_ALIGN_KEYWORDS.has(s)) return s;
+  if (parseVerticalAlignLengthToken(s) != null) return s;
+  return 'baseline';
 }
 
 function verticalAlignOf(env, node, record) {
@@ -3713,20 +3752,235 @@ function verticalAlignOf(env, node, record) {
   return out;
 }
 
+// M1505: parent strut metrics for an inline formatting context (CSS 2.1
+// §10.8.1). Every line box starts with a zero-width strut that carries the
+// block container's font-size / line-height; the baseline split uses the same
+// air-font fallback ratios (ascent=0.8em, descent=0.2em, half-leading
+// (lineHeight - (ascent + descent)) / 2) as textLineBaselineOffset above.
+function resolveInlineStrut(env, ctx) {
+  let parentS = ctx && ctx.blockStyle ? ctx.blockStyle : null;
+  if (!parentS && ctx && ctx.blockNode && typeof ctx.blockNode === 'object') {
+    try {
+      parentS = getSnapshot(env, env.getStyle ? env.getStyle(ctx.blockNode) : null);
+    } catch (_strutStyleError) {
+      parentS = null;
+    }
+  }
+  const fs = parentS && Number.isFinite(parentS.fontSize) && parentS.fontSize > 0
+    ? parentS.fontSize
+    : 16;
+  const lh = parentS ? estimateLineHeight(parentS) : fs * 1.2;
+  const ascent = textLineBaselineOffset(lh, fs);
+  // Signed descent (may be negative when line-height < font-size) keeps
+  // strutAscent + strutDescent === lineHeight and the line box at least lh tall.
+  // x-height has no host metric channel in the 80-word StyleRecord, so the
+  // deterministic 0.5em typical-font fallback backs §10.8.1 middle alignment.
+  return { lineHeight: lh, ascent, descent: lh - ascent, fontSize: fs, xHeight: fs * 0.5 };
+}
+
+// M1505 CSS2.1 §10.8.1 <length>/<percentage> raise (positive) / lower
+// (negative) distance for vertical-align. em/ex/ch resolve against the
+// element's own font-size, rem against the root font-size, <percentage>
+// against the element's own line-height (CSS2.1 §10.8.1).
+function resolveVerticalAlignRaise(env, token, styleSnapshot) {
+  const parsed = parseVerticalAlignLengthToken(token);
+  if (!parsed) return null;
+  const S = styleSnapshot && typeof styleSnapshot === 'object' ? styleSnapshot : {};
+  const fs = Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
+  const lh = estimateLineHeight(S);
+  const remBase = env && Number.isFinite(env.rootFontSize) && env.rootFontSize > 0 ? env.rootFontSize : 16;
+  const vp = env ? env.viewport : null;
+  const v = parsed.value;
+  switch (parsed.unit) {
+    case 'px': return v;
+    case '%': return (lh * v) / 100;
+    case 'em': return v * fs;
+    case 'rem': return v * remBase;
+    case 'ex': return v * fs * 0.5;
+    case 'ch': return v * fs * 0.5;
+    case 'vw': return vp ? (vp.width * v) / 100 : null;
+    case 'vh': return vp ? (vp.height * v) / 100 : null;
+    case 'vmin': return vp ? (Math.min(vp.width, vp.height) * v) / 100 : null;
+    case 'vmax': return vp ? (Math.max(vp.width, vp.height) * v) / 100 : null;
+    case 'cm': return v * (96 / 2.54);
+    case 'mm': return v * (96 / 25.4);
+    case 'q': return v * (96 / 101.6);
+    case 'in': return v * 96;
+    case 'pt': return v * (96 / 72);
+    case 'pc': return v * 16;
+    default: return null;
+  }
+}
+
+function inlineTextBaselineOffset(lineBoxH, styleSnapshot) {
+  const fs = styleSnapshot && Number.isFinite(styleSnapshot.fontSize) && styleSnapshot.fontSize > 0
+    ? styleSnapshot.fontSize
+    : 16;
+  const h = Number.isFinite(lineBoxH) && lineBoxH > 0 ? lineBoxH : 0;
+  return textLineBaselineOffset(h, fs);
+}
+
+// Distance from an inline-level box's border-box top to its alignment baseline
+// (CSS 2.1 §10.8.1): an atomic inline (inline-block/inline-flex/inline-grid/
+// inline-table) with overflow visible uses the baseline of its last in-flow
+// line box (inline-flex: baseline of its first in-flow line box); overflow
+// other than visible or no in-flow line boxes use the bottom margin edge.
+// Non-replaced inline boxes use their inner last line baseline, falling back
+// to the content bottom edge.
+function inlineElementBaselineOffset(env, item, box, mb, startIdx, endIdx) {
+  const display = item && item.S ? item.S.display : DISPLAY.BLOCK;
+  const isInlineBox = display === DISPLAY.INLINE;
+  const effMb = isInlineBox ? 0 : mb;
+  if (!isInlineBox && box && box.clipsSelf) return box.h + effMb;
+  const isFlex = isFlexDisplay(display);
+  const records = env.records;
+  const stop = Math.min(endIdx == null ? records.length : endIdx, records.length);
+  let firstLine = null;
+  let lastLine = null;
+  for (let i = startIdx; i < stop; i++) {
+    const r = records[i];
+    if (!r || !r.lines || !r.lines.length) continue;
+    const rn = r.node;
+    if (!rn || typeof rn !== 'object') continue;
+    if (!isTextNode(rn) && rn[PSEUDO_TEXT] !== true) continue;
+    let rS = null;
+    try {
+      rS = getSnapshot(env, env.getStyle ? env.getStyle(rn) : null);
+    } catch (_lineStyleError) {
+      rS = null;
+    }
+    if (rS && (rS.position === POSITION.ABSOLUTE || rS.position === POSITION.FIXED)) continue;
+    const first = r.lines[0];
+    if (!firstLine) firstLine = { line: first, S: rS };
+    lastLine = { line: r.lines[r.lines.length - 1], S: rS };
+  }
+  const chosen = isFlex ? firstLine : lastLine;
+  if (chosen) {
+    const style = chosen.S;
+    const fs = style && Number.isFinite(style.fontSize) && style.fontSize > 0
+      ? style.fontSize
+      : (item.S && Number.isFinite(item.S.fontSize) && item.S.fontSize > 0 ? item.S.fontSize : 16);
+    const lineBase = textLineBaselineOffset(chosen.line.h, fs);
+    return (chosen.line.y - box.y) + lineBase;
+  }
+  // No text descendant: a box whose own inline run produced line boxes (e.g.
+  // display:inline wrapping an inline-block) takes that last line's baseline.
+  if (box && Number.isFinite(box.inlineBaseline)) return box.inlineBaseline;
+  return box.h + effMb;
+}
+
+function cleanFloatClearString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase() : '';
+}
+
+// M1505: float / clear have no StyleRecord slot (documented M658 stub for
+// positioning). String declarations on the record, node.style, node fields,
+// cssText or CSSStyleDeclaration getPropertyValue are read solely to decide
+// margin-collapse boundaries (CSS 2.1 §8.3.1 clearance).
+function floatClearKeywordOf(env, node, prop) {
+  if (!node || typeof node !== 'object') return '';
+  const cacheKey = prop === 'float' ? 'floatDeclCache' : 'clearDeclCache';
+  if (!env[cacheKey]) env[cacheKey] = new Map();
+  if (env[cacheKey].has(node)) return env[cacheKey].get(node);
+  let value = '';
+  const hasValue = (v) => cleanFloatClearString(v).length > 0;
+  const fromDeclarations = (text) => {
+    const decls = text.split(';');
+    let found = '';
+    for (let i = 0; i < decls.length; i++) {
+      const idx = decls[i].indexOf(':');
+      if (idx < 0) continue;
+      if (decls[i].slice(0, idx).trim().toLowerCase() === prop) {
+        const val = decls[i].slice(idx + 1).trim();
+        const cleaned = cleanFloatClearString(val);
+        if (cleaned) found = cleaned;
+      }
+    }
+    return found;
+  };
+  const consider = (src) => {
+    if (value || src == null) return;
+    try {
+      if (typeof src === 'string') {
+        const fromStr = fromDeclarations(src);
+        if (fromStr) value = fromStr;
+        return;
+      }
+      if (typeof src !== 'object') return;
+      const direct = hasValue(src[prop]) ? src[prop] : undefined;
+      if (direct !== undefined) {
+        value = cleanFloatClearString(direct);
+        return;
+      }
+      const css = src.cssText;
+      if (typeof css === 'string') {
+        const fromCss = fromDeclarations(css);
+        if (fromCss) { value = fromCss; return; }
+      }
+      const getProp = src.getPropertyValue;
+      if (typeof getProp === 'function') {
+        try {
+          const v = getProp.call(src, prop);
+          if (hasValue(v)) value = cleanFloatClearString(v);
+        } catch (_getError) { /* ignore */ }
+      }
+    } catch (_fieldError) { /* ignore malformed style fields */ }
+  };
+  let record = null;
+  try {
+    record = env.getStyle ? env.getStyle(node) : null;
+  } catch (_recordError) {
+    record = null;
+  }
+  consider(record);
+  consider(node.style);
+  consider(node);
+  env[cacheKey].set(node, value);
+  return value;
+}
+
+function isFloatedBlock(env, node) {
+  const v = floatClearKeywordOf(env, node, 'float');
+  return v === 'left' || v === 'right' || v === 'inline-start' || v === 'inline-end';
+}
+
+function hasClearanceBlock(env, node) {
+  const v = floatClearKeywordOf(env, node, 'clear');
+  return v !== '' && v !== 'none';
+}
+
+// CSS 2.1 §8.3.1 collapsed margin value: the maximum positive adjoining
+// margin plus the most negative adjoining margin (0 + min when no positive).
+function collapseVerticalMargins() {
+  let maxPos = 0;
+  let minNeg = 0;
+  for (let i = 0; i < arguments.length; i++) {
+    const m = arguments[i];
+    if (!Number.isFinite(m)) continue;
+    if (m > maxPos) maxPos = m;
+    if (m < minNeg) minNeg = m;
+  }
+  return maxPos + minNeg;
+}
+
 function layoutInlineRun(env, items, ctx) {
+  const strut = resolveInlineStrut(env, ctx);
   // M740: ellipsis available width. Only a clipping container (ctx.clipsOverflow
   // from layoutBlock's frame) may truncate; the remaining line width at the
   // item's start is the budget (multi-item lines truncate against the space
   // left on their line, matching single-line block behaviour).
   const clipsOverflow = !!ctx.clipsOverflow;
-  // M658: vertical-align 在段落级、行级结算（CSS2 §9.4.2）。行内项按
-  // margin 宽测量后逐行分组：先以行顶为基准排布各行并记录每项的外框
-  // [marginTopOffset, borderBottom)，再按声明的 vertical-align 相对行框
-  // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；显式声明
-  // baseline 时按 dy = 基线 - 外框底边对齐，未声明（null）时偏移恒为 0，
-  // 旧顶齐结果逐字保持。文本换行（多行行框）按既有下推逻辑参与行分组；
-  // 跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但自身不按单盒平移（M679/R1），
-  // 单行文本项 vertical-align 仅在多项同行时生效，元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
+  // M658/M1505: vertical-align 在段落级、行级结算（CSS2.1 §9.4.2 / §10.8.1）。
+  // 行内项按 margin 宽测量后逐行分组，先以行顶为基准排布并记录每项几何，
+  // 再按共享行基线（父 strut + 文本/基线对齐项 ascent 最大值）与各类
+  // vertical-align 公式平移已建记录：省略或声明 baseline 时按项内部基线
+  // （原子行内末行/首行文本基线，overflow 非 visible 或无流内行盒取 margin-box
+  // 底边）对齐；middle 对齐父基线 + 半 x-height；length/percentage 相对父基线
+  // 升降；sub/super 使用确定性 UA 回退；top/bottom/text-top/text-bottom 使用
+  // 显式公式，非法字符串回退 baseline。文本换行（多行行框）按既有下推逻辑参与
+  // 行分组；跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但
+  // 自身不按单盒平移（M679/R1），单行文本项 vertical-align 仅在多项同行时生效，
+  // 元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   // M817: text-align settlement (CSS Text 3 §5.1). ctx.textAlign (injected by
   // layoutBlock from the container snapshot) wins; otherwise derive from the
@@ -3782,10 +4036,31 @@ function layoutInlineRun(env, items, ctx) {
         if (prevTail === undefined || li.top < prevTail) textTopByRow.set(li.top, li.top);
       }
     }
-    const baseline = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
+    const baseTop = lineItems[0].lineTop;
+    // M1505: shared line baseline from the parent strut, text items, and
+    // implicit/baseline-aligned inline-level element items. Line box height is
+    // max ascent above the baseline + max descent below it; every aligned
+    // item's margin box is contained in [baseTop, baseline + sharedDescent].
+    let sharedAscent = strut.ascent;
+    let sharedDescent = strut.descent;
+    for (let i = 0; i < lineItems.length; i++) {
+      const li = lineItems[i];
+      if (li.baselineOffset == null || !Number.isFinite(li.baselineOffset)) continue;
+      const va = li.verticalAlign;
+      const baselineAligned = va == null || va === 'baseline';
+      if (li.kind === 'element' && !baselineAligned) continue;
+      if (li.kind === 'text' && va != null && va !== 'baseline') continue;
+      const ascentRel = (li.top - baseTop) + li.baselineOffset;
+      const boxH = Number.isFinite(li.borderH) ? li.borderH : 0;
+      const mb = Number.isFinite(li.mb) ? li.mb : 0;
+      const descentRel = boxH + mb - li.baselineOffset;
+      if (ascentRel > sharedAscent) sharedAscent = ascentRel;
+      if (descentRel > sharedDescent) sharedDescent = descentRel;
+    }
+    const baseline = baseTop + sharedAscent;
     const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
-    const rowTop = lineItems[0].lineTop;
-    const rowBottom = lineBottom;
+    const rowTop = baseTop;
+    const rowBottom = Math.max(lineBottom, baseline + sharedDescent);
     // M817 R2 (P1-1): horizontal line alignment settles per PHYSICAL line,
     // not per box. Group the settled lineItems into rows by their row top
     // (lineItems[].lineTop already keys first-row items; a multi-line text
@@ -4017,21 +4292,59 @@ function layoutInlineRun(env, items, ctx) {
         }
       }
     }
+    // M1505: settle every non-baseline vertical-align value with its CSS2.1
+    // §10.8.1 formula relative to the shared line baseline (never baseline
+    // fallback). bottom-aligned items settle in a second pass against the final
+    // line bottom so items lowered by middle/length/sub can extend the line.
+    let finalRowBottom = rowBottom;
+    const bottomAlignIdx = [];
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
       if (li.kind === 'text' && li.multiLine) continue;
+      const va = li.verticalAlign;
+      if (va === 'bottom') { bottomAlignIdx.push(i); continue; }
       let dy = 0;
-      if (li.verticalAlign === 'baseline') dy = baseline - li.marginBottom;
-      else if (li.verticalAlign === 'top') dy = li.lineTop - li.top;
-      else if (li.verticalAlign === 'bottom') dy = rowBottom - li.marginBottom;
-      else if (li.verticalAlign === 'middle') dy = (rowTop + rowBottom) / 2 - (li.top + li.marginBottom) / 2;
-      else if (li.verticalAlign === 'text-top') {
+      const hasBaseline = li.baselineOffset != null && Number.isFinite(li.baselineOffset);
+      const baseOffset = hasBaseline ? li.baselineOffset : (li.marginBottom - li.top);
+      if (hasBaseline && (va == null || va === 'baseline')) dy = baseline - (li.top + li.baselineOffset);
+      else if (va === 'baseline') dy = baseline - li.marginBottom;
+      else if (va === 'top') {
+        // §10.8.1 top: the margin-box top aligns with the line-box top.
+        const mtVal = Number.isFinite(li.mt) ? li.mt : 0;
+        dy = li.lineTop - (li.top - mtVal);
+      } else if (va === 'middle') {
+        // §10.8.1 middle: the margin-box midpoint aligns with the parent
+        // baseline plus half the parent x-height (0.5em fallback).
+        const parentMid = baseline + strut.xHeight / 2;
+        const mtVal = Number.isFinite(li.mt) ? li.mt : 0;
+        const boxMid = ((li.top - mtVal) + li.marginBottom) / 2;
+        dy = parentMid - boxMid;
+      } else if (va === 'text-top') {
         const ownTextTop = textTopByRow.get(li.lineTop);
         dy = (ownTextTop === undefined ? li.lineTop : ownTextTop) - li.top;
+      } else if (va === 'text-bottom') {
+        dy = textBottom - li.marginBottom;
+      } else if (va === 'sub' || va === 'super') {
+        // CSS2.1 §10.8.1 leaves the sub/super offset UA-defined; deterministic
+        // fallback relative to the parent font-size: sub lowers 0.2em, super
+        // raises 0.34em.
+        const shift = (va === 'super' ? 0.34 : -0.2) * strut.fontSize;
+        dy = (baseline - shift) - (li.top + baseOffset);
+      } else {
+        const raise = resolveVerticalAlignRaise(env, va, li.alignStyle);
+        if (raise != null) dy = (baseline - raise) - (li.top + baseOffset);
       }
-      else if (li.verticalAlign === 'text-bottom') dy = textBottom - li.marginBottom;
+      if (dy !== 0) shiftRecords(env, li.startIdx, 0, dy, li.endIdx);
+      const movedBottom = li.marginBottom + dy;
+      if (movedBottom > finalRowBottom) finalRowBottom = movedBottom;
+    }
+    for (let b = 0; b < bottomAlignIdx.length; b++) {
+      const li = lineItems[bottomAlignIdx[b]];
+      const dy = finalRowBottom - li.marginBottom;
       if (dy !== 0) shiftRecords(env, li.startIdx, 0, dy, li.endIdx);
     }
+    if (finalRowBottom > lineBottom) lineBottom = finalRowBottom;
+    if (ctx && typeof ctx === 'object') ctx.lastLineBaseline = baseline;
     lineItems = [];
     lineHasItem = false;
   };
@@ -4167,6 +4480,9 @@ function layoutInlineRun(env, items, ctx) {
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
       if (textBottom > lineBottom) lineBottom = textBottom;
+      const textBoxH = textBottom - y;
+      const multiLineBox = box.ellipsis ? false : measured.lines.length > 1;
+      const textStyleSnap = item.S || textStyleSnapshot(env, item.node, null);
       lineItems.push({
         kind: 'text',
         startIdx,
@@ -4175,7 +4491,12 @@ function layoutInlineRun(env, items, ctx) {
         firstTop: box.lines.length ? box.lines[0].y : y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
-        multiLine: box.ellipsis ? false : measured.lines.length > 1,
+        multiLine: multiLineBox,
+        borderH: textBoxH,
+        mt: 0,
+        mb: 0,
+        alignStyle: textStyleSnap,
+        baselineOffset: multiLineBox ? null : inlineTextBaselineOffset(textBoxH, textStyleSnap),
         collapsedSpace: !!item.collapsed,
         hostAligned: !box.ellipsis && measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
@@ -4220,6 +4541,9 @@ function layoutInlineRun(env, items, ctx) {
       });
       const itemBottom = y + box.h + mb;
       if (itemBottom > lineBottom) lineBottom = itemBottom;
+      const elemVa = verticalAlignOf(env, item.node, env.getStyle(item.node));
+      const elemBaseline = inlineElementBaselineOffset(env, item, box, mb, startIdx, env.records.length);
+      const elemStyleSnap = item.S || getSnapshot(env, env.getStyle(item.node));
       lineItems.push({
         kind: 'element',
         startIdx,
@@ -4227,9 +4551,14 @@ function layoutInlineRun(env, items, ctx) {
         top: y,
         marginBottom: itemBottom,
         lineTop: itemBaseY,
+        borderH: box.h,
+        mt,
+        mb,
+        alignStyle: elemStyleSnap,
+        baselineOffset: elemBaseline,
         collapsedSpace: false,
         hostAligned: false,
-        verticalAlign: verticalAlignOf(env, item.node, env.getStyle(item.node)),
+        verticalAlign: elemVa,
       });
       // M771: advance by the placed box width (a min/max-clamped empty
       // inline is narrower/wider than its measured outerW; siblings must
@@ -4244,6 +4573,12 @@ function layoutInlineRun(env, items, ctx) {
 
 function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
   let cursorY = contentY;
+  // M1505: pendingMargin is the collapsed vertical margin accumulated at
+  // cursorY waiting to be applied before the next in-flow block/line box.
+  // cursorY itself is the bottom border edge of the last flow content.
+  let pendingMargin = 0;
+  let flowHasContent = false;
+  let lastInlineBaseline = null;
   let inlineItems = [];
   // M605 fix (P1-1): speculative bottom of the current pending inline run,
   // measured while registering block-level abs/fixed boxes without flushing
@@ -4252,16 +4587,21 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
   let pendingRunCount = -1;
   const flushInline = () => {
     if (!inlineItems.length) return;
-    cursorY = layoutInlineRun(env, inlineItems, {
+    const runCtx = {
       left: contentX,
-      top: cursorY,
+      top: cursorY + pendingMargin,
       width: contentW,
       cbH: definiteContentH,
       clipOwner: frame.clipOwner,
       clipsOverflow: box.clipsSelf === true,
       textAlign: S.textAlign,
       blockNode: node,
-    });
+      blockStyle: S,
+    };
+    cursorY = layoutInlineRun(env, inlineItems, runCtx);
+    if (Number.isFinite(runCtx.lastLineBaseline)) lastInlineBaseline = runCtx.lastLineBaseline;
+    pendingMargin = 0;
+    flowHasContent = true;
     inlineItems = [];
     pendingRunBottom = null;
     pendingRunCount = -1;
@@ -4289,7 +4629,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       const inlineLevel = d === DISPLAY.INLINE || d === DISPLAY.INLINE_BLOCK
         || d === DISPLAY.INLINE_FLEX || d === DISPLAY.INLINE_GRID;
       let flowX;
-      let flowY = cursorY + oE.marT;
+      let flowY = cursorY + pendingMargin + oE.marT;
       if (inlineLevel) {
         const pendingInlineW = inlineItems.reduce((sum, it) => {
           if (it.kind === 'text') return sum + measureTextItem(env, it, contentW).width;
@@ -4305,15 +4645,17 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
         const bottomV = resolveLength(oS.bottom, definiteContentH, oS, vp, remBase);
         if (inlineItems.length && topV == null && bottomV == null) {
           if (pendingRunBottom == null || pendingRunCount !== inlineItems.length) {
+            const runTop = cursorY + pendingMargin;
             pendingRunBottom = speculativeLayout(env, () => layoutInlineRun(env, inlineItems, {
               left: contentX,
-              top: cursorY,
+              top: runTop,
               width: contentW,
               cbH: definiteContentH,
               clipOwner: frame.clipOwner,
               clipsOverflow: box.clipsSelf === true,
               textAlign: S.textAlign,
               blockNode: node,
+              blockStyle: S,
             }));
             pendingRunCount = inlineItems.length;
           }
@@ -4326,7 +4668,34 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
     if (tok.kind === 'block') {
       flushInline();
       const kE = edgesFor(env, tok.node, tok.S);
-      const flowTop = cursorY + kE.marT;
+      const floated = isFloatedBlock(env, tok.node);
+      const clearance = hasClearanceBlock(env, tok.node);
+      if (floated || clearance) {
+        // Floats and clearance are collapse boundaries: adjoining margins
+        // across them never collapse (CSS 2.1 §8.3.1).
+        const flowTop = cursorY + pendingMargin + kE.marT;
+        const child = layoutElement(env, tok.node, tok.S, {
+          mode: 'flow-block',
+          cbX: contentX,
+          cbY: flowTop,
+          cbW: contentW,
+          cbH: definiteContentH,
+          clipOwner: frame.clipOwner,
+        });
+        if (floated) {
+          cursorY = flowTop + child.h + kE.marB;
+          pendingMargin = 0;
+        } else {
+          // Clearance separates the element's top margin from preceding
+          // margins; its own bottom margin still collapses with the next
+          // in-flow sibling's top margin.
+          cursorY = flowTop + child.h;
+          pendingMargin = kE.marB;
+        }
+        flowHasContent = true;
+        continue;
+      }
+      const flowTop = cursorY + collapseVerticalMargins(pendingMargin, kE.marT);
       const child = layoutElement(env, tok.node, tok.S, {
         mode: 'flow-block',
         cbX: contentX,
@@ -4335,7 +4704,19 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
         cbH: definiteContentH,
         clipOwner: frame.clipOwner,
       });
-      cursorY = flowTop + child.h + kE.marB;
+      const childCollapsesThrough = child.flowEmpty === true
+        && child.clipsSelf !== true
+        && child.h === 0
+        && kE.borT === 0 && kE.padT === 0 && kE.borB === 0 && kE.padB === 0;
+      if (childCollapsesThrough) {
+        // Empty block: its own top/bottom margins are adjoining and join the
+        // running collapsed-margin chain passed to the next sibling.
+        pendingMargin = collapseVerticalMargins(pendingMargin, kE.marT, kE.marB);
+      } else {
+        cursorY = flowTop + child.h;
+        pendingMargin = kE.marB;
+        flowHasContent = true;
+      }
     } else if (tok.kind === 'text') {
       inlineItems.push({ kind: 'text', node: tok.node, S: tok.S, collapsed: tok.collapsed });
     } else {
@@ -4343,7 +4724,9 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
     }
   }
   flushInline();
-  const h = cursorY - contentY;
+  box.flowEmpty = !flowHasContent;
+  if (lastInlineBaseline != null) box.inlineBaseline = lastInlineBaseline - box.y;
+  const h = cursorY - contentY + pendingMargin;
   return h > 0 ? h : 0;
 }
 

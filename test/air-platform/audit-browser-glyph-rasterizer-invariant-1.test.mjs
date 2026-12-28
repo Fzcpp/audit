@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_GLYPH_PADDING,
-  MIN_GLYPH_DESCENT_RATIO,
   buildGlyphFontString,
   createGlyphRasterizer,
 } from '../../src/air-platform/browser-glyph-rasterizer.mjs';
@@ -115,15 +114,14 @@ test('construction rejects invalid padding values (negative/fractional/non-finit
   }
 });
 
-test('padding 0 is accepted and keeps horizontal unpadded while reserving descent headroom', () => {
+test('padding 0 is accepted and yields an unpadded square cell', () => {
   const env = createFakeEnv();
   const rasterizer = createGlyphRasterizer({ env, padding: 0 });
   const glyph = rasterizer.rasterizeGlyph(0x41, { family: 'A', sizePx: 10 });
   assert.equal(glyph.width, 10);
+  assert.equal(glyph.height, 10);
   assert.equal(glyph.bearingX, 0);
   assert.equal(glyph.baselineY, 10);
-  assert.equal(glyph.height, 10 + Math.ceil(10 * MIN_GLYPH_DESCENT_RATIO));
-  assert.ok(glyph.height - glyph.baselineY >= Math.ceil(10 * MIN_GLYPH_DESCENT_RATIO));
   assert.equal(glyph.padding, 0);
 });
 
@@ -250,8 +248,7 @@ test('cell computation uses ceil(sizePx) so fractional sizes round up', () => {
   const rasterizer = createGlyphRasterizer({ env: createFakeEnv(), padding: 2 });
   const glyph = rasterizer.rasterizeGlyph(65, { family: 'A', sizePx: 16.2 });
   assert.equal(glyph.width, 17 + 4);
-  assert.equal(glyph.baselineY, 17);
-  assert.equal(glyph.height, 17 + Math.ceil(16.2 * MIN_GLYPH_DESCENT_RATIO));
+  assert.equal(glyph.height, 17 + 4);
   assert.equal(glyph.sizePx, 16.2);
 });
 

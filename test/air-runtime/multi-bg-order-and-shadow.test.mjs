@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   INSTANCE_FLAGS,
   buildRenderPlan,
@@ -120,7 +120,7 @@ const ROW_OFFSETS = Object.freeze({
 });
 
 function packedSlot(packed, index, attrName) {
-  const base = index * INSTANCE_STRIDE_FLOATS + ROW_OFFSETS[attrName];
+  const base = index * 40 + ROW_OFFSETS[attrName];
   return Array.from(packed.buffer.slice(base, base + 4));
 }
 

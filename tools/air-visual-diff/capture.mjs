@@ -78,31 +78,6 @@
  * steps ran) + `stepScreenshots`; a failing step records `stepsPass:false`
  * but never aborts the capture (the final screenshot is still taken as
  * evidence).
- *
- * M1485 frozen-clock step timeline (documented exact sequence, mirrored by
- * the AIR arm via `buildAirArmOptions` + `planFrozenStepsTimeline`):
- *   1. the frozen init script pins vnow = seedMs BEFORE navigation, so the
- *      page loads at seedMs and NO virtual timer / rAF callback runs until
- *      the first `__advanceVirtual` call;
- *   2. scripted steps run at seedMs: a `click` before any wait happens at
- *      exactly seedMs (click `settleMs` default 0 pumps nothing; a positive
- *      `settleMs` pumps that many virtual ms via `__advanceVirtual` chunks);
- *      each `wait` with ms > 0 pumps exactly ms in virtualStepMs chunks with
- *      a shortened final remainder (`Math.min(step, remaining)`), e.g.
- *      wait 900 at 16ms = 56 x 16 + 4; each `screenshot` step pumps its
- *      effective settle (per-step settleMs or --step-screenshot-settle-ms,
- *      default 50ms, clamped <= 200ms) before capturing; `advance` is not an
- *      original step type (records unsupported step);
- *   3. after steps, `advanceMs` is pumped in the same virtualStepMs chunks
- *      (final chunk may be shorter so the total is exact);
- *   4. one final `__advanceVirtual(0)` rAF flush runs at the unchanged final
- *      instant, then the screenshot is captured.
- *   Final virtual instant = seedMs + sum(step pumps) + advanceMs. Example
- *   (seed 1000, advanceMs 2000, virtualStepMs 16):
- *   `[click #btn-campaign, wait 900]` -> click at 1000 -> wait to 1900 ->
- *   post advance 2000 -> final 3900; `[wait 2000, click, wait 1200]` ->
- *   wait to 3000 -> click at 3000 -> wait to 4200 -> post 2000 -> final 6200;
- *   zero-step menu cells -> final 1000 + advanceMs (3000 / 7000 for boxhead).
  */
 
 import fs from 'node:fs';
@@ -132,12 +107,6 @@ import {
   STEP_WAIT_MAX_MS,
 } from '../air-sample-runner/run-sample.mjs';
 import { validateGameId, resolveGameSiteDir, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
-import {
-  planFrozenStepsTimeline,
-  STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS,
-  STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS,
-  STEP_TIMELINE_MAX_VIRTUAL_MS,
-} from '../air-sample-runner/step-clock.mjs';
 
 export const MODULE_PATH = fileURLToPath(import.meta.url);
 export const CAPTURE_SCHEMA = 'air-visual-diff-capture/1';
@@ -2315,166 +2284,6 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
 }
 
 /**
- * M1485: frozen-clock steps timeline parity for the AIR arm. Given a frozen
- * clock seed plus an explicit `advanceMs` (and optional `virtualStepMs`,
- * steps via `steps` / `stepsJson` / `stepsFile` / `__sanitizedSteps`, or an
- * explicit `virtualTimeline` / `postStepsVirtualTarget`), the builder
- * computes the original capture's exact virtual timeline with
- * `planFrozenStepsTimeline` and forwards:
- *   - `minGameAgeMs` / `preStepsMinGameAgeMs` = boot-readiness gate ONLY
- *     (`preStepsTargetVirtualMs - seedMs`): `advanceMs` for zero-step cells
- *     (identical to the pre-M1485 single pump; preSteps === postSteps target)
- *     and `0` for step-bearing cells (steps begin at the seed instant like
- *     the original; a click before any wait occurs there, then each wait /
- *     click settle / screenshot settle pumps its exact virtual ms);
- *   - `postStepsVirtualTarget` = absolute final virtual instant
- *     `seedMs + sum(perStepPumpsMs) + advanceMs` pumped after the steps;
- *   - `virtualTimeline` = the pure planner result for evidence/tests;
- *   - `minFrames` = 1 default for frozen step-bearing cells (caller minFrames
- *     unset) so the seed frame is presented and the first scripted click
- *     runs at the seed virtual instant (zero-step cells unchanged).
- * Without `advanceMs` / `postStepsVirtualTarget` / `virtualTimeline` the
- * options pass through untouched (bare `frozenClockMs` keeps legacy
- * minFrames readiness exactly; legacy `--min-game-age-ms` keeps its meaning).
- * Original sequence example (seed 1000, advanceMs 2000, virtualStepMs 16):
- * steps `[click #btn-campaign, wait 900]` click at 1000 -> wait pumps
- * 56 x 16 + 4 = 900 -> vnow 1900 -> post advance 125 x 16 = 2000 -> final
- * 3900 (`origFinalVirtualMs`). AIR with `{ frozenClockMs: 1000, advanceMs:
- * 2000, virtualStepMs: 16, steps }` therefore gets `minGameAgeMs: 0` /
- * `preStepsMinGameAgeMs: 0`, `postStepsVirtualTarget: 3900`.
- */
-function airTimelineNumber(value) {
-  if (value === null || value === undefined || value === '') return null;
-  let n;
-  try {
-    n = typeof value === 'number' ? value : Number(value);
-  } catch {
-    return null;
-  }
-  return Number.isFinite(n) ? n : null;
-}
-
-function sanitizeAirTimelineTarget(value) {
-  const n = airTimelineNumber(value);
-  if (n === null || n < 0 || n > STEP_TIMELINE_MAX_VIRTUAL_MS) return null;
-  return n;
-}
-
-/**
- * M1485: build the AIR arm runner options with the frozen-clock steps
- * timeline computed from `advanceMs` / `postStepsVirtualTarget` /
- * `virtualTimeline` (see the doc block above `captureAirSampleScreenshot`).
- * Pure (no clock/browser side effects; only reads a steps file when
- * `stepsFile` is given). Returns a copy; when no timeline input applies the
- * original option object is preserved unchanged.
- */
-export function buildAirArmOptions(options = {}) {
-  const opts = isObjectLike(options) ? options : {};
-  const out = { ...opts };
-  let seed = null;
-  try {
-    seed = sanitizeFrozenClockOption(
-      opts.frozenClockMs !== undefined ? opts.frozenClockMs : opts.frozenClock,
-      'frozenClockMs',
-    );
-  } catch {
-    seed = null;
-  }
-  if (seed === null) return out;
-  let virtualStepMs;
-  const rawStep = opts.virtualStepMs !== undefined ? opts.virtualStepMs : opts.frozenStepMs;
-  if (rawStep !== undefined && rawStep !== null) {
-    try { virtualStepMs = sanitizeFrozenStep(rawStep); } catch { virtualStepMs = undefined; }
-  }
-  let advanceMs = null;
-  const rawAdvance = opts.advanceMs !== undefined ? opts.advanceMs : opts.virtualAdvanceMs;
-  if (rawAdvance !== undefined && rawAdvance !== null) {
-    try { advanceMs = sanitizeFrozenAdvance(rawAdvance, 0); } catch { advanceMs = null; }
-  }
-  const explicitPost = sanitizeAirTimelineTarget(opts.postStepsVirtualTarget);
-  const timelineIn = isObjectLike(opts.virtualTimeline) ? opts.virtualTimeline : null;
-  const timelinePostTarget = timelineIn ? sanitizeAirTimelineTarget(timelineIn.postStepsTargetVirtualMs) : null;
-  const timelineAdvance = timelineIn ? airTimelineNumber(timelineIn.advanceMs) : null;
-  const hasTimelineInput = advanceMs !== null
-    || explicitPost !== null
-    || timelinePostTarget !== null
-    || (timelineAdvance !== null && timelineAdvance >= 0);
-  if (!hasTimelineInput) return out;
-  let steps = [];
-  if (Array.isArray(opts.__sanitizedSteps)) steps = opts.__sanitizedSteps.slice();
-  else if (opts.steps !== undefined) steps = sanitizeAirSteps(opts.steps);
-  else if (opts.stepsFile !== undefined || opts.stepsJson !== undefined) {
-    try {
-      const loaded = loadAirStepsSource(opts);
-      steps = loaded ? sanitizeAirSteps(loaded.steps) : [];
-    } catch {
-      // Malformed steps file/JSON: leave the options untouched so the
-      // runner reports its canonical fail-closed AIR_SAMPLE_STEPS_INVALID.
-      return out;
-    }
-  }
-  const rawShotSettle = airTimelineNumber(opts.stepScreenshotSettleMs);
-  const screenshotSettleMs = rawShotSettle !== null && rawShotSettle >= 0
-    ? Math.min(Math.trunc(rawShotSettle), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS)
-    : STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS;
-  let plan;
-  if (timelinePostTarget !== null || explicitPost !== null) {
-    const requestedPost = explicitPost !== null ? explicitPost : timelinePostTarget;
-    const base = planFrozenStepsTimeline({ seedMs: seed, advanceMs: 0, steps, virtualStepMs, screenshotSettleMs });
-    const pumpsTotal = base.expectedTotalVirtualMs - seed;
-    const derivedAdvance = Math.max(0, requestedPost - seed - pumpsTotal);
-    plan = planFrozenStepsTimeline({ seedMs: seed, advanceMs: derivedAdvance, steps, virtualStepMs, screenshotSettleMs });
-  } else if (timelineAdvance !== null && timelineAdvance >= 0) {
-    plan = planFrozenStepsTimeline({
-      seedMs: seed,
-      advanceMs: timelineAdvance,
-      steps: Array.isArray(timelineIn.steps) ? timelineIn.steps : steps,
-      virtualStepMs: airTimelineNumber(timelineIn.virtualStepMs) ?? virtualStepMs,
-      screenshotSettleMs,
-    });
-  } else {
-    plan = planFrozenStepsTimeline({
-      seedMs: seed,
-      advanceMs: advanceMs === null ? 0 : advanceMs,
-      steps,
-      virtualStepMs,
-      screenshotSettleMs,
-    });
-  }
-  let preAge = Math.max(0, plan.preStepsTargetVirtualMs - seed);
-  if (timelineIn && timelineIn.preStepsTargetVirtualMs !== undefined) {
-    const preT = sanitizeAirTimelineTarget(timelineIn.preStepsTargetVirtualMs);
-    if (preT !== null) preAge = Math.max(0, preT - seed);
-  }
-  const explicitPre = airTimelineNumber(opts.preStepsMinGameAgeMs);
-  const preStepsMinGameAgeMs = explicitPre !== null && explicitPre >= 0 ? explicitPre : preAge;
-  out.minGameAgeMs = preStepsMinGameAgeMs;
-  out.preStepsMinGameAgeMs = preStepsMinGameAgeMs;
-  out.postStepsVirtualTarget = plan.postStepsTargetVirtualMs;
-  out.virtualTimeline = {
-    preStepsTargetVirtualMs: seed + preStepsMinGameAgeMs,
-    postStepsTargetVirtualMs: plan.postStepsTargetVirtualMs,
-    expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
-    perStepPumpsMs: plan.perStepPumpsMs.slice(),
-  };
-  // M1485 P1-1: frozen step-bearing cells default minFrames to 1 when the
-  // caller did not set it. The original frozen capture clicks at seed with
-  // zero game frames pre-rendered; rendering only the seed frame (minFrames=1,
-  // with the readiness loop leaving the clock at the just-presented instant)
-  // lets AIR's first click land at seed too. Zero-step cells keep the legacy
-  // minFrames behavior (advanceMs-driven readiness pump), and an explicit
-  // caller minFrames is always honored.
-  if (steps.length > 0 && (opts.minFrames === undefined || opts.minFrames === null)) {
-    out.minFrames = 1;
-  }
-  return out;
-}
-
-// Descriptive alias kept for callers/docs that refer to the AIR arm option
-// builder as `airArmOptions`.
-export const airArmOptions = buildAirArmOptions;
-
-/**
  * Run the AIR sample runner for the given game and return its screenshot
  * bytes plus report summary. Delegates to `runSample` from
  * `tools/air-sample-runner/run-sample.mjs` (never edited here); the runner
@@ -2488,16 +2297,9 @@ export const airArmOptions = buildAirArmOptions;
  * true`, the returned path matches the requested screenshot path, and the
  * on-disk byteLength matches the report — so a failed run can never be diffed
  * against an earlier run's `air.png`.
- *
- * M1485: `options` is first passed through `buildAirArmOptions`, which adds
- * the frozen-clock steps timeline (`preStepsMinGameAgeMs`,
- * `postStepsVirtualTarget`, `virtualTimeline`) when `advanceMs` /
- * `postStepsVirtualTarget` / `virtualTimeline` is supplied with a frozen
- * seed; otherwise the options pass through unchanged.
  */
 export async function captureAirSampleScreenshot(options = {}, deps = {}) {
   const opts = isObjectLike(options) ? options : {};
-  const armOpts = buildAirArmOptions(opts);
   const gameId = opts.gameId ? validateGameId(String(opts.gameId)) : 'brick-breaker';
   const runSampleFn = deps.runSampleFn || runSample;
   const requestedScreenshotPath = typeof opts.screenshotPath === 'string' && opts.screenshotPath.trim() !== ''
@@ -2521,7 +2323,7 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
   }
   const resolvedPaths = resolveGameDirForVisualDiff(opts, gameId);
   const runnerOpts = {
-    ...armOpts,
+    ...opts,
     gameId,
     ...(resolvedPaths.explicitGameDir || fs.existsSync(resolvedPaths.gameDir)
       ? { gameDir: resolvedPaths.gameDir }

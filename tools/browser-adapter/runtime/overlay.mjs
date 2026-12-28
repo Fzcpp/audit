@@ -34,40 +34,6 @@ export function isFloaterMutationTarget(nodeLike) {
   return false;
 }
 
-export const ACTIVE_FRAME_BUDGET = 90;
-export const ANIM_FOLLOW_MAX_FRAMES = 600;
-
-export function hasRunningFiniteAnimations(doc) {
-  if (!doc || typeof doc.getAnimations !== 'function') return false;
-  let list = null;
-  try { list = Array.from(doc.getAnimations({ subtree: true }) || []); } catch {
-    try { list = Array.from(doc.getAnimations() || []); } catch { return false; }
-  }
-  for (const a of list) {
-    try {
-      if (!a || a.playState === 'finished' || a.playState === 'idle') continue;
-      const effect = a.effect;
-      if (!effect || typeof effect.getComputedTiming !== 'function') continue;
-      const timing = effect.getComputedTiming();
-      if (timing && timing.iterations === Infinity) continue;
-      return true;
-    } catch { /* ignore unreadable animation */ }
-  }
-  return false;
-}
-
-export function shouldRunActiveFrame(opts = {}) {
-  if (opts.dirty === true) return true;
-  const nowMs = Number(opts.nowMs);
-  const activeUntilMs = Number(opts.activeUntilMs);
-  if (Number.isFinite(nowMs) && Number.isFinite(activeUntilMs) && nowMs < activeUntilMs) return true;
-  const framesLeft = Number(opts.activeFramesRemaining);
-  if (Number.isFinite(framesLeft) && framesLeft > 0) return true;
-  const animBudget = Number(opts.animFollowFramesRemaining);
-  if (opts.hasFiniteAnimations === true && Number.isFinite(animBudget) && animBudget > 0) return true;
-  return false;
-}
-
 export function computeAttrDiff(prevItems, nextItems) {
   const prev = new Set(prevItems || []);
   const next = new Set(nextItems || []);
@@ -2238,8 +2204,6 @@ export class AuditOverlay {
     this.dirty = true;
     this.rafId = 0;
     this.activeUntil = 0;
-    this.activeFramesRemaining = ACTIVE_FRAME_BUDGET;
-    this.animFollowFramesRemaining = ANIM_FOLLOW_MAX_FRAMES;
     this.firstFrameDone = false;
     this.stats = { drawnBoxes: 0, drawnTextRuns: 0, drawnGlyphs: 0, drawCalls: 0 };
     this.renderedText = [];
@@ -2830,7 +2794,6 @@ export class AuditOverlay {
   markDirty() {
     this.dirty = true;
     this.activeUntil = Math.max(this.activeUntil, Date.now() + 900);
-    this.activeFramesRemaining = Math.max(Number(this.activeFramesRemaining) || 0, 12);
     if (!this.rafId) this.scheduleFrame();
   }
 
@@ -2838,29 +2801,15 @@ export class AuditOverlay {
     if (this.rafId) return;
     this.rafId = this.view.requestAnimationFrame(() => {
       this.rafId = 0;
-      let finiteAnim = hasRunningFiniteAnimations(this.doc);
-      const shouldRun = () => shouldRunActiveFrame({
-        dirty: this.dirty,
-        nowMs: Date.now(),
-        activeUntilMs: this.activeUntil,
-        activeFramesRemaining: this.activeFramesRemaining,
-        animFollowFramesRemaining: this.animFollowFramesRemaining,
-        hasFiniteAnimations: finiteAnim,
-      });
-      if (!shouldRun()) return;
-      this.dirty = false;
-      if (this.activeFramesRemaining > 0) this.activeFramesRemaining -= 1;
-      if (finiteAnim) {
-        if (this.animFollowFramesRemaining > 0) this.animFollowFramesRemaining -= 1;
-        if (this.animFollowFramesRemaining > 0) this.activeFramesRemaining = Math.max(this.activeFramesRemaining, 30);
+      if (this.dirty || Date.now() < this.activeUntil) {
+        this.dirty = false;
+        try {
+          this.snapshotAndDraw();
+        } catch (err) {
+          console.warn('[audit-overlay] 快照绘制失败：', err);
+        }
+        if (Date.now() < this.activeUntil || this.dirty) this.scheduleFrame();
       }
-      try {
-        this.snapshotAndDraw();
-      } catch (err) {
-        console.warn('[audit-overlay] 快照绘制失败：', err);
-      }
-      finiteAnim = hasRunningFiniteAnimations(this.doc);
-      if (shouldRun()) this.scheduleFrame();
     });
   }
 }

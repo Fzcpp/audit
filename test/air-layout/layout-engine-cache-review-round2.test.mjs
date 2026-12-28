@@ -70,10 +70,16 @@ test('M1044 r2 P1: getPropertyValue consulted even when cssText is a string', ()
   const opts = baseOpts({ measureTextRun: charMeasurer(10, 20), viewport: { width: 800, height: 100 } });
   const e = createLayoutEngine();
   let r = e.layoutTree(root, opts);
-  assert.equal(r.nodes.get(ib).y, 10, 'baseline');
+  // CSS2.1 §10.8.1: text 'hi' measured 20 high at fs16 has baseline ascent
+  // (20-16)/2 + 0.8*16 = 14.8; the empty 10px inline-block baseline is its
+  // bottom margin edge -> y = 14.8 - 10 = 4.8.
+  const textAsc = (20 - 16) / 2 + 16 * 0.8; // 14.8
+  assert.equal(r.nodes.get(ib).y, textAsc - 10, 'baseline');
   ib.style.getPropertyValue = (p) => (p === 'vertical-align' ? 'middle' : '');
   r = e.layoutTree(root, opts);
-  assert.equal(r.nodes.get(ib).y, 5, 'middle after getPropertyValue change');
+  // middle: margin-box midpoint (5) aligns with parent baseline + x-height/2
+  // = 14.8 + 0.5*16/2 = 18.8 -> dy = 18.8 - 5 = 13.8.
+  assert.equal(r.nodes.get(ib).y, (textAsc + 16 * 0.5 / 2) - 5, 'middle after getPropertyValue change');
   assertMatchesFresh(root, opts, r, [ib]);
   // aspect-ratio via getPropertyValue with empty cssText
   const box = el({ width: 40, height: 'auto' }, [], {

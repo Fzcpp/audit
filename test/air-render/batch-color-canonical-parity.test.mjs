@@ -165,7 +165,7 @@ const RANGE_ERROR_STRINGS = [
   'oklab(0.5 0.1 0.1 / blah)', 'color(srgb 1 0)',
   'color(srgb 0.1 0.2 0.3 / blah)', 'color(undefined)',
   '#12345', '#zz', '#', '#12',
-  'color-mix(in display-p3, red, blue)', 'color-mix(in srgb, red)',
+  'color-mix(in hsl, red, blue)', 'color-mix(in srgb, red)',
   'color-mix(in srgb, red blah, blue)', 'color-mix(in srgb, red 50, blue)',
   'color-mix(in srgb, red -10%, blue)', 'color-mix(in srgb, red 0%, blue 0%)',
 ];
@@ -175,23 +175,6 @@ test('M1446 malformed color-shaped strings still throw RangeError', () => {
     assert.equal(parseCanonicalColor(css), null, `canonical rejects ${css}`);
     assert.throws(() => parseColor(css), RangeError, `batch RangeError for ${css}`);
   }
-});
-
-test('M1502 batch parseColor matches canonical for hsl/oklab/oklch/lab/lch/hwb color-mix within 1e-6', () => {
-  for (const css of [
-    'color-mix(in hsl, red, blue)',
-    'color-mix(in hsl longer hue, red, blue)',
-    'color-mix(in oklab, red, blue)',
-    'color-mix(in oklch, red, blue)',
-    'color-mix(in oklch increasing hue, red, blue)',
-    'color-mix(in lab, red 25%, blue)',
-    'color-mix(in lch longer hue, red, blue)',
-    'color-mix(in hwb, hwb(0 20% 40%), hwb(120 40% 20%))',
-    'color-mix(in oklch, color-mix(in hsl, red, yellow), blue)',
-  ]) assertBatchParity(css);
-  // display-p3 mix stays unsupported in both parsers (canonical null, batch RangeError).
-  assert.equal(parseCanonicalColor('color-mix(in display-p3, red, blue)'), null);
-  assert.throws(() => parseColor('color-mix(in display-p3, red, blue)'), RangeError);
 });
 
 test('M1467 color(display-p3 1 0 0) canonical + batch parity (no longer malformed)', () => {

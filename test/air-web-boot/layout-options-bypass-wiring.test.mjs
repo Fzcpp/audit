@@ -18,6 +18,11 @@ import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 
 const VP = { width: 400, height: 300 };
+// CSS2.1 §10.8.1 metrics for the resolver-default 16px / f32 19.2 line box:
+// measureTextRun height 20 at fs16 -> text baseline ascent (20-16)/2 + 0.8*16
+// = 14.8; strut ascent (Math.fround(19.2)-16)/2 + 0.8*16 = 14.400000381469727.
+// An empty 10px inline-block baseline is its bottom margin edge (offset 10).
+const TEXT_ASC = (20 - 16) / 2 + 16 * 0.8;
 
 function findByClass(node, cls) {
   if (!node || typeof node !== 'object') return null;
@@ -87,16 +92,25 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', 'baseline']], 1),
   ]);
   const ib = findByClass(va.asmDoc.documentElement, 'ib');
-  assert.equal(va.res.nodes.get(ib).y, 10, 'baseline dy forwarded on the boot path');
+  // Shared line baseline = text ascent 14.8 (strut ascent 14.4); empty 10px
+  // inline-block baseline = bottom margin edge (offset 10) -> y = 14.8 - 10
+  // = 4.800000000000001.
+  const baselineY = va.res.nodes.get(ib).y;
+  assert.equal(baselineY, TEXT_ASC - 10, 'baseline dy forwarded on the boot path');
 
-  // r1 P2: a declared length forwards verbatim so the engine maps it to
-  // baseline; dropping it would collapse to the undeclared y=0 top alignment.
+  // r1 P2: a declared length forwards verbatim and the engine applies the
+  // CSS2.1 §10.8.1 raise/lower distance. .ib inherits the resolver-default
+  // 16px font-size, so 2em = 32px raise above the parent baseline:
+  // y = (textAscent 14.8 - 32) - box bottom-edge baseline offset 10 = -27.2,
+  // strictly above the baseline-aligned y (4.800000000000001).
   const len = bootLayout('<html><body><div class="wrap">hi<span class="ib"></span></div></body></html>', [
     decls('.wrap', [['width', '800px']]),
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', '2em']], 1),
   ]);
   const lenIb = findByClass(len.asmDoc.documentElement, 'ib');
-  assert.equal(len.res.nodes.get(lenIb).y, 10, 'vertical-align: 2em dy forwarded on the boot path (engine maps to baseline)');
+  const lengthY = len.res.nodes.get(lenIb).y;
+  assert.equal(lengthY, (TEXT_ASC - 2 * 16) - 10, 'vertical-align: 2em raises 32px above the parent baseline on the boot path');
+  assert.ok(baselineY > lengthY, 'a positive length must raise the box strictly above the baseline-aligned y');
 
   const fx = bootLayout('<html><body><div class="fx"><div class="a"></div><div class="b"></div></div></body></html>', [
     decls('.fx', [['display', 'flex'], ['width', '200px'], ['height', '100px']]),

@@ -15,7 +15,7 @@ import {
   buildWxPackage,
   planWxBuild,
 } from '../../tools/wx-build/build-wx.mjs';
-import { WX_ENTRY_AUDIT_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import { BOOT_PREWARM_WASM_PATHS } from '../../src/platform/wx/wx-engine-boot.mjs';
 import { cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   AUDIT_WASM_PACKAGE_PATHS,
@@ -42,16 +42,13 @@ function withTempDir(prefix, fn) {
   }
 }
 
-test('M1491 canonical audit wasm paths match the AIR1 runtime loader constants exactly', () => {
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.layout);
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.font);
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.font, 'audit-wasm/audit_font_shaper.wasm');
-  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_WASM_PATHS.layout), 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_WASM_PATHS.font), 'audit-wasm/audit_font_shaper.wasm');
-  // Legacy main-root placements are no longer canonical (Phase E M1491 subpackage layout).
-  assert.notEqual(AUDIT_WASM_PACKAGE_PATHS.layout, 'audit_layout_kernel.wasm');
-  assert.notEqual(AUDIT_WASM_PACKAGE_PATHS.font, 'audit_font_shaper.wasm');
+test('M1460 canonical paths match the runtime boot/loader constants exactly', () => {
+  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, BOOT_PREWARM_WASM_PATHS.layout);
+  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, BOOT_PREWARM_WASM_PATHS.font);
+  assert.equal(BOOT_PREWARM_WASM_PATHS.layout, 'audit_layout_kernel.wasm');
+  assert.equal(BOOT_PREWARM_WASM_PATHS.font, 'audit_font_shaper.wasm');
+  assert.equal(cleanPackageWasmPath(BOOT_PREWARM_WASM_PATHS.layout), 'audit_layout_kernel.wasm');
+  assert.equal(cleanPackageWasmPath(BOOT_PREWARM_WASM_PATHS.font), 'audit_font_shaper.wasm');
 });
 
 test('M1460 explicit staging stages both real dist wasm at loader paths with matching sha256/bytes', () => {
@@ -84,17 +81,11 @@ test('M1460 explicit staging stages both real dist wasm at loader paths with mat
     assert.equal(buildInfo.wasmFiles.length, 2);
     assert.equal(buildInfo.auditWasm.legacyWasmPresent, false);
     assert.equal(fs.existsSync(path.join(outDir, 'layout_kernel.wasm')), false, 'legacy typora wasm must not ship');
-    assert.ok(buildInfo.files.includes(AUDIT_WASM_PACKAGE_PATHS.layout));
-    assert.ok(buildInfo.files.includes(AUDIT_WASM_PACKAGE_PATHS.font));
-    assert.equal(fs.existsSync(path.join(outDir, 'audit_layout_kernel.wasm')), false, 'audit wasm must not be staged at the main root');
-    assert.equal(fs.existsSync(path.join(outDir, 'audit_font_shaper.wasm')), false, 'audit wasm must not be staged at the main root');
-    // Budgets surface includes staged wasm bytes in the audit-wasm subpackage (main stays tiny).
+    assert.ok(buildInfo.files.includes('audit_layout_kernel.wasm'));
+    assert.ok(buildInfo.files.includes('audit_font_shaper.wasm'));
+    // Budgets surface includes staged wasm bytes.
     assert.equal(buildInfo.packageBudgets.wasmBytes, layoutSrc.byteLength + fontSrc.byteLength);
-    const wasmSub = buildInfo.packageBudgets.subpackages.find((s) => s.root === 'audit-wasm');
-    assert.ok(wasmSub, 'audit-wasm subpackage must be accounted');
-    assert.equal(wasmSub.pass, true);
-    assert.ok(wasmSub.bytes >= layoutSrc.byteLength + fontSrc.byteLength);
-    assert.ok(buildInfo.packageBudgets.mainBytes < 200_000, 'main package must stay tiny (no staged wasm)');
+    assert.ok(buildInfo.packageBudgets.mainBytes >= layoutSrc.byteLength + fontSrc.byteLength);
     assert.equal(buildInfo.packageBudgets.mainLimitBytes, 4 * MiB);
   });
 });
@@ -135,10 +126,9 @@ test('M1460 explicit wasmSources keep positions; missing audit slots are filled 
     assert.equal(buildInfo.wasmFiles[0].logicalName, null);
     const logicals = buildInfo.wasmFiles.map((f) => f.logicalName);
     assert.ok(logicals.includes('layout') && logicals.includes('font'), 'both audit slots filled');
-    assert.ok(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)));
-    assert.ok(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)));
-    assert.equal(fs.existsSync(path.join(outDir, 'audit_layout_kernel.wasm')), false);
-    assert.equal(fs.existsSync(path.join(outDir, 'custom.wasm')), true);
+    assert.ok(fs.existsSync(path.join(outDir, 'audit_layout_kernel.wasm')));
+    assert.ok(fs.existsSync(path.join(outDir, 'audit_font_shaper.wasm')));
+    assert.ok(fs.existsSync(path.join(outDir, 'custom.wasm')));
   });
 });
 

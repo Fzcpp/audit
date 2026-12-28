@@ -497,11 +497,11 @@ export function validateAllContracts() {
   if (ATTR_RECORD_BYTES !== 8) errors.push('ATTR_RECORD_BYTES must be 8');
   if (TEXT_SLOT_RECORD_BYTES !== 16) errors.push('TEXT_SLOT_RECORD_BYTES must be 16');
 
-  if (INSTANCE_STRIDE_FLOATS !== 44 || INSTANCE_STRIDE_BYTES !== 176) {
-    errors.push('INSTANCE_STRIDE_FLOATS/BYTES must be 44/176');
+  if (INSTANCE_STRIDE_FLOATS !== 40 || INSTANCE_STRIDE_BYTES !== 160) {
+    errors.push('INSTANCE_STRIDE_FLOATS/BYTES must be 40/160');
   }
-  if (INSTANCE_ATTRIBS.length !== 11) {
-    errors.push(`INSTANCE_ATTRIBS must have 11 entries, got ${INSTANCE_ATTRIBS.length}`);
+  if (INSTANCE_ATTRIBS.length !== 10) {
+    errors.push(`INSTANCE_ATTRIBS must have 10 entries, got ${INSTANCE_ATTRIBS.length}`);
   }
   const locs = new Set();
   const intervals = [];

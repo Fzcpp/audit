@@ -27,10 +27,10 @@ function rangesOverlap(a, b) {
   return a[0] < b[1] && b[0] < a[1];
 }
 
-test('M1085 stride constants are pinned at 44 floats / 176 bytes', () => {
+test('M1085 stride constants are pinned at 40 floats / 160 bytes', () => {
   assert.equal(FLOAT_BYTES, 4);
-  assert.equal(INSTANCE_STRIDE_FLOATS, 44);
-  assert.equal(INSTANCE_STRIDE_BYTES, 176);
+  assert.equal(INSTANCE_STRIDE_FLOATS, 40);
+  assert.equal(INSTANCE_STRIDE_BYTES, 160);
   assert.equal(INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS * FLOAT_BYTES);
   assert.equal(INSTANCE_STRIDE_BYTES % 4, 0, 'stride bytes must be 4-byte aligned');
 });
@@ -55,14 +55,13 @@ test('M1085 INSTANCE_ATTRIBS match the exact pinned ABI table', () => {
       { name: 'aBorderColor', location: 8, offsetFloats: 28, size: 4, divisor: 1 },
       { name: 'aClipRect', location: 9, offsetFloats: 32, size: 4, divisor: 1 },
       { name: 'aUVRect', location: 10, offsetFloats: 36, size: 4, divisor: 1 },
-      { name: 'aRadiusY', location: 11, offsetFloats: 40, size: 4, divisor: 1 },
     ],
     'any offset/stride/location/name change is an ABI break and must be deliberate',
   );
 });
 
 test('M1085 field sizes sum exactly to the stride with no gaps or overrun', () => {
-  assert.equal(INSTANCE_ATTRIBS.length, 11);
+  assert.equal(INSTANCE_ATTRIBS.length, 10);
   const sumFloats = INSTANCE_ATTRIBS.reduce((acc, a) => acc + a.size, 0);
   assert.equal(sumFloats, INSTANCE_STRIDE_FLOATS, 'sum of attrib sizes (floats) must equal stride floats');
   assert.equal(sumFloats * FLOAT_BYTES, INSTANCE_STRIDE_BYTES, 'sum of attrib sizes (bytes) must equal stride bytes');
@@ -108,11 +107,11 @@ test('M1085 every attribute offset and size is 4-byte aligned (vec4 slots are 16
   assert.equal(QUAD_ATTRIB.offsetFloats * FLOAT_BYTES % 4, 0, 'QUAD_ATTRIB offset must be 4-byte aligned');
 });
 
-test('M1085 locations are unique across QUAD_ATTRIB and INSTANCE_ATTRIBS and contiguous 0..11', () => {
+test('M1085 locations are unique across QUAD_ATTRIB and INSTANCE_ATTRIBS and contiguous 0..10', () => {
   const all = [QUAD_ATTRIB, ...INSTANCE_ATTRIBS];
   const locations = all.map((a) => a.location);
   assert.equal(new Set(locations).size, locations.length, `locations must be unique, got ${locations}`);
-  assert.deepEqual([...locations].sort((x, y) => x - y), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.deepEqual([...locations].sort((x, y) => x - y), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   for (const a of all) {
     assert.ok(Number.isInteger(a.location) && a.location >= 0, `${a.name}.location must be a non-negative integer`);
   }
@@ -168,9 +167,7 @@ test('M1085 named contract slots resolve to their pinned locations and offsets',
   assert.equal(byName.get('aColor').offsetFloats, 16);
   assert.equal(byName.get('aClipRect').location, 9);
   assert.equal(byName.get('aClipRect').offsetFloats, 32);
-  assert.equal(byName.get('aRadiusY').location, 11);
-  assert.equal(byName.get('aRadiusY').offsetFloats, 40);
-  assert.equal(byName.get('aRadiusY').offsetFloats + byName.get('aRadiusY').size, INSTANCE_STRIDE_FLOATS, 'last attribute must end exactly at the stride');
+  assert.equal(byName.get('aUVRect').offsetFloats + byName.get('aUVRect').size, INSTANCE_STRIDE_FLOATS, 'last attribute must end exactly at the stride');
 });
 
 test('M1085 writeInstance round-trips every attribute into its own slot without bleed', () => {

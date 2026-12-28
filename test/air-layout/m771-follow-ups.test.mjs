@@ -20,9 +20,14 @@ test('M771: empty-inline declared height honours min/max-height', () => {
   const lowered = el({ display: 'inline', width: 50, height: 40, maxHeight: 15 });
   const root = el({ width: 800 }, [raised, lowered]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  // CSS2.1 §10.8.1: empty display:inline boxes (no in-flow line boxes) use
+  // their content bottom edge as baseline: raised offset = min-height-clamped
+  // 30, lowered offset = max-height-clamped 15. Default 16/19.2 strut ascent
+  // 14.400000381469727 -> shared ascent 30, descent 4.800000381469727 ->
+  // raised y = 30 - 30 = 0; lowered y = 30 - 15 = 15; root.h = 30 + 4.8...
   assert.deepEqual(rect(res.nodes.get(raised)), [0, 0, 50, 30]);
-  assert.deepEqual(rect(res.nodes.get(lowered)), [50, 0, 50, 15]);
-  assert.equal(res.nodes.get(root).h, 30);
+  assert.deepEqual(rect(res.nodes.get(lowered)), [50, 15, 50, 15]);
+  assert.equal(res.nodes.get(root).h, 30 + ((Math.fround(19.2) - (Math.fround(19.2) - 16) / 2 - 16 * 0.8)));
 });
 
 test('M771: clamped empty-inline placement advances siblings by the placed width', () => {
@@ -30,7 +35,13 @@ test('M771: clamped empty-inline placement advances siblings by the placed width
   const b = el({ display: 'inline' }, [text('BB')]);
   const root = el({ width: 800 }, [clamped, b]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(clamped)), [0, 0, 30, 0]);
+  // clamped empty inline: width clamped to 30, height 0 -> baseline offset 0.
+  // b is an inline box whose text 'BB' (charMeasurer line 20 at fs16) has
+  // baseline ascent 14.8, descent 5.2; default strut ascent 14.4/descent 4.8.
+  // Shared ascent 14.8 -> clamped.y = 14.8 - 0 = 14.8; b.y = 14.8 - 14.8 = 0;
+  // x ordering advances by placed width 30.
+  const txtAsc = (20 - 16) / 2 + 16 * 0.8;
+  assert.deepEqual(rect(res.nodes.get(clamped)), [0, txtAsc, 30, 0]);
   assert.deepEqual(rect(res.nodes.get(b)), [30, 0, 20, 20]);
 });
 

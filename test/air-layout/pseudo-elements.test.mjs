@@ -194,8 +194,13 @@ test('inline-block pseudos shrink-to-fit content, honor padding, and size the li
   const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
   const before = pbox(res, root, '::before');
   const after = pbox(res, root, '::after');
-  assert.deepEqual(rect(before), [0, 0, 10, 20]);
-  assert.deepEqual(rect(res.nodes.get(a)), [10, 0, 10, 20]);
+  // CSS2.1 §10.8.1: before/a baselines are their inner text lines' ascent
+  // 14.8 (line 20 at fs16). after is a padded (2px) inline-block: box h 24,
+  // baseline = padding 2 + inner text ascent 14.8 = 16.8, descent 7.2.
+  // Shared ascent = 16.8, descent = max(7.2, 5.2) -> line 24;
+  // before/a y = 16.8 - 14.8 = 2; after y = 16.8 - 16.8 = 0.
+  assert.deepEqual(rect(before), [0, 2, 10, 20]);
+  assert.deepEqual(rect(res.nodes.get(a)), [10, 2, 10, 20]);
   assert.deepEqual(rect(after), [20, 0, 24, 24]);
   assert.deepEqual(contentRect(after), [22, 2, 20, 20]);
   assert.deepEqual(linesOf(after), [[22, 2, 20, 20]]);
@@ -223,8 +228,13 @@ test('pseudo content is measured through measureTextRun with the pseudo StyleRec
   const custom = () => ({ width: 42, height: 17, lines: [{ x: 1, y: 2, w: 40, h: 15 }] });
   const res2 = layout(root2, { ...store2.options, viewport: VIEWPORT, measureTextRun: custom });
   const box2 = pbox(res2, root2, '::before');
-  assert.deepEqual(rect(box2), [0, 0, 42, 17]);
-  assert.deepEqual(linesOf(box2), [[1, 2, 40, 15]]);
+  // Inner line: custom text box h17 at fs16 -> baseline offset (17-16)/2 +
+  // 0.8*16 = 13.3, descent 3.7; default strut ascent 14.400000381469727,
+  // descent 4.800000381469727 wins -> inner line box h 19.200000762939453
+  // (box2.h) and text shifts down by 14.400000381469727 - 13.3 =
+  // 1.1000003814697266; custom line frame y = 2 + 1.1 = 3.1000003814697266.
+  assert.deepEqual(rect(box2), [0, 0, 42, 19.200000762939453]);
+  assert.deepEqual(linesOf(box2), [[1, 3.1000003814697266, 40, 15]]);
   assert.equal(lookupPseudoBox(res2.pseudos, root2, '::before'), box2);
 });
 
@@ -824,8 +834,11 @@ test('pseudo boxes contribute to origin preferred shrink-to-fit width', () => {
   const root = el({ width: 500 }, [card]);
   store.set(card, '::after', { display: 'inline-block', width: 20, height: 10 });
   const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
+  // card's inner line has text 'A' baseline ascent 14.8 (line 20 at fs16);
+  // the 10px empty inline-block ::after baseline = bottom margin edge 10 ->
+  // after.y = 14.8 - 10 = 4.800000000000001; card keeps h 20 (line descent 5.2).
   assert.deepEqual(rect(res.nodes.get(card)), [0, 0, 30, 20]);
-  assert.deepEqual(rect(pbox(res, card, '::after')), [10, 0, 20, 10]);
+  assert.deepEqual(rect(pbox(res, card, '::after')), [10, ((20 - 16) / 2 + 16 * 0.8) - 10, 20, 10]);
   assert.equal(res.nodes.get(root).h, 20);
 });
 

@@ -85,14 +85,16 @@ test('block flow: root auto width fills viewport width', () => {
   assert.equal(res.nodes.get(root).h, 10);
 });
 
-test('block flow: adjacent margins do not collapse (mb + mt add up)', () => {
+test('block flow: adjacent margins collapse (mb 10 + mt 20 -> 20 gap)', () => {
   const a = el({ height: 50, marginBottom: 10 });
   const b = el({ height: 40, marginTop: 20 });
   const root = el({ width: 300 }, [a, b]);
   const res = layout(root);
+  // CSS2.1 §8.3.1: adjoining sibling margins collapse to max(10, 20) = 20 ->
+  // b.y = A bottom 50 + 20 = 70; root.h = 50 + 20 + 40 = 110.
   assert.equal(res.nodes.get(a).y, 0);
-  assert.equal(res.nodes.get(b).y, 80);
-  assert.equal(res.nodes.get(root).h, 120);
+  assert.equal(res.nodes.get(b).y, 70);
+  assert.equal(res.nodes.get(root).h, 110);
 });
 
 test('block flow: padding and border expand content-box children and offset content origin', () => {
@@ -200,10 +202,14 @@ test('inline-block items flow horizontally and wrap onto next line', () => {
   const c = el({ display: 'inline-block', width: 40, height: 20 });
   const root = el({ width: 100 }, [a, b, c]);
   const res = layout(root);
+  // CSS2.1 §10.8.1: each empty 20px inline-block has its baseline at the
+  // bottom margin edge (ascent 20, descent 0); the default 16/19.2 parent strut
+  // adds descent (19.2-16)/2 + 0.2*16 = 4.8 below the baseline -> line box =
+  // 20 + 4.8 = 24.8 (f32 24.800000381469727). c wraps to line 2 at y = 24.8.
   assert.deepEqual([res.nodes.get(a).x, res.nodes.get(a).y], [0, 0]);
   assert.deepEqual([res.nodes.get(b).x, res.nodes.get(b).y], [40, 0]);
-  assert.deepEqual([res.nodes.get(c).x, res.nodes.get(c).y], [0, 20]);
-  assert.equal(res.nodes.get(root).h, 40);
+  assert.deepEqual([res.nodes.get(c).x, res.nodes.get(c).y], [0, 24.800000381469727]);
+  assert.equal(res.nodes.get(root).h, 49.60000076293946);
 });
 
 test('inline-block shrink-to-fit width when width is auto', () => {
@@ -227,9 +233,14 @@ test('inline text + inline-block mix wraps between runs', () => {
   assert.deepEqual([res.nodes.get(t1).x, res.nodes.get(t1).w, res.nodes.get(t1).h], [0, abW, LH]);
   assert.ok(approx(res.nodes.get(ib).x, abW), `ib x ${res.nodes.get(ib).x}`);
   assert.ok(approx(res.nodes.get(t2).x, abW + 30), `t2 x ${res.nodes.get(t2).x}`);
+  // Line 1 holds text (19.2 line box, ascent 14.4) + a 20px empty inline-block
+  // (baseline = bottom margin edge, ascent 20, descent 0): shared ascent 20 +
+  // max descent (strut 4.800000381469727) = 24.800000381469727. ib2 wraps to
+  // line 2 at 24.800000381469727; line 2 is likewise 24.800000381469727 tall,
+  // so root.h = 2 * 24.800000381469727 = 49.60000076293946 (double).
   assert.equal(res.nodes.get(ib2).x, 0);
-  assert.equal(res.nodes.get(ib2).y, 20);
-  assert.equal(res.nodes.get(root).h, 40);
+  assert.equal(res.nodes.get(ib2).y, 24.800000381469727);
+  assert.equal(res.nodes.get(root).h, 49.60000076293946);
   assert.equal(res.stats.measuredTextNodes, 2);
   assert.equal(measureTextRun.calls.length, 2);
 });

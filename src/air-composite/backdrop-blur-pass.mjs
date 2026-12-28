@@ -294,24 +294,20 @@ function classifyStageError(err, stage, context) {
   );
 }
 
-// M1499: copy a GL state query array into a fresh JS array of finite numbers.
-// A GL/mock may return a live internal array (or the same mutable reference on
-// every getParameter call); keeping the reference would let a later viewport /
-// scissor write mutate the saved restore values in place.
-function copyGlVec4(raw) {
-  if (!raw || typeof raw.length !== 'number' || raw.length < 4) return null;
-  const out = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
-  return out.every(Number.isFinite) ? out : null;
-}
-
 function snapshotGLState(gl) {
   const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
   const mergedDraw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
   const drawFb = mergedDraw !== undefined ? mergedDraw : null;
   const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
   const readFb = readRaw !== undefined ? readFbValue(readRaw, drawFb) : drawFb;
-  const viewport = copyGlVec4(safeGetParameter(gl, enumOf(gl, 'VIEWPORT')));
-  const scissorBox = copyGlVec4(safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX')));
+  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  const viewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
+    ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
+    : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && typeof scissorRaw.length === 'number' && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
@@ -370,37 +366,25 @@ function restoreGLState(gl, saved) {
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  // M1499: every restore step is attempted even when an earlier GL call
-  // throws, so a failing framebuffer bind can never skip the exact viewport /
-  // scissor / cap restore that follows; the first failure is rethrown once
-  // all steps ran.
-  let firstError = null;
-  const attempt = (fn) => {
-    try {
-      fn();
-    } catch (err) {
-      if (firstError === null) firstError = err;
-    }
-  };
-  attempt(() => callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb));
-  attempt(() => callIf(gl, 'bindFramebuffer', readTarget, saved.readFb));
+  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb);
+  callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
   if (saved.viewport) {
-    attempt(() => callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]));
+    callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
   if (saved.scissorBox) {
-    attempt(() => callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]));
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
-  attempt(() => callIf(gl, 'useProgram', saved.prog || null));
+  callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
-    attempt(() => callIf(gl, 'bindVertexArray', saved.vao || null));
+    callIf(gl, 'bindVertexArray', saved.vao || null);
   }
   if (saved.clearColor && typeof gl.clearColor === 'function') {
-    attempt(() => gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]));
+    gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
-    if (saved.caps[key]) attempt(() => callIf(gl, 'enable', enumOf(gl, key)));
-    else attempt(() => callIf(gl, 'disable', enumOf(gl, key)));
+    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
+    else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
   const rgbSrc = b[0];
@@ -409,187 +393,25 @@ function restoreGLState(gl, saved) {
     const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
     if (typeof gl.blendFuncSeparate === 'function') {
-      attempt(() => callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha));
+      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
     } else if (typeof gl.blendFunc === 'function') {
-      attempt(() => gl.blendFunc(rgbSrc, rgbDst));
+      gl.blendFunc(rgbSrc, rgbDst);
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
     if (typeof gl.blendEquationSeparate === 'function') {
-      attempt(() => callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]));
+      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
     } else if (typeof gl.blendEquation === 'function') {
-      attempt(() => gl.blendEquation(b[4]));
+      gl.blendEquation(b[4]);
     }
   }
-  attempt(() => callIf(gl, 'activeTexture', texture0));
-  attempt(() => callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding));
+  callIf(gl, 'activeTexture', texture0);
+  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
   if (saved.activeTex !== texture0) {
-    attempt(() => callIf(gl, 'activeTexture', saved.activeTex));
-    attempt(() => callIf(gl, 'bindTexture', textureTarget, saved.activeBinding));
+    callIf(gl, 'activeTexture', saved.activeTex);
+    callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
   }
-  attempt(() => callIf(gl, 'activeTexture', saved.activeTex));
-  if (firstError !== null) throw firstError;
-}
-
-function sameGlVec4(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
-}
-
-// M1499: transition GL state from `current` to `target`, emitting only the
-// calls whose value actually differs. Used at callback boundaries so restoring
-// an already-identical state costs zero GL calls (and cannot trigger host
-// restore-failure injections for calls that were not needed). Every differing
-// field is attempted even if one call throws; the first failure is rethrown.
-function applyGLStateTransition(gl, current, target) {
-  if (!current || !target || !target.hasStateQuery) return;
-  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-  const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
-  const textureTarget = enumOf(gl, 'TEXTURE_2D');
-  const texture0 = enumOf(gl, 'TEXTURE0');
-  let firstError = null;
-  const attempt = (fn) => {
-    try {
-      fn();
-    } catch (err) {
-      if (firstError === null) firstError = err;
-    }
-  };
-  if (target.drawFb !== current.drawFb) {
-    attempt(() => callIf(gl, 'bindFramebuffer', drawTarget, target.drawFb));
-  }
-  if (target.readFb !== current.readFb) {
-    attempt(() => callIf(gl, 'bindFramebuffer', readTarget, target.readFb));
-  }
-  if (target.viewport && !sameGlVec4(target.viewport, current.viewport)) {
-    attempt(() => callIf(gl, 'viewport', target.viewport[0], target.viewport[1], target.viewport[2], target.viewport[3]));
-  }
-  if (target.scissorBox && !sameGlVec4(target.scissorBox, current.scissorBox)) {
-    attempt(() => callIf(gl, 'scissor', target.scissorBox[0], target.scissorBox[1], target.scissorBox[2], target.scissorBox[3]));
-  }
-  if ((target.prog || null) !== (current.prog || null)) {
-    attempt(() => callIf(gl, 'useProgram', target.prog || null));
-  }
-  if (target.vao !== undefined && typeof gl.bindVertexArray === 'function'
-    && (target.vao || null) !== (current.vao || null)) {
-    attempt(() => callIf(gl, 'bindVertexArray', target.vao || null));
-  }
-  if (target.clearColor && typeof gl.clearColor === 'function'
-    && !sameGlVec4(target.clearColor, current.clearColor)) {
-    attempt(() => gl.clearColor(target.clearColor[0], target.clearColor[1], target.clearColor[2], target.clearColor[3]));
-  }
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
-    if (target.caps[key] === undefined || current.caps[key] === target.caps[key]) continue;
-    if (target.caps[key]) attempt(() => callIf(gl, 'enable', enumOf(gl, key)));
-    else attempt(() => callIf(gl, 'disable', enumOf(gl, key)));
-  }
-  const b = target.blend;
-  const cb = current.blend;
-  const rgbSrc = b[0];
-  const rgbDst = b[1];
-  if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
-    const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
-    const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
-    const curSrc = cb[0];
-    const curDst = cb[1];
-    const curSrcAlpha = cb[2] === undefined || cb[2] === null ? curSrc : cb[2];
-    const curDstAlpha = cb[3] === undefined || cb[3] === null ? curDst : cb[3];
-    if (rgbSrc !== curSrc || rgbDst !== curDst || srcAlpha !== curSrcAlpha || dstAlpha !== curDstAlpha) {
-      if (typeof gl.blendFuncSeparate === 'function') {
-        attempt(() => callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha));
-      } else if (typeof gl.blendFunc === 'function') {
-        attempt(() => gl.blendFunc(rgbSrc, rgbDst));
-      }
-    }
-  }
-  if (b[4] !== undefined && b[4] !== null) {
-    const eqAlpha = b[5] === undefined || b[5] === null ? b[4] : b[5];
-    const curEqAlpha = cb[5] === undefined || cb[5] === null ? cb[4] : cb[5];
-    if (b[4] !== cb[4] || eqAlpha !== curEqAlpha) {
-      if (typeof gl.blendEquationSeparate === 'function') {
-        attempt(() => callIf(gl, 'blendEquationSeparate', b[4], eqAlpha));
-      } else if (typeof gl.blendEquation === 'function') {
-        attempt(() => gl.blendEquation(b[4]));
-      }
-    }
-  }
-  const tActive = target.activeTex === undefined ? texture0 : target.activeTex;
-  const cActive = current.activeTex === undefined ? texture0 : current.activeTex;
-  const tUnit0 = target.unit0Binding === undefined ? null : target.unit0Binding;
-  const cUnit0 = current.unit0Binding === undefined ? null : current.unit0Binding;
-  if (tActive === cActive) {
-    if (tActive === texture0) {
-      if (tUnit0 !== cUnit0) {
-        attempt(() => callIf(gl, 'bindTexture', textureTarget, tUnit0));
-      }
-    } else if (target.activeBinding !== current.activeBinding) {
-      attempt(() => callIf(gl, 'bindTexture', textureTarget, target.activeBinding));
-    }
-  } else {
-    if (tUnit0 !== cUnit0) {
-      attempt(() => callIf(gl, 'activeTexture', texture0));
-      attempt(() => callIf(gl, 'bindTexture', textureTarget, tUnit0));
-    }
-    attempt(() => callIf(gl, 'activeTexture', tActive));
-    if (tActive !== texture0) {
-      attempt(() => callIf(gl, 'bindTexture', textureTarget, target.activeBinding === undefined ? null : target.activeBinding));
-    }
-  }
-  if (firstError !== null) throw firstError;
-}
-
-// M1499 callback-boundary discipline: transition to the exact entry GL state
-// (viewport, scissor box + SCISSOR_TEST, framebuffer bindings, program/VAO,
-// blend state, active texture + bindings) before invoking an external/caller
-// callback, then re-apply the in-flight pass GL state once the callback
-// returns so the backdrop pass's temporary state is neither observable across
-// the callback boundary nor lost for the pass draws that follow. When the GL
-// has no state query channel (no getParameter) the pass never perturbs
-// gl.viewport and the callback runs directly.
-function invokeWithEntryGLState(gl, entrySaved, callback) {
-  if (typeof callback !== 'function') return undefined;
-  if (!entrySaved || !entrySaved.hasStateQuery) return callback();
-  const passSaved = snapshotGLState(gl);
-  let result;
-  let failure = null;
-  let failed = false;
-  applyGLStateTransition(gl, passSaved, entrySaved);
-  try {
-    result = callback();
-  } catch (err) {
-    failed = true;
-    failure = err;
-  }
-  try {
-    const afterCallback = snapshotGLState(gl);
-    applyGLStateTransition(gl, afterCallback, passSaved);
-  } catch (err) {
-    if (!failed) {
-      failed = true;
-      failure = err;
-    }
-  }
-  if (failed) throw failure;
-  return result;
-}
-
-// M1499: host-supplied FBO pools expose acquire/release hooks that run inside
-// the default blur executor while the backdrop pass's temporary viewport /
-// scissor / framebuffer state is active (the padY virtual frame and the
-// per-pass draw targets). Shield those host hooks so they observe the exact
-// entry GL state, and re-apply the pass state before the executor continues.
-function shieldPoolHostCallbacks(gl, pool, entrySaved) {
-  if (!pool || !entrySaved || !entrySaved.hasStateQuery) return pool;
-  if (typeof pool.acquire !== 'function' || typeof pool.release !== 'function') return pool;
-  return {
-    acquire(request) {
-      return invokeWithEntryGLState(gl, entrySaved, () => pool.acquire(request));
-    },
-    release(handle) {
-      return invokeWithEntryGLState(gl, entrySaved, () => pool.release(handle));
-    },
-  };
+  callIf(gl, 'activeTexture', saved.activeTex);
 }
 
 function parseRect(raw, label, code) {
@@ -1647,19 +1469,7 @@ function computeRegionFromItem(item, context) {
   const rawRadius = item.radius !== undefined && item.radius !== null
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
-  // M1492: render-plan elliptical pair: item.radius carries the horizontal rx
-  // quad and item.radiusY the vertical ry quad (fallback item.backdrop.radiusY).
-  // Pairing them through parseRadii's { radii, verticalRadii } form normalizes
-  // rx against width and ry against height (M1489 ellipse rules); absent or
-  // uniform vertical radii keep the legacy circular behavior byte-identical.
-  const rawRadiusY = item.radiusY !== undefined && item.radiusY !== null
-    ? item.radiusY
-    : (item.backdrop && item.backdrop.radiusY !== undefined && item.backdrop.radiusY !== null
-      ? item.backdrop.radiusY
-      : null);
-  const parsedRadii = rawRadiusY !== null && rawRadiusY !== undefined
-    ? parseRadii({ radii: rawRadius, verticalRadii: rawRadiusY }, radiiRefW, radiiRefH, scale)
-    : parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  const parsedRadii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
   const radii = parsedRadii.radii;
   const verticalRadii = parsedRadii.verticalRadii;
   // M769: validated even for skipped items so a bad mask fails closed before
@@ -2011,10 +1821,6 @@ export function createBackdropBlurPass(options = {}) {
       snapshotSources: [],
     };
 
-    // M1499: `outerSaved` is the public pass entry GL snapshot (captured
-    // before any viewport / scissor / framebuffer mutation, via
-    // getParameter(VIEWPORT) when available and copied into a fresh array).
-    // It is the restore target for callback boundaries and the final exit.
     let outerSaved = null;
     const ensureOuterSaved = () => {
       if (!outerSaved) outerSaved = snapshotGLState(gl);
@@ -2217,17 +2023,9 @@ export function createBackdropBlurPass(options = {}) {
           continue;
         }
 
-        const rawPool = pool || (isValidFboPool(callOpts.fboPool) ? callOpts.fboPool : undefined);
-        // M1499: only a host-supplied pool exposes external acquire/release
-        // callbacks that run mid-pass; shield them with the entry GL snapshot.
-        // The pass-owned internal pool is engine code and keeps zero overhead.
-        const hostPoolExposed = callPool !== undefined || hasExplicitPool;
-        const passPool = useDefaultExecutor && hostPoolExposed && rawPool
-          ? shieldPoolHostCallbacks(gl, rawPool, outerSaved)
-          : rawPool;
         const passOpts = {
           gl,
-          fboPool: passPool,
+          fboPool: pool || (isValidFboPool(callOpts.fboPool) ? callOpts.fboPool : undefined),
           region: geo.region.slice(),
           bounds: geo.region.slice(),
           scaledBounds: geo.boundsTarget.slice(),
@@ -2407,18 +2205,9 @@ export function createBackdropBlurPass(options = {}) {
               passOpts.targetOriginY = baseOriginY + padY;
             }
             const targetBranch = targetFramebuffer !== undefined ? Boolean(targetFramebuffer) : Boolean(itemSaved.drawFb);
-            // M1499: the default-framebuffer composite must run in the virtual
-            // padded frame, whose height is exactly `texH` (= contentHeight +
-            // padY), never `savedViewport[3] + padY`: the latter over-extends a
-            // host viewport that is already bucket-sized (1024x928 entry ->
-            // 956 instead of 928) and shifts the shader page coordinate by
-            // padY. When the entry viewport already has the virtual-frame
-            // height the pass leaves gl.viewport untouched, so there is no
-            // temporary viewport perturbation to leak at all.
-            if (padY > 0 && !targetBranch && savedViewport
-              && savedViewport[3] !== texH && typeof gl.viewport === 'function') {
+            if (padY > 0 && !targetBranch && savedViewport && typeof gl.viewport === 'function') {
               viewportExtended = true;
-              gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], texH);
+              gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3] + padY);
             }
           }
           if (segmentObserveDepth === 0) stats.blurCalls += 1;
@@ -2630,11 +2419,6 @@ export function createBackdropBlurPass(options = {}) {
           );
         }
       } catch (err) {
-        // M1499: restore the snapshot's entry GL state before the host
-        // pool.release callback runs, so a failed capture's temporary
-        // framebuffer binding / disabled scissor / clear color never leaks
-        // into the host hook (the outer finally restores again idempotently).
-        try { restoreGLState(gl, saved); } catch { /* best-effort */ }
         try { pool.release(handle); } catch { /* best-effort */ }
         throw err;
       }

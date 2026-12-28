@@ -275,7 +275,7 @@ test('M1391 GLSL BOX branch masks only the border ring for dashed/dotted and kee
     'if (borderW > 0.0 && (borderPattern == BORDER_PATTERN_DASHED || borderPattern == BORDER_PATTERN_DOTTED)) {',
   ));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), borderW, borderPattern);',
+    'ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
   ), 'uniform dashed branch stays on the mirrored full-box arc');
   // M1391 rework (rev r1 P2): non-uniform widths ride vUVRect (BOX aUVRect slot);
   // a zero-width side paints nothing and each side dashes at its own width.
