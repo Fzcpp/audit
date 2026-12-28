@@ -47,7 +47,7 @@ use crate::input::{
 /// (area/style names), so this is acceptable. If future string keys ever
 /// matter, mix `rem.len()` / total length into the remainder word.
 #[derive(Default)]
-pub(crate) struct FxHasher {
+pub struct FxHasher {
     hash: u64,
 }
 
@@ -98,9 +98,9 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
-pub(crate) type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+pub type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
 use crate::layout::{
     run_layout_source, style_field_index, style_field_key, BoxRecord, CacheScratch, CachedSubtree, CompiledStyle,

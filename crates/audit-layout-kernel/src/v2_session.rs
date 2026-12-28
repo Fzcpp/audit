@@ -38,8 +38,9 @@
 //!   `pending_touched` 合并成计划；`mark_relayout_complete` 校验计划版本与区间后推进
 //!   touched 行的 `row_output_gen` 并清空 `pending_touched`。
 //!
-//! ABI v2 接线前尚无非测试调用方，模块级 `allow(dead_code)` 避免未接线期刷屏告警
-//! （与 `v2_tree` / `style::typed_style_v2` 同惯例）。
+//! 由 [`crate::v2_abi::V2AbiSession`] 组合并经由 wasm `air_layout_*` 导出面驱动；
+//! 模块级 `allow(dead_code)` 保留给尚未接线的查询辅助（与 `v2_tree` /
+//! `style::typed_style_v2` 同惯例）。
 #![allow(dead_code)]
 
 use crate::layout::CompiledStyle;

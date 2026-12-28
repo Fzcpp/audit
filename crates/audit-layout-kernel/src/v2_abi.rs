@@ -3,9 +3,32 @@
 //! 与富输出 SoA 视图的纯 Rust 安全封装 + 裸指针切片适配器。
 //!
 //! 对应 `docs/ARCHITECTURE-NO-COMPROMISE.md` §3.3（ABI v2 输入 §3.3.1、输出 §3.3.2、入口
-//! 导出清单）。本模块是 Phase C 硬切 PR 之前的预集成层：**不导出任何 `#[no_mangle]` /
-//! `pub extern "C"` 符号**（现有 wasm 导出清单与 `wx-wasm-loader` 的 `WASM_EXPORT_PROFILES`
-//! 保持不变），所有能力以安全 Rust API 形式提供，供后续接线与测试消费：
+//! 导出清单）。本模块同时提供安全 Rust API 与 wasm `air_layout_*` C 导出面
+//! （[`air_layout_abi_version`]、[`air_layout_session_new`]、[`air_layout_set_tree`]、
+//! [`air_layout_apply_delta`]、[`air_layout_relayout`]、输出/行/sticky/clip/touched 指针与
+//! 计数读取、文本运行/FontAsset 注册与 `air_layout_session_free`；详见文件后半部分
+//! 「wasm `air_layout_*` C 导出面」）。导出层是 Rust API 的薄封装：
+//!
+//! - **句柄表**：`air_layout_session_new` 返回非零 u32 句柄，句柄表存于线程局部
+//!   `RefCell`（wasm 单线程；不使用 `static mut`/无保护全局），`session_free` 移除条目，
+//!   无效/已释放句柄一律返回 [`V2_ABI_ERR_INVALID_HANDLE`] 或空指针/0 计数。
+//! - **指针校验**：所有 `(ptr, len)` 输入先校验空指针 / 对齐 / 长度上限再拷贝到自有 `Vec`；
+//!   结构体描述符要求非空且对齐。空指针/未对齐/超限返回稳定 u32 错误码（[`V2_ABI_ERR_*`]），
+//!   绝不 panic 跨 FFI（导出函数外层 `catch_unwind` 仅作纵深防御；wasm 默认 abort 策略下
+//!   所有不安全输入已在校验层被拒绝）。
+//! - **输入暂存缓冲**：`air_layout_input_ptr` / `air_layout_input_capacity` /
+//!   `air_layout_input_ensure_capacity` 提供 4 字节对齐、跨调用持久的线性内存暂存缓冲
+//!   （`Vec<u32>` 后备；扩容后宿主必须按最新 `memory.buffer` 重建视图）。
+//! - **输出指针**：`air_layout_output_ptr`（`RichOutputRow`，stride 136 B）与
+//!   `air_layout_lines_ptr`（`RichLineRow`，stride 40 B）返回会话内部只读行的原始指针，
+//!   仅在下一次修改该会话的导出调用之前有效；`air_layout_touched_ptr`（u32 行号，stride 4 B）
+//!   与 `air_layout_touched_ranges_ptr`（u32 `[start, end]` 对，stride 8 B）同口径。
+//!   空表/无效句柄返回空指针且 count 为 0。`air_layout_sticky_ptr/count` 与
+//!   `air_layout_clip_ptr/count` 对应 §3.3.2 的 sticky 表与 resolved clip 几何表，二者在
+//!   `V2AbiSession` 中仍为 pending Phase C（当前恒空，count=0、ptr=null）；每行 `clip_rect`
+//!   与 `sticky_index` 已包含在输出行列内。
+//!
+//! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
 //! - [`V2AbiHeader`]：ABI v2 Header 校验（`abi_version == 2`、`flags` 已知位、`viewport_w/h`
 //!   有限且 `> 0`（上限 [`crate::input::MAX_VIEWPORT_DIMENSION`]）、`root_font_size` 有限
@@ -72,8 +95,9 @@
 //!   中未被引用的 id 不强制 `< text_run_count`（`stage_text_run` 在 `set_tree` 之后会
 //!   直接拒绝越界 id）。
 //!
-//! ABI v2 接线前尚无非测试调用方，模块级 `allow(dead_code)` 避免未接线期刷屏告警
-//! （与 `v2_session` / `v2_layout_driver` / `rich_output` 同惯例）。
+//! wasm 导出面之外的内部辅助（如摘要/可用性查询）仍为 crate/测试消费，模块级
+//! `allow(dead_code)` 避免未接线辅助刷屏告警（与 `v2_session` / `v2_layout_driver` /
+//! `rich_output` 同惯例）。
 #![allow(dead_code)]
 
 use crate::input::is_valid_viewport_dimension;
@@ -346,6 +370,53 @@ pub const V2_ABI_ERR_INVALID_HANDLE: u32 = 32;
 pub const V2_ABI_ERR_SESSION_NOT_READY: u32 = 33;
 pub const V2_ABI_ERR_STYLE_TABLE_LENGTH: u32 = 34;
 pub const V2_ABI_ERR_OUTPUT_SHAPE: u32 = 35;
+/// wasm 描述符字段值非法（未知 selector kind / 未知 patch mask 位 / 非法 flag 等）。
+pub const V2_ABI_ERR_INVALID_RECORD: u32 = 36;
+/// FFI 边界捕获到 panic（纵深防御；正常校验路径不会触发）。
+pub const V2_ABI_ERR_PANIC: u32 = 37;
+
+/// ABI v2 输入 Header 字节数（12 个 4 字节 word，little-endian）。
+pub const V2_ABI_INPUT_HEADER_BYTES: usize = 48;
+/// ABI v2 输入 Header word 数（12）。
+pub const V2_ABI_INPUT_HEADER_WORDS: usize = 12;
+/// StyleTable 单条记录 word 数（= 128，固定步长）。
+pub const V2_ABI_STYLE_STRIDE_WORDS: usize = TYPED_STYLE_STRIDE_WORDS;
+/// StyleTable 单条记录字节数（512）。
+pub const V2_ABI_STYLE_STRIDE_BYTES: usize = TYPED_STYLE_STRIDE_WORDS * 4;
+
+/// `V2AbiNodePatchDesc::field_mask` 位：`parent_index`。
+pub const V2_ABI_PATCH_PARENT_INDEX: u32 = 1 << 0;
+/// `V2AbiNodePatchDesc::field_mask` 位：`style_id`。
+pub const V2_ABI_PATCH_STYLE_ID: u32 = 1 << 1;
+/// `V2AbiNodePatchDesc::field_mask` 位：`flags`。
+pub const V2_ABI_PATCH_FLAGS: u32 = 1 << 2;
+/// `V2AbiNodePatchDesc::field_mask` 位：`text_run_id`。
+pub const V2_ABI_PATCH_TEXT_RUN_ID: u32 = 1 << 3;
+/// `V2AbiNodePatchDesc::field_mask` 位：`intrinsic_w`。
+pub const V2_ABI_PATCH_INTRINSIC_W: u32 = 1 << 4;
+/// `V2AbiNodePatchDesc::field_mask` 位：`intrinsic_h`。
+pub const V2_ABI_PATCH_INTRINSIC_H: u32 = 1 << 5;
+/// `V2AbiNodePatchDesc::field_mask` 位：`col_span`。
+pub const V2_ABI_PATCH_COL_SPAN: u32 = 1 << 6;
+/// `V2AbiNodePatchDesc::field_mask` 位：`row_span`。
+pub const V2_ABI_PATCH_ROW_SPAN: u32 = 1 << 7;
+/// `V2AbiNodePatchDesc::field_mask` 位：`external_node_id`。
+pub const V2_ABI_PATCH_EXTERNAL_NODE_ID: u32 = 1 << 8;
+/// `V2AbiNodePatchDesc::field_mask` 已知位掩码；其余位 → [`V2_ABI_ERR_INVALID_RECORD`]。
+pub const V2_ABI_PATCH_KNOWN_MASK: u32 = V2_ABI_PATCH_PARENT_INDEX
+    | V2_ABI_PATCH_STYLE_ID
+    | V2_ABI_PATCH_FLAGS
+    | V2_ABI_PATCH_TEXT_RUN_ID
+    | V2_ABI_PATCH_INTRINSIC_W
+    | V2_ABI_PATCH_INTRINSIC_H
+    | V2_ABI_PATCH_COL_SPAN
+    | V2_ABI_PATCH_ROW_SPAN
+    | V2_ABI_PATCH_EXTERNAL_NODE_ID;
+
+/// 行选择器 kind：按当前行号（[`V2RowSelector::Row`]）。
+pub const V2_ABI_SELECTOR_ROW: u32 = 0;
+/// 行选择器 kind：按外部节点 id（[`V2RowSelector::External`]）。
+pub const V2_ABI_SELECTOR_EXTERNAL: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // 文本编码 / 文本运行输入类型
@@ -519,6 +590,8 @@ pub enum V2AbiError {
     InvalidHandle,
     SessionNotReady,
     OutputShapeMismatch { expected: usize, actual: usize },
+    InvalidRecord { what: &'static str, value: u32 },
+    PanicCaught,
 }
 
 impl V2AbiError {
@@ -560,6 +633,8 @@ impl V2AbiError {
             V2AbiError::InvalidHandle => V2_ABI_ERR_INVALID_HANDLE,
             V2AbiError::SessionNotReady => V2_ABI_ERR_SESSION_NOT_READY,
             V2AbiError::OutputShapeMismatch { .. } => V2_ABI_ERR_OUTPUT_SHAPE,
+            V2AbiError::InvalidRecord { .. } => V2_ABI_ERR_INVALID_RECORD,
+            V2AbiError::PanicCaught => V2_ABI_ERR_PANIC,
         }
     }
 }
@@ -676,6 +751,10 @@ impl fmt::Display for V2AbiError {
                 f,
                 "layout output shape mismatch: expected {expected}, got {actual}"
             ),
+            V2AbiError::InvalidRecord { what, value } => {
+                write!(f, "invalid ABI v2 record field `{what}` has value {value}")
+            }
+            V2AbiError::PanicCaught => write!(f, "internal panic caught at FFI boundary"),
         }
     }
 }
@@ -721,7 +800,11 @@ impl From<crate::layout::rich_output::RichOutputError> for V2AbiError {
 // ---------------------------------------------------------------------------
 
 /// ABI v2 输入 Header（§3.3.1）。所有字段 little-endian / 4 字节对齐语义由宿主序列化，
-/// 本结构是其在 Rust 侧的安全镜像。
+/// 本结构是其在 Rust 侧的安全镜像：`#[repr(C)]` 锁定 12 word = 48 B 顺序布局
+/// （word 0 `abi_version`、1 `flags`、2 `viewport_w`、3 `viewport_h`、4 `root_font_size`、
+/// 5 `node_count`、6 `style_count`、7 `text_run_count`、8 `font_asset_id`、9 `scroll_x`、
+/// 10 `scroll_y`、11 `dpr`），无隐式填充。
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct V2AbiHeader {
     pub abi_version: u32,
@@ -737,6 +820,12 @@ pub struct V2AbiHeader {
     pub scroll_y: f32,
     pub dpr: f32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<V2AbiHeader>() == V2_ABI_INPUT_HEADER_BYTES);
+    assert!(std::mem::align_of::<V2AbiHeader>() == 4);
+    assert!(V2_ABI_INPUT_HEADER_BYTES == V2_ABI_INPUT_HEADER_WORDS * 4);
+};
 
 impl V2AbiHeader {
     /// 纯 Header 校验（不含与列/表长度的交叉校验）：
@@ -2814,6 +2903,1091 @@ pub unsafe fn v2_abi_session_destroy(handle: *mut std::ffi::c_void) {
     }
     // SAFETY: 调用方契约保证 handle 来自 Box::into_raw(V2AbiSession)。
     let _ = unsafe { Box::from_raw(handle as *mut V2AbiSession) };
+}
+
+// ---------------------------------------------------------------------------
+// wasm `air_layout_*` C 导出面（§3.3.2 入口导出清单）
+// ---------------------------------------------------------------------------
+//
+// 导出函数是 `V2AbiSession` 安全 API 的薄封装：句柄表在线程局部 `RefCell` 中，
+// 所有族指针参数在拷贝前校验空指针/对齐/容量上限，错误一律返回稳定 u32 码
+// （`V2_ABI_ERR_*`），绝不跨 FFI panic。wasm32 下所有描述符字段均为 4 字节对齐
+// （指针 4 字节），偏移按字段声明顺序逐一递增；64 位原生测试用同一 Rust 类型构造
+// 指针，由编译期布局保证一致。
+
+/// 文本运行描述符（`air_layout_stage_text_run` 与 delta `text_run_updates` 共用；
+/// `#[repr(C)]`，wasm32 下 18 个 4 字节字段，共 72 字节，无隐式填充）。
+///
+/// wasm32 字节偏移：
+/// `0 run_id`、`4 encoding`（0=UTF-8 / 1=UTF-16LE / 2=UTF-16BE）、
+/// `8 bytes_ptr`、`12 bytes_len`、`16 font_asset_id`（`u32::MAX` = 无）、
+/// `20 font_size_px`（NaN = 无）、`24 apply_kerning`（0/1）、
+/// `28 advances_ptr`（0 = 无）、`32 advances_len`、`36 metrics_present`（0/1）、
+/// `40 ascent`、`44 descent`、`48 normal_line_height`、
+/// `52 line_ascent`（NaN = 无）、`56 line_box_height`（NaN = 无）、
+/// `60 trim_width`（NaN = 无）、`64 x_height`（NaN = 无）、`68 _reserved`（必须 0）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct V2AbiTextRunDesc {
+    pub run_id: u32,
+    pub encoding: u32,
+    pub bytes_ptr: *const u8,
+    pub bytes_len: u32,
+    pub font_asset_id: u32,
+    pub font_size_px: f32,
+    pub apply_kerning: u32,
+    pub advances_ptr: *const f32,
+    pub advances_len: u32,
+    pub metrics_present: u32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub normal_line_height: f32,
+    pub line_ascent: f32,
+    pub line_box_height: f32,
+    pub trim_width: f32,
+    pub x_height: f32,
+    pub _reserved: u32,
+}
+
+/// 局部节点补丁描述符（`V2AbiNodePatch` 的 C ABI 镜像；`#[repr(C)]`，wasm32 52 字节）。
+///
+/// wasm32 字节偏移：
+/// `0 selector_kind`（0=Row / 1=External）、`4 selector_value`、`8 field_mask`
+/// （[`V2_ABI_PATCH_*`] 位掩码）、`12 parent_index`、`16 style_id`、`20 flags`、
+/// `24 text_run_id`、`28 intrinsic_w`、`32 intrinsic_h`、`36 col_span`（必须 <= u16::MAX）、
+/// `40 row_span`（同上）、`44 external_node_id`、`48 _reserved`（必须 0）。
+/// 仅 `field_mask` 置位的字段被应用。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V2AbiNodePatchDesc {
+    pub selector_kind: u32,
+    pub selector_value: u32,
+    pub field_mask: u32,
+    pub parent_index: i32,
+    pub style_id: u32,
+    pub flags: u32,
+    pub text_run_id: u32,
+    pub intrinsic_w: f32,
+    pub intrinsic_h: f32,
+    pub col_span: u32,
+    pub row_span: u32,
+    pub external_node_id: u32,
+    pub _reserved: u32,
+}
+
+/// 追加行描述符（`V2NewRow` 的 C ABI 镜像；`#[repr(C)]`，wasm32 36 字节）。
+///
+/// wasm32 字节偏移：`0 parent_index`、`4 style_id`、`8 flags`、`12 text_run_id`、
+/// `16 intrinsic_w`、`20 intrinsic_h`、`24 col_span`（<= u16::MAX）、
+/// `28 row_span`（<= u16::MAX）、`32 external_node_id`。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V2AbiNewRowDesc {
+    pub parent_index: i32,
+    pub style_id: u32,
+    pub flags: u32,
+    pub text_run_id: u32,
+    pub intrinsic_w: f32,
+    pub intrinsic_h: f32,
+    pub col_span: u32,
+    pub row_span: u32,
+    pub external_node_id: u32,
+}
+
+/// 行选择器描述符（`V2RowSelector` 的 C ABI 镜像；wasm32 8 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V2AbiRowSelectorDesc {
+    pub kind: u32,
+    pub value: u32,
+}
+
+/// `air_layout_apply_delta` 增量描述符（`#[repr(C)]`；wasm32 29 个 4 字节字段 = 116 字节）。
+///
+/// 字段顺序（指针在前、标量在后 + `_reserved`，wasm32 无隐式填充）；wasm32 字节偏移：
+/// `0 replace_parent_index`、`4 replace_style_id`、`8 replace_flags`、
+/// `12 replace_text_run_id`、`16 replace_intrinsic_w`、`20 replace_intrinsic_h`、
+/// `24 replace_col_span`、`28 replace_row_span`、`32 replace_external_node_id`、
+/// `36 patches`（[`V2AbiNodePatchDesc`] 数组）、`40 appends`（[`V2AbiNewRowDesc`] 数组）、
+/// `44 removes`（[`V2AbiRowSelectorDesc`] 数组）、`48 style_upsert_ids`（u32 数组）、
+/// `52 style_upsert_words`（`style_upsert_count * 128` u32 扁平记录）、
+/// `56 style_deletes`（u32 数组）、`60 text_run_updates`（[`V2AbiTextRunDesc`] 数组）、
+/// `64 text_run_removals`（u32 数组）、`68 has_replace_tree`（0/1）、
+/// `72 replace_node_count`、`76 patch_count`、`80 append_count`、`84 remove_count`、
+/// `88 style_upsert_count`、`92 style_delete_count`、`96 has_text_run_count`（0/1）、
+/// `100 text_run_count`、`104 text_run_update_count`、`108 text_run_removal_count`、
+/// `112 _reserved`（必须 0）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct V2AbiDeltaDesc {
+    pub replace_parent_index: *const i32,
+    pub replace_style_id: *const u32,
+    pub replace_flags: *const u32,
+    pub replace_text_run_id: *const u32,
+    pub replace_intrinsic_w: *const f32,
+    pub replace_intrinsic_h: *const f32,
+    pub replace_col_span: *const u16,
+    pub replace_row_span: *const u16,
+    pub replace_external_node_id: *const u32,
+    pub patches: *const V2AbiNodePatchDesc,
+    pub appends: *const V2AbiNewRowDesc,
+    pub removes: *const V2AbiRowSelectorDesc,
+    pub style_upsert_ids: *const u32,
+    pub style_upsert_words: *const u32,
+    pub style_deletes: *const u32,
+    pub text_run_updates: *const V2AbiTextRunDesc,
+    pub text_run_removals: *const u32,
+    pub has_replace_tree: u32,
+    pub replace_node_count: u32,
+    pub patch_count: u32,
+    pub append_count: u32,
+    pub remove_count: u32,
+    pub style_upsert_count: u32,
+    pub style_delete_count: u32,
+    pub has_text_run_count: u32,
+    pub text_run_count: u32,
+    pub text_run_update_count: u32,
+    pub text_run_removal_count: u32,
+    pub _reserved: u32,
+}
+
+struct V2WasmSessionSlot {
+    session: V2AbiSession,
+    touched_ranges_pairs: Vec<u32>,
+}
+
+struct V2WasmRegistry {
+    next_handle: u32,
+    slots: BTreeMap<u32, V2WasmSessionSlot>,
+}
+
+thread_local! {
+    // wasm 单线程；RefCell 做运行期借用保护，绝不使用 static mut / 无保护全局。
+    static V2_WASM_REGISTRY: std::cell::RefCell<V2WasmRegistry> =
+        std::cell::RefCell::new(V2WasmRegistry { next_handle: 1, slots: BTreeMap::new() });
+    // 4 字节对齐的输入暂存缓冲（Vec<u32> 保证对齐；按字节容量对外）。
+    static V2_WASM_INPUT_BUF: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn ffi_status(f: impl FnOnce() -> Result<(), V2AbiError>) -> u32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => V2_ABI_ERR_OK,
+        Ok(Err(error)) => error.code(),
+        Err(_) => V2_ABI_ERR_PANIC,
+    }
+}
+
+fn with_wasm_session<R>(
+    handle: u32,
+    f: impl FnOnce(&mut V2WasmSessionSlot) -> Result<R, V2AbiError>,
+) -> Result<R, V2AbiError> {
+    if handle == 0 {
+        return Err(V2AbiError::InvalidHandle);
+    }
+    V2_WASM_REGISTRY.with(|cell| {
+        let mut registry = cell.try_borrow_mut().map_err(|_| V2AbiError::InvalidHandle)?;
+        let slot = registry.slots.get_mut(&handle).ok_or(V2AbiError::InvalidHandle)?;
+        f(slot)
+    })
+}
+
+fn with_wasm_session_ref<R>(handle: u32, f: impl FnOnce(&V2WasmSessionSlot) -> R) -> Option<R> {
+    if handle == 0 {
+        return None;
+    }
+    V2_WASM_REGISTRY.with(|cell| {
+        let registry = cell.try_borrow().ok()?;
+        let slot = registry.slots.get(&handle)?;
+        Some(f(slot))
+    })
+}
+
+fn read_ffi_struct<T: Copy>(ptr: *const T, what: &'static str) -> Result<T, V2AbiError> {
+    let size = std::mem::size_of::<T>();
+    if ptr.is_null() {
+        return Err(V2AbiError::NullPointer { what, len: size });
+    }
+    let address = ptr as usize;
+    let align = std::mem::align_of::<T>();
+    if address % align != 0 {
+        return Err(V2AbiError::MisalignedPointer { what, address, align });
+    }
+    if size > V2_ABI_MAX_BYTES {
+        return Err(V2AbiError::CapacityExceeded {
+            what,
+            requested: size,
+            limit: V2_ABI_MAX_BYTES,
+        });
+    }
+    // SAFETY: 非空、对齐且字节数在上限内；调用方保证 [ptr, ptr + size) 可读。
+    Ok(unsafe { ptr::read(ptr) })
+}
+
+fn read_counted<T: Copy>(
+    ptr: *const T,
+    count: u32,
+    limit: usize,
+    what: &'static str,
+) -> Result<Vec<T>, V2AbiError> {
+    if count as usize > limit {
+        return Err(V2AbiError::CapacityExceeded {
+            what,
+            requested: count as usize,
+            limit,
+        });
+    }
+    // SAFETY: 调用方保证 count>0 时指针指向 count 个 T 的可读内存；
+    // copy_typed_slice 内部再校验空指针 / 对齐 / 字节上限。
+    unsafe { copy_typed_slice(ptr, count, what) }
+}
+
+fn read_flat_style_table(ptr: *const u32, style_count: u32) -> Result<Vec<u32>, V2AbiError> {
+    let count = style_count as usize;
+    if count > V2_ABI_MAX_STYLES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "header.style_count",
+            requested: count,
+            limit: V2_ABI_MAX_STYLES,
+        });
+    }
+    let total_words = count
+        .checked_mul(TYPED_STYLE_STRIDE_WORDS)
+        .ok_or(V2AbiError::CapacityExceeded {
+            what: "style_table",
+            requested: usize::MAX,
+            limit: V2_ABI_MAX_BYTES,
+        })?;
+    let total_bytes = total_words
+        .checked_mul(4)
+        .ok_or(V2AbiError::CapacityExceeded {
+            what: "style_table",
+            requested: usize::MAX,
+            limit: V2_ABI_MAX_BYTES,
+        })?;
+    if total_bytes > V2_ABI_MAX_BYTES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "style_table",
+            requested: total_bytes,
+            limit: V2_ABI_MAX_BYTES,
+        });
+    }
+    let total_words_u32 = u32::try_from(total_words).map_err(|_| V2AbiError::CapacityExceeded {
+        what: "style_table",
+        requested: total_bytes,
+        limit: V2_ABI_MAX_BYTES,
+    })?;
+    // SAFETY: 调用方保证指针指向 total_words 个可读 u32；函数内部校验空/对齐/上限。
+    unsafe { v2_abi_read_u32_column(ptr, total_words_u32, "style_table") }
+}
+
+fn opt_metric_field(value: f32) -> Option<f32> {
+    if value.is_nan() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn text_run_input_from_desc(desc: &V2AbiTextRunDesc) -> Result<V2AbiTextRunInput, V2AbiError> {
+    if desc._reserved != 0 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "text_run._reserved",
+            value: desc._reserved,
+        });
+    }
+    let encoding = V2AbiTextEncoding::from_u32(desc.encoding)
+        .ok_or(V2AbiError::InvalidTextEncoding { encoding: desc.encoding })?;
+    if desc.apply_kerning > 1 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "text_run.apply_kerning",
+            value: desc.apply_kerning,
+        });
+    }
+    if desc.metrics_present > 1 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "text_run.metrics_present",
+            value: desc.metrics_present,
+        });
+    }
+    // SAFETY: 调用方保证 bytes_ptr 在 bytes_len>0 时可读；内部校验空/上限。
+    let bytes = unsafe { v2_abi_read_bytes(desc.bytes_ptr, desc.bytes_len)? };
+    let advances = if desc.advances_ptr.is_null() {
+        if desc.advances_len != 0 {
+            return Err(V2AbiError::NullPointer {
+                what: "text_run.advances",
+                len: desc.advances_len as usize,
+            });
+        }
+        None
+    } else {
+        // SAFETY: 调用方保证 advances_ptr 可读；内部校验空/对齐/上限。
+        Some(unsafe {
+            v2_abi_read_f32_column(desc.advances_ptr, desc.advances_len, "text_run.advances")?
+        })
+    };
+    let metrics = if desc.metrics_present == 0 {
+        None
+    } else {
+        Some(V2AbiTextMetrics {
+            ascent: desc.ascent,
+            descent: desc.descent,
+            normal_line_height: desc.normal_line_height,
+            line_ascent: opt_metric_field(desc.line_ascent),
+            line_box_height: opt_metric_field(desc.line_box_height),
+            trim_width: opt_metric_field(desc.trim_width),
+            x_height: opt_metric_field(desc.x_height),
+        })
+    };
+    Ok(V2AbiTextRunInput {
+        encoding,
+        bytes,
+        font_asset_id: if desc.font_asset_id == V2_ABI_FONT_ASSET_NONE {
+            None
+        } else {
+            Some(desc.font_asset_id)
+        },
+        font_size_px: if desc.font_size_px.is_nan() {
+            None
+        } else {
+            Some(desc.font_size_px)
+        },
+        apply_kerning: desc.apply_kerning != 0,
+        advances,
+        metrics,
+    })
+}
+
+fn row_selector_from_desc(
+    kind: u32,
+    value: u32,
+    what: &'static str,
+) -> Result<V2RowSelector, V2AbiError> {
+    match kind {
+        V2_ABI_SELECTOR_ROW => Ok(V2RowSelector::Row(value)),
+        V2_ABI_SELECTOR_EXTERNAL => Ok(V2RowSelector::External(value)),
+        _ => Err(V2AbiError::InvalidRecord { what, value: kind }),
+    }
+}
+
+fn span_u16_from_u32(value: u32, what: &'static str) -> Result<u16, V2AbiError> {
+    u16::try_from(value).map_err(|_| V2AbiError::InvalidRecord { what, value })
+}
+
+fn node_patch_from_desc(desc: &V2AbiNodePatchDesc) -> Result<V2NodePatch, V2AbiError> {
+    if desc._reserved != 0 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "node_patch._reserved",
+            value: desc._reserved,
+        });
+    }
+    if desc.field_mask & !V2_ABI_PATCH_KNOWN_MASK != 0 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "node_patch.field_mask",
+            value: desc.field_mask,
+        });
+    }
+    let selector = row_selector_from_desc(
+        desc.selector_kind,
+        desc.selector_value,
+        "node_patch.selector_kind",
+    )?;
+    let mask = desc.field_mask;
+    Ok(V2NodePatch {
+        selector,
+        parent_index: if mask & V2_ABI_PATCH_PARENT_INDEX != 0 {
+            Some(desc.parent_index)
+        } else {
+            None
+        },
+        style_id: if mask & V2_ABI_PATCH_STYLE_ID != 0 {
+            Some(desc.style_id)
+        } else {
+            None
+        },
+        flags: if mask & V2_ABI_PATCH_FLAGS != 0 {
+            Some(desc.flags)
+        } else {
+            None
+        },
+        text_run_id: if mask & V2_ABI_PATCH_TEXT_RUN_ID != 0 {
+            Some(desc.text_run_id)
+        } else {
+            None
+        },
+        intrinsic_w: if mask & V2_ABI_PATCH_INTRINSIC_W != 0 {
+            Some(desc.intrinsic_w)
+        } else {
+            None
+        },
+        intrinsic_h: if mask & V2_ABI_PATCH_INTRINSIC_H != 0 {
+            Some(desc.intrinsic_h)
+        } else {
+            None
+        },
+        col_span: if mask & V2_ABI_PATCH_COL_SPAN != 0 {
+            Some(span_u16_from_u32(desc.col_span, "node_patch.col_span")?)
+        } else {
+            None
+        },
+        row_span: if mask & V2_ABI_PATCH_ROW_SPAN != 0 {
+            Some(span_u16_from_u32(desc.row_span, "node_patch.row_span")?)
+        } else {
+            None
+        },
+        external_node_id: if mask & V2_ABI_PATCH_EXTERNAL_NODE_ID != 0 {
+            Some(desc.external_node_id)
+        } else {
+            None
+        },
+    })
+}
+
+fn new_row_from_desc(desc: &V2AbiNewRowDesc) -> Result<V2NewRow, V2AbiError> {
+    Ok(V2NewRow {
+        parent_index: desc.parent_index,
+        style_id: desc.style_id,
+        flags: desc.flags,
+        text_run_id: desc.text_run_id,
+        intrinsic_w: desc.intrinsic_w,
+        intrinsic_h: desc.intrinsic_h,
+        col_span: span_u16_from_u32(desc.col_span, "append_row.col_span")?,
+        row_span: span_u16_from_u32(desc.row_span, "append_row.row_span")?,
+        external_node_id: desc.external_node_id,
+    })
+}
+
+fn delta_from_desc(desc: &V2AbiDeltaDesc) -> Result<V2AbiDelta, V2AbiError> {
+    if desc._reserved != 0 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "delta._reserved",
+            value: desc._reserved,
+        });
+    }
+    if desc.has_replace_tree > 1 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "delta.has_replace_tree",
+            value: desc.has_replace_tree,
+        });
+    }
+    if desc.has_text_run_count > 1 {
+        return Err(V2AbiError::InvalidRecord {
+            what: "delta.has_text_run_count",
+            value: desc.has_text_run_count,
+        });
+    }
+    let replace_tree = if desc.has_replace_tree == 1 {
+        // SAFETY: replace_* 指针在 replace_node_count>0 时由调用方保证可读；
+        // v2_abi_read_node_columns 校验空/对齐/上限。
+        Some(unsafe {
+            v2_abi_read_node_columns(
+                desc.replace_node_count,
+                desc.replace_parent_index,
+                desc.replace_style_id,
+                desc.replace_flags,
+                desc.replace_text_run_id,
+                desc.replace_intrinsic_w,
+                desc.replace_intrinsic_h,
+                desc.replace_col_span,
+                desc.replace_row_span,
+                desc.replace_external_node_id,
+            )?
+        })
+    } else {
+        if desc.replace_node_count != 0 {
+            return Err(V2AbiError::InvalidRecord {
+                what: "delta.replace_node_count",
+                value: desc.replace_node_count,
+            });
+        }
+        None
+    };
+
+    let patch_descs = read_counted(
+        desc.patches,
+        desc.patch_count,
+        V2_ABI_MAX_NODES,
+        "delta.node_patches",
+    )?;
+    let mut node_patches = Vec::with_capacity(patch_descs.len());
+    for patch in &patch_descs {
+        node_patches.push(node_patch_from_desc(patch)?);
+    }
+
+    let append_descs = read_counted(
+        desc.appends,
+        desc.append_count,
+        V2_ABI_MAX_NODES,
+        "delta.append_rows",
+    )?;
+    let mut append_rows = Vec::with_capacity(append_descs.len());
+    for row in &append_descs {
+        append_rows.push(new_row_from_desc(row)?);
+    }
+
+    let remove_descs = read_counted(
+        desc.removes,
+        desc.remove_count,
+        V2_ABI_MAX_NODES,
+        "delta.remove_rows",
+    )?;
+    let mut remove_rows = Vec::with_capacity(remove_descs.len());
+    for selector in &remove_descs {
+        remove_rows.push(row_selector_from_desc(
+            selector.kind,
+            selector.value,
+            "delta.remove_rows.kind",
+        )?);
+    }
+
+    let mut style_upserts = Vec::new();
+    if desc.style_upsert_count > 0 {
+        let ids = read_counted(
+            desc.style_upsert_ids,
+            desc.style_upsert_count,
+            V2_ABI_MAX_STYLES,
+            "delta.style_upsert_ids",
+        )?;
+        let total_words = (desc.style_upsert_count as usize)
+            .checked_mul(TYPED_STYLE_STRIDE_WORDS)
+            .ok_or(V2AbiError::CapacityExceeded {
+                what: "delta.style_upsert_words",
+                requested: usize::MAX,
+                limit: V2_ABI_MAX_BYTES,
+            })?;
+        if total_words > V2_ABI_MAX_BYTES / 4 {
+            return Err(V2AbiError::CapacityExceeded {
+                what: "delta.style_upsert_words",
+                requested: total_words.saturating_mul(4),
+                limit: V2_ABI_MAX_BYTES,
+            });
+        }
+        let total_words_u32 = u32::try_from(total_words).map_err(|_| V2AbiError::CapacityExceeded {
+            what: "delta.style_upsert_words",
+            requested: total_words,
+            limit: V2_ABI_MAX_BYTES / 4,
+        })?;
+        let words = read_counted(
+            desc.style_upsert_words,
+            total_words_u32,
+            V2_ABI_MAX_BYTES / 4,
+            "delta.style_upsert_words",
+        )?;
+        style_upserts.reserve(ids.len());
+        for (index, &style_id) in ids.iter().enumerate() {
+            let start = index * TYPED_STYLE_STRIDE_WORDS;
+            let record = words[start..start + TYPED_STYLE_STRIDE_WORDS].to_vec();
+            style_upserts.push((style_id, record));
+        }
+    }
+
+    let style_deletes = read_counted(
+        desc.style_deletes,
+        desc.style_delete_count,
+        V2_ABI_MAX_STYLES,
+        "delta.style_delete_ids",
+    )?;
+
+    let text_run_count = if desc.has_text_run_count == 1 {
+        Some(desc.text_run_count)
+    } else {
+        if desc.text_run_count != 0 {
+            return Err(V2AbiError::InvalidRecord {
+                what: "delta.text_run_count",
+                value: desc.text_run_count,
+            });
+        }
+        None
+    };
+
+    let update_descs = read_counted(
+        desc.text_run_updates,
+        desc.text_run_update_count,
+        V2_ABI_MAX_TEXT_RUNS,
+        "delta.text_run_updates",
+    )?;
+    let mut text_run_updates = Vec::with_capacity(update_descs.len());
+    for item in &update_descs {
+        let input = text_run_input_from_desc(item)?;
+        text_run_updates.push((item.run_id, input));
+    }
+
+    let text_run_removals = read_counted(
+        desc.text_run_removals,
+        desc.text_run_removal_count,
+        V2_ABI_MAX_TEXT_RUNS,
+        "delta.text_run_removals",
+    )?;
+
+    Ok(V2AbiDelta {
+        replace_tree,
+        node_patches,
+        append_rows,
+        remove_rows,
+        style_upserts,
+        style_deletes,
+        text_run_count,
+        text_run_updates,
+        text_run_removals,
+    })
+}
+
+fn refresh_touched_ranges_cache(slot: &mut V2WasmSessionSlot) {
+    slot.touched_ranges_pairs.clear();
+    let ranges = slot.session.touched_ranges();
+    slot.touched_ranges_pairs.reserve(ranges.len() * 2);
+    for &(start, end) in ranges {
+        slot.touched_ranges_pairs.push(start);
+        slot.touched_ranges_pairs.push(end);
+    }
+}
+
+/// ABI v2 版本号（恒 [`V2_ABI_VERSION`] = 2）。
+#[no_mangle]
+pub extern "C" fn air_layout_abi_version() -> u32 {
+    V2_ABI_VERSION
+}
+
+/// 节点输出行字节跨度（= [`V2_ABI_OUTPUT_STRIDE_BYTES`] = 136）。
+#[no_mangle]
+pub extern "C" fn air_layout_output_stride() -> u32 {
+    V2_ABI_OUTPUT_STRIDE_BYTES as u32
+}
+
+/// 行表行字节跨度（= [`V2_ABI_LINE_STRIDE_BYTES`] = 40）。
+#[no_mangle]
+pub extern "C" fn air_layout_lines_stride() -> u32 {
+    V2_ABI_LINE_STRIDE_BYTES as u32
+}
+
+/// touched 行号表元素字节数（u32 = 4）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_stride() -> u32 {
+    V2_ABI_TOUCHED_ROW_STRIDE_BYTES as u32
+}
+
+/// touched 区间表元素字节数（`[start, end]` u32 对 = 8）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_range_stride() -> u32 {
+    V2_ABI_TOUCHED_RANGE_STRIDE_BYTES as u32
+}
+
+/// 新建会话并返回非零 u32 句柄（失败返回 0）。句柄须经 [`air_layout_session_free`] 释放。
+#[no_mangle]
+pub extern "C" fn air_layout_session_new() -> u32 {
+    match std::panic::catch_unwind(|| {
+        V2_WASM_REGISTRY.with(|cell| {
+            let mut registry = match cell.try_borrow_mut() {
+                Ok(registry) => registry,
+                Err(_) => return 0,
+            };
+            let mut handle = if registry.next_handle == 0 {
+                1
+            } else {
+                registry.next_handle
+            };
+            while registry.slots.contains_key(&handle) {
+                handle = handle.wrapping_add(1);
+                if handle == 0 {
+                    handle = 1;
+                }
+            }
+            let next = handle.wrapping_add(1);
+            registry.next_handle = if next == 0 { 1 } else { next };
+            registry.slots.insert(
+                handle,
+                V2WasmSessionSlot {
+                    session: V2AbiSession::new(),
+                    touched_ranges_pairs: Vec::new(),
+                },
+            );
+            handle
+        })
+    }) {
+        Ok(handle) => handle,
+        Err(_) => 0,
+    }
+}
+
+/// 释放会话句柄（无效/0 句柄为 no-op）。
+#[no_mangle]
+pub extern "C" fn air_layout_session_free(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = V2_WASM_REGISTRY.try_with(|cell| {
+            if let Ok(mut registry) = cell.try_borrow_mut() {
+                registry.slots.remove(&handle);
+            }
+        });
+    }));
+}
+
+/// 输入暂存缓冲指针（4 字节对齐；容量见 [`air_layout_input_capacity`]）。
+#[no_mangle]
+pub extern "C" fn air_layout_input_ptr() -> *mut u8 {
+    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut words) => words.as_mut_ptr() as *mut u8,
+        Err(_) => ptr::null_mut(),
+    })
+}
+
+/// 输入暂存缓冲当前字节容量。
+#[no_mangle]
+pub extern "C" fn air_layout_input_capacity() -> u32 {
+    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow() {
+        Ok(words) => usize_to_u32_saturating(words.len().saturating_mul(4)),
+        Err(_) => 0,
+    })
+}
+
+/// 确保输入暂存缓冲至少 `bytes` 字节（上限 [`V2_ABI_MAX_BYTES`]），返回 4 字节对齐指针。
+/// 扩容后线性内存可能增长，宿主必须按最新 `memory.buffer` 重建视图。
+#[no_mangle]
+pub extern "C" fn air_layout_input_ensure_capacity(bytes: u32) -> *mut u8 {
+    let clamped = (bytes as usize).min(V2_ABI_MAX_BYTES);
+    let needed_words = clamped.saturating_add(3) / 4;
+    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut words) => {
+            if words.len() < needed_words {
+                words.resize(needed_words, 0);
+            }
+            words.as_mut_ptr() as *mut u8
+        }
+        Err(_) => ptr::null_mut(),
+    })
+}
+
+/// 注册单 face FAF1 FontAsset 字节（薄封装 [`V2AbiSession::register_font_asset`]）。
+#[no_mangle]
+pub extern "C" fn air_layout_register_font_asset(
+    handle: u32,
+    font_asset_id: u32,
+    faf1_ptr: *const u8,
+    faf1_len: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            if font_asset_id == V2_ABI_FONT_ASSET_NONE {
+                return Err(V2AbiError::InvalidFontAssetId { font_asset_id });
+            }
+            // SAFETY: 调用方保证 faf1_ptr 在 faf1_len>0 时可读；内部校验空/上限。
+            let bytes = unsafe { v2_abi_read_font_asset_bytes(faf1_ptr, faf1_len)? };
+            slot.session.register_font_asset(font_asset_id, &bytes)
+        })
+    })
+}
+
+/// 暂存（upsert）一条文本运行（薄封装 [`V2AbiSession::stage_text_run`]）。
+#[no_mangle]
+pub extern "C" fn air_layout_stage_text_run(handle: u32, desc_ptr: *const V2AbiTextRunDesc) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let desc = read_ffi_struct(desc_ptr, "text_run_desc")?;
+            let input = text_run_input_from_desc(&desc)?;
+            slot.session.stage_text_run(desc.run_id, input)
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_tree_export_impl(
+    handle: u32,
+    header_ptr: *const V2AbiHeader,
+    parent_index: *const i32,
+    style_id: *const u32,
+    flags: *const u32,
+    text_run_id: *const u32,
+    intrinsic_w: *const f32,
+    intrinsic_h: *const f32,
+    col_span: *const u16,
+    row_span: *const u16,
+    external_node_id: *const u32,
+    style_table: *const u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let header = read_ffi_struct(header_ptr, "header")?;
+            header.validate_full()?;
+            // SAFETY: 调用方保证 9 列指针在 header.node_count>0 时可读；
+            // v2_abi_read_node_columns 校验空/对齐/容量上限。
+            let columns = unsafe {
+                v2_abi_read_node_columns(
+                    header.node_count,
+                    parent_index,
+                    style_id,
+                    flags,
+                    text_run_id,
+                    intrinsic_w,
+                    intrinsic_h,
+                    col_span,
+                    row_span,
+                    external_node_id,
+                )?
+            };
+            let flat_styles = read_flat_style_table(style_table, header.style_count)?;
+            slot.session.set_tree_flat_styles(&header, columns, &flat_styles)?;
+            slot.touched_ranges_pairs.clear();
+            Ok(())
+        })
+    })
+}
+
+/// 全量建树（Header + 节点 9 列 SoA + 扁平 typed StyleTable）。
+///
+/// 参数布局：`header_ptr` 指向 12 word [`V2AbiHeader`]（48 B）；`parent_index`(i32)、
+/// `style_id`/`flags`/`text_run_id`/`external_node_id`(u32)、`intrinsic_w`/`intrinsic_h`(f32)、
+/// `col_span`/`row_span`(u16) 为 `header.node_count` 长度的 SoA 列；
+/// `style_table` 指向 `header.style_count * 128` 个 u32 的扁平 StyleRecord v2 表。
+/// 成功返回 [`V2_ABI_ERR_OK`]（0），失败返回稳定错误码且会话逐位不变。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_layout_set_tree(
+    handle: u32,
+    header_ptr: *const V2AbiHeader,
+    parent_index: *const i32,
+    style_id: *const u32,
+    flags: *const u32,
+    text_run_id: *const u32,
+    intrinsic_w: *const f32,
+    intrinsic_h: *const f32,
+    col_span: *const u16,
+    row_span: *const u16,
+    external_node_id: *const u32,
+    style_table: *const u32,
+) -> u32 {
+    set_tree_export_impl(
+        handle,
+        header_ptr,
+        parent_index,
+        style_id,
+        flags,
+        text_run_id,
+        intrinsic_w,
+        intrinsic_h,
+        col_span,
+        row_span,
+        external_node_id,
+        style_table,
+    )
+}
+
+/// [`air_layout_set_tree`] 的显式扁平 StyleTable 别名（参数与语义完全相同）。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_layout_set_tree_flat_styles(
+    handle: u32,
+    header_ptr: *const V2AbiHeader,
+    parent_index: *const i32,
+    style_id: *const u32,
+    flags: *const u32,
+    text_run_id: *const u32,
+    intrinsic_w: *const f32,
+    intrinsic_h: *const f32,
+    col_span: *const u16,
+    row_span: *const u16,
+    external_node_id: *const u32,
+    style_table: *const u32,
+) -> u32 {
+    set_tree_export_impl(
+        handle,
+        header_ptr,
+        parent_index,
+        style_id,
+        flags,
+        text_run_id,
+        intrinsic_w,
+        intrinsic_h,
+        col_span,
+        row_span,
+        external_node_id,
+        style_table,
+    )
+}
+
+/// 应用节点/样式/文本增量（薄封装 [`V2AbiSession::apply_delta`]；描述符布局见
+/// [`V2AbiDeltaDesc`]）。成功清空旧输出（需重新 relayout）；失败逐位不变。
+#[no_mangle]
+pub extern "C" fn air_layout_apply_delta(
+    handle: u32,
+    delta_ptr: *const V2AbiDeltaDesc,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let desc = read_ffi_struct(delta_ptr, "delta_desc")?;
+            let delta = delta_from_desc(&desc)?;
+            slot.session.apply_delta(delta)?;
+            slot.touched_ranges_pairs.clear();
+            Ok(())
+        })
+    })
+}
+
+/// 按完整 Header（viewport/scroll/dpr + 计数）与额外 dirty 行重排。
+/// `header_ptr` 指向 12 word [`V2AbiHeader`]；`dirty_ptr/count` 为 u32 dirty 行号表
+/// （`count == 0` 时忽略指针）。
+#[no_mangle]
+pub extern "C" fn air_layout_relayout(
+    handle: u32,
+    header_ptr: *const V2AbiHeader,
+    dirty_ptr: *const u32,
+    dirty_count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let header = read_ffi_struct(header_ptr, "header")?;
+            // SAFETY: 调用方保证 dirty_ptr 在 dirty_count>0 时可读；内部校验空/对齐/上限。
+            let dirty = unsafe { v2_abi_read_dirty_rows(dirty_ptr, dirty_count)? };
+            slot.session.relayout(&header, &dirty)?;
+            refresh_touched_ranges_cache(slot);
+            Ok(())
+        })
+    })
+}
+
+/// 便捷重排：保留最近一次 Header 的计数/font_asset_id，以标量替换 viewport/scroll/dpr
+/// （薄封装 [`V2AbiSession::relayout_viewport`]）。
+#[no_mangle]
+pub extern "C" fn air_layout_relayout_viewport(
+    handle: u32,
+    dirty_ptr: *const u32,
+    dirty_count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    dpr: f32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            // SAFETY: 调用方保证 dirty_ptr 在 dirty_count>0 时可读；内部校验空/对齐/上限。
+            let dirty = unsafe { v2_abi_read_dirty_rows(dirty_ptr, dirty_count)? };
+            slot.session
+                .relayout_viewport(&dirty, viewport_w, viewport_h, scroll_x, scroll_y, dpr)?;
+            refresh_touched_ranges_cache(slot);
+            Ok(())
+        })
+    })
+}
+
+/// 节点输出行只读指针（`count * 136` 字节；无效句柄或空表返回 null）。
+/// 仅在下一次修改该会话的导出调用之前有效。
+#[no_mangle]
+pub extern "C" fn air_layout_output_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let rows = slot.session.output_rows();
+        if rows.is_empty() {
+            ptr::null()
+        } else {
+            rows.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// 节点输出行数（无效句柄返回 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_output_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.output_rows().len())
+    })
+    .unwrap_or(0)
+}
+
+/// 行表只读指针（`count * 40` 字节；无效句柄或空表返回 null）。
+#[no_mangle]
+pub extern "C" fn air_layout_lines_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let lines = slot.session.output_lines();
+        if lines.is_empty() {
+            ptr::null()
+        } else {
+            lines.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// 行表行数（无效句柄返回 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_lines_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.output_lines().len())
+    })
+    .unwrap_or(0)
+}
+
+/// sticky 表只读指针：sticky 求解 pending Phase C，表恒空，返回 null。
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_ptr(handle: u32) -> *const u8 {
+    let _ = handle;
+    ptr::null()
+}
+
+/// sticky 表行数（pending Phase C，当前恒 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| slot.session.sticky_row_count()).unwrap_or(0)
+}
+
+/// resolved clip 几何表只读指针：clipShape 侧表解析 pending Phase C，表恒空，返回 null。
+#[no_mangle]
+pub extern "C" fn air_layout_clip_ptr(handle: u32) -> *const u8 {
+    let _ = handle;
+    ptr::null()
+}
+
+/// resolved clip 几何表行数（pending Phase C，当前恒 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_clip_count(handle: u32) -> u32 {
+    let _ = handle;
+    0
+}
+
+/// touched 行号表只读指针（u32 行号，stride 4；无效句柄或空表返回 null）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let rows = slot.session.touched_rows();
+        if rows.is_empty() {
+            ptr::null()
+        } else {
+            rows.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// touched 行号数（无效句柄返回 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.touched_rows().len())
+    })
+    .unwrap_or(0)
+}
+
+/// touched 子树区间表只读指针（u32 `[start, end]` 对，stride 8；无效句柄或空表返回 null）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_ranges_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        if slot.touched_ranges_pairs.is_empty() {
+            ptr::null()
+        } else {
+            slot.touched_ranges_pairs.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// touched 子树区间数（无效句柄返回 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_touched_range_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.touched_ranges().len())
+    })
+    .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -5185,5 +6359,429 @@ mod tests {
             V2AbiError::from(V2LayoutDriverError::InvalidViewport { width: 0.0, height: 1.0 }).code(),
             V2_ABI_ERR_DRIVER
         );
+    }
+
+    // -----------------------------------------------------------------
+    // 24. wasm `air_layout_*` C export surface
+    // -----------------------------------------------------------------
+
+    fn empty_delta_desc() -> V2AbiDeltaDesc {
+        V2AbiDeltaDesc {
+            replace_parent_index: ptr::null(),
+            replace_style_id: ptr::null(),
+            replace_flags: ptr::null(),
+            replace_text_run_id: ptr::null(),
+            replace_intrinsic_w: ptr::null(),
+            replace_intrinsic_h: ptr::null(),
+            replace_col_span: ptr::null(),
+            replace_row_span: ptr::null(),
+            replace_external_node_id: ptr::null(),
+            patches: ptr::null(),
+            appends: ptr::null(),
+            removes: ptr::null(),
+            style_upsert_ids: ptr::null(),
+            style_upsert_words: ptr::null(),
+            style_deletes: ptr::null(),
+            text_run_updates: ptr::null(),
+            text_run_removals: ptr::null(),
+            has_replace_tree: 0,
+            replace_node_count: 0,
+            patch_count: 0,
+            append_count: 0,
+            remove_count: 0,
+            style_upsert_count: 0,
+            style_delete_count: 0,
+            has_text_run_count: 0,
+            text_run_count: 0,
+            text_run_update_count: 0,
+            text_run_removal_count: 0,
+            _reserved: 0,
+        }
+    }
+
+    #[test]
+    fn m1507_air_layout_exports_session_roundtrip_and_pointer_guards() {
+        assert_eq!(air_layout_abi_version(), 2);
+        assert_eq!(air_layout_output_stride() as usize, V2_ABI_OUTPUT_STRIDE_BYTES);
+        assert_eq!(air_layout_lines_stride() as usize, V2_ABI_LINE_STRIDE_BYTES);
+        assert_eq!(air_layout_touched_stride() as usize, V2_ABI_TOUCHED_ROW_STRIDE_BYTES);
+        assert_eq!(
+            air_layout_touched_range_stride() as usize,
+            V2_ABI_TOUCHED_RANGE_STRIDE_BYTES
+        );
+        assert_eq!(core::mem::size_of::<V2AbiHeader>(), V2_ABI_INPUT_HEADER_BYTES);
+
+        let h1 = air_layout_session_new();
+        let h2 = air_layout_session_new();
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_ne!(h1, h2);
+
+        let cols = columns_from(&[spec(-1, 0, 7)]);
+        let styles = vec![block(120.0, 40.0)];
+        let flat: Vec<u32> = styles.iter().flat_map(|r| r.iter().copied()).collect();
+        let hdr = header(1, 1, 0);
+        assert_eq!(
+            air_layout_set_tree(
+                h1,
+                ptr::null(),
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_NULL_POINTER
+        );
+        let misaligned = [0u8; 64];
+        assert_eq!(
+            air_layout_set_tree(
+                h1,
+                unsafe { misaligned.as_ptr().add(1) } as *const V2AbiHeader,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_MISALIGNED_POINTER
+        );
+        assert_eq!(air_layout_apply_delta(0, ptr::null()), V2_ABI_ERR_INVALID_HANDLE);
+        assert_eq!(air_layout_apply_delta(h1, ptr::null()), V2_ABI_ERR_NULL_POINTER);
+        assert_eq!(air_layout_relayout(h1, ptr::null(), ptr::null(), 0), V2_ABI_ERR_NULL_POINTER);
+        assert_eq!(air_layout_stage_text_run(h1, ptr::null()), V2_ABI_ERR_NULL_POINTER);
+        assert_eq!(
+            air_layout_register_font_asset(h1, 1, ptr::null(), 1),
+            V2_ABI_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            air_layout_register_font_asset(h1, V2_ABI_FONT_ASSET_NONE, ptr::null(), 0),
+            V2_ABI_ERR_INVALID_FONT_ASSET_ID
+        );
+
+        let mut bad = hdr;
+        bad.abi_version = 1;
+        assert_eq!(
+            air_layout_set_tree(
+                h1,
+                &bad,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_INVALID_ABI_VERSION
+        );
+        bad = hdr;
+        bad.flags = V2_ABI_HEADER_FLAG_INCREMENTAL;
+        assert_eq!(
+            air_layout_set_tree(
+                h1,
+                &bad,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_HEADER_FLAG_MODE
+        );
+
+        assert_eq!(
+            air_layout_set_tree(
+                h1,
+                &hdr,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_output_count(h1), 0);
+        assert_eq!(air_layout_output_ptr(h1), ptr::null());
+        assert_eq!(air_layout_relayout(h1, &hdr, ptr::null(), 0), V2_ABI_ERR_OK);
+        assert_eq!(air_layout_output_count(h1), 1);
+        let out_ptr = air_layout_output_ptr(h1);
+        assert!(!out_ptr.is_null());
+        let row: RichOutputRow = unsafe { ptr::read(out_ptr as *const RichOutputRow) };
+        assert_eq!(row.rect_border, [0.0, 0.0, 120.0, 40.0]);
+        assert_eq!(row.external_node_id, 7);
+
+        assert_eq!(air_layout_lines_count(h1), 0);
+        assert_eq!(air_layout_lines_ptr(h1), ptr::null());
+        assert_eq!(air_layout_sticky_count(h1), 0);
+        assert_eq!(air_layout_sticky_ptr(h1), ptr::null());
+        assert_eq!(air_layout_clip_count(h1), 0);
+        assert_eq!(air_layout_clip_ptr(h1), ptr::null());
+
+        assert_eq!(air_layout_touched_count(h1), 1);
+        let touched_ptr = air_layout_touched_ptr(h1);
+        assert!(!touched_ptr.is_null());
+        assert_eq!(unsafe { ptr::read(touched_ptr as *const u32) }, 0);
+        assert_eq!(air_layout_touched_range_count(h1), 1);
+        let ranges_ptr = air_layout_touched_ranges_ptr(h1);
+        assert!(!ranges_ptr.is_null());
+        let start = unsafe { ptr::read(ranges_ptr as *const u32) };
+        let end = unsafe { ptr::read(ranges_ptr.add(4) as *const u32) };
+        assert_eq!((start, end), (0, 1));
+
+        // Flat-styles alias re-commits and clears old output until relayout.
+        assert_eq!(
+            air_layout_set_tree_flat_styles(
+                h1,
+                &hdr,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_output_count(h1), 0);
+        assert_eq!(air_layout_relayout(h1, &hdr, ptr::null(), 0), V2_ABI_ERR_OK);
+        assert_eq!(air_layout_output_count(h1), 1);
+
+        // Input scratch buffer is 4-byte aligned and grows.
+        let input_ptr = air_layout_input_ensure_capacity(37);
+        assert!(!input_ptr.is_null());
+        assert_eq!(input_ptr as usize % 4, 0);
+        assert!(air_layout_input_capacity() >= 37);
+        assert_eq!(air_layout_input_ptr(), input_ptr);
+
+        air_layout_session_free(h1);
+        air_layout_session_free(h1);
+        assert_eq!(air_layout_output_count(h1), 0);
+        assert_eq!(air_layout_relayout(h1, &hdr, ptr::null(), 0), V2_ABI_ERR_INVALID_HANDLE);
+        air_layout_session_free(h2);
+    }
+
+    #[test]
+    fn m1507_air_layout_exports_text_font_and_delta_roundtrip() {
+        let handle = air_layout_session_new();
+        assert_ne!(handle, 0);
+
+        // Register a real FAF1 fixture and reject bad bytes / sentinel id.
+        const FAF1_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/font_asset_v1.faf1");
+        assert_eq!(
+            air_layout_register_font_asset(handle, 5, FAF1_FIXTURE.as_ptr(), FAF1_FIXTURE.len() as u32),
+            V2_ABI_ERR_OK
+        );
+        let bad_font = [0u8; 16];
+        assert_eq!(
+            air_layout_register_font_asset(handle, 6, bad_font.as_ptr(), bad_font.len() as u32),
+            V2_ABI_ERR_FONT_ASSET_DECODE
+        );
+
+        // Stage a text run with explicit oracle advances + metrics through the FFI descriptor.
+        let text = "ab";
+        let advances = [10.0f32, 20.0];
+        let mut desc = V2AbiTextRunDesc {
+            run_id: 0,
+            encoding: V2AbiTextEncoding::Utf8.as_u32(),
+            bytes_ptr: text.as_ptr(),
+            bytes_len: text.len() as u32,
+            font_asset_id: V2_ABI_FONT_ASSET_NONE,
+            font_size_px: f32::NAN,
+            apply_kerning: 1,
+            advances_ptr: advances.as_ptr(),
+            advances_len: advances.len() as u32,
+            metrics_present: 1,
+            ascent: 12.0,
+            descent: 4.0,
+            normal_line_height: 20.0,
+            line_ascent: 12.0,
+            line_box_height: 20.0,
+            trim_width: f32::NAN,
+            x_height: 6.0,
+            _reserved: 0,
+        };
+        assert_eq!(air_layout_stage_text_run(handle, &desc), V2_ABI_ERR_OK);
+        let mut bad_desc = desc;
+        bad_desc.encoding = 9;
+        assert_eq!(
+            air_layout_stage_text_run(handle, &bad_desc),
+            V2_ABI_ERR_INVALID_TEXT_ENCODING
+        );
+        bad_desc = desc;
+        bad_desc._reserved = 1;
+        assert_eq!(air_layout_stage_text_run(handle, &bad_desc), V2_ABI_ERR_INVALID_RECORD);
+        bad_desc = desc;
+        bad_desc.advances_ptr = ptr::null();
+        bad_desc.advances_len = 2;
+        assert_eq!(air_layout_stage_text_run(handle, &bad_desc), V2_ABI_ERR_NULL_POINTER);
+
+        let cols = columns_from(&[text_spec(-1, 0, 8)]);
+        let mut hdr = header(1, 1, 1);
+        hdr.viewport_w = 200.0;
+        hdr.viewport_h = 100.0;
+        let styles = vec![block(200.0, 100.0)];
+        let flat: Vec<u32> = styles.iter().flat_map(|r| r.iter().copied()).collect();
+        assert_eq!(
+            air_layout_set_tree(
+                handle,
+                &hdr,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_relayout(handle, &hdr, ptr::null(), 0), V2_ABI_ERR_OK);
+        assert_eq!(air_layout_lines_count(handle), 1);
+        let lines_ptr = air_layout_lines_ptr(handle);
+        assert!(!lines_ptr.is_null());
+        let line: RichLineRow = unsafe { ptr::read(lines_ptr as *const RichLineRow) };
+        assert_eq!(line.node_row, 0);
+        assert_eq!((line.start_char, line.end_char), (0, 2));
+        assert_eq!(line.w, 30.0);
+        assert_eq!(line.h, 20.0);
+        assert_eq!(line.baseline_y, 12.0);
+        assert_eq!(line.flags, LINE_FLAG_FIRST | LINE_FLAG_LAST);
+
+        // Delta: text run update ("ab" -> "abc", advances 5/5/5) via update descriptor.
+        let text2 = "abc";
+        let advances2 = [5.0f32, 5.0, 5.0];
+        desc.bytes_ptr = text2.as_ptr();
+        desc.bytes_len = text2.len() as u32;
+        desc.advances_ptr = advances2.as_ptr();
+        desc.advances_len = advances2.len() as u32;
+        let mut delta = empty_delta_desc();
+        delta.has_text_run_count = 1;
+        delta.text_run_count = 1;
+        delta.text_run_updates = &desc;
+        delta.text_run_update_count = 1;
+        assert_eq!(air_layout_apply_delta(handle, &delta), V2_ABI_ERR_OK);
+        assert_eq!(air_layout_output_count(handle), 0);
+        assert_eq!(
+            air_layout_relayout_viewport(handle, ptr::null(), 0, 200.0, 100.0, 0.0, 0.0, 1.0),
+            V2_ABI_ERR_OK
+        );
+        let line: RichLineRow =
+            unsafe { ptr::read(air_layout_lines_ptr(handle) as *const RichLineRow) };
+        assert_eq!(line.end_char, 3);
+        assert_eq!(line.w, 15.0);
+
+        // Delta: append one row, patch it, and reject malformed descriptors.
+        let new_row = V2AbiNewRowDesc {
+            parent_index: 0,
+            style_id: 0,
+            flags: 0,
+            text_run_id: NONE_TEXT_RUN,
+            intrinsic_w: 0.0,
+            intrinsic_h: 0.0,
+            col_span: 1,
+            row_span: 1,
+            external_node_id: 99,
+        };
+        let mut append_delta = empty_delta_desc();
+        append_delta.appends = &new_row;
+        append_delta.append_count = 1;
+        assert_eq!(air_layout_apply_delta(handle, &append_delta), V2_ABI_ERR_OK);
+        assert_eq!(
+            air_layout_relayout_viewport(handle, ptr::null(), 0, 200.0, 100.0, 0.0, 0.0, 1.0),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_output_count(handle), 2);
+        let row1: RichOutputRow =
+            unsafe { ptr::read((air_layout_output_ptr(handle) as *const RichOutputRow).add(1)) };
+        assert_eq!(row1.external_node_id, 99);
+
+        let patch = V2AbiNodePatchDesc {
+            selector_kind: V2_ABI_SELECTOR_ROW,
+            selector_value: 1,
+            field_mask: V2_ABI_PATCH_EXTERNAL_NODE_ID,
+            external_node_id: 42,
+            ..V2AbiNodePatchDesc::default()
+        };
+        let mut patch_delta = empty_delta_desc();
+        patch_delta.patches = &patch;
+        patch_delta.patch_count = 1;
+        assert_eq!(air_layout_apply_delta(handle, &patch_delta), V2_ABI_ERR_OK);
+        assert_eq!(
+            air_layout_relayout_viewport(handle, ptr::null(), 0, 200.0, 100.0, 0.0, 0.0, 1.0),
+            V2_ABI_ERR_OK
+        );
+        let row1: RichOutputRow =
+            unsafe { ptr::read((air_layout_output_ptr(handle) as *const RichOutputRow).add(1)) };
+        assert_eq!(row1.external_node_id, 42);
+
+        let bad_patch = V2AbiNodePatchDesc {
+            selector_kind: 9,
+            selector_value: 1,
+            ..V2AbiNodePatchDesc::default()
+        };
+        let mut bad_delta = empty_delta_desc();
+        bad_delta.patches = &bad_patch;
+        bad_delta.patch_count = 1;
+        assert_eq!(air_layout_apply_delta(handle, &bad_delta), V2_ABI_ERR_INVALID_RECORD);
+        let bad_patch_span = V2AbiNodePatchDesc {
+            selector_kind: V2_ABI_SELECTOR_ROW,
+            selector_value: 1,
+            field_mask: V2_ABI_PATCH_COL_SPAN,
+            col_span: 70_000,
+            ..V2AbiNodePatchDesc::default()
+        };
+        bad_delta.patches = &bad_patch_span;
+        assert_eq!(air_layout_apply_delta(handle, &bad_delta), V2_ABI_ERR_INVALID_RECORD);
+        bad_delta.patches = ptr::null();
+        bad_delta.patch_count = 0;
+        bad_delta._reserved = 1;
+        assert_eq!(air_layout_apply_delta(handle, &bad_delta), V2_ABI_ERR_INVALID_RECORD);
+        bad_delta = empty_delta_desc();
+        bad_delta.has_replace_tree = 0;
+        bad_delta.replace_node_count = 1;
+        assert_eq!(air_layout_apply_delta(handle, &bad_delta), V2_ABI_ERR_INVALID_RECORD);
+        let style_delete = 0u32;
+        bad_delta = empty_delta_desc();
+        bad_delta.style_deletes = &style_delete;
+        bad_delta.style_delete_count = 1;
+        assert_eq!(
+            air_layout_apply_delta(handle, &bad_delta),
+            V2_ABI_ERR_STYLE_DELETE_UNSUPPORTED
+        );
+
+        air_layout_session_free(handle);
+        assert_eq!(air_layout_apply_delta(handle, &delta), V2_ABI_ERR_INVALID_HANDLE);
     }
 }

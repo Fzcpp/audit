@@ -6,7 +6,7 @@
 //! StyleTable / 代次，接到现有 `run_layout_source` 真实布局引擎（flex/grid/block/inline
 //! 与持久子树缓存 [`crate::layout::LayoutCache`]）上，产出按行号的布局盒行。
 //!
-//! 本模块是 crate 内部桥（未来 wasm `air_layout_*` 导出层可直接薄包一层），遵循以下约束：
+//! 本模块是 crate 内部桥（wasm `air_layout_*` 导出层在 `v2_abi.rs` 中直接薄包一层），遵循以下约束：
 //!
 //! - **真实引擎**：不写迷你布局求解器。把 v2 节点列适配成 [`LayoutSource`]，调用
 //!   `run_layout_source(viewport, source, styles, Some(LayoutCache))`，盒结果直接取
@@ -38,12 +38,12 @@
 //! - **确定性输出**：`boxes` 按会话节点列行号 `0..node_count` 升序（= 输入节点列行序，
 //!   非 DFS 前序；`external_node_id` 保留用于跨行重排回映射），`lines` 按行号升序、
 //!   行内 `line_index` 升序。`display:none` / 无盒节点输出全零盒且 `box_flags == 0`。
-//! - **边界**：`audit_abi.rs` 旧导出（26 项）不动；本模块不碰 wasm/Cargo。v2 节点列没有
+//! - **边界**：`audit_abi.rs` 旧导出保持不变；wasm 导出层在 `v2_abi.rs`。v2 节点列没有
 //!   `tag` / `first_line` 样式槽，`LayoutSource::tag`/`tag_flags`/`first_line_*` 恒为空，
 //!   伪元素合成与 sticky 求解属于后续 ABI v2 扩展，不在本桥范围。
 //!
-//! ABI v2 接线前尚无非测试调用方，模块级 `allow(dead_code)` 避免未接线期刷屏告警
-//! （与 `v2_session` / `v2_tree` / `style::typed_style_v2` 同惯例）。
+//! 经 `v2_abi::V2AbiSession` 与 wasm `air_layout_*` 导出面使用；模块级 `allow(dead_code)`
+//! 保留给尚未接线的辅助（与 `v2_session` / `v2_tree` / `style::typed_style_v2` 同惯例）。
 #![allow(dead_code)]
 
 use crate::audit_abi::{FxHashMap, FxHashSet};
