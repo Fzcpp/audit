@@ -6,6 +6,19 @@
  * gate on "v2 decoded back to a JS object equals the v1 golden field by
  * field").
  *
+ * Production path (Phase B runtime emission): `StyleResolver` calls
+ * `buildStyleRecordV2FromResolved` once per computed cache entry (see
+ * `emitEntryStyleRecordV2` in `resolver.mjs`), caching the words on the
+ * entry and stamping `node.styleRecordV2`; consumers read
+ * `resolver.getStyleRecordV2(node)`, `resolver.getStyleRecordV2Error(node)`
+ * and `resolver.getStyleRecordV2SideTables()` (or the `stylesV2` /
+ * `sideTablesV2` resolve results). `emitStyleRecordV2ForNode` below stays
+ * as the bridge/standalone entry (parity tests, stock-resolver emission)
+ * and builds byte-identical words for the same inputs. The legacy 80-word
+ * record and side getters stay authoritative until the Phase C/D consumer
+ * switch; a rev-0-unrepresentable computed style is reported per-entry
+ * (`styleRecordV2Error`), never by failing the v1 resolve.
+ *
  * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
  * host globals, no DOM access, no host encoding globals.
  * It imports the read-only contracts (`style-record-v2.mjs`,
