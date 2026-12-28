@@ -1,8 +1,13 @@
 // 定向测试：按 PR 改动路径映射到对应 test/ 子目录，单进程（--test-concurrency=1）执行。
 //
-// 映射规则（与仓库目录同名对应，无额外配置表）：
+// 映射规则（与仓库目录同名对应 + 内核/ crate 的显式规则，无额外配置表）：
 // - src/<name>/**、tools/<name>/**  ->  test/<name>/*.test.mjs
 // - test/<name>/**                  ->  test/<name>/*.test.mjs
+// - kernel/**                       ->  test/kernel/*.test.mjs（Rust 内核的 JS 会话层 kernel/session.mjs）
+// - crates/audit-font-shaper/**     ->  test/font-shaper-rs/*.test.mjs
+// - crates/audit-layout-kernel/** 与其余 crates/**
+//                                   ->  test/kernel/*.test.mjs + test/air-layout/*.test.mjs
+//                                      （真实布局/会话测试；不走 smoke 兜底，确保 Rust 内核改动有实质测试覆盖）
 // - 无映射（找不到同名 test 子目录或子目录无测试文件）-> 跑仓库 smoke 测试兜底。
 //
 // resolveDirectedTests 是纯函数（只需 testRoot 指向真实 test/ 目录，单测以临时目录或仓库目录调用）；
@@ -45,18 +50,29 @@ export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
     if (!file) continue;
     const segments = file.split('/');
     const [head, second] = segments;
-    let moduleName = null;
+    let candidateNames = null;
     if ((head === 'src' || head === 'tools' || head === 'test') && second) {
-      moduleName = second;
+      candidateNames = [second];
+    } else if (head === 'kernel') {
+      candidateNames = ['kernel'];
+    } else if (head === 'crates' && second === 'audit-font-shaper') {
+      candidateNames = ['font-shaper-rs'];
+    } else if (head === 'crates') {
+      candidateNames = ['kernel', 'air-layout'];
     }
-    if (!moduleName) {
+    if (!candidateNames) {
       unmapped.push(file);
       continue;
     }
-    const dir = join(root, moduleName);
-    if (existsSync(dir) && listTestFiles(dir).length > 0) {
-      mapped.add(moduleName);
-    } else {
+    let hit = false;
+    for (const moduleName of candidateNames) {
+      const dir = join(root, moduleName);
+      if (existsSync(dir) && listTestFiles(dir).length > 0) {
+        mapped.add(moduleName);
+        hit = true;
+      }
+    }
+    if (!hit) {
       unmapped.push(file);
     }
   }

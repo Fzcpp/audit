@@ -1141,10 +1141,14 @@ test('sample-gate: overrides cannot substitute for missing report evidence; repo
   assert.ok(reasons.checks.sample.reasons.some((r) => r.includes('reasons non-empty')));
   assert.equal(exitCodeForSampleGateReport(reasons), 1);
 
+  // M1412 strict hard gate: missing report.ok fails closed (previously accepted).
   const missingOk = makePassingSampleReport();
   delete missingOk.ok;
   const noOk = evaluateSampleGate(makePassingInput({ sampleReport: missingOk }), { thresholds: LOOSE });
-  assert.equal(noOk.pass, true, noOk.reasons.join('; '));
+  assert.equal(noOk.pass, false);
+  assert.equal(noOk.checks.sample.pass, false);
+  assert.ok(noOk.checks.sample.reasons.some((r) => r.includes('ok must be true')));
+  assert.equal(exitCodeForSampleGateReport(noOk), 1);
 });
 
 test('sample-gate: screenshot summaries must agree with bytes and summary-only evidence needs sha256', () => {

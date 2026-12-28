@@ -17,7 +17,9 @@
  *      frame when the response is empty or throws, and finally falls back to evaluating
  *      `toDataURL('image/png')` on the AIR screen canvas (`#air-canvas`, else the first
  *      canvas). Every path is fail-closed: empty bytes return `bytes: null` with the recorded
- *      attempt errors so the runner report still fails on a missing screenshot.
+ *      attempt errors so the runner report still fails on a missing screenshot. Every error
+ *      collected in `errors` (settle timeout, frame-wait, CDP capture attempt, fallback
+ *      rescue) is retained on the result and hard-gates the sample report (M1412).
  *
  * Pure Node 20 helper: the CDP client and session id are injected; no Chrome launch, no
  * timers beyond awaiting the injected CDP `Runtime.evaluate` / `Page.captureScreenshot`.
@@ -31,9 +33,13 @@
  * (`settleMs`, M938) additionally sleeps that long before the first capture
  * (the `--settle-ms` parity knob against the original capture tool's
  * post-load settle) and records the effective value as `settleMs` on every
- * result (0/absent preserves the legacy no-sleep path). The settle poll is best-effort: a
- * failing/absent expression is recorded in `errors` and capture proceeds, as
- * before. The default settle waits for a streak of identical consecutive stage
+ * result (0/absent preserves the legacy no-sleep path). The settle poll proceeds
+ * best-effort when the expression fails or never stabilises, but the failure is
+ * recorded in `errors` — and M1412 makes any non-empty `errors` array a hard gate
+ * failure in the sample report (`pass = false` with `screenshot-errors`), even
+ * when bytes were later captured (retry / canvas fallback rescue never rescues a
+ * report that recorded capture errors). The default settle waits for a streak of
+ * identical consecutive stage
  * backing reads (width/height/canvasId, `DEFAULT_STAGE_SETTLE_STABLE_READS`
  * by default, M808) over at most `DEFAULT_STAGE_SETTLE_MAX_POLLS` frames; two
  * equal reads could still sit inside one auto-quality evaluation window

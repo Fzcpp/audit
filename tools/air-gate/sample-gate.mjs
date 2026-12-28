@@ -23,11 +23,28 @@
  *
  * Gates (canonical order, `SAMPLE_GATE_CHECK_IDS`):
  *   - `sample`      runner report present, schema `air-sample-runner/1`,
- *                   `pass === true`, `ok === true` when present,
- *                   `failedChecks`/`reasons` empty, exit code 0, and gameId
- *                   consistent between an explicit input gameId and the
- *                   report (an omitted input gameId leaves `report.gameId`
- *                   authoritative). When the caller omits `sampleExitCode`,
+ *                   `pass === true`, `ok === true` (missing/false fails
+ *                   closed), `failedChecks`/`reasons` empty, exit code 0, and
+ *                   gameId consistent between an explicit input gameId and
+ *                   the report (an omitted input gameId leaves `report.gameId`
+ *                   authoritative). M1412 strict hard gate: scripted-steps
+ *                   evidence must not fail — `report.stepsPass !== false`
+ *                   (boolean or null only; when `steps.count > 0` it must be
+ *                   `true`), `report.steps.pass !== false`,
+ *                   `report.steps.timedOut !== true`, and no
+ *                   `report.steps.list[]` entry with `ok !== true`. The
+ *                   optional `report.pixel` block (M1412 golden pixel gate)
+ *                   must be well-formed with `pixel.pass === true`, no
+ *                   missing/failed checkpoint entries and (when present)
+ *                   `pixel.final.pass === true`; when the caller supplies
+ *                   golden paths (`checkpointGoldens` / `goldenPath` /
+ *                   `pixelTol`, CLI `--checkpoint-golden` / `--golden` /
+ *                   `--pixel-tol`) `report.pixel.pass === true` is REQUIRED
+ *                   (missing pixel block fails closed), every requested
+ *                   checkpoint name must appear passing in
+ *                   `report.pixel.checkpoints`, `pixel.final` must pass when a
+ *                   final golden is requested, and the tolerance must agree
+ *                   (default 24). When the caller omits `sampleExitCode`,
  *                   it is inferred from `report.pass` exactly the way the
  *                   runner derives its own exit code (`pass ? 0 : 1`) and
  *                   flagged via `exitCodeInferred: true`; `runSampleGate`
@@ -48,7 +65,12 @@
  *   - `diagnostics` boot diagnostics present with `errorCount === 0` and
  *                   `scripts.failed === 0` (missing/`null` fails closed).
  *   - `screenshot`  original and AIR screenshots are present with matching
- *                   byte lengths and SHA-256 digests. Evidence resolves from
+ *                   byte lengths and SHA-256 digests. M1412 strict hard gate:
+ *                   the runner report's `screenshot.errors` must be
+ *                   empty/absent (a non-array or non-empty errors list fails
+ *                   closed, so a canvas-fallback rescue or settle/CDP timeout
+ *                   never passes) and `screenshot.settleStable !== false`.
+ *                   Evidence resolves from
  *                   in-memory bytes first, then caller summaries
  *                   (`originalScreenshot` / `airScreenshot`), then the runner
  *                   report's `screenshot` block (AIR side). When bytes are
@@ -160,7 +182,14 @@ import {
   evaluateAirCapture,
 } from '../air-visual-diff/compare.mjs';
 import { stableStringify } from '../air-visual-diff/report.mjs';
-import { SAMPLE_REPORT_SCHEMA } from '../air-sample-runner/run-sample.mjs';
+import {
+  SAMPLE_REPORT_SCHEMA,
+  DEFAULT_PIXEL_TOLERANCE,
+  evaluateSamplePixelGate,
+  normalizeCheckpointGoldens,
+  parseCheckpointGoldenArg,
+  parsePixelTolArg,
+} from '../air-sample-runner/run-sample.mjs';
 import { validateGameId, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
 
 export const MODULE_PATH = fileURLToPath(import.meta.url);
@@ -717,6 +746,135 @@ function makeCheck(id, pass, reasons, extra = {}) {
   return { id, pass: Boolean(pass), status: 'evaluated', reasons: [...reasons], ...extra };
 }
 
+/**
+ * M1412: normalize/validate golden pixel-gate path options for the pure
+ * evaluator (never throws; malformed values land in `problems` and fail the
+ * sample check closed).
+ */
+function collectGoldenGateConfig(src, opts) {
+  const rawCheckpoints = src.checkpointGoldens !== undefined ? src.checkpointGoldens : opts.checkpointGoldens;
+  const rawGolden = src.goldenPath !== undefined
+    ? src.goldenPath
+    : (src.golden !== undefined ? src.golden
+      : (opts.goldenPath !== undefined ? opts.goldenPath : opts.golden));
+  const rawTol = src.pixelTol !== undefined
+    ? src.pixelTol
+    : (src.pixelTolerance !== undefined ? src.pixelTolerance
+      : (opts.pixelTol !== undefined ? opts.pixelTol : opts.pixelTolerance));
+  const problems = [];
+  let norm = { checkpoints: [], problems: [] };
+  if (rawCheckpoints !== undefined && rawCheckpoints !== null) {
+    norm = normalizeCheckpointGoldens(rawCheckpoints);
+    problems.push(...norm.problems);
+  }
+  let goldenPath = null;
+  let goldenRequested = false;
+  if (rawGolden !== undefined && rawGolden !== null) {
+    goldenRequested = true;
+    if (typeof rawGolden !== 'string' || rawGolden.trim() === '') {
+      problems.push(`golden path must be a non-blank string, got ${describeValue(rawGolden)}`);
+    } else {
+      goldenPath = rawGolden.trim();
+    }
+  }
+  let pixelTol = null;
+  if (rawTol !== undefined && rawTol !== null) {
+    if (typeof rawTol === 'boolean') {
+      problems.push(`pixelTol must be a finite number >= 0, got ${describeValue(rawTol)}`);
+    } else {
+      const n = typeof rawTol === 'number' ? rawTol
+        : (typeof rawTol === 'string' && rawTol.trim() !== '' ? Number(rawTol) : Number.NaN);
+      if (!Number.isFinite(n) || n < 0) problems.push(`pixelTol must be a finite number >= 0, got ${describeValue(rawTol)}`);
+      else pixelTol = n;
+    }
+  }
+  const checkpointsRequested = norm.checkpoints.length > 0
+    || (Array.isArray(rawCheckpoints) && rawCheckpoints.length > 0)
+    || (rawCheckpoints !== undefined && rawCheckpoints !== null
+      && (typeof rawCheckpoints !== 'object' || (isPlainObjectLike(rawCheckpoints) && Object.keys(rawCheckpoints).length > 0)));
+  return {
+    requested: checkpointsRequested || goldenRequested || problems.length > 0,
+    checkpointGoldens: norm.checkpoints,
+    goldenPath,
+    goldenRequested,
+    pixelTol,
+    problems,
+  };
+}
+
+/**
+ * M1412: validate the runner report's optional `pixel` block. Appends
+ * fail-closed problems; requires `pixel.pass === true`, a finite tolerance,
+ * array checkpoints with every entry passing / not missing, and passing
+ * `pixel.final` when present. When golden paths were supplied by the caller
+ * every requested checkpoint golden must appear passing and `pixel.final`
+ * must exist/pass for a final golden; the reported tolerance must agree with
+ * the requested tolerance (default 24).
+ */
+function validateReportPixelBlock(pixel, goldenConfig, problems) {
+  if (!isPlainObjectLike(pixel)) {
+    problems.push(`sample report pixel must be a plain object, got ${describeValue(pixel)}`);
+    return;
+  }
+  if (pixel.pass !== true) problems.push(`sample report pixel.pass must be true, got ${describeValue(pixel.pass)}`);
+  if (typeof pixel.tolerance !== 'number' || !Number.isFinite(pixel.tolerance) || pixel.tolerance < 0) {
+    problems.push(`sample report pixel.tolerance must be a finite number >= 0, got ${describeValue(pixel.tolerance)}`);
+  }
+  const checkpoints = pixel.checkpoints;
+  if (!Array.isArray(checkpoints)) {
+    problems.push(`sample report pixel.checkpoints must be an array, got ${describeValue(checkpoints)}`);
+  } else {
+    for (let i = 0; i < checkpoints.length; i += 1) {
+      const cp = checkpoints[i];
+      if (!isPlainObjectLike(cp)) {
+        problems.push(`sample report pixel.checkpoints[${i}] must be a plain object`);
+        continue;
+      }
+      if (typeof cp.name !== 'string' || cp.name.length === 0) {
+        problems.push(`sample report pixel.checkpoints[${i}].name must be a non-empty string, got ${describeValue(cp.name)}`);
+      }
+      const label = typeof cp.name === 'string' && cp.name ? cp.name : `#${i}`;
+      if (cp.pass !== true) problems.push(`pixel gate checkpoint "${label}" pass must be true, got ${describeValue(cp.pass)}`);
+      if (cp.missing === true) problems.push(`pixel gate checkpoint "${label}" is marked missing (fail-closed)`);
+      if (typeof cp.diffRatio !== 'number' || !Number.isFinite(cp.diffRatio) || cp.diffRatio < 0) {
+        problems.push(`pixel gate checkpoint "${label}" diffRatio must be a finite number >= 0, got ${describeValue(cp.diffRatio)}`);
+      }
+    }
+  }
+  if (own(pixel, 'final') && pixel.final !== null && pixel.final !== undefined) {
+    const f = pixel.final;
+    if (!isPlainObjectLike(f)) {
+      problems.push(`sample report pixel.final must be a plain object, got ${describeValue(f)}`);
+    } else {
+      if (f.pass !== true) problems.push(`pixel gate final screenshot pass must be true, got ${describeValue(f.pass)}`);
+      if (f.missing === true) problems.push('pixel gate final screenshot is marked missing (fail-closed)');
+    }
+  }
+  if (goldenConfig.requested) {
+    const cpsList = Array.isArray(checkpoints) ? checkpoints : [];
+    for (const req of goldenConfig.checkpointGoldens) {
+      const found = cpsList.find((cp) => isPlainObjectLike(cp) && cp.name === req.name);
+      if (!found) {
+        problems.push(`pixel gate requested checkpoint golden "${req.name}" missing from sample report pixel.checkpoints (fail-closed)`);
+      } else {
+        if (found.pass !== true) problems.push(`pixel gate requested checkpoint golden "${req.name}" pass !== true`);
+        if (found.missing === true) problems.push(`pixel gate requested checkpoint golden "${req.name}" marked missing`);
+      }
+    }
+    if (goldenConfig.goldenRequested) {
+      if (!isPlainObjectLike(pixel.final)) {
+        problems.push('pixel gate requested final --golden comparison but sample report pixel.final missing (fail-closed)');
+      } else if (pixel.final.pass !== true) {
+        problems.push(`pixel gate requested final --golden comparison but pixel.final.pass must be true, got ${describeValue(pixel.final.pass)}`);
+      }
+    }
+    const expectedTol = goldenConfig.pixelTol !== null ? goldenConfig.pixelTol : DEFAULT_PIXEL_TOLERANCE;
+    if (typeof pixel.tolerance === 'number' && Number.isFinite(pixel.tolerance) && pixel.tolerance !== expectedTol) {
+      problems.push(`pixel gate tolerance mismatch: sample report pixel.tolerance ${pixel.tolerance} vs expected ${expectedTol} (fail-closed)`);
+    }
+  }
+}
+
 function failClosedSampleGateReport(message) {
   const reason = `sample gate evaluation failed closed: ${message}`;
   const checks = {};
@@ -792,6 +950,7 @@ function evaluateSampleGateInner(input = {}, options = {}) {
     : (src.topRegions !== undefined ? src.topRegions : DEFAULT_SAMPLE_GATE_TOP_REGIONS);
   const topRegionsValid = Number.isInteger(topRegionsRaw) && topRegionsRaw >= 0;
   const requireVisual = opts.requireVisual === true || src.requireVisual === true;
+  const goldenConfig = collectGoldenGateConfig(src, opts);
 
   const visualConfigProblems = [...thresholdProblems];
   if (!tileSizeValid) {
@@ -839,7 +998,7 @@ function evaluateSampleGateInner(input = {}, options = {}) {
         sampleReasons.push(`sample report failedChecks non-empty: ${report.failedChecks.map((f) => String(f)).join(', ')}`);
       }
     }
-    if (own(report, 'ok') && report.ok !== true) {
+    if (report.ok !== true) {
       sampleReasons.push(`sample report ok must be true, got ${describeValue(report.ok)}`);
     }
     if (own(report, 'reasons')) {
@@ -849,6 +1008,58 @@ function evaluateSampleGateInner(input = {}, options = {}) {
         sampleReasons.push(`sample report reasons non-empty: ${report.reasons.slice(0, 3).map((r) => String(r)).join('; ')}`);
       }
     }
+    // M1412 strict hard gate: scripted steps must not be silently ignored.
+    const rawStepsPass = report.stepsPass;
+    if (own(report, 'stepsPass') && rawStepsPass !== undefined && rawStepsPass !== null && typeof rawStepsPass !== 'boolean') {
+      sampleReasons.push(`sample report stepsPass must be a boolean or null, got ${describeValue(rawStepsPass)}`);
+    }
+    if (rawStepsPass === false) sampleReasons.push('sample report stepsPass === false');
+    let stepsObject = null;
+    if (report.steps !== undefined && report.steps !== null) {
+      if (!isPlainObjectLike(report.steps)) {
+        sampleReasons.push(`sample report steps must be a plain object or null, got ${describeValue(report.steps)}`);
+      } else {
+        stepsObject = report.steps;
+      }
+    }
+    if (stepsObject) {
+      const stepsList = Array.isArray(stepsObject.list) ? stepsObject.list : null;
+      const stepsCount = typeof stepsObject.count === 'number' && Number.isInteger(stepsObject.count) && stepsObject.count >= 0
+        ? stepsObject.count : null;
+      const stepsRequested = (stepsCount !== null && stepsCount > 0) || (stepsList !== null && stepsList.length > 0);
+      if (own(stepsObject, 'pass') && typeof stepsObject.pass !== 'boolean') {
+        sampleReasons.push(`sample report steps.pass must be a boolean, got ${describeValue(stepsObject.pass)}`);
+      } else if (stepsRequested && stepsObject.pass === false) {
+        sampleReasons.push('sample report steps.pass === false');
+      }
+      if (own(stepsObject, 'timedOut') && typeof stepsObject.timedOut !== 'boolean') {
+        sampleReasons.push(`sample report steps.timedOut must be a boolean, got ${describeValue(stepsObject.timedOut)}`);
+      } else if (stepsObject.timedOut === true) {
+        sampleReasons.push('sample report steps.timedOut === true');
+      }
+      if (stepsList) {
+        const failedSteps = stepsList.filter((s) => !isPlainObjectLike(s) || s.ok !== true);
+        if (failedSteps.length > 0) sampleReasons.push(`sample report steps.list has ${failedSteps.length} failed step(s)`);
+      } else if (own(stepsObject, 'list') && stepsObject.list !== null) {
+        sampleReasons.push(`sample report steps.list must be an array, got ${describeValue(stepsObject.list)}`);
+      }
+      if (own(stepsObject, 'count') && stepsCount === null) {
+        sampleReasons.push(`sample report steps.count must be a non-negative integer, got ${describeValue(stepsObject.count)}`);
+      } else if (stepsRequested && rawStepsPass !== true) {
+        sampleReasons.push(`sample report steps requested (count ${stepsCount !== null ? stepsCount : (stepsList ? stepsList.length : 0)}) but stepsPass is not true (got ${describeValue(rawStepsPass)})`);
+      }
+    }
+    // M1412 golden pixel gate: any report.pixel block must itself pass; golden
+    // path callers additionally require report.pixel + every requested
+    // checkpoint/final entry to be present and passing.
+    const pixelProblems = [];
+    if (own(report, 'pixel') && report.pixel !== null && report.pixel !== undefined) {
+      validateReportPixelBlock(report.pixel, goldenConfig, pixelProblems);
+    } else if (goldenConfig.requested) {
+      pixelProblems.push('pixel gate requested by golden paths but sample report pixel block missing (fail-closed)');
+    }
+    for (const problem of goldenConfig.problems) pixelProblems.push(`golden options: ${problem}`);
+    for (const problem of pixelProblems) sampleReasons.push(`pixel gate: ${problem}`);
   }
   const reportGameId = report && typeof report.gameId === 'string' && report.gameId ? report.gameId : null;
   if (report && !reportGameId) sampleReasons.push('sample report gameId missing (fail-closed)');
@@ -1066,6 +1277,21 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   if (reportScreenshot && reportScreenshot.present !== true) {
     screenshotProblems.push('sample report screenshot.present !== true (fail-closed)');
   }
+  if (reportScreenshot) {
+    // M1412 strict hard gate: capture/settle/frame-wait/CDP errors recorded on
+    // the screenshot evidence fail closed even when bytes were returned.
+    if (own(reportScreenshot, 'errors')) {
+      const shotErrors = reportScreenshot.errors;
+      if (!Array.isArray(shotErrors)) {
+        screenshotProblems.push(`sample report screenshot.errors must be an array, got ${describeValue(shotErrors)}`);
+      } else if (shotErrors.length > 0) {
+        screenshotProblems.push(`sample report screenshot.errors non-empty: ${shotErrors.slice(0, 3).map((e) => String(e)).join('; ')}`);
+      }
+    }
+    if (reportScreenshot.settleStable === false) {
+      screenshotProblems.push('sample report screenshot.settleStable === false (stage settle failed, fail-closed)');
+    }
+  }
   if (originalEvidence.present !== true) {
     screenshotProblems.push('original screenshot evidence is not present (fail-closed)');
   }
@@ -1266,6 +1492,70 @@ export function exitCodeForSampleGateReport(report) {
 function wrapUsage(err) {
   if (err instanceof UsageConfigError) return err;
   return new UsageConfigError(err && err.message ? err.message : String(err));
+}
+
+/**
+ * M1412: validate golden pixel-gate path options for runSampleGate (exit-2
+ * usage refusal before any capture/output work). Returns
+ * `{ requested, checkpointGoldens, goldenPath, pixelTol }`.
+ */
+function resolveGoldenGateOptions(opts) {
+  const rawCheckpoints = opts.checkpointGoldens;
+  const rawGolden = opts.goldenPath !== undefined ? opts.goldenPath : opts.golden;
+  const rawTol = opts.pixelTol !== undefined ? opts.pixelTol : opts.pixelTolerance;
+  const norm = normalizeCheckpointGoldens(rawCheckpoints);
+  if (norm.problems.length > 0) {
+    throw new UsageConfigError(`invalid checkpoint golden options: ${norm.problems.join('; ')}`);
+  }
+  let goldenPath = null;
+  if (rawGolden !== undefined && rawGolden !== null) {
+    if (typeof rawGolden !== 'string' || rawGolden.trim() === '') {
+      throw new UsageConfigError(`--golden / goldenPath must be a non-blank string, got ${describeValue(rawGolden)}`);
+    }
+    goldenPath = rawGolden.trim();
+  }
+  let pixelTol = null;
+  if (rawTol !== undefined && rawTol !== null) {
+    if (typeof rawTol === 'boolean') {
+      throw new UsageConfigError(`--pixel-tol must be a finite number >= 0, got ${describeValue(rawTol)}`);
+    }
+    const n = typeof rawTol === 'number' ? rawTol
+      : (typeof rawTol === 'string' && rawTol.trim() !== '' ? Number(rawTol) : Number.NaN);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new UsageConfigError(`--pixel-tol must be a finite number >= 0, got ${describeValue(rawTol)}`);
+    }
+    pixelTol = n;
+  }
+  return {
+    requested: norm.checkpoints.length > 0 || goldenPath !== null,
+    checkpointGoldens: norm.checkpoints,
+    goldenPath,
+    pixelTol,
+  };
+}
+
+function goldenGateInput(goldenGate) {
+  if (!goldenGate.requested) return {};
+  return {
+    checkpointGoldens: goldenGate.checkpointGoldens,
+    ...(goldenGate.goldenPath !== null ? { goldenPath: goldenGate.goldenPath } : {}),
+    ...(goldenGate.pixelTol !== null ? { pixelTol: goldenGate.pixelTol } : {}),
+  };
+}
+
+function describePixelGateFailures(pixel) {
+  if (!pixel) return ['pixel gate not evaluated (fail-closed)'];
+  if (pixel.pass === true) return [];
+  const failed = [...pixel.checkpoints, ...(pixel.final ? [pixel.final] : [])].filter((e) => e && e.pass !== true);
+  const details = failed.map((e) => {
+    const label = e.name === null || e.name === undefined ? 'checkpoint' : e.name;
+    if (e.missing === true) return `${label}: missing`;
+    if (e.error) return `${label}: ${e.error}`;
+    return `${label}: diffRatioPct ${e.diffRatioPct}% > tolerance ${pixel.tolerance}%`;
+  }).slice(0, 4);
+  const top = Array.isArray(pixel.errors) ? pixel.errors : [];
+  const all = [...details, ...top];
+  return all.length > 0 ? all : ['pixel.pass !== true'];
 }
 
 function requirePositiveInt(raw, fallback, label) {
@@ -1511,6 +1801,19 @@ export function assertSampleGatePathsAllowed(options = {}, outPaths = null) {
   if (offlineInputs.sampleReportPath !== null) {
     inputs.push({ name: '--sample-report', path: path.resolve(offlineInputs.sampleReportPath) });
   }
+  // M1412: golden reference PNGs are read-only inputs and never valid outputs.
+  try {
+    const goldenNorm = normalizeCheckpointGoldens(opts.checkpointGoldens);
+    for (const entry of goldenNorm.checkpoints) {
+      inputs.push({ name: `--checkpoint-golden ${entry.name}`, path: path.resolve(entry.golden) });
+    }
+    const rawGoldenPath = opts.goldenPath !== undefined ? opts.goldenPath : opts.golden;
+    if (typeof rawGoldenPath === 'string' && rawGoldenPath.trim() !== '') {
+      inputs.push({ name: '--golden', path: path.resolve(rawGoldenPath.trim()) });
+    }
+  } catch {
+    // Malformed golden options are validated as usage errors in runSampleGate.
+  }
   for (const input of inputs) {
     const inputKey = canonicalGuardKey(input.path);
     for (const [, targetPath] of targetEntries) {
@@ -1622,6 +1925,23 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
       case '--max-channel-diff': setThreshold('maxChannelDiff'); break;
       case '--max-ink-mass': setThreshold('maxInkMass'); break;
       case '--max-hotspot-tiles': setThreshold('maxHotspotTiles'); break;
+      case '--checkpoint-golden': {
+        // M1412: repeatable golden PNG for a named runner checkpoint.
+        const parsed = parseCheckpointGoldenArg(consume());
+        if (!Array.isArray(options.checkpointGoldens)) options.checkpointGoldens = [];
+        if (options.checkpointGoldens.some((g) => g.name === parsed.name)) {
+          throw new Error(`duplicate --checkpoint-golden checkpoint name ${JSON.stringify(parsed.name)}`);
+        }
+        options.checkpointGoldens.push(parsed);
+        break;
+      }
+      case '--golden': {
+        const rawGolden = consume();
+        if (String(rawGolden).trim() === '') throw new Error('--golden must be a non-blank PNG path');
+        options.goldenPath = String(rawGolden);
+        break;
+      }
+      case '--pixel-tol': options.pixelTol = parsePixelTolArg(consume()); break;
       case '--require-visual': options.requireVisual = true; break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
@@ -1675,6 +1995,9 @@ export function formatSampleGateHelp() {
     '  --max-ink-mass <n>       Visual threshold: max ink mass (default: 0)',
     '  --max-hotspot-tiles <n>  Visual threshold: max tiles with any diff (default: 0)',
     '  --require-visual         Fail closed when no visual diff evidence is available',
+    '  --checkpoint-golden <name>=<png> Repeatable golden PNG for a named screenshot checkpoint (M1412; forwarded to the runner in capture mode and enforced against report.pixel / recomputed in offline mode)',
+    '  --golden <png>           Golden PNG for the final AIR screenshot (M1412; requires report.pixel.final pass)',
+    '  --pixel-tol <number>     Max allowed diff percentage for golden comparisons (M1412; default: 24)',
     '  --timeout-ms <ms>        Capture budget (default: 30000)',
     '  --settle-ms <ms>         Post-load settle wait for the original capture (default: 1500)',
     '  --min-frames <n>         AIR sample minimum frames (default: 3)',
@@ -1782,6 +2105,7 @@ export async function runSampleGate(options = {}, deps = {}) {
     ? undefined
     : requirePositiveInt(opts.minFrames, undefined, 'minFrames');
   const cliThresholds = validateCliThresholdOptions(opts);
+  const goldenGate = resolveGoldenGateOptions(opts);
 
   const offlineInputs = resolveOfflineInputs(opts);
   const offline = offlineInputs.offline;
@@ -1811,11 +2135,30 @@ export async function runSampleGate(options = {}, deps = {}) {
     const originalBytes = readInputPng(offlineInputs.originalPath, 'original');
     const airBytes = readInputPng(offlineInputs.airPath, 'air');
     const sampleReport = readInputJson(offlineInputs.sampleReportPath, 'sample report');
+    // M1412: golden path callers get an independent recomputation in addition
+    // to the report.pixel block checks inside evaluateSampleGate.
+    const offlineExtraReasons = [];
+    if (goldenGate.requested) {
+      const recomputed = evaluateSamplePixelGate({
+        checkpoints: sampleReport && Array.isArray(sampleReport.checkpoints) ? sampleReport.checkpoints : null,
+        checkpointGoldens: goldenGate.checkpointGoldens,
+        goldenPath: goldenGate.goldenPath,
+        screenshotBytes: airBytes,
+        screenshotPath: path.resolve(offlineInputs.airPath),
+        outDir: path.dirname(path.resolve(offlineInputs.sampleReportPath)),
+        tolerance: goldenGate.pixelTol !== null ? goldenGate.pixelTol : DEFAULT_PIXEL_TOLERANCE,
+      });
+      for (const reason of describePixelGateFailures(recomputed)) {
+        offlineExtraReasons.push(`pixel gate recomputation failed: ${reason}`);
+      }
+    }
     const report = evaluateSampleGate({
       gameId: requestedGameId,
       sampleReport,
       originalBytes,
       airBytes,
+      ...goldenGateInput(goldenGate),
+      ...(offlineExtraReasons.length > 0 ? { extraReasons: offlineExtraReasons } : {}),
     }, evalOptions);
     try {
       writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
@@ -1902,6 +2245,11 @@ export async function runSampleGate(options = {}, deps = {}) {
       statSync: opts.statSync,
       reportPath: outPaths.airRunnerReportPath || undefined,
       screenshotPath: outPaths.airOutPath,
+      ...(goldenGate.requested ? {
+        ...(goldenGate.checkpointGoldens.length > 0 ? { checkpointGoldens: goldenGate.checkpointGoldens } : {}),
+        ...(goldenGate.goldenPath !== null ? { goldenPath: goldenGate.goldenPath } : {}),
+        ...(goldenGate.pixelTol !== null ? { pixelTol: goldenGate.pixelTol } : {}),
+      } : {}),
     }, d);
   } catch (err) {
     rethrowIfUsageGuardError(err);
@@ -1921,6 +2269,24 @@ export async function runSampleGate(options = {}, deps = {}) {
       }
     } catch (err) {
       extraReasons.push(`air sample evaluation failed: ${errorMessage(err)}`);
+    }
+  }
+
+  // M1412: golden path callers get an independent recomputation over the
+  // captured AIR bytes + checkpoint PNGs in addition to evaluateSampleGate's
+  // report.pixel block checks.
+  if (goldenGate.requested) {
+    const recomputed = evaluateSamplePixelGate({
+      checkpoints: sampleReport && Array.isArray(sampleReport.checkpoints) ? sampleReport.checkpoints : null,
+      checkpointGoldens: goldenGate.checkpointGoldens,
+      goldenPath: goldenGate.goldenPath,
+      screenshotBytes: airBytes,
+      screenshotPath: outPaths.airOutPath,
+      outDir: path.dirname(path.resolve(outPaths.airRunnerReportPath || outPaths.sampleRunnerReportPath)),
+      tolerance: goldenGate.pixelTol !== null ? goldenGate.pixelTol : DEFAULT_PIXEL_TOLERANCE,
+    });
+    for (const reason of describePixelGateFailures(recomputed)) {
+      extraReasons.push(`pixel gate recomputation failed: ${reason}`);
     }
   }
 
@@ -1950,6 +2316,7 @@ export async function runSampleGate(options = {}, deps = {}) {
       originalBytes,
       airBytes,
       extraReasons,
+      ...goldenGateInput(goldenGate),
     }, evalOptions);
   } catch (err) {
     report = evaluateSampleGate({
