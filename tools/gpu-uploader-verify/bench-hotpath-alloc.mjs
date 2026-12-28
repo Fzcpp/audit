@@ -117,9 +117,8 @@ async function loadBaselineFromGit(ref) {
     maxBuffer: 16 * 1024 * 1024,
   });
   src = src.replace(/\r\n?/g, '\n');
-  const orderIbUrl = pathToFileURL(path.join(AUDIT_ROOT, 'src/render-plan/order-ib.mjs')).href;
   const stateCacheUrl = pathToFileURL(path.join(AUDIT_ROOT, 'src/gpu-uploader/state-cache.mjs')).href;
-  src = src.replaceAll('../render-plan/order-ib.mjs', orderIbUrl).replaceAll('./state-cache.mjs', stateCacheUrl);
+  src = src.replaceAll('./state-cache.mjs', stateCacheUrl);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpu-uploader-bench-base-'));
   const tmpFile = path.join(tmpDir, 'baseline-buffer-uploader.mjs');
   fs.writeFileSync(tmpFile, src, 'utf8');

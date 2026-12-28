@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInstanceBufferUploader } from '../../src/gpu-uploader/buffer-uploader.mjs';
-import { buildOrderIb, buildFieldSubmissions } from '../../src/render-plan/order-ib.mjs';
 import { createMockGL } from './helpers.mjs';
 
 function assertBytesEqual(actual, expected, label) {
@@ -244,31 +243,6 @@ test('buffer-uploader: writes beyond capacity grow buffer (growthEvents + 1) via
   uploader.setOrderIndex(grownOrder);
   const gpuOrderU32 = new Uint32Array(uploader.orderBuffer.gpuBytes.buffer, uploader.orderBuffer.gpuBytes.byteOffset, Math.floor(uploader.orderBuffer.gpuBytes.byteLength / 4));
   assert.deepEqual(Array.from(gpuOrderU32.subarray(0, 40)), Array.from(grownOrder));
-});
-
-test('buffer-uploader: integrates with order-ib buildFieldSubmissions and diffOrderIndex', () => {
-  const gl = createMockGL();
-  const stride = 208;
-  const ib = buildOrderIb({
-    commands: [
-      { kind: 'instanced', instanceIndices: [10, 11, 12], programFamily: 'vec-a' },
-      { kind: 'instanced', instanceIndices: [20, 21], programFamily: 'vec-a' },
-    ],
-  });
-  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 8, strideBytes: stride });
-
-  // Map slot 11's dirty field [16, 32) to packed byte range via buildFieldSubmissions.
-  const submissions = buildFieldSubmissions(ib, [{ slotId: 11, ranges: [[16, 32]] }]);
-  assert.equal(submissions.length, 1);
-  const packIndexOfSlot11 = ib.slotToPack.get(11);
-  assert.equal(submissions[0].byteOffset, packIndexOfSlot11 * stride + 16);
-
-  uploader.markDirtyRanges(submissions);
-  const packedFloats = new Float32Array([1.5, 2.5, 3.5, 4.5]);
-  uploader.writeInstance(packIndexOfSlot11, packedFloats, 16, 16);
-  const res = uploader.flushUploads();
-  assert.equal(res.calls, 1);
-  assertBytesEqual(uploader.buffer.gpuBytes.subarray(submissions[0].byteOffset, submissions[0].byteOffset + 16), new Uint8Array(packedFloats.buffer));
 });
 
 test('buffer-uploader P2 fix: lastUploads reports end-start byteLength for non-zero-start ranges', () => {

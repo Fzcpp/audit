@@ -11,8 +11,7 @@
  *   与 `null`=未声明须继承；空样式对象（未声明）不同于已结算的 StyleRecord/
  *   computed 槽，遍历以父 ctx 继承值判定）。显式 `inherit` 等全局关键字
  *   不产生显式值（继承祖先）；`initial` 解析为初始值（`auto`/`visible`）；
- *   「存在但不可分类」的原始值按 CSS 初始 `auto` 兜底（与 `air-vnode`、
- *   `pointer-routing` 口径一致）；
+ *   「存在但不可分类」的原始值按 CSS 初始 `auto` 兜底（与 `air-vnode` 口径一致）；
  * - `visibility: hidden | collapse`：跳过节点自身；子节点按继承后的有效值判定，
  *   显式 `visibility: visible` 的子孙仍可命中（CSS 规则）；
  * - `clipRect`：节点及其后代的可用区域与祖先裁剪逐层求交，点落在裁剪外则整棵子树不参与命中；
@@ -430,7 +429,7 @@ const FLEX_GRID_DISPLAYS = new Set(['flex', 'inline-flex', 'grid', 'inline-grid'
 // - 'initial' 解析为初始值（visibility: visible / pointer-events: auto），是显式值；
 // - 未声明（undefined/null/空串）返回 null（继承）；
 // - 不可分类的字符串/其他原始值返回 'auto'/'visible' 兜底（CSS 非法声明被
-//   丢弃、computed 回到初始值；与 air-vnode/hit-test 与 pointer-routing 一致）。
+//   丢弃、computed 回到初始值；与 air-vnode/hit-test 一致）。
 function visibilityStateOf(raw) {
   if (raw === undefined || raw === null) return null;
   if (raw === '') return null;
