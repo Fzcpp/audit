@@ -41,8 +41,8 @@
 //   - 9-game completeness: the trace set must cover exactly the M2 nine games
 //     (M2_FORMAL_GAMES). An unknown gameId, a missing game, an unknown arm
 //     name or a duplicate (gameId, arm) pair rejects the whole input.
-//   - allowed arms: the M310 remote sweep arms (`native`, `native-again`,
-//     `bridge-guard`) plus the M343 local dual-run ABBA arms (`opt-in`,
+//   - allowed arms: the M310 remote sweep arms (`native`, `native-again`)
+//     plus the M343 local dual-run ABBA arms (`opt-in`,
 //     `opt-in-again`; `OPTIN_DUAL_ARMS` in tools/m2/optin-arm.mjs). Arm
 //     aliases are not normalized here — only exact canonical names are
 //     accepted. Arm coverage within a game is caller-trusted: one complete
@@ -68,7 +68,7 @@
 // tools/m2/local-dual-run.mjs as `{ schemaVersion, mission: 'M343', traces }`;
 // extra camelCase metadata is tolerated); callers holding only the raw
 // `traces` array may pass it directly. M310's dual-run *report*
-// (`m2-dom-p0/1`, gameResults/pageErrorSummary) and M343's *report*
+// (`m2-dual-run/1`, gameResults/pageErrorSummary) and M343's *report*
 // (`m2-dom-p0-optin/1` / `m2-optin-dual-run/1`) are rejected as input: they
 // are derived reports, not raw traces. Feeding M310 raw-traces (only
 // pageErrors) or M343 raw-traces (pageErrors plus flowError/completedArm/
@@ -92,7 +92,6 @@ export const M2_PAGEERROR_FORMAL_GAMES = Object.freeze([...M2_FORMAL_GAMES]);
 export const M2_PAGEERROR_ALLOWED_ARMS = Object.freeze([
   'native',
   'native-again',
-  'bridge-guard',
   'opt-in',
   'opt-in-again',
 ]);
@@ -571,7 +570,7 @@ export function buildM2PageErrorSection(input) {
           errors,
           'unsupported-schema-version',
           '$.schemaVersion',
-          `schemaVersion 若提供必须为 ${M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS.map((v) => JSON.stringify(v)).join(' 或 ')}（收到 ${describeValue(schemaField.value)}）；M310/M343 dual-run 报告（m2-dom-p0/1、m2-dom-p0-optin/1 等）不是 §2.1 全量安全节原始输入`,
+          `schemaVersion 若提供必须为 ${M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS.map((v) => JSON.stringify(v)).join(' 或 ')}（收到 ${describeValue(schemaField.value)}）；M310/M343 dual-run 报告（m2-dual-run/1、m2-dom-p0-optin/1 等）不是 §2.1 全量安全节原始输入`,
         );
         return failResult(errors);
       }

@@ -107,7 +107,7 @@ export function seekInfiniteInPage(maxFrames, readyMs) {
   // until the pause has actually committed (ready resolves) and the
   // rendering opportunity ran (>= 2 rAF frames) before the snapshot read.
   // Every arm then reads rects from the SAME committed phase, so a float
-  // keyframe reads identically across native/native-again/bridge.
+  // keyframe reads identically across native/native-again.
   // M310 residual: M301 only set currentTime=0 + pause() and returned
   // synchronously; the pause task is asynchronous, so the next evaluate
   // could still read the pre-commit (ticking) transform — 0.08px on

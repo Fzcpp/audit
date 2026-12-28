@@ -221,7 +221,7 @@ function makeP0Section(overrides = {}) {
 function makePageErrorTraces(mutate) {
   const traces = [];
   for (const gameId of NINE) {
-    for (const arm of ['native', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       traces.push({
         gameId,
         arm,

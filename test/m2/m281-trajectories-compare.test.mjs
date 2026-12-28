@@ -105,7 +105,6 @@ function hudTrace(arm, timeText, zombiesText, scoreText = '0') {
       },
     }],
     pageErrors: [],
-    bridgeStats: arm === 'bridge-guard' ? { setAttribute: { calls: 1 } } : null,
   };
 }
 
@@ -127,7 +126,7 @@ test('M281 teeth: boxhead wall-clock fields are live (native passes match), dete
   assert.equal(compareTraces(a, c, { liveProbeFields: LIVE_PROBE_FIELDS }).matched, false);
   const cmp = compareStepSnapshots(
     hudTrace('native', '0:07', '3').steps[0].snapshot,
-    hudTrace('bridge-guard', '0:09', '3').steps[0].snapshot,
+    hudTrace('native-again', '0:09', '3').steps[0].snapshot,
     { liveProbeFields: LIVE_PROBE_FIELDS },
   );
   assert.equal(cmp.matched, true);
@@ -158,12 +157,11 @@ test('M281 teeth: pageerror sweep summary rolls up honestly', () => {
     gameId, arm,
     steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: {}, children: [] }, screens: {} } }],
     pageErrors,
-    bridgeStats: arm === 'bridge-guard' ? { setAttribute: { calls: 1 } } : null,
   });
   const clean = buildDualRunReport({
     rawTraces: [
-      mk('boxhead', 'native', []), mk('boxhead', 'native-again', []), mk('boxhead', 'bridge-guard', []),
-      mk('clash-royale', 'native', []), mk('clash-royale', 'native-again', []), mk('clash-royale', 'bridge-guard', []),
+      mk('boxhead', 'native', []), mk('boxhead', 'native-again', []),
+      mk('clash-royale', 'native', []), mk('clash-royale', 'native-again', []),
     ],
     games: ['boxhead', 'clash-royale'],
     environment: { fake: true },
@@ -175,8 +173,8 @@ test('M281 teeth: pageerror sweep summary rolls up honestly', () => {
 
   const dirty = buildDualRunReport({
     rawTraces: [
-      mk('boxhead', 'native', [{ message: 'boom' }]), mk('boxhead', 'native-again', []), mk('boxhead', 'bridge-guard', []),
-      mk('clash-royale', 'native', []), mk('clash-royale', 'native-again', []), mk('clash-royale', 'bridge-guard', [{ message: 'x' }, { message: 'y' }]),
+      mk('boxhead', 'native', [{ message: 'boom' }]), mk('boxhead', 'native-again', []),
+      mk('clash-royale', 'native', []), mk('clash-royale', 'native-again', [{ message: 'x' }, { message: 'y' }]),
     ],
     games: ['boxhead', 'clash-royale'],
     environment: { fake: true },
@@ -186,7 +184,6 @@ test('M281 teeth: pageerror sweep summary rolls up honestly', () => {
   assert.equal(summary.totalPageErrors, 3);
   assert.deepEqual(summary.gamesWithPageErrors.sort(), ['boxhead', 'clash-royale']);
   assert.equal(dirty.stats.totalPageErrors, 3);
-  assert.equal(dirty.stats.bridgePageErrorsTotal, 2);
 });
 
 test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
@@ -194,10 +191,9 @@ test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
   // present trace, steps: [], pageErrors: [], flowError set. The
   // sweep must read it as missing/unknown, not a measured zero.
   const crashedBridge = {
-    gameId: 'boxhead', arm: 'bridge-guard',
+    gameId: 'boxhead', arm: 'native-again',
     steps: [], pageErrors: [], consoleErrors: [],
     flowError: 'context crashed mid-arm',
-    bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: false,
     completedArm: false, expectedSteps: 20,
   };
   const report = buildDualRunReport({
@@ -207,7 +203,6 @@ test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
       crashedBridge,
       hudTraceFor('clash-royale', 'native'),
       hudTraceFor('clash-royale', 'native-again'),
-      hudTraceFor('clash-royale', 'bridge-guard'),
     ],
     games: ['boxhead', 'clash-royale'],
     environment: { fake: true },
@@ -216,7 +211,7 @@ test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
   assert.equal(report.pageErrorSummary.allZero, false);
   const box = report.pageErrorSummary.perGame.find((g) => g.gameId === 'boxhead');
   assert.equal(box.missing, true);
-  assert.ok(box.missingArms.includes('bridge-guard'), `missingArms=${JSON.stringify(box.missingArms)}`);
+  assert.ok(box.missingArms.includes('native-again'), `missingArms=${JSON.stringify(box.missingArms)}`);
   assert.equal(box.total, 0, 'placeholder contributes no counted errors, only missing state');
   const clash = report.pageErrorSummary.perGame.find((g) => g.gameId === 'clash-royale');
   assert.equal(clash.missing, false);
@@ -225,7 +220,6 @@ test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
     rawTraces: [
       { gameId: 'boxhead', arm: 'native', steps: [], pageErrors: [], flowError: 'goto timeout', completedArm: false },
       hudTrace('native-again', '0:01', '1'),
-      hudTrace('bridge-guard', '0:01', '1'),
     ],
     games: ['boxhead'],
     environment: { fake: true },
@@ -238,7 +232,6 @@ test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
     rawTraces: [
       { gameId: 'boxhead', arm: 'native', steps: [], pageErrors: [], flowError: null },
       hudTrace('native-again', '0:01', '1'),
-      hudTrace('bridge-guard', '0:01', '1'),
     ],
     games: ['boxhead'],
     environment: { fake: true },
@@ -281,10 +274,9 @@ test('M281-R3 teeth: unionLiveProbeFields throws on unknown gameId like its sibl
 
 test('M281-R3 teeth: crashed placeholder renders missing/flowError, never 全臂 ok=true (non-blocking)', () => {
   const crashedBridge = {
-    gameId: 'boxhead', arm: 'bridge-guard',
+    gameId: 'boxhead', arm: 'native-again',
     steps: [], pageErrors: [], consoleErrors: [],
     flowError: 'context crashed mid-arm',
-    bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: false,
     completedArm: false, expectedSteps: 20,
   };
   const report = buildDualRunReport({
@@ -299,9 +291,8 @@ test('M281-R3 teeth: crashed placeholder renders missing/flowError, never 全臂
   const md = renderMarkdownReport(report);
   const section = md.slice(md.indexOf('## boxhead'));
   assert.ok(section.includes('崩溃占位'), `section must disclose the placeholder:\n${section.slice(0, 600)}`);
-  assert.ok(section.includes('missingArms: bridge-guard'), 'section must name the missing arm');
+  assert.ok(section.includes('missingArms: native-again'), 'section must name the missing arm');
   assert.ok(!section.includes('失败步骤：无（全臂 ok=true）'), 'placeholder must not render as all-ok');
-  assert.ok(!section.includes('全部步骤快照与 native 一致'), 'placeholder must not claim snapshot agreement');
 });
 
 test('M281 teeth: missing traces never sweep clean', () => {
@@ -312,7 +303,6 @@ test('M281 teeth: missing traces never sweep clean', () => {
   });
   assert.equal(report.pageErrorSummary.allZero, false);
   assert.equal(report.pageErrorSummary.perGame.every((g) => g.missing), true);
-  const r = compareGameTraces({ gameId: 'boxhead', native: null, nativeAgain: null, bridge: null });
-  assert.equal(r.bridgeMatchesNative, false);
+  const r = compareGameTraces({ gameId: 'boxhead', native: null, nativeAgain: null });
   assert.equal(r.nativeDeterministic, false);
 });

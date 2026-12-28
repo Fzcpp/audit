@@ -1,7 +1,7 @@
 // M2 real-game interaction trajectories (pure data, no functions).
 //
 // These are the declared, replayable interaction scripts executed verbatim
-// by BOTH arms (native Chromium DOM and bridge-guard arm) on the SAME game
+// by BOTH native arms (native Chromium DOM, two passes) on the SAME game
 // build. clash/boxhead steps are adapted from the already browser-validated
 // m0b flows (clash 18 steps / boxhead 15 steps PASS in reports/m0b) and the
 // safety-audit trajectories, narrowed to the deterministic DOM-behaviour
@@ -288,7 +288,7 @@ export const BOXHEAD_STEPS = Object.freeze([
   // pass (capLocked = true; tier = 0; applySettings()), which sets the
   // #stage canvas width/height attributes to the full viewport
   // (390x844 at DPR1). Step #2 previously straddled that wall-clock
-  // lock (native 234x506 vs bridge-guard 390x844). Waiting for the
+  // lock (first pass 234x506 vs second pass 390x844). Waiting for the
   // locked backing width before the first snapshot pins every step to
   // the same settled DOM state.
   step('stage-lock', 'waitFor', { expect: '#stage[width="390"]' }),
@@ -307,7 +307,7 @@ export const BOXHEAD_STEPS = Object.freeze([
   // gameDemo.ts start(): root.classList.add('loading') ... await
   // Game.create(...) ... root.classList.add('in-game') ... finally
   // remove('loading')). The snapshot right after the click sampled that
-  // in-flight transition (native in-game vs native-again/bridge still
+  // in-flight transition (first pass in-game vs second pass still
   // loading in the M310 sweep). The declared post-click condition waits
   // for the settled in-game DOM state before the snapshot is taken.
   step('start-game', 'click', { selector: '#start-btn', waitFor: 'html.in-game:not(.loading)' }),

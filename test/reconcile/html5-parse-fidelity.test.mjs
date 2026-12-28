@@ -17,9 +17,6 @@ import {
 } from '../../src/reconcile/skeleton.mjs';
 import { planReconcile } from '../../src/reconcile/reconcile.mjs';
 import { classifyFragmentUpdate, extractFragmentSkeleton } from '../../src/reconcile-ir/slot-fragment-bridge.mjs';
-import { generateP0Cases } from '../../tools/dom-p0-verify/cases.mjs';
-import { executePlanOnBackend } from '../../tools/dom-p0-verify/plan-executor.mjs';
-import { createBridgeBackend } from '../../tools/dom-p0-verify/bridge-backends.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKELETON_PATH = path.resolve(TEST_DIR, '../../src/reconcile/skeleton.mjs');
@@ -511,51 +508,6 @@ test('slot-fragment-bridge patch-slots paths and nodeIds stay aligned with DOM s
       assert.equal(p.attrs['data-key'], expectedKey, `update ${update.value} targets li[data-key=${expectedKey}]`);
     }
   }
-});
-
-test('M102 real bridge pure-JS arm passes html-013, html-019, html-020 and html-029 with expected fallback/reconcile routes', async () => {
-  const plans = generateP0Cases();
-  const runCase = async (id) => {
-    const plan = plans.find((p) => p.id === id);
-    assert.ok(plan, `M102 case ${id} exists`);
-    return executePlanOnBackend(plan, createBridgeBackend('pure-js-bridge-core'));
-  };
-
-  const t13 = await runCase('html-013');
-  assert.equal(t13.steps.find((s) => s.op === 'getInnerHTML' && String(s.value).startsWith('<p>')).value, '<p>a\nb\nc</p>');
-  assert.ok(t13.steps.some((s) => s.op === 'textContentGet' && s.value === 'a\nb\nc'));
-
-  const t19 = await runCase('html-019');
-  assert.equal(t19.innerHTMLRoutes[t19.innerHTMLRoutes.length - 1].kind, 'reconcile');
-  assert.equal(t19.steps.find((s) => s.op === 'getInnerHTML').value, '<p>para</p><div>block</div><p></p>');
-  assert.equal(t19.steps.find((s) => s.op === 'textContentGet').value, 'parablock');
-
-  const t20 = await runCase('html-020');
-  assert.equal(t20.innerHTMLRoutes.length, 1);
-  assert.equal(t20.innerHTMLRoutes[0].kind, 'bridge-fallback-host-parser', 'html-020 comment template falls back to host HTML5 parser instead of reconcile-dropping comment');
-  assert.equal(t20.innerHTMLRoutes[0].fallback, 'parseFragment');
-  assert.equal(t20.steps.find((s) => s.op === 'getInnerHTML').value, '<p>a<!-- note -->b</p>');
-  assert.equal(t20.steps.find((s) => s.op === 'textContentGet').value, 'ab');
-
-  const t29 = await runCase('html-029');
-  assert.equal(t29.innerHTMLRoutes[0].kind, 'bridge-fallback-host-parser');
-  assert.equal(t29.innerHTMLRoutes[0].fallback, 'parseFragment');
-  assert.equal(t29.steps.find((s) => s.op === 'getInnerHTML').value, 'Hello &amp; <!--c--> world &nbsp;&amp;&lt;');
-  assert.equal(t29.steps.find((s) => s.op === 'textContentGet').value, 'Hello &  world \u00a0&<');
-
-  // Bogus and <?...> comments also take host fallback rather than silent reconcile drop.
-  const bogusPlan = {
-    id: 'm107-bogus-fallback', category: 'innerhtml', title: 'bogus fallback', compareOptions: { compareMo: false }, tags: [],
-    steps: [
-      { op: 'createElement', tag: 'div', as: 'host', recordCheckpoint: false },
-      { op: 'appendChild', targetRef: '$root', childRef: 'host', recordCheckpoint: false },
-      { checkpoint: false, op: 'setInnerHTML', targetRef: 'host', html: '<div><?xml version="1.0"?><span>a</span></div>' },
-      { checkpoint: false, op: 'setInnerHTML', targetRef: 'host', html: '<p>a<?pi b?>c</p>' },
-    ],
-  };
-  const bogusTrace = await executePlanOnBackend(bogusPlan, createBridgeBackend('pure-js-bridge-core'));
-  assert.equal(bogusTrace.innerHTMLRoutes.length, 2);
-  assert.ok(bogusTrace.innerHTMLRoutes.every((r) => r.kind === 'bridge-fallback-host-parser'), 'bogus and <?...> comments are marked comment-ineligible and delegated to host parser');
 });
 
 test('HTML5 first-LF ignore after <pre>/<listing>/<textarea> matches Chrome for literal, CRLF, CR and LF character references', () => {

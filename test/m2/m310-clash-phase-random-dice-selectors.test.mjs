@@ -279,7 +279,6 @@ function regionTrace(gameId, arm, opts = {}) {
     steps: [{ index: 0, name: 'title-stable', action: 'waitMs', ok: true, snapshot }],
     pageErrors: [],
     consoleErrors: [],
-    bridgeStats: arm === 'bridge-guard' ? { setAttribute: { calls: 1, changed: 1, sameValue: 0 } } : null,
   };
 }
 
@@ -363,22 +362,16 @@ test('M310 teeth: ignored node keeps its own fields + explicit marker; selector 
 test('M310 teeth: compareGameTraces applies the region per game only (boxhead #floaters diff still fails)', () => {
   const rdN = regionTrace('random-dice', 'native', { floaterText: '80' });
   const rdA = regionTrace('random-dice', 'native-again', { floaterText: '36' });
-  const rdB = regionTrace('random-dice', 'bridge-guard', { floaterText: '10' });
-  const rd = compareGameTraces({ gameId: 'random-dice', native: rdN, nativeAgain: rdA, bridge: rdB });
+  const rd = compareGameTraces({ gameId: 'random-dice', native: rdN, nativeAgain: rdA });
   assert.equal(rd.nativeDeterministic, true, 'declared region makes the random floater layer comparable');
-  assert.equal(rd.bridgeMatchesNative, true);
-  assert.equal(rd.firstDivergentStep, null);
   // Explicit empty array disables the region (honored verbatim).
-  const rdStrict = compareGameTraces({ gameId: 'random-dice', native: rdN, nativeAgain: rdA, bridge: rdB, ignoredDomRegions: [] });
+  const rdStrict = compareGameTraces({ gameId: 'random-dice', native: rdN, nativeAgain: rdA, ignoredDomRegions: [] });
   assert.equal(rdStrict.nativeDeterministic, false);
-  assert.equal(rdStrict.bridgeMatchesNative, false);
   // Same shape under another game id must still fail: the region is per-game.
   const bhN = regionTrace('boxhead', 'native', { floaterText: '80' });
   const bhA = regionTrace('boxhead', 'native-again', { floaterText: '36' });
-  const bhB = regionTrace('boxhead', 'bridge-guard', { floaterText: '10' });
-  const bh = compareGameTraces({ gameId: 'boxhead', native: bhN, nativeAgain: bhA, bridge: bhB });
+  const bh = compareGameTraces({ gameId: 'boxhead', native: bhN, nativeAgain: bhA });
   assert.equal(bh.nativeDeterministic, false, 'region declared for random-dice must not leak to boxhead');
-  assert.equal(bh.bridgeMatchesNative, false);
 });
 
 test('M310 teeth: report discloses the ignored region + keeps ignoreRects=false and live field names unchanged', () => {
@@ -386,10 +379,8 @@ test('M310 teeth: report discloses the ignored region + keeps ignoreRects=false 
     rawTraces: [
       regionTrace('random-dice', 'native', { floaterText: '80' }),
       regionTrace('random-dice', 'native-again', { floaterText: '36' }),
-      regionTrace('random-dice', 'bridge-guard', { floaterText: '41' }),
       regionTrace('boxhead', 'native', { hudText: 'HUD' }),
       regionTrace('boxhead', 'native-again', { hudText: 'HUD' }),
-      regionTrace('boxhead', 'bridge-guard', { hudText: 'HUD' }),
     ],
     games: ['random-dice', 'boxhead'],
     environment: { fake: true },
@@ -402,7 +393,6 @@ test('M310 teeth: report discloses the ignored region + keeps ignoreRects=false 
   assert.deepEqual(report.ignoredDomRegionNames, ['random-dice #floaters']);
   assert.equal(report.stats.ignoredDomRegionsGames, 1);
   assert.equal(report.stats.allNativeDeterministic, true);
-  assert.equal(report.stats.allBridgeMatched, true);
   const md = renderMarkdownReport(report);
   assert.ok(md.includes('ignoreRects=false（严格含几何）'), 'strict geometry caliber still disclosed');
   assert.ok(md.includes('已知随机 DOM 区域局部忽略'), 'md discloses the local ignore');
@@ -411,13 +401,12 @@ test('M310 teeth: report discloses the ignored region + keeps ignoreRects=false 
   assert.ok(md.includes('scope=child-subtree'), 'md carries the scope');
   const rdSection = md.slice(md.indexOf('## random-dice'), md.indexOf('## boxhead'));
   assert.ok(rdSection.includes('已知随机 DOM 区域局部忽略：random-dice #floaters'));
-  assert.ok(!rdSection.includes('首个桥臂分歧步骤'), 'disclosed region must not hide a real divergent step');
+  assert.ok(!rdSection.includes('native 确定性首个分歧步骤'), 'disclosed region must not hide a real divergent step');
   // A sweep without random-dice discloses "无" and no region names.
   const clean = buildDualRunReport({
     rawTraces: [
       regionTrace('boxhead', 'native', { hudText: 'HUD' }),
       regionTrace('boxhead', 'native-again', { hudText: 'HUD' }),
-      regionTrace('boxhead', 'bridge-guard', { hudText: 'HUD' }),
     ],
     games: ['boxhead'],
     environment: { fake: true },

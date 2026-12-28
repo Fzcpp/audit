@@ -39,7 +39,7 @@ import {
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NINE = [...M2_PAGEERROR_FORMAL_GAMES];
-const SWEEP_ARMS = Object.freeze(['native', 'native-again', 'bridge-guard']);
+const SWEEP_ARMS = Object.freeze(['native', 'native-again']);
 
 // ---------------------------------------------------------------------------
 // Fake Playwright-shaped page/context (EventEmitter, no browser)
@@ -137,10 +137,6 @@ function baseTraceInput(gameId, arm, collectorOutcome, overrides = {}) {
     pageErrors: [],
     consoleErrors: [],
     flowError: null,
-    bridgeStats: null,
-    installStatus: 'not-applicable',
-    installError: null,
-    bridgeArmOk: true,
     expectedSteps: 1,
     collectorOutcome,
     ...overrides,
@@ -281,8 +277,6 @@ test('M361 normal arm: collector attaches with context, five channels land in tr
   const trace = buildArmTrace(baseTraceInput('boxhead', 'native', outcome, {
     pageErrors: [{ message: 'legacy-boom' }],
     consoleErrors: [{ message: 'console-oops' }],
-    bridgeStats: { installed: true, styleWrites: 3 },
-    installStatus: 'not-applicable',
   }));
 
   // Legacy fields keep their semantics and values.
@@ -293,9 +287,6 @@ test('M361 normal arm: collector attaches with context, five channels land in tr
   assert.equal(trace.expectedSteps, 1);
   assert.equal(trace.flowError, null);
   assert.deepEqual(trace.consoleErrors, [{ message: 'console-oops' }]);
-  assert.deepEqual(trace.bridgeStats, { installed: true, styleWrites: 3 });
-  assert.equal(trace.installStatus, 'not-applicable');
-  assert.equal(trace.bridgeArmOk, true);
 
   // Collector's measured pageErrors overrides the legacy bounded list with
   // {message,name} records (still a pageerror event array).
@@ -736,18 +727,14 @@ test('M361 fail-closed: real collector tainted readout/probe channels are omitte
 
 test('M361 crash placeholder: keeps legacy placeholder fields, adds no channel zeros, M349 reads missing', () => {
   const game = { id: 'boxhead', steps: new Array(20).fill(null).map((_, i) => ({ name: `step-${i}` })) };
-  const placeholder = buildArmCrashPlaceholder(game, 'bridge-guard', new Error('context crashed mid-arm'));
+  const placeholder = buildArmCrashPlaceholder(game, 'native-again', new Error('context crashed mid-arm'));
 
   assert.equal(placeholder.gameId, 'boxhead');
-  assert.equal(placeholder.arm, 'bridge-guard');
+  assert.equal(placeholder.arm, 'native-again');
   assert.deepEqual(placeholder.steps, []);
   assert.deepEqual(placeholder.pageErrors, []);
   assert.deepEqual(placeholder.consoleErrors, []);
   assert.equal(placeholder.flowError, 'context crashed mid-arm');
-  assert.equal(placeholder.bridgeStats, null);
-  assert.equal(placeholder.installStatus, 'missing-stats');
-  assert.equal(placeholder.installError, null);
-  assert.equal(placeholder.bridgeArmOk, false);
   assert.equal(placeholder.completedArm, false);
   assert.equal(placeholder.expectedSteps, 20);
 
@@ -764,23 +751,22 @@ test('M361 crash placeholder: keeps legacy placeholder fields, adds no channel z
   assert.deepEqual(placeholder.pageErrorCollector.errors.map((item) => [item.stage, item.code]), [['arm', 'arm-crashed']]);
   assert.ok(!/"http404s":\s*0/.test(JSON.stringify(placeholder)), 'no fabricated 0 channel in placeholder');
 
-  assert.equal(buildArmCrashPlaceholder(game, 'native', new Error('x')).bridgeArmOk, true);
 
   // M349 consumes the placeholder as missing/unknown, never as a green zero.
   const traces = sweepTracesExcept();
-  const replaced = traces.map((trace) => (trace.gameId === 'boxhead' && trace.arm === 'bridge-guard' ? placeholder : trace));
+  const replaced = traces.map((trace) => (trace.gameId === 'boxhead' && trace.arm === 'native-again' ? placeholder : trace));
   const section = buildM2PageErrorSection(replaced);
   assert.equal(section.ok, true, JSON.stringify(section.errors));
   assert.equal(section.section.allZero, false);
   assert.ok(section.section.missingGames.includes('boxhead'));
   const reasons = section.section.missingReasons.boxhead;
-  assert.ok(reasons.includes('bridge-guard:no-steps'));
-  assert.ok(reasons.includes('bridge-guard:arm-not-completed'));
-  assert.ok(reasons.includes('bridge-guard:expected-steps-mismatch'));
-  assert.ok(reasons.includes('bridge-guard:unmeasured:nonFavicon404'));
-  assert.ok(reasons.includes('bridge-guard:unmeasured:unhandledRejections'));
-  assert.ok(reasons.includes('bridge-guard:unmeasured:whiteScreens'));
-  assert.ok(reasons.includes('bridge-guard:unmeasured:crashes'));
+  assert.ok(reasons.includes('native-again:no-steps'));
+  assert.ok(reasons.includes('native-again:arm-not-completed'));
+  assert.ok(reasons.includes('native-again:expected-steps-mismatch'));
+  assert.ok(reasons.includes('native-again:unmeasured:nonFavicon404'));
+  assert.ok(reasons.includes('native-again:unmeasured:unhandledRejections'));
+  assert.ok(reasons.includes('native-again:unmeasured:whiteScreens'));
+  assert.ok(reasons.includes('native-again:unmeasured:crashes'));
 });
 
 // ---------------------------------------------------------------------------
@@ -812,10 +798,6 @@ test('M361 buildArmTrace: legacy fields, completedArm rules, legacy pageErrors f
     pageErrors: legacyPageErrors,
     consoleErrors: legacyConsoleErrors,
     flowError: null,
-    bridgeStats: null,
-    installStatus: 'not-applicable',
-    installError: null,
-    bridgeArmOk: true,
     expectedSteps: 2,
     collectorOutcome: outcome,
   });
@@ -925,9 +907,9 @@ test('M361 staging: copied tree resolves in a flat remote worker layout (fallbac
       assert.equal(fs.existsSync(staged), true, `${rel} must be copied preserving its relative path`);
       assert.deepEqual(fs.readFileSync(staged), fs.readFileSync(path.join(AUDIT_ROOT, rel)), `${rel} bytes must match the repo source`);
     }
-    // Simulate the remote temp dir: worker + flat bridge/settle at root,
+    // Simulate the remote temp dir: worker + flat settle at root,
     // collector dependency tree under tools/ and src/.
-    for (const flat of ['remote-worker.mjs', 'bridge-verdict.mjs', 'settle-wait.mjs']) {
+    for (const flat of ['remote-worker.mjs', 'settle-wait.mjs']) {
       fs.copyFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', flat), path.join(tmp, flat));
     }
     const stagedCollector = await import(pathToFileURL(path.join(tmp, 'tools', 'm2', 'pageerror-collect.mjs')).href);
@@ -955,10 +937,10 @@ test('M361 staging: run-m2-dual tars the collector tree, scps it, and untars pre
   assert.ok(src.includes('collector-stage.tgz'), 'collector tree must be shipped as a tarball');
   assert.ok(src.includes("tar -xzf '${remoteTmpDir}/collector-stage.tgz' -C '${remoteTmpDir}'"), 'remote untar must land under the remote temp dir root');
   // Existing flat worker imports stay staged alongside (coexist).
-  assert.ok(src.includes("path.join(HERE, 'bridge-verdict.mjs')"));
   assert.ok(src.includes("path.join(HERE, 'settle-wait.mjs')"));
   assert.ok(src.includes("path.join(HERE, 'remote-worker.mjs')"));
-  assert.ok(src.includes("'bridge-verdict.mjs'") && src.includes("'settle-wait.mjs'"));
+  assert.ok(src.includes("'settle-wait.mjs'"));
+  assert.ok(!src.includes('bridge-verdict'), 'F-5b: bridge verdict staging removed with the bridge arm');
   // M301 existing staging assertions keep matching.
   assert.ok(src.includes("path.join(HERE, 'settle-wait.mjs')"));
 });
@@ -971,13 +953,12 @@ test('M361 worker source: attach after newPage, finalize before context.close, p
   const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'remote-worker.mjs'), 'utf8');
   const newPageAt = src.indexOf('page = await context.newPage();');
   const attachAt = src.indexOf('const attachedCollector = await attachArmPageErrorCollector(page, context);');
-  const bundleInitAt = src.indexOf('await page.addInitScript(payload.bundleScript);');
   const finalizeAt = src.indexOf('collectorOutcome = await finalizeArmPageErrorCollector(collector);');
   const closeAt = src.indexOf('await context.close().catch(() => {});');
   const buildTraceAt = src.indexOf('return buildArmTrace({');
   assert.ok(newPageAt > 0, 'worker opens the arm page');
   assert.ok(attachAt > newPageAt, 'collector attaches right after newPage');
-  assert.ok(bundleInitAt > attachAt, 'collector attaches before any arm init script');
+  assert.ok(src.indexOf('await page.addInitScript(') > attachAt, 'collector attaches before any arm init script');
   assert.ok(finalizeAt > 0, 'worker finalizes the collector in finally');
   assert.ok(closeAt > finalizeAt, 'collect/detach must happen BEFORE context.close()');
   assert.ok(buildTraceAt > closeAt, 'trace is assembled after close from the collector outcome');

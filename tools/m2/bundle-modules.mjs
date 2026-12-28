@@ -1,5 +1,7 @@
-// Minimal, deterministic ESM bundler for browser self-contained execution.
-// Pure Node (only fs/path), zero external packages, zero code rewriting of logic.
+// Generic deterministic ESM bundler for in-page tool bundles (pure Node: fs/path only).
+// Moved verbatim from the deleted dom-p0 verification bundler (Phase F F-5b, 2026-12-29):
+// the dom-p0 verification chain is gone; remaining consumers (circuit-drill-browser) keep
+// using the same bundleModules core. Its dom-p0-specific entry-list exports were dropped.
 // Supports the module syntax used by audit src/ and this tool's browser modules:
 //   import { a, b as c } from './x.mjs';
 //   export function f() {}
@@ -199,28 +201,4 @@ export function bundleModules(auditRoot, entryRelPaths, globalName = '__DomP0Mod
   lines.push(`global.${globalName}.__load = __require;`);
   lines.push('})(typeof globalThis !== "undefined" ? globalThis : window);');
   return lines.join('\n');
-}
-
-export const DEFAULT_BROWSER_ENTRY_PATHS = [
-  'src/dom-bridge/events.mjs',
-  'src/dom-bridge/value-guards.mjs',
-  'src/dom-bridge/computed-cache.mjs',
-  'src/dom-bridge/attach-subtree.mjs',
-  'src/dom-bridge/innerhtml-bridge.mjs',
-  'src/reconcile/skeleton.mjs',
-  'src/reconcile/reconcile.mjs',
-  'src/event-geometry/sync-read-guard.mjs',
-  'tools/dom-p0-verify/serializer.mjs',
-  'tools/dom-p0-verify/pure-mo.mjs',
-  'tools/dom-p0-verify/plan-executor.mjs',
-  'tools/dom-p0-verify/host-adapter.mjs',
-  'tools/dom-p0-verify/dom-storage-adapter.mjs',
-  'tools/dom-p0-verify/bridge-backends.mjs',
-  'tools/dom-p0-verify/native-backend.mjs',
-  'tools/dom-p0-verify/normalizer.mjs',
-  'tools/dom-p0-verify/browser-entry.mjs',
-];
-
-export function buildBrowserRunnerSource(auditRoot) {
-  return bundleModules(auditRoot, DEFAULT_BROWSER_ENTRY_PATHS, '__DomP0Modules');
 }

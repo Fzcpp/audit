@@ -338,7 +338,7 @@ test('M301 teeth: sweep2 clash/fruit geometry divergence is what A1 targets (rec
     { gameId: 'x', arm: 'native-again', steps: [{ name: 's', action: 'waitMs', ok: true, snapshot: snap(242.36, '你') }], pageErrors: [] },
     { ignoreRects: true }).matched, true, 'rect-only wobble passes ONLY under ignoreRects');
   assert.equal(compareTraces({ gameId: 'x', arm: 'native', steps: [{ name: 's', action: 'waitMs', ok: true, snapshot: snap(242.31, '你') }], pageErrors: [] },
-    { gameId: 'x', arm: 'bridge-guard', steps: [{ name: 's', action: 'waitMs', ok: true, snapshot: snap(242.31, '敌方') }], pageErrors: [] },
+    { gameId: 'x', arm: 'native-again', steps: [{ name: 's', action: 'waitMs', ok: true, snapshot: snap(242.31, '敌方') }], pageErrors: [] },
     { ignoreRects: true }).matched, false, 'a text change still fails under ignoreRects (A1 does not widen the gate)');
   assert.deepEqual(textChanged.root.children[0].text, '敌方');
 });

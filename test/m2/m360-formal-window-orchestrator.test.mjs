@@ -196,7 +196,7 @@ function makeColdDeckSamples(pairs = 8, values = {}, mutate) {
 function makePageErrorTraces(mutate) {
   const traces = [];
   for (const gameId of NINE) {
-    for (const arm of ['native', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       traces.push({
         gameId,
         arm,
@@ -1410,7 +1410,7 @@ test('m360: pageErrors sweep rejects missing games, incomplete traces, non-zero 
     assert.equal(result.errors[0].details.pageErrorsTotal, 1);
   }
   {
-    const { drivers } = makeFakeDrivers({ runPageErrorSweep: async () => ({ schemaVersion: 'm2-dom-p0/1', traces: makePageErrorTraces() }) });
+    const { drivers } = makeFakeDrivers({ runPageErrorSweep: async () => ({ schemaVersion: 'm2-dual-run/1', traces: makePageErrorTraces() }) });
     const result = await runWithDrivers(drivers);
     assertFailClosed(result, 'bad envelope schema', 'pageerror-sweep-invalid');
     assert.equal(result.errors[0].details.errors[0].code, 'unsupported-schema-version');

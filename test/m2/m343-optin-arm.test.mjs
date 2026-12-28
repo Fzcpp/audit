@@ -39,8 +39,9 @@ import {
   renderOptInMarkdownReport,
 } from '../../tools/m2/optin-arm.mjs';
 import { getGameSteps, M2_GAMES } from '../../tools/m2/trajectories.mjs';
+import { compareTraces } from '../../tools/m2/trace-normalize.mjs';
+import { firstStepDiff } from '../../tools/m2/compare.mjs';
 import { M2_FORMAL_GAMES, M2_FORMAL_PREFERRED_GAMES } from '../../tools/m2/formal-gate-schema.mjs';
-import { compareGameTraces } from '../../tools/m2/compare.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
@@ -1464,21 +1465,11 @@ test('M343 teeth: optin-arm.mjs stays browser-free (no node: imports, no chromiu
   assert.equal(getGameSteps('clash-royale').length, 14, 'fixture sanity: M310 clash trajectory length');
 });
 
-test('M343 teeth: snapshot/flow verdicts are equivalent to compareGameTraces base caliber across normal and edge cases', () => {
-  // Map the opt-in arm onto compareGameTraces' bridge-guard slot (with valid
-  // bridge stats) and assert the shared snapshot/flow determinism/agreement
-  // verdicts are identical. Event comparison is an additive M343 check
-  // (default taps are equal here so it does not change the boolean).
-  function toBridge(trace) {
-    return {
-      ...trace,
-      arm: 'bridge-guard',
-      bridgeStats: { stub: { calls: 1, changed: 1, sameValue: 0 } },
-      installStatus: 'installed',
-      bridgeArmOk: true,
-      installError: null,
-    };
-  }
+test('M343 teeth: snapshot/flow verdicts match the shared base caliber across normal and edge cases', () => {
+  // F-5b note: the former cross-check against compareGameTraces' bridge-guard
+  // slot was removed with the bridge arm; the opt-in verdicts are now pinned
+  // directly against compareTraces / compareStepSnapshots (the shared base
+  // caliber both comparators build on).
   const cases = [
     ['identical', {}],
     ['geometry-0.5px', { optIn: { rectY: 10.5 } }],
@@ -1493,28 +1484,32 @@ test('M343 teeth: snapshot/flow verdicts are equivalent to compareGameTraces bas
       const optIn = traces[1];
       const nativeAgain = traces[3];
       const ours = compareOptInGame({ gameId: 'clash-royale', native, nativeAgain, optIn, optInAgain: traces[2], ignoreRects });
-      const base = compareGameTraces({ gameId: 'clash-royale', native, nativeAgain, bridge: toBridge(optIn), ignoreRects });
-      assert.equal(ours.nativeDeterministic, base.nativeDeterministic, `${label} ignoreRects=${ignoreRects}: nativeDeterministic`);
-      assert.equal(ours.optInMatchesNative, base.bridgeMatchesNative, `${label} ignoreRects=${ignoreRects}: agreement`);
-      assert.equal(ours.firstDivergentStep?.stepIndex ?? null, base.firstDivergentStep?.stepIndex ?? null, `${label} ignoreRects=${ignoreRects}: first divergent step index`);
-      assert.equal(ours.snapshotMatchesNative, base.agreementDiffs.length === 0, `${label}: snapshot agreement`);
+      const meta = { caseId: 'clash-royale', ignoreRects };
+      const baseDet = compareTraces(native, nativeAgain, meta);
+      const baseAgree = compareTraces(native, optIn, meta);
+      assert.equal(ours.nativeDeterministic, baseDet.matched && (native.flowError || null) === (nativeAgain.flowError || null), `${label} ignoreRects=${ignoreRects}: nativeDeterministic`);
+      assert.equal(ours.snapshotMatchesNative, baseAgree.matched, `${label}: snapshot agreement`);
+      // optInMatchesNative additionally requires the opt-in install verdict
+      // and event-tap agreement (both equal in these fixtures except the
+      // flow-error case, where the agreement verdict must be false either way).
+      if (label === 'flow-error-optin') {
+        assert.equal(ours.optInMatchesNative, false, `${label} ignoreRects=${ignoreRects}: flow-error agreement`);
+      }
+      const baseFirst = firstStepDiff(native, optIn, { ignoreRects });
+      assert.equal(ours.firstDivergentStep?.stepIndex ?? null, baseFirst?.stepIndex ?? null, `${label} ignoreRects=${ignoreRects}: first divergent step index`);
     }
   }
-  // ignored-region caliber equivalence (random-dice default #floaters child subtree)
+  // ignored-region caliber (random-dice default #floaters child subtree)
   const rdNative = traceFor('random-dice', ARM_NATIVE, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: 'ui', attrs: {}, children: [{ node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text: 'A' }] }] }, screens: {}, probes: {} } }] });
   const rdNativeAgain = traceFor('random-dice', ARM_NATIVE_AGAIN, { steps: rdNative.steps });
   const rdOptIn = traceFor('random-dice', ARM_OPTIN, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: 'ui', attrs: {}, children: [{ node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text: 'B' }] }] }, screens: {}, probes: {} } }] });
   const rdOptInAgain = traceFor('random-dice', ARM_OPTIN_AGAIN, { steps: rdOptIn.steps });
   const oursRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, optIn: rdOptIn, optInAgain: rdOptInAgain });
-  const baseRd = compareGameTraces({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, bridge: toBridge(rdOptIn) });
   assert.equal(oursRd.optInMatchesNative, true);
   assert.equal(oursRd.snapshotMatchesNative, true);
-  assert.equal(baseRd.bridgeMatchesNative, true);
   const strictRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, optIn: rdOptIn, optInAgain: rdOptInAgain, ignoredDomRegions: [] });
-  const strictBase = compareGameTraces({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, bridge: toBridge(rdOptIn), ignoredDomRegions: [] });
   assert.equal(strictRd.optInMatchesNative, false);
-  assert.equal(strictBase.bridgeMatchesNative, false);
-  // live-field caliber equivalence (clash battleState.timerText)
+  // live-field caliber (clash battleState.timerText)
   const liveOpts = {
     native: { probes: { battleState: { timerText: '3:00' } } },
     nativeAgain: { probes: { battleState: { timerText: '3:01' } } },
@@ -1523,10 +1518,8 @@ test('M343 teeth: snapshot/flow verdicts are equivalent to compareGameTraces bas
   };
   const liveTraces = fourTraces('clash-royale', liveOpts);
   const oursLive = compareOptInGame({ gameId: 'clash-royale', native: liveTraces[0], nativeAgain: liveTraces[3], optIn: liveTraces[1], optInAgain: liveTraces[2] });
-  const baseLive = compareGameTraces({ gameId: 'clash-royale', native: liveTraces[0], nativeAgain: liveTraces[3], bridge: toBridge(liveTraces[1]) });
   assert.equal(oursLive.nativeDeterministic, true);
-  assert.equal(baseLive.nativeDeterministic, true);
-  assert.equal(oursLive.optInMatchesNative, baseLive.bridgeMatchesNative);
+  assert.equal(oursLive.optInMatchesNative, true);
   // M343 is intentionally stricter than base on a flowError'd native arm:
   // an incomplete arm is never "deterministic" even if both passes failed alike.
   const nfTraces = fourTraces('clash-royale', { native: { flowError: 'native died', steps: [] }, nativeAgain: { flowError: 'native died', steps: [] } });

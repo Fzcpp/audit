@@ -3,8 +3,8 @@
 // The remote worker executes the SAME declared interaction steps against:
 //   - arm "native"      : plain Chromium DOM (the Oracle)
 //   - arm "native-again": a second plain-Chromium pass (determinism self-check)
-//   - arm "bridge-guard": the audit bridge guards/interceptor run first,
-//                         then the result is written back to the native DOM
+// (Phase F F-5b removed the former third bridge arm; the dual run is
+// now the two native passes only.)
 // After each step the worker snapshots a bounded, JSON-serializable
 // "observable state" (screen visibility, counts, text, dataset, attributes,
 // checked/disabled, geometry). This module turns those raw snapshots into a
@@ -23,7 +23,123 @@
 // its `error` through normalization so two arms that failed differently
 // mismatch instead of both normalizing to an empty {} (M265 P2-3).
 
-import { canonicalizeOuterHtml } from '../dom-p0-verify/serializer.mjs';
+// Phase F F-5b (2026-12-29): canonicalizeOuterHtml + canonicalStyleString inlined verbatim
+// from the deleted dom-p0 verification serializer (Phase F F-5b chain).
+// Only the HTML-string canonicalizer used by canonicalOuterHtmlOf below is kept; the
+// node serializers (serializeNodeOuter etc.) were dom-p0-only and deleted with it.
+// Deterministic DOM serialization for trace snapshots (pure JS, no Node builtins).
+// Canonical outerHTML is identical on real DOM Elements and pure-JS host nodes:
+//  - attributes sorted by name, values HTML-escaped
+//  - class reduced to its non-empty ordered token list (class="" omitted when no tokens)
+//  - inline style declarations normalized to sorted `prop:value` pairs
+//  - data-* internal uid bookkeeping attributes stripped
+
+export const HTML_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+
+const RAW_TEXT_TAGS = new Set(['script', 'style']);
+
+export function escapeTextForHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\u00a0/g, '&nbsp;');
+}
+
+export function escapeAttrForHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/\u00a0/g, '&nbsp;');
+}
+
+function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function splitStyleDeclarationsSafe(text) {
+  const out = [];
+  const s = String(text || '');
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    else if (ch === ';' && depth === 0) {
+      out.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(s.slice(start));
+  return out;
+}
+
+export function canonicalStyleString(styleText) {
+  const decls = new Map();
+  for (const part of splitStyleDeclarationsSafe(styleText)) {
+    let colon = -1;
+    let depth = 0;
+    let quote = '';
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (quote) {
+        if (ch === '\\') { i += 1; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') depth += 1;
+      else if (ch === ')' && depth > 0) depth -= 1;
+      else if (ch === ':' && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (prop && val) decls.set(prop, val);
+  }
+  return Array.from(decls.entries()).sort((a, b) => compareStrings(a[0], b[0]))
+    .map(([k, v]) => `${k}:${v}`).join(';');
+}
+
+export function canonicalizeOuterHtml(html) {
+  let s = String(html == null ? '' : html).replace(/\s+data-uid="[^"]*"/g, '');
+  s = s.replace(/(<[a-zA-Z][a-zA-Z0-9:-]*)((?:\s+[a-zA-Z_:][a-zA-Z0-9_:.-]*(?:="[^"]*")?)*)\s*>/g, (whole, tag, rawAttrs) => {
+    const lowerTag = tag.toLowerCase().replace(/^</, '');
+    const pairs = [];
+    const re = /\s+([a-zA-Z_:][a-zA-Z0-9_:.-]*)(?:="([^"]*)")?/g;
+    let m;
+    while ((m = re.exec(rawAttrs))) {
+      const name = m[1];
+      const val = m[2] === undefined ? '' : m[2];
+      if (name === 'class') {
+        const toks = val.split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (toks.length) pairs.push(['class', toks.join(' ')]);
+      } else if (name === 'style') {
+        const cs = canonicalStyleString(val.replace(/&quot;/g, '"'));
+        if (cs) pairs.push(['style', cs.replace(/"/g, '&quot;')]);
+      } else {
+        pairs.push([name, val]);
+      }
+    }
+    pairs.sort((a, b) => compareStrings(a[0], b[0]));
+    const attrStr = pairs.map(([k, v]) => ` ${k}="${v}"`).join('');
+    if (HTML_VOID_TAGS.has(lowerTag)) return `<${lowerTag}${attrStr}>`;
+    return `<${lowerTag}${attrStr}>`;
+  });
+  return s;
+}
+
 
 export const TRACE_SCHEMA = 'm2-dom-p0-trace/1';
 
@@ -321,7 +437,7 @@ function isMissingTrace(trace) {
   return Object.keys(trace).length === 0;
 }
 
-// Compare one native trace against one bridge trace. Options:
+// Compare one native trace against another pass trace. Options:
 //   - ignoreRects: skip geometry subtrees (used when comparing runs whose
 //     layout may legitimately differ by sub-pixel AA/rounding; the DOM
 // behaviour contract is state/text/attributes, geometry is reported but
