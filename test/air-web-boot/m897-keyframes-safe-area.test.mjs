@@ -26,7 +26,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { lookupPseudoBox } from '../../src/air-layout/js-layout.mjs';
+import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import {
   createFakeEnv,

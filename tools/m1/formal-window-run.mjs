@@ -117,7 +117,7 @@
 //     false, completedBeforeFirstMount=true).
 //   - runM1KernelCompileWarmup is the allowed engine-level zero-template
 //     kernel compile warmup hook: empty descriptor mountTree('__boot_prewarm__',
-//     { viewport }) -> status 0 / boxCount 0 / internedStyleCount 1 / dispose.
+//     { viewport }) -> status 0 / boxCount 1 (ABI v2 synthetic probe) / internedStyleCount 1 / dispose.
 //   - the disclosure is exposed as plan.bootPrewarm (dry-run + executed, runtime
 //     provider updated), report.disclosure.bootPrewarm on executed success, and
 //     the M421 launch envelope top-level bootPrewarmMs /
@@ -155,7 +155,9 @@ import {
 } from './formal-window-orchestrator.mjs';
 import { createM1FormalWindowDrivers } from './formal-window-drivers.mjs';
 import { M1_FORMAL_REQUIRED_OUTER_META_FIELDS } from './formal-gate-schema.mjs';
-import { AUDIT_STATUS_OK, createAuditKernelSessionSync } from '../../kernel/session.mjs';
+import { createV2KernelWarmupSession } from './v2-kernel-warmup-session.mjs';
+
+const AUDIT_STATUS_OK = 0;
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -329,7 +331,8 @@ function stableStringify(value) {
 // wasmInstantiateCallsDuringMountIR=0 必须是实测 0；模板/组件级预热与把 boot
 // 时长混入 ≤20ms 冷挂载门一律拒绝（includedIn20msGate 必须显式为 false）。
 // 仅允许引擎级零模板内核编译预热：runM1KernelCompileWarmup 用空 descriptor
-// { viewport } 调 mountTree('__boot_prewarm__')，不接触任何模板/IR/被测数据。
+// { viewport } 调 mountTree('__boot_prewarm__')（ABI v2 用 1 个合成探针节点），
+// 不接触任何模板/IR/被测数据。
 // ---------------------------------------------------------------------------
 
 export const M1_BOOT_PREWARM_SCHEMA_VERSION = 'audit-m1-boot-prewarm-disclosure/1';
@@ -340,6 +343,8 @@ export const M1_BOOT_PREWARM_KERNEL_WARMUP_KIND = 'audit-m1-boot-prewarm-kernel-
 export const M1_BOOT_PREWARM_KERNEL_WARMUP_TOOL = 'audit-m1-boot-prewarm-kernel-warmup';
 export const M1_BOOT_PREWARM_TREE_KEY = '__boot_prewarm__';
 export const M1_BOOT_PREWARM_VIEWPORT = Object.freeze({ width: 390, height: 844, dpr: 2 });
+export const M1_BOOT_PREWARM_PROBE_NODE_COUNT = 1;
+export const M1_BOOT_PREWARM_PROBE_BOX_COUNT = 1;
 
 export const M1_BOOT_PREWARM_ITEMS = Object.freeze([
   Object.freeze({
@@ -871,8 +876,8 @@ function bootWarmupFailure(code, stage, message, extra = {}) {
 /**
  * Engine-level zero-template kernel compile warmup (docs/06 §2.4.3 / ADR-025).
  * Creates a kernel session and runs ONE empty-descriptor mountTree(
- * '__boot_prewarm__', { viewport }) -> status 0 / boxCount 0 / needsFull false /
- * internedStyleCount 1 -> dispose true -> disposeAll; measures kernelEmptyStepMs
+ * '__boot_prewarm__', { viewport }) -> status 0 / boxCount 1 (ABI v2 synthetic probe
+ * node) / needsFull false / internedStyleCount 1 -> dispose true -> disposeAll; measures kernelEmptyStepMs
  * (session creation + empty mount + teardown only: on the layoutBytes path the
  * wasm compile/instantiate happens BEFORE the timing start, mirroring M430
  * kernelEmptyStepMs = afterKernel - afterFont, and is reported separately as
@@ -945,7 +950,7 @@ export async function runM1KernelCompileWarmup(options = {}) {
   const customSessionFactory = createField.present && typeof createField.value === 'function';
   const createKernelSession = customSessionFactory
     ? createField.value
-    : (exportsObj, kernelOptions) => createAuditKernelSessionSync(exportsObj, kernelOptions);
+    : (exportsObj) => createV2KernelWarmupSession(exportsObj);
 
   const sources = ['layoutExports', 'layoutInstance', 'layoutBytes']
     .filter((key) => {
@@ -1091,11 +1096,11 @@ export async function runM1KernelCompileWarmup(options = {}) {
   if (mountResult.status !== AUDIT_STATUS_OK) {
     return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'mount-tree', `空 descriptor 预热返回 status=${describe(mountResult.status)}（期望 ${AUDIT_STATUS_OK}）`);
   }
-  if (mountResult.boxCount !== 0) {
-    const code = isFiniteNonNegative(mountResult.boxCount) && mountResult.boxCount > 0
+  if (mountResult.boxCount !== M1_BOOT_PREWARM_PROBE_BOX_COUNT) {
+    const code = isFiniteNonNegative(mountResult.boxCount) && mountResult.boxCount > M1_BOOT_PREWARM_PROBE_BOX_COUNT
       ? M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED
       : M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED;
-    return failWithCleanup(code, 'verify', `空 descriptor 预热返回 boxCount=${describe(mountResult.boxCount)}（必须为 0，否则触碰了模板布局数据）`);
+    return failWithCleanup(code, 'verify', `内核预热返回 boxCount=${describe(mountResult.boxCount)}（必须为 ${M1_BOOT_PREWARM_PROBE_BOX_COUNT} 个合成探针盒，超出即触碰了模板布局数据）`);
   }
   if (mountResult.needsFull !== false) {
     return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `空 descriptor 预热返回 needsFull=${describe(mountResult.needsFull)}（必须为 false）`);
@@ -1199,8 +1204,9 @@ export async function runM1KernelCompileWarmup(options = {}) {
     descriptor,
     descriptorKeys: Object.keys(descriptor),
     descriptorNodeCount: 0,
+    probeNodeCount: M1_BOOT_PREWARM_PROBE_NODE_COUNT,
     mountStatus: AUDIT_STATUS_OK,
-    boxCount: 0,
+    boxCount: mountResult.boxCount,
     needsFull: false,
     internedStyleCount: 1,
     disposeResult: true,
@@ -1220,7 +1226,7 @@ export async function runM1KernelCompileWarmup(options = {}) {
       templateDrawPerformed: false,
       glyphAtlasBuilt: false,
       kernelFullSteps: 1,
-      kernelBoxCount: 0,
+      kernelBoxCount: mountResult.boxCount,
       verified: true,
     },
     boundary: {

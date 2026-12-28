@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ATLAS_PLAN_ERROR, createAtlasFromManifest, planGlyphAtlas } from '../../tools/air-font-bake/atlas-plan.mjs';
 import { emitGlyphQuads } from '../../src/air-font/glyph-atlas.mjs';
-import { buildCustomTtf } from '../font-shaper-rs/ttf-builder.mjs';
+import { buildCustomTtf } from '../air-font/ttf-builder.mjs';
 
 // M630 K2: bake-side key normalization must match the runtime canonical form
 // (glyph-atlas fontFields): weight keywords, style case/angle, family trim.

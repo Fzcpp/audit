@@ -12,7 +12,7 @@ import {
   AirFontShaper,
   FONT_SHAPER_ERROR,
 } from '../../src/air-font/font-shaper.mjs';
-import { buildMinimalTtf } from '../font-shaper-rs/fixture.mjs';
+import { buildMinimalTtf } from './fixture.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '../..');

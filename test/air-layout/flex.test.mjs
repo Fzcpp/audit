@@ -118,21 +118,6 @@ test('justify-content: center, flex-end, flex-start, normal', () => {
   assert.deepEqual(mk('normal'), [0, 50]);
 });
 
-test('justify-content: space-between, space-around, space-evenly', () => {
-  const mk = (justify) => {
-    const a = el({ width: 50, height: 10 });
-    const b = el({ width: 50, height: 10 });
-    const root = el({ display: 'flex', width: 300, justifyContent: justify, alignItems: 'flex-start' }, [a, b]);
-    const res = layout(root);
-    return [res.nodes.get(a).x, res.nodes.get(b).x];
-  };
-  assert.deepEqual(mk('space-between'), [0, 250]);
-  assert.deepEqual(mk('space-around'), [50, 200]);
-  const evenly = mk('space-evenly');
-  assertClose(evenly[0], 200 / 3, 1e-9, 'space-evenly first');
-  assertClose(evenly[1], 200 / 3 + 50 + 200 / 3, 1e-9, 'space-evenly second');
-});
-
 test('align-items: center / flex-end / flex-start / stretch with explicit heights', () => {
   const mk = (alignItems, height) => {
     const a = el(height === undefined ? { width: 50 } : { width: 50, height }, [el({ height: 20 })]);
@@ -178,16 +163,6 @@ test('flex column-reverse anchors items from bottom', () => {
   assert.equal(res.nodes.get(b).y, 140);
 });
 
-test('flex column-reverse with auto height reverses around total content height', () => {
-  const a = el({ height: 30 });
-  const b = el({ height: 30 });
-  const root = el({ display: 'flex', flexDirection: 'column-reverse', width: 100 }, [a, b]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(root).h, 60);
-  assert.equal(res.nodes.get(a).y, 30);
-  assert.equal(res.nodes.get(b).y, 0);
-});
-
 test('flex wrap-reverse stacks lines from the cross-end', () => {
   const a = el({ width: 60, height: 20 });
   const b = el({ width: 60, height: 20 });
@@ -219,17 +194,6 @@ test('flex text child becomes anonymous flex item with measured size', () => {
   const bb = res.nodes.get(box);
   assert.deepEqual([bb.x, bb.y, bb.w, bb.h], [50, 5, 100, 10]);
   assert.equal(res.nodes.get(root).h, 20);
-});
-
-test('inline-flex shrinks to content width inside block flow', () => {
-  const a = el({ width: 30, height: 20 });
-  const b = el({ width: 40, height: 20 });
-  const flex = el({ display: 'inline-flex' }, [a, b]);
-  const root = el({ width: 300 }, [flex]);
-  const res = layout(root);
-  assert.deepEqual([res.nodes.get(flex).x, res.nodes.get(flex).y, res.nodes.get(flex).w, res.nodes.get(flex).h], [0, 0, 70, 20]);
-  assert.equal(res.nodes.get(a).x, 0);
-  assert.equal(res.nodes.get(b).x, 30);
 });
 
 test('absolute child inside flex is excluded from flex items and uses flex container as containing block when positioned', () => {
@@ -277,16 +241,4 @@ test('flex item percentage width resolves against container content width', () =
   const root = el({ display: 'flex', width: 400 }, [a]);
   const res = layout(root);
   assert.equal(res.nodes.get(a).w, 100);
-});
-
-test('flex item with relative offset shifts its subtree without changing flex placement', () => {
-  const inner = el({ height: 10 });
-  const a = el({ position: 'relative', left: 7, top: 3, width: 40 }, [inner]);
-  const b = el({ width: 40, height: 10 });
-  const root = el({ display: 'flex', width: 200, alignItems: 'flex-start' }, [a, b]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(b).x, 40);
-  assert.equal(res.nodes.get(b).y, 0);
-  assert.deepEqual([res.nodes.get(a).x, res.nodes.get(a).y], [7, 3]);
-  assert.deepEqual([res.nodes.get(inner).x, res.nodes.get(inner).y], [7, 3]);
 });

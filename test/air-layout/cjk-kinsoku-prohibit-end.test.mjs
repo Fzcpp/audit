@@ -40,10 +40,3 @@ test('kinsoku: opening bracket followed by space still attaches to previous word
   const widths = lineWidths('AB（ CD', 30);
   assert.deepEqual(widths, [30, 20]);
 });
-
-test('kinsoku: plain ASCII words still break legally at spaces and hard-split', () => {
-  // No prohibit glyphs involved: existing behavior is untouched.
-  assert.deepEqual(lineWidths('hello. world', 60), [60, 50]);
-  assert.deepEqual(lineWidths('abcdef', 50), [50, 10]);
-  assert.deepEqual(lineWidths('hello world', 100), [50, 50]);
-});

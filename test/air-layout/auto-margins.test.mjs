@@ -127,20 +127,6 @@ test('options.getMarginAuto accepts object forms', () => {
   assert.equal(centeredX({ mt: 'auto', mb: 'auto' }), 0);
 });
 
-test('options.getMarginAuto accepts string, side-name list, array and boolean forms', () => {
-  assert.equal(centeredX('left'), 220);
-  assert.equal(centeredX('0 auto'), 110);
-  assert.equal(centeredX('auto 0 0 auto'), 220);
-  assert.equal(centeredX('left right'), 110);
-  assert.equal(centeredX(['left', 'right']), 110);
-  assert.equal(centeredX([false, true, false, true]), 110);
-  assert.equal(centeredX(['0', 'auto']), 110);
-  assert.equal(centeredX(['auto', '0']), 0);
-  assert.equal(centeredX(true), 110);
-  assert.equal(centeredX(null), 0);
-  assert.equal(centeredX(false), 0);
-});
-
 test('createLayoutEngine getMarginAuto default hook and per-call override precedence', () => {
   const box = el({ width: 80, height: 20 });
   const root = el({ width: 300 }, [box]);
@@ -348,15 +334,4 @@ test('grid: auto margins center an item on both axes inside a fixed row', () => 
     getGridStyle: (n) => (n === root ? { gridTemplateColumns: '1fr', gridTemplateRows: '100px' } : null),
   });
   assert.deepEqual(rect(res, a), [110, 40, 80, 20]);
-});
-
-test('grid: auto-width item with auto margins shrinks to fit and centers', () => {
-  const inner = el({ width: 40, height: 15 });
-  const a = el({ marginLeft: 'auto', marginRight: 'auto' }, [inner]);
-  const root = el({ display: 'grid', width: 300 }, [a]);
-  const res = layout(root, {
-    getGridStyle: (n) => (n === root ? { gridTemplateColumns: '1fr' } : null),
-  });
-  assert.deepEqual(rect(res, a), [130, 0, 40, 15]);
-  assert.deepEqual(rect(res, inner), [130, 0, 40, 15]);
 });

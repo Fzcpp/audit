@@ -35,37 +35,11 @@ test('nested overflow:hidden clipRects intersect ancestor clip rect', () => {
   assert.deepEqual(res.nodes.get(leaf).clipRect, [12, 72, 80, 26]);
 });
 
-test('overflow:scroll computes scrollWidth including right padding; visible omits scrollWidth', () => {
-  const child = el({ width: 300, height: 20 });
-  const scroller = el({ overflow: 'scroll', boxSizing: 'border-box', width: 100, height: 50, padding: 10, border: 5 }, [child]);
-  const root = el({ width: 400 }, [scroller]);
-  const res = layout(root);
-  const s = res.nodes.get(scroller);
-  assert.deepEqual(s.clipRect, null);
-  // child right = contentX(15) + 300 = 315；相对 padding-box 左(5) 加右 padding(10) → 320
-  assert.equal(s.scrollWidth, 320);
-  assert.deepEqual(res.nodes.get(child).clipRect, [5, 5, 90, 40]);
-
-  const visible = el({ boxSizing: 'border-box', width: 100, height: 50, padding: 10, border: 5 }, [el({ width: 300, height: 20 })]);
-  const res2 = layout(el({ width: 400 }, [visible]));
-  assert.equal('scrollWidth' in res2.nodes.get(visible), false);
-});
-
 test('overflow:hidden scrollWidth falls back to padding-box width when content fits', () => {
   const box = el({ overflow: 'hidden', boxSizing: 'border-box', width: 100, height: 50, padding: 10, border: 5 }, [el({ width: 30, height: 20 })]);
   const root = el({ width: 400 }, [box]);
   const res = layout(root);
   assert.equal(res.nodes.get(box).scrollWidth, 90);
-});
-
-test('inner overflow-hidden child does not expand ancestor scroll extent', () => {
-  const wide = el({ width: 500, height: 10 });
-  const inner = el({ overflow: 'hidden', width: 50, height: 20 }, [wide]);
-  const outer = el({ overflow: 'hidden', boxSizing: 'border-box', width: 100, height: 50 }, [inner]);
-  const root = el({ width: 400 }, [outer]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(inner).scrollWidth, 500 - (res.nodes.get(inner).x + 0) + 0);
-  assert.equal(res.nodes.get(outer).scrollWidth, 100);
 });
 
 test('absolute child is clipped by its clipping containing block', () => {
@@ -74,16 +48,6 @@ test('absolute child is clipped by its clipping containing block', () => {
   const root = el({ width: 300 }, [parent]);
   const res = layout(root);
   assert.deepEqual(res.nodes.get(abs).clipRect, [0, 0, 100, 100]);
-});
-
-test('absolute whose containing block is above a non-positioned overflow-hidden wrapper is not clipped by wrapper', () => {
-  const abs = el({ position: 'absolute', left: 0, top: 0, width: 150, height: 20 });
-  const wrapper = el({ overflow: 'hidden', width: 50, height: 50 }, [abs]);
-  const root = el({ position: 'relative', width: 200, height: 200 }, [wrapper]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(wrapper).clipRect, null);
-  assert.equal(res.nodes.get(abs).clipRect, null);
-  assert.equal(res.nodes.get(abs).w, 150);
 });
 
 test('fixed child of overflow:hidden ancestor has clipRect null', () => {

@@ -1,15 +1,11 @@
 /**
- * air-layout 引擎入口：wasm 能力探测 + 适配器接口 + JS 主实现桥接。
+ * air-layout 引擎入口：wasm 能力探测 + 适配器接口 + Rust ABI v2 布局桥接。
  *
- * 结论（M515 调研）：现有 `audit-layout-kernel` 的 LK2/AUDIT ABI 消费的是 64B 节点记录 +
- * style_id 样式池（池内为 CSS 名/值的 JSON 或 typed wire StyleRecord，由 Rust 侧 `style.rs`
- * 解析 `serde_json::Value`），与 air-contracts 的 80-word 扁平 `StyleRecord` 树差距过大；
- * 文本布局在 Rust 侧走 TextBundle/字体度量表，不接注入式 `measureTextRun` 回调。
- * 因此本阶段主实现为确定性纯 JS（`source: 'js'`），wasm 侧保留：
+ * 运行期布局由 `rust-layout.mjs` 经 `audit_layout_kernel.wasm` 的 `air_layout_*`
+ * ABI v2 驱动（`source: 'wasm'`）；本模块保留：
  *   - `probeWasmLayoutSupport(wasmBytes, { WebAssemblyModule })` 能力探测；
- *   - `WASM_MIGRATION_GAPS`：后续 Rust 内核专项需要补齐的精确 API 缺口清单；
- *   - `createWasmLayoutAdapter` / `createLayoutEngine` 适配器接口；
- * 未覆盖特性一律由 JS 精算并标注 `source: 'js'`。
+ *   - `WASM_MIGRATION_GAPS`：历史 ABI 缺口说明（仅披露）；
+ *   - `createWasmLayoutAdapter` / `createLayoutEngine` 适配器接口与结果缓存。
  */
 
 import { createRustLayout, RUST_LAYOUT_SOURCE } from './rust-layout.mjs';
@@ -135,13 +131,13 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
   } else {
     result.reason = 'UNKNOWN_WASM_ABI';
   }
-  // 本阶段不桥接任何 wasm 实现：即使探测到未来 ABI 也先走 JS（source: 'js'）。
+  // 探测仅披露能力；运行期布局始终由 rust-layout（ABI v2）驱动。
   result.usableForAirStyleTree = false;
   return result;
 }
 
 /**
- * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
+ * wasm 适配器接口（保留）。返回对接 Rust ABI v2 的布局引擎；wasm 探测结果写入 capabilities。
  * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getAspectRatio?: Function, getIntrinsicSize?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function, getTableStyle?: Function, getTableSpan?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
@@ -151,16 +147,16 @@ export function createWasmLayoutAdapter(options = {}) {
 /**
  * 创建布局引擎。返回对象：
  *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getVerticalAlign?, getAspectRatio?, getIntrinsicSize?, getPseudoStyle?, getPseudoBox?, getPseudoContent?, getTableStyle?, getTableSpan? })`
- *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, sticky: Map<node, StickyMeta>, source: 'js'|'wasm', stats }`（`sticky` 为 M845 Phase A 旁带元数据：sticky 盒按流内静态位置布局、inset 不平移 `LayoutBox`，元数据含静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/ 父 content-box 钳制 CB / inset 解析 CB / 子树 `[start,end)` 记录区间；滚动期位移由宿主 scroll 层计算）
+ *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, sticky: Map<node, StickyMeta>, source: 'wasm', stats }`（`sticky` 为 M845 Phase A 旁带元数据：sticky 盒按流内静态位置布局、inset 不平移 `LayoutBox`，元数据含静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/ 父 content-box 钳制 CB / inset 解析 CB / 子树 `[start,end)` 记录区间；滚动期位移由宿主 scroll 层计算）
  *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
  *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
  *   - `getLayoutBox(node)` / `layoutOf(node)` → 最近一次成功布局的盒（未布局返回 `null`）；`layoutBoxes()` → 新鲜 `Map<node, LayoutBox>` 快照（key 集合与最近一次 `result.nodes` 完全一致）。查找顺序：先按对象身份直接命中 `result.nodes`（两个活对象共享同一 `nodeId` 也绝不混淆）；若实参是节点形态对象（带 `nodeType`/`tag`/`children`/`record`/`style` 等）但未在 `result.nodes` 中，返回 `null`（已脱离当前树或从未参与本趟布局的节点绝不顶替同 `nodeId` 的其他节点）；纯 `nodeId` 标识（整数实参或裸 `{ nodeId }` 对象）在当前 pass 内 `nodeId` 唯一时解析到对应节点（`nodeId` 重复时返回 `null`）。别名对象与历史节点不会混入 `layoutBoxes()` 的 key。
  *   - `invalidateCache()`：清缓存并回退到「未布局」状态（`getLayoutBox` 返回 `null`、`layoutBoxes()` 为空 Map），下次 `layoutTree` 必定重跑。
- *   - 结果缓存（M1044）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖全部 80 字 StyleRecord（`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取）、文本（`text`/`textContent`/`data`/`nodeValue`）、js-layout 读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、`TRANSFORM_REF` 引用的侧表条目值快照。各 hook 在 miss 布局时按 `js-layout` **实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
- *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses, cacheHits, cacheMisses, dirtyForced }`（`layoutPasses` 为底层 JS 引擎真实布局趟数，缓存命中不增长）
+ *   - 结果缓存（M1044）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖全部 80 字 StyleRecord（`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取）、文本（`text`/`textContent`/`data`/`nodeValue`）、布局引擎读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、`TRANSFORM_REF` 引用的侧表条目值快照。各 hook 在 miss 布局时按 `rust` 引擎**实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
+ *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses, cacheHits, cacheMisses, dirtyForced }`（`layoutPasses` 为底层 Rust 引擎真实布局趟数，缓存命中不增长）
  *   - `resetStats()`（清零统计计数，不清布局缓存；`invalidateCache()` 才清缓存）
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
- *   - `source`（'js'）
+ *   - `source`（'wasm'）
  *
  * `getStyleRecord(node)` 优先于同义别名 `styleOf(node)`（runtime 注入名），两者都可作为
  * 引擎级默认或单次调用参数；都缺省时默认样式源探查节点字段 `styleRecord`>`record`>`style`
@@ -168,7 +164,7 @@ export function createWasmLayoutAdapter(options = {}) {
  * `measureTextRun({ text, style, record, maxWidth?, availableWidth? })` 在行内格式化时收到包含块
  * content 宽度（`maxWidth` 与 `availableWidth` 同值）；返回 `{ width, height, lines? }`。
  * `getMarginAuto(node)` 可返回对象 / 数组 / 字符串（CSS 简写或边名列表）/ 布尔 `true` 以标记
- * auto margin；也可由 StyleRecord 的 NaN margin 槽位或 style 字符串字段提供（见 js-layout.mjs）。
+ * auto margin；也可由 StyleRecord 的 NaN margin 槽位或 style 字符串字段提供（见 rust-layout.mjs）。
  * 伪元素回调 `getPseudoStyle(originNode, '::before'|'::after')` 返回伪元素 StyleRecord（或
  * `{ style, content?, marginAuto? }` 描述对象）；`getPseudoBox` 为同一契约别名（优先于 getPseudoStyle）；
  * `getPseudoContent(originNode, pseudo)` 返回 CSS content / 原始文本 / `{ content | text }`。伪元素盒
@@ -176,14 +172,14 @@ export function createWasmLayoutAdapter(options = {}) {
  * Map 且节点布局与旧行为一致。`measureTextRun`、`getMarginAuto`、`getVerticalAlign`、`getPseudoStyle`、`getPseudoBox`、
  * `getPseudoContent` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
  * `getVerticalAlign(node)` 返回 `baseline|top|middle|bottom|text-top|text-bottom`
- * 字符串（M658 旁路通道，未声明/空串偏移为 0，显式 `baseline` 对齐行基线），也可由 style 字符串字段给出（见 js-layout.mjs）。
+ * 字符串（M658 旁路通道，未声明/空串偏移为 0，显式 `baseline` 对齐行基线），也可由 style 字符串字段给出（见 rust-layout.mjs）。
  * `getAspectRatio(node)` 返回 CSS `aspect-ratio` 声明（M813 旁路通道，`16 / 9` / `2` / 数字 /
  * 描述对象，或 style 字符串字段 `aspectRatio`/`aspect-ratio`）；`getIntrinsicSize(node)` 返回替换元素
  * 固有尺寸 `{ width, height }`（或节点 `naturalWidth`/`naturalHeight`）。两者均可作为引擎级默认。
  * `getTableStyle(node)` 返回表格五属性（M868 旁路通道，`{ tableLayout, borderCollapse,
  * borderSpacing, captionSide, emptyCells }`，M858 side-record 契约）；`getTableSpan(node)`
  * 返回 `{ colspan|colSpan, rowspan|rowSpan }` 或 `[colspan, rowspan]`；两者也可经 style
- * 字符串字段给出（见 js-layout.mjs）。两者均可作为引擎级默认，被单次调用参数覆盖。
+ * 字符串字段给出（见 rust-layout.mjs）。两者均可作为引擎级默认，被单次调用参数覆盖。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -743,11 +739,11 @@ export function createLayoutEngine(options = {}) {
       if (cached.transformVals[i] !== fresh.transformVals[i]) return false;
     }
 
-    // Hook comparison via recorded calls (only what js-layout actually asked):
+    // Hook comparison via recorded calls (only what the layout engine actually asked):
     // - same fn reference → skip replay (caller uses dirtyNodes for closure state);
     // - different fn reference (assembly/runtime per-call wrapper closures) →
     //   replay the exact recorded argument tuples and compare return values.
-    // No hook is ever invoked here that js-layout did not invoke in the pass.
+    // No hook is ever invoked here that the layout engine did not invoke in the pass.
     if (cached.pseudoEnabled !== fresh.pseudoEnabled) return false;
     const recorded = cached.hookCalls;
     if (recorded) {
@@ -819,7 +815,7 @@ export function createLayoutEngine(options = {}) {
     return true;
   }
 
-  // Wrap only the hooks that exist (never introduce a hook that js-layout
+  // Wrap only the hooks that exist (never introduce a hook that the engine
   // would treat as present when it was absent — e.g. getGridStyle / pseudoEnabled).
   function buildRecordingOptions(co, recordedHooks) {
     const passOpts = Object.assign({}, co);
@@ -929,7 +925,7 @@ export function createLayoutEngine(options = {}) {
     const passOpts = buildRecordingOptions(co, recordedHooks);
     // M1308: backfill an engine-level viewport default so per-call omissions
     // lay out (and fingerprint) against the live engine viewport instead of
-    // throwing in js-layout's enforceViewport. Per-call viewport always wins.
+    // throwing on a missing viewport. Per-call viewport always wins.
     if (!passOpts.viewport || typeof passOpts.viewport !== 'object') {
       const engineVp = safeGet(opts, 'viewport');
       if (engineVp && typeof engineVp === 'object') passOpts.viewport = engineVp;

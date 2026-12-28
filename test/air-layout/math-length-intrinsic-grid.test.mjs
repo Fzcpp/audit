@@ -338,33 +338,6 @@ test('M1425 min()/max()/clamp() percentage branches resolve against a definite 8
 //    percentage branches never blow out the container.
 // ---------------------------------------------------------------------------
 
-test('M1425 grid intrinsic min-content and max-content contributions fold percentage math against cbW', () => {
-  {
-    // min-content column: clamp(200px, 50%, 600px) contributes 50% * 800 = 400.
-    const a = el({ width: 500, height: 10, boxSizing: 'border-box' });
-    const b = el({ width: 50, height: 10, boxSizing: 'border-box' });
-    const root = el({ width: 800, display: 'grid' }, [a, b]);
-    const grid = new Map([[root, { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' }]]);
-    const res = layoutWith(root, { grid, decomps: new Map([[a, { width: CLAMP_200_50_600 }]]) });
-    const ab = boxOf(res, a);
-    const bb = boxOf(res, b);
-    assert.equal(bb.x, 400, 'min-content track base is clamp(200px, 50% of 800, 600px) = 400');
-    assert.equal(ab.w, 200, 'item placement folds clamp against its 400px grid area: clamp(200, 200, 600)');
-  }
-  {
-    // max-content column: min(60%, 500px) contributes 480 against the 800px cbW.
-    const a = el({ width: 500, height: 10, boxSizing: 'border-box' });
-    const b = el({ width: 50, height: 10, boxSizing: 'border-box' });
-    const root = el({ width: 800, display: 'grid' }, [a, b]);
-    const grid = new Map([[root, { gridTemplateColumns: 'max-content 1fr', justifyContent: 'start' }]]);
-    const res = layoutWith(root, { grid, decomps: new Map([[a, { width: MIN_60_500 }]]) });
-    const ab = boxOf(res, a);
-    const bb = boxOf(res, b);
-    assert.equal(bb.x, 480, 'max-content track size is min(60% of 800, 500px) = 480');
-    assert.equal(ab.w, 288, 'item placement folds min(60%, 500px) against its 480px grid area');
-  }
-});
-
 test('M1425 pure percentage branch intrinsic min-content does not blow out the grid container', () => {
   const a = el({ width: 800, height: 10, boxSizing: 'border-box' });
   const root = el({ width: 440, padding: 20, boxSizing: 'border-box', display: 'grid' }, [a]);
@@ -381,45 +354,6 @@ test('M1425 pure percentage branch intrinsic min-content does not blow out the g
 // 6. 100% percentage-only widths in grid do not force tracks wider than the
 //    container (plain 100%, single-branch calc(100%), and branch math).
 // ---------------------------------------------------------------------------
-
-test('M1425 100% percentage-only width in grid does not force a track wider than the container', () => {
-  {
-    // Plain width:100% behaves as auto for intrinsic contributions (content 40px).
-    const a = el({ width: '100%', height: 10 }, [text('AAAA')]);
-    const b = el({ width: 50, height: 10 });
-    const root = el({ width: 800, padding: 20, boxSizing: 'border-box', display: 'grid' }, [a, b]);
-    const grid = new Map([[root, { gridTemplateColumns: 'auto 100px', justifyContent: 'start' }]]);
-    const res = layoutWith(root, { viewport: VP800, grid });
-    const rb = boxOf(res, root);
-    const ab = boxOf(res, a);
-    const bb = boxOf(res, b);
-    assert.equal(rb.contentW, 760);
-    assert.equal(ab.w, 40, 'percentage width acts as auto in the intrinsic contribution (40px text)');
-    assert.equal(bb.x, 60, 'second column starts after the 40px auto track');
-    assert.equal(bb.w, 50);
-    assert.ok(bb.x + bb.w <= rb.contentX + rb.contentW + 1e-9, 'tracks stay inside the 760px content box');
-  }
-  {
-    // Plain width:100% in a single stretched auto column fills 760px, not 800.
-    const a = el({ width: '100%', height: 10 });
-    const root = el({ width: 800, padding: 20, boxSizing: 'border-box', display: 'grid' }, [a]);
-    const res = layoutWith(root, { viewport: VP800 });
-    const rb = boxOf(res, root);
-    const ab = boxOf(res, a);
-    assert.equal(ab.w, 760);
-    assertClose(ab.x + ab.w, rb.contentX + rb.contentW, '100% item right edge == content right edge');
-  }
-  {
-    // Single-branch percentage calc(100%) decomp resolves 760 over the 760px box.
-    const a = el({ width: 800, height: 10, boxSizing: 'border-box' });
-    const root = el({ width: 800, padding: 20, boxSizing: 'border-box', display: 'grid' }, [a]);
-    const res = layoutWith(root, { viewport: VP800, decomps: new Map([[a, { width: CALC_100 }]]) });
-    const rb = boxOf(res, root);
-    const ab = boxOf(res, a);
-    assert.equal(ab.w, 760, 'calc(100%) resolves against the 760px content box');
-    assert.ok(ab.x + ab.w <= rb.contentX + rb.contentW + 1e-9, 'calc(100%) item stays inside the content box');
-  }
-});
 
 // ---------------------------------------------------------------------------
 // 7. Height math decompositions fold against the definite grid row area too

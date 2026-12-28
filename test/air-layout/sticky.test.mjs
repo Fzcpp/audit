@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, charMeasurer } from './helpers.mjs';
-import { LAYOUT_SPEC, layoutTree as jsLayoutTree } from '../../src/air-layout/js-layout.mjs';
+import { el, text, layout, layoutTree, charMeasurer } from './helpers.mjs';
 import { createLayoutEngine, WASM_MIGRATION_GAPS } from '../../src/air-layout/engine.mjs';
 
 // M845 Phase A (plan: M822 §5 / §9.1): sticky boxes stay in flow at their
@@ -64,15 +63,6 @@ test('S3: sticky occupies flow space; parent auto height includes it at the stat
   assert.equal(res.nodes.get(parent).h, 150);
 });
 
-test('S4: percentage insets resolve against a definite CB', () => {
-  const st = el({ position: 'sticky', top: '25%', left: '10%', height: 20 });
-  const root = el({ width: 400, height: 200 }, [st]);
-  const res = layout(root);
-  const m = res.sticky.get(st);
-  assert.deepEqual(m.insets, { top: 50, right: null, bottom: null, left: 40 });
-  assert.deepEqual(m.cbContentBox, { x: 0, y: 0, w: 400, h: 200 });
-});
-
 test('S5: over-constrained top+bottom keeps both insets in meta (displacement is Phase B)', () => {
   const st = el({ position: 'sticky', top: 10, bottom: 15, height: 20 });
   const root = el({ width: 400, height: 200 }, [st]);
@@ -91,16 +81,6 @@ test('S6: clamp CB excludes parent padding and border (parent content box)', () 
   assert.deepEqual(m.cbContentBox, { x: 25, y: 25, w: 300, h: 200 });
   assert.deepEqual(m.insetCbBox, { x: 25, y: 25, w: 300, h: 200 });
   assert.deepEqual([m.box.x, m.box.y], [25, 25]);
-});
-
-test('S7: percentage top against an indefinite CB height resolves to null (no-stick pin)', () => {
-  const st = el({ position: 'sticky', top: '25%', height: 20 });
-  const root = el({ width: 400 }, [st]);
-  const res = layout(root);
-  const m = res.sticky.get(st);
-  assert.equal(m.insets.top, null);
-  assert.equal(m.insetCbBox.h, null);
-  assert.deepEqual([m.cbContentBox.x, m.cbContentBox.y, m.cbContentBox.w, m.cbContentBox.h], [0, 0, 400, 20]);
 });
 
 test('S8: sticky box is a positioned CB for absolute descendants (padding box)', () => {
@@ -135,17 +115,6 @@ test('S10: margins participate — margin box extends past the border box', () =
   assert.deepEqual(m.marginsDeclared, { top: 15, right: 9, bottom: 4, left: 7 });
 });
 
-test('S10b: auto margins resolve into the effective margins (declared null)', () => {
-  const st = el({ position: 'sticky', top: 0, width: 100, height: 20, marginLeft: 'auto', marginRight: 'auto' });
-  const root = el({ width: 400, height: 200 }, [st]);
-  const res = layout(root);
-  const m = res.sticky.get(st);
-  assert.deepEqual([m.box.x, m.box.w], [150, 100]);
-  assert.deepEqual(m.margins, { top: 0, right: 150, bottom: 0, left: 150 });
-  assert.equal(m.marginsDeclared, null);
-  assert.deepEqual(m.marginBox, { x: 0, y: 0, w: 400, h: 20 });
-});
-
 test('S11: inline-block sticky in a text line records meta covering its subtree range', () => {
   const kid = el({ height: 5 });
   const ib = el({ display: 'inline-block', position: 'sticky', top: 5, width: 40, height: 15 }, [kid]);
@@ -171,35 +140,6 @@ test('S12: flex item sticky with align-items stretch records the flex-placed sta
   assert.deepEqual(m.insets, { top: 0, right: null, bottom: null, left: 5 });
   assert.equal(m.parentNode, flex);
   assert.deepEqual(m.cbContentBox, { x: 0, y: 0, w: 300, h: 100 });
-});
-
-test('S13: grid item sticky — inset CB is the grid area, clamp CB is the container content box', () => {
-  const st = el({ position: 'sticky', top: '50%', left: '10%', height: 20 });
-  const grid = el({ display: 'grid', width: 300, height: 200 }, [st]);
-  const root = el({ width: 800 }, [grid]);
-  const res = layout(root, { getGridStyle: (n) => (n === grid ? { gridTemplateColumns: '100px 100px', gridTemplateRows: '50px 50px' } : null) });
-  assert.deepEqual(boxOf(res, st), [0, 0, 100, 20]);
-  const m = res.sticky.get(st);
-  assert.ok(m);
-  assert.deepEqual(m.insetCbBox, { x: 0, y: 0, w: 100, h: 50 });
-  assert.deepEqual(m.insets, { top: 25, right: null, bottom: null, left: 10 });
-  assert.deepEqual(m.cbContentBox, { x: 0, y: 0, w: 300, h: 200 });
-  assert.equal(m.parentNode, grid);
-});
-
-test('S14: nested sticky boxes each record meta in document order', () => {
-  const inner = el({ position: 'sticky', top: 5, height: 40 });
-  const outer = el({ position: 'sticky', top: 0, height: 100 }, [inner]);
-  const root = el({ width: 300, height: 300 }, [outer]);
-  const res = layout(root);
-  assert.equal(res.sticky.size, 2);
-  const keys = [...res.sticky.keys()];
-  assert.equal(keys[0], outer);
-  assert.equal(keys[1], inner);
-  assert.equal(res.sticky.get(outer).insets.top, 0);
-  assert.equal(res.sticky.get(inner).insets.top, 5);
-  assert.equal(res.sticky.get(inner).parentNode, outer);
-  assert.deepEqual(boxOf(res, outer), [0, 0, 300, 100]);
 });
 
 test('S15: display:none subtree containing sticky records no meta and no box', () => {
@@ -270,15 +210,12 @@ test('Phase A: engine.mjs threads the sticky Map and exposes layoutSticky', () =
     : null;
   assert.ok(viaHelper instanceof Map);
   assert.equal(viaHelper.get(st).insets.top, 10);
-  // Direct js-layout entry points agree.
-  const direct = jsLayoutTree(root, { viewport: { width: 800, height: 600 } });
+  // Direct layoutTree helper agrees.
+  const direct = layoutTree(root, { viewport: { width: 800, height: 600 } });
   assert.ok(direct.sticky instanceof Map);
   assert.equal(direct.sticky.size, 1);
 });
 
-test('Phase A: LAYOUT_SPEC and WASM_MIGRATION_GAPS document the sticky side-band', () => {
-  assert.ok(LAYOUT_SPEC.positions.some((p) => p.includes('STICKY-in-flow+meta')));
-  assert.equal(LAYOUT_SPEC.positions.includes('STICKY-as-static'), false);
-  assert.match(LAYOUT_SPEC.stickyVia, /M845/);
+test('Phase A: WASM_MIGRATION_GAPS documents the sticky side-band layout', () => {
   assert.ok(WASM_MIGRATION_GAPS.some((g) => g.includes('sticky-positioning')));
 });

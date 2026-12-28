@@ -80,7 +80,7 @@ import {
   glyphSlotIndex,
   resolveNativeGlyphPlan,
 } from '../../prototypes/mountir/text-atlas.mjs';
-import { resolveOwnRustAssets } from '../mountir/run-mountir.mjs';
+import { resolveOwnRustAssets } from '../mountir/own-rust-assets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');

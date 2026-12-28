@@ -3,8 +3,7 @@
 // 映射规则（与仓库目录同名对应 + 内核/ crate 的显式规则，无额外配置表）：
 // - src/<name>/**、tools/<name>/**  ->  test/<name>/*.test.mjs
 // - test/<name>/**                  ->  test/<name>/*.test.mjs
-// - kernel/**                       ->  test/kernel/*.test.mjs（Rust 内核的 JS 会话层 kernel/session.mjs）
-// - crates/audit-font-shaper/**     ->  test/font-shaper-rs/*.test.mjs
+// - crates/audit-font-shaper/**     ->  test/air-font/*.test.mjs（canonical air-font 绑定测试）
 // - crates/audit-layout-kernel/** 与其余 crates/**
 //                                   ->  test/kernel/*.test.mjs + test/air-layout/*.test.mjs
 //                                      （真实布局/会话测试；不走 smoke 兜底，确保 Rust 内核改动有实质测试覆盖）
@@ -53,10 +52,8 @@ export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
     let candidateNames = null;
     if ((head === 'src' || head === 'tools' || head === 'test') && second) {
       candidateNames = [second];
-    } else if (head === 'kernel') {
-      candidateNames = ['kernel'];
     } else if (head === 'crates' && second === 'audit-font-shaper') {
-      candidateNames = ['font-shaper-rs'];
+      candidateNames = ['air-font'];
     } else if (head === 'crates') {
       candidateNames = ['kernel', 'air-layout'];
     }

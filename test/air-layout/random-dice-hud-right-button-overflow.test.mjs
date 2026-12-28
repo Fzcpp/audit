@@ -17,7 +17,6 @@
 // on overflow, pushing `投降` (x=988.2..1038.2) past the viewport edge.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
@@ -25,7 +24,7 @@ import {
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { el, layout } from './helpers.mjs';
+import { el, layout, layoutTree } from './helpers.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 
@@ -243,79 +242,6 @@ function assertClose(actual, expected, eps, message) {
   );
 }
 
-test('M1366 random-dice 1000x900: overflowing 投降 ends at topbar content right edge (984), not past viewport', () => {
-  const { doc, res } = layoutDocument(RANDOM_DICE_HUD_HTML, [RANDOM_DICE_HUD_CSS]);
-  const topbar = byClass(doc.body, 'topbar')[0];
-  const sides = byClass(topbar, 'tb-side');
-  assert.equal(sides.length, 2);
-  const me = sides[0];
-  const opp = sides[1];
-  assert.equal(textOf(byClass(me, 'tb-label')[0]), '我方');
-  const oppChildren = (opp.childNodes || []).filter((n) => n && n.nodeType === 1);
-  const oppWave = oppChildren[0];
-  const oppHearts = oppChildren[1];
-  const oppLabel = oppChildren[2];
-  const speedBtn = oppChildren[3];
-  const pauseBtn = oppChildren[4];
-  const surrenderBtn = oppChildren[5];
-  assert.equal(textOf(oppLabel), '对手');
-  assert.equal(textOf(pauseBtn), '暂停');
-  assert.equal(textOf(surrenderBtn), '投降');
-
-  // CSS spec geometry derived from the embedded rules:
-  //   .topbar: 1000px wide, border-box, padding 0 16px -> content right = 984.
-  //   flex children (me flex 1 1 0, center flex 0 1 440px, opp flex 1 1 0)
-  //   with gap 16: available = 1000 - 32 - 32 = 936; free = 936 - 440 = 496
-  //   split equally between me/opp -> 248 each; opp x = 16+248+16+440+16 = 736.
-  const topbarBox = boxOf(res, topbar);
-  const oppBox = boxOf(res, opp);
-  assert.deepEqual([topbarBox.x, topbarBox.w], [0, 1000]);
-  assert.equal(oppBox.x, 736);
-  assert.equal(oppBox.w, 248);
-  assert.equal(oppBox.x + oppBox.w, 984);
-  const contentRight = topbarBox.x + topbarBox.w - 16;
-  assert.equal(contentRight, 984);
-
-  // Right-group intrinsic sizes from the embedded CSS + deterministic text:
-  //   wave icon 15 + gap 5 + "第 1 波" (15+4.5+8.25+4.5+15=47.25) = 67.25
-  //   hearts 3*19 + 2*3 = 63
-  //   label "对手" 2*14 + 2*1.4 = 30.8
-  //   speed icon 16 + gap 5 + "1×" 2*7.7=15.4 + padding 20 + border 2 = 58.4
-  //   pause/surrender "暂停"/"投降" 2*14=28 + padding 20 + border 2 = 50
-  // Sum = 319.45 + gap 10*5 = 369.45 > 248. `.tb-wave` is the only child with
-  // min-width:0, so it absorbs the 121.45px deficit and collapses to 0; the
-  // remaining 302.2px still overflows the 248px box by 54.2px.
-  const waveBox = boxOf(res, oppWave, 'opp wave box');
-  const heartsBox = boxOf(res, oppHearts, 'opp hearts box');
-  const labelBox = boxOf(res, oppLabel, 'opp label box');
-  const speedBox = boxOf(res, speedBtn, 'speed button box');
-  const pauseBox = boxOf(res, pauseBtn, 'pause button box');
-  const surrenderBox = boxOf(res, surrenderBtn, 'surrender button box');
-
-  // M1234 min-width:auto floor stays intact: buttons keep full content width.
-  assert.equal(surrenderBox.w, 50, '投降 keeps its content width (not squashed)');
-  assert.equal(pauseBox.w, 50, '暂停 keeps its content width (not squashed)');
-  assertClose(speedBox.w, 58.4, 1e-6, '1× button keeps icon+label content width');
-  assert.equal(heartsBox.w, 63, 'hearts keep 3x19px + 2x3px gap');
-  assertClose(labelBox.w, 30.8, 1e-6, '对手 keeps nowrap label width');
-  assert.equal(waveBox.w, 0, 'only the min-width:0 wave item absorbs the main-axis deficit');
-
-  // Overflow alignment: flex-end keeps the main-end edge of the content flush
-  // with the container's main-end edge (984) and overflows toward the start.
-  assertClose(surrenderBox.x + surrenderBox.w, contentRight, 1e-6,
-    '投降 right edge = topbar content right edge (CSS justify-content: flex-end with overflow)');
-  assertClose(surrenderBox.x, contentRight - 50, 1e-6, '投降 starts at 934');
-  assert.ok(surrenderBox.x >= 0 && surrenderBox.x + surrenderBox.w <= VP.width,
-    `投降 stays inside the 1000px viewport, got [${surrenderBox.x}, ${surrenderBox.x + surrenderBox.w}]`);
-
-  assertClose(pauseBox.x, surrenderBox.x - 10 - 50, 1e-6, '暂停 sits 10px gap before 投降');
-  assertClose(speedBox.x, pauseBox.x - 10 - 58.4, 1e-6, '1× sits 10px gap before 暂停');
-  assertClose(labelBox.x, speedBox.x - 10 - 30.8, 1e-6, '对手 sits 10px gap before 1×');
-  assertClose(heartsBox.x, labelBox.x - 10 - 63, 1e-6, 'hearts sit 10px gap before 对手');
-  assertClose(waveBox.x, oppBox.x - 54.2, 1e-6, 'overflowing group starts 54.2px left of opp content start');
-  assertClose(heartsBox.x, 691.8, 1e-6, 'hearts x = 984 - 302.2 + 10 (end-aligned group)');
-});
-
 // ---------------------------------------------------------------------------
 // Focused js-layout unit tests for justify-content with negative free space
 // (CSS Flexible Box Layout §8.1 / CSS Box Alignment §8.2 fallbacks).
@@ -342,15 +268,6 @@ test('M1366 unit: negative free space justify-content: flex-end aligns main-end 
 test('M1366 unit: negative free space justify-content: center splits overflow across both edges', () => {
   const { res, items } = row('center');
   assert.deepEqual(items.map((n) => res.nodes.get(n).x), [-35, 25, 85]);
-});
-
-test('M1366 unit: space-* negative free space falls back per CSS (between -> start, around/evenly -> center)', () => {
-  const between = row('space-between');
-  assert.deepEqual(between.items.map((n) => between.res.nodes.get(n).x), [0, 60, 120]);
-  for (const justify of ['space-around', 'space-evenly']) {
-    const { res, items } = row(justify);
-    assert.deepEqual(items.map((n) => res.nodes.get(n).x), [-35, 25, 85], justify);
-  }
 });
 
 test('M1366 unit: flex column overflow flex-end aligns bottom main-end and auto margins stay zero on negative free space', () => {

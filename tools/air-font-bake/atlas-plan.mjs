@@ -30,13 +30,23 @@
  */
 
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
-import {
-  loadFontShaper,
-  GlyphBBoxError,
-  GLYPH_BBOX_NO_GLYPH,
-  GLYPH_BBOX_NO_OUTLINE,
-} from '../../src/font-shaper-rs/index.mjs';
+import { createFontShaperAsync } from '../../src/air-font/font-shaper.mjs';
 import { normalizeCharset } from './charset.mjs';
+
+const GLYPH_BBOX_OK = 0;
+const GLYPH_BBOX_NO_GLYPH = 2;
+const GLYPH_BBOX_NO_OUTLINE = 3;
+
+function readGlyphBBox(shaper, codePoint) {
+  const wasm = shaper.exports;
+  const fn = wasm.fs_glyph_bbox;
+  if (typeof fn !== 'function') return { missingExport: true };
+  const status = fn.call(wasm, codePoint >>> 0) | 0;
+  if (status !== GLYPH_BBOX_OK) return { status };
+  const outPtr = wasm.fs_output_ptr() >>> 0;
+  const view = new Float32Array(wasm.memory.buffer, outPtr, 4);
+  return { status, bbox: { xMin: view[0], yMin: view[1], xMax: view[2], yMax: view[3] } };
+}
 
 export const ATLAS_PLAN_SCHEMA = 'air-font-bake/atlas-plan/1';
 export const PHASE_COUNT = 4;
@@ -195,7 +205,7 @@ export async function planGlyphAtlas(options = {}) {
 
   let shaper;
   try {
-    shaper = await loadFontShaper(wasmBytes);
+    shaper = await createFontShaperAsync({ wasmBytes });
   } catch (err) {
     throw new AtlasPlanError(
       `failed to instantiate font shaper wasm: ${err && err.message ? err.message : String(err)}`,
@@ -203,7 +213,7 @@ export async function planGlyphAtlas(options = {}) {
       { cause: err },
     );
   }
-  if (!shaper.supportsGlyphBoundingBox) {
+  if (typeof shaper.exports.fs_glyph_bbox !== 'function') {
     throw new AtlasPlanError(
       'font shaper wasm does not export fs_glyph_bbox (glyph ink bounding box)',
       ATLAS_PLAN_ERROR.WASM_MISSING_GLYPH_BBOX,
@@ -245,38 +255,31 @@ export async function planGlyphAtlas(options = {}) {
     let bbox = null;
     let hasOutline = false;
     let bboxResolved = false;
-    try {
-      const rawBbox = shaper.glyphBoundingBox(cp);
-      if (rawBbox === null) {
-        throw new AtlasPlanError(
-          'font shaper wasm does not export fs_glyph_bbox (glyph ink bounding box)',
-          ATLAS_PLAN_ERROR.WASM_MISSING_GLYPH_BBOX,
-          { codePoint: cp },
-        );
-      }
-      bbox = rawBbox;
+    const bboxAttempt = readGlyphBBox(shaper, cp);
+    if (bboxAttempt.missingExport) {
+      throw new AtlasPlanError(
+        'font shaper wasm does not export fs_glyph_bbox (glyph ink bounding box)',
+        ATLAS_PLAN_ERROR.WASM_MISSING_GLYPH_BBOX,
+        { codePoint: cp },
+      );
+    }
+    if (bboxAttempt.status === GLYPH_BBOX_OK) {
+      bbox = bboxAttempt.bbox;
       hasOutline = true;
       bboxResolved = true;
-    } catch (err) {
-      if (err instanceof AtlasPlanError) throw err;
-      if (err instanceof GlyphBBoxError && err.statusCode === GLYPH_BBOX_NO_GLYPH) {
-        missingCodePoints.push(cp);
-        continue;
-      }
-      if (err instanceof GlyphBBoxError && err.statusCode === GLYPH_BBOX_NO_OUTLINE) {
-        bbox = null;
-        hasOutline = false;
-        bboxResolved = true;
-      } else if (err instanceof RangeError) {
-        missingCodePoints.push(cp);
-        continue;
-      } else {
-        throw new AtlasPlanError(
-          `fs_glyph_bbox failed for U+${cp.toString(16).toUpperCase().padStart(4, '0')}: ${err && err.message ? err.message : String(err)}`,
-          ATLAS_PLAN_ERROR.SHAPER_ERROR,
-          { codePoint: cp, cause: err },
-        );
-      }
+    } else if (bboxAttempt.status === GLYPH_BBOX_NO_GLYPH) {
+      missingCodePoints.push(cp);
+      continue;
+    } else if (bboxAttempt.status === GLYPH_BBOX_NO_OUTLINE) {
+      bbox = null;
+      hasOutline = false;
+      bboxResolved = true;
+    } else {
+      throw new AtlasPlanError(
+        `fs_glyph_bbox failed for U+${cp.toString(16).toUpperCase().padStart(4, '0')}: status ${bboxAttempt.status}`,
+        ATLAS_PLAN_ERROR.SHAPER_ERROR,
+        { codePoint: cp },
+      );
     }
     if (!bboxResolved) {
       throw new AtlasPlanError(
@@ -288,7 +291,7 @@ export async function planGlyphAtlas(options = {}) {
 
     let advanceDevice = 0;
     try {
-      advanceDevice = Number(shaper.getAdvance(cp));
+      advanceDevice = Number(shaper.getAdvance(face, cp));
     } catch (err) {
       throw new AtlasPlanError(
         `fs_advance_of failed for U+${cp.toString(16).toUpperCase().padStart(4, '0')}`,
@@ -404,7 +407,7 @@ export async function planGlyphAtlas(options = {}) {
   }));
 
   const ascentDevicePx = face.ascenderPx;
-  const descentDevicePx = -face.descenderPx;
+  const descentDevicePx = Math.abs(face.descenderPx);
   const lineHeightDevicePx = face.lineHeightPx;
 
   const manifest = {

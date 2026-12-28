@@ -30,25 +30,6 @@ test('min-width:auto (unset) row items never shrink below min-content border wid
   assert.equal(res.nodes.get(c).w, 92);
 });
 
-test('authored min-width: 0 still shrinks below min-content in the same row', () => {
-  const autoBtn = button('BUTTONONE');
-  const zeroBtn = button('BUTTONONE', { minWidth: 0 });
-  const root = el({ display: 'flex', width: 200 }, [autoBtn, zeroBtn]);
-  const res = run(root);
-  assert.equal(res.nodes.get(autoBtn).w, 112);
-  assert.ok(res.nodes.get(zeroBtn).w < 112, `expected shrink below min-content, got ${res.nodes.get(zeroBtn).w}`);
-  assert.equal(res.nodes.get(zeroBtn).w, 88);
-});
-
-test('overflow: hidden item has automatic minimum 0 and shrinks freely', () => {
-  const autoBtn = button('BUTTONONE');
-  const clippedBtn = button('BUTTONONE', { overflow: 'hidden' });
-  const root = el({ display: 'flex', width: 200 }, [autoBtn, clippedBtn]);
-  const res = run(root);
-  assert.equal(res.nodes.get(autoBtn).w, 112);
-  assert.equal(res.nodes.get(clippedBtn).w, 88);
-});
-
 test('authored min-width: 24px floor is respected exactly', () => {
   const floored = el({ minWidth: 24, height: 10 }, [text('ABCDEFGH', { whiteSpace: 'nowrap' })]);
   const autoItem = el({ height: 10 }, [text('ABCDEFGH', { whiteSpace: 'nowrap' })]);

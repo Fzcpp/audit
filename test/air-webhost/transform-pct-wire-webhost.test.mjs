@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAirWebHost, createComputedStyleService } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { layoutTree } from '../air-layout/helpers.mjs';
 import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
 import { STYLE_U32, writeStyleU32, createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
 

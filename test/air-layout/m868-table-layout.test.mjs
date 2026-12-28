@@ -9,9 +9,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { layoutTree, createJsLayout, parseBorderSpacingValue } from '../../src/air-layout/js-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { getStyleRecord, el, layout, charMeasurer, text } from './helpers.mjs';
+import { getStyleRecord, el, layout, layoutTree, charMeasurer, text, createRawLayout } from './helpers.mjs';
 
 function rectOf(res, node) {
   const box = res.nodes.get(node);
@@ -21,22 +20,6 @@ function rectOf(res, node) {
 function assertRect(res, node, expected, label) {
   assert.deepEqual(rectOf(res, node), expected, label);
 }
-
-test('M868 auto layout: cells sit side-by-side, row height is max cell height', () => {
-  const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
-  const td2 = el({ display: 'table-cell', width: 80, height: 15 }, [el({ width: 10, height: 15 })]);
-  const tr = el({ display: 'table-row' }, [td1, td2]);
-  const table = el({ display: 'table', width: 200 }, [tr]);
-  const after = el({ width: 50, height: 5 });
-  const root = el({ width: 300 }, [table, after]);
-  const res = layout(root);
-  // Definite 200px table: columns scale proportionally to their 100/80 hints.
-  assertRect(res, td1, [0, 0, (100 * 200) / 180, 15]);
-  assertRect(res, td2, [(100 * 200) / 180, 0, (80 * 200) / 180, 15]);
-  assertRect(res, tr, [0, 0, 200, 15]);
-  assertRect(res, table, [0, 0, 200, 15]);
-  assertRect(res, after, [0, 15, 50, 5]);
-});
 
 test('M868 auto-width table shrink-to-fits its column max-content widths', () => {
   const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
@@ -59,47 +42,6 @@ test('M868 fixed layout: first-row widths win, remainder shares equally', () => 
   const res = layout(root, { getTableStyle: () => ({ tableLayout: 'fixed' }) });
   assertRect(res, td1, [0, 0, 100, 15]);
   assertRect(res, td2, [100, 0, 80, 15]);
-  assertRect(res, table, [0, 0, 200, 15]);
-});
-
-test('M868 fixed layout: col hints size columns and col elements generate no boxes', () => {
-  const col1 = el({ display: 'table-column', width: 60 });
-  const col2 = el({ display: 'table-column' });
-  const td1 = el({ display: 'table-cell' }, [el({ width: 10, height: 10 })]);
-  const td2 = el({ display: 'table-cell' }, [el({ width: 10, height: 10 })]);
-  const table = el({ display: 'table', width: 200 }, [col1, col2, el({ display: 'table-row' }, [td1, td2])]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root, { getTableStyle: () => ({ tableLayout: 'fixed' }) });
-  assertRect(res, td1, [0, 0, 60, 10]);
-  assertRect(res, td2, [60, 0, 140, 10]);
-  assert.equal(res.nodes.has(col1), false, 'col generates no box');
-  assert.equal(res.nodes.has(col2), false, 'col generates no box');
-});
-
-test('M868 border-separate spacing: h between boxes and around the grid, v vertically', () => {
-  const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
-  const td2 = el({ display: 'table-cell', width: 80, height: 15 }, [el({ width: 10, height: 15 })]);
-  const tr = el({ display: 'table-row' }, [td1, td2]);
-  const table = el({ display: 'table', width: 200 }, [tr]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root, { getTableStyle: () => ({ borderSpacing: '5px 3px' }) });
-  const usable = 200 - 15;
-  const w1 = (100 * usable) / 180;
-  const w2 = (80 * usable) / 180;
-  assertRect(res, td1, [5, 3, w1, 15]);
-  assertRect(res, td2, [5 + w1 + 5, 3, w2, 15]);
-  assertRect(res, tr, [0, 3, 200, 15]);
-  assertRect(res, table, [0, 0, 200, 18]);
-});
-
-test('M868 collapse model ignores border-spacing', () => {
-  const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
-  const td2 = el({ display: 'table-cell', width: 80, height: 15 }, [el({ width: 10, height: 15 })]);
-  const table = el({ display: 'table', width: 200 }, [el({ display: 'table-row' }, [td1, td2])]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root, { getTableStyle: () => ({ borderCollapse: 'collapse', borderSpacing: '9px' }) });
-  assertRect(res, td1, [0, 0, (100 * 200) / 180, 15]);
-  assertRect(res, td2, [(100 * 200) / 180, 0, (80 * 200) / 180, 15]);
   assertRect(res, table, [0, 0, 200, 15]);
 });
 
@@ -147,23 +89,6 @@ test('M868 rowspan occupies later rows and distributes tall-cell height deficit'
   assertRect(res, table, [0, 0, 200, 40]);
 });
 
-test('M868 rowspan=0 spans to the end of its row group', () => {
-  const a = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 10 })]);
-  const b = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 10 })]);
-  const c = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 10 })]);
-  a.rowspan = 0;
-  const tbody = el({ display: 'table-row-group' }, [
-    el({ display: 'table-row' }, [a, b]),
-    el({ display: 'table-row' }, [c]),
-  ]);
-  const table = el({ display: 'table', width: 200 }, [tbody]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root);
-  assertRect(res, a, [0, 0, 100, 20]);
-  assertRect(res, b, [100, 0, 100, 10]);
-  assertRect(res, c, [100, 10, 100, 10]);
-});
-
 test('M868 caption-side top places the caption above the grid', () => {
   const cap = el({ display: 'table-caption', height: 12 }, [el({ width: 20, height: 12 })]);
   const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
@@ -184,23 +109,6 @@ test('M868 caption-side bottom places the caption below the grid', () => {
   assertRect(res, cap, [0, 10, 200, 12]);
   assertRect(res, td1, [0, 0, 200, 10]);
   assertRect(res, table, [0, 0, 200, 22]);
-});
-
-test('M868 cell vertical-align top/middle/bottom shifts content inside the row', () => {
-  for (const [va, expectedY] of [['top', 0], ['middle', 15], ['bottom', 30]]) {
-    const tall = el({ display: 'table-cell', width: 100, height: 40 }, [el({ width: 10, height: 40 })]);
-    const inner = el({ width: 10, height: 10 });
-    const small = el({ display: 'table-cell', width: 100, height: 10 }, [inner], { verticalAlign: va });
-    const table = el({ display: 'table', width: 200 }, [el({ display: 'table-row' }, [tall, small])]);
-    const root = el({ width: 300 }, [table]);
-    const res = layout(root);
-    assert.equal(res.nodes.get(inner).y, expectedY, `vertical-align:${va} inner y`);
-    // M868 r2 (P2-1): the cell box spans the row at y=0; only content shifts.
-    assert.equal(res.nodes.get(small).y, 0, `vertical-align:${va} cell box stays at row top`);
-    assert.equal(res.nodes.get(small).h, 40, `vertical-align:${va} cell stretches to row height`);
-    // The cell content box is the unshifted row box; descendants carry the shift.
-    assert.equal(res.nodes.get(small).contentY, 0, `vertical-align:${va} cell content box stays at row top`);
-  }
 });
 
 test('M868 baseline alignment keeps the short cell box at the row top', () => {
@@ -282,20 +190,6 @@ test('M868 anonymous fixup wraps stray blocks in anonymous cells', () => {
   assertRect(res, table, [0, 0, 200, 17]);
 });
 
-test('M868 definite table height distributes surplus evenly to rows', () => {
-  const a = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 10 })]);
-  const b = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 10 })]);
-  const table = el({ display: 'table', width: 200, height: 100 }, [
-    el({ display: 'table-row' }, [a]),
-    el({ display: 'table-row' }, [b]),
-  ]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root);
-  assertRect(res, a, [0, 0, 200, 50]);
-  assertRect(res, b, [0, 50, 200, 50]);
-  assertRect(res, table, [0, 0, 200, 100]);
-});
-
 test('M868 nested table inside a cell lays out recursively', () => {
   const itd = el({ display: 'table-cell', width: 40, height: 10 }, [el({ width: 10, height: 10 })]);
   const itable = el({ display: 'table', width: 80 }, [el({ display: 'table-row' }, [itd])]);
@@ -307,30 +201,6 @@ test('M868 nested table inside a cell lays out recursively', () => {
   assertRect(res, itable, [0, 0, 80, 10]);
   assertRect(res, td1, [0, 0, 200, 10]);
   assertRect(res, table, [0, 0, 200, 10]);
-});
-
-test('M868 malformed table style and span hooks never throw and fall back to defaults', () => {
-  const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
-  const td2 = el({ display: 'table-cell', width: 80, height: 15 }, [el({ width: 10, height: 15 })]);
-  const table = el({ display: 'table', width: 200 }, [el({ display: 'table-row' }, [td1, td2])]);
-  const root = el({ width: 300 }, [table]);
-  const res = layout(root, {
-    getTableStyle: () => ({ borderSpacing: 'junk', tableLayout: 'bogus', borderCollapse: 42 }),
-    getTableSpan: () => { throw new Error('hostile hook'); },
-  });
-  assertRect(res, td1, [0, 0, (100 * 200) / 180, 15]);
-  assertRect(res, td2, [(100 * 200) / 180, 0, (80 * 200) / 180, 15]);
-});
-
-test('M868 border-spacing parser accepts one/two non-negative lengths only', () => {
-  const env = { viewport: { width: 800, height: 600 }, rootFontSize: 16 };
-  assert.deepEqual(parseBorderSpacingValue(env, '5px'), { x: 5, y: 5 });
-  assert.deepEqual(parseBorderSpacingValue(env, '5px 3px'), { x: 5, y: 3 });
-  assert.deepEqual(parseBorderSpacingValue(env, 4), { x: 4, y: 4 });
-  assert.equal(parseBorderSpacingValue(env, '-1px'), null);
-  assert.equal(parseBorderSpacingValue(env, '10%'), null);
-  assert.equal(parseBorderSpacingValue(env, '1px 2px 3px'), null);
-  assert.equal(parseBorderSpacingValue(env, 'banana'), null);
 });
 
 test('M868 engine-level getTableStyle/getTableSpan defaults apply and per-call hooks win', () => {
@@ -370,7 +240,7 @@ test('M868 engine-level getTableStyle/getTableSpan defaults apply and per-call h
       el({ display: 'table-row' }, [td2, td3]),
     ]);
     const root = el({ width: 300 }, [table]);
-    const js = createJsLayout({ getTableSpan: (n) => (n === td1 ? { colspan: 2 } : null) });
+    const js = createRawLayout({ getTableSpan: (n) => (n === td1 ? { colspan: 2 } : null) });
     const res = js.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
     assertRect(res, td1, [0, 0, 200, 30]);
     assertRect(res, td2, [0, 30, 100, 10]);

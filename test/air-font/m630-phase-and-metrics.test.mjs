@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AirFontShaper, DEFAULT_METRICS_CACHE_LIMIT } from '../../src/air-font/font-shaper.mjs';
+import { AirFontShaper, DEFAULT_METRICS_CACHE_LIMIT, createFontShaperAsync } from '../../src/air-font/font-shaper.mjs';
 import { emitGlyphQuads } from '../../src/air-font/glyph-atlas.mjs';
 import { createAtlasFromManifest, planGlyphAtlas } from '../../tools/air-font-bake/atlas-plan.mjs';
-import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
-import { buildCustomTtf } from '../font-shaper-rs/ttf-builder.mjs';
+import { buildCustomTtf } from './ttf-builder.mjs';
 
 // M630 K1: four-phase preset consumption. Bake emits `|p{phase}` suffixed keys;
 // emitGlyphQuads with phases:4 must select the variant by pen quantization and
@@ -65,8 +64,8 @@ test('M630 K1: real planGlyphAtlas four-phase manifest feeds emitGlyphQuads end-
     charAdvances: { A: 600 },
     glyphBoxes: { A: { xMin: -20, yMin: -10, xMax: 580, yMax: 720 } },
   });
-  const shaper = await loadFontShaper(WASM_BYTES);
-  assert.ok(shaper.supportsGlyphBoundingBox);
+  const shaper = await createFontShaperAsync({ wasmBytes: WASM_BYTES });
+  assert.equal(typeof shaper.exports.fs_glyph_bbox, 'function');
   const manifest = await planGlyphAtlas({
     fontBytes: font, codePoints: [65], family: 'BakeFixture', weight: 400, style: 'normal',
     sizePx: 20, dpr: 1, phases: 4, pageWidth: 256, pageHeight: 256, padding: 2,

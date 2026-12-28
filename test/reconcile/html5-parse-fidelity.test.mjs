@@ -17,7 +17,6 @@ import {
 } from '../../src/reconcile/skeleton.mjs';
 import { planReconcile } from '../../src/reconcile/reconcile.mjs';
 import { classifyFragmentUpdate, extractFragmentSkeleton } from '../../src/reconcile-ir/slot-fragment-bridge.mjs';
-import { createMs1Pipeline } from '../../tools/ms1/pipeline.mjs';
 import { generateP0Cases } from '../../tools/dom-p0-verify/cases.mjs';
 import { executePlanOnBackend } from '../../tools/dom-p0-verify/plan-executor.mjs';
 import { createBridgeBackend } from '../../tools/dom-p0-verify/bridge-backends.mjs';
@@ -511,33 +510,6 @@ test('slot-fragment-bridge patch-slots paths and nodeIds stay aligned with DOM s
       const expectedKey = update.value.startsWith('ALPHA') ? 'k1' : 'k2';
       assert.equal(p.attrs['data-key'], expectedKey, `update ${update.value} targets li[data-key=${expectedKey}]`);
     }
-  }
-});
-
-test('ms1 createMs1Pipeline().commitUnmergedSequence patches correct li nodes across comments (review scenarios A and B)', async () => {
-  const pipeline = await createMs1Pipeline({ useRealWasm: false });
-  const scenarios = [
-    {
-      hostId: 'm107-review-scen-a',
-      h1: '<!--c--><li data-key="k1" class="a"><span>1</span><span>alpha</span></li><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
-      h2: '<!--c--><li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
-    },
-    {
-      hostId: 'm107-review-scen-b',
-      h1: '<li data-key="k1" class="a"><span>1</span><span>alpha</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
-      h2: '<li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
-    },
-  ];
-  const expectedDom = '<li class="a" data-key="k1"><span class="cost">1</span><span class="name">ALPHA</span></li><li class="b" data-key="k2"><span class="cost">2</span><span class="name">BETA</span></li>';
-  for (const { hostId, h1, h2 } of scenarios) {
-    pipeline.commitUnmergedSequence([h1], hostId);
-    const r2 = pipeline.commitUnmergedSequence([h2], hostId);
-    assert.equal(r2.perWrite[0].action, 'patch-slots');
-    assert.equal(r2.perWrite[0].path, 'slot-patch');
-    assert.equal(r2.perWrite[0].textWrites, 2);
-    assert.equal(r2.perWrite[0].domOpCount, 2);
-    assert.equal(pipeline.getVirtualDomHtml(hostId), expectedDom);
-    assert.equal(pipeline.getCommittedHtml(hostId), h2);
   }
 });
 

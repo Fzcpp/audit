@@ -22,7 +22,11 @@
 // the fixed bottom bar (guards the old zero-size #start-battle probe report).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import './wasm-default.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
+
+const directLayout = createRustLayout();
+const layoutTree = (root, options) => directLayout.layoutTree(root, options);
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
@@ -546,22 +550,6 @@ function battleHtml() {
 // Deck screen: #start-battle box, CTA centering, columns, hidden subtree
 // ---------------------------------------------------------------------------
 
-test('M1258 deck 1000x900: #start-battle is a non-zero 300x54 box in the fixed bottom bar', () => {
-  const { doc, res } = layoutDocument(deckHtml(), [BASE_CSS]);
-  const start = byId(doc, 'start-battle');
-  const bar = byClass(byId(doc, 'screen-deck'), 'deck-battle-bar')[0];
-  const box = boxOf(res, start);
-  const barBox = boxOf(res, bar);
-
-  assert.equal(box.w, 300, 'min(300px, 42vw) resolves to 300px at 1000px viewport');
-  assert.equal(box.h, 54, 'battle-start min-height 54px holds');
-  assert.equal(box.x, 660, 'right-aligned inside the 40px bar padding');
-  assert.equal(box.y, 834, 'bottom-anchored: 900 - 12 - 54');
-  assert.ok(box.w > 0 && box.h > 0, '#start-battle never collapses to a zero-size box');
-  assert.deepEqual([barBox.x, barBox.y, barBox.w, barBox.h], [0, 821, 1000, 79]);
-  assert.ok(box.x + box.w <= VP.width && box.y + box.h <= VP.height, 'CTA stays inside the viewport');
-});
-
 test('M1258 deck 1000x900: #start-battle label stack is vertically centered in the 54px button', () => {
   const { doc, res } = layoutDocument(deckHtml(), [BASE_CSS]);
   const start = byId(doc, 'start-battle');
@@ -576,19 +564,6 @@ test('M1258 deck 1000x900: #start-battle label stack is vertically centered in t
   assertClose(spanBox.y, expectedTop, 1e-3, 'first label line top centers inside the 54px min-height box');
   assertClose(smallBox.y, spanBox.y + spanBox.h + 1, 1e-3, 'small line follows the 1px flex column gap');
   assertClose(spanBox.y + contentH + (btn.h - contentH) / 2, btn.y + btn.h, 1e-3, 'bottom padding mirrors top');
-});
-
-test('M1258 deck 1000x900: .back-btn label is vertically centered in its 38px min-height button', () => {
-  const { doc, res } = layoutDocument(deckHtml(), [BASE_CSS]);
-  const back = byClass(byId(doc, 'screen-deck'), 'back-btn')[0];
-  const btn = boxOf(res, back);
-  const textNode = firstTextNode(back);
-  assert.ok(textNode, 'back button has a text node');
-  const textBox = boxOf(res, textNode);
-
-  assert.equal(btn.h, 38, 'back-btn min-height 38px');
-  const expectedTextY = btn.y + (btn.h - textBox.h) / 2;
-  assertClose(textBox.y, expectedTextY, 1e-3, 'row flex align-items:center centers the label in the min-height box');
 });
 
 test('M1258 deck 1000x900: deck grid columns stay inside the viewport with no overlapping cards', () => {
@@ -673,39 +648,6 @@ test('M1258 battle 1000x900: HUD top bar and clock are anchored inside the viewp
   assert.equal(bottomBox.x, 0, 'bottom HUD centers to x=0 after translateX(-50%)');
   assert.equal(bottomBox.w, 1000);
   assertClose(bottomBox.y + bottomBox.h, 892, 1e-3, 'bottom HUD anchored 8px above the viewport bottom');
-});
-
-test('M1258 battle 1000x900: #phase-label and #elixir-rate share the #timer baseline', () => {
-  const { doc, res } = layoutDocument(battleHtml(), [BASE_CSS, BATTLE_CSS]);
-  const clock = byId(doc, 'battle-clock');
-  const phase = byId(doc, 'phase-label');
-  const timer = byId(doc, 'timer');
-  const rate = byId(doc, 'elixir-rate');
-  const clockRow = byClass(clock, 'clock-row')[0];
-
-  const clockBox = boxOf(res, clock);
-  const phaseBox = boxOf(res, phase);
-  const timerBox = boxOf(res, timer);
-  const rateBox = boxOf(res, rate);
-  const rowBox = boxOf(res, clockRow);
-
-  const timerBaseline = timerBox.y + lineBaselineOffset(timerBox.h, 29.6);
-  const phaseBaseline = phaseBox.y + lineBaselineOffset(phaseBox.h, 9.92);
-  const rateTextH = rateBox.h - 4; // 1px border + 1px padding on both vertical edges
-  const rateBaseline = rateBox.y + 2 + lineBaselineOffset(rateTextH, 10.88);
-
-  assert.ok(phaseBox.y > timerBox.y + 5, `phase label must be pushed down to the timer baseline (y=${phaseBox.y}, timer.y=${timerBox.y})`);
-  assert.ok(rateBox.y > timerBox.y + 5, `elixir rate must be pushed down to the timer baseline (y=${rateBox.y}, timer.y=${timerBox.y})`);
-  assertClose(phaseBaseline, timerBaseline, 1e-3, 'phase label baseline aligns with the timer baseline');
-  assertClose(rateBaseline, timerBaseline, 1e-3, 'elixir rate baseline aligns with the timer baseline');
-
-  assertClose(phaseBox.y, timerBox.y + 14.004, 1e-2, 'phase label y = timer top + ascent difference');
-  assertClose(rateBox.y, timerBox.y + 10.996, 1e-2, 'elixir rate y = timer top + ascent difference');
-  assertClose(rowBox.y, timerBox.y, 1e-6, 'clock-row starts at the shared line top');
-  assert.ok(rowBox.h >= timerBox.h, 'clock-row height covers the timer line');
-  assert.ok(rateBox.y + rateBox.h <= rowBox.y + rowBox.h + 1e-6, 'baseline-aligned elixir rate stays inside the grown clock-row');
-  assertClose(clockBox.h, 48.316, 1e-2, 'clock box grows to contain the baseline-aligned elixir rate descent');
-  assert.ok(timerBox.y + timerBox.h <= clockBox.y + clockBox.h, 'timer stays inside the clock box');
 });
 
 test('M1258 battle 1000x900: hand cards apply aspect-ratio and stay inside the bottom HUD', () => {

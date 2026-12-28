@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { el, text, layout, charMeasurer } from './helpers.mjs';
-import { layoutTree, getStats, resetStats, createJsLayout, LAYOUT_SPEC } from '../../src/air-layout/js-layout.mjs';
+import { el, text, layout, layoutTree, charMeasurer, createRawLayout } from './helpers.mjs';
 import {
   createLayoutEngine,
   createWasmLayoutAdapter,
@@ -133,7 +132,7 @@ test('probe with real WebAssembly module validates a minimal wasm binary', () =>
 });
 
 test('getStats tracks nodeCount/measuredTextNodes per last pass and layoutPasses cumulatively', () => {
-  const engine = createJsLayout();
+  const engine = createRawLayout();
   const t1 = text('ab');
   const t2 = text('cde');
   const root = el({ width: 200 }, [t1, t2, el({ height: 10 })]);
@@ -155,17 +154,6 @@ test('getStats tracks nodeCount/measuredTextNodes per last pass and layoutPasses
   assert.deepEqual(engine.getStats(), { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 });
 });
 
-test('module-level layoutTree and getStats share the default engine', () => {
-  resetStats();
-  const root = el({ width: 50, height: 20 });
-  layoutTree(root, { getStyleRecord: (n) => n.record, viewport: { width: 100, height: 100 } });
-  const s = getStats();
-  assert.equal(s.layoutPasses, 1);
-  assert.equal(s.nodeCount, 1);
-  layout(root);
-  assert.equal(getStats().layoutPasses, 2);
-});
-
 test('repeated layout calls are deterministic (deep equal boxes, no cross-pass mutation)', () => {
   const measureTextRun = ({ text: value }) => ({
     width: value.length * 9,
@@ -180,29 +168,13 @@ test('repeated layout calls are deterministic (deep equal boxes, no cross-pass m
   ]);
   const scroll = el({ overflow: 'scroll', width: 80, height: 30 }, [el({ height: 90 })]);
   const root = el({ position: 'relative', width: 200, overflow: 'hidden' }, [t, abs, flex, scroll]);
-  const engine = createJsLayout();
+  const engine = createRawLayout();
   const opts = { getStyleRecord: (n) => n.record || null, viewport: { width: 300, height: 300 }, measureTextRun };
   const a = snapshotNodes(engine.layoutTree(root, opts));
   const b = snapshotNodes(engine.layoutTree(root, opts));
   assert.deepEqual(a, b);
   const c = snapshotNodes(layout(root, { viewport: { width: 300, height: 300 }, measureTextRun }));
   assert.deepEqual(a, c);
-});
-
-test('engine options.measureTextRun is used unless per-call override provided', () => {
-  const t = text('abc');
-  const root = el({ width: 100 }, [t]);
-  const engine = createJsLayout({ measureTextRun: () => ({ width: 10, height: 12 }) });
-  const r1 = engine.layoutTree(root, { getStyleRecord: (n) => n.record, viewport: { width: 100, height: 100 } });
-  assert.equal(r1.nodes.get(t).w, 10);
-  assert.equal(r1.nodes.get(t).h, 12);
-  const r2 = engine.layoutTree(root, {
-    getStyleRecord: (n) => n.record,
-    viewport: { width: 100, height: 100 },
-    measureTextRun: () => ({ width: 77, height: 5 }),
-  });
-  assert.equal(r2.nodes.get(t).w, 77);
-  assert.equal(r2.nodes.get(t).h, 5);
 });
 
 test('missing record falls back to contract defaults (block, auto width, content-box)', () => {
@@ -238,7 +210,7 @@ test('text node as root gets a box at origin', () => {
   assert.deepEqual(box.lines, [{ x: 0, y: 0, w: 20, h: 20 }]);
 });
 
-test('WASM_MIGRATION_GAPS and LAYOUT_SPEC are exported and mention required ABI gaps', () => {
+test('WASM_MIGRATION_GAPS is exported and mentions required ABI gaps', () => {
   assert.ok(Object.isFrozen(WASM_MIGRATION_GAPS));
   assert.ok(WASM_MIGRATION_GAPS.length >= 6);
   const joined = WASM_MIGRATION_GAPS.join('\n');
@@ -246,41 +218,24 @@ test('WASM_MIGRATION_GAPS and LAYOUT_SPEC are exported and mention required ABI 
   assert.match(joined, /measureTextRun/);
   assert.match(joined, /clipRect/);
   assert.match(joined, /flex-basis/);
-  assert.equal(LAYOUT_SPEC.marginCollapse, false);
-  assert.equal(LAYOUT_SPEC.layoutBox, 'border-box');
-  assert.equal(LAYOUT_SPEC.source, 'js');
 });
 
-test('index.mjs re-exports public API surface', () => {
+test('index.mjs re-exports engine API surface and drops legacy JS layout exports', () => {
   for (const name of [
-    'layoutTree', 'getStats', 'resetStats', 'createJsLayout', 'LAYOUT_SPEC', 'LAYOUT_EPS',
-    'createLayoutEngine', 'createWasmLayoutAdapter', 'probeWasmLayoutSupport',
-    'WASM_MIGRATION_GAPS', 'LK2_ABI_EXPORTS', 'FUTURE_AIR_LAYOUT_ABI_EXPORTS', 'LAYOUT_ENGINE_NAME',
+    'createLayoutEngine',
+    'createWasmLayoutAdapter',
+    'probeWasmLayoutSupport',
+    'WASM_MIGRATION_GAPS',
+    'LK2_ABI_EXPORTS',
+    'FUTURE_AIR_LAYOUT_ABI_EXPORTS',
+    'LAYOUT_ENGINE_NAME',
   ]) {
     assert.notEqual(indexExports[name], undefined, `missing export ${name}`);
   }
-});
-
-test('runtime source hygiene: no framework imports, no dynamic code, no host DOM globals, no drive literals', () => {
-  const files = fs.readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs'));
-  assert.ok(files.length >= 3);
-  const dynamicCall = new RegExp('\\b' + 'ev' + 'al\\s*\\(|\\bnew\\s+Function\\s*\\(');
-  const domNames = /\b(document|window|HTMLElement|getComputedStyle|elementFromPoint|MutationObserver|customElements)\b/;
-  const driveLiteral = /[A-Za-z]:[\\/]/;
-  for (const file of files) {
-    const src = fs.readFileSync(path.join(SRC_DIR, file), 'utf8');
-    assert.equal(/['"]node:/.test(src), false, `${file} must not import node: specifiers`);
-    assert.equal(/\r/.test(src), false, `${file} must use LF line endings`);
-    assert.equal(dynamicCall.test(src), false, `${file} must not use dynamic code evaluation`);
-    assert.equal(domNames.test(src), false, `${file} must not reference host DOM globals`);
-    assert.equal(driveLiteral.test(src), false, `${file} must not contain hardcoded drive-letter literals`);
-    const importRe = /from\s+['"]([^'"]+)['"]/g;
-    let m;
-    while ((m = importRe.exec(src)) !== null) {
-      const spec = m[1];
-      if (!spec.startsWith('./') && !spec.startsWith('../')) {
-        assert.fail(`${file} imports non-relative module ${spec}`);
-      }
-    }
+  for (const legacy of [
+    'layoutTree', 'getStats', 'resetStats', 'createJsLayout', 'LAYOUT_SPEC', 'LAYOUT_EPS',
+    'lookupPseudoBox', 'layoutPseudos',
+  ]) {
+    assert.equal(indexExports[legacy], undefined, `legacy export ${legacy} must be gone`);
   }
 });

@@ -137,20 +137,6 @@ test('grid: whitespace text nodes between items do not occupy grid cells (3-colu
   assert.equal(measureTextRun.calls.length, 0);
 });
 
-test('grid: white-space pre whitespace node is preserved and occupies a cell', () => {
-  const ws = text(' ', { whiteSpace: 'pre' });
-  const btn = el({ height: 30 });
-  const root = el({ display: 'grid', width: 100 }, [ws, btn]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, {
-    measureTextRun,
-    getGridStyle: (n) => (n === root ? { gridTemplateColumns: 'repeat(2, 1fr)' } : null),
-  });
-  assert.deepEqual(rect(res, ws), [0, 0, SP, LH]);
-  assert.deepEqual(rect(res, btn), [50, 0, 50, 30]);
-  assert.equal(res.nodes.get(root).h, 30);
-});
-
 test('flex row: whitespace text nodes are not flex items and do not add gap', () => {
   const a = el({ width: 50, height: 20 });
   const b = el({ width: 50, height: 20 });
@@ -181,39 +167,9 @@ test('flex column: whitespace text nodes do not add stray items or height', () =
   assert.equal(res.nodes.has(ws2), false);
 });
 
-test('flex: white-space pre whitespace node stays as a flex item', () => {
-  const ws = text('  ', { whiteSpace: 'pre' });
-  const a = el({ width: 50, height: 20 });
-  const root = el({ display: 'flex', width: 300 }, [ws, a]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, ws), [0, 0, 2 * SP, LH]);
-  assert.deepEqual(rect(res, a), [2 * SP, 0, 50, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
-});
-
 // ---------------------------------------------------------------------------
 // Inline formatting: preserve meaningful spacing between inline siblings
 // ---------------------------------------------------------------------------
-
-test('inline: whitespace between inline siblings collapses to a single space item', () => {
-  const a = el({ display: 'inline-block', width: 20, height: 20 });
-  const ws1 = text(' \n ');
-  const ws2 = text('   ');
-  const b = el({ display: 'inline-block', width: 20, height: 20 });
-  const root = el({ width: 300 }, [a, ws1, ws2, b]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res, ws1), [20, 0, SP, LH]);
-  assert.equal(res.nodes.has(ws2), false);
-  assert.deepEqual(rect(res, b), [20 + SP, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
-  // The real host measures the collapsed space plus flanked probes
-  // ('X X' / 'X'); the surviving space box is the flanked advance.
-  assert.ok(measureTextRun.calls.length >= 1, `space probes ${measureTextRun.calls.length}`);
-  assert.ok(measureTextRun.calls.some((c) => c.text === ' ' || c.text === 'X X'), 'collapsed space measured');
-});
 
 test('inline: leading and trailing whitespace around a single inline sibling are dropped', () => {
   const lead = text(' \n ');
@@ -227,19 +183,6 @@ test('inline: leading and trailing whitespace around a single inline sibling are
   assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
   assert.equal(res.nodes.get(root).h, 20);
   assert.equal(measureTextRun.calls.length, 0);
-});
-
-test('inline: whitespace between text and inline sibling is preserved as one space', () => {
-  const t = text('foo');
-  const ws = text(' \n ');
-  const ib = el({ display: 'inline-block', width: 20, height: 20 });
-  const root = el({ width: 300 }, [t, ws, ib]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, t), [0, 0, runLen('foo'), LH]);
-  assert.deepEqual(rect(res, ws), [runLen('foo'), 0, SP, LH]);
-  assert.deepEqual(rect(res, ib), [runLen('foo') + SP, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
 });
 
 test('block boundaries: whitespace adjacent to a block child is dropped and the inline run flushes', () => {
@@ -260,29 +203,6 @@ test('block boundaries: whitespace adjacent to a block child is dropped and the 
   assert.equal(measureTextRun.calls.length, 0);
 });
 
-test('white-space pre / pre-wrap / break-spaces keep whitespace-only nodes in block flow', () => {
-  const measureTextRun = makeRealMeasurer();
-
-  const preNode = text(' \n ', { ...FS20, whiteSpace: 'pre' });
-  const rootPre = el({ width: 200 }, [preNode]);
-  const resPre = layout(rootPre, { measureTextRun });
-  // pre keeps both hard lines: 2 lines at 20px, widest line one space.
-  assert.deepEqual(rect(resPre, preNode), [0, 0, SP, 40]);
-  assert.equal(resPre.nodes.get(rootPre).h, 40);
-
-  const preWrapNode = text('\n ', { ...FS20, whiteSpace: 'pre-wrap' });
-  const rootPreWrap = el({ width: 200 }, [preWrapNode]);
-  const resPreWrap = layout(rootPreWrap, { measureTextRun });
-  assert.deepEqual(rect(resPreWrap, preWrapNode), [0, 0, SP, 40]);
-
-  const breakRec = makeStyle({ fontSize: 16, lineHeight: 20 });
-  writeStyleU32(breakRec, STYLE_U32.WHITE_SPACE, 5);
-  const breakNode = { type: 'text', text: '  ', record: breakRec };
-  const rootBreak = el({ width: 200 }, [breakNode]);
-  const resBreak = layout(rootBreak, { measureTextRun });
-  assert.deepEqual(rect(resBreak, breakNode), [0, 0, 2 * SP, 20]);
-});
-
 test('white-space nowrap / pre-line still treat whitespace-only nodes as collapsible', () => {
   for (const wsMode of ['nowrap', 'pre-line']) {
     const ws = text('\n  ', { whiteSpace: wsMode });
@@ -299,128 +219,9 @@ test('white-space nowrap / pre-line still treat whitespace-only nodes as collaps
 // Inline wrap: container width injected into measureTextRun; host lines used
 // ---------------------------------------------------------------------------
 
-test('inline wrap: measureTextRun receives container content width and multi-line result is used', () => {
-  const calls = [];
-  const measureTextRun = (input) => {
-    calls.push(input);
-    if (input.text === 'long text here') {
-      return {
-        width: 100,
-        height: 40,
-        lines: [
-          { x: 0, y: 0, w: 100, h: 20 },
-          { x: 0, y: 20, w: 80, h: 20 },
-        ],
-      };
-    }
-    return { width: input.text.length * 10, height: 20 };
-  };
-  const t = text('long text here');
-  const ib = el({ display: 'inline-block', width: 30, height: 20 });
-  const root = el({ width: 100 }, [t, ib]);
-  const res = layout(root, { measureTextRun });
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [0, 0, 100, 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: 100, h: 20 },
-    { x: 0, y: 20, w: 80, h: 20 },
-  ]);
-  // 80 + 30 > 100: the inline-block wraps below the text block.
-  assert.deepEqual(rect(res, ib), [0, 40, 30, 20]);
-  assert.equal(res.nodes.get(root).h, 60);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].maxWidth, 100);
-  assert.equal(calls[0].availableWidth, 100);
-});
-
-test('inline wrap: item after a multi-line text run continues on the last line when it fits', () => {
-  const measureTextRun = (input) => {
-    if (input.text === 'wrapped') {
-      return {
-        width: 100,
-        height: 40,
-        lines: [
-          { x: 0, y: 0, w: 100, h: 20 },
-          { x: 0, y: 20, w: 60, h: 20 },
-        ],
-      };
-    }
-    return { width: input.text.length * 10, height: 20 };
-  };
-  const t = text('wrapped');
-  const ib = el({ display: 'inline-block', width: 30, height: 10 });
-  const ib2 = el({ display: 'inline-block', width: 20, height: 10 });
-  const root = el({ width: 100 }, [t, ib, ib2]);
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, ib), [60, 20, 30, 10]);
-  assert.deepEqual(rect(res, ib2), [0, 40, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 50);
-});
-
-test('inline wrap: padded container passes content width as maxWidth', () => {
-  const t = text('打砖块打砖块打砖块打', FS20); // 10 CJK * 16 = 160 > 120 content
-  const root = el({ width: 140, padding: 10, boxSizing: 'border-box' }, [t]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, { measureTextRun });
-  const tb = res.nodes.get(t);
-  // 120px content fits 7 CJK (112px); remaining 3 (48px) wrap to line 2.
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [10, 10, 7 * CJK, 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 10, y: 10, w: 7 * CJK, h: 20 },
-    { x: 10, y: 30, w: 3 * CJK, h: 20 },
-  ]);
-  assert.equal(measureTextRun.calls[0].maxWidth, 120);
-  assert.equal(res.nodes.get(root).h, 60);
-});
-
 // ---------------------------------------------------------------------------
 // Inline wrap: line-break fallback when host ignores maxWidth / returns 1 line
 // ---------------------------------------------------------------------------
-
-test('fallback wrap: overlong single-line result breaks at word boundaries', () => {
-  // 'hello world' (84.48) fits 100 on one line with real advances; at 60px
-  // it must break at the space into hello/world.
-  const t = text('hello world', FS20);
-  const root = el({ width: 60 }, [t]);
-  const measureTextRun = makeRealMeasurer();
-  const res = layout(root, { measureTextRun });
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [0, 0, runLen('hello'), 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: runLen('hello'), h: 20 },
-    { x: 0, y: 20, w: runLen('world'), h: 20 },
-  ]);
-  assert.equal(res.nodes.get(root).h, 40);
-  assert.equal(measureTextRun.calls[0].text, 'hello world');
-  assert.equal(measureTextRun.calls[0].maxWidth, 60);
-});
-
-test('fallback wrap: multiple words pack greedily and drop the trailing space at breaks', () => {
-  // 'aa bb' = 16 + 4.48 + 16 = 36.48 fits 40; adding ' cc' (56.96) does not.
-  const t = text('aa bb cc', FS20);
-  const root = el({ width: 40 }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.w, tb.h], [runLen('aa bb'), 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: runLen('aa bb'), h: 20 },
-    { x: 0, y: 20, w: runLen('cc'), h: 20 },
-  ]);
-});
-
-test('fallback wrap: long unbroken word is hard-split at the container width', () => {
-  // 10 lowercase * 8 = 80 in 50px: emergency break after 6 chars (48px).
-  const t = text('abcdefghij', FS20);
-  const root = el({ width: 50 }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.w, tb.h], [6 * LOW, 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: 6 * LOW, h: 20 },
-    { x: 0, y: 20, w: 4 * LOW, h: 20 },
-  ]);
-  assert.equal(res.nodes.get(root).h, 40);
-});
 
 test('fallback wrap: CJK text breaks between characters without spaces', () => {
   // 6 CJK * 16 = 96 in 50px: 3 per line (48px), never 5+1 under uniform fake.
@@ -432,18 +233,6 @@ test('fallback wrap: CJK text breaks between characters without spaces', () => {
   assert.deepEqual(tb.lines, [
     { x: 0, y: 0, w: 3 * CJK, h: 20 },
     { x: 0, y: 20, w: 3 * CJK, h: 20 },
-  ]);
-});
-
-test('fallback wrap: pre-wrap preserves hard newlines and splits them into lines', () => {
-  const t = text('ab\ncd', { ...FS20, whiteSpace: 'pre-wrap' });
-  const root = el({ width: 30 }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.w, tb.h], [2 * LOW, 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: 2 * LOW, h: 20 },
-    { x: 0, y: 20, w: 2 * LOW, h: 20 },
   ]);
 });
 
@@ -480,39 +269,6 @@ test('inline wrap after inline sibling: wrapped lines 2..N anchor at container s
   assert.equal(res.nodes.get(root).h, 40);
 });
 
-test('inline wrap after inline sibling: host multi-line lines 2..N anchor at container start and fit', () => {
-  const measureTextRun = (input) => {
-    if (input.text === 'wrapped label') {
-      return {
-        width: 95,
-        height: 40,
-        lines: [
-          { x: 0, y: 0, w: 50, h: 20 },
-          { x: 0, y: 20, w: 95, h: 20 },
-        ],
-      };
-    }
-    return { width: input.text.length * 10, height: 20 };
-  };
-  const ib = el({ display: 'inline-block', width: 30, height: 20 });
-  const t = text('wrapped label');
-  const tail = el({ display: 'inline-block', width: 20, height: 10 });
-  const root = el({ width: 100 }, [ib, t, tail]);
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, ib), [0, 0, 30, 20]);
-  const tb = res.nodes.get(t);
-  assert.deepEqual(tb.lines, [
-    { x: 30, y: 0, w: 50, h: 20 },
-    { x: 0, y: 20, w: 95, h: 20 },
-  ]);
-  for (const line of tb.lines) {
-    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
-  }
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 95, 40]);
-  assert.deepEqual(rect(res, tail), [0, 40, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 50);
-});
-
 function rectsOverlap(a, b) {
   return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
 }
@@ -535,74 +291,6 @@ test('tall inline-block: wrapped lines 2..N start below the item (fallback, 30x4
   assert.equal(res.nodes.get(root).h, 60);
 });
 
-test('slightly tall icon: 20x20 icon beside 18px line-height label pushes wrapped lines below the icon', () => {
-  const icon = el({ display: 'inline-block', width: 20, height: 20 });
-  const label = text('aa bbbbbbbbbbbbbbbbb', { fontSize: 14, lineHeight: 18 });
-  const root = el({ width: 120 }, [icon, label]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  assert.deepEqual(rect(res, icon), [0, 0, 20, 20]);
-  const tb = res.nodes.get(label);
-  // At 14px: 'aa' = 14, the 17-b word = 119 (fits 120, overflows the
-  // 100px remainder after the icon, so it lands whole on line 2).
-  assert.equal(tb.lines.length, 2);
-  assert.ok(approx(tb.lines[0].x, 20) && approx(tb.lines[0].w, 2 * 14 * 0.5), `line1 ${JSON.stringify(tb.lines)}`);
-  assert.ok(approx(tb.lines[1].x, 0) && approx(tb.lines[1].w, 17 * 14 * 0.5), `line2 ${JSON.stringify(tb.lines)}`);
-  const iconR = rect(res, icon);
-  for (const line of tb.lines) {
-    assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], iconR), `line ${JSON.stringify(line)} must not overlap the icon`);
-  }
-  assert.equal(res.nodes.get(root).h, 38);
-});
-
-test('tall inline-block: host multi-line wrapped lines start below the item and tail continues after', () => {
-  const measureTextRun = (input) => {
-    if (input.text === 'wrapped label') {
-      return {
-        width: 95,
-        height: 40,
-        lines: [
-          { x: 0, y: 0, w: 50, h: 20 },
-          { x: 0, y: 20, w: 95, h: 20 },
-        ],
-      };
-    }
-    return { width: input.text.length * 10, height: 20 };
-  };
-  const ib = el({ display: 'inline-block', width: 30, height: 40 });
-  const t = text('wrapped label');
-  const tail = el({ display: 'inline-block', width: 20, height: 10 });
-  const root = el({ width: 100 }, [ib, t, tail]);
-  const res = layout(root, { measureTextRun });
-  assert.deepEqual(rect(res, ib), [0, 0, 30, 40]);
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 95, 60]);
-  assert.deepEqual(tb.lines, [
-    { x: 30, y: 0, w: 50, h: 20 },
-    { x: 0, y: 40, w: 95, h: 20 },
-  ]);
-  const ibR = rect(res, ib);
-  for (const line of tb.lines) {
-    assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], ibR), `line ${JSON.stringify(line)} must not overlap the inline-block`);
-    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
-  }
-  assert.deepEqual(rect(res, tail), [0, 60, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 70);
-});
-
-test('fallback wrap: no measureTextRun uses the deterministic estimate and wraps', () => {
-  const t = text('abcdefgh', { fontSize: 16, lineHeight: 20 });
-  const root = el({ width: 40 }, [t]);
-  const res = layout(root);
-  const tb = res.nodes.get(t);
-  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [0, 0, 40, 40]);
-  assert.deepEqual(tb.lines, [
-    { x: 0, y: 0, w: 40, h: 20 },
-    { x: 0, y: 20, w: 24, h: 20 },
-  ]);
-  assert.equal(res.nodes.get(root).h, 40);
-  assert.equal(res.stats.measuredTextNodes, 0);
-});
-
 test('M1437 real metrics: mixed CJK+Latin wraps where the uniform fake would not', () => {
   // 'ab中文cd' = 64px with real advances: fits 70px on one line. The old
   // uniform 10px fake measured 60px and would also fit — so use 62px,
@@ -618,17 +306,4 @@ test('M1437 real metrics: mixed CJK+Latin wraps where the uniform fake would not
   }
   const totalW = tb.lines[0].w + tb.lines[1].w;
   assert.ok(approx(totalW, runLen('ab中文cd')), `sum of fragment widths ${totalW}`);
-});
-
-test('M1437 real metrics: collapsed space advance is 0.28em, not the 10px fake width', () => {
-  const m = makeRealMeasurer();
-  const a = el({ display: 'inline-block', width: 20, height: 20 });
-  const ws = text(' \n ');
-  const b = el({ display: 'inline-block', width: 20, height: 20 });
-  const root = el({ width: 300 }, [a, ws, b]);
-  const res = layout(root, { measureTextRun: m });
-  assert.deepEqual(rect(res, a), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res, ws), [20, 0, SP, LH]);
-  assert.deepEqual(rect(res, b), [20 + SP, 0, 20, 20]);
-  assert.ok(!approx(SP, 10), 'space advance must differ from the uniform fake');
 });

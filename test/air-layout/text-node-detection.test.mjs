@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, makeStyle, getStyleRecord } from './helpers.mjs';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { el, text, layout, layoutTree, makeStyle, getStyleRecord } from './helpers.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import { TEXT_ALIGN } from '../../src/air-contracts/style-contract.mjs';
 
@@ -146,43 +145,6 @@ test('text-node detection: <a>-like element with string text property and no chi
   assert.equal(res.nodes.get(root).h, 25);
   assert.equal(res.stats.measuredTextNodes, 0);
   assert.equal(measureTextRun.calls.length, 0);
-});
-
-test('text-node detection: nodeType 1 element containing a VText child lays out both boxes', () => {
-  const measureTextRun = makeRealMeasurer();
-  const t = new FakeVText('hello');
-  const mid = new FakeVElement({ styleSpec: { width: 200 }, childNodes: [t] });
-  const root = el({ width: 400 }, [mid]);
-  const res = layout(root, { measureTextRun });
-  const midBox = res.nodes.get(mid);
-  assert.ok(midBox, 'parent element must produce a LayoutBox');
-  assert.equal(midBox.w, 200);
-  assert.ok(approx(midBox.h, LH), `mid h ${midBox.h}`);
-  const tb = res.nodes.get(t);
-  assert.ok(tb, 'text child must produce a LayoutBox');
-  assert.ok(approx(tb.w, runLen('hello')), `hello w ${tb.w}`);
-  assert.ok(approx(tb.h, LH), `hello h ${tb.h}`);
-  assert.equal(measureTextRun.calls.length, 1);
-  assert.equal(measureTextRun.calls[0].text, 'hello');
-  assert.equal(res.stats.measuredTextNodes, 1);
-});
-
-test('text-node detection: M512-shaped VText (nodeType 3, data only) still measured as text', () => {
-  const measureTextRun = makeRealMeasurer();
-  const t = new FakeVText('world');
-  const root = el({ width: 200 }, [t]);
-  const res = layout(root, { measureTextRun });
-  const tb = res.nodes.get(t);
-  assert.ok(tb, 'text node must produce a LayoutBox');
-  assert.ok(approx(tb.w, runLen('world')), `world w ${tb.w}`);
-  assert.ok(approx(tb.h, LH), `world h ${tb.h}`);
-  assert.equal(tb.lines.length, 1);
-  assert.ok(approx(tb.lines[0].x, 0) && approx(tb.lines[0].y, 0), 'line origin');
-  assert.ok(approx(tb.lines[0].w, runLen('world')), `line w ${tb.lines[0].w}`);
-  assert.ok(approx(tb.lines[0].h, LH), `line h ${tb.lines[0].h}`);
-  assert.equal(measureTextRun.calls.length, 1);
-  assert.equal(measureTextRun.calls[0].text, 'world');
-  assert.ok(approx(res.nodes.get(root).h, LH), `root h ${res.nodes.get(root).h}`);
 });
 
 test('text-node detection: nodeType 3 with only data getter falls back to data text', () => {

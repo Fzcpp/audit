@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { lookupPseudoBox } from '../../src/air-layout/js-layout.mjs';
+import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import {
   assertClose,
   buildTestTtf,

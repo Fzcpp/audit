@@ -36,7 +36,7 @@ import {
   WASM_EXPORT_PROFILES,
   WX_WASM_ERROR_CODES,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
-import { FontShaper } from '../../src/font-shaper-rs/index.mjs';
+import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -1134,8 +1134,8 @@ test('M430 real Node prewarm: committed dist wasm pair via loader bytes fallback
     assert.equal(Object.prototype.hasOwnProperty.call(fallbackResult.layoutExports, legacy), false, `legacy v1 export ${legacy} must be absent`);
   }
   assert.ok(fallbackResult.layoutExports.memory.buffer.byteLength > 0);
-  assert.ok(fallbackResult.fontShaper instanceof FontShaper);
-  assert.equal(typeof fallbackResult.fontShaper.toAdvanceResolver, 'function');
+  assert.ok(fallbackResult.fontShaper instanceof AirFontShaper);
+  assert.equal(typeof fallbackResult.fontShaper.toMetricsProvider, 'function');
   assert.equal(fallbackResult.fontShaper.exports, fallbackResult.fontExports);
   assert.equal(typeof fallbackResult.fontExports.fs_parse_face, 'function');
 
@@ -1214,7 +1214,7 @@ test('M430 source hygiene and platform boundaries: pure LF, zero node: imports, 
   assert.equal(/\b(?:window|document)\b/.test(raw), false, 'no browser globals');
   assert.ok(raw.includes("from './wx-wasm-loader.mjs'"), 'must reuse M424 wx-wasm-loader');
   assert.equal(raw.includes("from '../../../kernel/session.mjs'"), false, 'must not import legacy v1 kernel/session.mjs');
-  assert.ok(raw.includes("from '../../font-shaper-rs/index.mjs'"), 'must reuse FontShaper loader');
+  assert.ok(raw.includes("from '../../air-font/font-shaper.mjs'"), 'must reuse canonical air-font shaper loader');
   for (const v2Name of ['air_layout_abi_version', 'air_layout_session_new', 'air_layout_set_tree', 'air_layout_relayout', 'air_layout_session_free']) {
     assert.ok(raw.includes(v2Name), `must use v2 ABI call ${v2Name}`);
   }

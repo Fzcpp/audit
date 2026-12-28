@@ -65,12 +65,12 @@ test('多模块映射：多个子目录改动合并排序后一次定向执行',
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('内核映射：kernel/** 映射到 test/kernel（真实会话测试，非 smoke 兜底）【代码实证】', () => {
+test('已退役 kernel/** 目录走 smoke 兜底且上报 unmapped（不静默假绿）', () => {
   const result = resolveDirectedTests({ changedFiles: ['kernel/session.mjs'] });
-  assert.deepEqual(result.mapped, ['kernel']);
-  assert.equal(result.fallback, false);
-  assert.deepEqual(result.unmapped, []);
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'kernel', 'v2-abi-exports.test.mjs'))));
+  assert.deepEqual(result.mapped, []);
+  assert.equal(result.fallback, true);
+  assert.deepEqual(result.unmapped, ['kernel/session.mjs']);
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'smoke.test.mjs'))));
 });
 
 test('crate 映射：crates/audit-layout-kernel/** 映射到 test/kernel + test/air-layout（Rust 改动不再只跑 smoke）【代码实证】', () => {
@@ -85,14 +85,15 @@ test('crate 映射：crates/audit-layout-kernel/** 映射到 test/kernel + test/
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('crate 映射：crates/audit-font-shaper/** 映射到 test/font-shaper-rs【代码实证】', () => {
+test('crate 映射：crates/audit-font-shaper/** 映射到 test/air-font【代码实证】', () => {
   const result = resolveDirectedTests({
     changedFiles: ['crates/audit-font-shaper/src/shaper.rs'],
   });
-  assert.deepEqual(result.mapped, ['font-shaper-rs']);
+  assert.deepEqual(result.mapped, ['air-font']);
   assert.equal(result.fallback, false);
   assert.deepEqual(result.unmapped, []);
   assert.ok(result.testFiles.length > 0);
+  assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
 test('crate 双形态归一化：audit/ 前缀的 crates 路径与根相对写法得到同一映射【代码实证】', () => {

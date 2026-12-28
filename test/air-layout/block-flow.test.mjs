@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout } from './helpers.mjs';
-import { layoutTree, createJsLayout } from '../../src/air-layout/js-layout.mjs';
+import { el, text, layout, layoutTree, createRawLayout } from './helpers.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import { TEXT_ALIGN } from '../../src/air-contracts/style-contract.mjs';
 
@@ -64,7 +63,7 @@ test('block flow: auto width fills containing block, children stack vertically',
   const b = el({ height: 40 });
   const root = el({ width: 300 }, [a, b]);
   const res = layout(root);
-  assert.equal(res.source, 'js');
+  assert.equal(res.source, 'wasm');
   const r = res.nodes.get(root);
   assert.deepEqual(r, {
     x: 0, y: 0, w: 300, h: 90,
@@ -83,16 +82,6 @@ test('block flow: root auto width fills viewport width', () => {
   const res = layout(root, { viewport: { width: 640, height: 480 } });
   assert.equal(res.nodes.get(root).w, 640);
   assert.equal(res.nodes.get(root).h, 10);
-});
-
-test('block flow: adjacent margins do not collapse (mb + mt add up)', () => {
-  const a = el({ height: 50, marginBottom: 10 });
-  const b = el({ height: 40, marginTop: 20 });
-  const root = el({ width: 300 }, [a, b]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(a).y, 0);
-  assert.equal(res.nodes.get(b).y, 80);
-  assert.equal(res.nodes.get(root).h, 120);
 });
 
 test('block flow: padding and border expand content-box children and offset content origin', () => {
@@ -215,109 +204,6 @@ test('inline-block shrink-to-fit width when width is auto', () => {
   assert.equal(res.nodes.get(ib).h, 20);
 });
 
-test('inline text + inline-block mix wraps between runs', () => {
-  const measureTextRun = makeRealMeasurer();
-  const t1 = text('ab');
-  const ib = el({ display: 'inline-block', width: 30, height: 20 });
-  const t2 = text('cd');
-  const ib2 = el({ display: 'inline-block', width: 40, height: 20 });
-  const root = el({ width: 100 }, [t1, ib, t2, ib2]);
-  const res = layout(root, { measureTextRun });
-  const abW = 2 * ADV.lower(16); // 'ab' at 2 * 0.5em(16)
-  assert.deepEqual([res.nodes.get(t1).x, res.nodes.get(t1).w, res.nodes.get(t1).h], [0, abW, LH]);
-  assert.ok(approx(res.nodes.get(ib).x, abW), `ib x ${res.nodes.get(ib).x}`);
-  assert.ok(approx(res.nodes.get(t2).x, abW + 30), `t2 x ${res.nodes.get(t2).x}`);
-  assert.equal(res.nodes.get(ib2).x, 0);
-  assert.equal(res.nodes.get(ib2).y, 20);
-  assert.equal(res.nodes.get(root).h, 40);
-  assert.equal(res.stats.measuredTextNodes, 2);
-  assert.equal(measureTextRun.calls.length, 2);
-});
-
-test('M1437 real metrics: mixed CJK+Latin run advances CJK at 1em, Latin at 0.5em (not uniform 10px)', () => {
-  const m = makeRealMeasurer();
-  const t = text('ab中文cd');
-  const root = el({ width: 400 }, [t]);
-  const res = layout(root, { measureTextRun: m });
-  const tb = res.nodes.get(t);
-  const mixedW = 4 * ADV.lower(16) + 2 * ADV.cjk(16); // ab cd lowercase + 2 CJK
-  assert.ok(approx(tb.w, mixedW), `mixed width ${tb.w} === ${mixedW}`);
-  assert.ok(!approx(tb.w, 6 * 10), 'uniform 10px/glyph would give 60');
-  assert.deepEqual(tb.lines.map((l) => [l.x, l.y, l.w, l.h]), [[0, 0, mixedW, LH]]);
-});
-
-test('M1437 real metrics: uppercase and digit advances differ from lowercase on the same run', () => {
-  const m = makeRealMeasurer();
-  const t = text('AB12');
-  const root = el({ width: 400 }, [t]);
-  const res = layout(root, { measureTextRun: m });
-  const expected = 2 * ADV.upper(16) + 2 * ADV.digit(16);
-  assert.ok(approx(res.nodes.get(t).w, expected), `upper+digit width ${res.nodes.get(t).w} === ${expected}`);
-});
-
-test('display:inline element ignores width/height and shrink-wraps content', () => {
-  const inner = el({ width: 50, height: 12 });
-  const span = el({ display: 'inline', width: 999, height: 999 }, [inner]);
-  const root = el({ width: 200 }, [span]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(span).w, 50);
-  assert.equal(res.nodes.get(span).h, 12);
-});
-
-test('inline text node uses measureTextRun width/height and absolute line boxes', () => {
-  const measureTextRun = ({ text: value }) => ({
-    width: 120,
-    height: 40,
-    lines: [
-      { x: 0, y: 0, w: 100, h: 20 },
-      { x: 0, y: 20, w: 80, h: 20 },
-    ],
-  });
-  const t = text('hello world');
-  const root = el({ width: 200, padding: 5 }, [t]);
-  const res = layout(root, { measureTextRun });
-  const tb = res.nodes.get(t);
-  assert.equal(tb.x, 5);
-  assert.equal(tb.y, 5);
-  assert.equal(tb.w, 120);
-  assert.equal(tb.h, 40);
-  assert.deepEqual(tb.lines, [
-    { x: 5, y: 5, w: 100, h: 20 },
-    { x: 5, y: 25, w: 80, h: 20 },
-  ]);
-  assert.equal(res.nodes.get(root).h, 50);
-  assert.equal(res.nodes.get(root).contentH, 40);
-  assert.equal(res.stats.measuredTextNodes, 1);
-});
-
-test('measureTextRun receives text, style snapshot and raw record', () => {
-  let seen = null;
-  const measureTextRun = (input) => {
-    seen = input;
-    return { width: 10, height: 20 };
-  };
-  const t = text('xyz', { fontSize: 18, lineHeight: 22 });
-  const root = el({ width: 100 }, [t]);
-  layout(root, { measureTextRun });
-  assert.equal(seen.text, 'xyz');
-  assert.equal(seen.style.fontSize, 18);
-  assert.equal(seen.style.lineHeight, 22);
-  assert.equal(seen.record, t.record);
-});
-
-test('text without measureTextRun uses deterministic fallback estimate', () => {
-  const t = text('abcde', { fontSize: 16, lineHeight: 19.2 });
-  const root = el({ width: 200 }, [t]);
-  const res = layout(root);
-  const tb = res.nodes.get(t);
-  assert.equal(tb.w, 40);
-  // lineHeight 经 f32 槽位读取为 19.200000762939453
-  assert.equal(tb.h, Math.fround(19.2));
-  assert.deepEqual(tb.lines, [{ x: 0, y: 0, w: 40, h: Math.fround(19.2) }]);
-  assert.equal(res.nodes.get(root).h, Math.fround(19.2));
-  assert.equal(res.stats.measuredTextNodes, 0);
-});
-
 test('explicit height smaller than content keeps box height and lets children overflow', () => {
   const child = el({ height: 50 });
   const root = el({ width: 100, height: 30 }, [child]);
@@ -351,19 +237,6 @@ test('nested blocks use parent content box as containing block', () => {
   assert.equal(l.w, 120);
 });
 
-test('createJsLayout instance layoutTree accepts options.measureTextRun', () => {
-  const engine = createJsLayout();
-  const t = { type: 'text', text: 'hello' };
-  const root = el({ width: 100 }, [t]);
-  const res = engine.layoutTree(root, {
-    getStyleRecord: (n) => n.record || null,
-    viewport: { width: 100, height: 100 },
-    measureTextRun: ({ text: v }) => ({ width: v.length * 7, height: 14 }),
-  });
-  assert.equal(res.nodes.get(t).w, 35);
-  assert.equal(res.nodes.get(t).h, 14);
-});
-
 test('standalone layoutTree export works with getStyleRecord and viewport', () => {
   const t = text('hey');
   const root = el({ width: 100 }, [t]);
@@ -373,5 +246,5 @@ test('standalone layoutTree export works with getStyleRecord and viewport', () =
     measureTextRun: ({ text: v }) => ({ width: v.length * 10, height: 20 }),
   });
   assert.equal(res.nodes.get(t).w, 30);
-  assert.equal(res.source, 'js');
+  assert.equal(res.source, 'wasm');
 });

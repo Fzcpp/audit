@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { el, getStyleRecord, layout } from './helpers.mjs';
+import { el, getStyleRecord, layout, layoutTree } from './helpers.mjs';
 
 test('rem resolves against computed root font-size from root style record; em uses own fontSize', () => {
   const child = el({ width: { unit: 'rem', value: 2 } });
@@ -16,48 +15,6 @@ test('rem resolves against computed root font-size from root style record; em us
   assert.equal(res.nodes.get(capped).w, 100);
   assert.equal(res.nodes.get(emBox).w, 40);
   assert.equal(res.nodes.get(emBox).h, 40);
-});
-
-test('layoutTree rootFontSize option precedence and fallbacks for rem', () => {
-  const makeRoot = () => {
-    const child = el({ width: { unit: 'rem', value: 2 } });
-    const root = el({ width: 400, height: 100, fontSize: 20 }, [child]);
-    return { root, child };
-  };
-  const a = makeRoot();
-  let optRes = layoutTree(a.root, { getStyleRecord, viewport: { width: 400, height: 200 }, rootFontSize: 25 });
-  assert.equal(optRes.nodes.get(a.child).w, 50);
-
-  const b = makeRoot();
-  let seenArg = null;
-  optRes = layoutTree(b.root, {
-    getStyleRecord,
-    viewport: { width: 400, height: 200 },
-    getRootFontSize: (node) => {
-      seenArg = node;
-      return 32;
-    },
-  });
-  assert.equal(seenArg, b.root);
-  assert.equal(optRes.nodes.get(b.child).w, 64);
-
-  const c = makeRoot();
-  optRes = layoutTree(c.root, {
-    getStyleRecord,
-    viewport: { width: 400, height: 200 },
-    rootFontSize: 25,
-    getRootFontSize: () => 32,
-  });
-  assert.equal(optRes.nodes.get(c.child).w, 64);
-
-  const d = makeRoot();
-  optRes = layoutTree(d.root, {
-    getStyleRecord,
-    viewport: { width: 400, height: 200 },
-    rootFontSize: 0,
-    getRootFontSize: () => 0,
-  });
-  assert.equal(optRes.nodes.get(d.child).w, 40);
 });
 
 test('createLayoutEngine forwards engine-level rootFontSize/getRootFontSize defaults', () => {

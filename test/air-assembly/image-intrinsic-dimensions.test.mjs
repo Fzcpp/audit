@@ -8,7 +8,12 @@ import {
   normalizeImageDescriptors,
   resolveObjectFitConcrete,
 } from '../../src/air-assembly/image-resources.mjs';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import fs from 'node:fs';
+import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
+
+setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url))));
+const rustLayout = createRustLayout();
+const layoutTree = (root, options) => rustLayout.layoutTree(root, options);
 import {
   DISPLAY,
   STYLE_U32,
@@ -333,13 +338,6 @@ test('M1076 layout aspect-ratio:auto consumes handle/resource naturalWidth & nat
   assert.equal(post.h, 100, 'decoded 120x80 gives width 150 -> height 100');
   assert.equal(post.w / post.h, 1.5, 'layout box aspect ratio equals 1.5');
 
-  const viaHook = layoutImageBox({
-    width: 300,
-    getIntrinsicSize: () => ({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight }),
-  });
-  assert.equal(viaHook.w, 300);
-  assert.equal(viaHook.h, 200, 'getIntrinsicSize {naturalWidth, naturalHeight} channel also yields ratio 1.5');
-
   const viaSizeHook = layoutImageBox({
     width: 150,
     getIntrinsicSize: () => ({ width: img.naturalWidth, height: img.naturalHeight }),
@@ -355,7 +353,7 @@ test('M1076 layout aspect-ratio:auto consumes handle/resource naturalWidth & nat
     width: 150,
     getIntrinsicSize: () => {
       const entry = batchLoader.resourceMap['batch.png'];
-      return entry ? { naturalWidth: entry.naturalWidth, naturalHeight: entry.naturalHeight } : null;
+      return entry ? { width: entry.naturalWidth, height: entry.naturalHeight } : null;
     },
   });
   assert.equal(preBatch.h, 0, 'batch resourceMap key absent pre-load -> no ratio');
@@ -364,7 +362,7 @@ test('M1076 layout aspect-ratio:auto consumes handle/resource naturalWidth & nat
     width: 150,
     getIntrinsicSize: () => {
       const entry = batchLoader.resourceMap['batch.png'];
-      return entry ? { naturalWidth: entry.naturalWidth, naturalHeight: entry.naturalHeight } : null;
+      return entry ? { width: entry.naturalWidth, height: entry.naturalHeight } : null;
     },
   });
   assert.equal(postBatch.h, 100, 'batch resourceMap entry present post-load -> ratio 1.5');

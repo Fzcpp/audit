@@ -1,8 +1,31 @@
 import fs from 'node:fs';
-import { setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
-import { layoutTree as defaultLayoutTree } from '../../src/air-layout/js-layout.mjs';
+import {
+  createRustLayout,
+  setDefaultLayoutWasmSource,
+} from '../../src/air-layout/rust-layout.mjs';
 
 setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url))));
+
+const defaultLayoutEngine = createRustLayout();
+export function layoutTree(root, options) {
+  return defaultLayoutEngine.layoutTree(root, options);
+}
+
+export function createRawLayout(options = {}) {
+  const rust = createRustLayout(options);
+  return {
+    ...rust,
+    layoutTree(root, callOptions = {}) {
+      return rust.layoutTree(root, callOptions);
+    },
+    layoutPseudos(root, callOptions = {}) {
+      return rust.layoutTree(root, callOptions).pseudos;
+    },
+    layoutSticky(root, callOptions = {}) {
+      return rust.layoutTree(root, callOptions).sticky;
+    },
+  };
+}
 import {
   ALIGN,
   BOX_SIZING,
@@ -203,7 +226,7 @@ export function getStyleRecord(node) {
 
 export function layout(root, options = {}) {
   const { viewport = { width: 800, height: 600 }, ...rest } = options;
-  return defaultLayoutTree(root, { getStyleRecord, viewport, ...rest });
+  return layoutTree(root, { getStyleRecord, viewport, ...rest });
 }
 
 export function charMeasurer(charWidth = 10, lineHeight = 20) {

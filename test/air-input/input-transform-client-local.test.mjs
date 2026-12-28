@@ -20,7 +20,7 @@ import {
 import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { layoutTree } from '../air-layout/helpers.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 

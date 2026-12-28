@@ -14,7 +14,7 @@ import {
 } from '../../src/air-style/table-style.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { validateTableStyleRecord } from '../../src/air-contracts/side-records.mjs';
-import { layoutTree, parseBorderSpacingValue } from '../../src/air-layout/js-layout.mjs';
+import { layoutTree } from '../air-layout/helpers.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -120,7 +120,6 @@ test('border-spacing single value maps to equal horizontal and vertical axes', (
     assertStrictTableRecord(rec.borderSpacing);
 
     if (px !== null) {
-      assert.deepEqual(parseBorderSpacingValue(LAYOUT_ENV, rec.borderSpacing), { x: px, y: px });
     }
   }
 
@@ -164,7 +163,6 @@ test('border-spacing two values keep horizontal X first and vertical Y second (n
     assert.equal(rec.borderSpacing, `${expected[0]} ${expected[1]}`);
     assertStrictTableRecord(rec.borderSpacing);
     if (x !== null) {
-      assert.deepEqual(parseBorderSpacingValue(LAYOUT_ENV, rec.borderSpacing), { x, y });
     }
   }
 

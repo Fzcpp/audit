@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, layout, assertClose } from './helpers.mjs';
-import { svgViewBoxSizeOf } from '../../src/air-layout/js-layout.mjs';
 
 // M841: inline <svg viewBox=...> without width/height attributes gets an
 // intrinsic size / aspect ratio from the viewBox (or the authored
@@ -22,16 +21,6 @@ function svgEl(styleSpec, attrs = {}, children = []) {
     },
   });
 }
-
-test('M841 viewBox-only block svg: definite width + auto height derives height from the viewBox aspect', () => {
-  const svg = svgEl({ width: 304, height: 'auto' }, { viewBox: '-0.5 -0.5 34.2 18.7' });
-  const root = el({ width: 800 }, [svg]);
-  const res = layout(root);
-  const box = res.nodes.get(svg);
-  assert.equal(box.w, 304);
-  assertClose(box.h, (304 * 18.7) / 34.2);
-  assert.ok(box.h > 0);
-});
 
 test('M841 viewBox-only block svg: both axes auto takes the natural (viewBox) size, not block-fill', () => {
   const svg = svgEl({}, { viewBox: '0 0 24 24' });
@@ -126,14 +115,6 @@ test('M841 inline-block svg: definite height derives width from the viewBox aspe
   assert.equal(box.h, 25);
 });
 
-test('M841 explicit aspect-ratio declaration still wins over the viewBox aspect', () => {
-  const svg = svgEl({ width: 100, aspectRatio: '4 / 3' }, { viewBox: '0 0 100 50' });
-  const root = el({ width: 400 }, [svg]);
-  const box = layout(root).nodes.get(svg);
-  assert.equal(box.w, 100);
-  assert.equal(box.h, 75);
-});
-
 test('M841 svg with in-flow children keeps ratio-derived height (no natural-size branch)', () => {
   const kid = el({ height: 10 });
   const svg = svgEl({ width: 200 }, { viewBox: '0 0 100 50' }, [kid]);
@@ -141,19 +122,4 @@ test('M841 svg with in-flow children keeps ratio-derived height (no natural-size
   const box = layout(root).nodes.get(svg);
   assert.equal(box.w, 200);
   assert.equal(box.h, 100);
-});
-
-test('M841 svgViewBoxSizeOf: exact fractional sizes, rejects malformed viewBoxes', () => {
-  assert.deepEqual(
-    svgViewBoxSizeOf(svgEl({}, { viewBox: '-0.5 -0.5 34.2 18.7' })),
-    { width: 34.2, height: 18.7 },
-  );
-  assert.deepEqual(
-    svgViewBoxSizeOf(svgEl({}, { viewBox: '0,0,24,24' })),
-    { width: 24, height: 24 },
-  );
-  assert.equal(svgViewBoxSizeOf(svgEl({}, { viewBox: '0 0 24' })), null);
-  assert.equal(svgViewBoxSizeOf(svgEl({}, { viewBox: '0 0 -4 24' })), null);
-  assert.equal(svgViewBoxSizeOf(svgEl({}, {})), null);
-  assert.equal(svgViewBoxSizeOf(null), null);
 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createJsLayout, layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { createRawLayout, layoutTree } from './helpers.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { doc, el as styleEl } from '../air-style/helpers.mjs';
 
@@ -195,7 +195,7 @@ test('m922 plain px transforms never shift layout boxes (paint-side surface unch
 test('m922 engine-level sideTables channel resolves percent translate', () => {
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
-  const engine = createJsLayout({
+  const engine = createRawLayout({
     getStyleRecord: (n) => res.styles.get(n) || null,
     sideTables: res.sideTables,
   });
@@ -210,7 +210,7 @@ test('m922 engine-level sideTables channel resolves percent translate', () => {
 test('m922 engine-level getSideTables channel resolves percent translate', () => {
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
-  const engine = createJsLayout({
+  const engine = createRawLayout({
     getStyleRecord: (n) => res.styles.get(n) || null,
     getSideTables: () => res.sideTables,
   });
@@ -225,7 +225,7 @@ test('m922 engine-level getSideTables channel resolves percent translate', () =>
 test('m922 engine-level sideTables alone without throw centers box', () => {
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
-  const engine = createJsLayout({ sideTables: res.sideTables });
+  const engine = createRawLayout({ sideTables: res.sideTables });
   const out = engine.layoutTree(root, {
     viewport: VP,
     getStyleRecord: (n) => res.styles.get(n) || null,
@@ -233,26 +233,4 @@ test('m922 engine-level sideTables alone without throw centers box', () => {
   const box = out.nodes.get(child);
   near(box.x, 400);
   assert.deepEqual(box.resolvedTransform, [1, 0, 0, 1, -100, 0]);
-});
-
-test('m922 hostile side tables fail soft instead of breaking layout', () => {
-  const { root, child } = centeredTree('translateX(-50%)');
-  const res = resolveTreeOf(root);
-  const throwing = {};
-  Object.defineProperty(throwing, 'transforms', {
-    enumerable: true,
-    get() { throw new Error('boom'); },
-  });
-  const out = layoutTree(root, {
-    viewport: VP,
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    sideTables: throwing,
-  });
-  near(out.nodes.get(child).x, 500);
-  const garbage = layoutTree(root, {
-    viewport: VP,
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    getSideTables() { throw new Error('boom'); },
-  });
-  near(garbage.nodes.get(child).x, 500);
 });

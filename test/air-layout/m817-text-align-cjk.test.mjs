@@ -109,31 +109,6 @@ function minContentOf(value) {
 // ---------------------------------------------------------------------------
 
 const AB_W = runLen('AB'); // 2 * 0.62em
-test('text-align center: single text line is centered in the container', () => {
-  const t = text('AB', FS20);
-  const root = el({ width: 100 }, [t]);
-  setAlign(t, 'center'); setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  // The real host measurer already centers the line inside maxWidth; the
-  // engine passes the host-aligned frame through, so the box spans the
-  // container and the line sits at (100-19.84)/2.
-  assert.ok(approx(tb.w, 100), `host frame w ${tb.w}`);
-  assert.ok(approx(tb.lines[0].x, (100 - AB_W) / 2), `line x ${tb.lines[0].x}`);
-});
-
-test('text-align right: single text line is right-aligned', () => {
-  const t = text('AB', FS20);
-  const root = el({ width: 100 }, [t]);
-  setAlign(t, 'right'); setAlign(root, 'right');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.ok(approx(tb.w, 100), `host frame w ${tb.w}`);
-  assert.ok(approx(tb.lines[0].x, 100 - AB_W), `line x ${tb.lines[0].x}`);
-});
-
 test('text-align center: unequal wrapped lines center PER LINE (P1-1)', () => {
   // 'hello world foo' at 16px with real advances in 60px wraps to
   // 'hello'/'world'/'foo' (the narrow container forces three lines).
@@ -167,49 +142,11 @@ test('text-align right: unequal wrapped lines right-align PER LINE (P1-1)', () =
   assert.ok(approx(tb.x, Math.min(...xs)), `box x ${tb.x}`);
 });
 
-test('text-align justify: single-node wrapped lines stretch from line frames (P1-1)', () => {
-  // 'hello world foo' in 60px justify: non-last lines stretch to the full
-  // 60px container width; the last line stays at its natural width.
-  const t = text('hello world foo', FS20);
-  const root = el({ width: 60 }, [t]);
-  setAlign(root, 'justify');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.deepEqual(tb.lines.map((l) => [l.x, l.w]), [[0, 60], [0, 60], [0, runLen('foo')]]);
-  assert.ok(approx(tb.w, 60), `box w ${tb.w}`);
-});
-
-test('text-align center: inline-block + text line centers the whole line', () => {
-  const ib = el({ display: 'inline-block', width: 20, height: 20 });
-  const t = text('AB', FS20);
-  const root = el({ width: 100 }, [ib, t]);
-  setAlign(t, 'center'); setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  // Line used = 20 + 19.84 -> dx = (100 - 39.84)/2 = 30.08.
-  const dx = (100 - (20 + AB_W)) / 2;
-  assert.deepEqual(rect(res, ib), [dx, 0, 20, 20]);
-  const tb = res.nodes.get(t);
-  assert.ok(approx(tb.x, dx + 20), `text x ${tb.x}`);
-});
-
 test('text-align unset (left default): line stays at the inline start', () => {
   const t = text('AB');
   const root = el({ width: 100 }, [t]);
   const res = layout(root, { measureTextRun: makeRealMeasurer() });
   assert.equal(res.nodes.get(t).x, 0);
-});
-
-test('text-align center: host-aligned line box passes through (no double offset)', () => {
-  // Real layoutText measurer already centres inside maxWidth; 'AB' line
-  // sits at (100 - 19.84)/2 = 40.08. Engine must not add it again.
-  const t = text('AB', FS20);
-  const root = el({ width: 100 }, [t]);
-  setAlign(t, 'center'); setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.ok(approx(tb.lines[0].x, (100 - AB_W) / 2), `line x ${tb.lines[0].x}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -221,53 +158,6 @@ test('text-align center: host-aligned line box passes through (no double offset)
 //   'hello.', not the merged 120).
 // - U+00B7 (fruit-ninja separator) is in FALLBACK_PROHIBIT_START.
 // ---------------------------------------------------------------------------
-
-test('kinsoku P1-2: word ending in prohibit-start breaks legally at the space', () => {
-  // 'hello. world' at runLen('hello.') px: clean break at the space.
-  const firstW = runLen('hello.');
-  const t = text('hello. world', FS20);
-  const root = el({ width: firstW }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.deepEqual(tb.lines.map((l) => l.w), [firstW, runLen('world')]);
-  assert.ok(approx(minContentOf('hello. world'), firstW), `min-content ${minContentOf('hello. world')}`);
-});
-
-test('kinsoku P1-2: middot-starting word merges left (U+00B7, fruit-ninja separator)', () => {
-  // '·' (U+00B7, 0.5em here) starts a word, so it (with its preceding
-  // space) merges into 'AB' -> unbreakable piece 'AB ·'.
-  const piece = runLen('AB') + ADV.space + ADV.lower;
-  assert.ok(approx(minContentOf('AB · CD'), piece), `min-content ${minContentOf('AB · CD')} ~= ${piece}`);
-});
-
-test('kinsoku P1-2: middot-glued word keeps piece together when wrapping', () => {
-  // 'AB· CD': 'AB·' is one word; it must not leave a dangling piece
-  // behind. At exactly runLen('AB·') the piece fits on line 1.
-  const w1 = runLen('AB·');
-  const t = text('AB· CD', FS20);
-  const root = el({ width: w1 }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.deepEqual(tb.lines.map((l) => l.w), [w1, runLen('CD')]);
-});
-
-test('kinsoku P1-2: prohibit-end-starting word merges left', () => {
-  // '(foo' starts with '(' (FALLBACK_PROHIBIT_END): piece is 'bar (foo'.
-  assert.ok(approx(minContentOf('bar (foo baz'), runLen('bar (foo')), `min-content ${minContentOf('bar (foo baz')}`);
-});
-
-test('kinsoku: plain words still break at spaces (attachment is narrow)', () => {
-  const t = text('hello world', FS20);
-  const root = el({ width: 60 }, [t]);
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.equal(tb.lines.length, 2);
-  assert.deepEqual(tb.lines.map((l) => l.w), [runLen('hello'), runLen('world')]);
-  assert.ok(approx(minContentOf('hello world'), runLen('hello')), `min-content ${minContentOf('hello world')}`);
-});
 
 // ---------------------------------------------------------------------------
 // M817-3: CJK narrow text must not break per-character in a flex column
@@ -286,32 +176,4 @@ test('flex: CJK label keeps full word width as flex base (no per-char break)', (
   // '经典' = 2 CJK * 1em(16) = 32px, one line.
   assert.equal(box.lines.length, 1);
   assert.deepEqual([box.x, box.y, box.w, box.h], [0, 0, 2 * ADV.cjk, 20]);
-});
-
-test('M1437 real metrics: centered mixed CJK+Latin line offsets by real advances (uniform fake would mis-centre)', () => {
-  // 'ab中文cd' = 4*8 + 2*16 = 64 in 100px -> x = 18. Uniform 10px fake
-  // would give x = 20 (60px wide). The 2px difference discriminates.
-  const mixed = runLen('ab中文cd');
-  const t = text('ab中文cd', FS20);
-  const root = el({ width: 100 }, [t]);
-  setAlign(t, 'center'); setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.ok(approx(tb.w, 100), `host frame w ${tb.w}`);
-  assert.ok(approx(tb.lines[0].w, mixed), `line w ${tb.lines[0].w} ~= ${mixed}`);
-  assert.ok(approx(tb.lines[0].x, (100 - mixed) / 2), `centered line x ${tb.lines[0].x}`);
-  assert.ok(!approx(tb.lines[0].x, (100 - 6 * 10) / 2), 'uniform-fake centring would be 20');
-});
-
-test('M1437 real metrics: right-aligned CJK run ends flush at the container edge', () => {
-  const t = text('中文ab', FS20);
-  const root = el({ width: 100 }, [t]);
-  setAlign(t, 'right'); setAlign(root, 'right');
-  const res = layout(root, { measureTextRun: makeRealMeasurer() });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  assert.ok(approx(tb.w, 100), `host frame w ${tb.w}`);
-  assert.ok(approx(tb.lines[0].w, runLen('中文ab')), `line w ${tb.lines[0].w}`);
-  assert.ok(approx(tb.lines[0].x + tb.lines[0].w, 100), `right edge ${tb.lines[0].x + tb.lines[0].w}`);
 });

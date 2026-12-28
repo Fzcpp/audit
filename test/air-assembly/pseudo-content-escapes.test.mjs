@@ -7,7 +7,7 @@ import {
   adaptPseudoContentForPaint,
 } from '../../src/air-assembly/pseudo-elements.mjs';
 import { parseCssContent } from '../../src/air-style/values.mjs';
-import { lookupPseudoBox } from '../../src/air-layout/js-layout.mjs';
+import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   buildTestTtf,
