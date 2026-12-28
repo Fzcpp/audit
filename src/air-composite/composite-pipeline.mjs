@@ -82,9 +82,23 @@
  * caller-supplied `elementFilter` handle is never disposed). `dispose()` is idempotent;
  * after it, `composite`/`present` fail with the DISPOSED code.
  *
+ * Group FBO executor (M1474): `applyGroups(ctx)` (alias `compositeGroups(ctx)`)
+ * consumes `ctx.groups` / `ctx.plan.groups` plus the frame draw plan and runs
+ * each group boundary through the group-layer compositor: `beginGroup` binds
+ * an offscreen layer FBO from the FBO pool, group content items are drawn into
+ * it through `ctx.renderer.drawPlan(..., { target })` (or an injected
+ * `drawGroupContent` hook; nested groups recurse into nested FBOs), then
+ * `endGroup` composites the layer into the parent target with the group
+ * opacity and CSS mix-blend-mode (shader blend over a backdrop snapshot, or
+ * premultiplied-over for normal). Validation is fail-closed with
+ * `RenderContractError` before any FBO acquire; an empty group list is a
+ * GL-free no-op. The handle advertises `ownsGroupContent: true` so the
+ * runtime draw view omits group content items (single paint, no double draw).
+ *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero host globals, zero eval, LF endings.
  */
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
@@ -98,6 +112,12 @@ import {
   extractFilterSegmentItems,
   ELEMENT_FILTER_ERROR_CODES,
 } from './filter-exec.mjs';
+import {
+  createLayerCompositor,
+  classifyLayerBlendMode,
+  normalizeGroupOpacity,
+} from './group-layer.mjs';
+import { createFboPool } from './fbo-pool.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -152,6 +172,76 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+const GROUP_DRAW_SKIP_ROLES = new Set([
+  'group-open', 'group-close', 'backdrop-blur', 'filter', 'FILTER_FILTER',
+]);
+
+function isGroupContentDrawable(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (typeof item.role === 'string' && GROUP_DRAW_SKIP_ROLES.has(item.role)) return false;
+  if (item.groupBoundary === 'open' || item.groupBoundary === 'close') return false;
+  if (item.kind === RENDER_KIND.BACKDROP_BLUR) return false;
+  return true;
+}
+
+function readGroupBounds(raw) {
+  let x;
+  let y;
+  let w;
+  let h;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      x = Number(raw[0]);
+      y = Number(raw[1]);
+      w = Number(raw[2]);
+      h = Number(raw[3]);
+    } else if (raw && typeof raw === 'object') {
+      x = Number(raw.x !== undefined ? raw.x : raw.left);
+      y = Number(raw.y !== undefined ? raw.y : raw.top);
+      w = Number(raw.width !== undefined ? raw.width : raw.w);
+      h = Number(raw.height !== undefined ? raw.height : raw.h);
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
+  return [x, y, w, h];
+}
+
+function positiveFinite(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function readViewportSize(candidate) {
+  if (candidate === undefined || candidate === null) return null;
+  let width = null;
+  let height = null;
+  let dpr = null;
+  try {
+    if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) {
+      if (candidate.length >= 4) {
+        width = positiveFinite(candidate[2]);
+        height = positiveFinite(candidate[3]);
+      } else if (candidate.length >= 2) {
+        width = positiveFinite(candidate[0]);
+        height = positiveFinite(candidate[1]);
+      }
+    } else if (typeof candidate === 'object') {
+      width = positiveFinite(candidate.width !== undefined ? candidate.width : candidate.w);
+      height = positiveFinite(candidate.height !== undefined ? candidate.height : candidate.h);
+      dpr = positiveFinite(candidate.dpr);
+    }
+  } catch {
+    return null;
+  }
+  if (width === null || height === null) return null;
+  return { width, height, dpr: dpr !== null ? dpr : 1 };
+}
+
 function isValidFboPool(pool) {
   return isObjectLike(pool)
     && typeof pool.acquire === 'function'
@@ -169,6 +259,7 @@ export const COMPOSITE_PIPELINE_ERROR_CODES = Object.freeze({
   LAYER_ASYNC_UNSUPPORTED: 'ERR_AIR_COMPOSITE_PIPELINE_LAYER_ASYNC_UNSUPPORTED',
   BACKDROP_BLUR_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_BACKDROP_BLUR_FAILED',
   ELEMENT_FILTER_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_ELEMENT_FILTER_FAILED',
+  GROUP_FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_GROUP_FAILED',
   FAILED: 'ERR_AIR_COMPOSITE_PIPELINE_FAILED',
   DISPOSED: 'ERR_AIR_COMPOSITE_PIPELINE_DISPOSED',
 });
@@ -608,6 +699,11 @@ export function createCompositePipeline(options = {}) {
     backdropApplied: 0,
     filterRuns: 0,
     filterApplied: 0,
+    groupRuns: 0,
+    groupNoopRuns: 0,
+    groupApplied: 0,
+    groupFailures: 0,
+    groupLastError: null,
     layersRun: 0,
     failures: 0,
     lastError: null,
@@ -616,6 +712,12 @@ export function createCompositePipeline(options = {}) {
   };
 
   let handle = null;
+  // M1474 group-FBO executor state: one layer compositor (group-layer
+  // beginGroup/endGroup over the shared FBO pool) and an owned fallback pool
+  // when neither options.fboPool nor the backdrop pass pool exists yet.
+  let groupCompositor = null;
+  let groupCompositorPool = null;
+  let groupOwnedPool = null;
 
   function wrapCollectError(err) {
     const backdropCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
@@ -1673,6 +1775,522 @@ export function createCompositePipeline(options = {}) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // M1474: CSS group-FBO execution (`applyGroups(ctx)` / alias
+  // `compositeGroups(ctx)`).
+  //
+  // A plan group descriptor (`plan.groups`: blendMode/mixBlendMode keyword,
+  // group opacity, isolated flag, page-space bounds, full-plan item range)
+  // becomes one group-layer FBO boundary:
+  //   beginGroup({ bounds, opacity, mixBlendMode, isolated, dpr })
+  //     -> draw the group's direct content items into the bound layer FBO
+  //        (renderer.drawPlan with `ctx.target`; nested groups recurse)
+  //   endGroup(handle)
+  //     -> group-layer composites the layer into the parent target with the
+  //        group opacity (u_opacity, applied once) and the CSS mix-blend-mode
+  //        (shader blend over a backdrop snapshot for multiply/overlay/...,
+  //        premultiplied-over for normal).
+  // Validation is fail-closed (RenderContractError) BEFORE any FBO acquire:
+  // malformed bounds/opacity/range, crossing ranges, unsupported blend
+  // keywords, or a missing content drawer all abort with zero leaks. With no
+  // groups (or an empty group list) no GL state is touched at all.
+  function resolveGroupViewport(rawCtx, planLike) {
+    const candidates = [
+      rawCtx && rawCtx.viewport,
+      planLike && planLike.viewport,
+      factoryViewport,
+      gl && (gl.drawingBufferWidth || gl.drawingBufferHeight)
+        ? { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, dpr: 1 }
+        : null,
+    ];
+    for (const candidate of candidates) {
+      const vp = readViewportSize(candidate);
+      if (vp) return vp;
+    }
+    return null;
+  }
+
+  function resolveGroupTextures(callOpts, rawCtx) {
+    const candidates = [
+      callOpts && callOpts.textures,
+      rawCtx && rawCtx.textures,
+      rawCtx && rawCtx.textureBindings,
+      options.textures,
+      options.textureBindings,
+    ];
+    for (const candidate of candidates) {
+      if (candidate !== undefined && candidate !== null) return candidate;
+    }
+    return undefined;
+  }
+
+  function normalizeGroupExecution(rawCtx, planLike, callOpts) {
+    const plan = planLike && typeof planLike === 'object' && !Array.isArray(planLike) && !ArrayBuffer.isView(planLike)
+      ? planLike
+      : null;
+    let groupsRaw = null;
+    let groupsBad = false;
+    try {
+      const ctxGroups = rawCtx ? rawCtx.groups : undefined;
+      if (ctxGroups !== undefined && ctxGroups !== null) {
+        if (Array.isArray(ctxGroups)) groupsRaw = ctxGroups;
+        else groupsBad = true;
+      } else if (callOpts && Array.isArray(callOpts.groups)) {
+        groupsRaw = callOpts.groups;
+      } else if (plan && Array.isArray(plan.groups)) {
+        groupsRaw = plan.groups;
+      } else {
+        groupsRaw = [];
+      }
+    } catch {
+      groupsBad = true;
+    }
+    if (groupsBad) {
+      throw new RenderContractError([{
+        index: null,
+        nodeId: null,
+        field: 'groups',
+        reason: 'applyGroups: ctx.groups must be an array of group descriptors',
+        valueSummary: typeof (rawCtx ? rawCtx.groups : undefined),
+      }], 1);
+    }
+    if (groupsRaw.length === 0) return { plan, items: [], roots: [], count: 0 };
+    const items = plan && Array.isArray(plan.items) ? plan.items : null;
+    const itemCount = items ? items.length : null;
+    const errors = [];
+    const normalized = [];
+    for (let i = 0; i < groupsRaw.length; i += 1) {
+      const raw = groupsRaw[i];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+        errors.push({ index: i, nodeId: null, field: 'group', reason: 'group descriptor must be an object', valueSummary: typeof raw });
+        continue;
+      }
+      let nodeId = null;
+      try {
+        const idRaw = raw.nodeId;
+        nodeId = Number.isInteger(idRaw) && idRaw >= 0 ? idRaw : (typeof idRaw === 'string' ? idRaw : null);
+      } catch { /* unreadable node id stays null */ }
+      const fail = (field, reason, valueSummary) => {
+        errors.push({ index: i, nodeId, field, reason, valueSummary });
+      };
+      let opacity = 1;
+      try {
+        const opacityRaw = raw.opacity !== undefined && raw.opacity !== null
+          ? raw.opacity
+          : (raw.alpha !== undefined && raw.alpha !== null ? raw.alpha : 1);
+        opacity = normalizeGroupOpacity(opacityRaw);
+      } catch {
+        fail('opacity', 'group opacity must be a finite number', 'unreadable');
+      }
+      let blendRaw;
+      try {
+        blendRaw = raw.blendMode;
+        if (blendRaw === undefined || blendRaw === null || (typeof blendRaw === 'string' && blendRaw.trim() === '')) {
+          blendRaw = raw.mixBlendMode;
+        }
+      } catch {
+        fail('mix-blend-mode', 'group blend keyword is unreadable', 'unreadable');
+        blendRaw = undefined;
+      }
+      const blendInfo = classifyLayerBlendMode(blendRaw, { hasProgrammableShaderPath: !options.program });
+      if (!blendInfo.supported) {
+        fail(
+          'mix-blend-mode',
+          `unsupported mix-blend-mode '${String(blendInfo.requested)}': ${blendInfo.reason}`,
+          `"${String(blendInfo.requested)}"`,
+        );
+      }
+      let boundsRaw;
+      try {
+        boundsRaw = raw.bounds !== undefined && raw.bounds !== null ? raw.bounds : raw.rect;
+      } catch {
+        boundsRaw = null;
+      }
+      const bounds = readGroupBounds(boundsRaw);
+      if (!bounds) {
+        fail('group.bounds', 'group bounds must be a finite [x, y, width, height] rect with positive size', boundsRaw === undefined ? 'undefined' : String(boundsRaw));
+      }
+      let start;
+      let end;
+      try {
+        start = raw.itemStart;
+        end = raw.itemEnd;
+        if (!Number.isInteger(start) && Number.isInteger(raw.openItemIndex)) start = raw.openItemIndex + 1;
+        if (!Number.isInteger(end) && Number.isInteger(raw.closeItemIndex)) end = raw.closeItemIndex;
+      } catch {
+        start = undefined;
+        end = undefined;
+      }
+      if (itemCount === null) {
+        if (!Number.isInteger(start)) start = 0;
+        if (!Number.isInteger(end)) end = start;
+      }
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start
+        || (itemCount !== null && end > itemCount)) {
+        fail(
+          'group.range',
+          `group item range [${String(start)}, ${String(end)}) is invalid${itemCount === null ? '' : ` for ${itemCount} plan items`}`,
+          `${String(start)}..${String(end)}`,
+        );
+      }
+      let isolated = false;
+      try {
+        isolated = raw.isolated === true
+          || (typeof raw.isolation === 'string' && raw.isolation.trim().toLowerCase() === 'isolate');
+      } catch { /* unreadable isolation stays false */ }
+      let groupId = null;
+      try {
+        groupId = raw.groupId !== undefined && raw.groupId !== null ? raw.groupId : null;
+      } catch { /* unreadable group id stays null */ }
+      if (!bounds || !blendInfo.supported || !Number.isInteger(start) || !Number.isInteger(end)
+        || start < 0 || end < start || (itemCount !== null && end > itemCount)) {
+        continue;
+      }
+      normalized.push({
+        descriptor: raw,
+        index: i,
+        groupId,
+        nodeId,
+        opacity,
+        blendKeyword: blendInfo.mode === 'premult-over' ? 'normal' : blendInfo.mode,
+        bounds,
+        start,
+        end,
+        isolated,
+        children: [],
+        parent: null,
+      });
+    }
+    if (errors.length > 0) throw new RenderContractError(errors, groupsRaw.length);
+    // Order by paint range (outer first); validate proper nesting (no crossing
+    // ranges) and build the group tree. Equal ranges nest (outer = lower index).
+    const ordered = normalized.slice().sort((a, b) => (a.start - b.start) || (b.end - a.end) || (a.index - b.index));
+    const roots = [];
+    const stack = [];
+    const nestingErrors = [];
+    for (const node of ordered) {
+      while (stack.length > 0 && node.start >= stack[stack.length - 1].end) stack.pop();
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (node.end > parent.end) {
+          nestingErrors.push({
+            index: node.index,
+            nodeId: node.nodeId,
+            field: 'group.range',
+            reason: `group item range [${node.start}, ${node.end}) crosses parent group [${parent.start}, ${parent.end})`,
+            valueSummary: `${node.start}..${node.end}`,
+          });
+          continue;
+        }
+        node.parent = parent;
+        parent.children.push(node);
+      } else {
+        roots.push(node);
+      }
+      stack.push(node);
+    }
+    if (nestingErrors.length > 0) throw new RenderContractError(nestingErrors, groupsRaw.length);
+    return { plan, items: items || [], roots, count: groupsRaw.length };
+  }
+
+  function resolveGroupPoolForExecution() {
+    if (options.fboPool !== undefined && options.fboPool !== null) return options.fboPool;
+    const backdropPool = backdropPass ? backdropPass.fboPool : null;
+    if (isValidFboPool(backdropPool)) return backdropPool;
+    if (!groupOwnedPool || groupOwnedPool.disposed === true) {
+      groupOwnedPool = createFboPool({ gl });
+    }
+    return groupOwnedPool;
+  }
+
+  function ensureGroupCompositor(viewport) {
+    const pool = resolveGroupPoolForExecution();
+    if (groupCompositor && groupCompositorPool === pool) return groupCompositor;
+    if (groupCompositor) {
+      try { groupCompositor.dispose(); } catch { /* best-effort replace */ }
+      groupCompositor = null;
+    }
+    groupCompositorPool = pool;
+    groupCompositor = createLayerCompositor({
+      gl,
+      fboPool: pool,
+      viewport: [0, 0, viewport.width, viewport.height],
+      dpr: viewport.dpr,
+    });
+    return groupCompositor;
+  }
+
+  function applyGroups(ctxInput, callOptions = {}) {
+    const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
+    const throwOnError = callOpts.throwOnError !== undefined
+      ? Boolean(callOpts.throwOnError)
+      : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
+    stats.groupRuns += 1;
+    try {
+      if (disposed) {
+        throw new RenderContractError([{
+          index: null, nodeId: null, field: 'dispose',
+          reason: 'createCompositePipeline.applyGroups: pipeline has been disposed', valueSummary: null,
+        }], 1);
+      }
+      const extracted = extractPlan(ctxInput);
+      const rawCtx = extracted.ctx;
+      const planLike = extracted.planLike;
+      const execution = normalizeGroupExecution(rawCtx, planLike, callOpts);
+      if (execution.roots.length === 0) {
+        stats.groupNoopRuns += 1;
+        return {
+          ok: true,
+          applied: false,
+          noop: true,
+          appliedCount: 0,
+          skippedCount: 0,
+          groupCount: 0,
+          groups: [],
+          phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
+        };
+      }
+      const viewport = resolveGroupViewport(rawCtx, execution.plan);
+      if (!viewport) {
+        throw new RenderContractError([{
+          index: null, nodeId: null, field: 'viewport',
+          reason: 'applyGroups: frame viewport is required to size group FBOs', valueSummary: null,
+        }], execution.count);
+      }
+      const plan = execution.plan;
+      const rendererForGroups = callOpts.renderer || options.renderer || (rawCtx ? rawCtx.renderer : null) || null;
+      const customDraw = callOpts.drawGroupContent || options.drawGroupContent || (rawCtx ? rawCtx.drawGroupContent : null) || null;
+      const texturesForGroups = resolveGroupTextures(callOpts, rawCtx);
+      const fullPacked = rawCtx && rawCtx.packed !== undefined && rawCtx.packed !== null
+        ? rawCtx.packed
+        : (plan && plan.packed !== undefined && plan.packed !== null ? plan.packed : null);
+      const timestamp = rawCtx && rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
+      const records = [];
+      let appliedCount = 0;
+      let drawCallCount = 0;
+      const savedState = snapshotGLState(gl);
+      let compositor = null;
+      try {
+        compositor = ensureGroupCompositor(viewport);
+        // Group-layer derives the root page-space frame from the current GL
+        // viewport: pin it to the logical CSS frame here; restoreGLState puts
+        // the caller's viewport back in finally.
+        if (typeof gl.viewport === 'function') gl.viewport(0, 0, viewport.width, viewport.height);
+        const executeNode = (node) => {
+          let entry;
+          try {
+            entry = compositor.beginGroup({
+              bounds: node.bounds.slice(),
+              opacity: node.opacity,
+              blendMode: node.blendKeyword,
+              mixBlendMode: node.blendKeyword,
+              isolated: node.isolated,
+              dpr: viewport.dpr,
+              kind: 'css-group',
+            });
+          } catch (err) {
+            if (err && err.code === 'ERR_UNSUPPORTED_BLEND_MODE') {
+              throw new RenderContractError([{
+                index: node.index,
+                nodeId: node.nodeId,
+                field: 'mix-blend-mode',
+                reason: `beginGroup rejected blend mode: ${err && err.message ? err.message : String(err)}`,
+                valueSummary: `"${node.blendKeyword}"`,
+              }], execution.count);
+            }
+            throw err;
+          }
+          const layerDpr = Number.isFinite(entry.dpr) && entry.dpr > 0 ? entry.dpr : viewport.dpr;
+          const layerViewport = entry.layerViewport;
+          const target = {
+            framebuffer: entry.framebuffer,
+            texture: entry.texture,
+            width: entry.width,
+            height: entry.height,
+            contentW: entry.contentW,
+            contentH: entry.contentH,
+            dpr: layerDpr,
+            rect: { ...entry.rect },
+            layerRect: entry.layerRect ? { ...entry.layerRect } : { ...entry.rect },
+            viewport: [
+              layerViewport[0] * layerDpr,
+              layerViewport[1] * layerDpr,
+              layerViewport[2] * layerDpr,
+              layerViewport[3] * layerDpr,
+            ],
+          };
+          const drawRange = (from, to) => {
+            if (!plan || !Array.isArray(plan.items) || to <= from) return;
+            const pickedItems = [];
+            const pickedIndices = [];
+            for (let i = from; i < to; i += 1) {
+              const item = plan.items[i];
+              if (!isGroupContentDrawable(item)) continue;
+              pickedItems.push(item);
+              pickedIndices.push(i);
+            }
+            if (pickedItems.length === 0) return;
+            if (typeof customDraw === 'function') {
+              customDraw({
+                group: node.descriptor,
+                groupIndex: node.index,
+                groupEntry: entry,
+                items: pickedItems,
+                itemIndices: pickedIndices,
+                plan,
+                packed: fullPacked,
+                viewport,
+                timestamp,
+                target,
+                renderer: rendererForGroups,
+              });
+              drawCallCount += 1;
+              return;
+            }
+            if (!rendererForGroups || typeof rendererForGroups.drawPlan !== 'function') {
+              throw new RenderContractError([{
+                index: node.index,
+                nodeId: node.nodeId,
+                field: 'group.draw',
+                reason: 'group content requires a renderer with drawPlan or a drawGroupContent hook',
+                valueSummary: `items=${pickedItems.length}`,
+              }], execution.count);
+            }
+            const stride = INSTANCE_STRIDE_FLOATS;
+            const fullBuffer = fullPacked && ArrayBuffer.isView(fullPacked.buffer) ? fullPacked.buffer : null;
+            if (!fullBuffer || fullBuffer.length < plan.items.length * stride) {
+              throw new RenderContractError([{
+                index: node.index,
+                nodeId: node.nodeId,
+                field: 'group.packed',
+                reason: 'group content draw requires the full-plan packed instance buffer',
+                valueSummary: `items=${pickedItems.length}`,
+              }], execution.count);
+            }
+            const count = pickedItems.length;
+            const subBuffer = new Float32Array(count * stride);
+            for (let k = 0; k < count; k += 1) {
+              const src = pickedIndices[k] * stride;
+              subBuffer.set(fullBuffer.subarray(src, src + stride), k * stride);
+            }
+            const gradTable = (plan.gradTable !== undefined && plan.gradTable !== null ? plan.gradTable : null)
+              || (fullPacked && fullPacked.gradTable ? fullPacked.gradTable : null);
+            const clipTable = (fullPacked && fullPacked.clipTable) || (plan.clipTable !== undefined ? plan.clipTable : null) || null;
+            const subPacked = {
+              buffer: subBuffer,
+              instanceCount: count,
+              strideFloats: stride,
+              floatLength: count * stride,
+              byteLength: count * stride * 4,
+              gradTable,
+            };
+            if (clipTable) subPacked.clipTable = clipTable;
+            // Explicit slice draw input: mirrors (boxes/textRuns/backgroundLayers)
+            // keep full-plan indices and are intentionally omitted; clip
+            // ancestry maps stay plan-scoped (keyed by node id) so inherited
+            // clip shapes still resolve across the slice.
+            const drawInput = {
+              items: pickedItems,
+              itemCount: count,
+              instances: subBuffer,
+              count,
+              instanceCount: count,
+              strideFloats: stride,
+              packed: subPacked,
+              textures: texturesForGroups,
+              gradTable,
+              meta: pickedItems,
+              viewport: plan.viewport,
+            };
+            if (plan.nodeParentIds !== undefined) drawInput.nodeParentIds = plan.nodeParentIds;
+            if (plan.nodeClipShapes !== undefined) drawInput.nodeClipShapes = plan.nodeClipShapes;
+            if (clipTable) drawInput.clipTable = clipTable;
+            rendererForGroups.drawPlan(drawInput, subPacked, {
+              target,
+              timestamp,
+              groupId: node.groupId,
+              offscreenTarget: true,
+            });
+            drawCallCount += 1;
+          };
+          let cursor = node.start;
+          for (const child of node.children) {
+            if (child.start > cursor) drawRange(cursor, child.start);
+            executeNode(child);
+            cursor = Math.max(cursor, child.end);
+          }
+          if (node.end > cursor) drawRange(cursor, node.end);
+          const params = compositor.endGroup(entry);
+          appliedCount += 1;
+          records.push({
+            groupId: params.groupId,
+            nodeId: node.nodeId,
+            opacity: node.opacity,
+            blendMode: node.blendKeyword,
+            mixBlendMode: params.cssBlendMode || node.blendKeyword,
+            blendId: params.blendId,
+            bounds: node.bounds.slice(),
+            itemStart: node.start,
+            itemEnd: node.end,
+            width: params.contentWidth,
+            height: params.contentHeight,
+          });
+        };
+        for (const root of execution.roots) executeNode(root);
+      } catch (err) {
+        if (compositor) {
+          try { compositor.unwind('applyGroups-error'); } catch { /* best-effort release */ }
+        }
+        throw err;
+      } finally {
+        restoreGLState(gl, savedState);
+      }
+      stats.groupApplied += appliedCount;
+      return {
+        ok: true,
+        applied: appliedCount > 0,
+        noop: false,
+        appliedCount,
+        skippedCount: 0,
+        groupCount: execution.count,
+        groups: records,
+        drawCalls: drawCallCount,
+        viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
+        timestamp,
+        phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
+      };
+    } catch (err) {
+      const error = err instanceof RenderContractError
+        ? err
+        : makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.GROUP_FAILED,
+          `createCompositePipeline.applyGroups: group FBO execution failed: ${err && err.message ? err.message : String(err)}`,
+          { stage: 'group', phase: 'group' },
+          err,
+          Error,
+        );
+      stats.groupFailures += 1;
+      stats.groupLastError = error;
+      if (throwOnError) throw error;
+      return {
+        ok: false,
+        applied: false,
+        noop: false,
+        code: error.code,
+        reasonCode: error.code,
+        message: error.message,
+        error,
+        errors: [error],
+        appliedCount: 0,
+        skippedCount: 0,
+        groupCount: 0,
+        groups: [],
+        stage: 'group',
+        phase: 'group',
+      };
+    }
+  }
+
   function getStats() {
     const passStats = typeof backdropPass.getStats === 'function' ? backdropPass.getStats() : {};
     const filterStats = elementFilterPass && typeof elementFilterPass.getStats === 'function'
@@ -1705,6 +2323,24 @@ export function createCompositePipeline(options = {}) {
         if (firstError === null) firstError = err;
       }
     }
+    if (groupCompositor) {
+      try {
+        groupCompositor.dispose();
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+      groupCompositor = null;
+    }
+    if (groupOwnedPool) {
+      try {
+        if (typeof groupOwnedPool.dispose === 'function' && groupOwnedPool.disposed !== true) {
+          groupOwnedPool.dispose();
+        }
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+      groupOwnedPool = null;
+    }
     if (firstError !== null) {
       const error = new RenderContractError([{ index: null, nodeId: null, field: 'dispose', reason: `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`, valueSummary: null }], 1);
       error.cause = firstError;
@@ -1718,6 +2354,14 @@ export function createCompositePipeline(options = {}) {
     present: composite,
     run: composite,
     snapshot,
+    // M1474: group-FBO executor. `applyGroups(ctx)` executes plan.groups
+    // boundaries (beginGroup -> draw group content into the layer FBO ->
+    // endGroup opacity/mix-blend composite). `ownsGroupContent: true` tells
+    // air-runtime the hook paints group content itself, so the renderer draw
+    // view excludes items inside plan.groups ranges (no flat double draw).
+    applyGroups,
+    compositeGroups: applyGroups,
+    ownsGroupContent: true,
     getStats,
     get stats() {
       return getStats();

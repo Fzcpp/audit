@@ -128,6 +128,34 @@ export const RENDER_ERROR_CODES = Object.freeze({
   TEXTURE_MISSING: 'ERR_AIR_RENDER_TEXTURE_MISSING',
 });
 
+// Group-FBO offscreen draw target (`drawPlan(plan, packed, { target })`):
+// `{ framebuffer, viewport: [x, y, width, height] }` with the viewport in
+// device pixels. Returns null when no target is requested so normal frames
+// keep the default-framebuffer path untouched; malformed targets fail closed.
+export function normalizeOffscreenTarget(ctxArg) {
+  if (!ctxArg || typeof ctxArg !== 'object' || ArrayBuffer.isView(ctxArg) || Array.isArray(ctxArg)) return null;
+  const raw = ctxArg.target;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    throw new RangeError('drawPlan: ctx.target must be an object { framebuffer, viewport }');
+  }
+  const viewportRaw = raw.viewport;
+  if (!Array.isArray(viewportRaw) && !ArrayBuffer.isView(viewportRaw)) {
+    throw new RangeError('drawPlan: ctx.target.viewport must be [x, y, width, height]');
+  }
+  if (viewportRaw.length < 4) {
+    throw new RangeError('drawPlan: ctx.target.viewport must have 4 entries [x, y, width, height]');
+  }
+  const viewport = [0, 1, 2, 3].map((i) => Number(viewportRaw[i]));
+  if (!viewport.every(Number.isFinite) || viewport[2] <= 0 || viewport[3] <= 0) {
+    throw new RangeError('drawPlan: ctx.target.viewport must be finite with positive width and height');
+  }
+  return {
+    framebuffer: raw.framebuffer !== undefined ? raw.framebuffer : null,
+    viewport,
+  };
+}
+
 const GL = Object.freeze({
   ACTIVE_TEXTURE: 0x84e0,
   TEXTURE_BINDING_2D: 0x8069,
@@ -1083,6 +1111,9 @@ export class WebGL2InstancedRenderer {
     this._scissorY = 0;
     this._scissorW = 0;
     this._scissorH = 0;
+    // Offscreen render target override (group-FBO content draw). Null for
+    // normal frames, which always bind the default framebuffer (M1390).
+    this._frameTarget = null;
 
     this._textures = options.textures !== undefined ? options.textures : options.textureBindings;
     this._textureBindings = options.textureBindings !== undefined ? options.textureBindings : options.textures;
@@ -1798,10 +1829,20 @@ export class WebGL2InstancedRenderer {
     // EffectComposer RT left bound mid-pass); the snapshot/restore paths
     // put the exact foreign binding back after AIR. Guarded for minimal
     // mock GLs without bindFramebuffer.
+    // Group-FBO content draws pass an explicit offscreen `ctx.target`
+    // (`_frameTarget`) and bind that FBO + its device-pixel viewport instead;
+    // normal frames keep the default-framebuffer path byte-identical.
+    const target = this._frameTarget;
     if (typeof gl.bindFramebuffer === 'function') {
-      gl.bindFramebuffer(gl.FRAMEBUFFER !== undefined ? gl.FRAMEBUFFER : 0x8d40, null);
+      const fbTarget = gl.FRAMEBUFFER !== undefined ? gl.FRAMEBUFFER : 0x8d40;
+      const targetFb = target && target.framebuffer !== undefined ? target.framebuffer : null;
+      gl.bindFramebuffer(fbTarget, targetFb);
     }
-    gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
+    if (target && target.viewport && typeof gl.viewport === 'function') {
+      gl.viewport(target.viewport[0], target.viewport[1], target.viewport[2], target.viewport[3]);
+    } else {
+      gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
+    }
     if (gl.DEPTH_TEST !== undefined) gl.disable(gl.DEPTH_TEST);
     if (gl.CULL_FACE !== undefined) gl.disable(gl.CULL_FACE);
     if (gl.SCISSOR_TEST !== undefined) gl.disable(gl.SCISSOR_TEST);
@@ -3011,14 +3052,23 @@ export class WebGL2InstancedRenderer {
       const w = Math.max(0, Math.round(Number(scissor[2]) * dpr));
       const h = Math.max(0, Math.round(Number(scissor[3]) * dpr));
       // aClipRect/aPosSize use top-left CSS coordinates; GL scissor origin is bottom-left.
-      const yGl = this.pixelHeight - (y + h);
+      // Offscreen group targets use a page-space offset viewport
+      // (`ctx.target.viewport = [x, y, w, h]` in device pixels), so the
+      // page-space clip rect maps through that viewport's origin and height.
+      const target = this._frameTarget;
+      let scissorX = x;
+      let yGl = this.pixelHeight - (y + h);
+      if (target && target.viewport) {
+        scissorX = x + Math.round(target.viewport[0]);
+        yGl = Math.round(target.viewport[1] + target.viewport[3]) - (y + h);
+      }
       // M1478: record the effective scissor rect for draw reason attribution
       // (pure state tracking; no extra GL calls).
-      this._scissorX = x;
+      this._scissorX = scissorX;
       this._scissorY = yGl;
       this._scissorW = w;
       this._scissorH = h;
-      gl.scissor(x, yGl, w, h);
+      gl.scissor(scissorX, yGl, w, h);
     } else if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
       gl.disable(gl.SCISSOR_TEST);
       this._scissorOn = false;
@@ -3142,6 +3192,8 @@ export class WebGL2InstancedRenderer {
   }
 
   drawPlan(planArg, packedArg, ctxArg) {
+    const target = normalizeOffscreenTarget(ctxArg);
+    if (target) return this._drawPlanToTarget(planArg, packedArg, ctxArg, target);
     if (this._inFrame && !this._drawPlanOpenedFrame) {
       // Explicit beginFrame frame: state stays applied across drawPlans;
       // endFrame (and boot's scene-pass bracketing) own the restore.
@@ -3158,6 +3210,36 @@ export class WebGL2InstancedRenderer {
       // successive stand-alone drawPlans keep restoring per call while
       // stats keep accumulating until an explicit endFrame.
       if (!enteredInFrame && this._inFrame) this._drawPlanOpenedFrame = true;
+    }
+  }
+
+  // Group-FBO offscreen draw: bind `ctx.target.framebuffer` with its
+  // page-space device viewport, render the plan slice with the normal state
+  // setup, then restore the caller's entry state. Does not open/close or
+  // disturb the renderer's ambient frame flags (`_inFrame`), so the next
+  // runtime frame's beginFrame/endFrame lifecycle is untouched.
+  _drawPlanToTarget(planArg, packedArg, ctxArg, target) {
+    const entryState = this._snapshotContextState();
+    const prevInFrame = this._inFrame;
+    const prevOpened = this._drawPlanOpenedFrame;
+    const prevTarget = this._frameTarget;
+    const prevStateReady = this._stateReadyThisFrame;
+    this._inFrame = true;
+    this._frameTarget = target;
+    this._stateReadyThisFrame = false;
+    try {
+      this._applyRenderState();
+      return this._drawPlanImpl(planArg, packedArg, ctxArg);
+    } finally {
+      this._frameTarget = prevTarget;
+      this._inFrame = prevInFrame;
+      this._drawPlanOpenedFrame = prevOpened;
+      this._stateReadyThisFrame = prevStateReady;
+      this._restoreAfterDrawPlan(entryState);
+      if (this._scissorOn && this.gl.SCISSOR_TEST !== undefined) {
+        this.gl.disable(this.gl.SCISSOR_TEST);
+        this._scissorOn = false;
+      }
     }
   }
 
