@@ -35,7 +35,14 @@
 //! 所有输出 f32 均被净化为有限且有界（`±1e30`，非有限按 0 / 单位矩阵分量回退），
 //! 宽高类字段再夹到 `>= 0`；任何输入都不 panic。
 
-use super::positioning::{StickyOutputRow, StickyTreeSolution, STICKY_FLAG_IS_STICKY};
+#[allow(unused_imports)]
+pub(crate) use super::positioning::{
+    solve_sticky_tree, sticky_inset_to_f32, StickyEdges, StickyError, StickyInsets, StickyOffset,
+    StickyOutputRow, StickyRect, StickyTreeInput, StickyTreeSolution, STICKY_AUTO_INSET_SENTINEL,
+    STICKY_FLAG_CLAMPED_BOTTOM, STICKY_FLAG_CLAMPED_LEFT, STICKY_FLAG_CLAMPED_RIGHT,
+    STICKY_FLAG_CLAMPED_TOP, STICKY_FLAG_IS_STICKY, STICKY_FLAG_SHIFTED_X,
+    STICKY_FLAG_SHIFTED_Y,
+};
 use super::BoxRecord;
 use crate::input::LineBox;
 
