@@ -1,6 +1,7 @@
 // Cached WebGL2 state setters with redundant-call elimination.
 // Pure JS, browser-safe: no Node built-ins and no host globals.
-// External code that mutates raw gl state behind this cache must call invalidateAll().
+// External code that mutates raw gl state behind this cache must call invalidateAll()
+// or invalidate(scope) for the affected state group (no argument clears everything).
 
 const UNKNOWN = Symbol('gpu-uploader.state-cache.unknown');
 const STATE_CACHE_BIND_EPOCHS = new WeakMap();
@@ -171,6 +172,92 @@ export function createGLStateCache(gl) {
   }
 
   let recordBindingChange = () => {};
+
+  // Single source of truth for cache clearing: invalidateAll() and scoped
+  // invalidate(scope) share these reset groups so a partial clear can never
+  // drift from the full reset.
+  const SCOPE_ALIASES = new Map([
+    ['program', 'program'],
+    ['framebuffers', 'framebuffers'],
+    ['framebuffer', 'framebuffers'],
+    ['fbo', 'framebuffers'],
+    ['textures', 'textures'],
+    ['texture', 'textures'],
+    ['textureUnits', 'textures'],
+    ['activeTexture', 'activeTexture'],
+    ['buffers', 'buffers'],
+    ['buffer', 'buffers'],
+    ['vao', 'vao'],
+    ['vertexArray', 'vao'],
+    ['vertexArrays', 'vao'],
+    ['attribs', 'attribs'],
+    ['vertexAttribs', 'attribs'],
+    ['caps', 'caps'],
+    ['capabilities', 'caps'],
+    ['blend', 'blend'],
+    ['stencil', 'stencil'],
+    ['colorMask', 'colorMask'],
+    ['viewport', 'viewport'],
+    ['scissor', 'scissor'],
+    ['fixedFunction', 'fixedFunction'],
+    ['fixed', 'fixedFunction'],
+    ['pipeline', 'fixedFunction'],
+  ]);
+
+  const SCOPE_RESETS = new Map([
+    ['program', () => { program = UNKNOWN; }],
+    ['framebuffers', () => { drawFramebuffer = UNKNOWN; readFramebuffer = UNKNOWN; }],
+    ['textures', () => { activeTextureUnit = UNKNOWN; textureBindingsByUnit.clear(); }],
+    ['activeTexture', () => { activeTextureUnit = UNKNOWN; }],
+    ['buffers', () => { bufferBindings.clear(); elementBufferByVao.clear(); }],
+    ['vao', () => {
+      currentVao = UNKNOWN;
+      elementBufferByVao.clear();
+      vaoAttribPointers.clear();
+      vaoAttribEnabled.clear();
+    }],
+    ['attribs', () => { vaoAttribPointers.clear(); vaoAttribEnabled.clear(); }],
+    ['caps', () => { enabledCaps.clear(); }],
+    ['blend', () => { blendSrc = UNKNOWN; blendDst = UNKNOWN; blendEquationMode = UNKNOWN; }],
+    ['stencil', () => {
+      stencilFuncValue = UNKNOWN;
+      stencilRef = UNKNOWN;
+      stencilMaskValue = UNKNOWN;
+      stencilOpSfail = UNKNOWN;
+      stencilOpDpfail = UNKNOWN;
+      stencilOpDppass = UNKNOWN;
+      stencilWriteMask = UNKNOWN;
+    }],
+    ['colorMask', () => {
+      colorMaskR = UNKNOWN;
+      colorMaskG = UNKNOWN;
+      colorMaskB = UNKNOWN;
+      colorMaskA = UNKNOWN;
+    }],
+    ['viewport', () => {
+      viewportX = UNKNOWN;
+      viewportY = UNKNOWN;
+      viewportW = UNKNOWN;
+      viewportH = UNKNOWN;
+    }],
+    ['scissor', () => {
+      scissorX = UNKNOWN;
+      scissorY = UNKNOWN;
+      scissorW = UNKNOWN;
+      scissorH = UNKNOWN;
+    }],
+    ['fixedFunction', () => {
+      SCOPE_RESETS.get('blend')();
+      SCOPE_RESETS.get('stencil')();
+      SCOPE_RESETS.get('colorMask')();
+      SCOPE_RESETS.get('viewport')();
+      SCOPE_RESETS.get('scissor')();
+    }],
+  ]);
+  const INVALIDATE_ALL_SCOPES = [
+    'program', 'framebuffers', 'textures', 'buffers', 'vao',
+    'caps', 'blend', 'stencil', 'colorMask', 'viewport', 'scissor',
+  ];
 
   const api = {
     get gl() {
@@ -344,7 +431,10 @@ export function createGLStateCache(gl) {
       }
       const bucket = attribPointerBucketForCurrentVao();
       const prev = bucket.get(index);
+      // An UNKNOWN bound ARRAY_BUFFER cannot prove the pointer still sources
+      // the same buffer (never-bound or unreadable constant), so never skip.
       if (prev
+        && arrayBuffer !== UNKNOWN
         && prev.size === size
         && prev.type === type
         && prev.normalized === normalized
@@ -411,40 +501,33 @@ export function createGLStateCache(gl) {
       bucket.set(target, texture);
     },
 
+    invalidate(scope) {
+      if (scope === undefined || scope === null || scope === 'all') return api.invalidateAll();
+      const entries = typeof scope === 'string' ? [scope] : scope;
+      if (!Array.isArray(entries)) {
+        throw new TypeError('createGLStateCache.invalidate: scope must be a string or an array of strings');
+      }
+      const resolved = new Set();
+      for (const raw of entries) {
+        if (typeof raw !== 'string') {
+          throw new TypeError('createGLStateCache.invalidate: scope entries must be strings');
+        }
+        if (raw === 'all') return api.invalidateAll();
+        const canonical = SCOPE_ALIASES.get(raw);
+        if (canonical === undefined) {
+          throw new RangeError(`createGLStateCache.invalidate: unknown scope ${JSON.stringify(raw)}`);
+        }
+        resolved.add(canonical);
+      }
+      if (resolved.size === 0) return undefined;
+      for (const key of resolved) SCOPE_RESETS.get(key)();
+      invalidations += 1;
+      recordBindingChange();
+      return undefined;
+    },
+
     invalidateAll() {
-      program = UNKNOWN;
-      drawFramebuffer = UNKNOWN;
-      readFramebuffer = UNKNOWN;
-      activeTextureUnit = UNKNOWN;
-      blendSrc = UNKNOWN;
-      blendDst = UNKNOWN;
-      blendEquationMode = UNKNOWN;
-      stencilFuncValue = UNKNOWN;
-      stencilRef = UNKNOWN;
-      stencilMaskValue = UNKNOWN;
-      stencilOpSfail = UNKNOWN;
-      stencilOpDpfail = UNKNOWN;
-      stencilOpDppass = UNKNOWN;
-      stencilWriteMask = UNKNOWN;
-      colorMaskR = UNKNOWN;
-      colorMaskG = UNKNOWN;
-      colorMaskB = UNKNOWN;
-      colorMaskA = UNKNOWN;
-      viewportX = UNKNOWN;
-      viewportY = UNKNOWN;
-      viewportW = UNKNOWN;
-      viewportH = UNKNOWN;
-      scissorX = UNKNOWN;
-      scissorY = UNKNOWN;
-      scissorW = UNKNOWN;
-      scissorH = UNKNOWN;
-      currentVao = UNKNOWN;
-      enabledCaps.clear();
-      bufferBindings.clear();
-      elementBufferByVao.clear();
-      vaoAttribPointers.clear();
-      vaoAttribEnabled.clear();
-      textureBindingsByUnit.clear();
+      for (const key of INVALIDATE_ALL_SCOPES) SCOPE_RESETS.get(key)();
       invalidations += 1;
       recordBindingChange();
     },

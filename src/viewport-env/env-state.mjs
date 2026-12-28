@@ -592,19 +592,22 @@ class EnvState {
       height = nextHeight;
     }
 
-    this.width = width;
-    this.height = height;
-    this.dpr = dpr;
-    this.rootPx = rootPx;
-    this.hover = normalizeHover(options.hover ?? 'hover');
-    this.pointer = options.pointer !== undefined
+    const setBacking = (key, value) => {
+      Object.defineProperty(this, key, { value, writable: true, enumerable: false, configurable: true });
+    };
+    setBacking('_width', width);
+    setBacking('_height', height);
+    setBacking('_dpr', dpr);
+    setBacking('_rootPx', rootPx);
+    setBacking('_hover', normalizeHover(options.hover ?? 'hover'));
+    setBacking('_pointer', options.pointer !== undefined
       ? normalizePointer(options.pointer, 'pointer')
-      : ((options.pointerCoarse ?? options['pointer-coarse']) === true ? 'coarse' : 'fine');
-    this.prefersReducedMotion = normalizeReducedMotion(
+      : ((options.pointerCoarse ?? options['pointer-coarse']) === true ? 'coarse' : 'fine'));
+    setBacking('_prefersReducedMotion', normalizeReducedMotion(
       options.prefersReducedMotion ?? options['prefers-reduced-motion'] ?? options.reducedMotion ?? 'no-preference',
-    );
-    this.colorGamut = normalizeChoice(options.colorGamut ?? options['color-gamut'] ?? 'srgb', ['srgb', 'p3', 'rec2020'], 'color-gamut');
-    this.colorScheme = normalizeChoice(options.colorScheme ?? options.prefersColorScheme ?? options['prefers-color-scheme'] ?? 'light', ['light', 'dark'], 'prefers-color-scheme');
+    ));
+    setBacking('_colorGamut', normalizeChoice(options.colorGamut ?? options['color-gamut'] ?? 'srgb', ['srgb', 'p3', 'rec2020'], 'color-gamut'));
+    setBacking('_colorScheme', normalizeChoice(options.colorScheme ?? options.prefersColorScheme ?? options['prefers-color-scheme'] ?? 'light', ['light', 'dark'], 'prefers-color-scheme'));
     // `env(safe-area-inset-*)` source. Accepted shapes are documented on
     // `setSafeAreaInsets`; the default is all-zero (desktop, no notch), which
     // is the historically observed "padding resolves to 0" behaviour. Probes
@@ -636,37 +639,111 @@ class EnvState {
     } catch (err) {
       throwDeclaredTrap(err, 'createEnvState', 'options');
     }
-    this.safeAreaInsets = normalizeSafeAreaInsetsInput(ctorInsetsInput, { width, height });
-    this.safeAreaInsetTop = this.safeAreaInsets.top;
-    this.safeAreaInsetRight = this.safeAreaInsets.right;
-    this.safeAreaInsetBottom = this.safeAreaInsets.bottom;
-    this.safeAreaInsetLeft = this.safeAreaInsets.left;
-
-    this._orientationOverride = normalizeOrientation(options.orientation);
-    this.orientation = this._orientationOverride || derivedOrientation(width, height);
-
-    this._anyHoverOverride = options.anyHover !== undefined || options['any-hover'] !== undefined
+    setBacking('_safeAreaInsets', normalizeSafeAreaInsetsInput(ctorInsetsInput, { width, height }));
+    setBacking('_orientationOverride', normalizeOrientation(options.orientation));
+    setBacking('_orientation', this._orientationOverride || derivedOrientation(width, height));
+    setBacking('_anyHoverOverride', options.anyHover !== undefined || options['any-hover'] !== undefined
       ? normalizeHover(options.anyHover ?? options['any-hover'])
-      : null;
-    this._anyPointerOverride = options.anyPointer !== undefined || options['any-pointer'] !== undefined
+      : null);
+    setBacking('_anyPointerOverride', options.anyPointer !== undefined || options['any-pointer'] !== undefined
       ? normalizePointer(options.anyPointer ?? options['any-pointer'], 'any-pointer')
-      : null;
-    this.anyHover = this._anyHoverOverride || this.hover;
-    this.anyPointer = this._anyPointerOverride || this.pointer;
+      : null);
+    setBacking('_listeners', new Set());
+    setBacking('_notifying', false);
 
     const isEnvState = this;
     Object.defineProperties(this, {
+      width: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._width; },
+        set(v) { isEnvState._setField('width', v); },
+      },
+      height: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._height; },
+        set(v) { isEnvState._setField('height', v); },
+      },
+      dpr: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._dpr; },
+        set(v) { isEnvState._setField('dpr', v); },
+      },
+      devicePixelRatio: {
+        enumerable: false, configurable: true,
+        get() { return isEnvState._dpr; },
+        set(v) { isEnvState._setField('dpr', v); },
+      },
+      rootPx: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._rootPx; },
+        set(v) { isEnvState._setField('rootPx', v); },
+      },
+      hover: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._hover; },
+        set(v) { isEnvState._setField('hover', v); },
+      },
+      pointer: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._pointer; },
+        set(v) { isEnvState._setField('pointer', v); },
+      },
+      prefersReducedMotion: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._prefersReducedMotion; },
+        set(v) { isEnvState._setField('prefersReducedMotion', v); },
+      },
+      colorGamut: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._colorGamut; },
+        set(v) { isEnvState._setField('colorGamut', v); },
+      },
+      colorScheme: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._colorScheme; },
+        set(v) { isEnvState._setField('colorScheme', v); },
+      },
+      safeAreaInsets: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._safeAreaInsets; },
+        set(v) { isEnvState._setField('safeAreaInsets', v); },
+      },
+      safeAreaInsetTop: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._safeAreaInsets.top; },
+        set(v) { isEnvState._setField('safeAreaInsetTop', v); },
+      },
+      safeAreaInsetRight: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._safeAreaInsets.right; },
+        set(v) { isEnvState._setField('safeAreaInsetRight', v); },
+      },
+      safeAreaInsetBottom: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._safeAreaInsets.bottom; },
+        set(v) { isEnvState._setField('safeAreaInsetBottom', v); },
+      },
+      safeAreaInsetLeft: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._safeAreaInsets.left; },
+        set(v) { isEnvState._setField('safeAreaInsetLeft', v); },
+      },
+      orientation: {
+        enumerable: true, configurable: true,
+        get() { return isEnvState._orientation; },
+        set(v) { isEnvState._setField('orientation', v); },
+      },
       anyHover: {
         enumerable: true,
         configurable: true,
-        get() { return isEnvState._anyHoverOverride || isEnvState.hover; },
-        set(v) { isEnvState._anyHoverOverride = normalizeHover(v); },
+        get() { return isEnvState._anyHoverOverride || isEnvState._hover; },
+        set(v) { isEnvState._setField('anyHover', v); },
       },
       anyPointer: {
         enumerable: true,
         configurable: true,
-        get() { return isEnvState._anyPointerOverride || isEnvState.pointer; },
-        set(v) { isEnvState._anyPointerOverride = normalizePointer(v, 'any-pointer'); },
+        get() { return isEnvState._anyPointerOverride || isEnvState._pointer; },
+        set(v) { isEnvState._setField('anyPointer', v); },
       },
       'any-hover': {
         enumerable: false,
@@ -691,14 +768,6 @@ class EnvState {
     });
 
     Object.defineProperty(this, '__isEnvState', { value: true, enumerable: false });
-  }
-
-  get devicePixelRatio() {
-    return this.dpr;
-  }
-
-  set devicePixelRatio(value) {
-    this.dpr = positive(value, 'devicePixelRatio');
   }
 
   get aspectRatio() {
@@ -730,15 +799,139 @@ class EnvState {
   }
 
   _syncDerived() {
-    this.orientation = this._orientationOverride || derivedOrientation(this.width, this.height);
+    this._orientation = this._orientationOverride || derivedOrientation(this._width, this._height);
   }
 
-  _syncSafeAreaMirrors() {
-    this.safeAreaInsetTop = this.safeAreaInsets.top;
-    this.safeAreaInsetRight = this.safeAreaInsets.right;
-    this.safeAreaInsetBottom = this.safeAreaInsets.bottom;
-    this.safeAreaInsetLeft = this.safeAreaInsets.left;
+  _notify(mask) {
+    if (!mask || mask === 0) return;
+    if (!this._listeners || this._listeners.size === 0) return;
+    if (this._notifying) return;
+    this._notifying = true;
+    try {
+      const snapshot = this.snapshot();
+      const state = this;
+      for (const listener of Array.from(this._listeners)) {
+        if (!this._listeners.has(listener)) continue;
+        try { listener(snapshot, mask, state); } catch { /* subscriber errors are isolated */ }
+      }
+    } finally {
+      this._notifying = false;
+    }
   }
+
+  _setField(field, value) {
+    let mask = 0;
+    if (field === 'width') {
+      const next = nonNegative(value, 'width');
+      if (next === this._width) return;
+      this._width = next;
+      mask |= ENV_W;
+      const derived = this._orientationOverride || derivedOrientation(this._width, this._height);
+      if (derived !== this._orientation) { this._orientation = derived; mask |= ENV_ORIENTATION; }
+      mask |= ENV_ASPECT;
+    } else if (field === 'height') {
+      const next = nonNegative(value, 'height');
+      if (next === this._height) return;
+      this._height = next;
+      mask |= ENV_H;
+      const derived = this._orientationOverride || derivedOrientation(this._width, this._height);
+      if (derived !== this._orientation) { this._orientation = derived; mask |= ENV_ORIENTATION; }
+      mask |= ENV_ASPECT;
+    } else if (field === 'dpr') {
+      const next = positive(value, 'dpr');
+      if (next === this._dpr) return;
+      this._dpr = next;
+      mask |= ENV_DPR;
+    } else if (field === 'rootPx') {
+      const next = positive(value, 'rootPx');
+      if (next === this._rootPx) return;
+      this._rootPx = next;
+      mask |= ENV_ROOT_PX;
+    } else if (field === 'hover') {
+      const next = normalizeHover(value);
+      if (next === this._hover && next === this.anyHover) return;
+      const prevAny = this.anyHover;
+      this._hover = next;
+      mask |= ENV_HOVER;
+      if (this.anyHover === prevAny) mask &= ~ENV_HOVER;
+    } else if (field === 'pointer') {
+      const next = normalizePointer(value, 'pointer');
+      if (next === this._pointer && next === this.anyPointer) return;
+      const prevAny = this.anyPointer;
+      this._pointer = next;
+      mask |= ENV_POINTER;
+      if (this.anyPointer === prevAny) mask &= ~ENV_POINTER;
+    } else if (field === 'prefersReducedMotion') {
+      const next = normalizeReducedMotion(value);
+      if (next === this._prefersReducedMotion) return;
+      this._prefersReducedMotion = next;
+      mask |= ENV_REDUCED_MOTION;
+    } else if (field === 'colorGamut') {
+      const next = normalizeChoice(value, ['srgb', 'p3', 'rec2020'], 'color-gamut');
+      if (next === this._colorGamut) return;
+      this._colorGamut = next;
+      mask |= ENV_COLOR_GAMUT;
+    } else if (field === 'colorScheme') {
+      const next = normalizeChoice(value, ['light', 'dark'], 'prefers-color-scheme');
+      if (next === this._colorScheme) return;
+      this._colorScheme = next;
+      mask |= ENV_COLOR_SCHEME;
+    } else if (field === 'orientation') {
+      const next = normalizeOrientation(value);
+      const prev = this._orientation;
+      this._orientationOverride = next;
+      this._syncDerived();
+      if (this._orientation === prev) return;
+      mask |= ENV_ORIENTATION;
+    } else if (field === 'anyHover') {
+      const next = normalizeHover(value);
+      const prev = this.anyHover;
+      this._anyHoverOverride = next;
+      if (this.anyHover === prev) return;
+      mask |= ENV_HOVER;
+    } else if (field === 'anyPointer') {
+      const next = normalizePointer(value, 'any-pointer');
+      const prev = this.anyPointer;
+      this._anyPointerOverride = next;
+      if (this.anyPointer === prev) return;
+      mask |= ENV_POINTER;
+    } else if (field === 'safeAreaInsets') {
+      const next = normalizeSafeAreaInsetsInput(value, { width: this._width, height: this._height });
+      let m = 0;
+      for (const edge of SAFE_AREA_EDGES) {
+        if (next[edge] !== this._safeAreaInsets[edge]) m |= SAFE_AREA_EDGE_BITS[edge];
+      }
+      if (m === 0) return;
+      this._safeAreaInsets = next;
+      mask = m;
+    } else if (field.startsWith('safeAreaInset')) {
+      const edgeName = field.slice('safeAreaInset'.length);
+      const edge = edgeName.toLowerCase();
+      const nextValue = nonNegative(value, `safeAreaInsets.${edge}`);
+      if (nextValue === this._safeAreaInsets[edge]) return;
+      this._safeAreaInsets = { ...this._safeAreaInsets, [edge]: nextValue };
+      mask = SAFE_AREA_EDGE_BITS[edge];
+    } else {
+      return;
+    }
+    this._notify(mask);
+  }
+
+  subscribe(listener) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('subscribe: expected a listener function');
+    }
+    this._listeners.add(listener);
+    const listeners = this._listeners;
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      listeners.delete(listener);
+    };
+  }
+
+  _syncSafeAreaMirrors() {}
 
   /**
    * Replace (not merge) the simulated safe-area insets. Accepted inputs:
@@ -765,8 +958,8 @@ class EnvState {
       if (next[edge] !== this.safeAreaInsets[edge]) mask |= SAFE_AREA_EDGE_BITS[edge];
     }
     if (mask === 0) return 0;
-    this.safeAreaInsets = next;
-    this._syncSafeAreaMirrors();
+    this._safeAreaInsets = next;
+    this._notify(mask);
     return mask;
   }
 
@@ -774,8 +967,8 @@ class EnvState {
     const edge = normalizeSafeAreaEdge(edgeOrName, 'setSafeAreaInset');
     const next = nonNegative(value, `safeAreaInsets.${edge}`);
     if (next === this.safeAreaInsets[edge]) return 0;
-    this.safeAreaInsets = { ...this.safeAreaInsets, [edge]: next };
-    this._syncSafeAreaMirrors();
+    this._safeAreaInsets = { ...this.safeAreaInsets, [edge]: next };
+    this._notify(SAFE_AREA_EDGE_BITS[edge]);
     return SAFE_AREA_EDGE_BITS[edge];
   }
 
@@ -936,13 +1129,13 @@ class EnvState {
     }
     patch = effective;
 
-    this.rootPx = nextRootPx;
+    this._rootPx = nextRootPx;
     this._orientationOverride = nextOrientationOverride;
-    this.width = nextWidth;
-    this.height = nextHeight;
-    this.dpr = nextDprValidated;
-    this.hover = nextHover;
-    this.pointer = nextPointer;
+    this._width = nextWidth;
+    this._height = nextHeight;
+    this._dpr = nextDprValidated;
+    this._hover = nextHover;
+    this._pointer = nextPointer;
     this._anyHoverOverride = nextAnyHoverOverrideRaw;
     this._anyPointerOverride = nextAnyPointerOverrideRaw;
     let insetMask = 0;
@@ -951,27 +1144,29 @@ class EnvState {
       for (const edge of SAFE_AREA_EDGES) {
         if (nextInsets[edge] !== prevInsets[edge]) insetMask |= SAFE_AREA_EDGE_BITS[edge];
       }
-      this.safeAreaInsets = nextInsets;
-      this._syncSafeAreaMirrors();
+      this._safeAreaInsets = nextInsets;
     }
     this._syncDerived();
 
     let mask = 0;
-    if (this.width !== prevWidth) mask |= ENV_W;
-    if (this.height !== prevHeight) mask |= ENV_H;
-    if (this.dpr !== prevDpr) mask |= ENV_DPR;
-    if (this.rootPx !== prevRootPx) mask |= ENV_ROOT_PX;
-    if (this.hover !== prevHover || this.anyHover !== prevAnyHover) mask |= ENV_HOVER;
-    if (this.pointer !== prevPointer || this.anyPointer !== prevAnyPointer) mask |= ENV_POINTER;
-    if (this.orientation !== prevOrientation) mask |= ENV_ORIENTATION;
-    if (Math.abs(aspectValue(this.width, this.height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
-    return mask | insetMask;
+    if (this._width !== prevWidth) mask |= ENV_W;
+    if (this._height !== prevHeight) mask |= ENV_H;
+    if (this._dpr !== prevDpr) mask |= ENV_DPR;
+    if (this._rootPx !== prevRootPx) mask |= ENV_ROOT_PX;
+    if (this._hover !== prevHover || this.anyHover !== prevAnyHover) mask |= ENV_HOVER;
+    if (this._pointer !== prevPointer || this.anyPointer !== prevAnyPointer) mask |= ENV_POINTER;
+    if (this._orientation !== prevOrientation) mask |= ENV_ORIENTATION;
+    if (Math.abs(aspectValue(this._width, this._height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
+    const result = mask | insetMask;
+    if (result !== 0) this._notify(result);
+    return result;
   }
 
   setRootPx(px) {
     const next = positive(px, 'rootPx');
     if (next === this.rootPx) return 0;
-    this.rootPx = next;
+    this._rootPx = next;
+    this._notify(ENV_ROOT_PX);
     return ENV_ROOT_PX;
   }
 
@@ -997,7 +1192,9 @@ class EnvState {
     if (canonical === 'any-hover') {
       const prevEffective = this.anyHover;
       this._anyHoverOverride = value === null ? null : normalizeHover(value);
-      return this.anyHover !== prevEffective ? ENV_HOVER : 0;
+      if (this.anyHover === prevEffective) return 0;
+      this._notify(ENV_HOVER);
+      return ENV_HOVER;
     }
     if (canonical === 'pointer') {
       return this.setViewport({ pointer: value });
@@ -1008,7 +1205,9 @@ class EnvState {
     if (canonical === 'any-pointer') {
       const prevEffective = this.anyPointer;
       this._anyPointerOverride = value === null ? null : normalizePointer(value, 'any-pointer');
-      return this.anyPointer !== prevEffective ? ENV_POINTER : 0;
+      if (this.anyPointer === prevEffective) return 0;
+      this._notify(ENV_POINTER);
+      return ENV_POINTER;
     }
     if (canonical === 'aspect-ratio') {
       return this.setViewport({ aspectRatio: value });
@@ -1016,26 +1215,31 @@ class EnvState {
     if (canonical === 'prefers-reduced-motion') {
       const next = normalizeReducedMotion(value);
       if (next === this.prefersReducedMotion) return 0;
-      this.prefersReducedMotion = next;
+      this._prefersReducedMotion = next;
+      this._notify(ENV_REDUCED_MOTION);
       return ENV_REDUCED_MOTION;
     }
     if (canonical === 'color-gamut') {
       const next = normalizeChoice(value, ['srgb', 'p3', 'rec2020'], 'color-gamut');
       if (next === this.colorGamut) return 0;
-      this.colorGamut = next;
+      this._colorGamut = next;
+      this._notify(ENV_COLOR_GAMUT);
       return ENV_COLOR_GAMUT;
     }
     if (canonical === 'prefers-color-scheme') {
       const next = normalizeChoice(value, ['light', 'dark'], 'prefers-color-scheme');
       if (next === this.colorScheme) return 0;
-      this.colorScheme = next;
+      this._colorScheme = next;
+      this._notify(ENV_COLOR_SCHEME);
       return ENV_COLOR_SCHEME;
     }
     if (canonical === 'orientation') {
       const prev = this.orientation;
       this._orientationOverride = normalizeOrientation(value);
       this._syncDerived();
-      return this.orientation !== prev ? ENV_ORIENTATION : 0;
+      if (this._orientation === prev) return 0;
+      this._notify(ENV_ORIENTATION);
+      return ENV_ORIENTATION;
     }
     const safeEdge = safeAreaEdgeForEnvName(canonical);
     if (safeEdge) {
@@ -1105,21 +1309,20 @@ class EnvState {
         left: nonNegative(state.safeAreaInsets.left ?? 0, 'safeAreaInsets.left'),
       }
       : { top: 0, right: 0, bottom: 0, left: 0 };
-    this.width = width;
-    this.height = height;
-    this.dpr = dpr;
-    this.rootPx = rootPx;
-    this.hover = hover;
-    this.pointer = pointer;
-    this.prefersReducedMotion = prefersReducedMotion;
-    this.colorGamut = colorGamut;
-    this.colorScheme = colorScheme;
+    this._width = width;
+    this._height = height;
+    this._dpr = dpr;
+    this._rootPx = rootPx;
+    this._hover = hover;
+    this._pointer = pointer;
+    this._prefersReducedMotion = prefersReducedMotion;
+    this._colorGamut = colorGamut;
+    this._colorScheme = colorScheme;
     this._orientationOverride = orientationOverride;
-    this.orientation = orientationOverride || derivedOrientation(width, height);
+    this._orientation = orientationOverride || derivedOrientation(width, height);
     this._anyHoverOverride = anyHoverOverride;
     this._anyPointerOverride = anyPointerOverride;
-    this.safeAreaInsets = insets;
-    this._syncSafeAreaMirrors();
+    this._safeAreaInsets = insets;
   }
 
   snapshot() {

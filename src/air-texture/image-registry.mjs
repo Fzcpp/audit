@@ -21,6 +21,19 @@
 // its (propagating) host release, so a throwing release still replaces the
 // entry instead of leaving the old ready texture registered under the new
 // descriptor.
+// M1330 (imgreg-wave27-82as): key lifecycle is refcounted via acquire().
+// registerResource() creates the entry with one hold; acquire(key) takes
+// an additional shared hold and loads, so release(key) drops exactly one
+// hold at a time and ONLY the final release (or releaseAll) evicts the
+// entry and frees its texture — a shared entry is never torn down while a
+// holder remains (including mid-flight). load() keeps its historical
+// no-hold semantics (ready memoization and same-generation cached
+// rejection replay). A settled load FAILURE is never returned as stale
+// state to a fresh holder: acquire() on an error entry clears the cached
+// rejection and retries the decode (loadErrors stays cumulative; a fresh
+// registerResource supersedes the failed generation as before). Holds,
+// failures and evictions are per-key: distinct resourceIds (URLs) never
+// share counts, textures or error state.
 // M1054: flipY/premultiply orientation convention mirrors the uploader.
 // AIR batch TEXTURE_QUAD applies `toPremul(texel * vColor)` and blends
 // (ONE, ONE_MINUS_SRC_ALPHA), and batch packing never sets UV_FLIP_Y, so
@@ -607,9 +620,16 @@ export function createImageRegistry(options = {}) {
 
     const prev = resources.get(resourceId);
     const prevTexId = prev && prev.texId !== undefined && prev.texId !== null ? prev.texId : null;
+    // M1330: a re-registration supersedes the descriptor in place WITHOUT
+    // adding a hold (the registering holder updates its own entry — the
+    // historical single-hold register/load/release cycle stays intact):
+    // existing holders keep the key and their hold count, while any
+    // in-flight load of the old descriptor is invalidated via the
+    // generation bump below. Shared holds come from acquire() only.
+    const inheritedHolds = prev ? (prev.holds || 1) : 1;
     if (prev) {
       // Bump so an in-flight load of prev cannot settle ready onto the
-      // displaced entry after replacement below.
+      // displaced entry under the new descriptor.
       prev.generation += 1;
       prev.texId = null;
     }
@@ -638,6 +658,12 @@ export function createImageRegistry(options = {}) {
       error: null,
       texId: null,
       promise: null,
+      // M1330: entry refcount. A fresh key starts with the registering
+      // hold (1); a superseding re-registration inherits the previous
+      // entry's count so shared holders are never evicted early.
+      // Registry-side counters (loads/loadErrors/releases) stay distinct
+      // from this per-key hold count.
+      holds: inheritedHolds,
       generation,
     };
     resources.set(resourceId, entry);
@@ -740,14 +766,57 @@ export function createImageRegistry(options = {}) {
     return startLoad(entry);
   }
 
+  // M1330: take a shared hold on the entry under `resourceId` and load it.
+  // The hold is released by exactly one release() call; the entry (and its
+  // texture) survive until the LAST hold drains, so a shared key is never
+  // evicted from under a live holder. load() stays hold-free (no-hold
+  // waiters join the same cached flight/promise). A FRESH holder must never
+  // be handed stale failed state: acquiring a settled-error entry clears
+  // the cached rejection and retries the decode, while loadErrors stays
+  // cumulative and a healthy ready entry still memoizes.
+  function acquire(resourceId) {
+    const entry = resources.get(resourceId);
+    if (!entry) {
+      return Promise.reject(new Error(`image-registry.acquire: unregistered resource "${describeValue(resourceId)}"`));
+    }
+    entry.holds += 1;
+    if (entry.promise) {
+      if (entry.state === 'error') {
+        // Settled failure: never hand a fresh holder the stale cached
+        // rejection — clear it and retry the decode (loadErrors stays
+        // cumulative; the live error code tracks the newest settle).
+        entry.promise = null;
+        return startLoad(entry);
+      }
+      // In-flight or ready: join the cached flight/promise (no re-decode).
+      return entry.promise;
+    }
+    // No cached flight: start a fresh load (registered entry, or a
+    // settled entry whose cache was cleared by a retry).
+    return startLoad(entry);
+  }
+
   function release(resourceId) {
     const entry = resources.get(resourceId);
     if (!entry) return false;
+    entry.holds = Math.max(0, (entry.holds || 1) - 1);
+    if (entry.holds > 0) {
+      // M1330: other holders still own this key — keep the entry, its
+      // texture and any in-flight load intact. Only the FINAL release
+      // evicts (below), so a shared entry is never torn down early.
+      return true;
+    }
     if (entry.texId !== undefined && entry.texId !== null) {
       // Propagating on purpose: a throwing host release leaves the entry
-      // fully intact (still ready, same texId) so the caller can retry —
-      // unlike the settle paths above, nothing is in flight here (M750).
-      releaseTexturePropagating(entry.texId);
+      // fully intact (still held at zero, same texId) so the caller can
+      // retry the final eviction — unlike the settle paths above, nothing
+      // is in flight here (M750). Restore the drained hold on failure.
+      try {
+        releaseTexturePropagating(entry.texId);
+      } catch (releaseError) {
+        entry.holds += 1;
+        throw releaseError;
+      }
       entry.texId = null;
     }
     entry.generation += 1;
@@ -764,6 +833,9 @@ export function createImageRegistry(options = {}) {
         releaseTextureBestEffort(entry.texId);
         entry.texId = null;
       }
+      // M1330: global teardown ignores hold counts — every entry is
+      // evicted and any in-flight flight is invalidated via generation.
+      entry.holds = 0;
       entry.generation += 1;
     }
     resources.clear();
@@ -772,6 +844,7 @@ export function createImageRegistry(options = {}) {
   return {
     registerResource,
     load,
+    acquire,
     release,
     releaseAll,
     has(resourceId) {

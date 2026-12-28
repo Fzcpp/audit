@@ -12,8 +12,9 @@
  *     `env.decodeImage`, then `env.createImageBitmap`. When no fetch source exists the resolved
  *     URL itself is handed to the decoder (a host decoder may fetch it).
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
- *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and keeps
- *     the image incomplete. When every injected decoder leg rejects (the headless-Chrome
+ *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and the
+ *     broken image settles `complete === true` with `naturalWidth` 0 (WHATWG HTML img semantics:
+ *     `complete` is false only while loading or with no src). When every injected decoder leg rejects (the headless-Chrome
  *     Blob `createImageBitmap` failure M711 diagnosed for SVG), data-URL and URL-direct loads
  *     retry through an off-DOM `<img>` element (M780) before failing closed. `getStats()`
  *     exposes call counters plus the in-flight `pending` count used by boot frame gating and
@@ -21,6 +22,20 @@
  *     each bounded so long data URLs cannot bloat diagnostics); `getPendingEntries()` lists
  *     each in-flight load (`{ id, src, url, startedAt }`) for per-source age diagnostics
  *     (M701 R4), where `startedAt` is read from the injected `now` clock (defaults to 0 when absent).
+ *     The loader object also carries `createImageElement(options)` (M1290), a shortcut for
+ *     `createDocumentImageElement` bound to this loader.
+ *
+ * `createDocumentImageElement({ loader, loadImage, decodeImage, src, ...loaderOptions })` returns the
+ * virtual HTMLImageElement surface consumed by Three.js texture uploads (`setTexture2D` skips
+ * when `image === null || image.complete === false`): `complete` is false only while a request
+ * is pending and true once loaded, after a failure (broken image keeps `complete === true` with
+ * `naturalWidth`/`naturalHeight` 0) or for an empty `src`; reassigning `src` resets to pending
+ * and generation-guards settlement so stale responses from superseded sources never clobber the
+ * newer state or fire an extra event; exactly one `load`/`error` fires per request, always
+ * deferred to a microtask so cached/instant data URLs still let `img.src = url; img.onload = fn`
+ * catch it; re-setting an identical `src` while pending/loaded is a no-op (after a failure it
+ * retries) and an empty `src` clears the image without events. An explicit loader option wins;
+ * otherwise a `createDocumentImageLoader` is built from the remaining options.
  *
  * `createSvgImageDecoder({ env, platform, decodeTimeoutMs, imageElementTimeoutMs })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
@@ -63,6 +78,7 @@
  */
 
 import { resolveUrl } from '../air-webhost/url.mjs';
+import { createImageElementLike } from '../air-assembly/image-resources.mjs';
 
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
@@ -580,7 +596,7 @@ export function createDocumentImageLoader(options = {}) {
     );
   }
 
-  return {
+  const docLoader = {
     load,
     getPending: () => pending,
     getPendingEntries: () => {
@@ -598,7 +614,65 @@ export function createDocumentImageLoader(options = {}) {
       disposed = true;
       return { disposed: true, alreadyDisposed: false };
     },
+    createImageElement(elementOptions) {
+      let base = {};
+      try {
+        base = isObjectLike(elementOptions) ? { ...elementOptions } : {};
+      } catch {
+        base = {};
+      }
+      if (elementLoaderOf(base) === null) base.loader = docLoader;
+      return createDocumentImageElement(base);
+    },
   };
+  return docLoader;
+}
+
+// Explicit element loader shapes: function or `{ load | loadImage | decodeImage }`.
+function elementLoaderOf(options) {
+  if (!isObjectLike(options)) return null;
+  const keys = ['loader', 'loadImage', 'decodeImage'];
+  for (let i = 0; i < keys.length; i += 1) {
+    let candidate;
+    try { candidate = options[keys[i]]; } catch { candidate = null; }
+    if (typeof candidate === 'function') return candidate;
+    if (!isObjectLike(candidate)) continue;
+    let fn = null;
+    try { fn = candidate.load; } catch { fn = null; }
+    if (typeof fn === 'function') return (src, el) => candidate.load(src, el);
+    try { fn = candidate.loadImage; } catch { fn = null; }
+    if (typeof fn === 'function') return (src, el) => candidate.loadImage(src, el);
+    try { fn = candidate.decodeImage; } catch { fn = null; }
+    if (typeof fn === 'function') return (src, el) => candidate.decodeImage(src, el);
+  }
+  return null;
+}
+
+/**
+ * M1290: virtual HTMLImageElement surface backed by the document image loader. See the
+ * module header for the complete / naturalWidth / src reassignment contract. An explicit
+ * loader option (`loader` / `loadImage` / `decodeImage`, function or object) wins over the
+ * default `createDocumentImageLoader(options)` built from the remaining options (env,
+ * platform, baseUrl, timeouts, ...).
+ */
+export function createDocumentImageElement(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  let loader = elementLoaderOf(opts);
+  if (!loader) {
+    try {
+      loader = createDocumentImageLoader(opts);
+    } catch {
+      loader = null;
+    }
+  }
+  let elementOptions = {};
+  try {
+    elementOptions = { ...opts };
+  } catch {
+    elementOptions = {};
+  }
+  elementOptions.loader = loader;
+  return createImageElementLike(elementOptions);
 }
 
 function svgImageConstructorOf(env) {

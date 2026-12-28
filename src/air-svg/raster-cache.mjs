@@ -236,9 +236,13 @@ function deriveRasterSize(node, width, height, cssWidthPx, dpr) {
     const cap = typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0
       ? MAX_DIM / dpr
       : MAX_DIM;
-    const targetW = Math.min(cssWidthPx, cap);
+    let targetW = Math.min(cssWidthPx, cap);
+    let targetH = Math.round((targetW * h) / w);
+    if (targetH > cap) {
+      targetH = Math.floor(cap);
+      targetW = Math.floor((targetH * w) / h);
+    }
     if (targetW > w) {
-      const targetH = Math.round((targetW * h) / w);
       w = targetW;
       if (targetH > 0) h = targetH;
     }
@@ -307,6 +311,21 @@ export function createSvgRasterCache(options = {}) {
   function evictToFit() {
     if (!bounded) return;
     while (entries.size >= maxEntries) {
+      let evicted = false;
+      for (const [oldKey, oldEntry] of entries) {
+        if (oldEntry.settled) {
+          dropEntry(oldKey, oldEntry);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+  }
+
+  function trimSettledEntries() {
+    if (!bounded) return;
+    while (entries.size > maxEntries) {
       let evicted = false;
       for (const [oldKey, oldEntry] of entries) {
         if (oldEntry.settled) {
@@ -554,6 +573,7 @@ export function createSvgRasterCache(options = {}) {
           );
         }
         entry.settled = true;
+        trimSettledEntries();
         return {
           key,
           width: dw,

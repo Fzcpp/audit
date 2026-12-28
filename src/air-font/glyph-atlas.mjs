@@ -117,6 +117,17 @@ function tryGet(obj, key) {
   }
 }
 
+// Reads each candidate at most once and returns the first defined value, so a
+// stateful getter cannot return one value for validation and another for the
+// recorded placement (TOCTOU between packing size and rect size).
+function firstDefined(readers) {
+  for (let i = 0; i < readers.length; i += 1) {
+    const value = readers[i]();
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
 function normalizeIndexableCodePoint(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string') {
@@ -502,11 +513,13 @@ export function createGlyphAtlas(options = {}) {
     if (keys.size === 0) cpIndex.delete(cp);
   }
 
-  function recordGlyph(rawEntry, page, x, y, isPreset) {
+  function recordGlyph(rawEntry, page, x, y, isPreset, resolved) {
     const entry = rawEntry && typeof rawEntry === 'object' ? rawEntry : {};
-    const key = safeGet(entry, 'key');
-    const width = toNonNegInt(safeGet(entry, 'width'), 0);
-    const height = toNonNegInt(safeGet(entry, 'height'), 0);
+    // addGlyph hands over the already-validated key/width/height (single read) so
+    // the packed slot and the recorded rect always use identical dimensions.
+    const key = resolved ? resolved.key : safeGet(entry, 'key');
+    const width = resolved ? resolved.width : toNonNegInt(safeGet(entry, 'width'), 0);
+    const height = resolved ? resolved.height : toNonNegInt(safeGet(entry, 'height'), 0);
     const loc = formatLocation(page, x, y, width, height);
     const rawCodePoint = safeGet(entry, 'codePoint');
     const inferredCp = rawCodePoint !== undefined
@@ -537,6 +550,7 @@ export function createGlyphAtlas(options = {}) {
       : (rawAnchorX !== undefined ? -finiteOrZero(rawAnchorX) : rawBearingX);
     const rawBaselineY = safeGet(entry, 'baselineY');
     const rawAnchorY = safeGet(entry, 'anchorY');
+    const rawCharField = safeGet(entry, 'char');
     const baselineY = rawBaselineY !== undefined
       ? finiteOrZero(rawBaselineY)
       : (rawAnchorY !== undefined ? finiteOrZero(rawAnchorY) : 0);
@@ -576,7 +590,7 @@ export function createGlyphAtlas(options = {}) {
       advancePx,
       advanceSource,
       codePoint: inferredCp,
-      char: safeGet(entry, 'char') !== undefined ? safeGet(entry, 'char') : (normalizeIndexableCodePoint(inferredCp) !== null ? String.fromCodePoint(normalizeIndexableCodePoint(inferredCp)) : undefined),
+      char: rawCharField !== undefined ? rawCharField : (normalizeIndexableCodePoint(inferredCp) !== null ? String.fromCodePoint(normalizeIndexableCodePoint(inferredCp)) : undefined),
       lastUsed: clock,
       preset: Boolean(isPreset),
     };
@@ -802,10 +816,15 @@ export function createGlyphAtlas(options = {}) {
 
     // 0x0 空字形（如空格）不占图集像素，放在页首 0,0 大小为 0 的 UV 区间
     if (width === 0 || height === 0) {
-      const page = pages[pages.length - 1] && !pages[pages.length - 1].preset
-        ? pages[pages.length - 1]
-        : (pages.length < maxPages ? makePage({}) : pages[0]);
-      return recordGlyph(glyph, page, 0, 0, false);
+      let page = null;
+      for (let i = pages.length - 1; i >= 0; i -= 1) {
+        if (!pages[i].preset) {
+          page = pages[i];
+          break;
+        }
+      }
+      if (!page) page = pages.length < maxPages ? makePage({}) : pages[0];
+      return recordGlyph(glyph, page, 0, 0, false, { key, width, height });
     }
 
     // 页容量（glyph-too-large）校验前置：失败路径绝不触发任何页淘汰或像素清空。
@@ -826,7 +845,7 @@ export function createGlyphAtlas(options = {}) {
       );
     }
 
-    return recordGlyph(glyph, placed.page, placed.spot.x, placed.spot.y, false);
+    return recordGlyph(glyph, placed.page, placed.spot.x, placed.spot.y, false, { key, width, height });
   }
 
   function lookupRecord(key) {
@@ -1135,9 +1154,12 @@ export function createGlyphAtlas(options = {}) {
       if (!raster || typeof raster !== 'object') {
         return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph returned no glyph for codePoint ${cp}`);
       }
-      const width = safeGet(raster, 'width') !== undefined ? safeGet(raster, 'width') : (safeGet(raster, 'bitmapWidth') || 0);
-      const height = safeGet(raster, 'height') !== undefined ? safeGet(raster, 'height') : (safeGet(raster, 'bitmapHeight') || 0);
-      const data = safeGet(raster, 'data') !== undefined ? safeGet(raster, 'data') : (safeGet(raster, 'pixels') !== undefined ? safeGet(raster, 'pixels') : undefined);
+      const rasterWidthField = safeGet(raster, 'width');
+      const width = rasterWidthField !== undefined ? rasterWidthField : (safeGet(raster, 'bitmapWidth') || 0);
+      const rasterHeightField = safeGet(raster, 'height');
+      const height = rasterHeightField !== undefined ? rasterHeightField : (safeGet(raster, 'bitmapHeight') || 0);
+      const rasterDataField = safeGet(raster, 'data');
+      const data = rasterDataField !== undefined ? rasterDataField : safeGet(raster, 'pixels');
 
       // 平台栅格化器语义：bearingX/baselineY 是位图内 pen 锚点 (anchorX, anchorY)。
       const anchorValue = (value) => {
@@ -1145,17 +1167,22 @@ export function createGlyphAtlas(options = {}) {
         return n === null || n === 0 ? 0 : n;
       };
       const heightForAnchor = safeNumber(height) ?? 0;
-      const rawAnchorX = safeGet(extraOpts, 'anchorX') !== undefined
-        ? safeGet(extraOpts, 'anchorX')
-        : (safeGet(raster, 'bearingX') !== undefined ? safeGet(raster, 'bearingX')
-          : (safeGet(raster, 'anchorX') !== undefined ? safeGet(raster, 'anchorX')
-            : (safeGet(raster, 'left') !== undefined ? -anchorValue(safeGet(raster, 'left')) : 0)));
+      const rawAnchorX = firstDefined([
+        () => safeGet(extraOpts, 'anchorX'),
+        () => safeGet(raster, 'bearingX'),
+        () => safeGet(raster, 'anchorX'),
+        () => {
+          const left = safeGet(raster, 'left');
+          return left !== undefined ? -anchorValue(left) : 0;
+        },
+      ]);
       const anchorX = anchorValue(rawAnchorX);
-      const rawAnchorY = safeGet(extraOpts, 'anchorY') !== undefined
-        ? safeGet(extraOpts, 'anchorY')
-        : (safeGet(raster, 'baselineY') !== undefined ? safeGet(raster, 'baselineY')
-          : (safeGet(raster, 'anchorY') !== undefined ? safeGet(raster, 'anchorY')
-            : heightForAnchor + anchorValue(safeGet(raster, 'bearingY'))));
+      const rawAnchorY = firstDefined([
+        () => safeGet(extraOpts, 'anchorY'),
+        () => safeGet(raster, 'baselineY'),
+        () => safeGet(raster, 'anchorY'),
+        () => heightForAnchor + anchorValue(safeGet(raster, 'bearingY')),
+      ]);
       const anchorY = anchorValue(rawAnchorY);
 
       const advance = resolvePlatformAdvance(raster, rasterFont, cp, extraOpts);
@@ -1179,10 +1206,13 @@ export function createGlyphAtlas(options = {}) {
         codePoint: cp,
         char: String.fromCodePoint(cp),
       };
+      const hadExisting = glyphs.has(canonicalKey);
       const info = addGlyph(entry);
       const stored = glyphs.get(canonicalKey);
       if (!stored) return info;
-      stored.source = safeGet(raster, 'source') || safeGet(raster, 'bitmap') || safeGet(raster, 'image') || null;
+      if (!hadExisting) {
+        stored.source = safeGet(raster, 'source') || safeGet(raster, 'bitmap') || safeGet(raster, 'image') || null;
+      }
       if (canonicalKey !== provisionalKey) aliases.set(provisionalKey, canonicalKey);
       return publicGlyphInfo(stored);
     },

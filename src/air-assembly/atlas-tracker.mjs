@@ -45,6 +45,19 @@
  * "zero pages"), and `evictablePages()` returns `[]` while the page list is unknown. Consult
  * `isResident(page)` / `residentPages()` / `evictablePages()` before evicting atlas pages; note the
  * atlas itself still owns placement and eviction, this tracker only reports residency.
+ *
+ * Eviction ordering and touch (M1360): the tracker also keeps a page-level LRU recency order.
+ * `recordPageReference` during a frame is a touch, wrapped mutating atlas calls that change a
+ * page's content touch it, and `touchPage(page)` marks any live page recently used without making
+ * it resident. `evictionCandidates()` returns live non-resident pages ordered least-recently-used
+ * first (never-touched pages first, ties in atlas page order) and `pickEvictionVictim()` returns
+ * the first candidate or null; pinned/in-use pages from the double buffer are never candidates
+ * even when they are older than every unpinned page. `evictablePages()` keeps the residency filter
+ * in atlas page order for existing callers. References carrying `pageIndex` resolve to the
+ * canonical live page object for residency reporting even when they arrive as glyph info or quad
+ * records, and when `clear()` plus repacking replaces a page at a recycled `pageIndex` the stale
+ * pin, representative and recency entry are dropped at the frame boundary so a new page never
+ * inherits the old page's residency.
  */
 
 const MUTATING_METHODS = Object.freeze([
@@ -134,6 +147,8 @@ function residencyKey(ref) {
  *   releasePageReference: function(object|number): boolean,
  *   endFrame: function(): number, isResident: function(object|number): boolean,
  *   residentPages: function(): object[], evictablePages: function(): object[],
+ *   touchPage: function(object|number): boolean,
+ *   evictionCandidates: function(): object[], pickEvictionVictim: function(): object|null,
  *   frameIndex: number, buildingFrame: boolean } | null}
  */
 export function trackAtlasMutations(atlas) {
@@ -151,10 +166,21 @@ export function trackAtlasMutations(atlas) {
   let building = null;
   let pinned = new Set();
   const representatives = new Map();
+  let lastKnownLive = null;
+  let useSeq = 0;
+  const lastUsed = new Map();
 
   function livePageList() {
     const states = snapshotPages(atlas);
-    return states ? states.map((state) => state.page) : null;
+    if (!states) return null;
+    const pages = states.map((state) => state.page);
+    const byKey = new Map();
+    for (const page of pages) {
+      const key = residencyKey(page);
+      if (key !== null) byKey.set(key, page);
+    }
+    lastKnownLive = byKey;
+    return pages;
   }
 
   function pruneRepresentatives() {
@@ -165,23 +191,57 @@ export function trackAtlasMutations(atlas) {
     }
   }
 
-  function unpinVanishedPages() {
-    if (pinned.size === 0) return;
-    const live = livePageList();
-    if (live === null) return;
-    const liveKeys = new Set();
-    for (const page of live) {
-      const key = residencyKey(page);
-      if (key !== null) liveKeys.add(key);
+  function looksLikePage(ref) {
+    return Boolean(ref && typeof ref === 'object'
+      && ('data' in ref || 'shelf' in ref || 'placements' in ref || 'glyphCount' in ref));
+  }
+
+  function touchKey(key) {
+    if (key === null) return;
+    useSeq += 1;
+    lastUsed.set(key, useSeq);
+  }
+
+  function rememberRepresentative(key, ref) {
+    if (lastKnownLive && lastKnownLive.has(key)) {
+      representatives.set(key, lastKnownLive.get(key));
+      return;
     }
-    for (const key of pinned) {
-      if (!liveKeys.has(key)) pinned.delete(key);
+    if (ref && typeof ref === 'object') representatives.set(key, ref);
+  }
+
+  function unpinVanishedPages() {
+    const live = livePageList();
+    if (live === null || lastKnownLive === null) return;
+    for (const key of Array.from(pinned)) {
+      const livePage = lastKnownLive.get(key);
+      if (livePage === undefined) {
+        pinned.delete(key);
+        representatives.delete(key);
+        lastUsed.delete(key);
+        continue;
+      }
+      const rep = representatives.get(key);
+      if (rep === undefined || rep === livePage) continue;
+      if (looksLikePage(rep)) {
+        // The pinned page object vanished and a different page now occupies the same index.
+        pinned.delete(key);
+        representatives.delete(key);
+        lastUsed.delete(key);
+      } else {
+        representatives.set(key, livePage);
+      }
+    }
+    for (const key of Array.from(lastUsed.keys())) {
+      if (!lastKnownLive.has(key)) lastUsed.delete(key);
     }
   }
 
   function markPage(page) {
     touchSeq += 1;
     pageTokens.set(page, touchSeq);
+    const key = residencyKey(page);
+    if (key !== null) touchKey(key);
   }
 
   const tracker = {
@@ -221,7 +281,8 @@ export function trackAtlasMutations(atlas) {
       const key = residencyKey(page);
       if (key === null) return;
       building.add(key);
-      if (page && typeof page === 'object') representatives.set(key, page);
+      rememberRepresentative(key, page);
+      touchKey(key);
     },
     releasePageReference(page) {
       const key = residencyKey(page);
@@ -276,6 +337,32 @@ export function trackAtlasMutations(atlas) {
         if (key !== null && (pinned.has(key) || (building !== null && building.has(key)))) return false;
         return true;
       });
+    },
+    touchPage(page) {
+      const key = residencyKey(page);
+      if (key === null) return false;
+      const live = livePageList();
+      if (live !== null && !lastKnownLive.has(key)) return false;
+      touchKey(key);
+      return true;
+    },
+    evictionCandidates() {
+      const live = livePageList();
+      if (live === null) return [];
+      const candidates = [];
+      for (let index = 0; index < live.length; index += 1) {
+        const page = live[index];
+        const key = residencyKey(page);
+        if (key !== null && (pinned.has(key) || (building !== null && building.has(key)))) continue;
+        const used = key !== null ? (lastUsed.get(key) || 0) : 0;
+        candidates.push({ page, used, index });
+      }
+      candidates.sort((a, b) => (a.used - b.used) || (a.index - b.index));
+      return candidates.map((entry) => entry.page);
+    },
+    pickEvictionVictim() {
+      const candidates = tracker.evictionCandidates();
+      return candidates.length > 0 ? candidates[0] : null;
     },
   };
 

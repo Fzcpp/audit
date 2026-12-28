@@ -224,6 +224,28 @@ export function createGlyphPageAllocator(options = {}) {
       );
     }
 
+    // M1332: re-blitting existing ink with byte-identical compact rows
+    // writes no new glyph: leave the blit counters and the dirty set
+    // untouched (the uploader's shadow dedupe relies on dirty staying
+    // exact). A zero destination (fresh page / gutter) keeps the normal
+    // counted path even for zero source bytes, so first-touch blits are
+    // still accounted and dirtied exactly as before.
+    let identical = true;
+    let regionHasInk = false;
+    for (let row = 0; row < h; row += 1) {
+      const srcStart = row * srcStrideBytes;
+      const dstStart = ((y + row) * width + x) * channels;
+      for (let i = 0; i < rowBytes; i += 1) {
+        const dstByte = pixels[dstStart + i];
+        if (dstByte !== 0) regionHasInk = true;
+        if (src[srcStart + i] !== dstByte) identical = false;
+      }
+      if (!identical && regionHasInk) break;
+    }
+    if (identical && regionHasInk) {
+      return { x, y, width: w, height: h };
+    }
+
     for (let row = 0; row < h; row += 1) {
       const srcStart = row * srcStrideBytes;
       const dstStart = ((y + row) * width + x) * channels;
@@ -330,7 +352,9 @@ export function createGlyphPageAllocator(options = {}) {
       fullAllocs,
       skippedAllocs: failedAllocs,
       lastFailureReason,
-      lastFailureSize,
+      // M1332: hand out a copy so a caller mutating the snapshot cannot
+      // rewrite the allocator's sticky failure record.
+      lastFailureSize: lastFailureSize ? { width: lastFailureSize.width, height: lastFailureSize.height } : null,
       blits: blitCount,
       blitBytes,
       penX,

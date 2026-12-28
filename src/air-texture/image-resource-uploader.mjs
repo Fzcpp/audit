@@ -491,7 +491,16 @@ function restoreUploadGLState(state) {
     }
   }
 
-  if (!state.unit0Binding.known && state.managerFallback) {
+  // M1279: restore the manager snapshot whenever it was taken. It used to
+  // run only when the raw unit-0 binding was unreadable
+  // (!unit0Binding.known), but a context whose getParameter cannot report
+  // UNPACK_* (minimal mocks) leaves state.unpack short while the binding
+  // IS readable — the manager-held caller tuple is then the only copy of
+  // the host flags those pnames, and skipping it pinned FLIP_Y /
+  // PREMULTIPLY / ALIGNMENT at the manager's values forever. When the raw
+  // save captured every pname the manager holds, the re-apply below is a
+  // no-op duplicate of identical values.
+  if (state.managerFallback) {
     const restoreForDraw = readPropSafe(manager, 'restoreUploadContextForDraw');
     if (typeof restoreForDraw === 'function') {
       try {
@@ -787,12 +796,16 @@ export function createImageResourceUploader(options = {}) {
 
   function releaseTex(texId) {
     if (texId === undefined || texId === null) return;
+    // M1279: manager.release runs inside the same state preservation as the
+    // upload calls. A manager whose release path pins UNPACK_* (deferred
+    // flush inside delete) or binds on unit 0 must not leak those flags to
+    // the game's next upload after release/dispose/re-create.
     // Reading .release itself may throw on a hostile manager (throwing
     // getter); that must not wedge dropEntry/releaseAll/dispose, so the
     // read stays inside the best-effort guard (M800).
     try {
       if (textureManager && typeof textureManager.release === 'function') {
-        textureManager.release(texId);
+        withUploadStatePreserved(textureManager, gl, () => textureManager.release(texId));
       }
     } catch (_releaseError) {
       // Best-effort release; the entry is dropped regardless.

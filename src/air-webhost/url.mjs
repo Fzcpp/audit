@@ -162,14 +162,17 @@ export function encodeUrlText(text, mode) {
         // does not force-encode '\': special-scheme backslashes turn into
         // '/' separators before this runs, non-special ones stay literal.
         encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`'
-          || ch === '{' || ch === '}' || ch === '?' || ch === '#';
-      } else if (mode === 'query') {
-        // Native query serialization keeps '\' verbatim; only the C0 /
-        // space / '"' / '#' / '<' / '>' set is percent-encoded.
-        encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '#';
+          || ch === '{' || ch === '}' || ch === '?' || ch === '#' || ch === '^';
+      } else if (mode === 'query' || mode === 'special-query') {
+        // Native query serialization keeps '\' verbatim; special schemes
+        // additionally percent-encode apostrophes (special-query set).
+        encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '#'
+          || (mode === 'special-query' && ch === "'");
       } else if (mode === 'opaque') {
-        // Opaque paths keep '\' literal (native 'non:a\b' stays 'non:a\b').
-        encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`';
+        // The opaque path percent-encode set is the C0 control set only:
+        // spaces and quotes stay literal in data, blob and non-special
+        // opaque paths.
+        encode = false;
       } else {
         // Fragment percent-encode set: backslashes stay literal here too.
         encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`';
@@ -268,7 +271,7 @@ function normalizePath(raw, rooted) {
   const input = String(raw == null ? '/' : raw);
   const segments = input.split('/');
   const last = segments[segments.length - 1];
-  const trailingSlash = input === '' || input.endsWith('/') || isSingleDotSegment(last) || isDoubleDotSegment(last);
+  const trailingDot = isSingleDotSegment(last) || isDoubleDotSegment(last);
   const stack = [];
   if (rooted) stack.push('');
   for (let i = rooted ? 1 : 0; i < segments.length; i += 1) {
@@ -276,13 +279,14 @@ function normalizePath(raw, rooted) {
     if (isSingleDotSegment(segment)) continue;
     if (isDoubleDotSegment(segment)) {
       if (stack.length > (rooted ? 1 : 0)) stack.pop();
-      else if (rooted && stack.length === 1 && stack[0] !== '') stack.pop();
       continue;
     }
     stack.push(segment);
   }
-  let out = stack.length === 0 ? (rooted ? '/' : '') : stack.join('/');
-  if (trailingSlash && !out.endsWith('/')) out += '/';
+  // A trailing '.'/'..' leaves an empty final segment per WHATWG, so
+  // '/a//b/..' serializes as '/a//' rather than '/a/'.
+  if (trailingDot) stack.push('');
+  let out = stack.length === 0 ? '' : stack.join('/');
   if (rooted && out === '') out = '/';
   return out;
 }
@@ -413,7 +417,7 @@ export function parseUrl(input) {
   } else {
     pathname = rest === '' ? '' : encodeUrlText(normalizePath(rest, rest.startsWith('/')), 'path');
   }
-  const search = rawSearch !== null ? '?' + encodeUrlText(rawSearch, 'query') : '';
+  const search = rawSearch !== null ? '?' + encodeUrlText(rawSearch, special ? 'special-query' : 'query') : '';
   const hash = rawHash !== null ? '#' + encodeUrlText(rawHash, 'hash') : '';
   // Trailing '?' / '#' (empty query/fragment) stay in the href like native
   // URLs, with search/hash getters reading '' respectively; the hasSearch /
@@ -447,16 +451,25 @@ export function parseUrl(input) {
  * @returns {string|null}
  */
 export function resolveUrl(input, baseHref) {
-  const rawInput = preprocessUrlText(input);
+  let rawInput = preprocessUrlText(input);
   const base = parseUrl(baseHref) || parseUrl(defaultBaseHref());
   const special = isSpecialScheme(base.scheme);
   const absoluteMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(rawInput);
   if (absoluteMatch) {
-    const absolute = parseUrl(rawInput);
-    if (absolute) return absolute.href;
-    return null;
+    const scheme = absoluteMatch[1].toLowerCase();
+    if (special && scheme === base.scheme) {
+      // WHATWG special relative-or-authority: a same-scheme special
+      // reference written without a host authority resolves against the
+      // base instead of starting a fresh host parse.
+      rawInput = rawInput.slice(absoluteMatch[0].length);
+    } else {
+      const absolute = parseUrl(rawInput);
+      if (absolute) return absolute.href;
+      return null;
+    }
   }
   if (rawInput.startsWith('//')) {
+    if (base.isOpaquePath) return null;
     const absolute = parseUrl(base.protocol + rawInput);
     return absolute ? absolute.href : null;
   }
@@ -514,7 +527,7 @@ export function resolveUrl(input, baseHref) {
     query = rest.slice(queryIdx + 1);
     rest = rest.slice(0, queryIdx);
   }
-  const search = query === null ? '' : '?' + encodeUrlText(query, 'query');
+  const search = query === null ? '' : '?' + encodeUrlText(query, special ? 'special-query' : 'query');
   const hashOut = fragment === null ? '' : '#' + encodeUrlText(fragment, 'hash');
   if (rest === '') {
     if (base.isOpaquePath) return null;
@@ -871,7 +884,7 @@ function serializeParts(parts) {
 
 function partsWithSearch(parts, rawSearch) {
   // rawSearch is the query text without the leading '?'.
-  const search = rawSearch === '' ? '' : '?' + encodeUrlText(rawSearch, 'query');
+  const search = rawSearch === '' ? '' : '?' + encodeUrlText(rawSearch, isSpecialScheme(parts.scheme) ? 'special-query' : 'query');
   const hasSearch = rawSearch !== '';
   let href = parts.protocol;
   if (partsHasAuthority(parts)) {

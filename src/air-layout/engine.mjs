@@ -563,9 +563,18 @@ export function createLayoutEngine(options = {}) {
   }
   function viewportOf(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    const vp = safeGet(co, 'viewport');
+    let vp = safeGet(co, 'viewport');
+    if (!vp || typeof vp !== 'object') vp = safeGet(opts, 'viewport');
     if (!vp || typeof vp !== 'object') return null;
-    return { width: Number(vp.width), height: Number(vp.height), scrollX: Number(vp.scrollX), scrollY: Number(vp.scrollY) };
+    // M1308: normalize the whole viewport surface that can influence layout
+    // or cache reuse: scroll aliases {scrollLeft, scrollTop} fold into
+    // scrollX/scrollY with the canonical field winning when present, and
+    // dpr participates in the reuse key (assembly's sameViewport compares
+    // width/height/dpr) so a pure dpr change cannot serve stale boxes.
+    const scrollX = vp.scrollX !== undefined && vp.scrollX !== null ? Number(vp.scrollX) : Number(safeGet(vp, 'scrollLeft'));
+    const scrollY = vp.scrollY !== undefined && vp.scrollY !== null ? Number(vp.scrollY) : Number(safeGet(vp, 'scrollTop'));
+    const dpr = vp.dpr !== undefined && vp.dpr !== null ? Number(vp.dpr) : undefined;
+    return { width: Number(vp.width), height: Number(vp.height), scrollX, scrollY, dpr };
   }
   function rootFontSizeOf(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
@@ -689,6 +698,7 @@ export function createLayoutEngine(options = {}) {
     const numEq = (a, b) => a === b || (Number.isNaN(a) && Number.isNaN(b));
     if (!numEq(cached.vp.width, fresh.vp.width) || !numEq(cached.vp.height, fresh.vp.height)) return false;
     if (!numEq(cached.vp.scrollX, fresh.vp.scrollX) || !numEq(cached.vp.scrollY, fresh.vp.scrollY)) return false;
+    if (!numEq(cached.vp.dpr, fresh.vp.dpr)) return false;
     if (cached.meas !== fresh.meas || !numEq(cached.rfs, fresh.rfs) || cached.tod !== fresh.tod) return false;
     const n = cached.nodes.length;
     if (n !== fresh.nodes.length) return false;
@@ -901,6 +911,13 @@ export function createLayoutEngine(options = {}) {
     if (!fresh) fresh = captureSnapshot(rootNode, co);
     const recordedHooks = new Array(hookSources.length).fill(null);
     const passOpts = buildRecordingOptions(co, recordedHooks);
+    // M1308: backfill an engine-level viewport default so per-call omissions
+    // lay out (and fingerprint) against the live engine viewport instead of
+    // throwing in js-layout's enforceViewport. Per-call viewport always wins.
+    if (!passOpts.viewport || typeof passOpts.viewport !== 'object') {
+      const engineVp = safeGet(opts, 'viewport');
+      if (engineVp && typeof engineVp === 'object') passOpts.viewport = engineVp;
+    }
     const res = js.layoutTree(rootNode, passOpts);
     const wrapped = {
       nodes: res.nodes,

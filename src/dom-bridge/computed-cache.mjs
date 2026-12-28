@@ -23,10 +23,13 @@
 // How this bridge fixes it:
 // - Hook 1: `getComputedStyleBridged` returns `target._computed` directly (same object
 //   reference, zero cascade calls, zero markDirty) when stamps match the supplied
-//   contextSignature/ruleRev/mediaEpoch/containerEpoch/parentVarsRef and no self
-//   invalid flag is set. On miss it first makes ancestors fresh (so parent inheritance
+//   contextSignature/ruleRev/mediaEpoch/containerEpoch/parentVarsRef, no self
+//   invalid flag is set, and the target's own recorded self-state snapshot
+//   (tag/id/hidden/classes/inline style/attributes) still matches — so direct
+//   mutations that bypass invalidateComputedSelf force a fresh resolve. On miss it
+//   first makes ancestors fresh (so parent inheritance
 //   is never read from a stale `_computed`), re-resolves via `hostResolveComputedStyle`,
-//   writes back, preserves the old reference if values are identical, and only bumps
+//   writes back, records the fresh snapshot, preserves the old reference if values are identical, and only bumps
 //   `inheritRev` when inherited fields / `_vars` / currentColor state actually changed
 //   (so unaffected subtrees never recompute). Callers may still wrap the returned
 //   object in their existing CSSOM facade (e.g. shim.js `api` Proxy) and we never write
@@ -54,6 +57,15 @@ const STAMP_FIELDS = Object.freeze({
   parentVarsRef: '_computedParentVarsRef',
   inheritRev: '_computedInheritRev',
 });
+
+// Snapshot of the target's own CSS-affecting DOM state (tag/id/class/style/
+// attributes/hidden), recorded when the cache entry is attached or resolved.
+// It is only checked when present, so hand-built legacy entries without a
+// snapshot keep their prior freshness rules; bridged entries notice direct
+// mutations that bypassed invalidateComputedSelf (class toggles, inline style
+// writes, attribute/id changes) and force a fresh resolve instead of serving
+// stale values such as a hidden element still computed as visible.
+const SELF_SIGNATURE_FIELD = '_computedSelfSignature';
 
 // ---- input hardening ----------------------------------------------------
 // Every leaf cluster (node fields, computed bags, options bags) is read through
@@ -122,6 +134,108 @@ function parentOf(node) {
   if (fromElement && fromElement !== UNREADABLE) return fromElement;
   const fromNode = safeGet(node, 'parentNode');
   return fromNode && fromNode !== UNREADABLE ? fromNode : null;
+}
+
+function readOwnStringBag(bag) {
+  const keys = safeOwnKeys(bag);
+  if (keys === null) return '!unreadable';
+  keys.sort();
+  const entries = [];
+  for (const key of keys) {
+    const value = safeGet(bag, key);
+    entries.push([key, value === UNREADABLE ? '!unreadable' : safeString(value)]);
+  }
+  return entries;
+}
+
+function selfClassState(node) {
+  const rawAttr = safeGet(node, '_classAttr');
+  const raw = rawAttr === UNREADABLE || rawAttr === undefined || rawAttr === null ? null : safeString(rawAttr);
+  const classes = safeGet(node, '_classes');
+  let tokens;
+  if (typeof classes === 'string') {
+    tokens = classes;
+  } else if (classes !== undefined && classes !== null && classes !== UNREADABLE) {
+    try {
+      const iteratorFn = typeof classes === 'object' || typeof classes === 'function' ? classes[Symbol.iterator] : undefined;
+      if (typeof iteratorFn === 'function') {
+        const list = [];
+        for (const token of classes) list.push(safeString(token));
+        list.sort();
+        tokens = list;
+      } else {
+        tokens = '!unreadable';
+      }
+    } catch {
+      tokens = '!unreadable';
+    }
+  } else {
+    const className = safeGet(node, 'className');
+    tokens = typeof className === 'string' ? className : '';
+  }
+  return [raw, tokens];
+}
+
+function selfStyleState(node) {
+  const style = safeGet(node, 'style');
+  if (style === undefined || style === null) return [];
+  if (style === UNREADABLE) return '!unreadable';
+  if (typeof style !== 'object' && typeof style !== 'function') return safeString(style);
+  const values = safeGet(style, '_values');
+  if (values !== undefined && values !== null && values !== UNREADABLE
+    && (typeof values === 'object' || typeof values === 'function')) {
+    return ['values', readOwnStringBag(values)];
+  }
+  const keys = safeOwnKeys(style);
+  if (keys === null) return '!unreadable';
+  keys.sort();
+  const entries = [];
+  for (const key of keys) {
+    if (key === 'node' || key === '_values') continue;
+    const value = safeGet(style, key);
+    if (value === UNREADABLE) {
+      entries.push([key, '!unreadable']);
+      continue;
+    }
+    const kind = typeof value;
+    if (kind === 'string' || kind === 'number' || kind === 'boolean') entries.push([key, safeString(value)]);
+  }
+  return ['own', entries];
+}
+
+function selfAttrsState(node) {
+  const attrs = safeGet(node, 'attrs');
+  if (attrs === undefined || attrs === null) return [];
+  if (attrs === UNREADABLE) return '!unreadable';
+  if (typeof attrs !== 'object' && typeof attrs !== 'function') return safeString(attrs);
+  return readOwnStringBag(attrs);
+}
+
+function selfIdState(node) {
+  let id = safeGet(node, '_id');
+  if (id === undefined || id === UNREADABLE) id = safeGet(node, 'id');
+  if (id === UNREADABLE || id === undefined || id === null) return '';
+  return safeString(id);
+}
+
+function selfHiddenState(node) {
+  let hidden = safeGet(node, '_hidden');
+  if (hidden === undefined || hidden === UNREADABLE) hidden = safeGet(node, 'hidden');
+  if (hidden === UNREADABLE) return '!unreadable';
+  return hidden === undefined || hidden === null ? 0 : (hidden ? 1 : 0);
+}
+
+function computeSelfSignature(node) {
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return '';
+  const tag = safeGet(node, 'tagName');
+  return JSON.stringify([
+    tag === UNREADABLE || tag === undefined || tag === null ? '' : safeString(tag),
+    selfIdState(node),
+    selfHiddenState(node),
+    selfClassState(node),
+    selfStyleState(node),
+    selfAttrsState(node),
+  ]);
 }
 
 // Normalizes an inherited-props bag (Set / array / iterable / single name) to
@@ -296,6 +410,14 @@ export function checkComputedFreshness(target, options = {}) {
   const expected = expectedMetaFor(target, options);
   const reasons = [];
   const mismatches = [];
+  const recordedSelf = safeGet(target, SELF_SIGNATURE_FIELD);
+  if (recordedSelf === UNREADABLE) {
+    reasons.push('unreadable-target');
+    mismatches.push('selfState');
+  } else if (recordedSelf !== undefined && recordedSelf !== computeSelfSignature(target)) {
+    reasons.push('meta:selfState');
+    mismatches.push('selfState');
+  }
   for (const key of META_KEYS) {
     const exp = expected[key];
     if (exp === undefined) continue;
@@ -379,6 +501,8 @@ export function attachComputedCache(node, options = {}) {
     const selfRev = safeGet(opts, 'selfInheritRev');
     node.inheritRev = typeof selfRev === 'number' && Number.isFinite(selfRev) ? selfRev | 0 : 0;
   }
+
+  node[SELF_SIGNATURE_FIELD] = computeSelfSignature(node);
 
   if (safeGet(opts, 'freeze') === true && computed && typeof computed === 'object') {
     let frozen = true;
@@ -737,6 +861,7 @@ function resolveAndStore(target, hostResolveComputedStyle, options) {
   target._computedInheritRev = prevParentInheritRev !== undefined
     ? prevParentInheritRev
     : safeGet(target, 'inheritRev');
+  target[SELF_SIGNATURE_FIELD] = computeSelfSignature(target);
   return safeGet(target, '_computed');
 }
 

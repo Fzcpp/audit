@@ -23,7 +23,9 @@
  *     `block-end` | `inline` | `inline-start` | `inline-end` (initial `top`)
  *   - `empty-cells`: `show` | `hide` (initial `show`)
  *
- * Keyword values are ASCII case-insensitive and normalize to lowercase.
+ * Keyword values are ASCII case-insensitive (only A–Z fold; non-ASCII
+ * lookalikes such as U+212A KELVIN SIGN never match) and normalize to
+ * lowercase; only CSS whitespace (TAB/LF/FF/CR/SPACE) is trimmed.
  * `border-spacing` lengths keep the author token verbatim (unit case and all)
  * so downstream layout can resolve `em`/`rem`/`calc()` against its own
  * context, exactly like `parseObjectPosition`; a negative calc() that is
@@ -120,9 +122,28 @@ export function parseEmptyCells(text) {
   return parseTableKeyword(text, EMPTY_CELLS_SET);
 }
 
+/**
+ * CSS keyword matching is ASCII case-insensitive and CSS whitespace is only
+ * TAB / LF / FF / CR / SPACE, so `'BLOC\u212A-START'` (KELVIN SIGN, which
+ * JavaScript folds to `k`) and NBSP/VT-padded values must not match. Fold
+ * only A–Z and trim only CSS whitespace.
+ */
+function trimCssWhitespace(text) {
+  return text.replace(/^[ \t\n\f\r]+/, '').replace(/[ \t\n\f\r]+$/, '');
+}
+
+function asciiLowerCase(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : text[i];
+  }
+  return out;
+}
+
 function parseTableKeyword(text, keywords) {
   if (typeof text !== 'string') return null;
-  const low = text.trim().toLowerCase();
+  const low = asciiLowerCase(trimCssWhitespace(text));
   return keywords.has(low) ? low : null;
 }
 

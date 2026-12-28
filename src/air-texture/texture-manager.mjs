@@ -75,8 +75,15 @@ const FALLBACK_GL = Object.freeze({
   TEXTURE_WRAP_T: 0x2803,
   NEAREST: 0x2600,
   LINEAR: 0x2601,
+  NEAREST_MIPMAP_NEAREST: 0x2700,
+  LINEAR_MIPMAP_NEAREST: 0x2701,
+  NEAREST_MIPMAP_LINEAR: 0x2702,
+  LINEAR_MIPMAP_LINEAR: 0x2703,
   CLAMP_TO_EDGE: 0x812f,
   REPEAT: 0x2900,
+  MIRRORED_REPEAT: 0x8370,
+  SRGB8: 0x8c41,
+  SRGB8_ALPHA8: 0x8c43,
   ACTIVE_TEXTURE: 0x84e0,
   UNPACK_ALIGNMENT: 0x0cf5,
   UNPACK_SKIP_PIXELS: 0x0cf4,
@@ -172,6 +179,168 @@ function readHintField(options, name) {
   } catch (_readError) {
     return undefined;
   }
+}
+
+// M1277: per-axis sampler / upload-option vocabulary. Two materials sharing
+// one image (same cache key) used to collide on the first texture's GL
+// handle whenever their colorSpace, flipY, premultiplyAlpha, wrapS/wrapT,
+// min/mag filter, or mipmap settings differed — wrong sampling (dark from
+// mismatched sRGB storage, flipped, repeat-wrapped, double-premultiplied).
+// Each option now resolves to a canonical effective value stored on the
+// record and folded into the cache key space, so variants never collide
+// while identical effective options still dedupe. Hostile getters and
+// uncoercible values degrade to the documented defaults instead of
+// escaping creation raw (M861/M934 precedent).
+const MIN_FILTER_NAMES = Object.freeze([
+  'nearest', 'linear', 'nearest-mipmap-nearest', 'linear-mipmap-nearest',
+  'nearest-mipmap-linear', 'linear-mipmap-linear',
+]);
+const MIPMAP_MIN_FILTERS = new Set([
+  'nearest-mipmap-nearest', 'linear-mipmap-nearest',
+  'nearest-mipmap-linear', 'linear-mipmap-linear',
+]);
+
+function readFilterEnumName(options, name) {
+  const raw = readHintField(options, name);
+  if (raw === undefined || raw === null) return null;
+  const hint = safeLowerString(raw);
+  return hint !== null && MIN_FILTER_NAMES.includes(hint) ? hint : null;
+}
+
+// Truthy/falsy upload flags (flipY, premultiplyAlpha, mipmaps): only an
+// explicit truthy value opts in; undefined/null/non-boolean garbage keeps
+// the historical false default.
+function readBooleanOption(options, name) {
+  const raw = readHintField(options, name);
+  if (raw === undefined || raw === null) return false;
+  return raw === true || raw === 1 || raw === 'true' || raw === '1';
+}
+
+// Wrap modes accept the legacy single-axis `wrap` spelling plus CSS-style
+// mirrored variants; anything unrecognized degrades to clamp (mirrored
+// repeat has no WebGL2 enum in the fallback table).
+function normalizeWrapName(value) {
+  if (value === undefined || value === null) return null;
+  const hint = safeLowerString(value);
+  if (hint === 'repeat') return 'repeat';
+  if (hint === 'clamp' || hint === 'clamp-to-edge' || hint === 'no-repeat') return 'clamp';
+  if (hint === 'mirrored-repeat' || hint === 'mirror-repeat' || hint === 'repeat-mirrored') return 'mirrored-repeat';
+  return null;
+}
+
+function resolveWrapOption(options, axisName, legacyName) {
+  const axis = normalizeWrapName(readHintField(options, axisName));
+  if (axis !== null) return axis;
+  const legacy = normalizeWrapName(readHintField(options, legacyName));
+  return legacy !== null ? legacy : 'clamp';
+}
+
+// colorSpace: the texture manager uploads with sRGB-aware internal formats
+// when asked ('srgb'/'sRGB'/'srgb8...' spellings); every other recognized
+// space ('linear', 'no-color-space', rgba16f spellings, ...) uploads as
+// plain linear storage. Unknown values are rejected loudly (RangeError)
+// instead of silently aliasing onto the wrong storage class.
+function normalizeColorSpaceOption(options) {
+  const raw = readHintField(options, 'colorSpace');
+  // Historical default: omitting colorSpace uploads plain linear RGBA8
+  // storage (pinned by the existing manager tests); only an explicit
+  // sRGB spelling selects sRGB-aware internal formats.
+  if (raw === undefined || raw === null) return 'linear';
+  const hint = safeLowerString(raw);
+  if (hint === null) return 'linear';
+  const compact = hint.replace(/[^a-z0-9]/g, '');
+  if (compact === '' || compact === 'srgb' || compact === 'srgb8' || compact === 'srgbalpha8'
+    || compact === 'srgb8alpha8' || compact === 'srgblinear') return 'srgb';
+  if (compact === 'linear' || compact === 'linearrgb' || compact === 'linearsrgb' || compact === 'displayp3'
+    || compact === 'nocolorspace'
+    || compact === 'rgba8' || compact === 'rgba16f' || compact === 'rgba32f') return 'linear';
+  throw new RangeError(`createTexture: unsupported colorSpace "${describeValue(raw)}" (expected srgb or linear)`);
+}
+
+function normalizeMinFilterName(options) {
+  const explicit = readFilterEnumName(options, 'minFilter');
+  if (explicit !== null) return explicit;
+  const legacy = readFilterEnumName(options, 'filter');
+  if (legacy !== null) return legacy;
+  return null;
+}
+
+function normalizeMagFilterName(options) {
+  const explicit = readFilterEnumName(options, 'magFilter');
+  if (explicit !== null) return explicit;
+  if (MIPMAP_MIN_FILTERS.has(normalizeMinFilterName(options) || '')) return 'linear';
+  const legacy = readFilterEnumName(options, 'filter');
+  if (legacy !== null) return legacy;
+  return null;
+}
+
+function mipLevelCount(width, height) {
+  let levels = 1;
+  let w = width;
+  let h = height;
+  while (w > 1 || h > 1) {
+    w = Math.max(1, Math.floor(w / 2));
+    h = Math.max(1, Math.floor(h / 2));
+    levels += 1;
+  }
+  return levels;
+}
+
+// In-process pixel transforms for CPU `data` uploads (mirrors the
+// image-registry / texture-pipeline transforms): premultiply rgb by
+// alpha/255 (rounded) and/or reverse row order for flipY. The GL UNPACK
+// flags stay off for byte uploads so pixels are never transformed twice;
+// native `source` uploads instead pin the UNPACK flags per texture.
+function transformUploadPixels(pixels, width, height, formatName, flipY, premultiplyAlpha) {
+  const spec = FORMAT_SPECS[formatName];
+  const bpp = spec.bytesPerPixel;
+  const srcBytes = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+  const out = new Uint8Array(srcBytes);
+  if (premultiplyAlpha && formatName === 'rgba8') {
+    for (let i = 0; i + 3 < out.length; i += 4) {
+      const a = out[i + 3];
+      if (a === 255) continue;
+      out[i] = Math.round((out[i] * a) / 255);
+      out[i + 1] = Math.round((out[i + 1] * a) / 255);
+      out[i + 2] = Math.round((out[i + 2] * a) / 255);
+    }
+  }
+  if (flipY) {
+    const rowBytes = width * bpp;
+    if (rowBytes > 0 && out.length >= rowBytes * height) {
+      const tmp = new Uint8Array(rowBytes);
+      for (let y = 0; y < Math.floor(height / 2); y += 1) {
+        const top = y * rowBytes;
+        const bottom = (height - 1 - y) * rowBytes;
+        tmp.set(out.subarray(top, top + rowBytes));
+        out.set(out.subarray(bottom, bottom + rowBytes), top);
+        out.set(tmp, bottom);
+      }
+    }
+  }
+  if (formatName === 'rgba32f') return new Float32Array(out.buffer);
+  return out;
+}
+
+// M1277 cache key: caller key + canonical effective-option suffix. Two
+// textures share a record only when every upload-affecting option
+// resolves identically; any difference lands in a distinct entry under
+// the same caller key. (The legacy single-axis `filter`/`wrap` spellings
+// additionally keep the module's strict same-key mismatch contract —
+// see the anchor checks in createTexture.)
+function textureVariantKey(baseKey, variant) {
+  if (baseKey === undefined || baseKey === null) return null;
+  return [
+    String(baseKey),
+    variant.colorSpace,
+    variant.flipY ? '1' : '0',
+    variant.premultiplyAlpha ? '1' : '0',
+    variant.wrapS,
+    variant.wrapT,
+    variant.minFilter,
+    variant.magFilter,
+    variant.mipmaps ? '1' : '0',
+  ].join('');
 }
 
 function requirePositiveInt(value, label) {
@@ -304,8 +473,15 @@ export function createTextureManager(options = {}) {
   const TEXTURE_WRAP_T = constOf('TEXTURE_WRAP_T');
   const NEAREST = constOf('NEAREST');
   const LINEAR = constOf('LINEAR');
+  const NEAREST_MIPMAP_NEAREST = constOf('NEAREST_MIPMAP_NEAREST');
+  const LINEAR_MIPMAP_NEAREST = constOf('LINEAR_MIPMAP_NEAREST');
+  const NEAREST_MIPMAP_LINEAR = constOf('NEAREST_MIPMAP_LINEAR');
+  const LINEAR_MIPMAP_LINEAR = constOf('LINEAR_MIPMAP_LINEAR');
   const CLAMP_TO_EDGE = constOf('CLAMP_TO_EDGE');
   const REPEAT = constOf('REPEAT');
+  const MIRRORED_REPEAT = constOf('MIRRORED_REPEAT');
+  const SRGB8 = constOf('SRGB8');
+  const SRGB8_ALPHA8 = constOf('SRGB8_ALPHA8');
   const ACTIVE_TEXTURE = constOf('ACTIVE_TEXTURE');
   const UNPACK_ALIGNMENT = constOf('UNPACK_ALIGNMENT');
   const UNPACK_SKIP_PIXELS = constOf('UNPACK_SKIP_PIXELS');
@@ -694,6 +870,45 @@ export function createTextureManager(options = {}) {
     [UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
     [UNPACK_ALIGNMENT, 1],
   ]);
+
+  // M1277: the pin section for one createTexture upload. Byte `data`
+  // uploads are transformed in-process (transformUploadPixels) so the
+  // standard pin (flip/premultiply off) applies; native `source` uploads
+  // instead pin the record's flipY/premultiply through the GL flags so
+  // the GPU applies them exactly once. Extra applies happen via the same
+  // single guarded pixelStorei read as the standard pin.
+  function applyCreateUnpackPins(flipY, premultiplyAlpha) {
+    const pixelStoreiFn = glMethod('pixelStorei');
+    if (typeof pixelStoreiFn === 'function') {
+      if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
+        pixelStoreiFn.call(gl, UNPACK_FLIP_Y_WEBGL, flipY === true);
+      }
+      if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
+        pixelStoreiFn.call(gl, UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true);
+      }
+    }
+    // M1277: record the standard pinned tuple as this section's caller
+    // baseline. applyCreateUnpackPins runs after normalizeUnpackState()
+    // already captured the true caller tuple (held in
+    // callerUnpackSnapshot since the pin section began), so restoring
+    // that snapshot at section exit lands the caller back on its own
+    // values — not on our flipped/premultiplied pins. A mock whose
+    // getParameter reports no numbers leaves any prior snapshot intact.
+    const snap = readUnpackSnapshot();
+    if (snap && snap.length > 0) {
+      const expected = new Map([
+        [UNPACK_SKIP_PIXELS, 0],
+        [UNPACK_SKIP_ROWS, 0],
+        [UNPACK_FLIP_Y_WEBGL, flipY === true],
+        [UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true],
+        [UNPACK_ALIGNMENT, 1],
+      ]);
+      const differsFromExpected = snap.some(
+        ([pname, value]) => expected.has(pname) && value !== expected.get(pname),
+      );
+      if (differsFromExpected || !callerUnpackSnapshot) callerUnpackSnapshot = snap;
+    }
+  }
 
   function normalizeUnpackState() {
     // M1037: refresh the caller snapshot from live GL state ONLY when the
@@ -1274,6 +1489,17 @@ export function createTextureManager(options = {}) {
     if (byKey.has(texIdOrKey)) {
       return byId.get(byKey.get(texIdOrKey)) || null;
     }
+    // M1277: byKey now indexes canonical variant keys, so a bare caller
+    // key must resolve through the records' stored caller key (first
+    // live record wins, oldest texId first for determinism). Exact
+    // variant-key lookups above still take precedence.
+    if (typeof texIdOrKey === 'string' || typeof texIdOrKey === 'number') {
+      let best = null;
+      for (const rec of byId.values()) {
+        if (rec.key === texIdOrKey && (best === null || rec.texId < best.texId)) best = rec;
+      }
+      if (best !== null) return best;
+    }
     if (isObjectLike(texIdOrKey)) {
       // Single guarded read (M861): a throwing texId getter resolves as
       // unknown (has() false, release() no-op) instead of escaping every
@@ -1302,14 +1528,39 @@ export function createTextureManager(options = {}) {
     return rec;
   }
 
-  function formatEnumInfo(formatName) {
+  function formatEnumInfo(formatName, colorSpaceName) {
     const spec = FORMAT_SPECS[formatName];
+    // M1277: sRGB-aware storage for rgba8 only; r8/rgba32f keep their
+    // linear internal formats regardless of the requested colorSpace.
+    let internalFormat = constOf(spec.internalName);
+    if (colorSpaceName === 'srgb' && formatName === 'rgba8' && SRGB8_ALPHA8 !== undefined && SRGB8_ALPHA8 !== null) {
+      internalFormat = SRGB8_ALPHA8;
+    }
     return {
-      internalFormat: constOf(spec.internalName),
+      internalFormat,
       format: constOf(spec.formatName),
       type: constOf(spec.typeName),
       bytesPerPixel: spec.bytesPerPixel,
     };
+  }
+
+  // M1277: resolve a stored filter *name* to its live GL enum (with the
+  // fallback table for constants a minimal mock omits).
+  function filterNameToEnum(name) {
+    switch (name) {
+      case 'nearest': return NEAREST;
+      case 'nearest-mipmap-nearest': return NEAREST_MIPMAP_NEAREST;
+      case 'linear-mipmap-nearest': return LINEAR_MIPMAP_NEAREST;
+      case 'nearest-mipmap-linear': return NEAREST_MIPMAP_LINEAR;
+      case 'linear-mipmap-linear': return LINEAR_MIPMAP_LINEAR;
+      default: return LINEAR;
+    }
+  }
+
+  function wrapNameToEnum(name) {
+    if (name === 'repeat') return REPEAT;
+    if (name === 'mirrored-repeat') return MIRRORED_REPEAT;
+    return CLAMP_TO_EDGE;
   }
 
   function destroyRecord(rec) {
@@ -1322,8 +1573,11 @@ export function createTextureManager(options = {}) {
     // mirrors the create-failure rollback below).
     byId.delete(rec.texId);
     byHandle.delete(rec.handle);
-    if (rec.key !== undefined && rec.key !== null && byKey.get(rec.key) === rec.texId) {
-      byKey.delete(rec.key);
+    // M1277: byKey is keyed by the canonical variant key; fall back to the
+    // caller key for any legacy-shaped record.
+    const indexKey = rec.variantKey !== undefined && rec.variantKey !== null ? rec.variantKey : rec.key;
+    if (indexKey !== undefined && indexKey !== null && byKey.get(indexKey) === rec.texId) {
+      byKey.delete(indexKey);
     }
     texturesReleasedTotal += 1;
     totalTextureBytes -= rec.byteLength;
@@ -1363,12 +1617,44 @@ export function createTextureManager(options = {}) {
       if (!Object.prototype.hasOwnProperty.call(FORMAT_SPECS, formatName)) {
         throw new RangeError(`createTexture: unsupported format "${describeValue(createOptions.format)}" (expected rgba8, r8 or rgba32f)`);
       }
-      const enums = formatEnumInfo(formatName);
+      // M1277: resolve every upload/sampling option into its canonical
+      // effective value BEFORE any cache lookup, so the key space below
+      // can never alias two different effective configurations.
+      const colorSpaceName = normalizeColorSpaceOption(createOptions);
+      const flipY = readBooleanOption(createOptions, 'flipY');
+      const premultiplyAlpha = readBooleanOption(createOptions, 'premultiplyAlpha');
+      const wrapSName = resolveWrapOption(createOptions, 'wrapS', 'wrap');
+      const wrapTName = resolveWrapOption(createOptions, 'wrapT', 'wrap');
+      // An explicitly spelled wrap axis must name a known mode (the legacy
+      // single-axis `wrap` keeps its pinned RangeError contract too).
+      const rawWrapS = readHintField(createOptions, 'wrapS');
+      const rawWrapT = readHintField(createOptions, 'wrapT');
+      const rawWrap = readHintField(createOptions, 'wrap');
+      if (rawWrapS !== undefined && rawWrapS !== null && normalizeWrapName(rawWrapS) === null) {
+        throw new RangeError(`createTexture: unsupported wrapS "${describeValue(rawWrapS)}" (expected clamp, repeat or mirrored-repeat)`);
+      }
+      if (rawWrapT !== undefined && rawWrapT !== null && normalizeWrapName(rawWrapT) === null) {
+        throw new RangeError(`createTexture: unsupported wrapT "${describeValue(rawWrapT)}" (expected clamp, repeat or mirrored-repeat)`);
+      }
+      if ((rawWrapS === undefined || rawWrapS === null) && (rawWrapT === undefined || rawWrapT === null)
+        && rawWrap !== undefined && rawWrap !== null && normalizeWrapName(rawWrap) === null) {
+        throw new RangeError(`createTexture: unsupported wrap "${describeValue(rawWrap)}" (expected clamp or repeat)`);
+      }
+      let resolvedMinFilter = normalizeMinFilterName(createOptions);
+      let resolvedMagFilter = normalizeMagFilterName(createOptions);
+      const mipmapsWanted = readBooleanOption(createOptions, 'mipmaps');
+      if (mipmapsWanted && resolvedMinFilter !== null && !MIPMAP_MIN_FILTERS.has(resolvedMinFilter)) {
+        throw new RangeError('createTexture: mipmaps:true requires a mipmap minFilter (e.g. linear-mipmap-linear)');
+      }
+      if (mipmapsWanted && resolvedMinFilter === null) {
+        resolvedMinFilter = 'linear-mipmap-linear';
+      }
+      const enums = formatEnumInfo(formatName, colorSpaceName);
 
       let filterName = createOptions.filter === undefined || createOptions.filter === null
         ? (formatName === 'rgba32f' ? 'nearest' : 'linear')
         : safeLowerString(createOptions.filter);
-      if (filterName !== 'linear' && filterName !== 'nearest') {
+      if (filterName !== 'linear' && filterName !== 'nearest' && !MIPMAP_MIN_FILTERS.has(filterName)) {
         throw new RangeError(`createTexture: unsupported filter "${describeValue(createOptions.filter)}" (expected linear or nearest)`);
       }
       // M934: explicit M912 sampling hints win over the filter field when
@@ -1389,21 +1675,99 @@ export function createTextureManager(options = {}) {
       if (samplingHint === 'nearest' || renderingHint === 'nearest') {
         filterName = 'nearest';
       }
-      const wrapName = createOptions.wrap === undefined || createOptions.wrap === null
-        ? 'clamp'
-        : safeLowerString(createOptions.wrap);
-      if (wrapName !== 'clamp' && wrapName !== 'repeat') {
-        throw new RangeError(`createTexture: unsupported wrap "${describeValue(createOptions.wrap)}" (expected clamp or repeat)`);
+      // M1277: fold the legacy single filter into per-axis defaults, then
+      // let an explicit nearest sampling hint win on both axes (unless a
+      // mipmap min filter was requested, which the hint never overrides).
+      if (resolvedMinFilter === null) resolvedMinFilter = filterName;
+      if (resolvedMagFilter === null) {
+        resolvedMagFilter = MIPMAP_MIN_FILTERS.has(filterName) ? 'linear' : filterName;
+      }
+      if ((samplingHint === 'nearest' || renderingHint === 'nearest') && !MIPMAP_MIN_FILTERS.has(resolvedMinFilter)) {
+        resolvedMinFilter = 'nearest';
+        resolvedMagFilter = 'nearest';
+      }
+      const mipmaps = MIPMAP_MIN_FILTERS.has(resolvedMinFilter);
+      const wrapName = wrapSName === wrapTName ? wrapSName : `${wrapSName}/${wrapTName}`;
+      const variant = {
+        colorSpace: colorSpaceName,
+        flipY,
+        premultiplyAlpha,
+        wrapS: wrapSName,
+        wrapT: wrapTName,
+        minFilter: resolvedMinFilter,
+        magFilter: resolvedMagFilter,
+        mipmaps,
+      };
+      const variantKey = textureVariantKey(key, variant);
+
+      // M1277 legacy anchor contract: a keyed re-create that spells the
+      // legacy single-axis fields (`filter`/`sampling` hints, `wrap`)
+      // with different values than the anchor record under this key must
+      // fail with the structured key-mismatch error (existing suites pin
+      // this). The new per-axis options (colorSpace, flipY,
+      // premultiplyAlpha, wrapS/wrapT, minFilter/magFilter, mipmaps)
+      // instead open their own variant entries under the same key.
+      if (key !== undefined) {
+        const legacyFilter = readHintField(createOptions, 'filter');
+        const legacyWrap = readHintField(createOptions, 'wrap');
+        const hintNearest = samplingHint === 'nearest' || renderingHint === 'nearest';
+        const spellsLegacyFilter = legacyFilter !== undefined && legacyFilter !== null;
+        const spellsLegacyWrap = legacyWrap !== undefined && legacyWrap !== null
+          && (rawWrapS === undefined || rawWrapS === null)
+          && (rawWrapT === undefined || rawWrapT === null);
+        const spellsLegacy = spellsLegacyFilter || spellsLegacyWrap || hintNearest;
+        if (spellsLegacy) {
+          // Anchor = oldest live record under this caller key.
+          let anchor = null;
+          for (const rec of byId.values()) {
+            if (rec.key === key && rec.refCount > 0 && (anchor === null || rec.texId < anchor.texId)) anchor = rec;
+          }
+          if (anchor) {
+            if (anchor.width !== width) throw keyMismatchError(key, 'width', width, anchor.width);
+            if (anchor.height !== height) throw keyMismatchError(key, 'height', height, anchor.height);
+            if (anchor.format !== formatName) throw keyMismatchError(key, 'format', formatName, anchor.format);
+            if (spellsLegacyFilter) {
+              const requested = safeLowerString(legacyFilter);
+              // Legacy means "both axes": it only matches an anchor whose
+              // effective min AND mag both equal the requested value
+              // (a nearest-mag/linear-min anchor is not a `filter:
+              // 'nearest'` texture). Mipmap min filters never match a
+              // legacy linear/nearest spelling.
+              if (requested !== anchor.minFilter || requested !== anchor.magFilter) {
+                throw keyMismatchError(key, 'filter', requested, anchor.filter);
+              }
+            }
+            if (hintNearest && anchor.sampling !== 'nearest') {
+              throw keyMismatchError(key, 'sampling', 'nearest', anchor.sampling);
+            }
+            if (!hintNearest && spellsLegacyFilter
+              && filterName !== anchor.sampling && anchor.sampling !== undefined) {
+              // A legacy filter spelling that resolves to a different
+              // effective sampling than the anchor stored (e.g. a
+              // pixelated-created record re-requested as linear).
+              throw keyMismatchError(key, 'sampling', filterName, anchor.sampling);
+            }
+            if (spellsLegacyWrap) {
+              const requestedWrap = normalizeWrapName(legacyWrap);
+              // Legacy `wrap: X` means both axes X: it only matches an
+              // anchor whose wrapS AND wrapT both equal X (a
+              // repeat/clamp anchor is not a `wrap: 'repeat'` texture).
+              if (requestedWrap !== null && (anchor.wrapS !== requestedWrap || anchor.wrapT !== requestedWrap)) {
+                throw keyMismatchError(key, 'wrap', requestedWrap, anchor.wrap);
+              }
+            }
+          }
+        }
       }
 
-      if (key !== undefined && byKey.has(key)) {
-        const existing = byId.get(byKey.get(key));
+      if (key !== undefined && variantKey !== null && byKey.has(variantKey)) {
+        const existing = byId.get(byKey.get(variantKey));
         if (existing && existing.refCount <= 0) {
           // M1037: a zero-ref record parked via releaseToZero() belongs to a
           // previous owner. Never hand it back with stale pixels or pending
           // uploads — retire it and create a fresh texture for this caller.
           destroyRecord(existing);
-          byKey.delete(key);
+          byKey.delete(variantKey);
         } else if (existing) {
           if (existing.width !== width) {
             throw keyMismatchError(key, 'width', width, existing.width);
@@ -1414,24 +1778,21 @@ export function createTextureManager(options = {}) {
           if (existing.format !== formatName) {
             throw keyMismatchError(key, 'format', formatName, existing.format);
           }
-          if (existing.filter !== filterName) {
-            throw keyMismatchError(key, 'filter', filterName, existing.filter);
+          if (existing.filter !== resolvedMagFilter) {
+            throw keyMismatchError(key, 'filter', resolvedMagFilter, existing.filter);
           }
           // M934: a keyed re-create whose sampling hint resolves to a
           // different effective filter than the stored one is a mismatch
           // too (existing.filter already reflects any hint applied at
           // creation); the same key with the same effective filter is an
           // idempotent refcount hit below.
-          if (existing.sampling !== filterName) {
-            throw keyMismatchError(key, 'sampling', filterName, existing.sampling);
-          }
-          if (existing.wrap !== wrapName) {
-            throw keyMismatchError(key, 'wrap', wrapName, existing.wrap);
+          if (existing.sampling !== resolvedMagFilter) {
+            throw keyMismatchError(key, 'sampling', resolvedMagFilter, existing.sampling);
           }
           existing.refCount += 1;
           return existing.texId;
         }
-        byKey.delete(key);
+        byKey.delete(variantKey);
       }
 
       const byteLength = width * height * enums.bytesPerPixel;
@@ -1473,6 +1834,11 @@ export function createTextureManager(options = {}) {
         if (pixels.byteLength < byteLength) {
           throw new RangeError(`createTexture: data byteLength ${pixels.byteLength} is smaller than required ${byteLength}`);
         }
+        // M1277: byte uploads apply flipY/premultiply in-process exactly
+        // once (the GL UNPACK flags stay pinned off for this path).
+        if (flipY || premultiplyAlpha) {
+          pixels = transformUploadPixels(pixels, width, height, formatName, flipY, premultiplyAlpha);
+        }
       } else if (hasSource) {
         nativeSource = unwrapSource(createOptions.source);
       }
@@ -1485,18 +1851,20 @@ export function createTextureManager(options = {}) {
         throw new Error('createTexture: gl.createTexture returned no texture handle');
       }
 
-      const minFilter = filterName === 'nearest' ? NEAREST : LINEAR;
-      const magFilter = filterName === 'nearest' ? NEAREST : LINEAR;
-      const wrapMode = wrapName === 'repeat' ? REPEAT : CLAMP_TO_EDGE;
+      // Legacy `filter` reports the MAG axis for per-axis textures.
+      filterName = resolvedMagFilter;
+      const minFilter = filterNameToEnum(resolvedMinFilter);
+      const magFilter = filterNameToEnum(resolvedMagFilter);
       // M934: per-texture param cache for the fresh handle; starts empty so
       // the initial MIN/MAG + WRAP set always issues exactly once.
       const pendingRec = { appliedParams: new Map() };
       const desiredParams = new Map([
         [TEXTURE_MIN_FILTER, minFilter],
         [TEXTURE_MAG_FILTER, magFilter],
-        [TEXTURE_WRAP_S, wrapMode],
-        [TEXTURE_WRAP_T, wrapMode],
+        [TEXTURE_WRAP_S, wrapNameToEnum(wrapSName)],
+        [TEXTURE_WRAP_T, wrapNameToEnum(wrapTName)],
       ]);
+      const storageLevels = mipmaps ? mipLevelCount(width, height) : 1;
 
       // M1037: restore caller UNPACK_* on every exit (success, false
       // return, throw) so initial page uploads leak no pinned state either.
@@ -1507,8 +1875,12 @@ export function createTextureManager(options = {}) {
           // M908: a fresh handle is never the live binding, but verify the
           // same way as updateSubTexture so a hostile/echoing getParameter
           // can never suppress the storage bind this texture needs.
+          // M1277: native-source uploads apply flipY/premultiply via the
+          // UNPACK flags; byte uploads were transformed in-process above
+          // and keep the standard off-pin (never transform twice).
+          if (hasSource) applyCreateUnpackPins(flipY, premultiplyAlpha);
           forceBindOnActiveUnit(null, handle, 0);
-          gl.texStorage2D(TEXTURE_2D, 1, enums.internalFormat, width, height);
+          gl.texStorage2D(TEXTURE_2D, storageLevels, enums.internalFormat, width, height);
           // M934: this texture is bound on unit 0 right now (post-bind), so
           // the cached param apply can never leak onto another unit/texture.
           applyTextureParams(pendingRec, desiredParams);
@@ -1531,6 +1903,14 @@ export function createTextureManager(options = {}) {
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
+          }
+          // M1277: build the mip chain for mipmapped textures (guarded
+          // like the other optional GL entry points).
+          if (mipmaps) {
+            const generateMipmapFn = glMethod('generateMipmap');
+            if (typeof generateMipmapFn === 'function') {
+              generateMipmapFn.call(gl, TEXTURE_2D);
+            }
           }
         });
         if (uploadFailed) {
@@ -1566,13 +1946,26 @@ export function createTextureManager(options = {}) {
         texId,
         handle,
         key,
+        variantKey,
+        // M1277: canonical effective upload/sampling options. These are
+        // part of cache identity (see textureVariantKey) so variants of
+        // one image can never alias onto each other's GL handle.
+        colorSpace: colorSpaceName,
+        flipY,
+        premultiplyAlpha,
+        wrapS: wrapSName,
+        wrapT: wrapTName,
+        minFilter: resolvedMinFilter,
+        magFilter: resolvedMagFilter,
+        mipmaps,
         width,
         height,
         format: formatName,
-        filter: filterName,
-        // M934: effective sampling after hint resolution (mirrors filter;
-        // glyph/font atlases created without a hint stay 'linear').
-        sampling: filterName,
+        // M1277: legacy single-axis views of the per-axis filters —
+        // `filter`/`sampling` mirror the effective MAG filter, which is
+        // also what the M934/pixelated nearest-hint path has always set.
+        filter: resolvedMagFilter,
+        sampling: resolvedMagFilter,
         wrap: wrapName,
         // M934: cache of texParameteri values actually issued for THIS
         // texture (pname -> value); transferred from pendingRec.
@@ -1601,7 +1994,7 @@ export function createTextureManager(options = {}) {
           atlasGpuShadows.set(texId, new Uint8Array(byteLength));
         }
       }
-      if (key !== undefined) byKey.set(key, texId);
+      if (variantKey !== null) byKey.set(variantKey, texId);
       if (isCachedBound(0, handle)) {
         boundTexIdByUnit.set(0, texId);
         primaryBoundTexId = texId;
@@ -1665,6 +2058,15 @@ export function createTextureManager(options = {}) {
         // 'linear' for defaults and every glyph/font atlas).
         sampling: rec.sampling,
         wrap: rec.wrap,
+        // M1277: canonical effective upload options (see createTexture).
+        colorSpace: rec.colorSpace,
+        flipY: rec.flipY,
+        premultiplyAlpha: rec.premultiplyAlpha,
+        wrapS: rec.wrapS,
+        wrapT: rec.wrapT,
+        minFilter: rec.minFilter,
+        magFilter: rec.magFilter,
+        mipmaps: rec.mipmaps,
         refCount: rec.refCount,
         byteLength: rec.byteLength,
       };
@@ -1679,14 +2081,15 @@ export function createTextureManager(options = {}) {
     // the full set. Returns { issued, suppressed } for this call.
     applyTextureParams(texIdOrKey) {
       const rec = requireRecord(texIdOrKey, 'applyTextureParams');
-      const minFilter = rec.filter === 'nearest' ? NEAREST : LINEAR;
-      const magFilter = rec.filter === 'nearest' ? NEAREST : LINEAR;
-      const wrapMode = rec.wrap === 'repeat' ? REPEAT : CLAMP_TO_EDGE;
+      // M1277: replay this texture's own per-axis filters/wraps (falling
+      // back to the legacy single-axis fields for any record shape).
+      const minFilter = filterNameToEnum(rec.minFilter || rec.filter);
+      const magFilter = filterNameToEnum(rec.magFilter || rec.filter);
       const desired = new Map([
         [TEXTURE_MIN_FILTER, minFilter],
         [TEXTURE_MAG_FILTER, magFilter],
-        [TEXTURE_WRAP_S, wrapMode],
-        [TEXTURE_WRAP_T, wrapMode],
+        [TEXTURE_WRAP_S, wrapNameToEnum(rec.wrapS || rec.wrap)],
+        [TEXTURE_WRAP_T, wrapNameToEnum(rec.wrapT || rec.wrap)],
       ]);
       const issuedBefore = texParameteriIssuedTotal;
       const suppressedBefore = texParameteriSuppressedTotal;

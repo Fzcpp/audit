@@ -8,9 +8,12 @@
  * - bidirectionally pairs live nodes with their assembly counterparts (skipping
  *   `<style>` elements, which are stripped from the assembly snapshot and travel through
  *   the compiled CSS rule set instead);
- * - consumes live document dirty batches (`{ node, mask }`) and mirrors attribute /
- *   class / inline-style / pseudo-state / text / child-list changes onto the paired
- *   assembly nodes, creating (cloned) assembly mirrors for nodes added after init;
+ * - consumes live document dirty batches (`{ node, mask }`) and browser-style
+ *   MutationObserver records (`type: 'attributes'` + `target` + `attributeName`,
+ *   `type: 'characterData'` + `target`, `type: 'childList'` + `target`), normalized to
+ *   the same per-node dirty masks, and mirrors attribute / class / inline-style /
+ *   pseudo-state / text / child-list changes onto the paired assembly nodes, creating
+ *   (cloned) assembly mirrors for nodes added after init;
  * - when a class/attribute/pseudo change can affect sibling selectors or structural
  *   pseudo-classes (`+`, `~`, `:first-child`, `:last-child`, `:nth-child`) and the
  *   resolver has such rules, a extra dirty record for the changed node's parent is
@@ -78,6 +81,23 @@ function tagLowerOf(node) {
   } catch {
     return '';
   }
+}
+
+// MutationObserver-style record -> dirty mask for the target node. Attribute changes
+// keep dedicated CLASS / STYLE bits so resolvers invalidating on those categories see
+// the forward pass; `hidden` and other attributes ride the generic ATTR bit.
+function mutationRecordMaskOf(record) {
+  const type = safeGet(record, 'type');
+  if (type === 'attributes') {
+    const rawName = safeGet(record, 'attributeName');
+    const attr = typeof rawName === 'string' ? rawName.toLowerCase() : '';
+    if (attr === 'class') return DIRTY.CLASS | DIRTY.ATTR;
+    if (attr === 'style') return DIRTY.STYLE | DIRTY.ATTR;
+    return DIRTY.ATTR;
+  }
+  if (type === 'characterData') return DIRTY.TEXT;
+  if (type === 'childList') return DIRTY.CHILD_LIST;
+  return null;
 }
 
 function shouldMirror(node) {
@@ -1226,8 +1246,20 @@ export function createDocumentSync(options = {}) {
       let liveNode;
       let mask;
       try {
-        liveNode = record.node !== undefined && record.node !== null ? record.node : record;
-        mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+        const nodeProp = record.node;
+        const targetProp = nodeProp === undefined || nodeProp === null ? record.target : undefined;
+        const rawMask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+        if (nodeProp !== undefined && nodeProp !== null) {
+          liveNode = nodeProp;
+          mask = rawMask !== null ? rawMask : mutationRecordMaskOf(record);
+        } else if (targetProp !== undefined && targetProp !== null) {
+          mask = rawMask !== null ? rawMask : mutationRecordMaskOf(record);
+          if (mask === null) continue;
+          liveNode = targetProp;
+        } else {
+          liveNode = record;
+          mask = rawMask;
+        }
       } catch {
         continue;
       }

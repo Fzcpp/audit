@@ -498,10 +498,17 @@ function parseColorMix(text, currentColor, depth = 0) {
   if (!(sum > 0) || !Number.isFinite(sum)) return null;
   const wa = pa / sum;
   const wb = pb / sum;
-  const mixedA = (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100);
+  // CSS Color 5: interpolate premultiplied colors on the renormalized
+  // weights, then multiply the resulting alpha by the alpha multiplier
+  // (sum/100 when sum < 100, else 1). Channels un-premultiply against the
+  // pre-multiplier alpha so under-total mixes keep their hue instead of
+  // darkening toward black.
+  const premulA = a.color.a * wa + b.color.a * wb;
+  const alphaMult = Math.min(1, sum / 100);
+  const mixedA = premulA * alphaMult;
   const unpremultiply = (ca, cb) => {
-    if (!(mixedA > 0)) return 0;
-    return (ca * a.color.a * wa + cb * b.color.a * wb) / mixedA;
+    if (!(premulA > 0)) return 0;
+    return (ca * a.color.a * wa + cb * b.color.a * wb) / premulA;
   };
   if (interpolation === 'linear') {
     const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
@@ -510,8 +517,8 @@ function parseColorMix(text, currentColor, depth = 0) {
       const lb = lin(Math.max(0, Math.min(1, cb)));
       const preA = la * a.color.a * wa;
       const preB = lb * b.color.a * wb;
-      if (!(mixedA > 0)) return 0;
-      const linearMixed = (preA + preB) / mixedA;
+      if (!(premulA > 0)) return 0;
+      const linearMixed = (preA + preB) / premulA;
       const clamped = Math.max(0, Math.min(1, linearMixed));
       return srgbLinearToGamma(clamped);
     };

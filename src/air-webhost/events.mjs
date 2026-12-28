@@ -628,7 +628,20 @@ export function bindWindowEventTarget(target, options = {}) {
     } finally {
       safeSet(event, 'currentTarget', prevCurrent === undefined ? null : prevCurrent);
       safeSet(event, 'eventPhase', typeof prevPhase === 'number' ? prevPhase : EVENT_PHASE.NONE);
-      map.set(event.type, list.filter((rec) => !rec.removed));
+      // Compact the map's current list in place instead of writing back a
+      // filtered copy of the list captured at dispatch entry: a nested
+      // dispatch of the same type may have replaced the map entry, and a
+      // listener added by this (outer) dispatch after that nested dispatch
+      // returns lives only in the current list — overwriting it with a
+      // filter of the stale captured list would silently drop it.
+      const currentList = map.get(event.type);
+      if (currentList) {
+        for (let i = currentList.length - 1; i >= 0; i--) {
+          if (currentList[i].removed) currentList.splice(i, 1);
+        }
+      } else {
+        map.set(event.type, list.filter((rec) => !rec.removed));
+      }
       if ((trackLifecycle || trackPublicLifecycle) && HOST_TABLE_LIFECYCLE_TYPES.has(event.type)) {
         // Any table lifecycle slot (cleared, stopped by
         // stopImmediatePropagation, or reassigned mid-dispatch) must not run

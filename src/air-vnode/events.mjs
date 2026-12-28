@@ -9,6 +9,10 @@
  * - `composedPath()` 在派发期间返回传播路径（target 起、无 window 段），派发后返回空数组；
  * - defaultView 作为传播路径末端参与 capture/bubble（VNode 形态）或以保持 target
  *   不变的包装事件投递给宿主视图（仅冒泡阶段、且未被 stopPropagation 阻断）；
+ * - 每次派发入口清除上一次遗留的 stop propagation / stop immediate propagation 标志
+ *   （等价于 DOM 派发结束时的清理），同一事件对象可再次派发（defaultPrevented 保留）；
+ *   派发期间设置的 stop 标志在 dispatchTo 返回后保留，供外层组合派发
+ *   （window 捕获 -> 目标 -> window 冒泡）读取 stopPropagation 结果；
  * - 监听器异常路由到 doc._eventErrorHandler 或模块级 setEventListenerErrorHandler，
  *   默认静默，不中断同一事件其余监听器。
  */
@@ -393,6 +397,11 @@ function makeViewEvent(event, view) {
 export function dispatchTo(target, event) {
   if (!event || typeof event.type !== 'string') throw new TypeError('dispatchEvent requires an event with a type');
   if (event._inDispatch) throw new TypeError('event is already being dispatched');
+  // 在入口清除遗留的 stop 标志（等价于 DOM 派发结束时的清理），而不在 finally
+  // 清除：组合派发（外层先跑宿主 window 捕获，再把目标阶段交给 dispatchTo，
+  // 返回后读取 _stop 决定是否跑 window 冒泡）依赖内层返回后 stop 信号仍然可见。
+  event._stop = false;
+  event._stopImmediate = false;
   event._inDispatch = true;
   event.target = target;
   const doc = target.ownerDocument || null;

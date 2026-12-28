@@ -28,13 +28,18 @@
 // - Steady-state frames with no new glyph pixels issue ZERO texSubImage2D calls
 //   and report textureUploads: 0. Glyph atlases always use filter:'linear'
 //   (M934 LINEAR preserved) and textureManager's M908 live-bind verification.
-// - GL state hygiene (M1080): flush()/ensurePage()/draw hooks snapshot caller
-//   UNPACK_* pixelStorei flags and ACTIVE_TEXTURE before uploading and restore
-//   them in a finally (also on texSubImage2D false-return or throw, and on
-//   pixelStorei pin throw). Draw hooks also save/restore unit 0's live
-//   TEXTURE_BINDING_2D so the draw samples the caller's bound texture. Direct
-//   flush/ensurePage leave unit 0 bound to the last uploaded atlas, matching
-//   textureManager.updateSubTexture / flushAtlasUploads.
+// - GL state hygiene (M1080/M1331): flush()/ensurePage()/draw hooks snapshot
+//   caller UNPACK_* pixelStorei flags (incl. UNPACK_ROW_LENGTH) and
+//   ACTIVE_TEXTURE before uploading, pin the tight-unpack tuple for the upload
+//   interval, and restore caller values in a finally (also on texSubImage2D
+//   false-return or throw, and on pixelStorei pin throw). Draw hooks also
+//   save/restore unit 0's live TEXTURE_BINDING_2D so the draw samples the
+//   caller's bound texture. Direct flush/ensurePage leave unit 0 bound to the
+//   last uploaded atlas, matching textureManager.updateSubTexture /
+//   flushAtlasUploads. Sub-rect uploads are always tightly packed (never a
+//   full-stride subarray), so a host ROW_LENGTH/SKIP_* left on the context
+//   cannot skew later rows; the pin makes that invariant hold even when the
+//   caller pre-configured a full-stride unpack state.
 // - Failure & lifecycle hygiene (M1080): texSubImage2D returning false is a
 //   failure (never marks shadow/bookkeeping clean; unsent rects/full-page dirty
 //   flags stay pending for exact retry). Failed createTexture on replacement
@@ -661,13 +666,33 @@ export function createGlyphAtlasUploader(options = {}) {
     return entry;
   }
 
-  function ensurePage(page, pageIndex) {
+  // M1331: pin the tight-unpack tuple (ROW_LENGTH=0/SKIP_*=0/ALIGNMENT=1/…)
+  // for the whole upload bracket so tightly packed sub-rects can never be
+  // skewed by a caller left at a full-stride unpack state. The snapshot
+  // captured here is the caller tuple to restore in the finally; nested
+  // flushes (draw hooks, bindTextureHandle) work because each bracket
+  // captures the live tuple and restores exactly what it captured.
+  function applyPinnedUnpackState(state) {
+    if (!state || typeof state.pixelStorei !== 'function') return;
+    const { gl } = state;
+    for (const [pname, value] of PINNED_UNPACK_VALUES) {
+      state.pixelStorei.call(gl, pname, value);
+    }
+  }
+
+  function withPinnedUnpack(fn) {
     const state = captureUploadGLState();
     try {
-      return ensurePageImpl(page, pageIndex);
+      applyPinnedUnpackState(state);
+      return fn();
     } finally {
       restoreUploadGLState(state);
     }
+  }
+
+  function ensurePage(page, pageIndex) {
+    if (!page || typeof page !== 'object') return null;
+    return withPinnedUnpack(() => ensurePageImpl(page, pageIndex));
   }
 
   function flush() {
@@ -678,6 +703,7 @@ export function createGlyphAtlasUploader(options = {}) {
     let pendingError = null;
     let hasPendingError = false;
     try {
+      applyPinnedUnpackState(state);
       const pages = currentPages();
       const indexed = [];
       for (let i = 0; i < pages.length; i += 1) {
@@ -793,7 +819,9 @@ export function createGlyphAtlasUploader(options = {}) {
   function bindTextureHandle(texId, unit) {
     if (disposed || typeof manager.bindTexture !== 'function') return false;
     if (hasManagerQueue && typeof manager.flushAtlasUploads === 'function') {
-      try { manager.flushAtlasUploads(texId); } catch (_flushErr) { /* requireRecord throws inside bind below */ }
+      withPinnedUnpack(() => {
+        try { manager.flushAtlasUploads(texId); } catch (_flushErr) { /* requireRecord throws inside bind below */ }
+      });
     }
     return manager.bindTexture(texId, unit);
   }
@@ -988,6 +1016,22 @@ export function createGlyphAtlasUploader(options = {}) {
     ['UNPACK_FLIP_Y_WEBGL', 0x9240],
     ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241],
     ['UNPACK_ALIGNMENT', 0x0cf5],
+    ['UNPACK_ROW_LENGTH', 0x0cf2],
+  ]);
+
+  // M1331: tight-unpack tuple pinned for every atlas upload interval. All
+  // uploader/manager uploads are tightly packed sub-rects, so ROW_LENGTH=0
+  // (use width), SKIP_*=0 and ALIGNMENT=1 must hold while texSubImage2D runs;
+  // a host left at e.g. ROW_LENGTH=atlasWidth (full-stride uploads) would
+  // otherwise skew every row after the first. Caller values are restored in
+  // restoreUploadGLState's finally path, including on failure.
+  const PINNED_UNPACK_VALUES = new Map([
+    [0x0cf4, 0],
+    [0x0cf6, 0],
+    [0x0cf2, 0],
+    [0x9240, false],
+    [0x9241, false],
+    [0x0cf5, 1],
   ]);
 
   function readBindingOnUnitSafe(gl, getParameter, bindingEnum) {

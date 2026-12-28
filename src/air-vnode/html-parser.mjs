@@ -207,21 +207,29 @@ function parseStartTag(s, start, parentSvg) {
 
 /**
  * 查找 rawtext/RCDATA 元素的真实结束标签：`</tag` 后必须紧跟空白、`>`、`/` 或 EOF，
- * 避免 `</scriptx>`、字符串里的 `</script` 前缀等误截断。
+ * 避免 `</scriptx>`、字符串里的 `</script` 前缀等误截断。直接在源串上做大小写
+ * 无关比较，不索引整串 toLowerCase() 副本：U+0130 等字符小写展开会改变长度，
+ * 会让副本下标与源串错位（M1300）。
  */
-function findRawtextClose(s, lower, from, tagLower) {
-  const needle = `</${tagLower}`;
+function findRawtextClose(s, from, tagLower) {
+  const n = s.length;
+  const tagLen = tagLower.length;
   let idx = from;
-  while (true) {
-    const hit = lower.indexOf(needle, idx);
-    if (hit < 0) return { contentEnd: s.length, after: s.length };
-    const next = lower[hit + needle.length];
-    if (next === undefined || next === '>' || next === '/' || /\s/.test(next)) {
-      const gt = s.indexOf('>', hit + needle.length);
-      return { contentEnd: hit, after: gt < 0 ? s.length : gt + 1 };
+  while (idx < n) {
+    const hit = s.indexOf('</', idx);
+    if (hit < 0) return { contentEnd: n, after: n };
+    const nameStart = hit + 2;
+    if (nameStart + tagLen <= n
+      && s.slice(nameStart, nameStart + tagLen).toLowerCase() === tagLower) {
+      const next = s[nameStart + tagLen];
+      if (next === undefined || next === '>' || next === '/' || /\s/.test(next)) {
+        const gt = s.indexOf('>', nameStart + tagLen);
+        return { contentEnd: hit, after: gt < 0 ? n : gt + 1 };
+      }
     }
-    idx = hit + needle.length;
+    idx = nameStart;
   }
+  return { contentEnd: n, after: n };
 }
 
 /**
@@ -235,7 +243,6 @@ function findRawtextClose(s, lower, from, tagLower) {
  */
 export function parseHtmlFragment(html, options = {}) {
   const s = String(html == null ? '' : html);
-  const lower = s.toLowerCase();
   const ownerDocument = options && options.ownerDocument ? options.ownerDocument : null;
   let baseInSvg = false;
   if (options && typeof options.inSvg === 'boolean') {
@@ -407,7 +414,7 @@ export function parseHtmlFragment(html, options = {}) {
       // rawtext/RCDATA 只属于 HTML 上下文；SVG 子树内的 <title>/<script> 是普通容器元素。
       if (!parsed.inSvg && (PARSER_RAWTEXT_TAGS.has(parsed.tagLower) || PARSER_RCDATA_TAGS.has(parsed.tagLower))) {
         const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tagLower);
-        const close = findRawtextClose(s, lower, i, parsed.tagLower);
+        const close = findRawtextClose(s, i, parsed.tagLower);
         let raw = s.slice(i, close.contentEnd);
         if (isRcdata) raw = dropLeadingLf(el, raw);
         if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeEntities(raw) : raw));

@@ -62,7 +62,7 @@ import {
   resolveCssVars,
   CSS_WIDE_KEYWORDS,
 } from './values.mjs';
-import { packLinearGradientRow, MAX_GRADIENT_STOPS } from './gradient-params.mjs';
+import { packGradientRow, MAX_GRADIENT_STOPS } from './gradient-params.mjs';
 
 export {
   SET_F32,
@@ -742,10 +742,24 @@ function compileInternal(inputEntries, options, mode) {
           emitWrites(canonical, writes, DIRTY_MASK.FIELD);
           return;
         }
-        if (lower.startsWith('linear-gradient(') || lower.startsWith('repeating-linear-gradient(')) {
+        const singleGradientLayer = !(text.includes(',') && splitTopLevel(text, ',').length > 1 && /,\s*(?:url\(|linear-gradient|radial-gradient|conic-gradient|repeating-)/i.test(text));
+        const isRadialGradient = lower.startsWith('radial-gradient(') || lower.startsWith('repeating-radial-gradient(');
+        // P2-1 consumer-capability gate: prototype batch shaders still decode
+        // 0x02 rows as linear. Only emit radial rows when the consumer opts
+        // in via ctx.gradientConsumerSupportsRadial === true; otherwise defer
+        // (never emit a row the active shader would silently misrender).
+        // Linear rows are unaffected. Default (no ctx flag) defers radial.
+        const radialConsumerSupports = (ctx.gradientConsumerSupportsRadial === true)
+          || (opts.gradientConsumerSupportsRadial === true);
+        if (isRadialGradient && singleGradientLayer && !radialConsumerSupports) {
+          out.deferredProperties.push({ property: canonical, reason: 'radial-gradient consumer does not support rowKind 0x02 (set ctx.gradientConsumerSupportsRadial); deferring instead of emitting a linear-misrendered row', dirtyClass: 'field' });
+          dirtyMask |= DIRTY_MASK.FIELD;
+          return;
+        }
+        if ((lower.startsWith('linear-gradient(') || lower.startsWith('repeating-linear-gradient(') || lower.startsWith('radial-gradient(') || lower.startsWith('repeating-radial-gradient(')) && singleGradientLayer) {
           const boxOpt = opts.box || ctx.box || (ctx.rect && Array.isArray(ctx.rect) && ctx.rect.length === 4 ? [ctx.rect[2] - ctx.rect[0], ctx.rect[3] - ctx.rect[1]] : undefined);
           const resolver = ctx.currentColorResolver !== undefined ? ctx.currentColorResolver : { currentColor: ctx.currentColor };
-          const packedRow = packLinearGradientRow(text, resolver, { box: boxOpt, maxStops: MAX_GRADIENT_STOPS, ctx: valueCtx });
+          const packedRow = packGradientRow(text, resolver, { box: boxOpt, maxStops: MAX_GRADIENT_STOPS, ctx: valueCtx });
           let paramRow;
           if (typeof opts.internGradient === 'function') {
             paramRow = opts.internGradient(text, packedRow, valueCtx);

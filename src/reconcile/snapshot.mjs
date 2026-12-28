@@ -2,7 +2,7 @@
 // stable fingerprints (with caller-supplied slot projection), node reference
 // extraction and tree statistics. No host or DOM dependencies.
 
-import { sha256Hex } from './skeleton.mjs';
+import { parseInlineStyle, sha256Hex } from './skeleton.mjs';
 
 function codeUnitCompare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -11,6 +11,94 @@ function codeUnitCompare(a, b) {
 function enc(value) {
   const s = String(value == null ? '' : value);
   return `${s.length}:${s}`;
+}
+
+function rawTagName(node) {
+  if (!node) return '';
+  if (typeof node.tag === 'string' && node.tag) return node.tag.toLowerCase();
+  if (typeof node.tagName === 'string' && node.tagName) return node.tagName.toLowerCase();
+  return '';
+}
+
+function isCommentNode(node) {
+  if (!node) return false;
+  if (node.type === 'comment' || node.nodeType === 8) return true;
+  return rawTagName(node) === '#comment';
+}
+
+function isTextNode(node) {
+  if (!node || isCommentNode(node)) return false;
+  if (node.type === 'text' || node.nodeType === 3) return true;
+  return rawTagName(node) === '#text';
+}
+
+function isElementNode(node) {
+  if (!node || isCommentNode(node) || isTextNode(node)) return false;
+  return node.type === 'element' || node.nodeType === 1;
+}
+
+function elementTagOf(node) {
+  const tag = rawTagName(node);
+  return tag && tag[0] !== '#' ? tag : '';
+}
+
+function textValueOf(node) {
+  if (!node) return '';
+  if (typeof node.data === 'string') return node.data;
+  if (typeof node.nodeValue === 'string') return node.nodeValue;
+  if (node.text !== undefined) return String(node.text);
+  if (typeof node.textContent === 'string') return node.textContent;
+  return '';
+}
+
+function attrsOf(node) {
+  const src = node && node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (!src) return {};
+  if (!Object.prototype.hasOwnProperty.call(src, 'class') && !Object.prototype.hasOwnProperty.call(src, 'style')) return src;
+  const out = {};
+  for (const name of Object.keys(src)) {
+    if (name === 'class' || name === 'style') continue;
+    Object.defineProperty(out, name, {
+      value: src[name], enumerable: true, writable: true, configurable: true,
+    });
+  }
+  return out;
+}
+
+function splitClassTokens(text) {
+  const out = [];
+  const seen = new Set();
+  const re = /[^\t\n\f\r ]+/g;
+  let m;
+  while ((m = re.exec(String(text))) !== null) {
+    if (seen.has(m[0])) continue;
+    seen.add(m[0]);
+    out.push(m[0]);
+  }
+  return out;
+}
+
+function classesOf(node) {
+  if (!node) return [];
+  if (Array.isArray(node.classes)) return node.classes;
+  if (typeof node.classes === 'string') return splitClassTokens(node.classes);
+  const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (attrs && typeof attrs.class === 'string') return splitClassTokens(attrs.class);
+  if (typeof node.className === 'string') return splitClassTokens(node.className);
+  return [];
+}
+
+function styleOf(node) {
+  if (!node) return {};
+  if (node.style && typeof node.style === 'object') return node.style;
+  if (typeof node.style === 'string') return parseInlineStyle(node.style);
+  const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
+  if (attrs && typeof attrs.style === 'string') return parseInlineStyle(attrs.style);
+  return {};
+}
+
+function childrenOf(node) {
+  return node && Array.isArray(node.children) ? node.children : [];
 }
 
 // Reconcile refuses old trees deeper than MAX_TREE_DEPTH (reconcile.mjs) and
@@ -43,13 +131,12 @@ function walkTree(root, { maxDepth = MAX_SNAPSHOT_DEPTH, visit = null, enter = n
     const { node, depth, index } = frame;
     if (!node || depth > maxDepth || depth > MAX_SNAPSHOT_DEPTH) continue;
     if (visit && visit(node, depth, index) === false) return false;
-    if (node.type === 'element') {
+    if (isElementNode(node)) {
       if (enter && enter(node, depth, index) === false) return false;
       stack.push({ kind: 'leave', node, depth });
-      if (Array.isArray(node.children)) {
-        for (let i = node.children.length - 1; i >= 0; i -= 1) {
-          stack.push({ kind: 'node', node: node.children[i], depth: depth + 1, index: i });
-        }
+      const kids = childrenOf(node);
+      for (let i = kids.length - 1; i >= 0; i -= 1) {
+        stack.push({ kind: 'node', node: kids[i], depth: depth + 1, index: i });
       }
     } else if (leave) {
       leave(node, depth);
@@ -69,8 +156,8 @@ export function collectNodeRefs(root, options) {
     maxDepth,
     visit(node) {
       if (!elementsOnly && !textsOnly) out.push(node);
-      else if (elementsOnly && node.type === 'element') out.push(node);
-      else if (textsOnly && node.type === 'text') out.push(node);
+      else if (elementsOnly && isElementNode(node)) out.push(node);
+      else if (textsOnly && isTextNode(node)) out.push(node);
     },
   });
   return out;
@@ -112,13 +199,13 @@ export function treeStats(root) {
   walkTree(root, {
     visit(node, depth) {
       if (depth > stats.depth) stats.depth = depth;
-      if (node.type === 'text') {
+      if (isTextNode(node)) {
         stats.nodes += 1;
         stats.texts += 1;
-      } else if (node.type === 'element') {
+      } else if (isElementNode(node)) {
         stats.nodes += 1;
         stats.elements += 1;
-        const children = Array.isArray(node.children) ? node.children : [];
+        const children = childrenOf(node);
         if (children.length > stats.maxChildren) stats.maxChildren = children.length;
       }
     },
@@ -184,7 +271,7 @@ export function treeFingerprint(root, options) {
     maxDepth,
     enter(node, depth, index) {
       setParentIndex(depth, index);
-      const segment = `${node.tag}[${siblingIndexOf(node, depth)}:${index}]`;
+      const segment = `${elementTagOf(node)}[${siblingIndexOf(node, depth)}:${index}]`;
       const parentPath = pathStack.length > 0 ? pathStack[pathStack.length - 1] : '';
       const path = `${parentPath}/${segment}`;
       pathStack.push(path);
@@ -192,15 +279,15 @@ export function treeFingerprint(root, options) {
       return undefined;
     },
     visit(node, depth, index) {
-      if (node.type === 'element') return undefined;
-      if (node.type !== 'text') return undefined;
+      if (isElementNode(node)) return undefined;
+      if (!isTextNode(node)) return undefined;
       const parentPath = pathStack.length > 0 ? pathStack[pathStack.length - 1] : '';
       const path = `${parentPath}/#text[${siblingIndexOf(node, depth)}:${index}]`;
       writeText(node, path);
       return undefined;
     },
     leave(node, depth) {
-      if (node.type !== 'element') return;
+      if (!isElementNode(node)) return;
       out += ')';
       pathStack.pop();
     },
@@ -213,7 +300,7 @@ export function treeFingerprint(root, options) {
       out += 'T{}';
       return;
     }
-    let text = node.text;
+    let text = textValueOf(node);
     if (projectText) {
       const projected = projectText(text, node, path);
       text = projected == null ? '' : String(projected);
@@ -222,10 +309,10 @@ export function treeFingerprint(root, options) {
   }
 
   function writeElement(node, path) {
-    out += `E${enc(node.tag)}`;
+    out += `E${enc(elementTagOf(node))}`;
     if (includeKey && node.key != null) out += `K{${enc(node.key)}}`;
     if (includeAttrs) {
-      const attrs = node.attrs || {};
+      const attrs = attrsOf(node);
       const names = Object.keys(attrs).sort(codeUnitCompare);
       for (const name of names) {
         if (attrFilter && !attrFilter(name, attrs[name], node, path)) continue;
@@ -233,7 +320,7 @@ export function treeFingerprint(root, options) {
       }
     }
     if (includeClasses) {
-      const classes = Array.from(new Set(node.classes || []));
+      const classes = Array.from(new Set(classesOf(node)));
       if (classFilter) {
         for (let i = classes.length - 1; i >= 0; i -= 1) {
           if (!classFilter(classes[i], node, path)) classes.splice(i, 1);
@@ -243,7 +330,7 @@ export function treeFingerprint(root, options) {
       for (const cls of classes) out += `C{${enc(cls)}}`;
     }
     if (includeStyle) {
-      const style = node.style || {};
+      const style = styleOf(node);
       const names = Object.keys(style).sort(codeUnitCompare);
       for (const name of names) {
         if (styleFilter && !styleFilter(name, style[name], node, path)) continue;

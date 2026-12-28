@@ -1,6 +1,11 @@
 // Conservative viewport culling. Items whose bounds cannot be proven outside the
 // viewport (missing/invalid rect) stay visible; culled items keep their logical slot ids.
 //
+// Hidden paint suppression (reason 'hidden', checked before viewport culling): visible===false,
+// visibility 'hidden'/'collapse', opacity===0 and display 'none' — the same vocabulary
+// order.mjs uses in buildDrawPlan. visibility:'visible' / opacity>0 items stay subject to
+// normal offscreen culling.
+//
 // Opt-in clip-aware tightening (opts.clipAware === true): an item may additionally use its
 // clip rect (item.clipRect / item.clip / first clipChain entry rect) intersected with its
 // paint rect as the effective paint rect, and zero-area rects (after intersection, or the
@@ -354,7 +359,17 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
     }
     let isHidden;
     try {
+      // Hidden vocabularies (must match order.mjs buildDrawPlan / isItemHiddenForPaint):
+      // each vocabulary is evaluated independently (OR semantics) — a present-but-shown
+      // vocabulary (e.g. visibility:'visible') must never mask another hiding one
+      // (opacity:0 / display:'none').
       isHidden = item.visible === false;
+      if (!isHidden && typeof item.visibility === 'string') {
+        const v = item.visibility.trim().toLowerCase();
+        isHidden = v === 'hidden' || v === 'collapse';
+      }
+      if (!isHidden && typeof item.opacity === 'number' && Number.isFinite(item.opacity) && item.opacity === 0) isHidden = true;
+      if (!isHidden && typeof item.display === 'string' && item.display.trim().toLowerCase() === 'none') isHidden = true;
     } catch (err) {
       throw failClosedTypeError(err, `cullItemsByViewport: items[${index}].visible`);
     }

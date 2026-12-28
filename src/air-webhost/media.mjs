@@ -56,7 +56,26 @@ export function createMediaTracker(options = {}) {
   const lists = new Set();
 
   function evaluate(media) {
-    return Boolean(evaluateMediaQuery(media, getViewport()));
+    let viewport;
+    try {
+      viewport = getViewport();
+    } catch {
+      return false;
+    }
+    try {
+      return Boolean(evaluateMediaQuery(media, viewport));
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeMediaQuery(query) {
+    if (query == null) return '';
+    try {
+      return String(query);
+    } catch {
+      return '';
+    }
   }
 
   function createChangeEvent(mql) {
@@ -68,7 +87,7 @@ export function createMediaTracker(options = {}) {
   }
 
   function createQueryList(query) {
-    const media = String(query == null ? '' : query);
+    const media = normalizeMediaQuery(query);
     const mql = {
       media,
       matches: evaluate(media),

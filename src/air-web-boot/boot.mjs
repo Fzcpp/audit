@@ -483,6 +483,230 @@ function normalizeClearColorValue(value) {
   return channels;
 }
 
+// M1274: diagnostics-only mirrors of the present-split / buffered-segment gates.
+// They name the first gate that rejected a split (plus the first meta/items
+// mismatch index) so ONE boot.getDiagnostics() snapshot shows which branch a
+// wrapped drawPlan took and why the split path was skipped. Diagnostics only:
+// these helpers never alter plan/packed/ctx and never feed the real split.
+function diagItemAlpha(item, instances, index) {
+  if (item && typeof item === 'object' && item.role === 'gradient') {
+    const gradient = item.gradient;
+    const stops = gradient && typeof gradient === 'object' && Array.isArray(gradient.stops)
+      ? gradient.stops
+      : null;
+    if (stops && stops.length > 0) {
+      let peak = null;
+      for (const stop of stops) {
+        let alpha = null;
+        if (Array.isArray(stop)) {
+          if (stop.length >= 5) alpha = Number(stop[4]);
+          else if (stop.length >= 2 && Array.isArray(stop[1])) alpha = Number(stop[1][3]);
+          else if (stop.length >= 2 && stop[1] && typeof stop[1] === 'object') alpha = Number(stop[1].a ?? stop[1].A ?? stop[1].alpha);
+        } else if (stop && typeof stop === 'object') {
+          const color = stop.color;
+          if (Array.isArray(color)) alpha = Number(color[3]);
+          else if (color && typeof color === 'object') alpha = Number(color.a ?? color.A ?? color.alpha);
+          else if (typeof stop.alpha === 'number') alpha = stop.alpha;
+        }
+        if (alpha === null || alpha === undefined || !Number.isFinite(alpha)) continue;
+        if (peak === null || alpha > peak) peak = alpha;
+      }
+      if (peak !== null) {
+        const opacity = typeof item.opacity === 'number' && Number.isFinite(item.opacity) ? item.opacity : 1;
+        return peak * opacity;
+      }
+    }
+  }
+  if (instances && Number.isInteger(index) && index >= 0) {
+    const base = index * INSTANCE_STRIDE_FLOATS;
+    if (base + 19 < instances.length) {
+      const packed = Number(instances[base + 19]);
+      if (Number.isFinite(packed)) return packed;
+    }
+  }
+  if (typeof item.opacity === 'number' && Number.isFinite(item.opacity)) {
+    const colorA = Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])
+      ? item.color[3] : 1;
+    return item.opacity * colorA;
+  }
+  if (Array.isArray(item.color) && typeof item.color[3] === 'number' && Number.isFinite(item.color[3])) return item.color[3];
+  if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) return item.alpha;
+  return 1;
+}
+
+// Leading full-viewport opaque background items that a split-miss whole-plan
+// draw repaints AFTER the game drain (the overdraw-risk evidence for M1274).
+function diagLeadingOpaqueBackgroundCount(items, instances) {
+  try {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    const first = items[0];
+    const vp = first && Array.isArray(first.rect) && first.rect.length >= 4 ? first.rect : null;
+    if (!vp) return 0;
+    let count = 0;
+    while (count < items.length) {
+      const it = items[count];
+      if (!it || typeof it !== 'object') break;
+      if (it.role !== 'background' && it.role !== 'gradient' && it.role !== 'background-image') break;
+      if (it.pseudo !== undefined && it.pseudo !== null && it.pseudo !== '::before') break;
+      const rect = Array.isArray(it.rect) && it.rect.length >= 4 ? it.rect : null;
+      if (!rect || !Number.isFinite(rect[0]) || !Number.isFinite(rect[1]) || !Number.isFinite(rect[2]) || !Number.isFinite(rect[3])) break;
+      if (rect[0] !== vp[0] || rect[1] !== vp[1] || rect[2] < vp[2] || rect[3] < vp[3]) break;
+      if (!(diagItemAlpha(it, instances, count) >= 1)) break;
+      count += 1;
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+// Mirror planPresentSplit's rejection order (present-split.mjs) to name the
+// first gate that returned null. Only called when planPresentSplit already
+// returned null (so the trailing veil sub-gates are known to be the reason).
+function classifyPlanSplitReject(planArg, rootIds) {
+  try {
+    if (!planArg || typeof planArg !== 'object') return { reason: 'no-plan', index: -1 };
+    const items = Array.isArray(planArg.items) ? planArg.items : null;
+    if (!items || items.length === 0) return { reason: 'no-items', index: -1 };
+    const fullTotal = items.length;
+    const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+    if (!instances) return { reason: 'no-instances', index: -1 };
+    const hasCount = planArg.count !== undefined;
+    const hasInstanceCount = planArg.instanceCount !== undefined;
+    if (hasCount && hasInstanceCount && planArg.count !== planArg.instanceCount) {
+      return { reason: 'count-disagreement', index: -1 };
+    }
+    const declaredCount = hasCount ? planArg.count : (hasInstanceCount ? planArg.instanceCount : undefined);
+    let total = fullTotal;
+    let cumulative = false;
+    if (declaredCount !== undefined) {
+      if (!Number.isInteger(declaredCount) || declaredCount < 0 || declaredCount > fullTotal) {
+        return { reason: 'declared-count-invalid', index: -1 };
+      }
+      total = declaredCount;
+      cumulative = declaredCount < fullTotal;
+    } else if (instances.length < fullTotal * INSTANCE_STRIDE_FLOATS) {
+      const buffered = Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+      if (buffered <= 0) return { reason: 'packed-buffer-empty', index: -1 };
+      if (buffered >= fullTotal) return { reason: 'packed-buffer-short', index: -1 };
+      total = buffered;
+      cumulative = true;
+    }
+    if (total <= 0) return { reason: 'effective-total-zero', index: -1 };
+    if (instances.length < total * INSTANCE_STRIDE_FLOATS) return { reason: 'instances-short', index: -1 };
+    let metaVerified = false;
+    if (cumulative) {
+      const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
+      if (meta) {
+        if (meta.length < total) return { reason: 'meta-short', index: meta.length };
+        for (let i = 0; i < total; i += 1) {
+          if (meta[i] !== items[i]) return { reason: 'meta-mismatch', index: i };
+        }
+        metaVerified = true;
+      }
+      const packedMetaSource = planArg.packed && typeof planArg.packed === 'object'
+        ? (Array.isArray(planArg.packed.meta) ? planArg.packed.meta : null)
+        : null;
+      if (packedMetaSource && packedMetaSource !== meta) {
+        if (packedMetaSource.length < total) return { reason: 'packed-meta-short', index: packedMetaSource.length };
+        for (let i = 0; i < total; i += 1) {
+          if (packedMetaSource[i] !== items[i]) return { reason: 'packed-meta-mismatch', index: i };
+        }
+        metaVerified = true;
+      }
+    }
+    let hasBackdropEvidence = false;
+    if (cumulative) {
+      hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
+        || (planArg.packed && typeof planArg.packed === 'object'
+          && Array.isArray(planArg.packed.backdropBlurs) && planArg.packed.backdropBlurs.length > 0);
+      if (!metaVerified && !hasBackdropEvidence) return { reason: 'cumulative-no-evidence', index: -1 };
+      const idMatched = rootBackgroundPrefixCount(items.slice(0, total), rootIds) > 0;
+      if (!idMatched && !hasBackdropEvidence) return { reason: 'cumulative-foreign-ids-no-backdrop', index: -1 };
+    }
+    const viewItems = cumulative ? items.slice(0, total) : items;
+    const prefix = rootBackgroundPrefixCount(viewItems, rootIds);
+    if (prefix <= 0) {
+      const propped = rootProppedBackgroundPrefixCount(viewItems, instances);
+      if (propped <= 0) return { reason: 'no-root-prefix-or-backdrop-evidence', index: -1 };
+      if (propped > total) return { reason: 'propped-exceeds-total', index: propped };
+      if (cumulative && propped >= total) return { reason: 'propped-covers-total', index: propped };
+      if (cumulative && !metaVerified && !hasBackdropEvidence) return { reason: 'cumulative-no-evidence', index: -1 };
+      const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
+      if (!hasKnownIds) return { reason: 'none', index: -1 };
+      const next = viewItems[propped];
+      if (!next || typeof next !== 'object') return { reason: 'propped-next-missing', index: propped };
+      if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') {
+        return { reason: 'propped-next-not-backdrop', index: propped };
+      }
+      if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') {
+        return { reason: 'propped-next-pseudo', index: propped };
+      }
+      return { reason: 'propped-next-veil-gate', index: propped };
+    }
+    return { reason: 'none', index: -1 };
+  } catch {
+    return { reason: 'classify-error', index: -1 };
+  }
+}
+
+// Mirror bufferedSegmentSplit's rejection order (boot wrapped drawPlan) to name
+// the gate that rejected a cumulative-segment split after planPresentSplit did.
+function classifyBufferedSplitReject(planArg, rootIds, packedArg) {
+  try {
+    if (!planArg || typeof planArg !== 'object') return { reason: 'no-plan', index: -1 };
+    const items = Array.isArray(planArg.items) ? planArg.items : null;
+    if (!items || items.length === 0) return { reason: 'no-items', index: -1 };
+    const total = items.length;
+    const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+    if (!instances) return { reason: 'no-instances', index: -1 };
+    const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+    const buffered = Number.isInteger(declared) && declared >= 0 && declared <= total
+      ? declared
+      : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+    if (!Number.isInteger(buffered) || buffered <= 0) return { reason: 'buffered-empty', index: -1 };
+    if (buffered >= total) return { reason: 'not-cumulative-partial', index: -1 };
+    if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return { reason: 'instances-short', index: -1 };
+    for (const meta of [Array.isArray(planArg.meta) ? planArg.meta : null,
+      packedArg && Array.isArray(packedArg.meta) ? packedArg.meta : null]) {
+      if (meta && meta.length >= buffered) {
+        for (let i = 0; i < buffered; i += 1) {
+          if (!meta[i] || meta[i] !== items[i]) return { reason: 'buffered-meta-mismatch', index: i };
+        }
+      }
+    }
+    let prefix = rootBackgroundPrefixCount(items, rootIds)
+      + fullViewportVeilCount(items, rootIds, instances);
+    if (prefix <= 0) {
+      const hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
+        || (packedArg && Array.isArray(packedArg.backdropBlurs) && packedArg.backdropBlurs.length > 0);
+      if (!hasBackdropEvidence) return { reason: 'buffered-no-backdrop-evidence', index: -1 };
+      const propped = rootProppedBackgroundPrefixCount(items, instances);
+      if (propped <= 0) return { reason: 'buffered-no-prefix', index: -1 };
+      if (propped >= buffered) return { reason: 'buffered-propped-covers-buffer', index: propped };
+      const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
+      if (hasKnownIds) {
+        const next = items[propped];
+        if (!next || typeof next !== 'object') return { reason: 'buffered-propped-next-missing', index: propped };
+        if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') {
+          return { reason: 'buffered-propped-next-not-backdrop', index: propped };
+        }
+        if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') {
+          return { reason: 'buffered-propped-next-pseudo', index: propped };
+        }
+        const firstRect = Array.isArray(items[0] && items[0].rect) ? items[0].rect : null;
+        if (!firstRect || firstRect.length < 4) return { reason: 'buffered-no-viewport-rect', index: 0 };
+        return { reason: 'buffered-veil-gate', index: propped };
+      }
+      prefix = propped;
+    }
+    if (prefix <= 0 || prefix > buffered) return { reason: 'buffered-prefix-invalid', index: -1 };
+    return { reason: 'none', index: -1 };
+  } catch {
+    return { reason: 'classify-error', index: -1 };
+  }
+}
+
 function validateFactoryInput(input) {
   if (!isObjectLike(input) || Array.isArray(input)) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options object is required');
@@ -1051,6 +1275,49 @@ export function createAirGameBoot(input = {}) {
     lastLaterSegmentSkipEnd: -1,
     lastSegmentMetaMatches: false,
     totalInstancesDrawnEstimate: 0,
+  };
+  // M1274: split vs split-miss evidence for the wrapped drawPlan decision.
+  // Diagnostics only: every field is a JSON-safe primitive, never read back by
+  // any gate, never alters plan/packed/ctx. Exposed as a SIBLING of
+  // `backdropGates` on getDiagnostics() because M1206's test pins the exact
+  // `backdropGates` key set (`assertGateShape` rejects undocumented keys).
+  // `branch` names the decision of the last wrapped drawPlan call; `rejectReason`
+  // / `planSplitReason` / `bufferedSplitReason` / `firstMismatchReason` /
+  // `firstMismatchIndex` name the first gate that rejected a split; the count
+  // fields mirror the values the decision used; `drainCallsThisDraw` counts the
+  // webgl2-3d game-drain inserts (`drainGameAtSplitPoint`) the last wrapped
+  // call executed (1 on both the split and split-miss branches, 0 on branches
+  // that return before the drain; canvas2d present inserts are not counted);
+  // `splitMissLeadingOpaqueCount` / `splitMissOpaqueBackgroundAfterDrain` record
+  // whether a split-miss whole-plan draw repaints leading full-viewport opaque
+  // AIR background items AFTER the game drain.
+  const splitDiagnostics = {
+    branch: 'none',
+    splitTaken: false,
+    splitMiss: false,
+    rejectReason: 'none',
+    planSplitReason: 'none',
+    bufferedSplitReason: 'not-attempted',
+    firstMismatchReason: 'none',
+    firstMismatchIndex: -1,
+    itemsCount: 0,
+    instancesCount: 0,
+    declaredCount: -1,
+    bufferedCount: 0,
+    rootIdsSize: 0,
+    rootPrefixCount: 0,
+    proppedPrefixCount: 0,
+    veilCount: 0,
+    splitPrefix: -1,
+    splitTotal: 0,
+    segmentIndex: -1,
+    drainCallsThisDraw: 0,
+    drainCallsTotal: 0,
+    drawPlanCalls: 0,
+    splitCalls: 0,
+    splitMissCalls: 0,
+    splitMissLeadingOpaqueCount: 0,
+    splitMissOpaqueBackgroundAfterDrain: false,
   };
   function backdropGateResultType(result) {
     if (result === null) return 'null';
@@ -4074,7 +4341,15 @@ export function createAirGameBoot(input = {}) {
       const merged = { ...frameInput };
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
-      if (supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
+      // M1298: only a genuine outer frame open snapshots the external GL
+      // state. A mid-frame re-begin (runtime.mjs segmented backdrop
+      // segRebegin) runs while the renderer is still inside its frame
+      // (`_inFrame === true`): capturing there would record AIR's mid-frame
+      // ACTIVE_TEXTURE=TEXTURE1 and glyph atlas on unit 0 as the external
+      // baseline (M1272: Three then skipped activeTexture and bound icons to
+      // physical unit 1 while map sampler 0 sampled the AIR atlas).
+      const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
+      if (!midFrameReback && supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
       return original.call(this, merged);
     };
     renderer.beginFrame = wrapped;
@@ -4162,6 +4437,12 @@ export function createAirGameBoot(input = {}) {
     // Cache reset mirrors the canvas2d present isolation because the game
     // pass binds its own program/VAO/uniforms on the shared context.
     function drainGameAtSplitPoint(timestamp) {
+      // M1274: count game-drain inserts per wrapped drawPlan invocation
+      // (diagnostics only; 1 on both the split and split-miss branches).
+      try {
+        splitDiagnostics.drainCallsThisDraw += 1;
+        splitDiagnostics.drainCallsTotal += 1;
+      } catch { /* diagnostics only */ }
       // On clean return, capture FRESH externalGlState from native GL (what
       // the game's caches now expect). If a callback threw (thrown directly,
       // reported via drainResult.errors, host callback error log, or frame-
@@ -4170,6 +4451,31 @@ export function createAirGameBoot(input = {}) {
       // Either way AIR's frame caches are invalidated so the suffix re-binds
       // AIR's VAO/state.
       const externalActive = supportsExternalGlHandoff(renderer);
+      // M1298: only bracket the external snapshot around a drain that will
+      // actually invoke game callbacks. A second drawPlan in the tick (the
+      // per-tick drain is already consumed) or an empty frame queue has no
+      // foreign code to run: restoring/re-capturing there would rewind AIR's
+      // mid-frame state and re-snapshot AIR's ACTIVE_TEXTURE/unit bindings as
+      // the external baseline (M1272).
+      const drainReady = Boolean(activeFrameDrain && typeof activeFrameDrain.drain === 'function');
+      let drainAlreadyConsumed = true;
+      if (drainReady) {
+        try {
+          drainAlreadyConsumed = activeFrameDrain.consumed === true;
+        } catch { /* treat as not consumed */ }
+      }
+      let pendingDrainCallbacks = 0;
+      if (drainReady && !drainAlreadyConsumed) {
+        if (gameFrameQueue && typeof gameFrameQueue.size === 'function') {
+          try {
+            const queued = gameFrameQueue.size();
+            pendingDrainCallbacks = typeof queued === 'number' && Number.isFinite(queued) ? queued : 1;
+          } catch { pendingDrainCallbacks = 1; }
+        } else if (gameFrameQueue) {
+          pendingDrainCallbacks = 1;
+        }
+      }
+      const willRunDrainCallbacks = drainReady && !drainAlreadyConsumed && pendingDrainCallbacks > 0;
       const webhostErrors = (boot && boot.webhost && Array.isArray(boot.webhost.errors)) ? boot.webhost.errors : null;
       const webhostErrorsBefore = webhostErrors ? webhostErrors.length : -1;
       let frameQueueErrorsBefore = -1;
@@ -4180,13 +4486,15 @@ export function createAirGameBoot(input = {}) {
         } catch { /* optional stats */ }
       }
       let drainCompletedNormally = true;
-      if (!disposed && externalActive) {
-        if (!restoreSharedExternalGl(renderer)) restoreRendererContextState(renderer);
-      } else if (!disposed) {
-        restoreRendererContextState(renderer);
+      if (willRunDrainCallbacks && !disposed) {
+        if (externalActive) {
+          if (!restoreSharedExternalGl(renderer)) restoreRendererContextState(renderer);
+        } else {
+          restoreRendererContextState(renderer);
+        }
       }
       try {
-        if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
+        if (drainReady && !drainAlreadyConsumed) {
           const drainResult = activeFrameDrain.drain(timestamp);
           if (drainResult && typeof drainResult.errors === 'number' && drainResult.errors > 0) drainCompletedNormally = false;
         }
@@ -4195,24 +4503,28 @@ export function createAirGameBoot(input = {}) {
         presentError = err;
         stats.presentErrors += 1;
       } finally {
-        if (webhostErrors && webhostErrors.length > webhostErrorsBefore) drainCompletedNormally = false;
-        if (frameQueueErrorsBefore >= 0 && gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
-          try {
-            const qStats = gameFrameQueue.getStats();
-            if (qStats && typeof qStats.callbackErrors === 'number' && qStats.callbackErrors > frameQueueErrorsBefore) {
-              drainCompletedNormally = false;
-            }
-          } catch { /* optional stats */ }
+        if (willRunDrainCallbacks) {
+          if (webhostErrors && webhostErrors.length > webhostErrorsBefore) drainCompletedNormally = false;
+          if (frameQueueErrorsBefore >= 0 && gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
+            try {
+              const qStats = gameFrameQueue.getStats();
+              if (qStats && typeof qStats.callbackErrors === 'number' && qStats.callbackErrors > frameQueueErrorsBefore) {
+                drainCompletedNormally = false;
+              }
+            } catch { /* optional stats */ }
+          }
         }
         // M810 r2 (P2-1): a callback that disposed the boot already restored
         // the renderer hooks and disposed the handle synchronously; touching
         // the renderer's frame-cache reset here would run boot machinery on
         // the torn-down renderer. Skip it once disposed.
         if (!disposed) {
-          if (externalActive && supportsExternalGlHandoff(renderer)) {
-            captureAndRestoreSharedExternalGlAfterDrain(renderer, drainCompletedNormally);
-          } else {
-            restoreRendererContextState(renderer);
+          if (willRunDrainCallbacks) {
+            if (externalActive && supportsExternalGlHandoff(renderer)) {
+              captureAndRestoreSharedExternalGlAfterDrain(renderer, drainCompletedNormally);
+            } else {
+              restoreRendererContextState(renderer);
+            }
           }
           resetRendererFrameCaches(renderer);
         }
@@ -4442,7 +4754,25 @@ export function createAirGameBoot(input = {}) {
       return withViewportProxyBypassed(() => drawPlanWithBootPresentInner.call(this, planArg, packedArg, ctxArg));
     };
     const drawPlanWithBootPresentInner = function drawPlanWithBootPresentInner(planArg, packedArg, ctxArg) {
-      if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+      if (presentSuspended !== 0) {
+        try {
+          splitDiagnostics.branch = 'present-suspended';
+          splitDiagnostics.splitTaken = false;
+          splitDiagnostics.splitMiss = false;
+          splitDiagnostics.rejectReason = 'none';
+          splitDiagnostics.planSplitReason = 'not-attempted';
+          splitDiagnostics.bufferedSplitReason = 'not-attempted';
+          splitDiagnostics.firstMismatchReason = 'none';
+          splitDiagnostics.firstMismatchIndex = -1;
+          splitDiagnostics.drainCallsThisDraw = 0;
+          splitDiagnostics.drawPlanCalls += 1;
+          splitDiagnostics.splitPrefix = -1;
+          splitDiagnostics.splitTotal = 0;
+          splitDiagnostics.splitMissLeadingOpaqueCount = 0;
+          splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = false;
+        } catch { /* diagnostics only */ }
+        return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+      }
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const segmentIndex = segmentIndexOf(ctxArg);
@@ -4492,6 +4822,33 @@ export function createAirGameBoot(input = {}) {
           backdropGates.fullViewportVeilCount = 0;
         }
         backdropGates.seg0FullPlanItemsPresent = seg0FullPlanItems !== null;
+        // M1274: reset this draw's split-decision evidence (diagnostics only).
+        splitDiagnostics.drawPlanCalls += 1;
+        splitDiagnostics.drainCallsThisDraw = 0;
+        splitDiagnostics.segmentIndex = segmentIndex === null ? -1 : segmentIndex;
+        splitDiagnostics.branch = 'none';
+        splitDiagnostics.splitTaken = false;
+        splitDiagnostics.splitMiss = false;
+        splitDiagnostics.rejectReason = 'none';
+        splitDiagnostics.planSplitReason = 'none';
+        splitDiagnostics.bufferedSplitReason = 'not-attempted';
+        splitDiagnostics.firstMismatchReason = 'none';
+        splitDiagnostics.firstMismatchIndex = -1;
+        splitDiagnostics.splitPrefix = -1;
+        splitDiagnostics.splitTotal = 0;
+        splitDiagnostics.splitMissLeadingOpaqueCount = 0;
+        splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = false;
+        splitDiagnostics.itemsCount = dbgItems ? dbgItems.length : 0;
+        splitDiagnostics.instancesCount = dbgInstances ? Math.floor(dbgInstances.length / INSTANCE_STRIDE_FLOATS) : 0;
+        const dbgDeclaredCount = planArg
+          ? (planArg.count !== undefined ? planArg.count : (planArg.instanceCount !== undefined ? planArg.instanceCount : undefined))
+          : undefined;
+        splitDiagnostics.declaredCount = Number.isInteger(dbgDeclaredCount) ? dbgDeclaredCount : -1;
+        splitDiagnostics.bufferedCount = leadingBufferedCount(planArg);
+        splitDiagnostics.rootIdsSize = rootIds.size;
+        splitDiagnostics.rootPrefixCount = backdropGates.rootBackgroundPrefixCount;
+        splitDiagnostics.proppedPrefixCount = backdropGates.rootProppedBackgroundPrefixCount;
+        splitDiagnostics.veilCount = backdropGates.fullViewportVeilCount;
       } catch { /* M1206 diagnostics are best-effort only */ }
       // M971: segment 0 of a NEW tick clears last tick's emitted-lead record;
       // segment 0 of the current tick (re-entrant draws share the record).
@@ -4514,6 +4871,7 @@ export function createAirGameBoot(input = {}) {
         && (planArg.count === undefined || planArg.count === planArg.items.length)
         && (planArg.instanceCount === undefined || planArg.instanceCount === planArg.items.length)) {
         // M1206: full-plan replay suppressed; nothing painted this segment.
+        try { splitDiagnostics.branch = 'later-segment-replay-suppressed'; } catch { /* diagnostics only */ }
         backdropGates.lastLaterSegmentSkipStart = seg0FullPlanItems.length;
         backdropGates.lastLaterSegmentSkipEnd = seg0FullPlanItems.length;
         stats.segmentPrefixSkips += 1;
@@ -4525,11 +4883,13 @@ export function createAirGameBoot(input = {}) {
       // Segment 0 / segment-less draws keep the full split behaviour.
       if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
         if (leadingBufferedCount(planArg) === 0 && planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
+          try { splitDiagnostics.branch = 'later-segment-no-buffer'; } catch { /* diagnostics only */ }
           return { drawCalls: 0, instanceCount: 0 };
         }
         const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
         if (skip !== null) {
           // M1206: record the later-segment skip decision actually taken.
+          try { splitDiagnostics.branch = 'later-segment-skip'; } catch { /* diagnostics only */ }
           backdropGates.lastLaterSegmentSkipStart = skip.start;
           backdropGates.lastLaterSegmentSkipEnd = skip.end;
           backdropGates.totalInstancesDrawnEstimate = Math.max(0, skip.end - skip.start);
@@ -4550,8 +4910,12 @@ export function createAirGameBoot(input = {}) {
           const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
           if (buffered > 0 && instances) {
             const prefix = evidenceBelowPrefixCount(planArg.items, instances, rootIds);
-            if (buffered <= prefix) return { drawCalls: 0, instanceCount: 0 };
+            if (buffered <= prefix) {
+              try { splitDiagnostics.branch = 'later-segment-slice-empty'; } catch { /* diagnostics only */ }
+              return { drawCalls: 0, instanceCount: 0 };
+            }
             if (buffered < planArg.items.length || prefix > 0) {
+              try { splitDiagnostics.branch = 'later-segment-slice'; } catch { /* diagnostics only */ }
               const view = sliceDrawPlanView(planArg, packedArg, prefix, buffered);
               return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
             }
@@ -4565,10 +4929,64 @@ export function createAirGameBoot(input = {}) {
       if (split) {
         splitBranch = backdropGates.rootBackgroundPrefixCount > 0 ? 'root-id' : 'evidence';
       }
+      const planSplitAccepted = split !== null;
       if (!split && needsSplitDrain && rootIds.size > 0) {
         split = bufferedSegmentSplit(planArg, rootIds, packedArg);
         if (split) splitBranch = 'buffered-segment';
       }
+      // M1274: split vs split-miss evidence for this wrapped draw call
+      // (diagnostics only; never read back by the decision above).
+      try {
+        const diagItems = planArg && Array.isArray(planArg.items) ? planArg.items : null;
+        const diagInstances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        const accepted = split !== null;
+        const planReject = planSplitAccepted
+          ? { reason: 'split', index: -1 }
+          : (rootIds.size > 0
+            ? classifyPlanSplitReject(planArg, rootIds)
+            : { reason: 'no-root-ids', index: -1 });
+        if (!planSplitAccepted && planReject.reason === 'none') planReject.reason = 'other';
+        let bufferedReject = { reason: 'not-attempted', index: -1 };
+        if (!planSplitAccepted && needsSplitDrain && rootIds.size > 0) {
+          bufferedReject = accepted
+            ? { reason: 'split', index: -1 }
+            : classifyBufferedSplitReject(planArg, rootIds, packedArg);
+          if (!accepted && bufferedReject.reason === 'none') bufferedReject.reason = 'other';
+        }
+        splitDiagnostics.branch = accepted ? splitBranch : 'split-miss';
+        splitDiagnostics.splitTaken = accepted;
+        splitDiagnostics.splitMiss = !accepted;
+        splitDiagnostics.planSplitReason = planReject.reason;
+        splitDiagnostics.bufferedSplitReason = bufferedReject.reason;
+        splitDiagnostics.rejectReason = accepted ? 'none' : planReject.reason;
+        splitDiagnostics.firstMismatchReason = 'none';
+        splitDiagnostics.firstMismatchIndex = -1;
+        if (!accepted) {
+          if (planReject.index >= 0) {
+            splitDiagnostics.firstMismatchReason = planReject.reason;
+            splitDiagnostics.firstMismatchIndex = planReject.index;
+          } else if (bufferedReject.index >= 0) {
+            splitDiagnostics.firstMismatchReason = bufferedReject.reason;
+            splitDiagnostics.firstMismatchIndex = bufferedReject.index;
+          } else {
+            splitDiagnostics.firstMismatchReason = planReject.reason;
+          }
+        } else if (planReject.reason !== 'split') {
+          // Buffered-segment branch rescued the draw: keep the plan-path
+          // rejection as the mismatch evidence.
+          splitDiagnostics.firstMismatchReason = planReject.reason;
+          splitDiagnostics.firstMismatchIndex = planReject.index;
+        }
+        splitDiagnostics.splitPrefix = split ? split.prefix : -1;
+        splitDiagnostics.splitTotal = split ? split.total : (diagItems ? diagItems.length : 0);
+        if (accepted) splitDiagnostics.splitCalls += 1;
+        else splitDiagnostics.splitMissCalls += 1;
+        if (!accepted) {
+          const opaqueLead = diagLeadingOpaqueBackgroundCount(diagItems, diagInstances);
+          splitDiagnostics.splitMissLeadingOpaqueCount = opaqueLead;
+          splitDiagnostics.splitMissOpaqueBackgroundAfterDrain = opaqueLead > 0;
+        }
+      } catch { /* M1274 diagnostics only */ }
       try {
         backdropGates.lastSplitPrefix = split ? split.prefix : -1;
         backdropGates.lastSplitTotal = split ? split.total : (planArg && Array.isArray(planArg.items) ? planArg.items.length : 0);
@@ -7126,6 +7544,36 @@ export function createAirGameBoot(input = {}) {
       lastSegmentMetaMatches: backdropGates.lastSegmentMetaMatches,
       totalInstancesDrawnEstimate: backdropGates.totalInstancesDrawnEstimate,
     };
+    // M1274: split vs split-miss evidence snapshot (sibling of backdropGates;
+    // every field is a JSON-safe primitive, M1206 pins backdropGates itself).
+    const backdropSplitDiagnosticsSnapshot = {
+      branch: splitDiagnostics.branch,
+      splitTaken: splitDiagnostics.splitTaken,
+      splitMiss: splitDiagnostics.splitMiss,
+      rejectReason: splitDiagnostics.rejectReason,
+      planSplitReason: splitDiagnostics.planSplitReason,
+      bufferedSplitReason: splitDiagnostics.bufferedSplitReason,
+      firstMismatchReason: splitDiagnostics.firstMismatchReason,
+      firstMismatchIndex: splitDiagnostics.firstMismatchIndex,
+      itemsCount: splitDiagnostics.itemsCount,
+      instancesCount: splitDiagnostics.instancesCount,
+      declaredCount: splitDiagnostics.declaredCount,
+      bufferedCount: splitDiagnostics.bufferedCount,
+      rootIdsSize: splitDiagnostics.rootIdsSize,
+      rootPrefixCount: splitDiagnostics.rootPrefixCount,
+      proppedPrefixCount: splitDiagnostics.proppedPrefixCount,
+      veilCount: splitDiagnostics.veilCount,
+      splitPrefix: splitDiagnostics.splitPrefix,
+      splitTotal: splitDiagnostics.splitTotal,
+      segmentIndex: splitDiagnostics.segmentIndex,
+      drainCallsThisDraw: splitDiagnostics.drainCallsThisDraw,
+      drainCallsTotal: splitDiagnostics.drainCallsTotal,
+      drawPlanCalls: splitDiagnostics.drawPlanCalls,
+      splitCalls: splitDiagnostics.splitCalls,
+      splitMissCalls: splitDiagnostics.splitMissCalls,
+      splitMissLeadingOpaqueCount: splitDiagnostics.splitMissLeadingOpaqueCount,
+      splitMissOpaqueBackgroundAfterDrain: splitDiagnostics.splitMissOpaqueBackgroundAfterDrain,
+    };
     const activeHandle = boot.runtimeHandle;
     const activeBackend = boot.canvasBackend;
     const activePresenter = boot.presenter;
@@ -7268,6 +7716,9 @@ export function createAirGameBoot(input = {}) {
       // shaped report.json `diagnostics` block whitelists fields and drops
       // it, so read gates from the raw sample, not buildSampleReport.
       backdropGates: backdropGatesSnapshot,
+      // M1274: split vs split-miss decision evidence (sibling object so the
+      // M1206 exact-key pin on `backdropGates` stays green).
+      backdropSplitDiagnostics: backdropSplitDiagnosticsSnapshot,
     };
   }
 

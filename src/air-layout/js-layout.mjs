@@ -226,8 +226,11 @@
  *   gapX（水平 gap / column-gap）与 gapY（垂直 gap / row-gap）；flex-grow / flex-shrink；
  *   flex-basis 通过 `layoutTree` 选项 `getFlexBasis(node)` 注入（StyleRecord 没有 flex-basis 槽位），
  *   支持 number(px)、'120px'、'50%'、'auto'、{ unit|u, value|v }；缺省为 auto（回退到主轴 width/height
- *   或内容尺寸）。align-items 支持 stretch / flex-start / flex-end / center（START/END/NORMAL 归一，
- *   baseline 按 flex-start 处理）；justify-content 支持 flex-start / center / flex-end /
+ *   或内容尺寸）。align-items 支持 stretch / flex-start / flex-end / center（START/END/NORMAL 归一）；
+ *   M1258 起 row flex 的 align-items/align-self baseline 按首行基线对齐（0.8em 上伸部模型，
+ *   行交叉尺寸计入下伸部），column flex 的 baseline 仍回退 flex-start；auto 高度 flex 容器的
+ *   min-height 回灌进 flex 排版（row 单行交叉尺寸、column 主轴 justify-content/grow 与
+ *   reverse 锚点），使按钮等 min-height 盒内文字垂直居中；justify-content 支持 flex-start / center / flex-end /
  *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。
  *   `align-self` / `align-content` / `order`（M844，80 字 StyleRecord 无对应槽位）：
  *   经 `layoutTree` 选项 `getFlexStyle(node)` / `getAlignSelf` / `getAlignContent` / `getFlexOrder`
@@ -5297,7 +5300,68 @@ function flexStyleOf(env, node, record) {
   return out;
 }
 
-function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
+// M1258: first-baseline helpers for flex row baseline alignment. The 80-word
+// StyleRecord carries no font ascent/descent metrics, so a text line's
+// baseline is estimated with the same fallback ratio air-font uses for
+// synthesized metrics: half-leading + 0.8em ascent inside the line box.
+function textLineBaselineOffset(lineHeight, fontSize) {
+  const lh = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 0;
+  const fs = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 0;
+  if (!(lh > 0) || !(fs > 0)) return lh;
+  return (lh - fs) / 2 + fs * 0.8;
+}
+
+function firstInFlowTextStyle(env, node, inheritedS) {
+  const kids = getFlowChildren(env, node);
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (isTextNode(kid)) {
+      const text = getNodeText(kid);
+      const tS = textStyleSnapshot(env, kid, inheritedS);
+      if (text === '' || (isWhitespaceOnlyText(text) && !isPreservingWhiteSpace(tS.whiteSpace))) continue;
+      return { node: kid, S: tS };
+    }
+    const kS = getSnapshot(env, env.getStyle(kid));
+    if (kS.display === DISPLAY.NONE) continue;
+    if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) continue;
+    const nested = firstInFlowTextStyle(env, kid, kS);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function flexItemBaselineOffset(env, item, contentW, definiteContentH) {
+  if (item.kind === 'text') {
+    const m = item.measured;
+    const line = m && Array.isArray(m.lines) && m.lines.length ? m.lines[0] : null;
+    const lineH = line ? line.h : (m ? m.height : 0);
+    const lineY = line && Number.isFinite(line.y) ? line.y : 0;
+    const fs = item.S ? item.S.fontSize : 0;
+    return lineY + textLineBaselineOffset(lineH, fs);
+  }
+  let offset = item.crossNatural;
+  speculativeLayout(env, () => {
+    const startIdx = env.records.length;
+    layoutElement(env, item.node, item.S, {
+      mode: 'placed', cbX: 0, cbY: 0, cbW: contentW, cbH: definiteContentH,
+      forcedBorderW: item.finalMain, clipOwner: null,
+    });
+    const target = firstInFlowTextStyle(env, item.node, item.S);
+    if (!target) return;
+    for (let i = startIdx; i < env.records.length; i++) {
+      const r = env.records[i];
+      if (r.node !== target.node || !r.lines || !r.lines.length) continue;
+      const line = r.lines[0];
+      const lineY = Number.isFinite(line.y) ? line.y : 0;
+      const fs = target.S ? target.S.fontSize : 0;
+      offset = lineY + textLineBaselineOffset(line.h, fs);
+      return;
+    }
+  });
+  return offset;
+}
+
+function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH, minContentH = null) {
   const vp = env.viewport;
   const remBase = env.rootFontSize;
   const dir = S.flexDir;
@@ -5538,7 +5602,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   for (let li = 0; li < lines.length; li++) {
     const line = lines[li];
     for (let i = 0; i < line.items.length; i++) line.items[i].finalMain = line.items[i].base;
-    if (containerMain != null) {
+    const autoMinMain = containerMain == null && !isRow && minContentH != null && lines.length === 1;
+    if (containerMain != null || autoMinMain) {
       let usedFixed = gapMain * Math.max(0, line.items.length - 1);
       let sumBase = 0;
       for (let i = 0; i < line.items.length; i++) {
@@ -5546,9 +5611,13 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         usedFixed += it.mainLead + it.mainTrail;
         sumBase += it.base;
       }
-      const free = containerMain - usedFixed - sumBase;
-      if (free > LAYOUT_EPS) resolveFlexMain(line.items, usedFixed, containerMain, true);
-      else if (free < -LAYOUT_EPS) resolveFlexMain(line.items, usedFixed, containerMain, false);
+      // Column flex with auto height grows flex-grow items into the resolved
+      // min-height main size (CSS min-height flex container), but never shrinks
+      // below auto content height.
+      const basisLimit = containerMain != null ? containerMain : minContentH;
+      const free = basisLimit - usedFixed - sumBase;
+      if (free > LAYOUT_EPS) resolveFlexMain(line.items, usedFixed, basisLimit, true);
+      else if (containerMain != null && free < -LAYOUT_EPS) resolveFlexMain(line.items, usedFixed, containerMain, false);
     }
     let mainUsed = gapMain * Math.max(0, line.items.length - 1);
     let autoMainCount = 0;
@@ -5578,11 +5647,20 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
 
   let totalMain = gapMain * Math.max(0, lines.length - 1);
   for (let li = 0; li < lines.length; li++) totalMain += lines[li].mainUsed;
-  const containerMainUsed = containerMain != null ? containerMain : totalMain;
+  // M1258: column flex with auto height + min-height uses the clamped floor as
+  // the main-axis alignment box (single line) so justify-content and
+  // column-reverse settle inside the min-height content box.
+  const columnAutoMinMain = !isRow && containerMain == null && minContentH != null && lines.length === 1
+    ? Math.max(totalMain, minContentH)
+    : null;
+  const containerMainUsed = containerMain != null
+    ? containerMain
+    : (columnAutoMinMain != null ? columnAutoMinMain : totalMain);
 
   if (isRow) {
     for (let i = 0; i < prepared.length; i++) {
       const it = prepared[i];
+      it.baselineOffset = null;
       if (it.kind === 'text') {
         it.crossNatural = it.crossExplicit;
       } else if (it.crossAuto) {
@@ -5602,6 +5680,24 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     }
     for (let li = 0; li < lines.length; li++) {
       const line = lines[li];
+      // M1258: row flex align-items/align-self baseline (CSS Flexbox §8.3).
+      // Auto margins override baseline alignment; items without a text
+      // descendant fall back to their bottom border edge as the synthesized
+      // baseline.
+      let maxAscent = 0;
+      let hasBaseline = false;
+      for (let i = 0; i < line.items.length; i++) {
+        const it = line.items[i];
+        if (effectiveAlignOf(it.flexAlignSelf) !== 'baseline' || it.crossLeadAuto || it.crossTrailAuto) continue;
+        let off = flexItemBaselineOffset(env, it, contentW, definiteContentH);
+        if (!Number.isFinite(off)) off = it.crossNatural;
+        off = Math.max(0, Math.min(it.crossNatural, off));
+        it.baselineOffset = off;
+        const ascent = it.crossLead + off;
+        if (ascent > maxAscent) maxAscent = ascent;
+        hasBaseline = true;
+      }
+      line.baseline = hasBaseline ? maxAscent : null;
       if (!wraps && definiteContentH != null) {
         line.crossSize = definiteContentH;
       } else {
@@ -5611,7 +5707,21 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
           const c = it.crossLead + it.crossNatural + it.crossTrail;
           if (c > m) m = c;
         }
+        if (hasBaseline) {
+          for (let i = 0; i < line.items.length; i++) {
+            const it = line.items[i];
+            if (it.baselineOffset == null) continue;
+            const c = maxAscent + it.crossTrail + Math.max(0, it.crossNatural - it.baselineOffset);
+            if (c > m) m = c;
+          }
+        }
         line.crossSize = m;
+      }
+      // M1258: auto-height row flex container with min-height stretches its
+      // single line to at least the min-height content box so align-items
+      // (center/end/baseline/stretch) settles inside the clamped box.
+      if (!wraps && definiteContentH == null && minContentH != null && line.crossSize < minContentH) {
+        line.crossSize = minContentH;
       }
     }
   } else {
@@ -5707,8 +5817,9 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const lineCross = line.crossSize;
     let lead = 0;
     let spacing = 0;
-    if (containerMain != null) {
-      const free = containerMain - line.mainUsed;
+    const mainAlignLimit = containerMain != null ? containerMain : columnAutoMinMain;
+    if (mainAlignLimit != null) {
+      const free = mainAlignLimit - line.mainUsed;
       const off = justifyOffsets(justify, free, n);
       lead = off.lead;
       spacing = off.spacing;
@@ -5743,6 +5854,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         if (it.crossLeadAuto && it.crossTrailAuto) extraLead = crossFree / 2;
         else if (it.crossLeadAuto) extraLead = crossFree;
         along = it.crossLead + extraLead;
+      } else if (isRow && it.baselineOffset != null && line.baseline != null) {
+        along = line.baseline - it.baselineOffset;
       } else if (effectiveAlignOf(it.flexAlignSelf) === 'end') along = lineCross - it.crossTrail - finalCross;
       else if (effectiveAlignOf(it.flexAlignSelf) === 'center') along = (lineCross - it.crossLead - finalCross - it.crossTrail) / 2 + it.crossLead;
       else along = it.crossLead;
@@ -7598,7 +7711,19 @@ function layoutElement(env, node, S, input) {
 
   let autoContentH;
   if (isFlex) {
-    autoContentH = layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
+    // M1258: auto-height flex containers clamped by min-height feed that floor
+    // into flex layout (main-axis justify-content/grow for column flex and the
+    // single-line cross size for row flex) instead of clamping only after items
+    // were placed at the content origin.
+    let flexMinContentH = null;
+    if (borderH == null) {
+      const minHpx = resolveLength(S.minH, cbH, S, vp, remBase);
+      if (minHpx != null && Number.isFinite(minHpx) && minHpx > 0) {
+        const minBorderH = isBorderBox ? minHpx : minHpx + padV;
+        flexMinContentH = Math.max(0, minBorderH - padV);
+      }
+    }
+    autoContentH = layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH, flexMinContentH);
   } else if (isGrid) {
     autoContentH = layoutGrid(env, node, S, box, frame, gridStyle, contentX, contentY, contentW, definiteContentH);
   } else if (isTableDisplay(S.rawDisplay)) {

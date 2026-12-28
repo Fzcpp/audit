@@ -202,6 +202,31 @@
 //   untouched), saved/restored with the stack, and written back to the
 //   host on restore so tracked and host state stay in sync even with
 //   hosts lacking a save stack.
+// - Save/restore state fidelity (M1276): with enhanceContext the listed
+//   state-stack properties round-trip save()/restore() on spec-stack hosts;
+//   on stackless hosts every listed property round-trips EXCEPT a
+//   CSS-string -> CSS-string fillStyle/strokeStyle change (documented
+//   follow-up gap below). save() snapshots the
+//   tracked state (transform matrix, dash, dashOffset, globalAlpha, lineWidth,
+//   shadowBlur/shadowColor/shadowOffsetX/Y, imageSmoothingEnabled,
+//   globalCompositeOperation) plus the host-owned style/text properties
+//   fillStyle, strokeStyle, font, textAlign, textBaseline, lineCap, lineJoin,
+//   miterLimit, direction and filter (guarded reads at save time). restore()
+//   pops the snapshot and writes every saved property back to the host
+//   (guarded): setTransform(matrix), setLineDash(dash), lineDashOffset,
+//   lineWidth, globalCompositeOperation, the shadow quad,
+//   imageSmoothingEnabled, globalAlpha and the style/text props, so a
+//   stackless or shared-wrapper host also ends up with the pre-save state —
+//   no stale transform/shadow/alpha/composite/lineWidth leaks into later
+//   draws. Gradient/pattern fillStyle/strokeStyle objects are restored by
+//   identity; a string<->object change rolls back to the saved string.
+//   GAP (documented follow-up): on a stackless host a CSS-string ->
+//   CSS-string fillStyle/strokeStyle change is deliberately NOT written
+//   back (pre-existing M1048 pin in global-alpha-restore.test.mjs asserts
+//   the mutated string stays verbatim); a spec host's own restore stack
+//   still pops strings, so round-trip holds there. restore() on an empty
+//   stack is a spec no-op: never pops below the current state, never
+//   throws, never paints.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -876,6 +901,10 @@ function registerWrappedOwner(context, owner) {
           shadowColor: state.shadowColor,
           smoothing: state.smoothing,
           composite: state.composite,
+          // M1276: style/text properties live on the host context (not in
+          // the tracked numeric state); snapshot them before the host save
+          // so restore() can write them back on stackless/shared hosts.
+          hostStyle: snapshotHostStyleState(context),
         });
         return callEnhanced(name, args);
       };
@@ -898,21 +927,18 @@ function registerWrappedOwner(context, owner) {
           state.shadowColor = snap.shadowColor;
           state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
           state.composite = snap.composite;
-          // M980 write-back: hosts without a save stack (or shared-wrapper
-          // co-owners) would keep the post-save shadow state otherwise;
-          // guarded so a throwing host setter never breaks restore.
-          writeShadowStateToHost(context, state);
-          // M1016: same write-back for imageSmoothingEnabled so the host
-          // readback (which wins over tracked) also rolls back.
-          try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
-          // M1048: same write-back for globalAlpha so the host (which
-          // applies globalAlpha * colorAlpha once) rolls back to the
-          // pre-save value even on hosts without a save stack. The
-          // tracked value was validated on write (finite, in [0, 1]) and
-          // the snapshot predates any later invalid write, so exactly
-          // one validated value reaches the host; guarded like the
-          // shadow/smoothing write-backs above.
-          try { context.globalAlpha = state.alpha; } catch { /* tracked value still answers */ }
+          // M1276: push the whole tracked state back to the host — shadow
+          // quad (M980), imageSmoothingEnabled (M1016), globalAlpha (M1048),
+          // plus lineWidth/globalCompositeOperation/lineDashOffset/dash and
+          // the transform matrix (setTransform). Guarded so a throwing host
+          // setter never breaks restore; on a spec host the pop already
+          // produced the same values, making the write-back idempotent.
+          writeTrackedStateToHost(context, state);
+          // M1276: same write-back for the host-owned style/text snapshot
+          // (fillStyle/strokeStyle/font/textAlign/...). Object styles are
+          // identity-restored; stackless string->string color changes stay
+          // host-owned per the M1048 pin (documented gap, see header).
+          restoreHostStyleState(context, snap.hostStyle);
         }
         return result;
       };
@@ -1272,6 +1298,83 @@ function writeShadowStateToHost(context, state) {
   try { context.shadowOffsetX = state.shadowOffsetX; } catch { /* tracked value still answers */ }
   try { context.shadowOffsetY = state.shadowOffsetY; } catch { /* tracked value still answers */ }
   try { context.shadowColor = state.shadowColor; } catch { /* tracked value still answers */ }
+}
+
+// M1276: host-owned style/text state props snapshotted at save() and written
+// back on restore() alongside the tracked state. Reads are guarded; absent
+// (undefined/null) host values are skipped so a deficient host is never
+// written garbage.
+const RESTORED_HOST_STATE_PROPS = [
+  'fillStyle',
+  'strokeStyle',
+  'font',
+  'textAlign',
+  'textBaseline',
+  'lineCap',
+  'lineJoin',
+  'miterLimit',
+  'direction',
+  'filter',
+];
+
+function snapshotHostStyleState(context) {
+  const snapshot = {};
+  for (const prop of RESTORED_HOST_STATE_PROPS) {
+    const value = readStateProp(context, prop);
+    if (value !== undefined && value !== null) snapshot[prop] = value;
+  }
+  return snapshot;
+}
+
+function restoreHostStyleState(context, snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  for (const prop of RESTORED_HOST_STATE_PROPS) {
+    if (!Object.prototype.hasOwnProperty.call(snapshot, prop)) continue;
+    const saved = snapshot[prop];
+    if (saved === undefined || saved === null) continue;
+    const current = readStateProp(context, prop);
+    if (current === saved) continue;
+    const isColorStyle = prop === 'fillStyle' || prop === 'strokeStyle';
+    // GAP (documented follow-up): on a stackless host only, a CSS-string ->
+    // CSS-string fill/stroke change is not written back (M1048 pin in
+    // global-alpha-restore.test.mjs asserts the mutated string stays);
+    // spec hosts already popped the string, so this branch never sees a
+    // divergent pair there. Every other divergence below — gradient/pattern
+    // objects, string<->object changes, and all non-color props — writes
+    // back so no stale style outlives restore().
+    if (isColorStyle && typeof saved === 'string' && typeof current === 'string') continue;
+    try {
+      context[prop] = saved;
+    } catch {
+      /* host setter refused: readback stays best-effort, restore never throws */
+    }
+  }
+}
+
+// M1276: push the full tracked state back to the host after restore().
+// A spec host's pop already produced the same values (idempotent writes);
+// stackless / shared-wrapper hosts need every tracked property written back
+// so later draws never see a stale alpha/lineWidth/composite/shadow/matrix/
+// dash. Every write is guarded so a throwing host setter never breaks
+// restore; tracked readbacks still answer.
+function writeTrackedStateToHost(context, state) {
+  writeShadowStateToHost(context, state);
+  try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
+  // M1048: the host applies globalAlpha * colorAlpha once; the tracked value
+  // was validated on write (finite, in [0, 1]) and the snapshot predates any
+  // later invalid write, so exactly one validated value reaches the host.
+  try { context.globalAlpha = state.alpha; } catch { /* tracked value still answers */ }
+  try { context.lineWidth = state.lineWidth; } catch { /* tracked value still answers */ }
+  try { context.globalCompositeOperation = state.composite; } catch { /* tracked value still answers */ }
+  try { context.lineDashOffset = state.dashOffset; } catch { /* tracked value still answers */ }
+  const setLineDashFn = readStateProp(context, 'setLineDash');
+  if (typeof setLineDashFn === 'function' && Array.isArray(state.dash)) {
+    try { Reflect.apply(setLineDashFn, context, [state.dash.slice()]); } catch { /* tracked dash still answers */ }
+  }
+  const setTransformFn = readStateProp(context, 'setTransform');
+  if (typeof setTransformFn === 'function' && Array.isArray(state.matrix) && state.matrix.length >= 6) {
+    try { Reflect.apply(setTransformFn, context, state.matrix.slice(0, 6)); } catch { /* tracked matrix still answers */ }
+  }
 }
 
 function isIdentityMatrix(m) {

@@ -416,13 +416,26 @@ export const MAIN_FRAGMENT_SHADER = [
   'vec4 toPremul(vec4 c) {',
   '  return vec4(c.rgb * c.a, c.a);',
   '}',
+  // M1264: gradTable texels and t are sanitized to 0 when non-finite so a
+  // NaN/Inf anywhere upstream (packer bug, NaN texel, degenerate gradient
+  // geometry) can never reach mix()/the span division and blacken or
+  // discard fragments; mirrors the CPU finiteNumber() guards in
+  // sampleGradient() below. Stop positions still walk in authored order
+  // (never sorted, never clamped here — the packed table is already
+  // CSS-fixup clamped in batch.mjs normalizeStops; raw negative/>1
+  // positions interpolate by design).
+  'float finiteOr0(float v) {',
+  '  return (isnan(v) || isinf(v)) ? 0.0 : v;',
+  '}',
   'vec4 fetchStopColor(int stopIndex) {',
-  '  return texelFetch(uGradTable, ivec2(stopIndex * 2, 0), 0);',
+  '  vec4 c = texelFetch(uGradTable, ivec2(stopIndex * 2, 0), 0);',
+  '  return vec4(finiteOr0(c.r), finiteOr0(c.g), finiteOr0(c.b), finiteOr0(c.a));',
   '}',
   'float fetchStopPos(int stopIndex) {',
-  '  return texelFetch(uGradTable, ivec2(stopIndex * 2 + 1, 0), 0).x;',
+  '  return finiteOr0(texelFetch(uGradTable, ivec2(stopIndex * 2 + 1, 0), 0).x);',
   '}',
   'vec4 sampleGradientPremul(float t, int stopBase, int stopCount) {',
+  '  float tt = (isnan(t) || isinf(t)) ? 0.0 : t;',
   '  int count = clamp(stopCount, 1, MAX_GRADIENT_STOPS);',
   '  if (count <= 1) {',
   '    return toPremul(fetchStopColor(stopBase));',
@@ -430,7 +443,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '  int lastIndex = stopBase + count - 1;',
   '  vec4 c0 = fetchStopColor(stopBase);',
   '  float p0 = fetchStopPos(stopBase);',
-  '  if (t <= p0) {',
+  '  if (tt <= p0) {',
   '    return toPremul(c0);',
   '  }',
   '  vec4 fallbackPremul = toPremul(fetchStopColor(lastIndex));',
@@ -441,8 +454,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    int idx = stopBase + i;',
   '    vec4 ci = fetchStopColor(idx);',
   '    float pi = fetchStopPos(idx);',
-  '    if (t <= pi) {',
-  '      float f = pi > p0 ? clamp((t - p0) / (pi - p0), 0.0, 1.0) : 0.0;',
+  '    if (tt <= pi) {',
+  '      float span = pi - p0;',
+  // M1264: equal/hard stops (span <= 0) keep f=0 — never divide by the
+  // raw span; a positive sub-epsilon span (duplicate offsets after f32
+  // rounding) is floored at 1e-6 below so the quotient cannot blow up.
+  '      float f = span > 0.0 ? clamp((tt - p0) / max(span, 1e-6), 0.0, 1.0) : 0.0;',
   '      return mix(toPremul(c0), toPremul(ci), f);',
   '    }',
   '    c0 = ci;',
@@ -907,6 +924,10 @@ export function radialGradientT(localRelX, localRelY, centerOffsetX, centerOffse
 // sorted): the first segment whose end position reaches `t` wins.
 // Non-finite `t` degrades to the same walk on 0 (first stop when
 // p0 >= 0); stops clamp to MAX_GRADIENT_STOPS like the shader loop.
+// M1264 parity: every fetched position/color component is sanitized to
+// 0 when non-finite (GLSL finiteOr0 / isnan+isinf guards), and a positive
+// span below 1e-6 is floored in the denominator on both sides so the
+// CPU mirror and the shader never diverge on duplicate/sub-epsilon stops.
 export function sampleGradient(startStops, t) {
   const stops = Array.isArray(startStops) ? startStops.slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS) : [];
   if (!stops.length) return [0, 0, 0, 0];
@@ -933,13 +954,19 @@ export function sampleGradient(startStops, t) {
     const cur = read(stops[i]);
     if (tt <= cur.pos) {
       const span = cur.pos - prev.pos;
-      const f = span > 0 ? Math.min(1, Math.max(0, (tt - prev.pos) / span)) : 0;
+      const f = span > 0 ? Math.min(1, Math.max(0, (tt - prev.pos) / Math.max(span, 1e-6))) : 0;
       return prev.premul.map((v, k) => v + (cur.premul[k] - v) * f);
     }
     prev = cur;
   }
   return prev.premul;
 }
+
+// M1264: descriptive alias for the CPU mirror above (same function object,
+// re-exported via air-render/index.mjs). Tests pin
+// `sampleGradientStopsCpu === sampleGradient` so the mirror has one name
+// in gradient-sampling contexts.
+export const sampleGradientStopsCpu = sampleGradient;
 
 function finiteNumber(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;

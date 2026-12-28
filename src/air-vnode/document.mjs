@@ -276,6 +276,31 @@ export class VirtualDocument extends VNode {
     f.ownerDocument = this;
     return f;
   }
+  /**
+   * DOM Document.importNode(node, deep = false)：克隆外部节点（deep 默认 false），
+   * 并把克隆本体与整棵子树 adopt 到本文档（ownerDocument = this）。原节点及其在
+   * 原文档中的位置不变；事件监听按 cloneNode 语义不随克隆复制。非节点参数抛
+   * TypeError；Document 节点按规范抛 NotSupportedError（宿主无 DOMException 时
+   * 退化为同名 Error）。
+   */
+  importNode(node, deep = false) {
+    if (!node || typeof node !== 'object' || typeof node.nodeType !== 'number'
+      || typeof node.cloneNode !== 'function') {
+      throw new TypeError("Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.");
+    }
+    if (node.nodeType === 9) {
+      const message = "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.";
+      const HostDOMException = globalThis.DOMException;
+      if (typeof HostDOMException === 'function') throw new HostDOMException(message, 'NotSupportedError');
+      const err = new Error(message);
+      err.name = 'NotSupportedError';
+      throw err;
+    }
+    const clone = node.cloneNode(Boolean(deep));
+    adoptInto(clone, this);
+    if (clone._templateContent) clone._templateContent.ownerDocument = this;
+    return clone;
+  }
   createEvent(interfaceName) {
     // 宽松实现：Event/UIEvent/MouseEvent/KeyboardEvent 等一律返回 VEvent，
     // initEvent/initMouseEvent/initKeyboardEvent 补丁常用字段。
