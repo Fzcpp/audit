@@ -6,7 +6,15 @@ use super::*;
 /// 否则 `width: min(620px, 100%)` 的网格项会退化成 max-content 把父容器撑出视口（PAT-12 390）。
 fn pure_percentage(text: &str) -> bool {
     match style::trim_ws(text).strip_suffix('%') {
-        Some(number) => crate::layout::numparse::parse_f32(style::trim_ws(number)).is_ok(),
+        // `inf%` / `nan%` parse via numparse's std fallback, but a non-finite
+        // percentage is not a definite percentage here: the whole value must
+        // fall through to the length resolver, which filters non-finite
+        // results to None (auto), instead of being treated as a pure
+        // percentage and skipped as indefinite. Either way the size is
+        // auto, but only the resolver path honors min()/calc() siblings.
+        Some(number) => crate::layout::numparse::parse_f32(style::trim_ws(number))
+            .map(|value| value.is_finite())
+            .unwrap_or(false),
         None => false,
     }
 }
@@ -21,7 +29,14 @@ pub(super) fn text_min_content_width(
     nowrap: bool,
     preserve: bool,
 ) -> f32 {
-    let fallback = trim_width.unwrap_or(width).max(0.0);
+    // Advances/widths come from the host payload: a NaN/Infinity/negative
+    // value must never poison intrinsic widths downstream (grid track
+    // sizing, boxes). Treat any non-finite metric as 0, matching the
+    // per-advance `advance.max(0.0)` guards below, which pass NaN through.
+    let fallback = {
+        let candidate = trim_width.unwrap_or(width);
+        if candidate.is_finite() { candidate.max(0.0) } else { 0.0 }
+    };
     if nowrap {
         return fallback;
     }
@@ -64,12 +79,12 @@ pub(super) fn text_min_content_width(
                     run = 0.0;
                 }
             }
-            run += advance.max(0.0);
+            run += if advance.is_finite() { advance.max(0.0) } else { 0.0 };
             has_run = true;
             prev = Some(byte);
         }
         if has_run { widest = widest.max(run); }
-        return widest.max(0.0);
+        return if widest.is_finite() { widest.max(0.0) } else { 0.0 };
     }
     let mut widest = 0.0f32;
     let mut run = 0.0f32;
@@ -102,12 +117,12 @@ pub(super) fn text_min_content_width(
                 run = 0.0;
             }
         }
-        run += advance.max(0.0);
+        run += if advance.is_finite() { advance.max(0.0) } else { 0.0 };
         has_run = true;
         prev = Some(ch);
     }
     if has_run { widest = widest.max(run); }
-    widest.max(0.0)
+    if widest.is_finite() { widest.max(0.0) } else { 0.0 }
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -123,7 +138,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let chrome = padding.horizontal() + border.horizontal();
         let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
         let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
-        let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
+        // A NaN/Infinity bound (e.g. `max-width: inf%` that escaped the
+        // pure-percentage guard via a calc, or a % of an infinite basis)
+        // must read as "no bound", not swallow the content width: drop
+        // non-finite bounds before clamping. Negative bounds clamp to 0
+        // in the shrink arms below, as before.
+        let finite = |value: Option<f32>| value.filter(|px| px.is_finite());
+        let shrink = |value: Option<f32>| finite(value).map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
         // Percentage min/max-width is indefinite during intrinsic sizing (CSS
         // Sizing): treat it as auto/none instead of resolving against the
         // containing block width, which would make max-content depend on it.
@@ -152,7 +173,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
         let width_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("width") } else { self.raw(index, "width") };
         let base_content = if !pure_percentage(width_raw) {
-            if let Some(value) = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) } {
+            // Non-finite explicit width (percent-of-infinite-basis, huge
+            // literal) reads as auto here, matching style::resolved's
+            // finite filter on the non-fast path.
+            if let Some(value) = (if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) }).filter(|value| value.is_finite()) {
                 if border_box { (value - chrome).max(0.0) } else { value.max(0.0) }
             } else {
                 self.min_content_width(index, containing_width, font_size)
@@ -244,12 +268,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
             if row_flex {
-                if wraps { return single; }
+                if wraps { return if single.is_finite() { single.max(0.0) } else { 0.0 }; }
                 let gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
+                // A non-finite container gap must not poison the row total;
+                // finite gaps keep the historical arithmetic exactly.
+                let gap = if gap.is_finite() { gap } else { 0.0 };
                 if count > 1 { total += gap * (count as f32 - 1.0); }
-                return total.max(0.0);
+                return if total.is_finite() { total.max(0.0) } else { 0.0 };
             }
-            return single.max(0.0);
+            return if single.is_finite() { single.max(0.0) } else { 0.0 };
         }
         if let Some([intrinsic_w, _]) = self.nodes.intrinsic(index) {
             return intrinsic_w.max(0.0);
@@ -379,7 +406,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // ancestors (.hud-bl) get stretched to the available width.
         let width_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("width") } else { self.raw(index, "width") };
         if !pure_percentage(width_raw) {
-            if let Some(value) = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) } {
+            if let Some(value) = (if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) }).filter(|value| value.is_finite()) {
                 return if border_box { (value - chrome).max(0.0) } else { value.max(0.0) };
             }
         }
@@ -429,12 +456,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             if row_flex {
                 let gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
+                let gap = if gap.is_finite() { gap } else { 0.0 };
                 if count > 1 {
                     total += gap * (count as f32 - 1.0);
                 }
-                return total;
+                return if total.is_finite() { total.max(0.0) } else { 0.0 };
             }
-            return single;
+            return if single.is_finite() { single.max(0.0) } else { 0.0 };
         }
         // replaced 元素（canvas/img/svg/video）没有 CSS 宽时，max-content 就是固有宽：
         // 漏了它，行内项会按 0 宽推进（svg 图标互相叠在同一起点上），
@@ -514,7 +542,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let style_value = self.style_of(index);
             if style_value.raw("width").contains('%') {
                 let font_size = self.font_size_for(style_value, font);
-                if let Some(value) = style_value.width_len(containing_width, font_size) {
+                if let Some(value) = style_value.width_len(containing_width, font_size).filter(|value| value.is_finite()) {
                     let padding = self.padding_edges(index, &style_value, containing_width, font_size);
                     let border = self.border_edges(index, &style_value, containing_width, font_size);
                     let chrome = padding.horizontal() + border.horizontal();
@@ -526,7 +554,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if self.raw(index, "width").contains('%') {
             let style_value = self.style_of(index);
             let font_size = self.font_size_of(index, font);
-            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
+            if let Some(value) = self.length_key(index, "width", containing_width, font_size).filter(|value| value.is_finite()) {
                 let padding = self.padding_edges(index, &style_value, containing_width, font_size);
                 let border = self.border_edges(index, &style_value, containing_width, font_size);
                 let chrome = padding.horizontal() + border.horizontal();
@@ -549,12 +577,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         if style::contains_sub(trimmed, "each-line") {
             let cleaned = trimmed.split_whitespace().filter(|part| *part != "each-line").collect::<Vec<_>>().join(" ");
-            return style::resolved(cleaned.as_str(), 0.0, font_size, 0.0).unwrap_or(0.0);
+            return match style::resolved(cleaned.as_str(), 0.0, font_size, 0.0) {
+                Some(value) if value.is_finite() => value,
+                _ => 0.0,
+            };
         }
         if let Some(value) = style_value.text_indent_len(0.0, font_size) {
-            return value;
+            return if value.is_finite() { value } else { 0.0 };
         }
-        style::resolved(trimmed, 0.0, font_size, 0.0).unwrap_or(0.0)
+        match style::resolved(trimmed, 0.0, font_size, 0.0) {
+            Some(value) if value.is_finite() => value,
+            _ => 0.0,
+        }
     }
 
     pub(super) fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
@@ -569,14 +603,96 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 匿名网格项的最大内容宽：容器自己的文本段（裁掉首尾空白）之和。
     pub(super) fn anonymous_text_width(&self, index: usize) -> f32 {
         match self.nodes.inline(index) {
-            Some(entries) => entries
-                .iter()
-                .map(|entry| match entry {
-                    InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width),
-                    InlineEntry::Element { .. } => 0.0,
-                })
-                .sum(),
-            None => self.nodes.text_metrics(index).map(|metrics| metrics.width).unwrap_or(0.0),
+            Some(entries) => {
+                let total: f32 = entries
+                    .iter()
+                    .map(|entry| match entry {
+                        InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width),
+                        InlineEntry::Element { .. } => 0.0,
+                    })
+                    .sum();
+                if total.is_finite() { total.max(0.0) } else { 0.0 }
+            }
+            None => match self.nodes.text_metrics(index).map(|metrics| metrics.width) {
+                Some(width) if width.is_finite() && width > 0.0 => width,
+                _ => 0.0,
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod m1229_tests {
+    use super::*;
+
+    // INV-1229-1: pure_percentage must reject non-finite literals. `inf%`
+    // parses through numparse's std fallback, but treating it as a pure
+    // percentage skips the width resolver entirely (indefinite/auto) while
+    // the value is not a definite percentage either. Non-finite must fall
+    // through to the resolver path, which filters it to auto.
+    #[test]
+    fn pure_percentage_rejects_non_finite_literals() {
+        assert!(pure_percentage("100%"));
+        assert!(pure_percentage("50.5%"));
+        assert!(pure_percentage(" -12.5% "));
+        assert!(pure_percentage("1e2%"));
+        assert!(!pure_percentage("inf%"), "inf% is not a definite percentage");
+        assert!(!pure_percentage("-inf%"));
+        assert!(!pure_percentage("NaN%"));
+        assert!(!pure_percentage("1e999%"), "overflow to inf is not definite");
+        assert!(!pure_percentage("10px"));
+        assert!(!pure_percentage("min(620px, 100%)"));
+        assert!(!pure_percentage("%"));
+        assert!(!pure_percentage("%x"));
+    }
+
+    // INV-1229-2: nowrap/preserve fallback width. NaN width or trim width
+    // must collapse to 0, never propagate; plain negative clamps to 0.
+    #[test]
+    fn text_min_content_fallback_sanitizes_widths() {
+        assert_eq!(text_min_content_width(f32::NAN, None, None, None, true, false), 0.0);
+        assert_eq!(text_min_content_width(f32::INFINITY, None, None, None, true, false), 0.0);
+        assert_eq!(text_min_content_width(10.0, Some(f32::NAN), None, None, true, false), 0.0);
+        assert_eq!(text_min_content_width(10.0, Some(f32::INFINITY), None, None, true, false), 0.0);
+        assert_eq!(text_min_content_width(-5.0, None, None, None, true, false), 0.0);
+        assert_eq!(text_min_content_width(10.0, Some(4.0), None, None, true, false), 4.0);
+        // Short/missing advances fall back to the width (existing behavior).
+        assert_eq!(text_min_content_width(7.5, None, Some(""), Some(&[]), false, false), 7.5);
+    }
+
+    // INV-1229-3: per-glyph advances. Negative clamps to 0 per glyph;
+    // NaN/Infinity poison a run under `.max(0.0)` (NaN propagates through
+    // max, Infinity is the widest). Both char and ASCII fast loops.
+    // MUTATION NOTE: reverting the `is_finite` advance guards in either
+    // loop, or the widest/result finiteness checks, makes this fail.
+    #[test]
+    fn text_min_content_sanitizes_advances() {
+        // "ab cdef" → runs "ab" (3+2=5) and "cdef" (4 + NaN + Inf + 1).
+        let text = "ab cdef";
+        let list = [3.0f32, 2.0, 99.0, 4.0, f32::NAN, f32::INFINITY, 1.0];
+        let got = text_min_content_width(0.0, None, Some(text), Some(&list), false, false);
+        assert!(got.is_finite() && got >= 0.0, "min-content must stay finite, got {got}");
+        assert_eq!(got, 5.0, "widest unbreakable run is 'ab' (3+2); later runs sanitize to 5");
+
+        // Every advance non-finite: widest run is 0, result finite.
+        let bad = [f32::NAN, f32::INFINITY];
+        let got = text_min_content_width(0.0, None, Some("ab"), Some(&bad), false, false);
+        assert_eq!(got, 0.0, "non-finite advances contribute 0");
+
+        // Negative advances clamp per glyph (existing contract).
+        let neg = [-3.0f32, 2.0];
+        let got = text_min_content_width(0.0, None, Some("ab"), Some(&neg), false, false);
+        assert_eq!(got, 2.0, "negative glyph advance contributes 0");
+    }
+
+    // INV-1229-4: a short advances list pads with 0 (existing `.get`
+    // behavior); guards the index arithmetic against panic on mismatch.
+    #[test]
+    fn text_min_content_short_advances_pad_zero() {
+        let list = [5.0f32];
+        let got = text_min_content_width(0.0, None, Some("abcd"), Some(&list), false, false);
+        assert_eq!(got, 5.0);
+        let got = text_min_content_width(0.0, None, Some("ab cd"), Some(&list), false, false);
+        assert_eq!(got, 5.0, "first run keeps its single advance; missing advances are 0");
     }
 }
