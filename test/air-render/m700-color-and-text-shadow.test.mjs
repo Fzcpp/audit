@@ -13,7 +13,6 @@ import {
   writeInstanceWithTextShadow,
 } from '../../src/air-render/batch.mjs';
 import { parseColor as parseAirStyleColor } from '../../src/air-style/values.mjs';
-import { parseColor as parseFieldMapperColor } from '../../src/field-mapper/values.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
@@ -56,31 +55,15 @@ const MODERN_COLORS = [
   'oklch(none none none)',
 ];
 
-// Post-M725 parity set (Refs: M761): field-mapper now matches air-style on
-// the whole MODERN_COLORS matrix, `hsl(none …)` included — `none` resolves
-// to initial values (hue 0, s/l 0%, alpha 1) in space/slash and comma syntax,
-// and legacy comma hsl()/hsla() are aliases (3 components, or 4 with alpha).
-// No field-mapper divergence remains in this set; the M725 suite
-// (test/field-mapper/m725-hsl-color-forms.test.mjs) pins the wider matrix.
-
 test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity', () => {
   for (const css of MODERN_COLORS) {
     const expected = parseAirStyleColor(css);
     assert.ok(expected, `air-style parses ${css}`);
     closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
   }
-});
-
-test('M700 field-mapper parseColor: hsl/lab/oklch family matches air-style parity', () => {
-  for (const css of MODERN_COLORS) {
-    const expected = parseAirStyleColor(css);
-    assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseFieldMapperColor(css, { label: css }), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
-  }
-  // Post-M725 (Refs: M761): the former `hsl(none …)` divergence is closed —
-  // field-mapper resolves `none` to initial values at parity with air-style
-  // in space/slash and comma syntax, and comma hsl()/hsla() take an optional
-  // 4th alpha component under either name.
+  // Post-M725 (Refs: M761): `hsl(none …)` resolves to initial values at
+  // parity with air-style in space/slash and comma syntax, and comma
+  // hsl()/hsla() take an optional 4th alpha component under either name.
   const noneParity = [
     'hsl(none none none)',
     'hsl(none 100% 25%)',
@@ -95,7 +78,7 @@ test('M700 field-mapper parseColor: hsl/lab/oklch family matches air-style parit
   for (const css of noneParity) {
     const expected = parseAirStyleColor(css);
     assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseFieldMapperColor(css, { label: css }), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
+    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
   }
 });
 
@@ -111,17 +94,14 @@ test('M700 parseColor malformed modern forms throw (per-module contracts preserv
   ];
   for (const css of bad) {
     assert.throws(() => parseColor(css), RangeError, `air-render rejects ${css}`);
-    assert.throws(() => parseFieldMapperColor(css, { label: css }), RangeError, `field-mapper rejects ${css}`);
   }
   // M1467: color(display-p3 ...) is valid CSS Color 4 — canonical
-  // air-style parses it (linear P3 -> XYZ -> sRGB, clamped), the
-  // air-render batch wrapper forwards it at parity, and the legacy
-  // field-mapper parser still throws (it has not been extended).
+  // air-style parses it (linear P3 -> XYZ -> sRGB, clamped) and the
+  // air-render batch wrapper forwards it at parity.
   const canonicalP3 = parseAirStyleColor('color(display-p3 1 0 0)');
   assert.ok(canonicalP3, 'air-style parses color(display-p3 1 0 0)');
   closeArray([canonicalP3.r, canonicalP3.g, canonicalP3.b, canonicalP3.a], [1, 0, 0, 1], 1e-6, 'canonical color(display-p3 1 0 0)');
   closeArray(parseColor('color(display-p3 1 0 0)'), [1, 0, 0, 1], 1e-6, 'batch color(display-p3 1 0 0)');
-  assert.throws(() => parseFieldMapperColor('color(display-p3 1 0 0)', { label: 'color(display-p3 1 0 0)' }), RangeError, 'field-mapper rejects color(display-p3 1 0 0)');
   // Non-color strings keep the historical TypeError in air-render.
   assert.throws(() => parseColor('not-a-color'), TypeError);
   assert.throws(() => parseColor(42), TypeError);

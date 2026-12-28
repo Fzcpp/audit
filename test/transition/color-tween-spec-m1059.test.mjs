@@ -15,7 +15,6 @@ import {
   parseCssColorRGBA,
 } from '../../src/transition/color-tween.mjs';
 import { TransitionController } from '../../src/transition/timeline.mjs';
-import { NAMED_COLORS as FIELD_MAPPER_NAMED_COLORS } from '../../src/field-mapper/values.mjs';
 
 const EPS = 1e-12;
 
@@ -208,10 +207,9 @@ test('M1059 hsl()/hsla() hue units (deg, unitless, turn, rad, grad), hue wrap an
 
 test('M1059 named colors (all 148 CSS named colors), transparent, and currentColor resolution', () => {
   assert.equal(Object.keys(NAMED_COLORS).length, 148, 'all 148 CSS named colors present');
-  // Cross-check table parity with the repo's field-mapper named table (verified against CSS Color 4 spec).
-  for (const [name, hex] of Object.entries(FIELD_MAPPER_NAMED_COLORS)) {
-    assert.equal(NAMED_COLORS[name], hex, `hex match for ${name}`);
-  }
+  // Every table entry is a #rrggbb hex string (the field-mapper cross-check
+  // table was deleted with Phase F F-1; the loop below pins each entry to
+  // its own hex parsing instead).
 
   assert.deepEqual(parseCssColor('red'), [1, 0, 0, 1]);
   assert.deepEqual(parseCssColor('ReD'), [1, 0, 0, 1]);
@@ -229,6 +227,7 @@ test('M1059 named colors (all 148 CSS named colors), transparent, and currentCol
 
   // Every named color entry parses to its hex RGBA values and stays in [0,1].
   for (const [name, hex] of Object.entries(NAMED_COLORS)) {
+    assert.match(hex, /^#[0-9a-f]{6}$/i, `${name} table entry is #rrggbb`);
     const rgba = parseCssColor(name);
     assert.deepEqual(rgba, parseCssColor(hex), `named color ${name}`);
     assertChannelsInUnitInterval(rgba, name);
