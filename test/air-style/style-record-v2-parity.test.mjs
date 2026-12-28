@@ -1773,7 +1773,7 @@ function resolveCorpus() {
   const context = createStyleRecordV2EmitContext({ viewport: VP });
   const records = new Map();
   for (const node of elements) {
-    const words = resolver.emitNodeStyleRecordV2(node, { viewport: VP, context });
+    const words = emitStyleRecordV2ForNode(resolver, node, { viewport: VP, context });
     assert.ok(words instanceof Uint32Array && words.length === 128, 'emitted record must be Uint32Array(128)');
     records.set(node, words);
   }
@@ -2382,7 +2382,7 @@ test('M1468 side-table binary roundtrip + determinism: encodeSideTablesV2/decode
   assert.equal(typeof bare.sideRefs.gradients, 'number');
 });
 
-test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecordV2ForNode agree; resolver method delegates', () => {
+test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecordV2ForNode agree across contexts', () => {
   const resolver = new StyleResolver();
   resolver.setRules(RULES);
   const root = buildFixture();
@@ -2392,10 +2392,10 @@ test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecord
   const contextB = createStyleRecordV2EmitContext({ viewport: VP });
   const contextC = createStyleRecordV2EmitContext({ viewport: VP });
   for (const node of elements) {
-    const viaMethod = resolver.emitNodeStyleRecordV2(node, { viewport: VP, context: contextA });
+    const viaMethod = emitStyleRecordV2ForNode(resolver, node, { viewport: VP, context: contextA });
     const viaModule = emitStyleRecordV2ForNode(resolver, node, { viewport: VP, context: contextB });
     assert.ok(viaMethod instanceof Uint32Array && viaModule instanceof Uint32Array);
-    assert.deepEqual(viaModule, viaMethod, 'module bridge must match resolver method');
+    assert.deepEqual(viaModule, viaMethod, 'module emitter must be deterministic across independent contexts');
     // Direct buildStyleRecordV2FromResolved with the same resolved getter snapshot:
     const record = res.styles.get(node);
     const entry = resolver._lookupSideEntry(node, undefined);
@@ -2678,7 +2678,7 @@ test('M1468 R1 regression: gradient at <position> keyword axis order and implici
     const node = el('div', { className: 'probe' });
     resolver.resolveTree(doc([node]), { viewport: VP });
     const context = createStyleRecordV2EmitContext({ viewport: VP });
-    const words = resolver.emitNodeStyleRecordV2(node, { viewport: VP, context });
+    const words = emitStyleRecordV2ForNode(resolver, node, { viewport: VP, context });
     const decodedTables = decodeSideTablesV2(encodeSideTablesV2(context.tables));
     const view = decodeStyleRecordV2Fields(words, decodedTables);
     assert.ok(view.side.backgroundLayers, `${css}: backgroundLayers row`);

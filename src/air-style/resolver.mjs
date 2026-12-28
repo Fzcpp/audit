@@ -346,6 +346,9 @@ import {
   serializeTransitionShorthand,
   shorthandLonghands,
   splitTopLevel,
+  OVERFLOW_WRAP_KEYWORDS as CANONICAL_OVERFLOW_WRAP_KEYWORDS,
+  WHITE_SPACE_KEYWORDS as CANONICAL_WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS as CANONICAL_WORD_BREAK_KEYWORDS,
   splitValueTokens,
 } from './values.mjs';
 import {
@@ -353,7 +356,6 @@ import {
   buildTableStyle,
   isValidTableStyleValue,
 } from './table-style.mjs';
-import { emitStyleRecordV2ForNode } from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
@@ -544,9 +546,9 @@ const WHITE_SPACE_BY_ENUM = Object.freeze({
   [WHITE_SPACE.PRE_WRAP]: 'pre-wrap',
   [WHITE_SPACE.PRE_LINE]: 'pre-line',
 });
-const WHITE_SPACE_KEYWORDS = new Set(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
-const WORD_BREAK_KEYWORDS = new Set(['normal', 'break-all', 'keep-all', 'break-word']);
-const OVERFLOW_WRAP_KEYWORDS = new Set(['normal', 'break-word', 'anywhere']);
+const WHITE_SPACE_KEYWORDS = new Set(CANONICAL_WHITE_SPACE_KEYWORDS);
+const WORD_BREAK_KEYWORDS = new Set(CANONICAL_WORD_BREAK_KEYWORDS);
+const OVERFLOW_WRAP_KEYWORDS = new Set(CANONICAL_OVERFLOW_WRAP_KEYWORDS);
 
 function normalizeWhiteSpaceKeyword(raw, fallback) {
   if (typeof raw !== 'string') return fallback;
@@ -6599,24 +6601,6 @@ export class StyleResolver {
       textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
       shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
     };
-  }
-
-  /**
-   * Emit a StyleRecord v2 (128 u32 words = 512 B) for a resolved node by
-   * delegating to `style-record-v2-emit.mjs`. The emitted record carries the
-   * layout words 0..85, the Rust-declared paint/font f32 words 89..106 and
-   * 1-based side-table ids at words 108..119 (reserved words 120..127 stay 0).
-   * Side-table rows are appended to the shared `options.context.tables`
-   * container (deduplicated by `addSideRow`), or to a fresh per-call context
-   * when omitted. This method is additive: it never mutates the legacy
-   * 80-word record, BoxExtras or side-getter outputs.
-   *
-   * @param {object} node
-   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*, pseudoElement?:string, context?:object, tables?:object}} [options]
-   * @returns {Uint32Array|null} 128-word record or null when the node is not resolved
-   */
-  emitNodeStyleRecordV2(node, options = {}) {
-    return emitStyleRecordV2ForNode(this, node, options);
   }
 
   /**

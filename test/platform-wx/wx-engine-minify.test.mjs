@@ -300,10 +300,11 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.schemaVersion, raw.schemaVersion);
   assert.equal(mini.targetEcmaVersion, 2018);
   assert.equal(mini.moduleCount, raw.moduleCount);
-  // M1491 Phase E AIR1 closure: 94 loaded modules, 3 pure-barrel-only modules pruned.
-  assert.equal(mini.loadedModuleCount, 94);
+  // Phase E closure after Phase B parity-only decoupling + FontAsset runtime:
+  // 92 loaded modules, 3 pure-barrel-only modules pruned (89 bundled).
+  assert.equal(mini.loadedModuleCount, 92);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 91);
+  assert.equal(mini.moduleCount, 89);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 

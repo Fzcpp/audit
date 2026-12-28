@@ -183,6 +183,9 @@
  */
 
 import {
+  OVERFLOW_WRAP_KEYWORDS as CANONICAL_OVERFLOW_WRAP_KEYWORDS,
+  WHITE_SPACE_KEYWORDS as CANONICAL_WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS as CANONICAL_WORD_BREAK_KEYWORDS,
   evaluateCalc,
   expandShorthand,
   isShorthand,
@@ -203,11 +206,6 @@ import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
 import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
-import {
-  OVERFLOW_WRAP_KEYWORDS as CANONICAL_OVERFLOW_WRAP_KEYWORDS,
-  WHITE_SPACE_KEYWORDS as CANONICAL_WHITE_SPACE_KEYWORDS,
-  WORD_BREAK_KEYWORDS as CANONICAL_WORD_BREAK_KEYWORDS,
-} from '../air-contracts/side-records.mjs';
 import {
   adaptPseudoContentForLayout,
   isPseudoLayoutNode,

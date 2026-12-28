@@ -467,7 +467,7 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
   });
 });
 
-test('M1491 real engine bundle: AIR1 export surface, 91-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -479,10 +479,12 @@ test('M1491 real engine bundle: AIR1 export surface, 91-module pruned closure, s
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
   assert.ok(bundle.bytes < bundle.unminifiedBytes);
-  // Phase E M1491 closure: 94 loaded modules, 3 pure-barrel-only modules pruned.
-  assert.equal(bundle.loadedModuleCount, 94);
+  // Phase E closure after Phase B parity-only decoupling + FontAsset runtime:
+  // 92 loaded modules, 3 pure-barrel-only modules pruned, 89 bundled
+  // (+font-asset.mjs; -style-record-v2-emit / style-record-v2 / style-side-tables).
+  assert.equal(bundle.loadedModuleCount, 92);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 91, `real engine closure must be 91 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 89, `real engine closure must be 89 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine subpackage root game.js, so it

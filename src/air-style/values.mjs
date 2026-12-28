@@ -41,6 +41,10 @@ export {
   transformCssRectAabb,
 } from '../air-contracts/transform-parse.mjs';
 
+export const WHITE_SPACE_KEYWORDS = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+export const WORD_BREAK_KEYWORDS = Object.freeze(['normal', 'break-all', 'keep-all', 'break-word']);
+export const OVERFLOW_WRAP_KEYWORDS = Object.freeze(['normal', 'break-word', 'anywhere']);
+
 export const VAR_MAX_DEPTH = 10;
 const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
 
