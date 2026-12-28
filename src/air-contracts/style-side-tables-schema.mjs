@@ -47,6 +47,8 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
     refField: 'shadowTableId',
     fields: Object.freeze([
       Object.freeze({ name: 'target', type: 'enum' }),
+      Object.freeze({ name: 'boxLayers', type: 'u32' }),
+      Object.freeze({ name: 'textLayers', type: 'u32' }),
       Object.freeze({ name: 'layers', type: 'array<shadowLayer>' }),
     ]),
     arrays: Object.freeze([
@@ -76,6 +78,8 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
       Object.freeze({ name: 'originZ', type: 'length' }),
       Object.freeze({ name: 'translatePercentX', type: 'f32' }),
       Object.freeze({ name: 'translatePercentY', type: 'f32' }),
+      Object.freeze({ name: 'translatePercentCrossX', type: 'f32' }),
+      Object.freeze({ name: 'translatePercentCrossY', type: 'f32' }),
       Object.freeze({ name: 'perspective', type: 'length' }),
     ]),
     arrays: Object.freeze([]),
@@ -216,6 +220,8 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
     fields: Object.freeze([
       Object.freeze({ name: 'axis', type: 'enum' }),
       Object.freeze({ name: 'tracks', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'columnTracks', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'rowTracks', type: 'array<trackNode>' }),
     ]),
     arrays: Object.freeze([
       Object.freeze({
@@ -226,6 +232,7 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
           Object.freeze({ name: 'kind', type: 'enum' }),
           Object.freeze({ name: 'unit', type: 'u32' }),
           Object.freeze({ name: 'value', type: 'f32' }),
+          Object.freeze({ name: 'pxTerm', type: 'f32' }),
           Object.freeze({ name: 'countKind', type: 'enum' }),
           Object.freeze({ name: 'count', type: 'u32' }),
           Object.freeze({ name: 'min', type: 'trackNode|null' }),
@@ -289,6 +296,9 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
       Object.freeze({ name: 'whiteSpace', type: 'enum' }),
       Object.freeze({ name: 'wordBreak', type: 'enum' }),
       Object.freeze({ name: 'overflowWrap', type: 'enum' }),
+      Object.freeze({ name: 'flexBasisKind', type: 'enum' }),
+      Object.freeze({ name: 'flexBasisValue', type: 'f32' }),
+      Object.freeze({ name: 'flexBasisPxTerm', type: 'f32' }),
     ]),
     arrays: Object.freeze([]),
   }),

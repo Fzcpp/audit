@@ -505,7 +505,7 @@ test('M1448 SIDE_TABLE_KIND lists the 12 blueprint tables in Rust ref-word order
     assert.equal(SIDE_TABLE_REF_WORD[kind], 108 + i, `${kind} ref word`);
   }
   assert.equal(SIDE_TABLE_NONE_ID, 0);
-  assert.equal(SIDE_TABLES_V2_VERSION, 1);
+  assert.equal(SIDE_TABLES_V2_VERSION, 2);
   assert.equal(SIDE_TABLES_V2_MAGIC_WORD >>> 0, 0x32565341);
   assert.equal(new TextDecoder().decode(new Uint32Array([SIDE_TABLES_V2_MAGIC_WORD]).buffer), 'ASV2');
 });
@@ -645,7 +645,6 @@ test('M1448 collectors reject CSS-string smuggling and inconsistent kind payload
     ['filters', filterRow({ steps: [filterStep({ kind: SIDE_V2_FILTER_KIND.grayscale, value: 2 })] })],
     ['backgroundLayers', backgroundLayersRow({ layers: [backgroundLayer({ gradientRef: 0 })] })],
     ['backgroundLayers', backgroundLayersRow({ layers: [backgroundLayer({ kind: SIDE_V2_BG_LAYER_KIND.image, gradientRef: 0, imageRef: 0 })] })],
-    ['animations', animationsRow({ entries: [animationEntry({ keyframesRef: 0 })] })],
     ['animations', animationsRow({ entries: [animationEntry({ entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.transition, keyframesRef: 5, propertyId: 3 })] })],
     ['animations', animationsRow({ entries: [animationEntry({ easingKind: SIDE_V2_EASING_KIND.cubicBezier, bezierX1: 2 })] })],
     ['animations', animationsRow({ entries: [animationEntry({ easingKind: SIDE_V2_EASING_KIND.steps, bezierX1: 0, bezierY1: 0, bezierX2: 0, bezierY2: 0, stepsCount: 0 })] })],
@@ -765,7 +764,7 @@ test('M1448 encode/decode round-trips all 12 tables with deep equality', () => {
   const bytes = encodeSideTablesV2(tables);
   assert.ok(bytes instanceof Uint8Array);
   assert.equal(bytes.byteLength % 4, 0, 'encoding must be 4-byte aligned');
-  // Header: magic ASV2, version 1, table count 12.
+  // Header: magic ASV2, version 2, table count 12.
   assert.equal(wordAt(bytes, 0), SIDE_TABLES_V2_MAGIC_WORD >>> 0);
   assert.equal(wordAt(bytes, 1), SIDE_TABLES_V2_VERSION);
   assert.equal(wordAt(bytes, 2), 12);

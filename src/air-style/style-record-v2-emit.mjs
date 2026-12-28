@@ -61,22 +61,31 @@
  * Math lengths (`calc()/min()/max()/clamp()`): the legacy record already folds
  * resolvable math into numeric px slots; remaining symbolic calc() lengths in
  * typed side rows (clip radii/coordinates, gradient stops, grid tracks,
- * transform-origin, table border-spacing, background size/position) are
- * evaluated once at this emission boundary against the resolve context
- * (font size / root font size / viewport). Symbolic percentage calc() that
- * cannot be evaluated without a containing block is rejected with a
- * RangeError instead of emitting a string or a hidden `__airMathLengths` key.
+ * transform-origin, background size/position) are evaluated once at this
+ * emission boundary against the resolve context (font size / root font size
+ * / viewport). Percentage-bearing calc() that is affine in `%` (plain calc
+ * arithmetic only) is decomposed into a `linear` length
+ * (`value` = pct coefficient, `pxTerm` = constant px; consumer resolves
+ * pct against its reference axis). Non-linear percentage math
+ * (min/max/clamp over %) and percentage border-spacing still need a
+ * reference box at resolve time and are rejected with a RangeError instead
+ * of emitting a string or a hidden `__airMathLengths` key; `ch` lengths are
+ * carried as unit 9 (resolved against font metrics at consumption).
  *
- * rev-0 single-ref-word contract limits (surfaced as explicit RangeErrors, never
- * silent drops): the merged contract has ONE ref word per table
- * (`SIDE_TABLE_REF_WORD`), so a record can reference exactly one shadows row
- * and one gridTracks row. A node carrying both box-shadow and text-shadow, or
- * both `grid-template-columns` and `grid-template-rows`, needs two rows of the
- * same table and is rejected. `flex-basis: content`, animation entries without
- * a keyframes name (validator requires a non-zero `keyframesRef`), and
- * `clip-path` edge+offset positions (`right 10px`) have no rev-0 encoding and
- * are likewise rejected. `decodeStyleRecordV2Fields` decodes back a pure
- * numeric, string-free field view from the 128 words + decoded side tables.
+ * Single-ref-word completeness: one shadows row and one gridTracks row per
+ * record suffice because combined rows exist — box+text shadows share a
+ * `combined` row (boxLayers/textLayers split), and both grid template axes
+ * share a `both` row (columnTracks/rowTracks). `flex-basis: content`,
+ * `ch` and linear flex-basis ride the textExtras row
+ * (`flexBasisKind` 1/2/3) because the frozen Rust layout unit tag stops at
+ * `autoKeyword` (7). Unnamed animations emit `keyframesRef: 0`, transition
+ * steps() carries its steps fields, rotated/sheared percentage translates
+ * ride `translatePercentCrossX/Y`, edge+offset positions ride axis kind 3,
+ * and table-internal displays (`table-row-group` etc., absent from the
+ * frozen Rust display table) degrade to `block` in the layout word with
+ * table semantics carried by the tableStyles row. `decodeStyleRecordV2Fields`
+ * decodes back a pure numeric, string-free field view from the 128 words +
+ * decoded side tables.
  */
 
 import {
@@ -123,6 +132,8 @@ import {
   SIDE_V2_TABLE_LAYOUT,
   SIDE_V2_UNIT,
   SIDE_V2_WORD_BREAK,
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_FLEX_BASIS_KIND,
   addSideRowRuntime,
   buildStyleRecordV2WithSideRefs,
   createSideTables,
@@ -424,6 +435,7 @@ function lengthFromUnitEnum(value, unit) {
     case 'rem': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.rem };
     case 'vw': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.vw };
     case 'vh': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.vh };
+    case 'ch': return { value: finiteNumber(value, 'length'), unit: SIDE_V2_UNIT.ch };
     default:
       throw new RangeError(`style-record-v2-emit: length unit "${String(unit)}" has no rev-0 unit code`);
   }
@@ -454,14 +466,61 @@ function resolveUnresolvedCalc(expression, resolved, ctx, label) {
   return result.value;
 }
 
-/** Parse one CSS length token (px/%/em/rem/vw/vh/calc) into a typed length row. */
+function evalCalcAtPercentBase(expression, resolved, ctx, percentBase) {
+  try {
+    const result = evaluateCalc(expression, { ...calcContext(resolved, ctx), percentBase });
+    return result && result.unit === 'px' && Number.isFinite(result.value) ? result.value : null;
+  } catch {
+    return null;
+  }
+}
+
+// Decompose a plain-calc() length expression that is affine in `%`
+// (f(p) = pct * p / 100 + px) by probing percent bases 0/100/200 through
+// the canonical evaluator, mirroring resolver's decomposeLinearCalc.
+// min/max/clamp arms are not affine and fail closed (null) here; the env()
+// fast path is excluded because safe-area insets are viewport-fixed.
+function decomposeLinearCalcLength(expression, resolved, ctx, label) {
+  if (typeof expression !== 'string') return null;
+  if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(expression)) return null;
+  if (/\b(?:min|max|clamp)\s*\(/i.test(expression)) return null;
+  const v0 = evalCalcAtPercentBase(expression, resolved, ctx, 0);
+  if (v0 === null) return null;
+  const v100 = evalCalcAtPercentBase(expression, resolved, ctx, 100);
+  if (v100 === null) return null;
+  const v200 = evalCalcAtPercentBase(expression, resolved, ctx, 200);
+  if (v200 === null) return null;
+  const pct = v100 - v0;
+  const tol = 1e-6 * (1 + Math.abs(v0) + Math.abs(v200));
+  if (Math.abs(v200 - (v0 + 2 * pct)) > tol) return null;
+  return { pct, px: v0 };
+}
+
+function calcLengthOrLinear(expression, resolved, ctx, label) {
+  if (typeof expression !== 'string') {
+    throw new RangeError(`style-record-v2-emit: ${label} calc expression missing`);
+  }
+  if (/%/.test(expression)) {
+    const decomp = decomposeLinearCalcLength(expression, resolved, ctx, label);
+    if (decomp !== null && decomp.pct !== 0) {
+      return {
+        value: finiteNumber(decomp.pct, `${label}.pct`),
+        unit: SIDE_V2_UNIT.linear,
+        pxTerm: finiteNumber(decomp.px, `${label}.pxTerm`),
+      };
+    }
+  }
+  return { value: resolveUnresolvedCalc(expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+}
+
+/** Parse one CSS length token (px/%/em/rem/vw/vh/ch/calc) into a typed length row. */
 function lengthFromCssToken(token, resolved, ctx, label) {
   const parsed = parseLength(token);
   if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} token "${String(token)}" is not a length`);
   if (parsed.unit === 'calc') {
-    return { value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+    return calcLengthOrLinear(parsed.expression, resolved, ctx, label);
   }
-  if (parsed.unit === 'auto' || parsed.unit === 'none' || parsed.unit === 'ch') {
+  if (parsed.unit === 'auto' || parsed.unit === 'none') {
     throw new RangeError(`style-record-v2-emit: ${label} unit "${parsed.unit}" has no rev-0 length code`);
   }
   return lengthFromUnitEnum(parsed.value, parsed.unit);
@@ -472,9 +531,15 @@ function lengthFromClipToken(token, resolved, ctx, label) {
     throw new TypeError(`style-record-v2-emit: ${label} must be a clip length token`);
   }
   if (token.unit === 'calc') {
-    return { value: resolveUnresolvedCalc(token.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+    return calcLengthOrLinear(token.expression, resolved, ctx, label);
   }
   return lengthFromUnitEnum(token.value, token.unit);
+}
+
+function axisFromLength(len) {
+  const axis = { kind: 2, keyword: 0, unit: len.unit, value: len.value };
+  if (len.pxTerm !== undefined) axis.pxTerm = len.pxTerm;
+  return axis;
 }
 
 function unsetAxis() {
@@ -500,8 +565,12 @@ function radiusFromItem(item, resolved, ctx, label) {
   }
   if (item.type === 'length') {
     const len = lengthFromClipToken(item, resolved, ctx, label);
-    if (len.value < 0) throw new RangeError(`style-record-v2-emit: ${label} radius must be non-negative`);
-    return { kind: 1, keyword: 0, unit: len.unit, value: len.value };
+    if (len.unit !== SIDE_V2_UNIT.linear && finiteNumber(len.value, `${label}.value`) < 0) {
+      throw new RangeError(`style-record-v2-emit: ${label} radius must be non-negative`);
+    }
+    const radius = { kind: 1, keyword: 0, unit: len.unit, value: len.value };
+    if (len.pxTerm !== undefined) radius.pxTerm = len.pxTerm;
+    return radius;
   }
   throw new RangeError(`style-record-v2-emit: ${label} unsupported radius token type "${String(item.type)}"`);
 }
@@ -522,11 +591,15 @@ function axisFromClipPosition(item, resolved, ctx, label) {
     return { kind: 1, keyword: code, unit: 0, value: 0 };
   }
   if (item.type === 'length') {
-    const len = lengthFromClipToken(item, resolved, ctx, label);
-    return { kind: 2, keyword: 0, unit: len.unit, value: len.value };
+    return axisFromLength(lengthFromClipToken(item, resolved, ctx, label));
   }
   if (item.type === 'offset') {
-    throw new RangeError(`style-record-v2-emit: ${label} edge+offset position has no rev-0 axisPosition encoding`);
+    const code = POSITION_KEYWORDS[item.keyword];
+    if (code === undefined) throw new RangeError(`style-record-v2-emit: ${label} unknown position keyword "${item.keyword}"`);
+    const len = lengthFromClipToken(item.offset, resolved, ctx, `${label}.offset`);
+    const axis = { kind: SIDE_V2_AXIS_KIND.edgeOffset, keyword: code, unit: len.unit, value: len.value };
+    if (len.pxTerm !== undefined) axis.pxTerm = len.pxTerm;
+    return axis;
   }
   throw new RangeError(`style-record-v2-emit: ${label} unsupported position token type "${String(item.type)}"`);
 }
@@ -549,7 +622,7 @@ function gradientCenterAxisLength(token, resolved, ctx, label) {
     throw new RangeError(`style-record-v2-emit: ${label} gradient position token "${String(token)}" is invalid`);
   }
   if (parsed.unit === 'calc') {
-    return { value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+    return calcLengthOrLinear(parsed.expression, resolved, ctx, label);
   }
   return lengthFromUnitEnum(parsed.value, parsed.unit);
 }
@@ -628,7 +701,7 @@ function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
     const parsed = parseLength(token);
     if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} unknown token "${token}"`);
     if (parsed.unit === 'calc') {
-      explicit.push({ value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px });
+      explicit.push(calcLengthOrLinear(parsed.expression, resolved, ctx, label));
       explicitIsPercent.push(false);
     } else {
       explicit.push(lengthFromUnitEnum(parsed.value, parsed.unit));
@@ -667,10 +740,7 @@ function gradientStopOffset(stop, resolved, ctx, label) {
   if (stop.length && typeof stop.length === 'object') {
     const len = stop.length;
     if (len.unit === 'calc') {
-      return { value: resolveUnresolvedCalc(len.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
-    }
-    if (len.unit === 'ch') {
-      throw new RangeError(`style-record-v2-emit: ${label} stop length unit "ch" has no rev-0 length code`);
+      return calcLengthOrLinear(len.expression, resolved, ctx, label);
     }
     return lengthFromUnitEnum(len.value, len.unit);
   }
@@ -757,7 +827,21 @@ function shadowsRowFromLayers(target, layers, label) {
   }
   return {
     target,
+    boxLayers: 0,
+    textLayers: 0,
     layers: layers.map((layer, index) => shadowLayerRow(layer, `${label}[${index}]`)),
+  };
+}
+
+function combinedShadowsRow(boxLayers, textLayers) {
+  return {
+    target: SIDE_V2_SHADOW_TARGET.combined,
+    boxLayers: boxLayers.length,
+    textLayers: textLayers.length,
+    layers: [
+      ...boxLayers.map((layer, index) => shadowLayerRow(layer, `boxShadow[${index}]`)),
+      ...textLayers.map((layer, index) => shadowLayerRow(layer, `textShadow[${index}]`)),
+    ],
   };
 }
 
@@ -768,6 +852,8 @@ function transformRowFromResolved(resolved, boxExtras, ctx) {
   let matrix;
   let translatePercentX = 0;
   let translatePercentY = 0;
+  let translatePercentCrossX = 0;
+  let translatePercentCrossY = 0;
   if (record !== null && record !== undefined) {
     if (Array.isArray(record) || ArrayBuffer.isView(record)) {
       if (record.length !== 6) throw new RangeError('style-record-v2-emit: transform matrix must hold 6 values');
@@ -784,11 +870,10 @@ function transformRowFromResolved(resolved, boxExtras, ctx) {
       const wy = finiteNumber(pctW[1] || 0, 'transform.pctW[1]');
       const hx = finiteNumber(pctH[0] || 0, 'transform.pctH[0]');
       const hy = finiteNumber(pctH[1] || 0, 'transform.pctH[1]');
-      if (wy !== 0 || hx !== 0) {
-        throw new RangeError('style-record-v2-emit: rotated/sheared percentage translate has no rev-0 transform row encoding');
-      }
       translatePercentX = wx;
       translatePercentY = hy;
+      translatePercentCrossX = hx;
+      translatePercentCrossY = wy;
     }
   } else {
     matrix = [1, 0, 0, 1, 0, 0];
@@ -810,6 +895,8 @@ function transformRowFromResolved(resolved, boxExtras, ctx) {
     originZ,
     translatePercentX,
     translatePercentY,
+    translatePercentCrossX,
+    translatePercentCrossY,
     perspective: unsetLength(),
   };
 }
@@ -860,7 +947,7 @@ function clipShapeRowFromPath(shape, resolved, ctx) {
       }
       row.roundHorizontal = horizontal.map((item, i) => {
         const len = lengthFromClipToken(item, resolved, ctx, `clipPath.round.horizontal[${i}]`);
-        if (len.value < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
+        if (len.unit !== SIDE_V2_UNIT.linear && finiteNumber(len.value, `clipPath.round.horizontal[${i}].value`) < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
         return len;
       });
       if (shape.round.vertical === null || shape.round.vertical === undefined) {
@@ -872,7 +959,7 @@ function clipShapeRowFromPath(shape, resolved, ctx) {
         }
         row.roundVertical = vertical.map((item, i) => {
           const len = lengthFromClipToken(item, resolved, ctx, `clipPath.round.vertical[${i}]`);
-          if (len.value < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
+          if (len.unit !== SIDE_V2_UNIT.linear && finiteNumber(len.value, `clipPath.round.vertical[${i}].value`) < 0) throw new RangeError('style-record-v2-emit: clip round radius must be non-negative');
           return len;
         });
       }
@@ -980,21 +1067,86 @@ function backgroundPositionAxis(token, resolved, ctx, label) {
     return { kind: 1, keyword: POSITION_KEYWORDS[low], unit: 0, value: 0 };
   }
   const len = lengthFromCssToken(token, resolved, ctx, label);
-  return { kind: 2, keyword: 0, unit: len.unit, value: len.value };
+  return axisFromLength(len);
+}
+
+const HORIZONTAL_EDGES = Object.freeze({ left: SIDE_V2_POSITION_KEYWORD.left, right: SIDE_V2_POSITION_KEYWORD.right });
+const VERTICAL_EDGES = Object.freeze({ top: SIDE_V2_POSITION_KEYWORD.top, bottom: SIDE_V2_POSITION_KEYWORD.bottom });
+
+// CSS <position> 3/4-value forms (`right 10px bottom`, `left 10px bottom
+// 20px`, also `10px top`): the canonical parser preserves token order, so
+// pair a leading edge keyword with its following offset, else default the
+// unmentioned axis to center. Only px-constant offsets are emitted here:
+// percentage offsets need the positioning area (layout box), deferred to
+// the consumer like the 3/4-value background-position case below.
+function positionLayerFromTokens(tokens, resolved, ctx, label) {
+  const toks = tokens.map((t) => String(t).trim());
+  const low = toks.map((t) => t.toLowerCase());
+  const centerAxis = () => backgroundPositionAxis('center', resolved, ctx, label);
+  const offsetAxis = (edgeToken, offsetToken, axisLabel) => {
+    const len = lengthFromCssToken(offsetToken, resolved, ctx, axisLabel);
+    if (len.unit === SIDE_V2_UNIT.percent || len.unit === SIDE_V2_UNIT.linear) {
+      throw new RangeError(`style-record-v2-emit: ${axisLabel} percentage/linear offset needs a reference box (${offsetToken})`);
+    }
+    const code = POSITION_KEYWORDS[String(edgeToken).trim().toLowerCase()];
+    if (code === undefined) throw new RangeError(`style-record-v2-emit: ${axisLabel} unknown position keyword "${String(edgeToken)}"`);
+    return { kind: SIDE_V2_AXIS_KIND.edgeOffset, keyword: code, unit: len.unit, value: len.value };
+  };
+  if (toks.length <= 2) {
+    const xToken = toks[0];
+    const yToken = toks.length === 2 ? toks[1] : 'center';
+    return {
+      positionX: backgroundPositionAxis(xToken, resolved, ctx, `${label}.x`),
+      positionY: backgroundPositionAxis(yToken, resolved, ctx, `${label}.y`),
+    };
+  }
+  if (toks.length === 3 || toks.length === 4) {
+    let i = 0;
+    let x = null;
+    let y = null;
+    while (i < toks.length) {
+      const t = low[i];
+      const isH = OWN.call(HORIZONTAL_EDGES, t);
+      const isV = OWN.call(VERTICAL_EDGES, t);
+      if (isH || isV) {
+        const hasOffset = i + 1 < toks.length && !OWN.call(POSITION_KEYWORDS, low[i + 1]);
+        const axis = hasOffset
+          ? offsetAxis(toks[i], toks[i + 1], isH ? `${label}.x` : `${label}.y`)
+          : backgroundPositionAxis(toks[i], resolved, ctx, isH ? `${label}.x` : `${label}.y`);
+        if (isH) {
+          if (x !== null) throw new RangeError(`style-record-v2-emit: ${label} duplicate horizontal position ("${toks.join(' ')}")`);
+          x = axis;
+        } else {
+          if (y !== null) throw new RangeError(`style-record-v2-emit: ${label} duplicate vertical position ("${toks.join(' ')}")`);
+          y = axis;
+        }
+        i += hasOffset ? 2 : 1;
+        continue;
+      }
+      // Bare length/percentage first component belongs to x when x is
+      // unset, else it is an offset left over from an edge-less form.
+      if (x === null && !hasOffsetNext(low, i)) {
+        x = backgroundPositionAxis(toks[i], resolved, ctx, `${label}.x`);
+        i += 1;
+        continue;
+      }
+      throw new RangeError(`style-record-v2-emit: ${label} ${toks.length}-value position is not edge+offset form ("${toks.join(' ')}")`);
+    }
+    return { positionX: x || centerAxis(), positionY: y || centerAxis() };
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} position has ${toks.length} tokens (expected 1-4)`);
+}
+
+function hasOffsetNext(low, i) {
+  return i + 1 < low.length
+    && !OWN.call(HORIZONTAL_EDGES, low[i + 1])
+    && !OWN.call(VERTICAL_EDGES, low[i + 1]);
 }
 
 function backgroundPositionLayer(text, resolved, ctx, label) {
   const tokens = splitValueTokens(text);
   if (tokens.length === 0) throw new RangeError(`style-record-v2-emit: ${label} background-position is empty`);
-  if (tokens.length <= 2) {
-    const xToken = tokens[0];
-    const yToken = tokens.length === 2 ? tokens[1] : 'center';
-    return {
-      positionX: backgroundPositionAxis(xToken, resolved, ctx, `${label} background-position.x`),
-      positionY: backgroundPositionAxis(yToken, resolved, ctx, `${label} background-position.y`),
-    };
-  }
-  throw new RangeError(`style-record-v2-emit: ${label} 3/4-value background-position has no rev-0 axisPosition encoding ("${text}")`);
+  return positionLayerFromTokens(tokens, resolved, ctx, label);
 }
 
 const BG_REPEAT_CODE = Object.freeze({
@@ -1164,9 +1316,8 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
 function trackLengthValue(track, resolved, ctx, label) {
   if (track.unit === 'calc') {
     if (typeof track.expression !== 'string') throw new RangeError(`style-record-v2-emit: ${label} calc track lacks expression`);
-    return { value: resolveUnresolvedCalc(track.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
+    return calcLengthOrLinear(track.expression, resolved, ctx, label);
   }
-  if (track.unit === 'ch') throw new RangeError(`style-record-v2-emit: ${label} track unit "ch" has no rev-0 length code`);
   return lengthFromUnitEnum(track.value, track.unit);
 }
 
@@ -1191,10 +1342,11 @@ function trackNodeFromGolden(track, resolved, ctx, state, label) {
     case 'length': {
       node.kind = SIDE_V2_GRID_TRACK_KIND.length;
       const len = trackLengthValue(track, resolved, ctx, label);
-      if (len.value < 0) throw new RangeError(`style-record-v2-emit: ${label} length track must be non-negative`);
+      if (len.unit !== SIDE_V2_UNIT.linear && finiteNumber(len.value, `${label}.value`) < 0) throw new RangeError(`style-record-v2-emit: ${label} length track must be non-negative`);
       if (len.unit === SIDE_V2_UNIT.unset) throw new RangeError(`style-record-v2-emit: ${label} length track needs a unit`);
       node.unit = len.unit;
       node.value = len.value;
+      if (len.pxTerm !== undefined) node.pxTerm = len.pxTerm;
       return node;
     }
     case 'fr': {
@@ -1257,13 +1409,15 @@ function gridTracksRowFromStyle(gridStyle, resolved, ctx, state) {
   const columns = Array.isArray(gridStyle.templateColumns) ? gridStyle.templateColumns : [];
   const rows = Array.isArray(gridStyle.templateRows) ? gridStyle.templateRows : [];
   if (columns.length > 0 && rows.length > 0) {
-    throw new RangeError('style-record-v2-emit: gridTracks ref word 115 addresses one row; a node with both template columns and template rows has no rev-0 encoding');
+    const columnTracks = columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`));
+    const rowTracks = rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`));
+    return { axis: SIDE_V2_GRID_AXIS.both, tracks: columnTracks, columnTracks, rowTracks };
   }
   if (columns.length > 0) {
-    return { axis: SIDE_V2_GRID_AXIS.columns, tracks: columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`)) };
+    return { axis: SIDE_V2_GRID_AXIS.columns, tracks: columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`)), columnTracks: [], rowTracks: [] };
   }
   if (rows.length > 0) {
-    return { axis: SIDE_V2_GRID_AXIS.rows, tracks: rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`)) };
+    return { axis: SIDE_V2_GRID_AXIS.rows, tracks: rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`)), columnTracks: [], rowTracks: [] };
   }
   return null;
 }
@@ -1370,9 +1524,8 @@ function easingRow(timingFunction) {
 }
 
 function animationEntryFromGolden(rec, state, label) {
-  if (rec.name === null || rec.name === undefined) {
-    throw new RangeError(`style-record-v2-emit: ${label} animation entry with no keyframes name has no rev-0 encoding (keyframesRef must be non-zero)`);
-  }
+  const unnamed = rec.name === null || rec.name === undefined
+    || (typeof rec.name === 'string' && (rec.name.trim() === '' || rec.name.trim().toLowerCase() === 'none'));
   const easing = easingRow(rec.timingFunction);
   const direction = DIRECTIONS[String(rec.direction).toLowerCase()];
   const fillMode = FILL_MODES[String(rec.fillMode).toLowerCase()];
@@ -1387,7 +1540,7 @@ function animationEntryFromGolden(rec, state, label) {
   }
   return {
     entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.animation,
-    keyframesRef: internId(state.keyframes, rec.name, `${label}.name`),
+    keyframesRef: unnamed ? 0 : internId(state.keyframes, rec.name, `${label}.name`),
     propertyId: 0,
     duration: finiteNumber(Number(rec.duration), `${label}.duration`),
     delay: finiteNumber(Number(rec.delay), `${label}.delay`),
@@ -1410,9 +1563,6 @@ function animationEntryFromGolden(rec, state, label) {
 
 function transitionEntryFromGolden(rec, state, label) {
   const easing = easingRow(rec.timingFunction);
-  if (easing.easingKind === SIDE_V2_EASING_KIND.steps) {
-    throw new RangeError(`style-record-v2-emit: ${label} transition steps() easing has no rev-0 encoding (transition stepsCount must be 0)`);
-  }
   return {
     entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.transition,
     keyframesRef: 0,
@@ -1425,8 +1575,8 @@ function transitionEntryFromGolden(rec, state, label) {
     bezierY1: easing.bezierY1,
     bezierX2: easing.bezierX2,
     bezierY2: easing.bezierY2,
-    stepsCount: 0,
-    stepsPosition: 0,
+    stepsCount: easing.stepsCount,
+    stepsPosition: easing.stepsPosition,
     iterationKind: SIDE_V2_ITERATION_KIND.unset,
     iterationCount: 0,
     direction: SIDE_V2_ANIMATION_DIRECTION.unset,
@@ -1503,9 +1653,10 @@ function whiteSpaceCode(keyword, label) {
   return code;
 }
 
-function textExtrasRowFromResolved(resolved, state, fallbackWhiteSpace) {
+function textExtrasRowFromResolved(resolved, state, fallbackWhiteSpace, flexBasisInfo) {
   const boxExtras = resolved.boxExtras;
-  if (boxExtras === null && (resolved.fontFamily === null || resolved.fontFamily === undefined)) return null;
+  const flexKind = flexBasisInfo && flexBasisInfo.kind !== SIDE_V2_FLEX_BASIS_KIND.unset ? flexBasisInfo.kind : 0;
+  if (boxExtras === null && (resolved.fontFamily === null || resolved.fontFamily === undefined) && flexKind === 0) return null;
   const extras = boxExtras || {};
   const stroke = extras.textStroke && typeof extras.textStroke === 'object' ? extras.textStroke : null;
   const fill = Array.isArray(extras.textFillColor) ? extras.textFillColor : null;
@@ -1534,6 +1685,11 @@ function textExtrasRowFromResolved(resolved, state, fallbackWhiteSpace) {
     whiteSpace: whiteSpaceCode(wsKeyword, 'textExtras.whiteSpace'),
     wordBreak: wb,
     overflowWrap: ow,
+    ...(flexKind !== 0 ? {
+      flexBasisKind: flexKind,
+      flexBasisValue: flexBasisInfo.value,
+      flexBasisPxTerm: flexBasisInfo.pxTerm,
+    } : {}),
   };
 }
 
@@ -1554,6 +1710,8 @@ const BORDER_COLLAPSE_CODE = Object.freeze({
 const CAPTION_SIDE_CODE = Object.freeze({
   top: SIDE_V2_CAPTION_SIDE.top,
   bottom: SIDE_V2_CAPTION_SIDE.bottom,
+  left: SIDE_V2_CAPTION_SIDE.left,
+  right: SIDE_V2_CAPTION_SIDE.right,
 });
 const EMPTY_CELLS_CODE = Object.freeze({
   show: SIDE_V2_EMPTY_CELLS.show,
@@ -1568,7 +1726,7 @@ function tableStylesRowFromStyle(tableStyle, resolved, ctx) {
   const emptyCells = EMPTY_CELLS_CODE[tableStyle.emptyCells];
   if (tableLayout === undefined) throw new RangeError(`style-record-v2-emit: table-layout "${String(tableStyle.tableLayout)}" has no rev-0 code`);
   if (borderCollapse === undefined) throw new RangeError(`style-record-v2-emit: border-collapse "${String(tableStyle.borderCollapse)}" has no rev-0 code`);
-  if (captionSide === undefined) throw new RangeError(`style-record-v2-emit: caption-side "${String(tableStyle.captionSide)}" has no rev-0 code (rev-0 enum is top/bottom)`);
+  if (captionSide === undefined) throw new RangeError(`style-record-v2-emit: caption-side "${String(tableStyle.captionSide)}" has no rev-0 code`);
   if (emptyCells === undefined) throw new RangeError(`style-record-v2-emit: empty-cells "${String(tableStyle.emptyCells)}" has no rev-0 code`);
   const spacingText = typeof tableStyle.borderSpacing === 'string' ? tableStyle.borderSpacing.trim() : '';
   const tokens = spacingText ? splitValueTokens(spacingText) : [];
@@ -1576,14 +1734,16 @@ function tableStylesRowFromStyle(tableStyle, resolved, ctx) {
     throw new RangeError(`style-record-v2-emit: border-spacing "${String(tableStyle.borderSpacing)}" must hold 1-2 lengths`);
   }
   const x = lengthFromCssToken(tokens[0], resolved, ctx, 'borderSpacing.x');
-  if (x.unit === SIDE_V2_UNIT.percent || x.value < 0) {
-    throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent`);
+  if (x.unit === SIDE_V2_UNIT.percent || x.unit === SIDE_V2_UNIT.linear
+    || (x.unit !== SIDE_V2_UNIT.linear && finiteNumber(x.value, 'borderSpacing.x.value') < 0)) {
+    throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent/linear`);
   }
   let y = unsetLength();
   if (tokens.length === 2) {
     y = lengthFromCssToken(tokens[1], resolved, ctx, 'borderSpacing.y');
-    if (y.unit === SIDE_V2_UNIT.percent || y.value < 0) {
-      throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent`);
+    if (y.unit === SIDE_V2_UNIT.percent || y.unit === SIDE_V2_UNIT.linear
+      || (y.unit !== SIDE_V2_UNIT.linear && finiteNumber(y.value, 'borderSpacing.y.value') < 0)) {
+      throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent/linear`);
     }
   }
   return {
@@ -1629,28 +1789,59 @@ function objectPositionAxes(text, resolved, ctx) {
 // Layout field builder (words 0..85 inputs for encodeStyleRecordV2)
 // ---------------------------------------------------------------------------
 
-function flexBasisToFieldInput(flexBasis) {
-  if (flexBasis === null || flexBasis === undefined) return undefined;
-  if (typeof flexBasis === 'number') return finiteNumber(flexBasis, 'flexBasis');
+function classifyFlexBasis(flexBasis, resolved, ctx) {
+  const unset = { record: undefined, kind: SIDE_V2_FLEX_BASIS_KIND.unset, value: 0, pxTerm: 0 };
+  if (flexBasis === null || flexBasis === undefined) return unset;
+  if (typeof flexBasis === 'number') return { ...unset, record: finiteNumber(flexBasis, 'flexBasis') };
   if (typeof flexBasis === 'string') {
-    if (flexBasis === 'auto') return 'auto';
+    if (flexBasis === 'auto') return { ...unset, record: 'auto' };
+    if (flexBasis === 'content') {
+      return { record: undefined, kind: SIDE_V2_FLEX_BASIS_KIND.content, value: 0, pxTerm: 0 };
+    }
     throw new RangeError(`style-record-v2-emit: flex-basis "${flexBasis}" has no rev-0 length encoding`);
   }
   if (typeof flexBasis === 'object') {
     if (flexBasis.unit === 'calc') {
-      throw new RangeError('style-record-v2-emit: unresolved calc() flex-basis has no rev-0 length encoding');
+      const expression = flexBasis.expression;
+      if (typeof expression !== 'string') {
+        throw new RangeError('style-record-v2-emit: unresolved calc() flex-basis has no rev-0 length encoding');
+      }
+      if (/%/.test(expression)) {
+        const decomp = decomposeLinearCalcLength(expression, resolved, ctx, 'flexBasis');
+        if (decomp === null) {
+          throw new RangeError(`style-record-v2-emit: flex-basis non-linear percentage calc() needs a reference box (${expression})`);
+        }
+        if (decomp.pct !== 0) {
+          return {
+            record: undefined,
+            kind: SIDE_V2_FLEX_BASIS_KIND.linear,
+            value: finiteNumber(decomp.pct, 'flexBasis.pct'),
+            pxTerm: finiteNumber(decomp.px, 'flexBasis.pxTerm'),
+          };
+        }
+        return { ...unset, record: finiteNumber(decomp.px, 'flexBasis') };
+      }
+      return { ...unset, record: resolveUnresolvedCalc(expression, resolved, ctx, 'flexBasis') };
     }
-    if (flexBasis.unit === 'px') return finiteNumber(flexBasis.value, 'flexBasis');
-    if (flexBasis.unit === '%') return { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: '%' };
+    if (flexBasis.unit === 'ch') {
+      return { record: undefined, kind: SIDE_V2_FLEX_BASIS_KIND.ch, value: finiteNumber(flexBasis.value, 'flexBasis'), pxTerm: 0 };
+    }
+    if (flexBasis.unit === 'px') return { ...unset, record: finiteNumber(flexBasis.value, 'flexBasis') };
+    if (flexBasis.unit === '%') return { ...unset, record: { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: '%' } };
     if (['em', 'rem', 'vw', 'vh'].includes(flexBasis.unit)) {
-      return { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: flexBasis.unit };
+      return { ...unset, record: { value: finiteNumber(flexBasis.value, 'flexBasis'), unit: flexBasis.unit } };
     }
     throw new RangeError(`style-record-v2-emit: flex-basis unit "${String(flexBasis.unit)}" has no rev-0 encoding`);
   }
   throw new TypeError('style-record-v2-emit: unsupported flexBasis value');
 }
 
-function buildLayoutFields(resolved) {
+const TABLE_INTERNAL_DISPLAYS = new Set([
+  'table-row-group', 'table-header-group', 'table-footer-group',
+  'table-row', 'table-column-group', 'table-column', 'table-caption',
+]);
+
+function buildLayoutFields(resolved, ctx) {
   const record = resolved.record;
   const fields = {};
   const u32 = (slot) => readStyleU32(record, slot);
@@ -1659,9 +1850,17 @@ function buildLayoutFields(resolved) {
 
   const display = legacyEnumName(LEGACY_DISPLAY, u32(STYLE_U32.DISPLAY), 'display');
   if (!OWN.call(STYLE_V2_ENUM.display, display)) {
-    throw new RangeError(`style-record-v2-emit: display "${display}" has no StyleRecord v2 rev-0 enum code`);
+    // Frozen Rust display table has no table-internal keywords; like the
+    // v1/air-layout degradation, emit block in the layout word. Table
+    // semantics survive only through the tableStyles side row, and parity
+    // manifests must read internal displays from the v1 record.
+    if (!TABLE_INTERNAL_DISPLAYS.has(display)) {
+      throw new RangeError(`style-record-v2-emit: display "${display}" has no StyleRecord v2 rev-0 enum code`);
+    }
+    fields.display = 'block';
+  } else {
+    fields.display = display;
   }
-  fields.display = display;
 
   const position = legacyEnumName(LEGACY_POSITION, u32(STYLE_U32.POSITION), 'position');
   fields.position = optionalEnumKeyword(STYLE_V2_ENUM.position, position, 'position');
@@ -1739,10 +1938,10 @@ function buildLayoutFields(resolved) {
   fields.opacity = finiteNumber(f32(STYLE_U32.OPACITY), 'opacity');
   fields.zIndex = i32(STYLE_U32.Z_INDEX);
 
-  const flexBasis = flexBasisToFieldInput(resolved.flexBasis);
-  if (flexBasis !== undefined) fields.flexBasis = flexBasis;
+  const flexBasisClass = classifyFlexBasis(resolved.flexBasis, resolved, ctx);
+  if (flexBasisClass.record !== undefined) fields.flexBasis = flexBasisClass.record;
 
-  return { fields, computedWhiteSpace };
+  return { fields, computedWhiteSpace, flexBasisInfo: flexBasisClass };
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,7 +1993,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   const boxExtras = resolved.boxExtras === undefined ? null : resolved.boxExtras;
   const refs = {};
 
-  const { fields, computedWhiteSpace } = buildLayoutFields(resolved);
+  const { fields, computedWhiteSpace, flexBasisInfo } = buildLayoutFields(resolved, ctx);
 
   // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
   if (resolved.gradient !== null && resolved.gradient !== undefined) {
@@ -1802,14 +2001,13 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
     refs.gradients = addSideRowRuntime(tables, 'gradients', row);
   }
 
-  // shadows: one single-target row (box or text); both on one node is not representable.
+  // shadows: single-target rows, or one combined row when both are present.
   const styleShadows = resolved.styleShadows || null;
   const boxShadow = styleShadows && Array.isArray(styleShadows.boxShadow) ? styleShadows.boxShadow : [];
   const textShadow = styleShadows && Array.isArray(styleShadows.textShadow) ? styleShadows.textShadow : [];
   if (boxShadow.length > 0 && textShadow.length > 0) {
-    throw new RangeError('style-record-v2-emit: shadows ref word 109 addresses one target row; a node with both box-shadow and text-shadow has no rev-0 encoding');
-  }
-  if (boxShadow.length > 0) {
+    refs.shadows = addSideRowRuntime(tables, 'shadows', combinedShadowsRow(boxShadow, textShadow));
+  } else if (boxShadow.length > 0) {
     refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
   } else if (textShadow.length > 0) {
     refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
@@ -1877,8 +2075,8 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   const animRow = animationsRowFromStyle(resolved.animationStyle, state);
   if (animRow !== null) refs.animations = addSideRowRuntime(tables, 'animations', animRow);
 
-  // textExtras (word 117)
-  const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace);
+  // textExtras (word 117); flex-basis overflow kinds ride this row.
+  const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace, flexBasisInfo);
   if (textRow !== null) refs.textExtras = addSideRowRuntime(tables, 'textExtras', textRow);
 
   // tableStyles (word 118)

@@ -8,8 +8,12 @@
  * parity corpus gated on — plus literal word/side-row spot values, so the
  * runtime path is pinned to independent expected values, not to itself.
  * The legacy record, `node.styleRecord` stamp and side getters must stay
- * byte-identical, and rev-0-unrepresentable computed styles must degrade
- * to `styleRecordV2 === null` + a recorded error without failing v1.
+ * byte-identical. Phase B completeness cases (combined shadows, both-axis
+ * grid, flex-basis content/ch/linear, linear percentage calc, edge+offset
+ * clip, unnamed animation, transition steps, table display degradation)
+ * must emit; only box-dependent remainders (non-linear percentage calc,
+ * percentage edge+offset in background position) degrade to
+ * `styleRecordV2 === null` + a recorded error without failing v1.
  */
 
 import test from 'node:test';
@@ -30,12 +34,15 @@ import {
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
+  SIDE_V2_AXIS_KIND,
   SIDE_V2_CLIP_KIND,
   SIDE_V2_FILTER_KIND,
+  SIDE_V2_FLEX_BASIS_KIND,
   SIDE_V2_GRID_AXIS,
   SIDE_V2_GRID_TRACK_KIND,
   SIDE_V2_BORDER_COLLAPSE,
   SIDE_V2_SHADOW_TARGET,
+  SIDE_V2_UNIT,
   decodeSideTablesV2,
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
@@ -379,41 +386,112 @@ test('runtime emission follows viewport changes (media-gated rules)', () => {
   assert.equal(node.styleRecordV2, narrow);
 });
 
-test('rev-0 unrepresentable nodes degrade to null v2 + recorded error, v1 unaffected', () => {
+test('Phase B completeness: combined/both/flex-side/linear-clip nodes now emit v2, v1 unaffected', () => {
   const resolver = new StyleResolver();
   resolver.setRules([
     { selector: '.ok', declarations: { width: '10px' } },
     { selector: '.bothshadows', declarations: { 'box-shadow': '1px 1px red', 'text-shadow': '2px 2px blue', width: '10px' } },
     { selector: '.bothaxes', declarations: { display: 'grid', 'grid-template-columns': '1fr', 'grid-template-rows': '2fr' } },
     { selector: '.flexcontent', declarations: { 'flex-basis': 'content', width: '10px' } },
+    { selector: '.flexch', declarations: { 'flex-basis': '10ch', width: '10px' } },
     { selector: '.pctcalcclip', declarations: { 'clip-path': 'inset(calc(10% + 2px))', width: '10px' } },
+    { selector: '.edgeclip', declarations: { 'clip-path': 'circle(40% at right 10px top)', width: '10px' } },
   ]);
   const ok = el('div', { className: 'ok' });
   const bothShadows = el('div', { className: 'bothshadows' });
   const bothAxes = el('div', { className: 'bothaxes' });
   const flexContent = el('div', { className: 'flexcontent' });
+  const flexCh = el('div', { className: 'flexch' });
   const pctClip = el('div', { className: 'pctcalcclip' });
-  const root = doc([ok, bothShadows, bothAxes, flexContent, pctClip]);
+  const edgeClip = el('div', { className: 'edgeclip' });
+  const root = doc([ok, bothShadows, bothAxes, flexContent, flexCh, pctClip, edgeClip]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const decoded = (node) => decodeStyleRecordV2Fields(resolver.getStyleRecordV2(node), roundTripped(res.sideTablesV2));
+
+  assert.ok(resolver.getStyleRecordV2(ok) instanceof Uint32Array);
+  assert.equal(resolver.getStyleRecordV2Error(ok), null);
+
+  for (const node of [bothShadows, bothAxes, flexContent, flexCh, pctClip, edgeClip]) {
+    assert.ok(resolver.getStyleRecordV2(node) instanceof Uint32Array, `${node.className}: v2 emitted`);
+    assert.equal(resolver.getStyleRecordV2Error(node), null, `${node.className}: no emission error`);
+    assert.equal(node.styleRecordV2, resolver.getStyleRecordV2(node), `${node.className}: stamp set`);
+    assert.equal(node.styleRecord, res.styles.get(node), `${node.className}: v1 stamp intact`);
+  }
+
+  const shadow = decoded(bothShadows).side.shadow;
+  assert.equal(shadow.target, SIDE_V2_SHADOW_TARGET.combined, 'combined shadow row');
+  assert.equal(shadow.boxLayers, 1);
+  assert.equal(shadow.textLayers, 1);
+  assert.equal(shadow.layers.length, 2, 'box layers first, then text layers');
+  assert.deepEqual(shadow.layers[0].color.map((v) => Math.round(v * 255)), [255, 0, 0, 255]);
+  assert.deepEqual(shadow.layers[1].color.map((v) => Math.round(v * 255)), [0, 0, 255, 255]);
+  assert.equal(resolver.getStyleShadows(bothShadows).boxShadow.length, 1);
+  assert.equal(resolver.getStyleShadows(bothShadows).textShadow.length, 1);
+
+  const gridRow = decoded(bothAxes).side.gridTracks;
+  assert.equal(gridRow.axis, SIDE_V2_GRID_AXIS.both);
+  assert.equal(gridRow.columnTracks.length, 1);
+  assert.equal(gridRow.rowTracks.length, 1);
+  assert.equal(gridRow.columnTracks[0].value, 1);
+  assert.equal(gridRow.rowTracks[0].value, 2);
+  assert.deepEqual(gridRow.tracks, gridRow.columnTracks, 'legacy tracks mirrors columns');
+  assert.equal(resolver.getGridStyle(bothAxes).templateColumns.length, 1);
+  assert.equal(resolver.getGridStyle(bothAxes).templateRows.length, 1);
+
+  const flexContentView = decoded(flexContent);
+  assert.equal(resolver.getFlexBasis(flexContent), 'content');
+  assert.equal(flexContentView.lengths.flexBasis.unit, 0, 'record flex word stays unset for content');
+  assert.equal(flexContentView.side.textExtras.flexBasisKind, SIDE_V2_FLEX_BASIS_KIND.content);
+  assert.equal(flexContentView.side.textExtras.flexBasisValue, 0);
+  assert.equal(flexContentView.side.textExtras.flexBasisPxTerm, 0);
+
+  const flexChView = decoded(flexCh);
+  assert.deepEqual(resolver.getFlexBasis(flexCh), { unit: 'ch', value: 10 });
+  assert.equal(flexChView.side.textExtras.flexBasisKind, SIDE_V2_FLEX_BASIS_KIND.ch);
+  assert.equal(flexChView.side.textExtras.flexBasisValue, 10);
+  assert.equal(flexChView.side.textExtras.flexBasisPxTerm, 0);
+
+  const clip = decoded(pctClip).side.clipShape;
+  for (const field of ['insetTop', 'insetRight', 'insetBottom', 'insetLeft']) {
+    assert.deepEqual(clip[field], { value: 10, unit: SIDE_V2_UNIT.linear, pxTerm: 2 }, `pctcalcclip ${field} is linear`);
+  }
+  assert.ok(resolver.getBoxExtras(pctClip).clipPath, 'v1 clip-path stays symbolic and available');
+
+  const edge = decoded(edgeClip).side.clipShape;
+  assert.equal(edge.positionX.kind, SIDE_V2_AXIS_KIND.edgeOffset);
+  assert.equal(edge.positionX.keyword, 2, 'right edge');
+  assert.deepEqual({ unit: edge.positionX.unit, value: edge.positionX.value }, { unit: SIDE_V2_UNIT.px, value: 10 });
+  assert.equal(edge.positionY.kind, 1, 'top keyword axis');
+
+  // Standalone emission agrees (no throw) for the newly representable nodes.
+  for (const node of [bothShadows, bothAxes, flexContent, flexCh, pctClip, edgeClip]) {
+    const standalone = emitStyleRecordV2ForNode(resolver, node, { viewport: VP });
+    assert.ok(standalone instanceof Uint32Array, `${node.className}: standalone emitter agrees`);
+  }
+});
+
+test('box-dependent remainders degrade to null v2 + recorded error, v1 unaffected', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.ok', declarations: { width: '10px' } },
+    { selector: '.nonlinearclip', declarations: { 'clip-path': 'inset(min(10%, 20px))', width: '10px' } },
+    { selector: '.bgedgepct', declarations: { 'background-image': 'url(a.png)', 'background-position': 'right 10% bottom', width: '10px' } },
+  ]);
+  const ok = el('div', { className: 'ok' });
+  const nonlinear = el('div', { className: 'nonlinearclip' });
+  const bgEdgePct = el('div', { className: 'bgedgepct' });
+  const root = doc([ok, nonlinear, bgEdgePct]);
   const res = resolver.resolveTree(root, { viewport: VP });
 
-  // Sibling with a representable style emits normally in the same tree.
   assert.ok(resolver.getStyleRecordV2(ok) instanceof Uint32Array);
   assert.equal(resolver.getStyleRecordV2Error(ok), null);
 
   const cases = [
-    [bothShadows, 'shadows ref word 109', () => {
-      assert.equal(resolver.getStyleShadows(bothShadows).boxShadow.length, 1);
-      assert.equal(resolver.getStyleShadows(bothShadows).textShadow.length, 1);
+    [nonlinear, 'percentage calc()', () => {
+      assert.ok(resolver.getBoxExtras(nonlinear).clipPath, 'v1 clip-path stays symbolic and available');
     }],
-    [bothAxes, 'gridTracks ref word 115', () => {
-      assert.equal(resolver.getGridStyle(bothAxes).templateColumns.length, 1);
-      assert.equal(resolver.getGridStyle(bothAxes).templateRows.length, 1);
-    }],
-    [flexContent, 'flex-basis', () => {
-      assert.equal(resolver.getFlexBasis(flexContent), 'content');
-    }],
-    [pctClip, 'percentage calc()', () => {
-      assert.ok(resolver.getBoxExtras(pctClip).clipPath, 'v1 clip-path stays symbolic and available');
+    [bgEdgePct, 'needs a reference box', () => {
+      assert.ok(resolver.getBackgroundLayers(bgEdgePct), 'v1 background layers stay available');
     }],
   ];
   for (const [node, needle, checkV1] of cases) {
@@ -426,7 +504,6 @@ test('rev-0 unrepresentable nodes degrade to null v2 + recorded error, v1 unaffe
     const err = resolver.getStyleRecordV2Error(node);
     assert.ok(err instanceof Error, `${node.className}: emitter error recorded`);
     assert.ok(err.message.includes(needle), `${node.className}: error mentions ${needle} (got: ${err.message})`);
-    // The standalone emitter rejects the same node the same way.
     assert.throws(() => emitStyleRecordV2ForNode(resolver, node, { viewport: VP }), /style-record-v2-emit/, `${node.className}: standalone emitter agrees`);
   }
 });
@@ -469,9 +546,17 @@ test('runtime emission covers pseudo-element entries separately from the element
   assert.equal(resolver.getStyleRecordV2(p, '::bogus'), null, 'malformed/unknown pseudo reads null');
 
   const qRecord = resolver.resolvePseudo(q, '::before', { viewport: VP });
-  assert.ok(qRecord, 'v1 pseudo record resolves even when rev-0 cannot represent it');
-  assert.equal(resolver.getStyleRecordV2(q, '::before'), null);
-  assert.ok(resolver.getStyleRecordV2Error(q, '::before').message.includes('shadows ref word 109'));
+  assert.ok(qRecord, 'v1 pseudo record resolves');
+  const qWords = resolver.getStyleRecordV2(q, '::before');
+  assert.ok(qWords instanceof Uint32Array && qWords.length === 128, 'dual-shadow pseudo now emits v2 (Phase B combined)');
+  assert.equal(resolver.getStyleRecordV2Error(q, '::before'), null);
+  const qRow = roundTripped(resolver.getStyleRecordV2SideTables()).shadows[qWords[109] - 1];
+  assert.equal(qRow.target, SIDE_V2_SHADOW_TARGET.combined);
+  assert.equal(qRow.boxLayers, 1);
+  assert.equal(qRow.textLayers, 1);
+  assert.equal(qRow.layers.length, 2);
+  const qDecoded = decodeStyleRecordV2Fields(qWords, roundTripped(resolver.getStyleRecordV2SideTables())).side.shadow;
+  assert.equal(qDecoded.target, SIDE_V2_SHADOW_TARGET.combined);
 });
 
 test('runtime emission on-demand resolveNode, unresolved and non-element reads', () => {
