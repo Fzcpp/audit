@@ -151,6 +151,26 @@
  * compiled CSS text). With neither option the boot path is unchanged (static
  * CSS texts keep going through the assembly's `compileCssTextsToRules` path).
  *
+ * FontAsset metrics (Phase F F-2, opt-in): `options.fontAsset` (FAF1 bytes /
+ * ArrayBuffer / typed array, a decoded FontAsset object, or a
+ * `{ family?, asset|fontAsset|bytes }` descriptor) and `options.fontAssets`
+ * (the same values as a family -> asset map, Map, ordered array, or a single
+ * asset) are forwarded to `createAir1RuntimeAssembly` under the same keys,
+ * matching the `air-assembly` font-engine contract (`fontAsset` /
+ * `fontAssets` / `fontAssetFamily` / `strictFontAsset`). `options.fontAssetFamily`
+ * binds an explicit family to `fontAsset`; `options.strictFontAsset` (default
+ * true in the font engine) is forwarded verbatim. `options.fontAssetUrl`
+ * fetches one FAF1 asset through the boot resource loader before assembly
+ * creation and forwards the bytes as `fontAsset`; `options.fontAssetsUrl`
+ * fetches one FAF1 asset and forwards the bytes as a single-entry
+ * `fontAssets` (family binding still comes from `fontAssetFamily`). The byte
+ * and URL forms are mutually exclusive (`fontAsset` vs `fontAssetUrl`,
+ * `fontAssets` vs `fontAssetsUrl`); the primary and multi forms may be
+ * combined. An explicitly requested URL asset that fails to fetch or yields
+ * no bytes fails closed with `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a
+ * silent fallback to shaper or 0.5em guessed metrics). With no FontAsset
+ * option the boot path is unchanged.
+ *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
  *     document image loader through `doc.setImageLoader(loader)`. The loader resolves relative
@@ -497,6 +517,89 @@ function isPrecompiledResponseLike(value) {
     && (typeof value.arrayBuffer === 'function' || typeof value.text === 'function');
 }
 
+// Phase F F-2: structured load-failure code for explicitly requested FontAsset
+// URL assets. Kept local to boot.mjs (this task does not touch errors.mjs).
+const FONT_ASSET_LOAD_FAILED_CODE = 'AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED';
+
+function isFontAssetBytesLike(value) {
+  if (value instanceof Uint8Array) return true;
+  if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) return true;
+  if (ArrayBuffer.isView(value)) return true;
+  return typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer;
+}
+
+function isFontAssetObjectLike(value) {
+  return isObjectLike(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFontAssetDescriptorLike(value) {
+  return isFontAssetObjectLike(value) && !isFontAssetBytesLike(value)
+    && value.codePoints === undefined && value.advances === undefined
+    && (value.asset !== undefined || value.fontAsset !== undefined || value.bytes !== undefined);
+}
+
+function isFontAssetValueLike(value) {
+  if (isFontAssetBytesLike(value)) return true;
+  if (!isFontAssetObjectLike(value)) return false;
+  if (isFontAssetDescriptorLike(value)) return true;
+  return value.codePoints !== undefined || value.advances !== undefined;
+}
+
+// Boot-side FontAsset option shape check (Phase F F-2). The assembly
+// font-engine owns the deep FAF1/object validation (decode / encode->decode
+// canonicalization); boot only rejects values that can never be a FontAsset
+// so configuration mistakes fail at boot-factory time with
+// `AIR_WEB_BOOT_INVALID_OPTIONS` instead of surfacing as assembly failures.
+function validateFontAssetOptionValue(value, label) {
+  if (isFontAssetBytesLike(value)) return;
+  if (isFontAssetDescriptorLike(value)) {
+    const inner = value.asset !== undefined ? value.asset
+      : (value.fontAsset !== undefined ? value.fontAsset : value.bytes);
+    if (!isFontAssetValueLike(inner)) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: ${label} descriptor must carry a valid FontAsset object or FAF1 bytes`);
+    }
+    return;
+  }
+  if (isFontAssetObjectLike(value) && (value.codePoints !== undefined || value.advances !== undefined)) return;
+  throw airWebBootError(
+    CODES.INVALID_OPTIONS,
+    `createAirGameBoot: ${label} must be a FontAsset object, FAF1 Uint8Array/ArrayBuffer bytes, or a { family?, asset|fontAsset|bytes } descriptor`,
+  );
+}
+
+function validateFontAssetsOptionValue(value) {
+  if (isFontAssetBytesLike(value)) return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      validateFontAssetOptionValue(value[i], `options.fontAssets[${i}]`);
+    }
+    return;
+  }
+  if (typeof Map !== 'undefined' && value instanceof Map) {
+    let index = 0;
+    for (const entry of value.values()) {
+      validateFontAssetOptionValue(entry, `options.fontAssets entry ${index}`);
+      index += 1;
+    }
+    return;
+  }
+  if (isFontAssetObjectLike(value)) {
+    if (value.codePoints !== undefined || value.advances !== undefined || isFontAssetDescriptorLike(value)) {
+      validateFontAssetOptionValue(value, 'options.fontAssets');
+      return;
+    }
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      validateFontAssetOptionValue(value[keys[i]], `options.fontAssets[${JSON.stringify(keys[i])}]`);
+    }
+    return;
+  }
+  throw airWebBootError(
+    CODES.INVALID_OPTIONS,
+    'createAirGameBoot: options.fontAssets must be a family -> asset map, Map, array of FontAssets/FAF1 bytes, or a single FontAsset',
+  );
+}
+
 // `loader.fetchBytes` passes Response-like results through unchanged (global
 // `env.fetch` / native fetch return a Response with `.arrayBuffer()`), while
 // injected `fetchBytes` callers normally return bytes directly. Unwrap
@@ -514,6 +617,28 @@ async function resolveFetchedPrecompiledRules(value, url) {
     payload = await payload.arrayBuffer();
   }
   return normalizePrecompiledRulesOption(payload);
+}
+
+// Same Response-unwrap as `resolveFetchedPrecompiledRules`, but preserves the
+// raw bytes the font-engine will decode (FAF1 validation stays in
+// air-assembly/font-engine.mjs). Returns null when the payload is not bytes.
+async function resolveFetchedFontAssetBytes(value, url) {
+  let payload = value;
+  if (isPrecompiledResponseLike(payload)) {
+    const status = payload.status;
+    if (payload.ok === false || (typeof status === 'number' && Number.isFinite(status) && status >= 400)) {
+      const detail = status !== undefined && status !== null && status !== '' ? ` (${status})` : '';
+      throw new Error(`request failed${detail} for ${url}`);
+    }
+    if (typeof payload.arrayBuffer !== 'function') return null;
+    payload = await payload.arrayBuffer();
+  }
+  if (payload instanceof Uint8Array) return payload;
+  if (typeof ArrayBuffer !== 'undefined' && payload instanceof ArrayBuffer) return new Uint8Array(payload);
+  if (ArrayBuffer.isView(payload)) return new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (typeof SharedArrayBuffer !== 'undefined' && payload instanceof SharedArrayBuffer) return new Uint8Array(payload);
+  if (Array.isArray(payload)) return Uint8Array.from(payload, (byte) => Number(byte) & 0xff);
+  return null;
 }
 
 function validateFactoryInput(input) {
@@ -749,6 +874,63 @@ function validateFactoryInput(input) {
     );
   }
 
+  // FontAsset metrics (Phase F F-2, opt-in): same normalization discipline as
+  // precompiledRules. Byte/object forms forward verbatim to the assembly
+  // (font-engine owns FAF1 decode / canonicalization); URL forms fetch FAF1
+  // bytes through the boot loader in init (fail-closed). The byte and URL
+  // forms of each slot are mutually exclusive; the primary (`fontAsset`)
+  // and multi (`fontAssets`) slots may be combined.
+  let fontAsset = null;
+  if (options.fontAsset !== undefined && options.fontAsset !== null) {
+    validateFontAssetOptionValue(options.fontAsset, 'options.fontAsset');
+    fontAsset = options.fontAsset;
+  }
+  let fontAssets = null;
+  if (options.fontAssets !== undefined && options.fontAssets !== null) {
+    validateFontAssetsOptionValue(options.fontAssets);
+    fontAssets = options.fontAssets;
+  }
+  let fontAssetFamily = null;
+  if (options.fontAssetFamily !== undefined && options.fontAssetFamily !== null) {
+    if (typeof options.fontAssetFamily !== 'string' || options.fontAssetFamily.trim() === '') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.fontAssetFamily must be a non-empty string');
+    }
+    fontAssetFamily = options.fontAssetFamily.trim();
+  }
+  let strictFontAsset = null;
+  if (options.strictFontAsset !== undefined && options.strictFontAsset !== null) {
+    if (typeof options.strictFontAsset !== 'boolean') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.strictFontAsset must be a boolean');
+    }
+    strictFontAsset = options.strictFontAsset;
+  }
+  let fontAssetUrl = null;
+  if (options.fontAssetUrl !== undefined && options.fontAssetUrl !== null) {
+    if (typeof options.fontAssetUrl !== 'string' || options.fontAssetUrl.trim() === '') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.fontAssetUrl must be a non-empty URL/path string');
+    }
+    fontAssetUrl = options.fontAssetUrl.trim();
+  }
+  let fontAssetsUrl = null;
+  if (options.fontAssetsUrl !== undefined && options.fontAssetsUrl !== null) {
+    if (typeof options.fontAssetsUrl !== 'string' || options.fontAssetsUrl.trim() === '') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.fontAssetsUrl must be a non-empty URL/path string');
+    }
+    fontAssetsUrl = options.fontAssetsUrl.trim();
+  }
+  if (fontAsset !== null && fontAssetUrl !== null) {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      'createAirGameBoot: options.fontAsset and options.fontAssetUrl are mutually exclusive',
+    );
+  }
+  if (fontAssets !== null && fontAssetsUrl !== null) {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      'createAirGameBoot: options.fontAssets and options.fontAssetsUrl are mutually exclusive',
+    );
+  }
+
   const composite = options.composite;
   if (composite !== undefined && composite !== null) {
     if (!isObjectLike(composite) || (typeof composite.composite !== 'function' && typeof composite.present !== 'function')) {
@@ -874,6 +1056,12 @@ function validateFactoryInput(input) {
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
     precompiledRulesUrl,
+    fontAsset,
+    fontAssets,
+    fontAssetFamily,
+    strictFontAsset,
+    fontAssetUrl,
+    fontAssetsUrl,
     scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
     audioSpec,
     virtualTime: virtualTime === undefined ? null : virtualTime,
@@ -6500,6 +6688,66 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    // 11c. FontAsset metrics (Phase F F-2, opt-in): explicit byte/object
+    //      values pass through verbatim; `options.fontAssetUrl` /
+    //      `options.fontAssetsUrl` fetch FAF1 bytes through the boot loader
+    //      before the assembly exists. Fail closed: an explicitly requested
+    //      asset that fails to fetch or yields no bytes throws
+    //      `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` instead of silently falling
+    //      back to shaper / guessed metrics. Deep FAF1 validation stays with
+    //      the font-engine (decode errors surface as assembly failures).
+    let resolvedFontAsset = cfg.fontAsset;
+    let resolvedFontAssets = cfg.fontAssets;
+
+    async function fetchFontAssetBytes(url, label) {
+      let fetched;
+      try {
+        fetched = await loader.fetchBytes(url);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          FONT_ASSET_LOAD_FAILED_CODE,
+          `air-web-boot: failed to fetch ${label} from ${url}: ${errorMessage(err)}`,
+          { url, cause: err },
+        );
+      }
+      checkDisposed('font-asset');
+      let bytes;
+      try {
+        bytes = await resolveFetchedFontAssetBytes(fetched, url);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          FONT_ASSET_LOAD_FAILED_CODE,
+          `air-web-boot: failed to load ${label} from ${url}: ${errorMessage(err)}`,
+          { url, cause: err },
+        );
+      }
+      if (bytes === null) {
+        throw airWebBootError(
+          FONT_ASSET_LOAD_FAILED_CODE,
+          `air-web-boot: ${label} fetch from ${url} did not return non-empty bytes`,
+          { url },
+        );
+      }
+      checkDisposed('font-asset');
+      if (bytes.byteLength === 0) {
+        throw airWebBootError(
+          FONT_ASSET_LOAD_FAILED_CODE,
+          `air-web-boot: ${label} fetch from ${url} did not return non-empty bytes`,
+          { url },
+        );
+      }
+      return bytes;
+    }
+
+    if (resolvedFontAsset === null && cfg.fontAssetUrl !== null) {
+      resolvedFontAsset = await fetchFontAssetBytes(cfg.fontAssetUrl, 'font asset');
+    }
+    if (resolvedFontAssets === null && cfg.fontAssetsUrl !== null) {
+      resolvedFontAssets = await fetchFontAssetBytes(cfg.fontAssetsUrl, 'font assets');
+    }
+
     // 12. AIR1 runtime assembly
     const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
     const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
@@ -6919,6 +7167,15 @@ export function createAirGameBoot(input = {}) {
       cancelFrame: QUIET_CANCEL_FRAME,
     };
     if (resolvedPrecompiledRules !== null) assemblyOptions.precompiledRules = resolvedPrecompiledRules;
+    // Phase F F-2: forward FontAsset metrics options verbatim (font-engine
+    // contract). FAF1 bytes fetched from `fontAssetUrl` land in `fontAsset`;
+    // bytes fetched from `fontAssetsUrl` land in `fontAssets` as a single
+    // asset (font-engine accepts a single asset). `fontAssetFamily` /
+    // `strictFontAsset` forward whenever explicitly supplied.
+    if (resolvedFontAsset !== null) assemblyOptions.fontAsset = resolvedFontAsset;
+    if (resolvedFontAssets !== null) assemblyOptions.fontAssets = resolvedFontAssets;
+    if (cfg.fontAssetFamily !== null) assemblyOptions.fontAssetFamily = cfg.fontAssetFamily;
+    if (cfg.strictFontAsset !== null) assemblyOptions.strictFontAsset = cfg.strictFontAsset;
     if (cfg.viewportExplicit) {
       // Plain object viewports stay live across host resizes: air-assembly's
       // resolveViewportOption re-invokes function viewports on every read, so the runtime,
@@ -6958,6 +7215,7 @@ export function createAirGameBoot(input = {}) {
       'rasterizeGlyph', 'rasterizeMissingGlyphs', 'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
       'atlasOptions', 'metricsProvider', 'passThroughUnknownFamily', 'defaultFontSizePx',
+      'fontAsset', 'fontAssets', 'fontAssetFamily', 'strictFontAsset',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
       'maxTextureBytes', 'publishDiagnostics',
     ]) {
