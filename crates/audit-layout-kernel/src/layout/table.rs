@@ -439,21 +439,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        // caption（上）：整表宽的块，排在网格之前。
+        // caption（上）：按自身声明 width/height 作为正常块盒排版（未声明宽时块流默认
+        // 撑满表格内容宽），并以其实际边框盒高推进表格内容起点与总高。
         let mut y = cy;
         let layout_caption = |engine: &mut Self, cap: usize, cap_y: f32| -> f32 {
-            let cap_style = engine.style_of(cap);
             let cap_font = engine.font_size_of(cap, font_size);
-            let cap_padding = engine.padding_edges(cap, &cap_style, cw, cap_font);
-            let cap_border = engine.border_edges(cap, &cap_style, cw, cap_font);
-            let inner_w = (cw - cap_padding.horizontal() - cap_border.horizontal()).max(0.0);
-            let used = if engine.has_inline_content(cap) {
-                engine.inline_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, false, &[])
-            } else {
-                engine.block_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, &[]).0
-            };
-            engine.layout_box(cap, cx, cap_y, cw, ch, cap_font, base, Some((inner_w, None)), &[]);
-            table_sane_length(used + cap_padding.vertical() + cap_border.vertical())
+            let laid = engine.layout_box(cap, cx, cap_y, cw, ch, cap_font, base, None, &[]);
+            table_sane_length(laid.rect[3])
         };
         for cap in &grid.caps_top {
             let h = layout_caption(self, *cap, y);

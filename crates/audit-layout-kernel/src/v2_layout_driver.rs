@@ -3548,4 +3548,57 @@ mod tests {
         let last = lines.last().unwrap();
         assert_close(last.baseline_y - first.baseline_y, (lines.len() - 1) as f32 * 24.75, "line spacing");
     }
+
+    #[test]
+    fn table_caption_uses_own_width_height_and_advances_table_flow() {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, 300.0);
+        let mut table = words();
+        set_display(&mut table, "table");
+        set_width(&mut table, 200.0);
+        let mut caption = words();
+        set_display(&mut caption, "block");
+        set_width(&mut caption, 150.0);
+        set_height(&mut caption, 6.0);
+        let mut row = words();
+        set_display(&mut row, "block");
+        let mut cell_a = words();
+        set_display(&mut cell_a, "table-cell");
+        set_width(&mut cell_a, 100.0);
+        set_height(&mut cell_a, 7.0);
+        let mut cell_b = words();
+        set_display(&mut cell_b, "table-cell");
+        set_width(&mut cell_b, 80.0);
+        set_height(&mut cell_b, 8.0);
+        let session = session_from(
+            vec![root, table, caption, row, cell_a, cell_b],
+            &[
+                plain(-1, 0, 300),
+                plain(0, 1, 301),
+                plain(1, 2, 302),
+                plain(1, 3, 303),
+                plain(3, 4, 304),
+                plain(1, 3, 305),
+                plain(5, 5, 306),
+            ],
+        );
+        let stream = side_stream(&[
+            (2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_CAPTION])]),
+            (3, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])]),
+        ]);
+        let tables = parse_side_tables_words(&stream).unwrap();
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables);
+        let out = run_layout(&mut driver, &session, 600.0, 900.0, &[]);
+        assert_box_close(box_row(&out, 302), [0.0, 0.0, 150.0, 6.0], "caption own width/height");
+        let header = box_row(&out, 304);
+        assert_close(header.y, 6.0, "header cell y below caption");
+        assert_close(header.h, 7.0, "header cell h");
+        let body = box_row(&out, 306);
+        assert_close(body.y, 13.0, "body cell y below header");
+        assert_close(body.h, 8.0, "body cell h");
+        let table_box = box_row(&out, 301);
+        assert_close(table_box.h, 21.0, "table height includes caption + rows");
+    }
 }
