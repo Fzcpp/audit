@@ -1218,11 +1218,58 @@ export class AdvanceCache {
     return count;
   }
 
+  // Extra run-key discriminators (M1268): fontKey alias, size, weight,
+  // style, family and numeric-feature fields change advances at a fixed
+  // fontKeyId, so a run cached without them serves bold/32px widths to
+  // normal/16px queries. Undefined fields stay the legacy wildcard
+  // (undefined) so existing entries keep matching; a present field only
+  // matches an identical stored value. Hostile getters degrade to
+  // undefined (safeGet) instead of escaping.
+  _runDiscriminators(opts) {
+    const disc = {};
+    const fields = [
+      'fontKey', 'fontSizePx', 'fontWeight', 'fontStyle', 'fontFamily',
+      'fontFeatureSettings', 'fontVariantNumeric', 'fontVariant',
+      'fontStretch', 'fontVariationSettings',
+    ];
+    for (let i = 0; i < fields.length; i += 1) {
+      const f = fields[i];
+      const v = safeGet(opts, f);
+      if (v !== undefined) disc[f] = v;
+    }
+    // sizePx aliases fontSizePx in bridge specs; normalize so the two
+    // spellings cannot disagree about the same run.
+    if (disc.fontSizePx === undefined) {
+      const sp = safeGet(opts, 'sizePx');
+      if (sp !== undefined) disc.fontSizePx = sp;
+    }
+    return disc;
+  }
+
+  _runDiscMatches(entry, disc) {
+    const stored = entry.disc;
+    const keys = Object.keys(disc);
+    // A stored entry carrying discriminators the query omits must miss:
+    // the query has not proven it wants that size/weight/features.
+    if (stored) {
+      const sKeys = Object.keys(stored);
+      for (let i = 0; i < sKeys.length; i += 1) {
+        if (disc[sKeys[i]] !== stored[sKeys[i]]) return false;
+      }
+    }
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (!stored || stored[k] !== disc[k]) return false;
+    }
+    return true;
+  }
+
   _normalizeRunArgs(fontKeyIdOrOptions, letterSpacing, metricsRev, value, isSet) {
     if (fontKeyIdOrOptions != null && typeof fontKeyIdOrOptions === 'object') {
       const opts = fontKeyIdOrOptions;
       const fkRaw = safeGet(opts, 'fontKeyId');
-      const fk = fkRaw !== undefined ? fkRaw : this.defaultFontKeyId;
+      const aliasRaw = safeGet(opts, 'fontKey');
+      const fk = fkRaw !== undefined ? fkRaw : (aliasRaw !== undefined ? aliasRaw : this.defaultFontKeyId);
       const lsRaw = safeGet(opts, 'letterSpacing');
       const spRaw = safeGet(opts, 'spacing');
       let spacing = 0;
@@ -1230,14 +1277,14 @@ export class AdvanceCache {
       const mrRaw = safeGet(opts, 'metricsRev');
       const rev = mrRaw !== undefined ? mrRaw : this._boundMetricsRev;
       const val = isSet ? letterSpacing : undefined;
-      return { fontKeyId: fk, spacing, metricsRev: rev, hasExplicitRev: true, value: val };
+      return { fontKeyId: fk, spacing, metricsRev: rev, hasExplicitRev: true, value: val, disc: this._runDiscriminators(opts) };
     }
     const fk = fontKeyIdOrOptions !== undefined && fontKeyIdOrOptions !== null ? fontKeyIdOrOptions : this.defaultFontKeyId;
     let spacing = 0;
     try { spacing = Number(letterSpacing || 0) || 0; } catch { spacing = 0; }
     const hasExplicitRev = metricsRev !== undefined && metricsRev !== null;
     const rev = hasExplicitRev ? metricsRev : this._boundMetricsRev;
-    return { fontKeyId: fk, spacing, metricsRev: rev, hasExplicitRev, value: isSet ? value : undefined };
+    return { fontKeyId: fk, spacing, metricsRev: rev, hasExplicitRev, value: isSet ? value : undefined, disc: {} };
   }
 
   getRun(text, fontKeyIdOrOptions, letterSpacing, metricsRev) {
@@ -1250,7 +1297,7 @@ export class AdvanceCache {
     if (bucket) {
       for (let i = 0; i < bucket.length; i += 1) {
         const entry = bucket[i];
-        if (entry.spacing === args.spacing && entry.metricsRev === args.metricsRev) {
+        if (entry.spacing === args.spacing && entry.metricsRev === args.metricsRev && this._runDiscMatches(entry, args.disc)) {
           lruTouch(this._runOrder, entry);
           this._stats.hits += 1;
           this._stats.runHits += 1;
@@ -1295,7 +1342,7 @@ export class AdvanceCache {
     if (bucket) {
       for (let i = 0; i < bucket.length; i += 1) {
         const entry = bucket[i];
-        if (entry.spacing === args.spacing && entry.metricsRev === args.metricsRev) {
+        if (entry.spacing === args.spacing && entry.metricsRev === args.metricsRev && this._runDiscMatches(entry, args.disc)) {
           entry.value = storedValue;
           lruTouch(this._runOrder, entry);
           return true;
@@ -1310,6 +1357,7 @@ export class AdvanceCache {
       fontKeyId: args.fontKeyId,
       spacing: args.spacing,
       metricsRev: args.metricsRev,
+      disc: args.disc,
       value: storedValue,
     };
     bucket.push(entry);

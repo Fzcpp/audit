@@ -72,9 +72,9 @@ export function quantizeSizeBucketPx(sizePx, quantum = 0.5) {
 
 export function makeGlyphAtlasKey(fontKeyId, codePoint, sizeBucketPx = 0, subkey = '') {
   const cpValue = safeNumber(codePoint);
-  const cpSegment = Number.isFinite(cpValue)
-    ? String(cpValue === 0 ? 0 : cpValue)
-    : escapeKeySegment(safeString(codePoint));
+  const cpSegment = typeof codePoint === 'string'
+    ? `s:${escapeKeySegment(codePoint)}`
+    : (Number.isFinite(cpValue) ? String(cpValue === 0 ? 0 : cpValue) : escapeKeySegment(safeString(codePoint)));
   const bucketValue = safeNumber(sizeBucketPx);
   const bucketSegment = Number.isFinite(bucketValue) ? String(bucketValue === 0 ? 0 : bucketValue) : '0';
   return `${escapeKeySegment(safeString(fontKeyId))}|${cpSegment}|${bucketSegment}|${escapeKeySegment(normalizeSubkey(subkey))}`;
@@ -144,6 +144,22 @@ function normalizeSubkey(value) {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
   return '';
+}
+
+function normalizeFontKeyId(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed !== '' && String(Number(trimmed)) === trimmed) return Number(trimmed);
+    return value;
+  }
+  if (typeof value === 'number') return value === 0 ? 0 : value;
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'bigint') {
+    const text = String(value);
+    return String(Number(text)) === text ? Number(text) : text;
+  }
+  return String(value);
 }
 
 function escapeKeySegment(text) {
@@ -317,7 +333,7 @@ export class GlyphAtlasTable {
     this.atlasWidth = finiteOr(Number(options.atlasWidth !== undefined ? options.atlasWidth : options.texWidth), this.atlasPageSize);
     this.atlasHeight = finiteOr(Number(options.atlasHeight !== undefined ? options.atlasHeight : options.texHeight), this.atlasPageSize);
     this.sizeQuantumPx = finiteOr(Number(options.sizeQuantumPx), 0.5);
-    this.defaultFontKeyId = options.fontKeyId !== undefined ? options.fontKeyId : 0;
+    this.defaultFontKeyId = normalizeFontKeyId(options.fontKeyId !== undefined ? options.fontKeyId : 0);
     this.overflowMode = options.overflowMode || (options.autoPageSwitch === false ? 'overflow' : 'switch-page');
     this.glyphSource = options.glyphSource || null;
 
@@ -394,26 +410,39 @@ export class GlyphAtlasTable {
 
   _parseLookupArgs(a, b, c, d) {
     if (a != null && typeof a === 'object') {
-      const fk = a.fontKeyId !== undefined ? a.fontKeyId : this.defaultFontKeyId;
+      const fk = normalizeFontKeyId(a.fontKeyId !== undefined ? a.fontKeyId : this.defaultFontKeyId);
       let cp = a.codePoint !== undefined ? a.codePoint : (a.cp !== undefined ? a.cp : (a.ch !== undefined ? a.ch : a.glyphId));
       const hasGlyphKeyOnly = a.glyphKey !== undefined && a.codePoint === undefined && a.cp === undefined && a.ch === undefined && a.glyphId === undefined;
-      const keyCp = hasGlyphKeyOnly ? a.glyphKey : normalizeCodePointOrKey(cp);
+      let keyCp = hasGlyphKeyOnly ? a.glyphKey : normalizeCodePointOrKey(cp);
       const bucket = a.sizeBucketPx !== undefined ? normalizeBucket(a.sizeBucketPx) : (a.sizeBucket !== undefined ? normalizeBucket(a.sizeBucket) : (a.fontSizePx !== undefined ? this.sizeBucketOf(a.fontSizePx) : this._bucketOfValue(b)));
       const subkey = a.subkey !== undefined ? normalizeSubkey(a.subkey) : normalizeSubkey(a.variantKey || '');
-      return [fk, keyCp, bucket, subkey, a.atlasPage];
+      const rawStringCp = hasGlyphKeyOnly
+        ? (typeof a.glyphKey === 'string' ? a.glyphKey : null)
+        : (typeof cp === 'string' ? cp : null);
+      if (!hasGlyphKeyOnly && typeof keyCp === 'number' && rawStringCp !== null && rawStringCp.length > 0 && !(rawStringCp.codePointAt(0) > 0xffff && rawStringCp.length === 2)) {
+        keyCp = rawStringCp;
+      }
+      return [fk, keyCp, bucket, subkey, a.atlasPage, rawStringCp];
     }
     if (b === undefined && (typeof a === 'number' || typeof a === 'string')) {
-      const cp = normalizeCodePointOrKey(a);
-      return [this.defaultFontKeyId, cp, this._bucketOfValue(c), normalizeSubkey(d), undefined];
+      let cp = normalizeCodePointOrKey(a);
+      const raw = typeof a === 'string' ? a : null;
+      if (typeof cp === 'number' && raw !== null && raw.length > 0 && !(raw.codePointAt(0) > 0xffff && raw.length === 2)) cp = raw;
+      return [this.defaultFontKeyId, cp, this._bucketOfValue(c), normalizeSubkey(d), undefined, raw];
     }
-    const fk = a !== undefined ? a : this.defaultFontKeyId;
-    const keyCp = normalizeCodePointOrKey(b);
+    const fk = normalizeFontKeyId(a !== undefined ? a : this.defaultFontKeyId);
+    let keyCp = normalizeCodePointOrKey(b);
     const bucket = this._bucketOfValue(c);
     const subkey = normalizeSubkey(d);
-    return [fk, keyCp, bucket, subkey, undefined];
+    const rawStringCp = typeof b === 'string' ? b : null;
+    if (typeof keyCp === 'number' && rawStringCp !== null && rawStringCp.length > 0 && !(rawStringCp.codePointAt(0) > 0xffff && rawStringCp.length === 2)) {
+      keyCp = rawStringCp;
+    }
+    return [fk, keyCp, bucket, subkey, undefined, rawStringCp];
   }
 
   _bucketMapFor(fontKeyId, keyCp, create) {
+    fontKeyId = normalizeFontKeyId(fontKeyId);
     let byCp = this._index.get(fontKeyId);
     if (!byCp) {
       if (!create) return null;
@@ -429,6 +458,8 @@ export class GlyphAtlasTable {
   }
 
   _findRecord(fontKeyId, keyCp, bucket, subkey) {
+    fontKeyId = normalizeFontKeyId(fontKeyId);
+    keyCp = typeof keyCp === 'number' ? normalizeCodePointOrKey(keyCp) : keyCp;
     if (subkey) {
       let byFont = this._subkeyIndex.get(subkey);
       if (!byFont) return null;
@@ -443,6 +474,7 @@ export class GlyphAtlasTable {
   }
 
   _insertRecord(keyCp, bucket, subkey, record) {
+    keyCp = typeof keyCp === 'number' ? normalizeCodePointOrKey(keyCp) : keyCp;
     if (subkey) {
       let byFont = this._subkeyIndex.get(subkey);
       if (!byFont) { byFont = new Map(); this._subkeyIndex.set(subkey, byFont); }
@@ -456,8 +488,29 @@ export class GlyphAtlasTable {
       byBucket.set(bucket, record);
     }
     if (record.glyphKey !== undefined && record.glyphKey !== null) {
-      this._glyphKeyIndex.set(String(record.glyphKey), record);
+      const glyphKey = String(record.glyphKey);
+      let byFont = this._glyphKeyIndex.get(glyphKey);
+      if (!byFont || typeof byFont.get !== 'function' || typeof byFont.set !== 'function') {
+        byFont = new Map();
+        this._glyphKeyIndex.set(glyphKey, byFont);
+      }
+      const fontId = normalizeFontKeyId(record.fontKeyId);
+      let byBucket = byFont.get(fontId);
+      if (!byBucket || typeof byBucket.get !== 'function') { byBucket = new Map(); byFont.set(fontId, byBucket); }
+      let bySubkey = byBucket.get(record.sizeBucketPx);
+      if (!bySubkey || typeof bySubkey.get !== 'function') { bySubkey = new Map(); byBucket.set(record.sizeBucketPx, bySubkey); }
+      bySubkey.set(record.subkey || '', record);
     }
+  }
+
+  _glyphKeyLookup(glyphKey, fontKeyId, bucket, subkey) {
+    const byFont = this._glyphKeyIndex.get(glyphKey);
+    if (!byFont || typeof byFont.get !== 'function') return null;
+    const byBucket = byFont.get(normalizeFontKeyId(fontKeyId));
+    if (!byBucket || typeof byBucket.get !== 'function') return null;
+    const bySubkey = byBucket.get(bucket);
+    if (!bySubkey || typeof bySubkey.get !== 'function') return null;
+    return bySubkey.get(subkey || '') || null;
   }
 
   _fillResult(ok, status, code, record, requestedPage, actualPage, overflow, pageSwitched, fromPage) {
@@ -482,15 +535,25 @@ export class GlyphAtlasTable {
   }
 
   lookup(a, b, c, d) {
-    const [fk, keyCp, bucket, subkey, pageFilter] = this._parseLookupArgs(a, b, c, d);
+    const [fk, keyCp, bucket, subkey, pageFilter, rawStringCp] = this._parseLookupArgs(a, b, c, d);
     const rec = this._findRecord(fk, keyCp, bucket, subkey);
     if (rec) {
       if (pageFilter !== undefined && rec.atlasPage !== pageFilter) return null;
+      if (typeof keyCp === 'string' && rec.glyphId !== keyCp && rec.glyphId !== rawStringCp) return null;
       return rec;
     }
     if (subkey === '' && typeof keyCp === 'string') {
-      const byGlyph = this._glyphKeyIndex.get(keyCp);
+      const byGlyph = this._glyphKeyLookup(keyCp, fk, bucket, '');
       if (byGlyph && (pageFilter === undefined || byGlyph.atlasPage === pageFilter)) return byGlyph;
+    }
+    if (typeof rawStringCp === 'string' && rawStringCp.length > 0) {
+      const byGlyph = this._glyphKeyLookup(rawStringCp, fk, bucket, subkey);
+      if (byGlyph && (pageFilter === undefined || byGlyph.atlasPage === pageFilter)) return byGlyph;
+      const numCp = normalizeCodePointOrKey(rawStringCp);
+      if (typeof numCp === 'number' && numCp !== keyCp && Array.from(rawStringCp).length === 1) {
+        const numRec = this._findRecord(fk, numCp, bucket, subkey);
+        if (numRec && (pageFilter === undefined || numRec.atlasPage === pageFilter)) return numRec;
+      }
     }
     return null;
   }
@@ -582,6 +645,7 @@ export class GlyphAtlasTable {
       if (input.key !== undefined && typeof input.key === 'string') {
         const parsed = this._parseKeyString(input.key);
         rawCp = input.codePoint !== undefined ? input.codePoint : parsed.cp;
+        if (input.codePoint === undefined && parsed.isAliasCp && glyphKey === undefined) glyphKey = parsed.cp;
         if (input.fontKeyId === undefined) fk = parsed.fk;
         if (input.sizeBucketPx === undefined) bucket = parsed.bucket;
         if (input.subkey === undefined && parsed.subkey !== '') subkey = parsed.subkey;
@@ -632,9 +696,13 @@ export class GlyphAtlasTable {
 
     bucket = normalizeBucket(bucket);
     subkey = normalizeSubkey(subkey);
-    const keyCp = glyphKey !== undefined && glyphKey !== null && (rawCp === undefined || typeof normalizeCodePointOrKey(rawCp) === 'string')
+    fk = normalizeFontKeyId(fk);
+    let keyCp = glyphKey !== undefined && glyphKey !== null && (rawCp === undefined || typeof normalizeCodePointOrKey(rawCp) === 'string')
       ? glyphKey
       : normalizeCodePointOrKey(rawCp);
+    if (glyphKey !== undefined && glyphKey !== null && typeof keyCp === 'number' && typeof rawCp === 'string' && rawCp.length > 0 && !(rawCp.codePointAt(0) > 0xffff && rawCp.length === 2)) {
+      keyCp = rawCp;
+    }
     const cpForLookup = keyCp;
 
     const existing = subkey === '' ? this._findRecord(fk, cpForLookup, bucket, '') : this._findRecord(fk, cpForLookup, bucket, subkey);
@@ -693,10 +761,11 @@ export class GlyphAtlasTable {
     }
 
     const cpNorm = normalizeCp(rawCp);
-    const codePointValue = cpNorm >= 0 ? cpNorm : (typeof keyCp === 'number' ? normalizeSurrogate(keyCp) : 0);
+    const canonicalCpForKey = typeof keyCp === 'number' ? normalizeCodePointOrKey(keyCp) : keyCp;
+    const codePointValue = cpNorm >= 0 ? cpNorm : (typeof canonicalCpForKey === 'number' ? normalizeSurrogate(canonicalCpForKey) : 0);
     const advanceFromTable = this._lookupAdvanceOnly(fk, codePointValue);
     const record = {
-      key: makeGlyphAtlasKey(fk, keyCp, bucket, subkey),
+      key: makeGlyphAtlasKey(fk, canonicalCpForKey, bucket, subkey),
       index: this._records.length,
       slotIndex: 0,
       glyphIndex: 0,
@@ -707,7 +776,7 @@ export class GlyphAtlasTable {
       sizeBucketPx: bucket,
       subkey,
       glyphKey: glyphKey !== undefined ? glyphKey : codePointValue,
-      glyphId: keyCp,
+      glyphId: canonicalCpForKey,
       atlasPage: page,
       page,
       texLayer: page,
@@ -889,9 +958,11 @@ export class GlyphAtlasTable {
     const fkPart = parts.length >= 1 ? unescapeKeySegment(parts[0]) : '';
     const cpPart = parts.length >= 2 ? unescapeKeySegment(parts[1]) : '';
     const cpNumber = safeNumber(cpPart);
+    const isAliasCp = cpPart.startsWith('s:');
     return {
       fk: parts.length >= 3 && /^-?\d+(\.\d+)?$/.test(fkPart) ? Number(fkPart) : fkPart,
-      cp: Number.isFinite(cpNumber) ? cpNumber : (parts.length >= 2 ? cpPart : 0),
+      cp: isAliasCp ? cpPart.slice(2) : (Number.isFinite(cpNumber) && String(cpNumber) === cpPart ? cpNumber : (parts.length >= 2 ? cpPart : 0)),
+      isAliasCp,
       bucket: parts.length >= 3 ? normalizeBucket(unescapeKeySegment(parts[2])) : 0,
       subkey: parts.length >= 4 ? normalizeSubkey(unescapeKeySegment(parts.slice(3).join('|'))) : '',
     };
@@ -899,6 +970,7 @@ export class GlyphAtlasTable {
 
   _lookupAdvanceOnly(fontKeyId, cp) {
     if (typeof cp !== 'number') return undefined;
+    fontKeyId = normalizeFontKeyId(fontKeyId);
     const byFont = this._advanceMap.get(fontKeyId);
     if (byFont && byFont.has(cp)) return byFont.get(cp);
     if (byFont && fontKeyId !== this.defaultFontKeyId && this._advanceMap.get(this.defaultFontKeyId)?.has(cp)) {
@@ -916,6 +988,7 @@ export class GlyphAtlasTable {
       value = codePoint;
       fk = this.defaultFontKeyId;
     }
+    fk = normalizeFontKeyId(fk);
     const normCp = normalizeCp(cp);
     const num = Number(value);
     if (normCp < 0 || !Number.isFinite(num)) return false;
@@ -1107,6 +1180,7 @@ export class GlyphAtlasTable {
   }
 
   _setKernPair(fk, left, right, value) {
+    fk = normalizeFontKeyId(fk);
     const l = normalizeCp(left);
     const r = normalizeCp(right);
     if (l < 0 || r < 0 || !Number.isFinite(value)) return false;
@@ -1125,6 +1199,7 @@ export class GlyphAtlasTable {
       l = b;
       r = c;
     }
+    fk = normalizeFontKeyId(fk);
     const ln = normalizeCp(l);
     const rn = normalizeCp(r);
     if (ln < 0 || rn < 0) return 0;

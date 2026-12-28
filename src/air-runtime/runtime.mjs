@@ -679,10 +679,31 @@ function looksLikeTextNode(node) {
   return node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE';
 }
 
+// Reads a text node's live content across virtual/DOM shapes. The layout engine's own
+// text reader accepts textContent/data/nodeValue/text, so paint must read the same
+// current string those fields carry (a data-only text node used to measure in layout
+// but paint empty, and a mutated field must never leave a stale cached string behind).
+function nodeTextContent(node) {
+  if (!node || typeof node !== 'object') return '';
+  try {
+    if (typeof node.textContent === 'string') return node.textContent;
+  } catch (_textContentError) { /* fall through to the next text field */ }
+  try {
+    if (typeof node.data === 'string') return node.data;
+  } catch (_dataError) { /* fall through to the next text field */ }
+  try {
+    if (typeof node.nodeValue === 'string') return node.nodeValue;
+  } catch (_nodeValueError) { /* fall through to the next text field */ }
+  try {
+    if (typeof node.text === 'string') return node.text;
+  } catch (_textError) { /* unreadable text field: treat as empty */ }
+  return '';
+}
+
 function measureTextProvider(measureText) {
   return function provideMeasuredRun(node, ctx) {
     if (!node || typeof node !== 'object') return null;
-    const text = typeof node.textContent === 'string' ? node.textContent : '';
+    const text = nodeTextContent(node);
     if (!text) return null;
     const measured = measureText(text, ctx.style, ctx) || {};
     const width = finiteOr(measured.width !== undefined ? measured.width : measured.w, 0);
@@ -2271,7 +2292,7 @@ export function createAirRuntime(deps) {
     const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
     const familyList = parseFontFamilyList(family);
     const options = {
-      text: typeof node.textContent === 'string' ? node.textContent : '',
+      text: nodeTextContent(node),
       font: { ...(fontBase || {}), family, familyList, sizePx: fontSize, weight, style: faceStyle },
       letterSpacing: finiteOr(style.letterSpacing, 0),
       lineHeightPx: lineHeight > 0 ? lineHeight : fontSize * 1.2,
@@ -2489,7 +2510,7 @@ export function createAirRuntime(deps) {
         : finiteOr(result.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
       const text = typeof result.visualText === 'string'
         ? result.visualText
-        : (typeof result.text === 'string' ? result.text : (typeof node.textContent === 'string' ? node.textContent : ''));
+        : (typeof result.text === 'string' ? result.text : nodeTextContent(node));
       return { runs: [{ text, rect: [originX, originY, width > 0 ? width : 1, height > 0 ? height : 1], glyphs: quads }] };
     }
     // No emitGlyphQuads/valid atlas: buildRenderPlan converts `{ lines }` into positioned runs only when
@@ -2572,6 +2593,10 @@ export function createAirRuntime(deps) {
   let renderOnlyFrames = 0;
   // node -> merged DIRTY mask; null is the absorbing full-invalidation sentinel (bare VNode / unmasked record).
   const dirtyNodes = new Map();
+  // M1275: text node -> text content at the last successful frame (WeakMap keeps detached
+  // nodes collectable). Compared at frame entry so a text-content change invalidates
+  // layout/glyph paint even when no dirty record was queued for it.
+  let textContentSnapshot = new WeakMap();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let layoutMap = null;
   // M874: adopted sticky side-band (node -> normalized meta) from the latest
@@ -2787,9 +2812,66 @@ export function createAirRuntime(deps) {
     return { accepted: true, scheduled: Boolean(scheduled) };
   }
 
+  // M1275: flat [node, text, node, text, ...] snapshot over every laid-out text node.
+  // Bounded/cycle-safe like layoutBoxes()'s subtree walk.
+  function scanTextContents() {
+    const entries = [];
+    if (!root || typeof root !== 'object') return entries;
+    const seen = new Set();
+    const stack = [root];
+    let guard = 0;
+    while (stack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const node = stack.pop();
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
+      if (looksLikeTextNode(node)) {
+        entries.push(node, nodeTextContent(node));
+        continue;
+      }
+      const children = childNodesOf(node);
+      if (children) {
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    return entries;
+  }
+
+  function commitTextContents(entries) {
+    const next = new WeakMap();
+    for (let i = 0; i + 1 < entries.length; i += 2) next.set(entries[i], entries[i + 1]);
+    textContentSnapshot = next;
+  }
+
+  // M1275: text content participates in the frame's dirty/memoization check. When a
+  // frame enters with no pending style/layout dirty work (clean or render-only frame),
+  // compare each text node against the last successful frame's snapshot; changed nodes
+  // are promoted to unmasked dirty records (full-invalidation sentinel, same as
+  // `handleDirty`'s bare node) so layout re-runs with the changed text node as its
+  // dirty hint and layout caches keyed on style/rect cannot serve stale glyph runs,
+  // widths or centered x. Unchanged text nodes (and unrelated branches) add nothing,
+  // so the clean-frame shortcut and paint-only render-only path stay intact.
+  function promoteChangedTextNodes(frameTextEntries) {
+    if (!hasRenderedOnce || fullResolve || styleDirty || layoutDirty) return;
+    let changed = false;
+    for (let i = 0; i + 1 < frameTextEntries.length; i += 2) {
+      const node = frameTextEntries[i];
+      const text = frameTextEntries[i + 1];
+      if (textContentSnapshot.get(node) === text) continue;
+      changed = true;
+      if (!dirtyNodes.has(node)) dirtyNodes.set(node, null);
+    }
+    if (changed) {
+      styleDirty = true;
+      layoutDirty = true;
+    }
+  }
+
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
+    const frameTextEntries = scanTextContents();
+    promoteChangedTextNodes(frameTextEntries);
     if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
       // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
       // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
@@ -3329,6 +3411,7 @@ export function createAirRuntime(deps) {
       layoutDirty = false;
       if (renderOnlyGeneration === frameRenderOnlyGeneration) renderOnlyDirty = false;
       dirtyNodes.clear();
+      commitTextContents(frameTextEntries);
       phase = 'publish';
       diagnostics.publish();
       return {
@@ -3429,6 +3512,7 @@ export function createAirRuntime(deps) {
     layoutDirty = false;
     renderOnlyDirty = false;
     dirtyNodes.clear();
+    textContentSnapshot = new WeakMap();
     // M874: clear sticky side-band / scroll feed on unmount so a re-init
     // starts from a clean static paint.
     stickyMetaMap = null;

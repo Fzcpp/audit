@@ -10,6 +10,9 @@
  *     (quoted strings, CSS escapes, unquoted multi-word names, whitespace/comma errors).
  *     In resolveChain, only quoted names are literal family names; unquoted names (escaped
  *     or not) resolve generic keywords on the decoded string (CSS Fonts 4 §2.1/§2.1.1).
+ *     CSS-wide keywords (inherit / initial / unset / revert / revert-layer) are never family
+ *     names: an unquoted token decoding to one (case-insensitively, escapes decoded) is
+ *     rejected with INVALID_CSS_VALUE wherever it appears, quoted spellings stay literal.
  *   - resolveGenericFamily(name): map CSS generic family keywords (serif, sans-serif, monospace,
  *     system-ui, ui-*, math, emoji, fangsong) to concrete Windows family names. A host stack can
  *     override this default map per instance via the `genericFamilies` option of createFontStack
@@ -440,15 +443,21 @@ export function resolveGenericFamily(name) {
 /* CSS font-family list parser                                                */
 /* -------------------------------------------------------------------------- */
 
+const CSS_WIDE_FONT_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+
 /**
  * Parse a CSS font-family declaration value into an ordered array of family names.
  *
  * Quoted family names (single or double quotes) keep their inner characters, including spaces
  * and commas; CSS escapes (\26, \ ", \\ and escaped line continuations) are decoded. Unquoted
  * family names are sequences of CSS identifiers separated by whitespace and normalized to a
- * single space. Invalid input (non-string, empty list, empty/trailing/double comma, unterminated
- * or empty string, stray characters, unquoted leading digit or punctuation) throws
- * FontStackError with code AIR_FONT_STACK_INVALID_CSS_VALUE.
+ * single space. An unquoted name decoding (case-insensitively, CSS escapes decoded) to a
+ * CSS-wide keyword (inherit / initial / unset / revert / revert-layer) is rejected: those
+ * keywords apply to the whole declaration, never to a single family in a list, while quoted
+ * spellings such as "inherit" stay literal family names. Invalid input (non-string, empty
+ * list, empty/trailing/double comma, unterminated or empty string, stray characters,
+ * unquoted leading digit or punctuation) throws FontStackError with code
+ * AIR_FONT_STACK_INVALID_CSS_VALUE.
  *
  * @param {string} cssValue
  * @returns {string[]}
@@ -583,8 +592,12 @@ function parseFontFamilyListInternal(cssValue) {
       parts.push(scanUnquotedToken());
     }
     if (parts.length === 0) fail('empty font family name', familyStart);
+    const joined = parts.join(' ');
+    if (parts.length === 1 && CSS_WIDE_FONT_KEYWORDS.has(joined.toLowerCase())) {
+      fail(`CSS-wide keyword '${joined}' is not a font family name`, familyStart);
+    }
     familyKinds.push('unquoted');
-    return parts.join(' ');
+    return joined;
   }
 
   function parseFamily() {

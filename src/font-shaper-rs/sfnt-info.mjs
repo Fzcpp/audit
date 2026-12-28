@@ -78,21 +78,69 @@ function asciiTag(tagNumber) {
   );
 }
 
+function findTableLenient(bytes, sfntOffset, tagText) {
+  // Optional tables (cmap/name/hmtx): an out-of-bounds directory record is
+  // "absent", never a reason to discard the whole face.
+  try {
+    return findTable(bytes, sfntOffset, tagText);
+  } catch {
+    return null;
+  }
+}
+
 function findTable(bytes, sfntOffset, tagText) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const numTables = view.getUint16(sfntOffset + 4, false);
+  const claimed = view.getUint16(sfntOffset + 4, false);
   const wanted = asciiTagFromText(tagText);
+  // Search only records that fit inside the buffer, never the header's
+  // claimed count: an overclaimed numTables must not push the walk into a
+  // RangeError once every real record has been scanned (and garbage bytes
+  // past the directory must never be mistaken for records). Overflow-safe:
+  // JS doubles keep these magnitudes exact, but use subtraction form so the
+  // comparisons stay correct for any claimed/length combination.
+  const available = Math.max(0, Math.floor((bytes.byteLength - (sfntOffset + 12)) / 16));
+  const numTables = Math.min(claimed, available);
   for (let i = 0; i < numTables; i += 1) {
     const rec = sfntOffset + 12 + i * 16;
-    if (rec + 16 > bytes.byteLength) throw new RangeError('sfnt table directory out of bounds');
     if (tagAt(bytes, rec) === wanted) {
       const offset = view.getUint32(rec + 8, false);
       const length = view.getUint32(rec + 12, false);
-      if (offset + length > bytes.byteLength) throw new RangeError(`sfnt table ${tagText} out of bounds`);
+      if (length > bytes.byteLength - offset) throw new RangeError(`sfnt table ${tagText} out of bounds`);
       return { offset, length };
     }
   }
   return null;
+}
+
+function readHmtxAdvances(bytes, view, hmtxTable, numberOfHMetrics, glyphCount) {
+  // Per the sfnt spec every metric field is big-endian. The hmtx table holds
+  // `numberOfHMetrics` (advanceWidth u16, lsb i16) pairs followed by left
+  // side bearings for the remaining glyphs; the LAST advance pair repeats
+  // for glyphs at/after numberOfHMetrics. Only advances inside both the
+  // declared hmtx length and the physical buffer are exposed — a truncated
+  // hmtx yields a shorter advance list (never garbage from neighbouring
+  // tables), and glyphs past the returned list have no honest advance.
+  if (!hmtxTable) return [];
+  const { offset, length } = hmtxTable;
+  const wanted = glyphCount;
+  const advances = [];
+  if (wanted <= 0) return advances;
+  // Whole pairs that fit the declared length, within the buffer.
+  const fitPairs = Math.min(
+    Math.floor(length / 4),
+    Math.floor(Math.max(0, bytes.byteLength - offset) / 4),
+    numberOfHMetrics,
+  );
+  for (let gid = 0; gid < Math.min(wanted, fitPairs); gid += 1) {
+    advances.push(view.getUint16(offset + gid * 4, false));
+  }
+  // Glyphs beyond the long-metric array share the last advance a valid
+  // pair can carry, but only when that pair lies inside the table.
+  if (advances.length > 0 && advances.length < wanted) {
+    const last = advances[advances.length - 1];
+    while (advances.length < wanted) advances.push(last);
+  }
+  return advances;
 }
 
 function asciiTagFromText(text) {
@@ -204,6 +252,11 @@ export function readSfntFaceInfo(fontBytes, faceIndex = 0) {
   if (sfntOffset < 0) return null;
   try {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // The claimed directory must fit the buffer before ANY record is
+    // trusted: an overclaimed numTables is a corrupt header, not a search
+    // limit. (findTable still clamps its walk defensively.)
+    const claimedTables = view.getUint16(sfntOffset + 4, false);
+    if (claimedTables * 16 > bytes.byteLength - (sfntOffset + 12)) return null;
     const head = findTable(bytes, sfntOffset, 'head');
     const hhea = findTable(bytes, sfntOffset, 'hhea');
     const maxp = findTable(bytes, sfntOffset, 'maxp');
@@ -215,10 +268,17 @@ export function readSfntFaceInfo(fontBytes, faceIndex = 0) {
     const lineGapUnits = view.getInt16(hhea.offset + 8, false);
     const numberOfHMetrics = view.getUint16(hhea.offset + 34, false);
     const glyphCount = view.getUint16(maxp.offset + 4, false);
-    const cmap = findTable(bytes, sfntOffset, 'cmap');
+    // cmap/name are optional: a directory record pointing out of bounds is
+    // treated as absent (format 0 / no family) instead of discarding face
+    // metrics that are themselves fully in bounds. The required trio above
+    // still fails the face (via findTable's RangeError -> null, or the
+    // length guards below).
+    const cmap = findTableLenient(bytes, sfntOffset, 'cmap');
     const sub = cmap ? pickCmapSubtable(cmap.offset, cmap.length, view, bytes) : null;
-    const nameTable = findTable(bytes, sfntOffset, 'name');
+    const nameTable = findTableLenient(bytes, sfntOffset, 'name');
     const familyName = readFamilyFromName(bytes, nameTable);
+    const hmtx = findTableLenient(bytes, sfntOffset, 'hmtx');
+    const advances = readHmtxAdvances(bytes, view, hmtx, numberOfHMetrics, glyphCount);
     return {
       faceIndex: normalizeFaceIndex(faceIndex),
       unitsPerEm,
@@ -227,6 +287,7 @@ export function readSfntFaceInfo(fontBytes, faceIndex = 0) {
       lineGapUnits,
       numberOfHMetrics,
       glyphCount,
+      advances,
       familyName,
       cmapFormat: sub ? sub.format : 0,
       _cmapOffset: sub ? sub.offset : -1,

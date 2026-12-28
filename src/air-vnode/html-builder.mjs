@@ -38,28 +38,35 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
   const headNodes = [];
   const bodyNodes = [];
 
-  const appendWrapper = (wrapper) => {
-    if (isHtmlWrapper(wrapper, 'head')) {
-      mergeMissingAttrs(docHead, wrapper);
-      for (const c of [...wrapper.childNodes]) headNodes.push(c);
-      return true;
+  // Iterative depth-first walk (explicit stack) so pathological wrapper
+  // nesting (<body><body>... thousands deep) expands without call-stack
+  // overflow. Pushing children in reverse preserves encounter order:
+  // wrapper attributes merge first-wins in document order and non-wrapper
+  // nodes land in their sink in the same order the recursive walk used.
+  const stack = [];
+  for (let i = topNodes.length - 1; i >= 0; i -= 1) {
+    stack.push({ node: topNodes[i], sink: bodyNodes });
+  }
+  while (stack.length > 0) {
+    const { node: c, sink } = stack.pop();
+    let target = null;
+    if (isHtmlWrapper(c, 'html')) {
+      mergeMissingAttrs(docHtml, c);
+      target = sink;
+    } else if (isHtmlWrapper(c, 'head')) {
+      mergeMissingAttrs(docHead, c);
+      target = headNodes;
+    } else if (isHtmlWrapper(c, 'body')) {
+      mergeMissingAttrs(docBody, c);
+      target = bodyNodes;
     }
-    if (isHtmlWrapper(wrapper, 'body')) {
-      mergeMissingAttrs(docBody, wrapper);
-      for (const c of [...wrapper.childNodes]) bodyNodes.push(c);
-      return true;
-    }
-    return false;
-  };
-
-  for (const n of topNodes) {
-    if (isHtmlWrapper(n, 'html')) {
-      mergeMissingAttrs(docHtml, n);
-      for (const c of [...n.childNodes]) {
-        if (!appendWrapper(c)) bodyNodes.push(c);
+    if (target === null) {
+      sink.push(c);
+    } else {
+      const kids = [...c.childNodes];
+      for (let i = kids.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: kids[i], sink: target });
       }
-    } else if (!appendWrapper(n)) {
-      bodyNodes.push(n);
     }
   }
 

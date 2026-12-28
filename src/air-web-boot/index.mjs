@@ -17,6 +17,7 @@ export {
 export { createAirGameBoot, AIR_WEB_BOOT_MODES, DEFAULT_MEDIA_GATE_TIMEOUT_MS } from './boot.mjs';
 export { createBootClock, createFrameQueue, createBootPlatform, createFrameLoop } from './platform.mjs';
 export {
+  createDocumentImageElement,
   createDocumentImageLoader,
   createSvgImageDecoder,
   decodeDataUrl,

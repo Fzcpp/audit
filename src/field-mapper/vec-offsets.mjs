@@ -1,4 +1,11 @@
 // Re-export every named byte-offset constant (V_* / T_* / M_* / TS_*) from vec-layout.mjs.
+// Aliases below intentionally share slots (documented in vec-layout.mjs):
+// V_PRIM/V_PRIM_MODE == V_PRIM_PARAM and V_GRADIENT_ROW == V_PARAM_ROW are
+// single f32 scalars, V_BORDER_COLOR == V_COLOR / V_BORDER_WIDTHS == V_INSETS
+// / V_RADII == V_R01 / V_VALUE == V_AUX0 are vec4-row aliases, and
+// V_PROGRESS/V_SCALE_X == V_MAT_LINEAR reinterpret the matrix row base.
+// Distinct (non-alias) fields never overlap; widths live in vec-layout.mjs
+// VEC_FIELDS/TEX_FIELDS (16 B rows) plus the scalar/vec2 tiling there.
 export {
   V_RECT,
   V_MAT_LINEAR,

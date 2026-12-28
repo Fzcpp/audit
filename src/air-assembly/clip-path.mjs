@@ -123,6 +123,22 @@
  *     inset rects with elliptical rounded corners, circles and ellipses.
  *     Boundary points count as inside; invalid shapes/points return false.
  *   - `resolveClipPathString(text, box, ctx)` -> parse + resolve in one go.
+ *   - `ctx.vars` (`{ '--cut': '12px' }` or a `Map`) substitutes `var()`
+ *     references in the declaration before parsing/resolving, so a game
+ *     declaration written against a custom property (boxhead
+ *     `calc(100% - var(--cut))`, bare `var(--cut)` points) resolves against
+ *     the named value, with `var(--x, fallback)` using the fallback when the
+ *     property is absent. An unresolvable `var()` (absent without fallback,
+ *     cyclic, non-length) fails closed to `null` — never guessed geometry.
+ *   - `clip-path: inherit` (string form, `{ type: 'inherit' }` record, or
+ *     `{ type: 'keyword', value: 'inherit' }`) resolves through parent clip
+ *     metadata instead of collapsing to `none`: `ctx.parentClipPath` (a
+ *     symbolic record, possibly itself an inherit chain) re-resolves against
+ *     the child's own box, and `ctx.parentResolvedClipPath` (already-concrete
+ *     px geometry) passes through cloned. Without parent metadata inherit
+ *     fails closed to `null`. `attachResolvedClipPath` also reads
+ *     non-enumerable `parentClipPath` / `parentResolvedClipPath` stamps on
+ *     the extras record (mirroring `clipReferenceInsets`).
  *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
@@ -132,6 +148,7 @@ import {
   parseClipPath as parseStyleClipPath,
   parseLength,
   resolveLength,
+  resolveVars,
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
@@ -287,6 +304,218 @@ function resolveReferenceBox(clipPath, borderBox, ctx) {
   return insetBox(borderBox, combined);
 }
 
+// --- var() substitution + inherit resolution (M1259) -----------------------
+//
+// Game declarations routinely carry custom properties inside clip-path
+// (boxhead: `calc(100% - var(--cut))` and bare `var(--cut)` points, with
+// `--cut` declared on the same element). The style resolver substitutes
+// var() before parsing its own records, but this layer's string entry points
+// (`parseBasicClipPath` / `resolveClipPathString`) and hand-built symbolic
+// records can still carry raw var() references. `ctx.vars` supplies the map:
+// a plain object `{ '--cut': '12px' }` or a `Map`. Substitution goes through
+// air-style's `resolveVars` (fallbacks, nesting depth cap, cycle detection);
+// anything it cannot resolve fails closed to null rather than guessing.
+
+function readVarsMap(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null;
+  const res = safeGet(ctx, 'vars');
+  if (!res.ok || res.value === undefined || res.value === null) return null;
+  return res.value;
+}
+
+function varsLookup(vars) {
+  if (!vars || typeof vars !== 'object') return null;
+  const isMap = typeof vars.get === 'function'
+    && typeof vars.has === 'function'
+    && Object.prototype.toString.call(vars) === '[object Map]';
+  if (isMap) {
+    return (name) => {
+      try {
+        return vars.has(name) ? vars.get(name) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+  }
+  // Plain object (or record-like): only string values count as definitions;
+  // a non-string value is simply undefined, so a var() with a fallback still
+  // resolves and one without fails closed.
+  return (name) => {
+    const got = safeGet(vars, name);
+    return got.ok && typeof got.value === 'string' ? got.value : undefined;
+  };
+}
+
+// Substitute var() references in `text` per `ctx.vars`. Returns the
+// substituted text, or null when a var() cannot resolve. Text without var()
+// passes through untouched even when no vars map is supplied.
+function substituteClipVars(text, ctx) {
+  if (typeof text !== 'string') return null;
+  if (!/(?:^|[^A-Za-z0-9_-])var\s*\(/i.test(text)) return text;
+  const lookup = varsLookup(readVarsMap(ctx));
+  // No vars map: fallbacks still resolve (an absent property uses its
+  // fallback), a var() without one fails closed via resolveVars -> null.
+  try {
+    return resolveVars(text, lookup || (() => undefined));
+  } catch {
+    return null;
+  }
+}
+
+// Substitute var() references inside a calc()/clamp()/min()/max() expression
+// carried by a symbolic length record. Returns null when unresolvable (the
+// caller then fails the whole shape closed).
+function substituteExpressionVars(expression, ctx) {
+  if (typeof expression !== 'string') return null;
+  return substituteClipVars(expression, ctx);
+}
+
+// `clip-path: inherit` arrives in three shapes depending on the producer:
+// the declaration string `'inherit'` (assembly recovery path), a structured
+// `{ type: 'inherit' }` record, or a keyword record. All three mean "copy
+// the parent clip" — never `none`. Returns 'inherit' for those, else null.
+function clipPathKeyword(clipPath) {
+  if (typeof clipPath !== 'string') return null;
+  const low = clipPath.trim().toLowerCase();
+  return low === 'inherit' || low === 'none' ? low : null;
+}
+
+function isInheritClipPath(clipPath) {
+  if (typeof clipPath === 'string') return clipPathKeyword(clipPath) === 'inherit';
+  if (!clipPath || typeof clipPath !== 'object' || Array.isArray(clipPath)) return false;
+  const type = safeGet(clipPath, 'type');
+  if (!type.ok || typeof type.value !== 'string') return false;
+  if (type.value.trim().toLowerCase() === 'inherit') return true;
+  if (type.value.trim().toLowerCase() !== 'keyword') return false;
+  const value = safeGet(clipPath, 'value');
+  return value.ok && typeof value.value === 'string' && value.value.trim().toLowerCase() === 'inherit';
+}
+
+// Clone already-resolved px geometry for the inherit pass-through. The shape
+// is validated by re-reading its finite coordinates (polygon points / inset
+// rect+round / circle / ellipse center+radii); anything malformed, hostile
+// (throwing getters), or oversized fails closed to null. The clone is a plain
+// record with only the canonical fields, so no caller mutation leaks back.
+function cloneResolvedClipShape(shape) {
+  try {
+    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+    const typeRes = safeGet(shape, 'type');
+    if (!typeRes.ok || typeof typeRes.value !== 'string') return null;
+    if (typeRes.value === 'polygon') {
+      const pointsRes = safeGet(shape, 'points');
+      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
+      const count = safeLength(pointsRes.value);
+      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
+      const fillRes = safeGet(shape, 'fillRule');
+      const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
+      const points = [];
+      for (let i = 0; i < count; i += 1) {
+        const entry = safeGet(pointsRes.value, i);
+        if (!entry.ok) return null;
+        const pt = readFinitePoint(entry.value);
+        if (pt === null) return null;
+        points.push(pt);
+      }
+      return { type: 'polygon', fillRule, points };
+    }
+    if (typeRes.value === 'inset') {
+      const rectRes = safeGet(shape, 'rect');
+      if (!rectRes.ok) return null;
+      const rect = readResolvedRect(rectRes.value);
+      if (rect === null || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+        || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
+      let round = null;
+      const roundRes = safeGet(shape, 'round');
+      if (!roundRes.ok) return null;
+      if (roundRes.value !== undefined && roundRes.value !== null) {
+        const horizontal = readRoundQuad(roundRes.value, 'horizontal');
+        if (horizontal === null) return null;
+        const vertical = readRoundQuad(roundRes.value, 'vertical');
+        round = { horizontal, vertical };
+      }
+      return { type: 'inset', rect, round };
+    }
+    if (typeRes.value === 'circle') {
+      const centerRes = safeGet(shape, 'center');
+      const radiusRes = safeGet(shape, 'radius');
+      if (!centerRes.ok || !radiusRes.ok) return null;
+      const center = readFinitePoint(centerRes.value);
+      const radius = finiteNumber(radiusRes.value);
+      if (center === null || radius === null || radius < 0) return null;
+      return { type: 'circle', center, radius };
+    }
+    if (typeRes.value === 'ellipse') {
+      const centerRes = safeGet(shape, 'center');
+      const rxRes = safeGet(shape, 'radiusX');
+      const ryRes = safeGet(shape, 'radiusY');
+      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return null;
+      const center = readFinitePoint(centerRes.value);
+      const radiusX = finiteNumber(rxRes.value);
+      const radiusY = finiteNumber(ryRes.value);
+      if (center === null || radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
+      return { type: 'ellipse', center, radiusX, radiusY };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Resolve an inherit clip through parent metadata. `parentClipPath` (symbolic)
+// re-resolves against the child's box (percentages/calc use the child's
+// reference box, per CSS: the shape is copied, lengths resolve locally);
+// chains (`{ type: 'inherit', parentClipPath }` or a ctx-level parent that is
+// itself inherit) walk down with a visited-set cycle guard. A
+// `parentResolvedClipPath` (concrete px) passes through cloned when no
+// symbolic parent is present. Returns null when no metadata resolves.
+function resolveInheritedClipPath(ctx, box, depth, seen) {
+  const visited = seen || new Set();
+  let current = ctx;
+  let hops = 0;
+  while (current && typeof current === 'object') {
+    if (visited.has(current)) return null;
+    visited.add(current);
+    hops += 1;
+    if (hops > 16) return null;
+    const parentRes = safeGet(current, 'parentClipPath');
+    if (!parentRes.ok) return null;
+    const parent = parentRes.value;
+    if (parent !== undefined && parent !== null) {
+      if (isInheritClipPath(parent) && typeof parent === 'object') {
+        // Chain: follow the parent record's own parentClipPath target. A
+        // bare inherit record with no target falls through to the
+        // resolved-geometry metadata on this ctx, else fails closed.
+        if (visited.has(parent)) return null;
+        const inner = safeGet(parent, 'parentClipPath');
+        if (!inner.ok) return null;
+        if (inner.value !== undefined && inner.value !== null) {
+          visited.add(parent);
+          current = { ...current, parentClipPath: inner.value };
+          continue;
+        }
+      } else if (typeof parent === 'string') {
+        // String parent: 'none' or unparseable -> no clip; a shape string
+        // parses (with var substitution) and resolves on the child box.
+        if (clipPathKeyword(parent) === 'none') return null;
+        const parsedParent = parseBasicClipPath(parent, current);
+        if (parsedParent === null) return null;
+        return resolveClipPathForBox(parsedParent, box, current);
+      } else if (typeof parent === 'object' && !Array.isArray(parent)) {
+        return resolveClipPathForBox(parent, box, current);
+      } else {
+        return null;
+      }
+    }
+    const resolvedParent = safeGet(current, 'parentResolvedClipPath');
+    if (!resolvedParent.ok) return null;
+    if (resolvedParent.value !== undefined && resolvedParent.value !== null) {
+      return cloneResolvedClipShape(resolvedParent.value);
+    }
+    return null;
+  }
+  return null;
+}
+
 // Resolve one structured clip length to px on one axis. `axisBase` is the
 // percentage base for that axis (box width for x, box height for y, and for
 // circle radii the CSS diagonal formula). Returns null when unresolvable.
@@ -303,7 +532,16 @@ function resolveClipLengthPx(length, axisBase, ctx) {
   // `parseClipPath` keeps calc()/clamp()/min()/max() symbolic: unit 'calc'
   // carries the source in `expression` (value stays 0), so forward it or
   // resolveLength would evaluate an empty expression and fail closed.
-  const expression = unit.value === 'calc' ? safeGet(length, 'expression') : null;
+  // A var() inside the expression (hand-built record, unresolved at parse
+  // time) substitutes through ctx.vars here; unresolvable fails closed.
+  let expressionText = null;
+  if (unit.value === 'calc') {
+    const expression = safeGet(length, 'expression');
+    if (!expression.ok || typeof expression.value !== 'string') return null;
+    expressionText = substituteExpressionVars(expression.value, ctx);
+    if (expressionText === null) return null;
+  }
+  const expression = expressionText === null ? null : { ok: true, value: expressionText };
   const resolved = resolveLength(
     {
       type: 'length',
@@ -722,6 +960,21 @@ function resolveEllipse(clipPath, box, ctx) {
  */
 export function resolveClipPathForBox(clipPath, box, ctx = {}) {
   try {
+    // `clip-path: inherit` (string form or inherit/keyword record) copies
+    // the parent clip: resolve through ctx parent metadata against this
+    // element's own box instead of collapsing to null (`none`).
+    const keyword = typeof clipPath === 'string' ? clipPathKeyword(clipPath) : null;
+    if (keyword === 'none') return null;
+    if (keyword === 'inherit' || isInheritClipPath(clipPath)) {
+      const normalizedForInherit = normalizeBox(box);
+      if (normalizedForInherit === null) return null;
+      const inheritCtx = ctx && typeof ctx === 'object' ? ctx : {};
+      const inherited = resolveInheritedClipPath(inheritCtx, normalizedForInherit, 0, new Set());
+      if (inherited !== null) {
+        try { inheritCtx.refBoxUsed = normalizedForInherit; } catch { /* probe stays empty */ }
+      }
+      return inherited;
+    }
     if (!clipPath || typeof clipPath !== 'object' || Array.isArray(clipPath)) return null;
     const normalizedBox = normalizeBox(box);
     if (normalizedBox === null) return null;
@@ -744,6 +997,13 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
       viewport,
       referenceBox: refBoxRaw.ok ? refBoxRaw.value : undefined,
       referenceInsets: insetsRaw.ok ? insetsRaw.value : undefined,
+      // Copied through (not evaluated here) so nested resolve calls made by
+      // the inherit/var helpers see the same caller context.
+      vars: safeGet(context, 'vars').ok ? safeGet(context, 'vars').value : undefined,
+      parentClipPath: safeGet(context, 'parentClipPath').ok
+        ? safeGet(context, 'parentClipPath').value : undefined,
+      parentResolvedClipPath: safeGet(context, 'parentResolvedClipPath').ok
+        ? safeGet(context, 'parentResolvedClipPath').value : undefined,
       refBoxUsed: null,
     };
     const type = safeGet(clipPath, 'type');
@@ -801,13 +1061,30 @@ function resolveClipPathWithRefBox(clipPath, box, ctx) {
 export function attachResolvedClipPath(extras, box, ctx = {}) {
   if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return extras;
   const clipPath = safeGet(extras, 'clipPath');
-  if (!clipPath.ok || !clipPath.value || typeof clipPath.value !== 'object') return extras;
+  // Object records and the string form (`clipPath: 'inherit'`,
+  // `clipPath: 'polygon(...)'`) all resolve; a missing/empty declaration
+  // (null, '', number, boolean) leaves the record unchanged.
+  if (!clipPath.ok) return extras;
+  if (!clipPath.value || (typeof clipPath.value !== 'object' && typeof clipPath.value !== 'string')) {
+    return extras;
+  }
+  if (typeof clipPath.value === 'string' && clipPath.value.trim() === '') return extras;
   const context = ctx && typeof ctx === 'object' ? ctx : {};
   const effectiveCtx = { ...context };
   if (effectiveCtx.referenceInsets === undefined) {
     const stamped = safeGet(extras, 'clipReferenceInsets');
     if (stamped.ok && stamped.value && typeof stamped.value === 'object') {
       effectiveCtx.referenceInsets = stamped.value;
+    }
+  }
+  // Parent clip metadata may ride on the extras record itself as
+  // non-enumerable stamps (mirroring clipReferenceInsets); ctx wins.
+  for (const stampKey of ['parentClipPath', 'parentResolvedClipPath']) {
+    if (effectiveCtx[stampKey] === undefined) {
+      const stamped = safeGet(extras, stampKey);
+      if (stamped.ok && stamped.value !== undefined && stamped.value !== null) {
+        effectiveCtx[stampKey] = stamped.value;
+      }
     }
   }
   const { resolved, refBoxUsed } = resolveClipPathWithRefBox(clipPath.value, box, effectiveCtx);
@@ -1036,13 +1313,20 @@ function parseFunctionToken(text) {
  * `refBox`). Returns `null` for `none`, `url(...)`, `path(...)` and any
  * malformed declaration. Never throws.
  *
+ * `var()` references substitute through `ctx.vars` before parsing (see the
+ * module header): with no vars context a var()-bearing declaration stays
+ * unparseable, exactly as before.
+ *
  * @param {*} text declaration string
+ * @param {object} [ctx] `{ vars }` custom-property map for var() substitution
  * @returns {object|null} symbolic record for `resolveClipPathForBox`
  */
-export function parseBasicClipPath(text) {
+export function parseBasicClipPath(text, ctx = {}) {
   try {
     if (typeof text !== 'string') return null;
-    let rest = text.trim();
+    const substituted = substituteClipVars(text, ctx && typeof ctx === 'object' ? ctx : {});
+    if (substituted === null) return null;
+    let rest = substituted.trim();
     if (!rest) return null;
     let refBox = null;
     const tokens = splitValueTokens(rest);
@@ -1080,7 +1364,11 @@ export function parseBasicClipPath(text) {
  */
 export function resolveClipPathString(text, box, ctx = {}) {
   try {
-    const record = parseBasicClipPath(text);
+    // `inherit` has no shape of its own: resolve through parent metadata.
+    if (typeof text === 'string' && clipPathKeyword(text) === 'inherit') {
+      return resolveClipPathForBox({ type: 'inherit' }, box, ctx);
+    }
+    const record = parseBasicClipPath(text, ctx);
     if (record === null) return null;
     return resolveClipPathForBox(record, box, ctx);
   } catch {

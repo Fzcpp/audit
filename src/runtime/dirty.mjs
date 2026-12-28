@@ -12,7 +12,7 @@ export const DIRTY_CHANNELS = Object.freeze({
 });
 
 function assertChannel(channel) {
-  if (!Number.isInteger(channel) || channel <= 0 || (channel & ~DIRTY_ALL) !== 0) {
+  if (!Number.isInteger(channel) || channel <= 0 || channel > DIRTY_ALL) {
     throw new RangeError(`DirtyTracker: unsupported channel mask ${channel}`);
   }
 }
@@ -127,15 +127,17 @@ function mergeTwoSortedDisjoint(left, right) {
 }
 
 export class DirtyTracker {
-  constructor() {
+  constructor(parent = null) {
     this.flags = 0;
     this.fieldRanges = [];
     this.counts = { layout: 0, geom: 0, field: 0 };
+    this.parent = null;
     this._mergedCache = [];
     this._cachedRawCount = 0;
     this._cachedRawArray = this.fieldRanges;
     this._mergeWorkCount = 0;
     this._mergeBatchCount = 0;
+    if (parent !== null && parent !== undefined) this.setParent(parent);
   }
 
   get mergeWorkTotal() {
@@ -146,12 +148,70 @@ export class DirtyTracker {
     return this._mergeBatchCount;
   }
 
-  mark(channel) {
-    assertChannel(channel);
+  // Upward propagation carries dirty channel flags and field-mark counts
+  // only: field byte ranges stay local to the mutating tracker because their
+  // offsets are relative to that tracker's instance block.
+  setParent(parent) {
+    if (parent === null || parent === undefined) {
+      this.parent = null;
+      return this;
+    }
+    if (!(parent instanceof DirtyTracker)) {
+      throw new TypeError('DirtyTracker.setParent: parent must be a DirtyTracker or null');
+    }
+    if (parent === this) {
+      throw new RangeError('DirtyTracker.setParent: parent cycle detected');
+    }
+    let cursor = parent;
+    while (cursor) {
+      if (cursor === this) {
+        throw new RangeError('DirtyTracker.setParent: parent cycle detected');
+      }
+      cursor = cursor.parent;
+    }
+    this.parent = parent;
+    if (this.flags !== 0) {
+      cursor = parent;
+      while (cursor) {
+        cursor._absorbDirtyFlags(this.flags);
+        cursor = cursor.parent;
+      }
+    }
+    return this;
+  }
+
+  _absorbDirtyFlags(channel) {
     this.flags |= channel;
     if ((channel & DIRTY_LAYOUT) !== 0) this.counts.layout += 1;
     if ((channel & DIRTY_GEOM) !== 0) this.counts.geom += 1;
     if ((channel & DIRTY_FIELD) !== 0) this.counts.field += 1;
+  }
+
+  _absorbFieldDirty(hasRange) {
+    this.flags |= DIRTY_FIELD;
+    if (hasRange) this.counts.field += 1;
+  }
+
+  _propagateMark(channel) {
+    let ancestor = this.parent;
+    while (ancestor) {
+      ancestor._absorbDirtyFlags(channel);
+      ancestor = ancestor.parent;
+    }
+  }
+
+  _propagateFieldDirty(hasRange) {
+    let ancestor = this.parent;
+    while (ancestor) {
+      ancestor._absorbFieldDirty(hasRange);
+      ancestor = ancestor.parent;
+    }
+  }
+
+  mark(channel) {
+    assertChannel(channel);
+    this._absorbDirtyFlags(channel);
+    if (this.parent !== null) this._propagateMark(channel);
     return this.flags;
   }
 
@@ -174,11 +234,12 @@ export class DirtyTracker {
     if (!Number.isInteger(end) || end < start) {
       throw new RangeError(`DirtyTracker.addFieldRange: invalid range [${start}, ${end})`);
     }
-    this.flags |= DIRTY_FIELD;
-    if (end > start) {
+    const hasRange = end > start;
+    this._absorbFieldDirty(hasRange);
+    if (hasRange) {
       this.fieldRanges.push([start, end]);
-      this.counts.field += 1;
     }
+    if (this.parent !== null) this._propagateFieldDirty(hasRange);
     return this;
   }
 
@@ -334,6 +395,6 @@ export class DirtyTracker {
   }
 }
 
-export function createDirtyTracker() {
-  return new DirtyTracker();
+export function createDirtyTracker(parent = null) {
+  return new DirtyTracker(parent);
 }

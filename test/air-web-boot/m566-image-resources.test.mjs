@@ -460,7 +460,7 @@ test('boot: img load event fires after deferred fetch resolves and cached decode
   }
 });
 
-test('boot: failed image fetch fires error, keeps the image incomplete, and counts failures without failing boot', async () => {
+test('boot: failed image fetch fires error, settles the broken image complete, and counts failures without failing boot', async () => {
   const gate = deferred();
   const html = '<html><body><img id="pic" src="missing.png"><script>listeners</script></body></html>';
   const evaluator = createRecordingEvaluator({
@@ -482,7 +482,9 @@ test('boot: failed image fetch fires error, keeps the image incomplete, and coun
     await flushAsync(12);
     assert.deepEqual(boot.window.__events, ['error']);
     const img = boot.doc.getElementById('pic');
-    assert.equal(img.complete, false);
+    // WHATWG HTML img `complete`: a broken image after a fetch error reports
+    // complete === true with naturalWidth === 0 (M1290); false only while loading.
+    assert.equal(img.complete, true);
     assert.equal(img.naturalWidth, 0);
     assert.equal(boot.resourceMap.has('missing.png'), false);
     const rendered = boot.render(16);

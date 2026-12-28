@@ -23,6 +23,13 @@
 //   Repainted order inside one batch follows the canonical sort, so pixel output is unchanged.
 // - Opt-in opts.cullZeroArea (default off): drops non-barrier items whose normalized rect has
 //   zero width or height (zero paint area). Items without rects stay; barriers pass through.
+// - zIndex applies only to positioned items (CSS 2.1 §9.9.1): non-positioned items keep
+//   tree paint order regardless of zIndex/zClass. String zClass 'positive'/'negative' are
+//   the canonical +-1 classes (scene-builder maps them to zIndex 1/-1), so they order among
+//   positioned siblings exactly like numeric zIndex 1/-1.
+// - Hidden paint suppression: visible===false, visibility 'hidden'/'collapse',
+//   opacity===0 and display 'none' all drop the item from the plan (counted in hiddenCount),
+//   matching visibility.mjs cull reason 'hidden'. visibility:'visible' / opacity>0 items paint.
 
 import {
   normalizeBatchKey,
@@ -80,6 +87,20 @@ function normalizeOrderPath(value, label, fallbackIndex = 0) {
     out.push(part);
   }
   return Object.freeze(out);
+}
+
+// A lone numeric zIndex is a CSS-literal value: CSS 2.1 §9.9.1 applies z-index only to
+// positioned elements, so on a non-positioned item it is inert (tree order decides).
+// Items carrying zClass (alone, or paired with the zIndex scene-builder derives from it)
+// use zClass as the engine's resolved stacking-phase label (negative fills paint in the
+// negative phase inside their host), so those keep their phase value untouched.
+function effectiveZInfo(raw, label) {
+  const info = normalizeZInfo(raw, label);
+  if (raw.positioned === true) return info;
+  const hasZIndex = raw.zIndex !== undefined && raw.zIndex !== null;
+  const hasZClass = raw.zClass !== undefined && raw.zClass !== null;
+  if (hasZIndex && !hasZClass) return { ...info, zValue: 0, zClass: 'zero' };
+  return info;
 }
 
 function normalizeZInfo(raw, label) {
@@ -360,7 +381,7 @@ function normalizeEntry(raw, index, ctx) {
   const numericOrderPath = typeof raw.orderPath === 'number'
     ? requireFiniteNumber(raw.orderPath, `items[${index}].orderPath`) : null;
   const orderPath = normalizeOrderPath(raw.orderPath, `items[${index}].orderPath`, index);
-  const zInfo = normalizeZInfo(raw, `items[${index}]`);
+  const zInfo = effectiveZInfo(raw, `items[${index}]`);
   const subOrder = raw.subOrder === undefined ? 0 : requireFiniteNumber(raw.subOrder, `items[${index}].subOrder`);
   const groupChain = normalizeGroupChain(raw.renderGroupChain, `items[${index}].renderGroupChain`);
   const passIsland = normalizePassIsland(raw.passIsland);
@@ -625,7 +646,7 @@ function prepareSortMetadata(entries) {
       let zKey = 0;
       if (phase === 1) zKey = desc ? desc.zValue : 0;
       else if (phase === 4 && desc && !specialNodePaths.has(prefixKey)
-        && (desc.zSource === 'zIndex' || desc.zSource === 'zClassNumeric')) zKey = desc.zValue;
+        && (desc.zSource === 'zIndex' || desc.zSource === 'zClassNumeric' || desc.zSource === 'zClassString')) zKey = desc.zValue;
       sortKey.push(phase, zKey, prefix[depth]);
     }
     sortKey.push(entry.isTextPass ? 2 : 0);
@@ -685,7 +706,7 @@ export function compareDrawItems(a, b) {
     const id = raw.id !== undefined ? normalizeId(raw.id, `compareDrawItems[${index}].id`) : 0;
     const positioned = raw.positioned === undefined ? false : requireBoolean(raw.positioned, `compareDrawItems[${index}].positioned`);
     const orderPath = normalizeOrderPath(raw.orderPath, `compareDrawItems[${index}].orderPath`, 0);
-    const zInfo = normalizeZInfo(raw, `compareDrawItems[${index}]`);
+    const zInfo = effectiveZInfo(raw, `compareDrawItems[${index}]`);
     const subOrder = raw.subOrder === undefined ? 0 : requireFiniteNumber(raw.subOrder, `compareDrawItems[${index}].subOrder`);
     const explicitSeq = raw.dfsIndex !== undefined ? requireFiniteNumber(raw.dfsIndex, 'dfsIndex')
       : (raw.localOrder !== undefined ? requireFiniteNumber(raw.localOrder, 'localOrder') : null);
@@ -920,6 +941,33 @@ function isReorderEligible(entry) {
     && !(entry.islandChain && entry.islandChain.length > 0);
 }
 
+// Hidden paint suppression shared with visibility.mjs ('hidden' reason):
+// visible===false, visibility 'hidden'/'collapse', opacity===0, display 'none'.
+// Reads fail closed as TypeError (hostile getters never leak raw coercion errors).
+function isItemHiddenForPaint(raw, index) {
+  let visibleValue;
+  let visibilityValue;
+  let opacityValue;
+  let displayValue;
+  try {
+    visibleValue = raw.visible;
+    visibilityValue = raw.visibility;
+    opacityValue = raw.opacity;
+    displayValue = raw.display;
+  } catch (err) {
+    throw failClosedTypeError(err, `items[${index}]`);
+  }
+  if (visibleValue !== undefined) requireBoolean(visibleValue, `items[${index}].visible`);
+  if (visibleValue === false) return true;
+  if (typeof visibilityValue === 'string') {
+    const v = visibilityValue.trim().toLowerCase();
+    if (v === 'hidden' || v === 'collapse') return true;
+  }
+  if (typeof opacityValue === 'number' && Number.isFinite(opacityValue) && opacityValue === 0) return true;
+  if (typeof displayValue === 'string' && displayValue.trim().toLowerCase() === 'none') return true;
+  return false;
+}
+
 export function buildDrawPlan(items, opts = {}) {
   if (!Array.isArray(items)) throw new TypeError('buildDrawPlan: items must be an array');
   if (!opts || typeof opts !== 'object') throw new TypeError('buildDrawPlan: opts must be an object');
@@ -952,14 +1000,7 @@ export function buildDrawPlan(items, opts = {}) {
       throw failClosedTypeError(err, `buildDrawPlan: items[${i}]`);
     }
     if (!raw || typeof raw !== 'object') throw new TypeError(`buildDrawPlan: items[${i}] must be an object`);
-    let visibleValue;
-    try {
-      visibleValue = raw.visible;
-    } catch (err) {
-      throw failClosedTypeError(err, `items[${i}].visible`);
-    }
-    if (visibleValue !== undefined) requireBoolean(visibleValue, `items[${i}].visible`);
-    if (visibleValue === false) {
+    if (isItemHiddenForPaint(raw, i)) {
       hiddenCount += 1;
       continue;
     }

@@ -7,6 +7,8 @@
  * - 输入兼容四类布局输出：air-layout 的 `{ x, y, w, h, clipRect? }`、air-platform hit-test 的
  *   `{ x, y, width, height, clipRect? }`、DOMRect 风格 `{ left, top, width, height }` 以及 `[x, y, w, h]`。
  * - 半开区间包含判定：`x >= rx && x < rx + width && y >= ry && y < ry + height`；零宽/零高永不命中。
+ * - 合法输入的 `-0` 分量归一化为 `+0`；右/下边缘溢出为非有限值的矩形视为非法
+ *   （`normalizeRect` 返回 null、`rectContainsPoint` 返回 false、`intersectRects` 返回 null）。
  */
 
 /**
@@ -26,8 +28,14 @@ function firstFinite(...values) {
   return null;
 }
 
+function canonZero(n) {
+  return n === 0 ? 0 : n;
+}
+
 /**
  * 把多种矩形输入形态归一化为 `{ x, y, width, height }`；非法或负宽高返回 null。
+ * 右/下边缘（`x + width` / `y + height`，edge-only 形态即 `right` / `bottom`）
+ * 溢出为非有限值时同样返回 null；合法结果的 `-0` 分量归一化为 `+0`。
  * @param {any} raw
  * @returns {{ x: number, y: number, width: number, height: number }|null}
  */
@@ -41,7 +49,8 @@ export function normalizeRect(raw) {
     const height = firstFinite(raw[3]);
     if (x === null || y === null || width === null || height === null) return null;
     if (width < 0 || height < 0) return null;
-    return { x, y, width, height };
+    if (!Number.isFinite(x + width) || !Number.isFinite(y + height)) return null;
+    return { x: canonZero(x), y: canonZero(y), width: canonZero(width), height: canonZero(height) };
   }
   const left = firstFinite(raw.left);
   const top = firstFinite(raw.top);
@@ -58,7 +67,8 @@ export function normalizeRect(raw) {
   const x = left !== null ? left : (rawX !== null ? rawX : (right !== null ? right - width : null));
   const y = top !== null ? top : (rawY !== null ? rawY : (bottom !== null ? bottom - height : null));
   if (x === null || y === null) return null;
-  return { x, y, width, height };
+  if (!Number.isFinite(x + width) || !Number.isFinite(y + height)) return null;
+  return { x: canonZero(x), y: canonZero(y), width: canonZero(width), height: canonZero(height) };
 }
 
 /**
@@ -81,17 +91,28 @@ export function normalizeLayoutBox(raw) {
 }
 
 /**
- * 半开区间矩形包含判定。
+ * 半开区间矩形包含判定：左/上闭，右/下开（`left <= x < right`、`top <= y < bottom`）。
+ * 零宽/零高矩形永不命中；矩形分量或点坐标非有限 number、负宽高、右/下边缘
+ * 溢出为非有限值时返回 false。宽高与点坐标均按原始浮点值比较、不做取整。
  * @param {{ x: number, y: number, width: number, height: number }|null} rect
  * @param {number} px
  * @param {number} py
  * @returns {boolean}
  */
 export function rectContainsPoint(rect, px, py) {
-  if (!rect) return false;
+  if (!rect || typeof rect !== 'object') return false;
   if (typeof px !== 'number' || !Number.isFinite(px)) return false;
   if (typeof py !== 'number' || !Number.isFinite(py)) return false;
-  return px >= rect.x && px < rect.x + rect.width && py >= rect.y && py < rect.y + rect.height;
+  const rx = finiteNumber(rect.x);
+  const ry = finiteNumber(rect.y);
+  const rw = finiteNumber(rect.width);
+  const rh = finiteNumber(rect.height);
+  if (rx === null || ry === null || rw === null || rh === null) return false;
+  if (rw < 0 || rh < 0) return false;
+  const right = rx + rw;
+  const bottom = ry + rh;
+  if (!Number.isFinite(right) || !Number.isFinite(bottom)) return false;
+  return px >= rx && px < right && py >= ry && py < bottom;
 }
 
 /**
@@ -198,20 +219,31 @@ export function clientToDocumentPoint(x, y, scroll) {
 
 /**
  * 裁剪矩形交集；任一方为 null 返回另一方；无正面积交集返回 null。
- * @param {{ x: number, y: number, width: number, height: number }|null} a
- * @param {{ x: number, y: number, width: number, height: number }|null} b
+ * 双方先经 `normalizeRect` 同口径校验：接收对象或 `[x, y, w, h]` 四元组；
+ * 任一方非法（非有限分量、负宽高、边缘溢出）返回 null。单方为 null 时，
+ * 合法的另一方按原引用返回（沿用既存契约，调用方不得依赖其身份做相等
+ * 比较之外的事）；另一方非法则返回 null。边缘相接（交集宽或高为 0）无
+ * 正面积，返回 null。
+ * @param {{ x: number, y: number, width: number, height: number }|number[]|null} a
+ * @param {{ x: number, y: number, width: number, height: number }|number[]|null} b
  */
 export function intersectRects(a, b) {
-  if (!a) return b || null;
-  if (!b) return a;
-  const left = Math.max(a.x, b.x);
-  const top = Math.max(a.y, b.y);
-  const right = Math.min(a.x + a.width, b.x + b.width);
-  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  const aAbsent = a === null || a === undefined;
+  const bAbsent = b === null || b === undefined;
+  if (aAbsent && bAbsent) return null;
+  if (aAbsent) return normalizeRect(b) ? b : null;
+  if (bAbsent) return normalizeRect(a) ? a : null;
+  const na = normalizeRect(a);
+  const nb = normalizeRect(b);
+  if (!na || !nb) return null;
+  const left = Math.max(na.x, nb.x);
+  const top = Math.max(na.y, nb.y);
+  const right = Math.min(na.x + na.width, nb.x + nb.width);
+  const bottom = Math.min(na.y + na.height, nb.y + nb.height);
   const width = right - left;
   const height = bottom - top;
-  if (!(width > 0) || !(height > 0)) return null;
-  return { x: left, y: top, width, height };
+  if (!(width > 0) || !(height > 0) || !Number.isFinite(width) || !Number.isFinite(height)) return null;
+  return { x: canonZero(left), y: canonZero(top), width, height };
 }
 
 /**

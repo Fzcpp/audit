@@ -8,6 +8,15 @@
  *   loadScript, fetchBytes, or an injected fetch; UTF-8 bytes decoded in pure JS,
  *   Response-like results supported with non-ok failures rejected, relative URLs
  *   resolved against the document <base href> / virtual location).
+ * - External classic scripts are deduped per runScripts call by resolved URL:
+ *   duplicate <script src> elements share one loader invocation and one
+ *   evaluation (load/evaluation failures are cached for the run and replayed
+ *   per element); each element still settles its own entry and fires its own
+ *   load/error event. Inline scripts and URLs differing in query string are
+ *   distinct. Each external script element fires a non-bubbling `load` event
+ *   only after successful evaluation, or an `error` event (once) when loading
+ *   fails; evaluation failures report through the window only and fire
+ *   neither element event.
  * - Module scripts (type="module") defer until after every non-deferred classic
  *   script, then run in document order among the deferred queue. External classic
  *   scripts with a `defer` attribute join the same deferred queue in document
@@ -563,6 +572,23 @@ export function createScriptRunner(context) {
     let failed = 0;
     let skipped = 0;
     let stopped = false;
+
+    // Per-run external-classic dedup by resolved URL. A duplicate element
+    // joins the first element's load/evaluation outcome instead of invoking
+    // the loader (and evaluating) again; the outcome is replayed per element
+    // so every entry still settles and every element fires its own event.
+    const classicScriptCache = new Map();
+
+    function dispatchScriptElementEvent(el, type, error) {
+      if (!el || typeof el.dispatchEvent !== 'function') return;
+      try {
+        const event = new VEvent(type, { bubbles: false, cancelable: false });
+        if (error !== undefined) event.error = error;
+        el.dispatchEvent(event);
+      } catch {
+        // Element listener failures are isolated from the script run.
+      }
+    }
 
     const plans = elements.map((el, index) => {
       const classified = classifyScript(el, options);
@@ -2036,6 +2062,7 @@ export function createScriptRunner(context) {
       function markExecuted() {
         entry.status = 'executed';
         executed += 1;
+        if (plan.external) dispatchScriptElementEvent(plan.el, 'load');
         done(true);
       }
 
@@ -2122,6 +2149,9 @@ export function createScriptRunner(context) {
       }
 
       function fail(planRef, phase, error, filename, extra = {}) {
+        if (phase === 'load' && planRef.external) {
+          dispatchScriptElementEvent(planRef.el, 'error', error);
+        }
         failed += 1;
         const record = reportError({
           phase,
@@ -2168,6 +2198,75 @@ export function createScriptRunner(context) {
         return fail(planRef, 'load', wrapped, failedUrl, { code: wrapped.code, src: failedUrl });
       }
 
+      function finishClassicCode(code) {
+        let result;
+        try {
+          result = evaluate.call(win, code, win, meta);
+        } catch (err) {
+          completeClassicOutcome({ type: 'evaluate', error: err });
+          return;
+        }
+        if (isThenable(result)) {
+          Promise.resolve(result).then(() => {
+            completeClassicOutcome({ type: 'executed' });
+          }, (err) => {
+            completeClassicOutcome({ type: 'evaluate', error: err });
+          });
+          return;
+        }
+        completeClassicOutcome({ type: 'executed' });
+      }
+
+      function completeClassicOutcome(outcome) {
+        const record = plan.kind === 'classic' && plan.external
+          ? classicScriptCache.get(url)
+          : null;
+        const isLeader = !!(record && record.leaderPlan === plan);
+        if (isLeader && (record.kind === 'pending' || record.kind === 'loaded')) {
+          record.kind = outcome.type;
+          record.error = outcome.type === 'evaluate' ? outcome.error : null;
+        }
+        if (outcome.type === 'executed') {
+          markExecuted();
+        } else if (outcome.type === 'evaluate') {
+          failEvaluate(outcome.error);
+        }
+        if (isLeader) flushClassicWaiters(outcome);
+      }
+
+      function settleClassicLoadFailure(error, failMode) {
+        const record = classicScriptCache.get(url);
+        const isLeader = !!(record && record.leaderPlan === plan);
+        if (isLeader && (record.kind === 'pending' || record.kind === 'loaded')) {
+          record.kind = 'load';
+          record.error = error;
+          record.failMode = failMode;
+        }
+        if (failMode === 'direct') {
+          done(fail(plan, 'load', error, url, {
+            code: error && error.code ? error.code : 'SCRIPT_LOAD_ERROR',
+            src: url,
+          }));
+        } else {
+          done(failLoad(plan, url, error));
+        }
+        if (isLeader) flushClassicWaiters({ type: 'load', error, failMode });
+      }
+
+      function flushClassicWaiters(outcome) {
+        const record = classicScriptCache.get(url);
+        if (!record || !Array.isArray(record.waiters)) return;
+        const waiters = record.waiters.splice(0, record.waiters.length);
+        for (const waiter of waiters) {
+          if (outcome.type === 'executed') waiter.succeed();
+          else if (outcome.type === 'evaluate') waiter.failEvaluate(outcome.error);
+          else if (outcome.type === 'load') {
+            if (outcome.failMode === 'direct') waiter.failDirect(outcome.error);
+            else waiter.failLoad(outcome.error);
+          } else if (outcome.type === 'stopped') waiter.stop();
+        }
+      }
+
       function evaluateRawCode(code, onSettled) {
         let result;
         try {
@@ -2196,6 +2295,13 @@ export function createScriptRunner(context) {
           // stopOnError halted the run while this async script was in
           // flight: settle without evaluating so no further side effects
           // occur after the halt. finishRun marks the entry stopped.
+          if (plan.kind === 'classic' && plan.external) {
+            const existing = classicScriptCache.get(url);
+            if (existing && existing.leaderPlan === plan && existing.kind === 'loaded') {
+              existing.kind = 'stopped';
+              flushClassicWaiters({ type: 'stopped' });
+            }
+          }
           done(false);
           return;
         }
@@ -2208,6 +2314,10 @@ export function createScriptRunner(context) {
           });
           return;
         }
+        if (plan.external) {
+          finishClassicCode(code);
+          return;
+        }
         evaluateRawCode(code);
       }
 
@@ -2216,8 +2326,16 @@ export function createScriptRunner(context) {
         if (decoded === null) {
           const err = unsupportedLoadedError(url);
           if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else if (plan.kind === 'classic') settleClassicLoadFailure(err, 'direct');
           else done(fail(plan, 'load', err, url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
           return;
+        }
+        if (plan.kind === 'classic' && plan.external) {
+          const record = classicScriptCache.get(url);
+          if (record && record.leaderPlan === plan && record.kind === 'pending') {
+            record.kind = 'loaded';
+            record.code = decoded;
+          }
         }
         afterCode(decoded);
       }
@@ -2228,6 +2346,7 @@ export function createScriptRunner(context) {
         if (rejected) {
           const err = responseLoadError(response, url);
           if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else if (plan.kind === 'classic') settleClassicLoadFailure(err, 'direct');
           else done(fail(plan, 'load', err, url, { code: err.code, src: url }));
           return;
         }
@@ -2235,11 +2354,15 @@ export function createScriptRunner(context) {
         try {
           read = typeof response.arrayBuffer === 'function' ? response.arrayBuffer() : response.text();
         } catch (err) {
-          done(failLoad(plan, url, err));
+          if (plan.kind === 'classic') settleClassicLoadFailure(err, 'load');
+          else done(failLoad(plan, url, err));
           return;
         }
         if (isThenable(read)) {
-          Promise.resolve(read).then(afterData, (err) => { done(failLoad(plan, url, err)); });
+          Promise.resolve(read).then(afterData, (err) => {
+            if (plan.kind === 'classic') settleClassicLoadFailure(err, 'load');
+            else done(failLoad(plan, url, err));
+          });
           return;
         }
         afterData(read);
@@ -2253,23 +2376,94 @@ export function createScriptRunner(context) {
         afterData(loaded);
       }
 
+      function succeedFromClassicCache() {
+        if (plan.asyncClassic && stopped) {
+          done(false);
+          return;
+        }
+        markExecuted();
+      }
+
+      function failEvaluateFromClassicCache(error) {
+        failEvaluate(error);
+      }
+
+      function failLoadFromClassicCache(error) {
+        done(failLoad(plan, url, error));
+      }
+
+      function failDirectFromClassicCache(error) {
+        done(fail(plan, 'load', error, url, {
+          code: error && error.code ? error.code : 'SCRIPT_LOAD_ERROR',
+          src: url,
+        }));
+      }
+
+      function stopFromClassicCache() {
+        done(false);
+      }
+
       if (plan.external) {
+        if (plan.kind === 'classic') {
+          const cached = classicScriptCache.get(url);
+          if (cached) {
+            if (cached.kind === 'executed') {
+              succeedFromClassicCache();
+              return;
+            }
+            if (cached.kind === 'evaluate') {
+              failEvaluateFromClassicCache(cached.error);
+              return;
+            }
+            if (cached.kind === 'load') {
+              if (cached.failMode === 'direct') failDirectFromClassicCache(cached.error);
+              else failLoadFromClassicCache(cached.error);
+              return;
+            }
+            if (cached.kind === 'stopped') {
+              done(false);
+              return;
+            }
+            // 'pending' or 'loaded': join the leader's single load/eval.
+            cached.waiters.push({
+              succeed: succeedFromClassicCache,
+              failEvaluate: failEvaluateFromClassicCache,
+              failLoad: failLoadFromClassicCache,
+              failDirect: failDirectFromClassicCache,
+              stop: stopFromClassicCache,
+            });
+            return;
+          }
+          classicScriptCache.set(url, {
+            kind: 'pending',
+            leaderPlan: plan,
+            code: null,
+            error: null,
+            failMode: null,
+            waiters: [],
+          });
+        }
         if (typeof loadBytes !== 'function') {
           const err = new Error(`AirWebHost.runScripts: no loader available for script ${url}`);
           err.code = 'SCRIPT_LOADER_MISSING';
           if (plan.kind === 'module') cacheModuleLoadFailure(moduleBase, err);
-          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
+          if (plan.kind === 'classic') settleClassicLoadFailure(err, 'direct');
+          else done(fail(plan, 'load', err, url, { code: err.code, src: url }));
           return;
         }
         let loaded;
         try {
           loaded = loadBytes(url, meta);
         } catch (err) {
-          done(failLoad(plan, url, err));
+          if (plan.kind === 'classic') settleClassicLoadFailure(err, 'load');
+          else done(failLoad(plan, url, err));
           return;
         }
         if (isThenable(loaded)) {
-          Promise.resolve(loaded).then(afterLoaded, (err) => { done(failLoad(plan, url, err)); });
+          Promise.resolve(loaded).then(afterLoaded, (err) => {
+            if (plan.kind === 'classic') settleClassicLoadFailure(err, 'load');
+            else done(failLoad(plan, url, err));
+          });
           return;
         }
         afterLoaded(loaded);

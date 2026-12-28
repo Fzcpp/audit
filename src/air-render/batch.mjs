@@ -4365,11 +4365,22 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     // tells the renderer to bind the clip data texture for this batch.
     const hasClip = (Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.CLIP_PATH) !== 0;
 
-    // Merge compatibility: same program, same texture handle/page key, same gradTable, same scissor.
-    // textureKey already encodes texPage whenever no shared handle is proven, so pages never cross-merge.
+    // Merge compatibility: same program, same texture binding, same
+    // gradTable, same scissor. The binding is the resolved handle plus
+    // the declared textureKey identity: an explicit textureKey alone
+    // never proves two instances share one binding — items carrying
+    // different handles (or resolved from different pages through the
+    // textures table) under one key must still flush, or the batch
+    // would bind the first handle for every quad. With no handle to
+    // prove sharing, textureKey is the identity only within one page.
+    // M1294.
+    const sameTextureBinding = open !== null
+      && Object.is(open.textureKey, textureKey)
+      && Object.is(open.texture, texHandle == null ? null : texHandle)
+      && (texHandle != null || open.texture != null || open.texturePage === texPage);
     if (open
       && Object.is(open.programKey, programKey)
-      && Object.is(open.textureKey, textureKey)
+      && sameTextureBinding
       && Object.is(open._gradKey, gradKey)
       && sameScissor(open.scissor, scissor)) {
       open.count += 1;
@@ -4455,18 +4466,27 @@ export function groupInstances(instances, count, options = {}) {
     data = new Float32Array(expandedCount * INSTANCE_STRIDE_FLOATS);
     if (!gradBuilder) gradBuilder = new GradientTableBuilder();
     if (!clipBuilder) clipBuilder = new ClipShapeTableBuilder();
-    if (!meta) {
-      meta = new Array(expandedCount);
-      localOptions = { ...localOptions, meta };
-    }
+    // M1294: caller meta is indexed per input spec, but expansion shifts
+    // instance indices — an expanding spec's copies inherit that spec's
+    // meta, so a later spec's texture binding can never be read off an
+    // earlier spec's expanded fill. Build a fresh per-instance array
+    // whenever caller meta is present (never write into the caller's).
+    const callerMeta = meta || null;
+    meta = new Array(expandedCount);
+    localOptions = { ...localOptions, meta };
     let writeIndex = 0;
     for (let i = 0; i < n; i += 1) {
       const written = [];
+      const specMeta = callerMeta ? callerMeta[i] : undefined;
       writeIndex = writeInstanceWithTextShadow(data, writeIndex, instances[i], gradBuilder, (item, index) => {
         written[index] = item;
       }, clipBuilder);
       for (let k = 0; k < written.length; k += 1) {
-        if (written[k] !== undefined && meta[k] === undefined && written[k] && typeof written[k] === 'object') {
+        if (written[k] === undefined) continue;
+        const inherited = specMeta && typeof specMeta === 'object' ? specMeta : undefined;
+        if (inherited !== undefined) {
+          meta[k] = inherited;
+        } else if (meta[k] === undefined && written[k] && typeof written[k] === 'object') {
           meta[k] = written[k];
         }
       }
@@ -4978,49 +4998,91 @@ export function ensureClipTableGLTexture(gl, table, state) {
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
 
-  if (needNewTexture) {
-    if (state.texture && typeof gl.deleteTexture === 'function') {
-      gl.deleteTexture(state.texture);
+  // M1312: borrow TEXTURE_UNIT_CLIP only for the upload. A foreign
+  // ACTIVE_TEXTURE (e.g. Three's cached active unit) and whatever the
+  // borrowed unit held must be back exactly as found — restoring only
+  // ACTIVE_TEXTURE would still strand the table texture on the unit.
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  let prevActive;
+  let prevBinding;
+  let switched = false;
+  try {
+    prevActive = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
+      : undefined;
+  } catch (_) {
+    prevActive = undefined;
+  }
+  try {
+    gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
+    switched = true;
+    prevBinding = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
+      : undefined;
+  } catch (_) {
+    prevBinding = undefined;
+  }
+
+  try {
+    if (needNewTexture) {
+      if (state.texture && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(state.texture);
+      }
+      state.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      state.allocatedWidth = allocW;
+      state.allocatedHeight = allocH;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
-    state.texture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    state.allocatedWidth = allocW;
-    state.allocatedHeight = allocH;
-  } else {
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+
+    const needUpload = needNewTexture
+      || norm.version === undefined
+      || state.uploadedVersion !== norm.version
+      || state.uploadedData !== norm.data
+      || state.uploadedWidth !== norm.width
+      || state.uploadedHeight !== norm.height;
+
+    let uploadBytes = 0;
+    if (needUpload) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
+      uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
+      state.uploadedVersion = norm.version;
+      state.uploadedData = norm.data;
+      state.uploadedWidth = norm.width;
+      state.uploadedHeight = norm.height;
+    }
+
+    return {
+      texture: state.texture,
+      uploaded: needUpload,
+      uploadBytes,
+      width: norm.width,
+      height: norm.height,
+    };
+  } finally {
+    // A non-empty borrowed binding is a foreign texture (host icon /
+    // shadow map): put it back exactly. An empty unit stays bound to
+    // the table texture — renderer's _gradTextureFor/_clipTextureFor
+    // record the table as already-bound in their frame cache right
+    // after this call and _bind*Texture then skips its bind, so
+    // leaving it bound keeps that cache truthful.
+    if (switched && prevBinding !== undefined && prevBinding !== null) {
+      try {
+        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+      } catch (_) { /* best-effort restore */ }
+    }
+    if (typeof gl.activeTexture === 'function') {
+      try {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+      } catch (_) { /* best-effort restore */ }
+    }
   }
-
-  const needUpload = needNewTexture
-    || norm.version === undefined
-    || state.uploadedVersion !== norm.version
-    || state.uploadedData !== norm.data
-    || state.uploadedWidth !== norm.width
-    || state.uploadedHeight !== norm.height;
-
-  let uploadBytes = 0;
-  if (needUpload) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
-    uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
-    state.uploadedVersion = norm.version;
-    state.uploadedData = norm.data;
-    state.uploadedWidth = norm.width;
-    state.uploadedHeight = norm.height;
-  }
-
-  return {
-    texture: state.texture,
-    uploaded: needUpload,
-    uploadBytes,
-    width: norm.width,
-    height: norm.height,
-  };
 }
 
 export function ensureGradientTableGLTexture(gl, table, state) {
@@ -5034,49 +5096,90 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
 
-  if (needNewTexture) {
-    if (state.texture && typeof gl.deleteTexture === 'function') {
-      gl.deleteTexture(state.texture);
+  // M1312: borrow TEXTURE_UNIT_GRAD only for the upload (see
+  // ensureClipTableGLTexture): restore the borrowed unit's binding and
+  // ACTIVE_TEXTURE exactly, even when the upload throws.
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  let prevActive;
+  let prevBinding;
+  let switched = false;
+  try {
+    prevActive = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
+      : undefined;
+  } catch (_) {
+    prevActive = undefined;
+  }
+  try {
+    gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
+    switched = true;
+    prevBinding = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
+      : undefined;
+  } catch (_) {
+    prevBinding = undefined;
+  }
+
+  try {
+    if (needNewTexture) {
+      if (state.texture && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(state.texture);
+      }
+      state.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      state.allocatedWidth = allocW;
+      state.allocatedHeight = allocH;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
-    state.texture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    state.allocatedWidth = allocW;
-    state.allocatedHeight = allocH;
-  } else {
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+
+    const needUpload = needNewTexture
+      || norm.version === undefined
+      || state.uploadedVersion !== norm.version
+      || state.uploadedData !== norm.data
+      || state.uploadedWidth !== norm.width
+      || state.uploadedHeight !== norm.height;
+
+    let uploadBytes = 0;
+    if (needUpload) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
+      uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
+      state.uploadedVersion = norm.version;
+      state.uploadedData = norm.data;
+      state.uploadedWidth = norm.width;
+      state.uploadedHeight = norm.height;
+    }
+
+    return {
+      texture: state.texture,
+      uploaded: needUpload,
+      uploadBytes,
+      width: norm.width,
+      height: norm.height,
+    };
+  } finally {
+    // A non-empty borrowed binding is a foreign texture (host icon /
+    // shadow map): put it back exactly. An empty unit stays bound to
+    // the table texture — renderer's _gradTextureFor/_clipTextureFor
+    // record the table as already-bound in their frame cache right
+    // after this call and _bind*Texture then skips its bind, so
+    // leaving it bound keeps that cache truthful.
+    if (switched && prevBinding !== undefined && prevBinding !== null) {
+      try {
+        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+      } catch (_) { /* best-effort restore */ }
+    }
+    if (typeof gl.activeTexture === 'function') {
+      try {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+      } catch (_) { /* best-effort restore */ }
+    }
   }
-
-  const needUpload = needNewTexture
-    || norm.version === undefined
-    || state.uploadedVersion !== norm.version
-    || state.uploadedData !== norm.data
-    || state.uploadedWidth !== norm.width
-    || state.uploadedHeight !== norm.height;
-
-  let uploadBytes = 0;
-  if (needUpload) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
-    uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
-    state.uploadedVersion = norm.version;
-    state.uploadedData = norm.data;
-    state.uploadedWidth = norm.width;
-    state.uploadedHeight = norm.height;
-  }
-
-  return {
-    texture: state.texture,
-    uploaded: needUpload,
-    uploadBytes,
-    width: norm.width,
-    height: norm.height,
-  };
 }
 
 function isPlainObjectItem(item) {
@@ -5246,7 +5349,13 @@ export class RenderBatcher {
   }
 
   _finishBatch(options) {
-    const meta = options.meta || (this._meta.length >= this._instanceCount && this._instanceCount > 0 ? this._meta : undefined);
+    // M1294: a caller-provided meta array is indexed per input spec; when
+    // expansion wrote more instances than specs, push() already aligned
+    // this._meta per instance (each copy inherits its spec's meta), so
+    // the raw caller array must not be read as per-instance meta.
+    const meta = this._instanceCount > 0 && this._meta.length >= this._instanceCount
+      ? this._meta
+      : (options.meta || undefined);
     const batchOptions = { ...options, meta };
     computeBatchesInto(this._data, this._instanceCount, batchOptions, this._batches, this._batchPool);
     const gradTable = options.gradTable !== undefined

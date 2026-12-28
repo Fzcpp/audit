@@ -4,8 +4,10 @@
  * `buildRenderPlan({ root, styleOf, layoutOf, fontGlyphsOf?, textRunsProvider?, resourceMap, sideTables, viewport,
  *   gradTableBuilder? })`
  * walks the virtual node tree in paint order and emits an ordered item list plus summary tables:
- *   - each element emits (1) optional shadow box, (2) background (gradient / texture / box) and border box,
- *     then (3) its descendants;
+ *   - each element emits (1) outer shadow boxes, (2) background (gradient / texture / box) and border box,
+ *     (2b) inset shadow boxes above the background/border, then (3) its descendants (text glyphs after the
+ *     inset shadow items); the legacy single `GRAD_REF` path keeps inset shadows before its gradient item so
+ *     historical legacy snapshots stay byte-identical;
  *   - text nodes emit GLYPH items in the position of the text node. Providers may return runs/glyph arrays,
  *     M514 `emitGlyphQuads` quads (`{ x, y, w, h, u0, v0, u1, v1, color, pageIndex }`), or an M514
  *     `layoutText(options)` result (`{ lines, rect }`) which is converted into positioned glyphs;
@@ -267,9 +269,11 @@
  *     `sideTables.backgroundLayers` array carries no per-node handle in the StyleRecord, so node-keyed
  *     `getBackgroundLayers` (auto-wired by the runtime) is the supported bridge to that side table.
  * The legacy `GRAD_REF` / `BG_IMAGE_RES_ID` paint path stays byte-identical whenever the resolved list is
- * absent, empty, or has no valid gradient layer, so side-table-only plans keep exactly their historical items
- * and `plan.backgroundLayers` stays `[]`. When the list carries at least one gradient layer the whole list is
- * painted as background layers: the last CSS layer first (bottom) and the first CSS layer last (top); each
+ * absent, empty, has no valid gradient layer, or is a single `url()` layer with a legacy `BG_IMAGE_RES_ID`
+ * ref, so side-table-only plans keep exactly their historical items and `plan.backgroundLayers` stays `[]`.
+ * When the list carries at least one gradient layer, or multiple layers with a paintable `url()` layer, the
+ * whole list is painted as background layers: the last CSS layer first (bottom) and the first CSS layer last
+ * (top) — so `background-image: A, B` emits B before A and A ends up on top; each
  * gradient layer emits `LINEAR_GRAD` / `RADIAL_GRAD` items over the element/pseudo box using the legacy shader
  * fields (`extra`, `uvRect`, `gradient.stopBase/stopCount`, opacity-scaled stops in `plan.gradTable`).
  *   - `px` / `em` (element font-size) / `rem` (`rootFontSize` option, default 16) / `vw` / `vh` stop lengths
@@ -303,8 +307,10 @@
  *     fall back to one `GRADIENT_REPEAT` item documented with `gradientRepeat: 'fallback'`,
  *     `gradientFallback` (`angled-repeating` / `rounded-corners` / `tile-budget` / `zero-period` /
  *     `length-stop-unresolved`).
- *   - `url()` layers in a gradient-bearing list paint as `TEXTURE_QUAD` role `background-image` items when
- *     `resourceMap` resolves the URL, otherwise they stay metadata-only (`reason: 'resource-unresolved'`).
+ *   - `url()` layers in a gradient-bearing or multi-layer list paint as `TEXTURE_QUAD` role `background-image`
+ *     items in reverse CSS order when `resourceMap` resolves the URL, otherwise they stay metadata-only
+ *     (`reason: 'resource-unresolved'`). A single-url list with no legacy image ref also paints through the
+ *     layer path (with its `plan.backgroundLayers` mirror).
  *   - Multi-layer items carry `layerIndex` (CSS layer index, 0 = topmost) and `layerCount`. `plan.backgroundLayers`
  *     mirrors every node painted through the layer path as `{ nodeId, pseudo?, layerCount, layers: [{ index, type,
  *     repeat?, paint, itemIndex?, itemCount?, tileCount?, gradientRepeat?, gradientFallback?, reason?, url? }] }`
@@ -537,18 +543,55 @@ export const INSTANCE_FLAGS = Object.freeze({
   GLYPH_STROKE: 64,
 });
 
+// CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
+// `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
+// air-style's shadow parser. The static normalizer has no layout context, so
+// only px lengths resolve (relative units reject the declaration), matching
+// the animated endpoint parser. Spread/inset reject the declaration (CSS
+// text-shadow has neither). Layered `{ x, y, blur, color }` output keeps the
+// blur radius intact for glyph items and the renderer repack.
+function parseTextShadowCssString(raw) {
+  const text = String(raw).trim();
+  if (!text || text.toLowerCase() === 'none') return [];
+  let parsed = null;
+  try {
+    parsed = parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
+  } catch (_e) {
+    return [];
+  }
+  if (!Array.isArray(parsed) || shadowHasPercentageLength(text)) return [];
+  const out = [];
+  for (const layer of parsed) {
+    if (!layer || typeof layer !== 'object') return [];
+    if (layer.inset === true || (Number.isFinite(layer.spread) && layer.spread !== 0)) return [];
+    const x = Number(layer.offsetX);
+    const y = Number(layer.offsetY);
+    const blur = Number(layer.blur);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || blur < 0) continue;
+    const c = layer.color;
+    const color = c && typeof c === 'object'
+      ? [clamp01(Number(c.r)), clamp01(Number(c.g)), clamp01(Number(c.b)), clamp01(Number(c.a))]
+      : null;
+    if (!color || !color.every(Number.isFinite) || !(color[3] > 0)) continue;
+    out.push({ x, y, blur, color });
+  }
+  return out;
+}
+
 // M700 (M684 F6): normalize one static `text-shadow` layer list into the
 // runtime form `[{ x, y, blur, color: [r,g,b,a] }]` (spread/inset dropped:
 // neither exists for text-shadow). Accepts resolver shapes
 // (`{ offsetX, offsetY, blur, color: {r,g,b,a} }`), runtime shapes
 // (`{ x, y, blur, color: [r,g,b,a] }`), flat tuples
-// `[x, y, blur, spread, color]`, and grouped side-table entries
-// (`{ textShadow: [...] }`). Colors read through normalizeColor4 (string
-// colors rejected, like normalizeTextStrokeRecord). Returns [] for
-// absent/malformed input; layers with non-finite geometry or a fully
-// transparent/unparseable color are dropped. Never throws.
+// `[x, y, blur, spread, color]`, grouped side-table entries
+// (`{ textShadow: [...] }`), and CSS declaration strings. Colors read through
+// normalizeColor4 (string colors rejected inside layer objects, like
+// normalizeTextStrokeRecord). Returns [] for absent/malformed input; layers
+// with non-finite geometry or a fully transparent/unparseable color are
+// dropped. Never throws.
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
+  if (typeof raw === 'string') return parseTextShadowCssString(raw);
   const toLayer = (layer) => {
     try {
       if (!layer || typeof layer !== 'object') return null;
@@ -1187,6 +1230,36 @@ function normalizeStyleRecord(record, sideTables, extras) {
   ];
   const fontFamilyStrId = refValue(u(STYLE_U32.FONT_FAMILY_STR_ID));
   const fontFamilyInfo = resolveFontFamilyInfo(sideTables, fontFamilyStrId);
+  const shadowRefValue = refValue(u(STYLE_U32.AUX_SHADOW_REF));
+  // M1260: the packed StyleRecord has no text-shadow slot, so the text half
+  // of the grouped shadow side-table entry (or the resolver box-extras
+  // `textShadow`/`text_shadows` list) supplies the static layers for every
+  // real resolver-produced element/pseudo record. Without this the whole
+  // text-shadow list vanished on the StyleRecord path (glyph.textShadow
+  // undefined). Missing/empty stays [] like defaultNormalizedStyle.
+  const textShadowRef = (() => {
+    let layers = [];
+    try {
+      if (extras && typeof extras === 'object' && !Array.isArray(extras)) {
+        layers = normalizeTextShadowLayers(
+          extras.textShadow !== undefined ? extras.textShadow : extras.text_shadows,
+        );
+      }
+    } catch (_textShadowExtrasError) {
+      layers = [];
+    }
+    if (layers.length === 0) {
+      try {
+        const grouped = resolveSideRef(sideTables, 'shadow', shadowRefValue);
+        if (grouped && Array.isArray(grouped.textShadow)) {
+          layers = normalizeTextShadowLayers(grouped.textShadow);
+        }
+      } catch (_textShadowGroupedError) {
+        layers = [];
+      }
+    }
+    return layers;
+  })();
   const boxFields = mergeBoxExtrasFields({
     objectFit: null,
     objectPositionRaw: null,
@@ -1236,7 +1309,8 @@ function normalizeStyleRecord(record, sideTables, extras) {
     overflowY: u(STYLE_U32.OVERFLOW_Y),
     transform: normalizeMatrix(refValue(u(STYLE_U32.TRANSFORM_REF))),
     transformRef: refValue(u(STYLE_U32.TRANSFORM_REF)),
-    shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
+    shadowRef: shadowRefValue,
+    textShadowRef,
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
     backgroundLayers: boxFields.backgroundLayers,
     textGradient: boxFields.textGradient,
@@ -3588,7 +3662,10 @@ export function sampleAnimatedStyle(input = {}) {
         raw = null;
       }
       if (raw === null) {
-        raw = style.textShadow !== undefined ? style.textShadow : style.textShadows;
+        const ref = style.textShadowRef;
+        raw = Array.isArray(ref) && ref.length > 0
+          ? ref
+          : (style.textShadow !== undefined ? style.textShadow : style.textShadows);
       }
       try {
         return normalizeTextShadowLayers(raw);
@@ -8175,7 +8252,19 @@ export function buildRenderPlan(input = {}) {
     // back to it, so a text-shadow-only element paints no shadow quad here
     // (its glyph halo still rides style.textShadowRef onto glyph items).
     const shadows = shadowRaw ? normalizeBoxShadows(shadowRaw) : [];
+    // M1260: CSS paint order splits box-shadow layers: outer shadows paint
+    // beneath the background/border, inset shadows paint above the background
+    // and border (but below content/text). Emit outer shadows now and inset
+    // shadows after the background/border block below; the legacy single
+    // GRAD_REF path keeps its historical pre-gradient inset slot so legacy
+    // snapshots stay byte-identical.
+    const outerShadows = [];
+    const insetShadows = [];
     for (const shadow of shadows) {
+      if (shadow.inset) insetShadows.push(shadow);
+      else outerShadows.push(shadow);
+    }
+    const emitShadow = (shadow) => {
       // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
       // aExtra carries [blur, spread, offsetX, offsetY].
       const reach = Math.max(shadow.blur, 0) + Math.abs(shadow.spread) + Math.hypot(shadow.x, shadow.y) + 1;
@@ -8185,7 +8274,7 @@ export function buildRenderPlan(input = {}) {
         w: rect.w + shadow.spread * 2 + reach * 2,
         h: rect.h + shadow.spread * 2 + reach * 2,
       };
-      if (!rectIntersectsClip(toScreenRect(cullRect, viewport), clipScreen)) continue;
+      if (!rectIntersectsClip(toScreenRect(cullRect, viewport), clipScreen)) return;
       const shadowColor = shadow.color.slice();
       shadowColor[3] = clamp01(shadowColor[3] * opacity);
       emitItem({
@@ -8208,7 +8297,14 @@ export function buildRenderPlan(input = {}) {
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
-    }
+    };
+    let insetEmitted = false;
+    const emitInsetShadows = () => {
+      if (insetEmitted) return;
+      insetEmitted = true;
+      for (const shadow of insetShadows) emitShadow(shadow);
+    };
+    for (const shadow of outerShadows) emitShadow(shadow);
 
     const borderVisible = style.borderWidth > 0 && style.borderStyle !== BORDER_STYLE.NONE && style.borderColor[3] > 0;
     const bgColor = style.bgColor;
@@ -8234,6 +8330,7 @@ export function buildRenderPlan(input = {}) {
       };
       const prepared = new Array(layerList.length);
       let gradientReady = false;
+      let paintableUrl = false;
       for (let i = 0; i < layerList.length; i++) {
         const layer = layerList[i];
         if (!layer || typeof layer !== 'object') {
@@ -8258,13 +8355,27 @@ export function buildRenderPlan(input = {}) {
             continue;
           }
           const resource = resolveResource(resourceMap, layer.url);
-          if (resource) prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
-          else prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
+          if (resource) {
+            prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
+            paintableUrl = true;
+          } else {
+            prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
+          }
           continue;
         }
         prepared[i] = { index: i, type: typeof layer.type === 'string' ? layer.type : 'invalid', paintable: false, reason: 'unsupported-layer' };
       }
-      if (gradientReady || clipText) layerPrepared = prepared;
+      // M1260: a multi-layer list carrying a paintable url() layer paints
+      // through the layer path in CSS order (last layer first, first layer
+      // on top) even without a gradient — the resolver clears the legacy
+      // BG_IMAGE_RES_ID ref for multi-url lists, so the old gradient-only
+      // gate silently dropped every url layer. A single url() layer keeps
+      // the legacy BG_IMAGE_RES_ID path byte-identical when that ref exists;
+      // plain-style single-url lists with no legacy ref also paint here.
+      const hasLegacyImageRef = style.bgImageResId !== null && style.bgImageResId !== undefined;
+      if (gradientReady || clipText || (paintableUrl && (prepared.length > 1 || !hasLegacyImageRef))) {
+        layerPrepared = prepared;
+      }
     }
 
     let backgroundEmitted = false;
@@ -8398,6 +8509,9 @@ export function buildRenderPlan(input = {}) {
       const gradient = (!clipText && gradientRaw) ? normalizeGradient(gradientRaw) : null;
       const imageResource = clipText ? null : resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
       if (gradient) {
+        // Legacy single GRAD_REF path keeps its historical inset-shadow slot
+        // (before the gradient) so legacy snapshots stay byte-identical.
+        emitInsetShadows();
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
         const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
@@ -8555,6 +8669,12 @@ export function buildRenderPlan(input = {}) {
         ...(pseudoFields || {}),
       });
     }
+
+    // M1260: inset box-shadow paints above the element's background/border
+    // (including the background-layers path, legacy image boxes, and the
+    // solid background+border box) and below content/descendants. The legacy
+    // gradient branch above already emitted them; this is a no-op there.
+    emitInsetShadows();
 
     // M764: inline <svg> emission. The air-svg registry owns the node -> key
     // mapping (svg:n<token>:<variant>|v<n>); the plan bridges node -> key via
@@ -8863,6 +8983,13 @@ export function buildRenderPlan(input = {}) {
             ? glyph.textureRef
             : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
           const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || style.textStroke, opacity);
+          // M1260: pseudo content carries the same ordered text-shadow layers
+          // as ordinary text (style record textShadowRef / run / glyph wins).
+          const glyphTextShadow = scaledTextShadows(
+            glyph.textShadow !== undefined ? glyph.textShadow
+              : (run.textShadow !== undefined ? run.textShadow : style.textShadowRef),
+            opacity,
+          );
           const index = emitItem({
             kind: RENDER_KIND.GLYPH,
             role: 'glyph',
@@ -8887,6 +9014,7 @@ export function buildRenderPlan(input = {}) {
             ...(glyphStroke ? { textStroke: glyphStroke } : null),
             ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
             ...(glyphGradient ? { textGradient: glyphGradient } : null),
+            ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
             ...(glyphSelected ? { selected: true } : null),

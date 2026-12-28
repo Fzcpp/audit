@@ -1052,6 +1052,9 @@ export function createCanvasTexturePresenter(options = {}) {
       if (typeof canvas.drawVersion === 'number' && Number.isFinite(canvas.drawVersion)) {
         return { mode: 'version', token: canvas.drawVersion };
       }
+      if (typeof canvas.dirtyVersion === 'number' && Number.isFinite(canvas.dirtyVersion)) {
+        return { mode: 'version', token: canvas.dirtyVersion };
+      }
     }
     return { mode: 'always', token: null };
   }

@@ -352,6 +352,10 @@ function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, all
       const n = Number.parseFloat(s.slice(0, -2));
       return ok(n) ? n : fallback;
     }
+    if (s.endsWith('rem')) {
+      const n = Number.parseFloat(s.slice(0, -3));
+      return ok(n) ? n * 16 : fallback;
+    }
     if (s.endsWith('em')) {
       const n = Number.parseFloat(s.slice(0, -2));
       return ok(n) ? n * fontSizePx : fallback;

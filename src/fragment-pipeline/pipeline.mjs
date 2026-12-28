@@ -776,6 +776,21 @@ export function createFragmentPipeline(options = {}) {
     globalStats[key] = (globalStats[key] || 0) + amount;
   }
 
+  function executionBucketSum(host) {
+    let sum = 0;
+    for (const k of EXECUTION_BUCKET_KEYS) sum += host.stats[k] || 0;
+    return sum;
+  }
+
+  // Account an unrecoverable write as suppressed ONLY when no execution
+  // bucket already counted it, keeping sum(buckets)+suppressed===totalWrites.
+  function accountSuppressedOnce(host, bucketsBefore) {
+    if (executionBucketSum(host) === bucketsBefore) {
+      bump(host, 'coalescedSuppressedCount', 1);
+      bump(host, 'coalescedSupersededCount', 1);
+    }
+  }
+
   function recordParseCall(host, kind) {
     bump(host, 'htmlParseCalls', 1);
     void kind;
@@ -842,23 +857,41 @@ export function createFragmentPipeline(options = {}) {
     return Array.isArray(node && node._children) ? node._children : [];
   }
 
+  function safeRead(obj, key) {
+    try {
+      return obj ? obj[key] : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function safeBridgeFn(obj, key) {
+    // layoutBridge/layoutScheduler is a caller-supplied options object; a
+    // throwing getter must never abort a write after an execution bucket
+    // was already bumped (that strands totalWrites and poisons the ledger).
+    try {
+      const fn = obj ? obj[key] : undefined;
+      return typeof fn === 'function' ? fn.bind(obj) : null;
+    } catch {
+      return null;
+    }
+  }
+
   function recordL2Delta(host, writeOptions, info) {
     bump(host, 'l2DeltaTriggers', 1);
-    const deltaFn = (writeOptions && writeOptions.onLayoutDelta)
-      || (layoutBridge && typeof layoutBridge.layoutDelta === 'function' ? layoutBridge.layoutDelta.bind(layoutBridge) : null)
-      || (layoutBridge && typeof layoutBridge.markDirty === 'function' ? layoutBridge.markDirty.bind(layoutBridge) : null);
+    const deltaFn = safeRead(writeOptions, 'onLayoutDelta')
+      || safeBridgeFn(layoutBridge, 'layoutDelta')
+      || safeBridgeFn(layoutBridge, 'markDirty');
     if (typeof deltaFn === 'function') {
       try {
         deltaFn(host.hostId, { rootNode: host.rootNode, ...info });
         bump(host, 'layoutDeltaCalls', 1);
       } catch { /* layout bridge errors never break DOM consistency */ }
     }
-    const shouldKernel = (writeOptions && writeOptions.runKernelStep === true)
+    const shouldKernel = safeRead(writeOptions, 'runKernelStep') === true
       || (host.kernelStepOnL2 === true)
       || (options.kernelStepOnL2 === true);
-    const kernelFn = layoutBridge && typeof layoutBridge.kernelStep === 'function'
-      ? layoutBridge.kernelStep.bind(layoutBridge)
-      : (layoutBridge && typeof layoutBridge.step === 'function' ? layoutBridge.step.bind(layoutBridge) : null);
+    const kernelFn = safeBridgeFn(layoutBridge, 'kernelStep') || safeBridgeFn(layoutBridge, 'step');
     if (shouldKernel && typeof kernelFn === 'function') {
       try {
         kernelFn({ hostId: host.hostId, rootNode: host.rootNode, reason: info.reason || 'l2-delta' });
@@ -947,7 +980,7 @@ export function createFragmentPipeline(options = {}) {
       host.pinned = true;
       host.pinnedAt = clock();
       bump(host, 'circuitOpenCount', 1);
-      const onPin = (writeOptions && writeOptions.onCircuitOpen) || host.onCircuitOpen || options.onCircuitOpen;
+      const onPin = safeRead(writeOptions, 'onCircuitOpen') || host.onCircuitOpen || options.onCircuitOpen;
       if (typeof onPin === 'function') callSafe(onPin, [host.hostId, { circuitKey: host.circuitKey, pinned: true, reason }]);
     }
     return host.pinned;
@@ -1245,7 +1278,7 @@ export function createFragmentPipeline(options = {}) {
   }
 
   function notifyL2Text(host, writeOptions, slotInfo, newText, extra = {}) {
-    const cb = (writeOptions && writeOptions.onL2TextUpdate)
+    const cb = safeRead(writeOptions, 'onL2TextUpdate')
       || host.onL2TextUpdate
       || options.onL2TextUpdate;
     if (typeof cb === 'function') callSafe(cb, [host.hostId, slotInfo, newText, extra]);
@@ -1792,7 +1825,7 @@ export function createFragmentPipeline(options = {}) {
           oldValue: u.oldValue,
           value: nextVal,
         };
-        const attrCb = (writeOptions && writeOptions.onL2AttrUpdate) || host.onL2AttrUpdate || options.onL2AttrUpdate;
+        const attrCb = safeRead(writeOptions, 'onL2AttrUpdate') || host.onL2AttrUpdate || options.onL2AttrUpdate;
         if (typeof attrCb === 'function' && !equivalent) callSafe(attrCb, [host.hostId, attrSlotInfo, nextVal]);
         slotDetails.push({
           slotIndex: u.slotIndex,
@@ -2552,7 +2585,7 @@ export function createFragmentPipeline(options = {}) {
     }
     const phase2OpsApplied = [];
 
-    const l2Fn = (writeOptions && writeOptions.onL2StructuralChange) || host.onL2StructuralChange || options.onL2StructuralChange;
+    const l2Fn = safeRead(writeOptions, 'onL2StructuralChange') || host.onL2StructuralChange || options.onL2StructuralChange;
     if (typeof l2Fn === 'function') {
       let hookResult;
       let hookThrew = false;
@@ -2591,7 +2624,7 @@ export function createFragmentPipeline(options = {}) {
     syncCommittedFromDom(host);
     host.committedAst = targetCanonical;
 
-    const remapFn = (writeOptions && writeOptions.onSlotsRemap) || host.onSlotsRemap || options.onSlotsRemap;
+    const remapFn = safeRead(writeOptions, 'onSlotsRemap') || host.onSlotsRemap || options.onSlotsRemap;
     if (typeof remapFn === 'function') {
       callSafe(remapFn, [host.hostId, {
         reason: 'keyed-reconcile',
@@ -2647,7 +2680,7 @@ export function createFragmentPipeline(options = {}) {
     host.committedAst = toCanonicalRootFromParse(targetParsed);
     host.slotMappingNeedsRefresh = true;
 
-    const onL3 = (writeOptions && writeOptions.onL3Fallback) || host.onL3Fallback || options.onL3Fallback;
+    const onL3 = safeRead(writeOptions, 'onL3Fallback') || host.onL3Fallback || options.onL3Fallback;
     if (typeof onL3 === 'function') {
       callSafe(onL3, [host.hostId, { reason: meta.reason || 'fallback-l3', pinned: host.pinned, html: newHtml }]);
     }
@@ -2670,17 +2703,28 @@ export function createFragmentPipeline(options = {}) {
   }
 
   function classifyMarkupForHost(host, oldHtml, newHtml, writeOptions) {
-    const args = {
-      templateId: host.templateId || null,
-      fragmentSlotName: (writeOptions && writeOptions.fragmentSlotName !== undefined) ? writeOptions.fragmentSlotName : (host.fragmentSlotName || null),
-      oldHtml,
-      newHtml,
-      knownTemplates: host.knownTemplates,
-      planReconcile: (t, tpl, data, opts) => runTrackedPlanReconcile(host, t, tpl, data, opts),
-    };
-    if (writeOptions && isObject(writeOptions.classifyArgs)) {
-      Object.assign(args, writeOptions.classifyArgs);
-      args.planReconcile = (t, tpl, data, opts) => runTrackedPlanReconcile(host, t, tpl, data, opts);
+    let args;
+    try {
+      args = {
+        templateId: host.templateId || null,
+        fragmentSlotName: (writeOptions && writeOptions.fragmentSlotName !== undefined) ? writeOptions.fragmentSlotName : (host.fragmentSlotName || null),
+        oldHtml,
+        newHtml,
+        knownTemplates: host.knownTemplates,
+        planReconcile: (t, tpl, data, opts) => runTrackedPlanReconcile(host, t, tpl, data, opts),
+      };
+      if (writeOptions && isObject(writeOptions.classifyArgs)) {
+        Object.assign(args, writeOptions.classifyArgs);
+        args.planReconcile = (t, tpl, data, opts) => runTrackedPlanReconcile(host, t, tpl, data, opts);
+      }
+    } catch (err) {
+      return {
+        action: 'fallback-l3',
+        reason: 'classify-error:' + (err && err.message ? String(err.message) : String(err)),
+        reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        newHtml,
+        requiresReconcile: false,
+      };
     }
 
     let cls;
@@ -2699,7 +2743,7 @@ export function createFragmentPipeline(options = {}) {
     if (cls && typeof cls.newHtml !== 'string') cls.newHtml = newHtml;
 
     if (cls.action === 'fallback-l3' && cls.reason === 'unknown-skeleton'
-      && (writeOptions.allowBridgeKeyedAdaptation === true || host.allowBridgeKeyedAdaptation === true || (writeOptions.allowBridgeKeyedAdaptation === undefined && options.allowBridgeKeyedAdaptation === true))) {
+      && (safeRead(writeOptions, 'allowBridgeKeyedAdaptation') === true || host.allowBridgeKeyedAdaptation === true || (safeRead(writeOptions, 'allowBridgeKeyedAdaptation') === undefined && options.allowBridgeKeyedAdaptation === true))) {
       const adapted = tryBridgeKeyedAdaptation(host, oldHtml, newHtml, writeOptions);
       if (adapted) return adapted;
     }
@@ -2811,8 +2855,44 @@ export function createFragmentPipeline(options = {}) {
         // use live-DOM reconcile or honest L3 full rebuild.
         return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'key-identity-change-fell-back-from-patch-slots');
       }
-      const d = applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml);
-      if (typeof writeOptions.onClassified === 'function') callSafe(writeOptions.onClassified, [cls, d]);
+      let d;
+      const bucketsBeforePatch = executionBucketSum(host);
+      try {
+        d = applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml);
+      } catch (err) {
+        // Executor-stage failure: later stages of this run are skipped and the
+        // write degrades to honest L3 (mirrors the coalesced-commit contract),
+        // so the host ledger stays balanced instead of stranding totalWrites.
+        const msg = 'slot-patch-error:' + (err && err.message ? String(err.message) : String(err));
+        if (executionBucketSum(host) > bucketsBeforePatch) {
+          try { syncCommittedFromDom(host); } catch {}
+          host.lastRequestedHtml = cls.newHtml;
+          return finishDecision(host, { route: 'l3', reasons: [msg, 'slot-patch-error-already-accounted'], slotDetails: [], noop: false, action: 'fallback-l3', error: msg, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
+        }
+        try {
+          return runL3Path(host, cls.newHtml, writeOptions, {
+            reason: msg,
+            reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+            extraReasons: ['slot-patch-fell-back-l3'],
+          });
+        } catch {
+          accountSuppressedOnce(host, bucketsBeforePatch);
+          try { syncCommittedFromDom(host); } catch {}
+          host.lastRequestedHtml = cls.newHtml;
+          return finishDecision(host, {
+            route: 'l3',
+            reasons: [msg, 'slot-patch-unrecoverable'],
+            slotDetails: [],
+            noop: false,
+            action: 'fallback-l3',
+            error: msg,
+            domWriteCount: 0,
+            kernelStepCalls: 0,
+          }, host._decisionPlanStart);
+        }
+      }
+      const onClassified = safeRead(writeOptions, 'onClassified');
+      if (typeof onClassified === 'function') callSafe(onClassified, [cls, d]);
       // Verify the applied slot patch actually converged DOM to target; if not, reconcile honestly.
       const targetParsed = parseHtmlTracked(cls.newHtml, host);
       const targetCanonical = toCanonicalRootFromParse(targetParsed);
@@ -2924,7 +3004,13 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
     const oldHtml = currentDomHtml;
-    const cls = classifyMarkupForHost(host, oldHtml, targetHtml, wOpts);
+    const bucketsBeforeCommit = executionBucketSum(host);
+    let cls;
+    try {
+      cls = classifyMarkupForHost(host, oldHtml, targetHtml, wOpts);
+    } catch (err) {
+      cls = { action: 'fallback-l3', reason: 'classify-error:' + (err && err.message ? String(err.message) : String(err)), reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT, newHtml: targetHtml, requiresReconcile: false };
+    }
     let d;
     try {
       d = executeMarkupImmediate(host, cls, wOpts, oldHtml);
@@ -2933,15 +3019,16 @@ export function createFragmentPipeline(options = {}) {
       // every remaining host in a global flush). Degrade to honest L3; if the adapter also
       // fails there, count this commit as suppressed so the ledger still balances.
       const msg = 'coalesced-commit-error:' + (err && err.message ? String(err.message) : String(err));
-      try {
+      if (executionBucketSum(host) > bucketsBeforeCommit) {
+        d = finishDecision(host, { route: 'l3', reasons: [msg, 'coalesced-commit-error-already-accounted'], slotDetails: [], noop: false, action: 'fallback-l3', error: msg, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
+      } else try {
         d = runL3Path(host, targetHtml, wOpts, {
           reason: msg,
           reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
           extraReasons: ['coalesced-commit-fell-back-l3'],
         });
       } catch {
-        bump(host, 'coalescedSuppressedCount', 1);
-        bump(host, 'coalescedSupersededCount', 1);
+        accountSuppressedOnce(host, bucketsBeforeCommit);
         d = finishDecision(host, {
           route: 'l3',
           reasons: [msg, 'coalesced-commit-unrecoverable'],
@@ -3000,12 +3087,12 @@ export function createFragmentPipeline(options = {}) {
       if (!host || !descriptor) return;
       const targetHtml = typeof descriptor.html === 'string' ? descriptor.html : descriptor.finalHtml;
       if (typeof targetHtml !== 'string') return;
+      const bucketsBeforeFlush = executionBucketSum(host);
       try {
         commitCoalescedHtmlToDom(host, targetHtml, host._pendingWriteOptions || {});
       } catch {
         // Never let one host's failing commit abort the remaining hosts in a global flush.
-        bump(host, 'coalescedSuppressedCount', 1);
-        bump(host, 'coalescedSupersededCount', 1);
+        accountSuppressedOnce(host, bucketsBeforeFlush);
       }
       settlePendingForHost(host);
     },
@@ -3095,6 +3182,23 @@ export function createFragmentPipeline(options = {}) {
       const s = irSlots[key];
       host.slotStates[s.slotName || key] = { text: undefined, lastTier: null, lastResult: null };
     }
+    // Duplicate slot identity: two registry keys naming the same slotName are
+    // one slot. Keep the first binding (declared order) and drop later
+    // aliases so the degenerate single-slot fast path stays unambiguous and
+    // a text update patches the slot exactly once.
+    {
+      const seenSlotNames = new Set();
+      for (const key of Object.keys(irSlots)) {
+        const s = irSlots[key];
+        const name = s && (s.slotName || key);
+        if (!name) continue;
+        if (seenSlotNames.has(name)) {
+          delete irSlots[key];
+        } else {
+          seenSlotNames.add(name);
+        }
+      }
+    }
 
     noteHostAttrNamesFromHtml(host, [typeof host.templateNorm.templateSource === 'string' ? host.templateNorm.templateSource : '']);
     for (const kt of knownTemplates) {
@@ -3148,37 +3252,142 @@ export function createFragmentPipeline(options = {}) {
     return pendingRequests;
   }
 
+  function pipeFlushHostSafe(h) {
+    try { commitQueue.flush(h.hostId); } catch {}
+    try { settlePendingForHost(h); } catch {}
+  }
+
   function writeHtml(hostId, html, writeOptions = {}) {
     const host = requireHost(hostId);
     const wOpts = isObject(writeOptions) ? writeOptions : {};
     const strHtml = normalizeHtmlInput(html);
     bump(host, 'totalWrites');
+    const bucketsAtWriteStart = executionBucketSum(host);
     host._decisionPlanStart = host.stats.planReconcileCalls;
 
     const pinned = circuitIsPinned(host);
     noteHostAttrNamesFromHtml(host, [strHtml]);
-    const desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
 
-    const isCoalesced = wOpts.coalesce !== undefined
-      ? wOpts.coalesce === true
-      : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
+    // Any failure after totalWrites is bumped must be accounted exactly once
+    // (execution bucket or suppressed) so the ledger identity keeps holding
+    // and the next run is not poisoned. runStagesDegradedToL3 degrades the
+    // aborted run to an honest L3 execution; if even L3 cannot run it
+    // accounts the write as suppressed and returns an l3 decision.
+    const runStagesDegradedToL3 = (err, stageLabel) => {
+      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, `${stageLabel}-immediate`);
+      const detail = err && err.message ? String(err.message) : String(err);
+      const msg = `${stageLabel}-error:${detail}`;
+      if (executionBucketSum(host) > bucketsAtWriteStart) {
+        try { syncCommittedFromDom(host); } catch {}
+        host.lastRequestedHtml = strHtml;
+        return finishDecision(host, { route: 'l3', reasons: [msg, `${stageLabel}-error-already-accounted`], slotDetails: [], noop: false, action: 'fallback-l3', error: msg, pinnedWrite: pinned === true, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
+      }
+      try {
+        const d = runL3Path(host, strHtml, wOpts, {
+          reason: msg,
+          reasonCode: pinned ? FALLBACK_REASON_CODES.CIRCUIT_OPEN : FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          pinned: pinned === true,
+          extraReasons: [`${stageLabel}-stage-fell-back-l3`],
+        });
+        host.lastRequestedHtml = strHtml;
+        return d;
+      } catch {
+        accountSuppressedOnce(host, bucketsAtWriteStart);
+        host.lastRequestedHtml = strHtml;
+        return finishDecision(host, {
+          route: 'l3',
+          reasons: [msg, `${stageLabel}-error-unrecoverable`],
+          slotDetails: [],
+          noop: false,
+          action: 'fallback-l3',
+          error: msg,
+          pinnedWrite: pinned === true,
+          domWriteCount: 0,
+          kernelStepCalls: 0,
+        }, host._decisionPlanStart);
+      }
+    };
+
+    let desc;
+    try {
+      desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
+    } catch (err) {
+      // Describe-stage failure (e.g. a hostile writeOptions.slotData getter):
+      // later stages of this run are skipped.
+      return runStagesDegradedToL3(err, 'describe');
+    }
+
+    let isCoalesced;
+    try {
+      isCoalesced = wOpts.coalesce !== undefined
+        ? wOpts.coalesce === true
+        : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
+    } catch (err) {
+      // Hostile coalesce/immediate getter: read before any branch executes,
+      // so the whole run degrades to immediate honest L3.
+      return runStagesDegradedToL3(err, 'options');
+    }
 
     if (pinned) {
       if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'pinned-immediate');
       syncCommittedFromDom(host);
-      const d = runL3Path(host, strHtml, wOpts, {
-        reason: 'circuit-open-pinned',
-        reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
-        pinned: true,
-        extraReasons: ['host-pinned-in-l3'],
-      });
-      host.lastRequestedHtml = strHtml;
-      return d;
+      try {
+        const d = runL3Path(host, strHtml, wOpts, {
+          reason: 'circuit-open-pinned',
+          reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
+          pinned: true,
+          extraReasons: ['host-pinned-in-l3'],
+        });
+        host.lastRequestedHtml = strHtml;
+        return d;
+      } catch (err) {
+        return runStagesDegradedToL3(err, 'pinned');
+      }
     }
 
     if (desc.handled === true && (desc.kind === 'textOnly' || desc.kind === 'emptyClear')) {
       if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'fast-path-supersedes-pending');
-      const d = executeTextFastPath(host, desc, strHtml, wOpts);
+      let d;
+      const bucketsBeforeFastPath = executionBucketSum(host);
+      try {
+        d = executeTextFastPath(host, desc, strHtml, wOpts);
+      } catch (err) {
+        // Fast-path executor failure (e.g. a WeakMap custom adapter whose
+        // setText/removeChild throws mid-executor): later stages of this run
+        // are skipped and the write degrades to honest L3, which converges
+        // the (possibly partially mutated) DOM to the requested text. The
+        // counted write is accounted by an execution bucket instead of
+        // stranding totalWrites; if even L3 cannot run, account suppressed.
+        const msg = 'fast-path-error:' + (err && err.message ? String(err.message) : String(err));
+        if (executionBucketSum(host) > bucketsBeforeFastPath) {
+          try { syncCommittedFromDom(host); } catch {}
+          host.lastRequestedHtml = strHtml;
+          return finishDecision(host, { route: 'l3', reasons: [msg, 'fast-path-error-already-accounted'], slotDetails: [], noop: false, action: 'fallback-l3', fastPath: true, error: msg, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
+        }
+        try {
+          const l3 = runL3Path(host, strHtml, wOpts, {
+            reason: msg,
+            reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+            extraReasons: ['fast-path-fell-back-l3'],
+          });
+          host.lastRequestedHtml = strHtml;
+          return l3;
+        } catch {
+          accountSuppressedOnce(host, bucketsBeforeFastPath);
+          host.lastRequestedHtml = strHtml;
+          return finishDecision(host, {
+            route: 'l3',
+            reasons: [msg, 'fast-path-unrecoverable'],
+            slotDetails: [],
+            noop: false,
+            action: 'fallback-l3',
+            fastPath: true,
+            error: msg,
+            domWriteCount: 0,
+            kernelStepCalls: 0,
+          }, host._decisionPlanStart);
+        }
+      }
       host.lastRequestedHtml = strHtml;
       return patchDecision(host, d, { lastCommittedHtml: host.lastCommittedHtml });
     }
@@ -3189,7 +3398,14 @@ export function createFragmentPipeline(options = {}) {
       const classifyBase = commitQueue.hasPending(hostId)
         ? host.lastRequestedHtml
         : (liveClean ? host.lastCommittedHtml : serializeLiveDom(host));
-      const cls = classifyMarkupForHost(host, classifyBase, strHtml, wOpts);
+      let cls;
+      try {
+        cls = classifyMarkupForHost(host, classifyBase, strHtml, wOpts);
+      } catch (err) {
+        host.lastRequestedHtml = strHtml;
+        if (executionBucketSum(host) === bucketsAtWriteStart) { bump(host, 'coalescedSuppressedCount', 1); bump(host, 'coalescedSupersededCount', 1); }
+        return finishDecision(host, { route: 'l3', reasons: ['classify-error:' + (err && err.message ? String(err.message) : String(err)), 'coalesced-classify-enqueue-failed'], slotDetails: [], noop: false, action: 'fallback-l3', error: 'classify-error', domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
+      }
       // Account requests superseded in queue BEFORE enqueueing new one:
       // commitQueue.enqueue internally merges same-host pending entries into 1 descriptor; each
       // previously pending request that will not get its own commit execution is superseded.
@@ -3241,7 +3457,12 @@ export function createFragmentPipeline(options = {}) {
     }
 
     const baselineHtml = liveClean ? host.lastCommittedHtml : liveHtml;
-    let cls = classifyMarkupForHost(host, baselineHtml, strHtml, wOpts);
+    let cls;
+    try {
+      cls = classifyMarkupForHost(host, baselineHtml, strHtml, wOpts);
+    } catch (err) {
+      return runStagesDegradedToL3(err, 'classify');
+    }
     if (!liveClean && cls.action === 'patch-slots') {
       // Live DOM was externally mutated relative to last committed baseline; do not blind-patch slots
       // using a cached oldHtml diff — reconcile from the live DOM instead.
@@ -3255,7 +3476,12 @@ export function createFragmentPipeline(options = {}) {
       })();
     }
 
-    const decision = executeMarkupImmediate(host, cls, wOpts, baselineHtml);
+    let decision;
+    try {
+      decision = executeMarkupImmediate(host, cls, wOpts, baselineHtml);
+    } catch (err) {
+      return runStagesDegradedToL3(err, 'execute');
+    }
     host.lastRequestedHtml = strHtml;
     return patchDecision(host, decision, {
       lastCommittedHtml: host.lastCommittedHtml,

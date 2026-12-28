@@ -455,7 +455,12 @@ function parseHueDegrees(token, label) {
   else if (unit === 'rad') deg = (value * 180) / Math.PI;
   else throw new RangeError(`${label}: unsupported hue unit '${unit}' in ${token}`);
   if (!Number.isFinite(deg)) throw new RangeError(`${label}: non-finite hue ${token}`);
-  return deg;
+  // Reduce to [0, 360) here: callers feed the result into Math.cos/sin
+  // directly, and a huge-but-finite hue like 1e308 makes (h * PI / 180)
+  // overflow to Infinity, whose cos/sin are NaN — the wide-gamut
+  // converters then silently fall back to opaque black. A reduced angle
+  // keeps every finite hue finite through the trig step (the hue wraps).
+  return ((deg % 360) + 360) % 360;
 }
 
 function hslToRgbUnit(hDeg, s, l, a) {
@@ -1044,17 +1049,24 @@ function parseColorMix(args, context, label, depth = 0) {
   }
   const wa = pa / sum;
   const wb = pb / sum;
-  const mixedA = (a.color[3] * wa + b.color[3] * wb) * Math.min(1, sum / 100);
+  // CSS Color 5: interpolate premultiplied colors on the renormalized
+  // weights, then multiply the resulting alpha by the alpha multiplier
+  // (sum/100 when sum < 100, else 1). Channels un-premultiply against the
+  // pre-multiplier alpha so under-total mixes keep their hue instead of
+  // darkening toward black (mirrors air-style parseColorMix).
+  const premulA = a.color[3] * wa + b.color[3] * wb;
+  const alphaMult = Math.min(1, sum / 100);
+  const mixedA = premulA * alphaMult;
   const unpremultiply = (ca, cb) => {
-    if (!(mixedA > 0)) return 0;
-    return (ca * a.color[3] * wa + cb * b.color[3] * wb) / mixedA;
+    if (!(premulA > 0)) return 0;
+    return (ca * a.color[3] * wa + cb * b.color[3] * wb) / premulA;
   };
   if (linear) {
     const mixChannel = (ca, cb) => {
-      if (!(mixedA > 0)) return 0;
+      if (!(premulA > 0)) return 0;
       const la = linearizeSrgbChannel(ca);
       const lb = linearizeSrgbChannel(cb);
-      return srgbFromLinearChannel((la * a.color[3] * wa + lb * b.color[3] * wb) / mixedA);
+      return srgbFromLinearChannel((la * a.color[3] * wa + lb * b.color[3] * wb) / premulA);
     };
     return [
       mixChannel(a.color[0], b.color[0]),
@@ -1348,11 +1360,20 @@ export function parseLengthPx(raw, ctx, opts = {}) {
     }
     px = num * rootPx;
   } else if (unit === 'vw') {
-    const vw = pickBase(safePeek(context, 'viewportWidthPx'), safePeek(context, 'viewportWidth'));
+    // Same ctx-then-opts precedence as the %/em/rem bases above: the opts
+    // spellings are honored too, so a caller that merged its bases into
+    // opts (the shape the calc() path merges) resolves instead of throwing.
+    const vw = pickBase(
+      pickBase(safePeek(context, 'viewportWidthPx'), safePeek(context, 'viewportWidth')),
+      pickBase(safePeek(options, 'viewportWidthPx'), safePeek(options, 'viewportWidth')),
+    );
     if (typeof vw !== 'number' || !Number.isFinite(vw)) throw new Error(`${label}: vw length requires ctx.viewportWidthPx`);
     px = (num / 100) * vw;
   } else if (unit === 'vh') {
-    const vh = pickBase(safePeek(context, 'viewportHeightPx'), safePeek(context, 'viewportHeight'));
+    const vh = pickBase(
+      pickBase(safePeek(context, 'viewportHeightPx'), safePeek(context, 'viewportHeight')),
+      pickBase(safePeek(options, 'viewportHeightPx'), safePeek(options, 'viewportHeight')),
+    );
     if (typeof vh !== 'number' || !Number.isFinite(vh)) throw new Error(`${label}: vh length requires ctx.viewportHeightPx`);
     px = (num / 100) * vh;
   } else {

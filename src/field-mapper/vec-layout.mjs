@@ -154,7 +154,10 @@ export const IDENTITY_LINEAR = Object.freeze([1, 0, 0, 1]);
 export const V_OFFSETS = Object.freeze({
   RECT: V_RECT,
   MAT_LINEAR: V_MAT_LINEAR,
+  MAT_T: V_MAT_T,
   MAT_T_OPACITY_PRIM: V_MAT_T,
+  OPACITY: V_OPACITY,
+  PRIM_PARAM: V_PRIM_PARAM,
   COLOR: V_COLOR,
   R01: V_R01,
   R23: V_R23,
@@ -162,6 +165,7 @@ export const V_OFFSETS = Object.freeze({
   HR01: V_HR01,
   HR23: V_HR23,
   HOLE_COV_PARAM: V_HOLE_COV_PARAM,
+  PARAM_ROW: V_PARAM_ROW,
   AUX0: V_AUX0,
   AUX1: V_AUX1,
   AUX2: V_AUX2,
@@ -174,6 +178,7 @@ export const T_OFFSETS = Object.freeze({
   TINT: T_TINT,
   MAT_LINEAR: T_MAT_LINEAR,
   MAT_T_OP: T_MAT_T_OP,
+  OPACITY: T_OPACITY,
   PARAM: T_PARAM,
   AUX_UV: T_AUX_UV,
 });

@@ -663,11 +663,18 @@ function tagShapeCompatibleForVariant(entry, elInfo, elShape) {
   }
   if (entry.hostTagName || entry.hostTag) {
     const host = normalizeTag(entry.hostTagName || entry.hostTag);
-    if (normalizeTag(elInfo.hostTagName || elInfo.tagName) !== host) return false;
+    if (normalizeTag(elInfo.hostTagName || elInfo.tagName || elInfo.tag) !== host) return false;
+  }
+  const parentTag = entry.parentTagName || entry.requiredParentTagName;
+  if (parentTag !== undefined && parentTag !== null) {
+    const actualParent = normalizeTag(elInfo.parentTagName || (elInfo.context && elInfo.context.parentTagName));
+    if (actualParent !== normalizeTag(parentTag)) return false;
   }
   if (entry.tagName !== undefined || entry.rootTagName !== undefined) {
     const expected = normalizeTag(entry.tagName !== undefined ? entry.tagName : entry.rootTagName);
-    const actual = normalizeTag(elInfo.tagName) || (elShape.rootTags && elShape.rootTags.length === 1 ? elShape.rootTags[0] : null);
+    const actual = elTag !== null && elTag !== undefined
+      ? elTag
+      : (elShape.rootTags && elShape.rootTags.length === 1 ? elShape.rootTags[0] : null);
     if (actual !== expected) return false;
   }
   return true;

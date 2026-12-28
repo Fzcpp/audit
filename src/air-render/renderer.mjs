@@ -16,6 +16,7 @@
  *   缺失时默认抛结构化 Error（code=ERR_AIR_RENDER_TEXTURE_MISSING），可选 missingTexturePolicy:'skip'。
  * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1,2/程序/viewport/
  *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原；blendColor 的 RGBA 亦保存还原）/
+ *   clearColor（COLOR_CLEAR_VALUE 的 RGBA，beginFrame 清屏覆盖前快照、还原时以 gl.clearColor 写回）/
  *   caps（isEnabled 开关）/scissor 矩形/depthFunc+cullFace+depthMask+frontFace/framebuffer 绑定（FRAMEBUFFER 及
  *   READ/DRAW_FRAMEBUFFER_BINDING，绑定目标顺序为整体优先、缺失时回退到 READ/DRAW 双目标）；
  *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态，逐帧实时查询、绝不跨帧缓存，
@@ -133,6 +134,7 @@ const GL = Object.freeze({
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
   BLEND_COLOR: 0x8005,
+  COLOR_CLEAR_VALUE: 0x0c22,
   SCISSOR_BOX: 0x0c10,
   FRAMEBUFFER_BINDING: 0x8ca6,
   READ_FRAMEBUFFER_BINDING: 0x8caa,
@@ -989,18 +991,21 @@ export class WebGL2InstancedRenderer {
       }
     }
     const tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 2, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const seed = new Float32Array([1, 1, 1, 1, 0, 0, 0, 0]);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.FLOAT, seed);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    if (typeof gl.activeTexture === 'function') {
-      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+    try {
+      gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 2, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const seed = new Float32Array([1, 1, 1, 1, 0, 0, 0, 0]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.FLOAT, seed);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    } finally {
+      if (typeof gl.activeTexture === 'function') {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+      }
     }
     return tex;
   }
@@ -1016,18 +1021,21 @@ export class WebGL2InstancedRenderer {
       }
     }
     const tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CLIP_TABLE_WIDTH, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const seed = new Float32Array(CLIP_TABLE_WIDTH * 4);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_TABLE_WIDTH, 1, gl.RGBA, gl.FLOAT, seed);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    if (typeof gl.activeTexture === 'function') {
-      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+    try {
+      gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CLIP_TABLE_WIDTH, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const seed = new Float32Array(CLIP_TABLE_WIDTH * 4);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_TABLE_WIDTH, 1, gl.RGBA, gl.FLOAT, seed);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    } finally {
+      if (typeof gl.activeTexture === 'function') {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+      }
     }
     return tex;
   }
@@ -1128,13 +1136,18 @@ export class WebGL2InstancedRenderer {
       if (typeof gl.activeTexture === 'function') {
         // M989: only units AIR itself binds (0/1/2). A foreign active unit
         // (e.g. a game's TEXTURE5) is recorded, never re-scanned, and is put
-        // back exactly by the final activeTexture() below.
-        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-          const unit = AIR_TEXTURE_UNITS[i];
-          gl.activeTexture(texture0Enum + unit);
-          textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        // back exactly by the finally below. M1298: the active-unit restore
+        // also runs when a unit read throws mid-scan, so a failed snapshot can
+        // never strand physical ACTIVE_TEXTURE on a loop unit.
+        try {
+          for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+            const unit = AIR_TEXTURE_UNITS[i];
+            gl.activeTexture(texture0Enum + unit);
+            textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+          }
+        } finally {
+          gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
         }
-        gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
       } else {
         const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
         textures[TEXTURE_UNIT_MAIN] = onlyBinding;
@@ -1151,6 +1164,10 @@ export class WebGL2InstancedRenderer {
       }
       const viewport = copyQuadParam(gl.getParameter(GL.VIEWPORT));
       const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
+      // M1339: the external clear color is mutable shared state too.
+      // beginFrame({clear}) overwrites it and a foreign Three renderer (and
+      // air-composite) cache and rely on their own value surviving AIR.
+      const clearColor = copyQuadParam(optionalContextParam(gl, 'COLOR_CLEAR_VALUE'));
       const scissorBox = copyQuadParam(gl.getParameter(GL.SCISSOR_BOX));
       return {
         valid: true,
@@ -1166,6 +1183,7 @@ export class WebGL2InstancedRenderer {
         program: gl.getParameter(GL.CURRENT_PROGRAM),
         viewport,
         colorMask,
+        clearColor,
         scissorBox,
         blendSrc: gl.getParameter(GL.BLEND_SRC_RGB),
         blendDst: gl.getParameter(GL.BLEND_DST_RGB),
@@ -1219,16 +1237,22 @@ export class WebGL2InstancedRenderer {
     if (typeof gl.activeTexture === 'function' && typeof gl.bindTexture === 'function') {
       const target2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : GL.TEXTURE_2D;
       const savedTextures = saved.textures || {};
-      for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-        const unit = AIR_TEXTURE_UNITS[i];
-        // M989: skip the bind when the saved binding is unknown (undefined
-        // from a partial mock snapshot) instead of clobbering the unit with
-        // null. A known null still restores as null.
-        if (savedTextures[unit] === undefined) continue;
-        gl.activeTexture(texture0Enum + unit);
-        gl.bindTexture(target2d, savedTextures[unit]);
+      try {
+        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+          const unit = AIR_TEXTURE_UNITS[i];
+          // M989: skip the bind when the saved binding is unknown (undefined
+          // from a partial mock snapshot) instead of clobbering the unit with
+          // null. A known null still restores as null.
+          if (savedTextures[unit] === undefined) continue;
+          gl.activeTexture(texture0Enum + unit);
+          gl.bindTexture(target2d, savedTextures[unit]);
+        }
+      } finally {
+        // M1298: the saved ACTIVE_TEXTURE is restored LAST and even when a
+        // unit bind throws mid-loop, so physical ACTIVE_TEXTURE is never left
+        // on loop unit 0/1/2 (Three's JS cache relies on it matching).
+        gl.activeTexture(saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum);
       }
-      gl.activeTexture(saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum);
     }
     if (typeof gl.useProgram === 'function') {
       // The saved program always wins: a foreign program may have been left
@@ -1244,6 +1268,11 @@ export class WebGL2InstancedRenderer {
     }
     if (saved.viewport && typeof gl.viewport === 'function') gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
     if (saved.colorMask && typeof gl.colorMask === 'function') gl.colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
+    // M1339: older cached snapshots have no clearColor (undefined) and skip —
+    // never pass undefined to a setter. A present quad restores verbatim.
+    if (saved.clearColor && typeof gl.clearColor === 'function') {
+      gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    }
     const blendOne = gl.ONE !== undefined ? gl.ONE : GL.ONE;
     const blendZero = gl.ZERO !== undefined ? gl.ZERO : GL.ZERO;
     const srcRGB = saved.blendSrc !== undefined && saved.blendSrc !== null ? saved.blendSrc : blendOne;
@@ -1657,8 +1686,14 @@ export class WebGL2InstancedRenderer {
       && state.uploadedVersion === norm.version) {
       return state.texture;
     }
+    // M1313: ensureGradientTableGLTexture borrows TEXTURE_UNIT_GRAD and
+    // restores whatever the unit held (M1312) — e.g. a foreign Three icon /
+    // shadow texture. The table is therefore NOT guaranteed to remain bound
+    // when the call returns, so never record it in the frame cache here.
+    // Invalidate instead; the _bindGradTexture call immediately after this
+    // lookup rebinds the table and re-seeds the cache for steady-state hits.
+    this._frameGradTexture = UNKNOWN;
     const res = ensureGradientTableGLTexture(this.gl, norm, state);
-    if (state.texture) this._frameGradTexture = state.texture;
     if (res.uploaded) {
       this._stats.textureUploads += 1;
       this._stats.textureUploadBytes += res.uploadBytes;
@@ -1733,8 +1768,11 @@ export class WebGL2InstancedRenderer {
       && state.uploadedVersion === norm.version) {
       return state.texture;
     }
+    // M1313: see _gradTextureFor — the M1312 ensure restores the borrowed
+    // TEXTURE_UNIT_CLIP binding (foreign shadow map etc.), so drop the frame
+    // cache so _bindClipTexture always binds the table before the draw.
+    this._frameClipTexture = UNKNOWN;
     const res = ensureClipTableGLTexture(this.gl, norm, state);
-    if (state.texture) this._frameClipTexture = state.texture;
     if (res.uploaded) {
       this._stats.textureUploads += 1;
       this._stats.textureUploadBytes += res.uploadBytes;

@@ -174,6 +174,8 @@ export class L1TextSlotPacker {
     this.atlasPage = options.atlasPage !== undefined ? Number(options.atlasPage) : 0;
     this.sizeBucketPx = options.sizeBucketPx;
     this.opacity = options.opacity !== undefined ? Number(options.opacity) : 1;
+    this.texMode = options.texMode;
+    this.texSubFlags = options.texSubFlags;
     this._prebakeBucketPx = resolveSizeBucketPx(this.glyphProvider, this.fontSizePx, this.sizeBucketPx, options);
     this.strictHeight = options.strictHeight === true;
     this.strictWidth = options.strictWidth === true;
@@ -192,6 +194,10 @@ export class L1TextSlotPacker {
     this._lastCount = 0;
     this._lastStatus = { overflow: false, needsLayout: false, tier: 1, reason: 'same-value' };
     this._activeBucketPx = this._prebakeBucketPx;
+    this._activeTexMode = this.texMode;
+    this._activeTexSubFlags = this.texSubFlags;
+    this._activeFontSizePx = this.fontSizePx;
+    this._activeAtlasPage = this.atlasPage;
 
     this._advanceCache = new Map();
     this._glyphCache = new Map();
@@ -230,6 +236,8 @@ export class L1TextSlotPacker {
         const norm = normalizeGlyphUvRecord(raw, {
           fontSizePx: this._activeFontSizePx || this.fontSizePx,
           atlasPage: this._activeAtlasPage !== undefined ? this._activeAtlasPage : this.atlasPage,
+          texMode: this._activeTexMode,
+          texSubFlags: this._activeTexSubFlags,
         });
         if (norm) {
           if (!norm.advance) {
@@ -302,7 +310,7 @@ export class L1TextSlotPacker {
       }
       const raw = lookupGlyphEntry(this.glyphProvider, this.fontKeyId, cp, bucket, true);
       if (raw != null) {
-        const norm = normalizeGlyphUvRecord(raw, { fontSizePx: this.fontSizePx, atlasPage: this.atlasPage });
+        const norm = normalizeGlyphUvRecord(raw, { fontSizePx: this.fontSizePx, atlasPage: this.atlasPage, texMode: this.texMode, texSubFlags: this.texSubFlags });
         if (norm) {
           if (adv !== undefined && norm.advance === 0) norm.advance = adv;
           this._digitGlyphs[d] = norm;
@@ -319,7 +327,7 @@ export class L1TextSlotPacker {
       }
       const raw = lookupGlyphEntry(this.glyphProvider, this.fontKeyId, cp, bucket, true);
       if (raw != null) {
-        const norm = normalizeGlyphUvRecord(raw, { fontSizePx: this.fontSizePx, atlasPage: this.atlasPage });
+        const norm = normalizeGlyphUvRecord(raw, { fontSizePx: this.fontSizePx, atlasPage: this.atlasPage, texMode: this.texMode, texSubFlags: this.texSubFlags });
         if (norm) this._glyphCache.set(`${String(this.fontKeyId)}|${bucket}|${cp}`, norm);
       }
     }
@@ -484,13 +492,14 @@ export class L1TextSlotPacker {
         ? this.options.maxWidthPx
         : ((this.strictWidth || align !== 'left') && this.fixedWidthPx > 0 ? this.fixedWidthPx : undefined));
     const alignWidthPx = opts.alignWidthPx;
-    const texMode = opts.texMode !== undefined ? opts.texMode : this.options.texMode;
+    const texMode = opts.texMode !== undefined ? opts.texMode : (this.texMode !== undefined ? this.texMode : this.options.texMode);
+    const texSubFlags = opts.texSubFlags !== undefined ? opts.texSubFlags : (this.texSubFlags !== undefined ? this.texSubFlags : this.options.texSubFlags);
 
     const signature = [
       colorSig, align, letterSpacingPx, fontSizePx, opacity,
       xVal, yVal, yIsBaseline ? 1 : 0, baselineY, ascent,
       lineHeightPx, fontKeyId, sizeBucketPx, atlasPage,
-      maxWidthPx, alignWidthPx, texMode,
+      maxWidthPx, alignWidthPx, texMode, texSubFlags,
     ].join('|');
 
     if (this._hasValue && value === this._lastText && signature === this._lastSignature) {
@@ -499,10 +508,39 @@ export class L1TextSlotPacker {
 
     const prevCount = this._hasValue ? this._lastCount : 0;
 
+    // Normalized glyph records bake atlasPage/texMode/texSubFlags/fontSizePx
+    // as defaults at normalize time, so a change must drop cached entries or
+    // the new defaults never reach glyphs that omit them. All four are
+    // already in the signature above, so identical values never repaint.
+    const glyphDefaultsChanged = texMode !== this._activeTexMode
+      || texSubFlags !== this._activeTexSubFlags
+      || atlasPage !== this._activeAtlasPage
+      || fontSizePx !== this._activeFontSizePx;
+    this._activeTexMode = texMode;
+    this._activeTexSubFlags = texSubFlags;
     this._activeBucketPx = sizeBucketPx;
     this._activePackFontKeyId = fontKeyId;
     this._activeFontSizePx = fontSizePx;
     this._activeAtlasPage = atlasPage;
+    if (glyphDefaultsChanged) {
+      this._glyphCache.clear();
+      this._digitGlyphs.fill(null);
+      // _prebakeCharacters uses the constructor defaults (this.texMode etc.),
+      // so temporarily point them at the active per-update values.
+      const ctorTexMode = this.texMode;
+      const ctorTexSubFlags = this.texSubFlags;
+      const ctorFontSizePx = this.fontSizePx;
+      const ctorAtlasPage = this.atlasPage;
+      this.texMode = texMode;
+      this.texSubFlags = texSubFlags;
+      this.fontSizePx = fontSizePx;
+      this.atlasPage = atlasPage;
+      this._prebakeCharacters();
+      this.texMode = ctorTexMode;
+      this.texSubFlags = ctorTexSubFlags;
+      this.fontSizePx = ctorFontSizePx;
+      this.atlasPage = ctorAtlasPage;
+    }
 
     const pack = packTextRun({
       text: value,
@@ -533,6 +571,7 @@ export class L1TextSlotPacker {
       visibleViewByteBase: this._visibleViewByteBase,
       clearTail: true,
       texMode,
+      texSubFlags,
     });
 
     let overflow = pack.overflow;

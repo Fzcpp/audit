@@ -411,9 +411,14 @@ export class TransitionController {
       return t;
     }
     if (this.lastNowMs !== null) return this.lastNowMs;
-    // Use performance.now() when available and clock not injected, else 0.
+    // First-ever resolution only: seed the frozen baseline from the wall
+    // clock (performance.now() when available, else 0) so a caller that
+    // never supplies any time still gets a finite anchor — and, once seeded,
+    // omitted-time calls stay at that virtual instant instead of drifting
+    // with real wall time (frozen screenshot captures, step-clock runners).
     const p = typeof globalThis !== 'undefined' ? globalThis.performance : null;
     const t = p && typeof p.now === 'function' ? p.now() : 0;
+    if (!Number.isFinite(t)) throw new RangeError(`performance.now() must return a finite number, got ${t}`);
     this.lastNowMs = t;
     return t;
   }

@@ -42,9 +42,13 @@ import {
 // - scrollWidth/scrollHeight are max(clientWidth/clientHeight, contentSize.w/h), so they never
 //   read smaller than clientWidth/clientHeight and reflect contentSize increases immediately.
 // - Shrinking contentSize or growing viewport size (shrinking maxScroll) does not synchronously
-//   rewrite scrollLeft/scrollTop; clampToBounds() (called by coordinator.commit()) and every model
-//   geometry read clamp any out-of-range offset back to legal bounds so no stale negative or
-//   above-max offset drives positions, culling, or target origins.
+//   rewrite the stored scrollLeft/scrollTop fields (deferred writeback, M120 contract): the raw
+//   getter may briefly report a stale above-max value until the next clamp. clampToBounds()
+//   (called by coordinator.commit()), every model geometry read, and every write path
+//   (setScroll/scrollBy/property setters clamp BOTH axes through _clampPair) settle the offset
+//   back to [0, max(0, contentSize - clientSize)] per axis (0 when overflow is visible), so no
+//   stale offset drives positions, culling, target origins, or subsequent writes. Pure probes
+//   (maxScrollLeft/Top, scrollWidth/Height, clampOffset) never mutate offsets.
 // - scrollLeft/scrollTop property setters follow CSSOM View: non-finite numbers (NaN/±Infinity)
 //   are ignored without throwing. setScroll()/scrollBy() reject non-finite inputs atomically
 //   (TypeError before any mutation). All offsets and deltas are CSS px (never scaled by DPR).
@@ -658,6 +662,10 @@ export class ScrollModel {
     if (parts.h !== undefined) this._contentSize.h = parts.h;
     // M120: content size alone does not move origins (scroll offsets are not eagerly clamped
     // here); only a bounds clamp can change offsets, and clampToBounds marks that dirty.
+    // The stored offset may now exceed the shrunk maxScroll until the next clamp: every write
+    // path and geometry read repairs it to [0, max(0, contentSize - clientSize)] per axis.
+    // Getters intentionally return the stored value (deferred writeback); a raw post-shrink
+    // getter read is the one surface that can still observe the pre-clamp offset.
     return this._contentSize;
   }
 

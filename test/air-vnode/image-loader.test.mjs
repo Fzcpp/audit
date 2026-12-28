@@ -93,8 +93,11 @@ test('M559 loader rejection fires error with the underlying error, keeps natural
   assert.equal(img.complete, false);
   await tick();
   await tick();
-  assert.deepEqual(seen, [{ self: true, hasError: true, complete: false }]);
-  assert.equal(img.complete, false);
+  // WHATWG HTML img `complete`: a broken image after a fetch error is
+  // complete === true with naturalWidth === 0 (M1290); false only while
+  // loading or with no src. Three.js skips upload while complete === false.
+  assert.deepEqual(seen, [{ self: true, hasError: true, complete: true }]);
+  assert.equal(img.complete, true);
   assert.equal(img.naturalWidth, 0);
   assert.equal(img.naturalHeight, 0);
   assert.equal(d.getDecodedImage('missing.png'), null);
@@ -110,7 +113,9 @@ test('M559 synchronous loader throw fires error synchronously', () => {
   img.onerror = (e) => { caught = e.error; };
   img.src = 'bad.png';
   assert.equal(caught, boom);
-  assert.equal(img.complete, false);
+  // Broken image (sync throw): complete === true, naturalWidth === 0 per HTML spec (M1290).
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 0);
 });
 
 test('M559 loader returning an invalid result (no dimensions) fires error', () => {
@@ -125,7 +130,9 @@ test('M559 loader returning an invalid result (no dimensions) fires error', () =
   img.src = 'nodims.png';
   assert.equal(errorSeen, true);
   assert.equal(loadSeen, false);
-  assert.equal(img.complete, false);
+  // Broken image (invalid loader result): complete === true per HTML spec (M1290).
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 0);
 });
 
 test('M559 without a loader img stays incomplete with zero natural size and no events (legacy behavior)', () => {
@@ -475,7 +482,9 @@ test('M559-R1 P2-2 retrying a failed src after recovery actually reloads', async
   img.src = 'a.png';
   await tick();
   await tick();
-  assert.equal(img.complete, false);
+  // Broken image settles complete === true (HTML spec, M1290); the retry
+  // below still re-invokes the loader because _imgLoadedOnce stays false.
+  assert.equal(img.complete, true);
   assert.equal(errors, 1);
 
   // Same-src change in between, then the same failed src again after recovery:
@@ -506,7 +515,7 @@ test('M559-R1 P2-2 retrying a failed src after recovery actually reloads', async
   img2.src = 'b.png';
   await tick();
   await tick();
-  assert.equal(img2.complete, false);
+  assert.equal(img2.complete, true, 'broken image is complete per HTML spec (M1290)');
   const callsBeforeRetry = calls2;
   failB = false;
   img2.src = 'b.png';
@@ -652,8 +661,9 @@ test('M559-R1 P2-3 shared in-flight failure reaches both imgs and a later retry 
   await tick();
   assert.equal(errors1, 1);
   assert.equal(errors2, 1, 'shared failure fires error on both imgs');
-  assert.equal(img1.complete, false);
-  assert.equal(img2.complete, false);
+  // Broken images (shared failure): complete === true per HTML spec (M1290).
+  assert.equal(img1.complete, true);
+  assert.equal(img2.complete, true);
   assert.equal(d.getDecodedImage('flaky-shared.png'), null);
 
   mode = 'ok';

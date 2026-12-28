@@ -16,6 +16,28 @@ function isObject(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+function safeGet(value, key) {
+  if (value === null || value === undefined) return undefined;
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
+const PARENT_KEYS = Object.freeze(['parentElement', 'logicalParent', 'hostParent', 'parentNode', 'parent']);
+const PARENT_KEYS_VIS = Object.freeze(['parentElement', 'parentNode', 'logicalParent', 'parent', 'hostParent']);
+const PARENT_KEYS_INERT = Object.freeze(['parentElement', 'parentNode', 'logicalParent', 'parent']);
+const PARENT_KEYS_MAP = Object.freeze(['logicalParent', 'hostParent', 'parent', 'parentNode', 'parentElement']);
+
+function parentOf(node, keys) {
+  for (const key of keys) {
+    const value = safeGet(node, key);
+    if (value) return value;
+  }
+  return null;
+}
+
 function defaultNow() {
   const perf = globalThis.performance;
   if (perf && typeof perf.now === 'function') return perf.now();
@@ -24,35 +46,38 @@ function defaultNow() {
 
 function isDomShell(value) {
   if (!isObject(value)) return false;
-  if (typeof value.tagName === 'string') return true;
-  if (value.nodeType === 1 || value.nodeType === 9) return true;
-  if (typeof value.addEventListener === 'function' || typeof value.dispatchEvent === 'function') return true;
-  if (value._listeners instanceof Map) return true;
-  if (value._children !== undefined) return true;
+  if (typeof safeGet(value, 'tagName') === 'string') return true;
+  if (safeGet(value, 'nodeType') === 1 || safeGet(value, 'nodeType') === 9) return true;
+  if (typeof safeGet(value, 'addEventListener') === 'function' || typeof safeGet(value, 'dispatchEvent') === 'function') return true;
+  if (safeGet(value, '_listeners') instanceof Map) return true;
+  if (safeGet(value, '_children') !== undefined) return true;
   return false;
 }
 
 function hasAttr(node, name) {
   if (!isObject(node)) return false;
-  if (typeof node.hasAttribute === 'function') {
+  const hasAttribute = safeGet(node, 'hasAttribute');
+  if (typeof hasAttribute === 'function') {
     try {
-      if (node.hasAttribute(name)) return true;
+      if (hasAttribute.call(node, name)) return true;
     } catch {
       // fall through to attrs lookup
     }
   }
-  if (node.attrs && typeof node.attrs === 'object' && name in node.attrs) {
-    const v = node.attrs[name];
+  const attrs = safeGet(node, 'attrs');
+  if (attrs && typeof attrs === 'object' && name in attrs) {
+    const v = safeGet(attrs, name);
     if (v !== null && v !== false && v !== undefined) return true;
   }
-  const attrValue = typeof node.getAttribute === 'function' ? safeGetAttribute(node, name) : undefined;
+  const attrValue = safeGetAttribute(node, name);
   if (attrValue !== undefined && attrValue !== null && attrValue !== false) return true;
   return false;
 }
 
 function safeGetAttribute(node, name) {
   try {
-    return node.getAttribute(name);
+    const getAttribute = safeGet(node, 'getAttribute');
+    return typeof getAttribute === 'function' ? getAttribute.call(node, name) : undefined;
   } catch {
     return undefined;
   }
@@ -60,37 +85,46 @@ function safeGetAttribute(node, name) {
 
 function getStyleProp(node, prop, deps) {
   if (!isObject(node)) return undefined;
-  if (typeof deps.getComputedStyle === 'function') {
-    try {
-      const computed = deps.getComputedStyle(node);
-      if (computed) {
-        const v = typeof computed.getPropertyValue === 'function' ? computed.getPropertyValue(prop) : computed[prop];
-        if (v !== undefined && v !== null && v !== '') return String(v);
-      }
-    } catch {
-      // computed style lookup failed; fall back to inline/attrs
-    }
-  }
-  const fromComputedField = node.computedStyle || node._computed || node.computed;
-  if (fromComputedField && typeof fromComputedField === 'object') {
-    const v = fromComputedField[prop];
-    if (v !== undefined && v !== null && v !== '') return String(v);
-  }
-  if (node.style) {
-    const camel = prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-    const v = node.style[prop] !== undefined ? node.style[prop] : node.style[camel];
-    if (v !== undefined && v !== null && v !== '') return String(v);
-    if (typeof node.style.getPropertyValue === 'function') {
+  try {
+    const getComputedStyle = safeGet(deps, 'getComputedStyle');
+    if (typeof getComputedStyle === 'function') {
       try {
-        const sv = node.style.getPropertyValue(prop);
-        if (sv) return String(sv);
+        const computed = getComputedStyle.call(deps, node);
+        if (computed) {
+          const getPropertyValue = safeGet(computed, 'getPropertyValue');
+          const v = typeof getPropertyValue === 'function' ? getPropertyValue.call(computed, prop) : safeGet(computed, prop);
+          if (v !== undefined && v !== null && v !== '') return String(v);
+        }
       } catch {
-        // ignore
+        // computed style lookup failed; fall back to inline/attrs
       }
     }
+    const fromComputedField = safeGet(node, 'computedStyle') || safeGet(node, '_computed') || safeGet(node, 'computed');
+    if (fromComputedField && typeof fromComputedField === 'object') {
+      const v = safeGet(fromComputedField, prop);
+      if (v !== undefined && v !== null && v !== '') return String(v);
+    }
+    const style = safeGet(node, 'style');
+    if (style) {
+      const camel = prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      const direct = safeGet(style, prop);
+      const v = direct !== undefined ? direct : safeGet(style, camel);
+      if (v !== undefined && v !== null && v !== '') return String(v);
+      const getPropertyValue = safeGet(style, 'getPropertyValue');
+      if (typeof getPropertyValue === 'function') {
+        try {
+          const sv = getPropertyValue.call(style, prop);
+          if (sv) return String(sv);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (hasAttr(node, prop)) return safeGetAttribute(node, prop) ?? '';
+    return undefined;
+  } catch {
+    return undefined;
   }
-  if (hasAttr(node, prop)) return safeGetAttribute(node, prop) ?? '';
-  return undefined;
 }
 
 function effectivePointerEvents(node, deps) {
@@ -98,7 +132,7 @@ function effectivePointerEvents(node, deps) {
   let current = node;
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    const value = getStyleProp(current, 'pointer-events', deps) ?? current.pointerEvents;
+    const value = getStyleProp(current, 'pointer-events', deps) ?? safeGet(current, 'pointerEvents');
     if (value !== undefined && value !== null) {
       const normalized = String(value).trim().toLowerCase();
       if (normalized && normalized !== 'inherit' && normalized !== 'unset') {
@@ -108,7 +142,7 @@ function effectivePointerEvents(node, deps) {
         return normalized === 'none' ? 'none' : 'auto';
       }
     }
-    current = current.parentElement || current.logicalParent || current.hostParent || current.parentNode || current.parent || null;
+    current = parentOf(current, PARENT_KEYS);
   }
   return 'auto';
 }
@@ -123,23 +157,23 @@ function isDisplayNoneValue(value) {
 
 function hasDisplayNone(node, deps) {
   if (!isObject(node)) return false;
-  if (isDisplayNoneValue(node.display)) return true;
+  if (isDisplayNoneValue(safeGet(node, 'display'))) return true;
   return isDisplayNoneValue(getStyleProp(node, 'display', deps));
 }
 
 function isSingleNodeHidden(node, deps) {
   if (!isObject(node)) return true;
-  if (node.visible === false || node.isVisible === false) return true;
-  if (node.hidden === true || hasAttr(node, 'hidden')) return true;
+  if (safeGet(node, 'visible') === false || safeGet(node, 'isVisible') === false) return true;
+  if (safeGet(node, 'hidden') === true || hasAttr(node, 'hidden')) return true;
   if (hasDisplayNone(node, deps)) return true;
-  const vis = getStyleProp(node, 'visibility', deps) ?? node.visibility;
+  const vis = getStyleProp(node, 'visibility', deps) ?? safeGet(node, 'visibility');
   if (typeof vis === 'string'
     && (vis.trim().toLowerCase() === 'hidden' || vis.trim().toLowerCase() === 'collapse')) return true;
   return false;
 }
 
 function normalizedVisibilityValue(node, deps) {
-  const raw = getStyleProp(node, 'visibility', deps) ?? (isObject(node) ? node.visibility : undefined);
+  const raw = getStyleProp(node, 'visibility', deps) ?? (isObject(node) ? safeGet(node, 'visibility') : undefined);
   if (typeof raw !== 'string') return null;
   const value = raw.trim().toLowerCase();
   return value === '' ? null : value;
@@ -155,11 +189,11 @@ function isNodeVisible(node, deps) {
   const ownVisibility = normalizedVisibilityValue(node, deps);
   let visibilityResolved = ownVisibility !== null && ownVisibility !== 'inherit' && ownVisibility !== 'unset';
   const seen = new Set([node]);
-  let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
+  let current = parentOf(node, PARENT_KEYS_VIS);
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
     if (hasDisplayNone(current, deps)
-      || current.hidden === true || hasAttr(current, 'hidden')) return false;
+      || safeGet(current, 'hidden') === true || hasAttr(current, 'hidden')) return false;
     if (!visibilityResolved) {
       const ancestorVis = normalizedVisibilityValue(current, deps);
       if (ancestorVis === 'hidden' || ancestorVis === 'collapse') return false;
@@ -167,24 +201,25 @@ function isNodeVisible(node, deps) {
         visibilityResolved = true;
       }
     }
-    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+    current = parentOf(current, PARENT_KEYS_VIS);
   }
 
-  if (node.store && typeof node.store.getInstanceView === 'function' && node.slotIndex !== undefined) {
+  const store = safeGet(node, 'store');
+  if (store && typeof safeGet(store, 'getInstanceView') === 'function' && safeGet(node, 'slotIndex') !== undefined) {
     try {
-      const views = node.store.getInstanceView(node);
+      const views = store.getInstanceView(node);
       if (views) return true;
     } catch {
       return false;
     }
   }
-  if (node.alive === false || node.mounted === false || node.detached === true) return false;
+  if (safeGet(node, 'alive') === false || safeGet(node, 'mounted') === false || safeGet(node, 'detached') === true) return false;
   return true;
 }
 
 function isDisabled(node) {
   if (!isObject(node)) return false;
-  if (node.disabled === true || node.isDisabled === true) return true;
+  if (safeGet(node, 'disabled') === true || safeGet(node, 'isDisabled') === true) return true;
   return hasAttr(node, 'disabled');
 }
 
@@ -193,10 +228,18 @@ function isBuiltInInert(node) {
   let current = node;
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    if (current.inert === true || hasAttr(current, 'inert')) return true;
-    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || null;
+    if (safeGet(current, 'inert') === true || hasAttr(current, 'inert')) return true;
+    current = parentOf(current, PARENT_KEYS_INERT);
   }
   return false;
+}
+
+function shellRefOf(node) {
+  for (const key of SHELL_REF_KEYS) {
+    const ref = safeGet(node, key);
+    if (isObject(ref)) return ref;
+  }
+  return null;
 }
 
 function ancestorsOf(node) {
@@ -208,22 +251,17 @@ function ancestorsOf(node) {
   let current = node;
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    let next = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+    let next = parentOf(current, PARENT_KEYS_VIS);
     if (!next) {
-      for (const key of SHELL_REF_KEYS) {
-        if (isObject(current[key])) { next = current[key]; break; }
-      }
+      next = shellRefOf(current);
       if (next && next !== current) {
         let hop = next;
         for (let j = 0; hop && j < MAX_WALK && !seen.has(hop); j += 1) {
           seen.add(hop);
-          const hopParent = hop.parentElement || hop.parentNode || hop.logicalParent || hop.parent || hop.hostParent || null;
+          const hopParent = parentOf(hop, PARENT_KEYS_VIS);
           if (hopParent) { next = hopParent; break; }
           if (!isObject(hop)) { next = null; break; }
-          let following = null;
-          for (const key of SHELL_REF_KEYS) {
-            if (isObject(hop[key])) { following = hop[key]; break; }
-          }
+          const following = shellRefOf(hop);
           if (!following || following === hop || seen.has(following)) { next = null; break; }
           hop = following;
         }
@@ -232,7 +270,7 @@ function ancestorsOf(node) {
     if (!next || next === current || seen.has(next)) break;
     out.push(next);
     current = next;
-    if (next.parentElement || next.parentNode || next.logicalParent || next.parent || next.hostParent) continue;
+    if (parentOf(next, PARENT_KEYS_VIS)) continue;
     // A parent reached through wrappers may itself be a plain shell-less
     // node; its own hop is resolved at the top of the next iteration.
   }
@@ -244,17 +282,21 @@ function unwrapShellRef(node) {
   let current = node;
   for (let i = 0; isObject(current) && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    let next = null;
-    for (const key of SHELL_REF_KEYS) {
-      if (isObject(current[key])) {
-        next = current[key];
-        break;
-      }
-    }
+    const next = shellRefOf(current);
     if (!next || next === current) return current;
     current = next;
   }
   return current;
+}
+
+function safeContains(ancestor, descendant) {
+  const contains = safeGet(ancestor, 'contains');
+  if (typeof contains !== 'function') return false;
+  try {
+    return Boolean(contains.call(ancestor, descendant));
+  } catch {
+    return false;
+  }
 }
 
 function isAncestorOf(ancestor, descendant) {
@@ -263,25 +305,9 @@ function isAncestorOf(ancestor, descendant) {
   const unwrappedDescendant = unwrapShellRef(descendant);
   if (!isObject(unwrappedAncestor) || !isObject(unwrappedDescendant)) return false;
   if (unwrappedAncestor === unwrappedDescendant) return false;
-  if (typeof unwrappedAncestor.contains === 'function') {
-    try {
-      if (Boolean(unwrappedAncestor.contains(descendant))) return true;
-    } catch {
-      // fall back to parent chain traversal
-    }
-    try {
-      if (Boolean(unwrappedAncestor.contains(unwrappedDescendant))) return true;
-    } catch {
-      // fall back to parent chain traversal
-    }
-  }
-  if (typeof ancestor.contains === 'function') {
-    try {
-      if (Boolean(ancestor.contains(descendant))) return true;
-    } catch {
-      // fall back to parent chain traversal
-    }
-  }
+  if (safeContains(unwrappedAncestor, descendant)) return true;
+  if (safeContains(unwrappedAncestor, unwrappedDescendant)) return true;
+  if (safeContains(ancestor, descendant)) return true;
   const chain = ancestorsOf(descendant);
   if (chain.includes(ancestor) || chain.includes(unwrappedAncestor)) return true;
   return ancestorsOf(unwrappedDescendant).includes(unwrappedAncestor);
@@ -290,7 +316,8 @@ function isAncestorOf(ancestor, descendant) {
 function blockedReasonOfNode(node, deps, isInertCheck) {
   const chain = [node];
   for (const key of SHELL_REF_KEYS) {
-    if (isObject(node && node[key])) chain.push(node[key]);
+    const ref = safeGet(node, key);
+    if (isObject(ref)) chain.push(ref);
   }
   for (const item of chain) if (isInertCheck(item)) return 'inert';
   for (const item of chain) if (isPointerEventsNone(item, deps)) return 'pointer-events-none';
@@ -345,7 +372,7 @@ export function createPointerRouter(deps = {}) {
     const direct = callGetInstance(node);
     if (direct) return direct;
     if (isObject(node)) {
-      const keys = [node.instanceId, node.nodeId, node.id, node.slotId];
+      const keys = [safeGet(node, 'instanceId'), safeGet(node, 'nodeId'), safeGet(node, 'id'), safeGet(node, 'slotId')];
       const tried = new Set();
       for (const key of keys) {
         if (key === undefined || key === null || tried.has(key)) continue;
@@ -359,7 +386,7 @@ export function createPointerRouter(deps = {}) {
 
   function isIrManagedShell(shell) {
     if (!isObject(shell)) return true;
-    if (shell.irManaged === false || shell.__irManaged === false || shell.isIRManaged === false || shell.isIR === false) {
+    if (safeGet(shell, 'irManaged') === false || safeGet(shell, '__irManaged') === false || safeGet(shell, 'isIRManaged') === false || safeGet(shell, 'isIR') === false) {
       return false;
     }
     return true;
@@ -383,8 +410,8 @@ export function createPointerRouter(deps = {}) {
 
   function isDisplayNoneOrDetached(node) {
     if (!isObject(node)) return true;
-    if (node.isConnected === false) return true;
-    if (node.hidden === true || hasAttr(node, 'hidden')) return true;
+    if (safeGet(node, 'isConnected') === false) return true;
+    if (safeGet(node, 'hidden') === true || hasAttr(node, 'hidden')) return true;
     if (hasDisplayNone(node, deps)) return true;
     return false;
   }
@@ -452,20 +479,22 @@ export function createPointerRouter(deps = {}) {
     const order = bubbles ? chain : [startTarget];
     for (const node of order) {
       eventObj.currentTarget = node;
-      const listeners = node._listeners instanceof Map ? node._listeners.get(eventObj.type) : null;
+      const listenerMap = safeGet(node, '_listeners');
+      const listeners = listenerMap instanceof Map ? listenerMap.get(eventObj.type) : null;
       if (listeners) {
         const list = Array.isArray(listeners) ? listeners.slice() : Array.from(listeners);
         for (const entry of list) {
           const rec = typeof entry === 'function' ? { handler: entry } : entry;
-          if (!rec || rec.removed || !rec.handler) continue;
-          const handler = typeof rec.handler === 'function' ? rec.handler : rec.handler.handleEvent;
+          if (!rec || safeGet(rec, 'removed') || !safeGet(rec, 'handler')) continue;
+          const rawHandler = safeGet(rec, 'handler');
+          const handler = typeof rawHandler === 'function' ? rawHandler : safeGet(rawHandler, 'handleEvent');
           if (typeof handler !== 'function') continue;
-          if (rec.once && listeners && typeof listeners.delete === 'function') listeners.delete(entry);
+          if (safeGet(rec, 'once') && listeners && typeof listeners.delete === 'function') listeners.delete(entry);
           handler.call(node, eventObj);
           if (eventObj.immediatePropagationStopped || eventObj.__immStop) break;
         }
       }
-      const onHandler = node[`on${eventObj.type}`];
+      const onHandler = safeGet(node, `on${eventObj.type}`);
       if (typeof onHandler === 'function' && !(eventObj.immediatePropagationStopped || eventObj.__immStop)) {
         onHandler.call(node, eventObj);
       }
@@ -777,26 +806,27 @@ export function createPointerRouter(deps = {}) {
     if (typeof resolveInstanceIdOpt === 'function') {
       try {
         const r = resolveInstanceIdOpt(targetShell);
-        if (r !== undefined && r !== null) return isObject(r) ? (r.instanceId ?? r) : r;
+        if (r !== undefined && r !== null) return isObject(r) ? (safeGet(r, 'instanceId') ?? r) : r;
       } catch {
         // continue with other resolution strategies
       }
     }
     if (typeof getInstance === 'function') {
-      const inst = callGetInstance(targetShell) || callGetInstance(targetShell.instanceId);
+      const inst = callGetInstance(targetShell) || callGetInstance(safeGet(targetShell, 'instanceId'));
       if (inst && typeof inst === 'object') {
-        const id = inst.instanceId ?? inst.id ?? inst.schedulerInstanceId;
+        const id = safeGet(inst, 'instanceId') ?? safeGet(inst, 'id') ?? safeGet(inst, 'schedulerInstanceId');
         if (id !== undefined && id !== null) return id;
       } else if (inst !== undefined && inst !== null) {
         return inst;
       }
     }
-    const direct = targetShell.instanceId ?? targetShell.irInstanceId ?? targetShell.__instanceId ?? targetShell._instanceId;
+    const direct = safeGet(targetShell, 'instanceId') ?? safeGet(targetShell, 'irInstanceId') ?? safeGet(targetShell, '__instanceId') ?? safeGet(targetShell, '_instanceId');
     if (direct !== undefined && direct !== null) return direct;
-    const guardScheduler = geometryGuard && geometryGuard.scheduler;
-    if (guardScheduler && guardScheduler.records && typeof guardScheduler.records.get === 'function' && typeof resolveInstanceIdOpt === 'function') {
-      for (const [key, rec] of guardScheduler.records.entries()) {
-        if (rec && (rec.shell === targetShell || rec.hostShell === targetShell || rec.uinode === targetShell)) return key;
+    const guardScheduler = safeGet(geometryGuard, 'scheduler');
+    const records = safeGet(guardScheduler, 'records');
+    if (records && typeof safeGet(records, 'get') === 'function' && typeof resolveInstanceIdOpt === 'function') {
+      for (const [key, rec] of records.entries()) {
+        if (rec && (safeGet(rec, 'shell') === targetShell || safeGet(rec, 'hostShell') === targetShell || safeGet(rec, 'uinode') === targetShell)) return key;
       }
     }
     return null;
@@ -844,12 +874,12 @@ export function createPointerRouter(deps = {}) {
   }
 
   function fallbackSchedulerFlushIfPending(target, guardResult) {
-    if (guardResult && typeof guardResult === 'object' && (guardResult.flushed === true || guardResult.clean === true)) {
+    if (guardResult && typeof guardResult === 'object' && (safeGet(guardResult, 'flushed') === true || safeGet(guardResult, 'clean') === true)) {
       return guardResult;
     }
-    const scheduler = geometryGuard && geometryGuard.scheduler;
-    if (scheduler && typeof scheduler.flush === 'function' && !scheduler.flushing) {
-      const pending = (scheduler.layoutQueue?.size || 0) + (scheduler.geomQueue?.size || 0) + (scheduler.originQueue?.size || 0);
+    const scheduler = safeGet(geometryGuard, 'scheduler');
+    if (scheduler && typeof safeGet(scheduler, 'flush') === 'function' && !safeGet(scheduler, 'flushing')) {
+      const pending = (safeGet(scheduler, 'layoutQueue')?.size || 0) + (safeGet(scheduler, 'geomQueue')?.size || 0) + (safeGet(scheduler, 'originQueue')?.size || 0);
       if (pending > 0) {
         scheduler.flush('geometry-read');
       }
@@ -862,14 +892,21 @@ export function createPointerRouter(deps = {}) {
     // explicit rect-like shape counts: {x,y,width,height} or
     // {left,top,right,bottom}. Nodes without geometry fields stay eligible
     // (the injected hitTest already proved containment).
-    const width = typeof node.width === 'number' && Number.isFinite(node.width)
-      ? node.width
-      : (typeof node.right === 'number' && typeof node.left === 'number'
-        && (typeof node.x === 'number' || typeof node.left === 'number') ? node.right - node.left : null);
-    const height = typeof node.height === 'number' && Number.isFinite(node.height)
-      ? node.height
-      : (typeof node.bottom === 'number' && typeof node.top === 'number'
-        ? node.bottom - node.top : null);
+    const nodeWidth = safeGet(node, 'width');
+    const nodeHeight = safeGet(node, 'height');
+    const nodeRight = safeGet(node, 'right');
+    const nodeLeft = safeGet(node, 'left');
+    const nodeX = safeGet(node, 'x');
+    const nodeBottom = safeGet(node, 'bottom');
+    const nodeTop = safeGet(node, 'top');
+    const width = typeof nodeWidth === 'number' && Number.isFinite(nodeWidth)
+      ? nodeWidth
+      : (typeof nodeRight === 'number' && typeof nodeLeft === 'number'
+        && (typeof nodeX === 'number' || typeof nodeLeft === 'number') ? nodeRight - nodeLeft : null);
+    const height = typeof nodeHeight === 'number' && Number.isFinite(nodeHeight)
+      ? nodeHeight
+      : (typeof nodeBottom === 'number' && typeof nodeTop === 'number'
+        ? nodeBottom - nodeTop : null);
     if (width === null || height === null) return false;
     return width <= 0 || height <= 0;
   }
@@ -884,7 +921,8 @@ export function createPointerRouter(deps = {}) {
 
     const shellsToCheck = [];
     for (const key of SHELL_REF_KEYS) {
-      if (isObject(node[key]) && !shellsToCheck.includes(node[key])) shellsToCheck.push(node[key]);
+      const ref = safeGet(node, key);
+      if (isObject(ref) && !shellsToCheck.includes(ref)) shellsToCheck.push(ref);
     }
     for (const sh of shellsToCheck) {
       if (!isNodeVisible(sh, deps) || isPointerEventsNone(sh, deps) || isInertNode(sh)) return false;
@@ -893,18 +931,19 @@ export function createPointerRouter(deps = {}) {
 
     const inst = getInstanceForNode(node);
     if (inst && inst !== node) {
-      if (inst.visible === false || inst.hidden === true) return false;
-      if (inst.pointerEvents === 'none') return false;
-      if (forClick && inst.disabled === true) return false;
-      if (inst.shell && isInertNode(inst.shell)) return false;
-      if (inst.shell && isPointerEventsNone(inst.shell, deps)) return false;
+      if (safeGet(inst, 'visible') === false || safeGet(inst, 'hidden') === true) return false;
+      if (safeGet(inst, 'pointerEvents') === 'none') return false;
+      if (forClick && safeGet(inst, 'disabled') === true) return false;
+      const instShell = safeGet(inst, 'shell');
+      if (instShell && isInertNode(instShell)) return false;
+      if (instShell && isPointerEventsNone(instShell, deps)) return false;
     }
     return true;
   }
 
   function explicitZIndex(node) {
     if (!isObject(node)) return null;
-    const candidates = [node.zIndex, node.z_index, node.zOrder, node.paintOrder, node.order];
+    const candidates = [safeGet(node, 'zIndex'), safeGet(node, 'z_index'), safeGet(node, 'zOrder'), safeGet(node, 'paintOrder'), safeGet(node, 'order')];
     for (const value of candidates) {
       if (typeof value === 'number' && Number.isFinite(value)) return value;
       if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
@@ -927,7 +966,7 @@ export function createPointerRouter(deps = {}) {
     if (direct !== null) return direct;
     if (isObject(node)) {
       for (const key of SHELL_REF_KEYS) {
-        const ref = node[key];
+        const ref = safeGet(node, key);
         if (isObject(ref)) {
           const viaRef = explicitZIndex(ref);
           if (viaRef !== null) return viaRef;
@@ -963,28 +1002,33 @@ export function createPointerRouter(deps = {}) {
     if (!inst) return null;
     if (isDomShell(inst)) return inst;
     for (const key of SHELL_REF_KEYS) {
-      if (isDomShell(inst[key])) return inst[key];
+      const ref = safeGet(inst, key);
+      if (isDomShell(ref)) return ref;
     }
-    if (isDomShell(inst.host?.shell)) return inst.host.shell;
-    if (isDomShell(inst.owner?.shell)) return inst.owner.shell;
+    const hostShell = safeGet(safeGet(inst, 'host'), 'shell');
+    if (isDomShell(hostShell)) return hostShell;
+    const ownerShell = safeGet(safeGet(inst, 'owner'), 'shell');
+    if (isDomShell(ownerShell)) return ownerShell;
     return null;
   }
 
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA']);
 
   function isInteractiveTag(n) {
-    return isObject(n) && typeof n.tagName === 'string' && INTERACTIVE_TAGS.has(n.tagName.toUpperCase());
+    const tagName = safeGet(n, 'tagName');
+    return isObject(n) && typeof tagName === 'string' && INTERACTIVE_TAGS.has(tagName.toUpperCase());
   }
 
   function nearestInteractiveHost(node, getInstFn) {
     const chain = ancestorsOf(node);
     for (const anc of chain) {
       if (isInteractiveTag(anc)) return anc;
-      if (anc.shell && isDomShell(anc.shell)) return anc.shell;
-      if (anc.isIRHost === true || anc.hostBoundary === true) return anc;
+      const ancShell = safeGet(anc, 'shell');
+      if (ancShell && isDomShell(ancShell)) return ancShell;
+      if (safeGet(anc, 'isIRHost') === true || safeGet(anc, 'hostBoundary') === true) return anc;
     }
-    if (typeof getInstFn === 'function' && node.instanceId !== undefined) {
-      const inst = getInstFn(node) || getInstFn(node.instanceId);
+    if (typeof getInstFn === 'function' && safeGet(node, 'instanceId') !== undefined) {
+      const inst = getInstFn(node) || getInstFn(safeGet(node, 'instanceId'));
       const sh = shellFromInstance(inst);
       if (sh) return sh;
     }
@@ -999,10 +1043,13 @@ export function createPointerRouter(deps = {}) {
     const unwrappedNode = unwrapShellRef(node);
     if (unwrappedNode !== node && isDomShell(unwrappedNode)) return unwrappedNode;
     for (const key of SHELL_REF_KEYS) {
-      if (isDomShell(node[key])) return node[key];
+      const ref = safeGet(node, key);
+      if (isDomShell(ref)) return ref;
     }
-    if (isDomShell(node.host)) return node.host;
-    if (isDomShell(node.host?.shell)) return node.host.shell;
+    const host = safeGet(node, 'host');
+    if (isDomShell(host)) return host;
+    const hostShell = safeGet(host, 'shell');
+    if (isDomShell(hostShell)) return hostShell;
 
     if (isDomShell(node)) {
       if (isInteractiveTag(node)) return node;
@@ -1015,31 +1062,33 @@ export function createPointerRouter(deps = {}) {
     if (viaInst) return viaInst;
 
     const seen = new Set([node]);
-    let current = node.logicalParent || node.hostParent || node.parent || node.parentNode || node.parentElement || null;
+    let current = parentOf(node, PARENT_KEYS_MAP);
     for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
       seen.add(current);
       for (const key of SHELL_REF_KEYS) {
-        if (isDomShell(current[key])) return current[key];
+        const ref = safeGet(current, key);
+        if (isDomShell(ref)) return ref;
       }
       const curInst = callGetInstance(current);
       const curShell = shellFromInstance(curInst);
       if (curShell) return curShell;
-      if (isDomShell(current) && (current.isHost === true || current.isShell === true || current.hostBoundary === true
-        || typeof current.tagName === 'string' || current.nodeType === 1)) {
+      if (isDomShell(current) && (safeGet(current, 'isHost') === true || safeGet(current, 'isShell') === true || safeGet(current, 'hostBoundary') === true
+        || typeof safeGet(current, 'tagName') === 'string' || safeGet(current, 'nodeType') === 1)) {
         return current;
       }
-      current = current.logicalParent || current.hostParent || current.parent || current.parentNode || current.parentElement || null;
+      current = parentOf(current, PARENT_KEYS_MAP);
     }
 
     if (isDomShell(node)) return node;
-    if (isObject(input.targetShell)) return input.targetShell;
+    if (isObject(safeGet(input, 'targetShell'))) return input.targetShell;
     return null;
   }
 
   function shellForDomOrLogical(node, input) {
     if (!isDomShell(node)) return mapToHostShell(node, input);
     for (const key of SHELL_REF_KEYS) {
-      if (isDomShell(node[key])) return node[key];
+      const ref = safeGet(node, key);
+      if (isDomShell(ref)) return ref;
     }
     return node;
   }
@@ -1047,9 +1096,9 @@ export function createPointerRouter(deps = {}) {
   function hitCandidates(rawHit) {
     if (rawHit === null || rawHit === undefined) return { list: [], wasNull: true };
     if (Array.isArray(rawHit)) return { list: rawHit.filter((n) => n != null), wasNull: false };
-    if (isObject(rawHit) && Array.isArray(rawHit.path)) return { list: rawHit.path.filter((n) => n != null), wasNull: false };
-    if (isObject(rawHit) && Array.isArray(rawHit.candidates)) return { list: rawHit.candidates.filter((n) => n != null), wasNull: false };
-    if (isObject(rawHit) && !isDomShell(rawHit) && typeof rawHit[Symbol.iterator] === 'function' && rawHit.slotIndex === undefined && rawHit.instanceId === undefined) {
+    if (isObject(rawHit) && Array.isArray(safeGet(rawHit, 'path'))) return { list: rawHit.path.filter((n) => n != null), wasNull: false };
+    if (isObject(rawHit) && Array.isArray(safeGet(rawHit, 'candidates'))) return { list: rawHit.candidates.filter((n) => n != null), wasNull: false };
+    if (isObject(rawHit) && !isDomShell(rawHit) && typeof safeGet(rawHit, Symbol.iterator) === 'function' && safeGet(rawHit, 'slotIndex') === undefined && safeGet(rawHit, 'instanceId') === undefined) {
       return { list: Array.from(rawHit).filter((n) => n != null), wasNull: false };
     }
     return { list: [rawHit], wasNull: false };
@@ -1093,6 +1142,13 @@ export function createPointerRouter(deps = {}) {
           return { target: mapped, hitNode: chosen, blockedReason: null };
         }
         return { target: null, hitNode: chosen, blockedReason: isInertNode(mapped) ? 'inert' : 'ineligible-shell' };
+      }
+      // Plain-object shells (no DOM markers) cannot be mapToHostShell-ed to
+      // themselves above; routing still delivers to the eligible shell
+      // instance the hit test returned instead of dropping the event.
+      const plainShell = unwrapShellRef(chosen);
+      if (isObject(plainShell)) {
+        return { target: plainShell, hitNode: chosen, blockedReason: null };
       }
     }
 
@@ -1586,7 +1642,7 @@ export function createPointerRouter(deps = {}) {
     });
     for (const item of ordered) {
       if (!isLogicalCandidateEligible(item, { forClick: false })) continue;
-      const shell = mapToHostShell(item, input) || item;
+      const shell = mapToHostShell(item, input) || unwrapShellRef(item);
       if (shell && isNodeVisible(shell, deps) && !isInertNode(shell) && !isPointerEventsNone(shell, deps)) return shell;
     }
     if (input.targetShell && isEligibleShell(input.targetShell, { forClick: false })) return input.targetShell;

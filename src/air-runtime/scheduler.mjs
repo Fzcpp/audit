@@ -5,7 +5,10 @@
  *   the same pending frame (`coalesced` increments). Returns true when a new frame request was issued.
  * - `tick(timestamp)`: executes the pending frame (`onFrame(timestamp)`) and clears pending state. Stale ticks
  *   (no pending request) return false and do not invoke `onFrame`. Pending state is cleared before `onFrame`
- *   runs, so an exception inside `onFrame` propagates to the host without wedging the scheduler.
+ *   runs, so an exception inside `onFrame` propagates to the host without wedging the scheduler. A `markDirty`
+ *   issued during `onFrame` (after the frame already collected/painted) therefore schedules the NEXT frame
+ *   (`scheduled +1`, exactly one host request; repeats coalesce) which paints that change, and the scheduler
+ *   goes idle once a frame runs clean (M1273).
  * - `stop()`: cancels the pending frame via `cancelFrame(handle)` when the host provided a handle.
  * - `takePending()`: claims a pending request for an externally driven frame (e.g. a direct renderFrame call),
  *   cancelling any host callback that was still scheduled.

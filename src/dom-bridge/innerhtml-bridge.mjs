@@ -422,11 +422,152 @@ function checkSlotSafety(template, slotData, desc, options) {
   return { safe: true };
 }
 
+
+// typora pseudo boxes carry `_pseudo` as a string marker ('::before'/'::after');
+// air-vnode VElement always owns a `_pseudo` Set (its pseudo-class state). Only
+// the string-marker shape is a pseudo box — a Set/object `_pseudo` is ordinary
+// element state and must never filter the child out (that dropped every
+// air-vnode row from prevNonPseudoChildren, so re-renders appended duplicates
+// and "" cleared nothing).
+function isBridgePseudoNode(c) {
+  return !!(c && typeof c._pseudo === 'string' && c._pseudo !== '');
+}
+
 function currentChildrenOf(element) {
   if (!element) return [];
-  if (Array.isArray(element._children)) return element._children;
+  const list = childListOf(element);
+  if (list) return list;
   if (Array.isArray(element.children)) return element.children;
   return [];
+}
+
+// Live child-array of a host node: typora UINode keeps children in `_children`,
+// air-vnode VNode keeps the SAME live array in `childNodes` (its `children`
+// getter is a filtered NodeList snapshot, never the storage array). Every
+// structural mutation below must go through these helpers so a host whose
+// storage is `childNodes` — and whose `parentElement` is a getter-only derived
+// view of the writable `parentNode` — replaces children cleanly instead of
+// throwing, leaving the old row attached, and appending a duplicate row.
+function childListOf(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node._children)) return node._children;
+  if (Array.isArray(node.childNodes)) return node.childNodes;
+  return null;
+}
+
+function childrenOf(node) {
+  const list = childListOf(node);
+  if (list) return list;
+  if (node && Array.isArray(node.children)) return node.children;
+  return [];
+}
+
+function indexOfChild(parent, child) {
+  const list = childListOf(parent);
+  return list ? list.indexOf(child) : -1;
+}
+
+function setChildParent(child, parent) {
+  try { child.parentNode = parent; } catch { /* getter-only parentNode */ }
+  try { child.parentElement = parent; } catch { /* getter-only parentElement (VNode derives it from parentNode) */ }
+}
+
+function detachFromChildLists(child) {
+  if (!child || typeof child !== 'object') return;
+  const parents = [];
+  try { if (child.parentNode) parents.push(child.parentNode); } catch { /* hostile getter */ }
+  try {
+    const pe = child.parentElement;
+    if (pe && !parents.includes(pe)) parents.push(pe);
+  } catch { /* hostile getter */ }
+  for (const p of parents) {
+    for (const list of [p._children, p.childNodes]) {
+      if (!Array.isArray(list)) continue;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i] === child) list.splice(i, 1);
+      }
+    }
+  }
+}
+
+function bridgeUnlinkChild(child) {
+  if (!child || typeof child !== 'object') return;
+  const list = childListOf(child) && Array.isArray(child._children) ? child._children : null;
+  if (list) {
+    unlinkChildDirect(child);
+    // linkChildDirect/unlinkChildDirect only maintain `_children`; also clear a
+    // coexisting `childNodes` storage array so the child cannot stay visible
+    // through the other child-list view.
+    detachFromChildLists(child);
+    return;
+  }
+  detachFromChildLists(child);
+  setChildParent(child, null);
+}
+
+function bridgeLinkChild(parent, child, index = -1) {
+  if (!parent || !child || typeof parent !== 'object' || typeof child !== 'object') return child;
+  const list = childListOf(parent);
+  if (!list) {
+    // No live child array yet: legacy UINode-shaped hosts grow `_children`
+    // through linkChildDirect (existing behaviour for generic test doubles).
+    return linkChildDirect(parent, child, index);
+  }
+  if (Array.isArray(parent._children) && list === parent._children) {
+    const linked = linkChildDirect(parent, child, index);
+    // If this host ALSO keeps a real `childNodes` storage array, keep it in
+    // sync so reads through either view see exactly one copy. A getter-defined
+    // `childNodes` (fast-path accessor returning a fresh filtered array) is a
+    // view, not storage — splicing into it would silently drop the child.
+    const cnDesc = Object.getOwnPropertyDescriptor(parent, 'childNodes');
+    const cnStorage = cnDesc && 'value' in cnDesc && Array.isArray(cnDesc.value) ? cnDesc.value : null;
+    if (cnStorage && cnStorage !== list) {
+      detachFromChildLists(child);
+      const at = typeof index === 'number' && Number.isFinite(index) ? Math.trunc(index) : -1;
+      const kids = parent._children;
+      const pos = at < 0 || at >= kids.length ? kids.length - 1 : at;
+      parent.childNodes.splice(Math.min(Math.max(pos, 0), parent.childNodes.length), 0, child);
+      setChildParent(child, parent);
+    }
+    return linked;
+  }
+  // childNodes-storage host (air-vnode VNode): maintain that live array and
+  // the writable parentNode; never create a shadow `_children` array.
+  detachFromChildLists(child);
+  const at = typeof index === 'number' && Number.isFinite(index) ? Math.trunc(index) : -1;
+  if (at < 0 || at >= list.length) list.push(child);
+  else list.splice(Math.max(0, at), 0, child);
+  setChildParent(child, parent);
+  return child;
+}
+
+function nodeTextOf(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.nodeType === 3 || node.tagName === '#TEXT') {
+    if (typeof node.data === 'string') return node.data;
+    if (typeof node._text === 'string') return node._text;
+    if (typeof node.textContent === 'string') return node.textContent;
+    return '';
+  }
+  if (typeof node._text === 'string') return node._text;
+  return '';
+}
+
+function setNodeTextDirect(node, value) {
+  const s = value == null ? '' : safeStringify(value, '');
+  if (!node || typeof node !== 'object') return;
+  // air-vnode VText stores its characters in `data`; typora UINode text nodes
+  // store them in `_text`. Write whichever surface this node actually has
+  // (a plain `data` object map on UINode must stay untouched).
+  if (node.nodeType === 3 || node.tagName === '#TEXT') {
+    if (typeof node.data === 'string') {
+      try { node.data = s; } catch { /* hostile data setter */ }
+      return;
+    }
+    try { node._text = s; } catch { /* hostile _text setter */ }
+    return;
+  }
+  try { node._text = s; } catch { /* hostile _text setter */ }
 }
 
 function directSetText(target, value) {
@@ -434,13 +575,15 @@ function directSetText(target, value) {
   // propagating out of the op loop (P2-1a).
   const s = value == null ? '' : safeStringify(value, '');
   if (target.nodeType === 3 || target.tagName === '#TEXT') {
-    // Guarded write: a throwing _text setter must not abort later ops (P2-1b).
-    try { if (target._text !== s) target._text = s; } catch { /* hostile setter contained */ }
+    // Guarded write on the node's real text surface (`data` for air-vnode
+    // VText, `_text` for typora UINode): a hostile setter must not abort
+    // later ops (P2-1b).
+    setNodeTextDirect(target, s);
   } else {
-    for (const c of (target._children || []).slice()) {
-      unlinkChildDirect(c);
+    for (const c of childrenOf(target).slice()) {
+      bridgeUnlinkChild(c);
     }
-    try { if (target._children) target._children.length = 0; } catch { /* hostile children array */ }
+    try { const l = childListOf(target); if (l) l.length = 0; } catch { /* hostile children array */ }
     try { target._text = s; } catch { /* hostile setter contained */ }
   }
 }
@@ -506,8 +649,66 @@ function realAttrsOf(node) {
   if (!node) return {};
   const out = {};
   if (node.attrs) for (const k of Object.keys(node.attrs)) out[k] = node.attrs[k];
+  if (node._attrs && typeof node._attrs.forEach === 'function') {
+    try {
+      node._attrs.forEach((v, k) => { out[String(k)] = v; });
+    } catch { /* hostile attr map */ }
+  }
   if (node._id) out.id = node._id;
   return out;
+}
+
+function isAirVNode(node) {
+  return !!(node && typeof node === 'object' && node._attrs && typeof node._attrs.forEach === 'function' && Array.isArray(node.childNodes));
+}
+
+function applyInitialAttrs(target, vnode) {
+  if (!target || !vnode) return;
+  const attrs = vnode.attrs && typeof vnode.attrs === 'object' ? vnode.attrs : null;
+  if (isAirVNode(target)) {
+    // air-vnode stores attributes in the `_attrs` Map behind setAttribute();
+    // writing a plain `attrs` object would be invisible to classList/getAttribute.
+    if (attrs && typeof target.setAttribute === 'function') {
+      for (const k of Object.keys(attrs)) {
+        if (k === 'class' || k === 'style') continue;
+        try { target.setAttribute(k, String(attrs[k])); } catch { /* hostile setter */ }
+      }
+    }
+    if (attrs && attrs.id !== undefined) {
+      try { target.setAttribute('id', String(attrs.id)); } catch { /* hostile setter */ }
+    }
+    if (Array.isArray(vnode.classes) && typeof target.setAttribute === 'function') {
+      try { target.setAttribute('class', vnode.classes.join(' ')); } catch { /* hostile setter */ }
+    }
+    return;
+  }
+  if (!target.attrs) target.attrs = {};
+  if (attrs) {
+    for (const k of Object.keys(attrs)) {
+      if (k === 'id' || k === 'class' || k === 'style') continue;
+      setOwnAttr(target.attrs, k, String(attrs[k]));
+    }
+  }
+  if (attrs && attrs.id !== undefined) target._id = String(attrs.id);
+  if (Array.isArray(vnode.classes)) {
+    if (target._classes instanceof Set) {
+      target._classes.clear();
+      for (const c of vnode.classes) target._classes.add(c);
+    } else {
+      target._classes = new Set(vnode.classes);
+    }
+  }
+}
+
+function applyInitialStyle(target, vnode) {
+  if (!target || !vnode || !vnode.style || typeof vnode.style !== 'object') return;
+  if (isAirVNode(target)) return;
+  if (!target.style || !target.style._values) {
+    try { target.style = { node: target, _values: Object.create(null) }; } catch { return; }
+  }
+  if (target.style && target.style._values) {
+    for (const k of Object.keys(vnode.style)) target.style._values[k] = vnode.style[k];
+  }
 }
 
 // Stable per-real-node virtual identity (WeakMap): never derived from planner ids.
@@ -538,9 +739,7 @@ function syncVirtualViewOfReal(realNode, realToIdMap, liveRealSet, prevKeyByReal
   const isText = realNode.nodeType === 3 || realTagOf(realNode) === '#TEXT';
   if (isText) {
     vnode.type = 'text';
-    vnode.text = realNode._text !== undefined
-      ? String(realNode._text)
-      : (typeof realNode.textContent === 'string' ? realNode.textContent : '');
+    vnode.text = nodeTextOf(realNode);
     vnode.tag = '#text';
     vnode.attrs = {};
     vnode.classes = [];
@@ -552,8 +751,8 @@ function syncVirtualViewOfReal(realNode, realToIdMap, liveRealSet, prevKeyByReal
     vnode.attrs = realAttrsOf(realNode);
     vnode.classes = realClassesOf(realNode);
     vnode.style = realStyleValuesOf(realNode);
-    vnode.children = (realNode._children || [])
-      .filter((c) => c && !c._pseudo)
+    vnode.children = childrenOf(realNode)
+      .filter((c) => c && !isBridgePseudoNode(c))
       .map((c) => syncVirtualViewOfReal(c, realToIdMap, liveRealSet, prevKeyByReal));
   }
   // Pairing key: prefer real node's own data-key/id (same rule as planReconcile oldBaseKey),
@@ -569,6 +768,41 @@ function syncVirtualViewOfReal(realNode, realToIdMap, liveRealSet, prevKeyByReal
     delete vnode.key;
   }
   return vnode;
+}
+
+// Positional reuse check for the shape-mismatch retry (M1287 P2-1): every
+// matched position (up to the shorter child list) must keep the same node
+// type/tag so the planner reuses the real node instead of replacing it.
+// Length differences are fine — they become tail inserts/removes.
+function planPairPositionallyCompatible(realNode, planNode, depth) {
+  if (!realNode || !planNode || typeof planNode !== 'object' || depth > 1000) return false;
+  try {
+    if (planNode.type === 'text') return realNode.nodeType === 3 || realTagOf(realNode) === '#TEXT';
+    if (planNode.type === 'comment') return realNode.nodeType === 8 || realTagOf(realNode) === '#COMMENT';
+    if (planNode.type !== 'element') return false;
+    const realTag = realTagOf(realNode).toLowerCase();
+    const planTag = String(planNode.tag || '').toLowerCase();
+    if (!realTag || !planTag || realTag !== planTag) return false;
+    const realKids = childrenOf(realNode).filter((c) => c && !isBridgePseudoNode(c));
+    const planKids = Array.isArray(planNode.children) ? planNode.children : [];
+    const n = Math.min(realKids.length, planKids.length);
+    for (let i = 0; i < n; i += 1) {
+      if (!planPairPositionallyCompatible(realKids[i], planKids[i], depth + 1)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function planTreesPositionallyCompatible(realChildren, planChildren) {
+  if (!Array.isArray(realChildren) || !Array.isArray(planChildren)) return false;
+  const n = Math.min(realChildren.length, planChildren.length);
+  if (n === 0) return false;
+  for (let i = 0; i < n; i += 1) {
+    if (!planPairPositionallyCompatible(realChildren[i], planChildren[i], 0)) return false;
+  }
+  return true;
 }
 
 function makeGenericTextNode(initialText, extraProps = null) {
@@ -648,35 +882,16 @@ function materializeVirtualNode(vnode, adapter, options, nodeMap) {
   let realNode;
   const collectInitial = (target) => {
     if (vnode.type === 'text') {
-      if (target && target._text !== undefined) target._text = String(vnode.text || '');
-      else if (target) { target.textContent = vnode.text || ''; }
+      setNodeTextDirect(target, String(vnode.text || ''));
       return target;
     }
-    if (!target.attrs) target.attrs = {};
-    if (vnode.attrs) {
-      for (const k of Object.keys(vnode.attrs)) {
-        if (k === 'id' || k === 'class' || k === 'style') continue;
-        setOwnAttr(target.attrs, k, String(vnode.attrs[k]));
-      }
-    }
-    if (vnode.attrs && vnode.attrs.id !== undefined) target._id = String(vnode.attrs.id);
-    if (Array.isArray(vnode.classes)) {
-      if (target._classes instanceof Set) {
-        target._classes.clear();
-        for (const c of vnode.classes) target._classes.add(c);
-      } else {
-        target._classes = new Set(vnode.classes);
-      }
-    }
-    if (vnode.style && typeof vnode.style === 'object') {
-      if (!target.style || !target.style._values) target.style = { node: target, _values: Object.create(null) };
-      for (const k of Object.keys(vnode.style)) target.style._values[k] = vnode.style[k];
-    }
-    if (!target._children) target._children = [];
+    applyInitialAttrs(target, vnode);
+    applyInitialStyle(target, vnode);
+    if (!childListOf(target)) target._children = [];
     if (Array.isArray(vnode.children)) {
       for (const vc of vnode.children) {
         const realChild = materializeVirtualNode(vc, adapter, options, nodeMap);
-        if (realChild) linkChildDirect(target, realChild);
+        if (realChild) bridgeLinkChild(target, realChild);
       }
     }
     return target;
@@ -688,40 +903,35 @@ function materializeVirtualNode(vnode, adapter, options, nodeMap) {
       : { tag: vnode.tag, tagName: String(vnode.tag || '').toUpperCase(), nodeType: 1, attrs: vnode.attrs, class: (vnode.classes || []).join(' '), style: vnode.style, text: vnode.text };
     realNode = factory(spec);
     if (realNode && vnode.type === 'text') {
-      realNode._text = String(vnode.text || '');
-    } else if (realNode && vnode.children && vnode.children.length && (!realNode._children || realNode._children.length === 0)) {
+      setNodeTextDirect(realNode, String(vnode.text || ''));
+    } else if (realNode && vnode.children && vnode.children.length && childrenOf(realNode).length === 0) {
       for (const vc of vnode.children) {
         const realChild = materializeVirtualNode(vc, adapter, options, nodeMap);
-        if (realChild) linkChildDirect(realNode, realChild);
+        if (realChild) bridgeLinkChild(realNode, realChild);
       }
-      if (vnode.attrs) {
-        for (const k of Object.keys(vnode.attrs)) {
-          if (k !== 'id' && k !== 'class' && k !== 'style') setOwnAttr(realNode.attrs, k, String(vnode.attrs[k]));
-        }
+      applyInitialAttrs(realNode, vnode);
+      applyInitialStyle(realNode, vnode);
+    } else if (realNode && vnode.type !== 'text') {
+      // Factory may return a bare node (no children to attach above): still
+      // seed its attrs/classes so the materialized subtree matches the plan.
+      if ((!vnode.children || vnode.children.length === 0) || childrenOf(realNode).length > 0) {
+        applyInitialAttrs(realNode, vnode);
+        applyInitialStyle(realNode, vnode);
       }
-      if (vnode.style && realNode.style && realNode.style._values) Object.assign(realNode.style._values, vnode.style);
     }
   } else if (vnode.type === 'text' && typeof createTextNode === 'function') {
     realNode = createTextNode(String(vnode.text || ''));
   } else if (vnode.type !== 'text' && typeof createElement === 'function') {
     realNode = createElement(String(vnode.tag || 'div'));
-    if (vnode.type === 'text' && realNode) realNode._text = String(vnode.text || '');
+    if (vnode.type === 'text' && realNode) setNodeTextDirect(realNode, String(vnode.text || ''));
     if (realNode) {
-      if (!realNode._children) realNode._children = [];
-      if (!realNode.attrs) realNode.attrs = {};
-      if (!realNode._classes) realNode._classes = new Set(Array.isArray(vnode.classes) ? vnode.classes : []);
-      if (vnode.attrs) for (const k of Object.keys(vnode.attrs)) {
-        if (k !== 'id' && k !== 'class' && k !== 'style') setOwnAttr(realNode.attrs, k, String(vnode.attrs[k]));
-      }
-      if (vnode.style) {
-        if (!realNode.style) realNode.style = { _values: {} };
-        if (!realNode.style._values) realNode.style._values = {};
-        for (const k of Object.keys(vnode.style)) realNode.style._values[k] = vnode.style[k];
-      }
+      if (!childListOf(realNode)) realNode._children = [];
+      applyInitialAttrs(realNode, vnode);
+      applyInitialStyle(realNode, vnode);
       if (Array.isArray(vnode.children)) {
         for (const vc of vnode.children) {
           const rc = materializeVirtualNode(vc, adapter, options, nodeMap);
-          if (rc) linkChildDirect(realNode, rc);
+          if (rc) bridgeLinkChild(realNode, rc);
         }
       }
     }
@@ -905,18 +1115,44 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
 
     if (type === 'fullReplace') {
       const treeRoot = reconcileMeta && reconcileMeta.tree;
-      if (treeRoot && Array.isArray(treeRoot.children) && options.allowPlanFullReplace === true) {
+      // M1287 review P2-1: align with the caller's forced-rebuild gate — a
+      // shape-mismatch/template-key fullReplace is a REPLACE directive honored
+      // in auto mode too, not only when allowPlanFullReplace === true. An
+      // explicit allowPlanFullReplace:false still always falls back.
+      const planReason = safeReadProp(rawOp, 'reason') || safeReadProp(reconcileMeta, 'reason');
+      const reasonText = typeof planReason === 'string' ? planReason : '';
+      const shapeReplaceAllowed = safeReadProp(options, 'allowPlanFullReplace') !== false
+        && (reasonText.startsWith('shape-mismatch') || reasonText.startsWith('template-key-mismatch'));
+      const replaceAllowed = safeReadProp(options, 'allowPlanFullReplace') === true || shapeReplaceAllowed;
+      if (replaceAllowed && treeRoot && Array.isArray(treeRoot.children)) {
         for (const c of currentChildrenOf(element).slice()) {
-          if (!c || c._pseudo) continue;
+          if (!c || isBridgePseudoNode(c)) continue;
           recordRemoved(c, element);
-          unlinkChildDirect(c);
+          bridgeUnlinkChild(c);
         }
         roundIdToReal.clear();
         for (const vc of treeRoot.children) {
           const rn = materializeFresh(vc);
-          if (rn) linkChildDirect(element, rn);
+          if (rn) bridgeLinkChild(element, rn);
         }
         structureChanged = true;
+        structureParents.add(element);
+        continue;
+      }
+      const replacementChildren = safeReadProp(rawOp, 'children') || safeReadProp(rawOp, 'nodes');
+      if (replaceAllowed && Array.isArray(replacementChildren)) {
+        for (const c of currentChildrenOf(element).slice()) {
+          if (!c || isBridgePseudoNode(c)) continue;
+          recordRemoved(c, element);
+          bridgeUnlinkChild(c);
+        }
+        roundIdToReal.clear();
+        for (const item of replacementChildren) {
+          const rn = isRealDomNode(item) ? item : materializeFresh(item);
+          if (rn) bridgeLinkChild(element, rn);
+        }
+        structureChanged = true;
+        structureParents.add(element);
         continue;
       }
       fallbackReason = rawOp.reason || (reconcileMeta && reconcileMeta.reason) || 'reconcile-full-replace';
@@ -927,9 +1163,9 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
       const target = resolveNodeOrCreate(rawOp.node || rawOp.nodeId);
       if (target) {
         const nextText = String(rawOp.text !== undefined ? rawOp.text : (rawOp.value != null ? rawOp.value : ''));
-        const cur = target._text !== undefined ? target._text : '';
+        const cur = nodeTextOf(target);
         if (cur !== nextText) {
-          target._text = nextText;
+          setNodeTextDirect(target, nextText);
           textChanged = true;
           recordTextTarget(target);
         }
@@ -994,22 +1230,22 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
       const nodeRef = rawOp.domNode || rawOp.node;
       const child = isOldRef(nodeRef) ? resolveOldRef(nodeRef) : resolveNodeOrCreate(nodeRef);
       const beforeNode = resolveAnchor(rawOp.before !== undefined ? rawOp.before : rawOp.reference);
-      if (!child || !parentNode || !Array.isArray(parentNode._children)) continue;
+      if (!child || !parentNode || !childListOf(parentNode)) continue;
 
-      const oldIdx = parentNode._children.indexOf(child);
-      const beforeIdx = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === parentNode._children.length - 1))) {
-        child.parentElement = parentNode;
-        child.parentNode = parentNode;
+      const kidsNow = childListOf(parentNode);
+      const oldIdx = kidsNow.indexOf(child);
+      const beforeIdx = beforeNode ? kidsNow.indexOf(beforeNode) : -1;
+      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === kidsNow.length - 1))) {
+        setChildParent(child, parentNode);
         continue;
       }
       if (child.parentElement && child.parentElement !== parentNode) {
         recordRemoved(child, child.parentElement);
       }
-      unlinkChildDirect(child);
-      const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-      if (at === -1) linkChildDirect(parentNode, child);
-      else linkChildDirect(parentNode, child, at);
+      bridgeUnlinkChild(child);
+      const at = beforeNode ? kidsNow.indexOf(beforeNode) : -1;
+      if (at === -1) bridgeLinkChild(parentNode, child);
+      else bridgeLinkChild(parentNode, child, at);
       structureChanged = true;
       recordStructuralParent(parentNode);
       continue;
@@ -1019,16 +1255,17 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
       const parentNode = resolveAnchor(rawOp.parent) || element;
       const child = resolveNodeOrCreate(rawOp.node);
       const beforeNode = resolveAnchor(rawOp.before);
-      if (!child || !parentNode || !Array.isArray(parentNode._children)) continue;
-      const oldIdx = parentNode._children.indexOf(child);
-      const beforeIdx = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === parentNode._children.length - 1))) {
+      if (!child || !parentNode || !childListOf(parentNode)) continue;
+      const kidsNow = childListOf(parentNode);
+      const oldIdx = kidsNow.indexOf(child);
+      const beforeIdx = beforeNode ? kidsNow.indexOf(beforeNode) : -1;
+      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === kidsNow.length - 1))) {
         continue;
       }
-      unlinkChildDirect(child);
-      const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-      if (at === -1) linkChildDirect(parentNode, child);
-      else linkChildDirect(parentNode, child, at);
+      bridgeUnlinkChild(child);
+      const at = beforeNode ? kidsNow.indexOf(beforeNode) : -1;
+      if (at === -1) bridgeLinkChild(parentNode, child);
+      else bridgeLinkChild(parentNode, child, at);
       structureChanged = true;
       recordStructuralParent(parentNode);
       continue;
@@ -1037,9 +1274,11 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
     if (type === 'remove') {
       const child = resolveOldRef(rawOp.node || rawOp.nodeId);
       if (child) {
-        recordRemoved(child, child.parentElement || parentHintForOp(element, rawOp));
-        unlinkChildDirect(child);
+        const oldParent = child.parentElement || child.parentNode || resolveAnchor(rawOp.parent) || parentHintForOp(element, rawOp);
+        recordRemoved(child, oldParent);
+        bridgeUnlinkChild(child);
         structureChanged = true;
+        if (oldParent) recordStructuralParent(oldParent);
       }
       continue;
     }
@@ -1048,14 +1287,14 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
       const parentNode = resolveAnchor(rawOp.parent) || element;
       const oldChild = resolveOldRef(rawOp.oldNode || rawOp.oldNodeId);
       const newChild = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
-      if (parentNode && newChild && Array.isArray(parentNode._children)) {
-        const idx = oldChild ? parentNode._children.indexOf(oldChild) : -1;
+      if (parentNode && newChild && childListOf(parentNode)) {
+        const idx = oldChild ? indexOfChild(parentNode, oldChild) : -1;
         if (oldChild) {
           recordRemoved(oldChild, oldChild.parentElement || parentNode);
-          unlinkChildDirect(oldChild);
+          bridgeUnlinkChild(oldChild);
         }
-        if (idx !== -1) linkChildDirect(parentNode, newChild, idx);
-        else linkChildDirect(parentNode, newChild);
+        if (idx !== -1) bridgeLinkChild(parentNode, newChild, idx);
+        else bridgeLinkChild(parentNode, newChild);
         structureChanged = true;
         recordStructuralParent(parentNode);
       }
@@ -1088,7 +1327,7 @@ function parentHintForOp(element, op) {
 function pairTreeNodesByIndex(vnode, realNode, outMap) {
   if (!vnode || !realNode) return;
   const vKids = Array.isArray(vnode.children) ? vnode.children : [];
-  const rKids = (realNode._children || []).filter((c) => c && !c._pseudo);
+  const rKids = childrenOf(realNode).filter((c) => c && !isBridgePseudoNode(c));
   if (vKids.length === rKids.length) {
     for (let i = 0; i < vKids.length; i += 1) pairTreeNodesByIndex(vKids[i], rKids[i], outMap);
   }
@@ -1099,7 +1338,7 @@ function pairTreeNodesCollectKeys(vnode, realNode, keyByReal, vnodeByReal) {
   if (vnode.key !== undefined && vnode.key !== null && vnode.key !== '') keyByReal.set(realNode, vnode.key);
   vnodeByReal.set(realNode, vnode);
   const vKids = Array.isArray(vnode.children) ? vnode.children : [];
-  const rKids = (realNode._children || []).filter((c) => c && !c._pseudo);
+  const rKids = childrenOf(realNode).filter((c) => c && !isBridgePseudoNode(c));
   if (vKids.length === rKids.length) {
     for (let i = 0; i < vKids.length; i += 1) {
       pairTreeNodesCollectKeys(vKids[i], rKids[i], keyByReal, vnodeByReal);
@@ -1156,7 +1395,7 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     } catch { /* hostile id getter */ }
     nodeMap.set(node, node);
     let kids;
-    try { kids = node._children; } catch { kids = undefined; }
+    try { kids = childListOf(node); } catch { kids = undefined; }
     if (Array.isArray(kids)) for (const c of kids) indexLiveTree(c);
   };
   for (const n of current) indexLiveTree(n);
@@ -1227,7 +1466,7 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
         let val;
         try { val = safeReadProp(rawOp, 'text') !== undefined ? safeReadProp(rawOp, 'text') : safeReadProp(rawOp, 'value'); } catch { val = undefined; }
         let curText;
-        try { curText = target._text; } catch { curText = undefined; }
+        try { curText = target.nodeType === 3 || target.tagName === '#TEXT' || typeof target.data === 'string' ? nodeTextOf(target) : target._text; } catch { curText = undefined; }
         let nextTextStr;
         try { nextTextStr = String(val == null ? '' : val); } catch { nextTextStr = ''; }
         if (curText !== nextTextStr) {
@@ -1326,19 +1565,25 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
       let childParent;
       try { childParent = child.parentElement; } catch { childParent = undefined; }
       if (childParent === parentNode) {
-        // Pure reorder within same parent: move in array in place, never re-append.
-        const idx = parentNode._children.indexOf(child);
-        if (idx !== -1) parentNode._children.splice(idx, 1);
-        const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-        if (at === -1) parentNode._children.push(child);
-        else parentNode._children.splice(at, 0, child);
+        // Pure reorder within same parent: move in the live list in place.
+        const list = childListOf(parentNode);
+        if (list) {
+          const idx = list.indexOf(child);
+          if (idx !== -1) list.splice(idx, 1);
+          const at = beforeNode ? list.indexOf(beforeNode) : -1;
+          if (at === -1) list.push(child);
+          else list.splice(at, 0, child);
+          setChildParent(child, parentNode);
+        } else {
+          bridgeLinkChild(parentNode, child);
+        }
         structureParents.add(parentNode);
       } else {
         if (childParent) recordRemoved(child, childParent);
-        unlinkChildDirect(child);
-        const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-        if (at === -1) linkChildDirect(parentNode, child);
-        else linkChildDirect(parentNode, child, at);
+        bridgeUnlinkChild(child);
+        const at = beforeNode ? indexOfChild(parentNode, beforeNode) : -1;
+        if (at === -1) bridgeLinkChild(parentNode, child);
+        else bridgeLinkChild(parentNode, child, at);
         structureParents.add(parentNode);
       }
       try { if (child.id !== undefined) nodeMap.set(child.id, child); } catch { /* hostile id getter */ }
@@ -1350,17 +1595,13 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
       const parentNode = findParentFor(rawOp, element);
       let child;
       try { child = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { child = null; }
-      if (!child || !parentNode || !Array.isArray(parentNode._children)) continue;
-      const oldIdx = parentNode._children.indexOf(child);
-      if (oldIdx !== -1) parentNode._children.splice(oldIdx, 1);
+      if (!child || !parentNode || !childListOf(parentNode)) continue;
+      bridgeUnlinkChild(child);
       const beforeRef = safeReadProp(rawOp, 'before') !== undefined ? safeReadProp(rawOp, 'before') : null;
       let beforeNode = null;
       try { beforeNode = beforeRef ? resolveLiveNode(beforeRef, nodeMap) : null; } catch { beforeNode = null; }
-      const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
-      if (at === -1) parentNode._children.push(child);
-      else parentNode._children.splice(at, 0, child);
-      try { child.parentElement = parentNode; } catch { /* getter-only */ }
-      try { child.parentNode = parentNode; } catch { /* getter-only */ }
+      const at = beforeNode ? indexOfChild(parentNode, beforeNode) : -1;
+      bridgeLinkChild(parentNode, child, at === -1 ? -1 : at);
       structureChanged = true;
       structureParents.add(parentNode);
       continue;
@@ -1375,7 +1616,7 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
         let oldP = null;
         try { oldP = child.parentElement || null; } catch { oldP = null; }
         recordRemoved(child, oldP);
-        unlinkChildDirect(child);
+        bridgeUnlinkChild(child);
         structureChanged = true;
         if (oldP) structureParents.add(oldP);
       }
@@ -1393,12 +1634,12 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
         try { tagNameOk = !!(opNode && opNode.tagName); } catch { tagNameOk = false; }
         newChild = resolveLiveNode(safeReadProp(rawOp, 'domNode') || (tagNameOk ? opNode : null), nodeMap) || opNode;
       } catch { oldChild = null; newChild = null; }
-      if (parentNode && oldChild && newChild && Array.isArray(parentNode._children)) {
-        const idx = parentNode._children.indexOf(oldChild);
+      if (parentNode && oldChild && newChild && childListOf(parentNode)) {
+        const idx = indexOfChild(parentNode, oldChild);
         if (idx !== -1) {
           recordRemoved(oldChild, parentNode);
-          unlinkChildDirect(oldChild);
-          linkChildDirect(parentNode, newChild, idx);
+          bridgeUnlinkChild(oldChild);
+          bridgeLinkChild(parentNode, newChild, idx);
           structureChanged = true;
           structureParents.add(parentNode);
         }
@@ -1414,16 +1655,16 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
       const newListField = safeReadProp(rawOp, 'children') || safeReadProp(rawOp, 'nodes') || [];
       const newList = Array.isArray(newListField) ? newListField : [];
       for (const c of (Array.isArray(currentChildrenOf(element)) ? currentChildrenOf(element).slice() : [])) {
-        if (c && c._pseudo) continue;
+        if (isBridgePseudoNode(c)) continue;
         recordRemoved(c, element);
-        unlinkChildDirect(c);
+        bridgeUnlinkChild(c);
       }
       structureParents.add(element);
       for (const item of newList) {
         if (!item || typeof item !== 'object') continue;
         let child = null;
         try { child = resolveLiveNode(safeReadProp(item, 'domRef') || item, nodeMap) || safeReadProp(item, 'node'); } catch { child = null; }
-        if (child) linkChildDirect(element, child);
+        if (child) bridgeLinkChild(element, child);
       }
       structureChanged = true;
       continue;
@@ -1806,7 +2047,10 @@ export function commitReconcileOutcome(commitInfo) {
           if (p === element) rebuildChildren = Array.isArray(afterChildren) ? afterChildren.slice() : [];
           else {
             let kids;
-            try { kids = p && p._children; } catch { kids = undefined; }
+            // childNodes-storage hosts (air-vnode) keep children there, not in
+            // `_children`; read the live storage list so a nested rebuild
+            // record carries the actual new children instead of [].
+            try { kids = childListOf(p) || (p && p._children); } catch { kids = undefined; }
             rebuildChildren = Array.isArray(kids) ? kids.slice() : [];
           }
           pushTreeMutation.call(adapterObj, 'structure', p, {
@@ -2047,8 +2291,8 @@ function clearNodeParentRef(child) {
 }
 
 function syncSiblingPointersIfPresent(parent) {
-  if (!parent || !Array.isArray(parent._children)) return;
-  const kids = parent._children;
+  const kids = childListOf(parent);
+  if (!kids) return;
   const hasLinkedList = kids.some((c) => c && ('_prev' in c || '_next' in c));
   if (!hasLinkedList) return;
   for (let i = 0; i < kids.length; i += 1) {
@@ -2063,14 +2307,18 @@ function syncSiblingPointersIfPresent(parent) {
 
 function detachChildFromHost(element, child) {
   if (!element || !child) return false;
-  if (Array.isArray(element._children)) {
-    const idx = element._children.indexOf(child);
-    if (idx !== -1) {
-      element._children.splice(idx, 1);
-      syncSiblingPointersIfPresent(element);
+  const list = childListOf(element);
+  if (list) {
+    let removed = false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i] === child) { list.splice(i, 1); removed = true; }
     }
-    clearNodeParentRef(child);
-    return idx !== -1;
+    // Clear the coexisting storage view too, and detach via bridgeUnlinkChild
+    // (getter-only `parentElement` hosts derive it from writable `parentNode`).
+    detachFromChildLists(child);
+    setChildParent(child, null);
+    syncSiblingPointersIfPresent(element);
+    return removed;
   }
   if (typeof element.removeChild === 'function') {
     try { element.removeChild(child); return true; } catch { /* ignore */ }
@@ -2143,15 +2391,15 @@ function createFastPathTextNode(element, text, adapter, callOpts, opts) {
 
 function linkFastPathChild(element, child) {
   if (!element || !child) return false;
-  if (Array.isArray(element._children)) {
-    const kids = element._children;
+  const kids = childListOf(element);
+  if (kids) {
     let afterIdx = -1;
     for (let i = 0; i < kids.length; i += 1) {
       const c = kids[i];
       if (c && (c._pseudo === '::after' || c.pseudo === '::after')) { afterIdx = i; break; }
     }
     const insertAt = afterIdx === -1 ? kids.length : afterIdx;
-    linkChildDirect(element, child, insertAt);
+    bridgeLinkChild(element, child, insertAt);
     syncSiblingPointersIfPresent(element);
     return true;
   }
@@ -2177,7 +2425,7 @@ function ensureHostTextContentAccessor(element) {
     if (!cd || typeof cd.get !== 'function') {
       try {
         Object.defineProperty(element, 'childNodes', {
-          get() { return fastPathChildNodesOf(element).filter((c) => c && !c._pseudo); },
+          get() { return fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c)); },
           configurable: true,
         });
       } catch { /* non-extensible mock */ }
@@ -2192,7 +2440,7 @@ function ensureHostTextContentAccessor(element) {
   try {
     Object.defineProperty(element, 'textContent', {
     get() {
-      const kids = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+      const kids = fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c));
       if (kids.length) return kids.map((c) => textValueOfNode(c)).join('');
       return '_text' in element ? String(element._text || '') : '';
     },
@@ -2201,7 +2449,7 @@ function ensureHostTextContentAccessor(element) {
         throw new TypeError('DOMString conversion: textContent value must not be a Symbol');
       }
       const s = v == null ? '' : String(v);
-      const kids = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+      const kids = fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c));
       if (kids.length === 1 && isTextNodeLike(kids[0])) {
         writeTextValueOnNode(kids[0], s);
       } else {
@@ -2335,7 +2583,8 @@ function evaluateCanUseL1Text(spec, ctx) {
 
 function fastPathChildNodesOf(element) {
   if (!element) return [];
-  if (Array.isArray(element._children)) return element._children;
+  const list = childListOf(element);
+  if (list) return list;
   if (element.childNodes && typeof element.childNodes.length === 'number' && typeof element.childNodes !== 'string') {
     return Array.from(element.childNodes);
   }
@@ -2349,7 +2598,7 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
   const hookSources = [safeCallOpts, adapter, safeOpts];
   const nextText = kind === 'emptyClear' ? '' : String(text);
   const prevChildrenAll = fastPathChildNodesOf(element);
-  const prevNonPseudo = prevChildrenAll.filter((c) => c && !c._pseudo);
+  const prevNonPseudo = prevChildrenAll.filter((c) => c && !isBridgePseudoNode(c));
   const elementOwnText = '_text' in element ? String(element._text || '') : '';
   ensureHostTextContentAccessor(element);
 
@@ -2389,7 +2638,7 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
     noop = prevNonPseudo.length === 0 && elementOwnText === '' && !hostIsText;
   } else {
     const curVal = inPlaceCandidate ? textValueOfNode(inPlaceCandidate) : prevRenderedText;
-    const soleTextStructure = hostIsText || (!!inPlaceCandidate && prevChildrenAll.every((c) => !c || c._pseudo || c === inPlaceCandidate));
+    const soleTextStructure = hostIsText || (!!inPlaceCandidate && prevChildrenAll.every((c) => !c || isBridgePseudoNode(c) || c === inPlaceCandidate));
     noop = soleTextStructure && curVal === nextText;
   }
 
@@ -2528,7 +2777,7 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
         safeWriteProp(element, '_textWidthCache', null);
       }
     });
-    structureChanged = !sameIdentitySequence(prevNonPseudo, fastPathChildNodesOf(element).filter((c) => c && !c._pseudo));
+    structureChanged = !sameIdentitySequence(prevNonPseudo, fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c)));
     textChanged = true;
   } else {
     const prevAllList = prevNonPseudo.slice();
@@ -2546,12 +2795,12 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
       // at creation, so no separate redundant text field write happens here).
       if (linkFastPathChild(element, created)) domWriteCount += 1;
     });
-    const afterNonPseudo = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+    const afterNonPseudo = fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c));
     structureChanged = !sameIdentitySequence(prevAllList, afterNonPseudo);
     textChanged = true;
   }
 
-  const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+  const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !isBridgePseudoNode(c));
 
   if (l1Accepted) {
     const l1DomTextNode = textNode;
@@ -2886,7 +3135,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
     }
 
     const currentChildren = currentChildrenOf(element).slice();
-    const prevNonPseudoChildren = currentChildren.filter((c) => !(c && c._pseudo));
+    const prevNonPseudoChildren = currentChildren.filter((c) => !isBridgePseudoNode(c));
 
     const adapter = safeReadProp(callOpts, "adapter") || safeReadProp(effectiveOpts, "adapter") || null;
     const prevState = INTERCEPTOR_STATE.get(element) || null;
@@ -2935,20 +3184,24 @@ export function makeInnerHTMLInterceptor(options = {}) {
       }
       if (targetParent) {
         for (const c of currentChildrenOf(targetParent).slice()) {
-          if (c && c._pseudo) continue;
-          if (c.parentElement) c.parentElement._children.splice(c.parentElement._children.indexOf(c), 1);
-          c.parentElement = null;
-          c.parentNode = null;
+          if (isBridgePseudoNode(c)) continue;
+          bridgeUnlinkChild(c);
         }
-        for (const realNode of realTop) linkChildDirect(targetParent, realNode);
+        for (const realNode of realTop) bridgeLinkChild(targetParent, realNode);
       }
+      // A plan child is always a fresh subtree: if the factory/adapter handed
+      // back a node that already carries children (or hosts expose the live
+      // child list), materializing its virtual children again would duplicate
+      // them. The linkage above already happened inside materializeVirtualNode,
+      // so nothing else to do here — this comment marks the anti-duplicate
+      // invariant for future edits.
       return { realTop, innerIdToReal };
     };
 
-    const callReconcile = (inArg) => {
+    const callReconcile = (inArg, retryOpts) => {
       fastPathStats.planReconcileCalls += 1;
       try {
-        return reconcileFn(inArg, template, slotData, reconcileContext);
+        return reconcileFn(inArg, template, slotData, retryOpts ? Object.assign({}, reconcileContext, retryOpts) : reconcileContext);
       } catch (e) {
         const evilMsg = e && e.message ? String(e.message) : String(e);
         return { ops: [], fullReplace: true, reason: 'reconcile-threw:' + evilMsg };
@@ -3001,16 +3254,70 @@ export function makeInnerHTMLInterceptor(options = {}) {
       const explicitlyDisallowed = safeReadProp(callOpts, "allowPlanFullReplace") === false || safeReadProp(effectiveOpts, "allowPlanFullReplace") === false;
       const isDivergedRealShape = prevNonPseudoChildren.length > 0
         && (typeof reconcileMeta.reason !== 'string' || reconcileMeta.reason.startsWith('shape-mismatch') || reconcileMeta.reason.startsWith('template-key-mismatch'));
-      if (!explicitlyDisallowed && isDivergedRealShape && usedVirtualInput) {
+      // A shape-mismatch fullReplace is a REPLACE directive: the fresh plan
+      // rebuilt from oldTree=null must REPLACE the diverged children, not
+      // append beside them (the clash `当前卡组` duplicate-row symptom). This
+      // holds in auto mode too — gating on usedVirtualInput left auto-mode
+      // hosts on the failReturn path while the fresh plan's materialization
+      // still ran in the direct-link branch further below.
+      const shapeMismatchReplace = isDivergedRealShape
+        && typeof reconcileMeta.reason === 'string'
+        && (reconcileMeta.reason.startsWith('shape-mismatch') || reconcileMeta.reason.startsWith('template-key-mismatch'));
+      if (!explicitlyDisallowed && (isDivergedRealShape && usedVirtualInput || shapeMismatchReplace)) {
         const freshPlan = callReconcile(null);
         if (freshPlan && freshPlan.fullReplace !== true && freshPlan.tree && Array.isArray(freshPlan.tree.children)) {
-          forcedFullReplacePlan = freshPlan;
-          fullRebuildReason = reconcileMeta.reason || 'shape-mismatch-full-rebuild';
-          isVirtualPlan = true;
-          effectiveMeta = Object.assign({}, freshPlan, { fullReplace: false });
+          // M1287 P2-1: a nested-only divergence (wrap+span gaining/losing a
+          // sibling INSIDE matched elements) must reconcile in place so the
+          // matched wrap/span keep identity and only the nested insert/remove
+          // is recorded. Re-run the planner against the live old tree with the
+          // shape gate overridden — planTreeDepth/aliased guards stay in force,
+          // so only shape/template-key mismatches reach the diff. If the
+          // positional pairs do not line up, fall through to the forced rebuild.
+          let inPlacePlan = null;
+          if (typeof reconcileMeta.reason === 'string'
+            && (reconcileMeta.reason.startsWith('shape-mismatch:') && !reconcileMeta.reason.startsWith('shape-mismatch:max-depth')
+              && !reconcileMeta.reason.startsWith('shape-mismatch:aliased') || reconcileMeta.reason.startsWith('template-key-mismatch'))
+            && planTreesPositionallyCompatible(prevNonPseudoChildren, freshPlan.tree.children)) {
+            const retryMetaShape = safeReadProp(freshPlan, 'componentShapeKey') || safeReadProp(freshPlan, 'shapeKey') || safeReadProp(template, 'componentShapeKey') || safeReadProp(template, 'shapeKey');
+            const retryMetaTagShape = safeReadProp(freshPlan, 'tagShapeKey') || safeReadProp(template, 'tagShapeKey');
+            let retryInput = built.input;
+            let retryOldIdToReal = built.oldIdToReal;
+            if (!retryInput || !retryInput.children || !retryInput.children.length) {
+              const rebuilt = buildVirtualInput();
+              retryInput = rebuilt.input;
+              retryOldIdToReal = rebuilt.oldIdToReal;
+            }
+            if (retryInput && retryOldIdToReal) {
+              built = { input: retryInput, oldIdToReal: retryOldIdToReal, oldTree: retryInput };
+              const annotatedInput = Object.assign({}, retryInput, {
+                shapeKey: retryMetaShape,
+                componentShapeKey: retryMetaShape,
+                tagShapeKey: retryMetaTagShape,
+                templateKey: safeReadProp(freshPlan, 'templateKey') || safeReadProp(template, 'templateKey'),
+              });
+              const retryPlan = callReconcile(annotatedInput, { allowInPlaceShapeRetry: true });
+              if (retryPlan && retryPlan.fullReplace !== true && retryPlan.tree && Array.isArray(retryPlan.tree.children)) {
+                const retryOps = safeReadProp(retryPlan, 'ops');
+                if (Array.isArray(retryOps) && !retryOps.some((op) => { const t = op && (op.op || op.type || op.kind); return t === 'fullReplace'; })) {
+                  inPlacePlan = retryPlan;
+                }
+              }
+            }
+          }
+          if (inPlacePlan) {
+            reconcileMeta = inPlacePlan;
+            ops = safeReadProp(inPlacePlan, 'ops') || ops;
+            isVirtualPlan = true;
+            effectiveMeta = inPlacePlan;
+          } else {
+            forcedFullReplacePlan = freshPlan;
+            fullRebuildReason = reconcileMeta.reason || 'shape-mismatch-full-rebuild';
+            isVirtualPlan = true;
+            effectiveMeta = Object.assign({}, freshPlan, { fullReplace: false });
+          }
         }
       }
-      if (!forcedFullReplacePlan) {
+      if (!forcedFullReplacePlan && reconcileMeta.fullReplace === true) {
         return failReturn(reconcileMeta.reason || 'reconcile-full-replace', { skeletonFingerprint });
       }
     }
@@ -3160,7 +3467,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
 
     // Unified post-suspend submission notification (identical pipeline for both normal
     // and forced full-rebuild writes — review R3 P1 requirement).
-    const afterChildren = currentChildrenOf(element).filter((c) => !(c && c._pseudo));
+    const afterChildren = currentChildrenOf(element).filter((c) => !isBridgePseudoNode(c));
     const roundIdToReal = (applyOutcome && applyOutcome.roundIdToReal) || null;
     updateVirtualStateAfterApply(element, effectiveIsVirtualPlan ? effectiveMeta : null, roundIdToReal, afterChildren, effectiveIsVirtualPlan);
     if (effectiveIsVirtualPlan && effectiveMeta) {

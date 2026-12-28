@@ -147,9 +147,13 @@ function isNoopFunctionEntry(fn) {
   }
   if (!COLOR_MATRIX_FUNCTIONS.has(name) && name !== 'opacity') return false;
   if (rawValue === undefined || rawValue === null || rawValue === '') {
-    // Omitted argument defaults to 1 for brightness/contrast/saturate/opacity
-    // and 0 for grayscale/sepia/invert/hue-rotate (parseFunctionArgument).
-    return true;
+    // Omitted argument -> filterMatrixFor resolves the W3C omitted default
+    // (OMITTED_DEFAULTS: grayscale/sepia/invert -> 1 full effect, so NOT a
+    // noop; brightness/contrast/saturate/opacity -> 1 identity, hue-rotate
+    // -> 0 identity). Fall through to the matrix check rather than assuming
+    // noop — a bare `grayscale()` shell is full grayscale, not identity.
+    const computed = filterMatrixFor(name, rawValue);
+    return isIdentityColorMatrix(computed.matrix, computed.offset);
   }
   try {
     if (name === 'opacity') {

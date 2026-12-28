@@ -674,7 +674,7 @@ export class VStyleDeclaration {
         if (typeof prop === 'string' && !prop.startsWith('_')) {
           const camel = canonicalStyleName(prop);
           if (camel === 'length') return true;
-          target._setProp(camel, String(value == null ? '' : value), '');
+          if (camel !== '') target._setProp(camel, String(value == null ? '' : value), '');
           return true;
         }
         return Reflect.set(target, prop, value, target);
@@ -939,10 +939,12 @@ export class VStyleDeclaration {
   set cssText(v) { this._applyCssText(v); }
   setProperty(name, value, priority) {
     const camel = canonicalStyleName(name);
+    if (camel === '') return;
     this._setProp(camel, value == null ? '' : String(value), normalizePriority(priority));
   }
   getPropertyValue(name) {
     const camel = canonicalStyleName(name);
+    if (camel === '') return '';
     const hit = this._entries.find((e) => e[0] === camel);
     if (hit) return hit[1];
     if (shorthandLonghands(camel)) {
@@ -953,6 +955,7 @@ export class VStyleDeclaration {
   }
   getPropertyPriority(name) {
     const camel = canonicalStyleName(name);
+    if (camel === '') return '';
     const hit = this._entries.find((e) => e[0] === camel);
     if (hit) return hit[2];
     if (shorthandLonghands(camel)) {
@@ -970,6 +973,7 @@ export class VStyleDeclaration {
   }
   removeProperty(name) {
     const camel = canonicalStyleName(name);
+    if (camel === '') return '';
     if (shorthandLonghands(camel)) {
       const old = this.getPropertyValue(camel);
       const longhands = shorthandLonghands(camel);
@@ -986,7 +990,11 @@ export class VStyleDeclaration {
     return old;
   }
   item(index) {
-    const e = this._entries[Number(index)];
+    // WebIDL unsigned long（ToUint32）：NaN/±Infinity→0，余数按 2^32 归一，
+    // 小数截断（1.9→1、-0.5→0、-1→2^32-1 越界返回 ''）。
+    const n = Number(index);
+    const at = !Number.isFinite(n) ? 0 : ((Math.trunc(n) % 4294967296) + 4294967296) % 4294967296;
+    const e = this._entries[at];
     return e ? styleNameToKebab(e[0]) : '';
   }
   get length() { return this._entries.length; }
