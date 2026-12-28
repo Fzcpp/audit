@@ -4,6 +4,25 @@ use super::*;
 use super::block::{float_line_insets, FloatBox};
 use super::text::{can_break_between, push_unit};
 
+/// M1223：非有限浮点（NaN/±Inf）归零、有限值不变；字距/advance/度量等未信任输入
+/// 经此归一后布局算术只见有限数（与 flex.rs 同口径，本文件私有副本）。
+#[inline]
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+#[inline]
+fn finite_nonneg(value: f32) -> f32 {
+    let value = finite_or_zero(value);
+    if value > 0.0 { value } else { 0.0 }
+}
+
+#[inline]
+fn sat_add_nonneg(a: f32, b: f32) -> f32 {
+    let sum = finite_nonneg(a) + finite_nonneg(b);
+    if sum.is_finite() { sum } else { f32::MAX }
+}
+
 /// 与 text.rs 同语义的 ASCII 快路径：避免逐字符 Unicode 空白表与跨模块断点查询。
 #[inline]
 pub(super) fn char_is_whitespace_fast(ch: char) -> bool {
@@ -159,17 +178,23 @@ pub(super) struct InlineItem {
 
 #[inline(never)]
 fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, x_height: f32, ascent: &mut f32, descent: &mut f32) {
+    // M1223：ascent/descent/x_height 非有限归零，防止行盒上下沿被 NaN 污染成 NaN。
+    let item_ascent = finite_or_zero(item_ascent);
+    let item_descent = finite_or_zero(item_descent);
+    let x_height = finite_or_zero(x_height);
+    *ascent = finite_or_zero(*ascent);
+    *descent = finite_or_zero(*descent);
     let height = item_ascent + item_descent;
     match item_valign_kind(item) {
         VALIGN_MIDDLE => {
             let above = height / 2.0 + x_height / 2.0;
-            *ascent = ascent.max(above);
-            *descent = descent.max(height - above);
+            *ascent = finite_or_zero(ascent.max(above));
+            *descent = finite_or_zero(descent.max(height - above));
         }
         VALIGN_TOP | VALIGN_BOTTOM => {}
         _ => {
-            *ascent = ascent.max(item_ascent);
-            *descent = descent.max(item_descent);
+            *ascent = finite_or_zero(ascent.max(item_ascent));
+            *descent = finite_or_zero(descent.max(item_descent));
         }
     }
 }
@@ -195,10 +220,10 @@ fn pack_force_break(
     }
     if !current.is_empty() {
         lines.push(std::mem::take(current));
-        *group_line_top += *group_ascent + *group_descent;
+        *group_line_top = finite_or_zero(*group_line_top) + finite_nonneg(*group_ascent) + finite_nonneg(*group_descent);
     }
-    *group_ascent = strut_ascent;
-    *group_descent = strut_descent;
+    *group_ascent = finite_nonneg(strut_ascent);
+    *group_descent = finite_nonneg(strut_descent);
     *used = 0.0;
     *pending_gap = 0.0;
     *first_line = false;
@@ -227,10 +252,11 @@ fn pack_space_item(
     } else {
         item.line_metrics.unwrap_or((item.ascent, item.descent))
     };
+    let extra = finite_nonneg(extra);
     if preserve {
-        *used += extra;
+        *used = sat_add_nonneg(*used, extra);
     } else {
-        *pending_gap += extra;
+        *pending_gap = sat_add_nonneg(*pending_gap, extra);
     }
     current.push(slot);
     note_vertical_cold(item, item_ascent, item_descent, x_height, group_ascent, group_descent);
@@ -253,23 +279,30 @@ fn pack_wrap_line(
     base_extra: f32,
 ) {
     while let Some(last) = current.last() {
-        if items[*last].space { current.pop(); } else { break; }
+        // M1223：slot 越界时停下（不 panic），正常调用方只传装行阶段生成的合法下标。
+        match items.get(*last) {
+            Some(item) if item.space => { current.pop(); }
+            _ => break,
+        }
     }
     if !current.is_empty() {
         lines.push(std::mem::take(current));
     }
-    *group_line_top += *group_ascent + *group_descent;
-    *group_ascent = strut_ascent;
-    *group_descent = strut_descent;
-    *used = base_extra;
+    *group_line_top = finite_or_zero(*group_line_top) + finite_nonneg(*group_ascent) + finite_nonneg(*group_descent);
+    *group_ascent = finite_nonneg(strut_ascent);
+    *group_descent = finite_nonneg(strut_descent);
+    *used = finite_nonneg(base_extra);
     *pending_gap = 0.0;
     *first_line = false;
 }
 
 #[inline(never)]
 fn apply_edge_valign(line: &[usize], items: &[InlineItem], on_first: bool, ascent: &mut f32, descent: &mut f32) {
+    // M1223：slot 越界跳过（不 panic）；度量非有限归零，避免 NaN 污染行盒上下沿。
+    *ascent = finite_or_zero(*ascent);
+    *descent = finite_or_zero(*descent);
     for slot in line {
-        let item = &items[*slot];
+        let Some(item) = items.get(*slot) else { continue; };
         let (item_ascent, item_descent) = if on_first {
             match item.first.as_ref() {
                 Some(first) => (first.ascent, first.descent),
@@ -278,14 +311,14 @@ fn apply_edge_valign(line: &[usize], items: &[InlineItem], on_first: bool, ascen
         } else {
             (item.ascent, item.descent)
         };
-        let height = item_ascent + item_descent;
+        let height = finite_or_zero(item_ascent) + finite_or_zero(item_descent);
         let line_height = *ascent + *descent;
         if height <= line_height + 0.01 {
             continue;
         }
         match item_valign_kind(item) {
-            VALIGN_TOP => *descent = descent.max(height - *ascent),
-            VALIGN_BOTTOM => *ascent = ascent.max(height - *descent),
+            VALIGN_TOP => *descent = finite_or_zero(descent.max(height - *ascent)),
+            VALIGN_BOTTOM => *ascent = finite_or_zero(ascent.max(height - *descent)),
             _ => {}
         }
     }
@@ -303,10 +336,11 @@ fn emit_space_item(
     if let Some((run_now, _, end, _, width)) = *open {
         if run_now == run_index {
             let (base_end, base_width) = spanned.unwrap_or((end, width));
-            *spanned = Some((base_end + (item.end - item.start), base_width + selected_width));
+            // M1223：end<start 的倒序区间按 0 跨度（旧式减法在 debug 下溢 panic）；宽度非有限归零。
+            *spanned = Some((base_end.saturating_add(item.end.saturating_sub(item.start)), finite_nonneg(base_width) + finite_nonneg(selected_width)));
         }
     }
-    cursor + selected_width + item.margin_right
+    finite_or_zero(cursor) + finite_nonneg(selected_width) + finite_or_zero(item.margin_right)
 }
 
 #[inline(never)]
@@ -326,12 +360,12 @@ fn push_forced_break_unit(
     strut: f32,
 ) {
     if *open && index > *start_original {
-        push_unit(items, template, run, offset, *start_original, index, *width, *first_width, *unit_space, strut);
+        push_unit(items, template, run, offset, *start_original, index, finite_nonneg(*width), finite_nonneg(*first_width), *unit_space, strut);
     }
     let mut forced = template.clone();
     forced.run = Some(run);
-    forced.start = offset + index;
-    forced.end = offset + index;
+    forced.start = offset.saturating_add(index);
+    forced.end = offset.saturating_add(index);
     forced.width = 0.0;
     if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
     forced.force_break = true;
@@ -379,11 +413,11 @@ fn push_text_units_ascii_first_line(
         } else {
             prev_emitted_space = false;
         }
-        let advance = advances.get(index).copied().unwrap_or(0.0);
-        let first_advance = match first_advances {
+        let advance = finite_nonneg(advances.get(index).copied().unwrap_or(0.0));
+        let first_advance = finite_nonneg(match first_advances {
             Some(list) => list.get(index).copied().unwrap_or(advance),
             None => advance,
-        };
+        });
         if ch == b'\n' && preserve {
             push_forced_break_unit(items, template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
             continue;
@@ -406,12 +440,12 @@ fn push_text_units_ascii_first_line(
             first_width = 0.0;
         }
         open = true;
-        width += advance;
-        first_width += first_advance;
+        width = sat_add_nonneg(width, advance);
+        first_width = sat_add_nonneg(first_width, first_advance);
         prev = Some(ch);
     }
     if open {
-        push_unit(items, template, run, offset, start_original, total, width, first_width, unit_space, strut);
+        push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
     }
 }
 
@@ -483,6 +517,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 文本项的上下沿：优先用 DOM 探针量到的行盒上沿（CJK 回退字体才对），
     /// 没有就用 canvas 的 fontBoundingBox。
     pub(super) fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>, strut_ascent: f32) -> InlineItem {
+        // M1223：width 非有限归零；ascent/descent/strut/normal 非有限归零（半行距与
+        // 上下沿保持 Chrome 负半行距口径，不钳下限），避免 NaN 污染行盒。
+        let width = finite_nonneg(width);
+        let ascent = finite_or_zero(ascent);
+        let descent = finite_or_zero(descent);
+        let strut = finite_or_zero(strut);
+        let strut_ascent = finite_or_zero(strut_ascent);
+        let normal = normal.map(finite_or_zero);
         let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { ascent };
         // CSS 的半行距模型：inline box 高 = line-height，上沿 = 半行距 + 字身上沿。
         // line-height 小于字身时半行距是负的，下沿也会是负的（Chrome 同样如此）。
@@ -493,8 +535,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             index: None,
             is_space: false,
             width,
-            ascent: half + base_ascent,
-            descent: half + (natural - base_ascent).max(0.0),
+            ascent: finite_or_zero(half + base_ascent),
+            descent: finite_or_zero(half + (natural - base_ascent).max(0.0)),
             margin_left: 0.0,
             margin_right: 0.0,
             margin_top: 0.0,
@@ -516,27 +558,27 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
         let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
         let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-        let content_w = self.used_content_width(kid, cw, kid_font);
+        let content_w = finite_nonneg(self.used_content_width(kid, cw, kid_font));
         let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
-        let border_box_h = laid.rect[3];
+        let border_box_h = finite_nonneg(laid.rect[3]);
         // display:inline 的垂直外边距不适用；inline-block/inline-flex/inline-grid 的上下外边距属于行盒对齐尺寸。
         let is_inline_display = if crate::layout::WASM_BODY2_FAST {
             kid_style.is_display_inline_exact()
         } else {
             self.display_of(kid) == "inline"
         };
-        let margin_top = if is_inline_display { 0.0 } else { kid_margin.top };
-        let margin_bottom = if is_inline_display { 0.0 } else { kid_margin.bottom };
+        let margin_top = if is_inline_display { 0.0 } else { finite_or_zero(kid_margin.top) };
+        let margin_bottom = if is_inline_display { 0.0 } else { finite_or_zero(kid_margin.bottom) };
         // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
         // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
-        let measured_line_ascent = self.nodes.font_metrics(kid)
+        let measured_line_ascent = finite_nonneg(self.nodes.font_metrics(kid)
             .map(|font| font.line_ascent)
             .unwrap_or(0.0)
-            .max(self.nodes.text_metrics(kid).map(|metrics| metrics.line_ascent).unwrap_or(0.0));
-        let kid_line_box = self.line_height_of(kid, kid_font);
+            .max(self.nodes.text_metrics(kid).map(|metrics| metrics.line_ascent).unwrap_or(0.0)));
+        let kid_line_box = finite_nonneg(self.line_height_of(kid, kid_font));
         // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
         let line_metrics = if is_inline_display && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
-            Some((measured_line_ascent, kid_line_box - measured_line_ascent))
+            Some((measured_line_ascent, finite_nonneg(kid_line_box - measured_line_ascent)))
         } else {
             None
         };
@@ -555,12 +597,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             for entry in entries {
                 match entry {
                     InlineEntry::Text { ascent: text_ascent, trim_width, width, strut_ascent, .. } => {
-                        if trim_width.unwrap_or(*width) <= 0.01 {
+                        if finite_nonneg(trim_width.unwrap_or(*width)) <= 0.01 {
                             continue;
                         }
                         // 只用行盒上沿（CJK 回退字体）算基线；交叉尺寸仍走 normalLineHeight。
-                        let base_ascent = if *strut_ascent > 0.0 { *strut_ascent } else { *text_ascent };
-                        item_base = kid_border.top + kid_padding.top + base_ascent;
+                        let base_ascent = finite_or_zero(if *strut_ascent > 0.0 { *strut_ascent } else { *text_ascent });
+                        item_base = finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + base_ascent);
                         break;
                     }
                     InlineEntry::Element { path } => {
@@ -577,20 +619,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             .and_then(|slot| slot.as_ref())
                             .map(|item| item.rect)
                             .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                        let offset_in_container = child_rect[1] - laid.rect[1];
+                        let offset_in_container = finite_or_zero(finite_or_zero(child_rect[1]) - finite_or_zero(laid.rect[1]));
                         let node_style = self.style_of(node);
                         let node_font = self.font_size_of(node, kid_font);
                         let node_padding = self.padding_edges(node, &node_style, cw, node_font);
                         let node_border = self.border_edges(node, &node_style, cw, node_font);
                         let inner_baseline = match self.nodes.text_metrics(node) {
                             Some(metrics) => {
-                                let line_box = metrics.normal_line_height.unwrap_or(node_font * 1.2);
-                                let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
-                                node_border.top + node_padding.top + half_leading + metrics.ascent
+                                let line_box = finite_or_zero(metrics.normal_line_height.unwrap_or(finite_or_zero(node_font) * 1.2));
+                                let half_leading = finite_or_zero((line_box - (finite_or_zero(metrics.ascent) + finite_or_zero(metrics.descent))) / 2.0);
+                                finite_or_zero(finite_or_zero(node_border.top) + finite_or_zero(node_padding.top) + half_leading + finite_or_zero(metrics.ascent))
                             }
-                            None => child_rect[3],
+                            None => finite_nonneg(child_rect[3]),
                         };
-                        item_base = offset_in_container + inner_baseline;
+                        item_base = finite_or_zero(offset_in_container + inner_baseline);
                         break;
                     }
                 }
@@ -607,12 +649,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     let base_ascent = if measured_line_ascent > 0.0 {
                         measured_line_ascent
                     } else {
-                        let font_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
-                        let natural = metrics.normal_line_height.unwrap_or(font_ascent + metrics.descent);
-                        let line_box = self.line_height_of(kid, kid_font);
-                        (line_box - natural) / 2.0 + font_ascent
+                        let font_ascent = finite_or_zero(if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent });
+                        let natural = finite_or_zero(metrics.normal_line_height.unwrap_or(font_ascent + finite_or_zero(metrics.descent)));
+                        let line_box = finite_or_zero(self.line_height_of(kid, kid_font));
+                        finite_or_zero((line_box - natural) / 2.0 + font_ascent)
                     };
-                    kid_border.top + kid_padding.top + base_ascent
+                    finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + base_ascent)
                 }
                 None => border_box_h + margin_bottom,
             }
@@ -641,7 +683,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if let Some(inner_kid) = only_kid {
                     if self.is_inline_display(inner_kid) {
                         let inner = self.inline_element_item(inner_kid, cw, ch, font_size, base);
-                        border_ascent = kid_border.top + kid_padding.top + inner.ascent;
+                        border_ascent = finite_or_zero(finite_or_zero(kid_border.top) + finite_or_zero(kid_padding.top) + finite_or_zero(inner.ascent));
                         valign = inner.valign;
                         valign_kind = inner.valign_kind;
                         line_metrics = None;
@@ -653,11 +695,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             first: None,
             index: Some(kid),
             is_space: false,
-            width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
-            ascent: margin_top + border_ascent,
-            descent: (border_box_h - border_ascent).max(0.0) + margin_bottom,
-            margin_left: kid_margin.left,
-            margin_right: kid_margin.right,
+            width: finite_nonneg(content_w + finite_nonneg(kid_padding.horizontal()) + finite_nonneg(kid_border.horizontal())),
+            ascent: finite_or_zero(finite_or_zero(margin_top) + finite_or_zero(border_ascent)),
+            descent: finite_nonneg(finite_nonneg(border_box_h) - finite_or_zero(border_ascent)) + finite_nonneg(margin_bottom),
+            margin_left: finite_or_zero(kid_margin.left),
+            margin_right: finite_or_zero(kid_margin.right),
             margin_top,
             valign,
             valign_kind,
@@ -673,11 +715,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// ::first-line 文本项的模板：按首行样式量出的上沿/下沿与自然行高。
     pub(super) fn first_text_item(&self, first: &FirstLineText, strut: f32) -> InlineItem {
-        let natural = first.natural_line_height.or(first.normal_line_height);
+        let natural = first.natural_line_height.or(first.normal_line_height).map(finite_or_zero);
         let mut item = self.inline_text_item(first.width, first.ascent, first.descent, strut, natural, first.strut_ascent);
-        if first.line_ascent > 0.0 {
+        if first.line_ascent > 0.0 && first.line_ascent.is_finite() {
             item.ascent = first.line_ascent;
-            item.descent = (if first.line_box_height > 0.0 { first.line_box_height } else { strut }) - first.line_ascent;
+            let box_h = if first.line_box_height > 0.0 && first.line_box_height.is_finite() { first.line_box_height } else if strut.is_finite() { strut } else { 0.0 };
+            item.descent = finite_or_zero(box_h - first.line_ascent);
         }
         item
     }
@@ -707,12 +750,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         line_box_height: f32,
     ) {
         let mut template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
-        if line_ascent > 0.0 {
+        if line_ascent > 0.0 && line_ascent.is_finite() {
             template.ascent = line_ascent;
             // The probe's box height belongs to this text run (normal line-height
             // uses the real font box, not the container's strut). Subtracting the
             // container strut inflated mixed-size lines by the difference.
-            template.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+            template.descent = finite_or_zero((if line_box_height > 0.0 && line_box_height.is_finite() { line_box_height } else if strut.is_finite() { strut } else { 0.0 }) - line_ascent);
         }
         if let Some(first) = first_line {
             self.apply_first_line_to_template(&mut template, first, first_strut);
@@ -744,7 +787,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     prev_emitted_space = false;
                 }
-                let advance = advances.get(index).copied().unwrap_or(0.0);
+                let advance = finite_nonneg(advances.get(index).copied().unwrap_or(0.0));
                 if ch == b'\n' && preserve {
                     push_forced_break_unit(items, &template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
                     continue;
@@ -755,7 +798,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     None => false,
                 };
                 if open && breakable {
-                    push_unit(items, &template, run, offset, start_original, index, width, 0.0, unit_space, strut);
+                    push_unit(items, &template, run, offset, start_original, index, finite_nonneg(width), 0.0, unit_space, strut);
                     start_original = index;
                     unit_space = space;
                     width = 0.0;
@@ -765,11 +808,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     width = 0.0;
                 }
                 open = true;
-                width += advance;
+                width = sat_add_nonneg(width, advance);
                 prev = Some(ch);
             }
             if open {
-                push_unit(items, &template, run, offset, start_original, total, width, 0.0, unit_space, strut);
+                push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), 0.0, unit_space, strut);
             }
             return;
         }
@@ -782,10 +825,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut chars: Vec<(char, f32, f32, usize)> = Vec::new();
         for (index, ch) in text.chars().enumerate() {
             if ch == '\r' { continue; }
-            let advance = *advances.get(index).unwrap_or(&0.0);
-            let first_advance = first_advances
+            let advance = finite_nonneg(*advances.get(index).unwrap_or(&0.0));
+            let first_advance = finite_nonneg(first_advances
                 .and_then(|list| list.get(index).copied())
-                .unwrap_or(advance);
+                .unwrap_or(advance));
             if ch.is_whitespace() && !preserve {
                 if let Some((prev, _, _, _)) = chars.last() {
                     if prev.is_whitespace() { continue; }
@@ -804,12 +847,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         for (ch, advance, first_advance, original) in &chars {
             if *ch == '\n' && preserve {
                 if open && *original > start_original {
-                    push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
+                    push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
-                forced.start = offset + *original;
-                forced.end = offset + *original;
+                forced.start = offset.saturating_add(*original);
+                forced.end = offset.saturating_add(*original);
                 forced.width = 0.0;
                 if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
                 forced.force_break = true;
@@ -828,7 +871,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => false,
             };
             if open && breakable {
-                push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
+                push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
                 start_original = *original;
                 unit_space = space;
                 width = 0.0;
@@ -840,12 +883,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 first_width = 0.0;
             }
             open = true;
-            width += *advance;
-            first_width += *first_advance;
+            width = sat_add_nonneg(width, *advance);
+            first_width = sat_add_nonneg(first_width, *first_advance);
             prev = Some(*ch);
         }
         if open {
-            push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
+            push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
         }
     }
 
@@ -898,23 +941,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 prev_emitted_space = false;
             }
-            let advance = advances.get(index).copied().unwrap_or(0.0);
+            let advance = finite_nonneg(advances.get(index).copied().unwrap_or(0.0));
             let first_advance = if has_first {
-                match first_advances {
+                finite_nonneg(match first_advances {
                     Some(list) => list.get(index).copied().unwrap_or(advance),
                     None => advance,
-                }
+                })
             } else {
                 0.0
             };
             if ch == '\n' && preserve {
                 if open && index > start_original {
-                    push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                    push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
-                forced.start = offset + index;
-                forced.end = offset + index;
+                forced.start = offset.saturating_add(index);
+                forced.end = offset.saturating_add(index);
                 forced.width = 0.0;
                 if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
                 forced.force_break = true;
@@ -933,7 +976,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => false,
             };
             if open && breakable {
-                push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
                 start_original = index;
                 unit_space = space;
                 width = 0.0;
@@ -945,12 +988,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 first_width = 0.0;
             }
             open = true;
-            width += advance;
-            if has_first { first_width += first_advance; }
+            width = sat_add_nonneg(width, advance);
+            if has_first { first_width = sat_add_nonneg(first_width, first_advance); }
             prev = Some(ch);
         }
         if open {
-            push_unit(items, template, run, offset, start_original, total, width, first_width, unit_space, strut);
+            push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
         }
     }
 
@@ -1031,9 +1074,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         line_box_height: f32,
     ) {
         let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
-        if line_ascent > 0.0 {
+        if line_ascent > 0.0 && line_ascent.is_finite() {
             item.ascent = line_ascent;
-            item.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+            item.descent = finite_or_zero((if line_box_height > 0.0 && line_box_height.is_finite() { line_box_height } else if strut.is_finite() { strut } else { 0.0 }) - line_ascent);
         }
         item.run = None;
         items.push(item);
@@ -1067,33 +1110,36 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
         let blank_text = text.map(|value| style::trim_ws(value).is_empty()).unwrap_or(false);
         let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
-        if line_ascent > 0.0 {
+        if line_ascent > 0.0 && line_ascent.is_finite() {
             item.ascent = line_ascent;
-            item.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+            item.descent = finite_or_zero((if line_box_height > 0.0 && line_box_height.is_finite() { line_box_height } else if strut.is_finite() { strut } else { 0.0 }) - line_ascent);
         }
         // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
         // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
         // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
         // 空白段对行盒的贡献就是容器 strut 本身。
-        item.is_space = (trim_width == Some(0.0) || blank_text) && width > 0.0;
+        // M1223：空白判定的 width 已在 inline_text_item 钳为有限非负；这里用钳后宽判定，
+        // 防止 width=NaN/Inf 与 trimWidth=0 组合误判，且 item.width 不被 line_ascent 覆盖回污染。
+        item.is_space = (trim_width == Some(0.0) || blank_text) && item.width > 0.0;
         item.space = item.is_space;
         if item.is_space {
             // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
             // 拿 0.8*strut 兜底会和容器上沿 68 取 max，行盒仍多出 3.5px。
             let (sa, _) = self.strut_of(index, font_size);
-            item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
-            item.descent = strut - item.ascent;
+            let sa = if sa > 0.0 && sa.is_finite() { sa } else { finite_or_zero(strut) * 0.8 };
+            item.ascent = sa;
+            item.descent = finite_or_zero(finite_or_zero(strut) - item.ascent);
             item.line_metrics = Some((item.ascent, item.descent));
         }
         if let Some(first) = first_line_opt {
             let first_item = self.first_text_item(first, first_strut_line);
             let space = item.is_space;
             item.first = Some(FirstLineMetrics {
-                width: first.width,
-                ascent: if space { first_ascent } else { first_item.ascent },
-                descent: if space { first_descent } else { first_item.descent },
+                width: finite_nonneg(first.width),
+                ascent: finite_or_zero(if space { first_ascent } else { first_item.ascent }),
+                descent: finite_or_zero(if space { first_descent } else { first_item.descent }),
                 line_metrics: if space {
-                    Some((first_ascent, first_descent))
+                    Some((finite_or_zero(first_ascent), finite_or_zero(first_descent)))
                 } else {
                     first_item.line_metrics
                 },
@@ -1197,26 +1243,32 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         &mut self,
         kid: usize,
         item: &InlineItem,
-        cursor: f32,
+        cursor_in: f32,
         cw: f32,
         ch: f32,
         font_size: f32,
         base: Option<[f32; 4]>,
-        line_top: f32,
-        ascent: f32,
-        line_height: f32,
-        x_height: f32,
+        line_top_in: f32,
+        ascent_in: f32,
+        line_height_in: f32,
+        x_height_in: f32,
     ) {
-        let height = item.ascent + item.descent;
+        // M1223：游标/行盒几何非有限归零，item 度量按有限钳，放置与回写只见有限数。
+        let cursor = finite_or_zero(cursor_in);
+        let line_top = finite_or_zero(line_top_in);
+        let ascent = finite_or_zero(ascent_in);
+        let line_height = finite_or_zero(line_height_in);
+        let x_height = finite_or_zero(x_height_in);
+        let height = finite_or_zero(item.ascent) + finite_or_zero(item.descent);
         let offset = match item_valign_kind(item) {
-            VALIGN_MIDDLE => ascent - (height / 2.0 + x_height / 2.0),
+            VALIGN_MIDDLE => finite_or_zero(ascent - (height / 2.0 + x_height / 2.0)),
             VALIGN_TOP => 0.0,
-            VALIGN_BOTTOM => line_height - height,
-            _ => ascent - item.ascent,
+            VALIGN_BOTTOM => finite_or_zero(line_height - height),
+            _ => finite_or_zero(ascent - finite_or_zero(item.ascent)),
         };
         // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
-        let y = line_top + offset + item.margin_top;
-        let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
+        let y = finite_or_zero(line_top + offset + finite_or_zero(item.margin_top));
+        let content_w = finite_nonneg(finite_nonneg(item.width) - finite_nonneg(self.intrinsic_chrome(kid, cw, font_size)));
         self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
         // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
         // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
@@ -1232,15 +1284,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let kid_font = if crate::layout::WASM_BODY3_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                 let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
                 let border = self.border_edges(kid, &kid_style, cw, kid_font);
-                let content_top = y + item.ascent - metrics.ascent;
-                let content_h = metrics.ascent + metrics.descent;
-                let content_x = cursor + border.left + padding.left;
-                if let Some(entry) = self.out[kid].as_mut() {
+                let content_top = finite_or_zero(y + finite_or_zero(item.ascent) - finite_or_zero(metrics.ascent));
+                let content_h = finite_nonneg(finite_or_zero(metrics.ascent) + finite_or_zero(metrics.descent));
+                let content_x = finite_or_zero(cursor + finite_or_zero(border.left) + finite_or_zero(padding.left));
+                let rect_w = finite_nonneg(content_w + finite_nonneg(padding.horizontal()) + finite_nonneg(border.horizontal()));
+                let rect_h = finite_nonneg(content_h + finite_nonneg(padding.vertical()) + finite_nonneg(border.vertical()));
+                // M1223：kid 越界时跳过回写（旧式 self.out[kid] 会 panic）；正常 kid 必在界内。
+                if let Some(entry) = self.out.get_mut(kid).and_then(|slot| slot.as_mut()) {
                     entry.rect = [
                         cursor,
-                        content_top - border.top - padding.top,
-                        content_w + padding.horizontal() + border.horizontal(),
-                        content_h + padding.vertical() + border.vertical(),
+                        finite_or_zero(content_top - finite_nonneg(border.top) - finite_nonneg(padding.top)),
+                        rect_w,
+                        rect_h,
                     ];
                     entry.content = [content_x, content_top, content_w, content_h];
                 }
@@ -1250,8 +1305,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
         if self.nodes.tag_flags(kid) & crate::layout::TAG_BR != 0 {
             let kid_font = self.font_size_of(kid, font_size);
+            let kid_font = finite_nonneg(kid_font);
             let (font_ascent, font_descent) = match self.nodes.font_metrics(kid) {
-                Some(metrics) => (metrics.ascent, metrics.descent),
+                Some(metrics) => (finite_or_zero(metrics.ascent), finite_or_zero(metrics.descent)),
                 None => (kid_font * 0.8, kid_font * 0.2),
             };
             let font_box = if font_ascent + font_descent > 0.0 {
@@ -1264,10 +1320,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // (line ascent - font ascent), while the old centering formula was
             // 1px off when the primary strut differed from fallback metrics.
             let _ = (line_height, font_box);
-            let br_y = line_top + ascent - font_ascent;
-            if let Some(entry) = self.out[kid].as_mut() {
-                entry.rect = [cursor, br_y, 0.0, font_box];
-                entry.content = [cursor, br_y, 0.0, font_box];
+            let br_y = finite_or_zero(line_top + ascent - font_ascent);
+            if let Some(entry) = self.out.get_mut(kid).and_then(|slot| slot.as_mut()) {
+                entry.rect = [cursor, br_y, 0.0, finite_nonneg(font_box)];
+                entry.content = [cursor, br_y, 0.0, finite_nonneg(font_box)];
             }
         }
     }
@@ -1290,6 +1346,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         use_entries: bool,
         append_lines: bool,
     ) -> f32 {
+        // M1223：未信任容器几何/字号非有限归零（负 extent 沿既有 .max(0.0) 路径处理，负 origin 保留）。
+        let cx = finite_or_zero(cx);
+        let cy = finite_or_zero(cy);
+        let cw = if cw.is_finite() { cw } else { 0.0 };
+        let ch = if ch.is_finite() { ch } else { 0.0 };
+        let font = finite_nonneg(font);
         let container_style = if crate::layout::WASM_BODY3_FAST { Some(self.style_of(index)) } else { None };
         let font_size = match container_style {
             Some(style) => self.font_size_for(style, font),
@@ -1303,14 +1365,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.line_height_of(index, font_size)
         };
-        let mut strut = line_height_value;
+        let mut strut = finite_or_zero(line_height_value);
         let line_height_kind = match container_style {
             Some(style) => style.line_height_kind(),
             None => self.style_of(index).line_height_kind(),
         };
         if matches!(line_height_kind, LineHeightKind::Normal) {
             if let Some(metrics) = self.nodes.font_metrics(index) {
-                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0 && value.is_finite()) {
                     strut = natural;
                 }
             }
@@ -1352,15 +1414,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             match align { "center" => 2, "right" | "end" => 1, _ => 0 }
         };
-        let indent = match container_style {
+        let indent = finite_or_zero(match container_style {
             Some(style) => style.text_indent_len(cw, font_size).unwrap_or(0.0),
             None => self.style_of(index).text_indent_len(cw, font_size).unwrap_or(0.0),
-        };
-        let x_height = match self.nodes.text_metrics(index) {
+        });
+        let x_height = finite_nonneg(match self.nodes.text_metrics(index) {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
-            _ => font_size * 0.5,
-        };
-        let (strut_ascent, strut_descent) = if crate::layout::WASM_BODY5_FAST {
+            _ => finite_or_zero(font_size) * 0.5,
+        });
+        let (strut_ascent_raw, strut_descent_raw) = if crate::layout::WASM_BODY5_FAST {
             match container_style {
                 Some(style) => self.strut_of_for_style(index, style, line_height_value, line_height_kind),
                 None => self.strut_of(index, font_size),
@@ -1368,11 +1430,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.strut_of(index, font_size)
         };
+        let strut_ascent = finite_or_zero(strut_ascent_raw);
+        let strut_descent = finite_or_zero(strut_descent_raw);
         // ::first-line 的行盒 strut（没有首行样式时为 None，沿用基础 strut）。
         let first_strut = self.first_line_strut(index, font_size);
-        let first_strut_line = first_strut.map(|(height, _, _)| height).unwrap_or(strut);
+        let first_strut_line = first_strut.map(|(height, _, _)| finite_or_zero(height)).unwrap_or(strut);
         let (first_ascent, first_descent) = first_strut
-            .map(|(_, ascent, descent)| (ascent, descent))
+            .map(|(_, ascent, descent)| (finite_or_zero(ascent), finite_or_zero(descent)))
             .unwrap_or((strut_ascent, strut_descent));
 
         let entries = self.inline_of(index);
@@ -1434,18 +1498,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let width_for = |item: &InlineItem, on_first: bool| -> f32 {
             if on_first {
                 if let Some(first) = &item.first {
-                    return first.width;
+                    return finite_nonneg(first.width);
                 }
             }
-            item.width
+            finite_nonneg(item.width)
         };
         let line_metrics_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
             if on_first {
                 if let Some(first) = &item.first {
-                    return first.line_metrics.unwrap_or((first.ascent, first.descent));
+                    let (a, d) = first.line_metrics.unwrap_or((first.ascent, first.descent));
+                    return (finite_or_zero(a), finite_or_zero(d));
                 }
             }
-            item.line_metrics.unwrap_or((item.ascent, item.descent))
+            let (a, d) = item.line_metrics.unwrap_or((item.ascent, item.descent));
+            (finite_or_zero(a), finite_or_zero(d))
         };
         let mut lines: Vec<Vec<usize>> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
         let mut current: Vec<usize> = if crate::layout::WASM_BODY2_FAST && !items.is_empty() { Vec::with_capacity(items.len()) } else { Vec::new() };
@@ -1456,30 +1522,35 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut group_ascent = first_ascent;
         let mut group_descent = first_descent;
         let note_vertical = |item: &InlineItem, item_ascent: f32, item_descent: f32, ascent: &mut f32, descent: &mut f32| {
+            // M1223：与 note_vertical_cold 同口径，非有限归零。
+            let item_ascent = finite_or_zero(item_ascent);
+            let item_descent = finite_or_zero(item_descent);
+            *ascent = finite_or_zero(*ascent);
+            *descent = finite_or_zero(*descent);
             let height = item_ascent + item_descent;
             match item_valign_kind(item) {
                 VALIGN_MIDDLE => {
-                    let above = height / 2.0 + x_height / 2.0;
-                    *ascent = ascent.max(above);
-                    *descent = descent.max(height - above);
+                    let above = height / 2.0 + finite_or_zero(x_height) / 2.0;
+                    *ascent = finite_or_zero(ascent.max(above));
+                    *descent = finite_or_zero(descent.max(height - above));
                 }
                 VALIGN_TOP | VALIGN_BOTTOM => {}
                 _ => {
-                    *ascent = ascent.max(item_ascent);
-                    *descent = descent.max(item_descent);
+                    *ascent = finite_or_zero(ascent.max(item_ascent));
+                    *descent = finite_or_zero(descent.max(item_descent));
                 }
             }
         };
         for (slot, item) in items.iter().enumerate() {
-            let base_extra = item.margin_left + item.width + item.margin_right;
+            let base_extra = finite_nonneg(finite_or_zero(item.margin_left) + finite_nonneg(item.width) + finite_or_zero(item.margin_right));
             let extra = if first_line {
                 if crate::layout::WASM_BODY5_FAST {
                     match item.first.as_ref() {
-                        Some(first) => item.margin_left + first.width + item.margin_right,
+                        Some(first) => finite_nonneg(finite_or_zero(item.margin_left) + finite_nonneg(first.width) + finite_or_zero(item.margin_right)),
                         None => base_extra,
                     }
                 } else {
-                    item.margin_left + width_for(item, true) + item.margin_right
+                    finite_nonneg(finite_or_zero(item.margin_left) + width_for(item, true) + finite_or_zero(item.margin_right))
                 }
             } else {
                 base_extra
@@ -1510,9 +1581,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     floats, cx, cw, group_line_top, group_line_top + group_ascent + group_descent,
                 )
             };
-            let available = (cw - inset_left - inset_right).max(0.0);
-            let limit = if nowrap { f32::INFINITY } else if first_line { (available - indent).max(0.0) } else { available };
-            let need = used + pending_gap + extra;
+            let available = finite_nonneg(finite_or_zero(cw) - finite_or_zero(inset_left) - finite_or_zero(inset_right));
+            let limit = if nowrap { f32::INFINITY } else if first_line { finite_nonneg(available - indent) } else { available };
+            let need = finite_nonneg(used) + finite_nonneg(pending_gap) + finite_nonneg(extra);
             // 容差 0.25px：逐字符步进是 2 位小数的量，累加后会比强制宽度多出零点几像素，
             // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
             if !nowrap && !current.is_empty() && need > limit + 0.25 {
@@ -1523,7 +1594,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     &mut first_line, base_extra,
                 );
             } else {
-                used = need;
+                used = finite_nonneg(need);
                 pending_gap = 0.0;
             }
             current.push(slot);
@@ -1539,25 +1610,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut is_first_line = true;
         for line in &lines {
-            let mut ascent = if is_first_line { first_ascent } else { strut_ascent };
-            let mut descent = if is_first_line { first_descent } else { strut_descent };
+            // M1223：越界 slot 跳过（不 panic）；上下沿非有限归零。
+            let mut ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
+            let mut descent = finite_or_zero(if is_first_line { first_descent } else { strut_descent });
             let mut has_edge_valign = false;
             for slot in line {
-                let item = &items[*slot];
+                let Some(item) = items.get(*slot) else { continue; };
                 let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
-                let height = item_ascent + item_descent;
+                let height = finite_or_zero(item_ascent) + finite_or_zero(item_descent);
                 match item_valign_kind(item) {
                     VALIGN_MIDDLE => {
-                        let above = height / 2.0 + x_height / 2.0;
-                        ascent = ascent.max(above);
-                        descent = descent.max(height - above);
+                        let above = height / 2.0 + finite_or_zero(x_height) / 2.0;
+                        ascent = finite_or_zero(ascent.max(above));
+                        descent = finite_or_zero(descent.max(height - above));
                     }
                     VALIGN_TOP | VALIGN_BOTTOM => {
                         if crate::layout::WASM_BODY6_FAST { has_edge_valign = true; }
                     }
                     _ => {
-                        ascent = ascent.max(item_ascent);
-                        descent = descent.max(item_descent);
+                        ascent = finite_or_zero(ascent.max(finite_or_zero(item_ascent)));
+                        descent = finite_or_zero(descent.max(finite_or_zero(item_descent)));
                     }
                 }
             }
@@ -1565,55 +1637,57 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if !crate::layout::WASM_BODY6_FAST || has_edge_valign {
                 apply_edge_valign(line, &items, is_first_line, &mut ascent, &mut descent);
             }
-            let line_height = ascent + descent;
+            let line_height = finite_or_zero(ascent) + finite_or_zero(descent);
             let (inset_left, inset_right) = if crate::layout::WASM_BODY6_FAST && floats.is_empty() {
                 (0.0, 0.0)
             } else {
-                float_line_insets(floats, cx, cw, line_top, line_top + line_height)
+                let (l, r) = float_line_insets(floats, cx, cw, line_top, finite_or_zero(line_top) + line_height);
+                (finite_or_zero(l), finite_or_zero(r))
             };
-            let line_avail = (cw - inset_left - inset_right).max(0.0);
-            let line_limit = if nowrap { line_avail } else if is_first_line { (line_avail - indent).max(0.0) } else { line_avail };
+            let line_avail = finite_nonneg(finite_or_zero(cw) - inset_left - inset_right);
+            let line_limit = if nowrap { line_avail } else if is_first_line { finite_nonneg(line_avail - indent) } else { line_avail };
             // 可见宽度：首尾空白之后的区间，对齐只用它。
             let mut visible = 0.0f32;
             if !(crate::layout::WASM_BODY6_FAST && align_kind == 0) {
-                let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
-                let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
+                let first_vis = line.iter().position(|slot| items.get(*slot).map(|it| !it.space).unwrap_or(false)).unwrap_or(line.len());
+                let last_vis = line.iter().rposition(|slot| items.get(*slot).map(|it| !it.space).unwrap_or(false)).map(|value| value + 1).unwrap_or(first_vis);
                 if first_vis < last_vis {
                     for slot in &line[first_vis..last_vis] {
-                        let item = &items[*slot];
-                        visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
+                        let Some(item) = items.get(*slot) else { continue; };
+                        visible = finite_nonneg(visible) + finite_or_zero(item.margin_left) + width_for(item, is_first_line) + finite_or_zero(item.margin_right);
                     }
                 }
             }
             let aligned = match align_kind {
-                2 => ((line_limit - visible) / 2.0).max(0.0),
-                1 => (line_limit - visible).max(0.0),
+                2 => finite_nonneg((finite_nonneg(line_limit) - finite_nonneg(visible)) / 2.0),
+                1 => finite_nonneg(finite_nonneg(line_limit) - finite_nonneg(visible)),
                 _ => 0.0,
             };
-            let mut cursor = cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned;
+            let mut cursor = finite_or_zero(cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned);
             // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
             let mut open: Option<(usize, usize, usize, f32, f32)> = None;
             let mut spanned: Option<(usize, f32)> = None;
             let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>, emitted: &mut Vec<LineBox>, baseline: f32| {
                 if let Some((_, start, end, x, width)) = open.take() {
+                    let width = finite_nonneg(width);
                     if end > start && width > 0.0 {
-                        emitted.push(LineBox { start, end, x, width, baseline });
+                        emitted.push(LineBox { start, end, x: finite_or_zero(x), width, baseline: finite_or_zero(baseline) });
                     }
                 }
             };
             for slot in line {
-                let item = &items[*slot];
-                cursor += item.margin_left;
+                let Some(item) = items.get(*slot) else { continue; };
+                cursor = finite_or_zero(cursor) + finite_or_zero(item.margin_left);
                 if let Some(kid) = item.index {
                     self.place_inline_element(
                         kid, item, cursor, cw, ch, font_size, base, line_top, ascent, line_height, x_height,
                     );
-                    cursor += item.width + item.margin_right;
+                    cursor = finite_or_zero(cursor) + finite_nonneg(item.width) + finite_or_zero(item.margin_right);
                     continue;
                 }
                 let selected_width = width_for(item, is_first_line);
                 let Some(run_index) = item.run else {
-                    cursor += selected_width + item.margin_right;
+                    cursor = finite_or_zero(cursor) + selected_width + finite_or_zero(item.margin_right);
                     continue;
                 };
                 if item.space {
@@ -1624,18 +1698,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 match open {
                     Some((run_now, start, end, x, width)) if run_now == run_index => {
                         let (end, width) = spanned.take().unwrap_or((end, width));
-                        open = Some((run_now, start, end + (item.end - item.start), x, width + selected_width));
+                        // M1223：倒序区间 (end<start) 按 0 跨度（旧减法 debug 下溢 panic）。
+                        open = Some((run_now, start, end.saturating_add(item.end.saturating_sub(item.start)), x, finite_nonneg(width) + selected_width));
                     }
                     _ => {
                         flush(&mut open, &mut emitted, line_top + ascent);
                         spanned = None;
-                        open = Some((run_index, item.start, item.end, cursor, selected_width));
+                        open = Some((run_index, item.start, item.end.max(item.start), cursor, selected_width));
                     }
                 }
-                cursor += selected_width + item.margin_right;
+                cursor = finite_or_zero(cursor) + selected_width + finite_or_zero(item.margin_right);
             }
             flush(&mut open, &mut emitted, line_top + ascent);
-            line_top += line_height;
+            line_top = finite_or_zero(line_top) + finite_or_zero(line_height);
             is_first_line = false;
         }
         if append_lines {
@@ -1643,7 +1718,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.lines_of.insert(index, emitted);
         }
-        (line_top - cy).max(0.0)
+        finite_nonneg(finite_or_zero(line_top) - finite_or_zero(cy))
     }
 
     /// 块容器（自身文本/行内子盒与块级子盒混排）里各匿名行内块的最大内容宽：
@@ -1659,10 +1734,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut run_full = 0.0f32;
         let mut run_entries = 0usize;
         let mut run_single_text: Option<f32> = None;
+        let containing_width = if containing_width.is_finite() { containing_width } else { 0.0 };
+        let font_size = finite_nonneg(font_size);
         let flush_run = |widest: &mut f32, run_full: &mut f32, run_entries: &mut usize, run_single_text: &mut Option<f32>| {
             if *run_entries > 0 {
                 let width = run_single_text.take().unwrap_or(*run_full);
-                *widest = widest.max(width.max(0.0));
+                *widest = finite_nonneg(*widest).max(finite_nonneg(width));
             }
             *run_full = 0.0;
             *run_entries = 0;
@@ -1672,13 +1749,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             match entry {
                 InlineEntry::Text { width, trim_width, .. } => {
                     saw_inline_entry = true;
-                    let trimmed = trim_width.unwrap_or(*width).max(0.0);
+                    let trimmed = finite_nonneg(trim_width.unwrap_or(*width));
                     if run_entries == 0 {
                         run_single_text = Some(trimmed);
                     } else {
                         run_single_text = None;
                     }
-                    run_full += width.max(0.0);
+                    run_full = finite_nonneg(run_full) + finite_nonneg(*width);
                     run_entries += 1;
                 }
                 InlineEntry::Element { path } => {
@@ -1694,17 +1771,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     saw_inline_entry = true;
                     let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                     let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
-                    let kid_width = self.intrinsic_width(kid, containing_width, kid_font)
-                        + self.intrinsic_chrome(kid, containing_width, kid_font)
-                        + kid_margin.horizontal();
-                    run_full += kid_width.max(0.0);
+                    let kid_width = finite_nonneg(self.intrinsic_width(kid, containing_width, kid_font))
+                        + finite_nonneg(self.intrinsic_chrome(kid, containing_width, kid_font))
+                        + finite_or_zero(kid_margin.horizontal());
+                    run_full = finite_nonneg(run_full) + finite_nonneg(kid_width);
                     run_entries += 1;
                     run_single_text = None;
                 }
             }
         }
         flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
-        if saw_inline_entry { Some(widest.max(0.0)) } else { None }
+        if saw_inline_entry { Some(finite_nonneg(widest)) } else { None }
     }
 }
 

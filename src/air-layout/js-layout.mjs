@@ -5380,7 +5380,15 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const mainCb = isRow ? contentW : definiteContentH;
     const minVal = resolveLength(isRow ? kS.minW : kS.minH, mainCb, kS, vp, remBase);
     const maxVal = resolveLength(isRow ? kS.maxW : kS.maxH, mainCb, kS, vp, remBase);
-    const minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
+    let minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
+    // M1234 (CSS Flexbox §4.5): row items with an automatic (initial/unset)
+    // min-width get their automatic minimum main size below, once the flex
+    // base size (the outward specified-size suggestion) is known. Authored
+    // lengths (including min-width: 0) keep their exact floor here; a
+    // non-visible main-axis overflow zeroes the automatic minimum. Column
+    // min-height:auto is intentionally out of scope.
+    const minIsAutoRow = isRow && minVal == null
+      && (!kS.minW || kS.minW.u === UNIT.AUTO || !Number.isFinite(kS.minW.v));
     const maxMain = maxVal == null ? Infinity : Math.max(0, isBorderBox ? maxVal : maxVal + padMain);
     let base = null;
     const basisSpec = typeof env.getFlexBasis === 'function' ? normalizeBasisSpec(env.getFlexBasis(kid)) : null;
@@ -5478,6 +5486,18 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         clipOwner: null,
       }));
       base = spec.h;
+    }
+    if (minIsAutoRow && !isClippingOverflow(kS.overflowX)) {
+      // Automatic minimum size (Flexbox §4.5): the smaller of the
+      // content-based minimum (min-content border-box width, ignoring the
+      // item's own specified width) and the specified-size suggestion
+      // (the resolved flex base size). Min-content comes from the cached
+      // intrinsic helper (same one grid contributions use), so a line of
+      // items pays one intrinsic pass per distinct item.
+      const contentMin = Math.max(0, finiteOr(minContentBorderW(env, kid, contentW, true, true), 0));
+      const specBorder = Math.max(0, finiteOr(base, 0));
+      minMain = Math.min(contentMin, specBorder);
+      item.minMain = minMain;
     }
     item.base = Math.max(minMain, Math.min(maxMain, Math.max(0, finiteOr(base, 0))));
     prepared.push(item);
@@ -6865,20 +6885,20 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
   return Math.max(0, total);
 }
 
-function minContentBorderW(env, node, cbW, blockified = false) {
+function minContentBorderW(env, node, cbW, blockified = false, ignoreWidth = false) {
   let byNode = env.minWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.minWCache.set(node, byNode);
   }
-  const key = (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
+  const key = (ignoreWidth ? 'i' : '') + (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = minContentBorderWCore(env, node, cbW, blockified);
+  const out = minContentBorderWCore(env, node, cbW, blockified, ignoreWidth);
   byNode.set(key, out);
   return out;
 }
 
-function minContentBorderWCore(env, node, cbW, blockified) {
+function minContentBorderWCore(env, node, cbW, blockified, ignoreWidth) {
   if (isTextNode(node)) return measureTextMinContent(env, node);
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -6896,7 +6916,7 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   const emptyInlineDeclared = intrinsicInline && !pctWidth
     ? emptyInlineDeclaredBorderW(env, node, S, cbW)
     : null;
-  const specW = (intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
@@ -6967,7 +6987,10 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   }
   // M579: inline nodes ignore min/max-width in min-content contributions too.
   // M740: except an empty inline whose declared width participates normally.
-  if (emptyInlineDeclared != null) {
+  // M1234 (ignoreWidth): the caller's own specified width never contributes
+  // to its content-based automatic minimum; the empty-inline exception is
+  // skipped so a declared width cannot leak back in.
+  if (emptyInlineDeclared != null && !ignoreWidth) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
   // M841: min-content mirrors preferredBorderWCore — a childless inline
@@ -6994,7 +7017,7 @@ function minContentBorderWCore(env, node, cbW, blockified) {
       const derived = contentH * (ratio.w / ratio.h) + padH;
       return Math.max(0, clampWidthConstraint(S, E, derived, isBorderBox, cbW, vp, remBase, true));
     }
-    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO) && !hasChildNodes(node)) {
+    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO || ignoreWidth) && !hasChildNodes(node)) {
       return Math.max(0, clampWidthConstraint(S, E, intrinsic.width + padH, isBorderBox, cbW, vp, remBase, true));
     }
   }

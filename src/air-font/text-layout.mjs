@@ -90,6 +90,14 @@
  *   原始 advance；tabSize 显式传 0 时退化为 provider advance（旧契约）且结果中不回显该字段。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
+ *   center/right（M940/M927 Chrome 实测、M1222 复核确认）：对齐量度与 line.width 一样
+ *   使用含行尾 letterSpacing 的折叠宽（untrimmed），不减最后一个可见字素簇折叠的
+ *   trailing letterSpacing——Chrome span rect、居中 pen、右对齐 pen 与 flex/wrap 预算
+ *   均按未去尾宽（M940 在 js-layout 的 trailingTrim 仅记录信息、永不扣减对齐量度）。
+ *   FN .title-en 的 ink 中心与容器中心重合由同值 text-indent:.42em（== letter-spacing）
+ *   对居中首行 +indent/2 的位移解释（Blink 只在作者用 indent 补偿时才视觉居中），
+ *   而 BB .title-en 是左对齐块（left edge 不变），故 M1222 不改对齐量度：新增回归测试
+ *   钉住与 M940 intrinsic 契约一致的未去尾对齐（含无界 center 的 line.x===0）。
  *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
  *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
  *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
@@ -1762,9 +1770,21 @@ export function layoutText(options = {}) {
   const lines = rawLines.map((rl, lineIndex) => {
     const lineTop = lineIndex * lineHeightPx;
     const baselineY = lineTop + (lineHeightPx - (ascentPx + descentPx)) / 2 + ascentPx;
+    // M940/M1222: center/right alignment measures the folded (untrimmed) width —
+    // letterSpacing on the last cluster stays in the extent, exactly like
+    // line.width. Chrome puts centred/right letter-spaced pens on the
+    // untrimmed geometry (M940 headless Range rects; js-layout keeps
+    // trailingTrim informational only and never subtracts it). Subtracting
+    // one step here (r1 of M1222) put capped/host layoutText at odds with
+    // js-layout finishLine/intrinsic (67.59/135.19 vs 68.2), and made an
+    // unbounded centred line report x = ls/2 instead of 0, which js-layout
+    // reads as host-aligned. FN ink centring is explained by
+    // text-indent == letter-spacing (+indent/2 on a centred first line);
+    // BB .title-en is left-aligned. Do not trim the alignment extent here.
     let xOffset = 0;
     if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
     else if (textAlign === 'right') xOffset = alignWidth - rl.width;
+    if (xOffset === 0) xOffset = 0; // normalize -0 produced by (W - W) edge cases
 
     // text-align: justify（CSS Text 3 §7.3）：仅软折行收尾的非段落末行参与拉伸——硬换行前
     // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
@@ -1879,7 +1899,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
       const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false };
+      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false, spacingAfter: !!it.spacingAfter };
       if (reader && reader.getFontId) {
         const hyphFontId = reader.getFontId(0x2d);
         if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
@@ -1898,6 +1918,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       relX: pen,
       hidden: !!it.hidden,
       justifySpace: it.kind === 'space',
+      spacingAfter: !!it.spacingAfter,
     };
     if (it.fontId !== undefined) glyph.fontId = it.fontId;
     glyphs.push(glyph);
