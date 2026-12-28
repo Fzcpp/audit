@@ -14,8 +14,8 @@ test('createBrowserHost without options keeps the exact default attributes', () 
   assert.deepEqual(host.getContextAttributes(), {
     alpha: true,
     premultipliedAlpha: true,
-    antialias: false,
-    depth: false,
+    antialias: true,
+    depth: true,
     stencil: true,
     desynchronized: false,
     powerPreference: 'high-performance',
@@ -59,15 +59,15 @@ test('contextAttributes merge accepts the remaining known boolean and enum keys'
   assert.equal(attrs.failIfMajorPerformanceCaveat, true);
   assert.equal(attrs.desynchronized, true);
   assert.equal(attrs.powerPreference, 'low-power');
-  assert.equal(attrs.antialias, false);
-  assert.equal(attrs.depth, false);
+  assert.equal(attrs.antialias, true);
+  assert.equal(attrs.depth, true);
 });
 
 test('contextAttributes merge does not mutate the frozen defaults or the caller object', () => {
   const overrides = { depth: true };
   const host = createBrowserHost(createFakeEnv(), { contextAttributes: overrides });
   assert.deepEqual(overrides, { depth: true });
-  assert.equal(WEBGL2_CONTEXT_ATTRIBUTES.depth, false);
+  assert.equal(WEBGL2_CONTEXT_ATTRIBUTES.depth, true);
   const first = host.getContextAttributes();
   const second = host.getContextAttributes();
   assert.deepEqual(first, second);

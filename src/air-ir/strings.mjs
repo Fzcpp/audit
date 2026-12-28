@@ -1,4 +1,4 @@
-import { airError, AIR_ERROR_CODES, isAirFormatError, toAirError } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, isAirFormatError, toAirError, valueTrapError } from './errors.mjs';
 
 function safeLabelText(label) {
   if (typeof label === 'string') return label;
@@ -90,8 +90,11 @@ function isDetachedBuffer(buffer) {
     if (buffer === null || typeof buffer !== 'object') return true;
     const d = buffer.detached;
     if (typeof d === 'boolean') return d;
-    const probe = new Uint8Array(buffer);
-    return probe.byteLength === 0 && buffer.byteLength === 0;
+    // ArrayBuffer.prototype.detached is absent on Node 20: byteLength===0 is
+    // not a detach proof (every live empty buffer qualifies), so fall back to
+    // the spec probe — DataView throws TypeError only for detached buffers.
+    new DataView(buffer);
+    return false;
   } catch (_) {
     return true;
   }
@@ -285,8 +288,15 @@ export function encodeStrings(strings) {
     let s;
     try {
       s = strings[idx];
-    } catch (_) {
-      throw airError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] must be a string, got object`);
+    } catch (err) {
+      let detail = 'invalid input';
+      try {
+        const m = err && err.message;
+        if (typeof m === 'string' && m) detail = m;
+      } catch {
+        detail = 'invalid input';
+      }
+      throw valueTrapError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] could not be read: ${detail}`);
     }
     if (typeof s !== 'string') {
       throw airError(AIR_ERROR_CODES.BAD_INPUT, `strings[${idx}] must be a string, got ${describeType(s)}`);

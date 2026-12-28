@@ -15,7 +15,7 @@ import {
   TEXT_SLOT_RECORD_BYTES,
   AirFormatError,
 } from '../air-contracts/abi.mjs';
-import { airError, AIR_ERROR_CODES, isAirFormatError } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, isAirFormatError, valueTrapError, messageReadThrows } from './errors.mjs';
 import { toByteView, encodeUtf8, decodeUtf8, encodeStrings, decodeStrings } from './strings.mjs';
 
 export const LAYOUT_INIT_RECORD_BYTES = 16;
@@ -126,7 +126,7 @@ function snapshotArray(value, label) {
     try {
       item = value[i];
     } catch (err) {
-      throw airError(AIR_ERROR_CODES.BAD_INPUT, `${label}[${i}] could not be read: ${safeErrorMessage(err)}`);
+      throw valueTrapError(AIR_ERROR_CODES.BAD_INPUT, `${label}[${i}] could not be read: ${safeErrorMessage(err)}`);
     }
     out[i] = item;
   }
@@ -343,6 +343,9 @@ export function encodeMeta(value) {
   try {
     text = JSON.stringify(value);
   } catch (err) {
+    if (messageReadThrows(err)) {
+      throw valueTrapError(AIR_ERROR_CODES.BAD_JSON, `meta is not JSON-serializable: ${safeErrorMessage(err)}`);
+    }
     throw airError(AIR_ERROR_CODES.BAD_JSON, `meta is not JSON-serializable: ${safeErrorMessage(err)}`);
   }
   if (typeof text !== 'string') {

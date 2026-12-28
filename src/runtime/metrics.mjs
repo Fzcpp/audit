@@ -17,9 +17,27 @@ export const FALLBACK_REASON_COUNT = 12;
 
 export const FALLBACK_REASON_KEYS = Object.freeze(Object.keys(FALLBACK_REASON_CODES));
 
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '[unprintable]';
+    }
+  }
+}
+
 function assertReasonCode(code) {
   if (!Number.isInteger(code) || code < 0 || code >= FALLBACK_REASON_COUNT) {
-    throw new RangeError(`metrics: fallback reason code must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${code}`);
+    throw new RangeError(`metrics: fallback reason code must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${describeValue(code)}`);
+  }
+}
+
+function assertCount(method, count) {
+  if (!Number.isInteger(count) || count < 0) {
+    throw new RangeError(`metrics.${method}: count must be a non-negative integer, got ${describeValue(count)}`);
   }
 }
 
@@ -59,23 +77,21 @@ export function createMetrics() {
       return tierCounts.measureTextCalls;
     },
     recordSlotWrite(count = 1) {
-      if (!Number.isInteger(count) || count < 0) {
-        throw new RangeError(`metrics.recordSlotWrite: count must be a non-negative integer, got ${count}`);
-      }
+      assertCount('recordSlotWrite', count);
       slotWrites += count;
       tierCounts.patchSlots += count;
     },
     recordKernelStep(count = 1) {
-      if (!Number.isInteger(count) || count < 0) throw new RangeError('metrics.recordKernelStep: count must be a non-negative integer');
+      assertCount('recordKernelStep', count);
       tierCounts.kernelSteps += count;
     },
     recordMeasureText(count = 1) {
-      if (!Number.isInteger(count) || count < 0) throw new RangeError('metrics.recordMeasureText: count must be a non-negative integer');
+      assertCount('recordMeasureText', count);
       tierCounts.measureTextCalls += count;
     },
     recordFallback(code, count = 1) {
       assertReasonCode(code);
-      if (!Number.isInteger(count) || count < 0) throw new RangeError('metrics.recordFallback: count must be a non-negative integer');
+      assertCount('recordFallback', count);
       if (code === FALLBACK_REASON_CODES.OK) return;
       fallbackCounts[code] += count;
     },

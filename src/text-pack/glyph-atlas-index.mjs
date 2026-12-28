@@ -81,10 +81,11 @@ export function makeGlyphAtlasKey(fontKeyId, codePoint, sizeBucketPx = 0, subkey
 }
 
 export function glyphAtlasBatchKey(atlasPage, options = {}) {
+  const page = requireNonNegativeInt(atlasPage, 'atlasPage');
+  if (page > 0xffff) throw new RangeError(`atlasPage must fit texBinding[0..15] (0..65535), got ${page}`);
+  let resolved;
   try {
-    const page = requireNonNegativeInt(atlasPage, 'atlasPage');
-    if (page > 0xffff) throw new RangeError(`atlasPage must fit texBinding[0..15] (0..65535), got ${page}`);
-    return packBatchKey({
+    resolved = {
       programKind: options.programKind !== undefined ? options.programKind : PROGRAM_KIND.TEX_B,
       samplerMode: options.samplerMode !== undefined ? options.samplerMode : SAMPLER_MODE.TEXTURE_2D,
       targetId: options.targetId !== undefined ? options.targetId : 0,
@@ -94,10 +95,20 @@ export function glyphAtlasBatchKey(atlasPage, options = {}) {
       clipSetId: options.clipSetId !== undefined ? options.clipSetId : 0,
       texBinding: page,
       auxTexId: options.auxTexId !== undefined ? options.auxTexId : 0,
-    });
+    };
   } catch (err) {
-    throw guardedInputError(err, 'glyphAtlasBatchKey');
+    let detail;
+    try { detail = err && err.message ? err.message : String(err); } catch { detail = 'unreadable input'; }
+    throw new TypeError(`glyphAtlasBatchKey: unreadable input (${detail})`);
   }
+  // Object/function option values are a type error at this boundary (INV-6);
+  // primitive values keep packBatchKey's RangeError range reporting (e.g. 1n).
+  for (const [label, value] of Object.entries(resolved)) {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+      throw new TypeError(`glyphAtlasBatchKey: ${label} expected a primitive option value, got ${typeof value}`);
+    }
+  }
+  return packBatchKey(resolved);
 }
 
 function requireNonNegativeInt(value, label) {

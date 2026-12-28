@@ -16,6 +16,25 @@ import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
 const DEFAULT_FONT_SIZE_PX = 16;
 const MAX_KERN_CACHE_PER_FACE = 65536;
 const MAX_UNIT_CACHE_ENTRIES = 32768;
+const MAX_PX_CACHE_SIZES_PER_ENTRY = 512;
+const MAX_FACE_META_ENTRIES_PER_ENTRY = 64;
+
+function bufferIsDetached(buffer) {
+  if (!buffer || typeof buffer !== 'object') return false;
+  try {
+    if (buffer.detached === true) return true;
+  } catch { return false; }
+  try {
+    return ArrayBuffer.isView(buffer) ? (buffer.buffer.detached === true) : false;
+  } catch { return false; }
+}
+
+function parseFaceIndexValue(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'boolean' || Array.isArray(value)) return NaN;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : NaN;
+}
 
 function isCombiningMarkOrVariationSelector(cp) {
   return (cp >= 0x0300 && cp <= 0x036f)
@@ -196,7 +215,7 @@ function normalizeFontSpec(input, defaults = {}) {
   const letterSpacing = parseLetterSpacing(letterSpacingRaw, fontSizePx);
 
   const faceIndexRaw = pickFirstDefined(raw.faceIndex, defaults.faceIndex);
-  const faceIndex = faceIndexRaw !== undefined && faceIndexRaw !== null ? Number(faceIndexRaw) : undefined;
+  const faceIndex = parseFaceIndexValue(faceIndexRaw);
 
   const rawHasExplicitSelector = raw.fontKey !== undefined || raw.fontFamilyKey !== undefined
     || raw.fontKeyId !== undefined || rawFamily !== undefined;
@@ -266,6 +285,9 @@ function makeFontMetricsBundleParts(fontLineHeightRaw, ascenderRaw, descenderRaw
 }
 
 function toUint8Copy(bytes) {
+  if (bufferIsDetached(bytes)) {
+    throw new FontShaperBridgeError('fontBytes buffer is detached', 'INVALID_FONT_SOURCE');
+  }
   if (bytes instanceof Uint8Array) return new Uint8Array(bytes);
   if (bytes instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && bytes instanceof SharedArrayBuffer)) return new Uint8Array(bytes.slice(0));
   if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
@@ -354,6 +376,9 @@ function createStandaloneCore(options, primaryShaper) {
 
   let wasmModule = options.wasmModule instanceof WebAssembly.Module ? options.wasmModule : null;
   if (!wasmModule && options.wasmBytes != null && isByteSource(options.wasmBytes)) {
+    if (bufferIsDetached(options.wasmBytes)) {
+      throw new FontShaperBridgeError('wasmBytes buffer is detached', 'INVALID_FONT_SOURCE');
+    }
     wasmModule = new WebAssembly.Module(options.wasmBytes);
   }
   const shaperFactory = typeof options.shaperFactory === 'function' ? options.shaperFactory : null;
@@ -454,7 +479,7 @@ function createStandaloneCore(options, primaryShaper) {
       throw new FontShaperBridgeError('registerFont requires fontBytes (Uint8Array/ArrayBuffer) or a FontShaper instance', 'INVALID_FONT_SOURCE');
     }
 
-    const faceIndex = spec.faceIndex !== undefined ? Number(spec.faceIndex) : (dedicatedShaper && dedicatedShaper.face ? dedicatedShaper.face.faceIndex : 0);
+    const faceIndex = spec.faceIndex !== undefined ? parseFaceIndexValue(spec.faceIndex) : (dedicatedShaper && dedicatedShaper.face ? dedicatedShaper.face.faceIndex : 0);
     if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex > 0xffffffff) {
       throw new RangeError(`faceIndex must be a non-negative u32 integer, got ${spec.faceIndex}`);
     }
@@ -482,20 +507,12 @@ function createStandaloneCore(options, primaryShaper) {
     }
     fontKey = String(fontKey);
 
-    const existing = byKey.get(fontKey) || (spec.fontKeyId !== undefined && spec.fontKeyId !== null ? byFontKeyId.get(spec.fontKeyId) : undefined);
-    if (existing) {
-      unregisterFromLookupMaps(existing);
-      const idx = entries.indexOf(existing);
-      if (idx >= 0) entries.splice(idx, 1);
-      releaseEntryResources(existing);
-    }
-
     const keys = [fontKey];
     const fontKeyIds = [];
     if (spec.fontKeyId !== undefined && spec.fontKeyId !== null) {
       fontKeyIds.push(spec.fontKeyId);
     } else {
-      while (byFontKeyId.has(nextAutoFontKeyId)) nextAutoFontKeyId += 1;
+      while (byFontKeyId.has(nextAutoFontKeyId) || byFontKeyId.has(String(nextAutoFontKeyId))) nextAutoFontKeyId += 1;
       fontKeyIds.push(nextAutoFontKeyId);
       nextAutoFontKeyId += 1;
     }
@@ -527,7 +544,7 @@ function createStandaloneCore(options, primaryShaper) {
       lineHeightPx: 0,
       sfntInfo,
       glyphLookup,
-      defaultIncludeKerning: spec.includeKerning !== undefined ? Boolean(spec.includeKerning) : (spec.fontKerning === 'none' ? false : undefined),
+      defaultIncludeKerning: spec.includeKerning !== undefined ? Boolean(spec.includeKerning) : (spec.kerning === false || spec.fontKerning === 'none' ? false : undefined),
       defaultMissingGlyphPolicy: spec.missingGlyphPolicy || null,
       defaultLetterSpacing: spec.letterSpacing !== undefined ? parseLetterSpacing(spec.letterSpacing, refSize) : undefined,
       fallbackFontKeys: Array.isArray(spec.fallbackFonts) ? spec.fallbackFonts : (spec.fallbackFontKeys || null),
@@ -540,19 +557,35 @@ function createStandaloneCore(options, primaryShaper) {
       wasmInstanceCount: 0,
     };
 
-    const probeShaper = dedicatedShaper || ensureSharedShaper(entry);
-    if (!probeShaper) {
-      releaseEntryResources(entry);
-      throw new FontShaperBridgeError('registerFont requires options.shaper, options.wasmBytes, options.wasmModule, options.shaperFactory, or a pre-opened FontShaper', 'SHAPER_REQUIRED');
+    const existing = byKey.get(fontKey) || (spec.fontKeyId !== undefined && spec.fontKeyId !== null ? byFontKeyId.get(spec.fontKeyId) || byFontKeyId.get(String(spec.fontKeyId)) : undefined);
+    if (existing) {
+      unregisterFromLookupMaps(existing);
+      const idx = entries.indexOf(existing);
+      if (idx >= 0) entries.splice(idx, 1);
+      releaseEntryResources(existing);
     }
+
     let probeMeta;
-    if (fontBytes) {
-      probeMeta = probeShaper.openFont(fontBytes, { faceIndex, fontSizePx: refSize });
-    } else if (probeShaper.face && probeShaper.face.faceIndex === faceIndex && probeShaper.face.fontSizePx === refSize) {
-      probeMeta = probeShaper.face;
-    } else {
+    try {
+      const probeShaper = dedicatedShaper || ensureSharedShaper(entry);
+      if (!probeShaper) {
+        throw new FontShaperBridgeError('registerFont requires options.shaper, options.wasmBytes, options.wasmModule, options.shaperFactory, or a pre-opened FontShaper', 'SHAPER_REQUIRED');
+      }
+      if (fontBytes) {
+        probeMeta = probeShaper.openFont(fontBytes, { faceIndex, fontSizePx: refSize });
+      } else if (probeShaper.face && probeShaper.face.faceIndex === faceIndex && probeShaper.face.fontSizePx === refSize) {
+        probeMeta = probeShaper.face;
+      } else {
+        throw new FontShaperBridgeError('shaper passed to registerFont has a different open face/fontSizePx and fontBytes were not supplied to reopen it', 'FONT_NOT_OPEN');
+      }
+    } catch (err) {
       releaseEntryResources(entry);
-      throw new FontShaperBridgeError('shaper passed to registerFont has a different open face/fontSizePx and fontBytes were not supplied to reopen it', 'FONT_NOT_OPEN');
+      if (existing && !entries.includes(existing)) {
+        registerInLookupMaps(existing);
+        entries.push(existing);
+        if (!defaultEntry) defaultEntry = existing;
+      }
+      throw err;
     }
 
     entry.fontHash = probeMeta.fontHash;
@@ -590,7 +623,11 @@ function createStandaloneCore(options, primaryShaper) {
   }
 
   function registerFontForSize(key, fontBytes, fontSizePx, opts = {}) {
-    return registerFont(key, fontBytes, { ...opts, fontSizePx });
+    const px = toFiniteNonNegative(fontSizePx, NaN);
+    if (!Number.isFinite(px)) {
+      throw new RangeError(`registerFontForSize: fontSizePx must be a non-negative finite number, got ${fontSizePx}`);
+    }
+    return registerFont(key, fontBytes, { ...opts, fontSizePx: px });
   }
 
   function unregisterFont(keyOrSpec) {
@@ -599,7 +636,7 @@ function createStandaloneCore(options, primaryShaper) {
     if (typeof keyOrSpec === 'string' || typeof keyOrSpec === 'number') {
       entry = byKey.get(keyOrSpec) || byKey.get(String(keyOrSpec)) || byFontKeyId.get(keyOrSpec) || byFontKeyId.get(String(keyOrSpec)) || null;
     } else if (keyOrSpec && typeof keyOrSpec === 'object') {
-      if (keyOrSpec.fontKey !== undefined) entry = byKey.get(keyOrSpec.fontKey) || null;
+      if (keyOrSpec.fontKey !== undefined) entry = byKey.get(keyOrSpec.fontKey) || byKey.get(String(keyOrSpec.fontKey)) || null;
       else if (keyOrSpec.fontKeyId !== undefined) entry = byFontKeyId.get(keyOrSpec.fontKeyId) || byFontKeyId.get(String(keyOrSpec.fontKeyId)) || null;
     }
     if (!entry) return false;
@@ -708,8 +745,12 @@ function createStandaloneCore(options, primaryShaper) {
     shaper.openFont(entry.fontBytes, { faceIndex, fontSizePx });
   }
 
+  function faceMetaHasRoom(entry) {
+    return entry._faceMetaMap.size < MAX_FACE_META_ENTRIES_PER_ENTRY;
+  }
+
   function getFaceMeta(entry, faceIndexInput) {
-    const faceIndex = faceIndexInput !== undefined && faceIndexInput !== null ? Number(faceIndexInput) : entry.faceIndex;
+    const faceIndex = faceIndexInput !== undefined && faceIndexInput !== null ? parseFaceIndexValue(faceIndexInput) : entry.faceIndex;
     if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex > 0xffffffff) return null;
     if (entry._faceMetaMap.has(faceIndex)) return entry._faceMetaMap.get(faceIndex);
 
@@ -742,7 +783,7 @@ function createStandaloneCore(options, primaryShaper) {
       };
     } else {
       if (faceIndex !== entry.faceIndex) {
-        entry._faceMetaMap.set(faceIndex, null);
+        if (faceMetaHasRoom(entry)) entry._faceMetaMap.set(faceIndex, null);
         return null;
       }
       meta = {
@@ -755,7 +796,7 @@ function createStandaloneCore(options, primaryShaper) {
         lineGapUnits: entry.sfntInfo ? entry.sfntInfo.lineGapUnits : null,
       };
     }
-    entry._faceMetaMap.set(faceIndex, meta);
+    if (faceMetaHasRoom(entry)) entry._faceMetaMap.set(faceIndex, meta);
     return meta;
   }
 
@@ -783,23 +824,24 @@ function createStandaloneCore(options, primaryShaper) {
 
     const sizeKey = `${faceIndex}|${fontSizePx}`;
     let bySize = entry.pxAdvCache.get(sizeKey);
-    if (!bySize) {
+    const trackPx = Boolean(bySize) || entry.pxAdvCache.size < MAX_PX_CACHE_SIZES_PER_ENTRY;
+    if (!bySize && trackPx) {
       bySize = new Map();
       entry.pxAdvCache.set(sizeKey, bySize);
     }
-    if (bySize.has(cp)) return bySize.get(cp);
+    if (bySize && bySize.has(cp)) return bySize.get(cp);
 
     const unitCacheKey = `${faceIndex}|${cp}`;
     if (entry.unitAdvCache.has(unitCacheKey)) {
       const units = entry.unitAdvCache.get(unitCacheKey);
       const scaled = scaleUnitsToPx(units, fontSizePx, upem);
-      bySize.set(cp, scaled);
+      if (bySize) bySize.set(cp, scaled);
       return scaled;
     }
     if (entry.unitAdvCache.has(`${unitCacheKey}|linear`)) {
       const perPx = entry.unitAdvCache.get(`${unitCacheKey}|linear`);
       const scaled = Math.fround(perPx * fontSizePx);
-      bySize.set(cp, scaled);
+      if (bySize) bySize.set(cp, scaled);
       return scaled;
     }
 
@@ -808,7 +850,7 @@ function createStandaloneCore(options, primaryShaper) {
     const nativeUpem = shaper.face.unitsPerEm || upem;
     const nativeAdv = shaper.getAdvance(cp);
     if (!Number.isFinite(nativeAdv)) {
-      bySize.set(cp, NaN);
+      if (bySize) bySize.set(cp, NaN);
       return NaN;
     }
     const units = nativeSize > 0 ? Math.round((nativeAdv * nativeUpem) / nativeSize) : 0;
@@ -823,7 +865,7 @@ function createStandaloneCore(options, primaryShaper) {
     if (nativeSize === fontSizePx) value = Math.fround(nativeAdv);
     else if (isExactUnit) value = scaleUnitsToPx(units, fontSizePx, upem);
     else value = Math.fround(nativeAdv * (fontSizePx / (nativeSize || 1)));
-    bySize.set(cp, value);
+    if (bySize) bySize.set(cp, value);
     return value;
   }
 
@@ -835,12 +877,13 @@ function createStandaloneCore(options, primaryShaper) {
 
     const sizeKey = `${faceIndex}|${fontSizePx}`;
     let bySize = entry.pxKernCache.get(sizeKey);
-    if (!bySize) {
+    const trackPx = Boolean(bySize) || entry.pxKernCache.size < MAX_PX_CACHE_SIZES_PER_ENTRY;
+    if (!bySize && trackPx) {
       bySize = new Map();
       entry.pxKernCache.set(sizeKey, bySize);
     }
     const key = left * 0x110000 + right;
-    if (bySize.has(key)) return bySize.get(key);
+    if (bySize && bySize.has(key)) return bySize.get(key);
 
     const unitKey = `${faceIndex}|${key}`;
     let units;
@@ -851,14 +894,14 @@ function createStandaloneCore(options, primaryShaper) {
       try {
         shaper = openShaperAt(entry, faceIndex, fontSizePx);
       } catch {
-        bySize.set(key, 0);
+        if (bySize) bySize.set(key, 0);
         return 0;
       }
       const nativeSize = shaper.face.fontSizePx;
       const nativeUpem = shaper.face.unitsPerEm || upem;
       const nativeKern = shaper.getKerning(left, right);
       if (!Number.isFinite(nativeKern)) {
-        bySize.set(key, 0);
+        if (bySize) bySize.set(key, 0);
         return 0;
       }
       units = nativeSize > 0 ? Math.round((nativeKern * nativeUpem) / nativeSize) : 0;
@@ -868,7 +911,7 @@ function createStandaloneCore(options, primaryShaper) {
       }
       if (nativeSize === fontSizePx) {
         const exactValue = Math.fround(nativeKern);
-        bySize.set(key, exactValue);
+        if (bySize) bySize.set(key, exactValue);
         return exactValue;
       }
     }
@@ -878,7 +921,7 @@ function createStandaloneCore(options, primaryShaper) {
     } else {
       value = scaleUnitsToPx(units, fontSizePx, upem);
     }
-    bySize.set(key, value);
+    if (bySize) bySize.set(key, value);
     return value;
   }
 
@@ -1151,6 +1194,7 @@ function createStandaloneCore(options, primaryShaper) {
     if (!candidates.length) return null;
     const entry = candidates[0];
     const targetSize = spec.fontSizeExplicit ? spec.fontSizePx : entry.registeredFontSizePx;
+    if (!Number.isFinite(targetSize) || targetSize < 0) return null;
     const faceIndex = spec.faceIndex !== undefined ? spec.faceIndex : entry.faceIndex;
     const faceMeta = getFaceMeta(entry, faceIndex);
     if (!faceMeta) return null;
@@ -1202,7 +1246,7 @@ function createStandaloneCore(options, primaryShaper) {
       strutAscent: fm.strutAscent,
       text: value,
       textOffset: 0,
-      advances: advancesArray,
+      advances: advancesArray.slice(),
       lineAscent: fm.lineAscent,
       lineBoxHeight: fm.lineBoxHeight,
       advanceOnly: false,
@@ -1262,9 +1306,16 @@ function createStandaloneCore(options, primaryShaper) {
 
   function checkShapingForFontKeyId(fontKeyId, codePoints, boundSizePx) {
     const entry = lookupByFontKeyId(fontKeyId);
-    if (!entry) return { code: 0, ok: true, reason: 'ok' };
+    if (!entry) return { code: 41, ok: false, reason: 'unsupported-ligature' };
+    let cps = null;
+    try {
+      cps = Array.isArray(codePoints) ? codePoints : (codePoints == null ? [] : null);
+    } catch {
+      cps = null;
+    }
+    if (cps === null) return { code: 41, ok: false, reason: 'unsupported-ligature' };
     const sizePx = Number.isFinite(boundSizePx) && boundSizePx >= 0 ? boundSizePx : entry.registeredFontSizePx;
-    return checkShapingForEntry(entry, entry.faceIndex, sizePx, codePoints);
+    return checkShapingForEntry(entry, entry.faceIndex, sizePx, cps);
   }
 
   function registerInitialFonts() {
@@ -1413,6 +1464,7 @@ function attachCommonMethods(target, core, boundOpts = {}) {
 
   target.resolveBaseAdvance = function resolveBaseAdvance(fontKeyId, codePoint) {
     if (codePoint === undefined) {
+      if (fontKeyId === undefined) return undefined;
       return core.resolveBaseAdvanceFor(defaultFontKeyIdRef(), fontKeyId, boundSizePx, boundOpts.missingGlyphPolicy);
     }
     return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);

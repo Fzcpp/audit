@@ -24,18 +24,52 @@
 
 export const DEFAULT_GLYPH_PADDING = 2;
 
+// Canvas backing-store ceiling used as a fail-closed bound on the square
+// glyph cell (width/height are both ceil(sizePx) + 2*padding). Real fonts
+// never approach this; the bound only stops absurd sizePx values from
+// turning into multi-gigabyte allocations.
+const MAX_GLYPH_CELL = 4096;
+
 function normalizeFontDescriptor(font) {
   if (!font || typeof font !== 'object') {
     throw new TypeError('GlyphRasterizer.rasterizeGlyph: font descriptor object required');
   }
-  const family = typeof font.family === 'string' && font.family.length > 0 ? font.family : null;
+  let familyText;
+  let weightRaw;
+  let styleRaw;
+  let sizePx;
+  try {
+    familyText = font.family;
+    weightRaw = font.weight;
+    styleRaw = font.style;
+    sizePx = font.sizePx;
+  } catch {
+    throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.family must be a non-empty string');
+  }
+  if (Array.isArray(font)) {
+    throw new TypeError('GlyphRasterizer.rasterizeGlyph: font descriptor object required');
+  }
+  const family = typeof familyText === 'string' ? familyText.trim() : '';
   if (!family) {
     throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.family must be a non-empty string');
   }
-  const weightNum = Number(font.weight);
-  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
-  const style = typeof font.style === 'string' && font.style.length > 0 ? font.style : 'normal';
-  const sizePx = font.sizePx;
+  let weight = 400;
+  if (weightRaw !== undefined) {
+    if (typeof weightRaw !== 'number' || !Number.isFinite(weightRaw) || weightRaw <= 0) {
+      throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.weight must be a positive finite number');
+    }
+    weight = weightRaw;
+  }
+  let style = 'normal';
+  if (styleRaw !== undefined) {
+    if (typeof styleRaw !== 'string') {
+      throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.style must be a non-empty string');
+    }
+    style = styleRaw.trim();
+    if (!style) {
+      throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.style must be a non-empty string');
+    }
+  }
   if (typeof sizePx !== 'number' || !Number.isFinite(sizePx) || sizePx <= 0) {
     throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx must be a positive finite number');
   }
@@ -43,28 +77,86 @@ function normalizeFontDescriptor(font) {
 }
 
 function quoteFamily(family) {
-  const escaped = String(family).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escaped = String(family)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t');
   return `"${escaped}"`;
 }
 
-export function buildGlyphFontString({ family, weight, style, sizePx }) {
+export function buildGlyphFontString(font) {
+  let descriptor;
+  try {
+    descriptor = normalizeFontDescriptor(font);
+  } catch (err) {
+    const message = err && typeof err.message === 'string'
+      ? err.message.replace('GlyphRasterizer.rasterizeGlyph', 'GlyphRasterizer.buildGlyphFontString')
+      : 'GlyphRasterizer.buildGlyphFontString: font descriptor object required';
+    if (err instanceof RangeError) {
+      throw new RangeError(message);
+    }
+    throw new TypeError(message);
+  }
+  const { family, weight, style, sizePx } = descriptor;
   return `${style} ${weight} ${sizePx}px ${quoteFamily(family)}`;
+}
+
+function isDetachedBuffer(buffer) {
+  try {
+    new DataView(buffer, 0, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function validateFontBytes(bytes) {
+  if (bytes instanceof ArrayBuffer) {
+    if (isDetachedBuffer(bytes)) {
+      throw new TypeError('GlyphRasterizer.loadFont: bytes must be a Uint8Array or ArrayBuffer');
+    }
+    return;
+  }
+  if (bytes instanceof Uint8Array) {
+    if (isDetachedBuffer(bytes.buffer)) {
+      throw new TypeError('GlyphRasterizer.loadFont: bytes must be a Uint8Array or ArrayBuffer');
+    }
+    return;
+  }
+  throw new TypeError('GlyphRasterizer.loadFont: bytes must be a Uint8Array or ArrayBuffer');
 }
 
 /**
  * @param {{ env: object, padding?: number }} options
  */
 export function createGlyphRasterizer(options = {}) {
-  if (!options || typeof options !== 'object') {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('createGlyphRasterizer requires an options object');
   }
-  const env = options.env;
-  if (!env || typeof env !== 'object') {
+  let env;
+  try {
+    env = options.env;
+  } catch {
     throw new TypeError('createGlyphRasterizer requires options.env');
   }
-  const padding = Number.isInteger(options.padding) && options.padding >= 0
-    ? options.padding
-    : DEFAULT_GLYPH_PADDING;
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    throw new TypeError('createGlyphRasterizer requires options.env');
+  }
+  let paddingRaw;
+  try {
+    paddingRaw = options.padding;
+  } catch {
+    throw new TypeError('createGlyphRasterizer: padding must be a non-negative integer');
+  }
+  let padding = DEFAULT_GLYPH_PADDING;
+  if (paddingRaw !== undefined) {
+    if (!Number.isInteger(paddingRaw) || paddingRaw < 0) {
+      throw new TypeError('createGlyphRasterizer: padding must be a non-negative integer');
+    }
+    padding = paddingRaw;
+  }
 
   const cache = new Map();
   const families = new Set();
@@ -118,22 +210,47 @@ export function createGlyphRasterizer(options = {}) {
   }
 
   async function loadFont(family, bytes) {
-    if (typeof family !== 'string' || family.length === 0) {
+    if (typeof family !== 'string' || family.trim().length === 0) {
+      stats.failures += 1;
       throw new TypeError('GlyphRasterizer.loadFont: family must be a non-empty string');
     }
-    if (!(bytes instanceof Uint8Array) && !(bytes instanceof ArrayBuffer)) {
-      throw new TypeError('GlyphRasterizer.loadFont: bytes must be a Uint8Array or ArrayBuffer');
+    const familyName = family.trim();
+    try {
+      validateFontBytes(bytes);
+    } catch (err) {
+      stats.failures += 1;
+      throw err;
     }
-    const FontFaceCtor = env.FontFace;
-    if (typeof FontFaceCtor !== 'function') {
+    let FontFaceCtor;
+    try {
+      FontFaceCtor = env.FontFace;
+    } catch {
+      stats.failures += 1;
       throw new Error('GlyphRasterizer.loadFont: env.FontFace is required');
     }
-    const doc = resolveRealDocument();
-    const fonts = doc && doc.fonts;
-    if (!fonts || typeof fonts.add !== 'function') {
+    if (typeof FontFaceCtor !== 'function') {
+      stats.failures += 1;
+      throw new Error('GlyphRasterizer.loadFont: env.FontFace is required');
+    }
+    let fonts = null;
+    try {
+      const doc = resolveRealDocument();
+      fonts = doc && doc.fonts;
+    } catch {
+      stats.failures += 1;
       throw new Error('GlyphRasterizer.loadFont: env.realDocument.fonts.add is required');
     }
-    const face = new FontFaceCtor(family, bytes);
+    if (!fonts || typeof fonts.add !== 'function') {
+      stats.failures += 1;
+      throw new Error('GlyphRasterizer.loadFont: env.realDocument.fonts.add is required');
+    }
+    let face;
+    try {
+      face = new FontFaceCtor(familyName, bytes);
+    } catch (err) {
+      stats.failures += 1;
+      throw err;
+    }
     try {
       if (typeof face.load === 'function') {
         await face.load();
@@ -143,15 +260,18 @@ export function createGlyphRasterizer(options = {}) {
       stats.failures += 1;
       throw err;
     }
-    families.add(family);
+    families.add(familyName);
     stats.fontsLoaded += 1;
-    return { family };
+    return Object.freeze({ family: familyName });
   }
 
   function rasterizeUncached(codePoint, descriptor, key, fontString) {
     const cell = Math.ceil(descriptor.sizePx);
     const width = cell + padding * 2;
     const height = cell + padding * 2;
+    if (!Number.isSafeInteger(width) || width > MAX_GLYPH_CELL || !Number.isSafeInteger(height) || height > MAX_GLYPH_CELL) {
+      throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
+    }
     const bearingX = padding;
     const baselineY = height - padding;
 
@@ -172,8 +292,28 @@ export function createGlyphRasterizer(options = {}) {
     const text = String.fromCodePoint(codePoint);
     if (typeof ctx.fillText === 'function') ctx.fillText(text, bearingX, baselineY);
 
+    if (typeof ctx.getImageData !== 'function') {
+      throw new Error('GlyphRasterizer: getImageData returned invalid pixel buffer');
+    }
     const imageData = ctx.getImageData(0, 0, width, height);
-    if (!imageData || !imageData.data || imageData.data.length < width * height * 4) {
+    const isByteView = imageData && typeof imageData === 'object'
+      && (imageData.data instanceof Uint8Array || imageData.data instanceof Uint8ClampedArray);
+    // ImageData.width/height are enforced whenever present; a minimal
+    // payload that omits them (and is leniently accepted by the M586
+    // canvas mock, return { data }) is accepted only with an exact
+    // w*h*4 byte buffer — real canvas/wx readbacks carry correct dims.
+    const expectedBytes = width * height * 4;
+    const hasWidth = imageData && typeof imageData === 'object' && imageData.width !== undefined;
+    const hasHeight = imageData && typeof imageData === 'object' && imageData.height !== undefined;
+    const dimsMatch = hasWidth && hasHeight
+      ? imageData.width === width && imageData.height === height
+      : !hasWidth && !hasHeight && isByteView && imageData.data.length === expectedBytes;
+    if (!imageData || typeof imageData !== 'object'
+      || !dimsMatch
+      || !isByteView
+      || (!hasWidth && !hasHeight ? imageData.data.length !== expectedBytes
+        : imageData.data.length < expectedBytes)
+      || isDetachedBuffer(imageData.data.buffer)) {
       throw new Error('GlyphRasterizer: getImageData returned invalid pixel buffer');
     }
     const data = new Uint8Array(width * height);
@@ -207,7 +347,13 @@ export function createGlyphRasterizer(options = {}) {
       stats.failures += 1;
       throw new RangeError(`GlyphRasterizer.rasterizeGlyph: invalid codePoint ${String(codePoint)}`);
     }
-    const descriptor = normalizeFontDescriptor(font);
+    let descriptor;
+    try {
+      descriptor = normalizeFontDescriptor(font);
+    } catch (err) {
+      stats.failures += 1;
+      throw err;
+    }
     const key = `${descriptor.family}|${descriptor.weight}|${descriptor.style}|${descriptor.sizePx}|${codePoint}`;
     const cached = cache.get(key);
     if (cached) {

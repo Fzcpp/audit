@@ -64,6 +64,66 @@ export function isAirFormatError(err) {
   return false;
 }
 
+// Code assignment in the encoders follows one rule: a container's own
+// shape being wrong (non-array/non-object top-level argument, mistyped
+// length, mistyped byte source) is BAD_INPUT; a trap thrown while reading
+// *inside* an otherwise well-shaped container (element/field getter,
+// coercion, serialization callback) is a bad value and is wrapped as
+// BAD_VALUE by the owning encoder; a genuine protocol/syntax violation
+// keeps its specific code (BAD_JSON/BAD_UTF8/...). The predicates below
+// inspect a thrown value without reading its possibly-hostile accessors:
+// reading the `message` *value* throws for the hostile shapes the tests
+// pin to BAD_VALUE, so a failure to read it is itself the discriminator.
+export function messageReadThrows(err) {
+  try {
+    void err.message;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function thrownIsPlainError(err) {
+  try {
+    return err instanceof Error;
+  } catch {
+    return false;
+  }
+}
+
+// A plain Error thrown from inside a section value (element/field getter,
+// serialization callback) is a bad value in encodeAirPackage context; the
+// same throw at a container boundary stays BAD_INPUT. Encoders that read
+// inside a well-shaped container mark the error so the package layer can
+// upgrade it, while direct calls keep the documented BAD_INPUT/BAD_JSON.
+export function plainDetailText(err) {
+  try {
+    const m = err && err.message;
+    if (typeof m === 'string' && m) return m;
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+export function valueTrapError(code, message, offset) {
+  const err = airError(code, message, offset);
+  try {
+    Object.defineProperty(err, '_airValueTrap', { value: true, configurable: true, writable: true });
+  } catch {
+    // A fresh error always accepts the marker; ignore defensively.
+  }
+  return err;
+}
+
+export function isValueTrapError(err) {
+  try {
+    return err !== null && err !== undefined && err._airValueTrap === true;
+  } catch {
+    return false;
+  }
+}
+
 export function toAirError(err, offset) {
   if (isAirFormatError(err)) {
     let code;

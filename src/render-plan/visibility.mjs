@@ -16,12 +16,51 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+// Public-contract hardening: error text never stringifies a value without a
+// guard (throwing toString/valueOf/Symbol.toPrimitive must not leak the raw
+// coercion error), unreadable property access fails closed as TypeError, and
+// -0 is normalized to +0 so margins/bounds/slot ids are canonical.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
+function safeLabel(label, fallback) {
+  try {
+    const text = String(label);
+    return text === '' ? fallback : text;
+  } catch {
+    return fallback;
+  }
+}
+
+function failClosedTypeError(err, label) {
+  if (err instanceof TypeError || err instanceof RangeError) return err;
+  let detail;
+  try {
+    detail = err && err.message !== undefined ? String(err.message) : describeValue(err);
+  } catch {
+    detail = describeValue(err);
+  }
+  return new TypeError(`${label}: unreadable value (${detail})`);
+}
+
+function normalizeZero(value) {
+  return value === 0 ? 0 : value;
+}
+
 function readRectParts(input, label) {
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
     if (input.length !== 4) throw new RangeError(`${label}: rect array must have length 4`);
     const [x, y, w, h] = input;
     if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${label}: rect values must be finite numbers`);
-    return [x, y, x + w, y + h];
+    const x1 = x + w;
+    const y1 = y + h;
+    if (!isFiniteNumber(x1) || !isFiniteNumber(y1)) throw new RangeError(`${label}: rect values must be finite numbers`);
+    return [x, y, x1, y1];
   }
   if (input && typeof input === 'object') {
     if (input.x0 !== undefined || input.x1 !== undefined) {
@@ -34,54 +73,72 @@ function readRectParts(input, label) {
     const w = input.width !== undefined ? input.width : input.w;
     const h = input.height !== undefined ? input.height : input.h;
     if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${label}: rect x/y/width/height must be finite numbers`);
-    return [x, y, x + w, y + h];
+    const x1 = x + w;
+    const y1 = y + h;
+    if (!isFiniteNumber(x1) || !isFiniteNumber(y1)) throw new RangeError(`${label}: rect x/y/width/height must be finite numbers`);
+    return [x, y, x1, y1];
   }
   throw new TypeError(`${label}: unsupported rect shape`);
 }
 
 export function normalizeRect(rect, label = 'rect') {
-  const [ax, ay, bx, by] = readRectParts(rect, label);
-  const x0 = Math.min(ax, bx);
-  const y0 = Math.min(ay, by);
-  const x1 = Math.max(ax, bx);
-  const y1 = Math.max(ay, by);
+  const safeLbl = safeLabel(label, 'rect');
+  let parts;
+  try {
+    parts = readRectParts(rect, safeLbl);
+  } catch (err) {
+    throw failClosedTypeError(err, safeLbl);
+  }
+  const [ax, ay, bx, by] = parts;
+  const x0 = normalizeZero(Math.min(ax, bx));
+  const y0 = normalizeZero(Math.min(ay, by));
+  const x1 = normalizeZero(Math.max(ax, bx));
+  const y1 = normalizeZero(Math.max(ay, by));
   return Object.freeze({
     x0,
     y0,
     x1,
     y1,
-    width: x1 - x0,
-    height: y1 - y0,
+    width: normalizeZero(x1 - x0),
+    height: normalizeZero(y1 - y0),
   });
 }
 
 export function normalizeViewport(viewport, label = 'viewport') {
-  if (viewport === null || viewport === undefined) throw new TypeError(`${label}: viewport is required`);
-  if (Array.isArray(viewport) || ArrayBuffer.isView(viewport)) {
-    return normalizeRect(viewport, label);
+  const safeLbl = safeLabel(label, 'viewport');
+  try {
+    if (viewport === null || viewport === undefined) throw new TypeError(`${safeLbl}: viewport is required`);
+    if (Array.isArray(viewport) || ArrayBuffer.isView(viewport)) {
+      return normalizeRect(viewport, safeLbl);
+    }
+    if (typeof viewport !== 'object') throw new TypeError(`${safeLbl}: unsupported viewport shape`);
+    if (viewport.x0 !== undefined || viewport.x1 !== undefined) {
+      return normalizeRect(viewport, safeLbl);
+    }
+    if (viewport.width === undefined && viewport.w === undefined && viewport.height === undefined && viewport.h === undefined) {
+      throw new TypeError(`${safeLbl}: viewport requires x0/y0/x1/y1 or width/height`);
+    }
+    const x = viewport.x !== undefined ? viewport.x : (viewport.left !== undefined ? viewport.left : 0);
+    const y = viewport.y !== undefined ? viewport.y : (viewport.top !== undefined ? viewport.top : 0);
+    const w = viewport.width !== undefined ? viewport.width : viewport.w;
+    const h = viewport.height !== undefined ? viewport.height : viewport.h;
+    if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${safeLbl}: viewport x/y/width/height must be finite numbers`);
+    if (w < 0 || h < 0) throw new RangeError(`${safeLbl}: viewport width/height must be non-negative`);
+    const x1 = x + w;
+    const y1 = y + h;
+    if (!isFiniteNumber(x1) || !isFiniteNumber(y1)) throw new RangeError(`${safeLbl}: rect x0/y0/x1/y1 must be finite numbers`);
+    return normalizeRect({ x0: x, y0: y, x1, y1 }, safeLbl);
+  } catch (err) {
+    throw failClosedTypeError(err, safeLbl);
   }
-  if (typeof viewport !== 'object') throw new TypeError(`${label}: unsupported viewport shape`);
-  if (viewport.x0 !== undefined || viewport.x1 !== undefined) {
-    return normalizeRect(viewport, label);
-  }
-  if (viewport.width === undefined && viewport.w === undefined && viewport.height === undefined && viewport.h === undefined) {
-    throw new TypeError(`${label}: viewport requires x0/y0/x1/y1 or width/height`);
-  }
-  const x = viewport.x !== undefined ? viewport.x : (viewport.left !== undefined ? viewport.left : 0);
-  const y = viewport.y !== undefined ? viewport.y : (viewport.top !== undefined ? viewport.top : 0);
-  const w = viewport.width !== undefined ? viewport.width : viewport.w;
-  const h = viewport.height !== undefined ? viewport.height : viewport.h;
-  if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${label}: viewport x/y/width/height must be finite numbers`);
-  if (w < 0 || h < 0) throw new RangeError(`${label}: viewport width/height must be non-negative`);
-  return normalizeRect({ x0: x, y0: y, x1: x + w, y1: y + h }, label);
 }
 
 export function validateCullMargin(cullMargin) {
   if (cullMargin === undefined || cullMargin === null) return DEFAULT_CULL_MARGIN;
   if (!isFiniteNumber(cullMargin) || cullMargin < 0) {
-    throw new RangeError(`cullMargin: expected finite number >= 0, got ${String(cullMargin)}`);
+    throw new RangeError(`cullMargin: expected finite number >= 0, got ${describeValue(cullMargin)}`);
   }
-  return cullMargin;
+  return normalizeZero(cullMargin);
 }
 
 export function isRectVisible(rect, viewport, cullMargin = DEFAULT_CULL_MARGIN) {
@@ -153,19 +210,25 @@ function transformBoxAabb(box, matrix, origin) {
     if (ty > maxY) maxY = ty;
   }
   return Object.freeze({
-    x0: minX,
-    y0: minY,
-    x1: maxX,
-    y1: maxY,
-    width: maxX - minX,
-    height: maxY - minY,
+    x0: normalizeZero(minX),
+    y0: normalizeZero(minY),
+    x1: normalizeZero(maxX),
+    y1: normalizeZero(maxY),
+    width: normalizeZero(maxX - minX),
+    height: normalizeZero(maxY - minY),
   });
 }
 
 function tryReadItemRect(item) {
   if (!item || typeof item !== 'object') return null;
-  const hasRect = item.rect !== undefined && item.rect !== null;
-  const raw = hasRect ? item.rect : item.geometry;
+  let hasRect;
+  let raw;
+  try {
+    hasRect = item.rect !== undefined && item.rect !== null;
+    raw = hasRect ? item.rect : item.geometry;
+  } catch {
+    return null;
+  }
   if (raw === undefined || raw === null) return null;
   try {
     const base = normalizeRect(raw, 'item.rect');
@@ -220,28 +283,86 @@ function itemMayPaintOutsideRect(item) {
   }
 }
 
+function readOptsField(optsObj, key, label) {
+  try {
+    return optsObj[key];
+  } catch (err) {
+    throw failClosedTypeError(err, label);
+  }
+}
+
+function requireOptsObject(opts, label) {
+  if (opts === undefined) return {};
+  if (opts === null) return {};
+  if (typeof opts !== 'object') throw new TypeError(`${label}: opts must be an object`);
+  return opts;
+}
+
+function readItemId(item, index) {
+  try {
+    const value = item.id;
+    return value === undefined ? null : (typeof value === 'number' ? normalizeZero(value) : value);
+  } catch (err) {
+    throw failClosedTypeError(err, `cullItemsByViewport: items[${index}].id`);
+  }
+}
+
+function readItemSlotId(item, index) {
+  try {
+    const value = item.slotId;
+    return value === undefined ? null : (typeof value === 'number' ? normalizeZero(value) : value);
+  } catch (err) {
+    throw failClosedTypeError(err, `cullItemsByViewport: items[${index}].slotId`);
+  }
+}
+
 export function cullItemsByViewport(items, viewport, opts = {}) {
-  if (!Array.isArray(items)) throw new TypeError('cullItemsByViewport: items must be an array');
+  try {
+    if (!Array.isArray(items)) throw new TypeError('cullItemsByViewport: items must be an array');
+  } catch (err) {
+    throw failClosedTypeError(err, 'cullItemsByViewport: items');
+  }
+  let itemsLength;
+  try {
+    itemsLength = items.length;
+  } catch (err) {
+    throw failClosedTypeError(err, 'cullItemsByViewport: items.length');
+  }
   const normalizedViewport = normalizeViewport(viewport);
-  const optsObj = opts && typeof opts === 'object' ? opts : {};
-  const cullMargin = validateCullMargin(optsObj.cullMargin !== undefined ? optsObj.cullMargin : optsObj.margin);
-  const clipAware = optsObj.clipAware === true;
+  const optsObj = requireOptsObject(opts, 'cullItemsByViewport');
+  const requestedMargin = readOptsField(optsObj, 'cullMargin', 'cullItemsByViewport: opts.cullMargin');
+  const marginAlias = requestedMargin !== undefined && requestedMargin !== null
+    ? requestedMargin
+    : readOptsField(optsObj, 'margin', 'cullItemsByViewport: opts.margin');
+  const cullMargin = validateCullMargin(marginAlias);
+  const clipAware = readOptsField(optsObj, 'clipAware', 'cullItemsByViewport: opts.clipAware') === true;
 
   const visible = [];
   const culled = [];
   let unboundedCount = 0;
   let zeroAreaCount = 0;
 
-  for (let index = 0; index < items.length; index += 1) {
-    const item = items[index];
+  for (let index = 0; index < itemsLength; index += 1) {
+    let item;
+    try {
+      item = items[index];
+    } catch (err) {
+      throw failClosedTypeError(err, `cullItemsByViewport: items[${index}]`);
+    }
     if (!item || typeof item !== 'object') {
       throw new TypeError(`cullItemsByViewport: items[${index}] must be an object`);
     }
-    if (item.visible === false) {
+    let isHidden;
+    try {
+      isHidden = item.visible === false;
+    } catch (err) {
+      throw failClosedTypeError(err, `cullItemsByViewport: items[${index}].visible`);
+    }
+    if (isHidden) {
       culled.push({
         item,
-        id: item.id !== undefined ? item.id : null,
-        slotId: item.slotId !== undefined ? item.slotId : null,
+        id: readItemId(item, index),
+        slotId: readItemSlotId(item, index),
         reason: 'hidden',
       });
       continue;
@@ -266,8 +387,8 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
         zeroAreaCount += 1;
         culled.push({
           item,
-          id: item.id !== undefined ? item.id : null,
-          slotId: item.slotId !== undefined ? item.slotId : null,
+          id: readItemId(item, index),
+          slotId: readItemSlotId(item, index),
           reason: 'zero-area',
         });
         continue;
@@ -282,8 +403,8 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
       else {
         culled.push({
           item,
-          id: item.id !== undefined ? item.id : null,
-          slotId: item.slotId !== undefined ? item.slotId : null,
+          id: readItemId(item, index),
+          slotId: readItemSlotId(item, index),
           reason: 'outside-viewport',
         });
       }
@@ -299,8 +420,8 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
     else {
       culled.push({
         item,
-        id: item.id !== undefined ? item.id : null,
-        slotId: item.slotId !== undefined ? item.slotId : null,
+        id: readItemId(item, index),
+        slotId: readItemSlotId(item, index),
         reason: 'outside-viewport',
       });
     }

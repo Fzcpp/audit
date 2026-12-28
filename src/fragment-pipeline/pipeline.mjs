@@ -131,6 +131,7 @@ function isObject(value) {
 
 function normalizeHtmlInput(value) {
   if (value === undefined || value === null) return '';
+  if (typeof value === 'symbol') throw new TypeError('DOMString conversion: innerHTML value must not be a Symbol');
   if (isObject(value) && typeof value.html === 'string') return value.html;
   return String(value);
 }
@@ -355,10 +356,16 @@ export function collectLiveDomSlots(rootNode, domAdapter, candidateAttrNames = n
     return '';
   };
 
-  const visit = (children, parentTag, parentPath) => {
+  const seenAncestors = new Set();
+  const visit = (children, parentTag, parentPath, ancestorNode) => {
+    if (ancestorNode) {
+      if (seenAncestors.has(ancestorNode)) return;
+      seenAncestors.add(ancestorNode);
+    }
     for (let i = 0; i < children.length; i += 1) {
       const node = children[i];
       if (!node) continue;
+      if (ancestorNode && node === ancestorNode) continue;
       if (nodeIsText(node)) {
         const textVal = domAdapter && typeof domAdapter.getText === 'function' ? domAdapter.getText(node) : String(node._text || '');
         slots.push({
@@ -448,11 +455,13 @@ export function collectLiveDomSlots(rootNode, domAdapter, candidateAttrNames = n
           node,
         });
       }
-      visit(getKids(node), tag, path);
+      visit(getKids(node), tag, path, node);
     }
+    if (ancestorNode) seenAncestors.delete(ancestorNode);
   };
 
-  visit(getKids(rootNode), '#root', '');
+  if (!rootNode || typeof rootNode !== 'object') return slots;
+  visit(getKids(rootNode), '#root', '', rootNode);
   return slots;
 }
 
@@ -746,7 +755,7 @@ function optionsAdvanceFallback(host) {
 }
 
 export function createFragmentPipeline(options = {}) {
-  if (!isObject(options)) throw new TypeError('createFragmentPipeline: options must be an object');
+  if (!isObject(options) || Array.isArray(options)) throw new TypeError('createFragmentPipeline: options must be an object');
 
   const baseAdapter = options.domAdapter || createDomAdapter(options.domAdapterOptions || {});
   const plannerFn = typeof options.planReconcile === 'function' ? options.planReconcile : defaultPlanReconcile;
@@ -1242,6 +1251,36 @@ export function createFragmentPipeline(options = {}) {
     if (typeof cb === 'function') callSafe(cb, [host.hostId, slotInfo, newText, extra]);
   }
 
+  function cloneDecisionRecord(full) {
+    if (!full || typeof full !== 'object') return full;
+    return {
+      ...full,
+      reasons: Array.isArray(full.reasons) ? full.reasons.slice() : full.reasons,
+      slotDetails: Array.isArray(full.slotDetails)
+        ? full.slotDetails.map((d) => {
+          if (!d || typeof d !== 'object') return d;
+          const out = { ...d };
+          if (d.result && typeof d.result === 'object') out.result = { ...d.result };
+          return out;
+        })
+        : full.slotDetails,
+      counts: full.counts && typeof full.counts === 'object' ? { ...full.counts } : full.counts,
+      opKinds: full.opKinds && typeof full.opKinds === 'object' ? { ...full.opKinds } : full.opKinds,
+      ops: Array.isArray(full.ops)
+        ? full.ops.map((o) => (o && typeof o === 'object' ? { ...o } : o))
+        : full.ops,
+    };
+  }
+
+  // finishDecision() hands callers a clone; fields patched onto the returned
+  // decision afterwards (coalescedCommit, pending, lastRequestedHtml, ...)
+  // must land on the stored record/history twin as well.
+  function patchDecision(host, decision, patch) {
+    if (decision && typeof decision === 'object') Object.assign(decision, patch);
+    if (host && host.lastDecision && typeof host.lastDecision === 'object') Object.assign(host.lastDecision, patch);
+    return decision;
+  }
+
   function finishDecision(host, detail, planStart) {
     const start = planStart !== undefined ? planStart : (host._decisionPlanStart || 0);
     const full = {
@@ -1259,7 +1298,7 @@ export function createFragmentPipeline(options = {}) {
     host.lastDecision = full;
     host.lastDecisionHistory.push(full);
     if (host.lastDecisionHistory.length > 64) host.lastDecisionHistory.shift();
-    return full;
+    return cloneDecisionRecord(full);
   }
 
   function isNodeDefaultLike(node) {
@@ -2863,9 +2902,10 @@ export function createFragmentPipeline(options = {}) {
         pinned: true,
         extraReasons: ['host-pinned-at-coalesced-flush'],
       });
-      pinnedDecision.coalescedCommit = true;
-      pinnedDecision.lastCommittedHtml = host.lastCommittedHtml;
-      return pinnedDecision;
+      return patchDecision(host, pinnedDecision, {
+        coalescedCommit: true,
+        lastCommittedHtml: host.lastCommittedHtml,
+      });
     }
     const currentDomHtml = serializeLiveDom(host);
     if (currentDomHtml === targetHtml && canTrustStringNoop(host, targetHtml)) {
@@ -2914,9 +2954,10 @@ export function createFragmentPipeline(options = {}) {
         }, host._decisionPlanStart);
       }
     }
-    d.coalescedCommit = true;
-    d.lastCommittedHtml = host.lastCommittedHtml;
-    return d;
+    return patchDecision(host, d, {
+      coalescedCommit: true,
+      lastCommittedHtml: host.lastCommittedHtml,
+    });
   }
 
   // Post-commit settlement for one host's coalesced batch. Runs inside the queue flushFn so
@@ -2940,6 +2981,19 @@ export function createFragmentPipeline(options = {}) {
     syncCommittedFromDom(host);
   }
 
+  // Account any queued-but-discarded coalesced writes for a host (e.g. direct
+  // commitQueue.clear()) so sum(executionBuckets) + coalescedSuppressedCount === totalWrites
+  // holds even when the queue is manipulated outside pipeline.flush().
+  function accountDiscardedPending(host) {
+    const discarded = Math.max(0, host._pendingQueueWriteCount || 0);
+    if (discarded > 0) {
+      bump(host, 'coalescedSuppressedCount', discarded);
+      bump(host, 'coalescedSupersededCount', discarded);
+    }
+    host._pendingWriteOptions = null;
+    host._pendingQueueWriteCount = 0;
+  }
+
   const commitQueue = createCommitQueue({
     flushFn: (hid, descriptor) => {
       const host = hosts.get(hid);
@@ -2959,7 +3013,11 @@ export function createFragmentPipeline(options = {}) {
 
   function requireHost(hostId) {
     const host = hosts.get(hostId);
-    if (!host) throw new Error(`createFragmentPipeline: unknown hostId '${String(hostId)}'`);
+    if (!host) {
+      let shown;
+      try { shown = String(hostId); } catch { shown = '<unprintable hostId>'; }
+      throw new Error(`createFragmentPipeline: unknown hostId '${shown}'`);
+    }
     return host;
   }
 
@@ -3093,11 +3151,11 @@ export function createFragmentPipeline(options = {}) {
   function writeHtml(hostId, html, writeOptions = {}) {
     const host = requireHost(hostId);
     const wOpts = isObject(writeOptions) ? writeOptions : {};
+    const strHtml = normalizeHtmlInput(html);
     bump(host, 'totalWrites');
     host._decisionPlanStart = host.stats.planReconcileCalls;
 
     const pinned = circuitIsPinned(host);
-    const strHtml = normalizeHtmlInput(html);
     noteHostAttrNamesFromHtml(host, [strHtml]);
     const desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
 
@@ -3122,8 +3180,7 @@ export function createFragmentPipeline(options = {}) {
       if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'fast-path-supersedes-pending');
       const d = executeTextFastPath(host, desc, strHtml, wOpts);
       host.lastRequestedHtml = strHtml;
-      d.lastCommittedHtml = host.lastCommittedHtml;
-      return d;
+      return patchDecision(host, d, { lastCommittedHtml: host.lastCommittedHtml });
     }
 
     if (isCoalesced) {
@@ -3191,19 +3248,21 @@ export function createFragmentPipeline(options = {}) {
       return (() => {
         const d = executeReconcileOrL3ForMarkup(host, strHtml, wOpts, 'external-dom-mutation-bypassed-patch-slots');
         host.lastRequestedHtml = strHtml;
-        d.lastCommittedHtml = host.lastCommittedHtml;
-        d.lastRequestedHtml = strHtml;
-        return d;
+        return patchDecision(host, d, {
+          lastCommittedHtml: host.lastCommittedHtml,
+          lastRequestedHtml: strHtml,
+        });
       })();
     }
 
     const decision = executeMarkupImmediate(host, cls, wOpts, baselineHtml);
     host.lastRequestedHtml = strHtml;
-    decision.lastCommittedHtml = host.lastCommittedHtml;
-    decision.lastRequestedHtml = strHtml;
-    decision.pending = false;
-    decision.committed = true;
-    return decision;
+    return patchDecision(host, decision, {
+      lastCommittedHtml: host.lastCommittedHtml,
+      lastRequestedHtml: strHtml,
+      pending: false,
+      committed: true,
+    });
   }
 
   function flush(hostId) {
@@ -3254,6 +3313,29 @@ export function createFragmentPipeline(options = {}) {
     return { hostId, visible: vis, unpinned, pinned: host.pinned };
   }
 
+  // Expose a commitQueue whose clear() accounts discarded pending writes on the pipeline
+  // ledger, so direct queue manipulation cannot strand totalWrites unbalanced. The wrapper
+  // delegates every other method/property to the underlying queue.
+  const pipelineCommitQueue = new Proxy(commitQueue, {
+    get(target, prop) {
+      if (prop === 'clear') {
+        return (hid) => {
+          const host = hid !== undefined ? hosts.get(hid) : null;
+          const result = target.clear(hid);
+          if (host && !target.hasPending(host.hostId)) accountDiscardedPending(host);
+          else if (hid === undefined) {
+            for (const h of hosts.values()) {
+              if (!target.hasPending(h.hostId)) accountDiscardedPending(h);
+            }
+          }
+          return result;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
   function unregisterFragmentHost(hostId) {
     const host = hosts.get(hostId);
     if (!host) return false;
@@ -3266,6 +3348,8 @@ export function createFragmentPipeline(options = {}) {
       host._pendingQueueWriteCount = 0;
       bump(host, 'coalescedSuppressedCount', discarded);
       bump(host, 'coalescedSupersededCount', discarded);
+    } else {
+      accountDiscardedPending(host);
     }
     commitQueue.clear(hostId);
     try {
@@ -3308,7 +3392,19 @@ export function createFragmentPipeline(options = {}) {
 
   function lastDecision(hostId) {
     const host = requireHost(hostId);
-    return host.lastDecision;
+    return cloneDecisionRecord(host.lastDecision);
+  }
+
+  function cloneCommittedAst(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(cloneCommittedAst);
+    if (node.type === 'text') return { ...node };
+    const out = { ...node };
+    if (node.attrs && typeof node.attrs === 'object') out.attrs = { ...node.attrs };
+    if (node.classes && Array.isArray(node.classes)) out.classes = node.classes.slice();
+    if (node.style && typeof node.style === 'object') out.style = { ...node.style };
+    if (Array.isArray(node.children)) out.children = node.children.map(cloneCommittedAst);
+    return out;
   }
 
   function getHostState(hostId) {
@@ -3317,7 +3413,7 @@ export function createFragmentPipeline(options = {}) {
       hostId: host.hostId,
       lastCommittedHtml: host.lastCommittedHtml,
       lastRequestedHtml: host.lastRequestedHtml,
-      committedAst: host.committedAst,
+      committedAst: cloneCommittedAst(host.committedAst),
       pinned: circuitIsPinned(host),
       visible: host.visible,
       circuitKey: host.circuitKey,
@@ -3327,8 +3423,12 @@ export function createFragmentPipeline(options = {}) {
 
   function getSlotState(hostId, slotName) {
     const host = requireHost(hostId);
+    if (!Object.prototype.hasOwnProperty.call(host.slotStates, slotName)) return null;
     const s = host.slotStates[slotName];
-    return s ? { ...s } : null;
+    if (!s || typeof s !== 'object') return s ? { ...s } : null;
+    const out = { ...s };
+    if (s.lastResult && typeof s.lastResult === 'object') out.lastResult = { ...s.lastResult };
+    return out;
   }
 
   function barrier(hostId) {
@@ -3350,7 +3450,7 @@ export function createFragmentPipeline(options = {}) {
     lastDecision,
     getHostState,
     getSlotState,
-    commitQueue,
+    commitQueue: pipelineCommitQueue,
     domAdapter: baseAdapter,
     innerHTMLInterceptor,
   };

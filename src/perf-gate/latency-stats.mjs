@@ -11,15 +11,59 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+const READ_FAILED = Symbol('latency-stats-read-failed');
+
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return READ_FAILED;
+  }
+}
+
+function showValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function readOption(options, key) {
+  const value = safeGet(options, key);
+  if (value === READ_FAILED) {
+    throw new RangeError(`options.${key} is unreadable (getter threw, refusing to trust it)`);
+  }
+  return value;
+}
+
+function safeArrayLength(arr) {
+  try {
+    const len = arr.length;
+    return typeof len === 'number' && Number.isInteger(len) && len >= 0 ? len : -1;
+  } catch {
+    return -1;
+  }
+}
+
+function averageOfTwo(a, b) {
+  const sum = a + b;
+  return Number.isFinite(sum) ? sum / 2 : a / 2 + b / 2;
+}
+
 function snapshotFiniteArray(values, name) {
   if (!Array.isArray(values)) {
     throw new TypeError(`${name} must be an array`);
   }
-  if (values.length === 0) {
+  const length = safeArrayLength(values);
+  if (length < 0) {
+    throw new TypeError(`${name} length is unreadable (getter threw, refusing to trust it)`);
+  }
+  if (length === 0) {
     throw new RangeError(`${name} must not be empty (refusing to return 0/null as fake data)`);
   }
   const snapshot = [];
-  for (let i = 0; i < values.length; i += 1) {
+  for (let i = 0; i < length; i += 1) {
     let element;
     try {
       element = values[i];
@@ -27,9 +71,7 @@ function snapshotFiniteArray(values, name) {
       throw new TypeError(`${name}[${i}] is unreadable (getter threw, refusing to trust it)`);
     }
     if (!isFiniteNumber(element)) {
-      let shown;
-      try { shown = String(element); } catch { shown = '[unprintable]'; }
-      throw new TypeError(`${name}[${i}] must be a finite number, got ${shown}`);
+      throw new TypeError(`${name}[${i}] must be a finite number, got ${showValue(element)}`);
     }
     snapshot.push(element);
   }
@@ -46,7 +88,7 @@ export function median(values) {
   const sorted = snapshot.slice().sort((a, b) => a - b);
   const n = sorted.length;
   const mid = Math.floor(n / 2);
-  return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return n % 2 === 1 ? sorted[mid] : averageOfTwo(sorted[mid - 1], sorted[mid]);
 }
 
 /**
@@ -59,20 +101,32 @@ export function median(values) {
 export function percentile(sortedArr, p) {
   const snapshot = snapshotFiniteArray(sortedArr, 'sortedArr');
   if (!isFiniteNumber(p) || p < 0 || p > 100) {
-    throw new RangeError(`p must be a finite number in [0, 100], got ${String(p)}`);
+    throw new RangeError(`p must be a finite number in [0, 100], got ${showValue(p)}`);
   }
   const sorted = snapshot.slice().sort((a, b) => a - b);
   const rank = (p / 100) * (sorted.length - 1);
   const lo = Math.floor(rank);
   const hi = Math.ceil(rank);
   if (lo === hi) return sorted[lo];
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
+  const diff = sorted[hi] - sorted[lo];
+  if (Number.isFinite(diff)) return sorted[lo] + diff * (rank - lo);
+  return sorted[lo] * (1 - (rank - lo)) + sorted[hi] * (rank - lo);
 }
 
 function normalizeMinSamples(options) {
-  const raw = options.minSamples ?? options.minSampleCount ?? options.minCount ?? options.minN ?? DEFAULT_MIN_SAMPLES;
-  if (!Number.isInteger(raw) || raw < 1) {
-    throw new RangeError(`minSamples must be a positive integer, got ${String(raw)}`);
+  let raw = readOption(options, 'minSamples');
+  if (raw === undefined || raw === null) {
+    raw = readOption(options, 'minSampleCount');
+    if (raw === undefined || raw === null) {
+      raw = readOption(options, 'minCount');
+      if (raw === undefined || raw === null) {
+        raw = readOption(options, 'minN');
+        if (raw === undefined || raw === null) raw = DEFAULT_MIN_SAMPLES;
+      }
+    }
+  }
+  if (!Number.isSafeInteger(raw) || raw < 1) {
+    throw new RangeError(`minSamples must be a positive integer, got ${showValue(raw)}`);
   }
   return raw;
 }
@@ -90,17 +144,26 @@ export function summarizeSamples(values, options = {}) {
     throw new TypeError('values must be an array');
   }
   const opts = options && typeof options === 'object' ? options : {};
-  const maxLoadPct = opts.maxLoadPct === undefined ? DEFAULT_MAX_LOAD_PCT : opts.maxLoadPct;
+  const maxLoadPctRaw = readOption(opts, 'maxLoadPct');
+  const maxLoadPct = maxLoadPctRaw === undefined ? DEFAULT_MAX_LOAD_PCT : maxLoadPctRaw;
   if (!isFiniteNumber(maxLoadPct) || maxLoadPct <= 0) {
-    throw new RangeError(`maxLoadPct must be a positive finite number, got ${String(opts.maxLoadPct)}`);
+    throw new RangeError(`maxLoadPct must be a positive finite number, got ${showValue(maxLoadPctRaw)}`);
   }
   const minSamples = normalizeMinSamples(opts);
-  const trimOutliers = opts.trimOutliers === true;
+  const trimOutliers = readOption(opts, 'trimOutliers') === true;
 
-  const hasLoadPcts = opts.loadPcts !== undefined && opts.loadPcts !== null;
+  const valuesLength = safeArrayLength(values);
+  if (valuesLength < 0) {
+    throw new TypeError('values length is unreadable (getter threw, refusing to trust it)');
+  }
+  const loadPctsRaw = readOption(opts, 'loadPcts');
+  const hasLoadPcts = loadPctsRaw !== undefined && loadPctsRaw !== null;
+  let loadPcts = null;
   if (hasLoadPcts) {
-    if (!Array.isArray(opts.loadPcts) || opts.loadPcts.length !== values.length) {
-      throw new RangeError(`loadPcts must be an array with the same length as values (${values.length}), got ${Array.isArray(opts.loadPcts) ? opts.loadPcts.length : typeof opts.loadPcts}`);
+    loadPcts = loadPctsRaw;
+    const loadPctsLength = Array.isArray(loadPcts) ? safeArrayLength(loadPcts) : -1;
+    if (!Array.isArray(loadPcts) || loadPctsLength !== valuesLength) {
+      throw new RangeError(`loadPcts must be an array with the same length as values (${valuesLength}), got ${Array.isArray(loadPcts) ? (loadPctsLength < 0 ? 'unreadable' : loadPctsLength) : typeof loadPcts}`);
     }
   }
 
@@ -110,11 +173,11 @@ export function summarizeSamples(values, options = {}) {
   const includedAfterLoad = [];
   const keptIndices = [];
 
-  for (let i = 0; i < values.length; i += 1) {
+  for (let i = 0; i < valuesLength; i += 1) {
     if (hasLoadPcts) {
       let load;
       try {
-        load = opts.loadPcts[i];
+        load = loadPcts[i];
       } catch {
         invalidLoadExcludedCount += 1;
         continue;
@@ -169,11 +232,11 @@ export function summarizeSamples(values, options = {}) {
   }
 
   const includedCount = keptValues.length;
-  const excludedCount = values.length - includedCount;
+  const excludedCount = valuesLength - includedCount;
   const insufficient = includedCount < minSamples;
   const base = {
-    count: values.length,
-    totalCount: values.length,
+    count: valuesLength,
+    totalCount: valuesLength,
     includedCount,
     excludedCount,
     n: includedCount,
@@ -204,12 +267,16 @@ export function summarizeSamples(values, options = {}) {
 
   const sorted = keptValues.slice().sort((a, b) => a - b);
   let sum = 0;
-  for (const v of sorted) sum += v;
+  let scaledSum = 0;
+  for (const v of sorted) {
+    sum += v;
+    scaledSum += v / includedCount;
+  }
   const med = median(sorted);
   return {
     ...base,
     includedIndices: keptIndicesFinal.slice(),
-    mean: sum / includedCount,
+    mean: Number.isFinite(sum) ? sum / includedCount : scaledSum,
     median: med,
     p50: med,
     p95: percentile(sorted, 95),
@@ -235,23 +302,32 @@ export function batchAmortizedDurationMs(totalElapsedMs, repetitionsK, updatesPe
     ? { timerResolutionMs: options }
     : (options && typeof options === 'object' ? options : {});
   if (!isFiniteNumber(totalElapsedMs) || totalElapsedMs < 0) {
-    throw new RangeError(`totalElapsedMs must be a non-negative finite number, got ${String(totalElapsedMs)}`);
+    throw new RangeError(`totalElapsedMs must be a non-negative finite number, got ${showValue(totalElapsedMs)}`);
   }
-  if (!isFiniteNumber(repetitionsK) || repetitionsK <= 0 || !Number.isInteger(repetitionsK)) {
-    throw new RangeError(`repetitionsK (K) must be a positive integer (> 0), got ${String(repetitionsK)}`);
+  if (!Number.isSafeInteger(repetitionsK) || repetitionsK <= 0) {
+    throw new RangeError(`repetitionsK (K) must be a positive integer (> 0), got ${showValue(repetitionsK)}`);
   }
   if (!isFiniteNumber(updatesPerBatch) || updatesPerBatch <= 0) {
-    throw new RangeError(`updatesPerBatch must be a positive finite number, got ${String(updatesPerBatch)}`);
+    throw new RangeError(`updatesPerBatch must be a positive finite number, got ${showValue(updatesPerBatch)}`);
   }
-  const timerResolutionMs = opts.timerResolutionMs === undefined
+  const timerResolutionMsRaw = readOption(opts, 'timerResolutionMs');
+  const timerResolutionMs = timerResolutionMsRaw === undefined
     ? DEFAULT_TIMER_RESOLUTION_MS
-    : opts.timerResolutionMs;
+    : timerResolutionMsRaw;
   if (!isFiniteNumber(timerResolutionMs) || timerResolutionMs <= 0) {
-    throw new RangeError(`timerResolutionMs must be a positive finite number, got ${String(opts.timerResolutionMs)}`);
+    throw new RangeError(`timerResolutionMs must be a positive finite number, got ${showValue(timerResolutionMsRaw)}`);
   }
 
+  const totalUpdates = repetitionsK * updatesPerBatch;
+  if (!Number.isFinite(totalUpdates) || totalUpdates <= 0) {
+    throw new RangeError(`totalUpdates must be a positive finite number, got ${showValue(totalUpdates)} (repetitionsK * updatesPerBatch overflowed)`);
+  }
   const perBatchMs = totalElapsedMs / repetitionsK;
   const perUpdateMs = perBatchMs / updatesPerBatch;
+  if (!Number.isFinite(perUpdateMs)) {
+    throw new RangeError(`perUpdateMs must be a finite number, got ${showValue(perUpdateMs)} (totalElapsedMs / repetitionsK / updatesPerBatch overflowed)`);
+  }
+  const crossOriginIsolated = readOption(opts, 'crossOriginIsolated') === true;
   const quantizationWarning = totalElapsedMs < timerResolutionMs;
   const warnings = [];
   if (quantizationWarning) {
@@ -265,7 +341,7 @@ export function batchAmortizedDurationMs(totalElapsedMs, repetitionsK, updatesPe
     repetitionsK,
     K: repetitionsK,
     updatesPerBatch,
-    totalUpdates: repetitionsK * updatesPerBatch,
+    totalUpdates,
     perBatchMs,
     perUpdateMs,
     perSlotMs: perUpdateMs,
@@ -273,21 +349,34 @@ export function batchAmortizedDurationMs(totalElapsedMs, repetitionsK, updatesPe
     amortizedMs: perUpdateMs,
     durationMs: perUpdateMs,
     timerResolutionMs,
-    crossOriginIsolated: opts.crossOriginIsolated === true,
+    crossOriginIsolated,
     quantizationWarning,
     warnings,
     warning: warnings[0] || null,
   };
 }
 
-function resolveClock(options) {
-  const raw = options.clock;
-  if (typeof raw === 'function') return raw;
-  if (raw && typeof raw.now === 'function') return () => raw.now();
+function resolveClock(rawClock) {
+  if (typeof rawClock === 'function') return rawClock;
+  if (rawClock && (typeof rawClock === 'object' || typeof rawClock === 'function')) {
+    const nowFn = safeGet(rawClock, 'now');
+    if (nowFn === READ_FAILED) {
+      throw new RangeError('options.clock.now is unreadable (getter threw, refusing to trust it)');
+    }
+    if (typeof nowFn === 'function') return () => nowFn.call(rawClock);
+  }
   if (typeof globalThis !== 'undefined' && globalThis.performance && typeof globalThis.performance.now === 'function') {
     return () => globalThis.performance.now();
   }
   return () => Date.now();
+}
+
+function callClock(clock, batchIndex, phase) {
+  try {
+    return clock();
+  } catch {
+    throw new RangeError(`clock() threw at batch ${batchIndex} ${phase} (refusing to trust it)`);
+  }
 }
 
 /**
@@ -299,11 +388,11 @@ function resolveClock(options) {
  * @param {{ clock?: (() => number) | { now: () => number }, timerResolutionMs?: number, updatesPerFnCall?: number, loadPcts?: number[], minSamples?: number }} [options]
  */
 export function measureBatchLoop(iterations, K, fn, options = {}) {
-  if (!Number.isInteger(iterations) || iterations <= 0) {
-    throw new RangeError(`iterations must be a positive integer, got ${String(iterations)}`);
+  if (!Number.isSafeInteger(iterations) || iterations <= 0) {
+    throw new RangeError(`iterations must be a positive integer, got ${showValue(iterations)}`);
   }
-  if (!Number.isInteger(K) || K <= 0) {
-    throw new RangeError(`K must be a positive integer, got ${String(K)}`);
+  if (!Number.isSafeInteger(K) || K <= 0) {
+    throw new RangeError(`K must be a positive integer, got ${showValue(K)}`);
   }
   if (typeof fn !== 'function') {
     throw new TypeError('fn must be a function');
@@ -311,26 +400,47 @@ export function measureBatchLoop(iterations, K, fn, options = {}) {
   const opts = typeof options === 'function'
     ? { clock: options }
     : (options && typeof options === 'object' ? options : {});
-  const updatesPerFnCall = opts.updatesPerFnCall === undefined ? 1 : opts.updatesPerFnCall;
+  const updatesPerFnCallRaw = readOption(opts, 'updatesPerFnCall');
+  const updatesPerFnCall = updatesPerFnCallRaw === undefined ? 1 : updatesPerFnCallRaw;
   if (!isFiniteNumber(updatesPerFnCall) || updatesPerFnCall <= 0) {
-    throw new RangeError(`updatesPerFnCall must be a positive finite number, got ${String(opts.updatesPerFnCall)}`);
+    throw new RangeError(`updatesPerFnCall must be a positive finite number, got ${showValue(updatesPerFnCallRaw)}`);
   }
-  const clock = resolveClock(opts);
-  const timerResolutionMs = opts.timerResolutionMs === undefined
-    ? DEFAULT_TIMER_RESOLUTION_MS
-    : opts.timerResolutionMs;
-  if (!isFiniteNumber(timerResolutionMs) || timerResolutionMs <= 0) {
-    throw new RangeError(`timerResolutionMs must be a positive finite number, got ${String(opts.timerResolutionMs)}`);
+  const totalRepetitionsSafe = iterations * K;
+  if (!Number.isSafeInteger(totalRepetitionsSafe) || totalRepetitionsSafe <= 0) {
+    throw new RangeError(`iterations * K must be a safe positive integer, got ${showValue(totalRepetitionsSafe)}`);
   }
-  // 校验须在首次调用 fn 前完成：参数错误不得先产生时钟/被测函数副作用
-  if (opts.loadPcts !== undefined && opts.loadPcts !== null) {
-    if (!Array.isArray(opts.loadPcts) || opts.loadPcts.length !== iterations) {
-      throw new RangeError(`loadPcts must be an array with the same length as iterations (${iterations}), got ${Array.isArray(opts.loadPcts) ? opts.loadPcts.length : typeof opts.loadPcts}`);
+  const totalUpdatesPrecheck = totalRepetitionsSafe * updatesPerFnCall;
+  if (!Number.isFinite(totalUpdatesPrecheck) || totalUpdatesPrecheck <= 0) {
+    throw new RangeError(`totalUpdates must be a positive finite number, got ${showValue(totalUpdatesPrecheck)} (iterations * K * updatesPerFnCall overflowed)`);
+  }
+  const clockRaw = readOption(opts, 'clock');
+  const clock = resolveClock(clockRaw);
+  if (clockRaw !== undefined && clockRaw !== null && typeof clockRaw !== 'function'
+    && !(typeof clockRaw === 'object' && typeof safeGet(clockRaw, 'now') === 'function')) {
+    if (!(safeGet(clockRaw, 'now') === READ_FAILED)) {
+      throw new RangeError('options.clock must be a function or an object with a now() function');
     }
   }
-  if (opts.maxLoadPct !== undefined && (!isFiniteNumber(opts.maxLoadPct) || opts.maxLoadPct <= 0)) {
-    throw new RangeError(`maxLoadPct must be a positive finite number, got ${String(opts.maxLoadPct)}`);
+  const timerResolutionMsRaw = readOption(opts, 'timerResolutionMs');
+  const timerResolutionMs = timerResolutionMsRaw === undefined
+    ? DEFAULT_TIMER_RESOLUTION_MS
+    : timerResolutionMsRaw;
+  if (!isFiniteNumber(timerResolutionMs) || timerResolutionMs <= 0) {
+    throw new RangeError(`timerResolutionMs must be a positive finite number, got ${showValue(timerResolutionMsRaw)}`);
   }
+  // 校验须在首次调用 fn 前完成：参数错误不得先产生时钟/被测函数副作用
+  const loadPctsRaw = readOption(opts, 'loadPcts');
+  if (loadPctsRaw !== undefined && loadPctsRaw !== null) {
+    const loadPctsLength = Array.isArray(loadPctsRaw) ? safeArrayLength(loadPctsRaw) : -1;
+    if (!Array.isArray(loadPctsRaw) || loadPctsLength !== iterations) {
+      throw new RangeError(`loadPcts must be an array with the same length as iterations (${iterations}), got ${Array.isArray(loadPctsRaw) ? (loadPctsLength < 0 ? 'unreadable' : loadPctsLength) : typeof loadPctsRaw}`);
+    }
+  }
+  const maxLoadPctRaw = readOption(opts, 'maxLoadPct');
+  if (maxLoadPctRaw !== undefined && (!isFiniteNumber(maxLoadPctRaw) || maxLoadPctRaw <= 0)) {
+    throw new RangeError(`maxLoadPct must be a positive finite number, got ${showValue(maxLoadPctRaw)}`);
+  }
+  const trimOutliersRaw = readOption(opts, 'trimOutliers');
   normalizeMinSamples(opts);
 
   const batchElapsedMs = [];
@@ -340,33 +450,43 @@ export function measureBatchLoop(iterations, K, fn, options = {}) {
   let lowResolutionBatchCount = 0;
 
   for (let b = 0; b < iterations; b += 1) {
-    const start = clock();
+    const start = callClock(clock, b, 'start');
     if (!isFiniteNumber(start)) {
-      throw new RangeError(`clock() returned non-finite value at batch ${b} start: ${String(start)}`);
+      throw new RangeError(`clock() returned non-finite value at batch ${b} start: ${showValue(start)}`);
     }
     for (let k = 0; k < K; k += 1) {
       fn(globalCallIndex, b);
       globalCallIndex += 1;
     }
-    const end = clock();
+    const end = callClock(clock, b, 'end');
     if (!isFiniteNumber(end)) {
-      throw new RangeError(`clock() returned non-finite value at batch ${b} end: ${String(end)}`);
+      throw new RangeError(`clock() returned non-finite value at batch ${b} end: ${showValue(end)}`);
     }
     const elapsed = end - start;
+    if (!Number.isFinite(elapsed)) {
+      throw new RangeError(`clock() elapsed is non-finite at batch ${b}: elapsed=${showValue(elapsed)}ms`);
+    }
     if (elapsed < 0) {
       throw new RangeError(`clock() went backwards in batch ${b}: elapsed=${elapsed}ms`);
     }
     batchElapsedMs.push(elapsed);
     totalElapsedMs += elapsed;
+    if (!Number.isFinite(totalElapsedMs)) {
+      throw new RangeError(`totalElapsedMs overflowed to a non-finite value at batch ${b}`);
+    }
     if (elapsed < timerResolutionMs * (1 - 1e-9)) lowResolutionBatchCount += 1;
-    perBatchAmortizedMs.push(elapsed / (K * updatesPerFnCall));
+    const perBatchAmortized = elapsed / (K * updatesPerFnCall);
+    if (!Number.isFinite(perBatchAmortized)) {
+      throw new RangeError(`perBatchAmortizedMs overflowed to a non-finite value at batch ${b}`);
+    }
+    perBatchAmortizedMs.push(perBatchAmortized);
   }
 
   const summary = summarizeSamples(perBatchAmortizedMs, {
-    loadPcts: opts.loadPcts,
-    maxLoadPct: opts.maxLoadPct,
-    minSamples: opts.minSamples === undefined ? DEFAULT_MIN_SAMPLES : opts.minSamples,
-    trimOutliers: opts.trimOutliers === true,
+    loadPcts: loadPctsRaw,
+    maxLoadPct: maxLoadPctRaw,
+    minSamples: opts.minSamples === undefined ? DEFAULT_MIN_SAMPLES : readOption(opts, 'minSamples'),
+    trimOutliers: trimOutliersRaw === true,
   });
   const overall = batchAmortizedDurationMs(
     totalElapsedMs,

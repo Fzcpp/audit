@@ -19,6 +19,13 @@
  *   WeakMap 缓存（同元素同 gl、异元素异 gl），丢失条目丢弃后重铸一次；
  *   铸造画布若与屏幕画布同一引用则 fail-fast，杜绝探针 loseContext 误伤屏幕。
  * - `options.contextAttributes` 与默认属性合并：只接受已知键且类型/枚举合法，非法一律抛 TypeError。
+ *   默认属性即归一化后的 WebGL2 规范默认（M1181）：`depth: true`、`antialias: true`、
+ *   `stencil: true`、`alpha: true`、`premultipliedAlpha: true`，其余为
+ *   `desynchronized: false`、`powerPreference: 'high-performance'`。浏览器宿主是
+ *   唯一建上下文的一侧，游戏在共享上下文就绪后以 `getContext('webgl2', attrs)` 请求
+ *   的属性无法再改变既有上下文，故 depth/antialias 的 true 请求必须在建上下文
+ *   前由默认属性承接（M1166 真实 Chrome 实测曾在注入 `getSharedWebGL2` 使 boot
+ *   重建跳过时吃到 `depth: false, antialias: false` 默认）。
  * - 宿主画布工厂回退链（仅当未注入 canvas/gl）：`env.document.createElement("canvas")`
  *   → `env.realDocument.createElement("canvas")` → `env.createCanvas()`
  *   → `env.wx.createCanvas()`（wx 风格）；命中回退工厂时跳过 id 赋值与 body 挂载
@@ -90,8 +97,8 @@ export const WEBGL2_REQUIRED_MESSAGE = 'WebGL2 required: no fallback';
 export const WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   alpha: true,
   premultipliedAlpha: true,
-  antialias: false,
-  depth: false,
+  antialias: true,
+  depth: true,
   stencil: true,
   desynchronized: false,
   powerPreference: 'high-performance',

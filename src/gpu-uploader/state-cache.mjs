@@ -15,6 +15,34 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+// Snapshot dictionaries are keyed by String(target/unit). A hostile key
+// (throwing toString/valueOf, null-prototype object) must degrade to a fixed
+// placeholder instead of replacing the snapshot with the caller's error, and
+// a '__proto__' key must become an own data property rather than invoking
+// the Object.prototype setter on the fresh result object.
+function safeSnapshotKey(value) {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function setSnapshotEntry(dict, key, value) {
+  Object.defineProperty(dict, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+// Canonicalize -0 to +0 in snapshot output (Object.is distinguishes them);
+// stored cache identity/comparison semantics are unchanged.
+function normalizeZero(value) {
+  return value === 0 ? 0 : value;
+}
+
 export function createGLStateCache(gl) {
   if (!isObjectLike(gl)) throw new TypeError('createGLStateCache: gl must be a WebGL2 context or mock object');
   let currentGl = gl;
@@ -59,7 +87,12 @@ export function createGLStateCache(gl) {
   let invalidations = 0;
 
   function callGL(method, args) {
-    const fn = currentGl[method];
+    let fn;
+    try {
+      fn = currentGl[method];
+    } catch {
+      fn = undefined;
+    }
     if (typeof fn !== 'function') {
       throw new TypeError(`createGLStateCache: underlying gl.${method} is not a function`);
     }
@@ -71,23 +104,43 @@ export function createGLStateCache(gl) {
     skippedRedundantCalls += 1;
   }
 
+  // Throwing gl constant getters degrade to "constant absent" instead of
+  // leaking the getter's own error through a boolean target classifier.
+  function safeGlConstant(name) {
+    try {
+      return { present: true, value: currentGl[name] };
+    } catch {
+      return { present: false, value: undefined };
+    }
+  }
+
   function isFramebufferTarget(target, kind) {
-    if (kind === 'draw') return currentGl.DRAW_FRAMEBUFFER !== undefined && target === currentGl.DRAW_FRAMEBUFFER;
-    if (kind === 'read') return currentGl.READ_FRAMEBUFFER !== undefined && target === currentGl.READ_FRAMEBUFFER;
-    return target === currentGl.FRAMEBUFFER;
+    if (kind === 'draw') {
+      const constant = safeGlConstant('DRAW_FRAMEBUFFER');
+      return constant.present && constant.value !== undefined && target === constant.value;
+    }
+    if (kind === 'read') {
+      const constant = safeGlConstant('READ_FRAMEBUFFER');
+      return constant.present && constant.value !== undefined && target === constant.value;
+    }
+    const constant = safeGlConstant('FRAMEBUFFER');
+    return constant.present && constant.value !== undefined && target === constant.value;
   }
 
   function isElementArrayBufferTarget(target) {
-    return currentGl.ELEMENT_ARRAY_BUFFER !== undefined && target === currentGl.ELEMENT_ARRAY_BUFFER;
+    const constant = safeGlConstant('ELEMENT_ARRAY_BUFFER');
+    return constant.present && constant.value !== undefined && target === constant.value;
   }
 
   function isArrayBufferTarget(target) {
-    return currentGl.ARRAY_BUFFER !== undefined && target === currentGl.ARRAY_BUFFER;
+    const constant = safeGlConstant('ARRAY_BUFFER');
+    return constant.present && constant.value !== undefined && target === constant.value;
   }
 
   function currentArrayBufferBinding() {
-    if (!isArrayBufferTarget(currentGl.ARRAY_BUFFER)) return UNKNOWN;
-    return bufferBindings.has(currentGl.ARRAY_BUFFER) ? bufferBindings.get(currentGl.ARRAY_BUFFER) : UNKNOWN;
+    const constant = safeGlConstant('ARRAY_BUFFER');
+    if (!constant.present || !isArrayBufferTarget(constant.value)) return UNKNOWN;
+    return bufferBindings.has(constant.value) ? bufferBindings.get(constant.value) : UNKNOWN;
   }
 
   function textureBucketForCurrentUnit() {
@@ -342,6 +395,16 @@ export function createGLStateCache(gl) {
     },
 
     bindTexture(target, texture) {
+      if (activeTextureUnit === UNKNOWN) {
+        // Active unit unknown: never dedupe, and never pollute a real
+        // unit's bucket (same UNKNOWN rule as VAO-scoped state). A
+        // dedicated UNKNOWN bucket keeps snapshot() reporting honest
+        // without claiming a unit binding cache cannot verify.
+        const bucket = textureBucketForCurrentUnit();
+        callGL('bindTexture', [target, texture]);
+        bucket.set(target, texture);
+        return undefined;
+      }
       const bucket = textureBucketForCurrentUnit();
       if (bucket.has(target) && Object.is(bucket.get(target), texture)) return skip();
       callGL('bindTexture', [target, texture]);
@@ -389,6 +452,7 @@ export function createGLStateCache(gl) {
     resetStats() {
       skippedRedundantCalls = 0;
       appliedCalls = 0;
+      invalidations = 0;
     },
 
     snapshot() {
@@ -400,17 +464,21 @@ export function createGLStateCache(gl) {
       }
       const buffers = {};
       for (const [target, buf] of bufferBindings) {
-        buffers[String(target)] = buf;
+        setSnapshotEntry(buffers, safeSnapshotKey(target), buf);
       }
-      if (currentVao !== UNKNOWN && isElementArrayBufferTarget(currentGl.ELEMENT_ARRAY_BUFFER)
+      const elementConstant = safeGlConstant('ELEMENT_ARRAY_BUFFER');
+      if (currentVao !== UNKNOWN && elementConstant.present
+        && isElementArrayBufferTarget(elementConstant.value)
         && elementBufferByVao.has(currentVao)) {
-        buffers[String(currentGl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(currentVao);
+        setSnapshotEntry(buffers, safeSnapshotKey(elementConstant.value), elementBufferByVao.get(currentVao));
       }
       const textures = {};
       for (const [unit, bucket] of textureBindingsByUnit) {
         const entry = {};
-        for (const [target, tex] of bucket) entry[String(target)] = tex;
-        textures[String(unit === UNKNOWN ? 'default' : unit)] = entry;
+        for (const [target, tex] of bucket) setSnapshotEntry(entry, safeSnapshotKey(target), tex);
+        // Distinct units whose String() keys collide (hostile toString) share
+        // one dictionary key by design; entries are still snapshots.
+        setSnapshotEntry(textures, safeSnapshotKey(unit === UNKNOWN ? 'default' : unit), entry);
       }
       return {
         skippedRedundantCalls,
@@ -423,18 +491,18 @@ export function createGLStateCache(gl) {
         framebufferKnown: drawFramebuffer !== UNKNOWN && readFramebuffer !== UNKNOWN,
         enabledCaps: enabled,
         disabledCaps: disabled,
-        blendFunc: blendSrc === UNKNOWN ? null : [blendSrc, blendDst],
-        blendEquation: blendEquationMode === UNKNOWN ? null : blendEquationMode,
-        stencilFunc: stencilFuncValue === UNKNOWN ? null : [stencilFuncValue, stencilRef, stencilMaskValue],
-        stencilOp: stencilOpSfail === UNKNOWN ? null : [stencilOpSfail, stencilOpDpfail, stencilOpDppass],
-        stencilMask: stencilWriteMask === UNKNOWN ? null : stencilWriteMask,
-        colorMask: colorMaskR === UNKNOWN ? null : [colorMaskR, colorMaskG, colorMaskB, colorMaskA],
-        viewport: viewportX === UNKNOWN ? null : [viewportX, viewportY, viewportW, viewportH],
-        scissor: scissorX === UNKNOWN ? null : [scissorX, scissorY, scissorW, scissorH],
+        blendFunc: blendSrc === UNKNOWN ? null : [normalizeZero(blendSrc), normalizeZero(blendDst)],
+        blendEquation: blendEquationMode === UNKNOWN ? null : normalizeZero(blendEquationMode),
+        stencilFunc: stencilFuncValue === UNKNOWN ? null : [normalizeZero(stencilFuncValue), normalizeZero(stencilRef), normalizeZero(stencilMaskValue)],
+        stencilOp: stencilOpSfail === UNKNOWN ? null : [normalizeZero(stencilOpSfail), normalizeZero(stencilOpDpfail), normalizeZero(stencilOpDppass)],
+        stencilMask: stencilWriteMask === UNKNOWN ? null : normalizeZero(stencilWriteMask),
+        colorMask: colorMaskR === UNKNOWN ? null : [normalizeZero(colorMaskR), normalizeZero(colorMaskG), normalizeZero(colorMaskB), normalizeZero(colorMaskA)],
+        viewport: viewportX === UNKNOWN ? null : [normalizeZero(viewportX), normalizeZero(viewportY), normalizeZero(viewportW), normalizeZero(viewportH)],
+        scissor: scissorX === UNKNOWN ? null : [normalizeZero(scissorX), normalizeZero(scissorY), normalizeZero(scissorW), normalizeZero(scissorH)],
         bindBuffer: buffers,
         bindVertexArray: currentVao === UNKNOWN ? null : currentVao,
         bindVertexArrayKnown: currentVao !== UNKNOWN,
-        activeTexture: activeTextureUnit === UNKNOWN ? null : activeTextureUnit,
+        activeTexture: activeTextureUnit === UNKNOWN ? null : normalizeZero(activeTextureUnit),
         bindTexture: textures,
       };
     },

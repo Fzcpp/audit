@@ -27,13 +27,14 @@ export const MAX_TREE_KEY_POOL_SIZE = 1024;
 
 export class Lk2SessionError extends Error {
   constructor(message, info = {}) {
-    super(message, info.cause !== undefined ? { cause: info.cause } : undefined);
+    const safeInfo = info !== null && typeof info === 'object' ? info : {};
+    super(typeof message === 'string' ? message : safeStringValue(message), safeInfo.cause !== undefined ? { cause: safeInfo.cause } : undefined);
     this.name = 'Lk2SessionError';
-    this.code = info.code || 'LK2_SESSION_ERROR';
-    if (info.treeKey !== undefined) this.treeKey = info.treeKey;
-    if (info.status !== undefined) this.status = info.status;
-    if (info.attempts !== undefined) this.attempts = info.attempts;
-    if (info.cause !== undefined) this.cause = info.cause;
+    this.code = typeof safeInfo.code === 'string' && safeInfo.code.length > 0 ? safeInfo.code : 'LK2_SESSION_ERROR';
+    if (safeInfo.treeKey !== undefined) this.treeKey = safeInfo.treeKey;
+    if (safeInfo.status !== undefined) this.status = safeInfo.status;
+    if (safeInfo.attempts !== undefined) this.attempts = safeInfo.attempts;
+    if (safeInfo.cause !== undefined) this.cause = safeInfo.cause;
   }
 }
 
@@ -43,27 +44,73 @@ function isPlainObject(value) {
     && Object.prototype.toString.call(value) === '[object Object]';
 }
 
+function safeStringValue(value) {
+  if (value == null) return '';
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
+function describeValue(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'symbol') return '<symbol>';
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'number') return String(value);
+  if (typeof value === 'function') return '<function>';
+  try {
+    return String(value);
+  } catch {
+    return '<unprintable>';
+  }
+}
+
+function safeArrayIncludes(arrayLike, key) {
+  try {
+    return arrayLike.includes(key);
+  } catch {
+    return false;
+  }
+}
+
 function assertU32(value, label) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new RangeError(`${label}: expected u32 integer, got ${value}`);
+    throw new RangeError(`${label}: expected u32 integer, got ${describeValue(value)}`);
   }
   return value >>> 0;
 }
 
 function assertNodeId(value, label) {
   if (!Number.isInteger(value) || value < 1 || value > 0xfffffffe) {
-    throw new RangeError(`${label}: expected NodeId in [1, 0xFFFFFFFE], got ${value}`);
+    throw new RangeError(`${label}: expected NodeId in [1, 0xFFFFFFFE], got ${describeValue(value)}`);
   }
   return value >>> 0;
 }
 
 export function assertTreeKeyPoolDisjoint(poolKeys, forbiddenKeys) {
-  const pool = new Set(poolKeys);
-  const other = forbiddenKeys instanceof Set ? forbiddenKeys : new Set(forbiddenKeys || []);
+  let pool;
+  let other;
+  try {
+    pool = poolKeys instanceof Set ? new Set(poolKeys) : new Set(poolKeys);
+    other = new Set(forbiddenKeys || []);
+  } catch (cause) {
+    throw new Lk2SessionError(`tree_key pool keys are not iterable: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
+      code: 'TREE_KEY_POOL_INVALID',
+      cause,
+    });
+  }
   const overlap = [];
-  for (const key of pool) if (other.has(key)) overlap.push(key);
+  try {
+    for (const key of pool) if (other.has(key)) overlap.push(key);
+  } catch (cause) {
+    throw new Lk2SessionError(`tree_key pool keys are not iterable: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
+      code: 'TREE_KEY_POOL_INVALID',
+      cause,
+    });
+  }
   if (overlap.length > 0) {
-    throw new Lk2SessionError(`tree_key pool overlaps foreign tree keys: ${overlap.join(', ')}`, { code: 'TREE_KEY_OVERLAP' });
+    throw new Lk2SessionError(`tree_key pool overlaps foreign tree keys: ${overlap.map((key) => describeValue(key)).join(', ')}`, { code: 'TREE_KEY_OVERLAP' });
   }
   return true;
 }
@@ -77,14 +124,15 @@ function normalizePoolOptions(options) {
     if (options.treeKeys.length > MAX_TREE_KEY_POOL_SIZE) {
       throw new RangeError(`createLk2Session: treeKeys length ${options.treeKeys.length} exceeds ${MAX_TREE_KEY_POOL_SIZE}`);
     }
-    keys = options.treeKeys.map((key) => {
+    const rawKeys = options.treeKeys;
+    keys = rawKeys.map((key) => {
       if (typeof key !== 'string' || key.length === 0) throw new TypeError('createLk2Session: treeKeys entries must be non-empty strings');
       return key;
     });
   } else {
     const poolSize = options.poolSize === undefined ? DEFAULT_L2_POOL_SIZE : options.poolSize;
     if (!Number.isInteger(poolSize) || poolSize < 1 || poolSize > MAX_TREE_KEY_POOL_SIZE) {
-      throw new RangeError(`createLk2Session: poolSize must be an integer in [1, ${MAX_TREE_KEY_POOL_SIZE}], got ${poolSize}`);
+      throw new RangeError(`createLk2Session: poolSize must be an integer in [1, ${MAX_TREE_KEY_POOL_SIZE}], got ${describeValue(poolSize)}`);
     }
     const prefix = options.poolPrefix === undefined ? DEFAULT_L2_POOL_PREFIX : options.poolPrefix;
     if (typeof prefix !== 'string' || prefix.length === 0) throw new TypeError('createLk2Session: poolPrefix must be a non-empty string');
@@ -107,7 +155,8 @@ export function validateWasmExports(input) {
       throw new Lk2SessionError(`wasm exports.${name} must be a function`, { code: 'WASM_ABI' });
     }
   }
-  if (!api.memory || !api.memory.buffer) {
+  if (!api.memory || !(api.memory.buffer instanceof ArrayBuffer)
+    && !(typeof SharedArrayBuffer !== 'undefined' && api.memory.buffer instanceof SharedArrayBuffer)) {
     throw new Lk2SessionError('wasm exports.memory must expose an ArrayBuffer buffer', { code: 'WASM_ABI' });
   }
   return api;
@@ -167,7 +216,7 @@ export function createEmptyTreeState(highWater = 0) {
     styles: new Map(),
     texts: new Map(),
     nodes: new Map(),
-    highWater: highWater >>> 0,
+    highWater: assertU32(highWater, 'createEmptyTreeState.highWater'),
   };
 }
 
@@ -180,7 +229,7 @@ function cloneTreeState(state) {
     styles: new Map(state.styles),
     texts: new Map(state.texts),
     nodes: new Map(state.nodes),
-    highWater: state.highWater >>> 0,
+    highWater: assertU32(state.highWater, 'treeState.highWater'),
   };
 }
 
@@ -208,7 +257,9 @@ function buildChildrenMap(state) {
 
 function opName(code) {
   for (const [name, value] of Object.entries(LK2_OPCODES)) if (value === code) return name;
-  return `0x${Number(code).toString(16)}`;
+  if (typeof code === 'number' && Number.isFinite(code)) return `0x${code.toString(16)}`;
+  if (typeof code === 'bigint') return `0x${code.toString(16)}`;
+  return '<unknown>';
 }
 
 function stateError(code, message) {
@@ -219,11 +270,14 @@ export function applyDeltaOps(baseState, ops) {
   if (!Array.isArray(ops)) throw new TypeError('applyDeltaOps: ops must be an array');
   const state = cloneTreeState(baseState);
   const fail = (code, message) => stateError(code, `applyDeltaOps: ${message}`);
-  if (ops.length === 1 && ops[0].op === LK2_OPCODES.RESET) {
+  if (ops.length === 1 && isPlainObject(ops[0]) && ops[0].op === LK2_OPCODES.RESET) {
     return createEmptyTreeState(0);
   }
   for (let index = 0; index < ops.length; index += 1) {
     const op = ops[index];
+    if (!isPlainObject(op)) {
+      fail('STATE_INVALID', `Invalid op at op[${index}]: expected an op object`);
+    }
     const tag = `${opName(op.op)} at op[${index}]`;
     if (op.op === LK2_OPCODES.RESET) {
       fail('STATE_INVALID', `${tag}: Reset must be the only op in a delta frame`);
@@ -293,6 +347,9 @@ export function applyDeltaOps(baseState, ops) {
       if (!state.texts.has(op.textRef)) fail('STATE_INVALID', `${tag}: SetText references missing text_ref ${op.textRef}`);
       state.nodes.set(op.nodeId, { ...node, textRef: op.textRef });
     } else if (op.op === LK2_OPCODES.SET_CHILDREN_ORDER) {
+      if (!Array.isArray(op.childIds)) {
+        fail('STATE_INVALID', `${tag}: SetChildrenOrder childIds must be an array`);
+      }
       let expected;
       if (op.parentId === null) {
         expected = state.roots.slice();
@@ -390,8 +447,14 @@ export class Lk2Session {
     this._controlSoa = createResultSoA({ capacity: 4, lineCapacity: 4 });
 
     if (opts.treeKey !== undefined) {
+      if (typeof opts.treeKey !== 'string' || !safeArrayIncludes(this.poolKeys, opts.treeKey)) {
+        throw new Lk2SessionError(`createLk2Session: treeKey '${describeValue(opts.treeKey)}' is not in the bounded pool (${keys.join(', ')})`, {
+          code: 'TREE_KEY_NOT_IN_POOL',
+          treeKey: opts.treeKey,
+        });
+      }
       if (!this._slots.has(opts.treeKey)) {
-        throw new Lk2SessionError(`createLk2Session: treeKey '${opts.treeKey}' is not in the bounded pool (${keys.join(', ')})`, {
+        throw new Lk2SessionError(`createLk2Session: treeKey '${describeValue(opts.treeKey)}' is not in the bounded pool (${keys.join(', ')})`, {
           code: 'TREE_KEY_NOT_IN_POOL',
           treeKey: opts.treeKey,
         });
@@ -446,21 +509,28 @@ export class Lk2Session {
   }
 
   selectTreeKey(key) {
+    if (typeof key !== 'string' || !safeArrayIncludes(this.poolKeys, key)) {
+      throw new Lk2SessionError(`selectTreeKey: treeKey '${describeValue(key)}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
+    }
     const slot = this._slots.get(key);
-    if (!slot) throw new Lk2SessionError(`selectTreeKey: treeKey '${key}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
-    if (!slot.inUse) throw new Lk2SessionError(`selectTreeKey: treeKey '${key}' is not owned`, { code: 'TREE_KEY_NOT_OWNED', treeKey: key });
+    if (!slot) throw new Lk2SessionError(`selectTreeKey: treeKey '${describeValue(key)}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
+    if (!slot.inUse) throw new Lk2SessionError(`selectTreeKey: treeKey '${describeValue(key)}' is not owned`, { code: 'TREE_KEY_NOT_OWNED', treeKey: key });
     this._activeTreeKey = key;
     return key;
   }
 
   releaseTreeKey(key, options = {}) {
+    if (typeof key !== 'string' || !safeArrayIncludes(this.poolKeys, key)) {
+      throw new Lk2SessionError(`releaseTreeKey: treeKey '${describeValue(key)}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
+    }
     const slot = this._slots.get(key);
-    if (!slot) throw new Lk2SessionError(`releaseTreeKey: treeKey '${key}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
-    if (!slot.inUse) throw new Lk2SessionError(`releaseTreeKey: treeKey '${key}' is not owned`, { code: 'TREE_KEY_NOT_OWNED', treeKey: key });
-    if (options && options.reset === true && slot.wasmState === 'live') {
+    if (!slot) throw new Lk2SessionError(`releaseTreeKey: treeKey '${describeValue(key)}' is not in pool`, { code: 'TREE_KEY_NOT_IN_POOL', treeKey: key });
+    if (!slot.inUse) throw new Lk2SessionError(`releaseTreeKey: treeKey '${describeValue(key)}' is not owned`, { code: 'TREE_KEY_NOT_OWNED', treeKey: key });
+    const resetRequested = options !== null && typeof options === 'object' && options.reset === true;
+    if (resetRequested && slot.wasmState === 'live') {
       const resetSummary = this._sendResetFrame(slot, FLAG_TYPED_STYLE, slot.lastViewport || { width: 1, height: 1, dpr: 1 }, []);
       if (resetSummary.status === LKO2_STATUS_PROTOCOL_ERROR) {
-        throw new Lk2SessionError(`releaseTreeKey: Reset on treeKey '${key}' failed with status=2`, {
+        throw new Lk2SessionError(`releaseTreeKey: Reset on treeKey '${describeValue(key)}' failed with status=2`, {
           code: 'PROTOCOL_ERROR',
           status: 2,
           treeKey: key,
@@ -495,7 +565,7 @@ export class Lk2Session {
       if (arg2 !== undefined && !isPlainObject(arg2)) throw new TypeError(`${methodName}: payload must be an object`);
       const extra = arg2 || {};
       if (extra.treeKey !== undefined && extra.treeKey !== arg1) {
-        throw new TypeError(`${methodName}: conflicting treeKey argument '${arg1}' and payload.treeKey '${extra.treeKey}'`);
+        throw new TypeError(`${methodName}: conflicting treeKey argument '${arg1}' and payload.treeKey '${describeValue(extra.treeKey)}'`);
       }
       payload = { ...extra, treeKey: arg1 };
     } else {
@@ -506,15 +576,21 @@ export class Lk2Session {
     if (treeKey === null || treeKey === undefined) {
       throw new Lk2SessionError(`${methodName}: no active treeKey; acquire/select one first`, { code: 'NO_ACTIVE_TREE_KEY' });
     }
+    if (typeof treeKey !== 'string' || !safeArrayIncludes(this.poolKeys, treeKey)) {
+      throw new Lk2SessionError(`${methodName}: treeKey '${describeValue(treeKey)}' is not in the bounded pool (${this.poolKeys.join(', ')})`, {
+        code: 'TREE_KEY_NOT_IN_POOL',
+        treeKey,
+      });
+    }
     const slot = this._slots.get(treeKey);
     if (!slot) {
-      throw new Lk2SessionError(`${methodName}: treeKey '${treeKey}' is not in the bounded pool (${this.poolKeys.join(', ')})`, {
+      throw new Lk2SessionError(`${methodName}: treeKey '${describeValue(treeKey)}' is not in the bounded pool (${this.poolKeys.join(', ')})`, {
         code: 'TREE_KEY_NOT_IN_POOL',
         treeKey,
       });
     }
     if (!slot.inUse) {
-      throw new Lk2SessionError(`${methodName}: treeKey '${treeKey}' is not owned; call acquireTreeKey()`, {
+      throw new Lk2SessionError(`${methodName}: treeKey '${describeValue(treeKey)}' is not owned; call acquireTreeKey()`, {
         code: 'TREE_KEY_NOT_OWNED',
         treeKey,
       });
@@ -525,28 +601,55 @@ export class Lk2Session {
   _transport(frameBytes, targetSoa, expectedFrameId, treeKey) {
     const api = this.exports;
     const len = frameBytes.byteLength;
-    const pointer = api.alloc(len);
+    let pointer;
+    try {
+      pointer = api.alloc(len);
+    } catch (cause) {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: wasm alloc(${len}) threw: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
+        code: 'WASM_ABI',
+        treeKey,
+        cause,
+      });
+    }
     let inputView;
     try {
       inputView = new Uint8Array(api.memory.buffer, pointer, len);
     } catch (cause) {
-      throw new Lk2SessionError(`treeKey ${treeKey}: wasm alloc(${len}) returned unusable pointer ${pointer}`, {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: wasm alloc(${len}) returned unusable pointer ${describeValue(pointer)}`, {
         code: 'WASM_ABI',
         treeKey,
         cause,
       });
     }
     inputView.set(frameBytes);
-    const outputLength = api.kernel_step(pointer, len);
+    let outputLength;
+    try {
+      outputLength = api.kernel_step(pointer, len);
+    } catch (cause) {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: kernel_step threw: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
+        code: 'WASM_ABI',
+        treeKey,
+        cause,
+      });
+    }
     if (!Number.isInteger(outputLength) || outputLength < 0) {
-      throw new Lk2SessionError(`treeKey ${treeKey}: kernel_step returned invalid length ${outputLength}`, {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: kernel_step returned invalid length ${describeValue(outputLength)}`, {
         code: 'WASM_ABI',
         treeKey,
       });
     }
-    const resultPointer = api.result_ptr();
+    let resultPointer;
+    try {
+      resultPointer = api.result_ptr();
+    } catch (cause) {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: result_ptr() threw: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
+        code: 'WASM_ABI',
+        treeKey,
+        cause,
+      });
+    }
     if (!Number.isInteger(resultPointer) || resultPointer < 0) {
-      throw new Lk2SessionError(`treeKey ${treeKey}: result_ptr() returned invalid pointer ${resultPointer}`, {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: result_ptr() returned invalid pointer ${describeValue(resultPointer)}`, {
         code: 'WASM_ABI',
         treeKey,
       });
@@ -567,7 +670,7 @@ export class Lk2Session {
       }
       return readResultToSoA(resultPointer, outputLength, resultTarget, resultOptions);
     } catch (cause) {
-      throw new Lk2SessionError(`treeKey ${treeKey}: failed to decode LKO2 result: ${cause && cause.message ? cause.message : String(cause)}`, {
+      throw new Lk2SessionError(`treeKey ${describeValue(treeKey)}: failed to decode LKO2 result: ${describeValue(cause && cause.message !== undefined ? cause.message : cause)}`, {
         code: 'RESULT_DECODE_ERROR',
         treeKey,
         cause,
@@ -591,12 +694,16 @@ export class Lk2Session {
   }
 
   rawStep(frameBytes, options = {}) {
+    const opts = isPlainObject(options) ? options : {};
     const bytes = asUint8Array(frameBytes);
     const header = validateLk2Header(bytes);
-    const soa = options.soa !== undefined ? options.soa : this._soa;
-    const expectedFrameId = options.expectedFrameId !== undefined ? options.expectedFrameId : header.frameId;
+    const soa = opts.soa !== undefined ? opts.soa : this._soa;
+    let expectedFrameId = header.frameId;
+    if (opts.expectedFrameId !== undefined) {
+      expectedFrameId = assertU32(opts.expectedFrameId, 'rawStep.expectedFrameId');
+    }
     const summary = this._transport(bytes, soa, expectedFrameId, header.treeKey);
-    if (options.requireOk === true && summary.status !== LKO2_STATUS_OK) {
+    if (opts.requireOk === true && summary.status !== LKO2_STATUS_OK) {
       throw new Lk2SessionError(`rawStep: kernel_step returned status=${summary.status} for frame_id=${header.frameId}`, {
         code: summary.status === LKO2_STATUS_RESYNC ? 'RESYNC' : 'PROTOCOL_ERROR',
         status: summary.status,
@@ -800,10 +907,13 @@ export class Lk2Session {
     if (typeof arg1 === 'string') {
       if (arg2 !== undefined && !isPlainObject(arg2)) throw new TypeError('sendReset: payload must be an object');
       payload = { ...(arg2 || {}), treeKey: arg1 };
+    } else if (arg1 === undefined) {
+      payload = {};
+    } else if (isPlainObject(arg1)) {
+      payload = { ...arg1 };
     } else {
-      payload = arg1 === undefined ? {} : { ...arg1 };
+      throw new TypeError('sendReset: expected payload object');
     }
-    if (!isPlainObject(payload)) throw new TypeError('sendReset: expected payload object');
     payload.ops = [{ op: 'Reset' }];
     return this.sendDelta(payload);
   }

@@ -342,7 +342,7 @@ import { createBrowserHost } from '../air-platform/browser-host.mjs';
 import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
-import { collectBackdropBlurItems } from '../air-composite/backdrop-blur-pass.mjs';
+import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
@@ -1010,6 +1010,56 @@ export function createAirGameBoot(input = {}) {
     segmentPrefixSkips: 0,
     segmentPrefixSkippedInstances: 0,
   };
+
+  // M1206: exact live gate evidence for backdrop segmentation + split-drain.
+  // Tiny fixed object mutated in place on every wrapped drawPlan / composite
+  // hook call (O(1) scalars only, never allocated per frame, never read by
+  // any gate) so ONE real-Chrome boot.getDiagnostics() snapshot shows which
+  // boolean blocked segmentation/composite live (M1151/M1191: Node thought
+  // the gates pass; live clash compositeCalls/compositeBackdropRuns stay 0).
+  const backdropGates = {
+    resolvedMode: resolvedMode || null,
+    mode: resolvedMode || null,
+    needsSplitDrain: false,
+    noClear: false,
+    hasCompositePresentFn: false,
+    hasCompositeSnapshotFn: false,
+    compositeHookCallCount: 0,
+    compositeHookSnapshotCallCount: 0,
+    compositeHookLastPresentResultType: 'none',
+    compositeHookLastPresentError: null,
+    compositeHookSnapshotResultType: 'none',
+    compositeHookSnapshotError: null,
+    fullPlanBackdropBlursLen: -1,
+    drawPlanItemsCount: 0,
+    drawViewBackdropItemCount: 0,
+    runtimeSegmentsLastCount: 0,
+    drawPlanCallsThisFrame: 0,
+    lastSegmentIndex: -1,
+    lastSegmentCount: 0,
+    lastSplitPrefix: -1,
+    lastSplitTotal: 0,
+    lastSplitReason: 'none',
+    rootIdsSize: 0,
+    rootBackgroundPrefixCount: 0,
+    rootProppedBackgroundPrefixCount: 0,
+    fullViewportVeilCount: 0,
+    evidenceFallbackTaken: false,
+    seg0FullPlanItemsPresent: false,
+    lastSeg0SplitFired: false,
+    lastLaterSegmentSkipStart: -1,
+    lastLaterSegmentSkipEnd: -1,
+    lastSegmentMetaMatches: false,
+    totalInstancesDrawnEstimate: 0,
+  };
+  function backdropGateResultType(result) {
+    if (result === null) return 'null';
+    if (result === undefined) return 'undefined';
+    if (typeof result === 'object' && result.ok === false) return 'error-object';
+    return 'non-null';
+  }
+  // `needsSplitDrain`/`noClear` below are installRendererHooks locals; they
+  // are copied onto backdropGates at hook install and re-synced per drawPlan.
 
   const boot = {
     version: AIR_WEB_BOOT_VERSION,
@@ -3940,6 +3990,11 @@ export function createAirGameBoot(input = {}) {
     // M810: webgl2-3d split drain wraps drawPlan too, so the game pass runs
     // between the root prefix and the suffix (see below).
     const needsSplitDrain = resolvedMode === 'webgl2-3d';
+    // M1206: record the exact install-scope gate values for diagnostics.
+    backdropGates.resolvedMode = resolvedMode || null;
+    backdropGates.mode = resolvedMode || null;
+    backdropGates.needsSplitDrain = needsSplitDrain;
+    backdropGates.noClear = noClear;
     boot.noClearMode = noClear;
     const renderer = handle && handle.renderer;
     if (!renderer || typeof renderer.beginFrame !== 'function') return;
@@ -4261,10 +4316,12 @@ export function createAirGameBoot(input = {}) {
         const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
         seg0DrawnCount = buffered;
         seg0DrawnPlanItems = buffered > 0 && items ? items.slice(0, buffered) : null;
-        segChainTrusted = !items || buffered === 0 || (
-          metaMatchesLead(planArg.meta, items, buffered)
-          && metaMatchesLead(packedArg && packedArg.meta, items, buffered)
-        );
+        const planMetaOk = metaMatchesLead(planArg.meta, items, buffered);
+        const packedMetaOk = metaMatchesLead(packedArg && packedArg.meta, items, buffered);
+        segChainTrusted = !items || buffered === 0 || (planMetaOk && packedMetaOk);
+        // M1206 gate evidence (diagnostics only; mirrors the values above).
+        backdropGates.lastSeg0SplitFired = splitFired === true;
+        backdropGates.lastSegmentMetaMatches = planMetaOk && packedMetaOk;
         // Only a split-miss fallback emits `planArg.items` verbatim, so only
         // then does a later segment on the same array have nothing left to
         // paint. A fired split emitted just its buffered lead (recorded
@@ -4345,6 +4402,53 @@ export function createAirGameBoot(input = {}) {
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const segmentIndex = segmentIndexOf(ctxArg);
+      // M1206: cheap O(1) gate evidence for this drawPlan call (diagnostics
+      // only; never read back by any gate, never alters plan/packed/ctx).
+      try {
+        const dbgItems = planArg && Array.isArray(planArg.items) ? planArg.items : null;
+        const dbgInstances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (segmentIndex === 0 || backdropGates.lastSegmentIndex < 0 || timestamp !== backdropGates._lastTimestamp) {
+          backdropGates.drawPlanCallsThisFrame = 0;
+        }
+        backdropGates._lastTimestamp = timestamp;
+        backdropGates.drawPlanCallsThisFrame += 1;
+        backdropGates.resolvedMode = resolvedMode || null;
+        backdropGates.mode = resolvedMode || null;
+        backdropGates.needsSplitDrain = needsSplitDrain;
+        backdropGates.noClear = noClear;
+        backdropGates.rootIdsSize = rootIds.size;
+        backdropGates.fullPlanBackdropBlursLen = planArg && Array.isArray(planArg.backdropBlurs)
+          ? planArg.backdropBlurs.length
+          : (ctxArg && Array.isArray(ctxArg.backdropBlurs) ? ctxArg.backdropBlurs.length : -1);
+        backdropGates.drawPlanItemsCount = dbgItems ? dbgItems.length : 0;
+        let dbgBackdropCount = 0;
+        if (ctxArg && Array.isArray(ctxArg.backdropItems)) dbgBackdropCount = ctxArg.backdropItems.length;
+        else if (ctxArg && Array.isArray(ctxArg.backdropBlurs)) dbgBackdropCount = ctxArg.backdropBlurs.length;
+        else if (dbgItems) {
+          for (let i = 0; i < dbgItems.length; i += 1) {
+            try { if (isBackdropBlurItem(dbgItems[i])) dbgBackdropCount += 1; } catch { /* diagnostic only */ }
+          }
+          if (dbgBackdropCount === 0 && planArg && Array.isArray(planArg.backdropBlurs)) {
+            dbgBackdropCount = planArg.backdropBlurs.length;
+          }
+        }
+        backdropGates.drawViewBackdropItemCount = dbgBackdropCount;
+        if (segmentIndex !== null) {
+          backdropGates.lastSegmentIndex = segmentIndex;
+          backdropGates.runtimeSegmentsLastCount = segmentIndex + 1;
+          backdropGates.lastSegmentCount = segmentIndex + 1;
+        }
+        if (dbgItems && dbgItems.length > 0) {
+          backdropGates.rootBackgroundPrefixCount = rootBackgroundPrefixCount(dbgItems, rootIds);
+          backdropGates.rootProppedBackgroundPrefixCount = rootProppedBackgroundPrefixCount(dbgItems, dbgInstances);
+          backdropGates.fullViewportVeilCount = fullViewportVeilCount(dbgItems, rootIds, dbgInstances);
+        } else {
+          backdropGates.rootBackgroundPrefixCount = 0;
+          backdropGates.rootProppedBackgroundPrefixCount = 0;
+          backdropGates.fullViewportVeilCount = 0;
+        }
+        backdropGates.seg0FullPlanItemsPresent = seg0FullPlanItems !== null;
+      } catch { /* M1206 diagnostics are best-effort only */ }
       // M971: segment 0 of a NEW tick clears last tick's emitted-lead record;
       // segment 0 of the current tick (re-entrant draws share the record).
       if (segmentIndex === 0 && lastSegmentZeroTimestamp !== timestamp) {
@@ -4365,6 +4469,9 @@ export function createAirGameBoot(input = {}) {
         && planArg.instances.length >= planArg.items.length * INSTANCE_STRIDE_FLOATS
         && (planArg.count === undefined || planArg.count === planArg.items.length)
         && (planArg.instanceCount === undefined || planArg.instanceCount === planArg.items.length)) {
+        // M1206: full-plan replay suppressed; nothing painted this segment.
+        backdropGates.lastLaterSegmentSkipStart = seg0FullPlanItems.length;
+        backdropGates.lastLaterSegmentSkipEnd = seg0FullPlanItems.length;
         stats.segmentPrefixSkips += 1;
         stats.segmentPrefixSkippedInstances += seg0FullPlanItems.length;
         return { drawCalls: 0, instanceCount: 0 };
@@ -4378,12 +4485,18 @@ export function createAirGameBoot(input = {}) {
         }
         const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
         if (skip !== null) {
+          // M1206: record the later-segment skip decision actually taken.
+          backdropGates.lastLaterSegmentSkipStart = skip.start;
+          backdropGates.lastLaterSegmentSkipEnd = skip.end;
+          backdropGates.totalInstancesDrawnEstimate = Math.max(0, skip.end - skip.start);
           stats.segmentPrefixSkips += 1;
           stats.segmentPrefixSkippedInstances += Math.max(0, skip.start);
           if (skip.start >= skip.end) return { drawCalls: 0, instanceCount: 0 };
           const view = sliceDrawPlanView(planArg, packedArg, skip.start, skip.end);
           return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
         }
+        backdropGates.lastLaterSegmentSkipStart = -1;
+        backdropGates.lastLaterSegmentSkipEnd = -1;
         // M1066: even an unverified later segment never repaints the opaque
         // root background prefix over the already-presented 3D frame, and
         // never draws past its packed instance count. Its drain is consumed
@@ -4402,13 +4515,29 @@ export function createAirGameBoot(input = {}) {
         }
       }
       let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      // M1206: which split branch fired (planPresentSplit returns no reason
+      // field; the branch is derived from its own prefix inputs).
+      let splitBranch = 'none';
+      if (split) {
+        splitBranch = backdropGates.rootBackgroundPrefixCount > 0 ? 'root-id' : 'evidence';
+      }
       if (!split && needsSplitDrain && rootIds.size > 0) {
         split = bufferedSegmentSplit(planArg, rootIds, packedArg);
+        if (split) splitBranch = 'buffered-segment';
       }
+      try {
+        backdropGates.lastSplitPrefix = split ? split.prefix : -1;
+        backdropGates.lastSplitTotal = split ? split.total : (planArg && Array.isArray(planArg.items) ? planArg.items.length : 0);
+        backdropGates.lastSplitReason = splitBranch;
+        backdropGates.evidenceFallbackTaken = splitBranch === 'evidence' || splitBranch === 'buffered-segment';
+        backdropGates.seg0FullPlanItemsPresent = seg0FullPlanItems !== null;
+      } catch { /* diagnostic only */ }
       // M971: record segment 0's emitted lead BEFORE any drain callback can
       // re-enter drawPlan (a game callback may draw or dispose mid-drain).
       if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, packedArg, split !== null);
       if (split) {
+        // M1206: instances painted by this split draw (prefix + suffix).
+        backdropGates.totalInstancesDrawnEstimate = Math.max(0, split.total);
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
         // M990: the game drain runs with the letterbox proxy armed.
@@ -5701,6 +5830,14 @@ export function createAirGameBoot(input = {}) {
       }
     };
     if (options.strictCanvasErrors === true) backendOptions.strictErrors = true;
+    // M1192: inject the texture-source unwrap installer into the canvas
+    // backend so every WebGL2 context it vends (isolated, probe, and
+    // canvas2d-mode direct contexts) gets virtual-canvas source unwrapping,
+    // not only the boot shared context. air-canvas-host stays layer-clean
+    // (no import of gl-sources.mjs); a deps-supplied backend factory that
+    // cannot accept the option simply ignores it (boot's own getSharedGL
+    // unwrap below still covers the shared path).
+    backendOptions.installGlSourceUnwrap = installGlSourceUnwrap;
     const createBackendFn = typeof deps.createCanvasBackend === 'function' ? deps.createCanvasBackend : createCanvasBackend;
     try {
       backend = createBackendFn(backendOptions);
@@ -6175,9 +6312,17 @@ export function createAirGameBoot(input = {}) {
       }
       return bootCompositePipeline;
     };
+    // M1206: exact runtime segmentation-gate inputs. Runtime checks
+    // `compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()`
+    // (runtime.mjs deps.composite -> assembly runtimeComposite), where
+    // present fn = composite.composite|composite.present and snapshot fn =
+    // composite.snapshot resolved at call time. Boot always passes this
+    // hook, so both flags are true unless a wrapper strips them; the
+    // counters/result types below are the live per-frame evidence.
     const compositeHook = {
       composite(ctx) {
         stats.compositeCalls += 1;
+        backdropGates.compositeHookCallCount = stats.compositeCalls;
         boot.lastComposite = ctx || null;
         // M764: observe presented-plan svg emission for the truthful
         // renderPlanSupported gate. Read-only, never throws into the frame.
@@ -6189,8 +6334,26 @@ export function createAirGameBoot(input = {}) {
           // Observation is best-effort; diagnostics stay as they were.
         }
         if (userComposite) {
-          if (typeof userComposite.composite === 'function') return userComposite.composite(ctx);
-          if (typeof userComposite.present === 'function') return userComposite.present(ctx);
+          // M1206: record the delegated result kind (return value unchanged).
+          try {
+            if (typeof userComposite.composite === 'function') {
+              const delegated = userComposite.composite(ctx);
+              backdropGates.compositeHookLastPresentResultType = backdropGateResultType(delegated);
+              backdropGates.compositeHookLastPresentError = null;
+              return delegated;
+            }
+            if (typeof userComposite.present === 'function') {
+              const delegated = userComposite.present(ctx);
+              backdropGates.compositeHookLastPresentResultType = backdropGateResultType(delegated);
+              backdropGates.compositeHookLastPresentError = null;
+              return delegated;
+            }
+          } catch (err) {
+            backdropGates.compositeHookLastPresentResultType = 'error';
+            backdropGates.compositeHookLastPresentError = String(errorMessage(err)).slice(0, 240);
+            throw err;
+          }
+          backdropGates.compositeHookLastPresentResultType = 'undefined';
           return undefined;
         }
         ensureBootCompositePipeline();
@@ -6220,18 +6383,27 @@ export function createAirGameBoot(input = {}) {
           } catch {
             backdropCount = 0;
           }
-          if (backdropCount === 0) return undefined;
+          if (backdropCount === 0) {
+            backdropGates.compositeHookLastPresentResultType = 'undefined';
+            return undefined;
+          }
           stats.compositeBackdropRuns += 1;
           // Fail-soft like construction: assembly-owned default pipelines throw
           // fail-closed (CompositePipelineError). A blur-pass failure must not
           // fail the whole frame over the decorative pass; record and no-op.
           try {
-            return bootCompositePipeline.composite(ctx);
+            const delegated = bootCompositePipeline.composite(ctx);
+            backdropGates.compositeHookLastPresentResultType = backdropGateResultType(delegated);
+            backdropGates.compositeHookLastPresentError = null;
+            return delegated;
           } catch (err) {
+            backdropGates.compositeHookLastPresentResultType = 'error';
+            backdropGates.compositeHookLastPresentError = String(errorMessage(err)).slice(0, 240);
             pushError({ phase: 'composite-default', message: errorMessage(err) });
             return undefined;
           }
         }
+        backdropGates.compositeHookLastPresentResultType = 'undefined';
         return undefined;
       },
       // M810: delegate the pre-draw snapshot to the same owner as
@@ -6245,6 +6417,9 @@ export function createAirGameBoot(input = {}) {
       // `hasCompositeSnapshot()` false and the runtime never segmented.
       snapshot(ctx, options) {
         stats.compositeSnapshotCalls += 1;
+        // M1206: wrapper-observed snapshot call count + last result kind.
+        backdropGates.compositeHookSnapshotCallCount = stats.compositeSnapshotCalls;
+        backdropGates.hasCompositeSnapshotFn = true;
         boot.lastComposite = ctx || null;
         // M824 (M737 ownership symmetry): an explicit caller composite owns
         // the whole composite pass on the composite() route, so it owns the
@@ -6257,12 +6432,28 @@ export function createAirGameBoot(input = {}) {
         // build/forward to the boot-owned default pipeline.
         if (userComposite) {
           if (typeof userComposite.snapshot === 'function') {
-            return userComposite.snapshot(ctx, options);
+            // M1206: side-effect-safe observation around the REAL call.
+            try {
+              const delegated = userComposite.snapshot(ctx, options);
+              backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
+              backdropGates.compositeHookSnapshotError = null;
+              return delegated;
+            } catch (err) {
+              backdropGates.compositeHookSnapshotResultType = 'error';
+              backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
+              throw err;
+            }
           }
+          backdropGates.compositeHookSnapshotResultType = 'null';
+          backdropGates.compositeHookSnapshotError = null;
           return null;
         }
         ensureBootCompositePipeline();
-        if (!bootCompositePipeline || typeof bootCompositePipeline.snapshot !== 'function') return null;
+        if (!bootCompositePipeline || typeof bootCompositePipeline.snapshot !== 'function') {
+          backdropGates.compositeHookSnapshotResultType = 'null';
+          backdropGates.compositeHookSnapshotError = null;
+          return null;
+        }
         let backdropCount = 0;
         try {
           const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
@@ -6294,19 +6485,30 @@ export function createAirGameBoot(input = {}) {
         } catch {
           backdropCount = 0;
         }
-        if (backdropCount === 0) return null;
+        if (backdropCount === 0) {
+          backdropGates.compositeHookSnapshotResultType = 'null';
+          backdropGates.compositeHookSnapshotError = null;
+          return null;
+        }
         // Fail-soft like composite(): a snapshot failure must not fail the
         // whole frame over the decorative pass. Returning null hands the
         // runtime its classic composite-present fallback, which itself
         // no-ops through this hook when no backdrop work forwards.
         try {
-          return bootCompositePipeline.snapshot(ctx, options);
+          const delegated = bootCompositePipeline.snapshot(ctx, options);
+          backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
+          backdropGates.compositeHookSnapshotError = null;
+          return delegated;
         } catch (err) {
+          backdropGates.compositeHookSnapshotResultType = 'null';
+          backdropGates.compositeHookSnapshotError = String(errorMessage(err)).slice(0, 240);
           pushError({ phase: 'composite-default', message: errorMessage(err) });
           return null;
         }
       },
     };
+    backdropGates.hasCompositePresentFn = typeof compositeHook.composite === 'function' || typeof compositeHook.present === 'function';
+    backdropGates.hasCompositeSnapshotFn = typeof compositeHook.snapshot === 'function';
     const assemblyOptions = {
       platform: bootPlatform,
       html: assemblyHtmlInfo.html,
@@ -6843,6 +7045,43 @@ export function createAirGameBoot(input = {}) {
   }
 
   function getDiagnostics() {
+    // M1206: snapshot the live backdrop gate evidence (internal `_lastTimestamp`
+    // bookkeeping is stripped; every documented field is always present).
+    const backdropGatesSnapshot = {
+      resolvedMode: backdropGates.resolvedMode,
+      mode: backdropGates.mode,
+      needsSplitDrain: backdropGates.needsSplitDrain,
+      noClear: backdropGates.noClear,
+      hasCompositePresentFn: backdropGates.hasCompositePresentFn,
+      hasCompositeSnapshotFn: backdropGates.hasCompositeSnapshotFn,
+      compositeHookCallCount: backdropGates.compositeHookCallCount,
+      compositeHookSnapshotCallCount: backdropGates.compositeHookSnapshotCallCount,
+      compositeHookLastPresentResultType: backdropGates.compositeHookLastPresentResultType,
+      compositeHookLastPresentError: backdropGates.compositeHookLastPresentError,
+      compositeHookSnapshotResultType: backdropGates.compositeHookSnapshotResultType,
+      compositeHookSnapshotError: backdropGates.compositeHookSnapshotError,
+      fullPlanBackdropBlursLen: backdropGates.fullPlanBackdropBlursLen,
+      drawPlanItemsCount: backdropGates.drawPlanItemsCount,
+      drawViewBackdropItemCount: backdropGates.drawViewBackdropItemCount,
+      runtimeSegmentsLastCount: backdropGates.runtimeSegmentsLastCount,
+      drawPlanCallsThisFrame: backdropGates.drawPlanCallsThisFrame,
+      lastSegmentIndex: backdropGates.lastSegmentIndex,
+      lastSegmentCount: backdropGates.lastSegmentCount,
+      lastSplitPrefix: backdropGates.lastSplitPrefix,
+      lastSplitTotal: backdropGates.lastSplitTotal,
+      lastSplitReason: backdropGates.lastSplitReason,
+      rootIdsSize: backdropGates.rootIdsSize,
+      rootBackgroundPrefixCount: backdropGates.rootBackgroundPrefixCount,
+      rootProppedBackgroundPrefixCount: backdropGates.rootProppedBackgroundPrefixCount,
+      fullViewportVeilCount: backdropGates.fullViewportVeilCount,
+      evidenceFallbackTaken: backdropGates.evidenceFallbackTaken,
+      seg0FullPlanItemsPresent: backdropGates.seg0FullPlanItemsPresent,
+      lastSeg0SplitFired: backdropGates.lastSeg0SplitFired,
+      lastLaterSegmentSkipStart: backdropGates.lastLaterSegmentSkipStart,
+      lastLaterSegmentSkipEnd: backdropGates.lastLaterSegmentSkipEnd,
+      lastSegmentMetaMatches: backdropGates.lastSegmentMetaMatches,
+      totalInstancesDrawnEstimate: backdropGates.totalInstancesDrawnEstimate,
+    };
     const activeHandle = boot.runtimeHandle;
     const activeBackend = boot.canvasBackend;
     const activePresenter = boot.presenter;
@@ -6979,6 +7218,12 @@ export function createAirGameBoot(input = {}) {
       } : null,
       imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : safeCall(() => buildMediaSnapshot(), lastMediaSnapshot),
       lastFrame: boot.lastFrame ? { ...boot.lastFrame, timing: boot.lastFrame.timing ? { ...boot.lastFrame.timing } : buildTimingSummary(null) } : null,
+      // M1206: exact live gate values (see backdropGates above). This field
+      // rides the SAME getDiagnostics() object browser-boot clones into
+      // `__airSample.diagnostics` and run-sample polls verbatim — the
+      // shaped report.json `diagnostics` block whitelists fields and drops
+      // it, so read gates from the raw sample, not buildSampleReport.
+      backdropGates: backdropGatesSnapshot,
     };
   }
 

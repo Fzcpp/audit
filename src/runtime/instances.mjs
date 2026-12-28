@@ -19,6 +19,48 @@ import {
   validateFieldValue,
 } from './templates.mjs';
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString/[Symbol.toPrimitive] can throw
+// anything. The caller's contract error must win, never the host error.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
+function invalidHandleError() {
+  return new TypeError('InstanceStore: invalid instance handle');
+}
+
+// validateFieldValue interpolates rejected values with `${value}`, which
+// itself throws on hostile objects (null-prototype, throwing
+// toString/[Symbol.toPrimitive]). Pre-screen the JS type here so the
+// contract RangeError is built from describeValue instead; numbers fall
+// through to validateFieldValue untouched, keeping every established
+// message and error type byte-identical for non-hostile values.
+const INTEGER_RANGES = {
+  u32: '[0, 4294967295]',
+  i32: '[-2147483648, 2147483647]',
+  u16: '[0, 65535]',
+  u8: '[0, 255]',
+};
+
+function validateFieldValueSafe(field, value, label) {
+  if (typeof value !== 'number') {
+    const name = `${label} ('${field.name}')`;
+    if (field.type === 'f32') {
+      throw new TypeError(`${name}: expected f32 number, got ${typeof value}`);
+    }
+    const range = INTEGER_RANGES[field.type];
+    if (range !== undefined) {
+      throw new RangeError(`${name}: expected ${field.type} integer in ${range}, got ${describeValue(value)}`);
+    }
+  }
+  return validateFieldValue(field, value, label);
+}
+
 function createEmptyRecord(slotIndex) {
   return {
     slotIndex,
@@ -91,14 +133,36 @@ function tryFastWriteSlotOps(record, ops) {
   const views = record.views;
   const byRegionOffset = template.fieldByRegionOffset;
   const prepared = [];
-  for (let i = 0; i < ops.length; i += 1) {
-    const op = ops[i];
+  let opCount;
+  try {
+    opCount = ops.length;
+  } catch {
+    // A revoked Proxy or a throwing `length` trap must not leak the host
+    // error mid-batch: bail to the generic path, which re-reads the input
+    // through its own contract checks and keeps the visible/dirty state
+    // untouched for every not-yet-applied op.
+    return null;
+  }
+  for (let i = 0; i < opCount; i += 1) {
+    let op;
+    try {
+      op = ops[i];
+    } catch {
+      return null;
+    }
     if (!Array.isArray(op) || op.length !== 3) return null;
-    const code = op[0];
-    const offset = op[1];
+    let code;
+    let offset;
+    let rawValue;
+    try {
+      code = op[0];
+      offset = op[1];
+      rawValue = op[2];
+    } catch {
+      return null;
+    }
     if (!Number.isInteger(offset) || offset < 0) return null;
     if (code === SET_VISIBLE) {
-      const rawValue = op[2];
       let value;
       if (typeof rawValue === 'boolean') value = rawValue ? 1 : 0;
       else if (rawValue === 0 || rawValue === 1) value = rawValue;
@@ -113,7 +177,7 @@ function tryFastWriteSlotOps(record, ops) {
       if (offset % FAST_REGION_SIZE[region] !== 0 || offset + 4 > template.regions[region].bytes) return null;
       const field = byRegionOffset.get(`${region}:${offset}`);
       if (!field) return null;
-      const value = fastValidate(region, op[2]);
+      const value = fastValidate(region, rawValue);
       if (value === null) return null;
       prepared.push({ region, index: field.index, value, blockOffset: field.blockOffset });
     }
@@ -137,7 +201,16 @@ function tryFastWriteSlotOps(record, ops) {
 
 export class InstanceStore {
   constructor(registry) {
-    if (!registry || typeof registry.get !== 'function') {
+    let getFn;
+    try {
+      // A single read: a throwing accessor or a revoked Proxy must surface as
+      // the contract TypeError, never the host error, and may not remap the
+      // method between the check and the store.
+      getFn = registry && !Array.isArray(registry) ? registry.get : null;
+    } catch {
+      getFn = null;
+    }
+    if (typeof getFn !== 'function') {
       throw new TypeError('InstanceStore: a template registry with get(templateId) is required');
     }
     this._registry = registry;
@@ -193,7 +266,24 @@ export class InstanceStore {
   }
 
   mountInstance(templateId, initialSlotValues) {
-    const template = this._registry.get(templateId);
+    // Resolve the template before allocating any slot: a registry whose get
+    // reads a hostile templateId (throwing getter, revoked Proxy) must not
+    // burn a record or a slotId, and the host error must not leak past the
+    // registry's own contract. The registry already throws the established
+    // TypeError/Error for bad ids; only a value the registry itself cannot
+    // read is remapped to that same TypeError text.
+    let template;
+    try {
+      template = this._registry.get(templateId);
+    } catch (err) {
+      const msg = err && typeof err.message === 'string' ? err.message : '';
+      const isRegistryContract = msg.startsWith('template registry: templateId must be a non-empty string')
+        || msg.startsWith("template registry: unknown template '");
+      if (!isRegistryContract) {
+        throw new TypeError('template registry: templateId must be a non-empty string');
+      }
+      throw err;
+    }
     let slotIndex;
     if (this._freeList.length > 0) {
       slotIndex = this._freeList.pop();
@@ -222,24 +312,62 @@ export class InstanceStore {
     });
 
     if (initialSlotValues !== undefined && initialSlotValues !== null) {
-      if (typeof initialSlotValues !== 'object' || Array.isArray(initialSlotValues)) {
+      // Classify the input without ever touching a hostile value first.
+      // The accepted shapes are exactly the established ones: a plain
+      // object (Object.prototype or null prototype), or an ordinary
+      // object whose inherited properties Object.keys ignores - the
+      // own-property contract pinned by the invariant tests. A Proxy
+      // whose traps throw and a revoked Proxy must surface as the
+      // plain-object contract TypeError below, never the host error
+      // text. The prototype read is the first host operation on the
+      // value, so it runs in its own try/catch (a revoked Proxy throws
+      // there, before Array.isArray or Object.keys can); every later
+      // host operation (Array.isArray, Object.keys) is likewise wrapped
+      // so no host text can reach the caller through the rethrow below.
+      let isAcceptedShape;
+      try {
+        const proto = Object.getPrototypeOf(initialSlotValues);
+        isAcceptedShape = proto === null
+          || proto === Object.prototype
+          || !Array.isArray(initialSlotValues);
+      } catch {
+        isAcceptedShape = false;
+      }
+      if (typeof initialSlotValues !== 'object' || !isAcceptedShape) {
+        this._releaseFailedMount(record);
+        throw new TypeError('mountInstance: initialSlotValues must be a plain object of fieldName -> value');
+      }
+      let keys;
+      try {
+        keys = Object.keys(initialSlotValues);
+      } catch {
         this._releaseFailedMount(record);
         throw new TypeError('mountInstance: initialSlotValues must be a plain object of fieldName -> value');
       }
       try {
-        const keys = Object.keys(initialSlotValues);
+        // Snapshot every declared value first (one read per key, in
+        // Object.keys order exactly as before). A throwing getter or a
+        // revoked Proxy then rejects the whole mount before any view is
+        // written, and can never remap a value between validation and the
+        // store. Unknown keys reject with the established message before
+        // their value is read.
+        const entries = [];
         for (let i = 0; i < keys.length; i += 1) {
           const key = keys[i];
           const field = template.fieldMap.get(key);
           if (!field) {
             throw new Error(`mountInstance: unknown field '${key}' for template '${template.templateId}'`);
           }
+          entries.push([field, initialSlotValues[key]]);
+        }
+        for (let i = 0; i < entries.length; i += 1) {
+          const field = entries[i][0];
+          const rawValue = entries[i][1];
           // M325: inline fast validate for the mount shape; any value the fast
           // check cannot prove delegates to validateFieldValue, which throws
           // the identical error (and normalizes -0 to 0 for integer types).
-          const rawValue = initialSlotValues[key];
           const fast = fastValidate(field.type, rawValue);
-          const normalized = fast !== null ? fast : validateFieldValue(field, rawValue, `mountInstance field '${key}'`);
+          const normalized = fast !== null ? fast : validateFieldValueSafe(field, rawValue, `mountInstance field '${field.name}'`);
           record.views[field.type][field.index] = normalized;
         }
       } catch (err) {
@@ -252,13 +380,31 @@ export class InstanceStore {
   }
 
   _requireRecord(handle) {
-    if (!handle || typeof handle !== 'object' || handle.store !== this
-      || !Number.isInteger(handle.slotIndex) || !Number.isInteger(handle.slotId)) {
-      throw new TypeError('InstanceStore: invalid instance handle');
+    // Snapshot each handle field exactly once. A throwing accessor, a
+    // throwing Proxy trap, or a revoked Proxy must surface as the contract
+    // TypeError below, never the host error; a flip-flop getter must not
+    // remap store/slotIndex/slotId between the checks and the record fetch.
+    let handleStore;
+    let slotIndex;
+    let slotId;
+    let handleTemplateId;
+    try {
+      if (!handle || typeof handle !== 'object') throw invalidHandleError();
+      handleStore = handle.store;
+      slotIndex = handle.slotIndex;
+      slotId = handle.slotId;
+      handleTemplateId = handle.templateId;
+    } catch {
+      throw invalidHandleError();
     }
-    const record = this._records[handle.slotIndex];
-    if (!record || !record.alive || record.slotId !== handle.slotId || record.templateId !== handle.templateId) {
-      throw new Error(`InstanceStore: stale or unmounted handle (slotId ${handle.slotId})`);
+    if (handleStore !== this
+      || !Number.isInteger(slotIndex) || slotIndex < 0
+      || !Number.isInteger(slotId)) {
+      throw invalidHandleError();
+    }
+    const record = slotIndex < this._records.length ? this._records[slotIndex] : undefined;
+    if (!record || !record.alive || record.slotId !== slotId || record.templateId !== handleTemplateId) {
+      throw new Error(`InstanceStore: stale or unmounted handle (slotId ${describeValue(slotId)})`);
     }
     return record;
   }
@@ -294,7 +440,18 @@ export class InstanceStore {
   }
 
   getG0State(handle) {
-    return this._requireRecord(handle).g0;
+    // Snapshot, not the live record: geometry mutations flow through
+    // geometry.mjs helpers on the internal record, and the existing
+    // canUseG0(getG0State(h), guard) shape comparison keeps working on the
+    // copy. Mutating the result must not reconfigure the stored baseline.
+    const g0 = this._requireRecord(handle).g0;
+    return {
+      offsetX: g0.offsetX,
+      offsetY: g0.offsetY,
+      metricsRev: g0.metricsRev,
+      rootPx: g0.rootPx,
+      valid: g0.valid,
+    };
   }
 
   _readFieldFromRecord(record, field) {
@@ -321,10 +478,10 @@ export class InstanceStore {
   _requireFieldByTypeOffset(handle, fieldType, offset) {
     const record = this._requireRecord(handle);
     if (!FIELD_TYPES.includes(fieldType)) {
-      throw new Error(`InstanceStore: unsupported field type '${String(fieldType)}'`);
+      throw new Error(`InstanceStore: unsupported field type '${describeValue(fieldType)}'`);
     }
     if (!Number.isInteger(offset) || offset < 0) {
-      throw new RangeError(`InstanceStore: offset must be a non-negative integer, got ${offset}`);
+      throw new RangeError(`InstanceStore: offset must be a non-negative integer, got ${describeValue(offset)}`);
     }
     const field = record.template.fieldByRegionOffset.get(`${fieldType}:${offset}`);
     if (!field) {
@@ -344,7 +501,7 @@ export class InstanceStore {
       throw new TypeError('writeField: fieldName must be a non-empty string');
     }
     const field = this._requireField(record, fieldName);
-    const normalized = validateFieldValue(field, value, `writeField '${fieldName}'`);
+    const normalized = validateFieldValueSafe(field, value, `writeField '${fieldName}'`);
     const current = record.views[field.type][field.index];
     if (Object.is(current, normalized)) {
       return {
@@ -376,7 +533,13 @@ export class InstanceStore {
 
   writeSlotOps(handle, ops) {
     const record = this._requireRecord(handle);
-    if (ops == null || typeof ops === 'string' || typeof ops[Symbol.iterator] !== 'function') {
+    let iteratorFn;
+    try {
+      iteratorFn = ops == null || typeof ops === 'string' ? null : ops[Symbol.iterator];
+    } catch {
+      iteratorFn = null;
+    }
+    if (typeof iteratorFn !== 'function') {
       throw new TypeError('writeSlotOps: ops must be an iterable of slot ops');
     }
     // M325 fast path: array ops only (the cold-mount shape). Non-array
@@ -419,8 +582,13 @@ export class InstanceStore {
         if (!field) {
           throw new RangeError(`${label}: no declared '${region}' field at byteOffset ${offset}`);
         }
-        const rawValue = Array.isArray(op) ? op[2] : op.value;
-        const value = validateFieldValue(field, rawValue, label);
+        let rawValue;
+        try {
+          rawValue = Array.isArray(op) ? op[2] : op.value;
+        } catch (err) {
+          throw new TypeError(`${label}: op must be an array or object`);
+        }
+        const value = validateFieldValueSafe(field, rawValue, label);
         ensureGroup(region).ops.push([code, field.offset, value]);
         writeCount += 1;
       } else if (code === SET_VISIBLE) {
@@ -453,7 +621,7 @@ export class InstanceStore {
           if (parsed.valueTypeName !== field.type) {
             throw new RangeError(`${entryLabel}: valueType '${parsed.valueTypeName}' does not match field '${field.name}' type '${field.type}'`);
           }
-          const value = validateFieldValue(field, parsed.value, entryLabel);
+          const value = validateFieldValueSafe(field, parsed.value, entryLabel);
           ensureGroup(field.type).ops.push([APPLY_STATE_PATCH, [[parsed.blockOffset, field.type, value]]]);
           writeCount += 1;
           entryIndex += 1;
@@ -489,16 +657,37 @@ export class InstanceStore {
     const prepared = [];
     let writes = 0;
     for (let i = 0; i < batches.length; i += 1) {
-      const batch = batches[i];
-      if (!batch || typeof batch !== 'object' || !Array.isArray(batch.ops)) {
+      let batch;
+      try {
+        batch = batches[i];
+      } catch {
         throw new TypeError(`applyCompiledBatches: invalid batch at index ${i}`);
       }
-      const region = batch.region;
-      if (!FIELD_TYPES.includes(region)) {
-        throw new Error(`applyCompiledBatches: invalid batch region '${String(region)}'`);
+      let batchOps;
+      try {
+        batchOps = batch && typeof batch === 'object' ? batch.ops : undefined;
+      } catch {
+        batchOps = undefined;
       }
-      const viewKey = batch.viewKey || region;
-      const target = buildRegionTarget(record.views, viewKey, batch.poolByteOffset);
+      if (!batch || typeof batch !== 'object' || !Array.isArray(batchOps)) {
+        throw new TypeError(`applyCompiledBatches: invalid batch at index ${i}`);
+      }
+      let region;
+      let viewKey;
+      let poolByteOffset;
+      let writeCountRaw;
+      try {
+        region = batch.region;
+        poolByteOffset = batch.poolByteOffset;
+        writeCountRaw = batch.writeCount;
+        viewKey = batch.viewKey || region;
+      } catch {
+        throw new TypeError(`applyCompiledBatches: invalid batch at index ${i}`);
+      }
+      if (!FIELD_TYPES.includes(region)) {
+        throw new Error(`applyCompiledBatches: invalid batch region '${describeValue(region)}'`);
+      }
+      const target = buildRegionTarget(record.views, viewKey, poolByteOffset);
       const validationViews = {
         f32: record.views.f32.slice(),
         u32: record.views.u32.slice(),
@@ -506,18 +695,22 @@ export class InstanceStore {
         u16: record.views.u16.slice(),
         u8: record.views.u8.slice(),
       };
-      const validationTarget = buildRegionTarget(validationViews, viewKey, batch.poolByteOffset);
+      const validationTarget = buildRegionTarget(validationViews, viewKey, poolByteOffset);
       const validationScratch = [];
-      applySlotOps(validationTarget, batch.ops, validationScratch);
+      applySlotOps(validationTarget, batchOps, validationScratch);
+      // viewKey/poolByteOffset agreement is judged after the validation
+      // apply exactly as before, so a batch that fails both checks reports
+      // the established validation error first. The snapshot values are
+      // reused here so a flip-flop accessor cannot remap them.
       if (viewKey !== region) {
-        throw new Error(`applyCompiledBatches: batch viewKey '${String(viewKey)}' does not match region '${region}'`);
+        throw new Error(`applyCompiledBatches: batch viewKey '${describeValue(viewKey)}' does not match region '${describeValue(region)}'`);
       }
       const regionBase = template.regions[region].base;
-      if (batch.poolByteOffset !== regionBase) {
-        throw new RangeError(`applyCompiledBatches: batch poolByteOffset ${String(batch.poolByteOffset)} does not match '${region}' region base ${regionBase}`);
+      if (poolByteOffset !== regionBase) {
+        throw new RangeError(`applyCompiledBatches: batch poolByteOffset ${describeValue(poolByteOffset)} does not match '${describeValue(region)}' region base ${regionBase}`);
       }
-      prepared.push({ batch, target, viewKey });
-      writes += batch.writeCount === undefined ? batch.ops.length : batch.writeCount;
+      prepared.push({ batchSeqOps: batchOps, target, viewKey });
+      writes += writeCountRaw === undefined ? batchOps.length : writeCountRaw;
     }
     const savedViews = {
       f32: record.views.f32.slice(),
@@ -530,7 +723,7 @@ export class InstanceStore {
     const savedRawRanges = record.dirty.fieldRanges.slice();
     try {
       for (const item of prepared) {
-        applySlotOps(item.target, item.batch.ops, record.scratchDirty);
+        applySlotOps(item.target, item.batchSeqOps, record.scratchDirty);
         absorbScratchDirty(record);
       }
     } catch (err) {
@@ -569,29 +762,65 @@ export class InstanceStore {
 }
 
 export function resolveHandleRecord(handle) {
-  if (!handle || typeof handle !== 'object' || !handle.store || typeof handle.store._requireRecord !== 'function') {
+  // Snapshot the handle's store exactly once and bind its _requireRecord:
+  // a throwing accessor, a revoked Proxy, or a flip-flop getter must surface
+  // as the contract TypeError, never the host error, and must not remap
+  // between the capability check and the call. Mock stores used by
+  // contract tests (a plain object whose _requireRecord closes over its
+  // own handle) keep working unchanged.
+  let store;
+  let requireRecord;
+  try {
+    if (!handle || typeof handle !== 'object') throw invalidHandleError();
+    store = handle.store;
+  } catch {
     throw new TypeError('resolveHandleRecord: expected an instance handle created by InstanceStore');
   }
-  return handle.store._requireRecord(handle);
+  try {
+    requireRecord = store && typeof store === 'object' ? store._requireRecord : null;
+  } catch {
+    requireRecord = null;
+  }
+  if (!store || typeof requireRecord !== 'function') {
+    throw new TypeError('resolveHandleRecord: expected an instance handle created by InstanceStore');
+  }
+  return requireRecord.call(store, handle);
 }
 
 export function createInstanceStore(registry) {
   return new InstanceStore(registry);
 }
 
+// Snapshot a store capability exactly once and bind it: a throwing
+// accessor on the store object must surface as the established
+// `${name}: store is required` TypeError, never the host error, and must
+// not remap between the check and the call.
+function readStoreMethod(store, methodName, fnName) {
+  let method;
+  try {
+    method = store && typeof store === 'object' ? store[methodName] : null;
+  } catch {
+    method = null;
+  }
+  if (typeof method !== 'function') {
+    throw new TypeError(`${fnName}: store is required`);
+  }
+  return method;
+}
+
 export function mountInstance(store, templateId, initialSlotValues) {
-  if (!store || typeof store.mountInstance !== 'function') throw new TypeError('mountInstance: store is required');
-  return store.mountInstance(templateId, initialSlotValues);
+  const method = readStoreMethod(store, 'mountInstance', 'mountInstance');
+  return method.call(store, templateId, initialSlotValues);
 }
 
 export function unmountInstance(store, handle) {
-  if (!store || typeof store.unmountInstance !== 'function') throw new TypeError('unmountInstance: store is required');
-  return store.unmountInstance(handle);
+  const method = readStoreMethod(store, 'unmountInstance', 'unmountInstance');
+  return method.call(store, handle);
 }
 
 export function getInstanceView(store, handle) {
-  if (!store || typeof store.getInstanceView !== 'function') throw new TypeError('getInstanceView: store is required');
-  return store.getInstanceView(handle);
+  const method = readStoreMethod(store, 'getInstanceView', 'getInstanceView');
+  return method.call(store, handle);
 }
 
 export { FIELD_SIZES };

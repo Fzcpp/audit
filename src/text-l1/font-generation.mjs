@@ -7,8 +7,39 @@ const DEFAULT_MAX_INTEGER = Number.MAX_SAFE_INTEGER;
 
 export const DEFAULT_TOLERANCE_BITS = 0;
 
+function safeNumber(value) {
+  try {
+    return Number(value);
+  } catch {
+    return NaN;
+  }
+}
+
+function safeU32(value) {
+  try {
+    return Number(value) >>> 0;
+  } catch {
+    return 0;
+  }
+}
+
+function safeGet(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertNonNegInt(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > DEFAULT_MAX_INTEGER) {
+    throw new RangeError(`${label} must be a non-negative safe integer, got ${String(value)}`);
+  }
+  return value + 0;
+}
+
 export function f32BitsOf(value) {
-  F32_SCRATCH[0] = Math.fround(Number(value));
+  F32_SCRATCH[0] = Math.fround(safeNumber(value));
   const bits = U32_SCRATCH[0] >>> 0;
   return bits === 0x80000000 ? 0 : bits;
 }
@@ -19,14 +50,14 @@ function monotonicF32Key(f32Value) {
 }
 
 export function ulpDistanceF32(a, b) {
-  const fa = Math.fround(Number(a));
-  const fb = Math.fround(Number(b));
+  const fa = Math.fround(safeNumber(a));
+  const fb = Math.fround(safeNumber(b));
   if (!Number.isFinite(fa) || !Number.isFinite(fb)) return Infinity;
   return Math.abs(monotonicF32Key(fa) - monotonicF32Key(fb));
 }
 
 export function nextF32After(value) {
-  const f = Math.fround(Number(value));
+  const f = Math.fround(safeNumber(value));
   if (!Number.isFinite(f)) return f;
   if (f === 0) return f32FromBits(1);
   const bits = f32BitsOf(f);
@@ -35,7 +66,7 @@ export function nextF32After(value) {
 }
 
 export function f32FromBits(bits) {
-  U32_SCRATCH[0] = Number(bits) >>> 0;
+  U32_SCRATCH[0] = safeU32(bits);
   return F32_SCRATCH[0];
 }
 
@@ -74,27 +105,53 @@ function toHex32(value) {
   return (value >>> 0).toString(16).padStart(8, '0');
 }
 
+const INVALID_PROBE_STRING = Symbol('invalid-probe-string');
+const INVALID_PROBE_ADVANCE = Symbol('invalid-probe-advance');
+
 function readProbeString(item) {
   if (item == null) return undefined;
-  if (Array.isArray(item)) return item[0] != null ? String(item[0]) : undefined;
-  if (typeof item === 'object') {
-    if (item.probeString !== undefined) return String(item.probeString);
-    if (item.text !== undefined) return String(item.text);
-    if (item.ch !== undefined) return String(item.ch);
-    if (item.string !== undefined) return String(item.string);
-    if (item.char !== undefined) return String(item.char);
+  try {
+    if (Array.isArray(item)) {
+      const first = item[0];
+      return first != null && (typeof first === 'string' || typeof first === 'number') ? String(first) : undefined;
+    }
+    if (typeof item === 'object') {
+      const keys = ['probeString', 'text', 'ch', 'string', 'char'];
+      for (let i = 0; i < keys.length; i += 1) {
+        const value = safeGet(item, keys[i]);
+        if (value !== undefined) {
+          return typeof value === 'string' || typeof value === 'number' ? String(value) : INVALID_PROBE_STRING;
+        }
+      }
+    }
+  } catch {
+    return INVALID_PROBE_STRING;
   }
   return undefined;
 }
 
 function readProbeAdvance(item) {
-  if (item == null) return undefined;
-  if (Array.isArray(item)) return item[1] !== undefined ? Number(item[1]) : undefined;
-  if (typeof item === 'object') {
-    if (item.advance !== undefined) return Number(item.advance);
-    if (item.width !== undefined) return Number(item.width);
+  try {
+    if (item == null) return undefined;
+    if (Array.isArray(item)) {
+      const value = safeGet(item, 1);
+      if (value === undefined) return undefined;
+      return typeof value === 'number' || typeof value === 'string' ? Number(value) : INVALID_PROBE_ADVANCE;
+    }
+    if (typeof item === 'object') {
+      const advance = safeGet(item, 'advance');
+      if (advance !== undefined) {
+        return typeof advance === 'number' || typeof advance === 'string' ? Number(advance) : INVALID_PROBE_ADVANCE;
+      }
+      const width = safeGet(item, 'width');
+      if (width !== undefined) {
+        return typeof width === 'number' || typeof width === 'string' ? Number(width) : INVALID_PROBE_ADVANCE;
+      }
+    }
+    if (typeof item === 'number') return item;
+  } catch {
+    return INVALID_PROBE_ADVANCE;
   }
-  if (typeof item === 'number') return item;
   return undefined;
 }
 
@@ -107,6 +164,9 @@ export function normalizeReferenceProbes(input) {
   for (const item of input) {
     const probeString = readProbeString(item);
     const advance = readProbeAdvance(item);
+    if (probeString === INVALID_PROBE_STRING) {
+      throw new TypeError('each reference probe requires a probeString and a finite numeric advance');
+    }
     if (probeString === undefined || typeof advance !== 'number' || !Number.isFinite(advance)) {
       throw new TypeError('each reference probe requires a probeString and a finite numeric advance');
     }
@@ -150,13 +210,19 @@ export function computeFontProfileDualHash(referenceProbes) {
 function hashMatches(expectedHash, computed) {
   if (expectedHash == null) return true;
   if (typeof expectedHash === 'object') {
-    if (expectedHash.profileHash != null) return hashMatches(expectedHash.profileHash, computed);
-    if (expectedHash.hash != null) return hashMatches(expectedHash.hash, computed);
-    if (expectedHash.h1 !== undefined && (expectedHash.h1 >>> 0) !== computed.h1) return false;
-    if (expectedHash.h2 !== undefined && (expectedHash.h2 >>> 0) !== computed.h2) return false;
-    if (expectedHash.hash1 !== undefined && (expectedHash.hash1 >>> 0) !== computed.h1) return false;
-    if (expectedHash.hash2 !== undefined && (expectedHash.hash2 >>> 0) !== computed.h2) return false;
-    return expectedHash.h1 !== undefined || expectedHash.h2 !== undefined || expectedHash.hash1 !== undefined || expectedHash.hash2 !== undefined;
+    const profileHash = safeGet(expectedHash, 'profileHash');
+    if (profileHash != null) return hashMatches(profileHash, computed);
+    const hash = safeGet(expectedHash, 'hash');
+    if (hash != null) return hashMatches(hash, computed);
+    const h1 = safeGet(expectedHash, 'h1');
+    const h2 = safeGet(expectedHash, 'h2');
+    const hash1 = safeGet(expectedHash, 'hash1');
+    const hash2 = safeGet(expectedHash, 'hash2');
+    if (h1 !== undefined && (safeU32(h1) !== (computed.h1 >>> 0) || typeof h1 !== 'number')) return false;
+    if (h2 !== undefined && (safeU32(h2) !== (computed.h2 >>> 0) || typeof h2 !== 'number')) return false;
+    if (hash1 !== undefined && (safeU32(hash1) !== (computed.h1 >>> 0) || typeof hash1 !== 'number')) return false;
+    if (hash2 !== undefined && (safeU32(hash2) !== (computed.h2 >>> 0) || typeof hash2 !== 'number')) return false;
+    return h1 !== undefined || h2 !== undefined || hash1 !== undefined || hash2 !== undefined;
   }
   if (typeof expectedHash === 'number') {
     const n = expectedHash >>> 0;
@@ -182,20 +248,32 @@ export function normalizeTolerance(toleranceBitsOrEpsilon) {
     if (!Number.isFinite(t) || t < 0) {
       throw new RangeError(`toleranceBitsOrEpsilon must be a non-negative finite number, got ${t}`);
     }
-    if (Number.isInteger(t)) return { mode: 'bits', bits: t, epsilon: 0 };
+    if (Number.isInteger(t)) {
+      if (t > DEFAULT_MAX_INTEGER) {
+        throw new RangeError(`toleranceBitsOrEpsilon must be a non-negative safe integer, got ${t}`);
+      }
+      return { mode: 'bits', bits: t + 0, epsilon: 0 };
+    }
     return { mode: 'epsilon', bits: 0, epsilon: t };
   }
   if (typeof toleranceBitsOrEpsilon === 'object') {
     const obj = toleranceBitsOrEpsilon;
-    if (obj.bits !== undefined) {
-      const b = Number(obj.bits);
-      if (!Number.isInteger(b) || b < 0) throw new RangeError(`bits tolerance must be a non-negative integer, got ${obj.bits}`);
-      return { mode: 'bits', bits: b, epsilon: 0 };
+    const bitsRaw = safeGet(obj, 'bits');
+    if (bitsRaw !== undefined) {
+      if (typeof bitsRaw !== 'number' || !Number.isInteger(bitsRaw) || bitsRaw < 0 || bitsRaw > DEFAULT_MAX_INTEGER) {
+        throw new RangeError(`bits tolerance must be a non-negative safe integer, got ${String(bitsRaw)}`);
+      }
+      return { mode: 'bits', bits: bitsRaw + 0, epsilon: 0 };
     }
-    if (obj.epsilon !== undefined || obj.eps !== undefined || obj.relativeEpsilon !== undefined) {
-      const e = Number(obj.epsilon !== undefined ? obj.epsilon : obj.eps !== undefined ? obj.eps : obj.relativeEpsilon);
-      if (!Number.isFinite(e) || e < 0) throw new RangeError(`epsilon tolerance must be non-negative and finite, got ${e}`);
-      return { mode: 'epsilon', bits: 0, epsilon: e };
+    const epsilonRaw = safeGet(obj, 'epsilon');
+    const epsRaw = safeGet(obj, 'eps');
+    const relativeEpsilonRaw = safeGet(obj, 'relativeEpsilon');
+    if (epsilonRaw !== undefined || epsRaw !== undefined || relativeEpsilonRaw !== undefined) {
+      const e = epsilonRaw !== undefined ? epsilonRaw : epsRaw !== undefined ? epsRaw : relativeEpsilonRaw;
+      if (typeof e !== 'number' || !Number.isFinite(e) || e < 0) {
+        throw new RangeError(`epsilon tolerance must be non-negative and finite, got ${String(e)}`);
+      }
+      return { mode: 'epsilon', bits: 0, epsilon: e + 0 };
     }
   }
   throw new TypeError('unsupported toleranceBitsOrEpsilon; pass an integer ULP count, a fractional epsilon, or { bits } / { epsilon }');
@@ -213,22 +291,41 @@ function extractReference(expected, controller) {
   if (Array.isArray(expected) || typeof expected !== 'object') {
     return { probes: normalizeReferenceProbes(expected), profileHash: null, sourceObject: null };
   }
-  if (typeof expected[Symbol.iterator] === 'function' && !expected.probeString && expected.probes === undefined && expected.referenceProbes === undefined && expected.profileHash === undefined && expected.hash === undefined) {
-    return { probes: normalizeReferenceProbes(Array.from(expected)), profileHash: null, sourceObject: null };
+  let iterableFn;
+  try {
+    iterableFn = typeof expected[Symbol.iterator] === 'function' ? expected[Symbol.iterator] : undefined;
+  } catch {
+    return { probes: [], profileHash: null, sourceObject: expected };
   }
-  const rawProbes = expected.probes !== undefined
-    ? expected.probes
-    : expected.referenceProbes !== undefined
-      ? expected.referenceProbes
-      : expected.pairs !== undefined
-        ? expected.pairs
-        : (expected.expected !== undefined && typeof expected.expected !== 'string' ? expected.expected : undefined);
-  const hasPairHashes = expected.h1 !== undefined || expected.h2 !== undefined || expected.hash1 !== undefined || expected.hash2 !== undefined;
-  const profileHash = expected.profileHash !== undefined
-    ? expected.profileHash
-    : expected.fontProfileHash !== undefined
-      ? expected.fontProfileHash
-      : (expected.hash !== undefined ? expected.hash : (hasPairHashes ? expected : null));
+  const probesRaw = safeGet(expected, 'probes');
+  const referenceProbesRaw = safeGet(expected, 'referenceProbes');
+  const profileHashRaw = safeGet(expected, 'profileHash');
+  const hashRaw = safeGet(expected, 'hash');
+  if (iterableFn !== undefined && !safeGet(expected, 'probeString') && probesRaw === undefined && referenceProbesRaw === undefined && profileHashRaw === undefined && hashRaw === undefined) {
+    let items;
+    try {
+      items = Array.from(expected);
+    } catch {
+      return { probes: [], profileHash: null, sourceObject: expected };
+    }
+    return { probes: normalizeReferenceProbes(items), profileHash: null, sourceObject: null };
+  }
+  const pairsRaw = safeGet(expected, 'pairs');
+  const expectedRaw = safeGet(expected, 'expected');
+  const rawProbes = probesRaw !== undefined
+    ? probesRaw
+    : referenceProbesRaw !== undefined
+      ? referenceProbesRaw
+      : pairsRaw !== undefined
+        ? pairsRaw
+        : (expectedRaw !== undefined && typeof expectedRaw !== 'string' ? expectedRaw : undefined);
+  const fontProfileHashRaw = safeGet(expected, 'fontProfileHash');
+  const hasPairHashes = safeGet(expected, 'h1') !== undefined || safeGet(expected, 'h2') !== undefined || safeGet(expected, 'hash1') !== undefined || safeGet(expected, 'hash2') !== undefined;
+  const profileHash = profileHashRaw !== undefined
+    ? profileHashRaw
+    : fontProfileHashRaw !== undefined
+      ? fontProfileHashRaw
+      : (hashRaw !== undefined ? hashRaw : (hasPairHashes ? expected : null));
   return {
     probes: rawProbes != null ? normalizeReferenceProbes(rawProbes) : [],
     profileHash,
@@ -239,53 +336,80 @@ function extractReference(expected, controller) {
 function extractActualProbes(refProbes, actualOrOptions, expected, controller, refHash) {
   let spec = actualOrOptions;
   if (spec == null && expected && typeof expected === 'object' && !Array.isArray(expected)) {
-    spec = expected.actualProbes !== undefined
-      ? expected.actualProbes
-      : expected.measuredProbes !== undefined
-        ? expected.measuredProbes
-        : expected.actual !== undefined
-          ? expected.actual
-          : expected.currentProbes !== undefined
-            ? expected.currentProbes
+    const actualProbesRaw = safeGet(expected, 'actualProbes');
+    const measuredProbesRaw = safeGet(expected, 'measuredProbes');
+    const actualRaw = safeGet(expected, 'actual');
+    const currentProbesRaw = safeGet(expected, 'currentProbes');
+    spec = actualProbesRaw !== undefined
+      ? actualProbesRaw
+      : measuredProbesRaw !== undefined
+        ? measuredProbesRaw
+        : actualRaw !== undefined
+          ? actualRaw
+          : currentProbesRaw !== undefined
+            ? currentProbesRaw
             : undefined;
   }
 
-  if (spec != null && typeof spec === 'object' && typeof spec !== 'function' && !Array.isArray(spec) && typeof spec[Symbol.iterator] !== 'function') {
-    if (typeof spec.measure === 'function') spec = spec.measure;
-    else if (typeof spec.measureProbe === 'function') spec = spec.measureProbe;
-    else if (spec.probes !== undefined) spec = spec.probes;
-    else if (spec.actual !== undefined) spec = spec.actual;
-    else if (spec.actualProbes !== undefined) spec = spec.actualProbes;
-    else if (spec.measured !== undefined) spec = spec.measured;
+  if (spec != null && typeof spec === 'object' && typeof spec !== 'function' && !Array.isArray(spec)) {
+    let specIterable;
+    try {
+      specIterable = typeof spec[Symbol.iterator] === 'function' ? spec[Symbol.iterator] : undefined;
+    } catch {
+      specIterable = undefined;
+    }
+    if (specIterable === undefined) {
+      const measureFn = safeGet(spec, 'measure');
+      const measureProbeFn = safeGet(spec, 'measureProbe');
+      if (typeof measureFn === 'function') spec = measureFn;
+      else if (typeof measureProbeFn === 'function') spec = measureProbeFn;
+      else if (safeGet(spec, 'probes') !== undefined) spec = safeGet(spec, 'probes');
+      else if (safeGet(spec, 'actual') !== undefined) spec = safeGet(spec, 'actual');
+      else if (safeGet(spec, 'actualProbes') !== undefined) spec = safeGet(spec, 'actualProbes');
+      else if (safeGet(spec, 'measured') !== undefined) spec = safeGet(spec, 'measured');
+    }
   }
 
   if (typeof spec === 'function') {
     const out = [];
     for (let i = 0; i < refProbes.length; i += 1) {
-      out.push({ probeString: refProbes[i].probeString, advance: Number(spec(refProbes[i].probeString, i)) });
+      out.push({ probeString: refProbes[i].probeString, advance: safeNumber(spec(refProbes[i].probeString, i)) });
     }
     return out;
   }
-  if (spec != null && typeof spec[Symbol.iterator] === 'function') {
-    const arr = Array.from(spec);
-    const out = [];
-    for (let i = 0; i < arr.length; i += 1) {
-      const item = arr[i];
-      const label = readProbeString(item);
-      const adv = readProbeAdvance(item);
-      out.push({
-        probeString: label !== undefined ? label : (refProbes[i] ? refProbes[i].probeString : String(i)),
-        advance: adv !== undefined ? adv : NaN,
-        hasExplicitLabel: label !== undefined,
-      });
+  if (spec != null) {
+    let iterFn;
+    try {
+      iterFn = typeof spec[Symbol.iterator] === 'function' ? spec[Symbol.iterator] : undefined;
+    } catch {
+      return null;
     }
-    return out;
+    if (iterFn !== undefined) {
+      let arr;
+      try {
+        arr = Array.from(spec);
+      } catch {
+        return null;
+      }
+      const out = [];
+      for (let i = 0; i < arr.length; i += 1) {
+        const item = arr[i];
+        const label = readProbeString(item);
+        const adv = readProbeAdvance(item);
+        out.push({
+          probeString: label !== undefined && label !== INVALID_PROBE_STRING ? label : (refProbes[i] ? refProbes[i].probeString : String(i)),
+          advance: adv !== undefined && adv !== INVALID_PROBE_ADVANCE ? adv : NaN,
+          hasExplicitLabel: label !== undefined && label !== INVALID_PROBE_STRING,
+        });
+      }
+      return out;
+    }
   }
 
   if (controller) {
     const preferCached = Boolean(
-      (actualOrOptions && typeof actualOrOptions === 'object' && !Array.isArray(actualOrOptions) && actualOrOptions.useCachedProbes === true)
-      || (expected && typeof expected === 'object' && !Array.isArray(expected) && expected.useCachedProbes === true),
+      (actualOrOptions && typeof actualOrOptions === 'object' && !Array.isArray(actualOrOptions) && safeGet(actualOrOptions, 'useCachedProbes') === true)
+      || (expected && typeof expected === 'object' && !Array.isArray(expected) && safeGet(expected, 'useCachedProbes') === true),
     );
     if (preferCached && controller.currentProbes && controller.currentProbes.length > 0) {
       return controller.currentProbes.map((p) => ({ probeString: p.probeString, advance: p.advance, hasExplicitLabel: true }));
@@ -293,7 +417,7 @@ function extractActualProbes(refProbes, actualOrOptions, expected, controller, r
     if (typeof controller.measureProbe === 'function' && refProbes.length > 0) {
       const out = [];
       for (let i = 0; i < refProbes.length; i += 1) {
-        out.push({ probeString: refProbes[i].probeString, advance: Number(controller.measureProbe(refProbes[i].probeString, i)), hasExplicitLabel: false });
+        out.push({ probeString: refProbes[i].probeString, advance: safeNumber(controller.measureProbe(refProbes[i].probeString, i)), hasExplicitLabel: false });
       }
       return out;
     }
@@ -487,36 +611,43 @@ export function matchFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptio
   return runMatchFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptions, null);
 }
 
-function assertNonNegInt(value, label) {
-  if (!Number.isInteger(value) || value < 0 || value > DEFAULT_MAX_INTEGER) {
-    throw new RangeError(`${label} must be a non-negative safe integer, got ${value}`);
+function nextSafeInteger(value, label) {
+  if (value >= DEFAULT_MAX_INTEGER) {
+    throw new RangeError(`${label} must be a non-negative safe integer, got ${value} + 1`);
   }
-  return value;
+  return value + 1;
 }
 
 export class FontGenerationController {
   constructor(options = {}) {
     if (typeof options === 'number') options = { epoch: options };
     if (options == null || typeof options !== 'object') options = {};
-    this.epoch = assertNonNegInt(options.epoch ?? options.fontGeneration ?? options.generation ?? 1, 'epoch');
-    this.metricsRev = assertNonNegInt(options.metricsRev ?? 0, 'metricsRev');
-    const rawReference = options.referenceProbes !== undefined ? options.referenceProbes : options.probes;
+    const epochRaw = safeGet(options, 'epoch') ?? safeGet(options, 'fontGeneration') ?? safeGet(options, 'generation') ?? 1;
+    this.epoch = assertNonNegInt(epochRaw, 'epoch');
+    this.metricsRev = assertNonNegInt(safeGet(options, 'metricsRev') ?? 0, 'metricsRev');
+    const referenceProbesRaw = safeGet(options, 'referenceProbes');
+    const rawReference = referenceProbesRaw !== undefined ? referenceProbesRaw : safeGet(options, 'probes');
     this.referenceProbes = rawReference != null ? normalizeReferenceProbes(rawReference) : [];
-    const explicitHash = options.fontProfileHash !== undefined ? options.fontProfileHash : options.profileHash;
+    const fontProfileHashRaw = safeGet(options, 'fontProfileHash');
+    const explicitHash = fontProfileHashRaw !== undefined ? fontProfileHashRaw : safeGet(options, 'profileHash');
     this.fontProfileHash = explicitHash !== undefined
       ? explicitHash
       : (this.referenceProbes.length > 0 ? computeFontProfileHash(this.referenceProbes) : null);
-    this.revision = assertNonNegInt(options.revision ?? 1, 'revision');
+    this.revision = assertNonNegInt(safeGet(options, 'revision') ?? 1, 'revision');
     if (this.revision < 1) this.revision = 1;
-    this.prebakedVerified = Boolean(options.prebakedVerified ?? false);
-    this.measureProbe = typeof options.measureProbe === 'function'
-      ? options.measureProbe
-      : (typeof options.measure === 'function' ? options.measure : null);
-    const rawCurrent = options.currentProbes !== undefined
-      ? options.currentProbes
-      : (options.measuredProbes !== undefined
-        ? options.measuredProbes
-        : (options.referenceProbes !== undefined ? options.probes : undefined));
+    this.prebakedVerified = Boolean(safeGet(options, 'prebakedVerified') ?? false);
+    const measureProbeRaw = safeGet(options, 'measureProbe');
+    const measureRaw = safeGet(options, 'measure');
+    this.measureProbe = typeof measureProbeRaw === 'function'
+      ? measureProbeRaw
+      : (typeof measureRaw === 'function' ? measureRaw : null);
+    const currentProbesRaw = safeGet(options, 'currentProbes');
+    const measuredProbesRaw = safeGet(options, 'measuredProbes');
+    const rawCurrent = currentProbesRaw !== undefined
+      ? currentProbesRaw
+      : (measuredProbesRaw !== undefined
+        ? measuredProbesRaw
+        : (referenceProbesRaw !== undefined ? safeGet(options, 'probes') : undefined));
     this.currentProbes = rawCurrent != null ? normalizeReferenceProbes(rawCurrent) : null;
     this.lastInvalidationReason = null;
   }
@@ -550,26 +681,44 @@ export class FontGenerationController {
   }
 
   setReferenceProbes(probes, options = {}) {
-    this.referenceProbes = normalizeReferenceProbes(probes);
-    if (options.recomputeHash !== false) {
-      this.fontProfileHash = this.referenceProbes.length > 0 ? computeFontProfileHash(this.referenceProbes) : null;
-    }
-    this.epoch += 1;
-    this.revision += 1;
+    const normalized = normalizeReferenceProbes(probes);
+    const nextEpoch = nextSafeInteger(this.epoch, 'epoch');
+    const nextRevision = nextSafeInteger(this.revision, 'revision');
+    const nextHash = safeGet(options, 'recomputeHash') !== false
+      ? (normalized.length > 0 ? computeFontProfileHash(normalized) : null)
+      : this.fontProfileHash;
+    this.referenceProbes = normalized;
+    this.fontProfileHash = nextHash;
+    this.epoch = nextEpoch;
+    this.revision = nextRevision;
     this.prebakedVerified = false;
     return this.fontProfileHash;
   }
 
   setFontProfileHash(profileHash, options = {}) {
-    const nextHash = typeof profileHash === 'object' && profileHash != null
-      ? (profileHash.profileHash !== undefined ? profileHash.profileHash : computeFontProfileHash(profileHash.probes || profileHash.referenceProbes || []))
-      : profileHash;
+    let nextHash;
+    if (typeof profileHash === 'object' && profileHash != null) {
+      const inlineHash = safeGet(profileHash, 'profileHash');
+      nextHash = inlineHash !== undefined
+        ? inlineHash
+        : computeFontProfileHash(safeGet(profileHash, 'probes') || safeGet(profileHash, 'referenceProbes') || []);
+    } else {
+      nextHash = profileHash;
+    }
+    const replacementProbesRaw = safeGet(options, 'referenceProbes');
+    const replacementProbes = replacementProbesRaw != null ? normalizeReferenceProbes(replacementProbesRaw) : undefined;
     const changed = nextHash !== this.fontProfileHash;
-    this.fontProfileHash = nextHash;
-    if (options.referenceProbes != null) this.referenceProbes = normalizeReferenceProbes(options.referenceProbes);
+    let nextEpoch = this.epoch;
+    let nextRevision = this.revision;
     if (changed) {
-      this.epoch += 1;
-      this.revision += 1;
+      nextEpoch = nextSafeInteger(this.epoch, 'epoch');
+      nextRevision = nextSafeInteger(this.revision, 'revision');
+    }
+    this.fontProfileHash = nextHash;
+    if (replacementProbes !== undefined) this.referenceProbes = replacementProbes;
+    if (changed) {
+      this.epoch = nextEpoch;
+      this.revision = nextRevision;
       this.prebakedVerified = false;
     }
     return this.fontProfileHash;
@@ -577,8 +726,11 @@ export class FontGenerationController {
 
   setFontProfile(profileOrHash, options = {}) {
     if (profileOrHash != null && typeof profileOrHash === 'object' && !Array.isArray(profileOrHash)) {
-      return this.setFontProfileHash(profileOrHash.profileHash !== undefined ? profileOrHash.profileHash : profileOrHash, {
-        referenceProbes: profileOrHash.probes !== undefined ? profileOrHash.probes : profileOrHash.referenceProbes,
+      const profileHashRaw = safeGet(profileOrHash, 'profileHash');
+      const probesRaw = safeGet(profileOrHash, 'probes');
+      const referenceProbesRaw = safeGet(profileOrHash, 'referenceProbes');
+      return this.setFontProfileHash(profileHashRaw !== undefined ? profileHashRaw : profileOrHash, {
+        referenceProbes: probesRaw !== undefined ? probesRaw : referenceProbesRaw,
         ...options,
       });
     }
@@ -589,12 +741,12 @@ export class FontGenerationController {
   }
 
   bumpMetricsRev(nextMetricsRev) {
-    if (nextMetricsRev === undefined || nextMetricsRev === null) {
-      this.metricsRev += 1;
-    } else {
-      this.metricsRev = assertNonNegInt(nextMetricsRev, 'metricsRev');
-    }
-    this.revision += 1;
+    const nextRevision = nextSafeInteger(this.revision, 'revision');
+    const nextMetrics = nextMetricsRev === undefined || nextMetricsRev === null
+      ? nextSafeInteger(this.metricsRev, 'metricsRev')
+      : assertNonNegInt(nextMetricsRev, 'metricsRev');
+    this.metricsRev = nextMetrics;
+    this.revision = nextRevision;
     this.prebakedVerified = false;
     return this.metricsRev;
   }
@@ -610,21 +762,36 @@ export class FontGenerationController {
     else if (typeof reasonOrOptions === 'number') opts = { metricsRev: reasonOrOptions };
     else if (reasonOrOptions != null && typeof reasonOrOptions === 'object') {
       opts = reasonOrOptions;
-      reason = opts.reason != null ? String(opts.reason) : null;
+      const reasonRaw = safeGet(opts, 'reason');
+      reason = reasonRaw != null ? String(reasonRaw) : null;
     }
-    this.epoch += 1;
-    if (opts && opts.metricsRev !== undefined) {
-      this.metricsRev = assertNonNegInt(opts.metricsRev, 'metricsRev');
-    }
-    if (opts && opts.referenceProbes !== undefined) {
-      this.referenceProbes = normalizeReferenceProbes(opts.referenceProbes);
-      if (opts.fontProfileHash === undefined && opts.profileHash === undefined) {
-        this.fontProfileHash = this.referenceProbes.length > 0 ? computeFontProfileHash(this.referenceProbes) : null;
+    const nextEpoch = nextSafeInteger(this.epoch, 'epoch');
+    const nextRevision = nextSafeInteger(this.revision, 'revision');
+    let nextMetricsRev = this.metricsRev;
+    let nextReferenceProbes = this.referenceProbes;
+    let nextHash = this.fontProfileHash;
+    if (opts) {
+      const metricsRevRaw = safeGet(opts, 'metricsRev');
+      if (metricsRevRaw !== undefined) {
+        nextMetricsRev = assertNonNegInt(metricsRevRaw, 'metricsRev');
       }
+      const referenceProbesRaw = safeGet(opts, 'referenceProbes');
+      if (referenceProbesRaw !== undefined) {
+        nextReferenceProbes = normalizeReferenceProbes(referenceProbesRaw);
+        if (safeGet(opts, 'fontProfileHash') === undefined && safeGet(opts, 'profileHash') === undefined) {
+          nextHash = nextReferenceProbes.length > 0 ? computeFontProfileHash(nextReferenceProbes) : null;
+        }
+      }
+      const fontProfileHashRaw = safeGet(opts, 'fontProfileHash');
+      const profileHashRaw = safeGet(opts, 'profileHash');
+      if (fontProfileHashRaw !== undefined) nextHash = fontProfileHashRaw;
+      else if (profileHashRaw !== undefined) nextHash = profileHashRaw;
     }
-    if (opts && opts.fontProfileHash !== undefined) this.fontProfileHash = opts.fontProfileHash;
-    else if (opts && opts.profileHash !== undefined) this.fontProfileHash = opts.profileHash;
-    this.revision += 1;
+    this.epoch = nextEpoch;
+    this.metricsRev = nextMetricsRev;
+    this.referenceProbes = nextReferenceProbes;
+    this.fontProfileHash = nextHash;
+    this.revision = nextRevision;
     this.prebakedVerified = false;
     this.lastInvalidationReason = reason;
     return this.epoch;
@@ -638,7 +805,7 @@ export class FontGenerationController {
     const measured = [];
     for (let i = 0; i < source.length; i += 1) {
       const probeString = source[i].probeString;
-      const advance = Number(measureFn(probeString, i));
+      const advance = safeNumber(measureFn(probeString, i));
       if (!Number.isFinite(advance)) {
         throw new RangeError(`measureProbe returned non-finite advance for probe index ${i} (${probeString})`);
       }
@@ -661,12 +828,14 @@ export class FontGenerationController {
 
   verifyFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptions) {
     const result = this.matchFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptions);
-    this.prebakedVerified = result.match;
     if (!result.match) {
-      this.epoch += 1;
-      this.revision += 1;
+      const nextEpoch = nextSafeInteger(this.epoch, 'epoch');
+      const nextRevision = nextSafeInteger(this.revision, 'revision');
+      this.epoch = nextEpoch;
+      this.revision = nextRevision;
       this.lastInvalidationReason = 'font-profile-mismatch';
     }
+    this.prebakedVerified = result.match;
     return result;
   }
 

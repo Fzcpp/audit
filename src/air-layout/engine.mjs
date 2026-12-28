@@ -206,6 +206,8 @@ export function createLayoutEngine(options = {}) {
     getFlexOrder: opts.getFlexOrder,
     getTableStyle: opts.getTableStyle,
     getTableSpan: opts.getTableSpan,
+    getMathLengthDecomps: opts.getMathLengthDecomps,
+    mathLengthDecomps: opts.mathLengthDecomps,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,

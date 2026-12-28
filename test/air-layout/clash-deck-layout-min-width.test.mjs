@@ -1,0 +1,206 @@
+// M1165/M1166: clash-royale deck screen layout regression.
+//
+// Root cause of the deck-screen overlap/missing-rail screenshot: the
+// shared wrapper rule `.screen-panel > * { width: min(1180px, 100%);
+// margin-inline: auto; }` was folded by the style resolver against the
+// VIEWPORT width (1000px) into a plain 1000px width slot. In the
+// 1000x900 viewport the padded screen's content box is only 920px, so
+// the wrapper (and with it `.deck-layout`'s `minmax(0,1fr) 332px`
+// grid, the header pills and the right rail) overflowed 80px to the
+// right and the rail/pills painted off-viewport. Card aspect-ratio
+// heights were already correct (M926 hook); the overlap was the
+// overflowed grid, not track sizing.
+//
+// Chain pinned here:
+//   CSS `width: min(1180px, 100%)` (resolver slot folds to 1000px)
+//     -> layout-options getMathLengthDecomps decomposition
+//     -> js-layout folds the decomposition against the containing
+//        block (920px content box) -> wrapper 920px, grid columns
+//        564px + 332px rail fully inside the viewport.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { el, layout, getStyleRecord } from './helpers.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import {
+  buildLayoutCallContext,
+  createResolverLayoutHooks,
+} from '../../src/air-assembly/layout-options.mjs';
+
+const VP = { width: 1000, height: 900, dpr: 1 };
+
+function boxOf(res, node) {
+  const b = res.nodes.get(node);
+  assert.ok(b, 'layout box exists');
+  return b;
+}
+
+// ---------------------------------------------------------------------------
+// js-layout unit: math-width decomposition against the containing block
+// ---------------------------------------------------------------------------
+
+test('M1166 math width: min(1180px, 100%) folds against the containing block, not the resolver slot', () => {
+  const decomp = {
+    width: {
+      type: 'min',
+      expression: 'min(1180px, 100%)',
+      branches: [
+        { pct: 0, px: 1180 },
+        { pct: 100, px: 0 },
+      ],
+    },
+  };
+  const child = el({ width: 1180, height: 10, marginLeft: 'auto', marginRight: 'auto', boxSizing: 'border-box' });
+  const root = el({ width: 1000, padding: 40, boxSizing: 'border-box' }, [child]);
+  const res = layout(root, {
+    viewport: VP,
+    getMathLengthDecomps: (node) => (node === child ? decomp : undefined),
+  });
+  const b = boxOf(res, child);
+  assert.equal(b.w, 920, 'min(1180px, 100%) of a 920px content box');
+  assert.equal(b.x, 40, 'auto margins see zero free space, box stays at the padding edge');
+});
+
+test('M1166 math width: min(1180px, 100%) caps at 1180px and centers in a wider block', () => {
+  const decomp = {
+    width: {
+      type: 'min',
+      expression: 'min(1180px, 100%)',
+      branches: [
+        { pct: 0, px: 1180 },
+        { pct: 100, px: 0 },
+      ],
+    },
+  };
+  const child = el({ width: 1480, height: 10, marginLeft: 'auto', marginRight: 'auto', boxSizing: 'border-box' });
+  const root = el({ width: 1480, padding: 40, boxSizing: 'border-box' }, [child]);
+  const engine = createLayoutEngine({
+    getMathLengthDecomps: (node) => (node === child ? decomp : undefined),
+  });
+  const res = engine.layoutTree(root, { getStyleRecord, viewport: VP });
+  const b = boxOf(res, child);
+  assert.equal(b.w, 1180, 'cap wins over the 1400px content box');
+  assert.equal(b.x, 150, '40px padding + (1400-1180)/2 auto-margin centering');
+});
+
+test('M1166 math height: min() height folds against the containing-block height', () => {
+  const decomp = {
+    height: {
+      type: 'min',
+      expression: 'min(200px, 50%)',
+      branches: [
+        { pct: 0, px: 200 },
+        { pct: 50, px: 0 },
+      ],
+    },
+  };
+  const child = el({ width: 100, height: 200, boxSizing: 'border-box' });
+  const root = el({ width: 400, height: 300, boxSizing: 'border-box' }, [child]);
+  const res = layout(root, {
+    viewport: VP,
+    getMathLengthDecomps: (node) => (node === child ? decomp : undefined),
+  });
+  const b = boxOf(res, child);
+  assert.equal(b.h, 150, 'min(200px, 50% of 300px)');
+});
+
+// ---------------------------------------------------------------------------
+// Deck-shaped integration through the real resolver + assembly hooks
+// ---------------------------------------------------------------------------
+
+function decls(list, order = 0) {
+  return {
+    selector: list.selector,
+    declarations: list.declarations.map(([prop, value]) => ({ prop, value })),
+    media: null,
+    order,
+  };
+}
+
+function findByClass(node, cls) {
+  if (!node || typeof node !== 'object') return null;
+  try {
+    if ((node.getAttribute?.('class') || '').split(/\s+/).includes(cls)) return node;
+  } catch (_classError) {
+    // Fall through to children.
+  }
+  for (const child of node.childNodes || []) {
+    const found = findByClass(child, cls);
+    if (found) return found;
+  }
+  return null;
+}
+
+test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pills inside the viewport', () => {
+  const html = '<section class="screen-panel"><header class="screen-head"><button class="back-btn">← 返回</button><div class="deck-head-stats"><div class="avg-box">平均圣水<b>3.1</b></div></div></header><div class="deck-layout"><div class="deck-main"><div class="deck-slots"><button class="card">骑士</button><button class="card">弓箭手</button><button class="card">骷髅兵</button><button class="card">火球</button></div></div><aside class="deck-side"><div class="card-detail">骑士</div></aside></div></section>';
+  const doc = buildDocumentFromHtml(html);
+  const resolver = new StyleResolver({});
+  resolver.setRules([
+    decls({ selector: '*', declarations: [['box-sizing', 'border-box']] }),
+    decls({ selector: '.screen-panel', declarations: [['position', 'fixed'], ['inset', '0'], ['padding-left', '40px'], ['padding-right', '40px']] }),
+    decls({ selector: '.screen-panel > *', declarations: [['width', 'min(1180px, 100%)'], ['margin-inline', 'auto']] }),
+    decls({ selector: '.deck-layout', declarations: [['display', 'grid'], ['grid-template-columns', 'minmax(0, 1fr) 332px'], ['column-gap', '24px']] }),
+    decls({ selector: '.deck-main', declarations: [['min-width', '0']] }),
+    decls({ selector: '.deck-slots', declarations: [['display', 'grid'], ['grid-template-columns', 'repeat(4, minmax(0, 1fr))'], ['gap', '7px'], ['padding', '12px']] }),
+    decls({ selector: '.card', declarations: [['width', '100%'], ['aspect-ratio', '3 / 4']] }),
+    decls({ selector: '.screen-head', declarations: [['display', 'flex']] }),
+  ]);
+  resolver.resolveTree(doc.documentElement, { viewport: VP });
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+  assert.equal(typeof hooks.getMathLengthDecomps, 'function', 'assembly exposes the math-length hook');
+  const engine = createLayoutEngine({
+    measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
+  });
+  const ctx = buildLayoutCallContext({
+    viewport: VP,
+    getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
+  }, hooks, {}, VP);
+  const res = engine.layoutTree(doc.documentElement, ctx);
+
+  const head = findByClass(doc.documentElement, 'screen-head');
+  const layoutEl = findByClass(doc.documentElement, 'deck-layout');
+  const main = findByClass(doc.documentElement, 'deck-main');
+  const rail = findByClass(doc.documentElement, 'deck-side');
+  const pills = findByClass(doc.documentElement, 'deck-head-stats');
+  const slots = findByClass(doc.documentElement, 'deck-slots');
+  assert.ok(head && layoutEl && main && rail && pills && slots, 'deck nodes found');
+
+  const headBox = boxOf(res, head);
+  assert.equal(headBox.x, 40);
+  assert.equal(headBox.w, 920, 'wrapper width is min(1180px, 100%) of the 920px content box');
+
+  const layoutBox = boxOf(res, layoutEl);
+  assert.equal(layoutBox.w, 920);
+
+  const mainBox = boxOf(res, main);
+  assert.equal(mainBox.w, 564, '1fr column = 920 - 332 - 24 gap');
+
+  const railBox = boxOf(res, rail);
+  assert.equal(railBox.w, 332);
+  assert.equal(railBox.x, 628, 'rail starts after main + gap');
+  assert.ok(railBox.x + railBox.w <= VP.width, 'right rail fully inside the viewport');
+
+  const pillsBox = boxOf(res, pills);
+  assert.ok(pillsBox.x + pillsBox.w <= VP.width, 'header pills inside the viewport');
+
+  // The four slot cards keep the 3/4 aspect ratio and never overlap:
+  // each sits on the 4-column track pitch inside the deck-main column.
+  const cards = (slots.childNodes || []).filter((n) => n.nodeType === 1);
+  assert.equal(cards.length, 4);
+  const slotsBox = boxOf(res, slots);
+  assert.equal(slotsBox.w, 564);
+  const boxes = cards.map((c) => boxOf(res, c));
+  for (const b of boxes) {
+    assert.ok(Math.abs(b.h - (b.w * 4) / 3) < 1, `card keeps 3/4 ratio (w=${b.w} h=${b.h})`);
+    assert.ok(b.x >= slotsBox.x && b.x + b.w <= slotsBox.x + slotsBox.w + 1, 'card inside the slots grid');
+  }
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+      assert.equal(overlap, false, `slot cards ${i} and ${j} must not overlap`);
+    }
+  }
+});

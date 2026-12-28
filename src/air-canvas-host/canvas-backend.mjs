@@ -152,6 +152,19 @@
 //   then belongs to the host; a host that stores raw writes (NaN, 2, -1)
 //   is a host-fidelity divergence (pinned by M1048), not something the
 //   plain wrapper may silently fix without changing its contract.
+// - Texture-source unwrap injection (M1192): options.installGlSourceUnwrap /
+//   options.unwrapTextureSourceInstaller, when a function, is invoked as
+//   installer(gl, api) for every WebGL2 context this backend vends to game
+//   code (shared passthrough, isolated provider, isolated probe early-return,
+//   and host-backing fallback mint) before the context is returned/cached.
+//   air-canvas-host deliberately does not import air-web-boot/gl-sources.mjs
+//   (inverted layering); boot injects the real installer, which resolves
+//   virtual canvas sources via api.getHostCanvas. Without the option the
+//   backend behaves exactly as before (no wrapping, no crash). Installer
+//   failures never block context acquisition (fail-soft; counted in
+//   getStats().glSourceUnwrapInstallErrors). The `api` argument is the
+//   backend's own public api object, so getHostCanvas /
+//   getOrCreateHostCanvas are always available to the installer.
 // - WebGL2 context identity (M988): only the designated primary/screen
 //   canvas (screenCanvas option/env, or host.getScreenCanvas()) — or, with
 //   no designator, a connected canvas / first live binding — receives the
@@ -1892,6 +1905,19 @@ export function createCanvasBackend(options = {}) {
   const enhanceContext = opts.enhanceContext === true;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
+  // M1192: texture-source unwrap installer injected by the boot layer (DI;
+  // air-canvas-host must not import air-web-boot). Optional; absent = no-op.
+  const glSourceUnwrapInstaller = typeof opts.installGlSourceUnwrap === 'function'
+    ? opts.installGlSourceUnwrap
+    : (typeof opts.unwrapTextureSourceInstaller === 'function'
+      ? opts.unwrapTextureSourceInstaller
+      : (env && typeof env.installGlSourceUnwrap === 'function'
+        ? env.installGlSourceUnwrap
+        : (opts.host && typeof opts.host.installGlSourceUnwrap === 'function'
+          ? opts.host.installGlSourceUnwrap
+          : (opts.platform && typeof opts.platform.installGlSourceUnwrap === 'function'
+            ? opts.platform.installGlSourceUnwrap
+            : null))));
 
   const records = new WeakMap();
   const allRecords = new Set();
@@ -1913,6 +1939,9 @@ export function createCanvasBackend(options = {}) {
   let enhancedMeasureTextCalls = 0;
   let errors = 0;
   let disposed = false;
+  let glSourceUnwrapInstallAttempts = 0;
+  let glSourceUnwrapInstallErrors = 0;
+  let glSourceUnwrapInstalledContexts = 0;
 
   function assertUsable(operation) {
     if (disposed) {
@@ -2278,6 +2307,23 @@ export function createCanvasBackend(options = {}) {
     return !hasLiveWebGL2Binding();
   }
 
+  // M1192: run the injected texture-source unwrap installer (if any) on a
+  // context this backend is about to vend to game code. Fail-soft: a
+  // throwing installer never blocks acquisition (consistent with the
+  // backend's non-strict error policy). `api` is assigned before any
+  // getContext call can run, so the installer always receives the full
+  // public api (getHostCanvas / getOrCreateHostCanvas).
+  function installGlSourceUnwrapOnContext(gl) {
+    if (!glSourceUnwrapInstaller || !gl || !isObjectLike(gl)) return;
+    glSourceUnwrapInstallAttempts += 1;
+    try {
+      const result = glSourceUnwrapInstaller(gl, api);
+      if (result && result.installed === true) glSourceUnwrapInstalledContexts += 1;
+    } catch {
+      glSourceUnwrapInstallErrors += 1;
+    }
+  }
+
   function acquireIsolatedWebGL2(rec, element, attrs) {
     if (typeof isolateWebGL2 === 'function') {
       return isolateWebGL2(element, attrs) || null;
@@ -2334,6 +2380,7 @@ export function createCanvasBackend(options = {}) {
         probeGl = null;
       }
       if (probeGl && !isContextLostGl(probeGl)) {
+        installGlSourceUnwrapOnContext(probeGl);
         rec.webgl2Context = probeGl;
         rec.webgl2Isolated = true;
         webgl2IsolatedContexts += 1;
@@ -2377,6 +2424,7 @@ export function createCanvasBackend(options = {}) {
       webgl2Recoveries += 1;
       gl = null;
     }
+    if (gl) installGlSourceUnwrapOnContext(gl);
     rec.webgl2Context = gl;
     rec.webgl2Isolated = isolated && !!gl;
     if (gl) {
@@ -2863,6 +2911,9 @@ export function createCanvasBackend(options = {}) {
       webgl2Passthroughs,
       webgl2IsolatedContexts,
       webgl2Recoveries,
+      glSourceUnwrapInstallAttempts,
+      glSourceUnwrapInstallErrors,
+      glSourceUnwrapInstalledContexts,
       unsupportedKindRequests,
       enhancedMeasureTextCalls,
       // P2-4: effective flag — true when this backend asked for enhancement

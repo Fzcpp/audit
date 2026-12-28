@@ -170,6 +170,7 @@ import {
   evaluateCalc,
   expandShorthand,
   isShorthand,
+  parseLength,
   resolveVars,
   shorthandLonghands,
 } from '../air-style/values.mjs';
@@ -482,6 +483,111 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       return normalizeTextOverflow(inner);
     }
     return undefined;
+  }
+
+  // M1166: decompose math lengths (`min()`/`max()`/`clamp()`/`calc()`)
+  // on the box-size/inset properties. The resolver folds those against
+  // the viewport width, which overflows narrower containing blocks
+  // (clash `.screen-panel > * { width: min(1180px, 100%) }` pushed the
+  // deck rail and pills off-viewport). Forward the raw expression plus
+  // a linear branch decomposition; air-layout folds it against the
+  // containing block.
+  function splitMathArgs(inner) {
+    const args = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      else if (ch === ',' && depth === 0) {
+        args.push(inner.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    args.push(inner.slice(start).trim());
+    return args.filter((a) => a !== '');
+  }
+
+  function decomposeMathLength(raw, node, viewport) {
+    if (typeof raw !== 'string') return null;
+    const text = raw.trim();
+    if (!text) return null;
+    const m = /^(min|max|clamp|calc)\s*\(/i.exec(text);
+    if (!m) return null;
+    const type = m[1].toLowerCase();
+    const ctx = calcContextForNode(node, viewport);
+    const evalExpr = (expr, percentBase) => {
+      try {
+        const res = evaluateCalc(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
+        return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
+      } catch (_mathEvalError) {
+        return null;
+      }
+    };
+    let branches = null;
+    if (type !== 'calc') {
+      const open = text.indexOf('(');
+      let depth = 0;
+      let close = -1;
+      for (let i = open; i < text.length; i += 1) {
+        if (text[i] === '(') depth += 1;
+        else if (text[i] === ')') {
+          depth -= 1;
+          if (depth === 0) { close = i; break; }
+        }
+      }
+      if (close > open) {
+        const args = splitMathArgs(text.slice(open + 1, close));
+        const expected = type === 'clamp' ? 3 : 2;
+        if (args.length === expected) {
+          branches = [];
+          for (const arg of args) {
+            const b0 = evalExpr(arg, 0);
+            const b100 = evalExpr(arg, 100);
+            const b200 = evalExpr(arg, 200);
+            if (b0 === null || b100 === null) { branches = null; break; }
+            const pct = b100 - b0;
+            if (b200 !== null && Math.abs(b200 - (b0 + 2 * pct)) > 1e-6) { branches = null; break; }
+            branches.push({ pct, px: b0 });
+          }
+        }
+      }
+    }
+    const v0 = evalExpr(text, 0);
+    if (v0 === null && !branches) return null;
+    const out = { type, expression: text };
+    if (branches) out.branches = branches;
+    if (v0 !== null) out.px = v0;
+    if (type === 'calc' && branches === null) {
+      const v100 = evalExpr(text, 100);
+      const v200 = evalExpr(text, 200);
+      if (v100 !== null && v200 !== null && v0 !== null) {
+        const pct = v100 - v0;
+        if (Math.abs(v200 - (v0 + 2 * pct)) <= 1e-6) out.pct = pct;
+      }
+    }
+    return out;
+  }
+
+  function mathLengthDecompsFor(node, viewport) {
+    if (!hasResolver || !node || typeof node !== 'object') return undefined;
+    const vp = resolveViewport(viewport);
+    try {
+      const effective = sideEffectiveFor(node, vp);
+      if (!effective || typeof effective.get !== 'function') return undefined;
+      const out = {};
+      let found = false;
+      for (const prop of ['width', 'height', 'left', 'right', 'top', 'bottom']) {
+        const raw = effective.get(prop);
+        if (typeof raw !== 'string') continue;
+        const d = decomposeMathLength(raw, node, vp);
+        if (d) { out[prop] = d; found = true; }
+      }
+      return found ? out : undefined;
+    } catch (_mathLengthError) {
+      return undefined;
+    }
   }
 
   function textOverflowFor(node, viewport) {
@@ -2164,6 +2270,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   if (hasResolver && (typeof resolver.getFlexOrder === 'function' || typeof resolver._lookupSideEntry === 'function')) {
     hooks.getFlexOrder = flexOrderFor;
   }
+  // M1166: math-length decompositions for `min()`/`max()`/`clamp()`
+  // width/height/inset declarations. The resolver folds those against
+  // the viewport width, which overflows narrower containing blocks
+  // (clash `.screen-panel > * { width: min(1180px, 100%) }` pushed the
+  // deck rail off-viewport). Forward a per-node decomposition keyed by
+  // node identity; air-layout folds it against the containing block.
+  if (hasResolver && (typeof resolver._lookupSideEntry === 'function' || typeof resolver.resolveNode === 'function')) {
+    hooks.getMathLengthDecomps = (node, viewport) => mathLengthDecompsFor(node, viewport);
+  }
   // M1057: computed text-layout options. Same gating as the other
   // side-channel hooks, plus `resolveNode` (the StyleRecord slots
   // alone can answer) and `getBoxExtras` (font-style / word-break /
@@ -2283,6 +2398,13 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && typeof user.getTextStyle !== 'function'
   ) {
     call.getTextStyle = (node) => hooks.getTextStyle(node, viewport);
+  }
+  if (typeof hooks.getMathLengthDecomps === 'function'
+    && typeof call.getMathLengthDecomps !== 'function'
+    && typeof user.getMathLengthDecomps !== 'function'
+    && call.mathLengthDecomps === undefined
+    && user.mathLengthDecomps === undefined) {
+    call.getMathLengthDecomps = (node) => hooks.getMathLengthDecomps(node, viewport);
   }
   if (typeof call.getGridStyle !== 'function' && typeof user.getGridStyle !== 'function') {
     call.getGridStyle = (node) => hooks.getGridStyle(node, viewport);

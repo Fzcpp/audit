@@ -313,6 +313,7 @@ import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import {
   TEXT_OVERFLOW_CLIP,
   TEXT_OVERFLOW_ELLIPSIS,
+  evaluateCalc,
   parseTextOverflow,
   textOverflowFromEnum,
 } from '../air-style/values.mjs';
@@ -350,6 +351,7 @@ export const LAYOUT_SPEC = Object.freeze({
   textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame on untrimmed extents, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
+  mathLengthVia: 'StyleRecord WIDTH/HEIGHT/MIN/MAX/LEFT/TOP/RIGHT/BOTTOM f32 slot carrying a { type: min|max|clamp, pct, px, cap, min } decomposition object (cssText bridge, M1166): resolved in resolveLength against the containing block (null base = auto)',
   replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling; M841 inline <svg> viewBox/authored-attr intrinsic size and ratio)',
 });
 
@@ -1046,6 +1048,171 @@ function readLen(rec, unitKey) {
   return { u: readStyleU32(rec, base), v: readStyleF32(rec, base + 1) };
 }
 
+// M1166: hosts that need `min()`/`max()`/`clamp()` lengths in the
+// width/height/min/max/inset slots attach a decomposition object to
+// the record itself under a well-known key. It is read verbatim here
+// (fail-soft) so resolveLength can fold it against the containing
+// block; the plain numeric slots written by the resolver stay
+// untouched for every other reader.
+const MATH_LENGTH_KEY = '__airMathLengths';
+
+function mathLengthDecompOfRecord(env, node) {
+  try {
+    const cache = env && env.mathDecompCache;
+    if (cache && typeof cache.get === 'function' && node && typeof node === 'object') {
+      if (cache.has(node)) return cache.get(node);
+    }
+    let resolved = null;
+    const table = env && env.mathLengthDecomps;
+    if (table && typeof table === 'object') {
+      if (typeof table.get === 'function') {
+        const hit = table.get(node);
+        if (hit && typeof hit === 'object') resolved = hit;
+      } else if (!Array.isArray(table) && !ArrayBuffer.isView(table)) {
+        const hit = table[node];
+        if (hit && typeof hit === 'object') resolved = hit;
+      }
+    }
+    if (!resolved && table && typeof table === 'function') {
+      const hit = table(node);
+      if (hit && typeof hit === 'object') resolved = hit;
+    }
+    if (!resolved && env && typeof env.getMathLengthDecomps === 'function') {
+      const hit = env.getMathLengthDecomps(node);
+      if (hit && typeof hit === 'object') resolved = hit;
+    }
+    if (resolved) {
+      if (cache && typeof cache.set === 'function' && node && typeof node === 'object') cache.set(node, resolved);
+      return resolved;
+    }
+    const record = env && typeof env.getStyle === 'function' ? env.getStyle(node) : null;
+    if (record && typeof record === 'object') {
+      const attached = record[MATH_LENGTH_KEY];
+      if (attached && typeof attached === 'object') return attached;
+    }
+  } catch (_mathLengthError) {
+    return null;
+  }
+  return null;
+}
+
+function hasMathLengthDecomp(env, node) {
+  return mathLengthDecompOfRecord(env, node) !== null;
+}
+
+// M1166: fold one decomposed math length (`min(1180px, 100%)` etc.)
+// against a containing-block base. Returns null when the declaration
+// carries a percentage term and the base is indefinite (cyclic
+// percentage -> auto), mirroring resolveLength's PCT rule. Plain
+// `calc()`/`min()` expressions without any percentage term resolve
+// through evaluateCalc with the same contexts the resolver used.
+function resolveMathDecomp(decomp, base, S, vp, rootFontSize) {
+  if (!decomp || typeof decomp !== 'object') return null;
+  const type = typeof decomp.type === 'string' ? decomp.type.toLowerCase() : '';
+  const branchValue = (b) => {
+    if (!b || typeof b !== 'object') return null;
+    const pct = Number.isFinite(b.pct) ? b.pct : null;
+    const px = Number.isFinite(b.px) ? b.px : 0;
+    if (pct !== null && pct !== 0) {
+      if (base == null) return null;
+      return (base * pct) / 100 + px;
+    }
+    const expression = typeof b.expression === 'string' ? b.expression : '';
+    if (expression) {
+      try {
+        const fs = S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
+        const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+        const res = evaluateCalc(expression, {
+          parentFontSize: fs,
+          rootFontSize: remBase,
+          viewport: vp || undefined,
+          percentBase: base == null ? 0 : base,
+        });
+        if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+      } catch (_mathEvalError) {
+        return null;
+      }
+      return null;
+    }
+    return px;
+  };
+  if (Array.isArray(decomp.branches) && decomp.branches.length > 0) {
+    const values = decomp.branches.map(branchValue);
+    if (values.some((v) => v === null)) {
+      // A percentage branch against an indefinite base stays auto
+      // (cyclic percentage), matching the PCT slot rule.
+      if (base == null) return null;
+      return null;
+    }
+    if (type === 'min') return Math.min(...values);
+    if (type === 'max') return Math.max(...values);
+    if (type === 'clamp' && values.length === 3) {
+      return Math.min(Math.max(values[1], values[0]), values[2]);
+    }
+    return values[0];
+  }
+  const pct = Number.isFinite(decomp.pct) ? decomp.pct : null;
+  const px = Number.isFinite(decomp.px) ? decomp.px : null;
+  const cap = Number.isFinite(decomp.cap) ? decomp.cap : null;
+  const lo = Number.isFinite(decomp.min) ? decomp.min : null;
+  if (pct !== null && pct !== 0) {
+    if (base == null) return null;
+    let out = (base * pct) / 100 + (px || 0);
+    if (type === 'max') { if (cap !== null) out = Math.max(out, cap); return out; }
+    if (type === 'clamp') {
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null) out = Math.min(out, cap);
+    return out;
+  }
+  const expression = typeof decomp.expression === 'string' ? decomp.expression : '';
+  if (expression) {
+    try {
+      const fs = S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
+      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+      const res = evaluateCalc(expression, {
+        parentFontSize: fs,
+        rootFontSize: remBase,
+        viewport: vp || undefined,
+        percentBase: base == null ? 0 : base,
+      });
+      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+    } catch (_mathEvalError) {
+      return null;
+    }
+    return null;
+  }
+  if (px !== null) {
+    if (type === 'max' && cap !== null) return Math.max(px, cap);
+    if (type === 'clamp') {
+      let out = px;
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null && type !== 'max') return Math.min(px, cap);
+    return px;
+  }
+  return null;
+}
+
+function mathWidthOf(env, node, cbW, S, vp, rootFontSize) {
+  const decomp = mathLengthDecompOfRecord(env, node);
+  if (!decomp) return null;
+  const widthDecomp = decomp.width || decomp;
+  return resolveMathDecomp(widthDecomp, cbW, S, vp, rootFontSize);
+}
+
+function mathHeightOf(env, node, cbH, S, vp, rootFontSize) {
+  const decomp = mathLengthDecompOfRecord(env, node);
+  if (!decomp) return null;
+  const heightDecomp = decomp.height;
+  if (!heightDecomp || typeof heightDecomp !== 'object') return null;
+  return resolveMathDecomp(heightDecomp, cbH, S, vp, rootFontSize);
+}
+
 function readStyleSnapshot(rec) {
   const f = (key) => readStyleF32(rec, STYLE_U32[key]);
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
@@ -1238,6 +1405,38 @@ function resolveLength(len, base, S, vp, rootFontSize) {
   const v = len.v;
   if (!Number.isFinite(v)) return null;
   const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+  // M1166: StyleRecords stamped by the cssText bridge encode
+  // `width: min(1180px, 100%)`-style math lengths as UNIT.PX slots whose
+  // f32 value slot instead carries the { pct, px, cap } decomposition
+  // (a tiny object the contract readers pass through verbatim). Resolve
+  // them here against the containing block: value = min/max/clamp of
+  // (pct% of base + px) terms, capped at `cap` when present. Plain
+  // numbers keep the historical fast path below, and a null base keeps
+  // the cyclic-percentage auto behavior (callers treat null as auto).
+  if (v !== null && typeof v === 'object') {
+    if (base == null) return null;
+    const pctTerm = Number.isFinite(v.pct) ? (base * v.pct) / 100 : 0;
+    const constTerm = Number.isFinite(v.px) ? v.px : 0;
+    let out = pctTerm + constTerm;
+    const cap = Number.isFinite(v.cap) ? v.cap : null;
+    if (cap !== null) {
+      const type = typeof v.type === 'string' ? v.type.toLowerCase() : '';
+      if (type === 'max') out = Math.max(out, cap);
+      else if (type === 'clamp') {
+        const lo = Number.isFinite(v.min) ? v.min : null;
+        if (lo !== null && out < lo) out = lo;
+        if (cap !== null && out > cap) out = cap;
+      } else out = Math.min(out, cap);
+      return out;
+    }
+    const type = typeof v.type === 'string' ? v.type.toLowerCase() : '';
+    if (type === 'max') return out;
+    if (type === 'clamp') {
+      const lo = Number.isFinite(v.min) ? v.min : null;
+      return lo !== null && out < lo ? lo : out;
+    }
+    return out;
+  }
   switch (len.u) {
     case UNIT.PX: return v;
     case UNIT.PCT: return base == null ? null : (base * v) / 100;
@@ -1252,14 +1451,26 @@ function resolveLength(len, base, S, vp, rootFontSize) {
   }
 }
 
+function mathLengthDecompOf(len) {
+  if (!len || typeof len !== 'object') return null;
+  const v = len.v;
+  if (v === null || typeof v !== 'object') return null;
+  return v;
+}
+
+function isPercentageMathLength(len) {
+  const d = mathLengthDecompOf(len);
+  return !!d && Number.isFinite(d.pct) && d.pct !== 0;
+}
+
 function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize, intrinsicPct = false) {
   const pad = E.padH + E.borH;
   // M605: during intrinsic sizing a percentage min-width acts as 0 and a
   // percentage max-width as none (CSS Sizing §5.2 cyclic percentages),
   // instead of resolving against the outer containing block. Definite-CB
   // placement keeps resolving percentages normally.
-  const minV = intrinsicPct && S.minW && S.minW.u === UNIT.PCT ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
-  const maxV = intrinsicPct && S.maxW && S.maxW.u === UNIT.PCT ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
+  const minV = intrinsicPct && S.minW && (S.minW.u === UNIT.PCT || isPercentageMathLength(S.minW)) ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
+  const maxV = intrinsicPct && S.maxW && (S.maxW.u === UNIT.PCT || isPercentageMathLength(S.maxW)) ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
   let out = borderW;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -2726,7 +2937,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   // Percentages likewise behave as auto during intrinsic sizing (CSS Sizing
   // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
   // M740: empty inline with definite width keeps it intrinsically too (see
   // emptyInlineDeclaredBorderW note); non-empty inline keeps the ignore rule.
   const emptyInlineDeclared = intrinsicInline && !ignoreWidth && !pctWidth
@@ -6680,7 +6891,7 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   // M579: same intrinsic rules as preferredBorderWCore — inline (non-blockified)
   // ignores width/min/max; percentages behave as auto during intrinsic sizing.
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
   // M740: empty inline keeps its definite declared width in min-content too.
   const emptyInlineDeclared = intrinsicInline && !pctWidth
     ? emptyInlineDeclaredBorderW(env, node, S, cbW)
@@ -7078,6 +7289,15 @@ function layoutElement(env, node, S, input) {
     insetR = resolveLength(S.right, cbW, S, vp, remBase);
     insetT = resolveLength(S.top, cbH, S, vp, remBase);
     insetB = resolveLength(S.bottom, cbH, S, vp, remBase);
+    if (insetL == null || insetR == null || insetT == null || insetB == null) {
+      const insetDecomp = mathLengthDecompOfRecord(env, node);
+      if (insetDecomp) {
+        if (insetL == null && insetDecomp.left) insetL = resolveMathDecomp(insetDecomp.left, cbW, S, vp, remBase);
+        if (insetR == null && insetDecomp.right) insetR = resolveMathDecomp(insetDecomp.right, cbW, S, vp, remBase);
+        if (insetT == null && insetDecomp.top) insetT = resolveMathDecomp(insetDecomp.top, cbH, S, vp, remBase);
+        if (insetB == null && insetDecomp.bottom) insetB = resolveMathDecomp(insetDecomp.bottom, cbH, S, vp, remBase);
+      }
+    }
   }
 
   // ---- width ----
@@ -7087,7 +7307,11 @@ function layoutElement(env, node, S, input) {
     borderW = input.forcedBorderW;
     widthDefinite = true;
   } else if (!ignoreBoxProps) {
-    const specW = resolveLength(S.width, cbW, S, vp, remBase);
+    let specW = resolveLength(S.width, cbW, S, vp, remBase);
+    {
+      const mathW = mathWidthOf(env, node, cbW, S, vp, remBase);
+      if (mathW != null) specW = mathW;
+    }
     if (specW != null) {
       borderW = isBorderBox ? specW : specW + padH;
       widthDefinite = true;
@@ -7184,7 +7408,11 @@ function layoutElement(env, node, S, input) {
     // stays ignoreBoxProps for non-empty inline boxes (M579). Empty sized
     // inline boxes get their height via forcedBorderH from the inline-run
     // placement (computeInlineItemBorderH), which takes precedence above.
-    const specH = resolveLength(S.height, cbH, S, vp, remBase);
+    let specH = resolveLength(S.height, cbH, S, vp, remBase);
+    {
+      const mathH = mathHeightOf(env, node, cbH, S, vp, remBase);
+      if (mathH != null) specH = mathH;
+    }
     if (specH != null) {
       borderH = isBorderBox ? specH : specH + padV;
       heightDefinite = true;
@@ -7277,10 +7505,19 @@ function layoutElement(env, node, S, input) {
 
   // ---- relative offset ----
   if (S.position === POSITION.RELATIVE) {
-    const rl = resolveLength(S.left, cbW, S, vp, remBase);
-    const rr = resolveLength(S.right, cbW, S, vp, remBase);
-    const rt = resolveLength(S.top, cbH, S, vp, remBase);
-    const rb = resolveLength(S.bottom, cbH, S, vp, remBase);
+    let rl = resolveLength(S.left, cbW, S, vp, remBase);
+    let rr = resolveLength(S.right, cbW, S, vp, remBase);
+    let rt = resolveLength(S.top, cbH, S, vp, remBase);
+    let rb = resolveLength(S.bottom, cbH, S, vp, remBase);
+    if (rl == null || rr == null || rt == null || rb == null) {
+      const relDecomp = mathLengthDecompOfRecord(env, node);
+      if (relDecomp) {
+        if (rl == null && relDecomp.left) rl = resolveMathDecomp(relDecomp.left, cbW, S, vp, remBase);
+        if (rr == null && relDecomp.right) rr = resolveMathDecomp(relDecomp.right, cbW, S, vp, remBase);
+        if (rt == null && relDecomp.top) rt = resolveMathDecomp(relDecomp.top, cbH, S, vp, remBase);
+        if (rb == null && relDecomp.bottom) rb = resolveMathDecomp(relDecomp.bottom, cbH, S, vp, remBase);
+      }
+    }
     if (rl != null) x += rl;
     else if (rr != null) x -= rr;
     if (rt != null) y += rt;
@@ -7643,6 +7880,11 @@ function resolveRootFontSize(env, rootNode, opts) {
 function performLayout(env, rootNode, options) {
   const opts = options && typeof options === 'object' ? options : {};
   const vp = enforceViewport(opts.viewport);
+  env.mathLengthDecomps = typeof opts.mathLengthDecomps === 'function' || (opts.mathLengthDecomps && typeof opts.mathLengthDecomps === 'object')
+    ? opts.mathLengthDecomps
+    : null;
+  env.getMathLengthDecomps = typeof opts.getMathLengthDecomps === 'function' ? opts.getMathLengthDecomps : null;
+  env.mathDecompCache = new Map();
   if (!rootNode || typeof rootNode !== 'object') {
     throw new TypeError('layoutTree requires a root node object');
   }
@@ -7787,6 +8029,8 @@ export function createJsLayout(options = {}) {
     defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
     defaultGetTableStyle: typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null,
     defaultGetTableSpan: typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null,
+    defaultGetMathLengthDecomps: typeof opts.getMathLengthDecomps === 'function' ? opts.getMathLengthDecomps : null,
+    defaultMathLengthDecomps: opts.mathLengthDecomps !== undefined ? opts.mathLengthDecomps : null,
     defaultSideTables: opts.sideTables !== undefined ? opts.sideTables : null,
     defaultGetSideTables: typeof opts.getSideTables === 'function' ? opts.getSideTables : null,
   };
@@ -7807,6 +8051,8 @@ export function createJsLayout(options = {}) {
     env.getFlexOrder = typeof callOpts.getFlexOrder === 'function' ? callOpts.getFlexOrder : baseEnv.defaultGetFlexOrder;
     env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
     env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
+    env.getMathLengthDecomps = typeof callOpts.getMathLengthDecomps === 'function' ? callOpts.getMathLengthDecomps : baseEnv.defaultGetMathLengthDecomps;
+    if (callOpts.mathLengthDecomps !== undefined) env.mathLengthDecomps = callOpts.mathLengthDecomps; else if (baseEnv.defaultMathLengthDecomps !== null) env.mathLengthDecomps = baseEnv.defaultMathLengthDecomps;
     const mergedOpts = Object.assign({}, callOpts);
     // M922: per-call side tables win over engine-level defaults.
     if (callOpts.sideTables === undefined && typeof callOpts.getSideTables !== 'function') {
@@ -7833,6 +8079,12 @@ export function createJsLayout(options = {}) {
     }
     if (mergedOpts.textOverflow === undefined && baseEnv.defaultTextOverflow !== undefined) {
       mergedOpts.textOverflow = baseEnv.defaultTextOverflow;
+    }
+    if (typeof mergedOpts.getMathLengthDecomps !== 'function' && typeof mergedOpts.mathLengthDecomps !== 'function' && baseEnv.defaultGetMathLengthDecomps) {
+      mergedOpts.getMathLengthDecomps = baseEnv.defaultGetMathLengthDecomps;
+    }
+    if (mergedOpts.mathLengthDecomps === undefined && baseEnv.defaultMathLengthDecomps !== null) {
+      mergedOpts.mathLengthDecomps = baseEnv.defaultMathLengthDecomps;
     }
     if (typeof mergedOpts.getAspectRatio !== 'function' && baseEnv.defaultGetAspectRatio) {
       mergedOpts.getAspectRatio = baseEnv.defaultGetAspectRatio;

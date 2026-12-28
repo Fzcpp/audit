@@ -25,6 +25,28 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+function safeRead(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeVisibleByteOffset(value, bpe) {
+  if (value === undefined) return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  const step = bpe && Number.isFinite(bpe) && bpe > 0 ? bpe : 2;
+  return Math.floor(n / step) * step;
+}
+
+function sanitizeVisibleBaseInstance(value, fallback) {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
+}
+
 function normalizePoolTarget(targetInput, slotByteOffsetInPool, maxBytes, explicitPoolByteOffset, constructorOptions = {}) {
   if (targetInput == null) throw new TypeError('L1TextSlotPacker: target pool is required');
   let f32 = null;
@@ -41,8 +63,9 @@ function normalizePoolTarget(targetInput, slotByteOffsetInPool, maxBytes, explic
       ? targetInput
       : new Float32Array(targetInput.buffer, targetInput.byteOffset, Math.floor(targetInput.byteLength / 4));
   } else if (typeof targetInput === 'object') {
-    const inner = targetInput.f32 || targetInput.targetF32 || (targetInput.views && targetInput.views.f32)
-      || (targetInput.target && targetInput.target.f32);
+    const inner = safeRead(targetInput, 'f32') || safeRead(targetInput, 'targetF32')
+      || (safeRead(targetInput, 'views') && safeRead(safeRead(targetInput, 'views'), 'f32'))
+      || (safeRead(targetInput, 'target') && safeRead(safeRead(targetInput, 'target'), 'f32'));
     if (inner instanceof ArrayBuffer) {
       f32 = new Float32Array(inner);
     } else if (inner && ArrayBuffer.isView(inner)) {
@@ -54,15 +77,22 @@ function normalizePoolTarget(targetInput, slotByteOffsetInPool, maxBytes, explic
     } else if (targetInput.buffer && targetInput.byteLength !== undefined) {
       f32 = new Float32Array(targetInput.buffer, targetInput.byteOffset || 0, Math.floor(targetInput.byteLength / 4));
     }
-    if (poolByteOffset === undefined && targetInput.poolByteOffset !== undefined) poolByteOffset = Number(targetInput.poolByteOffset);
-    if (poolByteOffset === undefined && targetInput.viewByteOffset !== undefined) poolByteOffset = Number(targetInput.viewByteOffset);
-    const fromTarget = targetInput.visibleU16 || (targetInput.views && targetInput.views.u16) || targetInput.visible
-      || (targetInput.target && (targetInput.target.visible || (targetInput.target.views && targetInput.target.views.u16)))
+    const targetPool = safeRead(targetInput, 'poolByteOffset');
+    if (poolByteOffset === undefined && targetPool !== undefined) poolByteOffset = Number(targetPool);
+    const targetView = safeRead(targetInput, 'viewByteOffset');
+    if (poolByteOffset === undefined && targetView !== undefined) poolByteOffset = Number(targetView);
+    const viewsObj = safeRead(targetInput, 'views');
+    const nestedTarget = safeRead(targetInput, 'target');
+    const fromTarget = safeRead(targetInput, 'visibleU16') || (viewsObj && safeRead(viewsObj, 'u16')) || safeRead(targetInput, 'visible')
+      || (nestedTarget && (safeRead(nestedTarget, 'visible') || (safeRead(nestedTarget, 'views') && safeRead(safeRead(nestedTarget, 'views'), 'u16'))))
       || null;
     if (fromTarget) visibleU16 = fromTarget;
-    if (visiblePoolByteOffset === undefined && targetInput.visiblePoolByteOffset !== undefined) visiblePoolByteOffset = targetInput.visiblePoolByteOffset;
-    if (visibleStartInstanceIndex === undefined && targetInput.visibleStartInstanceIndex !== undefined) visibleStartInstanceIndex = targetInput.visibleStartInstanceIndex;
-    if (visibleViewByteBase === undefined && targetInput.visibleViewByteBase !== undefined) visibleViewByteBase = targetInput.visibleViewByteBase;
+    const targetVisPool = safeRead(targetInput, 'visiblePoolByteOffset');
+    if (visiblePoolByteOffset === undefined && targetVisPool !== undefined) visiblePoolByteOffset = targetVisPool;
+    const targetVisStart = safeRead(targetInput, 'visibleStartInstanceIndex');
+    if (visibleStartInstanceIndex === undefined && targetVisStart !== undefined) visibleStartInstanceIndex = targetVisStart;
+    const targetVisBase = safeRead(targetInput, 'visibleViewByteBase');
+    if (visibleViewByteBase === undefined && targetVisBase !== undefined) visibleViewByteBase = targetVisBase;
   }
 
   if (!f32) throw new TypeError('L1TextSlotPacker: expected Float32Array, ArrayBuffer or { f32, poolByteOffset } target');
@@ -83,11 +113,12 @@ function normalizePoolTarget(targetInput, slotByteOffsetInPool, maxBytes, explic
     }
   }
 
-  const visPoolByteOffset = visiblePoolByteOffset !== undefined && Number.isFinite(Number(visiblePoolByteOffset)) ? Number(visiblePoolByteOffset) : 0;
   const bpe = visibleU16 ? (visibleU16.BYTES_PER_ELEMENT || 2) : 2;
-  const baseInstance = visibleStartInstanceIndex !== undefined
-    ? Math.round(Number(visibleStartInstanceIndex))
-    : Math.round(visPoolByteOffset / bpe);
+  const visPoolByteOffset = sanitizeVisibleByteOffset(visiblePoolByteOffset, bpe);
+  const baseInstance = sanitizeVisibleBaseInstance(
+    visibleStartInstanceIndex,
+    Math.round(visPoolByteOffset / bpe),
+  );
 
   return {
     target: { f32, poolByteOffset: effectivePoolBase, visible: visibleU16 || undefined, visiblePoolByteOffset: visPoolByteOffset },
@@ -98,16 +129,21 @@ function normalizePoolTarget(targetInput, slotByteOffsetInPool, maxBytes, explic
     visibleU16,
     visiblePoolByteOffset: visPoolByteOffset,
     visibleBaseInstance: baseInstance,
-    visibleViewByteBase: visibleViewByteBase !== undefined ? Number(visibleViewByteBase) : 0,
+    visibleViewByteBase: sanitizeVisibleByteOffset(visibleViewByteBase, bpe),
   };
 }
 
 export class L1TextSlotPacker {
   constructor(options = {}) {
     if (!options || typeof options !== 'object') throw new TypeError('createTextSlotPacker: options object is required');
-    const slotByteOffsetInPool = options.slotByteOffsetInPool !== undefined
-      ? options.slotByteOffsetInPool
-      : (options.slotByteOffset !== undefined ? options.slotByteOffset : 0);
+    let slotByteOffsetInPool;
+    try {
+      slotByteOffsetInPool = options.slotByteOffsetInPool !== undefined
+        ? options.slotByteOffsetInPool
+        : (options.slotByteOffset !== undefined ? options.slotByteOffset : 0);
+    } catch {
+      throw new TypeError('createTextSlotPacker: options object is required');
+    }
     if (!Number.isInteger(slotByteOffsetInPool) || slotByteOffsetInPool < 0) {
       throw new RangeError(`createTextSlotPacker: slotByteOffsetInPool must be a non-negative integer, got ${slotByteOffsetInPool}`);
     }
@@ -117,9 +153,10 @@ export class L1TextSlotPacker {
     this.fixedHeightPx = finiteOr(Number(options.fixedHeightPx), 0);
     this.glyphProvider = options.glyphProvider || options.provider || null;
     const inferredFontSize = finiteOr(Number(options.fontSizePx), 16);
-    this.maxGlyphs = options.maxGlyphs !== undefined
-      ? Math.max(1, Math.floor(Number(options.maxGlyphs)))
-      : (this.fixedWidthPx > 0 ? Math.max(4, Math.ceil(this.fixedWidthPx / Math.max(1, inferredFontSize * 0.5))) : 16);
+    const requestedMaxGlyphs = options.maxGlyphs !== undefined ? Number(options.maxGlyphs) : undefined;
+    this.maxGlyphs = requestedMaxGlyphs !== undefined && Number.isFinite(requestedMaxGlyphs)
+      ? Math.max(0, Math.floor(requestedMaxGlyphs))
+      : (this.fixedWidthPx > 0 ? Math.max(4, Math.ceil(this.fixedWidthPx / Math.max(8, inferredFontSize * 0.5))) : 16);
     this.maxBytes = this.maxGlyphs * TEX_STRIDE;
     this.options = options;
 
@@ -300,8 +337,9 @@ export class L1TextSlotPacker {
     this._visiblePoolByteOffset = resolved.visiblePoolByteOffset;
     this._visibleBaseInstance = resolved.visibleBaseInstance;
     this._visibleViewByteBase = resolved.visibleViewByteBase;
-    if (targetInput && typeof targetInput === 'object' && targetInput.poolByteOffset !== undefined) {
-      this._explicitPoolByteOffset = Number(targetInput.poolByteOffset);
+    const inputPool = safeRead(targetInput, 'poolByteOffset');
+    if (targetInput && typeof targetInput === 'object' && inputPool !== undefined) {
+      this._explicitPoolByteOffset = Number(inputPool);
     } else if (poolByteOffset !== undefined) {
       this._explicitPoolByteOffset = Number(poolByteOffset);
     }
@@ -356,6 +394,11 @@ export class L1TextSlotPacker {
       measureText: 0,
       dirtyRanges: [],
       dirtyByteRanges: [],
+      visibleDirtyRanges: [],
+      visibleDirtyByteRanges: [],
+      visiblePoolDirtyRanges: [],
+      visibleViewByteBase: this._visibleViewByteBase || 0,
+      visiblePoolByteOffset: this._visiblePoolByteOffset || 0,
       count: this._lastCount,
       glyphCount: this._lastCount,
       instanceCount: this._lastCount,
@@ -363,12 +406,13 @@ export class L1TextSlotPacker {
       needsLayout: this._lastStatus.needsLayout,
       tier: this._lastStatus.tier,
       reason: this._lastStatus.overflow || this._lastStatus.needsLayout ? this._lastStatus.reason : 'same-value',
-      visibleDirtyRanges: [],
       byteOffset: this.slotByteOffsetInPool,
       byteLength: 0,
       startByte: this.slotByteOffsetInPool,
       endByte: this.slotByteOffsetInPool,
       visibleU16: this.visibleU16,
+      valuesSnapshot: this._lastValuesSnapshot ? this._lastValuesSnapshot.slice() : new Float32Array(0),
+      pack: this._lastPack || null,
     };
   }
 
@@ -522,11 +566,18 @@ export class L1TextSlotPacker {
     const finalVisibleDirty = visibleDirtyMerged.length > 0
       ? mergeDirtyRanges(visibleDirtyMerged).map(([s, e]) => [s, e])
       : [];
-    const visibleDirtyPoolMerged = mergeDirtyRanges(pack.visiblePoolDirtyRanges || []);
+    let visibleDirtyPoolMerged = mergeDirtyRanges(pack.visiblePoolDirtyRanges || []);
+    if (extraVisibleDirty && extraVisibleDirty.length > 0) {
+      const viewShift = (this._visiblePoolByteOffset || 0) - (this._visibleViewByteBase || 0);
+      const extraPool = extraVisibleDirty.map(([s, e]) => [s + viewShift, e + viewShift]);
+      visibleDirtyPoolMerged = mergeDirtyRanges([...visibleDirtyPoolMerged, ...extraPool]);
+    }
 
     this._hasValue = true;
     this._lastText = value;
     this._lastSignature = signature;
+    this._lastValuesSnapshot = pack.valuesSnapshot ? pack.valuesSnapshot.slice() : null;
+    this._lastPack = pack;
     this._lastCount = effectiveCount;
     this._lastStatus = {
       overflow,
@@ -589,7 +640,10 @@ export class L1TextSlotPacker {
 
   updateViaSlotOps(text, optionsOrTarget) {
     const res = this.update(text, optionsOrTarget);
-    if (!res.changed) return res;
+    if (!res.changed) {
+      this.lastSlotOpsDirtyRanges = [];
+      return res;
+    }
 
     const poolBase = this.target ? (this.target.poolByteOffset || 0) : (this._targetViewPoolByteOffset || 0);
     const viewByteStart = this.slotByteOffsetInPool - poolBase;

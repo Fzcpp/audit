@@ -40,6 +40,21 @@ export { AUDIT_STATUS_OK, AUDIT_STATUS_RESYNC, AUDIT_STATUS_PROTOCOL_ERROR };
 export const DEFAULT_OWN_TREE_KEY_PREFIX = 'own:l2:';
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 
+function safeCoordNumber(value) {
+  try {
+    return typeof value === 'bigint' ? NaN : Number(value);
+  } catch {
+    return NaN;
+  }
+}
+
+function safeCoordFinite(value, fallback) {
+  const raw = safeCoordNumber(value);
+  if (!Number.isFinite(raw)) return fallback;
+  const rounded = Math.fround(raw === 0 ? 0 : raw);
+  return Number.isFinite(rounded) ? rounded : fallback;
+}
+
 function isRuntimeHandle(value) {
   return Boolean(value && typeof value === 'object' && value.store && Number.isInteger(value.slotId));
 }
@@ -470,9 +485,13 @@ export function createOwnKernelLayoutBridge(options = {}) {
     if (ref === undefined || ref === null) return null;
     let key = ref;
     if (typeof ref === 'object') {
-      if (ref.instanceId !== undefined) key = ref.instanceId;
-      else if (ref.treeKey !== undefined) key = ref.treeKey;
-      else if (ref.id !== undefined) key = ref.id;
+      try {
+        if (ref.instanceId !== undefined) key = ref.instanceId;
+        else if (ref.treeKey !== undefined) key = ref.treeKey;
+        else if (ref.id !== undefined) key = ref.id;
+      } catch {
+        return null;
+      }
     }
     if (instances.has(key) && !instances.get(key).detached) return instances.get(key);
     if (treeKeyToInstanceId.has(key)) {
@@ -488,8 +507,13 @@ export function createOwnKernelLayoutBridge(options = {}) {
   function requireEntry(ref) {
     const entry = resolveEntry(ref);
     if (!entry || entry.detached) {
-      const id = ref && typeof ref === 'object' ? (ref.instanceId ?? ref.treeKey ?? ref.id) : ref;
-      throw new Error(`own-l2 bridge: unknown or detached instanceId/treeKey ${String(id)}`);
+      let id = ref;
+      if (ref && typeof ref === 'object') {
+        try { id = ref.instanceId ?? ref.treeKey ?? ref.id; } catch { id = '[unreadable ref]'; }
+      }
+      let label;
+      try { label = String(id); } catch { label = '[unprintable id]'; }
+      throw new Error(`own-l2 bridge: unknown or detached instanceId/treeKey ${label}`);
     }
     return entry;
   }
@@ -1484,7 +1508,15 @@ export function createOwnKernelLayoutBridge(options = {}) {
         if (spec.remount === true || spec.allowReplace === true) bridge.detach(instanceId);
         else {
           const existing = instances.get(instanceId);
-          return {
+          // The reused result must describe the live instance. Spreading a
+          // possibly-detached `lastMountSummary` snapshot first (before the
+          // live-field overrides below) can leak stale nodeCount/boxCount/
+          // soa/rects from the original mount when the model has since
+          // changed shape via deltas. Rebuild the live fields explicitly so
+          // `kind: 'reused'` results stay coherent with current geometry.
+          const isExplicitDifferentTreeKey = spec.treeKey !== undefined && spec.treeKey !== null && spec.treeKey !== ''
+            && spec.treeKey !== existing.treeKey;
+          const reusedResult = {
             ...existing.lastMountSummary,
             reused: true,
             kind: 'reused',
@@ -1492,7 +1524,18 @@ export function createOwnKernelLayoutBridge(options = {}) {
             instanceId,
             treeKey: existing.treeKey,
             sessionId: existing.sessionId,
+            nodeCount: existing.nodeIds.length,
+            nodeIds: existing.nodeIds.slice(),
+            soa: existing.soa || null,
+            boxesSoA: existing.soa || null,
+            boxCount: existing.soa ? existing.soa.boxCount || 0 : 0,
+            ...geometryArrays(existing),
           };
+          if (isExplicitDifferentTreeKey) {
+            reusedResult.conflictingTreeKey = true;
+            reusedResult.desiredTreeKey = spec.treeKey;
+          }
+          return reusedResult;
         }
       }
 
@@ -1542,8 +1585,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
         committedViewport: vp,
         originX: Number.isFinite(originX) ? Math.fround(originX) : 0,
         originY: Number.isFinite(originY) ? Math.fround(originY) : 0,
-        scrollX: Math.fround(Number(spec.scrollX ?? originObj.scrollX ?? 0) || 0),
-        scrollY: Math.fround(Number(spec.scrollY ?? originObj.scrollY ?? 0) || 0),
+        scrollX: safeCoordFinite(spec.scrollX ?? originObj.scrollX ?? 0, 0),
+        scrollY: safeCoordFinite(spec.scrollY ?? originObj.scrollY ?? 0, 0),
         cbW: spec.cbW !== undefined ? Number(spec.cbW) : vp.width,
         cbH: spec.cbH !== undefined ? Number(spec.cbH) : vp.height,
         transforms: spec.transforms || null,
@@ -1558,8 +1601,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
           screenRects: new Float32Array(initialCount * 4),
           originX: Number.isFinite(originX) ? Math.fround(originX) : 0,
           originY: Number.isFinite(originY) ? Math.fround(originY) : 0,
-          scrollX: Math.fround(Number(spec.scrollX ?? originObj.scrollX ?? 0) || 0),
-          scrollY: Math.fround(Number(spec.scrollY ?? originObj.scrollY ?? 0) || 0),
+          scrollX: safeCoordFinite(spec.scrollX ?? originObj.scrollX ?? 0, 0),
+          scrollY: safeCoordFinite(spec.scrollY ?? originObj.scrollY ?? 0, 0),
           transformMode: 'none',
           nonAxisAlignedNodes: [],
           frameStamp: 0,
@@ -2255,17 +2298,21 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     setOrigin(instanceId, x, y, options2 = {}) {
       const entry = requireEntry(instanceId);
-      const nextX = Math.fround(Number(x));
-      const nextY = Math.fround(Number(y));
+      const opts2 = isPlainObject(options2) ? options2 : {};
+      const rawNextX = safeCoordNumber(x);
+      const rawNextY = safeCoordNumber(y);
+      if (!Number.isFinite(rawNextX) || !Number.isFinite(rawNextY)) throw new TypeError('bridge.setOrigin: x, y must be finite');
+      const nextX = Math.fround(rawNextX === 0 ? 0 : rawNextX);
+      const nextY = Math.fround(rawNextY === 0 ? 0 : rawNextY);
       if (!Number.isFinite(nextX) || !Number.isFinite(nextY)) throw new TypeError('bridge.setOrigin: x, y must be finite');
       entry.originX = nextX;
       entry.originY = nextY;
-      if (options2.scrollX !== undefined) entry.scrollX = Math.fround(Number(options2.scrollX));
-      if (options2.scrollY !== undefined) entry.scrollY = Math.fround(Number(options2.scrollY));
+      if (opts2.scrollX !== undefined) entry.scrollX = safeCoordFinite(opts2.scrollX, entry.scrollX);
+      if (opts2.scrollY !== undefined) entry.scrollY = safeCoordFinite(opts2.scrollY, entry.scrollY);
       metrics.g0Translations += 1;
-      if (bridge.scheduler && bridge.scheduler.records.has(entry.instanceId) && !options2.skipScheduler) {
+      if (bridge.scheduler && bridge.scheduler.records && bridge.scheduler.records.has(entry.instanceId) && !opts2.skipScheduler) {
         bridge.scheduler.setOrigin(entry.instanceId, nextX, nextY);
-        if (options2.flush !== false) bridge.scheduler.flush('origin-change');
+        if (opts2.flush !== false) bridge.scheduler.flush('origin-change');
       }
       bridge.syncGeometryStore(entry);
       if (bridge.geometryStore) bridge.geometryStore.updateOrigin(entry.instanceId, nextX, nextY, entry.scrollX, entry.scrollY);
@@ -2279,8 +2326,10 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     setScrollOffset(instanceId, scrollX, scrollY) {
       const entry = requireEntry(instanceId);
-      entry.scrollX = Math.fround(Number(scrollX) || 0);
-      entry.scrollY = Math.fround(Number(scrollY) || 0);
+      const nextScrollX = safeCoordNumber(scrollX);
+      const nextScrollY = safeCoordNumber(scrollY);
+      entry.scrollX = Number.isFinite(nextScrollX) ? Math.fround(nextScrollX === 0 ? 0 : nextScrollX) : 0;
+      entry.scrollY = Number.isFinite(nextScrollY) ? Math.fround(nextScrollY === 0 ? 0 : nextScrollY) : 0;
       bridge.syncGeometryStore(entry);
       if (bridge.geometryStore) bridge.geometryStore.updateOrigin(entry.instanceId, entry.originX, entry.originY, entry.scrollX, entry.scrollY);
       if (entry.schedulerRecord) writeSchedulerAbsolute(entry);
@@ -2289,6 +2338,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     getRelativeRect(instanceId, localIndex = 0) {
       const entry = requireEntry(instanceId);
+      if (!Number.isInteger(localIndex) || localIndex < 0) {
+        throw new RangeError(`getRelativeRect: localIndex must be a non-negative integer, got ${String(localIndex)}`);
+      }
       bridge.syncGeometryStore(entry);
       const rel = entry.geometryTable.relativeRects;
       const b = localIndex * 4;
@@ -2298,7 +2350,10 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     getRect(instanceId, localIndex = 0) {
       const entry = requireEntry(instanceId);
-      if (bridge.scheduler && bridge.scheduler.records.has(entry.instanceId)) {
+      if (!Number.isInteger(localIndex) || localIndex < 0) {
+        throw new RangeError(`getRect: localIndex must be a non-negative integer, got ${String(localIndex)}`);
+      }
+      if (bridge.scheduler && bridge.scheduler.records && typeof bridge.scheduler.records.has === 'function' && bridge.scheduler.records.has(entry.instanceId)) {
         if (entry.schedulerRecord && (entry.scrollX !== 0 || entry.scrollY !== 0)) {
           bridge.syncGeometryStore(entry);
           writeSchedulerAbsolute(entry);
@@ -2354,7 +2409,11 @@ export function createOwnKernelLayoutBridge(options = {}) {
     },
 
     hasTree(treeKey) {
-      return Boolean(resolveEntry(treeKey)) || directTreeEntries.has(treeKey) || sessionHasTreeSafe(session, treeKey);
+      try {
+        return Boolean(resolveEntry(treeKey)) || directTreeEntries.has(treeKey) || sessionHasTreeSafe(session, treeKey);
+      } catch {
+        return false;
+      }
     },
 
     sessionInfo(ref) {

@@ -61,20 +61,96 @@ export const STYLE_FIELD_KEYS = Object.freeze(["display","position","boxSizing",
 export const STYLE_FIELD_COUNT = STYLE_FIELD_KEYS.length;
 const STYLE_FIELD_INDEX = new Map(STYLE_FIELD_KEYS.map((key, index) => [key, index]));
 
-function normalizeOffsetAndOptions(byteOffsetOrOptions, optionsOrLength) {
+function describeValue(value) {
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return '-0';
+    return String(value);
+  }
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  return typeof value;
+}
+
+function isArrayLikeOffsetObject(obj) {
+  // Arrays and other index-bearing objects ([5], {0: 0}, typed arrays) are
+  // not offset descriptors: their byteOffset would come from an index,
+  // not a field.
+  try {
+    return Array.isArray(obj) || Object.prototype.hasOwnProperty.call(obj, '0');
+  } catch {
+    return false;
+  }
+}
+
+function readOwnOnce(obj, key, label) {
+  // Single read of an own property; inherited members (Object.prototype,
+  // Array.prototype indices, Date methods, ...) never satisfy a contract
+  // field, and a throwing getter surfaces as a RangeError naming the field.
+  if (isArrayLikeOffsetObject(obj)) {
+    throw new RangeError(`${label}: invalid byte offset ${describeValue(obj)} (expected options object with byteOffset field)`);
+  }
+  try {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return undefined;
+    return obj[key];
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new RangeError(`${label}: invalid option field ${key}: getter threw (${reason})`);
+  }
+}
+
+function normalizeOffsetAndOptions(byteOffsetOrOptions, optionsOrLength, label) {
   if (byteOffsetOrOptions && typeof byteOffsetOrOptions === 'object') {
     const opts = byteOffsetOrOptions;
     return {
-      byteOffset: opts.byteOffset === undefined ? 0 : opts.byteOffset,
-      byteLength: opts.byteLength,
+      byteOffsetLabel: label,
+      byteOffset: readOwnOnce(opts, 'byteOffset', label),
+      byteLength: readOwnOnce(opts, 'byteLength', label),
       options: opts,
     };
   }
-  if (typeof optionsOrLength === 'number') {
-    return { byteOffset: byteOffsetOrOptions || 0, byteLength: optionsOrLength, options: {} };
+  if (typeof optionsOrLength === 'number' || typeof optionsOrLength === 'bigint') {
+    return { byteOffsetLabel: label, byteOffset: byteOffsetOrOptions, byteLength: optionsOrLength, options: {} };
   }
   const options = optionsOrLength || {};
-  return { byteOffset: byteOffsetOrOptions || 0, byteLength: options.byteLength, options };
+  return { byteOffsetLabel: label, byteOffset: byteOffsetOrOptions, byteLength: readOwnOnce(options, 'byteLength'), options };
+}
+
+function resolveByteOffset(norm, label) {
+  const byteOffset = norm.byteOffset;
+  if (byteOffset === undefined) return 0;
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0) {
+    throw new RangeError(`${label}: invalid byte offset ${describeValue(byteOffset)}`);
+  }
+  return byteOffset === 0 ? 0 : byteOffset;
+}
+
+function resolveByteLength(rawByteLength, sourceLength, start, label) {
+  if (rawByteLength === undefined) return sourceLength - start;
+  if (!Number.isSafeInteger(rawByteLength) || rawByteLength < 0) {
+    throw new RangeError(`${label}: invalid byte length ${describeValue(rawByteLength)}`);
+  }
+  return rawByteLength === 0 ? 0 : rawByteLength;
+}
+
+function readOptionField(options, key, label, describe) {
+  // Single read of an own option field. Undefined means absent; anything
+  // else must pass the field's own contract check before any use.
+  let raw;
+  try {
+    if (!Object.prototype.hasOwnProperty.call(options, key)) return undefined;
+    raw = options[key];
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new RangeError(`${label}: invalid option ${key}: getter threw (${reason})`);
+  }
+  if (raw === undefined) return undefined;
+  const result = describe(raw);
+  if (!result.ok) {
+    throw new RangeError(`${label}: invalid option ${key} ${describeValue(raw)} (${result.reason})`);
+  }
+  return result.value;
 }
 
 function readStrictUtf8(reader, label) {
@@ -115,15 +191,20 @@ function readTaggedValue(reader) {
 }
 
 export function validateLk2Header(source, byteOffset = 0, options = {}) {
-  const norm = normalizeOffsetAndOptions(byteOffset, options);
-  const opts = norm.options;
-  const start = norm.byteOffset;
+  const label = 'validateLk2Header';
+  const norm = normalizeOffsetAndOptions(byteOffset, options, label);
+  const start = resolveByteOffset(norm, label);
   const allBytes = asUint8Array(source);
-  const length = norm.byteLength === undefined ? allBytes.byteLength - start : norm.byteLength;
+  const length = resolveByteLength(norm.byteLength, allBytes.byteLength, start, label);
   if (length < LK2_HEADER_FIXED_SIZE) {
     throw new RangeError(`validateLk2Header: out of bounds, buffer shorter than 24-byte header (length=${length})`);
   }
-  checkRange(allBytes, start, length, 'validateLk2Header');
+  checkRange(allBytes, start, length, label);
+  const requireFiniteViewport = readOptionField(norm.options, 'requireFiniteViewport', label, (raw) => (
+    typeof raw === 'boolean'
+      ? { ok: true, value: raw }
+      : { ok: false, reason: 'expected boolean' }
+  ));
   const frame = allBytes.subarray(start, start + length);
   const reader = new ByteReader(frame);
 
@@ -142,7 +223,7 @@ export function validateLk2Header(source, byteOffset = 0, options = {}) {
   const width = reader.f32();
   const height = reader.f32();
   const dpr = reader.f32();
-  if (opts.requireFiniteViewport && (!Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(dpr))) {
+  if (requireFiniteViewport && (!Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(dpr))) {
     throw new Error('validateLk2Header: viewport values must be finite');
   }
   const treeKey = readStrictUtf8(reader, 'tree_key');
@@ -179,12 +260,17 @@ export function isValidLk2Header(source, byteOffset = 0, options = {}) {
 }
 
 export function validateTypedStyleRecord(source, byteOffset = 0, options = {}) {
-  const norm = normalizeOffsetAndOptions(byteOffset, options);
-  const opts = norm.options;
-  const start = norm.byteOffset;
+  const label = 'validateTypedStyleRecord';
+  const norm = normalizeOffsetAndOptions(byteOffset, options, label);
+  const start = resolveByteOffset(norm, label);
+  const expectedFontMetricsId = readOptionField(norm.options, 'expectedFontMetricsId', label, (raw) => (
+    Number.isSafeInteger(raw) && raw >= 0 && raw <= 0xffffffff
+      ? { ok: true, value: raw === 0 ? 0 : raw }
+      : { ok: false, reason: 'expected u32 integer' }
+  ));
   const allBytes = asUint8Array(source);
-  const length = norm.byteLength === undefined ? allBytes.byteLength - start : norm.byteLength;
-  checkRange(allBytes, start, length, 'validateTypedStyleRecord');
+  const length = resolveByteLength(norm.byteLength, allBytes.byteLength, start, label);
+  checkRange(allBytes, start, length, label);
   const slice = allBytes.subarray(start, start + length);
   const reader = new ByteReader(slice);
 
@@ -226,8 +312,8 @@ export function validateTypedStyleRecord(source, byteOffset = 0, options = {}) {
   if (!isEmpty && fontMetricsId === 0) {
     throw new Error('validateTypedStyleRecord: non-empty style has font_metrics_id 0');
   }
-  if (opts.expectedFontMetricsId !== undefined && fontMetricsId !== opts.expectedFontMetricsId) {
-    throw new Error(`validateTypedStyleRecord: font_metrics_id ${fontMetricsId} != expected ${opts.expectedFontMetricsId}`);
+  if (expectedFontMetricsId !== undefined && fontMetricsId !== expectedFontMetricsId) {
+    throw new Error(`validateTypedStyleRecord: font_metrics_id ${fontMetricsId} != expected ${expectedFontMetricsId}`);
   }
 
   return {
@@ -255,24 +341,73 @@ export function isValidTypedStyleRecord(source, byteOffset = 0, options = {}) {
   }
 }
 
+function entryField(entry, keys, label) {
+  // First alias whose value is not undefined, read exactly once. A throwing
+  // getter fails the whole patch before any byte is written.
+  for (const key of keys) {
+    let raw;
+    try {
+      const has = Object.prototype.hasOwnProperty.call(entry, key);
+      raw = has ? entry[key] : undefined;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new RangeError(`patchNodeIds: ${label} field ${key}: getter threw (${reason})`);
+    }
+    if (raw !== undefined) return raw;
+  }
+  return undefined;
+}
+
+function entryHasField(entry, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(entry, key);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new RangeError(`patchNodeIds: field ${key}: getter threw (${reason})`);
+  }
+}
+
+const NODE_ID_OFFSET_KEYS = ['nodeIdOffset', 'nodeIdByteOffset', 'idOffset', 'nodeOffset', 'nodeIdSlot', 'nodeSlot', 'slotOffset'];
+const PARENT_ID_OFFSET_KEYS = ['parentIdOffset', 'parentIdByteOffset', 'parentOffset', 'parentByteOffset', 'parentIdSlot', 'parentSlot'];
+const LOCAL_INDEX_KEYS = ['localIndex', 'localId', 'localNodeIndex'];
+const LOCAL_PARENT_KEYS = ['localParentIndex', 'localParent', 'parentLocalIndex'];
+
 export function patchNodeIds(templateBytes, nodeBaseId, slots) {
   const bytes = asUint8Array(templateBytes);
-  if (!Number.isInteger(nodeBaseId) || nodeBaseId < 1 || nodeBaseId >= ROOT_SENTINEL) {
-    throw new RangeError(`patchNodeIds: nodeBaseId must be an integer in [1, ${ROOT_SENTINEL - 1}], got ${nodeBaseId}`);
+  if (!Number.isSafeInteger(nodeBaseId) || nodeBaseId < 1 || nodeBaseId >= ROOT_SENTINEL) {
+    throw new RangeError(`patchNodeIds: nodeBaseId must be an integer in [1, ${ROOT_SENTINEL - 1}], got ${describeValue(nodeBaseId)}`);
   }
   let list;
-  if (slots && typeof slots[Symbol.iterator] === 'function') list = Array.from(slots);
-  else if (slots && typeof slots === 'object') list = Object.values(slots);
-  else throw new TypeError('patchNodeIds: slots must be an array/iterable or offset descriptor map');
+  if (typeof slots === 'string' || slots === null || slots === undefined) {
+    throw new TypeError('patchNodeIds: slots must be an array/iterable or offset descriptor map');
+  }
+  let slotsIterator;
+  try {
+    slotsIterator = typeof slots === 'object' || typeof slots === 'function' ? slots[Symbol.iterator] : undefined;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new RangeError(`patchNodeIds: slots[Symbol.iterator]: getter threw (${reason})`);
+  }
+  if (typeof slotsIterator === 'function') list = Array.from(slots);
+  else if (slots && typeof slots === 'object') {
+    try {
+      list = Object.values(slots);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new RangeError(`patchNodeIds: slots descriptor map: getter threw (${reason})`);
+    }
+  } else throw new TypeError('patchNodeIds: slots must be an array/iterable or offset descriptor map');
   const planned = [];
   const intervals = [];
   let prevLocalIndex = -1;
 
   const checkSlotOffset = (offset, label) => {
-    if (!Number.isInteger(offset) || offset < 0 || offset + VARINT_SLOT_BYTES > bytes.byteLength) {
-      throw new RangeError(`patchNodeIds: ${label} ${offset} out of bounds for 5-byte slot (byteLength=${bytes.byteLength})`);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + VARINT_SLOT_BYTES > bytes.byteLength) {
+      throw new RangeError(`patchNodeIds: ${label} ${describeValue(offset)} out of bounds for 5-byte slot (byteLength=${bytes.byteLength})`);
     }
-    intervals.push([offset, offset + VARINT_SLOT_BYTES]);
+    const normalized = offset === 0 ? 0 : offset;
+    intervals.push([normalized, normalized + VARINT_SLOT_BYTES]);
+    return normalized;
   };
 
   for (let i = 0; i < list.length; i += 1) {
@@ -284,10 +419,10 @@ export function patchNodeIds(templateBytes, nodeBaseId, slots) {
 
     const localIndexRaw = isNumberEntry
       ? i
-      : (entry.localIndex !== undefined ? entry.localIndex : (entry.localId !== undefined ? entry.localId : entry.localNodeIndex));
+      : entryField(entry, LOCAL_INDEX_KEYS, `slots[${i}]`);
     const localIndex = localIndexRaw === undefined ? i : localIndexRaw;
-    if (!Number.isInteger(localIndex) || localIndex < 0) {
-      throw new RangeError(`patchNodeIds: slots[${i}] localIndex must be a non-negative integer, got ${localIndex}`);
+    if (!Number.isSafeInteger(localIndex) || localIndex < 0) {
+      throw new RangeError(`patchNodeIds: slots[${i}] localIndex must be a non-negative integer, got ${describeValue(localIndex)}`);
     }
     if (i > 0 && localIndex <= prevLocalIndex) {
       throw new Error(`patchNodeIds: Insert ids must be strictly increasing (localIndex ${localIndex} after ${prevLocalIndex} at slots[${i}])`);
@@ -299,44 +434,44 @@ export function patchNodeIds(templateBytes, nodeBaseId, slots) {
       throw new Error(`patchNodeIds: computed node id ${id} is invalid or hits sentinel 0xFFFFFFFF`);
     }
 
-    const nodeIdOffset = isNumberEntry
+    const nodeIdRaw = isNumberEntry
       ? entry
-      : (entry.nodeIdOffset !== undefined ? entry.nodeIdOffset
-        : (entry.nodeIdByteOffset !== undefined ? entry.nodeIdByteOffset
-          : (entry.idOffset !== undefined ? entry.idOffset
-            : (entry.nodeOffset !== undefined ? entry.nodeOffset
-              : (entry.nodeIdSlot !== undefined ? entry.nodeIdSlot
-                : (entry.nodeSlot !== undefined ? entry.nodeSlot : entry.slotOffset))))));
-    if (nodeIdOffset === undefined) throw new Error(`patchNodeIds: slots[${i}] missing nodeIdOffset`);
-    checkSlotOffset(nodeIdOffset, `slots[${i}].nodeIdOffset`);
+      : entryField(entry, NODE_ID_OFFSET_KEYS, `slots[${i}]`);
+    if (nodeIdRaw === undefined) throw new Error(`patchNodeIds: slots[${i}] missing nodeIdOffset`);
+    const nodeIdOffset = checkSlotOffset(nodeIdRaw, `slots[${i}].nodeIdOffset`);
     planned.push({ offset: nodeIdOffset, value: id, kind: 'nodeId', localIndex });
 
     let localParentRaw;
     let hasLocalParentKey = false;
     if (!isNumberEntry) {
-      if ('localParentIndex' in entry) { localParentRaw = entry.localParentIndex; hasLocalParentKey = true; }
-      else if ('localParent' in entry) { localParentRaw = entry.localParent; hasLocalParentKey = true; }
-      else if ('parentLocalIndex' in entry) { localParentRaw = entry.parentLocalIndex; hasLocalParentKey = true; }
+      for (const key of LOCAL_PARENT_KEYS) {
+        if (entryHasField(entry, key)) {
+          localParentRaw = entryField(entry, [key], `slots[${i}]`);
+          hasLocalParentKey = true;
+          break;
+        }
+      }
     }
-    const parentIdOffset = isNumberEntry
+    const parentIdOffsetRaw = isNumberEntry
       ? undefined
-      : (entry.parentIdOffset !== undefined ? entry.parentIdOffset
-        : (entry.parentIdByteOffset !== undefined ? entry.parentIdByteOffset
-          : (entry.parentOffset !== undefined ? entry.parentOffset
-            : (entry.parentByteOffset !== undefined ? entry.parentByteOffset
-              : (entry.parentIdSlot !== undefined ? entry.parentIdSlot : entry.parentSlot)))));
-    const explicitRoot = !isNumberEntry && (entry.isRoot === true || entry.root === true || localParentRaw === null || localParentRaw === -1);
+      : entryField(entry, PARENT_ID_OFFSET_KEYS, `slots[${i}]`);
+    let explicitRoot = false;
+    if (!isNumberEntry) {
+      if (entryField(entry, ['isRoot'], `slots[${i}]`) === true) explicitRoot = true;
+      else if (entryField(entry, ['root'], `slots[${i}]`) === true) explicitRoot = true;
+      else if (localParentRaw === null || localParentRaw === -1) explicitRoot = true;
+    }
 
     if (explicitRoot) {
-      if (parentIdOffset !== undefined && parentIdOffset !== null) {
-        checkSlotOffset(parentIdOffset, `slots[${i}].parentIdOffset`);
+      if (parentIdOffsetRaw !== undefined && parentIdOffsetRaw !== null) {
+        const parentIdOffset = checkSlotOffset(parentIdOffsetRaw, `slots[${i}].parentIdOffset`);
         planned.push({ offset: parentIdOffset, value: ROOT_SENTINEL, kind: 'rootParent', localIndex });
       }
       continue;
     }
 
     if (!hasLocalParentKey || localParentRaw === undefined) {
-      if (parentIdOffset !== undefined && parentIdOffset !== null) {
+      if (parentIdOffsetRaw !== undefined && parentIdOffsetRaw !== null) {
         throw new Error(`patchNodeIds: slots[${i}] has parentIdOffset but unresolved localParentIndex (pass null explicitly for root)`);
       }
       continue;
@@ -345,8 +480,8 @@ export function patchNodeIds(templateBytes, nodeBaseId, slots) {
     if (localParentRaw === ROOT_SENTINEL) {
       throw new Error(`patchNodeIds: slots[${i}] localParentIndex must not be unfilled sentinel 0xFFFFFFFF (use null for root)`);
     }
-    if (!Number.isInteger(localParentRaw) || localParentRaw < 0) {
-      throw new RangeError(`patchNodeIds: slots[${i}] localParentIndex must be a non-negative integer or null for root, got ${localParentRaw}`);
+    if (!Number.isSafeInteger(localParentRaw) || localParentRaw < 0) {
+      throw new RangeError(`patchNodeIds: slots[${i}] localParentIndex must be a non-negative integer or null for root, got ${describeValue(localParentRaw)}`);
     }
     if (localParentRaw >= localIndex) {
       throw new Error(`patchNodeIds: parent must appear before child at slots[${i}] (localParentIndex ${localParentRaw} >= localIndex ${localIndex})`);
@@ -356,8 +491,8 @@ export function patchNodeIds(templateBytes, nodeBaseId, slots) {
       throw new Error(`patchNodeIds: computed parent id ${parentId} is invalid or hits sentinel 0xFFFFFFFF`);
     }
 
-    if (parentIdOffset !== undefined && parentIdOffset !== null) {
-      checkSlotOffset(parentIdOffset, `slots[${i}].parentIdOffset`);
+    if (parentIdOffsetRaw !== undefined && parentIdOffsetRaw !== null) {
+      const parentIdOffset = checkSlotOffset(parentIdOffsetRaw, `slots[${i}].parentIdOffset`);
       planned.push({ offset: parentIdOffset, value: parentId, kind: 'parentId', localIndex });
     }
   }
@@ -386,18 +521,19 @@ export function patchNodeIds(templateBytes, nodeBaseId, slots) {
 export function patchFrameAndViewport(templateBytes, frameId, w, h, dpr) {
   const bytes = asUint8Array(templateBytes);
   checkRange(bytes, 0, LK2_HEADER_FIXED_SIZE, 'patchFrameAndViewport');
-  if (!Number.isInteger(frameId) || frameId < 0 || frameId > 0xffffffff) {
-    throw new RangeError(`patchFrameAndViewport: frameId must be u32, got ${frameId}`);
+  if (!Number.isSafeInteger(frameId) || frameId < 0 || frameId > 0xffffffff) {
+    throw new RangeError(`patchFrameAndViewport: frameId must be u32, got ${describeValue(frameId)}`);
   }
   const viewportValues = [['w', w], ['h', h], ['dpr', dpr]];
   for (const [name, value] of viewportValues) {
     if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
-      throw new RangeError(`patchFrameAndViewport: viewport ${name} must be a finite f32 value, got ${value}`);
+      throw new RangeError(`patchFrameAndViewport: viewport ${name} must be a finite f32 value, got ${describeValue(value)}`);
     }
   }
+  const normalizedFrameId = frameId === 0 ? 0 : frameId;
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  dv.setUint32(LK2_HEADER_OFFSETS.frameId, frameId, true);
+  dv.setUint32(LK2_HEADER_OFFSETS.frameId, normalizedFrameId, true);
   dv.setFloat32(LK2_HEADER_OFFSETS.viewportWidth, w, true);
   dv.setFloat32(LK2_HEADER_OFFSETS.viewportHeight, h, true);
   dv.setFloat32(LK2_HEADER_OFFSETS.viewportDpr, dpr, true);
