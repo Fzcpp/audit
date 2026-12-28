@@ -6,7 +6,7 @@
 
 - 许可证：**PolyForm Noncommercial 1.0.0**（`PolyForm-Noncommercial-1.0.0`；`LICENSE` 正文与主仓 `lowpoly-game` 的 `LICENSE` 一致）。`package.json` `private: true` 仅防误发 npm，GitHub 仓本身为公开开源仓（ADR-022）。
 - 主开发仓（唯一开发主干）：GitHub [`Fzcpp/audit`](https://github.com/Fzcpp/audit)（`main` 分支受保护，日常开发直接在 `Fzcpp/audit` 的短命分支上 PR 合入 `main`，见 **ADR-027**）。
-- 本机主开发检出：`D:\Projects2027\audit`（干净 `main` 检出，仓库根即 `package.json`/`src/` 所在层级）。**不要**在 `D:\Projects2027\lowpoly-game\audit`（外层总站的 submodule 工作区）做日常开发或提交。
+- 本机唯一 `audit` 工作区（2026-12-29 用户拍板）：`D:\Projects2027\lowpoly-game\audit`（外层总站的**标准 submodule 工作区**，`origin` 指向 `https://github.com/Fzcpp/audit.git`，仓根即 `package.json`/`src/` 所在层级）。日常开发直接在这里从 `origin/main` 切短命分支、commit 并 `git push origin <分支>` 到 `Fzcpp/audit` 走 PR；**禁止**在 `D:\Projects2027\` 顶层再建 `audit`、`audit-inner` 或任何 `audit-*` 目录。
 - 与总站的关系（ADR-027）：外层 `lowpoly-game` `main` 中的 `audit` 是**标准 submodule gitlink**（`160000`），平时只在发布节点由 Chief bump 到 `Fzcpp/audit` 已推送到远端的提交；看板仓为 [`Fzcpp/audit-lab`](https://github.com/Fzcpp/audit-lab)，在总站 `main` 以 `games/audit-lab` 子模块挂载。
 - 锁定 typora 只读对拍 oracle（ADR-021）：commit `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha `c8b2f04`），外部 `layout_kernel.wasm` 仅作只读对拍参照；运行期布局内核收归本仓自有 crate `crates/audit-layout-kernel`。基线判定集锁定口径为 **208 例 / `next=221`**（根仓旧文的 `136` 是历史发布口径）。
 - 锁定清单：[`typora-baseline.json`](typora-baseline.json)。`npm test` 含 `test/smoke.test.mjs` 文档白名单与锚点自检。
@@ -32,7 +32,7 @@
 ## 2. 仓库与分支工作流（ADR-027）
 
 - **唯一开发主干**：`Fzcpp/audit` `main`。分支从 `main` 切（`feat/...`、`fix/...`、`chore/...`、`docs/...`），PR 目标 `main`，必需 CI 三检查 `scope-guard`、`directed-tests`（Node 20，`--test-concurrency=1`）、`kernel-gate`（Rust `cargo test --locked` + wasm release 构建与导出冒烟）全绿后串行合入。
-- **历史分支留档**：旧外层 `lowpoly-game` 的 `tower-base-20261224`（`audit/` 普通文件跟踪缓冲）已退役；`audit-inner` 路径已改名为 `D:\Projects2027\audit`。子树导出镜像脚本 `make-inner-sync-pr.mjs` 停用。
+- **历史分支留档**：旧外层 `lowpoly-game` 的 `tower-base-20261224`（`audit/` 普通文件跟踪缓冲）与未合分支已归档到 GitHub `Fzcpp/audit` 远端 `archive/*` 分支：`archive/tower-base-20261224-audit-subtree`、`archive/feat/flex-automatic-min-main-size-audit-and-f`、`archive/feat/css-block-margin-collapse-and-inline-str`、`archive/feat/backdrop-filter-pass-order-and-no-self-b`、`archive/feat/air-only-18-cell-gameplay-comparison-vs`、`archive/park-old-outer-audit-snapshot`。本地 `audit-inner`、`D:\Projects2027\audit` 独立克隆与 `audit-migration-*` 目录均已清理；子树导出镜像脚本 `make-inner-sync-pr.mjs` 停用。
 - **外层发布节点**：只有用户点名或明确发布节点，由 Chief 在 `lowpoly-game` 把 `audit` gitlink bump 到 `Fzcpp/audit` 远端已存在的提交并走外层 PR（`Build check`：`build` + `audit-visual-gate`）与 `Deploy game hub`。
 
 ## 3. 常用命令与 CI 预检

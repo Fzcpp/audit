@@ -6,8 +6,8 @@
 
 ### 0.1 仓库与目录纪律
 
-- **开发根目录**：`D:/Projects2027/audit`（`Fzcpp/audit` 独立仓，仓根即 `package.json`/`src/`/`test/` 所在目录）。所有代码与测试改动在这里的分支或它的 worktree 里做。
-- **严禁日常写入的目录**：`D:\Projects2027\lowpoly-game\audit`（外层标准 submodule 工作区，仅 Chief 在发布节点 checkout 与 bump gitlink 用）；`typora/` 及各 `typora-wt-*` 只读目录；`games/*` 源码；`D:\Projects2027\audit-inner`（路径已退役不存在）。
+- **开发根目录（2026-12-29 用户拍板）**：`D:/Projects2027/lowpoly-game/audit`（`Fzcpp/audit` 在本机的**唯一工作区**，外层 `lowpoly-game` 的标准 submodule，`origin` 指向 `https://github.com/Fzcpp/audit.git`；仓根即 `package.json`/`src/`/`test/` 所在目录）。日常开发在这里从 `origin/main` 切短命分支编辑、commit，并 `git push origin <分支>` 到 `Fzcpp/audit` 开 PR。
+- **路径与指针纪律**：**禁止**在 `D:\Projects2027` 顶层创建 `audit`、`audit-inner` 或任何 `audit-*` 目录（这些路径均已删除退役）；如需临时 worktree，放在 `lowpoly-game` 的 `verify-output/` 或 `.tower/worktrees/` 下并在任务完成后 `git worktree remove`。日常在子模块内切分支后，外层 `lowpoly-game` 会显示 `M audit`（本地子模块指针移动），非发布节点不得在外层提交夹带它；发布节点在 `lowpoly-game/audit` checkout 到已推送远端提交后，外层 `git add audit` bump gitlink 走外层 PR。`typora/` 及各 `typora-wt-*` 只读目录、`games/*` 源码严禁越界改动。
 - **分支与提交**：从最新 `origin/main` 切 `feat/<slug>`/`fix/<slug>`/`docs/<slug>`/`chore/<slug>`；提交用显式 `git add <path1> <path2>`（禁 `git add -A`/`git commit -a` 于混合工作树，禁提交 `target/`、`out/`、`node_modules/`、字体二进制 `.ttf/.otf/.ttc`）；Conventional Commits；合并走 PR 到 `main`（禁直推受保护 `main`）。
 - **防登录弹窗**：所有访问 GitHub 的 git 子进程必须设 `GIT_TERMINAL_PROMPT=0` 并临时注入认证 extraheader（不改 global git config，不把 token 拼进 URL），REST 用 `Authorization: Bearer` + `User-Agent`；严禁打印 token。
 
@@ -33,7 +33,7 @@ CI 定义见 `.github/workflows/pr-gate.yml`：串行三 job —— `scope-guard
 
 ### 0.3 微信构建与包体检查（当前单栈 AIR1）
 
-- 构建命令（在 `D:/Projects2027/audit` 下执行，**只在纯 Node / 临时目录，不启 Chrome**）：
+- 构建命令（在 `D:/Projects2027/lowpoly-game/audit` 下执行，**只在纯 Node / 临时目录，不启 Chrome**）：
   `node tools/wx-build/build-wx.mjs --synthetic --game audit-smoke --appid <appid或测试号> --out <系统临时或 out/ 专用子目录>`
   - 模式三选一：`--synthetic` / `--ir <file>` / `--templates <dir>`；真实游戏页模板用 `--template-html <file>`（或内联配置）；`--wasm` / `--font` 指定宿主 wasm/字体文件拷入分包；保留目录守卫默认开启，重刷受控产物用 `--force`（明确来源安全时才用）。
   - 产物布局（M1491 单栈）：主包根 `game.js`（ES5 薄 launcher，加载 `audit-engine` 与 `audit-wasm` 普通分包 → prewarm → 各游戏分包并 `bootGame`）；`audit-engine/game.js` 为 CJS 引擎 bundle（`engine-entry.mjs` 入口，`attachGlobalKey` 挂 `GameGlobal`/`globalThis` 文档槽 `__AUDIT_WX_AIR_ENGINE__`，纯 barrel 模块剪枝 + 循环依赖 late-binding + 默认 `minifyWhitespace`）；`audit-wasm/` 放 `audit_layout_kernel.wasm`、`audit_font_shaper.wasm` 与 stub `game.js`；各游戏分包 `games/<id>/` 含 `template.html`、`package.bin`（如模式携带）与字体。
