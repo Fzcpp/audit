@@ -33,6 +33,22 @@
 
 进行中（未合入，不记入上表完成项）：V2LayoutDriver 收尾（sticky/pseudo/clip/FontAsset 接线，worktree `phase-c-rust-v2-driver`）；Phase D 统一 WebGL2 pass 图重写（M1511 语义将被吸收）；Phase C JS 硬切（未开始，JS 仍用 `js-layout.mjs`/`engine.mjs`）。
 
+### 0.1c 2026-12-29 第三波（PR #264–#270）证据对照表
+
+> 基点 `Fzcpp/audit` `main` = `cb7390f63`（PR #270 合入提交）。每行含 PR/merge sha、测试命令的真实数字、产物字节/sha 与诚实边界；bundle 3.85 MiB 目标未改，wasm 历史预算 584,723 B 已无自动测试读取（旧 hygiene 测试不在树中），记失效/待重审，不伪称达标。
+
+| PR / merge sha | 做了什么 | 测试命令与真实数字（分支/合入时实测） | 产物与诚实边界 |
+|---|---|---|---|
+| #264 `70a79dbd` | Phase D 统一 WebGL2 pass 图：删三模式机 `AIR_WEB_BOOT_MODES`/`present-split.mjs`（−6.7k 行含旧测试）/`canvas-backend` 离屏隔离 context 桥；新增 `scene-pass-graph.mjs`；接 `stencil-clip`（65 点/4097 抛错测试）；吸收 M1511 backdrop 语义；composite 错误改 `RenderContractError` | 定向测试全绿（见 PR 记录）；`stencil-clip` 65 点通过、4097 点抛错测试钉死上限 | 残余：`src/air-platform/browser-host.mjs` 的 `getIsolatedWebGL2Context` 死 API 已无生产调用（待 Phase E 清理）；`texture-presenter` 独立 2D quad 程序未并入 texture manager；stencil 深度>7 抛错、FBO mask 溢出层未做；个别防御 catch 保留 |
+| #265 `d51bc3c3` | 修复 #264 引入的 wx bundle 回归：`stencil-clip.mjs`（+33 KB）曾致 4,069,267 B 超 3.85 MiB 目标；renderer 内联紧凑位平面 stencil + 删 batch 死代码 | bundle 纯 Node 构建计数实测 | bundle 回 **4,036,439 B（余 578 B）**，模块 95 loaded / 3 pruned / 92 bundled；**诚实注记：renderer 内联与 `stencil-clip.mjs` 形成临时双份，待后续收敛** |
+| #266 `745dad4f` | V2LayoutDriver（#261 已有 29 `air_layout_*` 导出）补完：sticky 视口求解+输出表、伪盒 specs/输出、FontAsset/FontRun 接线、clip 输出表、rich 输出列 | Rust/Node 定向测试全绿（见 PR 记录） | 导出 29→**59**，wasm 1,036,041 B |
+| #267 `17c08be2` | 补 air-assembly/air-runtime 的 mock GL stencil API；修真实 renderer 空裁剪 bug（零半径/零宽 inset 不再抛 `RenderContractError`，改为 `stencilFunc(NEVER)` 空 draw） | air-assembly **963/963**、air-runtime **716/716** 恢复绿 | 纯 Node 套件证据；空裁剪语义为渲染契约修复，不升级为浏览器像素门结论 |
+| #268 `ea89f23d` | **Phase C 运行时布局硬切**：新增 `src/air-layout/rust-layout.mjs` 适配器（3.5k 行），`air-assembly`/`pseudo-elements`/`air-web-boot`/`wx-air-boot`/`wx-entry` 改用 Rust ABI v2；新 ABI `air_layout_set_side_tables`（AIRS word 流：display override/grid/table）+ 5 类内核修复（grid、混合 inline 多 run 跨行、table display/样式、flex align-content、绝对定位 auto margin）+ table caption 修复 | cargo **602/0**、kernel **114/114**、air-assembly **963/963**、air-runtime **716/716**、air-web-boot **508/508**、air-input **495/495**、air-layout **805/805**、platform-wx **56/56** | 导出 **60**、wasm **1,079,759 B**；**`js-layout.mjs` 退出运行时与 wx bundle**（bundle 4,036,439→**3,938,662 B**，95/3/92）；残余：`js-layout.mjs` 文件仍在磁盘待删、`empty-cells` 不改几何、inline wrapper padding/border 未叠加、`scroll_w/h` 与 `FLAG_ELLIPSIS`/`FLAG_PCT_TRANSFORM` 内核输出 pending、**未跑真实浏览器像素门（另有 agent 在验证）** |
+| #269 `44b73a62` | Phase B StyleRecord v2 完备性：双阴影 combined、grid 双轴 both、flex-basis content/ch/linear、百分比线性 calc、edge+offset、无名 animation、caption-side left/right、百分比 translate、表内 display 降级+`tableStyles`；ASV2 side 表二进制 v1→v2 | style/contracts **1107/1107**、wx bundle/minify **18/18**；同时修复 #268 后 `test/air-style` 两处集成红测 | 仍不可表示：非线性百分比 min/max/clamp、背景三/四值百分比 offset、百分比 border-spacing（返回 null + error）；v1 消费者未切、`STYLE_STRIDE_U32=80` 仍在 |
+| #270 `cb7390f6` | Phase E 首步：删 `audit_abi.rs`（5,111 行）/23 个旧 `audit_*` wasm 导出/AuditSource 双单态化；新增 `fx_hash.rs`；`wx-wasm-loader` profile 改 v2（37/35）、`wx-engine-boot` 预热改 v2（1 合成探针节点，abiVersion 2）；删 15 个旧 v1 test/kernel 文件；`kernel-gate` 冒烟改校验 v2 `air_layout_*` 且禁止 `audit_*`；`kernel/session.mjs` 已无生产 import | cargo **547/0**、kernel **18/18**、platform-wx **387/387**、air-gate **183/183**、air-layout **805/805**、platform **11/11**、air-assembly **963/963** | wasm 1,079,759→**790,070 B（−289,689 B / −26.8%）、导出 60→37**（34 `air_layout_*` + memory + `__data_end`/`__heap_base`）、0 imports，sha256 `2675ba9d14793ef6f012d4157a160a5f31c06b971b4860badacf2ceacf4c2e64`；**诚实披露：790,070 B 仍高于历史预算 584,723 B（205,347 B），但仓库已无自动化测试读取该数字（旧 hygiene 测试不在树中），记历史预算失效/待重审、当前实测 790,070 B 无自动门**；已知范围外遗留 `test/font-authority`、`test/font-shaper-rs`、`test/mountir*`、`test/render-plan-soa`、`test/text-l1`、`test/remote-verify`、`test/m1-gate/m443-boot-prewarm` 与 `tools/m1/formal-window-run.mjs` 仍引用旧 v1/`kernel/session`，随后续 Phase E JS 死代码清理 PR 删除（在途） |
+
+进行中（未合入，不记入上表完成项）：Phase E JS 死代码清扫（删 `js-layout.mjs`/`lk2`/`layout-l2`/`layout-scheduler`/`text-l1`/`font-shaper-rs`/`font-authority`/`text-pack`/`wx-mount-pipeline` 与旧测试、`browser-host.getIsolatedWebGL2Context`）；真实 Chrome Phase C 像素验证（另有 agent 在验证）；预烘焙默认收尾（APR1/模板/FontAsset 默认）未做；3.85 MiB bundle 目标当前通过但余量仅靠 JS 硬切释放（现约 3.94 MB，余 ~98 KB）。
+
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
 | 目标项 | 现状结论 | 原因与已有事实边界 |
@@ -41,7 +57,7 @@
 | M1 冷挂载 ≤20ms / M2 冷切 `frameMs` ≤20–25ms、`wallToSettled` ≤40–50ms | **未通过** | 旧 `mountIR` 原型非独占窗 `syncMs` 23.7ms（DPR1 中位）与 own-rust 远程无效窗 57.8/62.7ms 均 >20ms 且非当前 AIR1 直驱；当前 AIR1 尚无干净窗正式挂载读数 |
 | 高负载 + SwiftShader 下的单格浏览器采集 | **未通过（卡死/超时实录）** | 2026-12-29 高并发 CPU 满载下：AIR clash battle ~26 min 主进程退出（DevTools 端口拒连，孤儿渲染进程自旋，由 Chief 精确清 PID 恢复 Chrome=0）；加固 driver 后 `brick-breaker level-1` canary attempt 1 撞 480s 硬看门狗超时（看门狗与孤儿清理有效 `chromeAfter=0`），attempt 2 被 agent 2h 超时打断。对比参考：原版 clash battle 黄金采集单格 `durationMs=71,587ms`（同样 `windowValid=false`）。解释：软光栅下 JS 布局/DOM shim/全屏 FBO 每帧总开销大 + 负载争抢；非干净硬件 GPU 正式结论 |
 | 18 格对局像素对拍（含 M1485/M1492 等修复后的新结果） | **未完成（M1496 `paused`）** | 旧 M1457 轮参考结果（2026-12-28，当时未含后续修复，`windowValid=false, perfClaim=false`）：完成配对屏 tol24 如 brick-breaker level-1 **1.0692%**、fruit-ninja gameplay **0.9359%**、flippy-knife gameplay **0.9268%**（相位差嫌疑）、random-dice difficulty **4.0356%**、brick-breaker level-select **2.7846%**，crossy gameplay **30.9582%**（3D 世界桥接差异），clash deck 与 sheep board 走 fallback 对（14.95% / 20.23%，非硬门通过）。新修复后的 18 格重测**未产出** |
-| 未合分支上的布局/合成修复（M1511）与在途工作 | **不在 `main`（M1503/M1505 语义已由 PR #262 移植进 Rust 主线；M1511 代码完成、分支自测过，未独立复审）** | M1511 `cf32bc5b`（各分支套件全绿，待 Phase D 吸收）；V2LayoutDriver 收尾与 Phase D 统一 pass 图在途、Phase C JS 硬切未开始。引用 M1511 时必须标「分支自测、未合入 `main`」 |
+| 未合分支上的布局/合成修复（M1511）与在途工作 | **已合入 `main`（M1503/M1505 语义经 #262 进 Rust 并由 #268 硬切；M1511 语义经 #264 Phase D 吸收；V2LayoutDriver 补完见 #266）** | M1511 原分支 `cf32bc5b` 仅历史参考（归档分支 `archive/feat/backdrop-filter-pass-order-and-no-self-b`）；当前在途仅 Phase E JS 死代码清扫与真实 Chrome Phase C 像素验证，不记为完成 |
 | 微信模拟器（L3）与真机（L4）运行 `wx-air-boot` | **未验证（【未证实待验】）** | M1491 只到 L1-static + mock-wx `vm` 层；平台坑清单（`WXWebAssembly` 包路径/iOS Promise 宏任务/JSVM 禁 eval/WebGL2 ≥2.24.0 与 iOS 高性能实例限制）见 `docs/07`，终验待用户主导 |
 
 ---
