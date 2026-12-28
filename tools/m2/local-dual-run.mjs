@@ -187,9 +187,6 @@ export const PENDING_BUNDLE_INJECTION = Object.freeze({
   requiredReadback: Object.freeze(['installed', 'tierCounts', 'fallbackEventsByReason']),
   expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditUnifiedCircuitCoordinator', '__auditOptinInstallError']),
   sourceModules: Object.freeze([
-    'src/opt-in/config.mjs',
-    'src/opt-in/manager.mjs',
-    'src/opt-in/trace.mjs',
     'src/runtime/*',
     'src/dom-bridge/*',
   ]),
