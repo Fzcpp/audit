@@ -2765,9 +2765,7 @@ export class WebGL2InstancedRenderer {
         if (py < y0) y0 = py;
         if (py > y1) y1 = py;
       }
-      if (!(x1 > x0) || !(y1 > y0)) {
-        throw this._clipContractError('clip-path', 'degenerate polygon clip shape', `${x1 - x0}x${y1 - y0}`, null);
-      }
+      if (!(x1 > x0) || !(y1 > y0)) return null;
       // Even-odd fan from an origin strictly outside the polygon: exact inside parity
       // for any closed polygon (concave, clockwise or self-intersecting).
       const ox = x0 - 1;
@@ -2786,8 +2784,11 @@ export class WebGL2InstancedRenderer {
       return { bounds: [x0, y0, x1 - x0, y1 - y0], verts };
     }
     if (kind === CLIP_SHAPE_KIND.INSET) {
+      const rect = [d[b + 4], d[b + 5], d[b + 6], d[b + 7]];
+      // Zero-area inset (clamped rect()/xywh()) is a valid empty clip region.
+      if (rect[2] === 0 || rect[3] === 0) return null;
       return this._insetStencilMask(
-        [d[b + 4], d[b + 5], d[b + 6], d[b + 7]],
+        rect,
         [d[b + 8], d[b + 9], d[b + 10], d[b + 11]],
         [d[b + 12], d[b + 13], d[b + 14], d[b + 15]],
       );
@@ -2795,6 +2796,8 @@ export class WebGL2InstancedRenderer {
     if (kind === CLIP_SHAPE_KIND.CIRCLE || kind === CLIP_SHAPE_KIND.ELLIPSE) {
       const rx = d[b + 6];
       const ry = kind === CLIP_SHAPE_KIND.CIRCLE ? rx : d[b + 7];
+      // Zero-radius circle/ellipse (emptyClipShape) is a valid empty clip region.
+      if (rx === 0 || ry === 0) return null;
       return this._ellipseStencilMask(d[b + 4], d[b + 5], rx, ry);
     }
     throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', kind, null);
@@ -2850,6 +2853,28 @@ export class WebGL2InstancedRenderer {
           throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
         }
         const mask = this._stencilMaskForSlot(clipTableRef, slot);
+        if (!mask) {
+          // Empty clip region: issue the content draw with stencil func NEVER
+          // (no stencil writes, every fragment fails) so the run paints nothing
+          // while the renderer still accounts for the packed instances.
+          const ambient = this._stencilState();
+          try {
+            gl.enable(0x0b90);
+            gl.stencilMask(0);
+            gl.stencilFunc(0x0200, 0, 0xff);
+            gl.stencilOp(0x1e00, 0x1e00, 0x1e00);
+            this._useProgramTracked(program);
+            this._trackInstanceClips(uploadData, first + i, runLen);
+            this._bindInstanceAttribOffsets(first + i);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+            this._recordDrawCall();
+            this._stats.instanceCount += runLen;
+          } finally {
+            this._restoreStencilState(ambient);
+          }
+          i = j;
+          continue;
+        }
         const bit = 1;
         const ambient = this._stencilState();
         try {

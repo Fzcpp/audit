@@ -318,7 +318,14 @@ const WASM = new Uint8Array(readFileSync(
 ));
 
 function createMockGL2() {
-  const state = { draws: [] };
+  const state = {
+    draws: [],
+    enabledCaps: new Set(),
+    colorMask: [true, true, true, true],
+    stencilMask: 0xff,
+    stencilFunc: { func: 0x0207, ref: 0, mask: 0xff },
+    stencilOp: { sfail: 0x1e00, dpfail: 0x1e00, dppass: 0x1e00 },
+  };
   let nextId = 1;
   const makeHandle = (kind) => ({ __mockGlObject: true, kind, id: nextId++ });
   const constants = {
@@ -342,6 +349,9 @@ function createMockGL2() {
     COLOR_WRITEMASK: 0x0c23, BLEND_SRC_RGB: 0x80c9, BLEND_DST_RGB: 0x80c8,
     BLEND_SRC_ALPHA: 0x80cb, BLEND_DST_ALPHA: 0x80ca, BLEND_EQUATION_RGB: 0x8009,
     BLEND_EQUATION_ALPHA: 0x883d, SCISSOR_BOX: 0x0c10,
+    STENCIL_VALUE_MASK: 0x0b93, STENCIL_REF: 0x0b97, STENCIL_FUNC: 0x0b92,
+    STENCIL_FAIL: 0x0b94, STENCIL_PASS_DEPTH_FAIL: 0x0b95, STENCIL_PASS_DEPTH_PASS: 0x0b96,
+    STENCIL_WRITEMASK: 0x0b98, EQUAL: 0x0202, ALWAYS: 0x0207, KEEP: 0x1e00, INVERT: 0x150a, REPLACE: 0x1e01,
     UNPACK_ALIGNMENT: 0x0cf5, UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
     UNPACK_SKIP_PIXELS: 0x9248, UNPACK_SKIP_ROWS: 0x924c,
     FRAMEBUFFER: 0x8d40, DRAW_FRAMEBUFFER: 0x8ca9, READ_FRAMEBUFFER: 0x8ca8,
@@ -392,14 +402,25 @@ function createMockGL2() {
     viewport: () => {},
     clearColor: () => {},
     clear: () => {},
-    enable: () => {},
-    disable: () => {},
-    isEnabled: () => false,
+    enable: (cap) => state.enabledCaps.add(cap),
+    disable: (cap) => state.enabledCaps.delete(cap),
+    isEnabled: (cap) => state.enabledCaps.has(cap),
     blendFunc: () => {},
     blendFuncSeparate: () => {},
     blendEquation: () => {},
     blendEquationSeparate: () => {},
-    colorMask: () => {},
+    colorMask: (r, g, b, a) => {
+      state.colorMask = [Boolean(r), Boolean(g), Boolean(b), Boolean(a)];
+    },
+    stencilMask: (mask) => {
+      state.stencilMask = Number(mask) & 0xff;
+    },
+    stencilFunc: (func, ref, mask) => {
+      state.stencilFunc = { func, ref: Number(ref) & 0xff, mask: Number(mask) & 0xff };
+    },
+    stencilOp: (sfail, dpfail, dppass) => {
+      state.stencilOp = { sfail, dpfail, dppass };
+    },
     scissor: () => {},
     activeTexture: () => {},
     bindTexture: () => {},
@@ -423,7 +444,7 @@ function createMockGL2() {
         case constants.DEPTH_FUNC: return constants.LESS;
         case constants.DEPTH_WRITEMASK: return true;
         case constants.VIEWPORT: return [0, 0, VIEWPORT.width, VIEWPORT.height];
-        case constants.COLOR_WRITEMASK: return [true, true, true, true];
+        case constants.COLOR_WRITEMASK: return state.colorMask.slice();
         case constants.ACTIVE_TEXTURE: return constants.TEXTURE0;
         case constants.MAX_TEXTURE_SIZE: return 4096;
         case constants.UNPACK_ALIGNMENT: return 4;
@@ -431,6 +452,13 @@ function createMockGL2() {
         case constants.UNPACK_PREMULTIPLY_ALPHA_WEBGL: return false;
         case constants.UNPACK_SKIP_PIXELS: return 0;
         case constants.UNPACK_SKIP_ROWS: return 0;
+        case constants.STENCIL_WRITEMASK: return state.stencilMask;
+        case constants.STENCIL_FUNC: return state.stencilFunc.func;
+        case constants.STENCIL_REF: return state.stencilFunc.ref;
+        case constants.STENCIL_VALUE_MASK: return state.stencilFunc.mask;
+        case constants.STENCIL_FAIL: return state.stencilOp.sfail;
+        case constants.STENCIL_PASS_DEPTH_FAIL: return state.stencilOp.dpfail;
+        case constants.STENCIL_PASS_DEPTH_PASS: return state.stencilOp.dppass;
         default: return null;
       }
     },
