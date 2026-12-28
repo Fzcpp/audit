@@ -10,7 +10,11 @@
  *     `buildDocumentFromHtml` parser. `<style>` texts are collected from that
  *     same document in order plus caller `options.cssTexts` and passed to the
  *     runtime assembly (the assembly intentionally does not re-scan a caller
- *     owned document for styles).
+ *     owned document for styles). Phase F: `options.precompiledRules` (APR1
+ *     bytes or decoded table; normalized here, non-APR1 bytes fail closed)
+ *     replaces CSS text collection/compilation entirely, and
+ *     `options.keyframes` injects an explicit keyframes provider alias
+ *     (`keyframesOf`) for the packed `@keyframes` sidecar.
  *   - AirHostPlatform: `createWxAirHost` (13-method contract) is the platform
  *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
  *     resize / font loading / image decoding / package reads all stay behind
@@ -62,6 +66,8 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   FONT_REQUIRED: 'WX_AIR_BOOT_FONT_REQUIRED',
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
   LAYOUT_WASM_FAILED: 'WX_AIR_BOOT_LAYOUT_WASM_FAILED',
+  PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
+  KEYFRAMES_INVALID: 'WX_AIR_BOOT_KEYFRAMES_INVALID',
   ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
   READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
   RUN_SCRIPT_FAILED: 'WX_AIR_BOOT_RUN_SCRIPT_FAILED',
@@ -114,6 +120,7 @@ const FONT_SHAPER_OPTION_KEYS = Object.freeze([
 
 const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'baseUrl',
+  'precompiledRules',
   'layoutOptions',
   'resolverOptions',
   'composite',
@@ -224,6 +231,49 @@ function normalizeCssTexts(raw) {
     out.push(raw[i]);
   }
   return out;
+}
+
+// Phase F precompiled rules normalization (mirrors air-web-boot's option
+// normalizer minus URL fetching: wx reads package bytes directly). Accepts
+// APR1 Uint8Array/ArrayBuffer/ArrayBufferView bytes or a decoded `{ rules }`
+// table object; anything else (and non-APR1 bytes) fails closed before the
+// assembly is created.
+function normalizePrecompiledRulesOption(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (raw instanceof ArrayBuffer) {
+    if (raw.byteLength === 0) {
+      throw new WxAirBootError('createWxAirBoot: options.precompiledRules bytes are empty', WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID);
+    }
+    return new Uint8Array(raw);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) {
+      throw new WxAirBootError('createWxAirBoot: options.precompiledRules bytes are empty', WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID);
+    }
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (isPlainObject(raw) && Array.isArray(raw.rules)) return raw;
+  throw optionError('options.precompiledRules must be APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object { rules }');
+}
+
+function assertApr1ByteHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 16
+    || bytes[0] !== 0x41 || bytes[1] !== 0x50 || bytes[2] !== 0x52 || bytes[3] !== 0x31) {
+    throw new WxAirBootError(
+      'createWxAirBoot: options.precompiledRules bytes are not a valid APR1 table (magic/header check failed)',
+      WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID,
+    );
+  }
+}
+
+// `options.keyframes` injection alias (keyframes sidecar blocks / provider):
+// forwarded as the assembly `keyframesOf` provider (function, Map, array of
+// `{ name, frames }` blocks, or `{ name: frames }` object; same shapes the
+// runtime keyframes lookup accepts).
+function normalizeKeyframesOption(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'function' || Array.isArray(raw) || raw instanceof Map || isPlainObject(raw)) return raw;
+  throw optionError('options.keyframes must be a function, Map, array of keyframe blocks, or { name: frames } object');
 }
 
 function normalizeFaceListFromMap(input, label) {
@@ -370,6 +420,11 @@ export async function createWxAirBoot(options = {}) {
     );
   }
   const extraCssTexts = normalizeCssTexts(options.cssTexts);
+  const precompiledRules = normalizePrecompiledRulesOption(options.precompiledRules);
+  if (precompiledRules !== null && !(isPlainObject(precompiledRules) && Array.isArray(precompiledRules.rules))) {
+    assertApr1ByteHeader(precompiledRules);
+  }
+  const keyframesAlias = normalizeKeyframesOption(options.keyframes);
   const explicitMetricsProvider = resolveMetricsProvider(options);
   const faceSource = options.fontFaces !== undefined ? options.fontFaces : options.faces;
   const faceLabel = options.fontFaces !== undefined ? 'options.fontFaces' : 'options.faces';
@@ -421,7 +476,10 @@ export async function createWxAirBoot(options = {}) {
 
     // 3. CSS: collect in-document <style> texts in order then caller cssTexts (same
     //    ordering the assembly uses for html-built documents; options.doc skips its own scan).
-    const cssTexts = collectStyleTexts(doc, extraCssTexts);
+    //    With precompiled APR1 rules the texts stay uncollected: the assembly
+    //    decodes the rule table and never text-compiles CSS (Phase F fail-closed
+    //    default; text compilation only runs when no precompiled rules are given).
+    const cssTexts = precompiledRules !== null ? [] : collectStyleTexts(doc, extraCssTexts);
 
     // 4. Canonical wx font shaper + metrics provider.
     const familyHint = typeof options.fontFamily === 'string' && options.fontFamily.trim().length > 0
@@ -501,6 +559,10 @@ export async function createWxAirBoot(options = {}) {
     if (resolvedLayoutExports) assemblyOptions.layoutExports = resolvedLayoutExports;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
+    }
+    if (precompiledRules !== null) assemblyOptions.precompiledRules = precompiledRules;
+    if (keyframesAlias !== null && options.keyframesOf === undefined && options.getKeyframes === undefined) {
+      assemblyOptions.keyframesOf = keyframesAlias;
     }
     if (normalizedFaces.length > 0) assemblyOptions.fontFaces = normalizedFaces;
     // No pinned viewport by default: the assembly reads the live host viewport

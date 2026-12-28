@@ -15,6 +15,9 @@
 //   + template.html（烘焙 HTML 文档，与 Web 同一文档树契约；synthetic 构建生成
 //   确定性夹具，或用 --template-html <host.html> 提供；非 synthetic 未提供时
 //   不入包，bootGame fail-closed WX_ENTRY_TEMPLATE_REQUIRED）
+//   + Phase F 预烘焙 rules.apr1（APR1 规则表字节，自动由模板 / --site 站点 /
+//   显式 options.precompiledRules 烘焙）+ keyframes.json（@keyframes 旁路，
+//   保证切到预编译规则后动画不静默丢失；bootGame 缺产物 fail-closed）
 //   + 可选字体资产（--subpackage-font / FontAsset）。
 // - 主包字体（--font / --probe-font minimal -> fonts/*）与探针资产（--wasm/--wasm-out、
 //   --font/--font-out）保留 M288 探针语义；--wasm 可重复：basename 为
@@ -63,9 +66,18 @@ import {
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
+  WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
+  WX_ENTRY_DEFAULT_RULES_PATH,
   WX_ENTRY_DEFAULT_TEMPLATE_PATH,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
+  WX_ENTRY_KEYFRAMES_FORMAT,
 } from '../../src/platform/wx/wx-entry.mjs';
+import {
+  bakeCssTextsToPrecompiledTable,
+  bakeGameSiteRulesSync,
+  scanHtmlCssSources,
+} from '../air-compiler/bake-rules.mjs';
+import { decodePrecompiledRules } from '../air-compiler/precompiled-rules.mjs';
 import {
   AUDIT_WASM_PACKAGE_PATHS,
   LEGACY_TYPORA_WASM_BASENAME,
@@ -96,6 +108,9 @@ export const WX_BUILD_WASM_SUBPACKAGE = Object.freeze({
 export const WX_BUILD_AIR_FONT_FAMILY = WX_ENTRY_DEFAULT_FONT_FAMILY;
 export const WX_BUILD_AIR_FONT_WASM_PATH = WX_ENTRY_DEFAULT_FONT_WASM_PATH;
 export const WX_BUILD_AIR_TEMPLATE_PATH = WX_ENTRY_DEFAULT_TEMPLATE_PATH;
+export const WX_BUILD_AIR_RULES_PATH = WX_ENTRY_DEFAULT_RULES_PATH;
+export const WX_BUILD_AIR_KEYFRAMES_PATH = WX_ENTRY_DEFAULT_KEYFRAMES_PATH;
+export const WX_BUILD_AIR_KEYFRAMES_FORMAT = WX_ENTRY_KEYFRAMES_FORMAT;
 export const WX_BUILD_ENGINE_GLOBAL_KEY = ENGINE_BUNDLE_GLOBAL_KEY;
 export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 
@@ -613,6 +628,182 @@ function resolveTemplateHtmlAsset(options, templates, cwdAbs) {
 // 与主包 --font/--font-out 不同，这里不提供 declared-only 预置模式：
 // games/ 是 build-wx 的已知生成目录（WX_BUILD_KNOWN_GENERATED），每次重建都会
 // 被 clean；要求显式来源可避免预置文件被静默删除且 copiedAssets 永远有来源。
+// Phase F: precompiled APR1 rule table + @keyframes JSON sidecar for each game
+// subpackage (`games/<id>/rules.apr1` + `games/<id>/keyframes.json`). The
+// runtime wx-entry bootGame reads both fail-closed (missing rules never fall
+// back to CSS text compilation; @keyframes must never be silently dropped).
+// Sources, in precedence order:
+//   1. options.siteDir (--site <dir>): static game site baked through
+//      tools/air-compiler/bake-rules.mjs bakeGameSiteRulesSync (inline <style>
+//      + local <link rel=stylesheet> in document order; diagnostics recorded).
+//   2. options.precompiledRules bytes (+ optional options.keyframes blocks):
+//      explicit build-option input, validated with the APR1 decoder.
+//   3. the resolved template HTML: host templateHtmlSource bakes its directory
+//      entry; inline/synthetic HTML bakes its inline <style> texts (external
+//      links require options.siteDir and fail closed otherwise).
+//   4. no template/site/rules -> no artifact (legacy probe-only builds).
+function normalizeSidecarKeyframes(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new WxBuildError('options.keyframes must be an array of { name, frames } blocks', 'WX_BUILD_INVALID_PRECOMPILED_RULES');
+  }
+  const out = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const block = raw[i];
+    if (!block || typeof block !== 'object' || Array.isArray(block)
+      || typeof block.name !== 'string' || !block.name.trim()
+      || !Array.isArray(block.frames) || block.frames.length === 0) {
+      throw new WxBuildError(`options.keyframes[${i}] must be { name, frames: [{ offset, declarations }] }`, 'WX_BUILD_INVALID_PRECOMPILED_RULES');
+    }
+    const frames = block.frames.map((frame, j) => {
+      const valid = frame && typeof frame === 'object' && !Array.isArray(frame)
+        && typeof frame.offset === 'number' && Number.isFinite(frame.offset)
+        && frame.offset >= 0 && frame.offset <= 1
+        && frame.declarations && typeof frame.declarations === 'object' && !Array.isArray(frame.declarations)
+        && Object.keys(frame.declarations).length > 0
+        && Object.keys(frame.declarations).every((prop) => prop.length > 0 && typeof frame.declarations[prop] === 'string');
+      if (!valid) {
+        throw new WxBuildError(`options.keyframes[${i}].frames[${j}] must be { offset: 0..1, declarations: { prop: string } }`, 'WX_BUILD_INVALID_PRECOMPILED_RULES');
+      }
+      return { offset: frame.offset, declarations: { ...frame.declarations } };
+    });
+    out.push({ name: block.name, frames });
+  }
+  return out;
+}
+
+function resolvePrebakedRulesAsset(options, templates, templateHtmlAsset, cwdAbs) {
+  const hasSiteDir = options.siteDir !== undefined && options.siteDir !== null;
+  const hasPrecompiledRules = options.precompiledRules !== undefined && options.precompiledRules !== null;
+  const hasKeyframesOption = options.keyframes !== undefined && options.keyframes !== null;
+  if (hasSiteDir && hasPrecompiledRules) {
+    throw new WxBuildError(
+      'options.siteDir (--site) and options.precompiledRules cannot be combined; use exactly one precompiled-rules source',
+      'WX_BUILD_INVALID_PRECOMPILED_RULES',
+    );
+  }
+  let source = null;
+  let inputPath = null;
+  let baked = null;
+  if (hasSiteDir) {
+    if (typeof options.siteDir !== 'string' || !options.siteDir.trim()) {
+      throw new WxBuildError('options.siteDir (--site) must be a non-empty site directory path', 'WX_BUILD_INVALID_PRECOMPILED_RULES');
+    }
+    const siteAbs = path.resolve(cwdAbs, options.siteDir);
+    try {
+      baked = bakeGameSiteRulesSync({
+        siteDir: siteAbs,
+        entryHtml: typeof options.rulesEntryHtml === 'string' && options.rulesEntryHtml.trim() ? options.rulesEntryHtml.trim() : undefined,
+      });
+    } catch (e) {
+      throw new WxBuildError(
+        `options.siteDir (--site) "${options.siteDir}": failed to bake precompiled rules: ${e && e.message ? e.message : String(e)}`,
+        'WX_BUILD_INVALID_PRECOMPILED_RULES',
+      );
+    }
+    source = `site:${toPosix(path.relative(cwdAbs, baked.siteDir)) || '.'}`;
+    inputPath = baked.entryPath;
+  } else if (hasPrecompiledRules) {
+    const raw = options.precompiledRules;
+    let bytes;
+    if (raw instanceof Uint8Array) bytes = Buffer.from(raw);
+    else if (raw instanceof ArrayBuffer) bytes = Buffer.from(new Uint8Array(raw));
+    else {
+      throw new WxBuildError(
+        'options.precompiledRules must be APR1 Uint8Array/Buffer/ArrayBuffer bytes',
+        'WX_BUILD_INVALID_PRECOMPILED_RULES',
+      );
+    }
+    let table;
+    try {
+      table = decodePrecompiledRules(new Uint8Array(bytes));
+    } catch (e) {
+      throw new WxBuildError(
+        `options.precompiledRules is not a valid APR1 table: ${e && e.message ? e.message : String(e)}`,
+        'WX_BUILD_INVALID_PRECOMPILED_RULES',
+      );
+    }
+    const diagnostics = Array.isArray(table.diagnostics) ? table.diagnostics : [];
+    const keyframes = normalizeSidecarKeyframes(options.keyframes);
+    baked = {
+      bytes: new Uint8Array(bytes),
+      ruleCount: table.rules.length,
+      skippedCount: diagnostics.length,
+      diagnostics,
+      keyframes,
+      sourceCssSha256: null,
+    };
+    source = '(options.precompiledRules)';
+  } else if (templateHtmlAsset) {
+    if (templateHtmlAsset.sourcePath) {
+      const dir = path.dirname(templateHtmlAsset.sourcePath);
+      try {
+        baked = bakeGameSiteRulesSync({ siteDir: dir, entryHtml: path.basename(templateHtmlAsset.sourcePath) });
+      } catch (e) {
+        throw new WxBuildError(
+          `templateHtmlSource "${toPosix(path.relative(cwdAbs, templateHtmlAsset.sourcePath))}": failed to bake precompiled rules: ${e && e.message ? e.message : String(e)}`,
+          'WX_BUILD_INVALID_PRECOMPILED_RULES',
+        );
+      }
+      source = `template:${toPosix(path.relative(cwdAbs, templateHtmlAsset.sourcePath))}`;
+      inputPath = templateHtmlAsset.sourcePath;
+    } else {
+      const html = Buffer.from(templateHtmlAsset.bytes).toString('utf8');
+      const scanned = scanHtmlCssSources(html);
+      const external = scanned.find((entry) => entry.kind === 'external');
+      if (external) {
+        throw new WxBuildError(
+          `inline templateHtml references external stylesheet "${external.href}" that cannot be resolved offline; pass options.siteDir (--site <dir>) so relative stylesheets are baked into rules.apr1`,
+          'WX_BUILD_INVALID_PRECOMPILED_RULES',
+        );
+      }
+      const cssTexts = scanned
+        .filter((entry) => entry.kind === 'inline' && entry.text.trim())
+        .map((entry) => entry.text);
+      baked = bakeCssTextsToPrecompiledTable(cssTexts);
+      source = templateHtmlAsset.source;
+    }
+  } else if (hasKeyframesOption) {
+    throw new WxBuildError(
+      'options.keyframes requires options.precompiledRules, options.siteDir (--site), or a template source to pair with',
+      'WX_BUILD_INVALID_PRECOMPILED_RULES',
+    );
+  } else {
+    return null;
+  }
+  const sourceCssSha256 = baked.sourceCssSha256
+    || (baked.manifest && typeof baked.manifest.sourceCssSha256 === 'string' ? baked.manifest.sourceCssSha256 : null)
+    || null;
+  const keyframes = Array.isArray(baked.keyframes) ? baked.keyframes : [];
+  const keyframesDoc = {
+    format: WX_ENTRY_KEYFRAMES_FORMAT,
+    version: 1,
+    sourceCssSha256,
+    keyframes,
+  };
+  const keyframesBytes = Buffer.from(`${JSON.stringify(keyframesDoc, null, 2)}\n`, 'utf8');
+  const rulesBytes = Buffer.from(baked.bytes);
+  const diagnostics = Array.isArray(baked.diagnostics) ? baked.diagnostics : [];
+  return {
+    format: 'APR1',
+    formatVersion: 1,
+    bytes: rulesBytes,
+    sha256: sha256Hex(rulesBytes),
+    ruleCount: baked.ruleCount,
+    skippedCount: diagnostics.length,
+    diagnosticsCount: diagnostics.length,
+    diagnostics,
+    sourceCssSha256,
+    keyframes,
+    keyframesCount: keyframes.length,
+    keyframesBytes,
+    keyframesSha256: sha256Hex(keyframesBytes),
+    keyframesFormat: WX_ENTRY_KEYFRAMES_FORMAT,
+    source,
+    inputPath,
+  };
+}
+
 function resolveSubpackageFontAsset(options, templates, cwdAbs) {
   const hasPath = options.subpackageFontPath !== undefined && options.subpackageFontPath !== null;
   const hasSource = options.subpackageFontSource !== undefined && options.subpackageFontSource !== null;
@@ -740,12 +931,19 @@ export function launcherGameJs(plan) {
   }
   const templatePaths = {};
   const fontPaths = {};
+  const rulesPaths = {};
+  const keyframesPaths = {};
   for (const t of (plan && plan.templates ? plan.templates : [])) {
     // bootGame templatePath is relative to the subpackage root (games/<id>/).
     if (plan && plan.templateHtmlAsset) templatePaths[t.gameId] = WX_BUILD_AIR_TEMPLATE_PATH;
+    if (plan && plan.prebakedRules) {
+      rulesPaths[t.gameId] = WX_BUILD_AIR_RULES_PATH;
+      keyframesPaths[t.gameId] = WX_BUILD_AIR_KEYFRAMES_PATH;
+    }
     if (plan && typeof plan.fontPath === 'string' && plan.fontPath) fontPaths[t.gameId] = plan.fontPath;
     else if (plan && plan.subpackageFont && plan.subpackageFont.gameId === t.gameId) fontPaths[t.gameId] = plan.subpackageFont.dest;
   }
+  const hasPrebakedRules = Object.keys(rulesPaths).length > 0;
   const subpackageLoadLines = (pad, withAirBoot, withSubpackageFontProbe) => [
     `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
     `${pad}  SUBPACKAGES.forEach(function (name) {`,
@@ -922,6 +1120,10 @@ export function launcherGameJs(plan) {
     '      var bootOptions = {',
     '        templatePath: TEMPLATE_PATHS[name] || null,',
     '        fontPath: FONT_PATHS[name] || null,',
+    ...(hasPrebakedRules ? [
+      '        precompiledRulesPath: RULES_PATHS[name] || null,',
+      '        keyframesPath: KEYFRAMES_PATHS[name] || null,',
+    ] : []),
     '        fontFamily: AIR_FONT_FAMILY,',
     '        fontWasmPackagePath: AIR_FONT_WASM_PATH',
     '      };',
@@ -1089,6 +1291,10 @@ export function launcherGameJs(plan) {
       '  var AIR_BOOT_CONTROLLER = null;',
       '  var SCREEN_CANVAS = null;',
       `  var TEMPLATE_PATHS = ${JSON.stringify(templatePaths)};`,
+      ...(hasPrebakedRules ? [
+        `  var RULES_PATHS = ${JSON.stringify(rulesPaths)};`,
+        `  var KEYFRAMES_PATHS = ${JSON.stringify(keyframesPaths)};`,
+      ] : []),
       `  var FONT_PATHS = ${JSON.stringify(fontPaths)};`,
       `  var AIR_FONT_FAMILY = ${JSON.stringify(WX_BUILD_AIR_FONT_FAMILY)};`,
       `  var AIR_FONT_WASM_PATH = ${JSON.stringify(WX_BUILD_AIR_FONT_WASM_PATH)};`,
@@ -1767,6 +1973,7 @@ export function planWxBuild(options = {}) {
   const subpackageFontPath = subpackageFont ? subpackageFont.dest : null;
   const fontAssets = collectFontAssets(options, templates, cwdAbs);
   const templateHtmlAsset = resolveTemplateHtmlAsset(options, templates, cwdAbs);
+  const prebakedRules = resolvePrebakedRulesAsset(options, templates, templateHtmlAsset, cwdAbs);
   const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
   const subpackages = templates.map((t) => ({ name: t.gameId, root: `games/${t.gameId}` }));
   if (engineBundle) {
@@ -1784,6 +1991,10 @@ export function planWxBuild(options = {}) {
     ...(subpackageFontPath ? [{ dest: subpackageFontPath, label: 'options.subpackageFontPath (--subpackage-font)' }] : []),
     ...fontAssets.map((asset, index) => ({ dest: asset.dest, label: `options.fontAssets[${index}]` })),
     ...(engineBundle ? [{ dest: engineBundle.dest, label: 'shared engine bundle' }] : []),
+    ...(prebakedRules ? templates.flatMap((t) => [
+      { dest: `games/${t.gameId}/${WX_BUILD_AIR_RULES_PATH}`, label: 'precompiled rules (APR1)' },
+      { dest: `games/${t.gameId}/${WX_BUILD_AIR_KEYFRAMES_PATH}`, label: '@keyframes sidecar' },
+    ]) : []),
   ]);
   const assetSources = [
     ...wasmAssets.filter((a) => a.sourcePath).map((a) => a.sourcePath),
@@ -1791,6 +2002,7 @@ export function planWxBuild(options = {}) {
     subpackageFont && subpackageFont.sourcePath ? subpackageFont.sourcePath : null,
     ...fontAssets.map((a) => a.sourcePath),
     templateHtmlAsset && templateHtmlAsset.sourcePath ? templateHtmlAsset.sourcePath : null,
+    prebakedRules && prebakedRules.inputPath ? prebakedRules.inputPath : null,
     engineBundle ? engineBundle.entryAbs : null,
   ].filter(Boolean);
   assertSafeOutDir({
@@ -1815,6 +2027,7 @@ export function planWxBuild(options = {}) {
     fontAssets,
     fontAssetSubpackage: options.fontAssetSubpackage || null,
     templateHtmlAsset,
+    prebakedRules,
     subpackages,
     stageAuditWasm: auditWasmStagingForBuild(options),
     engineBundle,
@@ -1973,12 +2186,41 @@ export function buildWxPackage(options = {}) {
         source: plan.templateHtmlAsset.source,
       };
     }
+    let precompiledRulesManifest = null;
+    if (plan.prebakedRules) {
+      const rulesRel = `games/${item.gameId}/${WX_BUILD_AIR_RULES_PATH}`;
+      writeBytesFile(path.join(outDir, rulesRel), plan.prebakedRules.bytes);
+      written.push(rulesRel);
+      const keyframesRel = `games/${item.gameId}/${WX_BUILD_AIR_KEYFRAMES_PATH}`;
+      writeBytesFile(path.join(outDir, keyframesRel), plan.prebakedRules.keyframesBytes);
+      written.push(keyframesRel);
+      precompiledRulesManifest = {
+        format: plan.prebakedRules.format,
+        formatVersion: plan.prebakedRules.formatVersion,
+        relPath: rulesRel,
+        bytes: plan.prebakedRules.bytes.byteLength,
+        sha256: plan.prebakedRules.sha256,
+        ruleCount: plan.prebakedRules.ruleCount,
+        diagnosticsCount: plan.prebakedRules.diagnosticsCount,
+        sourceCssSha256: plan.prebakedRules.sourceCssSha256,
+        source: plan.prebakedRules.source,
+        keyframes: {
+          format: plan.prebakedRules.keyframesFormat,
+          version: 1,
+          relPath: keyframesRel,
+          bytes: plan.prebakedRules.keyframesBytes.byteLength,
+          sha256: plan.prebakedRules.keyframesSha256,
+          keyframesCount: plan.prebakedRules.keyframesCount,
+        },
+      };
+    }
     air1Manifest.push({
       gameId: item.gameId,
       source: item.synthetic ? '(synthetic)' : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), item.sourcePath)),
       relPath: binRel,
       bytes: bytes.byteLength,
       templateHtml: templateHtmlManifest,
+      precompiledRules: precompiledRulesManifest,
     });
   }
 
@@ -2066,6 +2308,29 @@ export function buildWxPackage(options = {}) {
       source: plan.templateHtmlAsset.source,
       bytes: plan.templateHtmlAsset.bytes.byteLength,
       paths: plan.templates.map((t) => `games/${t.gameId}/${WX_BUILD_AIR_TEMPLATE_PATH}`),
+    }
+    : null;
+  buildInfo.precompiledRules = plan.prebakedRules
+    ? {
+      format: plan.prebakedRules.format,
+      formatVersion: plan.prebakedRules.formatVersion,
+      source: plan.prebakedRules.source,
+      bytes: plan.prebakedRules.bytes.byteLength,
+      sha256: plan.prebakedRules.sha256,
+      ruleCount: plan.prebakedRules.ruleCount,
+      skippedCount: plan.prebakedRules.skippedCount,
+      diagnosticsCount: plan.prebakedRules.diagnosticsCount,
+      diagnostics: plan.prebakedRules.diagnostics.map((d) => ({ ...d })),
+      sourceCssSha256: plan.prebakedRules.sourceCssSha256,
+      paths: plan.templates.map((t) => `games/${t.gameId}/${WX_BUILD_AIR_RULES_PATH}`),
+      keyframes: {
+        format: plan.prebakedRules.keyframesFormat,
+        version: 1,
+        bytes: plan.prebakedRules.keyframesBytes.byteLength,
+        sha256: plan.prebakedRules.keyframesSha256,
+        keyframesCount: plan.prebakedRules.keyframesCount,
+        paths: plan.templates.map((t) => `games/${t.gameId}/${WX_BUILD_AIR_KEYFRAMES_PATH}`),
+      },
     }
     : null;
   if (plan.probeFont) {
@@ -2160,6 +2425,7 @@ export function parseBuildWxArgs(argv) {
     subpackageFontSource: null,
     subpackageProbeFont: null,
     templateHtmlSource: null,
+    siteDir: null,
     engineEntry: null,
     engineBundle: false,
   };
@@ -2198,7 +2464,7 @@ export function parseBuildWxArgs(argv) {
       options.engineEntry = value;
       continue;
     }
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font' || flag === '--template-html') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font' || flag === '--template-html' || flag === '--site') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -2245,6 +2511,9 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--template-html') {
         if (options.templateHtmlSource) throw new Error('option --template-html may be specified only once');
         options.templateHtmlSource = value;
+      } else if (flag === '--site') {
+        if (options.siteDir) throw new Error('option --site may be specified only once');
+        options.siteDir = value;
       }
       continue;
     }
@@ -2283,7 +2552,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -2407,7 +2676,10 @@ export function usageText() {
     '  (+ audit-wasm/game.js marker; canonical audit wasm paths, never main)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js +',
     '  games/<id>/template.html (baked AIR1 HTML document; synthetic default or',
-    '  --template-html <host.html>)',
+    '  --template-html <host.html>) + games/<id>/rules.apr1 (Phase F precompiled',
+    '  APR1 rule table, auto-baked from the template / --site <dir> / explicit',
+    '  options.precompiledRules) + games/<id>/keyframes.json (@keyframes sidecar;',
+    '  bootGame reads both fail-closed and never silently falls back to CSS text',
     '  games/<id>/fonts/<name>.ttf (only with --subpackage-font) + optional',
     '  main-package --font/--probe-font asset',
     '',    '--out safety: the target must not equal the working directory, be the',
@@ -2456,6 +2728,7 @@ export function runCli(argv, io = {}) {
       subpackageFontSource: opts.subpackageFontSource || undefined,
       subpackageProbeFont: opts.subpackageProbeFont || undefined,
       templateHtmlSource: opts.templateHtmlSource || undefined,
+      siteDir: opts.siteDir || undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,

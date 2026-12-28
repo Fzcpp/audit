@@ -13,10 +13,13 @@
 //    字符串池按 SEC_STRINGS(0x0002) 头部（stringCount/unitCount/offsets/u16 码元）
 //    直接解码；不依赖任何旧模板加载/池包装运行时。
 // 4) AIR1 启动路径 bootGame(subpackageName, options)：读取分包烘焙的 UTF-8
-//    HTML 模板（默认 template.html；与 Web 同一构建产物文档格式）与可选包内字体
-//    字节，经注入的 createWxAirBoot（M1480：VirtualDocument + AirHostPlatform +
-//    canonical FontShaper wasm）在**同一 VirtualDocument** 上启动真实运行时；
-//    与 Web 共用同一 AIR1 文档树契约与布局栈。
+//    HTML 模板（默认 template.html；与 Web 同一构建产物文档格式）、Phase F
+//    预烘焙规则表（默认 rules.apr1，缺产物 fail-closed，显式
+//    allowCssTextCompile:true 才允许文本回退）与 @keyframes 旁路（默认
+//    keyframes.json，避免切换后静默丢动画），以及可选包内字体字节，经注入的
+//    createWxAirBoot（M1480：VirtualDocument + AirHostPlatform + canonical
+//    FontShaper wasm）在**同一 VirtualDocument** 上启动真实运行时；与 Web
+//    共用同一 AIR1 文档树契约与布局栈。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -44,6 +47,9 @@ export const WX_ENTRY_AUDIT_WASM_PATHS = Object.freeze({
 });
 export const WX_ENTRY_DEFAULT_FONT_WASM_PATH = WX_ENTRY_AUDIT_WASM_PATHS.font;
 export const WX_ENTRY_DEFAULT_TEMPLATE_PATH = 'template.html';
+export const WX_ENTRY_DEFAULT_RULES_PATH = 'rules.apr1';
+export const WX_ENTRY_DEFAULT_KEYFRAMES_PATH = 'keyframes.json';
+export const WX_ENTRY_KEYFRAMES_FORMAT = 'audit-wx-keyframes/1';
 export const WX_ENTRY_DEFAULT_FONT_FAMILY = 'audit-wx-font';
 
 // L3 探针日志前缀与生成启动器（tools/wx-build 的 launcherGameJs）共用同一
@@ -454,6 +460,106 @@ export function createWxEntry(options = {}) {
     if (token && token.stopped === true) {
       throw new WxEntryError('bootGame: boot token is stopped (stale generation callback dropped)', 'WX_ENTRY_BOOT_STOPPED');
     }
+    // Phase F precompiled rules default (fail-closed): the subpackage ships a
+    // baked APR1 table (games/<id>/rules.apr1) consumed directly by the
+    // assembly. A missing artifact throws instead of silently falling back to
+    // CSS text compilation; only an explicit allowCssTextCompile:true caller
+    // keeps the legacy text path.
+    const allowCssTextCompile = bootOptions.allowCssTextCompile === true;
+    const explicitPrecompiledRules = bootOptions.precompiledRules !== undefined && bootOptions.precompiledRules !== null;
+    let precompiledRules;
+    let rulesFromPackage = false;
+    if (!explicitPrecompiledRules && !allowCssTextCompile) {
+      const rawRulesPath = bootOptions.precompiledRulesPath !== undefined && bootOptions.precompiledRulesPath !== null
+        ? bootOptions.precompiledRulesPath
+        : (bootOptions.rulesPath !== undefined && bootOptions.rulesPath !== null
+          ? bootOptions.rulesPath
+          : WX_ENTRY_DEFAULT_RULES_PATH);
+      const rulesPath = normalizePackageRelativePath(rawRulesPath);
+      if (!rulesPath) {
+        throw new WxEntryError(`bootGame(${subName}): invalid precompiledRulesPath "${String(rawRulesPath)}"`, 'WX_ENTRY_INVALID_PATH');
+      }
+      let rulesBytes;
+      try {
+        rulesBytes = readPackageFile(subName, rulesPath);
+      } catch (e) {
+        const err = new WxEntryError(
+          `bootGame(${subName}): precompiled rules "${rulesPath}" are missing from the subpackage package (${e && e.message ? e.message : String(e)}); bake them at build time (tools/wx-build writes games/<id>/${WX_ENTRY_DEFAULT_RULES_PATH}); silent CSS text fallback is forbidden (pass allowCssTextCompile: true only for an explicit dev fallback)`,
+          'WX_ENTRY_PRECOMPILED_RULES_REQUIRED',
+        );
+        err.cause = e;
+        throw err;
+      }
+      if (!rulesBytes || rulesBytes.byteLength < 16
+        || rulesBytes[0] !== 0x41 || rulesBytes[1] !== 0x50 || rulesBytes[2] !== 0x52 || rulesBytes[3] !== 0x31) {
+        throw new WxEntryError(
+          `bootGame(${subName}): precompiled rules "${rulesPath}" are not valid APR1 bytes (magic/header check failed)`,
+          'WX_ENTRY_PRECOMPILED_RULES_INVALID',
+        );
+      }
+      precompiledRules = rulesBytes;
+      rulesFromPackage = true;
+    }
+    const explicitKeyframes = (bootOptions.keyframesOf !== undefined && bootOptions.keyframesOf !== null)
+      || (bootOptions.getKeyframes !== undefined && bootOptions.getKeyframes !== null)
+      || (bootOptions.keyframes !== undefined && bootOptions.keyframes !== null);
+    const explicitKeyframesPath = bootOptions.keyframesPath !== undefined && bootOptions.keyframesPath !== null;
+    let keyframesSidecar;
+    if (!explicitKeyframes && (rulesFromPackage || explicitKeyframesPath)) {
+      const rawKeyframesPath = explicitKeyframesPath ? bootOptions.keyframesPath : WX_ENTRY_DEFAULT_KEYFRAMES_PATH;
+      const keyframesPath = normalizePackageRelativePath(rawKeyframesPath);
+      if (!keyframesPath) {
+        throw new WxEntryError(`bootGame(${subName}): invalid keyframesPath "${String(rawKeyframesPath)}"`, 'WX_ENTRY_INVALID_PATH');
+      }
+      let keyframesBytes;
+      try {
+        keyframesBytes = readPackageFile(subName, keyframesPath);
+      } catch (e) {
+        const err = new WxEntryError(
+          `bootGame(${subName}): @keyframes sidecar "${keyframesPath}" is missing from the subpackage package (${e && e.message ? e.message : String(e)}); switching to precompiled rules must never silently drop animations (bake it with tools/wx-build or pass an explicit keyframesOf/getKeyframes provider)`,
+          'WX_ENTRY_KEYFRAMES_REQUIRED',
+        );
+        err.cause = e;
+        throw err;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(decodeUtf8Bytes(keyframesBytes));
+      } catch (e) {
+        const err = new WxEntryError(
+          `bootGame(${subName}): @keyframes sidecar "${keyframesPath}" is not valid JSON: ${e && e.message ? e.message : String(e)}`,
+          'WX_ENTRY_KEYFRAMES_INVALID',
+        );
+        err.cause = e;
+        throw err;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || parsed.version !== 1 || !Array.isArray(parsed.keyframes)) {
+        throw new WxEntryError(
+          `bootGame(${subName}): @keyframes sidecar "${keyframesPath}" must be { version: 1, keyframes: [...] }`,
+          'WX_ENTRY_KEYFRAMES_INVALID',
+        );
+      }
+      for (let i = 0; i < parsed.keyframes.length; i += 1) {
+        const block = parsed.keyframes[i];
+        const validBlock = isPlainObject(block)
+          && typeof block.name === 'string' && block.name.trim().length > 0
+          && Array.isArray(block.frames) && block.frames.length > 0
+          && block.frames.every((frame) => isPlainObject(frame)
+            && typeof frame.offset === 'number' && Number.isFinite(frame.offset)
+            && frame.offset >= 0 && frame.offset <= 1
+            && isPlainObject(frame.declarations)
+            && Object.keys(frame.declarations).length > 0
+            && Object.keys(frame.declarations).every((prop) => prop.length > 0 && typeof frame.declarations[prop] === 'string'));
+        if (!validBlock) {
+          throw new WxEntryError(
+            `bootGame(${subName}): @keyframes sidecar "${keyframesPath}" block ${i} is malformed`,
+            'WX_ENTRY_KEYFRAMES_INVALID',
+          );
+        }
+      }
+      keyframesSidecar = parsed.keyframes;
+    }
     let html;
     if (typeof bootOptions.html === 'string') {
       html = bootOptions.html;
@@ -495,11 +601,14 @@ export function createWxEntry(options = {}) {
     const internalKeys = new Set([
       'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces',
       'fontFamily', 'fontWasmPackagePath', 'subpackage', 'subpackageName',
+      'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile',
     ]);
     const airOptions = {};
     for (const key of Object.keys(bootOptions)) {
       if (!internalKeys.has(key)) airOptions[key] = bootOptions[key];
     }
+    if (precompiledRules !== undefined) airOptions.precompiledRules = precompiledRules;
+    if (keyframesSidecar !== undefined) airOptions.keyframes = keyframesSidecar;
     airOptions.wx = wx;
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;

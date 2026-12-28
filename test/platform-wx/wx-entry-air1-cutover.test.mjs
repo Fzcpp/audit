@@ -65,6 +65,7 @@ const FIXTURE_HTML = [
   `#card { display: flex; flex-direction: column; gap: 8px; width: 100%; height: 140px; background: linear-gradient(90deg, rgb(20, 30, 60), rgb(10, 60, 90)); border-radius: 12px; font-family: ${WX_ENTRY_DEFAULT_FONT_FAMILY}; font-size: 16px; color: #ffffff; }`,
   '#grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; width: 180px; height: 40px; }',
   '#btn { width: 120px; height: 36px; color: #ffffff; background: #223344; border-radius: 8px; }',
+  '#card.wide { width: 240px; height: 140px; }',
   '</style></head><body>',
   '<div id="card">',
   '<div id="grid"><span id="cell-a">A</span><span id="cell-b">V</span></div>',
@@ -914,6 +915,22 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
     assert.equal(built.buildInfo.air1[0].templateHtml.relPath, 'games/audit-smoke/template.html');
     assert.equal(built.buildInfo.air1[0].templateHtml.bytes, Buffer.byteLength(FIXTURE_HTML, 'utf8'));
 
+    // Phase F precompiled rules + @keyframes sidecar ship inside the game subpackage.
+    const rulesRel = 'games/audit-smoke/rules.apr1';
+    const keyframesRel = 'games/audit-smoke/keyframes.json';
+    assert.ok(fs.existsSync(path.join(outDir, rulesRel)));
+    assert.ok(fs.existsSync(path.join(outDir, keyframesRel)));
+    assert.equal(fs.readFileSync(path.join(outDir, rulesRel), 'utf8').slice(0, 4), 'APR1');
+    const rulesManifest = built.buildInfo.air1[0].precompiledRules;
+    assert.equal(rulesManifest.relPath, rulesRel);
+    assert.equal(rulesManifest.bytes, fs.statSync(path.join(outDir, rulesRel)).size);
+    assert.equal(rulesManifest.sha256, sha256Hex(fs.readFileSync(path.join(outDir, rulesRel))));
+    assert.equal(rulesManifest.keyframes.relPath, keyframesRel);
+    assert.equal(rulesManifest.keyframes.bytes, fs.statSync(path.join(outDir, keyframesRel)).size);
+    assert.equal(rulesManifest.keyframes.sha256, sha256Hex(fs.readFileSync(path.join(outDir, keyframesRel))));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, keyframesRel), 'utf8')).version, 1);
+    assert.equal(built.buildInfo.precompiledRules.sha256, rulesManifest.sha256);
+
     // Independent re-inspection: package-gate PASS + audit placement check enabled & green.
     const again = runPackageGate({
       dir: outDir,
@@ -1077,9 +1094,14 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
     await entry.loadSubpackage('audit-smoke');
     const controller = await entry.bootGame('audit-smoke', {
       fontPath: 'fonts/ui.ttf',
-      cssTexts: ['#card.wide { width: 240px; }'],
     });
     try {
+      // Phase F: bootGame injected the packaged rules.apr1 bytes; the assembly
+      // decoded them directly (no CSS text compile for the static stylesheets).
+      const cssStats = controller.assembly.getStats().css;
+      assert.equal(cssStats.precompiled, true, 'bootGame must consume the packaged rules.apr1');
+      assert.equal(cssStats.sourceCount, 0, 'precompiled path must not collect/compile CSS text');
+      assert.ok(cssStats.ruleCount >= 5, `precompiled ruleCount ${cssStats.ruleCount}`);
       // Single VirtualDocument tree (Phase A contract shared with Web).
       assert.equal(typeof controller.doc.querySelectorAll, 'function');
       assert.equal(controller.doc.querySelectorAll('style').length, 1);

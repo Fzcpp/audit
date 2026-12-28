@@ -28,8 +28,10 @@
  * Parity scope / known limits (every skipped item is counted in `diagnostics`
  * and `skippedCount === diagnostics.length`, never silently dropped):
  *   - `@keyframes` are not representable in APR1: each keyframe block records
- *     a diagnostic. Runtime `setKeyframes` from static CSS is not populated on
- *     the precompiled boot path (dynamic animation paths remain unchanged).
+ *     a diagnostic, and the parsed blocks are collected in the additive
+ *     `keyframes` result field (normalized like `StyleResolver.setKeyframes`)
+ *     so hosts can ship a `@keyframes` sidecar JSON next to the APR1 bytes
+ *     (Phase F R-4b; APR1 v1 format itself is unchanged).
  *   - `@import` is not fetched/resolved by the offline baker: each import
  *     records a diagnostic. Remote/non-local `<link href>` stylesheets are
  *     skipped with a diagnostic; local relative stylesheet files that are
@@ -216,12 +218,51 @@ function compileRuleSelectorAst(selectorText, order, diagnostics) {
   };
 }
 
+// Mirror StyleResolver.setKeyframes' normalizeKeyframeBlock acceptance and
+// property-name normalization rules (including the word-wrap alias) so the
+// keyframes sidecar only carries blocks/declarations the text-compiled
+// resolver would also store (same-name blocks keep source order; runtime
+// lookup takes the last block per lowercased name).
+function normalizeKeyframeDeclName(prop) {
+  let p = String(prop).trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
+  p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
+  return p === 'word-wrap' ? 'overflow-wrap' : p;
+}
+
+function collectKeyframeBlock(entry, target) {
+  if (!entry || typeof entry !== 'object') return;
+  if (typeof entry.name !== 'string' || !entry.name.trim()) return;
+  if (!Array.isArray(entry.frames) || entry.frames.length === 0) return;
+  const frames = [];
+  for (const frame of entry.frames) {
+    if (!frame || typeof frame !== 'object') return;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) return;
+    if (!frame.declarations || typeof frame.declarations !== 'object') return;
+    const declarations = {};
+    for (const prop of Object.keys(frame.declarations)) {
+      const value = frame.declarations[prop];
+      if (typeof value !== 'string' && typeof value !== 'number') return;
+      const name = normalizeKeyframeDeclName(prop);
+      if (!name) return;
+      declarations[name] = String(value);
+    }
+    if (Object.keys(declarations).length === 0) return;
+    frames.push({ offset, declarations });
+  }
+  target.push({ name: entry.name, frames });
+}
+
 function bakeCssTextsInternal(cssTexts) {
   if (!Array.isArray(cssTexts)) {
     throw new TypeError('bakeCssTextsToPrecompiled requires an array of CSS strings');
   }
   const diagnostics = [];
   const rules = [];
+  const keyframes = [];
   let order = 0;
   let importOrder = 0;
   let sourceCount = 0;
@@ -253,6 +294,7 @@ function bakeCssTextsInternal(cssTexts) {
         selectorKey: null,
         reason: `css[${sourceIndex}] @keyframes not representable in APR1 rules: ${entry && typeof entry.name === 'string' ? entry.name : '(unnamed)'}`,
       });
+      collectKeyframeBlock(entry, keyframes);
     }
     for (const entry of parsed.imports) {
       diagnostics.push({
@@ -288,6 +330,8 @@ function bakeCssTextsInternal(cssTexts) {
     ruleCount: rules.length,
     skippedCount: diagnostics.length,
     diagnostics,
+    keyframes,
+    keyframesCount: keyframes.length,
     sourceCount,
     sourceCssSha256: hashCssTexts(cssTexts),
   };
@@ -370,7 +414,7 @@ function parseHtmlAttributes(attrText) {
  * skipped). HTML comments, declarations and raw text of `<script>` and friends
  * are skipped so CSS snippets or `<link>` strings inside scripts never count.
  */
-function scanHtmlCssSources(html) {
+export function scanHtmlCssSources(html) {
   const text = String(html == null ? '' : html);
   const sources = [];
   let index = 0;
@@ -575,16 +619,17 @@ export function assertBakeOutputPathAllowed(outPath, protectedPaths = []) {
 }
 
 /**
- * Bake a game site's static stylesheets into APR1 bytes.
+ * Bake a game site's static stylesheets into APR1 bytes (synchronous; also
+ * returns the additive `keyframes` array for the Phase F sidecar).
  * @param {object} options
  * @param {string} [options.siteDir] static site directory (contains game.html or index.html)
  * @param {string} [options.gameDir] game repo dir (uses `<dir>/site` when present, else `<dir>`)
  * @param {string} [options.entryHtml] explicit entry HTML name relative to siteDir
  * @param {string} [options.outPath] explicit output file to write (guarded)
  * @param {string} [options.manifestPath] optional manifest JSON sidecar output (guarded)
- * @returns {Promise<{ bytes: Uint8Array, ruleCount: number, skippedCount: number, diagnostics: Array<object>, cssFiles: Array<object>, manifest: object, siteDir: string, entryPath: string, outPath?: string, manifestPath?: string }>}
+ * @returns {Promise<{ bytes: Uint8Array, ruleCount: number, skippedCount: number, diagnostics: Array<object>, keyframes: Array<object>, keyframesCount: number, sourceCssSha256: string, cssFiles: Array<object>, manifest: object, siteDir: string, entryPath: string, outPath?: string, manifestPath?: string }>}
  */
-export async function bakeGameSiteRules(options = {}) {
+export function bakeGameSiteRulesSync(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('bakeGameSiteRules requires an options object');
   }
@@ -635,6 +680,7 @@ export async function bakeGameSiteRules(options = {}) {
     ruleCount: baked.ruleCount,
     skippedCount: diagnostics.length,
     diagnosticsCount: diagnostics.length,
+    keyframesCount: baked.keyframes.length,
     entryHtml: path.relative(siteDir, entryPath).split(path.sep).join('/'),
     cssFiles: cssFiles.map((entry) => ({ ...entry })),
   };
@@ -643,6 +689,9 @@ export async function bakeGameSiteRules(options = {}) {
     ruleCount: baked.ruleCount,
     skippedCount: diagnostics.length,
     diagnostics,
+    keyframes: baked.keyframes,
+    keyframesCount: baked.keyframes.length,
+    sourceCssSha256: baked.sourceCssSha256,
     cssFiles,
     manifest,
     siteDir,
@@ -661,6 +710,15 @@ export async function bakeGameSiteRules(options = {}) {
     result.manifestPath = manifestPath;
   }
   return result;
+}
+
+/**
+ * Async wrapper around the synchronous site baker (kept for API compatibility).
+ * @param {object} options see bakeGameSiteRulesSync
+ * @returns {Promise<object>}
+ */
+export async function bakeGameSiteRules(options = {}) {
+  return bakeGameSiteRulesSync(options);
 }
 
 function parseCliArgs(argv) {
