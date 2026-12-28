@@ -737,6 +737,12 @@ export function evaluateAirCapture(airCaptured) {
     error: isObj && typeof airCaptured.error === 'string' && airCaptured.error.length > 0
       ? airCaptured.error
       : (problems.length > 0 ? problems.join('; ') : null),
+    // Runner diagnostics survive the evaluator verbatim: a thrown runner
+    // error reaches here via captureAirSampleScreenshot's `partial` (incl.
+    // `stderrTail`, sample/probe/console evidence) and must stay inspectable
+    // in the compare report instead of collapsing to the error string.
+    ...(isObj && isObjectLike(airCaptured.partial) ? { partial: airCaptured.partial } : {}),
+    ...(isObj && typeof airCaptured.stderrTail === 'string' ? { stderrTail: airCaptured.stderrTail } : {}),
   };
   return { problems, bytes, meta };
 }
@@ -929,6 +935,18 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         timeoutMs,
         minFrames,
         ...(frozenClockMs === null ? {} : { frozenClockMs }),
+        // Scripted-steps parity (M997/M1485): forward the caller's steps and
+        // frozen-pump controls so the AIR arm drives the identical sequence
+        // as the original arm instead of silently dropping them. Absent
+        // values stay absent (legacy no-steps behavior unchanged).
+        ...(opts.stepsFile !== undefined ? { stepsFile: opts.stepsFile } : {}),
+        ...(opts.stepsJson !== undefined ? { stepsJson: opts.stepsJson } : {}),
+        ...(Array.isArray(opts.steps) ? { steps: opts.steps } : {}),
+        ...(advanceMs === undefined ? {} : { advanceMs }),
+        ...(virtualStepMs === undefined ? {} : { virtualStepMs }),
+        ...(stepsTimeoutMs === null ? {} : { stepsTimeoutMs }),
+        ...(stepScreenshotSettleMs === null ? {} : { stepScreenshotSettleMs }),
+        ...(opts.cdpTimeoutMs !== undefined && opts.cdpTimeoutMs !== null ? { cdpTimeoutMs: opts.cdpTimeoutMs } : {}),
         scriptErrors: opts.scriptErrors,
         systemFonts: airSystemFonts,
         fontsDir: opts.fontsDir,

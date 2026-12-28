@@ -859,3 +859,93 @@ test('compare: invalid numeric and mask options are usage refusals (exit-2 class
     assert.equal(fs.existsSync(path.join(outDir, 'report.json')), false);
   });
 });
+
+test('compare: steps and frozen pump controls forward to the AIR arm', async () => {
+  await withTempDir('air-visual-diff-compare-', async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out', 'diff');
+    const steps = [{ type: 'wait', ms: 100 }];
+    let seenAir = null;
+    const result = await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      outDir,
+      ignoreBrowserLocks: true,
+      steps,
+      advanceMs: 2000,
+      virtualStepMs: 16,
+      stepsTimeoutMs: 9000,
+      stepScreenshotSettleMs: 40,
+      cdpTimeoutMs: 5151,
+    }, {
+      captureOriginalFn: async (opts) => {
+        assert.deepEqual(opts.steps, steps);
+        assert.equal(opts.advanceMs, 2000);
+        return makeFakeCaptureResult();
+      },
+      captureAirFn: async (opts) => {
+        seenAir = opts;
+        return makeFakeAirCaptureResult();
+      },
+    });
+    assert.ok(seenAir, 'AIR capture must run');
+    assert.deepEqual(seenAir.steps, steps);
+    assert.equal(seenAir.advanceMs, 2000);
+    assert.equal(seenAir.virtualStepMs, 16);
+    assert.equal(seenAir.stepsTimeoutMs, 9000);
+    assert.equal(seenAir.stepScreenshotSettleMs, 40);
+    assert.equal(seenAir.cdpTimeoutMs, 5151);
+    assert.equal(result.exitCode, 0);
+
+    // Without caller steps/pump controls the AIR arm stays legacy-shaped.
+    let seenLegacy = null;
+    await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      outDir,
+      ignoreBrowserLocks: true,
+    }, {
+      captureOriginalFn: async () => makeFakeCaptureResult(),
+      captureAirFn: async (opts) => { seenLegacy = opts; return makeFakeAirCaptureResult(); },
+    });
+    assert.ok(seenLegacy, 'AIR capture must run (legacy)');
+    assert.equal('steps' in seenLegacy, false);
+    assert.equal('stepsFile' in seenLegacy, false);
+    assert.equal('stepsJson' in seenLegacy, false);
+    assert.equal('advanceMs' in seenLegacy, false);
+    assert.equal('virtualStepMs' in seenLegacy, false);
+    assert.equal('stepsTimeoutMs' in seenLegacy, false);
+    assert.equal('cdpTimeoutMs' in seenLegacy, false);
+  });
+});
+
+test('compare: AIR runner partial diagnostics survive into the report meta', async () => {
+  await withTempDir('air-visual-diff-compare-', async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out', 'diff');
+    const partial = {
+      sample: { ready: false, frameCount: 1 },
+      stderrTail: 'air boot tail',
+      timedOut: true,
+    };
+    const result = await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      outDir,
+      ignoreBrowserLocks: true,
+    }, {
+      captureOriginalFn: async () => makeFakeCaptureResult(),
+      captureAirFn: async () => ({
+        ...makeFakeAirCaptureResult(),
+        ok: false,
+        exitCode: 1,
+        screenshotBytes: null,
+        error: 'air sample runner threw: chrome died',
+        partial,
+        stderrTail: 'air boot tail',
+        report: null,
+      }),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.report.pass, false);
+    const airMeta = result.report.capture.air;
+    assert.deepEqual(airMeta.partial, partial);
+    assert.equal(airMeta.stderrTail, 'air boot tail');
+    assert.match(airMeta.error, /chrome died/);
+  });
+});

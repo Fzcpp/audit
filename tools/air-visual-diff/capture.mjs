@@ -2160,6 +2160,11 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
     stepScreenshots: Array.isArray(partial.stepScreenshots) ? partial.stepScreenshots : [],
     stepsSource: partial.stepsSource && typeof partial.stepsSource === 'object' ? partial.stepsSource : null,
     error: error && error.message ? error.message : String(error),
+    // Diagnostics from the thrown capture error survive verbatim (e.g.
+    // `stderrTail` from a Chrome spawn/nav failure) instead of being
+    // dropped on this fail-closed arm.
+    ...(typeof partial.stderrTail === 'string' ? { stderrTail: partial.stderrTail } : {}),
+    ...(isObjectLike(partial) && Object.keys(partial).length > 0 ? { partial } : {}),
   });
 
   try {
@@ -2531,12 +2536,19 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
     height: positiveInt(opts.height, DEFAULT_VIEWPORT.height),
     dpr: positiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr),
     systemFonts: opts.systemFonts === true,
+    // Caller-supplied budgets must reach the runner verbatim: the overall
+    // boot budget, the scripted-steps wall budget and the per-CDP-call
+    // budget. Absent values stay absent (runner defaults unchanged).
+    ...(opts.timeoutMs !== undefined && opts.timeoutMs !== null ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.stepsTimeoutMs !== undefined && opts.stepsTimeoutMs !== null ? { stepsTimeoutMs: opts.stepsTimeoutMs } : {}),
+    ...(opts.cdpTimeoutMs !== undefined && opts.cdpTimeoutMs !== null ? { cdpTimeoutMs: opts.cdpTimeoutMs } : {}),
   };
   let result;
   try {
     result = await runSampleFn(runnerOpts, deps);
   } catch (err) {
     const code = err && err.exitCode === 2 ? 2 : 1;
+    const partial = err && typeof err === 'object' && isObjectLike(err.partial) ? err.partial : null;
     return {
       ok: false,
       exitCode: code,
@@ -2545,6 +2557,11 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
       reportPath: null,
       report: null,
       error: `air sample runner threw: ${err && err.message ? err.message : String(err)}`,
+      // Never swallow runner diagnostics: the thrown partial (sample /
+      // probe / console / page errors / stderrTail / timings) rides along
+      // verbatim so callers can inspect the failure site.
+      ...(partial ? { partial } : {}),
+      ...(partial && typeof partial.stderrTail === 'string' ? { stderrTail: partial.stderrTail } : {}),
     };
   }
   const exitCode = result && typeof result.exitCode === 'number' ? result.exitCode : 1;

@@ -760,6 +760,66 @@ function safeJsonClone(value) {
   }
 }
 
+function measuredMsOrNullBoot(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function firstMeasuredMsBoot(...values) {
+  for (const v of values) {
+    const n = measuredMsOrNullBoot(v);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+/**
+ * Publish the boot's measured last-frame timings on the sample record
+ * (`sample.timings`, refreshed by every `refresh()`). Sources mirror the
+ * Node report shaper: flat `diagnostics.lastFrame`, then `diagnostics.timing`,
+ * then the nested `lastFrame.timing`, then the assembly `lastFrame` mirrors.
+ * `glUploadMs` aliases the measured `uploadMs`. `planMs`/`backdropMs` have no
+ * dedicated boot phase timer (plan-build+pack folds into `buildMs`; backdrop
+ * work runs inside the draw segment), so they read a published field when one
+ * exists and otherwise stay honest `null` beside the retained `buildMs`.
+ * Unmeasured/junk values stay `null`, never fabricated `0` (a measured `0`
+ * with `layoutRan` distinguishes an idle frame from a missing sample).
+ */
+export function shapeBootTimings(diag) {
+  const d = isObjectLike(diag) ? diag : null;
+  const lastFrame = d && isObjectLike(d.lastFrame) ? d.lastFrame : null;
+  const timing = d && isObjectLike(d.timing) ? d.timing : null;
+  const nestedTiming = lastFrame && isObjectLike(lastFrame.timing) ? lastFrame.timing : null;
+  const assembly = d && isObjectLike(d.assembly) ? d.assembly : null;
+  const asmDiag = assembly && isObjectLike(assembly.diagnostics) ? assembly.diagnostics : null;
+  const asmStats = assembly && isObjectLike(assembly.stats) ? assembly.stats : null;
+  const asmLastFrame = (asmDiag && isObjectLike(asmDiag.lastFrame) ? asmDiag.lastFrame : null)
+    || (asmStats && isObjectLike(asmStats.lastFrame) ? asmStats.lastFrame : null);
+  const asmTiming = (asmDiag && isObjectLike(asmDiag.timing) ? asmDiag.timing : null)
+    || (asmStats && isObjectLike(asmStats.timing) ? asmStats.timing : null);
+  const read = (key) => [
+    lastFrame ? lastFrame[key] : undefined,
+    timing ? timing[key] : undefined,
+    nestedTiming ? nestedTiming[key] : undefined,
+    asmLastFrame ? asmLastFrame[key] : undefined,
+    asmTiming ? asmTiming[key] : undefined,
+  ];
+  const layoutRanValue = [lastFrame, nestedTiming, asmLastFrame]
+    .map((src) => (src ? src.layoutRan : undefined))
+    .find((v) => typeof v === 'boolean');
+  return {
+    frameMs: firstMeasuredMsBoot(...read('frameMs')),
+    layoutMs: firstMeasuredMsBoot(...read('layoutMs')),
+    layoutRan: layoutRanValue === undefined ? null : layoutRanValue,
+    planMs: firstMeasuredMsBoot(...read('planMs')),
+    buildMs: firstMeasuredMsBoot(...read('buildMs')),
+    glUploadMs: firstMeasuredMsBoot(...read('glUploadMs'), ...read('uploadMs')),
+    uploadMs: firstMeasuredMsBoot(...read('uploadMs'), ...read('glUploadMs')),
+    drawMs: firstMeasuredMsBoot(...read('drawMs')),
+    backdropMs: firstMeasuredMsBoot(...read('backdropMs')),
+    wallToSettled: null,
+  };
+}
+
 function nowMsFrom(globals) {
   const perf = globals && globals.performance;
   if (perf && typeof perf.now === 'function') {
@@ -2027,6 +2087,13 @@ export async function bootSampleInPage(options = {}) {
     // whether the frozen loop was actually stopped at readiness.
     pauseFrozenOnReady: false,
     frozenPausedOnReady: false,
+    // Measured last-frame timings (refreshed from boot diagnostics; all-null
+    // until a frame publishes them). `wallToSettled` is filled by the Node
+    // runner (host wall clock); the page never fabricates it.
+    timings: {
+      frameMs: null, layoutMs: null, layoutRan: null, planMs: null, buildMs: null,
+      glUploadMs: null, uploadMs: null, drawMs: null, backdropMs: null, wallToSettled: null,
+    },
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -2217,6 +2284,15 @@ export async function bootSampleInPage(options = {}) {
           sample.frameCount = diag.frames.renderedFrames;
         }
         if (diag && typeof diag.mode === 'string' && diag.mode.length > 0) sample.mode = diag.mode;
+        // Measured timings ride the same refresh as diagnostics so the Node
+        // poll (and direct page readers) see the latest presented frame.
+        // The host-measured `wallToSettled`, when the runner attached one,
+        // survives the refresh verbatim.
+        const priorWallToSettled = sample.timings && typeof sample.timings.wallToSettled === 'number'
+          && Number.isFinite(sample.timings.wallToSettled) && sample.timings.wallToSettled >= 0
+          ? sample.timings.wallToSettled
+          : null;
+        sample.timings = { ...shapeBootTimings(diag), wallToSettled: priorWallToSettled };
       } catch {
         // Keep the previous diagnostics snapshot.
       }
