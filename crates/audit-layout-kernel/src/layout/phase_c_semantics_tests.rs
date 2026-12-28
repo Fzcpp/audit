@@ -1,3 +1,4 @@
+// Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 // Phase C Rust layout semantics: M1503 (Flexbox automatic minimum size,
 // overflow: clip non-scrollable, section 9.7 freeze redistribution) and
 // M1505 (block margin collapse / collapse-through / boundaries, inline strut,
