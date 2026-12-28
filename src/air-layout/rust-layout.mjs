@@ -216,6 +216,10 @@ export function clearDefaultLayoutWasmExports() {
   defaultWasmInstantiated = false;
 }
 
+export function hasDefaultLayoutWasmSource() {
+  return Boolean(defaultWasmExports || defaultWasmSource);
+}
+
 function looksLikeExports(obj) {
   return Boolean(obj && typeof obj === 'object'
     && typeof obj.air_layout_session_new === 'function'

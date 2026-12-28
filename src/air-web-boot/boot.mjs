@@ -782,6 +782,10 @@ function validateFactoryInput(input) {
   const layoutWasmModule = input.layoutWasmModule !== undefined ? input.layoutWasmModule : options.layoutWasmModule;
   const layoutWasmInstance = input.layoutWasmInstance !== undefined ? input.layoutWasmInstance : options.layoutWasmInstance;
   const layoutExports = input.layoutExports !== undefined ? input.layoutExports : options.layoutExports;
+  const layoutWasmUrl = input.layoutWasmUrl !== undefined ? input.layoutWasmUrl : options.layoutWasmUrl;
+  if (layoutWasmUrl !== undefined && layoutWasmUrl !== null && typeof layoutWasmUrl !== 'string') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: layoutWasmUrl must be a string');
+  }
 
   for (const key of ['clickThresholdPx', 'clickIntervalMs']) {
     if (options[key] !== undefined && options[key] !== null) {
@@ -865,7 +869,7 @@ function validateFactoryInput(input) {
     layoutWasmModule: layoutWasmModule !== undefined ? layoutWasmModule : null,
     layoutWasmInstance: layoutWasmInstance !== undefined ? layoutWasmInstance : null,
     layoutExports: layoutExports !== undefined ? layoutExports : null,
-    layoutWasmUrl: typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0 ? options.layoutWasmUrl : null,
+    layoutWasmUrl: typeof layoutWasmUrl === 'string' && layoutWasmUrl.length > 0 ? layoutWasmUrl : null,
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
@@ -887,18 +891,62 @@ function validateFactoryInput(input) {
 }
 
 const LAYOUT_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+const LAYOUT_KERNEL_WASM_ROOT_PATH = `/${LAYOUT_KERNEL_WASM_REL}`;
 
-function resolveLayoutKernelUrl(baseUrl, override) {
-  const rel = typeof override === 'string' && override.length > 0 ? override : LAYOUT_KERNEL_WASM_REL;
-  if (typeof baseUrl === 'string' && baseUrl.length > 0) {
-    try {
-      if (typeof URL === 'function') return new URL(rel, baseUrl).href;
-    } catch (_layoutUrlError) { /* relative base fallback below */ }
-    const trimmed = baseUrl.split('#')[0].split('?')[0];
-    const slash = trimmed.lastIndexOf('/');
-    return slash >= 0 ? `${trimmed.slice(0, slash + 1)}${rel}` : rel;
+export function resolveLayoutKernelUrlCandidates(baseUrl, override, envHref = null) {
+  const custom = typeof override === 'string' && override.length > 0 ? override : null;
+  const rel = custom || LAYOUT_KERNEL_WASM_REL;
+  const bases = [];
+  for (const candidate of [baseUrl, envHref]) {
+    if (typeof candidate === 'string' && candidate.length > 0 && !bases.includes(candidate)) {
+      bases.push(candidate);
+    }
   }
-  return rel;
+  const urls = [];
+  const push = (value) => {
+    if (typeof value === 'string' && value.length > 0 && !urls.includes(value)) urls.push(value);
+  };
+  for (const base of bases) {
+    try {
+      if (typeof URL === 'function') {
+        if (!custom && /^[a-z][a-z0-9+.-]*:/i.test(base)) {
+          push(new URL(LAYOUT_KERNEL_WASM_ROOT_PATH, base).href);
+        }
+        push(new URL(rel, base).href);
+      }
+    } catch (_layoutUrlError) {
+      const trimmed = base.split('#')[0].split('?')[0];
+      const slash = trimmed.lastIndexOf('/');
+      push(slash >= 0 ? `${trimmed.slice(0, slash + 1)}${rel}` : rel);
+    }
+  }
+  if (!custom) push(LAYOUT_KERNEL_WASM_ROOT_PATH);
+  push(rel);
+  return urls;
+}
+
+export function resolveLayoutKernelUrl(baseUrl, override, envHref = null) {
+  return resolveLayoutKernelUrlCandidates(baseUrl, override, envHref)[0];
+}
+
+async function unwrapLayoutWasmBytes(value, url) {
+  let payload = value;
+  if (isPrecompiledResponseLike(payload)) {
+    const status = payload.status;
+    if (payload.ok === false || (typeof status === 'number' && Number.isFinite(status) && status >= 400)) {
+      const detail = status !== undefined && status !== null && status !== '' ? ` (${status})` : '';
+      throw new Error(`request failed${detail} for ${url}`);
+    }
+    if (typeof payload.arrayBuffer !== 'function') {
+      throw new Error(`response for ${url} has no arrayBuffer()`);
+    }
+    payload = await payload.arrayBuffer();
+  }
+  const bytes = normalizePrecompiledRulesOption(payload);
+  if (!bytes || bytes.byteLength === 0) {
+    throw new Error(`layout kernel wasm response from ${url} is not non-empty binary data`);
+  }
+  return bytes;
 }
 
 export function createAirGameBoot(input = {}) {
@@ -6463,16 +6511,30 @@ export function createAirGameBoot(input = {}) {
         || layoutOptions.layoutWasmInstance || layoutOptions.layoutExports || layoutOptions.layoutWasmExports)),
     );
     if (usingRealAssembly && !explicitLayoutSource) {
-      const layoutUrl = resolveLayoutKernelUrl(baseUrlResolved, cfg.layoutWasmUrl);
-      try {
-        const fetchedLayout = await loader.fetchBytes(layoutUrl, { maxBytes: 64 * 1024 * 1024 });
-        if (fetchedLayout) resolvedLayoutWasmBytes = fetchedLayout;
-      } catch (err) {
+      const envHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
+        ? env.location.href
+        : null;
+      const layoutUrls = resolveLayoutKernelUrlCandidates(baseUrlResolved, cfg.layoutWasmUrl, envHref);
+      let lastLayoutError = null;
+      let lastLayoutUrl = layoutUrls[0] || null;
+      for (const candidateUrl of layoutUrls) {
+        try {
+          const fetchedLayout = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
+          resolvedLayoutWasmBytes = await unwrapLayoutWasmBytes(fetchedLayout, candidateUrl);
+          lastLayoutUrl = candidateUrl;
+          lastLayoutError = null;
+          break;
+        } catch (err) {
+          lastLayoutError = err;
+          checkDisposed('layout-wasm');
+        }
+      }
+      if (!resolvedLayoutWasmBytes) {
         if (cfg.layoutWasmUrl) {
           throw airWebBootError(
             CODES.LAYOUT_WASM_FETCH_FAILED,
-            `air-web-boot: failed to fetch layout kernel wasm from ${layoutUrl}: ${errorMessage(err)}`,
-            { url: layoutUrl, cause: err },
+            `air-web-boot: failed to fetch layout kernel wasm from ${lastLayoutUrl}: ${errorMessage(lastLayoutError)}`,
+            { url: lastLayoutUrl, cause: lastLayoutError },
           );
         }
         resolvedLayoutWasmBytes = null;
@@ -6835,7 +6897,7 @@ export function createAirGameBoot(input = {}) {
       if (cfg[layoutKey]) assemblyOptions[layoutKey] = cfg[layoutKey];
     }
     for (const key of [
-      'layoutWasmBytes', 'layoutWasmModule', 'layoutWasmInstance', 'layoutExports',
+      'layoutWasmBytes', 'layoutWasmModule', 'layoutWasmInstance', 'layoutExports', 'layoutWasmUrl',
       'shaper', 'fontBytes', 'fontFaces', 'fontFamilies', 'fontFamily', 'loadFont',
       'rasterizeGlyph', 'rasterizeMissingGlyphs', 'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
@@ -6845,6 +6907,7 @@ export function createAirGameBoot(input = {}) {
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
+    if (cfg.layoutWasmUrl && !assemblyOptions.layoutWasmUrl) assemblyOptions.layoutWasmUrl = cfg.layoutWasmUrl;
     // M966: forward enriched diagnostics snapshots (finite `lastFrame.layoutMs`,
     // `timing.bootTotalMs` / `layoutFirstMs`) to caller publishDiagnostics or the
     // host's own publisher (`window.__audit` via BrowserHost). Never throws on
