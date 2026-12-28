@@ -350,7 +350,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut border_x = border_x;
         // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
         // （§9.5），这里再按整行宽居中会叠加两次。
-        if auto_left || auto_right {
+        if (auto_left || auto_right) && !style_value.is_out_of_flow() {
             border_x = self.auto_margin_border_x(
                 index, border_x, containing_width, margin.horizontal(), chrome, content_w, auto_left, auto_right,
             );

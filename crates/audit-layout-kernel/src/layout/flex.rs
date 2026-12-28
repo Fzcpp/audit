@@ -1122,38 +1122,46 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
+        // 交叉轴两趟：先算每行自然交叉尺寸/基线，再按 align-content（含 wrap-reverse
+        // 镜像）分配行间位置，最后逐行逐项落位。
+        let align_content = {
+            let raw = if crate::layout::WASM_BODY2_FAST { container_style.raw("alignContent") } else { self.raw(index, "alignContent") };
+            if raw.is_empty() {
+                None
+            } else {
+                match raw {
+                    "stretch" | "normal" => Some("stretch"),
+                    "center" | "safe center" | "unsafe center" => Some("center"),
+                    "end" | "flex-end" | "flow-end" | "right" | "bottom" | "self-end" => Some("end"),
+                    "start" | "flex-start" | "flow-start" | "left" | "top" | "self-start" => Some("start"),
+                    "space-between" => Some("space-between"),
+                    "space-around" => Some("space-around"),
+                    "space-evenly" => Some("space-evenly"),
+                    _ => None,
+                }
+            }
+        };
+        let wrap_reverse = wrap_value == "wrap-reverse";
+        let cross_start = if row_axis { cy } else { cx };
         let mut flex_lines: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
-        let mut cursor_cross = if row_axis { cy } else { cx };
-        let cross_start = cursor_cross;
-        let mut natural_scratch: Vec<f32> = if crate::layout::WASM_BODY2_FAST { vec![0.0; items.len()] } else { Vec::new() };
-        let mut baselines_scratch: Vec<f32> = if crate::layout::WASM_BODY2_FAST { vec![0.0; items.len()] } else { Vec::new() };
-        for (line_index, line) in lines.iter().enumerate() {
-            // 交叉轴自然尺寸：有显式值用它，否则按已定主轴尺寸量一次内容。
-            // natural 按 item 下标存（line 里存的是全局 slot，不能拿局部序当索引）。
-            let mut natural: Vec<f32> = if crate::layout::WASM_BODY2_FAST {
-                std::mem::take(&mut natural_scratch)
-            } else {
-                vec![0.0; items.len()]
-            };
-            // 行向 baseline item 的 ascent_outer（从交叉轴起点外边距边到首基线）。
-            let mut baselines: Vec<f32> = if crate::layout::WASM_BODY2_FAST {
-                std::mem::take(&mut baselines_scratch)
-            } else {
-                vec![0.0; items.len()]
-            };
-            for slot in line {
-                let item = &items[*slot];
+        let mut item_naturals: Vec<f32> = vec![0.0; items.len()];
+        let mut item_baselines: Vec<f32> = vec![0.0; items.len()];
+        let mut line_crosses: Vec<f32> = Vec::with_capacity(lines.len());
+        let mut line_has_baseline: Vec<bool> = Vec::with_capacity(lines.len());
+        let mut line_baseline_ascent: Vec<f32> = Vec::with_capacity(lines.len());
+        let cross_definite = if row_axis { height_definite } else { true };
+        for line in lines.iter() {
+            let mut natural_max = 0.0f32;
+            for slot in line.iter().copied() {
+                let item = &items[slot];
                 let value = match item.cross_css {
                     Some(size) => size,
                     None => match item.node {
                         Some(kid) => {
                             if row_axis {
-                                // 交叉轴是高度：主轴宽度定下来后量内容高。
                                 let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)), &[]);
                                 laid.content[3]
                             } else {
-                                // 交叉轴是宽度：非 stretch 时取 fit-content，不是填满容器。
                                 let max_content = self.intrinsic_width(kid, cw, font_size);
                                 let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))), &[]);
                                 laid.content[2]
@@ -1162,16 +1170,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         None => if row_axis { 0.0 } else { item.anon_width },
                     },
                 };
-                // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
                 let outer_cross = finite_nonneg(finite_or_zero(value) + finite_or_zero(item.cross_lead) + finite_or_zero(item.cross_trail) + finite_nonneg(item.chrome_cross));
-                natural[*slot] = outer_cross;
+                item_naturals[slot] = outer_cross;
+                if outer_cross > natural_max { natural_max = outer_cross; }
                 if row_axis && flex_align_is_baseline(&item.align, item.align_kind) {
-                    // 无可用基线时按**边框盒底**合成：ascent 到外边距盒顶 = margin-top + 边框盒高，
-                    // 剩余 cross_trail（margin-bottom）落到 descent（Chrome 实测空项/clip 包底）。
                     let synth_ascent = outer_cross - item.cross_trail;
                     let ascent = if let Some(kid) = item.node {
                         if item.cross_css.is_some() {
-                            // 交叉尺寸显式给出时自然测量分支没有 layout_box，补量一次取首基线。
                             let content_h = item.cross_css.unwrap_or(value);
                             self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, Some(content_h))), &[]);
                         }
@@ -1183,36 +1188,103 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     } else {
                         synth_ascent
                     };
-                    baselines[*slot] = finite_or_zero(ascent).clamp(0.0, outer_cross);
+                    item_baselines[slot] = finite_or_zero(ascent).clamp(0.0, outer_cross);
                 }
             }
-            // 单行容器（nowrap）且交叉轴尺寸确定：flex line 交叉尺寸就是容器的内交叉尺寸
-            // （CSS Flexbox §9.4）；不能再被子项 max-content 自然宽顶大，否则 stretch 子项会
-            // 撑出容器并横向溢出（PAT-09：列 flex 卡片里的 p/btn 宽 364 > 卡片内容宽 259）。
-            // row flex 的高度可能是 min-height 预置的下限而非确定 height：此时取
-            // max(下限, 子项自然高)，否则按钮内容行盒 22.5 会被夹成 22、少 0.5px（PAT-09-B）。
-            let natural_max = line.iter().fold(0.0f32, |acc, slot| acc.max(finite_nonneg(natural[*slot])));
             let mut has_baseline = false;
-            let (mut baseline_ascent, mut baseline_descent) = (0.0f32, 0.0f32);
+            let mut baseline_ascent = 0.0f32;
+            let mut baseline_descent = 0.0f32;
             if row_axis {
-                for slot in line {
-                    let item = &items[*slot];
+                for slot in line.iter().copied() {
+                    let item = &items[slot];
                     if !flex_align_is_baseline(&item.align, item.align_kind) { continue; }
                     has_baseline = true;
-                    let ascent = baselines[*slot];
-                    let descent = (natural[*slot] - ascent).max(0.0);
+                    let ascent = item_baselines[slot];
+                    let descent = (item_naturals[slot] - ascent).max(0.0);
                     baseline_ascent = baseline_ascent.max(ascent);
                     baseline_descent = baseline_descent.max(descent);
                 }
             }
             let baseline_cross = baseline_ascent + baseline_descent;
-            let cross_definite = if row_axis { height_definite } else { true };
-            let line_cross = if !wrap && cross_extent > 0.0 {
+            let line_cross = if !row_axis && cross_extent > 0.0 {
+                cross_extent
+            } else if !wrap && cross_extent > 0.0 {
                 if cross_definite { cross_extent } else { cross_extent.max(natural_max).max(baseline_cross) }
             } else {
                 natural_max.max(baseline_cross)
             };
+            line_crosses.push(line_cross);
+            line_has_baseline.push(has_baseline);
+            line_baseline_ascent.push(baseline_ascent);
+        }
 
+        let mut total_cross = finite_nonneg(gap_cross) * lines.len().saturating_sub(1) as f32;
+        for value in &line_crosses { total_cross = finite_nonneg(total_cross) + finite_nonneg(*value); }
+        let definite_cross: Option<f32> = if row_axis {
+            if height_definite && ch > 0.0 { Some(ch) } else { None }
+        } else if cross_extent > 0.0 {
+            Some(cross_extent)
+        } else {
+            None
+        };
+        let free_cross = match definite_cross { Some(definite) => finite_or_zero(definite - total_cross), None => 0.0 };
+        let mut lead_offsets = vec![0.0f32; lines.len()];
+        let mut cross_start_phys = vec![0.0f32; lines.len()];
+        let mut stretched_line_crosses = false;
+        if lines.len() > 1 && free_cross > 0.01 {
+            if let Some(ac) = align_content {
+                match ac {
+                    "stretch" => {
+                        let share = free_cross / lines.len() as f32;
+                        for value in line_crosses.iter_mut() {
+                            *value = finite_nonneg(*value + share);
+                        }
+                        stretched_line_crosses = true;
+                    }
+                    "center" => {
+                        for value in lead_offsets.iter_mut() { *value = free_cross / 2.0; }
+                    }
+                    "end" => {
+                        for value in lead_offsets.iter_mut() { *value = free_cross; }
+                    }
+                    "space-between" => {
+                        let spacing = free_cross / (lines.len() - 1) as f32;
+                        for (li, value) in lead_offsets.iter_mut().enumerate() {
+                            *value = spacing * li as f32;
+                        }
+                    }
+                    "space-around" => {
+                        let spacing = free_cross / lines.len() as f32;
+                        for (li, value) in lead_offsets.iter_mut().enumerate() {
+                            *value = spacing / 2.0 + spacing * li as f32;
+                        }
+                    }
+                    "space-evenly" => {
+                        let spacing = free_cross / (lines.len() + 1) as f32;
+                        for (li, value) in lead_offsets.iter_mut().enumerate() {
+                            *value = spacing * (li + 1) as f32;
+                        }
+                    }
+                    _ => {}
+                }
+                if wrap_reverse && ac != "stretch" {
+                    for li in 0..lines.len() {
+                        cross_start_phys[li] = finite_or_zero(lead_offsets[li]) - free_cross;
+                    }
+                }
+            }
+        }
+        let total_cross_final = if stretched_line_crosses {
+            definite_cross.map(finite_or_zero).unwrap_or(total_cross)
+        } else {
+            total_cross
+        };
+
+        let mut line_offset = 0.0f32;
+        for (line_index, line) in lines.iter().enumerate() {
+            let line_cross = line_crosses[line_index];
+            let has_baseline = line_has_baseline[line_index];
+            let baseline_ascent = line_baseline_ascent[line_index];
             let count = line.len();
             let mut main_used = 0.0f32;
             for slot in line {
@@ -1284,12 +1356,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let cross_auto_trail = item.margin_auto_cross_trail;
                 let cross_auto = cross_auto_lead || cross_auto_trail;
                 let outer_cross = finite_or_zero(line_cross) - finite_or_zero(item.cross_lead) - finite_or_zero(item.cross_trail) - finite_nonneg(item.chrome_cross);
-                let mut cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
+                let cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
                     finite_nonneg(outer_cross)
                 } else if !row_axis && !wrap && item.cross_css.is_none() && !cross_auto && cross_extent > 0.0 {
                     // PM-HUD-1（#211）：列向 nowrap width:auto 非 stretch 交叉宽取 fit-content 而非纯 max-content。
                     // fit-content = min(max-content, max(min-content, avail))，再夹显式 min-width/max-width（内容盒口径）。
-                    let natural_c = finite_nonneg(finite_or_zero(natural[*slot]) - finite_or_zero(item.cross_lead) - finite_or_zero(item.cross_trail) - finite_nonneg(item.chrome_cross));
+                    let natural_c = finite_nonneg(finite_or_zero(item_naturals[*slot]) - finite_or_zero(item.cross_lead) - finite_or_zero(item.cross_trail) - finite_nonneg(item.chrome_cross));
                     let avail_c = finite_nonneg(outer_cross);
                     match item.node {
                         Some(kid) => {
@@ -1308,7 +1380,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         None => natural_c.min(avail_c),
                     }
                 } else {
-                    finite_nonneg(finite_or_zero(natural[*slot]) - finite_or_zero(item.cross_lead) - finite_or_zero(item.cross_trail) - finite_nonneg(item.chrome_cross))
+                    finite_nonneg(finite_or_zero(item_naturals[*slot]) - finite_or_zero(item.cross_lead) - finite_or_zero(item.cross_trail) - finite_nonneg(item.chrome_cross))
                 };
                 let mut cross_used = finite_nonneg(cross_used);
                 // 交叉轴 min/max 尺寸约束（CSS Flexbox §4.5/§9.4）：stretch 目标或自然/显式交叉尺寸
@@ -1349,14 +1421,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         match item.align_kind {
                             FLEX_ALIGN_CENTER => (line_cross - outer) / 2.0,
                             FLEX_ALIGN_FLEX_END | FLEX_ALIGN_END => line_cross - outer,
-                            FLEX_ALIGN_BASELINE if row_axis && has_baseline => baseline_ascent - baselines[*slot],
+                            FLEX_ALIGN_BASELINE if row_axis && has_baseline => baseline_ascent - item_baselines[*slot],
                             _ => 0.0,
                         }
                     } else {
                         match item.align.as_str() {
                             "center" => (line_cross - outer) / 2.0,
                             "flex-end" | "end" => line_cross - outer,
-                            "baseline" if row_axis && has_baseline => baseline_ascent - baselines[*slot],
+                            "baseline" if row_axis && has_baseline => baseline_ascent - item_baselines[*slot],
                             _ => 0.0,
                         }
                     }
@@ -1368,7 +1440,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     finite_or_zero(main_cursor) + finite_or_zero(item.main_lead)
                 };
-                let cross_pos = finite_or_zero(cursor_cross) + finite_or_zero(item.cross_lead) + finite_or_zero(cross_offset);
+                let inner_cross = finite_or_zero(item.cross_lead) + finite_or_zero(cross_offset);
+                let border_cross = finite_nonneg(cross_used) + finite_nonneg(item.chrome_cross);
+                let cross_pos = if wrap_reverse {
+                    finite_or_zero(cross_start) + finite_or_zero(total_cross_final)
+                        - finite_or_zero(line_offset)
+                        - inner_cross
+                        - border_cross
+                        - finite_or_zero(cross_start_phys[line_index])
+                } else {
+                    finite_or_zero(cross_start) + finite_or_zero(line_offset)
+                        + finite_or_zero(lead_offsets[line_index]) + inner_cross
+                };
                 let (bx, by) = if row_axis { (cx + main_pos, cross_pos) } else { (cross_pos, cy + main_pos) };
                 let forced = if row_axis {
                     Some((finite_nonneg(item.main), Some(finite_nonneg(cross_used))))
@@ -1431,17 +1514,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 main_cursor = finite_or_zero(main_cursor) + finite_nonneg(used_main) + finite_or_zero(item.main_lead) + finite_or_zero(item.main_trail) + finite_nonneg(gap_main) + finite_or_zero(between);
                 let _ = slot_index;
             }
-            cursor_cross = finite_or_zero(cursor_cross) + finite_nonneg(line_cross);
-            if line_index + 1 < lines.len() { cursor_cross = finite_or_zero(cursor_cross) + finite_nonneg(gap_cross); }
-            if crate::layout::WASM_BODY2_FAST {
-                natural_scratch = natural;
-                baselines_scratch = baselines;
+            line_offset = finite_or_zero(line_offset) + finite_nonneg(line_cross);
+            if line_index + 1 < lines.len() {
+                line_offset = finite_or_zero(line_offset) + finite_nonneg(gap_cross);
             }
         }
 
         self.lines_of.insert(index, flex_lines);
         if row_axis {
-            finite_nonneg(cursor_cross - cy)
+            finite_nonneg(total_cross_final)
         } else {
             // column：高度是主轴总长（auto 高度时就是各行内容之和）。
             let mut main_total = 0.0f32;

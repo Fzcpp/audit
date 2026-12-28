@@ -1336,6 +1336,75 @@ impl<'a> TypedStyleBuilder<'a> {
         Ok(())
     }
 
+    fn override_field(&mut self, field: Field, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let raw = self.push_text(value);
+        if let Some(slot) = self.fields.iter_mut().find(|(index, _)| *index == field as u16) {
+            slot.1 = raw;
+        } else {
+            self.fields.push((field as u16, raw));
+        }
+    }
+
+    fn apply_side_overrides(&mut self, side: &crate::layout::side_tables::V2SideStyle) {
+        if let Some(display) = side.display_override {
+            self.override_field(Field::Display, display);
+        }
+        let grid = &side.grid;
+        if let Some(value) = grid.template_columns.as_deref() {
+            self.override_field(Field::GridTemplateColumns, value);
+        }
+        if let Some(value) = grid.template_rows.as_deref() {
+            self.override_field(Field::GridTemplateRows, value);
+        }
+        if let Some(value) = grid.auto_columns.as_deref() {
+            self.override_field(Field::GridAutoColumns, value);
+        }
+        if let Some(value) = grid.auto_rows.as_deref() {
+            self.override_field(Field::GridAutoRows, value);
+        }
+        if let Some(value) = grid.auto_flow.as_deref() {
+            self.override_field(Field::GridAutoFlow, value);
+        }
+        if let Some(value) = grid.column_start.as_deref() {
+            self.override_field(Field::GridColumnStart, value);
+        }
+        if let Some(value) = grid.column_end.as_deref() {
+            self.override_field(Field::GridColumnEnd, value);
+        }
+        if let Some(value) = grid.row_start.as_deref() {
+            self.override_field(Field::GridRowStart, value);
+        }
+        if let Some(value) = grid.row_end.as_deref() {
+            self.override_field(Field::GridRowEnd, value);
+        }
+        if let Some(value) = grid.template_areas.as_deref() {
+            self.override_field(Field::GridTemplateAreas, value);
+        }
+        if let Some(value) = grid.area.as_deref() {
+            self.override_field(Field::GridArea, value);
+        }
+        let table = &side.table;
+        if let Some(value) = table.table_layout {
+            self.override_field(Field::TableLayout, value);
+        }
+        if let Some(value) = table.border_collapse {
+            self.override_field(Field::BorderCollapse, value);
+        }
+        if let Some(value) = table.border_spacing.as_deref() {
+            self.override_field(Field::BorderSpacing, value);
+        }
+        if let Some(value) = table.caption_side {
+            self.override_field(Field::CaptionSide, value);
+        }
+        if let Some(value) = table.empty_cells {
+            let raw = self.push_text(value);
+            self.extras.push((Cow::Borrowed("emptyCells"), raw));
+        }
+    }
+
     fn finish(self) -> CompiledStyle {
         CompiledStyle::from_typed_entries(self.arena, self.fields, self.extras)
     }
@@ -1354,7 +1423,7 @@ impl<'a> TypedStyleBuilder<'a> {
 /// - 保留 word 120..128 非 0 → [`TypedStyleError::ReservedWordNonZero`]
 /// - 布局区任一 f32 载荷 NaN/±Inf → [`TypedStyleError::NonFiniteF32`]
 /// - 未知 unit tag / kind code / enum code / 非法 `auto` 单位 → 对应 `Unknown*` / `UnitNotAllowed`
-pub fn style_from_typed_words(words: &[u32]) -> Result<CompiledStyle, TypedStyleError> {
+fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyleError> {
     if words.len() < TYPED_STYLE_STRIDE_WORDS {
         return Err(TypedStyleError::TooShort { len: words.len(), required: TYPED_STYLE_STRIDE_WORDS });
     }
@@ -1403,7 +1472,33 @@ pub fn style_from_typed_words(words: &[u32]) -> Result<CompiledStyle, TypedStyle
     b.decode_z_index()?;
     b.decode_scalar_f32(TYPED_STYLE_WORD_OPACITY_KIND, TYPED_STYLE_WORD_OPACITY_VALUE, Field::Opacity, "", "opacity")?;
     b.apply_enum(Field::VerticalAlign, TYPED_STYLE_WORD_VERTICAL_ALIGN, &TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS, "verticalAlign")?;
-    Ok(b.finish())
+    Ok(b)
+}
+
+pub fn style_from_typed_words(words: &[u32]) -> Result<CompiledStyle, TypedStyleError> {
+    Ok(typed_style_builder(words)?.finish())
+}
+
+/// typed 解码 + ABI v2 侧表覆盖（grid 模板/放置、table 属性与 raw display 覆盖）。
+/// 侧表字段写入对应 `Field`（display 覆盖同样落在 `Field::Display`），因此编译后的
+/// 布局热读路径（`display()` / `raw(key)` / `keyword`）与 JSON 入口完全同语义。
+pub(crate) fn style_from_typed_words_with_side(
+    words: &[u32],
+    side: Option<&crate::layout::side_tables::V2SideStyle>,
+    apply_display_override: bool,
+) -> Result<CompiledStyle, TypedStyleError> {
+    let mut builder = typed_style_builder(words)?;
+    if let Some(side) = side {
+        if apply_display_override {
+            builder.apply_side_overrides(side);
+        } else {
+            let mut grid_only = crate::layout::side_tables::V2SideStyle::default();
+            grid_only.grid = side.grid.clone();
+            grid_only.table = side.table.clone();
+            builder.apply_side_overrides(&grid_only);
+        }
+    }
+    Ok(builder.finish())
 }
 
 }
@@ -2404,5 +2499,37 @@ mod tests {
         assert!(message.contains("width") && message.contains("word 8"), "{message}");
         let short = TypedStyleError::TooShort { len: 3, required: TYPED_STYLE_STRIDE_WORDS }.to_string();
         assert!(short.contains("too short") && short.contains("128"), "{short}");
+    }
+
+
+    #[test]
+    fn side_overrides_patch_typed_fields_and_display_before_compile() {
+        use crate::layout::side_tables::{V2GridSide, V2SideStyle, V2TableSide};
+        let mut w = zero_words();
+        write_enum(&mut w, TYPED_STYLE_WORD_DISPLAY, &TYPED_STYLE_DISPLAY_KEYWORDS, "block");
+        write_length(&mut w, TYPED_STYLE_WORD_WIDTH_UNIT, TYPED_STYLE_UNIT_PX, 100.0);
+        let side = V2SideStyle {
+            display_override: Some("table-row"),
+            grid: V2GridSide {
+                template_columns: Some("100px 1fr".to_string()),
+                column_start: Some("2".to_string()),
+                ..V2GridSide::default()
+            },
+            table: V2TableSide {
+                table_layout: Some("fixed"),
+                border_spacing: Some("5px 3px".to_string()),
+                ..V2TableSide::default()
+            },
+        };
+        let with_display = style_from_typed_words_with_side(&w, Some(&side), true).unwrap();
+        assert_eq!(with_display.display(), "table-row");
+        assert_eq!(with_display.get(crate::layout::Field::GridTemplateColumns), "100px 1fr");
+        assert_eq!(with_display.get(crate::layout::Field::GridColumnStart), "2");
+        assert_eq!(with_display.get(crate::layout::Field::TableLayout), "fixed");
+        assert_eq!(with_display.get(crate::layout::Field::BorderSpacing), "5px 3px");
+        let without_display = style_from_typed_words_with_side(&w, Some(&side), false).unwrap();
+        assert_eq!(without_display.display(), "block");
+        assert_eq!(without_display.get(crate::layout::Field::GridTemplateColumns), "100px 1fr");
+        assert_eq!(without_display.get(crate::layout::Field::TableLayout), "fixed");
     }
 }

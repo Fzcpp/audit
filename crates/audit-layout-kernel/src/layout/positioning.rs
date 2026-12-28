@@ -902,15 +902,62 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 残留）——统一收敛为有限值再进锚点式。
         let content_w = fin_or(clamp_to(fin_or(content_w, 0.0), min_w, max_w), 0.0);
         let content_h = fin_or(clamp_to(fin_or(content_h, 0.0), min_h, max_h), 0.0);
+        // CSS 2.1 §10.3.7 / §10.6.4：绝对定位非替换元素在 inset 两侧与宽/高都为确定值、
+        // 且对应轴外边距为 auto 时，按方程把剩余空间分给 auto margin（双 auto 平分，
+        // 单 auto 吃满；负剩余双 auto 时起始侧归 0、末侧吸收）。
+        let auto_left = style_value.margin_left_auto();
+        let auto_right = style_value.margin_right_auto();
+        let auto_top = style_value.margin_top_auto();
+        let auto_bottom = style_value.margin_bottom_auto();
+        let mut margin_left = margin.left;
+        let mut margin_right = margin.right;
+        let mut margin_top = margin.top;
+        let mut margin_bottom = margin.bottom;
+        if width_css.is_some() && left.is_some() && right.is_some() && (auto_left || auto_right) {
+            let border_box_w = content_w + chrome;
+            let free = base[2] - left.unwrap() - right.unwrap() - border_box_w;
+            let free = if free.is_finite() { free } else { 0.0 };
+            if auto_left && auto_right {
+                if free >= 0.0 {
+                    margin_left = free / 2.0;
+                    margin_right = free / 2.0;
+                } else {
+                    margin_left = 0.0;
+                    margin_right = free;
+                }
+            } else if auto_left {
+                margin_left = free;
+            } else {
+                margin_right = free;
+            }
+        }
+        if height_css.is_some() && top.is_some() && bottom.is_some() && (auto_top || auto_bottom) {
+            let border_box_h = content_h + chrome_v;
+            let free = base[3] - top.unwrap() - bottom.unwrap() - border_box_h;
+            let free = if free.is_finite() { free } else { 0.0 };
+            if auto_top && auto_bottom {
+                if free >= 0.0 {
+                    margin_top = free / 2.0;
+                    margin_bottom = free / 2.0;
+                } else {
+                    margin_top = 0.0;
+                    margin_bottom = free;
+                }
+            } else if auto_top {
+                margin_top = free;
+            } else {
+                margin_bottom = free;
+            }
+        }
         let border_x = match (left, right) {
-            (Some(value), _) => base[0] + value + margin.left,
-            (None, Some(value)) => base[0] + base[2] - value - margin.right - (content_w + chrome),
-            _ => base[0] + margin.left,
+            (Some(value), _) => base[0] + value + margin_left,
+            (None, Some(value)) => base[0] + base[2] - value - margin_right - (content_w + chrome),
+            _ => base[0] + margin_left,
         };
         let mut border_y = match (top, bottom) {
-            (Some(value), _) => base[1] + value + margin.top,
-            (None, Some(value)) => base[1] + base[3] - value - margin.bottom - (content_h + chrome_v),
-            _ => base[1] + margin.top,
+            (Some(value), _) => base[1] + value + margin_top,
+            (None, Some(value)) => base[1] + base[3] - value - margin_bottom - (content_h + chrome_v),
+            _ => base[1] + margin_top,
         };
         let forced_h = if height_css.is_some() || (top.is_some() && bottom.is_some()) { Some(content_h) } else { None };
         // 只给 bottom 且高度由内容决定：上面的 border_y 是按 auto=0 算的，直接画会把
@@ -921,7 +968,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // M1230: 探针高非有限时 bottom 锚点式整体失效；按探针高 0 处理
             // （元素贴底边排），而不是把 NaN/Inf 写进 border_y 毒化整棵盒。
             let probe_h = fin_or(probe.rect[3], 0.0);
-            border_y = base[1] + base[3] - bottom.unwrap() - margin.bottom - probe_h;
+            border_y = base[1] + base[3] - bottom.unwrap() - margin_bottom - probe_h;
         }
         self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[])
     }

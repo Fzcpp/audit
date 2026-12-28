@@ -30,7 +30,8 @@
 //!   流；`air_layout_pseudo_ptr/count` 返回每输出行 12 B 的 `(node_row, origin_row,
 //!   pseudo_kind)` 伪盒元数据表。每行 `clip_rect`/`sticky_index`/`clip_resolved` 仍在输出
 //!   行列内。新增导出：`air_layout_set_pseudo_specs`、`air_layout_set_clip_shapes`、
-//!   `air_layout_pseudo_ptr`、`air_layout_pseudo_count`（ABI v2 共 33 个 `air_layout_*`）。
+//!   `air_layout_pseudo_ptr`、`air_layout_pseudo_count`、`air_layout_set_side_tables`
+//!   （ABI v2 共 34 个 `air_layout_*`）。
 //!
 //! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
@@ -125,6 +126,7 @@ use crate::layout::pseudo_box::{
     synthesize_pseudo_rows, OriginPseudoSpecs, PseudoBoxError, PseudoBoxSpec, PseudoInputRow,
     PSEUDO_KIND_AFTER, PSEUDO_KIND_BEFORE, PSEUDO_KIND_NONE,
 };
+use crate::layout::side_tables::{parse_side_tables_words, V2SideTables};
 use crate::layout::rich_output::{
     apply_sticky_rows, compute_clip_rect, intersect_rects, paint_order_key, solve_sticky_tree,
     sticky_inset_to_f32, RichLineRow, RichOutputRow, RichOutputTables, StickyEdges, StickyError,
@@ -1878,6 +1880,7 @@ pub struct V2AbiSession {
     font_assets: BTreeMap<u32, FontChain>,
     pseudo_specs: Vec<OriginPseudoSpecs>,
     clip_shapes: BTreeMap<u32, SymbolicClipShape>,
+    side_tables: V2SideTables,
     tables: RichOutputTables,
     margin_rows: Vec<Option<[f32; 4]>>,
     clip_rows: Vec<Option<[f32; 4]>>,
@@ -1918,6 +1921,7 @@ impl V2AbiSession {
             font_assets: BTreeMap::new(),
             pseudo_specs: Vec::new(),
             clip_shapes: BTreeMap::new(),
+            side_tables: V2SideTables::default(),
             tables: RichOutputTables {
                 rows: Vec::new(),
                 lines: Vec::new(),
@@ -2118,6 +2122,7 @@ impl V2AbiSession {
             hash_u32(&mut hash, ref_id);
             hash_clip_shape(&mut hash, shape);
         }
+        hash_u64(&mut hash, self.side_tables.state_hash());
         hash
     }
 
@@ -2339,6 +2344,36 @@ impl V2AbiSession {
 
     pub fn clip_shape_count(&self) -> usize {
         self.clip_shapes.len()
+    }
+
+    // ---- Layout side tables (grid/table/display overrides) ----
+
+    /// 设置布局侧表（解析并校验 `air_layout_set_side_tables` word 流；空 slice 清空）。
+    /// 失败时保留原侧表不变（原子提交）。
+    pub fn set_side_tables_words(&mut self, words: &[u32]) -> Result<(), V2AbiError> {
+        let tables = parse_side_tables_words(words).map_err(|error| V2AbiError::InvalidRecord {
+            what: "side_tables",
+            value: error.code(),
+        })?;
+        self.side_tables = tables;
+        Ok(())
+    }
+
+    /// 直接设置已解析的侧表（Rust 测试/内部复用）。
+    pub(crate) fn set_side_tables(&mut self, tables: V2SideTables) {
+        self.side_tables = tables;
+    }
+
+    pub fn clear_side_tables(&mut self) {
+        self.side_tables = V2SideTables::default();
+    }
+
+    pub fn side_table_count(&self) -> usize {
+        self.side_tables.len()
+    }
+
+    pub(crate) fn side_tables(&self) -> &V2SideTables {
+        &self.side_tables
     }
 
     // ---- Text run staging ----
@@ -2631,6 +2666,7 @@ impl V2AbiSession {
         let request = V2LayoutRequest::new(header.viewport_w, header.viewport_h)
             .with_dirty_rows(&expanded_dirty)
             .with_text_inputs(&text_inputs);
+        self.driver.set_side_tables(&self.side_tables);
         let driver_out = self.driver.run(layout_session, &request)?;
         let (pseudo_meta, output_external): (&[PseudoRowMeta], &[u32]) = match &expanded_view {
             Some(view) => (&view.pseudo_meta, &view.output_external),
@@ -5434,6 +5470,33 @@ pub extern "C" fn air_layout_set_clip_shapes(
             let words: Vec<u32> = unsafe { copy_typed_slice(words_ptr, word_count, "clip_shapes")? };
             let shapes = parse_clip_shape_words(&words)?;
             slot.session.set_clip_shapes(&shapes)
+        })
+    })
+}
+
+/// 注册 ABI v2 布局侧表（grid 模板/放置、table 属性与 raw display 覆盖）。
+///
+/// `words_ptr` 指向 `word_count` 个 u32 word（格式见 `layout::side_tables` 模块文档与
+/// `docs/ARCHITECTURE-NO-COMPROMISE.md` 侧表契约）：
+/// - word 0 = magic `0x4149_5253`（"AIRS"），word 1 = version 1，word 2 = record_count；
+/// - 每条记录：`style_id, field_count, (field_id, payload_len, payload...)...`；
+/// - 全部使用 u32 数值载荷（f32 为 IEEE-754 位，f64/名称/区域以逐字节 word 内嵌）。
+///
+/// `word_count == 0`（或 header `record_count == 0`）清空侧表。格式非法、未知字段、
+/// 重复 style/field、非有限 f32、尾部多余 word 一律返回 `V2_ABI_ERR_INVALID_RECORD`
+/// 且不修改已注册侧表；成功返回 `V2_ABI_ERR_OK`。
+#[no_mangle]
+pub extern "C" fn air_layout_set_side_tables(
+    handle: u32,
+    words_ptr: *const u32,
+    word_count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            // SAFETY: 调用方保证 words_ptr 在 word_count>0 时可读；copy_typed_slice
+            // 校验空/对齐/字节上限（word_count 个 u32）。
+            let words: Vec<u32> = unsafe { copy_typed_slice(words_ptr, word_count, "side_tables")? };
+            slot.session.set_side_tables_words(&words)
         })
     })
 }
